@@ -17,6 +17,34 @@
 #include "XmfString.h"
 #include "XmfMkvWriter.h"
 
+#include <stdio.h>
+#include <stdarg.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+static void xmf_repro_log(const char* fmt, ...)
+{
+    FILE* f = NULL;
+#ifdef _WIN32
+    fopen_s(&f, "D:\\tmp\\xmf-repro\\cadeau.log", "a");
+#else
+    f = fopen("/tmp/xmf-repro-cadeau.log", "a");
+#endif
+    if (!f) return;
+#ifdef _WIN32
+    fprintf(f, "t=%llu tid=%lu ", (unsigned long long)GetTickCount64(), (unsigned long)GetCurrentThreadId());
+#endif
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fflush(f);
+    fclose(f);
+}
+
+
 typedef enum stereo_format
 {
     STEREO_FORMAT_MONO = 0,
@@ -180,18 +208,31 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
     const vpx_codec_cx_pkt_t* pkt = NULL;
     int flags = 0;
     int got_pkts = 0;
+    uint64_t last_before;
 
     keyframe_every = kKeyFrameInterval * ctx->frame_rate;
 
     if (ctx->frame_count % keyframe_every == 0)
         flags |= VPX_EFLAG_FORCE_KF;
 
+    last_before = ctx->last_encode_time;
     ctx->last_encode_time = XmfTimeSource_Get(&ctx->ts);
+    xmf_repro_log("EncodeImage ENTER img=%p start=%lld duration=%llu frame_count=%llu last_before=%llu last_stamped=%llu pending=%d pts=%lld",
+        (void*)img, (long long)start, (unsigned long long)duration,
+        (unsigned long long)ctx->frame_count,
+        (unsigned long long)last_before,
+        (unsigned long long)ctx->last_encode_time,
+        ctx->pending_frame ? 1 : 0,
+        (long long)ctx->pts);
 
     res = vpx_codec_encode(&ctx->codec, img, start, duration, flags, VPX_DL_REALTIME);
 
     if (res != VPX_CODEC_OK)
+    {
+        xmf_repro_log("EncodeImage FAIL res=%d duration=%llu last_stamped=%llu STAMP_ALREADY_ADVANCED",
+            (int)res, (unsigned long long)duration, (unsigned long long)ctx->last_encode_time);
         return -1;
+    }
 
     while ((pkt = vpx_codec_get_cx_data(&ctx->codec, &iter)) != NULL)
     {
@@ -203,6 +244,9 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
 
     ctx->pts += duration;
     ctx->frame_count++;
+    xmf_repro_log("EncodeImage OK got_pkts=%d duration=%llu pts_after=%lld frame_count=%llu last=%llu",
+        got_pkts, (unsigned long long)duration, (long long)ctx->pts,
+        (unsigned long long)ctx->frame_count, (unsigned long long)ctx->last_encode_time);
 
     return got_pkts;
 }
@@ -213,20 +257,54 @@ int XmfWebM_EncodePendingFrame(XmfWebM* ctx, bool force)
     uint64_t now;
     uint64_t ms_since_last_encode;
     uint64_t duration;
+    int rc;
 
     ms_per_frame = 1000 / ctx->frame_rate;
     now = XmfTimeSource_Get(&ctx->ts);
     ms_since_last_encode = now - ctx->last_encode_time;
 
+    xmf_repro_log("EncodePending ENTER force=%d now=%llu last=%llu ms_since=%llu ms_per_frame=%u pending_start=%llu pending=%d frame_count=%llu pts=%lld",
+        force ? 1 : 0,
+        (unsigned long long)now,
+        (unsigned long long)ctx->last_encode_time,
+        (unsigned long long)ms_since_last_encode,
+        (unsigned)ms_per_frame,
+        (unsigned long long)ctx->pending_frame_start_time,
+        ctx->pending_frame ? 1 : 0,
+        (unsigned long long)ctx->frame_count,
+        (long long)ctx->pts);
+
     if (!force && ms_since_last_encode < ms_per_frame)
+    {
+        xmf_repro_log("EncodePending GATE_SKIP force=0 ms_since=%llu < ms_per_frame=%u (pending stays, pending_start frozen=%llu)",
+            (unsigned long long)ms_since_last_encode,
+            (unsigned)ms_per_frame,
+            (unsigned long long)ctx->pending_frame_start_time);
         return 0;
+    }
 
     duration = now - ctx->pending_frame_start_time;
+    xmf_repro_log("EncodePending TRY duration=now-pending_start=%llu now=%llu pending_start=%llu last=%llu FORCE_ZERO=%d",
+        (unsigned long long)duration,
+        (unsigned long long)now,
+        (unsigned long long)ctx->pending_frame_start_time,
+        (unsigned long long)ctx->last_encode_time,
+        duration == 0 ? 1 : 0);
 
-    if (XmfWebM_EncodeImage(ctx, ctx->img, ctx->pts, duration) < 0)
+    rc = XmfWebM_EncodeImage(ctx, ctx->img, ctx->pts, duration);
+    if (rc < 0)
+    {
+        xmf_repro_log("EncodePending FAIL rc=%d duration=%llu pending remains true pending_start=%llu last_after_fail_stamp=%llu",
+            rc,
+            (unsigned long long)duration,
+            (unsigned long long)ctx->pending_frame_start_time,
+            (unsigned long long)ctx->last_encode_time);
         return -1;
+    }
 
     ctx->pending_frame = false;
+    xmf_repro_log("EncodePending OK rc=%d duration=%llu pending cleared last=%llu",
+        rc, (unsigned long long)duration, (unsigned long long)ctx->last_encode_time);
 
     return 1;
 }
@@ -239,6 +317,14 @@ int XMF_API XmfWebM_Encode(XmfWebM* ctx, const uint8_t* srcData, uint16_t x, uin
 int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t srcStep, uint16_t x, uint16_t y, uint16_t width, uint16_t height)
 {
     uint32_t step[3];
+    int pending_before = ctx->pending_frame ? 1 : 0;
+
+    xmf_repro_log("EncodeXRGB ENTER src=%p pending=%d frame_count=%llu last=%llu pending_start=%llu",
+        (void*)srcData,
+        pending_before,
+        (unsigned long long)ctx->frame_count,
+        (unsigned long long)ctx->last_encode_time,
+        (unsigned long long)ctx->pending_frame_start_time);
 
     if (ctx->pending_frame)
     {
@@ -246,7 +332,12 @@ int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t sr
     }
 
     if (!srcData)
+    {
+        xmf_repro_log("EncodeXRGB TIMEOUT_NULL after_pending_flush pending=%d last=%llu",
+            ctx->pending_frame ? 1 : 0,
+            (unsigned long long)ctx->last_encode_time);
         return 0;
+    }
 
     step[0] = (uint32_t) ctx->img->stride[0];
     step[1] = (uint32_t) ctx->img->stride[1];
@@ -259,13 +350,27 @@ int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t sr
     {
         /* Eagerly emit the first frame so the Gateway receives a frame even on a static recording, preventing a recording policy violation. */
         ctx->first_encode_time = ctx->frame_time;
+        xmf_repro_log("EncodeXRGB FIRST_EAGER frame_time=%llu duration_token=%u",
+            (unsigned long long)ctx->frame_time, (unsigned)(1000 / ctx->frame_rate));
         XmfWebM_EncodeImage(ctx, ctx->img, ctx->pts, 1000 / ctx->frame_rate);
         ctx->pending_frame = false;
     }
     else
     {
         if (!ctx->pending_frame)
+        {
             ctx->pending_frame_start_time = ctx->frame_time;
+            xmf_repro_log("EncodeXRGB ARM_PENDING start=%llu last=%llu",
+                (unsigned long long)ctx->pending_frame_start_time,
+                (unsigned long long)ctx->last_encode_time);
+        }
+        else
+        {
+            xmf_repro_log("EncodeXRGB KEEP_PENDING start_frozen=%llu frame_time=%llu last=%llu",
+                (unsigned long long)ctx->pending_frame_start_time,
+                (unsigned long long)ctx->frame_time,
+                (unsigned long long)ctx->last_encode_time);
+        }
 
         ctx->pending_frame = true;
     }
@@ -276,6 +381,13 @@ int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t sr
 void XMF_API XmfWebM_Finalize(XmfWebM* ctx)
 {
     vpx_ref_frame_t ref;
+
+    xmf_repro_log("Finalize ENTER pending=%d frame_count=%llu pts=%lld last=%llu pending_start=%llu",
+        ctx->pending_frame ? 1 : 0,
+        (unsigned long long)ctx->frame_count,
+        (long long)ctx->pts,
+        (unsigned long long)ctx->last_encode_time,
+        (unsigned long long)ctx->pending_frame_start_time);
 
     ref.frame_type = VP8_LAST_FRAME;
     ref.img = *ctx->img;
@@ -289,6 +401,11 @@ void XMF_API XmfWebM_Finalize(XmfWebM* ctx)
         if (XmfWebM_EncodeImage(ctx, NULL, -1, 1) != 1)
             break;
     }
+
+    xmf_repro_log("Finalize DONE frame_count=%llu pts=%lld last=%llu",
+        (unsigned long long)ctx->frame_count,
+        (long long)ctx->pts,
+        (unsigned long long)ctx->last_encode_time);
 }
 
 bool XMF_API XmfWebM_Init(XmfWebM* ctx, uint32_t frameWidth, uint32_t frameHeight, uint32_t frameRate,
