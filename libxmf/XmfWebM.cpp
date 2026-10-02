@@ -49,6 +49,23 @@ struct xmf_webm
 static const int kVideoTrackNumber = 1;
 static const int kKeyFrameInterval = 15;
 
+/* EXPERIMENT (recording-size-reduce, local only): encoder knobs read from the environment. */
+static int XmfWebM_ExpInt(const char* name, int def)
+{
+    char buf[64];
+    size_t len = 0;
+
+    if (getenv_s(&len, buf, sizeof(buf), name) == 0 && len > 1)
+        return atoi(buf);
+
+    return def;
+}
+
+static bool XmfWebM_ExpVp9()
+{
+    return XmfWebM_ExpInt("XMF_EXP_VP9", 0) != 0;
+}
+
 static const char* XmfWebM_CodecIdFromFourCC(uint32_t fourcc)
 {
     const char* codec_id = NULL;
@@ -179,9 +196,11 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
     int flags = 0;
     int got_pkts = 0;
 
-    keyframe_every = kKeyFrameInterval * ctx->frame_rate;
+    keyframe_every = XmfWebM_ExpInt("XMF_EXP_KF_SECONDS", kKeyFrameInterval) * ctx->frame_rate;
 
-    if (ctx->frame_count % keyframe_every == 0)
+    if (keyframe_every > 0 && ctx->frame_count % keyframe_every == 0)
+        flags |= VPX_EFLAG_FORCE_KF;
+    else if (keyframe_every <= 0 && ctx->frame_count == 0)
         flags |= VPX_EFLAG_FORCE_KF;
 
     res = vpx_codec_encode(&ctx->codec, img, start, duration, flags, VPX_DL_REALTIME);
@@ -306,12 +325,14 @@ bool XMF_API XmfWebM_Init(XmfWebM* ctx, uint32_t frameWidth, uint32_t frameHeigh
     vpx_codec_err_t res;
     vpx_rational_t par = { 1, 1 };
 
+    vpx_codec_iface_t* iface = XmfWebM_ExpVp9() ? vpx_codec_vp9_cx() : vpx_codec_vp8_cx();
+
     ctx->img = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, frameWidth, frameHeight, 16);
 
     if (!ctx->img)
         goto error;
 
-    res = vpx_codec_enc_config_default(vpx_codec_vp8_cx(), &ctx->cfg, 0);
+    res = vpx_codec_enc_config_default(iface, &ctx->cfg, 0);
 
     if (res)
         goto error;
@@ -324,6 +345,15 @@ bool XMF_API XmfWebM_Init(XmfWebM* ctx, uint32_t frameWidth, uint32_t frameHeigh
     ctx->cfg.g_timebase.den = 1000;
     ctx->cfg.rc_target_bitrate = targetBitRate;
     ctx->cfg.g_error_resilient = (vpx_codec_er_flags_t) VPX_ERROR_RESILIENT_DEFAULT;
+
+    if (XmfWebM_ExpInt("XMF_EXP_BITRATE", 0) > 0)
+        ctx->cfg.rc_target_bitrate = XmfWebM_ExpInt("XMF_EXP_BITRATE", 0);
+
+    if (XmfWebM_ExpInt("XMF_EXP_CQ", 0) > 0)
+        ctx->cfg.rc_end_usage = VPX_CQ;
+
+    if (XmfWebM_ExpInt("XMF_EXP_LAG0", 0) > 0)
+        ctx->cfg.g_lag_in_frames = 0;
     
     ctx->bb = bb;
 
@@ -354,10 +384,27 @@ bool XMF_API XmfWebM_Init(XmfWebM* ctx, uint32_t frameWidth, uint32_t frameHeigh
     if (!ctx->mkv_writer || !ctx->segment)
         goto error;
 
-    if (vpx_codec_enc_init(&ctx->codec, vpx_codec_vp8_cx(), &ctx->cfg, 0))
+    if (vpx_codec_enc_init(&ctx->codec, iface, &ctx->cfg, 0))
         goto error;
 
-    XmfWebM_WriteFileHeader(ctx, &ctx->cfg, STEREO_FORMAT_MONO, VP8_FOURCC, &par);
+    if (XmfWebM_ExpInt("XMF_EXP_CPU_USED", -100) != -100)
+        vpx_codec_control(&ctx->codec, VP8E_SET_CPUUSED, XmfWebM_ExpInt("XMF_EXP_CPU_USED", 0));
+
+    if (XmfWebM_ExpInt("XMF_EXP_CQ", 0) > 0)
+        vpx_codec_control(&ctx->codec, VP8E_SET_CQ_LEVEL, XmfWebM_ExpInt("XMF_EXP_CQ", 0));
+
+    if (XmfWebM_ExpInt("XMF_EXP_SCREEN", 0) > 0)
+    {
+        if (XmfWebM_ExpVp9())
+            vpx_codec_control(&ctx->codec, VP9E_SET_TUNE_CONTENT, 1 /* VP9E_CONTENT_SCREEN */);
+        else
+            vpx_codec_control(&ctx->codec, VP8E_SET_SCREEN_CONTENT_MODE, XmfWebM_ExpInt("XMF_EXP_SCREEN", 0));
+    }
+
+    if (XmfWebM_ExpVp9() && XmfWebM_ExpInt("XMF_EXP_ROWMT", 0) > 0)
+        vpx_codec_control(&ctx->codec, VP9E_SET_ROW_MT, 1);
+
+    XmfWebM_WriteFileHeader(ctx, &ctx->cfg, STEREO_FORMAT_MONO, XmfWebM_ExpVp9() ? VP9_FOURCC : VP8_FOURCC, &par);
 
     return true;
 
