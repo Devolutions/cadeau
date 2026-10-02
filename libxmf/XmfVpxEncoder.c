@@ -18,6 +18,7 @@ struct xmf_vpx_encoder
 	vpx_codec_pts_t pts;
 	XmfVpxEncoderError lastError;
 	XmfVpxCodecType codec_type;
+	unsigned long deadline;
 };
 
 static XmfVpxEncoderError xmf_vpx_last_create_error = { NO_ERROR };
@@ -173,7 +174,56 @@ static int xmf_vpx_calc_tile_columns_log2(int threads, uint32_t width)
 
 XmfVpxEncoder *XmfVpxEncoder_Create(XmfVpxEncoderConfig config)
 {
+	return XmfVpxEncoder_CreateEx(config, NULL);
+}
+
+static int xmf_vpx_rc_is_set(int32_t value)
+{
+	return value != XMF_VPX_UNSET;
+}
+
+static int xmf_vpx_validate_rate_control(const XmfVpxEncoderRateControl *rc)
+{
+	if (rc->struct_size < sizeof(XmfVpxEncoderRateControl))
+	{
+		return 0;
+	}
+	if (rc->end_usage < XMF_VPX_RC_CBR || rc->end_usage > XMF_VPX_RC_Q)
+	{
+		return 0;
+	}
+	if (rc->deadline != XMF_VPX_DEADLINE_REALTIME && rc->deadline != XMF_VPX_DEADLINE_GOOD_QUALITY)
+	{
+		return 0;
+	}
+	if (xmf_vpx_rc_is_set(rc->cq_level) && (rc->cq_level < 0 || rc->cq_level > 63))
+	{
+		return 0;
+	}
+	if (xmf_vpx_rc_is_set(rc->min_quantizer) && (rc->min_quantizer < 0 || rc->min_quantizer > 63))
+	{
+		return 0;
+	}
+	if (xmf_vpx_rc_is_set(rc->max_quantizer) && (rc->max_quantizer < 0 || rc->max_quantizer > 63))
+	{
+		return 0;
+	}
+	if (xmf_vpx_rc_is_set(rc->kf_max_dist) && rc->kf_max_dist < 0)
+	{
+		return 0;
+	}
+	return 1;
+}
+
+XmfVpxEncoder *XmfVpxEncoder_CreateEx(XmfVpxEncoderConfig config, const XmfVpxEncoderRateControl *rate_control)
+{
 	xmf_vpx_set_last_create_error(NO_ERROR, VPX_CODEC_OK);
+
+	if (rate_control && !xmf_vpx_validate_rate_control(rate_control))
+	{
+		xmf_vpx_set_last_create_error(INVALID_PARAM, VPX_CODEC_OK);
+		return NULL;
+	}
 
 	XmfVpxEncoder *encoder = (XmfVpxEncoder *)malloc(sizeof(XmfVpxEncoder));
 	if (!encoder)
@@ -321,6 +371,51 @@ XmfVpxEncoder *XmfVpxEncoder_Create(XmfVpxEncoderConfig config)
 	// https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vpx/vpx_encoder.h#468
 	encoder->cfg.rc_dropframe_thresh = (unsigned int)dropframe_thresh_value;
 
+	encoder->deadline = VPX_DL_REALTIME;
+
+	if (rate_control)
+	{
+		switch (rate_control->end_usage)
+		{
+		case XMF_VPX_RC_VBR:
+			encoder->cfg.rc_end_usage = VPX_VBR;
+			break;
+		case XMF_VPX_RC_CQ:
+			encoder->cfg.rc_end_usage = VPX_CQ;
+			break;
+		case XMF_VPX_RC_Q:
+			encoder->cfg.rc_end_usage = VPX_Q;
+			break;
+		case XMF_VPX_RC_CBR:
+		default:
+			encoder->cfg.rc_end_usage = VPX_CBR;
+			break;
+		}
+
+		// Doc: vpx_codec_enc_cfg_t::rc_min_quantizer / rc_max_quantizer
+		// https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vpx/vpx_encoder.h#475
+		if (xmf_vpx_rc_is_set(rate_control->min_quantizer))
+		{
+			encoder->cfg.rc_min_quantizer = (unsigned int)rate_control->min_quantizer;
+		}
+		if (xmf_vpx_rc_is_set(rate_control->max_quantizer))
+		{
+			encoder->cfg.rc_max_quantizer = (unsigned int)rate_control->max_quantizer;
+		}
+		if (xmf_vpx_rc_is_set(rate_control->kf_max_dist))
+		{
+			encoder->cfg.kf_max_dist = (unsigned int)rate_control->kf_max_dist;
+		}
+		if (xmf_vpx_rc_is_set(rate_control->cpu_used))
+		{
+			cpuused_value = rate_control->cpu_used;
+		}
+		if (rate_control->deadline == XMF_VPX_DEADLINE_GOOD_QUALITY)
+		{
+			encoder->deadline = VPX_DL_GOOD_QUALITY;
+		}
+	}
+
 	// Initialize codec
 	res = vpx_codec_enc_init(&encoder->codec, iface, &encoder->cfg, 0);
 	if (res != VPX_CODEC_OK)
@@ -341,6 +436,18 @@ XmfVpxEncoder *XmfVpxEncoder_Create(XmfVpxEncoderConfig config)
 		xmf_vpx_set_last_create_error(encoder->lastError.code, encoder->lastError.detail.vpx_error.error_code);
 		XmfVpxEncoder_Destroy(encoder);
 		return NULL;
+	}
+
+	if (rate_control && xmf_vpx_rc_is_set(rate_control->cq_level))
+	{
+		// Doc: VP8E_SET_CQ_LEVEL (0..63), used by VPX_CQ and VPX_Q
+		// https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vpx/vp8cx.h#246
+		if (xmf_vpx_apply_control(encoder, VP8E_SET_CQ_LEVEL, rate_control->cq_level) != 0)
+		{
+			xmf_vpx_set_last_create_error(encoder->lastError.code, encoder->lastError.detail.vpx_error.error_code);
+			XmfVpxEncoder_Destroy(encoder);
+			return NULL;
+		}
 	}
 
 	// enable_auto_alt_ref enables alternative reference frames.
@@ -468,7 +575,7 @@ int XmfVpxEncoder_EncodeFrame(XmfVpxEncoder *encoder, const XmfVpxImage *image, 
 		return -1;
 	}
 
-	vpx_codec_err_t res = vpx_codec_encode(&encoder->codec, vpx_image, pts, duration, flags, VPX_DL_REALTIME);
+	vpx_codec_err_t res = vpx_codec_encode(&encoder->codec, vpx_image, pts, duration, flags, encoder->deadline);
 	if (res != VPX_CODEC_OK)
 	{
 		encoder->lastError.code = VPX_ERROR;
@@ -544,7 +651,7 @@ int XmfVpxEncoder_Flush(XmfVpxEncoder *encoder)
 		return -1;
 	}
 
-	vpx_codec_err_t res = vpx_codec_encode(&encoder->codec, NULL, encoder->pts, 1, 0, VPX_DL_REALTIME);
+	vpx_codec_err_t res = vpx_codec_encode(&encoder->codec, NULL, encoder->pts, 1, 0, encoder->deadline);
 	if (res != VPX_CODEC_OK)
 	{
 		encoder->lastError.code = VPX_ERROR;

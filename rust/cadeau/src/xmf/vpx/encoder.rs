@@ -1,7 +1,8 @@
 use xmf_sys::{
-    XmfVpxEncoder, XmfVpxEncoderConfig, XmfVpxEncoder_Create, XmfVpxEncoder_Destroy, XmfVpxEncoder_EncodeFrame,
-    XmfVpxEncoder_Flush, XmfVpxEncoder_FreeEncodedFrame, XmfVpxEncoder_GetEncodedFrame, XmfVpxEncoder_GetLastCreateError,
-    XmfVpxEncoder_GetLastError, XmfVpxEncoder_GetPacket, XmfVpxEncoderErrorCode,
+    XmfVpxEncoder, XmfVpxEncoderConfig, XmfVpxEncoderErrorCode, XmfVpxEncoderRateControl, XmfVpxEncoder_Create,
+    XmfVpxEncoder_CreateEx, XmfVpxEncoder_Destroy, XmfVpxEncoder_EncodeFrame, XmfVpxEncoder_Flush,
+    XmfVpxEncoder_FreeEncodedFrame, XmfVpxEncoder_GetEncodedFrame, XmfVpxEncoder_GetLastCreateError,
+    XmfVpxEncoder_GetLastError, XmfVpxEncoder_GetPacket, XMF_VPX_UNSET,
 };
 
 use crate::xmf::vpx::{VpxCodec, VpxError, VpxImage, VpxPacket};
@@ -13,6 +14,90 @@ pub enum VpxEncoderPreset {
     BestPerformance,
 }
 
+/// Rate control mode (libvpx `rc_end_usage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpxRateControlMode {
+    /// Constant bitrate (default).
+    Cbr,
+    /// Variable bitrate.
+    Vbr,
+    /// Constrained quality: `cq_level` is the quality floor, the target bitrate is the cap.
+    Cq,
+    /// Constant quality: `cq_level` drives the quantizer, the target bitrate is ignored.
+    Q,
+}
+
+/// libvpx encode deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpxEncoderDeadline {
+    /// `VPX_DL_REALTIME` (default).
+    Realtime,
+    /// `VPX_DL_GOOD_QUALITY`, for offline encoding.
+    GoodQuality,
+}
+
+/// Optional rate control settings. `None` keeps the preset or libvpx default.
+///
+/// [`VpxRateControl::default()`] configures the encoder exactly like a builder without rate control.
+#[derive(Debug, Clone, Copy)]
+pub struct VpxRateControl {
+    pub mode: VpxRateControlMode,
+    /// `VP8E_SET_CQ_LEVEL` (0..=63). Used by [`VpxRateControlMode::Cq`] and [`VpxRateControlMode::Q`].
+    pub cq_level: Option<u8>,
+    /// `rc_min_quantizer` (0..=63).
+    pub min_quantizer: Option<u8>,
+    /// `rc_max_quantizer` (0..=63).
+    pub max_quantizer: Option<u8>,
+    /// `kf_max_dist`, in frames.
+    pub kf_max_dist: Option<u32>,
+    pub deadline: VpxEncoderDeadline,
+    /// `VP8E_SET_CPUUSED`, overrides the preset value.
+    pub cpu_used: Option<i8>,
+}
+
+impl Default for VpxRateControl {
+    fn default() -> Self {
+        Self {
+            mode: VpxRateControlMode::Cbr,
+            cq_level: None,
+            min_quantizer: None,
+            max_quantizer: None,
+            kf_max_dist: None,
+            deadline: VpxEncoderDeadline::Realtime,
+            cpu_used: None,
+        }
+    }
+}
+
+impl VpxRateControl {
+    fn to_raw(self) -> Result<XmfVpxEncoderRateControl, VpxError> {
+        let opt = |v: Option<u8>| v.map_or(XMF_VPX_UNSET, i32::from);
+        let kf_max_dist = match self.kf_max_dist {
+            Some(v) => i32::try_from(v).map_err(|_| VpxError::Internal("kf_max_dist out of range"))?,
+            None => XMF_VPX_UNSET,
+        };
+
+        Ok(XmfVpxEncoderRateControl {
+            end_usage: match self.mode {
+                VpxRateControlMode::Cbr => xmf_sys::XmfVpxRateControlMode::Cbr,
+                VpxRateControlMode::Vbr => xmf_sys::XmfVpxRateControlMode::Vbr,
+                VpxRateControlMode::Cq => xmf_sys::XmfVpxRateControlMode::Cq,
+                VpxRateControlMode::Q => xmf_sys::XmfVpxRateControlMode::Q,
+            },
+            cq_level: opt(self.cq_level),
+            min_quantizer: opt(self.min_quantizer),
+            max_quantizer: opt(self.max_quantizer),
+            kf_max_dist,
+            deadline: match self.deadline {
+                VpxEncoderDeadline::Realtime => xmf_sys::XmfVpxEncoderDeadline::Realtime,
+                VpxEncoderDeadline::GoodQuality => xmf_sys::XmfVpxEncoderDeadline::GoodQuality,
+            },
+            cpu_used: self.cpu_used.map_or(XMF_VPX_UNSET, i32::from),
+            ..XmfVpxEncoderRateControl::default()
+        })
+    }
+}
+
 pub struct VpxEncoderBuilder {
     codec: VpxCodec,
     width: u32,
@@ -22,6 +107,7 @@ pub struct VpxEncoderBuilder {
     timebase_den: i32,
     threads: u32,
     preset: VpxEncoderPreset,
+    rate_control: Option<VpxRateControl>,
 }
 
 pub struct VpxEncoder {
@@ -169,6 +255,7 @@ impl VpxEncoderBuilder {
             timebase_den: 0,
             threads: 0,
             preset: VpxEncoderPreset::Default,
+            rate_control: None,
         }
     }
 
@@ -220,6 +307,13 @@ impl VpxEncoderBuilder {
         self
     }
 
+    /// Overrides rate control. Requires an XMF build that exports `XmfVpxEncoder_CreateEx`.
+    #[must_use]
+    pub fn rate_control(mut self, rate_control: VpxRateControl) -> Self {
+        self.rate_control = Some(rate_control);
+        self
+    }
+
     pub fn build(self) -> Result<VpxEncoder, VpxError> {
         let preset = match self.preset {
             VpxEncoderPreset::Default => xmf_sys::XmfVpxEncoderPreset::Default,
@@ -238,8 +332,15 @@ impl VpxEncoderBuilder {
             preset,
         };
 
-        // SAFETY: FFI call with no outstanding precondition.
-        let ptr = unsafe { XmfVpxEncoder_Create(config) };
+        let ptr = match self.rate_control {
+            // SAFETY: FFI call with no outstanding precondition.
+            None => unsafe { XmfVpxEncoder_Create(config) },
+            Some(rate_control) => {
+                let raw = rate_control.to_raw()?;
+                // SAFETY: `raw` is a valid XmfVpxEncoderRateControl that outlives the call.
+                unsafe { XmfVpxEncoder_CreateEx(config, &raw) }
+            }
+        };
 
         if ptr.is_null() {
             let error = unsafe { XmfVpxEncoder_GetLastCreateError() };

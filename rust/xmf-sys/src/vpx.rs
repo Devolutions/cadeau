@@ -135,6 +135,54 @@ pub enum XmfVpxEncoderPreset {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmfVpxRateControlMode {
+    Cbr = 0,
+    Vbr = 1,
+    Cq = 2,
+    Q = 3,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmfVpxEncoderDeadline {
+    Realtime = 0,
+    GoodQuality = 1,
+}
+
+/// Marks an [`XmfVpxEncoderRateControl`] integer field as "keep the preset / libvpx default".
+pub const XMF_VPX_UNSET: i32 = i32::MIN;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfVpxEncoderRateControl {
+    pub struct_size: u32,
+    pub end_usage: XmfVpxRateControlMode,
+    pub cq_level: i32,
+    pub min_quantizer: i32,
+    pub max_quantizer: i32,
+    pub kf_max_dist: i32,
+    pub deadline: XmfVpxEncoderDeadline,
+    pub cpu_used: i32,
+}
+
+impl Default for XmfVpxEncoderRateControl {
+    #[allow(unused_qualifications)] // size_of is in the prelude only since Rust 1.80, MSRV is 1.74.
+    fn default() -> Self {
+        Self {
+            struct_size: u32::try_from(core::mem::size_of::<Self>()).expect("small struct"),
+            end_usage: XmfVpxRateControlMode::Cbr,
+            cq_level: XMF_VPX_UNSET,
+            min_quantizer: XMF_VPX_UNSET,
+            max_quantizer: XMF_VPX_UNSET,
+            kf_max_dist: XMF_VPX_UNSET,
+            deadline: XmfVpxEncoderDeadline::Realtime,
+            cpu_used: XMF_VPX_UNSET,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub enum XmfVpxEncoderErrorCode {
     NoError,

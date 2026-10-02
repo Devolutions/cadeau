@@ -21,7 +21,10 @@ mod encoder;
 mod tests;
 
 pub use decoder::{VpxDecoder, VpxDecoderBuilder};
-pub use encoder::{PacketIterator, VpxEncoder, VpxEncoderBuilder, VpxEncoderPreset};
+pub use encoder::{
+    PacketIterator, VpxEncoder, VpxEncoderBuilder, VpxEncoderDeadline, VpxEncoderPreset, VpxRateControl,
+    VpxRateControlMode,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum VpxCodec {
