@@ -34,6 +34,7 @@ struct xmf_webm
     uint64_t first_encode_time;
     uint64_t last_encode_time;
     vpx_codec_pts_t pts;
+    vpx_codec_pts_t last_kf_pts;
     vpx_image_t* img;
     vpx_codec_ctx_t codec;
     vpx_codec_enc_cfg_t cfg;
@@ -198,7 +199,13 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
 
     keyframe_every = XmfWebM_ExpInt("XMF_EXP_KF_SECONDS", kKeyFrameInterval) * ctx->frame_rate;
 
-    if (keyframe_every > 0 && ctx->frame_count % keyframe_every == 0)
+    if (XmfWebM_ExpInt("XMF_EXP_KF_TIME", 0) > 0)
+    {
+        /* Time-based: force a key frame when the stream time since the last one reaches the interval. */
+        if (ctx->frame_count == 0 || start - ctx->last_kf_pts >= (vpx_codec_pts_t) XmfWebM_ExpInt("XMF_EXP_KF_TIME", 0) * 1000)
+            flags |= VPX_EFLAG_FORCE_KF;
+    }
+    else if (keyframe_every > 0 && ctx->frame_count % keyframe_every == 0)
         flags |= VPX_EFLAG_FORCE_KF;
     else if (keyframe_every <= 0 && ctx->frame_count == 0)
         flags |= VPX_EFLAG_FORCE_KF;
@@ -213,7 +220,12 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
         got_pkts = 1;
 
         if (pkt->kind == VPX_CODEC_CX_FRAME_PKT)
+        {
+            if (pkt->data.frame.flags & VPX_FRAME_IS_KEY)
+                ctx->last_kf_pts = start;
+
             XmfWebM_WriteBlock(ctx, &ctx->cfg, pkt);
+        }
     }
 
     ctx->pts += duration;
