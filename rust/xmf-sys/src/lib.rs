@@ -89,6 +89,13 @@ pub mod raw {
             fn XmfVpxImage_Destroy(ctx: *mut XmfVpxImage) -> (),
             fn XmfVpxImage_GetWidth(image: *const XmfVpxImage) -> u32,
             fn XmfVpxImage_GetHeight(image: *const XmfVpxImage) -> u32,
+            fn XmfVpxImage_CopyToBgra(
+                image: *const XmfVpxImage,
+                destination: *mut u8,
+                destination_stride: u32,
+                color_space: c_int,
+                color_range: c_int
+            ) -> c_int,
 
             // VPX Packet
             fn XmfVpxPacket_Destroy(packet: *mut XmfVpxPacket) -> (),

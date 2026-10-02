@@ -20,6 +20,17 @@ extern "C"
     XMF_EXPORT unsigned int XmfVpxImage_GetWidth(const XmfVpxImage *image);
     XMF_EXPORT unsigned int XmfVpxImage_GetHeight(const XmfVpxImage *image);
 
+    /**
+     * Copies an 8-bit I420 image to a caller-owned BGRA buffer.
+     *
+     * The conversion respects the image color space and studio/full range metadata.
+     * Non-negative color-space and color-range values override the image metadata.
+     *
+     * @return 0 on success, -1 for unsupported image formats or invalid buffers.
+     */
+    XMF_EXPORT int XmfVpxImage_CopyToBgra(const XmfVpxImage *image, uint8_t *destination,
+        unsigned int destination_stride, int color_space, int color_range);
+
 #ifdef __cplusplus
 }
 #endif
