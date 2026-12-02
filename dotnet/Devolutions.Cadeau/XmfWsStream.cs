@@ -19,6 +19,42 @@ namespace Devolutions.Cadeau
             this.ws = webSocket;
         }
 
+#if NET10_0_OR_GREATER
+        private CancellationTokenSource pushEventsCts;
+
+        // Reads the push events the gateway sends, until the WebSocket closes or this stream is disposed.
+        internal void ListenForPushEvents(OnViewersChanged onViewersChanged)
+        {
+            this.pushEventsCts = new CancellationTokenSource();
+            _ = ListenAsync(this.ws, onViewersChanged, this.pushEventsCts.Token);
+
+            static async Task ListenAsync(ClientWebSocket webSocket, OnViewersChanged onViewersChanged, CancellationToken cancellationToken)
+            {
+                try
+                {
+                    await GatewayPushEvents.ReceiveUntilCloseAsync(webSocket, onViewersChanged, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Listening is best-effort: a failed socket is reported by the next write.
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                this.pushEventsCts?.Cancel();
+                this.pushEventsCts?.Dispose();
+                this.pushEventsCts = null;
+            }
+
+            base.Dispose(disposing);
+        }
+#endif
+
         public override long Length => throw new NotImplementedException();
 
         public override long Position
