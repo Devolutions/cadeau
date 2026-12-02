@@ -24,6 +24,10 @@ namespace Devolutions.Cadeau
 
         internal OnValidateCertificate OnValidateCertificate { get; set; }
 
+#if NET10_0_OR_GREATER
+        internal OnViewersChanged OnViewersChanged { get; set; }
+#endif
+
         public override bool IsRawData => true;
 
         public async Task ConnectAsync(Uri destination, CancellationToken cancellationToken = default)
@@ -33,7 +37,7 @@ namespace Devolutions.Cadeau
             using CancellationTokenSource timeout = new CancellationTokenSource(this.ConnectTimeout);
             using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
             await webSocket.ConnectAsync(destination, linkedCts.Token);
-            this.Stream = new XmfWsStream(webSocket);
+            this.Stream = this.CreateStream(webSocket);
         }
 
         public override bool Connect(Uri destination)
@@ -44,7 +48,7 @@ namespace Devolutions.Cadeau
             {
                 ClientWebSocket webSocket = this.CreateWebSocket();
                 webSocket.ConnectAsync(destination, CancellationToken.None).Wait(this.ConnectTimeout);
-                this.Stream = new XmfWsStream(webSocket);
+                this.Stream = this.CreateStream(webSocket);
             }
             catch (Exception e)
             {
@@ -126,10 +130,31 @@ namespace Devolutions.Cadeau
         }
 #endif
 
+        private XmfWsStream CreateStream(ClientWebSocket webSocket)
+        {
+            XmfWsStream stream = new XmfWsStream(webSocket);
+
+#if NET10_0_OR_GREATER
+            if (this.OnViewersChanged != null)
+            {
+                stream.ListenForPushEvents(this.OnViewersChanged);
+            }
+#endif
+
+            return stream;
+        }
+
         private ClientWebSocket CreateWebSocket()
         {
             ClientWebSocket webSocket = new ClientWebSocket();
             webSocket.Options.UseDefaultCredentials = false;
+
+#if NET10_0_OR_GREATER
+            if (this.OnViewersChanged != null)
+            {
+                webSocket.Options.AddSubProtocol(GatewayPushEvents.ProtocolV2);
+            }
+#endif
 
 #if NETSTANDARD2_1 || NETCOREAPP2_1_OR_GREATER
             bool CertificateValidationCallback(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors) =>

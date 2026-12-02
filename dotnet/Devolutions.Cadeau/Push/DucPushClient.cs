@@ -41,6 +41,12 @@ namespace Devolutions.Cadeau
         /// <summary>Optional server-certificate validation callback.</summary>
         public RemoteCertificateValidationCallback? OnValidateCertificate { get; set; }
 
+        /// <summary>
+        /// Optional handler told how many viewers watch the recording live. Set it before
+        /// <see cref="ConnectAsync"/>: the client asks the gateway for push events only when it is set.
+        /// </summary>
+        public OnViewersChanged? OnViewersChanged { get; set; }
+
         /// <summary>True once <see cref="ConnectAsync"/> succeeds and until the socket closes.</summary>
         public bool Connected => this.ws?.State == WebSocketState.Open;
 
@@ -214,33 +220,23 @@ namespace Devolutions.Cadeau
         }
 
         /// <summary>
-        /// Background loop that drains incoming frames so the WebSocket state machine processes
-        /// close frames from the server (which is what populates <see cref="WebSocket.CloseStatus"/>).
-        /// The push protocol is otherwise one-way: the server is not expected to send payload data.
+        /// Background loop that reads incoming frames so the WebSocket state machine processes
+        /// close frames from the server (which is what populates <see cref="WebSocket.CloseStatus"/>),
+        /// and so the host hears the push events the gateway sends.
         /// </summary>
         private async Task RunReceiveLoopAsync(CancellationToken cancellationToken)
         {
             ClientWebSocket socket = this.ws!;
-            byte[] buffer = new byte[256];
 
             try
             {
-                while (!cancellationToken.IsCancellationRequested)
-                {
-                    WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken)
-                        .ConfigureAwait(false);
+                await GatewayPushEvents.ReceiveUntilCloseAsync(socket, this.OnViewersChanged, cancellationToken)
+                    .ConfigureAwait(false);
 
-                    if (result.MessageType == WebSocketMessageType.Close)
-                    {
-                        // The server initiated a close. CloseStatus is now populated; SendAsync
-                        // callers will surface DucStorageFullException if appropriate.
-                        DucPushLog.Debug(
-                            $"Server initiated push-stream close: code={(ushort?)socket.CloseStatus}, description=\"{socket.CloseStatusDescription}\"");
-                        return;
-                    }
-
-                    // Push protocol does not expect server-to-client data; discard anything received.
-                }
+                // The server initiated a close. CloseStatus is now populated; SendAsync
+                // callers will surface DucStorageFullException if appropriate.
+                DucPushLog.Debug(
+                    $"Server initiated push-stream close: code={(ushort?)socket.CloseStatus}, description=\"{socket.CloseStatusDescription}\"");
             }
             catch (OperationCanceledException)
             {
@@ -299,6 +295,11 @@ namespace Devolutions.Cadeau
             if (this.OnValidateCertificate != null)
             {
                 socket.Options.RemoteCertificateValidationCallback += this.OnValidateCertificate;
+            }
+
+            if (this.OnViewersChanged != null)
+            {
+                socket.Options.AddSubProtocol(GatewayPushEvents.ProtocolV2);
             }
 
             return socket;
