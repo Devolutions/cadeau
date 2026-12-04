@@ -42,6 +42,7 @@ struct xmf_webm
     XmfTimeSource ts;
     int64_t last_pts_ns;
     bool pending_frame;
+    uint64_t pending_time;
     void* mkv_writer;
     void* segment;
 };
@@ -203,11 +204,31 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
     return got_pkts;
 }
 
+/* Where the pending frame starts on the recording's timeline: when it was captured, not when the
+ * frame before it was encoded. After a still screen those are far apart, and a viewer of the live
+ * stream would see the new picture as old as the still screen before it. */
+static vpx_codec_pts_t XmfWebM_PendingFrameStart(XmfWebM* ctx)
+{
+    vpx_codec_pts_t start = ctx->pts;
+
+    if (ctx->pending_time > ctx->first_encode_time)
+    {
+        vpx_codec_pts_t captured = (vpx_codec_pts_t) (ctx->pending_time - ctx->first_encode_time);
+
+        if (captured > start)
+            start = captured;
+    }
+
+    return start;
+}
+
 int XmfWebM_EncodePendingFrame(XmfWebM* ctx, bool force)
 {
     uint32_t ms_per_frame;
     uint64_t now;
     uint64_t ms_since_last_encode;
+    vpx_codec_pts_t start;
+    vpx_codec_pts_t end;
 
     ms_per_frame = 1000 / ctx->frame_rate;
     now = XmfTimeSource_Get(&ctx->ts);
@@ -222,9 +243,17 @@ int XmfWebM_EncodePendingFrame(XmfWebM* ctx, bool force)
     if (!force && ms_since_last_encode < ms_per_frame)
         return 0;
 
-    if (XmfWebM_EncodeImage(ctx, ctx->img, ctx->pts, ms_since_last_encode) < 0)
+    start = XmfWebM_PendingFrameStart(ctx);
+    end = (vpx_codec_pts_t) (now - ctx->first_encode_time);
+
+    /* libvpx rejects zero durations, so a frame captured this very millisecond stays pending. */
+    if (end <= start)
+        return 0;
+
+    if (XmfWebM_EncodeImage(ctx, ctx->img, start, (uint64_t) (end - start)) < 0)
         return -1;
 
+    ctx->pts = end;
     ctx->last_encode_time = now;
     ctx->pending_frame = false;
 
@@ -269,6 +298,7 @@ int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t sr
     else
     {
         ctx->pending_frame = true;
+        ctx->pending_time = XmfTimeSource_Get(&ctx->ts);
     }
 
     return 1;
@@ -282,8 +312,11 @@ void XMF_API XmfWebM_Finalize(XmfWebM* ctx)
      * final frame with a token 1ms duration rather than dropping its content. */
     if (ctx->pending_frame && XmfWebM_EncodePendingFrame(ctx, true) == 0)
     {
-        if (XmfWebM_EncodeImage(ctx, ctx->img, ctx->pts, 1) >= 0)
+        vpx_codec_pts_t start = XmfWebM_PendingFrameStart(ctx);
+
+        if (XmfWebM_EncodeImage(ctx, ctx->img, start, 1) >= 0)
         {
+            ctx->pts = start + 1;
             ctx->last_encode_time++;
             ctx->pending_frame = false;
         }
