@@ -22,6 +22,8 @@ namespace Devolutions.Cadeau
 #if NET10_0_OR_GREATER
         private CancellationTokenSource pushEventsCts;
 
+        private Task closing;
+
         // Reads the push events the gateway sends, until the WebSocket closes or this stream is disposed.
         internal void ListenForPushEvents(OnViewersChanged onViewersChanged)
         {
@@ -46,12 +48,30 @@ namespace Devolutions.Cadeau
         {
             if (disposing)
             {
-                this.pushEventsCts?.Cancel();
-                this.pushEventsCts?.Dispose();
+                CancellationTokenSource cts = this.pushEventsCts;
                 this.pushEventsCts = null;
+
+                if (cts != null)
+                {
+                    // Cancelling the listener's receive aborts the socket, which would cut off a close handshake that is still under way.
+                    if (this.closing is { IsCompleted: false } close)
+                    {
+                        _ = close.ContinueWith(_ => StopListening(cts), TaskScheduler.Default);
+                    }
+                    else
+                    {
+                        StopListening(cts);
+                    }
+                }
             }
 
             base.Dispose(disposing);
+
+            static void StopListening(CancellationTokenSource cts)
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
         }
 #endif
 
@@ -103,12 +123,21 @@ namespace Devolutions.Cadeau
 
         public Task Close(CancellationToken cancellationToken)
         {
-            return this.ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, cancellationToken);
+            return this.CloseWith(WebSocketCloseStatus.NormalClosure, cancellationToken);
         }
 
         internal Task EndRecording(CancellationToken cancellationToken)
         {
-            return this.ws.CloseAsync((WebSocketCloseStatus)GatewayPushCloseCodes.RecordingEnded, string.Empty, cancellationToken);
+            return this.CloseWith((WebSocketCloseStatus)GatewayPushCloseCodes.RecordingEnded, cancellationToken);
+        }
+
+        private Task CloseWith(WebSocketCloseStatus closeStatus, CancellationToken cancellationToken)
+        {
+            Task close = this.ws.CloseAsync(closeStatus, string.Empty, cancellationToken);
+#if NET10_0_OR_GREATER
+            this.closing = close;
+#endif
+            return close;
         }
     }
 }
