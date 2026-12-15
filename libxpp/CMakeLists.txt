@@ -47,10 +47,10 @@ if(WITH_SIMD)
     list(APPEND ${MODULE_PREFIX}_SIMD_HEADERS
         simd/XppSimd.h)
         
-    if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "arm")
-        set(SIMD_COMPILE_FLAGS "-mfpu=neon")
-    elseif(${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch64")
+    if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch64|arm64|ARM64")
         # no flags required
+    elseif(${CMAKE_SYSTEM_PROCESSOR} MATCHES "arm")
+        set(SIMD_COMPILE_FLAGS "-mfpu=neon")
     elseif(MSVC)
         if(CMAKE_SIZEOF_VOID_P EQUAL 4)
             set(SIMD_COMPILE_FLAGS "/arch:SSE2") # 32-bit MSVC
