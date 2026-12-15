@@ -55,7 +55,7 @@ jobs:
           - os: win
             runner: windows-2022
           - os: osx
-            runner: macos-14
+            runner: macos-15
           - os: linux
             runner: ubuntu-22.04
 
@@ -204,7 +204,7 @@ jobs:
 
   build-universal:
     name: Universal Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [preflight, build-native]
 
     steps:
