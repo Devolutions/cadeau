@@ -1,4 +1,3 @@
-#if NET10_0_OR_GREATER
 #nullable enable
 
 using System;
@@ -70,5 +69,3 @@ namespace Devolutions.Cadeau
         }
     }
 }
-
-#endif

@@ -19,6 +19,60 @@ namespace Devolutions.Cadeau
             this.ws = webSocket;
         }
 
+        private CancellationTokenSource pushEventsCts;
+
+        private Task closing;
+
+        // Reads the push events the gateway sends, until the WebSocket closes or this stream is disposed.
+        internal void ListenForPushEvents(OnViewersChanged onViewersChanged)
+        {
+            this.pushEventsCts = new CancellationTokenSource();
+            _ = ListenAsync(this.ws, onViewersChanged, this.pushEventsCts.Token);
+
+            static async Task ListenAsync(ClientWebSocket webSocket, OnViewersChanged onViewersChanged, CancellationToken cancellationToken)
+            {
+                try
+                {
+                    await GatewayPushEvents.ReceiveUntilCloseAsync(webSocket, onViewersChanged, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Listening is best-effort: a failed socket is reported by the next write.
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                CancellationTokenSource cts = this.pushEventsCts;
+                this.pushEventsCts = null;
+
+                if (cts != null)
+                {
+                    // Cancelling the listener's receive aborts the socket, which would cut off a close handshake that is still under way.
+                    if (this.closing is { IsCompleted: false } close)
+                    {
+                        _ = close.ContinueWith(_ => StopListening(cts), TaskScheduler.Default);
+                    }
+                    else
+                    {
+                        StopListening(cts);
+                    }
+                }
+            }
+
+            base.Dispose(disposing);
+
+            static void StopListening(CancellationTokenSource cts)
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+        }
+
         public override long Length => throw new NotImplementedException();
 
         public override long Position
@@ -67,12 +121,19 @@ namespace Devolutions.Cadeau
 
         public Task Close(CancellationToken cancellationToken)
         {
-            return this.ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, cancellationToken);
+            return this.CloseWith(WebSocketCloseStatus.NormalClosure, cancellationToken);
         }
 
         internal Task EndRecording(CancellationToken cancellationToken)
         {
-            return this.ws.CloseAsync((WebSocketCloseStatus)GatewayPushCloseCodes.RecordingEnded, string.Empty, cancellationToken);
+            return this.CloseWith((WebSocketCloseStatus)GatewayPushCloseCodes.RecordingEnded, cancellationToken);
+        }
+
+        private Task CloseWith(WebSocketCloseStatus closeStatus, CancellationToken cancellationToken)
+        {
+            Task close = this.ws.CloseAsync(closeStatus, string.Empty, cancellationToken);
+            this.closing = close;
+            return close;
         }
     }
 }
