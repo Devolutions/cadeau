@@ -19,7 +19,6 @@ namespace Devolutions.Cadeau
             this.ws = webSocket;
         }
 
-#if NET10_0_OR_GREATER
         private CancellationTokenSource pushEventsCts;
 
         private Task closing;
@@ -73,7 +72,6 @@ namespace Devolutions.Cadeau
                 cts.Dispose();
             }
         }
-#endif
 
         public override long Length => throw new NotImplementedException();
 
@@ -134,9 +132,7 @@ namespace Devolutions.Cadeau
         private Task CloseWith(WebSocketCloseStatus closeStatus, CancellationToken cancellationToken)
         {
             Task close = this.ws.CloseAsync(closeStatus, string.Empty, cancellationToken);
-#if NET10_0_OR_GREATER
             this.closing = close;
-#endif
             return close;
         }
     }

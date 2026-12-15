@@ -72,13 +72,11 @@ namespace Devolutions.Cadeau
 
         public OnValidateCertificate OnValidateCertificate { get; set; }
 
-#if NET10_0_OR_GREATER
         /// <summary>
         /// Optional handler told how many viewers watch the recording live. Set it before connecting:
         /// the streamer asks the gateway for push events only when it is set, and only over WebSocket.
         /// </summary>
         public OnViewersChanged OnViewersChanged { get; set; }
-#endif
 
         public IWebProxy Proxy { get; set; } = null;
 
@@ -199,9 +197,7 @@ namespace Devolutions.Cadeau
             v3.Proxy = this.Proxy;
             v3.OnError = this.OnError;
             v3.OnValidateCertificate = this.OnValidateCertificate;
-#if NET10_0_OR_GREATER
             v3.OnViewersChanged = this.OnViewersChanged;
-#endif
 
             return v3;
         }
