@@ -4,6 +4,11 @@
 #include <xpp/color.h>
 
 #include <time.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <process.h>
+#include <chrono>
 
 #include <vpx/vp8cx.h>
 #include <vpx/vpx_encoder.h>
@@ -48,6 +53,51 @@ struct xmf_webm
 };
 
 static const int kVideoTrackNumber = 1;
+
+/* LOCAL INVESTIGATION ONLY, not for merge: one line per recorder event, stamped with the wall clock,
+ * so the recorder can be lined up with the Gateway and the player when hunting shadowing latency. */
+static FILE* XmfWebM_TraceFile()
+{
+    static FILE* file = NULL;
+    static bool opened = false;
+
+    if (!opened)
+    {
+        const char* dir = getenv("SHADOW_TRACE_DIR");
+        opened = true;
+
+        if (dir)
+        {
+            char path[XMF_MAX_PATH];
+            snprintf(path, sizeof(path), "%s/cadeau-%d.log", dir, (int) _getpid());
+            file = fopen(path, "a");
+        }
+    }
+
+    return file;
+}
+
+static void XmfWebM_Trace(XmfWebM* ctx, const char* event, const char* format, ...)
+{
+    FILE* file = XmfWebM_TraceFile();
+
+    if (!file)
+        return;
+
+    long long wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    long long recorder = ctx->first_encode_time ? (long long) (XmfTimeSource_Get(&ctx->ts) - ctx->first_encode_time) : 0;
+
+    fprintf(file, "%lld cadeau %s recorder_ms=%lld ", wall, event, recorder);
+
+    va_list args;
+    va_start(args, format);
+    vfprintf(file, format, args);
+    va_end(args);
+
+    fputc(10, file);
+    fflush(file);
+}
 static const int kKeyFrameInterval = 15;
 
 static const char* XmfWebM_CodecIdFromFourCC(uint32_t fourcc)
@@ -153,6 +203,9 @@ void XmfWebM_WriteBlock(XmfWebM* ctx, const vpx_codec_enc_cfg_t* cfg, const vpx_
 
     ctx->last_pts_ns = pts_ns;
 
+    XmfWebM_Trace(ctx, "block_written", "pts_ms=%lld bytes=%llu key=%d", (long long) (pts_ns / 1000000),
+        (unsigned long long) pkt->data.frame.sz, (pkt->data.frame.flags & VPX_FRAME_IS_KEY) ? 1 : 0);
+
     segment->AddFrame(static_cast<uint8_t*>(pkt->data.frame.buf),
               pkt->data.frame.sz, kVideoTrackNumber, pts_ns,
               pkt->data.frame.flags & VPX_FRAME_IS_KEY);
@@ -241,7 +294,10 @@ int XmfWebM_EncodePendingFrame(XmfWebM* ctx, bool force)
     ms_since_last_encode = now - ctx->last_encode_time;
 
     if (!force && ms_since_last_encode < ms_per_frame)
+    {
+        XmfWebM_Trace(ctx, "pending_kept", "since_last_encode_ms=%llu", (unsigned long long) ms_since_last_encode);
         return 0;
+    }
 
     start = XmfWebM_PendingFrameStart(ctx);
     end = (vpx_codec_pts_t) (now - ctx->first_encode_time);
@@ -249,6 +305,9 @@ int XmfWebM_EncodePendingFrame(XmfWebM* ctx, bool force)
     /* libvpx rejects zero durations, so a frame captured this very millisecond stays pending. */
     if (end <= start)
         return 0;
+
+    XmfWebM_Trace(ctx, "pending_encoded", "start_ms=%lld end_ms=%lld waited_ms=%lld force=%d", (long long) start,
+        (long long) end, (long long) (now - ctx->pending_time), force ? 1 : 0);
 
     if (XmfWebM_EncodeImage(ctx, ctx->img, start, (uint64_t) (end - start)) < 0)
         return -1;
@@ -275,7 +334,12 @@ int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t sr
     }
 
     if (!srcData)
+    {
+        XmfWebM_Trace(ctx, "timeout", "pending=%d", ctx->pending_frame ? 1 : 0);
         return 0;
+    }
+
+    XmfWebM_Trace(ctx, "update", "x=%u y=%u width=%u height=%u pending=%d", x, y, width, height, ctx->pending_frame ? 1 : 0);
 
     step[0] = (uint32_t) ctx->img->stride[0];
     step[1] = (uint32_t) ctx->img->stride[1];
