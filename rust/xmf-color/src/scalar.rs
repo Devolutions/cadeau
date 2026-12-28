@@ -1,0 +1,101 @@
+//! Plain versions of the conversions, one pixel at a time.
+//!
+//! They define the expected results, and follow the C code closely. The functions at the crate
+//! root return the same bytes faster, so use these only to check them.
+
+use crate::convert::{backward, forward, Kernels};
+use crate::error::ConvertError;
+use crate::plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, BYTES_PER_PIXEL};
+
+/// Row functions that work one pixel at a time.
+pub(crate) struct Scalar;
+
+impl Kernels for Scalar {
+    fn luma_row(bgra: &[u8], y: &mut [u8]) {
+        luma_row(bgra, y);
+    }
+
+    fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
+        chroma_row(top, bottom, u, v);
+    }
+
+    fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+        bgra_row(y, u, v, bgra);
+    }
+}
+
+/// Does the same as [`bgra_to_yuv420`](crate::bgra_to_yuv420), one pixel at a time.
+///
+/// # Errors
+///
+/// Fails without writing anything when a plane cannot hold a frame of this size.
+pub fn bgra_to_yuv420(src: Plane<'_>, dst: &mut Yuv420Mut<'_>, size: Size) -> Result<(), ConvertError> {
+    forward::<Scalar>(src, dst, size, Rect::whole(size))
+}
+
+/// Does the same as [`yuv420_to_bgra`](crate::yuv420_to_bgra), one pixel at a time.
+///
+/// # Errors
+///
+/// Fails without writing anything when a plane cannot hold a frame of this size.
+pub fn yuv420_to_bgra(src: Yuv420<'_>, dst: &mut PlaneMut<'_>, size: Size) -> Result<(), ConvertError> {
+    backward::<Scalar>(src, dst, size, Rect::whole(size))
+}
+
+/// `Y = (54 R + 183 G + 18 B) >> 8`
+///
+/// The factors add up to 255, not 256, so white has a luma of 254.
+pub(crate) fn luma_row(bgra: &[u8], y: &mut [u8]) {
+    for (pixel, y) in bgra.chunks_exact(BYTES_PER_PIXEL).zip(y) {
+        let [b, g, r] = [pixel[0], pixel[1], pixel[2]].map(i32::from);
+        *y = clamp_to_u8((54 * r + 183 * g + 18 * b) >> 8);
+    }
+}
+
+/// `U = ((-29 R - 99 G + 128 B) >> 8) + 128` and `V = ((128 R - 116 G - 12 B) >> 8) + 128`
+///
+/// R, G and B are the sums over the block divided by 4, rounded down. Blocks cut by an odd edge
+/// only have 1 or 2 pixels, but C still divides by 4, which weakens their chroma. This is kept.
+pub(crate) fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
+    const BLOCK: usize = 2 * BYTES_PER_PIXEL;
+
+    let mut bottom = bottom.chunks(BLOCK);
+
+    for ((top, u), v) in top.chunks(BLOCK).zip(u).zip(v) {
+        let bottom = bottom.next().unwrap_or_default();
+        let mut sums = [0; 3];
+
+        for pixel in top
+            .chunks_exact(BYTES_PER_PIXEL)
+            .chain(bottom.chunks_exact(BYTES_PER_PIXEL))
+        {
+            for (sum, channel) in sums.iter_mut().zip(pixel) {
+                *sum += i32::from(*channel);
+            }
+        }
+
+        let [b, g, r] = sums.map(|sum| sum >> 2);
+        *u = clamp_to_u8(((-29 * r - 99 * g + 128 * b) >> 8) + 128);
+        *v = clamp_to_u8(((128 * r - 116 * g - 12 * b) >> 8) + 128);
+    }
+}
+
+/// `R = (256 Y + 403 V) >> 8`, `G = (256 Y - 48 U - 120 V) >> 8` and `B = (256 Y + 475 U) >> 8`
+///
+/// 128 is first subtracted from U and V.
+pub(crate) fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+    for (x, (y, pixel)) in y.iter().zip(bgra.chunks_exact_mut(BYTES_PER_PIXEL)).enumerate() {
+        let y = i32::from(*y) << 8;
+        let u = i32::from(u[x / 2]) - 128;
+        let v = i32::from(v[x / 2]) - 128;
+
+        let r = (y + 403 * v) >> 8;
+        let g = (y - 48 * u - 120 * v) >> 8;
+        let b = (y + 475 * u) >> 8;
+        pixel.copy_from_slice(&[clamp_to_u8(b), clamp_to_u8(g), clamp_to_u8(r), 0xFF]);
+    }
+}
+
+fn clamp_to_u8(value: i32) -> u8 {
+    value.clamp(0, 255).to_le_bytes()[0]
+}

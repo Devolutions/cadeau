@@ -1,0 +1,86 @@
+use core::fmt;
+
+use crate::plane::{Rect, Size};
+
+/// Names the plane that a [`ConvertError`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaneName {
+    /// The packed BGRA image.
+    Bgra,
+    /// The luma plane.
+    Y,
+    /// The blue difference plane.
+    U,
+    /// The red difference plane.
+    V,
+}
+
+impl fmt::Display for PlaneName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bgra => "BGRA",
+            Self::Y => "Y",
+            Self::U => "U",
+            Self::V => "V",
+        })
+    }
+}
+
+/// Why a conversion was refused. Nothing is written when a conversion fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConvertError {
+    /// The stride of a plane is shorter than one row.
+    StrideTooSmall {
+        /// The plane with the bad stride.
+        plane: PlaneName,
+        /// The stride that was given, in bytes.
+        stride: usize,
+        /// The size of one row, in bytes.
+        required: usize,
+    },
+    /// The buffer of a plane ends before its last row does.
+    BufferTooSmall {
+        /// The plane with the short buffer.
+        plane: PlaneName,
+        /// The length of the buffer that was given, in bytes.
+        len: usize,
+        /// The length that the frame needs, in bytes.
+        required: usize,
+    },
+    /// The rectangle is not inside the frame.
+    RectOutOfBounds {
+        /// The rectangle that was given.
+        rect: Rect,
+        /// The size of the frame.
+        size: Size,
+    },
+    /// The frame is too large to address.
+    SizeOverflow {
+        /// The size of the frame.
+        size: Size,
+    },
+}
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StrideTooSmall {
+                plane,
+                stride,
+                required,
+            } => write!(f, "{plane} stride is {stride} bytes, but a row is {required} bytes"),
+            Self::BufferTooSmall { plane, len, required } => {
+                write!(f, "{plane} buffer is {len} bytes, but the frame needs {required} bytes")
+            }
+            Self::RectOutOfBounds { rect, size } => write!(
+                f,
+                "rectangle {}x{} at ({}, {}) is outside the {}x{} frame",
+                rect.width, rect.height, rect.x, rect.y, size.width, size.height
+            ),
+            Self::SizeOverflow { size } => write!(f, "{}x{} frame is too large", size.width, size.height),
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {}

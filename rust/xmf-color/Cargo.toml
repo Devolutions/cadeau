@@ -14,3 +14,8 @@ keywords.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck = "1.14"
+wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
+
+[dev-dependencies]
+libloading = "0.8" # Loads the reference DLL.

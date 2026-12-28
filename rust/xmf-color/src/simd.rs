@@ -1,0 +1,168 @@
+//! Fast versions of the row functions in [`scalar`], with the same results.
+//!
+//! BGRA to YCbCr uses 128-bit vectors from the `wide` crate, which are SSE2 on x86-64 and NEON
+//! on arm64, because the compiler does not vectorise that direction well by itself. It does for
+//! YCbCr to BGRA. What is left at the end of a row goes through the scalar version.
+
+use bytemuck::cast;
+use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
+
+use crate::convert::Kernels;
+use crate::plane::BYTES_PER_PIXEL;
+use crate::scalar;
+
+/// Row functions that work on many pixels at once.
+pub(crate) struct Simd;
+
+impl Kernels for Simd {
+    fn luma_row(bgra: &[u8], y: &mut [u8]) {
+        luma_row(bgra, y);
+    }
+
+    fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
+        chroma_row(top, bottom, u, v);
+    }
+
+    fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+        bgra_row(y, u, v, bgra);
+    }
+}
+
+/// Pixels converted at once.
+const PIXELS: usize = 16;
+
+/// Size of these pixels in bytes.
+const BYTES: usize = PIXELS * BYTES_PER_PIXEL;
+
+/// Selects the low byte of each 16-bit lane.
+const LOW_BYTES: i16x8 = i16x8::new([0xFF; 8]);
+
+/// Selects the low half of each 64-bit lane.
+const LOW_HALVES: u64x2 = u64x2::new([0xFFFF_FFFF; 2]);
+
+fn luma_row(bgra: &[u8], y: &mut [u8]) {
+    let mut bgra = bgra.chunks_exact(BYTES);
+    let mut y = y.chunks_exact_mut(PIXELS);
+
+    for (bgra, y) in bgra.by_ref().zip(y.by_ref()) {
+        let luma = load(bgra).map(|pixels| {
+            let (br, ga) = split_channels(pixels);
+            weigh(br, ga, [18, 54], 183) >> 8
+        });
+        y.copy_from_slice(&narrow(luma).to_array());
+    }
+
+    scalar::luma_row(bgra.remainder(), y.into_remainder());
+}
+
+fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
+    if bottom.is_empty() {
+        return scalar::chroma_row(top, bottom, u, v);
+    }
+
+    // Split by pixels: U and V are rounded up, so they can have one more whole chunk than BGRA.
+    let vectors = top.len() / BYTES;
+    let (top, top_rest) = top.split_at(vectors * BYTES);
+    let (bottom, bottom_rest) = bottom.split_at(vectors * BYTES);
+    let (u, u_rest) = u.split_at_mut(vectors * PIXELS / 2);
+    let (v, v_rest) = v.split_at_mut(vectors * PIXELS / 2);
+
+    let rows = top.chunks_exact(BYTES).zip(bottom.chunks_exact(BYTES));
+    let chroma_rows = u.chunks_exact_mut(PIXELS / 2).zip(v.chunks_exact_mut(PIXELS / 2));
+
+    for ((top, bottom), (u, v)) in rows.zip(chroma_rows) {
+        let (top, bottom) = (load(top), load(bottom));
+        let mut chroma = [i32x4::ZERO; 4];
+
+        for ((chroma, top), bottom) in chroma.iter_mut().zip(top).zip(bottom) {
+            let (top_br, top_ga) = split_channels(top);
+            let (bottom_br, bottom_ga) = split_channels(bottom);
+            *chroma = chroma_pairs(average(top_br + bottom_br), average(top_ga + bottom_ga));
+        }
+
+        // U and V alternate, so each 16-bit lane has a U in its low byte and a V in its high byte.
+        let pairs: i16x8 = cast(narrow(chroma));
+        let high_bytes: i16x8 = pairs >> 8;
+        let planes: [[u8; PIXELS / 2]; 2] = cast(u8x16::narrow_i16x8(pairs & LOW_BYTES, high_bytes & LOW_BYTES));
+        u.copy_from_slice(&planes[0]);
+        v.copy_from_slice(&planes[1]);
+    }
+
+    scalar::chroma_row(top_rest, bottom_rest, u_rest, v_rest);
+}
+
+/// Loads 16 pixels, 4 per vector.
+#[inline]
+fn load(bgra: &[u8]) -> [i16x8; 4] {
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(bgra);
+    cast(bytes)
+}
+
+/// Splits 4 pixels into 16-bit lanes of alternating B and R, and of alternating G and A.
+#[inline]
+fn split_channels(pixels: i16x8) -> (i16x8, i16x8) {
+    let high_bytes: i16x8 = pixels >> 8;
+    (pixels & LOW_BYTES, high_bytes & LOW_BYTES)
+}
+
+/// Computes a weighted sum of B, R and G for each pixel. A is ignored.
+#[inline]
+fn weigh(br: i16x8, ga: i16x8, [b, r]: [i16; 2], g: i16) -> i32x4 {
+    br.dot(i16x8::new([b, r, b, r, b, r, b, r])) + ga.dot(i16x8::new([g, 0, g, 0, g, 0, g, 0]))
+}
+
+/// Adds the two pixels in each 64-bit lane and divides by 4. The high half of the lane becomes 0.
+///
+/// The lanes are sums of 2 bytes, so nothing carries from one to the next.
+#[inline]
+fn average(sums: i16x8) -> i16x8 {
+    let sums: u64x2 = cast(sums);
+    let sums: i16x8 = cast((sums + (sums >> 32)) & LOW_HALVES);
+    sums >> 2
+}
+
+/// Computes U and V for two blocks, in the order U0, V0, U1, V1.
+#[inline]
+fn chroma_pairs(br: i16x8, ga: i16x8) -> i32x4 {
+    // 128, scaled like the weights. Adding it before the shift is the same as adding 128 after.
+    let offset = i32x4::splat(128 << 8);
+    let u: u64x2 = cast((weigh(br, ga, [128, -29], -99) + offset) >> 8);
+    let v: u64x2 = cast((weigh(br, ga, [-12, 128], -116) + offset) >> 8);
+    cast((u & LOW_HALVES) | (v << 32))
+}
+
+/// Narrows 16 values to bytes. They are all between 0 and 255 already.
+#[inline]
+fn narrow(values: [i32x4; 4]) -> u8x16 {
+    let [low, high]: [i32x8; 2] = cast(values);
+    u8x16::narrow_i16x8(i16x8::from_i32x8_saturate(low), i16x8::from_i32x8_saturate(high))
+}
+
+/// Same formulas as the scalar version, rearranged to fit in 16 bits.
+///
+/// Whole multiples of 256 can be taken out of the shift: `(256 Y + 403 V) >> 8` is equal to
+/// `Y + V + ((147 V) >> 8)`, and `(256 Y + 475 U) >> 8` to `Y + U + ((219 U) >> 8)`.
+fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+    let mut y = y.chunks_exact(2);
+    let mut bgra = bgra.chunks_exact_mut(2 * BYTES_PER_PIXEL);
+
+    for (((y, u), v), bgra) in y.by_ref().zip(u).zip(v).zip(bgra.by_ref()) {
+        let u = i16::from(*u) - 128;
+        let v = i16::from(*v) - 128;
+        let r = v + ((147 * v) >> 8);
+        let g = (-48 * u - 120 * v) >> 8;
+        let b = u + ((219 * u) >> 8);
+
+        let pixel = |y: u8| {
+            let [b, g, r] = [b, g, r].map(|offset| (i16::from(y) + offset).clamp(0, 255).to_le_bytes()[0]);
+            [b, g, r, 0xFF]
+        };
+        bgra[..BYTES_PER_PIXEL].copy_from_slice(&pixel(y[0]));
+        bgra[BYTES_PER_PIXEL..].copy_from_slice(&pixel(y[1]));
+    }
+
+    // An odd row ends with half a block, which uses the last chroma sample.
+    let last = u.len().saturating_sub(1);
+    scalar::bgra_row(y.remainder(), &u[last..], &v[last..], bgra.into_remainder());
+}
