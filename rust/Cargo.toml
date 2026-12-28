@@ -5,6 +5,9 @@ members = [
   "xmf-image",
   "xmf-webm",
   "xmf-vp8",
+  "xmf-vp9",
+  "xmf-color",
+  "xmf-stream",
 ]
 resolver = "2"
 
