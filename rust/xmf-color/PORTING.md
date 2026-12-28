@@ -1,7 +1,7 @@
 # Porting notes
 
 This crate replaces two functions from `libxpp/XppYCbCr.c`. The other `libxpp` conversions
-(YCoCg, A710, Halide and SIMD) are not exported by `xmf.dll` and are not ported.
+(YCoCg, A710, Halide and SIMD) are not exported by `xmf.dll`. They are in `xmf-xpp`.
 
 ## API
 

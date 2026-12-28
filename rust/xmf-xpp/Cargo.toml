@@ -1,0 +1,22 @@
+[package]
+name = "xmf-xpp"
+version = "0.0.0"
+description = "Pure Rust image primitives for XMF"
+publish = false # Not released until it replaces the native implementation.
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = "1.14"
+wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
+xmf-color = { path = "../xmf-color" }
+
+[dev-dependencies]
+libloading = "0.8" # Loads the reference DLL.
