@@ -26,6 +26,9 @@ rust-version = "1.74.0"
 cadeau = { version = "0.5.4", path = "./cadeau" }
 xmf-sys = { version = "0.4.3", path = "./xmf-sys" }
 
+[profile.release]
+codegen-units = 1 # The video encoders are noticeably faster.
+
 [workspace.lints.rust]
 
 # == Safer unsafe == #
