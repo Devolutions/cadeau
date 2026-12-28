@@ -125,7 +125,12 @@ int XMF_API XmfWebM_EncodeXRGB(XmfWebM* ctx, const uint8_t* srcData, uint32_t sr
     step[1] = (uint32_t) ctx->img->stride[1];
     step[2] = (uint32_t) ctx->img->stride[2];
 
-    Xpp_RGBToYCbCr420_8u_P3AC4R(srcData, srcStep, ctx->img->planes, step, width, height);
+    /* the frame size of the recorder can be changed after its initialization */
+    if (width > ctx->img->d_w || height > ctx->img->d_h)
+        return -1;
+
+    if (Xpp_RGBToYCbCr420_8u_P3AC4R(srcData, srcStep, ctx->img->planes, step, width, height) != 0)
+        return -1;
 
     if (ctx->frame_count == 0)
     {
@@ -249,7 +254,7 @@ void XMF_API XmfWebM_Uninit(XmfWebM* ctx)
     if (ctx->writer)
     {
         /* do not leave a file without any frame */
-        XmfWebMWriter_Close(ctx->writer, ctx->pts == 0);
+        XmfWebMWriter_Close(ctx->writer, ctx->last_pts_ns == 0);
         ctx->writer = NULL;
     }
 }

@@ -236,6 +236,8 @@ pub unsafe extern "C" fn XmfBipBuffer_ReadReserve(ctx: *mut XmfBipBuffer, size: 
 /// Returns up to `size` contiguous bytes without removing them, or as many as possible if `size` is zero. They are valid
 /// until the next read reservation.
 ///
+/// The bytes are a copy, so ask only for what will be committed.
+///
 /// # Safety
 ///
 /// `ctx` must be null or a valid buffer, and `reserved` must be null or writable.

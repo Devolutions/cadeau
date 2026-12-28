@@ -47,9 +47,9 @@ pub unsafe extern "C" fn XmfWebMMuxer_Remux(
 
     guard(OTHER_ERROR, || {
         // SAFETY: Same contract.
-        let input = unsafe { path::from_utf8_or_ansi(input_path) };
+        let input = unsafe { path::from_c(input_path) };
         // SAFETY: Same contract.
-        let output = unsafe { path::from_utf8_or_ansi(output_path) };
+        let output = unsafe { path::from_c(output_path) };
         let (Some(input), Some(output)) = (input, output) else {
             return OPEN_ERROR;
         };
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn XmfWebMWriter_New(
             Sink::Buffer(buffer)
         } else {
             // SAFETY: Same contract.
-            let Some(path) = (unsafe { path::from_utf8(filename) }) else {
+            let Some(path) = (unsafe { path::from_c(filename) }) else {
                 return ptr::null_mut();
             };
             Sink::File(path)

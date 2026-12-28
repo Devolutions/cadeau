@@ -8,7 +8,7 @@ use crate::{guard, path};
 
 /// Loads a PNG or BMP file, depending on its extension.
 ///
-/// On success, the pixels must be released with [`XmfImage_FreeData`].
+/// On success, the pixels must be released with [`XmfImage_FreeData`]. `step` can be null, since it is `width * 4`.
 ///
 /// # Safety
 ///
@@ -112,6 +112,8 @@ pub unsafe extern "C" fn XmfImage_SaveFile(
 
 /// Saves BGRA pixels to a PNG file. See [`XmfImage_SaveFile`]. A `step` of 0 means `width * 4`.
 ///
+/// As in libpng, a negative step converted to `u32` means that `data` starts with the last row.
+///
 /// # Safety
 ///
 /// Same as [`XmfImage_SaveFile`].
@@ -170,7 +172,7 @@ struct Output {
 unsafe fn load(filename: *const c_char, format: Option<ImageFormat>, output: Output) -> bool {
     guard(false, || {
         // SAFETY: Same contract.
-        let Some(path) = (unsafe { path::from_utf8(filename) }) else {
+        let Some(path) = (unsafe { path::from_c(filename) }) else {
             return false;
         };
         let Output {
@@ -179,7 +181,7 @@ unsafe fn load(filename: *const c_char, format: Option<ImageFormat>, output: Out
             height,
             step,
         } = output;
-        if data.is_null() || width.is_null() || height.is_null() || step.is_null() {
+        if data.is_null() || width.is_null() || height.is_null() {
             return false;
         }
 
@@ -200,8 +202,10 @@ unsafe fn load(filename: *const c_char, format: Option<ImageFormat>, output: Out
         unsafe { width.write(image.width()) };
         // SAFETY: Same as above.
         unsafe { height.write(image.height()) };
-        // SAFETY: Same as above.
-        unsafe { step.write(image.step()) };
+        if !step.is_null() {
+            // SAFETY: Same as above.
+            unsafe { step.write(image.step()) };
+        }
         true
     })
 }
@@ -217,7 +221,7 @@ unsafe fn save(
 ) -> bool {
     guard(false, || {
         // SAFETY: Same contract.
-        let Some(path) = (unsafe { path::from_utf8(filename) }) else {
+        let Some(path) = (unsafe { path::from_c(filename) }) else {
             return false;
         };
         if data.is_null() {
@@ -232,16 +236,36 @@ unsafe fn save(
                     (ImageFormat::Png, 0) => width.checked_mul(4).ok_or(ImageError::LimitExceeded)?,
                     _ => step,
                 };
+                let is_bottom_up = i32::try_from(step).is_err();
+                if is_bottom_up && format != ImageFormat::Png {
+                    return Err(ImageError::LimitExceeded);
+                }
+                let step = if is_bottom_up { step.wrapping_neg() } else { step };
                 let len = ImageView::required_len(width, height, step)?;
                 if isize::try_from(len).is_err() {
                     return Err(ImageError::LimitExceeded);
                 }
                 // SAFETY: `data` is not null, and the caller guarantees that all the rows are readable.
                 let pixels = unsafe { slice::from_raw_parts(data, len) };
-                ImageView::new(pixels, width, height, step)?.save_file_with(&path, format, &EncodeOptions::default())
+                let view = ImageView::new(pixels, width, height, step)?;
+                let options = EncodeOptions::default();
+                if is_bottom_up {
+                    let row_len = width.checked_mul(4).ok_or(ImageError::LimitExceeded)?;
+                    let flipped = flip(pixels, step, row_len)?;
+                    return ImageView::new(&flipped, width, height, row_len)?.save_file_with(&path, format, &options);
+                }
+                view.save_file_with(&path, format, &options)
             });
         result.is_ok()
     })
+}
+
+/// Copies the rows of an image in reverse order, without the padding between them.
+fn flip(pixels: &[u8], step: u32, row_len: u32) -> Result<Vec<u8>, ImageError> {
+    let step = usize::try_from(step).map_err(|_| ImageError::LimitExceeded)?;
+    let row_len = usize::try_from(row_len).map_err(|_| ImageError::LimitExceeded)?;
+    let rows = pixels.chunks(step.max(1)).rev();
+    Ok(rows.filter_map(|row| row.get(..row_len)).flatten().copied().collect())
 }
 
 /// Size of the header that stores the size of the allocation, since `XmfImage_FreeData` does not get it. It is also the

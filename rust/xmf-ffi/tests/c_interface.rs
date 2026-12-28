@@ -293,10 +293,38 @@ fn recordings_are_written_to_a_buffer_released_by_its_owner() {
     assert_eq!(remux(&text, &directory.file("copy.webm").1), 0);
 }
 
+#[test]
+fn negative_steps_flip_png_files() {
+    let directory = TempDir::new("flip");
+    // 2 rows of 2 pixels, with 4 bytes of padding.
+    let pixels = opaque_pixels(24);
+    let step = 12u32.wrapping_neg();
+    let (_, png) = directory.file("a.png");
+    assert!(unsafe { XmfImage_SaveFile(png.as_ptr(), pixels.as_ptr(), 2, 2, step) });
+    assert!(load(&png).unwrap().data == [&pixels[12..20], &pixels[..8]].concat());
+
+    let (_, bmp) = directory.file("a.bmp");
+    assert!(!unsafe { XmfImage_SaveFile(bmp.as_ptr(), pixels.as_ptr(), 2, 2, step) });
+    assert!(!unsafe { XmfImage_SaveFile(png.as_ptr(), pixels.as_ptr(), 2, 2, 7u32.wrapping_neg()) });
+}
+
+#[test]
+fn step_is_optional_when_loading() {
+    let directory = TempDir::new("step");
+    let (_, png) = directory.file("a.png");
+    let pixels = opaque_pixels(8);
+    assert!(unsafe { XmfPng_SaveFile(png.as_ptr(), pixels.as_ptr(), 2, 1, 8) });
+    let mut data = ptr::null_mut();
+    let (mut width, mut height) = (0, 0);
+    assert!(unsafe { XmfPng_LoadFile(png.as_ptr(), &mut data, &mut width, &mut height, ptr::null_mut()) });
+    assert_eq!((width, height), (2, 1));
+    unsafe { XmfImage_FreeData(data) };
+}
+
 /// The .NET binding gives paths in the ANSI code page.
 #[cfg(windows)]
 #[test]
-fn remuxing_accepts_ansi_paths() {
+fn paths_can_be_in_the_ansi_code_page() {
     let directory = TempDir::new("ansi");
     let (_, utf8) = directory.file("caf\u{e9}.webm");
     let writer = unsafe { XmfWebMWriter_New(32, 16, utf8.as_ptr(), ptr::null()) };
@@ -316,6 +344,11 @@ fn remuxing_accepts_ansi_paths() {
             return;
         }
         assert!(directory.0.join("caf\u{e9}-copy.webm").exists());
+
+        let png = to_1252(".png").unwrap();
+        assert!(unsafe { XmfPng_SaveFile(png.as_ptr(), [255; 4].as_ptr(), 1, 1, 4) });
+        assert!(directory.0.join("caf\u{e9}.png").exists());
+        assert!(load(&png).is_some());
     }
 }
 

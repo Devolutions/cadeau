@@ -1,40 +1,25 @@
 use core::ffi::{c_char, CStr};
 use std::path::PathBuf;
 
-/// Reads a path received from C, encoded in UTF-8 on Windows. Returns `None` if it is null.
+/// Reads a path received from C. Returns `None` if it is null.
+///
+/// On Windows, it is in UTF-8, or in the ANSI code page if it is not valid UTF-8: the Rust binding gives the former, and
+/// the .NET binding the latter. Text in an ANSI code page is almost never valid UTF-8, unless both are the same.
 ///
 /// # Safety
 ///
 /// `path` must be null or point to a null-terminated string.
-pub(crate) unsafe fn from_utf8(path: *const c_char) -> Option<PathBuf> {
+pub(crate) unsafe fn from_c(path: *const c_char) -> Option<PathBuf> {
     // SAFETY: Same contract.
     let path = unsafe { bytes(path) }?;
     #[cfg(windows)]
-    let path = String::from_utf8_lossy(path).into_owned();
+    let path = match core::str::from_utf8(path) {
+        Ok(path) => path.into(),
+        Err(_) => ansi::decode(path)?,
+    };
     #[cfg(unix)]
     let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
     Some(PathBuf::from(path))
-}
-
-/// Reads a path received from C, encoded in UTF-8 or in the ANSI code page on Windows. Returns `None` if it is null.
-///
-/// The bindings disagree on the encoding. Text in an ANSI code page is almost never valid UTF-8, unless both are the
-/// same.
-///
-/// # Safety
-///
-/// `path` must be null or point to a null-terminated string.
-pub(crate) unsafe fn from_utf8_or_ansi(path: *const c_char) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        // SAFETY: Same contract.
-        let path = unsafe { bytes(path) }?;
-        if core::str::from_utf8(path).is_err() {
-            return ansi::decode(path).map(PathBuf::from);
-        }
-    }
-    // SAFETY: Same contract.
-    unsafe { from_utf8(path) }
 }
 
 /// # Safety
