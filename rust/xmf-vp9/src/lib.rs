@@ -1,3 +1,34 @@
 //! Decodes VP9 for XMF, without any C dependency.
+//!
+//! [`Decoder`] takes the packets of a stream and gives [`Frame`]s. It accepts and rejects the same streams as libvpx,
+//! and gives the same samples.
+//!
+//! The codec itself comes from the `filmcraft-vp9` crate. See `NOTICE.md`.
 
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+use {libloading as _, md5 as _}; // Used by the integration tests.
+
+// The codec follows the names, integer types and structure of the specification.
+#[allow(
+    unreachable_pub,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::inline_always,
+    clippy::needless_range_loop,
+    clippy::similar_names,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::useless_let_if_seq
+)]
+mod codec;
+mod decoder;
+mod error;
+mod frame;
+
+pub use decoder::{Decoder, DecoderConfig};
+pub use error::DecodeError;
+pub use frame::{ChromaFormat, ColorRange, ColorSpace, Frame, Plane};

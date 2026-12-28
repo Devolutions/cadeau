@@ -1,0 +1,36 @@
+//! VP9 bitstream decoding, one frame at a time.
+//!
+//! Derived from `filmcraft-vp9` 0.9.0 and `filmcraft-bitstream` 0.9.0 (MIT OR Apache-2.0). See `NOTICE.md` for the
+//! list of changes. Section numbers refer to the VP9 Bitstream & Decoding Process Specification, version 0.6.
+
+mod bit_reader;
+mod boolcoder;
+pub(crate) mod decoder;
+pub(crate) mod frame;
+mod header;
+mod inter;
+mod intra;
+mod loopfilter;
+mod post;
+mod probs;
+#[rustfmt::skip]
+#[allow(dead_code)] // The tables are kept whole, as in the specification.
+mod spec_tables;
+mod tables;
+mod tile;
+mod transform;
+#[rustfmt::skip]
+#[allow(dead_code, clippy::all)] // Generated code.
+mod transform_gen;
+
+/// The first `N` elements of `s`, or `None` when it is shorter.
+#[inline]
+fn first_n<T, const N: usize>(s: &[T]) -> Option<&[T; N]> {
+    s.get(..N).and_then(|s| s.try_into().ok())
+}
+
+/// Mutable version of [`first_n`].
+#[inline]
+fn first_n_mut<T, const N: usize>(s: &mut [T]) -> Option<&mut [T; N]> {
+    s.get_mut(..N).and_then(|s| s.try_into().ok())
+}

@@ -1,0 +1,236 @@
+//! Boolean (arithmetic) decoder of section 9.2.
+//!
+//! The specification keeps an 8-bit `BoolValue` and shifts in one bit per renormalisation step.
+//! This implementation keeps `BoolValue` in the top 8 bits of a 64-bit window whose lower bits
+//! hold the next bits of the input, which is equivalent and needs a refill only every few bytes.
+//! Reading past the end of the data yields zero bits, as the specification does once
+//! `BoolMaxBits` is exhausted.
+//!
+//! The window is refilled exactly when and as libvpx does on 64-bit targets: [`BoolDecoder::is_exhausted`] and
+//! [`BoolDecoder::end`] depend on it, and they decide which damaged frames are errors.
+
+use super::first_n;
+use crate::error::{corrupt, Result};
+
+/// Added to `count` once all the data is in the window, so that it can no longer reach zero.
+const LOTS_OF_BITS: i32 = 0x4000_0000;
+
+pub struct BoolDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    /// BoolValue in bits 56..63, followed by `count` valid input bits.
+    value: u64,
+    count: i32,
+    range: u32,
+}
+
+impl<'a> BoolDecoder<'a> {
+    /// init_bool (9.2.1).
+    pub fn new(data: &'a [u8]) -> Result<Self> {
+        if data.is_empty() {
+            return Err(corrupt("empty partition"));
+        }
+        let mut d = BoolDecoder {
+            data,
+            pos: 0,
+            value: 0,
+            count: -8,
+            range: 255,
+        };
+        if d.read_bool(128) {
+            return Err(corrupt("marker bit set at the start of a partition"));
+        }
+        Ok(d)
+    }
+
+    fn fill(&mut self) {
+        let rest = &self.data[self.pos..];
+        // Room for whole bytes below the top 8 bits and the `count` valid bits.
+        let mut shift = 48 - self.count;
+        if let (true, Some(&bytes)) = (rest.len() > 8, first_n::<_, 8>(rest)) {
+            let bits = (shift & !7) + 8;
+            self.value |= (u64::from_be_bytes(bytes) >> (64 - bits)) << (shift & 7);
+            self.pos += (bits / 8) as usize;
+            self.count += bits;
+            return;
+        }
+        let bits_over = shift + 8 - rest.len() as i32 * 8;
+        let mut loop_end = 0;
+        if bits_over >= 0 {
+            self.count += LOTS_OF_BITS;
+            loop_end = bits_over;
+        }
+        for &b in rest {
+            if shift < loop_end {
+                break;
+            }
+            self.value |= (b as u64) << shift;
+            self.pos += 1;
+            self.count += 8;
+            shift -= 8;
+        }
+    }
+
+    /// Whether more bits were read than there are in the data (`vpx_reader_has_error`).
+    pub fn is_exhausted(&self) -> bool {
+        self.count > 64 && self.count < LOTS_OF_BITS
+    }
+
+    /// Position of the first byte that was not needed (`vpx_reader_find_end`).
+    pub fn end(&self) -> usize {
+        let (mut pos, mut count) = (self.pos, self.count);
+        while count > 8 && count < 64 {
+            count -= 8;
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// read_bool (9.2.2).
+    #[inline(always)]
+    pub fn read_bool(&mut self, p: u8) -> bool {
+        if self.count < 0 {
+            self.fill();
+        }
+        let split = 1 + (((self.range - 1) * p as u32) >> 8);
+        let bigsplit = (split as u64) << 56;
+        // The outcome is close to random: select instead of branching on it.
+        let bit = self.value >= bigsplit;
+        let m = (bit as u64).wrapping_neg();
+        self.value -= bigsplit & m;
+        let m32 = m as u32;
+        self.range = ((self.range - split) & m32) | (split & !m32);
+        let shift = self.range.leading_zeros() - 24;
+        self.range <<= shift;
+        self.value <<= shift;
+        self.count -= shift as i32;
+        bit
+    }
+
+    /// read_literal (9.2.4).
+    pub fn read_literal(&mut self, n: u32) -> u32 {
+        let mut x = 0;
+        for _ in 0..n {
+            x = (x << 1) | self.read_bool(128) as u32;
+        }
+        x
+    }
+
+    /// Tree decoding process (9.3.3) with probabilities `probs[node]`.
+    #[inline]
+    pub fn read_tree(&mut self, tree: &[i8], probs: &[u8]) -> u8 {
+        let mut n = 0i8;
+        loop {
+            n = tree[(n + self.read_bool(probs[(n >> 1) as usize]) as i8) as usize];
+            if n <= 0 {
+                return (-n) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Straightforward implementation of 9.2.2 for comparison.
+    struct SpecDecoder<'a> {
+        data: &'a [u8],
+        bitpos: usize,
+        value: u32,
+        range: u32,
+        max_bits: i64,
+        /// Bits shifted out of `value`.
+        consumed: i64,
+    }
+
+    impl<'a> SpecDecoder<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            let mut d = SpecDecoder {
+                data,
+                bitpos: 0,
+                value: 0,
+                range: 255,
+                max_bits: 8 * data.len() as i64 - 8,
+                consumed: 0,
+            };
+            for _ in 0..8 {
+                d.value = (d.value << 1) | d.bit();
+            }
+            d.read(128);
+            d
+        }
+        fn bit(&mut self) -> u32 {
+            let b = self
+                .data
+                .get(self.bitpos / 8)
+                .map(|b| (b >> (7 - self.bitpos % 8)) & 1)
+                .unwrap_or(0);
+            self.bitpos += 1;
+            b as u32
+        }
+        fn read(&mut self, p: u8) -> bool {
+            let split = 1 + (((self.range - 1) * p as u32) >> 8);
+            let bit = if self.value < split {
+                self.range = split;
+                false
+            } else {
+                self.range -= split;
+                self.value -= split;
+                true
+            };
+            while self.range < 128 {
+                let nb = if self.max_bits > 0 {
+                    self.max_bits -= 1;
+                    self.bit()
+                } else {
+                    0
+                };
+                self.consumed += 1;
+                self.range *= 2;
+                self.value = (self.value << 1) + nb;
+            }
+            bit
+        }
+    }
+
+    #[test]
+    fn matches_spec_model() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for len in [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 100, 1000] {
+            let mut data: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+            data[0] &= 0x7f; // The marker bit.
+            let mut a = BoolDecoder::new(&data).expect("valid start");
+            let mut b = SpecDecoder::new(&data);
+            for i in 0..len * 12 {
+                let p = (rnd() % 255 + 1) as u8;
+                assert_eq!(a.read_bool(p), b.read(p), "len {len} bit {i}");
+                // The window holds 8 bits more than were consumed.
+                assert_eq!(a.is_exhausted(), b.consumed > 8 * (len as i64 - 1), "len {len} bit {i}");
+            }
+            assert_eq!(a.end(), len);
+        }
+    }
+
+    #[test]
+    fn rejects_empty_data_and_marker_bit() {
+        assert!(BoolDecoder::new(&[]).is_err());
+        assert!(BoolDecoder::new(&[0x80, 0]).is_err());
+        assert!(BoolDecoder::new(&[0x7f]).is_ok());
+    }
+
+    #[test]
+    fn end_excludes_unread_bytes() {
+        let data = [0u8; 40];
+        let mut d = BoolDecoder::new(&data).expect("valid start");
+        assert_eq!(d.end(), 2);
+        d.read_literal(20);
+        assert!(d.end() < 8, "{}", d.end());
+    }
+}

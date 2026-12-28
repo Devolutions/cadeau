@@ -5,6 +5,7 @@ description = "Pure Rust VP9 decoding for XMF"
 publish = false # Not released until it replaces the native implementation.
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -14,3 +15,7 @@ keywords.workspace = true
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+libloading = "0.8"
+md-5 = "0.10"
