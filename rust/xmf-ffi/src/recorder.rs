@@ -1,0 +1,394 @@
+use core::ffi::c_char;
+use core::ptr;
+use std::path::PathBuf;
+
+use xmf_color::{Plane, Size};
+use xmf_stream::BipBuffer;
+
+use crate::color::plane;
+use crate::recording::{Recording, RecordingConfig};
+use crate::time_source::TimeSource;
+use crate::writer::Destination;
+use crate::{guard, path, XmfBipBuffer};
+
+const MIN_QUALITY: u32 = 1;
+const MAX_QUALITY: u32 = 10;
+
+const MIN_FRAME_RATE: u32 = 1;
+const MAX_FRAME_RATE: u32 = 30;
+
+/// Limits of the bitrate, in kbit/s.
+const MIN_BITRATE: f64 = 32.0;
+const MAX_BITRATE: f64 = 2048.0;
+
+/// Records a screen to a WebM file, or to a buffer.
+///
+/// The settings can change at any time. The next recording uses them, except the frame size and the minimum frame rate,
+/// which have an immediate effect.
+pub struct XmfRecorder {
+    recording: Option<Recording>,
+    filename: Option<PathBuf>,
+    buffer: Option<BipBuffer>,
+    time_source: TimeSource,
+    min_frame_rate: u32,
+    frame_rate: u32,
+    frame_width: u32,
+    frame_height: u32,
+    video_quality: u32,
+    /// Time of the last call that gave or flushed a frame. Zero means that there was none.
+    last_update_time: u64,
+}
+
+// Applications can use a recorder from several threads, one at a time.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<XmfRecorder>();
+};
+
+impl XmfRecorder {
+    fn new() -> Self {
+        Self {
+            recording: None,
+            filename: None,
+            buffer: None,
+            time_source: TimeSource::System,
+            min_frame_rate: 5,
+            frame_rate: 24,
+            frame_width: 0,
+            frame_height: 0,
+            video_quality: 5,
+            last_update_time: 0,
+        }
+    }
+
+    /// Starts a recording, unless there is already one. Returns `None` if this is not possible.
+    fn start(&mut self) -> Option<&mut Recording> {
+        if self.recording.is_none() {
+            let config = RecordingConfig {
+                width: self.frame_width,
+                height: self.frame_height,
+                frame_rate: self.frame_rate,
+                bitrate: bitrate(self.frame_width, self.frame_height, self.frame_rate, self.video_quality),
+            };
+            let destination = match &self.buffer {
+                Some(buffer) => Destination::Buffer(buffer.clone()),
+                None => Destination::File(self.filename.clone()?),
+            };
+            self.recording = Recording::new(config, destination);
+        }
+        self.recording.as_mut()
+    }
+
+    fn stop(&mut self) {
+        if let Some(recording) = self.recording.take() {
+            recording.finish(self.time_source);
+            self.last_update_time = 0;
+        }
+    }
+
+    /// Receives a frame, or encodes the last one if `frame` is `None`. Starts a recording if there is none.
+    fn update(&mut self, frame: Option<(Plane<'_>, Size)>) {
+        let clock = self.time_source;
+        let Some(recording) = self.start() else {
+            return;
+        };
+        match frame {
+            Some((frame, size)) => recording.update(frame, size, clock),
+            None => recording.flush(clock),
+        }
+        self.last_update_time = clock.now();
+    }
+
+    fn flush(&mut self) {
+        if let Some(recording) = &mut self.recording {
+            recording.flush(self.time_source);
+            self.last_update_time = self.time_source.now();
+        }
+    }
+
+    /// Time left before the minimum frame rate requires another frame, in milliseconds.
+    fn timeout(&self) -> u32 {
+        if self.last_update_time == 0 {
+            return 0;
+        }
+        let interval = u64::from(1000 / self.min_frame_rate);
+        let now = self.time_source.now();
+        // The time left is longer if the clock went backward.
+        let deadline = self.last_update_time.saturating_add(interval);
+        u32::try_from(deadline.saturating_sub(now)).unwrap_or(u32::MAX)
+    }
+
+    /// Changes the time, and stops using the one of the system. A recording always keeps the clock it started with.
+    fn set_current_time(&mut self, time: u64) {
+        if self.recording.is_none() || matches!(self.time_source, TimeSource::Manual(_)) {
+            self.time_source = TimeSource::Manual(time);
+        }
+    }
+}
+
+fn frame_rate_in_range(frame_rate: u32) -> u32 {
+    frame_rate.clamp(MIN_FRAME_RATE, MAX_FRAME_RATE)
+}
+
+/// Returns the bitrate for a quality, in kbit/s. It is proportional to the quality and to the number of pixels.
+fn bitrate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
+    const BITS_PER_KBIT: f64 = 1024.0;
+    /// Pixels per bit at the best quality.
+    const PIXELS_PER_BIT: f64 = 18.75;
+
+    let bitrate = f64::from(quality.clamp(MIN_QUALITY, MAX_QUALITY))
+        * f64::from(width)
+        * f64::from(height)
+        * f64::from(frame_rate_in_range(frame_rate))
+        / f64::from(MAX_QUALITY)
+        / BITS_PER_KBIT
+        / PIXELS_PER_BIT;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It is in the range.
+    let bitrate = bitrate.clamp(MIN_BITRATE, MAX_BITRATE) as u32;
+    bitrate
+}
+
+/// Runs `body` with the recorder, or returns `error` if `ctx` is null.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+unsafe fn with<T: Copy>(ctx: *mut XmfRecorder, error: T, body: impl FnOnce(&mut XmfRecorder) -> T) -> T {
+    guard(error, || {
+        // SAFETY: Same contract.
+        unsafe { ctx.as_mut() }.map_or(error, body)
+    })
+}
+
+/// Creates a recorder.
+#[no_mangle]
+pub extern "C" fn XmfRecorder_New() -> *mut XmfRecorder {
+    guard(ptr::null_mut(), || Box::into_raw(Box::new(XmfRecorder::new())))
+}
+
+/// Releases a recorder, after completing the recording.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile, and must not be used again.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_Free(ctx: *mut XmfRecorder) {
+    guard((), || {
+        if !ctx.is_null() {
+            // SAFETY: `XmfRecorder_New` made this pointer, and the caller gives up its ownership.
+            let mut recorder = unsafe { Box::from_raw(ctx) };
+            recorder.stop();
+        }
+    });
+}
+
+/// Starts a recording with the current settings. Does nothing if there is already one.
+///
+/// Returns false if the file cannot be created, or if the size is not supported.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_Init(ctx: *mut XmfRecorder) -> bool {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, |ctx| ctx.start().is_some()) }
+}
+
+/// Completes the recording. The next frame starts another one, which replaces the file.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_Uninit(ctx: *mut XmfRecorder) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), XmfRecorder::stop) }
+}
+
+/// Records a frame in BGRA, whose size is the one given to [`XmfRecorder_SetFrameSize`].
+///
+/// Starts a recording if there is none. The updated rectangle is ignored: the whole frame is read. If `buffer` is null,
+/// this does the same as [`XmfRecorder_Timeout`].
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile. `buffer` must be null or readable for the
+/// whole frame, whose rows are `step` bytes apart, including the bytes between its rows.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_UpdateFrame(
+    ctx: *mut XmfRecorder,
+    buffer: *const u8,
+    _x: u32,
+    _y: u32,
+    _width: u32,
+    _height: u32,
+    step: u32,
+) {
+    let body = |ctx: &mut XmfRecorder| {
+        if buffer.is_null() {
+            ctx.update(None);
+            return;
+        }
+        let (Ok(width), Ok(height)) = (usize::try_from(ctx.frame_width), usize::try_from(ctx.frame_height)) else {
+            return;
+        };
+        // SAFETY: Same contract.
+        let frame = unsafe { plane(buffer, step, width.saturating_mul(4), height) };
+        // An empty plane is too small for the frame, thus invalid too.
+        let frame = frame.unwrap_or(Plane { data: &[], stride: 0 });
+        ctx.update(Some((frame, Size { width, height })));
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), body) }
+}
+
+/// Encodes the last frame now, instead of when the next one arrives. Does nothing if there is no recording.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_Timeout(ctx: *mut XmfRecorder) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), XmfRecorder::flush) }
+}
+
+/// Returns how long the application can wait before the next frame or the next call to [`XmfRecorder_Timeout`], in
+/// milliseconds.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_GetTimeout(ctx: *mut XmfRecorder) -> u32 {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, 0, |ctx| ctx.timeout()) }
+}
+
+/// Changes the lowest number of frames per second, from 1 to 30.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetMinimumFrameRate(ctx: *mut XmfRecorder, frame_rate: u32) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.min_frame_rate = frame_rate_in_range(frame_rate)) }
+}
+
+/// Returns the highest number of frames per second.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_GetFrameRate(ctx: *mut XmfRecorder) -> u32 {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, 0, |ctx| ctx.frame_rate) }
+}
+
+/// Changes the highest number of frames per second, from 1 to 30.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetFrameRate(ctx: *mut XmfRecorder, frame_rate: u32) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.frame_rate = frame_rate_in_range(frame_rate)) }
+}
+
+/// Changes the size of the frames that the application gives.
+///
+/// The size of a recording does not change: larger frames are then ignored, and smaller ones replace the top left corner
+/// of the picture.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetFrameSize(ctx: *mut XmfRecorder, width: u32, height: u32) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| (ctx.frame_width, ctx.frame_height) = (width, height)) }
+}
+
+/// Changes the quality, from 1 to 10. The bitrate is proportional to it.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetVideoQuality(ctx: *mut XmfRecorder, quality: u32) {
+    // SAFETY: Same contract.
+    unsafe {
+        with(ctx, (), |ctx| {
+            ctx.video_quality = quality.clamp(MIN_QUALITY, MAX_QUALITY)
+        })
+    }
+}
+
+/// Changes the time, in milliseconds. The recorder then no longer uses the clock of the system.
+///
+/// This has no effect during a recording that started with the clock of the system.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetCurrentTime(ctx: *mut XmfRecorder, time: u64) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.set_current_time(time)) }
+}
+
+/// Returns the time, in milliseconds, from the clock that the recorder uses.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_GetCurrentTime(ctx: *mut XmfRecorder) -> u64 {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, 0, |ctx| ctx.time_source.now()) }
+}
+
+/// Changes the file to write. It is only used without a buffer. A null `filename` is ignored.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile, and `filename` must be null or a
+/// null-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetFileName(ctx: *mut XmfRecorder, filename: *const c_char) {
+    let body = |ctx: &mut XmfRecorder| {
+        if !filename.is_null() {
+            // SAFETY: Same contract.
+            ctx.filename = unsafe { path::from_c(filename) };
+        }
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), body) }
+}
+
+/// Records to a buffer, or to a file again if `buffer` is null.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile, and `buffer` must be null or a valid
+/// buffer. The buffer can be released before the recorder.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetBipBuffer(ctx: *mut XmfRecorder, buffer: *mut XmfBipBuffer) {
+    let body = |ctx: &mut XmfRecorder| {
+        // SAFETY: Same contract.
+        let buffer = unsafe { buffer.as_ref() };
+        ctx.buffer = buffer.map(|buffer| buffer.buffer().clone());
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), body) }
+}
+
+/// Returns the bitrate that a recording would have, in kbit/s, from 32 to 2048.
+#[no_mangle]
+pub extern "C" fn XmfRecorder_CalculateBitRate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
+    bitrate(width, height, frame_rate, quality)
+}

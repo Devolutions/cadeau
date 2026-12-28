@@ -1,0 +1,995 @@
+//! Records through the C interface, as applications do.
+//!
+//! The functions come from this crate, or from the native library whose path is in `XMF_LIBRARY`. The ignored tests
+//! compare them with the library in `XMF_REFERENCE_LIBRARY`, which has the C recorder.
+
+#![allow(unused_crate_dependencies)]
+#![allow(clippy::unwrap_used)]
+
+use core::ffi::{c_char, c_int};
+use core::ptr;
+use std::ffi::{CStr, CString, OsString};
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, fs, process, thread};
+
+use xmf_ffi::*;
+use xmf_vp8::{Decoder, DecoderConfig};
+
+/// Declares the functions to call, from this crate or from a native library.
+macro_rules! functions {
+    ($($field:ident: $name:ident($($arg:ty),*) $(-> $result:ty)?;)*) => {
+        #[derive(Clone, Copy)]
+        struct Functions {
+            $($field: unsafe extern "C" fn($($arg),*) $(-> $result)?,)*
+        }
+
+        impl Functions {
+            const LINKED: Self = Self { $($field: $name,)* };
+
+            fn load(path: OsString) -> Self {
+                // SAFETY: This library has no initialization to worry about.
+                let library = unsafe { libloading::Library::new(&path) };
+                let library = Box::leak(Box::new(library.unwrap_or_else(|error| panic!("load {path:?}: {error}"))));
+                Self {
+                    // SAFETY: The types are those of the headers of `libxmf`.
+                    $($field: *unsafe { library.get(concat!(stringify!($name), "\0").as_bytes()) }.unwrap(),)*
+                }
+            }
+        }
+    };
+}
+
+functions! {
+    new: XmfRecorder_New() -> *mut XmfRecorder;
+    free: XmfRecorder_Free(*mut XmfRecorder);
+    init: XmfRecorder_Init(*mut XmfRecorder) -> bool;
+    uninit: XmfRecorder_Uninit(*mut XmfRecorder);
+    update_frame: XmfRecorder_UpdateFrame(*mut XmfRecorder, *const u8, u32, u32, u32, u32, u32);
+    timeout: XmfRecorder_Timeout(*mut XmfRecorder);
+    get_timeout: XmfRecorder_GetTimeout(*mut XmfRecorder) -> u32;
+    set_minimum_frame_rate: XmfRecorder_SetMinimumFrameRate(*mut XmfRecorder, u32);
+    get_frame_rate: XmfRecorder_GetFrameRate(*mut XmfRecorder) -> u32;
+    set_frame_rate: XmfRecorder_SetFrameRate(*mut XmfRecorder, u32);
+    set_frame_size: XmfRecorder_SetFrameSize(*mut XmfRecorder, u32, u32);
+    set_video_quality: XmfRecorder_SetVideoQuality(*mut XmfRecorder, u32);
+    set_current_time: XmfRecorder_SetCurrentTime(*mut XmfRecorder, u64);
+    get_current_time: XmfRecorder_GetCurrentTime(*mut XmfRecorder) -> u64;
+    set_file_name: XmfRecorder_SetFileName(*mut XmfRecorder, *const c_char);
+    set_bip_buffer: XmfRecorder_SetBipBuffer(*mut XmfRecorder, *mut XmfBipBuffer);
+    calculate_bit_rate: XmfRecorder_CalculateBitRate(u32, u32, u32, u32) -> u32;
+    new_buffer: XmfBipBuffer_New(usize) -> *mut XmfBipBuffer;
+    free_buffer: XmfBipBuffer_Free(*mut XmfBipBuffer);
+    used_size: XmfBipBuffer_UsedSize(*mut XmfBipBuffer) -> usize;
+    read_buffer: XmfBipBuffer_Read(*mut XmfBipBuffer, *mut u8, usize) -> c_int;
+    new_muxer: XmfWebMMuxer_New() -> *mut XmfWebMMuxer;
+    free_muxer: XmfWebMMuxer_Free(*mut XmfWebMMuxer);
+    remux: XmfWebMMuxer_Remux(*mut XmfWebMMuxer, *const c_char, *const c_char) -> c_int;
+}
+
+/// The functions to test.
+fn tested() -> Functions {
+    env::var_os("XMF_LIBRARY").map_or(Functions::LINKED, Functions::load)
+}
+
+fn reference() -> Functions {
+    Functions::load(env::var_os("XMF_REFERENCE_LIBRARY").expect("XMF_REFERENCE_LIBRARY is not set"))
+}
+
+struct Recorder {
+    functions: Functions,
+    ptr: *mut XmfRecorder,
+}
+
+impl Recorder {
+    fn new(functions: Functions) -> Self {
+        // SAFETY: There are no preconditions.
+        let ptr = unsafe { (functions.new)() };
+        assert!(!ptr.is_null());
+        Self { functions, ptr }
+    }
+
+    /// Calls a function that only needs the recorder.
+    fn call<T>(&self, function: unsafe extern "C" fn(*mut XmfRecorder) -> T) -> T {
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        unsafe { function(self.ptr) }
+    }
+
+    /// Calls a function that also needs a value.
+    fn set<T>(&self, function: unsafe extern "C" fn(*mut XmfRecorder, T), value: T) {
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        unsafe { function(self.ptr, value) }
+    }
+
+    fn init(&self) -> bool {
+        self.call(self.functions.init)
+    }
+
+    fn uninit(&self) {
+        self.call(self.functions.uninit);
+    }
+
+    fn flush(&self) {
+        self.call(self.functions.timeout);
+    }
+
+    fn timeout(&self) -> u32 {
+        self.call(self.functions.get_timeout)
+    }
+
+    fn set_time(&self, time: u64) {
+        self.set(self.functions.set_current_time, time);
+    }
+
+    fn time(&self) -> u64 {
+        self.call(self.functions.get_current_time)
+    }
+
+    fn set_size(&self, width: u32, height: u32) {
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        unsafe { (self.functions.set_frame_size)(self.ptr, width, height) }
+    }
+
+    fn set_file(&self, path: &Path) {
+        self.set(self.functions.set_file_name, c_path(path).as_ptr());
+    }
+
+    /// Gives a frame, whose size must be the one of the recorder.
+    fn update(&self, frame: &Bgra) {
+        assert_eq!(frame.data.len(), frame.width as usize * frame.height as usize * 4);
+        self.update_raw(frame.data.as_ptr(), frame.width * 4);
+    }
+
+    fn update_raw(&self, data: *const u8, step: u32) {
+        // SAFETY: The recorder is valid, and `data` has a whole frame, or cannot be read with this step.
+        unsafe { (self.functions.update_frame)(self.ptr, data, 0, 0, 0, 0, step) }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.call(self.functions.free);
+    }
+}
+
+struct Buffer {
+    functions: Functions,
+    ptr: *mut XmfBipBuffer,
+}
+
+impl Buffer {
+    fn new(functions: Functions) -> Self {
+        // SAFETY: There are no preconditions.
+        let ptr = unsafe { (functions.new_buffer)(1 << 24) };
+        assert!(!ptr.is_null());
+        Self { functions, ptr }
+    }
+
+    fn read_all(&self) -> Vec<u8> {
+        // SAFETY: The buffer is valid.
+        let size = unsafe { (self.functions.used_size)(self.ptr) };
+        let mut content = vec![0; size];
+        let mut len = 0;
+        while len < size {
+            let rest = &mut content[len..];
+            // SAFETY: The buffer is valid, and `rest` is writable for this size.
+            let read = unsafe { (self.functions.read_buffer)(self.ptr, rest.as_mut_ptr(), rest.len()) };
+            assert!(read > 0);
+            len += usize::try_from(read).unwrap();
+        }
+        content
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: The buffer is valid, and is not used again.
+        unsafe { (self.functions.free_buffer)(self.ptr) }
+    }
+}
+
+fn c_path(path: &Path) -> CString {
+    CString::new(path.to_str().unwrap()).unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = env::temp_dir().join(format!("xmf-recorder-{name}-{}", process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Bgra {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+impl Bgra {
+    fn grey(width: u32, height: u32, level: u8) -> Self {
+        Self::plain(width, height, [level; 3])
+    }
+
+    fn plain(width: u32, height: u32, [blue, green, red]: [u8; 3]) -> Self {
+        let pixels = width as usize * height as usize;
+        Self {
+            width,
+            height,
+            data: [blue, green, red, 255].repeat(pixels),
+        }
+    }
+
+    /// Lines of text-like marks on a blue background, and a square that moves with `step`.
+    fn desktop(width: u32, height: u32, step: u32) -> Self {
+        let mut frame = Self::plain(width, height, [210, 150, 90]);
+        let square = (step * 7 % width, step * 3 % height);
+        for y in 0..height {
+            for x in 0..width {
+                let is_mark = y % 12 < 7 && x.wrapping_mul(2_654_435_761).wrapping_add(y / 12 * 977) % 5 < 2;
+                let is_square = (square.0..square.0 + 24).contains(&x) && (square.1..square.1 + 24).contains(&y);
+                let color = match (is_square, is_mark) {
+                    (true, _) => [200, 80, 20],
+                    (false, true) => [40, 40, 40],
+                    (false, false) => continue,
+                };
+                let start = (y as usize * width as usize + x as usize) * 4;
+                frame.data[start..start + 3].copy_from_slice(&color);
+            }
+        }
+        frame
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Frame {
+    /// In milliseconds.
+    time: i64,
+    is_key: bool,
+    data: Vec<u8>,
+}
+
+/// What a WebM file contains.
+#[derive(Debug, Default)]
+struct Movie {
+    size: (u64, u64),
+    /// In milliseconds. Live recordings have none.
+    duration: Option<f64>,
+    frames: Vec<Frame>,
+}
+
+impl Movie {
+    fn open(path: &Path) -> Self {
+        Self::parse(&fs::read(path).unwrap())
+    }
+
+    fn parse(mut data: &[u8]) -> Self {
+        const SEGMENT: u64 = 0x1853_8067;
+        const INFO: u64 = 0x1549_A966;
+        const DURATION: u64 = 0x4489;
+        const TRACKS: u64 = 0x1654_AE6B;
+        const TRACK_ENTRY: u64 = 0xAE;
+        const VIDEO: u64 = 0xE0;
+        const PIXEL_WIDTH: u64 = 0xB0;
+        const PIXEL_HEIGHT: u64 = 0xBA;
+        const CLUSTER: u64 = 0x1F43_B675;
+        const TIMECODE: u64 = 0xE7;
+        const SIMPLE_BLOCK: u64 = 0xA3;
+
+        /// Reads an ID with its marker, or a size without it.
+        fn number(data: &mut &[u8], keeps_marker: bool) -> u64 {
+            let len = data[0].leading_zeros() as usize + 1;
+            let first = if keeps_marker {
+                data[0]
+            } else {
+                data[0] & (0xFFu8.checked_shr(u32::try_from(len).unwrap()).unwrap_or(0))
+            };
+            let value = data[1..len]
+                .iter()
+                .fold(u64::from(first), |value, byte| value << 8 | u64::from(*byte));
+            *data = &data[len..];
+            value
+        }
+
+        let mut movie = Self::default();
+        let mut cluster_time = 0;
+        while !data.is_empty() {
+            let id = number(&mut data, true);
+            let size = number(&mut data, false);
+            if [SEGMENT, INFO, TRACKS, TRACK_ENTRY, VIDEO, CLUSTER].contains(&id) {
+                continue; // Read its content. The size can be unknown.
+            }
+            let (content, rest) = data.split_at(usize::try_from(size).unwrap());
+            data = rest;
+            let integer = || content.iter().fold(0, |value, byte| value << 8 | u64::from(*byte));
+            match id {
+                DURATION => {
+                    movie.duration = Some(match content.len() {
+                        4 => f64::from(f32::from_be_bytes(content.try_into().unwrap())),
+                        _ => f64::from_be_bytes(content.try_into().unwrap()),
+                    });
+                }
+                PIXEL_WIDTH => movie.size.0 = integer(),
+                PIXEL_HEIGHT => movie.size.1 = integer(),
+                TIMECODE => cluster_time = i64::try_from(integer()).unwrap(),
+                SIMPLE_BLOCK => movie.frames.push(Frame {
+                    time: cluster_time + i64::from(i16::from_be_bytes([content[1], content[2]])),
+                    is_key: content[3] & 0x80 != 0,
+                    data: content[4..].to_vec(),
+                }),
+                _ => {}
+            }
+        }
+        movie
+    }
+
+    fn times(&self) -> Vec<i64> {
+        self.frames.iter().map(|frame| frame.time).collect()
+    }
+
+    fn key_times(&self) -> Vec<i64> {
+        let keys = self.frames.iter().filter(|frame| frame.is_key);
+        keys.map(|frame| frame.time).collect()
+    }
+
+    /// Decodes all the frames.
+    fn decode(&self) -> Vec<Picture> {
+        let mut decoder = Decoder::new(DecoderConfig::default());
+        let decode = |frame: &Frame| {
+            decoder.decode(&frame.data).unwrap();
+            let picture = decoder.next_frame().unwrap();
+            assert_eq!((u64::from(picture.width()), u64::from(picture.height())), self.size);
+            Picture(picture.planes().map(|plane| plane.rows().map(<[u8]>::to_vec).collect()))
+        };
+        self.frames.iter().map(decode).collect()
+    }
+
+    /// Returns the luma of a pixel in each decoded frame.
+    fn levels(&self, x: usize, y: usize) -> Vec<u8> {
+        self.decode().iter().map(|picture| picture.color(x, y)[0]).collect()
+    }
+}
+
+/// Rows of the Y, U and V planes.
+struct Picture([Vec<Vec<u8>>; 3]);
+
+impl Picture {
+    /// Returns the Y, U and V samples of a pixel.
+    fn color(&self, x: usize, y: usize) -> [u8; 3] {
+        let [luma, u, v] = &self.0;
+        [luma[y][x], u[y / 2][x / 2], v[y / 2][x / 2]]
+    }
+
+    /// Returns the mean difference between the samples, for each plane.
+    fn differences(&self, other: &Self) -> [f64; 3] {
+        [0, 1, 2].map(|plane| {
+            let (a, b) = (self.0[plane].concat(), other.0[plane].concat());
+            assert_eq!(a.len(), b.len());
+            let sum: u64 = a.iter().zip(&b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            sum as f64 / a.len() as f64
+        })
+    }
+}
+
+#[track_caller]
+fn assert_levels(actual: &[u8], expected: &[u8]) {
+    let is_close = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 6;
+    assert!(
+        actual.len() == expected.len() && actual.iter().zip(expected).all(is_close),
+        "{actual:?} instead of {expected:?}"
+    );
+}
+
+/// A recorder with 10 frames per second, whose time is 1000.
+fn recorder(functions: Functions, path: &Path, width: u32, height: u32) -> Recorder {
+    let recorder = Recorder::new(functions);
+    recorder.set(functions.set_frame_rate, 10);
+    recorder.set_size(width, height);
+    recorder.set_file(path);
+    recorder.set_time(1000);
+    recorder
+}
+
+fn remux(functions: Functions, input: &CStr, output: &CStr) -> c_int {
+    // SAFETY: There are no preconditions.
+    let muxer = unsafe { (functions.new_muxer)() };
+    // SAFETY: The muxer and the strings are valid.
+    let result = unsafe { (functions.remux)(muxer, input.as_ptr(), output.as_ptr()) };
+    // SAFETY: The muxer is not used again.
+    unsafe { (functions.free_muxer)(muxer) };
+    result
+}
+
+#[test]
+fn settings_have_defaults_and_limits() {
+    let functions = tested();
+    let recorder = Recorder::new(functions);
+    let frame_rate = || recorder.call(functions.get_frame_rate);
+    assert_eq!(frame_rate(), 24);
+    for (value, expected) in [(0, 1), (1, 1), (12, 12), (30, 30), (31, 30), (u32::MAX, 30)] {
+        recorder.set(functions.set_frame_rate, value);
+        assert_eq!(frame_rate(), expected);
+    }
+    assert_eq!(recorder.timeout(), 0);
+    recorder.flush();
+    assert_eq!(recorder.timeout(), 0);
+    recorder.uninit();
+}
+
+#[test]
+fn bitrate_depends_on_pixels_and_quality() {
+    let functions = tested();
+    let bitrate = |width, height, rate, quality| {
+        // SAFETY: There are no preconditions.
+        unsafe { (functions.calculate_bit_rate)(width, height, rate, quality) }
+    };
+    for (arguments, expected) in [
+        ((640, 480, 10, 5), 80),
+        ((1280, 720, 10, 5), 240),
+        ((1366, 768, 24, 5), 655),
+        ((1920, 1080, 24, 5), 1296),
+        ((1920, 1080, 30, 10), 2048),
+        ((320, 200, 1, 1), 32),
+        ((1280, 720, 0, 0), 32),
+        ((1024, 768, 100, 100), 1228),
+        ((0, 0, 24, 5), 32),
+        ((u32::MAX, u32::MAX, u32::MAX, u32::MAX), 2048),
+    ] {
+        let (width, height, rate, quality) = arguments;
+        assert_eq!(bitrate(width, height, rate, quality), expected, "{arguments:?}");
+    }
+}
+
+/// The frames are encoded when the next one arrives, or when the application asks for it.
+#[test]
+fn frames_last_until_the_next_one() {
+    let functions = tested();
+    let directory = TempDir::new("times");
+    let path = directory.join("a.webm");
+    let buffer = Buffer::new(functions);
+    for use_buffer in [false, true] {
+        let recorder = recorder(functions, &path, 64, 48);
+        if use_buffer {
+            recorder.set(functions.set_bip_buffer, buffer.ptr);
+        }
+        assert!(recorder.init());
+        assert!(recorder.init());
+        let update = |time, level| {
+            recorder.set_time(time);
+            recorder.update(&Bgra::grey(64, 48, level));
+        };
+        update(1000, 20);
+        update(1050, 60); // Waits for the next one.
+        update(1100, 100); // It has lasted for 100 ms, which is the shortest duration at this frame rate.
+        update(1150, 140); // Replaces the previous one, which was too short.
+        recorder.set_time(1170);
+        recorder.flush();
+        recorder.flush();
+        update(1500, 180);
+        recorder.uninit();
+
+        let movie = if use_buffer {
+            Movie::parse(&buffer.read_all())
+        } else {
+            Movie::open(&path)
+        };
+        assert_eq!(movie.size, (64, 48));
+        assert_eq!(movie.times(), [1, 100, 200, 270]);
+        assert_eq!(movie.key_times(), [1]);
+        assert_levels(&movie.levels(10, 10), &[20, 60, 140, 180]);
+        assert_eq!(movie.duration, (!use_buffer).then_some(270.0));
+        fs::remove_file(&path).map_or_else(|_| assert!(use_buffer), |()| assert!(!use_buffer));
+    }
+}
+
+#[test]
+fn timeout_follows_the_minimum_frame_rate() {
+    let functions = tested();
+    let directory = TempDir::new("timeout");
+    let recorder = recorder(functions, &directory.join("a.webm"), 32, 32);
+    let timeout_at = |time| {
+        recorder.set_time(time);
+        recorder.timeout()
+    };
+    assert_eq!(timeout_at(1000), 0);
+    recorder.update(&Bgra::grey(32, 32, 0));
+    // The lowest frame rate is 5 by default.
+    assert_eq!([1000, 1001, 1199, 1200, 9999].map(timeout_at), [200, 199, 1, 0, 0]);
+    assert_eq!(timeout_at(900), 300);
+    recorder.set(functions.set_minimum_frame_rate, 0);
+    assert_eq!(timeout_at(1000), 1000);
+    recorder.set(functions.set_minimum_frame_rate, 99);
+    assert_eq!(timeout_at(1000), 33);
+    recorder.set_time(1100);
+    recorder.flush();
+    assert_eq!(timeout_at(1100), 33);
+    recorder.uninit();
+    assert_eq!(timeout_at(1100), 0);
+}
+
+/// The last frame is not lost, even if its duration is unknown.
+#[test]
+fn clock_can_stop_or_go_backward() {
+    let functions = tested();
+    let directory = TempDir::new("clock");
+    for (second, last) in [(1000, 1000), (400, 700), (1000, 1450)] {
+        let path = directory.join("a.webm");
+        let recorder = recorder(functions, &path, 32, 32);
+        recorder.update(&Bgra::grey(32, 32, 50));
+        recorder.set_time(second);
+        recorder.update(&Bgra::grey(32, 32, 150));
+        recorder.flush();
+        recorder.set_time(last);
+        drop(recorder);
+        let movie = Movie::open(&path);
+        assert_eq!(movie.times(), [1, 100], "{second} {last}");
+        assert_levels(&movie.levels(10, 10), &[50, 150]);
+    }
+}
+
+/// The encoder cannot use a time so far from the start, but the frames must not be lost.
+#[test]
+fn clock_can_jump_very_far() {
+    const JUMP: u64 = 10_000_000_000_000;
+    let functions = tested();
+    let directory = TempDir::new("jump");
+    let path = directory.join("a.webm");
+    for jump in [JUMP, u64::MAX - 10_000] {
+        let recorder = recorder(functions, &path, 32, 32);
+        for (time, level) in [
+            (1000, 20),
+            (1100, 60),
+            (jump, 100),
+            (jump + 200, 140),
+            (jump + 400, 180),
+        ] {
+            recorder.set_time(time);
+            recorder.update(&Bgra::grey(32, 32, level));
+        }
+        recorder.set_time(jump + 500);
+        drop(recorder);
+        let movie = Movie::open(&path);
+        assert_levels(&movie.levels(10, 10), &[20, 60, 100, 140, 180]);
+        assert_eq!(movie.times(), [1, 100, 101, 301, 501]);
+
+        // The jump can also be at the end.
+        let recorder = self::recorder(functions, &path, 32, 32);
+        recorder.update(&Bgra::grey(32, 32, 20));
+        recorder.update(&Bgra::grey(32, 32, 60));
+        recorder.set_time(jump);
+        drop(recorder);
+        assert_levels(&Movie::open(&path).levels(10, 10), &[20, 60]);
+    }
+}
+
+#[test]
+fn key_frames_are_regular() {
+    let functions = tested();
+    let directory = TempDir::new("key-frames");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 32, 32);
+    recorder.set(functions.set_frame_rate, 2);
+    for i in 0..=65u8 {
+        recorder.set_time(1000 + u64::from(i) * 500);
+        recorder.update(&Bgra::grey(32, 32, 100 + i % 2));
+    }
+    drop(recorder);
+    let movie = Movie::open(&path);
+    assert_eq!(movie.frames.len(), 66);
+    assert_eq!(movie.key_times(), [1, 15_500, 30_500]);
+}
+
+#[test]
+fn frame_size_can_change_during_a_recording() {
+    let functions = tested();
+    let directory = TempDir::new("size");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 65, 47);
+    recorder.update(&Bgra::grey(65, 47, 40));
+
+    recorder.set_time(1100);
+    recorder.set_size(32, 16);
+    recorder.update(&Bgra::grey(32, 16, 200)); // Only the top left corner.
+
+    // A larger one cannot be recorded, but is a reason to encode the previous one. The first C recorder overflowed.
+    if env::var_os("XMF_LIBRARY").map_or(true, |path| Some(path) != env::var_os("XMF_REFERENCE_LIBRARY")) {
+        recorder.set_time(1200);
+        recorder.set_size(66, 47);
+        recorder.update(&Bgra::grey(66, 47, 120));
+    }
+    recorder.set_time(1300);
+    recorder.flush();
+    recorder.uninit();
+    let movie = Movie::open(&path);
+    assert_eq!(movie.size, (65, 47));
+    assert_eq!(movie.times(), [1, 100]);
+    assert_levels(&movie.levels(8, 8), &[40, 200]);
+    assert_levels(&movie.levels(60, 40), &[40, 40]);
+
+    // The next recording has the last size, and replaces the file.
+    recorder.set_size(20, 10);
+    recorder.update(&Bgra::grey(20, 10, 90));
+    drop(recorder);
+    let movie = Movie::open(&path);
+    assert_eq!((movie.size, movie.times()), ((20, 10), vec![1]));
+}
+
+#[test]
+fn frames_that_cannot_be_read_are_not_recorded() {
+    let functions = tested();
+    let directory = TempDir::new("invalid");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 32, 32);
+    let frame = Bgra::grey(32, 32, 70);
+    recorder.update_raw(ptr::null(), 128); // Starts the recording.
+    assert!(path.exists());
+    recorder.update_raw(frame.data.as_ptr(), 127);
+    assert_eq!(recorder.timeout(), 200);
+    recorder.update(&frame);
+    recorder.set_time(1010);
+    recorder.update(&Bgra::grey(32, 32, 170));
+    recorder.set_time(1020);
+    recorder.update_raw(ptr::null(), 128); // Does the same as a timeout.
+    recorder.set_time(1500);
+    drop(recorder);
+    let movie = Movie::open(&path);
+    assert_eq!(movie.times(), [1, 100]);
+    assert_levels(&movie.levels(10, 10), &[70, 170]);
+}
+
+#[test]
+fn rows_can_be_apart() {
+    let functions = tested();
+    let directory = TempDir::new("step");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 16, 16);
+    // Rows of 20 pixels, of which 16 belong to the frame.
+    let mut wide = Bgra::grey(20, 16, 255);
+    for row in wide.data.chunks_exact_mut(80) {
+        row[..64].fill(60);
+    }
+    recorder.update_raw(wide.data.as_ptr(), 80);
+    drop(recorder);
+    let picture = Movie::open(&path).decode().remove(0);
+    assert_levels(&picture.0[0].concat(), &[60; 256]);
+}
+
+#[test]
+fn colors_are_kept() {
+    let functions = tested();
+    let directory = TempDir::new("colors");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 64, 32);
+    // The left half is blue, and the right half red.
+    let mut frame = Bgra::plain(64, 32, [200, 80, 20]);
+    for row in frame.data.chunks_exact_mut(256) {
+        row[128..].copy_from_slice(&[20, 80, 200, 255].repeat(32));
+    }
+    recorder.update(&frame);
+    drop(recorder);
+    let picture = Movie::open(&path).decode().remove(0);
+    // Full range BT.709.
+    assert_levels(&picture.color(8, 16), &[76, 195, 93]);
+    assert_levels(&picture.color(56, 16), &[101, 84, 191]);
+}
+
+#[test]
+fn quality_changes_the_size() {
+    let functions = tested();
+    let directory = TempDir::new("quality");
+    let path = directory.join("a.webm");
+    let [low, high] = [1, 10].map(|quality| {
+        let recorder = recorder(functions, &path, 640, 360);
+        recorder.set(functions.set_frame_rate, 30);
+        recorder.set(functions.set_video_quality, quality);
+        for i in 0..15 {
+            recorder.set_time(1000 + u64::from(i) * 40);
+            recorder.update(&Bgra::desktop(640, 360, i));
+        }
+        drop(recorder);
+        fs::metadata(&path).unwrap().len()
+    });
+    assert!(high > low + low / 2, "{high} bytes instead of {low}");
+}
+
+#[test]
+fn files_without_frames_are_deleted() {
+    let functions = tested();
+    let directory = TempDir::new("empty");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 32, 32);
+    assert!(recorder.init());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    recorder.uninit();
+    assert!(!path.exists());
+
+    // The previous recording stays if another one cannot start.
+    fs::write(&path, b"previous").unwrap();
+    for (width, height) in [(0, 32), (32, 0), (16_384, 16), (16, 16_384), (u32::MAX, u32::MAX)] {
+        recorder.set_size(width, height);
+        assert!(!recorder.init(), "{width}x{height}");
+        assert_eq!(fs::read(&path).unwrap(), b"previous", "{width}x{height}");
+    }
+
+    recorder.set_size(32, 32);
+    recorder.set_file(Path::new(""));
+    assert!(!recorder.init());
+    recorder.set_file(&directory.join("missing/a.webm"));
+    assert!(!recorder.init());
+    recorder.update(&Bgra::grey(32, 32, 0));
+    assert_eq!(recorder.timeout(), 0);
+    assert!(!Recorder::new(functions).init());
+
+    recorder.set_file(&path);
+    assert!(recorder.init());
+}
+
+/// Other programs can follow a recording, but not change it.
+#[cfg(windows)]
+#[test]
+fn files_can_be_read_during_the_recording() {
+    let functions = tested();
+    let directory = TempDir::new("share");
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 320, 200);
+    for i in 0..20 {
+        recorder.set_time(1000 + u64::from(i) * 100);
+        recorder.update(&Bgra::desktop(320, 200, i));
+    }
+    assert!(!fs::read(&path).unwrap().is_empty());
+    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+    assert!(fs::remove_file(&path).is_err());
+    drop(recorder);
+    assert_eq!(Movie::open(&path).frames.len(), 20);
+}
+
+#[test]
+fn buffer_can_be_released_before_the_recorder() {
+    let functions = tested();
+    let directory = TempDir::new("buffer");
+    let recorder = recorder(functions, &directory.join("a.webm"), 32, 32);
+    let buffer = Buffer::new(functions);
+    recorder.set(functions.set_bip_buffer, buffer.ptr);
+    recorder.update(&Bgra::grey(32, 32, 0));
+    assert_eq!(Movie::parse(&buffer.read_all()).times(), [1]);
+    drop(buffer);
+    recorder.set_time(1100);
+    recorder.update(&Bgra::grey(32, 32, 9));
+    recorder.uninit();
+    assert!(!directory.join("a.webm").exists());
+
+    // Without a buffer, the file is used again.
+    recorder.set(functions.set_bip_buffer, ptr::null_mut());
+    recorder.update(&Bgra::grey(32, 32, 0));
+    drop(recorder);
+    assert_eq!(Movie::open(&directory.join("a.webm")).times(), [1]);
+}
+
+#[test]
+fn recordings_can_be_remuxed() {
+    let functions = tested();
+    let directory = TempDir::new("remux");
+    let [path, live, copy] = ["\u{e9}.webm", "live.webm", "copy.webm"].map(|name| directory.join(name));
+    let buffer = Buffer::new(functions);
+    let recorder = recorder(functions, &path, 32, 32);
+    for use_buffer in [false, true] {
+        if use_buffer {
+            recorder.set(functions.set_bip_buffer, buffer.ptr);
+        }
+        for i in 0..5 {
+            recorder.set_time(1000 + i * 100);
+            recorder.update(&Bgra::desktop(32, 32, 1));
+        }
+        recorder.uninit();
+    }
+    fs::write(&live, buffer.read_all()).unwrap();
+    for input in [&path, &live] {
+        assert_eq!(remux(functions, &c_path(input), &c_path(&copy)), 0);
+        let movie = Movie::open(&copy);
+        assert_eq!(movie.frames, Movie::open(input).frames);
+        assert_eq!(movie.duration, Some(500.0));
+    }
+
+    assert_eq!(
+        remux(functions, &c_path(&directory.join("missing")), &c_path(&copy)),
+        -1001
+    );
+    fs::write(&path, b"not a recording").unwrap();
+    assert_eq!(remux(functions, &c_path(&path), &c_path(&copy)), -1002);
+}
+
+#[test]
+fn time_comes_from_the_system_by_default() {
+    let functions = tested();
+    let directory = TempDir::new("system-clock");
+    let path = directory.join("a.webm");
+    let recorder = Recorder::new(functions);
+    recorder.set_size(32, 32);
+    recorder.set_file(&path);
+    let start = recorder.time();
+    assert!(start > 0);
+    #[cfg(windows)]
+    {
+        // SAFETY: There are no preconditions.
+        let expected = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        assert!(expected.abs_diff(start) < 1000);
+    }
+
+    recorder.update(&Bgra::grey(32, 32, 10));
+    recorder.set_time(5); // Too late: the recording has started.
+    thread::sleep(Duration::from_millis(100));
+    let duration = recorder.time() - start;
+    assert!((60..5000).contains(&duration), "{duration}");
+    assert!(recorder.timeout() <= 140, "{}", recorder.timeout());
+    recorder.update(&Bgra::grey(32, 32, 90));
+    recorder.uninit();
+    assert_eq!(Movie::open(&path).times(), [1, 41]);
+
+    recorder.set_time(5);
+    assert_eq!(recorder.time(), 5);
+    recorder.update(&Bgra::grey(32, 32, 10));
+    recorder.set_time(6);
+    assert_eq!(recorder.time(), 6);
+}
+
+#[test]
+fn null_pointers_are_ignored() {
+    // The C functions crashed.
+    let functions = Functions::LINKED;
+    let recorder = Recorder {
+        functions,
+        ptr: ptr::null_mut(),
+    };
+    assert!(!recorder.init());
+    recorder.uninit();
+    recorder.flush();
+    recorder.set_time(1);
+    recorder.set_size(1, 1);
+    recorder.update(&Bgra::grey(1, 1, 0));
+    recorder.set(functions.set_bip_buffer, ptr::null_mut());
+    recorder.set(functions.set_file_name, ptr::null());
+    recorder.set(functions.set_video_quality, 1);
+    assert_eq!((recorder.time(), recorder.timeout()), (0, 0));
+    assert_eq!(recorder.call(functions.get_frame_rate), 0);
+
+    let directory = TempDir::new("null");
+    let recorder = self::recorder(functions, &directory.join("a.webm"), 16, 16);
+    recorder.set(functions.set_file_name, ptr::null());
+    assert!(recorder.init());
+}
+
+#[cfg(windows)]
+#[test]
+fn file_names_can_be_in_the_ansi_code_page() {
+    // SAFETY: There are no preconditions.
+    if unsafe { windows_sys::Win32::Globalization::GetACP() } != 1252 {
+        return;
+    }
+    let functions = tested();
+    let directory = TempDir::new("ansi");
+    let Some(folder) = directory.0.to_str().filter(|folder| folder.is_ascii()) else {
+        return;
+    };
+    let recorder = recorder(functions, Path::new(""), 16, 16);
+    let name = |end: &[u8]| CString::new([folder.as_bytes(), b"/caf\xE9", end].concat()).unwrap();
+    recorder.set(functions.set_file_name, name(b".webm").as_ptr());
+    recorder.update(&Bgra::grey(16, 16, 0));
+    drop(recorder);
+    assert_eq!(Movie::open(&directory.join("caf\u{e9}.webm")).times(), [1]);
+
+    assert_eq!(remux(functions, &name(b".webm"), &name(b"-copy.webm")), 0);
+    assert_eq!(Movie::open(&directory.join("caf\u{e9}-copy.webm")).times(), [1]);
+}
+
+/// Small generator of numbers, to make scenarios.
+struct Random(u32);
+
+impl Random {
+    fn pick(&mut self, range: RangeInclusive<u32>) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        range.start() + self.0 % (range.end() - range.start() + 1)
+    }
+}
+
+/// Records random frames at random times. Returns what the application sees, and the recording.
+fn play_scenario(functions: Functions, seed: u32, directory: &TempDir) -> (Vec<u64>, Movie) {
+    let mut random = Random(seed);
+    let (width, height) = (random.pick(1..=300), random.pick(1..=200));
+    let path = directory.join("a.webm");
+    // The C recorder does not keep the buffer: it must be released last.
+    let buffer = Buffer::new(functions);
+    let recorder = recorder(functions, &path, width, height);
+    recorder.set(functions.set_frame_rate, random.pick(1..=30));
+    recorder.set(functions.set_minimum_frame_rate, random.pick(1..=30));
+    recorder.set(functions.set_video_quality, random.pick(1..=10));
+    let use_buffer = random.pick(0..=1) == 1;
+    if use_buffer {
+        recorder.set(functions.set_bip_buffer, buffer.ptr);
+    }
+
+    let mut time = u64::from(random.pick(0..=2_000_000_000));
+    let mut results = Vec::new();
+    for step in 0..random.pick(1..=80) {
+        time = match random.pick(0..=30) {
+            0 => time + u64::from(random.pick(1000..=60_000)),
+            1 => time.saturating_sub(u64::from(random.pick(0..=2000))),
+            2 => time,
+            _ => time + u64::from(random.pick(1..=120)),
+        };
+        recorder.set_time(time);
+        results.push(recorder.timeout().into());
+        match random.pick(0..=9) {
+            0..=6 => recorder.update(&Bgra::desktop(width, height, step)),
+            7 | 8 => recorder.flush(),
+            _ => recorder.update_raw(ptr::null(), 0),
+        }
+        results.extend([recorder.timeout().into(), recorder.time()]);
+    }
+    recorder.update(&Bgra::desktop(width, height, 99));
+    recorder.uninit();
+    results.push(recorder.timeout().into());
+    drop(recorder);
+
+    let movie = if use_buffer {
+        Movie::parse(&buffer.read_all())
+    } else {
+        Movie::open(&path)
+    };
+    (results, movie)
+}
+
+/// The packets differ, since the speed of the encoder depends on the time it takes.
+#[test]
+#[ignore = "needs XMF_REFERENCE_LIBRARY, the path of an XMF library with the C recorder"]
+fn recordings_are_like_those_of_the_reference() {
+    let (functions, reference) = (tested(), reference());
+    let directory = TempDir::new("reference");
+    for seed in 1..=150 {
+        let (actual_results, actual) = play_scenario(functions, seed, &directory);
+        let (expected_results, expected) = play_scenario(reference, seed, &directory);
+        assert_eq!(actual_results, expected_results, "seed {seed}");
+        assert_eq!(actual.size, expected.size, "seed {seed}");
+        assert_eq!(actual.duration, expected.duration, "seed {seed}");
+        assert_eq!(actual.times(), expected.times(), "seed {seed}");
+        assert_eq!(actual.key_times(), expected.key_times(), "seed {seed}");
+        for (actual, expected) in actual.decode().iter().zip(&expected.decode()) {
+            let differences = actual.differences(expected);
+            assert!(
+                differences.iter().all(|difference| *difference < 2.0),
+                "seed {seed}: {differences:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs XMF_REFERENCE_LIBRARY, the path of an XMF library with the C recorder"]
+fn bitrates_are_those_of_the_reference() {
+    let (functions, reference) = (tested(), reference());
+    let mut random = Random(1);
+    for _ in 0..100_000 {
+        let max_size = [100, 5000, u32::MAX - 1][random.pick(0..=2) as usize];
+        let size = (random.pick(0..=max_size), random.pick(0..=max_size));
+        let (rate, quality) = (random.pick(0..=40), random.pick(0..=15));
+        // SAFETY: There are no preconditions.
+        let actual = unsafe { (functions.calculate_bit_rate)(size.0, size.1, rate, quality) };
+        // SAFETY: There are no preconditions.
+        let expected = unsafe { (reference.calculate_bit_rate)(size.0, size.1, rate, quality) };
+        assert_eq!(actual, expected, "{size:?} {rate} {quality}");
+    }
+}

@@ -76,18 +76,7 @@ pub extern "C" fn XmfBipBuffer_New(size: usize) -> *mut XmfBipBuffer {
     })
 }
 
-/// Returns another handle to the same content, which must be released too. Not exported.
-///
-/// # Safety
-///
-/// `ctx` must be null or a valid buffer.
-#[no_mangle]
-pub unsafe extern "C" fn XmfBipBuffer_Share(ctx: *const XmfBipBuffer) -> *mut XmfBipBuffer {
-    // SAFETY: Same contract.
-    unsafe { with(ctx, ptr::null_mut(), |ctx| XmfBipBuffer::into_raw(ctx.buffer.clone())) }
-}
-
-/// Releases a buffer. The content is released with its last handle.
+/// Releases a buffer. The content stays as long as a recorder uses it.
 ///
 /// # Safety
 ///

@@ -32,9 +32,6 @@ XMF_EXPORT bool XmfBipBuffer_GetSignaledState(XmfBipBuffer* ctx);
 XMF_EXPORT XmfBipBuffer* XmfBipBuffer_New(size_t size);
 XMF_EXPORT void XmfBipBuffer_Free(XmfBipBuffer* ctx);
 
-/* Internal: returns another handle to the same content, to free separately. */
-XmfBipBuffer* XmfBipBuffer_Share(const XmfBipBuffer* ctx);
-
 #ifdef __cplusplus
 }
 #endif

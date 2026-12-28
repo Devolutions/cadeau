@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "C interface of the pure Rust parts of XMF, linked into the native library"
 publish = false # Only built by CMake, as part of the native library.
 edition.workspace = true
-license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm, and `xmf-vp8` from libvpx.
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -20,7 +20,14 @@ workspace = true
 xmf-color = { path = "../xmf-color" }
 xmf-image = { path = "../xmf-image" }
 xmf-stream = { path = "../xmf-stream" }
+xmf-vp8 = { path = "../xmf-vp8" }
 xmf-webm = { path = "../xmf-webm" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_SystemInformation"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["time"] } # Reads the clock of the recorder, without `unsafe` here.
+
+[dev-dependencies]
+libloading = "0.8" # Loads the reference native library in `tests/recorder.rs`.

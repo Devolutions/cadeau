@@ -3,8 +3,9 @@
 //! CMake builds this crate as a static library and links it into `xmf`, where it replaces the C and C++ code that had
 //! the same functions. The declarations are in the headers of `libxmf` and in `include/xpp/color.h`.
 //!
-//! The functions exported by the native library are listed in `libxmf/exports-rust.txt`. The others are only for the C
-//! code that is left in `libxmf`.
+//! The functions exported by the native library are listed in `libxmf/exports-rust.txt`.
+//!
+//! See `PORTING.md` for what differs from the C code.
 //!
 //! # Safety
 //!
@@ -15,13 +16,21 @@ mod buffer;
 mod color;
 mod image;
 mod path;
+mod recorder;
+mod recording;
+mod time_source;
 mod webm;
+mod writer;
+
+#[cfg(test)]
+use libloading as _; // Used by the integration tests.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use buffer::*;
 pub use color::*;
 pub use image::*;
+pub use recorder::*;
 pub use webm::*;
 
 /// Runs the body of an exported function, and returns `error` if it panics.

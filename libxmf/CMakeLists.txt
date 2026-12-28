@@ -2,11 +2,6 @@ set(MODULE_NAME "xmf")
 set(MODULE_PREFIX "XMF")
 
 set(${MODULE_PREFIX}_SOURCES
-    XmfFile.c
-    XmfString.c
-    XmfTime.c
-    XmfWebM.c
-    XmfRecorder.c
     XmfVpxDecoder.c
     XmfVpxEncoder.c
     XmfVpxImage.c
@@ -15,15 +10,9 @@ set(${MODULE_PREFIX}_SOURCES
     )
 
 set(${MODULE_PREFIX}_HEADERS
-    XmfMath.h
-    XmfString.h
-    XmfFile.h
-    XmfTime.h
     XmfImage.h
     XmfBmp.h
     XmfPng.h
-    XmfWebM.h
-    XmfWebMWriter.h
     XmfBipBuffer.h
     XmfRecorder.h
     XmfMuxer.h
@@ -57,14 +46,14 @@ add_library(${MODULE_NAME} SHARED
         ${${MODULE_PREFIX}_HEADERS}
         ${${MODULE_PREFIX}_RESOURCES})
 
-# Images, buffer, color conversion and WebM files are implemented in Rust.
+# Images, buffer, color conversion, WebM files and the recorder are implemented in Rust.
 add_rust_static_library(xmf-ffi CRATE xmf-ffi)
 
 target_link_libraries(${MODULE_NAME} PRIVATE xmf-ffi ${CONAN_TARGETS})
 
 export_static_functions(${MODULE_NAME}
     FILE "${CMAKE_CURRENT_SOURCE_DIR}/exports-rust.txt"
-    PATTERNS "XmfRecorder_*" "XmfVpx*")
+    PATTERNS "XmfVpx*")
 
 if(XMF_COPY_PATH)
     add_custom_command(

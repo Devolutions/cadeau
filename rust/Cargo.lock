@@ -552,10 +552,13 @@ dependencies = [
 name = "xmf-ffi"
 version = "0.0.0"
 dependencies = [
+ "libloading",
+ "rustix",
  "windows-sys",
  "xmf-color",
  "xmf-image",
  "xmf-stream",
+ "xmf-vp8",
  "xmf-webm",
 ]
 

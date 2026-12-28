@@ -202,7 +202,7 @@ unsafe fn convert_interleaved(src: Plane<'_>, dst: [*mut u8; 3], strides: [u32; 
 /// # Safety
 ///
 /// `data` must be null or readable for `rows` rows of `row` bytes that are `stride` bytes apart, and between the rows.
-unsafe fn plane<'a>(data: *const u8, stride: u32, row: usize, rows: usize) -> Option<Plane<'a>> {
+pub(crate) unsafe fn plane<'a>(data: *const u8, stride: u32, row: usize, rows: usize) -> Option<Plane<'a>> {
     let stride = usize::try_from(stride).ok()?;
     let len = plane_len(stride, row, rows)?;
     if data.is_null() {

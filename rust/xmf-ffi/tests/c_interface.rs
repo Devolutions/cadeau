@@ -98,14 +98,13 @@ fn exports_are_listed() {
         include_str!("../src/buffer.rs"),
         include_str!("../src/color.rs"),
         include_str!("../src/image.rs"),
+        include_str!("../src/recorder.rs"),
         include_str!("../src/webm.rs"),
     ];
-    let is_internal = |name: &str| name == "XmfBipBuffer_Share" || name.starts_with("XmfWebMWriter_");
     let defined: BTreeSet<&str> = sources
         .iter()
         .flat_map(|source| source.split("extern \"C\" fn ").skip(1))
         .filter_map(|text| text.split('(').next())
-        .filter(|name| !is_internal(name))
         .collect();
     assert_eq!(listed, defined);
 }
@@ -154,16 +153,12 @@ fn null_pointers_are_errors() {
         ));
 
         XmfBipBuffer_Free(null);
-        assert!(XmfBipBuffer_Share(null).is_null());
         assert_eq!(XmfBipBuffer_Read(null, ptr::null_mut(), 1), -1);
         assert_eq!(XmfBipBuffer_Write(null, ptr::null(), 1), -1);
         assert_eq!(XmfBipBuffer_UsedSize(null), 0);
         assert!(XmfBipBuffer_WriteReserve(null, 1).is_null());
 
         assert_eq!(XmfWebMMuxer_Remux(XmfWebMMuxer_New(), ptr::null(), path), -1001);
-        assert!(XmfWebMWriter_New(16, 16, ptr::null(), ptr::null()).is_null());
-        assert!(!XmfWebMWriter_WriteFrame(ptr::null_mut(), [0].as_ptr(), 1, 0, true));
-        assert!(!XmfWebMWriter_Close(ptr::null_mut(), true));
 
         assert_eq!(
             Xpp_RGBToYCbCr420_8u_P3AC4R(ptr::null(), 4, ptr::null(), ptr::null(), 1, 1),
@@ -208,10 +203,10 @@ fn buffer_blocks_are_reserved_and_committed() {
 }
 
 #[test]
-fn buffer_is_shared_between_threads_and_handles() {
+fn buffer_is_shared_between_threads() {
     const LEN: usize = 1 << 20;
     let writer = XmfBipBuffer_New(4096);
-    let reader = unsafe { XmfBipBuffer_Share(writer) } as usize;
+    let reader = writer as usize;
     let sent: Vec<u8> = (0..=250).cycle().take(LEN).collect();
 
     let thread = thread::spawn(move || {
@@ -222,7 +217,6 @@ fn buffer_is_shared_between_threads_and_handles() {
             let read = unsafe { XmfBipBuffer_Read(reader, block.as_mut_ptr(), block.len()) };
             received.extend_from_slice(&block[..usize::try_from(read).unwrap()]);
         }
-        unsafe { XmfBipBuffer_Free(reader) };
         received
     });
     let mut left = &sent[..];
@@ -231,9 +225,8 @@ fn buffer_is_shared_between_threads_and_handles() {
         // It is -1 while the buffer is full.
         left = &left[usize::try_from(written).unwrap_or(0)..];
     }
-    // The other handle keeps the content.
-    unsafe { XmfBipBuffer_Free(writer) };
     assert!(thread.join().unwrap() == sent);
+    unsafe { XmfBipBuffer_Free(writer) };
 }
 
 #[test]
@@ -260,63 +253,6 @@ fn colors_are_converted_both_ways() {
             .all(|pixel| pixel[1].abs_diff(200) <= 4 && pixel[3] == 255),
         "{back:?}"
     );
-}
-
-fn write_recording(writer: *mut XmfWebMWriter) {
-    assert!(!writer.is_null());
-    for (i, is_keyframe) in [(1, true), (2, false), (3, false)] {
-        let data = [i; 50];
-        assert!(unsafe {
-            XmfWebMWriter_WriteFrame(writer, data.as_ptr(), data.len(), u64::from(i) * 1_000_000, is_keyframe)
-        });
-    }
-}
-
-fn remux(input: &CStr, output: &CStr) -> i32 {
-    unsafe { XmfWebMMuxer_Remux(XmfWebMMuxer_New(), input.as_ptr(), output.as_ptr()) }
-}
-
-#[test]
-fn recordings_are_written_to_files() {
-    let directory = TempDir::new("files");
-    let (path, text) = directory.file("é.webm");
-    let writer = unsafe { XmfWebMWriter_New(32, 16, text.as_ptr(), ptr::null()) };
-    write_recording(writer);
-    assert!(unsafe { XmfWebMWriter_Close(writer, false) });
-    assert!(fs::metadata(&path).unwrap().len() > 150);
-
-    let (copy, copy_text) = directory.file("copy.webm");
-    assert_eq!(remux(&text, &copy_text), 0);
-    assert!(copy.exists());
-    assert_eq!(remux(&directory.file("missing.webm").1, &copy_text), -1001);
-    fs::write(&path, b"not a recording").unwrap();
-    assert_eq!(remux(&text, &copy_text), -1002);
-
-    // An abandoned recording leaves no file.
-    let writer = unsafe { XmfWebMWriter_New(32, 16, text.as_ptr(), ptr::null()) };
-    assert!(path.exists());
-    assert!(unsafe { XmfWebMWriter_Close(writer, true) });
-    assert!(!path.exists());
-}
-
-#[test]
-fn recordings_are_written_to_a_buffer_released_by_its_owner() {
-    let directory = TempDir::new("buffer");
-    let buffer = XmfBipBuffer_New(4096);
-    let reader = unsafe { XmfBipBuffer_Share(buffer) };
-    let writer = unsafe { XmfWebMWriter_New(32, 16, ptr::null(), buffer) };
-    unsafe { XmfBipBuffer_Free(buffer) };
-    write_recording(writer);
-    assert!(unsafe { XmfWebMWriter_Close(writer, false) });
-
-    let mut content = vec![0; unsafe { XmfBipBuffer_UsedSize(reader) }];
-    let read = unsafe { XmfBipBuffer_Read(reader, content.as_mut_ptr(), content.len()) };
-    assert_eq!(usize::try_from(read).unwrap(), content.len());
-    unsafe { XmfBipBuffer_Free(reader) };
-
-    let (path, text) = directory.file("live.webm");
-    fs::write(path, content).unwrap();
-    assert_eq!(remux(&text, &directory.file("copy.webm").1), 0);
 }
 
 #[test]
@@ -351,35 +287,16 @@ fn step_is_optional_when_loading() {
 #[cfg(windows)]
 #[test]
 fn paths_can_be_in_the_ansi_code_page() {
-    let directory = TempDir::new("ansi");
-    let (_, utf8) = directory.file("caf\u{e9}.webm");
-    let writer = unsafe { XmfWebMWriter_New(32, 16, utf8.as_ptr(), ptr::null()) };
-    write_recording(writer);
-    assert!(unsafe { XmfWebMWriter_Close(writer, false) });
-
-    // Only the code pages of Western Europe have this encoding for the accent.
-    let to_1252 = |name: &str| {
-        let folder = directory.0.to_str().filter(|folder| folder.is_ascii())?;
-        let mut path = PathBuf::from(folder).join("caf").to_str()?.as_bytes().to_vec();
-        path.push(0xe9);
-        path.extend_from_slice(name.as_bytes());
-        CString::new(path).ok()
-    };
-    if let (Some(input), Some(output)) = (to_1252(".webm"), to_1252("-copy.webm")) {
-        if remux(&input, &output) == -1001 && !is_western() {
-            return;
-        }
-        assert!(directory.0.join("caf\u{e9}-copy.webm").exists());
-
-        let png = to_1252(".png").unwrap();
-        assert!(unsafe { XmfPng_SaveFile(png.as_ptr(), [255; 4].as_ptr(), 1, 1, 4) });
-        assert!(directory.0.join("caf\u{e9}.png").exists());
-        assert!(load(&png).is_some());
-    }
-}
-
-#[cfg(windows)]
-fn is_western() -> bool {
     use windows_sys::Win32::Globalization::GetACP;
-    unsafe { GetACP() == 1252 }
+
+    let directory = TempDir::new("ansi");
+    let folder = directory.0.to_str().filter(|folder| folder.is_ascii());
+    // Only the code pages of Western Europe have this encoding for the accent.
+    let (Some(folder), 1252) = (folder, unsafe { GetACP() }) else {
+        return;
+    };
+    let png = CString::new([folder.as_bytes(), b"/caf\xE9.png"].concat()).unwrap();
+    assert!(unsafe { XmfPng_SaveFile(png.as_ptr(), [255; 4].as_ptr(), 1, 1, 4) });
+    assert!(directory.0.join("caf\u{e9}.png").exists());
+    assert!(load(&png).is_some());
 }
