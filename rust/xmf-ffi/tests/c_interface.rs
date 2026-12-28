@@ -64,6 +64,32 @@ fn opaque_pixels(len: usize) -> Vec<u8> {
     bytes.map(|(i, byte)| if i % 4 == 3 { 255 } else { byte }).collect()
 }
 
+/// There must not be two mutable slices for the same bytes. Only Miri would see it, but the result has to be the same.
+#[test]
+fn planes_can_be_interleaved() {
+    const WIDTH: usize = 5;
+    const HEIGHT: usize = 4;
+    let bgra = opaque_pixels(WIDTH * 4 * HEIGHT);
+    let convert = |planes: [*mut u8; 3], steps: [u32; 3]| unsafe {
+        Xpp_RGBToYCbCr420_8u_P3AC4R(bgra.as_ptr(), 20, planes.as_ptr(), steps.as_ptr(), 5, 4)
+    };
+
+    let (mut y, mut u, mut v) = ([0; WIDTH * HEIGHT], [0; 6], [0; 6]);
+    assert_eq!(convert([y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr()], [5, 3, 3]), 0);
+
+    // The rows of U and V are side by side, with one byte left after each pair.
+    let (mut other_y, mut chroma) = ([0; WIDTH * HEIGHT], [9; 14]);
+    let u_start = chroma.as_mut_ptr();
+    let v_start = unsafe { u_start.add(3) };
+    assert_eq!(convert([other_y.as_mut_ptr(), u_start, v_start], [5, 7, 7]), 0);
+    assert_eq!(other_y, y);
+    let expected = [&u[..3], &v[..3], &[9], &u[3..], &v[3..], &[9]].concat();
+    assert_eq!(chroma.as_slice(), expected);
+
+    assert_eq!(convert([ptr::null_mut(), u_start, v_start], [5, 7, 7]), -1);
+    assert_eq!(convert([other_y.as_mut_ptr(), u_start, v_start], [4, 7, 7]), -1);
+}
+
 /// Forgetting a function in the list would remove it from the native library.
 #[test]
 fn exports_are_listed() {

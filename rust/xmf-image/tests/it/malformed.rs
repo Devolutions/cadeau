@@ -1,5 +1,7 @@
 //! Corrupt PNG files must be rejected or decoded, but never cause a panic or a large allocation.
 
+use std::time::{Duration, Instant};
+
 use xmf_image::{DecodeOptions, Image, ImageError, ImageFormat};
 
 use crate::generator::{read_chunks, write_png, zlib_stored, Chunk, Color, Random, Spec, COLORS_AND_DEPTHS};
@@ -135,6 +137,23 @@ fn huge_dimensions_are_rejected() {
             "{width}x{height}: {error:?}"
         );
     }
+}
+
+/// Clearing the memory of all these images, 1 GiB each, takes a minute.
+#[test]
+fn images_without_pixels_are_rejected_quickly() {
+    let start = Instant::now();
+    for interlaced in [0, 1] {
+        let file = write_png(&[
+            Chunk::new(b"IHDR", vec![0, 0, 0x40, 0, 0, 0, 0x40, 0, 1, 0, 0, 0, interlaced]),
+            Chunk::new(b"IDAT", zlib_stored(&[])),
+            Chunk::new(b"IEND", Vec::new()),
+        ]);
+        for _ in 0..40 {
+            decode(&file).expect_err("no pixels");
+        }
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
 }
 
 #[test]

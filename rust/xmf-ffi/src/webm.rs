@@ -198,7 +198,8 @@ pub unsafe extern "C" fn XmfWebMWriter_New(
 ///
 /// # Safety
 ///
-/// `writer` must be null or a valid writer, and `data` must be null or readable for `size` bytes.
+/// `writer` must be null or a valid writer that no other thread uses meanwhile, and `data` must be null or readable for
+/// `size` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn XmfWebMWriter_WriteFrame(
     writer: *mut XmfWebMWriter,
@@ -227,7 +228,7 @@ pub unsafe extern "C" fn XmfWebMWriter_WriteFrame(
 ///
 /// # Safety
 ///
-/// `writer` must be null or a valid writer, and must not be used again.
+/// `writer` must be null or a valid writer that no other thread uses meanwhile, and must not be used again.
 #[no_mangle]
 pub unsafe extern "C" fn XmfWebMWriter_Close(writer: *mut XmfWebMWriter, discard: bool) -> bool {
     guard(false, || {

@@ -53,7 +53,6 @@ pub(crate) fn decode(reader: impl BufRead + Seek, options: &DecodeOptions) -> Re
     let mut pass_row = Vec::new();
 
     if reader.info().interlaced {
-        data.resize(len, 0);
         pass_row = allocate(step_len)?;
         pass_row.resize(step_len, 0);
     }
@@ -69,6 +68,9 @@ pub(crate) fn decode(reader: impl BufRead + Seek, options: &DecodeOptions) -> Re
                 let pass_len = row.data().len() / layout.bytes_per_pixel() * BYTES_PER_PIXEL as usize;
                 let pass_row = &mut pass_row[..pass_len];
                 layout.write_bgra(row.data(), pass_row);
+                // Grows with the rows of the first pass, which are 8 rows apart, so that a file without pixels does not
+                // use the memory of a whole image.
+                data.resize(data.len().saturating_add(step_len.saturating_mul(8)).min(len), 0);
                 expand_interlaced_row(&mut data, step_len, pass_row, pass, 32);
             }
         }

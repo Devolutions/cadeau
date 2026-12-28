@@ -97,7 +97,7 @@ pub unsafe extern "C" fn XmfBmp_LoadFile(
 /// # Safety
 ///
 /// `filename` must be null or a null-terminated string. `data` must be null or readable for `height` rows of
-/// `width * 4` bytes that are `step` bytes apart.
+/// `width * 4` bytes that are `step` bytes apart, including the bytes between the rows.
 #[no_mangle]
 pub unsafe extern "C" fn XmfImage_SaveFile(
     filename: *const c_char,
@@ -264,8 +264,15 @@ unsafe fn save(
 fn flip(pixels: &[u8], step: u32, row_len: u32) -> Result<Vec<u8>, ImageError> {
     let step = usize::try_from(step).map_err(|_| ImageError::LimitExceeded)?;
     let row_len = usize::try_from(row_len).map_err(|_| ImageError::LimitExceeded)?;
-    let rows = pixels.chunks(step.max(1)).rev();
-    Ok(rows.filter_map(|row| row.get(..row_len)).flatten().copied().collect())
+    let rows = pixels.chunks(step.max(1));
+    let mut flipped = Vec::new();
+    flipped
+        .try_reserve_exact(rows.len().saturating_mul(row_len))
+        .map_err(|_| ImageError::OutOfMemory)?;
+    for row in rows.rev().filter_map(|row| row.get(..row_len)) {
+        flipped.extend_from_slice(row);
+    }
+    Ok(flipped)
 }
 
 /// Size of the header that stores the size of the allocation, since `XmfImage_FreeData` does not get it. It is also the

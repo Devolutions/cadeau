@@ -1,5 +1,5 @@
 use core::ffi::c_int;
-use core::slice;
+use core::{ptr, slice};
 
 use xmf_color::{bgra_to_yuv420, yuv420_to_bgra, Plane, PlaneMut, Size, Yuv420, Yuv420Mut};
 
@@ -13,8 +13,9 @@ const FAILURE: c_int = -1;
 /// # Safety
 ///
 /// `src` must be null or readable for the whole frame. `dst` must be null or point to three pointers, themselves null or
-/// writable for the whole planes, and `dst_step` must be null or point to their three strides. No plane may overlap
-/// another one.
+/// writable for the whole planes, and `dst_step` must be null or point to their three strides. A plane includes the
+/// bytes between its rows. The planes can be interleaved, such as the rows of U and V side by side, but no row may
+/// overlap another one, or the frame.
 #[no_mangle]
 pub unsafe extern "C" fn Xpp_RGBToYCbCr420_8u_P3AC4R(
     src: *const u8,
@@ -38,7 +39,11 @@ pub unsafe extern "C" fn Xpp_RGBToYCbCr420_8u_P3AC4R(
         let Some(src) = (unsafe { plane(src, src_step, bgra_row, size.height) }) else {
             return FAILURE;
         };
-        // SAFETY: Same contract.
+        if are_interleaved(dst, dst_step, [size, chroma, chroma]) {
+            // SAFETY: Same contract.
+            return status(unsafe { convert_interleaved(src, dst, dst_step, [size, chroma, chroma]) }.is_some());
+        }
+        // SAFETY: Same contract, and the planes do not share any byte.
         let y = unsafe { plane_mut(dst[0], dst_step[0], size) };
         // SAFETY: Same contract.
         let u = unsafe { plane_mut(dst[1], dst_step[1], chroma) };
@@ -58,7 +63,7 @@ pub unsafe extern "C" fn Xpp_RGBToYCbCr420_8u_P3AC4R(
 ///
 /// `src` must be null or point to three pointers, themselves null or readable for the whole planes, and `src_step` must
 /// be null or point to their three strides. `dst` must be null or writable for the whole frame, without overlapping the
-/// planes.
+/// planes. The frame and the planes include the bytes between their rows.
 #[no_mangle]
 pub unsafe extern "C" fn Xpp_YCbCr420ToRGB_8u_P3AC4R(
     src: *const *const u8,
@@ -137,9 +142,66 @@ fn plane_len(stride: usize, row: usize, rows: usize) -> Option<usize> {
     (row <= stride && isize::try_from(len).is_ok()).then_some(len)
 }
 
+/// Returns whether some planes have bytes in common, such as when the rows of one are between the rows of another. There
+/// cannot be a mutable slice for each of them then.
+fn are_interleaved(data: [*mut u8; 3], strides: [u32; 3], sizes: [Size; 3]) -> bool {
+    let range = |index: usize| {
+        let stride = usize::try_from(strides[index]).ok()?;
+        let len = plane_len(stride, sizes[index].width, sizes[index].height)?;
+        let start = data[index] as usize;
+        Some(start..start.saturating_add(len))
+    };
+    [(0, 1), (0, 2), (1, 2)].into_iter().any(|(a, b)| {
+        range(a)
+            .zip(range(b))
+            .is_some_and(|(a, b)| a.start < b.end && b.start < a.end)
+    })
+}
+
+/// Converts to separate planes, then copies their rows, for planes that [`are_interleaved`].
+///
 /// # Safety
 ///
-/// `data` must be null or readable for `rows` rows of `row` bytes that are `stride` bytes apart.
+/// Each pointer must be null or writable for the rows of its plane.
+unsafe fn convert_interleaved(src: Plane<'_>, dst: [*mut u8; 3], strides: [u32; 3], sizes: [Size; 3]) -> Option<()> {
+    let mut copies = [Vec::new(), Vec::new(), Vec::new()];
+    for index in 0..3 {
+        // Same checks as for separate planes.
+        plane_len(
+            usize::try_from(strides[index]).ok()?,
+            sizes[index].width,
+            sizes[index].height,
+        )?;
+        if dst[index].is_null() {
+            return None;
+        }
+        let len = sizes[index].width.checked_mul(sizes[index].height)?;
+        copies[index].try_reserve_exact(len).ok()?;
+        copies[index].resize(len, 0);
+    }
+
+    let [y, u, v] = &mut copies;
+    let [y, u, v] = [(y, sizes[0]), (u, sizes[1]), (v, sizes[2])].map(|(data, size)| PlaneMut {
+        data,
+        stride: size.width,
+    });
+    bgra_to_yuv420(src, &mut Yuv420Mut { y, u, v }, sizes[0]).ok()?;
+
+    for index in 0..3 {
+        let stride = usize::try_from(strides[index]).ok()?;
+        for (number, row) in copies[index].chunks_exact(sizes[index].width.max(1)).enumerate() {
+            // SAFETY: The row is in the plane, whose size was checked.
+            let target = unsafe { dst[index].add(number * stride) };
+            // SAFETY: The caller guarantees that the row is writable, and nothing else has access to the copy.
+            unsafe { ptr::copy_nonoverlapping(row.as_ptr(), target, row.len()) };
+        }
+    }
+    Some(())
+}
+
+/// # Safety
+///
+/// `data` must be null or readable for `rows` rows of `row` bytes that are `stride` bytes apart, and between the rows.
 unsafe fn plane<'a>(data: *const u8, stride: u32, row: usize, rows: usize) -> Option<Plane<'a>> {
     let stride = usize::try_from(stride).ok()?;
     let len = plane_len(stride, row, rows)?;
@@ -153,8 +215,8 @@ unsafe fn plane<'a>(data: *const u8, stride: u32, row: usize, rows: usize) -> Op
 
 /// # Safety
 ///
-/// `data` must be null or writable for the rows of `size`, in bytes, that are `stride` bytes apart. Nothing else may use
-/// them meanwhile.
+/// `data` must be null or writable for the rows of `size`, in bytes, that are `stride` bytes apart, and between the rows.
+/// Nothing else may use these bytes meanwhile.
 unsafe fn plane_mut<'a>(data: *mut u8, stride: u32, size: Size) -> Option<PlaneMut<'a>> {
     let stride = usize::try_from(stride).ok()?;
     let len = plane_len(stride, size.width, size.height)?;
