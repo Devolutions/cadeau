@@ -1,0 +1,16 @@
+[package]
+name = "xmf-webm"
+version = "0.0.0"
+description = "Pure Rust WebM muxing and remuxing for XMF"
+publish = false # Not released until it replaces the native implementation.
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
