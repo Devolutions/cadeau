@@ -14,3 +14,8 @@ keywords.workspace = true
 workspace = true
 
 [dependencies]
+# Uses `fdeflate`, and `flate2` with its default `miniz_oxide` backend: no C zlib.
+png = "0.18.1"
+
+[dev-dependencies]
+libloading = "0.8" # Loads the reference native library in `tests/it/reference.rs`.
