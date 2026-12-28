@@ -375,7 +375,7 @@ fn truncated_files_are_remuxed_like_the_reference() {
     let directory = TempDir::new("truncated_files");
     for recording in [video_recording(), video_recording().live()] {
         let input = recording.encode();
-        // The reference crashes when a file ends before its tracks.
+        // Only compare files that have the start of their tracks.
         let start = File::read(input.clone()).segment().children[2].offset;
         let differences: Vec<Difference> = (start..input.len())
             .filter_map(|len| compare(&reference, &directory, &format!("{len} bytes"), &input[..len]))

@@ -19,6 +19,7 @@ mod path;
 mod recorder;
 mod recording;
 mod time_source;
+mod vpx;
 mod webm;
 mod writer;
 
@@ -31,6 +32,7 @@ pub use buffer::*;
 pub use color::*;
 pub use image::*;
 pub use recorder::*;
+pub use vpx::*;
 pub use webm::*;
 
 /// Runs the body of an exported function, and returns `error` if it panics.

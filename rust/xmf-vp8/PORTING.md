@@ -46,8 +46,9 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 
 ### Differences
 
-- New buffers are zeroed. libvpx does not initialize them, and can show them after a key frame of another size that gives an error, or in the case of profile 3 above.
+- New buffers are zeroed, and can be shown after a key frame of another size that gives an error, or in the case of profile 3 above.
 - Frames of more than `DecoderConfig::max_frame_pixels` pixels are refused, and the decoder then waits for a key frame. libvpx has no such limit.
+- So are key frames with a new size of more than 35,651,584 pixels in a packet that is too short to be complete.
 
 ### Left out
 
@@ -83,6 +84,15 @@ A positive `cpu_used` is `Speed::Automatic`, and a negative one is `Speed::Fixed
 
 All the values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), and so are the `ConfigError`s, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
 
+`XmfVpxFrame_GetFlags` returns the sum of:
+
+| Flag | When |
+| --- | --- |
+| `0x1` and `0x10000` | `Packet::is_key_frame` |
+| `0x2` (`VPX_FRAME_IS_DROPPABLE`) | `Packet::updated_references` is empty |
+| `0x20000` | `updated_references.golden` |
+| `0x40000` | `updated_references.alt_ref` |
+
 ### Repeatability
 
 With `Speed::Fixed`, the packets are always those of libvpx. With `Speed::Automatic`, which all callers use, the speed depends on the measured time, so that two runs of libvpx differ too. `Encoder::with_clock` replaces the clock, and the packets are then those of libvpx with the same clock.
@@ -91,17 +101,17 @@ The real-time mode only uses the speeds from 4 to 16.
 
 ### Behavior kept from libvpx
 
-- The first frame sets the origin of the timestamps, even if it is then refused.
+- The first frame sets the origin of the timestamps, even if it is then refused, unless its duration is zero.
 - The timestamps are converted to units of 100 ns and back, which can change them a little.
 - A forced golden or alternate frame also updates the other references that no flag protects.
 - When a frame is dropped, what its flags say about the references applies to the next frame.
-- With a bitrate of 0, the encoder can be created. All frames are then dropped, and their size, time and flags are not checked.
+- With a bitrate of 0, the encoder can be created. All frames are then dropped, and only their duration is checked.
 - The arithmetic wraps where libvpx relies on it. The levels of the buffer are 32-bit numbers of bits, which overflow from about 9 Mbit/s with `Vbr` and 358 Mbit/s with `Cbr`. The sizes of the frames then no longer follow the bitrate.
 - When frames last more than one second, the estimated frame rate can be infinite. Conversions to integers then give the lowest integer, as on x86.
 
 ### Differences
 
-- libvpx crashes with a static threshold above about 16 millions. This crate does not. No function of XMF sets this threshold.
+- All values of the static threshold are accepted. No function of XMF sets this threshold.
 - Times that would overflow the conversions give `TimeOutOfRange`. libvpx computes with overflows, or accepts some of them. The limit is about 100 times lower than the overflow of libvpx, which only matters for timebases with a very large denominator that has few common factors with 10,000,000: about 9 seconds for 1/999999937. It is 292 years for 1/1000.
 - For frames of at most 16 rows, the choice of the filter level in libvpx reads rows that it did not initialize. They are zeros here.
 

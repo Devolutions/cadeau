@@ -21,7 +21,7 @@ field, and because the parser has to tolerate the same damage. The existing crat
 
 ## Deliberate differences
 
-- `XmfWebMMuxer_Remux` crashes when the file ends before its tracks. This is now a parse error.
+- A file that ends before its tracks is a parse error.
 - The output is not created when the input is invalid. libxmf created it first.
 - `remux_file` refuses to write over its input, whatever the paths: this is detected by locking the input on Windows, and
   by comparing the device and inode elsewhere. libxmf has the same lock on Windows, and erased the file elsewhere. As in

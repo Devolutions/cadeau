@@ -1,14 +1,6 @@
 set(MODULE_NAME "xmf")
 set(MODULE_PREFIX "XMF")
 
-set(${MODULE_PREFIX}_SOURCES
-    XmfVpxDecoder.c
-    XmfVpxEncoder.c
-    XmfVpxImage.c
-    XmfVpxPacket.c
-    XmfVpxFrame.c
-    )
-
 set(${MODULE_PREFIX}_HEADERS
     XmfImage.h
     XmfBmp.h
@@ -21,6 +13,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfVpxImage.h
     XmfVpxPacket.h
     XmfVpxFrame.h
+    XmfVpxTypes.h
     )
 
 set(${MODULE_PREFIX}_RESOURCES "")
@@ -42,18 +35,17 @@ if(WIN32)
 endif()
 
 add_library(${MODULE_NAME} SHARED
-        ${${MODULE_PREFIX}_SOURCES}
         ${${MODULE_PREFIX}_HEADERS}
         ${${MODULE_PREFIX}_RESOURCES})
 
-# Images, buffer, color conversion, WebM files and the recorder are implemented in Rust.
+# All the functions are implemented in Rust, so there is no source to tell the language of the linker.
+set_target_properties(${MODULE_NAME} PROPERTIES LINKER_LANGUAGE C)
 add_rust_static_library(xmf-ffi CRATE xmf-ffi)
 
 target_link_libraries(${MODULE_NAME} PRIVATE xmf-ffi ${CONAN_TARGETS})
 
 export_static_functions(${MODULE_NAME}
-    FILE "${CMAKE_CURRENT_SOURCE_DIR}/exports-rust.txt"
-    PATTERNS "XmfVpx*")
+    FILE "${CMAKE_CURRENT_SOURCE_DIR}/exports-rust.txt")
 
 if(XMF_COPY_PATH)
     add_custom_command(

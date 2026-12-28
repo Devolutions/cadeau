@@ -39,11 +39,10 @@ Nothing used these, and no header declared them outside of `libxmf`:
 
 ### Differences
 
-- Null recorders and file names are ignored. The C code crashed.
+- Null recorders and file names are ignored.
 - With a size that is not supported, `XmfRecorder_Init` fails without touching the file. The C code created it first, then
   deleted it, even if it was a previous recording.
 - When the clock jumps forward by more than 292 years, the last frame gets a duration of 1 ms, and the recording goes on.
-  In the C code, the timestamps overflowed, and all the next frames were 1 ms apart.
 - File names can have more than 511 bytes. The C code cut them.
 - Frame sizes above 65535 set during a recording are refused. The C code only kept their lowest 16 bits.
 - `XmfRecorder_GetTimeout` returns `UINT32_MAX` if the clock went backward by more than 49 days, instead of the lowest 32
@@ -60,3 +59,62 @@ the tests of the differences above fail. To compare the recordings with those of
 ```powershell
 $env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-ffi --test recorder -- --include-ignored
 ```
+
+## VP8 and VP9 functions
+
+How `src/vpx` replaces `XmfVpxDecoder.c`, `XmfVpxEncoder.c`, `XmfVpxFrame.c`, `XmfVpxImage.c` and `XmfVpxPacket.c`. The codecs
+themselves are in `xmf-vp8` and `xmf-vp9`, which have their own notes.
+
+### Mapping
+
+| C | Rust |
+| --- | --- |
+| `XmfVpxDecoder_*`, `XmfVpxEncoder_*`, `XmfVpxFrame_*`, `XmfVpxImage_*`, `XmfVpxPacket_*` | The module of the same name in `src/vpx`, with the same exported functions |
+| `vpx_codec_cx_pkt_t` | `XmfVpxFrame`, shared by the packets and frames that show it |
+| `vpx_image_t` | `XmfVpxImage`, with a copy of the size and format, and pointers to the samples of the decoder |
+| `xmf_vpx_calc_tile_columns_log2` | `tile_columns_log2` in `encoder.rs` |
+| `malloc` and `free` of the buffers of the caller | `memory.rs`, with the same functions |
+| The types and constants of the libvpx headers | `libxmf/XmfVpxTypes.h`, with the same names and values |
+
+The functions that no library exported are gone from the headers: `XmfVpxFrame_Create`, `XmfVpxImage_Create`, `_SetData` and
+`_GetData`, and `XmfVpxPacket_Create`, `_SetData` and `_GetData`.
+
+### Behavior kept
+
+- The decoder uses VP9 for any codec other than VP8. The encoder refuses the unknown ones.
+- The samples of an image belong to the decoder: they are valid until the next call to `XmfVpxDecoder_Decode`.
+- A null argument gives an error without changing the last error, except that a null decoder or encoder has its own.
+- A successful `XmfVpxEncoder_EncodeFrame` does not clear the last error. `XmfVpxEncoder_GetEncodedFrame` does, but keeps the
+  detail.
+- `XmfVpxEncoder_Flush` never gives a frame, because the encoders do not delay them. It removes the last one.
+- The number of threads is between 1 and 8, and chooses the number of tile columns of VP9.
+- The error of the last creation belongs to the whole process.
+- The copies of `XmfVpxFrame_GetBuffer` and `XmfVpxEncoder_GetEncodedFrame` are released with `XmfVpxEncoder_FreeEncodedFrame`.
+  The caller can only use its own `free` if it has the same C runtime as the library.
+
+### Differences
+
+- Packets and frames own their data.
+- The functions of `XmfVpxFrame` accept a null frame, and return 0.
+- The detail of the encoder error is 0 before the first error of the codec, and the spatial layers from 1 to 4 of VP8 frames are
+  empty.
+- The strides of the images can be different.
+- The decoder refuses pictures of more than 268,435,456 pixels (2^28, just above 16383x16383) with `VPX_CODEC_MEM_ERROR`, and
+  VP8 key frames of more than 35,651,584 pixels (8192x4352) in a packet too short to be complete with
+  `VPX_CODEC_CORRUPT_FRAME`, before it allocates the picture. The encoder accepts all the sizes of the codec, and allocates
+  its memory at the creation: about 10 bytes per pixel.
+- The decoder refuses the same damaged VP9 packets and shows the same images, but the `vpx_codec_err_t` is not always the same.
+- The differences of the codecs. The main one is that VP9 streams with several tile columns, and the images decoded with several
+  threads, are correct: the loop filter of the C library went through the rows in the wrong order.
+- If the code panics, the function returns an error with `VPX_CODEC_ERROR`.
+
+### Tests
+
+`tests/vpx` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. To compare them with the C functions of
+another library:
+
+```powershell
+$env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-ffi --test vpx -- --include-ignored
+```
+
+Its test of the tile columns fails with a library that has the C code, for the reason above.

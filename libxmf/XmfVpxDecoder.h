@@ -2,8 +2,8 @@
 #define XMF_VPXDECODER_H
 
 #include <stdint.h>
-#include "vpx/vpx_codec.h"
 #include "xmf/xmf.h"
+#include "XmfVpxTypes.h"
 #include "XmfVpxImage.h"
 
 typedef struct xmf_vpx_decoder XmfVpXDecoder;

@@ -26,7 +26,8 @@ pub struct DecoderConfig {
     /// Largest number of pixels of a frame. Larger frames give [`DecodeError::FrameTooLarge`].
     ///
     /// This limits the memory that a small malicious packet can make the decoder use: about 7 bytes per pixel. The
-    /// default is 35 651 584, enough for 8192x4352.
+    /// default is 35 651 584, enough for 8192x4352. Whatever the limit is, larger frames than this default are refused
+    /// without using memory if their packet is too short to be complete.
     pub max_frame_pixels: u64,
 }
 
@@ -94,7 +95,7 @@ impl Decoder {
                 return Err(DecodeError::Corrupt("empty frame"));
             }
             if has_new_size {
-                if let Err(error) = self.resize(width, height) {
+                if let Err(error) = self.resize(width, height, packet.len()) {
                     // Nothing can be decoded with the buffers of the previous size.
                     self.announced_size = (0, 0);
                     self.stream = None;
@@ -113,9 +114,14 @@ impl Decoder {
         self.stream.as_mut()?.next_frame()
     }
 
-    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if u64::from(width) * u64::from(height) > self.config.max_frame_pixels {
+    /// Allocates the buffers for a key frame with a new size, in a packet of `packet_len` bytes.
+    fn resize(&mut self, width: u32, height: u32, packet_len: usize) -> Result<()> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > self.config.max_frame_pixels {
             return Err(DecodeError::FrameTooLarge { width, height });
+        }
+        if pixels > DecoderConfig::DEFAULT_MAX_FRAME_PIXELS && packet_len < shortest_key_frame(width, height) {
+            return Err(DecodeError::Corrupt("incomplete large key frame"));
         }
         let buffers = Buffers::new(width, height).ok_or(DecodeError::OutOfMemory)?;
         match &mut self.stream {
@@ -124,6 +130,15 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+/// A number of bytes that no complete key frame of this size is below.
+///
+/// The probabilities of the modes are fixed in key frames. The most probable modes of a macroblock need 1.67 bits: 0.82
+/// for the luma, without the modes of its blocks, and 0.85 for the chroma. This counts 1.5 bits.
+fn shortest_key_frame(width: u32, height: u32) -> usize {
+    let mbs = width.div_ceil(16) as usize * height.div_ceil(16) as usize;
+    mbs * 3 / 16
 }
 
 impl fmt::Debug for Decoder {

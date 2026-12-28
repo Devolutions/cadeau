@@ -99,6 +99,8 @@ pub struct Packet<'a> {
     pub duration: u64,
     /// Whether the frame can be decoded without the previous ones.
     pub is_key_frame: bool,
+    /// The references that the frame updates.
+    pub updated_references: References,
 }
 
 /// Source of the time that [`Speed::Automatic`] measures.
@@ -187,8 +189,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the image does not have the size of the configuration, if the duration is zero, if the time
-    /// is out of range, or if the flags contradict each other, unless the bitrate is zero. The encoder stays usable.
+    /// Returns an error if the duration is zero and, unless the bitrate is zero, if the image does not have the size of
+    /// the configuration, if the time is out of range, or if the flags contradict each other. The encoder stays usable.
     pub fn encode(
         &mut self,
         image: &Image<'_>,
@@ -196,18 +198,18 @@ impl Encoder {
         duration: u64,
         flags: FrameFlags,
     ) -> Result<Option<Packet<'_>>, EncodeError> {
-        let config = &self.config;
-        if config.bitrate == 0 {
-            // libvpx does not even check the arguments.
-            return Ok(None);
-        }
-        if (image.width(), image.height()) != (config.width, config.height) {
-            return Err(EncodeError::WrongSize);
-        }
         if duration == 0 {
             return Err(EncodeError::ZeroDuration);
         }
+        let config = &self.config;
+        if config.bitrate == 0 {
+            // libvpx does not even check the other arguments.
+            return Ok(None);
+        }
         self.timing.set_first_timestamp(timestamp);
+        if (image.width(), image.height()) != (config.width, config.height) {
+            return Err(EncodeError::WrongSize);
+        }
         if (flags.update_golden && flags.kept_references.golden)
             || (flags.update_alt_ref && flags.kept_references.alt_ref)
         {
@@ -225,7 +227,7 @@ impl Encoder {
             flags,
             framerate: self.timing.framerate,
         };
-        let is_key_frame = self
+        let frame = self
             .frame_encoder
             .encode(config, request, &mut self.packet, |framerate| match config.speed {
                 Speed::Automatic(share) => automatic_speed.select(share, framerate),
@@ -237,13 +239,14 @@ impl Encoder {
                 .add_frame(u32::try_from(time.as_micros()).unwrap_or(i32::MAX as u32));
         }
 
-        Ok(is_key_frame.map(|is_key_frame| {
+        Ok(frame.map(|frame| {
             let (timestamp, duration) = self.timing.to_packet(ticks);
             Packet {
                 data: &self.packet,
                 timestamp,
                 duration,
-                is_key_frame,
+                is_key_frame: frame.is_key,
+                updated_references: frame.updated_references,
             }
         }))
     }

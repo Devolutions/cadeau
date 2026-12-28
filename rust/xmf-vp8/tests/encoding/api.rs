@@ -254,3 +254,54 @@ fn vectors_stay_in_range_in_long_frames() {
         }
     }
 }
+
+#[test]
+fn packets_tell_the_updated_references() {
+    let (config, pictures) = pictures();
+    let mut encoder = Encoder::new(config).expect("the settings are valid");
+    let image = pictures[0].as_image().expect("the planes are complete");
+    let mut encode = |timestamp: i64, flags: FrameFlags| {
+        let packet = encoder.encode(&image, timestamp, 1, flags).expect("the image is valid");
+        packet.map(|packet| packet.updated_references)
+    };
+    let references = |last, golden, alt_ref| References { last, golden, alt_ref };
+
+    // A key frame updates all of them, even if the caller wants to keep some.
+    let mut flags = FrameFlags::default();
+    flags.kept_references = references(true, true, true);
+    assert_eq!(encode(0, flags), Some(references(true, true, true)));
+    assert_eq!(encode(1, flags), Some(references(false, false, false)));
+
+    let mut flags = FrameFlags::default();
+    flags.kept_references.last = true;
+    flags.kept_references.alt_ref = true;
+    flags.update_golden = true;
+    assert_eq!(encode(2, flags), Some(references(false, true, false)));
+}
+
+/// Later timestamps are relative to the first one, and are refused if they are too far from it.
+#[test]
+fn refused_frames_set_the_origin_of_the_timestamps() {
+    let (config, pictures) = pictures();
+    let image = pictures[0].as_image().expect("the planes are complete");
+    let samples = [0];
+    let plane = ImagePlane {
+        data: &samples,
+        stride: 1,
+    };
+    let other = Image::new(1, 1, [plane; 3]).expect("the planes are complete");
+    let none = FrameFlags::default();
+    for (duration, error, is_origin) in [(1, EncodeError::WrongSize, true), (0, EncodeError::ZeroDuration, false)] {
+        let mut encoder = Encoder::new(config.clone()).expect("the settings are valid");
+        assert_eq!(encoder.encode(&other, 0, duration, none).map(drop), Err(error));
+        let result = encoder
+            .encode(&image, i64::MAX / 2, 1, none)
+            .map(|packet| packet.is_some());
+        let expected = if is_origin {
+            Err(EncodeError::TimeOutOfRange)
+        } else {
+            Ok(true)
+        };
+        assert_eq!(result, expected);
+    }
+}

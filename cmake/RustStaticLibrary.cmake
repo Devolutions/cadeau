@@ -75,6 +75,16 @@ function(add_rust_static_library NAME)
     set_target_properties(${NAME} PROPERTIES IMPORTED_LOCATION "${LIBRARY}")
     add_dependencies(${NAME} ${NAME}-cargo)
 
+    if(MSVC)
+        # C objects ask for the C runtime, but a library without C code has none, and Rust objects do not ask for it.
+        set(RUNTIME "msvcrt")
+        if(MSVC_RUNTIME STREQUAL "static")
+            set(RUNTIME "libcmt")
+        endif()
+        set_property(TARGET ${NAME} APPEND PROPERTY
+            INTERFACE_LINK_OPTIONS "/DEFAULTLIB:${RUNTIME}$<$<CONFIG:Debug>:d>")
+    endif()
+
     # System libraries of the Rust standard library, see `rustc --print native-static-libs`.
     if(WIN32)
         set(SYSTEM_LIBRARIES kernel32 ntdll userenv ws2_32 dbghelp advapi32)
@@ -91,33 +101,30 @@ function(add_rust_static_library NAME)
     set_property(TARGET ${NAME} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "${SYSTEM_LIBRARIES}")
 endfunction()
 
-# Exports the functions of a static library from a shared library, along with the ones that match the patterns.
+# Exports the functions of a static library from a shared library.
 #
-# export_static_functions(<target> FILE <list of functions> PATTERNS <pattern>...)
+# export_static_functions(<target> FILE <list of functions>)
 function(export_static_functions NAME)
-    cmake_parse_arguments(ARG "" "FILE" "PATTERNS" ${ARGN})
+    cmake_parse_arguments(ARG "" "FILE" "" ${ARGN})
 
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARG_FILE}")
     set_property(TARGET ${NAME} APPEND PROPERTY LINK_DEPENDS "${ARG_FILE}")
     file(STRINGS "${ARG_FILE}" FUNCTIONS)
 
     if(WIN32)
-        # The other functions are exported with __declspec(dllexport).
         string(REPLACE ";" "\n    " LINES "${FUNCTIONS}")
         set(DEFINITIONS "${CMAKE_CURRENT_BINARY_DIR}/${NAME}-exports.def")
         file(WRITE "${DEFINITIONS}" "EXPORTS\n    ${LINES}\n")
         target_sources(${NAME} PRIVATE "${DEFINITIONS}")
     elseif(APPLE)
-        set(LINES "${ARG_PATTERNS}" ${FUNCTIONS})
-        list(TRANSFORM LINES PREPEND "_")
+        list(TRANSFORM FUNCTIONS PREPEND "_" OUTPUT_VARIABLE LINES)
         string(REPLACE ";" "\n" LINES "${LINES}")
         set(DEFINITIONS "${CMAKE_CURRENT_BINARY_DIR}/${NAME}-exports.txt")
         file(WRITE "${DEFINITIONS}" "${LINES}\n")
         list(TRANSFORM FUNCTIONS PREPEND "-Wl,-u,_")
         target_link_options(${NAME} PRIVATE ${FUNCTIONS} "-Wl,-exported_symbols_list,${DEFINITIONS}")
     else()
-        set(LINES "${ARG_PATTERNS}" ${FUNCTIONS})
-        string(REPLACE ";" ";\n        " LINES "${LINES}")
+        string(REPLACE ";" ";\n        " LINES "${FUNCTIONS}")
         set(DEFINITIONS "${CMAKE_CURRENT_BINARY_DIR}/${NAME}-exports.map")
         file(WRITE "${DEFINITIONS}" "{\n    global:\n        ${LINES};\n    local:\n        *;\n};\n")
         list(TRANSFORM FUNCTIONS PREPEND "-Wl,-u,")

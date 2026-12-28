@@ -1,9 +1,8 @@
 #ifndef XMF_VPX_PACKET_H
 #define XMF_VPX_PACKET_H
 
-#include <vpx/vpx_codec.h>
 #include <xmf/xmf.h>
-#include <vpx/vpx_encoder.h>
+#include "XmfVpxTypes.h"
 #include "XmfVpxFrame.h"
 
 /// <div rustbindgen opaque></div>
@@ -36,10 +35,6 @@ extern "C"
      */
     XMF_EXPORT XmfVpxFrame *XmfVpxPacket_GetFrame(const XmfVpxPacket *packet);
     XMF_EXPORT bool XmfVpxPacket_IsEmpty(const XmfVpxPacket *packet);
-
-    XmfVpxPacket *XmfVpxPacket_Create(const vpx_codec_cx_pkt_t *data);
-    int XmfVpxPacket_SetData(XmfVpxPacket *packet, vpx_codec_cx_pkt_t *data);
-    const vpx_codec_cx_pkt_t *XmfVpxPacket_GetData(const XmfVpxPacket *packet);
 
 #ifdef __cplusplus
 }

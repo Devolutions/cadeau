@@ -1,9 +1,8 @@
 #ifndef XMF_VPX_FRAME_H
 #define XMF_VPX_FRAME_H
 
-#include <vpx/vpx_codec.h>
 #include <xmf/xmf.h>
-#include <vpx/vpx_encoder.h>
+#include "XmfVpxTypes.h"
 
 typedef struct xmf_vpx_frame XmfVpxFrame;
 
@@ -13,7 +12,6 @@ extern "C"
 #endif
 
     XMF_EXPORT void XmfVpxFrame_Destroy(XmfVpxFrame *frame);
-    XmfVpxFrame *XmfVpxFrame_Create(const vpx_codec_cx_pkt_t *data);
 
     XMF_EXPORT size_t XmfVpxFrame_GetSize(const XmfVpxFrame *frame);
     XMF_EXPORT vpx_codec_pts_t XmfVpxFrame_GetPts(const XmfVpxFrame *frame);

@@ -604,7 +604,7 @@ fn frame_size_can_change_during_a_recording() {
     recorder.set_size(32, 16);
     recorder.update(&Bgra::grey(32, 16, 200)); // Only the top left corner.
 
-    // A larger one cannot be recorded, but is a reason to encode the previous one. The first C recorder overflowed.
+    // A larger one cannot be recorded, but is a reason to encode the previous one.
     if env::var_os("XMF_LIBRARY").map_or(true, |path| Some(path) != env::var_os("XMF_REFERENCE_LIBRARY")) {
         recorder.set_time(1200);
         recorder.set_size(66, 47);
@@ -847,7 +847,6 @@ fn time_comes_from_the_system_by_default() {
 
 #[test]
 fn null_pointers_are_ignored() {
-    // The C functions crashed.
     let functions = Functions::LINKED;
     let recorder = Recorder {
         functions,
@@ -911,7 +910,7 @@ fn play_scenario(functions: Functions, seed: u32, directory: &TempDir) -> (Vec<u
     let mut random = Random(seed);
     let (width, height) = (random.pick(1..=300), random.pick(1..=200));
     let path = directory.join("a.webm");
-    // The C recorder does not keep the buffer: it must be released last.
+    // Release the buffer last, for any library.
     let buffer = Buffer::new(functions);
     let recorder = recorder(functions, &path, width, height);
     recorder.set(functions.set_frame_rate, random.pick(1..=30));

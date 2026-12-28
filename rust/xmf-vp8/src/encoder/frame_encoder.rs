@@ -43,6 +43,12 @@ const INITIAL_REF_FRAME_PROBS: RefFrameProbs = RefFrameProbs {
     golden: 128,
 };
 
+/// What the caller has to know about a frame.
+pub(crate) struct EncodedFrame {
+    pub(crate) is_key: bool,
+    pub(crate) updated_references: References,
+}
+
 /// What to encode.
 pub(crate) struct FrameRequest<'a> {
     pub(crate) image: &'a Image<'a>,
@@ -228,7 +234,7 @@ impl FrameEncoder {
         })
     }
 
-    /// Encodes a frame in `packet`. Returns whether it is a key frame, or `None` if it is dropped.
+    /// Encodes a frame in `packet`. Returns `None` if it is dropped.
     ///
     /// `choose_speed` takes the frame rate. It is called if the frame is not dropped before it is encoded.
     pub(crate) fn encode(
@@ -237,7 +243,7 @@ impl FrameEncoder {
         request: FrameRequest<'_>,
         packet: &mut Vec<u8>,
         choose_speed: impl FnOnce(f64) -> u8,
-    ) -> Option<bool> {
+    ) -> Option<EncodedFrame> {
         let FrameRequest {
             image,
             flags,
@@ -269,7 +275,7 @@ impl FrameEncoder {
         is_forced: bool,
         packet: &mut Vec<u8>,
         choose_speed: impl FnOnce(f64) -> u8,
-    ) -> Option<bool> {
+    ) -> Option<EncodedFrame> {
         let is_first = self.frame_count == 0;
         let is_key = is_first
             || is_forced
@@ -358,6 +364,7 @@ impl FrameEncoder {
         }
 
         self.references.update(slot, self.refreshes, self.frame_count);
+        let Refreshes { last, golden, alt_ref } = self.refreshes;
         self.refreshes = Refreshes {
             last: true,
             golden: false,
@@ -367,7 +374,10 @@ impl FrameEncoder {
         if is_key {
             self.frames_since_key = 0;
         }
-        Some(is_key)
+        Some(EncodedFrame {
+            is_key,
+            updated_references: References { last, golden, alt_ref },
+        })
     }
 
     /// Estimates how often each reference frame will be used.

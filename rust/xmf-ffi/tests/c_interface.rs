@@ -99,6 +99,11 @@ fn exports_are_listed() {
         include_str!("../src/color.rs"),
         include_str!("../src/image.rs"),
         include_str!("../src/recorder.rs"),
+        include_str!("../src/vpx/decoder.rs"),
+        include_str!("../src/vpx/encoder.rs"),
+        include_str!("../src/vpx/frame.rs"),
+        include_str!("../src/vpx/image.rs"),
+        include_str!("../src/vpx/packet.rs"),
         include_str!("../src/webm.rs"),
     ];
     let defined: BTreeSet<&str> = sources
@@ -178,7 +183,7 @@ fn buffer_blocks_are_reserved_and_committed() {
         assert_eq!(XmfBipBuffer_UsedSize(buffer), 0);
         XmfBipBuffer_WriteCommit(buffer, 3);
 
-        // The C code gave a shorter block than requested when it had to grow.
+        // The block always has the requested size, even when the buffer had to grow.
         let block = XmfBipBuffer_WriteReserve(buffer, 5000);
         block.write_bytes(2, 5000);
         XmfBipBuffer_WriteCommit(buffer, usize::MAX);

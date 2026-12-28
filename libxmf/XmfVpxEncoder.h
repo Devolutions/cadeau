@@ -2,9 +2,9 @@
 #define XMF_VPXENCODER_H
 
 #include <stdint.h>
-#include "vpx/vpx_codec.h"
-#include "XmfVpxImage.h"
 #include "xmf/xmf.h"
+#include "XmfVpxTypes.h"
+#include "XmfVpxImage.h"
 #include "XmfVpxPacket.h"
 
 typedef struct xmf_vpx_encoder XmfVpxEncoder;
@@ -108,6 +108,9 @@ extern "C"
 
     /**
      * Initializes the VPX encoder with the specified configuration.
+     *
+     * This allocates all the memory for the size of the frames, about 10 bytes per pixel. XmfVpxDecoder refuses frames of
+     * more than 2^28 pixels.
      *
      * @param config  Pointer to the encoder configuration.
      * @return Pointer to the encoder instance, or NULL on failure.
