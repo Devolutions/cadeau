@@ -233,21 +233,26 @@ namespace Devolutions.Cadeau.Test
             return (headers, records);
         }
 
-        static void TestTranscode()
+        static void TestTranscode(string capturePath = null, string videoFile = null)
         {
-            string currentDir = Directory.GetCurrentDirectory();
-            string rootDir = Directory.GetParent(currentDir).Parent.FullName;
-            string mediaDir = Path.Combine(rootDir, "media");
-            string capturePath = Path.Combine(mediaDir, "capture_sample");
+            if (capturePath == null)
+            {
+                string currentDir = Directory.GetCurrentDirectory();
+                string rootDir = Directory.GetParent(currentDir).Parent.FullName;
+                string mediaDir = Path.Combine(rootDir, "media");
+                capturePath = Path.Combine(mediaDir, "capture_sample");
+            }
+
             string captureFile = Path.Combine(capturePath, "frame_meta.psv");
-            string videoFile = Path.Combine(capturePath, "video.webm");
+            videoFile ??= Path.Combine(capturePath, "video.webm");
 
             (string[] headers, List<string[]> records) = ParsePsvFile(captureFile);
 
             Console.WriteLine(string.Join("|", headers));
 
-            uint frameWidth = 1920;
-            uint frameHeight = 1080;
+            string[] firstFrameSize = records[0][1].Split('x');
+            uint frameWidth = uint.Parse(firstFrameSize[0]);
+            uint frameHeight = uint.Parse(firstFrameSize[1]);
             uint frameRate = 10;
 
             ulong baseTime = GetTickCount();
@@ -277,8 +282,9 @@ namespace Devolutions.Cadeau.Test
                         Console.WriteLine("image: {0}x{1}, time: {2}", width, height, frameTime);
 
                         recorder.SetCurrentTime(currentTime);
-                        recorder.UpdateFrame(data, 0, 0, width, height, step);
+                        // flush the previous frame up to the current time before replacing it
                         recorder.Timeout();
+                        recorder.UpdateFrame(data, 0, 0, width, height, step);
 
                         XmfImage.FreeData(data);
                     }
@@ -574,6 +580,12 @@ namespace Devolutions.Cadeau.Test
             if (args.Length > 0 && args[0] == "vpx")
             {
                 VpxDecoderTests.Run();
+                return;
+            }
+
+            if (args.Length > 1 && args[0] == "transcode")
+            {
+                TestTranscode(args[1], args.Length > 2 ? args[2] : null);
                 return;
             }
 

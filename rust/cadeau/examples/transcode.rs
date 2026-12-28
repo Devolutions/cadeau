@@ -11,7 +11,7 @@ use std::{env, io};
 use cadeau::xmf::image::Image;
 use cadeau::xmf::recorder::Recorder;
 
-const USAGE: &str = "[--lib-xmf <PATH>] [--capture-folder <PATH>]";
+const USAGE: &str = "[--lib-xmf <PATH>] [--capture-folder <PATH>] [--out <PATH>]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -37,16 +37,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let psv_path = args.capture_path.join("frame_meta.psv");
     let (_, records) = parse_psv_file(&psv_path)?;
 
-    let output_video_path = args.capture_path.join("video.webm");
+    let output_video_path = match args.output_path {
+        Some(path) => path.to_owned(),
+        None => args.capture_path.join("video.webm"),
+    };
+
+    let (frame_width, frame_height) = records
+        .first()
+        .and_then(|record| record.get(1))
+        .and_then(|frame_size| frame_size.split_once('x'))
+        .ok_or("no frame size in the PSV file")?;
 
     let base_time = get_tick_count64();
 
-    let mut recorder = Recorder::builder(1920, 1080)
+    let mut recorder = Recorder::builder(frame_width.parse()?, frame_height.parse()?)
         .frame_rate(10)
         .current_time(base_time)
         .init(output_video_path)?;
 
-    for record in records {
+    for record in &records {
         let frame_time: u64 = record[0].parse()?;
         let current_time = base_time + frame_time;
 
@@ -56,8 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("image: {}x{}, time: {}", image.width(), image.height(), frame_time);
 
         recorder.set_current_time(current_time);
-        recorder.update_frame(image.data(), 0, 0, image.width(), image.height(), image.step())?;
+        // Flush the previous frame up to the current time before replacing it.
         recorder.timeout();
+        recorder.update_frame(image.data(), 0, 0, image.width(), image.height(), image.step())?;
     }
 
     Ok(())
@@ -74,6 +84,7 @@ fn get_tick_count64() -> u64 {
 struct Args<'a> {
     lib_xmf_path: &'a str,
     capture_path: &'a Path,
+    output_path: Option<&'a Path>,
     show_usage: bool,
 }
 
@@ -82,6 +93,7 @@ impl Default for Args<'_> {
         Self {
             lib_xmf_path: "./libxmf.so",
             capture_path: Path::new("./capture_sample"),
+            output_path: None,
             show_usage: false,
         }
     }
@@ -98,6 +110,10 @@ fn parse_args<'a>(mut input: &[&'a str]) -> io::Result<Args<'a>> {
             }
             ["--capture-folder", value, rest @ ..] => {
                 args.capture_path = Path::new(*value);
+                input = rest;
+            }
+            ["--output" | "--out" | "-o", value, rest @ ..] => {
+                args.output_path = Some(Path::new(*value));
                 input = rest;
             }
             ["--help" | "-h", rest @ ..] => {
