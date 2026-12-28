@@ -22,6 +22,7 @@ set_property(CACHE CADEAU_CONAN_MAJOR PROPERTY STRINGS "1" "2")
 option(CADEAU_INSTALL "Generate cmake installation script" ON)
 
 include(ConanHelper)
+include(RustStaticLibrary)
 include(CMakePackageConfigHelpers)
 
 if(WIN32)
@@ -105,10 +106,6 @@ if(WITH_XMF)
     include_directories(include)
 
     add_definitions(-DWITH_LIBVPX)
-    add_definitions(-DWITH_LIBWEBM)
-
-    add_subdirectory(libwebm)
-    include_directories(libwebm)
 
     add_subdirectory(libxmf)
 endif()

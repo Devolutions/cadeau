@@ -1,0 +1,26 @@
+[package]
+name = "xmf-ffi"
+version = "0.0.0"
+description = "C interface of the pure Rust parts of XMF, linked into the native library"
+publish = false # Only built by CMake, as part of the native library.
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm.
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }
+xmf-image = { path = "../xmf-image" }
+xmf-stream = { path = "../xmf-stream" }
+xmf-webm = { path = "../xmf-webm" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }

@@ -96,6 +96,16 @@ jobs:
           sudo apt update
           sudo apt install xz-utils ninja-build
 
+      - name: Setup Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $RustArch = @{'x64'='x86_64';'arm64'='aarch64'}['${{matrix.arch}}']
+          $RustOs = @{'win'='pc-windows-msvc';'osx'='apple-darwin';'linux'='unknown-linux-gnu'}['${{matrix.os}}']
+          # The version comes from rust-toolchain.toml
+          $Channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $Channel --profile minimal --target "$RustArch-$RustOs"
+
       - name: Setup LLVM
         uses: Devolutions/actions-public/setup-llvm@v1
         with:

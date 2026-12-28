@@ -3,32 +3,15 @@
 
 #include <xpp/color.h>
 
-#include <time.h>
-
 #include <vpx/vp8cx.h>
 #include <vpx/vpx_encoder.h>
 
-#include <mkvmuxer/mkvmuxer.h>
-#include <mkvmuxer/mkvmuxerutil.h>
-
-#include "XmfFile.h"
 #include "XmfMath.h"
 #include "XmfTime.h"
-#include "XmfString.h"
-#include "XmfMkvWriter.h"
-
-typedef enum stereo_format
-{
-    STEREO_FORMAT_MONO = 0,
-    STEREO_FORMAT_LEFT_RIGHT = 1,
-    STEREO_FORMAT_BOTTOM_TOP = 2,
-    STEREO_FORMAT_TOP_BOTTOM = 3,
-    STEREO_FORMAT_RIGHT_LEFT = 11
-} stereo_format_t;
+#include "XmfWebMWriter.h"
 
 struct xmf_webm
 {
-    char filename[XMF_MAX_PATH];
     uint32_t frame_rate;
     uint64_t frame_count;
     uint64_t first_encode_time;
@@ -37,121 +20,16 @@ struct xmf_webm
     vpx_image_t* img;
     vpx_codec_ctx_t codec;
     vpx_codec_enc_cfg_t cfg;
-    FILE* fp;
-    XmfBipBuffer* bb;
     XmfTimeSource ts;
     int64_t last_pts_ns;
     bool pending_frame;
-    void* mkv_writer;
-    void* segment;
+    XmfWebMWriter* writer;
 };
 
-static const int kVideoTrackNumber = 1;
 static const int kKeyFrameInterval = 15;
 
-static const char* XmfWebM_CodecIdFromFourCC(uint32_t fourcc)
+static void XmfWebM_WriteBlock(XmfWebM* ctx, const vpx_codec_cx_pkt_t* pkt)
 {
-    const char* codec_id = NULL;
-
-    switch (fourcc) 
-    {
-        case VP8_FOURCC:
-            codec_id = "V_VP8";
-            break;
-
-        case VP9_FOURCC:
-            codec_id = "V_VP9";
-            break;
-    }
-
-    return codec_id;
-}
-
-/**
- * EBML Date: signed 8 octets integer in nanoseconds with 0 indicating
- * the precise beginning of the millennium (at 2001-01-01T00:00:00,000000000 UTC)
- */
-
-static const int64_t NANO_MULTIPLIER = 1000000000;
-static const int64_t EPOCH_MILLENIUM = 978307200L; // beginning of the millennium (at 2001-01-01T00:00:00,000000000 UTC)
-
-static int64_t XmfWebM_GetEbmlDate()
-{
-    int64_t unix_time;
-    int64_t ebml_time;
-
-    unix_time = (int64_t) time(NULL); // number of seconds since Epoch (1970-01-01 00:00:00 +0000 UTC)
-    ebml_time = ((unix_time - EPOCH_MILLENIUM) * NANO_MULTIPLIER); // change Epoch to millenium, convert to nanoseconds
-
-    return ebml_time;
-}
-
-void XmfWebM_WriteFileHeader(XmfWebM* ctx,
-                 const vpx_codec_enc_cfg_t* cfg,
-                 stereo_format_t stereo_fmt, uint32_t fourcc,
-                 const vpx_rational_t* par)
-{
-    int64_t date_utc;
-    const char* app_name = "xmf";
-
-    mkvmuxer::IMkvWriter* const mkv_writer =
-        reinterpret_cast<mkvmuxer::IMkvWriter*>(ctx->mkv_writer);
-    mkvmuxer::Segment* const segment =
-        reinterpret_cast<mkvmuxer::Segment*>(ctx->segment);
-
-    segment->Init(mkv_writer);
-
-    segment->OutputCues(true);
-    
-    segment->set_mode(mkvmuxer::Segment::kFile);
-
-    mkvmuxer::SegmentInfo* const info = segment->GetSegmentInfo();
-
-    /* timecode scale in nanoseconds (1000000 means all timecodes are in milliseconds) */
-    const uint64_t kTimecodeScale = 1000000;
-    info->set_timecode_scale(kTimecodeScale);
-
-    info->set_writing_app(app_name);
-
-    date_utc = XmfWebM_GetEbmlDate();
-    info->set_date_utc(date_utc);
-
-    const uint64_t video_track_id =
-        segment->AddVideoTrack(static_cast<int>(cfg->g_w),
-                       static_cast<int>(cfg->g_h), kVideoTrackNumber);
-
-    mkvmuxer::VideoTrack* const video_track = static_cast<mkvmuxer::VideoTrack*>(
-        segment->GetTrackByNumber(video_track_id));
-
-    video_track->SetStereoMode(stereo_fmt);
-
-    const char* codec_id = XmfWebM_CodecIdFromFourCC(fourcc);
-    video_track->set_codec_id(codec_id);
-
-    /* Xpp_RGBToYCbCr420 outputs full range BT.709, while players assume limited range when untagged.
-     * The source is desktop content, hence the sRGB (IEC 61966-2-1) transfer characteristics. */
-    mkvmuxer::Colour colour;
-    colour.set_matrix_coefficients(mkvmuxer::Colour::kBt709);
-    colour.set_range(mkvmuxer::Colour::kFullRange);
-    colour.set_transfer_characteristics(mkvmuxer::Colour::kIec6196621);
-    colour.set_primaries(mkvmuxer::Colour::kIturBt709P);
-    video_track->SetColour(colour);
-
-    if ((par->num > 1) || (par->den > 1)) 
-    {
-        const uint64_t display_width = static_cast<uint64_t>(
-            ((cfg->g_w * par->num * 1.0) / par->den) + .5);
-
-        video_track->set_display_width(display_width);
-        video_track->set_display_height(cfg->g_h);
-    }
-}
-
-void XmfWebM_WriteBlock(XmfWebM* ctx, const vpx_codec_enc_cfg_t* cfg, const vpx_codec_cx_pkt_t* pkt)
-{
-    mkvmuxer::Segment* const segment =
-        reinterpret_cast<mkvmuxer::Segment*>(ctx->segment);
-
     int64_t pts_ns = pkt->data.frame.pts * 1000000;
 
     if (pts_ns <= ctx->last_pts_ns) 
@@ -161,22 +39,8 @@ void XmfWebM_WriteBlock(XmfWebM* ctx, const vpx_codec_enc_cfg_t* cfg, const vpx_
 
     ctx->last_pts_ns = pts_ns;
 
-    segment->AddFrame(static_cast<uint8_t*>(pkt->data.frame.buf),
-              pkt->data.frame.sz, kVideoTrackNumber, pts_ns,
-              pkt->data.frame.flags & VPX_FRAME_IS_KEY);
-}
-
-void XmfWebM_WriteFileFooter(XmfWebM* ctx)
-{
-    mkvmuxer::Segment* const segment = reinterpret_cast<mkvmuxer::Segment*>(ctx->segment);
-    segment->Finalize();
-    delete segment;
-    ctx->segment = NULL;
-
-    if (ctx->mkv_writer) {
-        XmfMkvWriter_Free((XmfMkvWriter*) ctx->mkv_writer);
-        ctx->mkv_writer = NULL;
-    }
+    XmfWebMWriter_WriteFrame(ctx->writer, (const uint8_t*) pkt->data.frame.buf, pkt->data.frame.sz,
+        (uint64_t) pts_ns, (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0);
 }
 
 int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, uint64_t duration)
@@ -203,7 +67,7 @@ int XmfWebM_EncodeImage(XmfWebM* ctx, vpx_image_t* img, vpx_codec_pts_t start, u
         got_pkts = 1;
 
         if (pkt->kind == VPX_CODEC_CX_FRAME_PKT)
-            XmfWebM_WriteBlock(ctx, &ctx->cfg, pkt);
+            XmfWebM_WriteBlock(ctx, pkt);
     }
 
     ctx->pts += duration;
@@ -313,7 +177,6 @@ bool XMF_API XmfWebM_Init(XmfWebM* ctx, uint32_t frameWidth, uint32_t frameHeigh
                uint32_t targetBitRate, const char* filename, XmfBipBuffer* bb, XmfTimeSource* ts)
 {
     vpx_codec_err_t res;
-    vpx_rational_t par = { 1, 1 };
 
     ctx->img = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, frameWidth, frameHeight, 16);
 
@@ -334,39 +197,18 @@ bool XMF_API XmfWebM_Init(XmfWebM* ctx, uint32_t frameWidth, uint32_t frameHeigh
     ctx->cfg.rc_target_bitrate = targetBitRate;
     ctx->cfg.g_error_resilient = (vpx_codec_er_flags_t) VPX_ERROR_RESILIENT_DEFAULT;
     
-    ctx->bb = bb;
-
-    if (filename) {
-        sprintf_s(ctx->filename, sizeof(ctx->filename) - 1, "%s", filename);
-    }
-
     if (ts) {
         ctx->ts.func = ts->func;
         ctx->ts.param = ts->param;
     }
 
-    ctx->mkv_writer = XmfMkvWriter_New();
+    ctx->writer = XmfWebMWriter_New(frameWidth, frameHeight, filename, bb);
 
-    if (ctx->bb) {
-        XmfMkvWriter_SetBipBuffer((XmfMkvWriter*) ctx->mkv_writer, ctx->bb);
-    } else {
-        ctx->fp = XmfFile_Open(ctx->filename, "wb");
-
-        if (!ctx->fp)
-            goto error;
-
-        XmfMkvWriter_SetFilePointer((XmfMkvWriter*) ctx->mkv_writer, ctx->fp);
-    }
-
-    ctx->segment = new mkvmuxer::Segment();
-
-    if (!ctx->mkv_writer || !ctx->segment)
+    if (!ctx->writer)
         goto error;
 
     if (vpx_codec_enc_init(&ctx->codec, vpx_codec_vp8_cx(), &ctx->cfg, 0))
         goto error;
-
-    XmfWebM_WriteFileHeader(ctx, &ctx->cfg, STEREO_FORMAT_MONO, VP8_FOURCC, &par);
 
     return true;
 
@@ -404,16 +246,11 @@ void XMF_API XmfWebM_Uninit(XmfWebM* ctx)
 
     vpx_codec_destroy(&ctx->codec);
 
-    if (ctx->pts > 0)
-        XmfWebM_WriteFileFooter(ctx);
-
-    if (ctx->fp)
+    if (ctx->writer)
     {
-        fclose(ctx->fp);
-        ctx->fp = NULL;
-
-        if (ctx->pts == 0)
-            XmfFile_Delete(ctx->filename);
+        /* do not leave a file without any frame */
+        XmfWebMWriter_Close(ctx->writer, ctx->pts == 0);
+        ctx->writer = NULL;
     }
 }
 
@@ -438,4 +275,5 @@ void XMF_API XmfWebM_Free(XmfWebM* ctx)
         return;
 
     XmfWebM_Uninit(ctx);
+    free(ctx);
 }

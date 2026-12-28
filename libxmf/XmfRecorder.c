@@ -171,7 +171,12 @@ void XMF_API XmfRecorder_SetDirectory(XmfRecorder* ctx, const char* directory)
 
 void XMF_API XmfRecorder_SetBipBuffer(XmfRecorder* ctx, XmfBipBuffer* bb)
 {
-    ctx->bb = bb;
+    if (!ctx)
+        return;
+
+    /* the caller can free its handle, even before the recorder uses the buffer */
+    XmfBipBuffer_Free(ctx->bb);
+    ctx->bb = XmfBipBuffer_Share(bb);
 }
 
 bool XMF_API XmfRecorder_IsEnabled(XmfRecorder* ctx)
@@ -266,6 +271,8 @@ void XMF_API XmfRecorder_Free(XmfRecorder* ctx)
         return;
 
     XmfRecorder_Uninit(ctx);
+
+    XmfBipBuffer_Free(ctx->bb);
 
     free(ctx);
 }

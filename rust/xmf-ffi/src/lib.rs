@@ -1,0 +1,31 @@
+//! C interface of the pure Rust parts of XMF.
+//!
+//! CMake builds this crate as a static library and links it into `xmf`, where it replaces the C and C++ code that had
+//! the same functions. The declarations are in the headers of `libxmf` and in `include/xpp/color.h`.
+//!
+//! The functions exported by the native library are listed in `libxmf/exports-rust.txt`. The others are only for the C
+//! code that is left in `libxmf`.
+//!
+//! # Safety
+//!
+//! Every pointer must be null or valid for the documented use, as for any C function. A null pointer gives an error
+//! rather than undefined behavior. Panics stop at this interface, and become errors.
+
+mod buffer;
+mod color;
+mod image;
+mod path;
+mod webm;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+pub use buffer::*;
+pub use color::*;
+pub use image::*;
+pub use webm::*;
+
+/// Runs the body of an exported function, and returns `error` if it panics.
+fn guard<T>(error: T, body: impl FnOnce() -> T) -> T {
+    // After a panic, the caller only sees an error. The shared states are protected by mutexes, or are not used again.
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or(error)
+}

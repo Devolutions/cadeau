@@ -17,8 +17,10 @@ Core performance primitivates inspired by the [Intel Integrated Performance Prim
 Media foundation library built on top of the core performance primitives that supports image and video formats, using third-party dependencies:
 
  * JPEG: libjpeg-turbo
- * PNG: libpng + zlib
- * WebM: libvpx + libwebm
+ * PNG: the [png](https://crates.io/crates/png) crate, with a zlib implementation in Rust
+ * WebM: libvpx for the video, and Rust code for the files
+
+libxmf is being ported to Rust. The parts written in Rust are in the `rust` directory, and CMake builds them with `cargo`, so [Rust](https://rustup.rs) is needed to build the library. When building for another platform, add its target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
 
 libxmf is built as a shared library to faciliate importing all dependencies at once, but also to make it possible to load it as an optional runtime component. Advanced users may prefer to link everything statically into their application and that's fine too, it's just a bit more work.
 

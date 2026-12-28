@@ -8,6 +8,7 @@ members = [
   "xmf-vp9",
   "xmf-color",
   "xmf-stream",
+  "xmf-ffi",
 ]
 resolver = "2"
 
