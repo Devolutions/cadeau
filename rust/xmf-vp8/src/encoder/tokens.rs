@@ -234,7 +234,7 @@ impl TokenList {
                 let savings = branch_cost(branches, old) - branch_cost(branches, new) - update_cost;
                 if savings > 0 {
                     probs.updates[context][node] = Some(new);
-                    probs.savings += savings;
+                    probs.savings = probs.savings.saturating_add(savings);
                 }
             }
         }

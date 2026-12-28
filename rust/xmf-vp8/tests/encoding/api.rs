@@ -220,3 +220,37 @@ fn encoder_is_usable_after_an_error() {
     assert_eq!(encode(&other, 6, 1, none), Err(EncodeError::WrongSize));
     assert_eq!(encode(&image, 6, 1, none), Ok(true));
 }
+
+/// In long frames, the best vector can be too long for its type.
+#[test]
+fn vectors_stay_in_range_in_long_frames() {
+    // Size, then thickness of the stripes, which are parallel to the long side.
+    for (width, height, thickness) in [(16, 4400, 9), (7072, 16, 8)] {
+        let gradient = (0..height).flat_map(|y| (0..width).map(move |x| (x * 7 + y * 3) % 256));
+        let gradient = gradient.map(|value| u8::try_from(value).expect("it is below 256"));
+        let stripes = (0..height).flat_map(|y| (0..width).map(move |x| if width < height { x } else { y }));
+        let stripes = stripes.map(|position| if position / thickness % 2 == 1 { 255 } else { 0 });
+
+        let size = |size| u32::try_from(size).expect("the frame is small");
+        let mut config = EncoderConfig::new(size(width), size(height));
+        config.bitrate = 100_000;
+        (config.min_quantizer, config.max_quantizer) = (0, 0);
+        config.speed = Speed::Fixed(9);
+        let mut encoder = Encoder::new(config).expect("the settings are valid");
+        let mut decoder = Decoder::new(DecoderConfig::default());
+        for (timestamp, luma) in (0..).zip([gradient.collect(), stripes.collect()]) {
+            let chroma = vec![128; width / 2 * height / 2];
+            let picture = Picture {
+                width,
+                height,
+                planes: [luma, chroma.clone(), chroma],
+            };
+            let image = picture.as_image().expect("the planes are complete");
+            let packet = encoder.encode(&image, timestamp, 1, FrameFlags::default());
+            let packet = packet.expect("the image is valid").expect("frames are not dropped");
+            decoder.decode(packet.data).expect("the packet is valid");
+            let error = luma_error(decoder.next_frame().expect("the frame is shown"), &picture);
+            assert!(error < 2.0, "{width}x{height}, frame {timestamp}: {error}");
+        }
+    }
+}

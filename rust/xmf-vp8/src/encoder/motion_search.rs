@@ -37,6 +37,9 @@ pub(crate) const MAX_DISTANCE: i32 = 255;
 /// The same, in quarters of a pixel.
 const MAX_QUARTER_DISTANCE: i32 = 1023;
 
+/// Longest vector, in pixels, that [`Mv`] can hold with any fraction of a pixel.
+const MAX_LENGTH: i32 = 4095;
+
 /// A vector in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FullMv {
@@ -76,9 +79,9 @@ pub(crate) struct MvBounds {
 }
 
 impl MvBounds {
-    /// Vectors that stay in the borders of the reference frames.
+    /// Vectors that stay in the borders of the reference frames, and that are not too long for [`Mv`].
     pub(crate) fn new(mb_row: usize, mb_col: usize, mb_rows: usize, mb_cols: usize) -> Self {
-        let distance = |mbs: usize| mbs as i32 * 16 + 16;
+        let distance = |mbs: usize| (mbs as i32 * 16 + 16).min(MAX_LENGTH);
         Self {
             min: FullMv {
                 row: -distance(mb_row),

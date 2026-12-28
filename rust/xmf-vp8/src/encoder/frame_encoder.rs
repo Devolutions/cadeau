@@ -417,9 +417,9 @@ impl FrameEncoder {
         let coef_probs = self.tokens.probabilities();
         let mut savings = coef_probs.savings;
         if !plan.is_key {
-            savings += ref_frame_savings(&self.statistics.ref_frames, self.ref_frame_probs);
+            savings = savings.saturating_add(ref_frame_savings(&self.statistics.ref_frames, self.ref_frame_probs));
         }
-        let estimated_size = (estimated_size - savings).max(0);
+        let estimated_size = estimated_size.saturating_sub(savings).max(0);
 
         self.last_mvs.update(&self.modes, self.mb_rows);
         self.filter_frame(plan, frame);
