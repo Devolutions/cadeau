@@ -128,6 +128,15 @@ void XmfWebM_WriteFileHeader(XmfWebM* ctx,
     const char* codec_id = XmfWebM_CodecIdFromFourCC(fourcc);
     video_track->set_codec_id(codec_id);
 
+    /* Xpp_RGBToYCbCr420 outputs full range BT.709, while players assume limited range when untagged.
+     * The source is desktop content, hence the sRGB (IEC 61966-2-1) transfer characteristics. */
+    mkvmuxer::Colour colour;
+    colour.set_matrix_coefficients(mkvmuxer::Colour::kBt709);
+    colour.set_range(mkvmuxer::Colour::kFullRange);
+    colour.set_transfer_characteristics(mkvmuxer::Colour::kIec6196621);
+    colour.set_primaries(mkvmuxer::Colour::kIturBt709P);
+    video_track->SetColour(colour);
+
     if ((par->num > 1) || (par->den > 1)) 
     {
         const uint64_t display_width = static_cast<uint64_t>(
