@@ -78,6 +78,12 @@ pub fn pack(values: [i32x4; 2]) -> i16x8 {
     i16x8::from_i32x8_saturate(cast(values))
 }
 
+/// The first eight values.
+#[inline(always)]
+pub fn load(values: &[i16]) -> i16x8 {
+    i16x8::new(values[..8].try_into().expect("the slice has this length"))
+}
+
 /// The first eight values, limited to 16 bits.
 #[inline(always)]
 pub fn load_narrow(values: &[i32]) -> i16x8 {
@@ -91,6 +97,26 @@ pub fn load_samples<const N: usize>(samples: &[u8]) -> i16x8 {
     let mut bytes = [0; 16];
     bytes[..N].copy_from_slice(&samples[..N]);
     i16x8::from_u8x16_low(u8x16::new(bytes))
+}
+
+/// Stores eight samples, limited to 8 bits.
+#[inline(always)]
+pub fn store_samples(samples: i16x8, out: &mut [u8]) {
+    let bytes = u8x16::narrow_i16x8(samples, samples).to_array();
+    out[..8].copy_from_slice(&bytes[..8]);
+}
+
+/// Stores eight values.
+#[inline(always)]
+pub fn store_wide(values: i16x8, out: &mut [i32]) {
+    out[..8].copy_from_slice(i32x8::from_i16x8(values).as_array_ref());
+}
+
+/// The first four values.
+#[inline(always)]
+pub fn widen_low(values: i16x8) -> [i32; 4] {
+    let [low, _]: [i32x4; 2] = cast(i32x8::from_i16x8(values));
+    low.to_array()
 }
 
 /// Swaps the rows and the columns of 4x4 values, in the first four lanes.

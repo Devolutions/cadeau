@@ -1,0 +1,358 @@
+//! Quantizers and their tables (`vp9_quantize.c`, `vpx_dsp/quantize.c`).
+
+use std::sync::OnceLock;
+
+use bytemuck::cast;
+use wide::{i16x8, i32x4, u16x8, u64x2, CmpEq, CmpGt, CmpLt};
+
+use super::dsp::{squares, sum_of};
+use crate::codec::spec_tables::{AC_QLOOKUP, DC_QLOOKUP};
+use crate::codec::tables::{scan, TX_32X32};
+use crate::lanes::{load, load_narrow, store_wide};
+
+/// Quantizer index of each of the 64 levels that a configuration can name.
+pub fn quantizer_to_qindex(quantizer: u32) -> i32 {
+    match quantizer {
+        0..=61 => quantizer as i32 * 4,
+        62 => 249,
+        _ => 255,
+    }
+}
+
+/// Step size of the coefficients other than the first one.
+pub fn ac_quant(qindex: i32) -> i32 {
+    AC_QLOOKUP[qindex.clamp(0, 255) as usize]
+}
+
+/// Step size of the first coefficient.
+pub fn dc_quant(qindex: i32) -> i32 {
+    DC_QLOOKUP[qindex.clamp(0, 255) as usize]
+}
+
+/// How to quantize one kind of coefficient.
+#[derive(Clone, Copy, Debug, Default)]
+struct Step {
+    /// Smaller coefficients become zero.
+    zero_bin: i32,
+    round: i32,
+    /// The inverse of the step size is `(65536 + factor) / 2^(16 + log2)`.
+    factor: i32,
+    log2: u32,
+    fast_round: i32,
+    fast_factor: i32,
+    size: i32,
+}
+
+impl Step {
+    fn new(qindex: i32, is_dc: bool) -> Self {
+        let size = if is_dc { dc_quant(qindex) } else { ac_quant(qindex) };
+        let zero_bin_factor = match qindex {
+            0 => 64,
+            _ if dc_quant(qindex) < 148 => 84,
+            _ => 80,
+        };
+        let round_factor = if qindex == 0 { 64 } else { 48 };
+        let fast_round_factor = match (qindex, is_dc) {
+            (0, _) => 64,
+            (_, true) => 48,
+            (_, false) => 42,
+        };
+        let log2 = size.ilog2();
+        Step {
+            zero_bin: (zero_bin_factor * size + 64) >> 7,
+            round: (round_factor * size) >> 7,
+            factor: 1 + (1 << (16 + log2)) / size - (1 << 16),
+            log2,
+            fast_round: (fast_round_factor * size) >> 7,
+            fast_factor: (1 << 16) / size,
+            size,
+        }
+    }
+}
+
+/// The steps of eight coefficients. All the values have 16 bits, because a step is at least 4.
+#[derive(Clone, Copy, Debug)]
+struct Steps {
+    zero_bin: i16x8,
+    round: i16x8,
+    factor: i16x8,
+    /// `2^(16 - log2)`
+    scale: i16x8,
+    fast_round: i16x8,
+    fast_factor: i16x8,
+    size: i16x8,
+}
+
+impl Steps {
+    fn new(first: &Step, others: &Step) -> Self {
+        let lanes = |value: fn(&Step) -> i32| {
+            let mut lanes = [value(others) as i16; 8];
+            lanes[0] = value(first) as i16;
+            i16x8::new(lanes)
+        };
+        Steps {
+            zero_bin: lanes(|step| step.zero_bin),
+            round: lanes(|step| step.round),
+            factor: lanes(|step| step.factor),
+            scale: lanes(|step| 1 << (16 - step.log2)),
+            fast_round: lanes(|step| step.fast_round),
+            fast_factor: lanes(|step| step.fast_factor),
+            size: lanes(|step| step.size),
+        }
+    }
+
+    /// Levels of the coefficients with these magnitudes.
+    #[inline(always)]
+    fn quantize(&self, magnitudes: i16x8) -> i16x8 {
+        let rounded = magnitudes.saturating_add(self.round);
+        let scaled = i16x8::mul_keep_high(rounded, self.factor) + rounded;
+        let levels = i16x8::mul_keep_high(scaled, self.scale);
+        !magnitudes.cmp_lt(self.zero_bin) & levels
+    }
+
+    #[inline(always)]
+    fn quantize_large(&self, magnitudes: i16x8) -> i16x8 {
+        let rounded = magnitudes.saturating_add(halve_up(self.round));
+        let scaled = i16x8::mul_keep_high(rounded, self.factor) + rounded;
+        let levels = double_high_product(scaled, self.scale);
+        !magnitudes.cmp_lt(halve_up(self.zero_bin)) & levels
+    }
+
+    #[inline(always)]
+    fn quantize_fast(&self, magnitudes: i16x8) -> i16x8 {
+        i16x8::mul_keep_high(magnitudes.saturating_add(self.fast_round), self.fast_factor)
+    }
+
+    #[inline(always)]
+    fn quantize_fast_large(&self, magnitudes: i16x8) -> i16x8 {
+        let rounded = magnitudes.saturating_add(halve_up(self.fast_round));
+        let levels = double_high_product(rounded, self.fast_factor);
+        !magnitudes.cmp_lt(self.size >> 2) & levels
+    }
+}
+
+/// Magnitudes and signs. A negative sign is -1, and a positive one 0.
+#[inline(always)]
+fn split(coefficients: i16x8) -> (i16x8, i16x8) {
+    let signs = coefficients >> 15;
+    ((coefficients ^ signs) - signs, signs)
+}
+
+#[inline(always)]
+fn halve_up(values: i16x8) -> i16x8 {
+    (values + i16x8::ONE) >> 1
+}
+
+/// `(a * b) >> 15`
+#[inline(always)]
+fn double_high_product(a: i16x8, b: i16x8) -> i16x8 {
+    let low: u16x8 = cast(a * b);
+    (i16x8::mul_keep_high(a, b) << 1) | cast::<u16x8, i16x8>(low >> 15)
+}
+
+/// Where the output of a quantizer goes.
+pub struct Quantized<'a> {
+    pub levels: &'a mut [i32],
+    pub dequantized: &'a mut [i32],
+}
+
+/// Quantizers of one quantizer index. The three planes use the same one.
+#[derive(Clone, Copy, Debug)]
+pub struct Quantizer {
+    dc: Step,
+    ac: Step,
+    /// Steps of the first eight coefficients.
+    first: Steps,
+    others: Steps,
+}
+
+impl Quantizer {
+    pub fn new(qindex: i32) -> Self {
+        let (dc, ac) = (Step::new(qindex, true), Step::new(qindex, false));
+        Quantizer {
+            dc,
+            ac,
+            first: Steps::new(&dc, &ac),
+            others: Steps::new(&ac, &ac),
+        }
+    }
+
+    /// Step sizes of the first coefficient and of the others.
+    pub fn steps(&self) -> [i32; 2] {
+        [self.dc.size, self.ac.size]
+    }
+
+    /// Squares of the limits under which coefficients become zero.
+    pub fn thresholds(&self) -> [u32; 2] {
+        [self.dc.zero_bin, self.ac.zero_bin].map(|v| (v * v) as u32)
+    }
+
+    /// Quantizes a transform block, and returns the position after the last level that is not zero.
+    ///
+    /// The coefficients must have 16 bits, as those of [`forward_transform`](super::forward::forward_transform).
+    pub fn quantize(&self, coefficients: &[i32], out: Quantized<'_>, tx_size: u8, tx_type: u8) -> u16 {
+        let positions = scan_positions(tx_size, tx_type);
+        if tx_size == TX_32X32 {
+            self.run::<true>(coefficients, out, positions, Steps::quantize_large)
+        } else {
+            self.run::<false>(coefficients, out, positions, Steps::quantize)
+        }
+    }
+
+    /// The faster and less precise variant. It always takes the order of the DCT.
+    pub fn quantize_fast(&self, coefficients: &[i32], out: Quantized<'_>, tx_size: u8) -> u16 {
+        let positions = scan_positions(tx_size, 0);
+        if tx_size == TX_32X32 {
+            self.run::<true>(coefficients, out, positions, Steps::quantize_fast_large)
+        } else {
+            self.run::<false>(coefficients, out, positions, Steps::quantize_fast)
+        }
+    }
+
+    /// Sum of the levels of [`quantize_fast`](Self::quantize_fast), and error of the coefficients, for transforms of up to
+    /// 16x16 samples.
+    pub fn estimate(&self, coefficients: &[i32]) -> (i32, i64) {
+        let mut steps = &self.first;
+        let (mut sum, mut error) = (i32x4::ZERO, u64x2::ZERO);
+        for coefficients in coefficients.chunks_exact(8) {
+            let (magnitudes, signs) = split(load_narrow(coefficients));
+            let levels = steps.quantize_fast(magnitudes);
+            sum += levels.dot(i16x8::ONE);
+            // The dequantized values have 16 bits with their sign.
+            let largest: u16x8 = cast(i16x8::splat(i16::MAX) - signs);
+            let products: u16x8 = cast(levels * steps.size);
+            // The smallest of the two.
+            let dequantized = products - products.saturating_sub(largest);
+            error += squares(magnitudes - cast::<u16x8, i16x8>(dequantized));
+            steps = &self.others;
+        }
+        (sum.reduce_add(), sum_of(error))
+    }
+
+    /// The dequantized coefficients of large transforms are half as large.
+    #[inline(always)]
+    fn run<const IS_LARGE: bool>(
+        &self,
+        coefficients: &[i32],
+        out: Quantized<'_>,
+        positions: &[i16],
+        quantize: impl Fn(&Steps, i16x8) -> i16x8,
+    ) -> u16 {
+        let len = positions.len();
+        let outputs = out.levels[..len]
+            .chunks_exact_mut(8)
+            .zip(out.dequantized[..len].chunks_exact_mut(8));
+        let inputs = coefficients[..len].chunks_exact(8).zip(positions.chunks_exact(8));
+        let mut steps = &self.first;
+        let mut end = i16x8::ZERO;
+        for ((coefficients, positions), (levels, dequantized)) in inputs.zip(outputs) {
+            let (magnitudes, signs) = split(load_narrow(coefficients));
+            let magnitudes = quantize(steps, magnitudes);
+            if magnitudes.cmp_eq(i16x8::ZERO).move_mask() == 0xFF {
+                levels.fill(0);
+                dequantized.fill(0);
+            } else {
+                let values = (magnitudes ^ signs) - signs;
+                store_wide(values, levels);
+                let mut products = values.mul_widen(steps.size);
+                if IS_LARGE {
+                    // Toward zero.
+                    products = (products - (products >> 31)) >> 1;
+                }
+                dequantized.copy_from_slice(products.as_array_ref());
+                end = end.max(magnitudes.cmp_gt(i16x8::ZERO) & load(positions));
+            }
+            steps = &self.others;
+        }
+        end.to_array().into_iter().fold(0, i16::max) as u16
+    }
+}
+
+/// For each coefficient, its position in the scan order plus one.
+fn scan_positions(tx_size: u8, tx_type: u8) -> &'static [i16] {
+    static POSITIONS: OnceLock<Vec<Vec<i16>>> = OnceLock::new();
+    let all = POSITIONS.get_or_init(|| {
+        (0..16)
+            .map(|i| {
+                let order = scan(i / 4, i % 4);
+                let mut positions = vec![0; order.len()];
+                for (position, &coefficient) in order.iter().enumerate() {
+                    positions[usize::from(coefficient)] = position as i16 + 1;
+                }
+                positions
+            })
+            .collect()
+    });
+    &all[usize::from(tx_size * 4 + tx_type)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dsp::block_error;
+    use super::*;
+
+    /// The definition of libvpx, for one coefficient.
+    fn quantize_one(step: &Step, coefficient: i32, is_large: bool) -> i32 {
+        let halve = |value: i32| if is_large { (value + 1) >> 1 } else { value };
+        let magnitude = coefficient.abs();
+        if magnitude < halve(step.zero_bin) {
+            return 0;
+        }
+        let rounded = (magnitude + halve(step.round)).min(i32::from(i16::MAX));
+        let scaled = ((rounded * step.factor) >> 16) + rounded;
+        let level = (scaled * (1 << (16 - step.log2))) >> if is_large { 15 } else { 16 };
+        level * coefficient.signum()
+    }
+
+    #[test]
+    fn all_coefficients_are_quantized_like_libvpx() {
+        let (mut levels, mut dequantized) = ([0; 1024], [0; 1024]);
+        for qindex in 0..=255 {
+            let quantizer = Quantizer::new(qindex);
+            for tx_size in [0, 3] {
+                let len = 16 << (2 * tx_size);
+                let coefficients: Vec<i32> = (0..len)
+                    .map(|i| (i * 7919 + qindex * 104_729) % 65_535 - 32_767)
+                    .collect();
+                let out = Quantized {
+                    levels: &mut levels,
+                    dequantized: &mut dequantized,
+                };
+                let end = quantizer.quantize(&coefficients, out, tx_size, 0);
+                for (i, &coefficient) in coefficients.iter().enumerate() {
+                    let step = if i == 0 { &quantizer.dc } else { &quantizer.ac };
+                    let level = quantize_one(step, coefficient, tx_size == TX_32X32);
+                    let divisor = if tx_size == TX_32X32 { 2 } else { 1 };
+                    assert_eq!(levels[i], level, "{coefficient} with {qindex}");
+                    assert_eq!(
+                        dequantized[i],
+                        level * step.size / divisor,
+                        "{coefficient} with {qindex}"
+                    );
+                }
+                let last = scan(tx_size, 0).iter().rposition(|&i| levels[usize::from(i)] != 0);
+                assert_eq!(usize::from(end), last.map_or(0, |last| last + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn estimates_are_those_of_the_fast_quantizer() {
+        let (mut levels, mut dequantized) = ([0; 256], [0; 256]);
+        for qindex in 0..=255 {
+            let quantizer = Quantizer::new(qindex);
+            for scale in [1, 100, 251] {
+                // The last ones go beyond 16 bits when they are dequantized.
+                let coefficients: Vec<i32> = (0..256).map(|i| (i - 128) * scale + (i % 5 - 2) * scale / 2).collect();
+                let out = Quantized {
+                    levels: &mut levels,
+                    dequantized: &mut dequantized,
+                };
+                quantizer.quantize_fast(&coefficients, out, 2);
+                let sum = levels.iter().map(|level| level.abs()).sum();
+                let (error, _) = block_error(&coefficients, &dequantized);
+                assert_eq!(quantizer.estimate(&coefficients), (sum, error));
+            }
+        }
+    }
+}

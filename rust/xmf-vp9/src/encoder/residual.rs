@@ -1,0 +1,353 @@
+//! Codes what is left of a block after its prediction (`vp9_encodemb.c`, `vp9_tokenize.c`).
+
+use super::block::plane_block_size;
+use super::dsp::{subtract, View};
+use super::forward::{forward_transform, walsh_hadamard};
+use super::intra::{EdgeSource, Edges};
+use super::quantize::Quantized;
+use super::tile::{Choice, TileCoder};
+use super::token::{prob_set, tokenize, Coding, Token, END_OF_BLOCK, SEPARATOR};
+use crate::codec::tables::{B_WIDTH_LOG2, DCT_DCT, NUM_4X4_HIGH, NUM_4X4_WIDE, TX_4X4};
+use crate::codec::transform::inverse_transform_add;
+
+/// A transform block of the current block.
+#[derive(Clone, Copy, Debug)]
+pub struct TxBlock {
+    pub plane: usize,
+    pub tx_size: u8,
+    /// Position in units of 4 samples.
+    pub row: usize,
+    pub column: usize,
+    /// Position among the transform blocks, with those that are outside the frame.
+    pub index: usize,
+}
+
+impl TxBlock {
+    /// Width and height in samples.
+    #[inline]
+    pub fn samples(&self) -> usize {
+        4 << self.tx_size
+    }
+
+    /// Where its levels are in the buffer of the plane.
+    #[inline]
+    pub fn levels(&self) -> std::ops::Range<usize> {
+        let len = 16usize << (2 * self.tx_size);
+        self.index * len..(self.index + 1) * len
+    }
+
+    /// Whether it is the only one of its luma quarter, which has its own mode if the block is smaller than 8x8.
+    #[inline]
+    fn quarter(&self) -> usize {
+        if self.tx_size == TX_4X4 {
+            self.index & 3
+        } else {
+            0
+        }
+    }
+}
+
+/// The visible transform blocks of a plane.
+pub struct TxBlocks {
+    next: TxBlock,
+    visible: [usize; 2],
+    /// Logarithm of the number of transform blocks in a row.
+    row_log2: u8,
+}
+
+impl Iterator for TxBlocks {
+    type Item = TxBlock;
+
+    #[inline]
+    fn next(&mut self) -> Option<TxBlock> {
+        let step = 1 << self.next.tx_size;
+        if self.next.column >= self.visible[0] {
+            self.next.column = 0;
+            self.next.row += step;
+        }
+        if self.next.row >= self.visible[1] {
+            return None;
+        }
+        let mut block = self.next;
+        block.index = ((block.row >> block.tx_size) << self.row_log2) + (block.column >> block.tx_size);
+        self.next.column += step;
+        Some(block)
+    }
+}
+
+impl TileCoder<'_> {
+    /// The visible transform blocks of a plane of the current block, in coding order.
+    #[inline]
+    pub fn tx_blocks(&self, plane: usize, tx_size: u8) -> TxBlocks {
+        let size = plane_block_size(self.block.size, plane);
+        TxBlocks {
+            next: TxBlock {
+                plane,
+                tx_size,
+                row: 0,
+                column: 0,
+                index: 0,
+            },
+            visible: self.block.visible(plane),
+            row_log2: B_WIDTH_LOG2[usize::from(size)] - tx_size,
+        }
+    }
+
+    #[inline]
+    pub fn plane_tx_size(&self, plane: usize) -> u8 {
+        if plane == 0 {
+            self.mode.tx_size
+        } else {
+            self.mode.uv_tx_size()
+        }
+    }
+
+    #[inline]
+    pub fn tx_type(&self, block: &TxBlock) -> u8 {
+        if block.plane > 0 || self.frame.is_lossless() {
+            DCT_DCT
+        } else {
+            self.mode.tx_type(block.tx_size, block.quarter())
+        }
+    }
+
+    /// Whether the blocks above and on the left of a transform block have coefficients.
+    #[inline]
+    fn entropy_context(&self, block: &TxBlock) -> usize {
+        let (above, left) = self.context_start(block.plane);
+        let blocks = 1usize << block.tx_size;
+        let any = |flags: &[u8]| usize::from(flags.iter().any(|&flag| flag != 0));
+        any(&self.entropy.above[block.plane][above + block.column..][..blocks])
+            + any(&self.entropy.left[block.plane][left + block.row..][..blocks])
+    }
+
+    #[inline]
+    fn set_entropy_context(&mut self, block: &TxBlock, has_levels: bool) {
+        let (above, left) = self.context_start(block.plane);
+        let [columns, rows] = self.block.visible(block.plane);
+        let blocks = 1usize << block.tx_size;
+        for (flags, start, visible) in [
+            (&mut self.entropy.above[block.plane][above..], block.column, columns),
+            (&mut self.entropy.left[block.plane][left..], block.row, rows),
+        ] {
+            let flags = &mut flags[start..start + blocks];
+            flags.fill(0);
+            let len = blocks.min(visible - start);
+            flags[..len].fill(u8::from(has_levels));
+        }
+    }
+
+    fn clear_entropy_contexts(&mut self) {
+        for plane in 0..3 {
+            let size = usize::from(plane_block_size(self.block.size, plane));
+            let (above, left) = self.context_start(plane);
+            self.entropy.above[plane][above..][..usize::from(NUM_4X4_WIDE[size])].fill(0);
+            self.entropy.left[plane][left..][..usize::from(NUM_4X4_HIGH[size])].fill(0);
+        }
+    }
+
+    /// Predicts a transform block from the samples around it, which come from the source if `from_source` is set.
+    pub fn predict_intra(&mut self, block: &TxBlock, mode: u8, from_source: bool) {
+        let TxBlock {
+            plane,
+            tx_size,
+            row,
+            column,
+            ..
+        } = *block;
+        let (x, y) = self.block.origin(plane);
+        let (x, y) = (x + 4 * column, y + 4 * row);
+        let size = plane_block_size(self.block.size, plane);
+        let samples = if from_source {
+            &self.frame.source.planes[plane]
+        } else {
+            &self.recon.planes[plane]
+        };
+        let source = EdgeSource {
+            samples: &samples.data,
+            stride: samples.stride,
+            origin: samples.at(x, y),
+            has_above: row > 0 || self.block.neighbors.above.is_some(),
+            has_left: column > 0 || self.block.neighbors.left.is_some(),
+            has_right: column + (1 << tx_size) < usize::from(NUM_4X4_WIDE[usize::from(size)]),
+            columns: samples.width - x,
+            rows: samples.height - y,
+        };
+        let edges = Edges::new(&source, 4 << tx_size);
+        let out = &mut self.recon.planes[plane];
+        let (origin, stride) = (out.at(x, y), out.stride);
+        let out = &mut out.data[origin..];
+        match tx_size {
+            0 => edges.predict::<4>(mode, out, stride),
+            1 => edges.predict::<8>(mode, out, stride),
+            2 => edges.predict::<16>(mode, out, stride),
+            _ => edges.predict::<32>(mode, out, stride),
+        }
+    }
+
+    /// Transforms and quantizes a transform block, whose residual is at `residual[start..]`.
+    #[inline]
+    pub fn transform(&mut self, block: &TxBlock, start: usize, tx_type: u8, is_fast: bool) -> u16 {
+        let scratch = &mut self.worker.scratch;
+        let residual = &scratch.residual[block.plane][start..];
+        if self.frame.is_lossless() {
+            walsh_hadamard(residual, 64, &mut scratch.coefs[..]);
+        } else {
+            forward_transform(residual, 64, &mut scratch.coefs[..], block.tx_size, tx_type);
+        }
+        let out = Quantized {
+            levels: &mut scratch.levels[block.plane][block.levels()],
+            dequantized: &mut scratch.dequantized[..],
+        };
+        let quantizer = &self.frame.quantizer;
+        let end = if is_fast {
+            quantizer.quantize_fast(&scratch.coefs[..], out, block.tx_size)
+        } else {
+            quantizer.quantize(&scratch.coefs[..], out, block.tx_size, tx_type)
+        };
+        scratch.ends[block.plane][block.index] = end;
+        end
+    }
+
+    /// Adds the last dequantized block to the prediction.
+    #[inline]
+    pub fn reconstruct(&mut self, block: &TxBlock, tx_type: u8, end: u16) {
+        let (x, y) = self.block.origin(block.plane);
+        let out = &mut self.recon.planes[block.plane];
+        let (origin, stride) = (out.at(x + 4 * block.column, y + 4 * block.row), out.stride);
+        let size = block.samples();
+        let coefs = &self.worker.scratch.dequantized[..size * size];
+        let rows = coefs
+            .chunks_exact(size)
+            .rposition(|row| row.iter().any(|&coef| coef != 0))
+            .map_or(1, |row| row + 1);
+        inverse_transform_add(
+            coefs,
+            block.tx_size,
+            tx_type,
+            self.frame.is_lossless(),
+            usize::from(end),
+            rows,
+            8,
+            &mut out.data[origin..],
+            stride,
+        );
+    }
+
+    /// Predicts, transforms and reconstructs a transform block. With `keeps_prediction`, the reconstruction is the
+    /// prediction.
+    pub fn code_intra(&mut self, block: &TxBlock, keeps_prediction: bool) -> u16 {
+        let mode = if block.plane == 0 {
+            self.mode.luma_mode(block.quarter())
+        } else {
+            self.mode.uv_mode
+        };
+        let tx_type = self.tx_type(block);
+        self.predict_intra(block, mode, keeps_prediction);
+        let start = self.subtract(block);
+        let end = self.transform(block, start, tx_type, false);
+        if end > 0 {
+            if !keeps_prediction {
+                self.reconstruct(block, tx_type, end);
+            }
+            self.mode.skip = false;
+        }
+        end
+    }
+
+    /// Computes the residual of a transform block, and gives its position in the buffer.
+    #[inline]
+    pub fn subtract(&mut self, block: &TxBlock) -> usize {
+        let (x, y) = self.block.origin(block.plane);
+        let (x, y) = (x + 4 * block.column, y + 4 * block.row);
+        let start = (block.row * 64 + block.column) * 4;
+        let size = block.samples();
+        subtract(
+            &mut self.worker.scratch.residual[block.plane][start..],
+            View::of(&self.frame.source.planes[block.plane], x, y),
+            View::of(&self.recon.planes[block.plane], x, y),
+            size,
+            size,
+        );
+        start
+    }
+
+    /// Codes the three planes of an intra block.
+    pub fn code_intra_block(&mut self) {
+        self.mode.skip = true;
+        for plane in 0..3 {
+            for block in self.tx_blocks(plane, self.plane_tx_size(plane)) {
+                self.code_intra(&block, false);
+            }
+        }
+    }
+
+    /// Codes the three planes of an inter block that is already predicted.
+    pub fn code_inter_block(&mut self, choice: &Choice) {
+        self.mode.skip = true;
+        if choice.skip {
+            return;
+        }
+        for plane in 0..3 {
+            for block in self.tx_blocks(plane, self.plane_tx_size(plane)) {
+                if plane == 0 && choice.zero_blocks[block.index / 64] >> (block.index % 64) & 1 != 0 {
+                    self.worker.scratch.ends[plane][block.index] = 0;
+                    continue;
+                }
+                let start = self.subtract(&block);
+                let end = self.transform(&block, start, DCT_DCT, true);
+                if end > 0 {
+                    self.reconstruct(&block, DCT_DCT, end);
+                    self.mode.skip = false;
+                }
+            }
+        }
+    }
+
+    /// Records the coefficients of the block, or only updates the contexts if the choice is not final.
+    pub fn finish_block(&mut self, is_final: bool) {
+        let context = self.block.neighbors.skip_context();
+        let skip = self.mode.skip;
+        if is_final {
+            self.worker.counts.modes.skip[context][usize::from(skip)] += 1;
+        }
+        if skip {
+            self.clear_entropy_contexts();
+        } else {
+            for plane in 0..3 {
+                let tx_size = self.plane_tx_size(plane);
+                let probs = prob_set(tx_size, plane, self.mode.is_inter());
+                for block in self.tx_blocks(plane, tx_size) {
+                    let end = self.worker.scratch.ends[plane][block.index];
+                    if is_final {
+                        let coding = Coding {
+                            tx_size,
+                            tx_type: self.tx_type(&block),
+                            probs,
+                            context: self.entropy_context(&block),
+                        };
+                        let scratch = &mut self.worker.scratch;
+                        let levels = &scratch.levels[plane][block.levels()];
+                        tokenize(
+                            &mut self.tile.tokens,
+                            &mut self.worker.counts.tokens,
+                            &coding,
+                            levels,
+                            usize::from(end),
+                            &mut scratch.energies,
+                        );
+                    }
+                    self.set_entropy_context(&block, end > 0);
+                }
+            }
+        }
+        if is_final {
+            self.tile.tokens.push(Token {
+                probs: 0,
+                extra: 0,
+                token: SEPARATOR,
+            });
+        }
+        const _: () = assert!(SEPARATOR > END_OF_BLOCK);
+    }
+}

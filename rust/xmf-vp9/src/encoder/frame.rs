@@ -1,0 +1,345 @@
+//! Codes the frames of a stream (`vp9_encoder.c`).
+
+use std::collections::TryReserveError;
+use std::mem;
+
+use super::bitstream::{
+    tile_column_limits, tile_start, write_frame, FrameCounts, FrameData, FrameHeader, InterContext,
+};
+use super::block::{ModeGrid, ModeInfo, PartitionContext};
+use super::loopfilter;
+use super::motion::MotionCosts;
+use super::picture::{try_filled, Picture};
+use super::quantize::Quantizer;
+use super::ratecontrol::{RateConfig, RateControl};
+use super::rd::{rd_multiplier, threshold_factor, Costs, InterCosts};
+use super::rdo_inter::mode_thresholds;
+use super::speed::{Conditions, Speed, SpeedFeatures};
+use super::tile::{Block, EntropyContext, FrameParams, Superblock, TileCoder, TileState, Worker};
+use super::variance_partition::{PartitionThresholds, SuperblockHistory, ThresholdConditions};
+use super::vector::VectorCosts;
+use crate::codec::probs::FrameContext;
+use crate::codec::tables::TX_MODE_SELECT;
+
+/// The settings of a stream.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamConfig {
+    pub rate: RateConfig,
+    pub speed: Speed,
+    pub tile_columns_log2: u32,
+    pub threads: usize,
+}
+
+/// What a caller asks for a frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameRequest {
+    /// Time of the frame and of its end.
+    pub start: i64,
+    pub end: i64,
+    pub is_key: bool,
+    /// Which references the frame may use, if this is not left to the encoder.
+    pub uses: Option<[bool; 3]>,
+    /// Which references the frame replaces, if this is not left to the encoder.
+    pub replaces: Option<[bool; 3]>,
+}
+
+/// A coded frame.
+#[derive(Clone, Debug)]
+pub struct CodedFrame {
+    pub data: Vec<u8>,
+    pub is_key: bool,
+    /// Which references the frame replaces.
+    pub refresh: [bool; 3],
+}
+
+/// What the frame header and the rate control settle before the blocks are coded.
+#[derive(Clone, Copy, Debug)]
+struct FrameSettings {
+    is_key: bool,
+    qindex: i32,
+    tx_mode: u8,
+    high_precision: bool,
+}
+
+/// Codes the frames of a stream.
+pub struct FrameEncoder {
+    config: StreamConfig,
+    rate: RateControl,
+    probs: FrameContext,
+    costs: Costs,
+    inter_costs: InterCosts,
+    search_costs: VectorCosts,
+    /// Whether the last frame had few intra blocks, so that the next one can take shortcuts.
+    has_few_intra_blocks: bool,
+    is_after_drop: bool,
+    /// The current source and the one before it.
+    sources: [Picture; 2],
+    /// Enough pictures for the references and the new frame.
+    pictures: [Picture; 4],
+    /// Which pictures are the last, golden and alternate references.
+    references: [usize; 3],
+    uses: [bool; 3],
+    modes: ModeGrid,
+    inter: Vec<InterContext>,
+    history: SuperblockHistory,
+    tiles: Vec<TileState>,
+    /// The columns where the tiles start, and the end of the last one.
+    tile_columns: Vec<usize>,
+    workers: Vec<Worker>,
+}
+
+impl FrameEncoder {
+    /// Fails if there is not enough memory for frames of this size.
+    pub fn new(mut config: StreamConfig) -> Result<Self, TryReserveError> {
+        let RateConfig { width, height, .. } = config.rate;
+        let (rows, columns) = (height.div_ceil(8), width.div_ceil(8));
+        let (min, max) = tile_column_limits(columns);
+        config.tile_columns_log2 = config.tile_columns_log2.max(min).min(max);
+        let tiles = 1 << config.tile_columns_log2;
+        let probs = FrameContext::default();
+        let picture = || Picture::new(width, height);
+        let sources = [picture()?, picture()?];
+        let pictures = [picture()?, picture()?, picture()?, picture()?];
+        Ok(FrameEncoder {
+            config,
+            rate: RateControl::new(config.rate),
+            costs: Costs::new(&probs),
+            probs,
+            inter_costs: InterCosts::default(),
+            search_costs: VectorCosts::for_search(),
+            has_few_intra_blocks: false,
+            is_after_drop: false,
+            sources,
+            pictures,
+            references: [0; 3],
+            uses: [false; 3],
+            modes: ModeGrid::new(rows, columns)?,
+            inter: try_filled(InterContext::default(), rows * columns)?,
+            history: SuperblockHistory::new(rows, columns)?,
+            tiles: (0..tiles).map(|_| TileState::default()).collect(),
+            tile_columns: (0..=tiles)
+                .map(|tile| tile_start(tile, columns, config.tile_columns_log2))
+                .collect(),
+            workers: (0..config.threads.min(tiles)).map(|_| Worker::default()).collect(),
+        })
+    }
+
+    /// The picture to fill before calling [`encode`](Self::encode).
+    pub fn next_source(&mut self) -> &mut Picture {
+        self.sources.swap(0, 1);
+        &mut self.sources[0]
+    }
+
+    /// The last reference.
+    #[cfg(test)]
+    pub fn reconstruction(&self) -> &Picture {
+        &self.pictures[self.references[0]]
+    }
+
+    /// Codes the next source, or drops it.
+    pub fn encode(&mut self, request: &FrameRequest) -> Option<CodedFrame> {
+        self.sources[0].extend_source();
+        if let Some(uses) = request.uses {
+            self.uses = uses;
+        }
+        let (is_key, refreshes_golden) = self.rate.start_frame(request.start, request.end, request.is_key);
+        let refresh = if is_key {
+            [true; 3]
+        } else {
+            request.replaces.unwrap_or([true, refreshes_golden, false])
+        };
+        let last_source = (self.rate.video_frame > 0).then_some(&self.sources[1]);
+        self.rate.detect_scene_change(&self.sources[0], last_source);
+        if !is_key && !self.rate.is_scene_change && self.rate.drops_frame() {
+            self.is_after_drop = true;
+            return None;
+        }
+
+        let RateConfig { width, height, .. } = self.config.rate;
+        let features = SpeedFeatures::new(
+            self.config.speed,
+            &Conditions {
+                is_key,
+                width,
+                height,
+                video_frame: self.rate.video_frame,
+                average_inter_qindex: self.rate.average_inter_qindex(),
+                average_low_motion: self.rate.average_low_motion,
+                follows_dropped_frame: mem::take(&mut self.is_after_drop),
+            },
+        );
+        let mut qindex = self.rate.pick_qindex(is_key);
+        let high_precision = qindex < 200;
+        if features.detects_overshoot && self.rate.is_scene_change {
+            qindex = self.rate.absorb_scene_change(qindex).unwrap_or(qindex);
+        }
+        let tx_mode = match qindex {
+            0 => 0,
+            _ if is_key && features.is_estimating => 2,
+            _ if is_key => 3,
+            _ => TX_MODE_SELECT,
+        };
+
+        let free = (0..4)
+            .find(|picture| !self.references.contains(picture))
+            .expect("there are more pictures than references");
+        let mut recon = mem::take(&mut self.pictures[free]);
+        if !is_key && (!features.is_estimating || self.rate.video_frame % 8 == 1) {
+            self.inter_costs.fill(&self.probs, high_precision);
+        }
+        let settings = FrameSettings {
+            is_key,
+            qindex,
+            tx_mode,
+            high_precision,
+        };
+        if is_key {
+            self.history.start_key_frame();
+        }
+        self.code_tiles(&features, &settings, &mut recon);
+        self.history.finish_frame();
+        self.has_few_intra_blocks = features.skips_encoding && !is_key && {
+            let sum = |is_inter: usize| -> u32 {
+                let contexts = self.workers.iter().flat_map(|worker| &worker.counts.modes.is_inter);
+                contexts.map(|counts| counts[is_inter]).sum()
+            };
+            sum(0) << 2 < sum(1)
+        };
+
+        let level = loopfilter::pick_level(qindex, is_key);
+        if refresh.contains(&true) {
+            loopfilter::filter_frame(&mut recon, &self.modes, level);
+        }
+        recon.extend_reference();
+        self.pictures[free] = recon;
+
+        let mut header = FrameHeader {
+            is_key,
+            width,
+            height,
+            refresh,
+            high_precision,
+            filter: features.default_filter,
+            tx_mode,
+            qindex,
+            filter_level: level,
+            tile_columns_log2: self.config.tile_columns_log2,
+        };
+        let data = self.write(&mut header, &features);
+
+        for (reference, _) in self.references.iter_mut().zip(refresh).filter(|(_, refresh)| *refresh) {
+            *reference = free;
+        }
+        let [last, golden, alternate] = self.references;
+        self.uses = [true, golden != last, alternate != last && alternate != golden];
+        self.rate.finish_frame(is_key, refresh, qindex, data.len());
+        if !is_key {
+            self.rate.measure_motion(&self.modes);
+        }
+        Some(CodedFrame { data, is_key, refresh })
+    }
+
+    fn code_tiles(&mut self, features: &SpeedFeatures, settings: &FrameSettings, recon: &mut Picture) {
+        let FrameSettings {
+            is_key,
+            qindex,
+            tx_mode,
+            high_precision,
+        } = *settings;
+        let multiplier = rd_multiplier(qindex, is_key);
+        let RateConfig { width, height, .. } = self.config.rate;
+        let is_scene_change = self.rate.is_scene_change;
+        let vectors = self.inter_costs.vectors(high_precision);
+        let mut uses = self.uses;
+        if features.is_estimating && self.rate.frames_since_golden == 0 {
+            uses[1] = false;
+        }
+        let conditions = ThresholdConditions {
+            qindex,
+            average_inter_qindex: self.rate.average_inter_qindex(),
+            is_scene_change,
+            width,
+            height,
+        };
+        let frame = FrameParams {
+            features,
+            is_key,
+            qindex,
+            tx_mode,
+            quantizer: Quantizer::new(qindex),
+            multiplier,
+            source: &self.sources[0],
+            last_source: (self.rate.video_frame > 0).then_some(&self.sources[1]),
+            video_frame: self.rate.video_frame,
+            probs: &self.probs,
+            costs: &self.costs,
+            inter_costs: &self.inter_costs,
+            references: self.references.map(|picture| &self.pictures[picture]),
+            uses,
+            high_precision,
+            skips_encoding: self.has_few_intra_blocks && qindex < 115,
+            is_scene_change,
+            has_motion: self.rate.has_motion,
+            average_low_motion: self.rate.average_low_motion,
+            frames_since_key: self.rate.frames_since_key,
+            frames_since_golden: self.rate.frames_since_golden,
+            motion: MotionCosts::new(qindex, multiplier, high_precision, vectors, &self.search_costs),
+            partition_thresholds: [false, true].map(|keeps| PartitionThresholds::new(features, &conditions, keeps)),
+            threshold_factor: threshold_factor(qindex),
+            mode_thresholds: mode_thresholds(threshold_factor(qindex)),
+        };
+        let workers = self.workers.len();
+        // The state of the threads comes from the main one, which does the work of the last one.
+        let last_sad = self.workers[workers - 1].last_sad;
+        for (first, worker) in self.workers.iter_mut().enumerate() {
+            worker.counts.clear();
+            worker.last_sad = last_sad;
+            for index in (first..self.tiles.len()).step_by(workers) {
+                TileCoder {
+                    frame: &frame,
+                    recon,
+                    modes: &mut self.modes,
+                    inter: &mut self.inter,
+                    history: &mut self.history,
+                    columns: self.tile_columns[index]..self.tile_columns[index + 1],
+                    tile: &mut self.tiles[index],
+                    worker,
+                    entropy: EntropyContext::new(frame_columns(&self.tile_columns)),
+                    partitions: PartitionContext {
+                        above: vec![0; frame_columns(&self.tile_columns).div_ceil(8) * 8],
+                        left: [0; 8],
+                    },
+                    block: Block::default(),
+                    mode: ModeInfo::default(),
+                    superblock: Superblock::default(),
+                    best_vectors: [None; 3],
+                    source_variance: 0,
+                    zero_blocks: [[0; 4]; 4],
+                }
+                .code_tile();
+            }
+        }
+    }
+
+    fn write(&mut self, header: &mut FrameHeader, features: &SpeedFeatures) -> Vec<u8> {
+        let (first, others) = self.workers.split_first_mut().expect("there is always a worker");
+        let counts: &mut FrameCounts = &mut first.counts;
+        for worker in others {
+            counts.add(&worker.counts);
+        }
+        let tokens: Vec<_> = self.tiles.iter().map(|tile| tile.tokens.as_slice()).collect();
+        let data = FrameData {
+            modes: &self.modes,
+            contexts: &self.inter,
+            tile_columns: &self.tile_columns,
+            tile_tokens: &tokens,
+        };
+        let mut probs = self.probs.clone();
+        let (data, _) = write_frame(header, &mut probs, counts, &data, features.coef_search);
+        data
+    }
+}
+
+fn frame_columns(tile_columns: &[usize]) -> usize {
+    tile_columns.last().copied().unwrap_or(0)
+}

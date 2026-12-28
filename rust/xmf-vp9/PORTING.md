@@ -1,6 +1,8 @@
 # Porting notes
 
-How this crate replaces libvpx 1.10.0 behind `XmfVpxDecoder` and `XmfVpxImage`. It decodes VP9 only.
+How this crate replaces libvpx 1.10.0 behind `XmfVpxDecoder`, `XmfVpxImage` and `XmfVpxEncoder`, for VP9 only.
+
+# Decoder
 
 ## API
 
@@ -47,9 +49,84 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 - Frames of more than `DecoderConfig::max_frame_pixels` pixels are refused. libvpx has no such limit.
 - After an error in a frame, a packet that only shows an old frame always succeeds here, without giving a frame. libvpx does not give one either, but sometimes returns an error (`VPX_CODEC_UNSUP_BITSTREAM`): the damaged frame has already released the references that it was replacing, and the result depends on whether their buffer was picked again since. Doing the same would mean copying how libvpx counts and assigns its 12 buffers.
 
-## Tests
+# Encoder
 
-`cargo test` uses the small streams of `tests/data`, and compares the inverse transforms with hashes of the output of libvpx. The other tests are ignored, because each needs a variable. `cargo test -- --include-ignored` runs them all:
+`src/encoder` gives the same bytes as libvpx, for everything that `XmfVpxEncoder` can ask for: one pass in real time, constant bitrate, no lookahead, error resilient, profile 0 with 8 bits, screen content.
 
-- `XMF_REFERENCE_LIBRARY`: path of an `xmf.dll` that uses libvpx, to compare both decoders on valid and damaged packets.
+The output of libvpx does not depend on how long the encoding takes: its VP9 encoder only measures time for statistics, and the presets have a fixed speed. This is different for VP8.
+
+## API
+
+| C | Rust |
+| --- | --- |
+| `XmfVpxEncoder_Create`, `XmfVpxEncoder_CreateEx` | `Encoder::new` with the settings below |
+| `XmfVpxEncoder_EncodeFrame`, then `XmfVpxEncoder_GetEncodedFrame` or `XmfVpxEncoder_GetPacket` | `Encoder::encode`. The packet comes directly, `None` is a dropped frame. |
+| `XmfVpxEncoder_Flush` | Nothing to do: the encoder never keeps frames. |
+| `VPX_EFLAG_FORCE_KF` | `FrameFlags::force_key_frame` |
+| `VP8_EFLAG_NO_REF_LAST`, `_GF`, `_ARF` | `FrameFlags::unused_references` |
+| `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` | `FrameFlags::kept_references` |
+| `VP8_EFLAG_FORCE_GF`, `_ARF` | `FrameFlags::update_golden`, `update_alt_ref` |
+| `VP8_EFLAG_NO_UPD_ENTROPY` | No effect on the packets, only on the flags that `XmfVpxFrame_GetFlags` returns: see below. |
+
+`EncoderConfig::new` has the default settings of libvpx. The C layer changes these ones, and has to keep doing so:
+
+| Setting | Value |
+| --- | --- |
+| `threads` | The one of the caller, between 1 and 8 |
+| `tile_columns_log2` | `xmf_vpx_calc_tile_columns_log2`, from `threads` and the width |
+| `min_quantizer`, `max_quantizer` | Those of `XmfVpxEncoderQuantizerRange`, if they are set |
+| `speed` | `Four` (default), `Six` (sane), `Nine` (best performance) |
+| `drop_frame_threshold` | 0 (default), 5 (sane), 10 (best performance) |
+
+`XmfVpxFrame_GetFlags` returns the sum of:
+
+| Flag | When |
+| --- | --- |
+| `0x1` and `0x10000` | `Packet::is_key_frame` |
+| `0x2` (`VPX_FRAME_IS_DROPPABLE`) | `Packet::updated_references` is empty, and the caller gave `VP8_EFLAG_NO_UPD_ENTROPY` |
+| `0x20000` | `updated_references.golden` |
+| `0x40000` | `updated_references.alt_ref` |
+
+All the values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), and so are the `ConfigError`s, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
+
+## Left out, because no caller can reach it
+
+Two passes, lookahead, alternate reference frames, compound prediction, variable bit rate and constant quality, recoding a frame to reach its size, spatial and temporal layers, resizing and scaled references, segmentation and adaptive quantization, noise estimation and denoising, trellis quantization, tile rows, row threading, blocks smaller than 8x8 in inter frames, frame parameters other than error resilient ones (saved probabilities, vectors of the previous frame), and profiles 1 to 3.
+
+## Behavior kept from libvpx
+
+- The first frame sets the origin of the timestamps, even if it is then refused, unless its duration is zero.
+- The timestamps are converted to units of 100 ns and back, which can change them if the unit of the caller is shorter.
+- A forced golden or alternate frame also updates the other references that no flag protects.
+- When a frame is dropped, the references that its flags forbid are also forbidden for the next frame.
+- The faster presets keep some state from one block or frame to the next: the threads start each frame with what the last one knew about its last block, and an estimate of a filter starts with what the estimate of the previous filter found out.
+- For blocks that are partly outside the frame, the estimate of the intra modes also looks at the samples outside, where libvpx has the prediction of the first inter mode that it tried.
+- When a caller forbids the three references for a frame, the stream can become undecodable. Callers should ask for a key frame instead. Such a packet is not always the same as the one of libvpx.
+
+## Differences
+
+- With several threads and tile columns, the loop filter works in the order of the decoders, so that they show what the encoder expects. The one of `xmf.dll` works in another order, for the reason given in "Differences" of the decoder, so the packets are the same only with one thread, or without loss.
+- Images with 16-bit samples (`VPX_IMG_FMT_I42016`, `0x902`) are not supported. The decoder gives such images for 10 and 12-bit streams, so the C layer has to refuse them: `VPX_ERROR` with `VPX_CODEC_INVALID_PARAM` (8), as libvpx does for the other formats that it refuses.
+- Times that are centuries away from the first one give `TimeOutOfRange`.
+
+# Speed
+
+One thread, `wide` for the vector instructions, no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
+
+These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`, on a real recording of 1920 × 1200 pixels at 1000 kbit/s:
+
+| | Median frame | 95th percentile |
+| --- | --- | --- |
+| Encoder, speed 4 (default) | 1.3 | 1.2 |
+| Encoder, speed 6 (sane) | 1.2 | 1.4 |
+| Encoder, speed 9 (best performance) | 1.2 | 1.4 |
+| Decoder | 2.6 to 2.8 | 1.9 to 2.5 |
+
+The slowest frames of the encoder, which are changes of the whole screen, take 1.1 to 1.6 times as long as with libvpx. For a median frame, the encoder takes 38, 10 and 8 ms, and the decoder 5 ms.
+
+# Tests
+
+`cargo test` uses the small streams of `tests/data`, and compares the encoder and the transforms with hashes of the output of libvpx for made-up pictures. The other tests are ignored, because each needs a variable. `cargo test -- --include-ignored` runs them all:
+
+- `XMF_REFERENCE_LIBRARY`: path of an `xmf.dll` that uses libvpx, to compare both decoders on valid and damaged packets, and both encoders with the three presets.
 - `XMF_VP9_VECTORS`: folder of the libvpx test vectors, see `tests/decoding/main.rs`.

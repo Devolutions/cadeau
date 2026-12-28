@@ -1,0 +1,13 @@
+//! Tests of the encoder on a made-up recording.
+//!
+//! The tests of `reference` compare the encoder with the one of an `xmf.dll` that uses libvpx 1.10.0. They are ignored
+//! because they need its path, in `XMF_REFERENCE_LIBRARY`.
+
+mod api;
+mod picture;
+mod reference;
+#[allow(clippy::cast_possible_truncation, unreachable_pub)] // Shared with the unit tests.
+#[path = "../../src/encoder/scene.rs"]
+mod scene;
+
+use {bytemuck as _, md5 as _, wide as _}; // Used by the library and by the tests of the decoder.

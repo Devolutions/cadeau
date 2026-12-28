@@ -1,7 +1,7 @@
 [package]
 name = "xmf-vp9"
 version = "0.0.0"
-description = "Pure Rust VP9 decoding for XMF"
+description = "Pure Rust VP9 encoding and decoding for XMF"
 publish = false # Not released until it replaces the native implementation.
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # Parts come from libvpx, see `NOTICE.md`.

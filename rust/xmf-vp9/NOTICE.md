@@ -19,9 +19,9 @@ Changes made here:
 - The size limit is a number of pixels chosen by the caller, instead of 16384 pixels per axis. Failed allocations of frame buffers are errors.
 - The inverse transforms for 8-bit samples were written again, to compute like the vector functions of libvpx.
 
-## Inverse transforms
+## Encoder and inverse transforms
 
-`src/codec/transform8.rs` follows the inverse transforms of libvpx 1.10.0.
+`src/codec/transform8.rs` follows the inverse transforms of libvpx 1.10.0. `src/encoder` is a translation of its VP9 encoder to Rust, limited to what XMF can use. It shares tables, probabilities and the inverse transforms with the decoder.
 
 - Source: <https://chromium.googlesource.com/webm/libvpx>, tag `v1.10.0`.
 - License: BSD-3-Clause, in [`LICENSE-libvpx`](LICENSE-libvpx), with the patent grant of [`PATENTS-libvpx`](PATENTS-libvpx).

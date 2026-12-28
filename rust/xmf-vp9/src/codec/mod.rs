@@ -4,22 +4,22 @@
 //! list of changes. Section numbers refer to the VP9 Bitstream & Decoding Process Specification, version 0.6.
 
 mod bit_reader;
-mod boolcoder;
+pub(crate) mod boolcoder;
 pub(crate) mod decoder;
 pub(crate) mod frame;
 mod header;
 mod inter;
-mod intra;
+pub(crate) mod intra;
 mod loopfilter;
 mod post;
-mod probs;
+pub(crate) mod probs;
 #[rustfmt::skip]
 #[allow(dead_code)] // The tables are kept whole, as in the specification.
-mod spec_tables;
-mod tables;
+pub(crate) mod spec_tables;
+pub(crate) mod tables;
 mod tile;
-mod transform;
-mod transform8;
+pub(crate) mod transform;
+pub(crate) mod transform8;
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)] // Generated code.
 mod transform_gen;
