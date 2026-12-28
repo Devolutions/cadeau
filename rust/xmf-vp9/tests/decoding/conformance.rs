@@ -68,10 +68,9 @@ fn is_test_vector(path: &Path) -> bool {
 }
 
 #[test]
+#[ignore = "needs XMF_VP9_VECTORS"]
 fn test_vectors_decode_like_libvpx() {
-    let Some(folder) = env::var_os("XMF_VP9_VECTORS") else {
-        return;
-    };
+    let folder = env::var_os("XMF_VP9_VECTORS").expect("XMF_VP9_VECTORS is set");
     let vectors: Vec<PathBuf> = fs::read_dir(folder)
         .expect("XMF_VP9_VECTORS is a folder")
         .map(|entry| entry.expect("the folder is readable").path())

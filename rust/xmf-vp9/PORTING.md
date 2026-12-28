@@ -39,17 +39,17 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 - A new motion vector with a component below -16383 or above 16382, in 1/8 samples, is an error. Predicted ones are not checked.
 - A damaged superframe index is an error, but the next packet can be decoded.
 - Data can follow a frame without a superframe index. It is decoded as another frame, after skipping zeros.
+- The inverse transforms for 8-bit samples keep 16 bits between their steps, like the vector functions of libvpx: some sums saturate and the others wrap. This matters for correct streams too, because libvpx codes black and white patterns with coefficients that need more, when the quantizer is high. The C functions of libvpx, and sometimes the own decoder of FFmpeg, give other samples for these blocks.
 
 ## Differences
 
 - With several threads, the frames are the same as with one. This is not the case of the current `xmf.dll`: its libvpx is built with `CONFIG_MULTITHREAD 0`. When `threads` is more than 1, it runs the workers one after the other, and the loop filter then processes the rows in the wrong order. Streams with several tile columns get slightly wrong samples, which differ from the MD5 of the libvpx test vectors. Compare with the DLL at 1 thread only.
 - Frames of more than `DecoderConfig::max_frame_pixels` pixels are refused. libvpx has no such limit.
 - After an error in a frame, a packet that only shows an old frame always succeeds here, without giving a frame. libvpx does not give one either, but sometimes returns an error (`VPX_CODEC_UNSUP_BITSTREAM`): the damaged frame has already released the references that it was replacing, and the result depends on whether their buffer was picked again since. Doing the same would mean copying how libvpx counts and assigns its 12 buffers.
-- Damaged packets that libvpx accepts can give other samples, if their coefficients overflow 16 bits. Valid streams never do this. The vectorized transforms of libvpx saturate them, and its C ones do not.
 
 ## Tests
 
-`cargo test` uses the small streams of `tests/data`. Two variables add more tests, described in `tests/decoding/main.rs`:
+`cargo test` uses the small streams of `tests/data`, and compares the inverse transforms with hashes of the output of libvpx. The other tests are ignored, because each needs a variable. `cargo test -- --include-ignored` runs them all:
 
 - `XMF_REFERENCE_LIBRARY`: path of an `xmf.dll` that uses libvpx, to compare both decoders on valid and damaged packets.
-- `XMF_VP9_VECTORS`: folder of the libvpx test vectors.
+- `XMF_VP9_VECTORS`: folder of the libvpx test vectors, see `tests/decoding/main.rs`.

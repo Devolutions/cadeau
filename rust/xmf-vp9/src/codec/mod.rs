@@ -19,6 +19,7 @@ mod spec_tables;
 mod tables;
 mod tile;
 mod transform;
+mod transform8;
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)] // Generated code.
 mod transform_gen;

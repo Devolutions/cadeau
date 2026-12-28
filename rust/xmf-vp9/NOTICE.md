@@ -1,5 +1,7 @@
 # Third-party code
 
+## Decoder
+
 `src/codec` comes from the `filmcraft-vp9` crate, version 0.9.0, with the bit reader rewritten after the one of `filmcraft-bitstream` 0.9.0.
 
 - Source: <https://crates.io/crates/filmcraft-vp9/0.9.0> and <https://crates.io/crates/filmcraft-bitstream/0.9.0>, commit `14e56d8d6213965e3e14ab25b4eb6169f92a7cb7` according to the packages.
@@ -15,3 +17,11 @@ Changes made here:
 - Motion vectors that libvpx refuses are errors.
 - The unused buffers are freed when the frame size or format changes, including those of frames released later.
 - The size limit is a number of pixels chosen by the caller, instead of 16384 pixels per axis. Failed allocations of frame buffers are errors.
+- The inverse transforms for 8-bit samples were written again, to compute like the vector functions of libvpx.
+
+## Inverse transforms
+
+`src/codec/transform8.rs` follows the inverse transforms of libvpx 1.10.0.
+
+- Source: <https://chromium.googlesource.com/webm/libvpx>, tag `v1.10.0`.
+- License: BSD-3-Clause, in [`LICENSE-libvpx`](LICENSE-libvpx), with the patent grant of [`PATENTS-libvpx`](PATENTS-libvpx).

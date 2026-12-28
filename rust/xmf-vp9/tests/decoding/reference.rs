@@ -60,9 +60,9 @@ struct Reference {
 }
 
 impl Reference {
-    /// Loads the library if `XMF_REFERENCE_LIBRARY` is set.
-    fn load() -> Option<Self> {
-        let path = env::var_os("XMF_REFERENCE_LIBRARY")?;
+    /// Loads the library that `XMF_REFERENCE_LIBRARY` gives.
+    fn load() -> Self {
+        let path = env::var_os("XMF_REFERENCE_LIBRARY").expect("XMF_REFERENCE_LIBRARY is set");
         // SAFETY: The variable gives a build of the XMF library, whose initialization has no precondition.
         let library = unsafe { Library::new(path) }.expect("XMF_REFERENCE_LIBRARY is a library");
         macro_rules! function {
@@ -71,7 +71,7 @@ impl Reference {
                 *unsafe { library.get($name) }.expect("the library exports the VPX functions")
             };
         }
-        Some(Self {
+        Self {
             create: function!(b"XmfVpxDecoder_Create\0"),
             destroy: function!(b"XmfVpxDecoder_Destroy\0"),
             decode: function!(b"XmfVpxDecoder_Decode\0"),
@@ -85,7 +85,7 @@ impl Reference {
             image_plane: function!(b"XmfVpxImage_GetPlane\0"),
             image_stride: function!(b"XmfVpxImage_GetStride\0"),
             _library: library,
-        })
+        }
     }
 
     fn decoder(&self) -> ReferenceDecoder<'_> {
@@ -211,10 +211,9 @@ fn decode(decoder: &mut Decoder, packet: &[u8]) -> Outcome {
 }
 
 #[test]
+#[ignore = "needs XMF_REFERENCE_LIBRARY"]
 fn frames_are_those_of_the_reference() {
-    let Some(reference) = Reference::load() else {
-        return;
-    };
+    let reference = Reference::load();
     for name in FIXTURES {
         let mut expected = reference.decoder();
         let mut decoder = decoder(1);
@@ -228,10 +227,9 @@ fn frames_are_those_of_the_reference() {
 
 /// After a damaged frame, no decoder shows the old ones. libvpx sometimes refuses the packet, see `PORTING.md`.
 #[test]
+#[ignore = "needs XMF_REFERENCE_LIBRARY"]
 fn old_frames_are_not_shown_after_damage_like_the_reference() {
-    let Some(reference) = Reference::load() else {
-        return;
-    };
+    let reference = Reference::load();
     let packets = fixture("cadeau");
     let mut expected = reference.decoder();
     let mut decoder = decoder(1);
@@ -248,10 +246,9 @@ fn old_frames_are_not_shown_after_damage_like_the_reference() {
 }
 
 #[test]
+#[ignore = "needs XMF_REFERENCE_LIBRARY"]
 fn long_motion_vectors_are_handled_like_the_reference() {
-    let Some(reference) = Reference::load() else {
-        return;
-    };
+    let reference = Reference::load();
     for prediction in [Prediction::Single, Prediction::Split, Prediction::Compound] {
         for (motion, is_valid) in LONGEST_MOTIONS {
             let mut expected = reference.decoder();
@@ -265,15 +262,11 @@ fn long_motion_vectors_are_handled_like_the_reference() {
     }
 }
 
-/// Damaged packets are refused by both decoders or by none.
-///
-/// The samples are not compared. A damaged packet can have coefficients that overflow 16 bits, which valid streams never
-/// have, and the vectorized transforms of libvpx then give other values than the C ones.
+/// Damaged packets have the same samples with both decoders, or are refused by both.
 #[test]
-fn damaged_packets_are_refused_like_the_reference() {
-    let Some(reference) = Reference::load() else {
-        return;
-    };
+#[ignore = "needs XMF_REFERENCE_LIBRARY"]
+fn damaged_packets_are_decoded_like_the_reference() {
+    let reference = Reference::load();
     let streams = FIXTURES.map(fixture);
     for seed in 1..500 {
         let mut random = Random(seed);
@@ -282,12 +275,8 @@ fn damaged_packets_are_refused_like_the_reference() {
         let mut expected = reference.decoder();
         let mut decoder = decoder(1);
         for (index, packet) in packets.iter().enumerate() {
-            let summary = |outcome: Outcome| outcome.map(|image| image.map(|image| (image.width, image.height)));
-            assert_eq!(
-                summary(decode(&mut decoder, packet)),
-                summary(expected.decode(packet)),
-                "seed {seed}, packet {index}"
-            );
+            let outcome = decode(&mut decoder, packet);
+            assert_eq!(outcome, expected.decode(packet), "seed {seed}, packet {index}");
         }
     }
 }

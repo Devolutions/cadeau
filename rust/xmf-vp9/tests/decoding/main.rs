@@ -1,7 +1,6 @@
 //! Tests of the decoder on whole streams.
 //!
-//! Some tests need files that are not in the repository, and pass without doing anything if the variable that gives
-//! their path is not set:
+//! Some tests are ignored because they need files that are not in the repository. A variable gives their path:
 //!
 //! - `XMF_VP9_VECTORS`: folder of the libvpx test vectors: `.webm` and `.ivf` files, each with a `.md5` file, or with a
 //!   `.res` file for the invalid ones. They come from `https://storage.googleapis.com/downloads.webmproject.org/test/vpx/`.
@@ -14,3 +13,5 @@ mod damaged;
 mod media;
 mod output;
 mod reference;
+
+use {bytemuck as _, wide as _}; // Used by the library.

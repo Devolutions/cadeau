@@ -28,6 +28,9 @@ mod codec;
 mod decoder;
 mod error;
 mod frame;
+#[allow(unreachable_pub, clippy::cast_possible_truncation, clippy::inline_always)]
+// The values are in the range of the lanes.
+mod lanes;
 
 pub use decoder::{Decoder, DecoderConfig};
 pub use error::DecodeError;
