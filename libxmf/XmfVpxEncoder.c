@@ -512,6 +512,14 @@ int XmfVpxEncoder_EncodeFrame(XmfVpxEncoder *encoder, const XmfVpxImage *image, 
 		return -1;
 	}
 
+	/* the encoders are configured for 8 bits, and libvpx crashes on such images instead of refusing them */
+	if (vpx_image->fmt & VPX_IMG_FMT_HIGHBITDEPTH)
+	{
+		encoder->lastError.code = VPX_ERROR;
+		encoder->lastError.detail.vpx_error.error_code = VPX_CODEC_INVALID_PARAM;
+		return -1;
+	}
+
 	vpx_codec_err_t res = vpx_codec_encode(&encoder->codec, vpx_image, pts, duration, flags, VPX_DL_REALTIME);
 	if (res != VPX_CODEC_OK)
 	{
