@@ -1,0 +1,13 @@
+//! What the decoder and the encoder share: the format itself.
+
+pub(crate) mod context;
+pub(crate) mod edge_filter;
+pub(crate) mod frame;
+pub(crate) mod inter;
+pub(crate) mod intra;
+pub(crate) mod loop_filter;
+pub(crate) mod modes;
+pub(crate) mod predict;
+pub(crate) mod quant;
+pub(crate) mod tables;
+pub(crate) mod transform;

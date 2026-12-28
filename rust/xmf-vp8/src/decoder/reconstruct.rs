@@ -1,0 +1,80 @@
+//! Prediction of the macroblocks, and addition of their residual.
+
+use crate::common::frame::{FrameBuffer, PlaneBuffer};
+use crate::common::modes::{MbMode, ModeInfo};
+use crate::common::predict::{self, MbPosition};
+use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh, inverse_walsh_dc};
+use crate::decoder::tokens::{Block, BlockContent, Residual};
+
+/// Predicts an intra macroblock. Adds the luma residual of [`MbMode::Blocks`], because each block uses the ones before.
+pub(crate) fn predict_intra(
+    frame: &mut FrameBuffer,
+    position: MbPosition,
+    info: &ModeInfo,
+    residual: Option<&Residual>,
+) {
+    predict::predict_intra_chroma(frame, position, info.uv_mode);
+    let luma = &mut frame.planes[0];
+    if info.mode != MbMode::Blocks {
+        predict::predict_intra_luma(luma, position, info.mode);
+        return;
+    }
+
+    let (position, stride) = (luma.at(position.col * 16, position.row * 16), luma.stride);
+    let above_right = predict::above_right(luma, position);
+    for (block, &mode) in info.block_modes.iter().enumerate() {
+        let rows = predict::block_neighborhood(luma, position, block, above_right).predict(mode);
+        let dst = &mut luma.data[position + predict::block_offset(block, stride)..];
+        for (dst, row) in dst.chunks_mut(stride).zip(rows) {
+            dst[..4].copy_from_slice(&row);
+        }
+        if let Some(residual) = residual {
+            add_block(&residual.y[block], dst, stride);
+        }
+    }
+}
+
+/// Adds the residual of a macroblock, except the one that [`predict_intra`] adds.
+pub(crate) fn add_residual(
+    frame: &mut FrameBuffer,
+    MbPosition { row, col }: MbPosition,
+    mode: MbMode,
+    residual: &mut Residual,
+) {
+    if let Some(y2) = &residual.y2 {
+        let dcs = match y2.content {
+            BlockContent::Full => inverse_walsh(&y2.coeffs),
+            _ => [inverse_walsh_dc(y2.coeffs[0]); 16],
+        };
+        for (block, dc) in residual.y.iter_mut().zip(dcs) {
+            block.coeffs[0] = dc;
+            if block.content == BlockContent::Empty {
+                block.content = BlockContent::DcOnly;
+            }
+        }
+    }
+    let [luma, chroma @ ..] = &mut frame.planes;
+    if mode != MbMode::Blocks {
+        add_blocks(luma, luma.at(col * 16, row * 16), 4, &residual.y);
+    }
+    for (plane, blocks) in chroma.iter_mut().zip(&residual.uv) {
+        add_blocks(plane, plane.at(col * 8, row * 8), 2, blocks);
+    }
+}
+
+/// Adds a square of blocks, `cols` per row.
+fn add_blocks(plane: &mut PlaneBuffer, position: usize, cols: usize, blocks: &[Block]) {
+    let stride = plane.stride;
+    for (i, block) in blocks.iter().enumerate() {
+        let position = position + 4 * (i / cols * stride + i % cols);
+        add_block(block, &mut plane.data[position..], stride);
+    }
+}
+
+fn add_block(block: &Block, dst: &mut [u8], stride: usize) {
+    match block.content {
+        BlockContent::Empty => {}
+        BlockContent::DcOnly => idct_dc_add(block.coeffs[0], dst, stride),
+        BlockContent::Full => idct_add(&block.coeffs, dst, stride),
+    }
+}

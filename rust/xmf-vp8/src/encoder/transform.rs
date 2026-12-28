@@ -1,0 +1,147 @@
+//! Forward transforms.
+
+use bytemuck::cast;
+use wide::{i16x8, i32x4, CmpEq};
+
+/// Multiplies the pairs of `a` and `b` by two constants, adds the products and `rounding`, and shifts the sums.
+///
+/// The sums have 32 bits, and the results have 16 bits.
+#[inline]
+fn rotate<const SHIFT: i32>(a: i16x8, b: i16x8, by: [i16; 2], rounding: i32) -> i16x8 {
+    let low_half = i32x4::splat(0xFFFF);
+    let (a, b): (i32x4, i32x4) = (cast(a), cast(b));
+    let [x, y] = by;
+    let by = i16x8::new([x, y, x, y, x, y, x, y]);
+    let rotate = |pairs: i32x4| -> i32x4 { (cast::<_, i16x8>(pairs).dot(by) + i32x4::splat(rounding)) >> SHIFT };
+    let even = rotate((a & low_half) | (b << 16));
+    let odd = rotate(((a >> 16) & low_half) | (b & !low_half));
+    cast((even & low_half) | (odd << 16))
+}
+
+/// First dimension of the DCT. Each lane is a row.
+#[inline]
+fn dct_rows([i0, i1, i2, i3]: [i16x8; 4]) -> [i16x8; 4] {
+    let (a, b): (i16x8, i16x8) = ((i0 + i3) << 3, (i1 + i2) << 3);
+    let (c, d): (i16x8, i16x8) = ((i1 - i2) << 3, (i0 - i3) << 3);
+    [
+        a + b,
+        rotate::<12>(c, d, [2217, 5352], 14_500),
+        a - b,
+        rotate::<12>(c, d, [-5352, 2217], 7500),
+    ]
+}
+
+/// Second dimension of the DCT. Each lane is a column.
+#[inline]
+fn dct_columns([i0, i1, i2, i3]: [i16x8; 4]) -> [i16x8; 4] {
+    let (a, b, c, d) = (i0 + i3, i1 + i2, i1 - i2, i0 - i3);
+    let is_not_zero = i16x8::ONE + d.cmp_eq(i16x8::ZERO);
+    let rounding = i16x8::splat(7);
+    [
+        (a + b + rounding) >> 4,
+        rotate::<16>(c, d, [2217, 5352], 12_000) + is_not_zero,
+        (a - b + rounding) >> 4,
+        rotate::<16>(c, d, [-5352, 2217], 51_000),
+    ]
+}
+
+/// Forward DCT of the four 4x4 blocks of an 8x8 block, from its rows. The differences have at most 9 bits.
+#[inline]
+pub(crate) fn dct_8x8(residual: [i16x8; 8]) -> [[i16; 16]; 4] {
+    let on_halves = |f: fn([i16x8; 4]) -> [i16x8; 4], [i0, i1, i2, i3, i4, i5, i6, i7]: [i16x8; 8]| {
+        let ([o0, o1, o2, o3], [o4, o5, o6, o7]) = (f([i0, i1, i2, i3]), f([i4, i5, i6, i7]));
+        [o0, o1, o2, o3, o4, o5, o6, o7]
+    };
+    let rows = i16x8::transpose(on_halves(dct_rows, i16x8::transpose(residual)));
+    let rows: [[u64; 2]; 8] = cast(on_halves(dct_columns, rows));
+    [(0, 0), (0, 1), (4, 0), (4, 1)].map(|(y, x)| cast([rows[y][x], rows[y + 1][x], rows[y + 2][x], rows[y + 3][x]]))
+}
+
+/// Forward DCT of a 4x4 block.
+#[inline]
+pub(crate) fn dct(residual: &[i16; 16]) -> [i16; 16] {
+    let transpose = |rows: [[i16; 4]; 4]| -> [i16x8; 4] {
+        [0, 1, 2, 3].map(|x| i16x8::new([rows[0][x], rows[1][x], rows[2][x], rows[3][x], 0, 0, 0, 0]))
+    };
+    let first_lanes = |row: i16x8| {
+        let [i0, i1, i2, i3, ..] = row.to_array();
+        [i0, i1, i2, i3]
+    };
+    let rows = dct_rows(transpose(cast(*residual))).map(first_lanes);
+    cast(dct_columns(transpose(rows)).map(first_lanes))
+}
+
+/// Forward Walsh-Hadamard transform of the first coefficients of the luma blocks.
+pub(crate) fn walsh(input: &[i16; 16]) -> [i16; 16] {
+    let mut rows = [0i32; 16];
+    for (input, output) in input.chunks_exact(4).zip(rows.chunks_exact_mut(4)) {
+        let [i0, i1, i2, i3] = [0, 1, 2, 3].map(|i| i32::from(input[i]));
+        let a = (i0 + i2) * 4;
+        let b = (i0 - i2) * 4;
+        let c = (i1 - i3) * 4;
+        let d = (i1 + i3) * 4;
+        output[0] = a + d + i32::from(a != 0);
+        output[1] = b + c;
+        output[2] = b - c;
+        output[3] = a - d;
+    }
+    let mut coeffs = [0; 16];
+    let round = |value: i32| ((value + i32::from(value < 0) + 3) >> 3) as i16;
+    for i in 0..4 {
+        let a = rows[i] + rows[8 + i];
+        let b = rows[i] - rows[8 + i];
+        let c = rows[4 + i] - rows[12 + i];
+        let d = rows[4 + i] + rows[12 + i];
+        coeffs[i] = round(a + d);
+        coeffs[4 + i] = round(b + c);
+        coeffs[8 + i] = round(b - c);
+        coeffs[12 + i] = round(a - d);
+    }
+    coeffs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::transform::{idct_add, inverse_walsh};
+
+    /// Values between -`max` and `max`.
+    fn noise(seed: u32, max: i16) -> [i16; 16] {
+        core::array::from_fn(|i| {
+            let value = (seed * 16 + i as u32).wrapping_mul(2_654_435_769) >> 16;
+            (value % (2 * max as u32 + 1)) as i16 - max
+        })
+    }
+
+    #[test]
+    fn inverse_dct_gives_the_residual_back() {
+        for seed in 0..1000 {
+            let residual = noise(seed, 127);
+            let mut pixels = [128; 16];
+            idct_add(&dct(&residual), &mut pixels, 4);
+            for (pixel, residual) in pixels.into_iter().zip(residual) {
+                assert!((i16::from(pixel) - 128 - residual).abs() <= 2);
+            }
+        }
+    }
+
+    #[test]
+    fn four_blocks_are_transformed_like_one() {
+        for seed in 0..1000 {
+            let blocks = [0, 1, 2, 3].map(|block| noise(seed * 4 + block, 255));
+            let rows = [0, 1, 2, 3, 4, 5, 6, 7]
+                .map(|y| i16x8::new(core::array::from_fn(|x| blocks[y / 4 * 2 + x / 4][y % 4 * 4 + x % 4])));
+            assert_eq!(dct_8x8(rows), blocks.map(|block| dct(&block)));
+        }
+    }
+
+    #[test]
+    fn inverse_walsh_gives_the_input_back() {
+        for seed in 0..1000 {
+            let input = noise(seed, 2000);
+            for (output, input) in inverse_walsh(&walsh(&input)).into_iter().zip(input) {
+                assert!((output - input).abs() <= 2);
+            }
+        }
+    }
+}

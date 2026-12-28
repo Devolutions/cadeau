@@ -586,6 +586,12 @@ dependencies = [
 [[package]]
 name = "xmf-vp8"
 version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "libloading",
+ "md-5",
+ "wide",
+]
 
 [[package]]
 name = "xmf-vp9"

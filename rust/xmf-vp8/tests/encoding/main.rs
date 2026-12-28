@@ -1,0 +1,11 @@
+//! Tests of the encoder on synthetic sequences.
+//!
+//! The tests of `reference` compare the encoder with the one of an `xmf.dll` that uses libvpx 1.10.0. They are
+//! ignored by default, because they need its path in `XMF_REFERENCE_LIBRARY`. Add `-- --include-ignored` to run them.
+
+mod api;
+mod conformance;
+mod reference;
+mod sequence;
+
+use {bytemuck as _, wide as _}; // Used by the library.

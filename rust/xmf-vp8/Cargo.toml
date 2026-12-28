@@ -4,7 +4,8 @@ version = "0.0.0"
 description = "Pure Rust VP8 encoding and decoding for XMF"
 publish = false # Not released until it replaces the native implementation.
 edition.workspace = true
-license.workspace = true
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # Derived from libvpx, see `LICENSE-libvpx`.
+rust-version.workspace = true
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -14,3 +15,9 @@ keywords.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck = "1.14"
+wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
+
+[dev-dependencies]
+libloading = "0.8"
+md-5 = "0.10"

@@ -1,0 +1,147 @@
+# Porting notes
+
+How this crate replaces libvpx 1.10.0 behind `XmfVpxDecoder`, `XmfVpxImage`, `XmfVpxEncoder` and the recorder (`XmfWebM.cpp`), for VP8.
+
+It is a translation of the C code of libvpx, without its assembly. No other VP8 implementation was used.
+
+## Decoder
+
+### API
+
+| C | Rust |
+| --- | --- |
+| `XmfVpxDecoder_Create` | `Decoder::new`. It cannot fail. The `w`, `h` and `threads` of the configuration are not needed: libvpx ignores the first two for VP8, and `xmf.dll` has a libvpx without threads. |
+| `XmfVpxDecoder_Decode` | `Decoder::decode` |
+| `XmfVpxDecoder_GetNextFrame` | `Decoder::next_frame`. `None` is `NO_FRAME_AVAILABLE`. |
+| `XmfVpxDecoder_Destroy` | `Drop` |
+| `XmfVpxImage_GetWidth`, `GetHeight` | `Frame::width`, `Frame::height` |
+| `XmfVpxImage_GetPlane`, `GetStride` | `Plane::data`, `Plane::stride`. There are bytes between the rows, as with libvpx. |
+
+VP8 only has 8-bit 4:2:0 frames, so that `Frame` has no accessor for what never changes. `XmfVpxImage_GetFormat` must return `0x102` (`VPX_IMG_FMT_I420`), `XmfVpxImage_GetColorSpace` 0 (`VPX_CS_UNKNOWN`) and `XmfVpxImage_GetColorRange` 0 (`VPX_CR_STUDIO_RANGE`), as libvpx does.
+
+A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to keep it longer.
+
+### Errors
+
+`decode` fails for the same packets as libvpx, except above the size limit. These codes are the closest for `XmfVpxDecoderError`:
+
+| `DecodeError` | C |
+| --- | --- |
+| `EmptyPacket` | Return -1 and keep the last error |
+| `Unsupported` | `VPX_CODEC_UNSUP_BITSTREAM` (5) |
+| `Corrupt` | `VPX_CODEC_CORRUPT_FRAME` (7) |
+| `KeyFrameRequired` | `VPX_CODEC_UNSUP_BITSTREAM` (5) before the first start of a key frame, then `VPX_CODEC_ERROR` (1) |
+| `FrameTooLarge`, `OutOfMemory` | `VPX_CODEC_MEM_ERROR` (2) |
+
+### Behavior kept from libvpx
+
+- After an error, the next packets are decoded with what was decoded before. Nothing waits for the next key frame, unlike VP9.
+- Only the first key frame must be complete. Later, data that ends too early is read as if zeros followed, without an error. A macroblock whose partition has no data left has no residual.
+- A frame that was not taken before an error is still given by `next_frame` after it.
+- The first partition can go past its size, until the end of the packet.
+- The copy flag 3 for a reference frame, which the format does not define, takes the first buffer. The frame is decoded but not shown.
+- In profile 3, the chroma of a macroblock is not predicted if its vector goes too far out of the frame once rounded to whole pixels. The samples stay those of an older frame. No encoder makes such vectors.
+- The sums of the inverse transforms wrap at 16 bits, as in the assembly of libvpx. This only happens in damaged streams.
+- The color space bit, the clamping bit and the scaling bits of key frames are ignored.
+
+### Differences
+
+- New buffers are zeroed. libvpx does not initialize them, and can show them after a key frame of another size that gives an error, or in the case of profile 3 above.
+- Frames of more than `DecoderConfig::max_frame_pixels` pixels are refused, and the decoder then waits for a key frame. libvpx has no such limit.
+
+### Left out
+
+What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryption, input by fragments, access to the reference frames, several threads.
+
+## Encoder
+
+### API
+
+| C | Rust |
+| --- | --- |
+| `XmfVpxEncoder_Create`, `XmfVpxEncoder_CreateEx`, `XmfWebM_Init` | `Encoder::new` with the settings below |
+| `vpx_codec_encode` with an image | `Encoder::encode`. The packet comes directly, `None` is a dropped frame. |
+| `vpx_codec_encode` without an image | Nothing to do: the encoder never keeps frames. The recorder does this at the end, after `VP8_SET_REFERENCE`, and neither changes its output. |
+| `VPX_EFLAG_FORCE_KF` | `FrameFlags::force_key_frame` |
+| `VP8_EFLAG_NO_REF_LAST`, `_GF`, `_ARF` | `FrameFlags::unused_references` |
+| `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` | `FrameFlags::kept_references` |
+| `VP8_EFLAG_FORCE_GF`, `_ARF` | `FrameFlags::update_golden`, `update_alt_ref` |
+| `VP8_EFLAG_NO_UPD_ENTROPY` | Nothing to do: frames never change the probabilities of the next ones, because the encoder is error resilient. |
+
+`EncoderConfig::new` has the default settings of libvpx. The callers change these ones:
+
+| Setting | Recorder | Preset default | Preset sane | Preset best performance |
+| --- | --- | --- | --- | --- |
+| `timebase` | 1/1000 | from the caller | from the caller | from the caller |
+| `rate_control` | `Vbr` | `Cbr` | `Cbr` | `Cbr` |
+| `max_key_frame_interval` | 128 | 9999 | 9999 | 9999 |
+| `drop_frame_threshold` | 0 | 0 | 5 | 10 |
+| `speed` | `Automatic(0)` | `Automatic(6)` | `Automatic(8)` | `Automatic(12)` |
+| `screen_content` | `Off` | `On` | `On` | `LimitOvershoot` |
+
+A positive `cpu_used` is `Speed::Automatic`, and a negative one is `Speed::Fixed` with the opposite value.
+
+All the values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), and so are the `ConfigError`s, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
+
+### Repeatability
+
+With `Speed::Fixed`, the packets are always those of libvpx. With `Speed::Automatic`, which all callers use, the speed depends on the measured time, so that two runs of libvpx differ too. `Encoder::with_clock` replaces the clock, and the packets are then those of libvpx with the same clock.
+
+The real-time mode only uses the speeds from 4 to 16.
+
+### Behavior kept from libvpx
+
+- The first frame sets the origin of the timestamps, even if it is then refused.
+- The timestamps are converted to units of 100 ns and back, which can change them a little.
+- A forced golden or alternate frame also updates the other references that no flag protects.
+- When a frame is dropped, what its flags say about the references applies to the next frame.
+- With a bitrate of 0, the encoder can be created. All frames are then dropped, and their size, time and flags are not checked.
+- The arithmetic wraps where libvpx relies on it. The levels of the buffer are 32-bit numbers of bits, which overflow from about 9 Mbit/s with `Vbr` and 358 Mbit/s with `Cbr`. The sizes of the frames then no longer follow the bitrate.
+- When frames last more than one second, the estimated frame rate can be infinite. Conversions to integers then give the lowest integer, as on x86.
+
+### Differences
+
+- libvpx crashes with a static threshold above about 16 millions. This crate does not. No function of XMF sets this threshold.
+- Times that would overflow the conversions give `TimeOutOfRange`. libvpx computes with overflows, or accepts some of them. The limit is about 100 times lower than the overflow of libvpx, which only matters for timebases with a very large denominator that has few common factors with 10,000,000: about 9 seconds for 1/999999937. It is 292 years for 1/1000.
+- For frames of at most 16 rows, the choice of the filter level in libvpx reads rows that it did not initialize. They are zeros here.
+
+### Left out
+
+What no caller can reach:
+
+- two passes, the good and best quality modes, constant quality;
+- the speeds from 1 to 3, with their rate-distortion search, split vectors, full search, regular quantizer and trellis;
+- frames kept for later: lag, automatic alternate frames and their temporal filter;
+- streams without error resilience, with their adaptive probabilities, automatic golden frames and second encoding of a frame;
+- temporal layers, internal resizing, regions of interest, active maps, noise reduction, several token partitions, several threads;
+- changes of the configuration after the creation, and internal statistics.
+
+## Speed
+
+One thread, `wide` for the vector instructions, no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
+
+These are the times per frame relative to the libvpx of `xmf.dll`, median and 95th percentile, with `codegen-units = 1`. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
+
+| | Recording | Synthetic desktop |
+| --- | --- | --- |
+| Decoder | 1.2, 1.2 | 1.2, 1.0 |
+| Encoder, speed 4, settings of the preset default | 1.1, 1.3 | 1.4 to 1.5, 1.3 to 1.5 |
+| Encoder, speed 4, settings of the recorder | 1.2, 1.3 | 1.3, 1.2 to 1.3 |
+| `XmfVpxEncoder`, preset default | 1.1, 1.2 | |
+| `XmfVpxEncoder`, preset sane | 1.1, 1.2 | |
+| `XmfVpxEncoder`, preset best performance | 1.0, 1.1 | |
+| `XmfRecorder`, 24 frames per second and quality 5 | 1.1, 1.2 | |
+
+The times vary by about 10% from one run to another. The last four rows have an automatic speed, which can hide a part of the difference. With the default number of codegen units, the encoder is slower: 1.5 to 1.6 on the synthetic desktop.
+
+## Tests
+
+`cargo test` uses the streams of `tests/data`, and streams that `tests/decoding/craft.rs` makes. `tests/encoding/sequence.rs` makes the pictures to encode. The checksums come from `xmf.dll` for the decoder, and from libvpx 1.10.0 built from its C code for the encoder, with a clock that the tests control. `src/encoder/known_answers.rs` has checksums of the functions of libvpx, with vector code where XMF uses it. The vector code of the loop filter and of the six-tap filter is compared with simple scalar versions.
+
+The tests that compare both codecs with an `xmf.dll` on more streams, valid and damaged, are ignored by default. The DLL must use libvpx 1.10.0. To run them:
+
+```powershell
+$env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-vp8 -- --include-ignored
+```
+
+They compare the encoders with the three presets, also on patterns of 0 and 255 with coarse quantizers and reference flags, and with extreme bitrates.
