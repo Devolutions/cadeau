@@ -14,3 +14,20 @@ keywords.workspace = true
 workspace = true
 
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+# Creates the named pipe servers and their access rights, which `std` cannot do. 0.61 is the last version that supports Rust 1.74.
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] } # Locks files and gives the user ID, without `unsafe` here.
+
+[dev-dependencies]
+libloading = "0.8" # Loads the reference native library in `tests/it/reference.rs`.
