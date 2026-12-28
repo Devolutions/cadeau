@@ -467,6 +467,9 @@ version = "0.0.0"
 [[package]]
 name = "xmf-webm"
 version = "0.0.0"
+dependencies = [
+ "libloading",
+]
 
 [[package]]
 name = "zlib-rs"

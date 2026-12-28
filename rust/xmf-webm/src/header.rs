@@ -1,0 +1,836 @@
+//! Everything written before the first cluster: segment information, tracks and tags.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+
+use crate::ebml::{id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE};
+use crate::MuxError;
+
+/// Number of the last track that can be encoded on one byte in a block header.
+const MAX_TRACK_NUMBER: u8 = 126;
+
+/// Room kept at the start of a seekable segment for a seek head of five entries of the largest size.
+const SEEK_HEAD_SIZE: usize = 110;
+
+const DEFAULT_TIMECODE_SCALE_NS: u64 = 1_000_000;
+
+/// Description of a segment: general information, tracks and tags.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SegmentHeader {
+    /// Nanoseconds per timecode unit. Defaults to one millisecond.
+    pub timecode_scale_ns: u64,
+    /// Name of the muxing library, as UTF-8. Defaults to `xmf`.
+    pub muxing_app: Vec<u8>,
+    /// Name of the application, as UTF-8.
+    pub writing_app: Vec<u8>,
+    /// Creation date, in nanoseconds since 2001-01-01T00:00:00 UTC.
+    pub date_utc_ns: Option<i64>,
+    /// Tracks, in order: the first one is track number 1.
+    pub tracks: Vec<Track>,
+    /// Track whose blocks are indexed by the cues. Defaults to the first video track, or else to the first track.
+    pub cues_track: Option<TrackNumber>,
+    /// Tags that apply to the whole segment.
+    pub tags: Vec<Tag>,
+}
+
+impl SegmentHeader {
+    /// Creates a header without tracks, with timecodes in milliseconds.
+    #[must_use]
+    pub fn new(writing_app: &str) -> Self {
+        Self {
+            timecode_scale_ns: DEFAULT_TIMECODE_SCALE_NS,
+            muxing_app: b"xmf".to_vec(),
+            writing_app: writing_app.as_bytes().to_vec(),
+            date_utc_ns: None,
+            tracks: Vec::new(),
+            cues_track: None,
+            tags: Vec::new(),
+        }
+    }
+
+    /// Adds a track and returns its number.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the segment already has 126 tracks.
+    pub fn add_track(&mut self, track: Track) -> Result<TrackNumber, MuxError> {
+        let number = u8::try_from(self.tracks.len() + 1)
+            .ok()
+            .filter(|number| *number <= MAX_TRACK_NUMBER)
+            .ok_or(MuxError::InvalidHeader("too many tracks"))?;
+        self.tracks.push(track);
+        Ok(TrackNumber(number))
+    }
+
+    pub(crate) fn track(&self, number: TrackNumber) -> Option<&Track> {
+        self.tracks.get(number.index())
+    }
+
+    pub(crate) fn has_video(&self) -> bool {
+        self.tracks.iter().any(Track::is_video)
+    }
+
+    /// The track to index, once defaults are applied.
+    pub(crate) fn effective_cues_track(&self) -> TrackNumber {
+        self.cues_track.unwrap_or_else(|| {
+            let index = self.tracks.iter().position(Track::is_video).unwrap_or(0);
+            TrackNumber(u8::try_from(index + 1).unwrap_or(MAX_TRACK_NUMBER))
+        })
+    }
+
+    fn validate(&self) -> Result<(), MuxError> {
+        if self.timecode_scale_ns == 0 {
+            return Err(MuxError::InvalidHeader("the timecode scale is zero"));
+        }
+        // Parsers, this one included, reject larger integers.
+        if i64::try_from(self.timecode_scale_ns).is_err() {
+            return Err(MuxError::InvalidHeader("the timecode scale is too large"));
+        }
+        if self.tracks.is_empty() {
+            return Err(MuxError::InvalidHeader("there are no tracks"));
+        }
+        if self.tracks.len() > usize::from(MAX_TRACK_NUMBER) {
+            return Err(MuxError::InvalidHeader("too many tracks"));
+        }
+        if let Some(number) = self.cues_track {
+            self.track(number).ok_or(MuxError::UnknownTrack(number))?;
+        }
+        self.tracks.iter().try_for_each(Track::validate)
+    }
+
+    fn is_webm(&self) -> bool {
+        self.tracks
+            .iter()
+            .all(|track| !matches!(track.codec_id, CodecId::Other(_)))
+    }
+}
+
+/// Number of a track in its segment, starting at 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TrackNumber(u8);
+
+impl TrackNumber {
+    /// Returns the number as stored in the file.
+    #[must_use]
+    pub fn get(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn index(self) -> usize {
+        usize::from(self.0) - 1
+    }
+}
+
+/// Codec of a track.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CodecId {
+    /// `V_VP8`
+    Vp8,
+    /// `V_VP9`
+    Vp9,
+    /// `V_AV1`, which requires codec private data.
+    Av1,
+    /// `A_OPUS`
+    Opus,
+    /// `A_VORBIS`
+    Vorbis,
+    /// Any other codec ID. The file is then marked as Matroska rather than WebM.
+    Other(Vec<u8>),
+}
+
+impl CodecId {
+    /// Returns the text stored in the file.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Vp8 => b"V_VP8",
+            Self::Vp9 => b"V_VP9",
+            Self::Av1 => b"V_AV1",
+            Self::Opus => b"A_OPUS",
+            Self::Vorbis => b"A_VORBIS",
+            Self::Other(id) => id,
+        }
+    }
+}
+
+impl From<Vec<u8>> for CodecId {
+    fn from(id: Vec<u8>) -> Self {
+        match id.as_slice() {
+            b"V_VP8" => Self::Vp8,
+            b"V_VP9" => Self::Vp9,
+            b"V_AV1" => Self::Av1,
+            b"A_OPUS" => Self::Opus,
+            b"A_VORBIS" => Self::Vorbis,
+            _ => Self::Other(id),
+        }
+    }
+}
+
+/// Description of a track.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Track {
+    /// Codec of the track.
+    pub codec_id: CodecId,
+    /// Unique ID of the track. A random one is used when it is absent.
+    pub uid: Option<u64>,
+    /// Name shown to users, as UTF-8.
+    pub name: Option<Vec<u8>>,
+    /// Initialization data of the codec.
+    pub codec_private: Option<Vec<u8>>,
+    /// Delay added by the codec, in nanoseconds.
+    pub codec_delay_ns: u64,
+    /// Duration to decode before the position of a seek, in nanoseconds.
+    pub seek_pre_roll_ns: u64,
+    /// What is specific to video or audio.
+    pub settings: TrackSettings,
+}
+
+impl Track {
+    /// Creates a video track for frames of `size` pixels.
+    #[must_use]
+    pub fn video(codec_id: CodecId, size: Dimensions) -> Self {
+        Self::new(
+            codec_id,
+            TrackSettings::Video(VideoSettings {
+                size,
+                display_size: None,
+                stereo_mode: StereoMode::Mono,
+                frame_rate: None,
+                colour: None,
+                projection: None,
+            }),
+        )
+    }
+
+    /// Creates an audio track.
+    #[must_use]
+    pub fn audio(codec_id: CodecId, sampling_frequency: f32, channels: u32) -> Self {
+        Self::new(
+            codec_id,
+            TrackSettings::Audio(AudioSettings {
+                sampling_frequency,
+                channels,
+                bit_depth: None,
+            }),
+        )
+    }
+
+    fn new(codec_id: CodecId, settings: TrackSettings) -> Self {
+        Self {
+            codec_id,
+            uid: None,
+            name: None,
+            codec_private: None,
+            codec_delay_ns: 0,
+            seek_pre_roll_ns: 0,
+            settings,
+        }
+    }
+
+    /// Returns whether this is a video track.
+    #[must_use]
+    pub fn is_video(&self) -> bool {
+        matches!(self.settings, TrackSettings::Video(_))
+    }
+
+    /// Returns the video settings, when this is a video track.
+    pub fn video_settings_mut(&mut self) -> Option<&mut VideoSettings> {
+        match &mut self.settings {
+            TrackSettings::Video(video) => Some(video),
+            TrackSettings::Audio(_) => None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), MuxError> {
+        let has_private_data = self.codec_private.as_ref().is_some_and(|data| !data.is_empty());
+        if self.codec_id == CodecId::Av1 && !has_private_data {
+            return Err(MuxError::InvalidHeader("an AV1 track needs codec private data"));
+        }
+        match &self.settings {
+            TrackSettings::Video(VideoSettings {
+                colour: Some(colour), ..
+            }) if !colour.is_valid() => Err(MuxError::InvalidHeader("the colour description is invalid")),
+            _ => Ok(()),
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>, number: u64) {
+        put_master(out, id::TRACK_ENTRY, |out| {
+            put_uint(out, id::TRACK_NUMBER, number);
+            put_uint(out, id::TRACK_UID, self.uid.unwrap_or_else(random_uid));
+            put_uint(out, id::TRACK_TYPE, if self.is_video() { 1 } else { 2 });
+            if self.codec_delay_ns > 0 {
+                put_uint(out, id::CODEC_DELAY, self.codec_delay_ns);
+            }
+            if self.seek_pre_roll_ns > 0 {
+                put_uint(out, id::SEEK_PRE_ROLL, self.seek_pre_roll_ns);
+            }
+            put_bytes(out, id::CODEC_ID, self.codec_id.as_bytes());
+            if let Some(data) = self.codec_private.as_ref().filter(|data| !data.is_empty()) {
+                put_bytes(out, id::CODEC_PRIVATE, data);
+            }
+            if let Some(name) = &self.name {
+                put_bytes(out, id::NAME, name);
+            }
+            match &self.settings {
+                TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out)),
+                TrackSettings::Audio(audio) => put_master(out, id::AUDIO, |out| audio.write(out)),
+            }
+        });
+    }
+}
+
+/// Settings that depend on the type of a track.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+#[allow(clippy::large_enum_variant)] // There is one value per track.
+pub enum TrackSettings {
+    /// The track is video.
+    Video(VideoSettings),
+    /// The track is audio.
+    Audio(AudioSettings),
+}
+
+/// Width and height of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dimensions {
+    /// Horizontal size.
+    pub width: u32,
+    /// Vertical size.
+    pub height: u32,
+}
+
+impl Dimensions {
+    /// Groups a width and a height.
+    #[must_use]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// Settings of a video track.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct VideoSettings {
+    /// Size of the encoded frames, in pixels.
+    pub size: Dimensions,
+    /// Size at which to show the frames, when their pixels are not square.
+    pub display_size: Option<Dimensions>,
+    /// Layout of the two views of a stereoscopic video.
+    pub stereo_mode: StereoMode,
+    /// Informational frame rate, in frames per second.
+    pub frame_rate: Option<f32>,
+    /// Colour description. Players guess when it is absent.
+    pub colour: Option<Colour>,
+    /// Projection of a spherical video.
+    pub projection: Option<Projection>,
+}
+
+impl VideoSettings {
+    fn write(&self, out: &mut Vec<u8>) {
+        put_uint(out, id::PIXEL_WIDTH, self.size.width.into());
+        put_uint(out, id::PIXEL_HEIGHT, self.size.height.into());
+        if let Some(display) = self.display_size {
+            put_uint(out, id::DISPLAY_WIDTH, display.width.into());
+            put_uint(out, id::DISPLAY_HEIGHT, display.height.into());
+        }
+        if self.stereo_mode != StereoMode::Mono {
+            put_uint(out, id::STEREO_MODE, self.stereo_mode.code());
+        }
+        if let Some(frame_rate) = self.frame_rate.filter(|rate| *rate > 0.0) {
+            put_float(out, id::FRAME_RATE, frame_rate);
+        }
+        if let Some(colour) = &self.colour {
+            colour.write(out);
+        }
+        if let Some(projection) = &self.projection {
+            projection.write(out);
+        }
+    }
+}
+
+/// Settings of an audio track.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AudioSettings {
+    /// Samples per second.
+    pub sampling_frequency: f32,
+    /// Number of channels.
+    pub channels: u32,
+    /// Bits per sample.
+    pub bit_depth: Option<u32>,
+}
+
+impl AudioSettings {
+    fn write(&self, out: &mut Vec<u8>) {
+        put_float(out, id::SAMPLING_FREQUENCY, self.sampling_frequency);
+        put_uint(out, id::CHANNELS, self.channels.into());
+        if let Some(bit_depth) = self.bit_depth {
+            put_uint(out, id::BIT_DEPTH, bit_depth.into());
+        }
+    }
+}
+
+/// Layout of the views of a stereoscopic video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum StereoMode {
+    /// A single view.
+    #[default]
+    Mono,
+    /// Side by side, with the left eye first.
+    SideBySideLeftFirst,
+    /// Top and bottom, with the right eye first.
+    TopBottomRightFirst,
+    /// Top and bottom, with the left eye first.
+    TopBottomLeftFirst,
+    /// Side by side, with the right eye first.
+    SideBySideRightFirst,
+}
+
+impl StereoMode {
+    fn code(self) -> u64 {
+        match self {
+            Self::Mono => 0,
+            Self::SideBySideLeftFirst => 1,
+            Self::TopBottomRightFirst => 2,
+            Self::TopBottomLeftFirst => 3,
+            Self::SideBySideRightFirst => 11,
+        }
+    }
+}
+
+/// Colour description of a video track.
+///
+/// Matrix coefficients, transfer characteristics and primaries are the code points of ITU-T H.273.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Colour {
+    /// Matrix used to derive luma and chroma.
+    pub matrix_coefficients: Option<u64>,
+    /// Bits per colour channel.
+    pub bits_per_channel: Option<u64>,
+    /// Horizontal chroma subsampling.
+    pub chroma_subsampling_horz: Option<u64>,
+    /// Vertical chroma subsampling.
+    pub chroma_subsampling_vert: Option<u64>,
+    /// Additional horizontal subsampling of the Cb channel.
+    pub cb_subsampling_horz: Option<u64>,
+    /// Additional vertical subsampling of the Cb channel.
+    pub cb_subsampling_vert: Option<u64>,
+    /// Horizontal position of chroma samples.
+    pub chroma_siting_horz: Option<u64>,
+    /// Vertical position of chroma samples.
+    pub chroma_siting_vert: Option<u64>,
+    /// 1 for limited (broadcast) range, 2 for full range.
+    pub range: Option<u64>,
+    /// Transfer characteristics.
+    pub transfer_characteristics: Option<u64>,
+    /// Colour primaries.
+    pub primaries: Option<u64>,
+    /// Maximum brightness of a pixel, in cd/m².
+    pub max_cll: Option<u64>,
+    /// Maximum average brightness of a frame, in cd/m².
+    pub max_fall: Option<u64>,
+    /// Properties of the display used for mastering.
+    pub mastering_metadata: Option<MasteringMetadata>,
+}
+
+impl Colour {
+    /// Full range BT.709 with the sRGB transfer function, which is what XMF encodes.
+    ///
+    /// Players assume limited range when a recording is not tagged, and show washed out or crushed colours.
+    #[must_use]
+    pub fn full_range_bt709() -> Self {
+        const BT709: u64 = 1;
+        const FULL_RANGE: u64 = 2;
+        const SRGB: u64 = 13;
+
+        Self {
+            matrix_coefficients: Some(BT709),
+            range: Some(FULL_RANGE),
+            transfer_characteristics: Some(SRGB),
+            primaries: Some(BT709),
+            ..Self::default()
+        }
+    }
+
+    /// Applies the same checks as libwebm, which rejects some values registered more recently.
+    fn is_valid(&self) -> bool {
+        fn absent_or(value: Option<u64>, is_valid: impl FnOnce(u64) -> bool) -> bool {
+            value.map_or(true, is_valid)
+        }
+
+        absent_or(self.matrix_coefficients, |value| value <= 10)
+            && absent_or(self.chroma_siting_horz, |value| value <= 2)
+            && absent_or(self.chroma_siting_vert, |value| value <= 2)
+            && absent_or(self.range, |value| value <= 3)
+            && absent_or(self.transfer_characteristics, |value| (1..=18).contains(&value))
+            && absent_or(self.primaries, |value| value <= 10 || value == 22)
+            && self
+                .mastering_metadata
+                .as_ref()
+                .map_or(true, MasteringMetadata::is_valid)
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        let mut payload = Vec::new();
+        for (id, value) in [
+            (id::MATRIX_COEFFICIENTS, self.matrix_coefficients),
+            (id::BITS_PER_CHANNEL, self.bits_per_channel),
+            (id::CHROMA_SUBSAMPLING_HORZ, self.chroma_subsampling_horz),
+            (id::CHROMA_SUBSAMPLING_VERT, self.chroma_subsampling_vert),
+            (id::CB_SUBSAMPLING_HORZ, self.cb_subsampling_horz),
+            (id::CB_SUBSAMPLING_VERT, self.cb_subsampling_vert),
+            (id::CHROMA_SITING_HORZ, self.chroma_siting_horz),
+            (id::CHROMA_SITING_VERT, self.chroma_siting_vert),
+            (id::RANGE, self.range),
+            (id::TRANSFER_CHARACTERISTICS, self.transfer_characteristics),
+            (id::PRIMARIES, self.primaries),
+            (id::MAX_CLL, self.max_cll),
+            (id::MAX_FALL, self.max_fall),
+        ] {
+            if let Some(value) = value {
+                put_uint(&mut payload, id, value);
+            }
+        }
+        if let Some(metadata) = &self.mastering_metadata {
+            metadata.write(&mut payload);
+        }
+        if !payload.is_empty() {
+            put_bytes(out, id::COLOUR, &payload);
+        }
+    }
+}
+
+/// Position of a colour on the CIE 1931 diagram.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Chromaticity {
+    /// Horizontal coordinate, from 0 to 1.
+    pub x: f32,
+    /// Vertical coordinate, from 0 to 1.
+    pub y: f32,
+}
+
+impl Chromaticity {
+    fn is_valid(&self) -> bool {
+        (0.0..=1.0).contains(&self.x) && (0.0..=1.0).contains(&self.y)
+    }
+}
+
+/// Properties of the display used to master a video.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MasteringMetadata {
+    /// Red primary.
+    pub red: Option<Chromaticity>,
+    /// Green primary.
+    pub green: Option<Chromaticity>,
+    /// Blue primary.
+    pub blue: Option<Chromaticity>,
+    /// White point.
+    pub white_point: Option<Chromaticity>,
+    /// Maximum luminance, in cd/m². Must come with a minimum.
+    pub luminance_max: Option<f32>,
+    /// Minimum luminance, in cd/m².
+    pub luminance_min: Option<f32>,
+}
+
+impl MasteringMetadata {
+    fn is_valid(&self) -> bool {
+        // libwebm compares an absent minimum as the largest float, hence rejects a maximum on its own.
+        let luminance_max = self.luminance_max.unwrap_or(f32::MAX);
+        let luminance_min = self.luminance_min.unwrap_or(f32::MAX);
+        let is_luminance_valid = self
+            .luminance_min
+            .map_or(true, |min| (0.0..=999.99).contains(&min) && min <= luminance_max)
+            && self
+                .luminance_max
+                .map_or(true, |max| (0.0..=9999.99).contains(&max) && max >= luminance_min);
+
+        is_luminance_valid
+            && [&self.red, &self.green, &self.blue, &self.white_point]
+                .into_iter()
+                .flatten()
+                .all(Chromaticity::is_valid)
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        let mut payload = Vec::new();
+        if let Some(max) = self.luminance_max {
+            put_float(&mut payload, id::LUMINANCE_MAX, max);
+        }
+        if let Some(min) = self.luminance_min {
+            put_float(&mut payload, id::LUMINANCE_MIN, min);
+        }
+        for (x_id, y_id, chromaticity) in [
+            (id::PRIMARY_R_CHROMATICITY_X, id::PRIMARY_R_CHROMATICITY_Y, self.red),
+            (id::PRIMARY_G_CHROMATICITY_X, id::PRIMARY_G_CHROMATICITY_Y, self.green),
+            (id::PRIMARY_B_CHROMATICITY_X, id::PRIMARY_B_CHROMATICITY_Y, self.blue),
+            (
+                id::WHITE_POINT_CHROMATICITY_X,
+                id::WHITE_POINT_CHROMATICITY_Y,
+                self.white_point,
+            ),
+        ] {
+            if let Some(Chromaticity { x, y }) = chromaticity {
+                put_float(&mut payload, x_id, x);
+                put_float(&mut payload, y_id, y);
+            }
+        }
+        if !payload.is_empty() {
+            put_bytes(out, id::MASTERING_METADATA, &payload);
+        }
+    }
+}
+
+/// Projection of a spherical video.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Projection {
+    /// 0 for rectangular, 1 for equirectangular, 2 for a cube map, 3 for a mesh.
+    pub kind: u64,
+    /// Data specific to the kind of projection.
+    pub private_data: Vec<u8>,
+    /// Rotation around the vertical axis, in degrees.
+    pub pose_yaw: f32,
+    /// Rotation around the lateral axis, in degrees.
+    pub pose_pitch: f32,
+    /// Rotation around the longitudinal axis, in degrees.
+    pub pose_roll: f32,
+}
+
+impl Projection {
+    fn write(&self, out: &mut Vec<u8>) {
+        put_master(out, id::PROJECTION, |out| {
+            put_uint(out, id::PROJECTION_TYPE, self.kind);
+            if !self.private_data.is_empty() {
+                put_bytes(out, id::PROJECTION_PRIVATE, &self.private_data);
+            }
+            put_float(out, id::PROJECTION_POSE_YAW, self.pose_yaw);
+            put_float(out, id::PROJECTION_POSE_PITCH, self.pose_pitch);
+            put_float(out, id::PROJECTION_POSE_ROLL, self.pose_roll);
+        });
+    }
+}
+
+/// Group of related tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tag {
+    /// Names and values of the group.
+    pub simple_tags: Vec<SimpleTag>,
+}
+
+/// Name and value, as UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SimpleTag {
+    /// What the tag describes, such as `TITLE`.
+    pub name: Vec<u8>,
+    /// Text of the tag.
+    pub value: Vec<u8>,
+}
+
+impl Tag {
+    fn write(&self, out: &mut Vec<u8>) {
+        put_master(out, id::TAG, |out| {
+            for tag in &self.simple_tags {
+                put_master(out, id::SIMPLE_TAG, |out| {
+                    put_bytes(out, id::TAG_NAME, &tag.name);
+                    put_bytes(out, id::TAG_STRING, &tag.value);
+                });
+            }
+        });
+    }
+}
+
+/// Whether the output can be patched once the final sizes are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputKind {
+    Seekable,
+    Live,
+}
+
+/// Encoded start of a file. Offsets are relative to its first byte.
+#[derive(Debug)]
+pub(crate) struct EncodedHeader {
+    pub(crate) bytes: Vec<u8>,
+    /// Size field of the segment.
+    pub(crate) segment_size_offset: usize,
+    /// Start of the segment payload, which is the origin of the positions stored in the seek head and in the cues.
+    pub(crate) payload_offset: usize,
+    /// Placeholder for the duration, in seekable files.
+    pub(crate) duration_offset: usize,
+    /// ID and position, relative to the segment payload, of what precedes the clusters.
+    pub(crate) seek_entries: Vec<SeekEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeekEntry {
+    pub(crate) id: u32,
+    pub(crate) position: u64,
+}
+
+impl EncodedHeader {
+    pub(crate) fn new(header: &SegmentHeader, kind: OutputKind) -> Result<Self, MuxError> {
+        header.validate()?;
+
+        let mut bytes = Vec::new();
+        put_master(&mut bytes, id::EBML, |out| {
+            put_uint(out, id::EBML_VERSION, 1);
+            put_uint(out, id::EBML_READ_VERSION, 1);
+            put_uint(out, id::EBML_MAX_ID_LENGTH, 4);
+            put_uint(out, id::EBML_MAX_SIZE_LENGTH, 8);
+            let doc_type: &[u8] = if header.is_webm() { b"webm" } else { b"matroska" };
+            put_bytes(out, id::DOC_TYPE, doc_type);
+            put_uint(out, id::DOC_TYPE_VERSION, 4);
+            put_uint(out, id::DOC_TYPE_READ_VERSION, 2);
+        });
+
+        put_id(&mut bytes, id::SEGMENT);
+        let segment_size_offset = bytes.len();
+        bytes.extend_from_slice(&UNKNOWN_SIZE);
+        let payload_offset = bytes.len();
+
+        if kind == OutputKind::Seekable {
+            put_void(&mut bytes, SEEK_HEAD_SIZE);
+        }
+
+        let mut seek_entries = Vec::new();
+        let mut begin = |id: u32, bytes: &Vec<u8>| {
+            seek_entries.push(SeekEntry {
+                id,
+                position: (bytes.len() - payload_offset) as u64,
+            });
+        };
+
+        begin(id::INFO, &bytes);
+        let mut info = Vec::new();
+        put_uint(&mut info, id::TIMECODE_SCALE, header.timecode_scale_ns);
+        let offset_in_info = info.len();
+        if kind == OutputKind::Seekable {
+            put_float(&mut info, id::DURATION, 1.0);
+        }
+        if let Some(date) = header.date_utc_ns {
+            put_date(&mut info, id::DATE_UTC, date);
+        }
+        put_bytes(&mut info, id::MUXING_APP, &header.muxing_app);
+        put_bytes(&mut info, id::WRITING_APP, &header.writing_app);
+        put_bytes(&mut bytes, id::INFO, &info);
+        let duration_offset = bytes.len() - info.len() + offset_in_info;
+
+        begin(id::TRACKS, &bytes);
+        put_master(&mut bytes, id::TRACKS, |out| {
+            for (track, number) in header.tracks.iter().zip(1..) {
+                track.write(out, number);
+            }
+        });
+
+        if !header.tags.is_empty() {
+            begin(id::TAGS, &bytes);
+            put_master(&mut bytes, id::TAGS, |out| {
+                for tag in &header.tags {
+                    tag.write(out);
+                }
+            });
+        }
+
+        begin(id::CLUSTER, &bytes);
+
+        Ok(Self {
+            bytes,
+            segment_size_offset,
+            payload_offset,
+            duration_offset,
+            seek_entries,
+        })
+    }
+}
+
+/// Encodes a seek head that takes exactly the room reserved for it.
+pub(crate) fn encode_seek_head(entries: &[SeekEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SEEK_HEAD_SIZE);
+    put_master(&mut out, id::SEEK_HEAD, |out| {
+        for entry in entries {
+            put_master(out, id::SEEK, |out| {
+                put_uint(out, id::SEEK_ID, entry.id.into());
+                put_uint(out, id::SEEK_POSITION, entry.position);
+            });
+        }
+    });
+    let left = SEEK_HEAD_SIZE.saturating_sub(out.len());
+    put_void(&mut out, left);
+    out
+}
+
+/// Returns a non-zero ID of at most 56 bits, like libwebm.
+///
+/// Track IDs only have to be distinct, so the random keys that std generates for its hash maps are good enough.
+fn random_uid() -> u64 {
+    let random = RandomState::new().build_hasher().finish();
+    (random >> 8).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_numbers_start_at_one_and_stop_at_126() {
+        let mut header = SegmentHeader::new("test");
+        let track = Track::video(CodecId::Vp8, Dimensions::new(2, 2));
+        for expected in 1..=126 {
+            let number = header.add_track(track.clone()).expect("the track fits");
+            assert_eq!(number.get(), expected);
+        }
+        assert!(header.add_track(track).is_err());
+    }
+
+    #[test]
+    fn colour_checks_follow_libwebm() {
+        assert!(Colour::default().is_valid());
+        assert!(Colour::full_range_bt709().is_valid());
+
+        let display_p3 = Colour {
+            primaries: Some(12),
+            ..Colour::default()
+        };
+        assert!(!display_p3.is_valid());
+
+        let with_luminance = |luminance_min, luminance_max| Colour {
+            mastering_metadata: Some(MasteringMetadata {
+                luminance_min,
+                luminance_max,
+                ..MasteringMetadata::default()
+            }),
+            ..Colour::default()
+        };
+        assert!(with_luminance(Some(0.01), Some(1000.0)).is_valid());
+        assert!(with_luminance(Some(0.01), None).is_valid());
+        assert!(!with_luminance(None, Some(1000.0)).is_valid());
+        assert!(!with_luminance(Some(500.0), Some(100.0)).is_valid());
+    }
+
+    #[test]
+    fn seek_head_always_fills_its_room() {
+        let largest = SeekEntry {
+            id: id::CUES,
+            position: (1 << 56) - 1,
+        };
+        let smallest = SeekEntry {
+            id: id::INFO,
+            position: 0,
+        };
+        for entries in [vec![smallest], vec![smallest; 5], vec![largest; 5]] {
+            assert_eq!(encode_seek_head(&entries).len(), SEEK_HEAD_SIZE);
+        }
+    }
+
+    #[test]
+    fn random_uids_are_distinct_and_fit_in_56_bits() {
+        let (first, second) = (random_uid(), random_uid());
+        assert_ne!(first, second);
+        for uid in [first, second] {
+            assert!(uid > 0 && uid < 1 << 56, "uid {uid:#x}");
+        }
+    }
+}

@@ -1,3 +1,57 @@
 //! Writes and remuxes the WebM files produced by XMF, without any C++ dependency.
+//!
+//! - [`Muxer`] writes encoded frames to a seekable file, or to a live stream that cannot seek.
+//! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a seekable file.
+//!   [`remux_file`] does the same from one path to another.
+//!
+//! The output matches what libwebm produces for the same input. This crate is derived from libwebm, which is distributed
+//! under the license in `LICENSE-libwebm`.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::io::Cursor;
+//!
+//! use xmf_webm::{CodecId, Colour, Dimensions, Frame, Muxer, SegmentHeader, Track};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut track = Track::video(CodecId::Vp8, Dimensions::new(1920, 1080));
+//! if let Some(video) = track.video_settings_mut() {
+//!     video.colour = Some(Colour::full_range_bt709());
+//! }
+//!
+//! let mut header = SegmentHeader::new("xmf");
+//! let video = header.add_track(track)?;
+//!
+//! let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header)?;
+//! muxer.write_frame(Frame {
+//!     track: video,
+//!     timestamp_ns: 0,
+//!     is_keyframe: true,
+//!     discard_padding_ns: None,
+//!     data: b"encoded frame",
+//! })?;
+//! let file = muxer.finalize()?.into_inner();
+//! # assert!(!file.is_empty());
+//! # Ok(())
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+use libloading as _; // Only used by the integration tests.
+
+mod ebml;
+mod header;
+mod mux;
+mod parse;
+mod remux;
+
+pub use header::{
+    AudioSettings, Chromaticity, CodecId, Colour, Dimensions, MasteringMetadata, Projection, SegmentHeader, SimpleTag,
+    StereoMode, Tag, Track, TrackNumber, TrackSettings, VideoSettings,
+};
+pub use mux::{Frame, MuxError, Muxer};
+pub use parse::ParseError;
+pub use remux::{remux_file, Recording, RemuxError};

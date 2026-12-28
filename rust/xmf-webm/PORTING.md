@@ -1,0 +1,69 @@
+# Port of libwebm
+
+This crate replaces the parts of libwebm that libxmf uses: `mkvmuxer` for recordings (`XmfWebM.cpp`), and `mkvparser` for
+remuxing (`XmfMuxer.cpp`). It is derived from libwebm, whose notice is in `LICENSE-libwebm`.
+
+It has its own small EBML layer, because the output matches libwebm byte for byte, including the width of each size
+field, and because the parser has to tolerate the same damage. The existing crates offer neither.
+
+## API mapping
+
+| Original | Rust |
+|---|---|
+| `mkvmuxer::Segment` with a seekable writer | `Muxer::new_seekable` |
+| `mkvmuxer::Segment` with a writer that cannot seek | `Muxer::new_live` |
+| `SegmentInfo`, `AddVideoTrack`, `AddAudioTrack`, `AddTag`, `CuesTrack` | `SegmentHeader`, `Track`, `Tag` |
+| `mkvmuxer::Colour`, `Projection` | `Colour`, `Projection` |
+| `Segment::AddFrame`, `AddGenericFrame` | `Muxer::write_frame` |
+| `Segment::Finalize` | `Muxer::finalize`, which returns the output |
+| `XmfWebMMuxer_Remux` | `remux_file`, or `Recording::parse` then `Recording::remux` |
+| `-1001`, `-1002`, `-1003` | `RemuxError::Open`, `RemuxError::Parse`, `RemuxError::Mux` |
+
+## Deliberate differences
+
+- `XmfWebMMuxer_Remux` crashes when the file ends before its tracks. This is now a parse error.
+- The output is not created when the input is invalid. libxmf created it first.
+- `remux_file` refuses to write over its input, whatever the paths: this is detected by locking the input on Windows, and
+  by comparing the device and inode elsewhere. libxmf has the same lock on Windows, and erased the file elsewhere. As in
+  libxmf, an existing output is replaced directly, not through a temporary file: when the copy fails after it started,
+  the previous content is lost and an incomplete file is left.
+- After a failure of the output, all the calls to a `Muxer` return an error, including `finalize`. libwebm carries on.
+- A video frame can come more than 32.767 s after audio that is held for it. The audio then goes before the cluster of
+  the video frame, whereas libwebm fails.
+- Some errors are now `Parse` where libxmf returned `-1003`: an invalid first block, a cluster without a timecode, a tag
+  without a name or a text, and a file that ends in the ID of its first cluster. Failures to read a frame are `Parse` too, where libxmf returned `1`.
+- Values out of range are errors where libwebm wraps them around and writes a file that cannot be used: dimensions and
+  channels over 32 bits, negative or huge timestamps, sampling frequencies over 31 bits, codec delays over 63 bits.
+- Dimensions from 2^31 to 2^32 are copied, where libxmf made them negative.
+- Damage in what is not copied is ignored, where libwebm rejects it: seek head, chapters, cues, and unused settings of a
+  track such as the lacing flag.
+- A damaged timecode at the end of a live recording is an error only if it is entirely in the file. libwebm ignores more
+  of these cases when the rest of the cluster ends after the file.
+- Limits protect from hostile input: 64 MiB for tags, names and codec data, 256 MiB for audio that waits for video.
+- libwebm features that libxmf does not use are not ported: chapters, chunking, accurate cluster durations, block
+  additions, metadata tracks, and moving the cues to the front.
+
+## Preserved quirks
+
+- The duration of a recording is the timestamp of its last frame, and ignores how long it is shown. A recording with a
+  single frame at zero keeps the placeholder, 1.
+- A live stream ends with cues, although nothing points to them.
+- The reference of a block with padding is an absolute time, although the format wants a relative one.
+- Primaries of 12 (Display P3) are rejected, because the table in libwebm is older.
+- When remuxing:
+  - the cues index the audio track when there is one, so that some cues point to clusters without a video keyframe;
+  - the frames of all tracks of the same type go to the last one;
+  - the display size, stereo mode, language and default duration are not copied, and neither are tags after the clusters;
+  - the sampling frequency is truncated to an integer;
+  - a last cluster of known size is dropped entirely when it is not complete.
+
+## Verification
+
+`XMF_REFERENCE_LIBRARY=<path of xmf.dll> cargo test -p xmf-webm` compares the output with libwebm, byte for byte once the
+random track IDs are equal, and the error codes. Without the variable, these tests return early and show as passed. With
+it, `sample1-reference.webm` must be next to the library. They cover:
+
+- recordings made on the fly by the native recorder, to a file and to a live buffer;
+- `sample1-reference.webm`: muxed again, remuxed, and remuxed when truncated;
+- about 50 small files with one particularity each, and two of them truncated at every length;
+- one file for each of the main differences above, with the results expected from both implementations.

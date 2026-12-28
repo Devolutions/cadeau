@@ -1,0 +1,1101 @@
+//! Reader for untrusted WebM files, tolerant to a damaged end.
+//!
+//! Sizes and offsets are checked against the length of the file before they are used, and every step moves forward, so
+//! that memory and time stay proportional to the length of the file.
+
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::{error, fmt};
+
+use crate::ebml::id;
+use crate::header::{
+    AudioSettings, Chromaticity, CodecId, Colour, Dimensions, MasteringMetadata, Projection, SimpleTag, Tag, Track,
+    TrackSettings,
+};
+use crate::mux::to_f32;
+
+/// The EBML header may be preceded by garbage, up to this many bytes.
+const MAX_LEADING_BYTES: u64 = 1024;
+
+/// Limit on the memory used by names, tags and codec private data, all together.
+const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What an empty tag costs in memory, to count it against [`MAX_METADATA_BYTES`].
+const TAG_OVERHEAD: u64 = 64;
+
+/// Track numbers are read on one byte.
+const MAX_TRACK_NUMBER: u64 = 127;
+
+/// Largest frame that libwebm accepts.
+const MAX_FRAME_LEN: u64 = i32::MAX as u64;
+
+const TRACK_TYPE_VIDEO: u64 = 1;
+const TRACK_TYPE_AUDIO: u64 = 2;
+
+/// Error returned when a file cannot be read.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ParseError {
+    /// The input failed.
+    Io(io::Error),
+    /// The file ends in the middle of its headers.
+    Truncated {
+        /// Offset of the incomplete element.
+        offset: u64,
+    },
+    /// The file is not a valid WebM file.
+    Invalid {
+        /// Offset of the invalid data.
+        offset: u64,
+        /// What is wrong.
+        reason: &'static str,
+    },
+}
+
+impl ParseError {
+    fn invalid(offset: u64, reason: &'static str) -> Self {
+        Self::Invalid { offset, reason }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(_) => write!(f, "failed to read the input"),
+            Self::Truncated { offset } => write!(f, "the file is truncated at offset {offset}"),
+            Self::Invalid { offset, reason } => write!(f, "invalid file at offset {offset}: {reason}"),
+        }
+    }
+}
+
+impl error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ParseError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+type Result<T, E = ParseError> = std::result::Result<T, E>;
+
+/// Random access to the bytes of a file.
+#[derive(Debug)]
+pub(crate) struct Source<R> {
+    reader: BufReader<R>,
+    position: u64,
+    len: u64,
+    metadata_left: u64,
+}
+
+/// Element whose payload is known to be within its parent.
+#[derive(Debug, Clone, Copy)]
+struct Element {
+    id: u32,
+    start: u64,
+    end: u64,
+}
+
+impl Element {
+    fn len(&self) -> u64 {
+        self.end - self.start
+    }
+}
+
+/// Size field of an element.
+#[derive(Debug, Clone, Copy)]
+struct ElementSize {
+    value: u64,
+    /// The size is the reserved value for unknown sizes. `value` is then meaningless.
+    is_unknown: bool,
+    payload: u64,
+}
+
+impl<R: Read + Seek> Source<R> {
+    pub(crate) fn new(mut reader: R) -> Result<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+        // Sizes are below 2^56, so that no sum of an offset and a size can overflow.
+        if len > i64::MAX as u64 / 2 {
+            return Err(ParseError::invalid(0, "the file is too large"));
+        }
+        Ok(Self {
+            reader: BufReader::with_capacity(64 * 1024, reader),
+            position: 0,
+            len,
+            metadata_left: MAX_METADATA_BYTES,
+        })
+    }
+
+    /// Fills `buffer` with the bytes at `offset`.
+    pub(crate) fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+        if offset + buffer.len() as u64 > self.len {
+            return Err(ParseError::Truncated { offset });
+        }
+        // Keeps the content of the buffer when the target is in it, unlike an absolute seek.
+        match (i64::try_from(offset), i64::try_from(self.position)) {
+            (Ok(target), Ok(current)) => self.reader.seek_relative(target - current)?,
+            _ => return Err(ParseError::invalid(offset, "the offset is out of range")),
+        }
+        self.reader.read_exact(buffer)?;
+        self.position = offset + buffer.len() as u64;
+        Ok(())
+    }
+
+    /// Reads a variable-length integer that ends before `stop`, keeping its length marker.
+    fn read_vint(&mut self, offset: u64, stop: Option<u64>) -> Result<(u64, u32)> {
+        let mut first = [0];
+        self.read_at(offset, &mut first)?;
+        if first == [0] {
+            return Err(ParseError::invalid(offset, "an integer is longer than 8 bytes"));
+        }
+        let len = first[0].leading_zeros() + 1;
+        if stop.is_some_and(|stop| offset + u64::from(len) > stop) {
+            return Err(ParseError::invalid(offset, "an integer overlaps the end of its parent"));
+        }
+        let mut bytes = [0; 8];
+        self.read_at(offset, &mut bytes[8 - len as usize..])?;
+        Ok((u64::from_be_bytes(bytes), len))
+    }
+
+    /// Reads an element ID. Returns it with the offset that follows.
+    fn read_id(&mut self, offset: u64, stop: Option<u64>) -> Result<(u32, u64)> {
+        let (id, len) = self.read_vint(offset, stop)?;
+        let id = u32::try_from(id).map_err(|_| ParseError::invalid(offset, "an element ID is longer than 4 bytes"))?;
+        Ok((id, offset + u64::from(len)))
+    }
+
+    fn read_size(&mut self, offset: u64, stop: Option<u64>) -> Result<ElementSize> {
+        let (value, len) = self.read_vint(offset, stop)?;
+        let mask = (1 << (7 * len)) - 1;
+        Ok(ElementSize {
+            value: value & mask,
+            is_unknown: value & mask == mask,
+            payload: offset + u64::from(len),
+        })
+    }
+
+    /// Reads the header of a child that must end before `stop`.
+    fn child(&mut self, offset: u64, stop: u64) -> Result<Element> {
+        let (id, size_offset) = self.read_id(offset, Some(stop))?;
+        let size = self.read_size(size_offset, Some(stop))?;
+        if size.value > stop - size.payload {
+            return Err(ParseError::invalid(offset, "an element overlaps the end of its parent"));
+        }
+        Ok(Element {
+            id,
+            start: size.payload,
+            end: size.payload + size.value,
+        })
+    }
+
+    fn uint(&mut self, element: Element) -> Result<u64> {
+        let bytes = self.integer_bytes(element)?;
+        let value = u64::from_be_bytes(bytes);
+        // libwebm handles integers as signed.
+        if value > i64::MAX as u64 {
+            return Err(ParseError::invalid(element.start, "an integer is too large"));
+        }
+        Ok(value)
+    }
+
+    fn positive_uint(&mut self, element: Element) -> Result<u64> {
+        match self.uint(element)? {
+            0 => Err(ParseError::invalid(element.start, "an integer is zero")),
+            value => Ok(value),
+        }
+    }
+
+    fn positive_u32(&mut self, element: Element) -> Result<u32> {
+        u32::try_from(self.positive_uint(element)?)
+            .map_err(|_| ParseError::invalid(element.start, "an integer does not fit in 32 bits"))
+    }
+
+    fn int(&mut self, element: Element) -> Result<i64> {
+        let bytes = self.integer_bytes(element)?;
+        // Moves the sign bit of the shortened integer in place, then extends it.
+        let unused_bits = 64 - 8 * element.len();
+        Ok((i64::from_be_bytes(bytes) << unused_bits) >> unused_bits)
+    }
+
+    fn integer_bytes(&mut self, element: Element) -> Result<[u8; 8]> {
+        let mut bytes = [0; 8];
+        match usize::try_from(element.len()) {
+            Ok(len @ 1..=8) => self.read_at(element.start, &mut bytes[8 - len..])?,
+            _ => return Err(ParseError::invalid(element.start, "an integer has an invalid length")),
+        }
+        Ok(bytes)
+    }
+
+    fn float(&mut self, element: Element) -> Result<f64> {
+        let value = match element.len() {
+            4 => {
+                let mut bytes = [0; 4];
+                self.read_at(element.start, &mut bytes)?;
+                f64::from(f32::from_be_bytes(bytes))
+            }
+            8 => {
+                let mut bytes = [0; 8];
+                self.read_at(element.start, &mut bytes)?;
+                f64::from_be_bytes(bytes)
+            }
+            _ => return Err(ParseError::invalid(element.start, "a float has an invalid length")),
+        };
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(ParseError::invalid(element.start, "a float is not finite"))
+        }
+    }
+
+    /// Reads a float in `range` that can be stored on 32 bits.
+    fn float_in(&mut self, element: Element, range: std::ops::RangeInclusive<f64>) -> Result<f32> {
+        let value = self.float(element)?;
+        let is_subnormal = value > 0.0 && value < f64::from(f32::MIN_POSITIVE);
+        if is_subnormal || !range.contains(&value) {
+            return Err(ParseError::invalid(element.start, "a float is out of range"));
+        }
+        Ok(to_f32(value))
+    }
+
+    fn charge_metadata(&mut self, offset: u64, bytes: u64) -> Result<()> {
+        self.metadata_left = self
+            .metadata_left
+            .checked_sub(bytes)
+            .ok_or_else(|| ParseError::invalid(offset, "the file has too much metadata"))?;
+        Ok(())
+    }
+
+    fn bytes(&mut self, element: Element) -> Result<Vec<u8>> {
+        self.charge_metadata(element.start, element.len())?;
+        let len = usize::try_from(element.len())
+            .map_err(|_| ParseError::invalid(element.start, "an element is too large"))?;
+        let mut bytes = vec![0; len];
+        self.read_at(element.start, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Reads text, which may be padded with null bytes.
+    fn text(&mut self, element: Element) -> Result<Vec<u8>> {
+        let mut text = self.bytes(element)?;
+        if let Some(end) = text.iter().position(|byte| *byte == 0) {
+            text.truncate(end);
+        }
+        Ok(text)
+    }
+}
+
+/// Everything read before the first cluster.
+#[derive(Debug)]
+pub(crate) struct InputHeader {
+    pub(crate) timecode_scale_ns: u64,
+    /// In timecode units.
+    pub(crate) duration: Option<f64>,
+    pub(crate) tracks: Vec<InputTrack>,
+    pub(crate) tags: Vec<Tag>,
+    pub(crate) clusters: ClusterScanner,
+}
+
+/// Track of the input. Only video and audio tracks are described.
+#[derive(Debug)]
+pub(crate) struct InputTrack {
+    pub(crate) number: u64,
+    pub(crate) description: Option<Track>,
+}
+
+/// Position in the sequence of clusters.
+#[derive(Debug, Clone)]
+pub(crate) struct ClusterScanner {
+    position: u64,
+    segment_stop: Option<u64>,
+}
+
+/// Position in the blocks of a cluster.
+#[derive(Debug)]
+pub(crate) struct Cluster {
+    timecode: u64,
+    position: u64,
+    /// Absent when the size of the cluster is unknown, as in live recordings.
+    stop: Option<u64>,
+}
+
+/// Block, which contains several frames when it uses lacing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub(crate) track: u64,
+    /// Absolute timecode, which may be negative.
+    pub(crate) timecode: i64,
+    pub(crate) is_keyframe: bool,
+    pub(crate) discard_padding_ns: Option<i64>,
+    pub(crate) frames: Vec<FrameRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameRange {
+    pub(crate) offset: u64,
+    pub(crate) len: usize,
+}
+
+pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>) -> Result<InputHeader> {
+    let (mut position, segment_stop) = find_segment(source)?;
+
+    let mut info = None;
+    let mut tracks = None;
+    let mut tags = None;
+    while position < segment_stop.unwrap_or(source.len) {
+        let (id, size_offset) = source.read_id(position, segment_stop)?;
+        if id == id::CLUSTER {
+            break;
+        }
+        let size = source.read_size(size_offset, segment_stop)?;
+        let element = Element {
+            id,
+            start: size.payload,
+            end: size.payload + size.value,
+        };
+        if segment_stop.is_some_and(|stop| element.end > stop) {
+            return Err(ParseError::invalid(
+                position,
+                "an element overlaps the end of the segment",
+            ));
+        }
+        if element.end > source.len {
+            return Err(ParseError::Truncated { offset: position });
+        }
+        match id {
+            id::INFO if info.is_some() => return Err(ParseError::invalid(position, "duplicate segment information")),
+            id::INFO => info = Some(read_info(source, element)?),
+            id::TRACKS if tracks.is_some() => return Err(ParseError::invalid(position, "duplicate tracks")),
+            id::TRACKS => tracks = Some(read_tracks(source, element)?),
+            id::TAGS if tags.is_none() => tags = Some(read_tags(source, element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    let (timecode_scale_ns, duration) =
+        info.ok_or_else(|| ParseError::invalid(position, "the segment information is missing"))?;
+    Ok(InputHeader {
+        timecode_scale_ns,
+        duration,
+        tracks: tracks.ok_or_else(|| ParseError::invalid(position, "the tracks are missing"))?,
+        tags: tags.unwrap_or_default(),
+        clusters: ClusterScanner { position, segment_stop },
+    })
+}
+
+/// Returns the start of the segment payload, and its end when it is known and within the file.
+fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<(u64, Option<u64>)> {
+    let [first_byte, ..] = id::EBML.to_be_bytes();
+    let mut position = 0;
+    loop {
+        let mut byte = [0];
+        source.read_at(position, &mut byte)?;
+        if byte == [first_byte] {
+            break;
+        }
+        position += 1;
+        if position >= MAX_LEADING_BYTES {
+            return Err(ParseError::invalid(0, "the EBML header is missing"));
+        }
+    }
+
+    let ebml = source.child(position, source.len)?;
+    if ebml.id != id::EBML {
+        return Err(ParseError::invalid(position, "the EBML header is missing"));
+    }
+    check_ebml_header(source, ebml)?;
+
+    position = ebml.end;
+    loop {
+        let (id, size_offset) = source.read_id(position, None)?;
+        let size = source.read_size(size_offset, None)?;
+        let end = size.payload + size.value;
+        if id == id::SEGMENT {
+            // A segment that ends after the file was cut short, hence its size means nothing.
+            let stop = Some(end).filter(|end| !size.is_unknown && *end <= source.len);
+            return Ok((size.payload, stop));
+        }
+        if size.is_unknown {
+            return Err(ParseError::invalid(position, "an element has an unknown size"));
+        }
+        position = end;
+    }
+}
+
+fn check_ebml_header<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<()> {
+    let mut has_doc_type = false;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        let is_supported = match element.id {
+            id::EBML_MAX_ID_LENGTH => source.positive_uint(element)? <= 4,
+            id::EBML_MAX_SIZE_LENGTH => source.positive_uint(element)? <= 8,
+            _ => true,
+        };
+        if !is_supported {
+            return Err(ParseError::invalid(position, "the EBML header is not supported"));
+        }
+        has_doc_type |= element.id == id::DOC_TYPE;
+        position = element.end;
+    }
+    if has_doc_type {
+        Ok(())
+    } else {
+        Err(ParseError::invalid(parent.start, "the document type is missing"))
+    }
+}
+
+/// Returns the timecode scale and the duration.
+fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<(u64, Option<f64>)> {
+    let mut timecode_scale_ns = 1_000_000;
+    let mut duration = None;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::TIMECODE_SCALE => timecode_scale_ns = source.positive_uint(element)?,
+            id::DURATION => {
+                let value = source.float(element)?;
+                if value < 0.0 {
+                    return Err(ParseError::invalid(position, "the duration is negative"));
+                }
+                duration = Some(value);
+            }
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    // libwebm computes the duration in whole nanoseconds.
+    #[allow(clippy::cast_precision_loss)]
+    let scale = timecode_scale_ns as f64;
+    let duration_ns = duration.map(|duration| duration * scale);
+    #[allow(clippy::cast_precision_loss)]
+    if duration_ns.is_some_and(|duration| duration > i64::MAX as f64) {
+        return Err(ParseError::invalid(parent.start, "the duration is too large"));
+    }
+    Ok((timecode_scale_ns, duration_ns.map(|duration| duration.trunc() / scale)))
+}
+
+fn read_tracks<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<InputTrack>> {
+    let mut tracks: Vec<InputTrack> = Vec::new();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        if element.id == id::TRACK_ENTRY && element.len() > 0 {
+            let track = read_track(source, element)?;
+            if tracks.iter().any(|other| other.number == track.number) {
+                return Err(ParseError::invalid(position, "two tracks have the same number"));
+            }
+            tracks.push(track);
+        }
+        position = element.end;
+    }
+    Ok(tracks)
+}
+
+fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<InputTrack> {
+    let mut number = None;
+    let mut track_type = None;
+    let mut codec_id = None;
+    let mut name = None;
+    let mut codec_private = None;
+    let mut codec_delay_ns = 0;
+    let mut seek_pre_roll_ns = 0;
+    let mut video = None;
+    let mut audio = None;
+
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::TRACK_NUMBER => {
+                number = Some(source.positive_uint(element)?).filter(|number| *number <= MAX_TRACK_NUMBER);
+            }
+            id::TRACK_TYPE => track_type = Some(source.positive_uint(element)?),
+            id::CODEC_ID => codec_id = Some(source.text(element)?),
+            id::NAME => name = Some(source.text(element)?),
+            id::CODEC_PRIVATE => codec_private = Some(source.bytes(element)?).filter(|data| !data.is_empty()),
+            id::CODEC_DELAY => codec_delay_ns = source.uint(element)?,
+            id::SEEK_PRE_ROLL => seek_pre_roll_ns = source.uint(element)?,
+            id::VIDEO => video = Some(element),
+            id::AUDIO => audio = Some(element),
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    let number = number.ok_or_else(|| ParseError::invalid(parent.start, "a track has no valid number"))?;
+    let description = match (track_type, video, audio) {
+        (None, _, _) => return Err(ParseError::invalid(parent.start, "a track has no type")),
+        (Some(TRACK_TYPE_VIDEO), Some(video), None) => Some(read_video(source, video, codec_id)?),
+        (Some(TRACK_TYPE_AUDIO), None, Some(audio)) => Some(read_audio(source, audio, codec_id)?),
+        (Some(TRACK_TYPE_VIDEO | TRACK_TYPE_AUDIO), _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
+            return Err(ParseError::invalid(
+                parent.start,
+                "the settings of a track do not match its type",
+            ));
+        }
+        (Some(_), None, None) => None,
+    };
+    Ok(InputTrack {
+        number,
+        description: description.map(|mut track| {
+            track.name = name;
+            track.codec_private = codec_private;
+            // libxmf only copies the delays of audio tracks.
+            if !track.is_video() {
+                track.codec_delay_ns = codec_delay_ns;
+                track.seek_pre_roll_ns = seek_pre_roll_ns;
+            }
+            track
+        }),
+    })
+}
+
+/// Reads the settings of a video track that libxmf copies, which leaves out the display size and the stereo mode.
+fn read_video<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id: Option<Vec<u8>>) -> Result<Track> {
+    let mut size = Dimensions::new(0, 0);
+    let mut frame_rate = None;
+    let mut colour = None;
+    let mut projection = None;
+
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::PIXEL_WIDTH => size.width = source.positive_u32(element)?,
+            id::PIXEL_HEIGHT => size.height = source.positive_u32(element)?,
+            id::FRAME_RATE => {
+                frame_rate = Some(source.float(element)?);
+                if frame_rate <= Some(0.0) {
+                    return Err(ParseError::invalid(position, "the frame rate is not positive"));
+                }
+            }
+            id::COLOUR if colour.is_some() => return Err(ParseError::invalid(position, "duplicate colour")),
+            id::COLOUR => colour = Some(read_colour(source, element)?),
+            id::PROJECTION => projection = Some(read_projection(source, element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    let mut track = Track::video(codec_id.map_or(CodecId::Vp8, CodecId::from), size);
+    if let TrackSettings::Video(settings) = &mut track.settings {
+        settings.frame_rate = frame_rate.map(to_f32);
+        settings.colour = colour;
+        settings.projection = projection;
+    }
+    Ok(track)
+}
+
+fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Colour> {
+    let mut colour = Colour::default();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        let field = match element.id {
+            id::MATRIX_COEFFICIENTS => &mut colour.matrix_coefficients,
+            id::BITS_PER_CHANNEL => &mut colour.bits_per_channel,
+            id::CHROMA_SUBSAMPLING_HORZ => &mut colour.chroma_subsampling_horz,
+            id::CHROMA_SUBSAMPLING_VERT => &mut colour.chroma_subsampling_vert,
+            id::CB_SUBSAMPLING_HORZ => &mut colour.cb_subsampling_horz,
+            id::CB_SUBSAMPLING_VERT => &mut colour.cb_subsampling_vert,
+            id::CHROMA_SITING_HORZ => &mut colour.chroma_siting_horz,
+            id::CHROMA_SITING_VERT => &mut colour.chroma_siting_vert,
+            id::RANGE => &mut colour.range,
+            id::TRANSFER_CHARACTERISTICS => &mut colour.transfer_characteristics,
+            id::PRIMARIES => &mut colour.primaries,
+            id::MAX_CLL => &mut colour.max_cll,
+            id::MAX_FALL => &mut colour.max_fall,
+            id::MASTERING_METADATA if colour.mastering_metadata.is_none() => {
+                colour.mastering_metadata = Some(read_mastering_metadata(source, element)?);
+                position = element.end;
+                continue;
+            }
+            _ => return Err(ParseError::invalid(position, "unexpected element in a colour")),
+        };
+        *field = Some(source.uint(element)?);
+        position = element.end;
+    }
+    Ok(colour)
+}
+
+fn read_mastering_metadata<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<MasteringMetadata> {
+    #[derive(Clone, Copy)]
+    enum Axis {
+        X,
+        Y,
+    }
+
+    let mut metadata = MasteringMetadata::default();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        let chromaticity = match element.id {
+            id::LUMINANCE_MAX => {
+                metadata.luminance_max = Some(source.float_in(element, 0.0..=9999.99)?);
+                None
+            }
+            id::LUMINANCE_MIN => {
+                metadata.luminance_min = Some(source.float_in(element, 0.0..=999.9999)?);
+                None
+            }
+            id::PRIMARY_R_CHROMATICITY_X => Some((&mut metadata.red, Axis::X)),
+            id::PRIMARY_R_CHROMATICITY_Y => Some((&mut metadata.red, Axis::Y)),
+            id::PRIMARY_G_CHROMATICITY_X => Some((&mut metadata.green, Axis::X)),
+            id::PRIMARY_G_CHROMATICITY_Y => Some((&mut metadata.green, Axis::Y)),
+            id::PRIMARY_B_CHROMATICITY_X => Some((&mut metadata.blue, Axis::X)),
+            id::PRIMARY_B_CHROMATICITY_Y => Some((&mut metadata.blue, Axis::Y)),
+            id::WHITE_POINT_CHROMATICITY_X => Some((&mut metadata.white_point, Axis::X)),
+            id::WHITE_POINT_CHROMATICITY_Y => Some((&mut metadata.white_point, Axis::Y)),
+            _ => {
+                return Err(ParseError::invalid(
+                    position,
+                    "unexpected element in mastering metadata",
+                ));
+            }
+        };
+        if let Some((chromaticity, axis)) = chromaticity {
+            let value = source.float_in(element, 0.0..=1.0)?;
+            let chromaticity = chromaticity.get_or_insert_with(Chromaticity::default);
+            match axis {
+                Axis::X => chromaticity.x = value,
+                Axis::Y => chromaticity.y = value,
+            }
+        }
+        position = element.end;
+    }
+    Ok(metadata)
+}
+
+fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Projection> {
+    let any_float = f64::from(f32::MIN)..=f64::from(f32::MAX);
+    let mut projection = Projection::default();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::PROJECTION_TYPE => projection.kind = source.uint(element)?,
+            id::PROJECTION_PRIVATE if element.len() > 0 => projection.private_data = source.bytes(element)?,
+            id::PROJECTION_POSE_YAW => projection.pose_yaw = source.float_in(element, any_float.clone())?,
+            id::PROJECTION_POSE_PITCH => projection.pose_pitch = source.float_in(element, any_float.clone())?,
+            id::PROJECTION_POSE_ROLL => projection.pose_roll = source.float_in(element, any_float.clone())?,
+            _ => return Err(ParseError::invalid(position, "unexpected element in a projection")),
+        }
+        position = element.end;
+    }
+    Ok(projection)
+}
+
+fn read_audio<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id: Option<Vec<u8>>) -> Result<Track> {
+    let mut sampling_frequency = 8000.0;
+    let mut channels = 1;
+    let mut bit_depth = None;
+
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::SAMPLING_FREQUENCY => {
+                sampling_frequency = source.float(element)?;
+                if sampling_frequency <= 0.0 || sampling_frequency > f64::from(i32::MAX) {
+                    return Err(ParseError::invalid(position, "the sampling frequency is out of range"));
+                }
+            }
+            id::CHANNELS => channels = source.positive_u32(element)?,
+            id::BIT_DEPTH => bit_depth = Some(source.positive_u32(element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    // libxmf copies the sampling frequency as an integer.
+    let mut track = Track::audio(
+        codec_id.map_or(CodecId::Vorbis, CodecId::from),
+        to_f32(sampling_frequency.trunc()),
+        channels,
+    );
+    if let TrackSettings::Audio(AudioSettings { bit_depth: depth, .. }) = &mut track.settings {
+        *depth = bit_depth;
+    }
+    Ok(track)
+}
+
+fn read_tags<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<Tag>> {
+    let mut tags = Vec::new();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        if element.id == id::TAG && element.len() > 0 {
+            source.charge_metadata(position, TAG_OVERHEAD)?;
+            tags.push(read_tag(source, element)?);
+        }
+        position = element.end;
+    }
+    Ok(tags)
+}
+
+fn read_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Tag> {
+    let mut tag = Tag::default();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        if element.id == id::SIMPLE_TAG && element.len() > 0 {
+            source.charge_metadata(position, TAG_OVERHEAD)?;
+            tag.simple_tags.push(read_simple_tag(source, element)?);
+        }
+        position = element.end;
+    }
+    Ok(tag)
+}
+
+fn read_simple_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<SimpleTag> {
+    let mut name = None;
+    let mut value = None;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::TAG_NAME if element.len() > 0 => name = Some(source.text(element)?),
+            id::TAG_STRING if element.len() > 0 => value = Some(source.text(element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+    match (name, value) {
+        (Some(name), Some(value)) => Ok(SimpleTag { name, value }),
+        // libxmf fails too, rather than dropping the tag.
+        _ => Err(ParseError::invalid(parent.start, "a tag has no name or no text")),
+    }
+}
+
+impl ClusterScanner {
+    /// Moves to the next cluster that has blocks, or returns `None` at the end of the segment.
+    ///
+    /// When the cluster has an unknown size, [`resume_after`](Self::resume_after) must be called once its blocks are
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::Truncated`] means that the file was cut short. The clusters returned until then are valid.
+    pub(crate) fn next_cluster<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<Option<Cluster>> {
+        loop {
+            let start = self.position;
+            if start >= self.segment_stop.unwrap_or(source.len) {
+                return Ok(None);
+            }
+            let (id, size_offset) = source.read_id(start, self.segment_stop)?;
+            let size = source.read_size(size_offset, self.segment_stop)?;
+            if size.value == 0 {
+                self.position = size.payload;
+                continue;
+            }
+            let stop = (!size.is_unknown).then_some(size.payload + size.value);
+            if stop > self.segment_stop && self.segment_stop.is_some() {
+                return Err(ParseError::invalid(start, "an element overlaps the end of the segment"));
+            }
+            match (id, stop) {
+                (id::CLUSTER, _) => {}
+                (_, Some(stop)) => {
+                    self.position = stop;
+                    continue;
+                }
+                (_, None) => return Err(ParseError::invalid(start, "an element has an unknown size")),
+            }
+
+            // Like libwebm, drops a cluster of known size that is not complete.
+            if stop.is_some_and(|stop| stop > source.len) {
+                return Ok(None);
+            }
+            self.position = stop.unwrap_or(size.payload);
+            if let Some(cluster) = Cluster::open(source, size.payload, stop)? {
+                return Ok(Some(cluster));
+            }
+        }
+    }
+
+    /// Continues after the blocks of `cluster`, which must have been read until the end.
+    pub(crate) fn resume_after(&mut self, cluster: &Cluster) {
+        if cluster.stop.is_none() {
+            self.position = cluster.position;
+        }
+    }
+}
+
+impl Cluster {
+    /// Reads until the first block. Returns `None` when there are no blocks.
+    fn open<R: Read + Seek>(source: &mut Source<R>, payload: u64, stop: Option<u64>) -> Result<Option<Self>> {
+        let mut timecode = None;
+        let mut position = payload;
+        while stop.map_or(true, |stop| position < stop) {
+            let (id, size_offset) = source.read_id(position, stop)?;
+            if matches!(id, id::CLUSTER | id::CUES) {
+                break;
+            }
+            let element = Self::child(source, id, size_offset, stop)?;
+            if stop.is_some_and(|stop| element.end > stop) {
+                return Err(ParseError::invalid(
+                    position,
+                    "an element overlaps the end of its cluster",
+                ));
+            }
+            let is_block = matches!(id, id::SIMPLE_BLOCK | id::BLOCK_GROUP) && element.len() > 0;
+            if element.end > source.len && !is_block {
+                return Err(ParseError::Truncated { offset: position });
+            }
+            match id {
+                id::TIMECODE if element.len() > 0 => timecode = Some(source.uint(element)?),
+                _ if is_block => {
+                    let timecode = timecode.ok_or_else(|| ParseError::invalid(payload, "a cluster has no timecode"))?;
+                    return Ok(Some(Self {
+                        timecode,
+                        position,
+                        stop,
+                    }));
+                }
+                _ => {}
+            }
+            position = element.end;
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn has_unknown_size(&self) -> bool {
+        self.stop.is_none()
+    }
+
+    /// Reads the next block, or returns `None` at the end of the cluster.
+    ///
+    /// A block that is cut by the end of the file is ignored. After an error, the cluster cannot be read further.
+    pub(crate) fn next_block<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<Option<Block>> {
+        while self.position < self.stop.unwrap_or(source.len) {
+            let start = self.position;
+            let (id, size_offset) = source.read_id(start, self.stop)?;
+            if matches!(id, id::CLUSTER | id::CUES) {
+                return Ok(None);
+            }
+            let element = Self::child(source, id, size_offset, self.stop)?;
+            let is_block = matches!(id, id::SIMPLE_BLOCK | id::BLOCK_GROUP) && element.len() > 0;
+            if let Some(stop) = self.stop.filter(|stop| element.end > *stop) {
+                if is_block {
+                    return Err(ParseError::invalid(start, "a block overlaps the end of its cluster"));
+                }
+                self.position = stop;
+                return Ok(None);
+            }
+            if element.end > source.len {
+                self.position = source.len;
+                return Ok(None);
+            }
+            if is_block {
+                let block = if id == id::SIMPLE_BLOCK {
+                    read_block(source, element, self.timecode)?
+                } else {
+                    read_block_group(source, element, self.timecode)?
+                };
+                self.position = element.end;
+                return Ok(Some(block));
+            }
+            self.position = element.end;
+        }
+        Ok(None)
+    }
+
+    /// Reads the size of a child, which may end after the cluster or after the file.
+    fn child<R: Read + Seek>(source: &mut Source<R>, id: u32, size_offset: u64, stop: Option<u64>) -> Result<Element> {
+        let size = source.read_size(size_offset, stop)?;
+        if size.is_unknown {
+            return Err(ParseError::invalid(size_offset, "an element has an unknown size"));
+        }
+        Ok(Element {
+            id,
+            start: size.payload,
+            end: size.payload + size.value,
+        })
+    }
+}
+
+fn read_block_group<R: Read + Seek>(source: &mut Source<R>, parent: Element, cluster_timecode: u64) -> Result<Block> {
+    let mut block: Option<Block> = None;
+    let mut has_reference = false;
+    let mut discard_padding_ns = None;
+
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::BLOCK if block.is_none() => block = Some(read_block(source, element, cluster_timecode)?),
+            id::BLOCK_DURATION => {
+                source.uint(element)?;
+            }
+            id::REFERENCE_BLOCK => {
+                source.int(element)?;
+                has_reference = true;
+            }
+            id::DISCARD_PADDING if element.len() > 0 => discard_padding_ns = Some(source.int(element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    let block = block.ok_or_else(|| ParseError::invalid(parent.start, "a block group has no block"))?;
+    Ok(Block {
+        is_keyframe: !has_reference,
+        discard_padding_ns,
+        ..block
+    })
+}
+
+fn read_block<R: Read + Seek>(source: &mut Source<R>, element: Element, cluster_timecode: u64) -> Result<Block> {
+    const LACING_MASK: u8 = 0x06;
+    const KEYFRAME_FLAG: u8 = 0x80;
+
+    let track = source.read_size(element.start, Some(element.end))?;
+    if track.value == 0 {
+        return Err(ParseError::invalid(element.start, "a block has no track number"));
+    }
+
+    let mut header = [0; 3];
+    let start = track.payload + header.len() as u64;
+    if start >= element.end {
+        return Err(ParseError::invalid(element.start, "a block is empty"));
+    }
+    source.read_at(track.payload, &mut header)?;
+    let [timecode_high, timecode_low, flags] = header;
+    let relative_timecode = i16::from_be_bytes([timecode_high, timecode_low]);
+    let timecode = i64::try_from(cluster_timecode)
+        .ok()
+        .and_then(|timecode| timecode.checked_add(relative_timecode.into()))
+        .ok_or_else(|| ParseError::invalid(element.start, "a timecode is too large"))?;
+
+    let payload = FramesPayload {
+        start,
+        end: element.end,
+    };
+    let frames = match (flags & LACING_MASK) >> 1 {
+        0 => payload.split(&[])?,
+        1 => payload.read_xiph_lacing(source)?,
+        2 => payload.read_fixed_lacing(source)?,
+        _ => payload.read_ebml_lacing(source)?,
+    };
+    Ok(Block {
+        track: track.value,
+        timecode,
+        is_keyframe: flags & KEYFRAME_FLAG != 0,
+        discard_padding_ns: None,
+        frames,
+    })
+}
+
+/// Frames of a block. With lacing, they are preceded by their count and by the sizes of all of them but the last.
+#[derive(Debug, Clone, Copy)]
+struct FramesPayload {
+    start: u64,
+    end: u64,
+}
+
+impl FramesPayload {
+    fn invalid(&self) -> ParseError {
+        ParseError::invalid(self.start, "the frame sizes of a block are invalid")
+    }
+
+    /// Splits the payload in frames of the given sizes, then a last one with everything that is left.
+    fn split(self, sizes: &[u64]) -> Result<Vec<FrameRange>> {
+        let mut frames = Vec::with_capacity(sizes.len() + 1);
+        let mut offset = self.start;
+        for size in sizes.iter().copied().map(Some).chain([None]) {
+            let left = self.end.checked_sub(offset).ok_or_else(|| self.invalid())?;
+            let size = size.unwrap_or(left);
+            if size == 0 || size > left || size > MAX_FRAME_LEN {
+                return Err(self.invalid());
+            }
+            let len = usize::try_from(size).map_err(|_| self.invalid())?;
+            frames.push(FrameRange { offset, len });
+            offset += size;
+        }
+        Ok(frames)
+    }
+
+    /// Reads the byte at the start of the payload, and removes it from the payload.
+    fn take_byte<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<u8> {
+        if self.start >= self.end {
+            return Err(self.invalid());
+        }
+        let mut byte = [0];
+        source.read_at(self.start, &mut byte)?;
+        self.start += 1;
+        Ok(byte[0])
+    }
+
+    /// Reads a variable-length integer. Returns its value and the number of bits it can hold.
+    fn take_vint<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<(u64, u64)> {
+        if self.start >= self.end {
+            return Err(self.invalid());
+        }
+        let size = source.read_size(self.start, Some(self.end))?;
+        let bits = 7 * (size.payload - self.start);
+        self.start = size.payload;
+        Ok((size.value, bits))
+    }
+
+    fn read_xiph_lacing<R: Read + Seek>(mut self, source: &mut Source<R>) -> Result<Vec<FrameRange>> {
+        let sized_count = self.take_byte(source)?;
+        let mut sizes = Vec::with_capacity(sized_count.into());
+        for _ in 0..sized_count {
+            let mut size = 0;
+            loop {
+                let byte = self.take_byte(source)?;
+                size += u64::from(byte);
+                if byte < u8::MAX {
+                    break;
+                }
+            }
+            sizes.push(size);
+        }
+        self.split(&sizes)
+    }
+
+    fn read_fixed_lacing<R: Read + Seek>(mut self, source: &mut Source<R>) -> Result<Vec<FrameRange>> {
+        let sized_count = self.take_byte(source)?;
+        let count = u64::from(sized_count) + 1;
+        let total = self.end - self.start;
+        if total % count != 0 {
+            return Err(self.invalid());
+        }
+        self.split(&vec![total / count; sized_count.into()])
+    }
+
+    fn read_ebml_lacing<R: Read + Seek>(mut self, source: &mut Source<R>) -> Result<Vec<FrameRange>> {
+        let sized_count = self.take_byte(source)?;
+        if sized_count == 0 {
+            // libwebm expects the size of the frame even when it is alone.
+            let (size, _) = self.take_vint(source)?;
+            return if size == self.end - self.start {
+                self.split(&[])
+            } else {
+                Err(self.invalid())
+            };
+        }
+
+        let (mut size, _) = self.take_vint(source)?;
+        let mut sizes = vec![size];
+        for _ in 1..sized_count {
+            // The next sizes are differences, stored with a bias so that they are never negative.
+            let (difference, bits) = self.take_vint(source)?;
+            let zero = (1 << (bits - 1)) - 1;
+            size = (size + difference)
+                .checked_sub(zero)
+                .filter(|size| *size <= MAX_FRAME_LEN)
+                .ok_or_else(|| self.invalid())?;
+            sizes.push(size);
+        }
+        self.split(&sizes)
+    }
+}
