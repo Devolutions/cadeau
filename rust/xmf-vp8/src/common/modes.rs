@@ -2,6 +2,8 @@
 
 use core::ops::Neg;
 
+use crate::common::memory::filled;
+
 /// Prediction mode of a macroblock. The chroma modes are the first four.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -163,10 +165,7 @@ impl ModeGrid {
     /// Returns `None` if there is not enough memory.
     pub(crate) fn new(mb_cols: usize, mb_rows: usize) -> Option<Self> {
         let stride = mb_cols + 1;
-        let len = stride * (mb_rows + 1);
-        let mut infos = Vec::new();
-        infos.try_reserve_exact(len).ok()?;
-        infos.resize(len, ModeInfo::default());
+        let infos = filled(ModeInfo::default(), stride * (mb_rows + 1))?;
         Some(Self { infos, stride })
     }
 

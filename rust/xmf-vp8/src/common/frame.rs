@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use crate::common::memory::filled;
+
 /// Width of the border around the luma plane. Chroma planes have half of it.
 pub(crate) const BORDER: usize = 32;
 
@@ -27,11 +29,8 @@ impl PlaneBuffer {
     fn new(width: usize, height: usize, border: usize) -> Option<Self> {
         let stride = width + 2 * border;
         let len = stride * (height + 2 * border);
-        let mut data = Vec::new();
-        data.try_reserve_exact(len).ok()?;
-        data.resize(len, 0);
         Some(Self {
-            data,
+            data: filled(0, len)?,
             stride,
             origin: border * stride + border,
             width,

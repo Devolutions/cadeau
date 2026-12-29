@@ -192,7 +192,8 @@ impl Encoder {
     /// # Errors
     ///
     /// Returns an error if the duration is zero and, unless the bitrate is zero, if the image does not have the size of
-    /// the configuration, if the time is out of range, or if the flags contradict each other. The encoder stays usable.
+    /// the configuration, if the time is out of range, if the flags contradict each other, or if there is not enough
+    /// memory. The encoder stays usable.
     ///
     /// The format limits the size of the modes and of the vectors to 524,287 bytes. Large and detailed frames that need
     /// more are encoded again with fewer modes, which takes longer. If this is not enough, which is only possible close

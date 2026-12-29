@@ -2,6 +2,7 @@
 
 use crate::common::frame::FrameBuffer;
 use crate::common::intra::Neighborhood;
+use crate::common::memory::filled;
 use crate::common::modes::{BlockMode, MbEdges, MbMode, ModeGrid, ModeInfo, Mv, NearMvs, RefFrame};
 use crate::common::predict::{self, MbPosition};
 use crate::common::tables::{
@@ -218,12 +219,11 @@ pub(crate) struct LastFrameMvs {
 }
 
 impl LastFrameMvs {
-    pub(crate) fn new(mb_cols: usize, mb_rows: usize) -> Self {
+    /// Returns `None` if there is not enough memory.
+    pub(crate) fn new(mb_cols: usize, mb_rows: usize) -> Option<Self> {
         let stride = mb_cols + 2;
-        Self {
-            mvs: vec![(RefFrame::Intra, Mv::ZERO); stride * (mb_rows + 2)],
-            stride,
-        }
+        let mvs = filled((RefFrame::Intra, Mv::ZERO), stride * (mb_rows + 2))?;
+        Some(Self { mvs, stride })
     }
 
     pub(crate) fn update(&mut self, modes: &ModeGrid, mb_rows: usize) {

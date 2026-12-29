@@ -8,6 +8,7 @@ use crate::common::tables::{
     KEY_FRAME_UV_MODE_PROBS, KEY_FRAME_Y_MODE_PROBS, MODE_CONTEXTS,
 };
 use crate::encoder::bool_encoder::{best_prob, branch_cost, count_branches, BoolEncoder, BranchCounts, Path};
+use crate::encoder::error::EncodeError;
 use crate::encoder::motion_vectors::{MvCosts, MvCounts, MvProbs};
 use crate::encoder::tokens::{CoefProbs, TokenList};
 use crate::encoder::trees;
@@ -92,8 +93,8 @@ pub(crate) struct Refreshes {
 impl FrameToWrite<'_> {
     /// Replaces the content of `packet` with the frame.
     ///
-    /// Returns `false` if the first partition has more than `max_first_partition_len` bytes. The packet is then not valid.
-    #[must_use]
+    /// Returns `false` if the first partition has more than `max_first_partition_len` bytes. The packet is then not valid,
+    /// like after an error.
     pub(crate) fn write(
         &self,
         tokens: &TokenList,
@@ -101,7 +102,7 @@ impl FrameToWrite<'_> {
         mv_costs: &mut MvCosts,
         max_first_partition_len: usize,
         packet: &mut Vec<u8>,
-    ) -> bool {
+    ) -> Result<bool, EncodeError> {
         packet.clear();
         packet.extend([0; 3]);
         if self.is_key_frame {
@@ -116,20 +117,20 @@ impl FrameToWrite<'_> {
         coef_probs.write(&mut writer);
         writer.write_flag(true); // Macroblocks can have no coefficient.
         self.write_modes(&mut writer, mv_costs);
-        writer.finish();
+        writer.finish()?;
 
         const SHOW_FRAME: usize = 1 << 4;
         let first_partition_len = packet.len() - start;
         if first_partition_len > max_first_partition_len {
-            return false;
+            return Ok(false);
         }
         let tag = first_partition_len << 5 | SHOW_FRAME | usize::from(!self.is_key_frame);
         packet[..3].copy_from_slice(&tag.to_le_bytes()[..3]);
 
         let mut writer = BoolEncoder::new(packet);
         tokens.write(coef_probs, &mut writer);
-        writer.finish();
-        true
+        writer.finish()?;
+        Ok(true)
     }
 
     fn write_header(&self, writer: &mut BoolEncoder<'_>) {

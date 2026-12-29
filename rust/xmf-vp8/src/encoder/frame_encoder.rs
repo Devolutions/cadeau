@@ -4,6 +4,7 @@ use crate::common::context::EdgeContext;
 use crate::common::frame::FrameBuffer;
 use crate::common::inter::Interpolation;
 use crate::common::loop_filter::{LevelDeltas, LoopFilter};
+use crate::common::memory::{copied, filled};
 use crate::common::modes::{MbEdges, MbMode, ModeGrid, ModeInfo, RefFrame};
 use crate::common::predict::{self, MbPosition, MotionConfig};
 use crate::common::quant::QuantDeltas;
@@ -259,12 +260,12 @@ impl FrameEncoder {
                 alt_ref: false,
             },
             modes: ModeGrid::new(mb_cols, mb_rows)?,
-            last_mvs: LastFrameMvs::new(mb_cols, mb_rows),
-            static_frames: vec![0; macroblocks],
-            unchecked_frames: vec![0; macroblocks],
-            skin_map: vec![false; macroblocks],
-            background_refresh: BackgroundRefresh::new(macroblocks),
-            above: vec![EdgeContext::default(); mb_cols],
+            last_mvs: LastFrameMvs::new(mb_cols, mb_rows)?,
+            static_frames: filled(0, macroblocks)?,
+            unchecked_frames: filled(0, macroblocks)?,
+            skin_map: filled(false, macroblocks)?,
+            background_refresh: BackgroundRefresh::new(macroblocks)?,
+            above: filled(EdgeContext::default(), mb_cols)?,
             mode_costs: ModeCosts::new(),
             mv_costs: MvCosts::new(),
             thresholds: ModeThresholds::new(),
@@ -291,21 +292,26 @@ impl FrameEncoder {
         (0..self.mb_rows).flat_map(|row| self.modes.row(row).iter().map(|info| info.mode))
     }
 
-    pub(super) fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
+    /// Returns an error if there is not enough memory.
+    pub(super) fn checkpoint(&self) -> Result<Checkpoint, EncodeError> {
+        self.try_checkpoint().ok_or(EncodeError::OutOfMemory)
+    }
+
+    fn try_checkpoint(&self) -> Option<Checkpoint> {
+        Some(Checkpoint {
             rate_control: self.rate_control.clone(),
             enabled_references: self.references.enabled,
             refreshes: self.refreshes,
-            static_frames: self.static_frames.clone(),
-            unchecked_frames: self.unchecked_frames.clone(),
-            background_refresh: self.background_refresh.clone(),
+            static_frames: copied(&self.static_frames)?,
+            unchecked_frames: copied(&self.unchecked_frames)?,
+            background_refresh: self.background_refresh.try_clone()?,
             mv_costs: self.mv_costs.clone(),
             thresholds: self.thresholds.clone(),
             errors: self.errors.clone(),
             ref_frame_probs: self.ref_frame_probs,
             filter_level: self.filter_level,
             statistics: self.statistics.clone(),
-        }
+        })
     }
 
     fn restore(&mut self, checkpoint: &Checkpoint) {
@@ -329,7 +335,7 @@ impl FrameEncoder {
         self.refreshes = *refreshes;
         self.static_frames.clone_from(static_frames);
         self.unchecked_frames.clone_from(unchecked_frames);
-        self.background_refresh.clone_from(background_refresh);
+        self.background_refresh.restore(background_refresh);
         self.mv_costs.clone_from(mv_costs);
         self.thresholds.clone_from(thresholds);
         self.errors.clone_from(errors);
@@ -355,7 +361,7 @@ impl FrameEncoder {
             flags,
             framerate,
         } = request;
-        let start = self.checkpoint();
+        let start = self.checkpoint()?;
         self.apply_reference_flags(flags);
         image.copy_to(&mut self.source);
         self.rate_control.set_framerate(framerate);
@@ -520,9 +526,9 @@ impl FrameEncoder {
         frame: &mut FrameBuffer,
         packet: &mut Vec<u8>,
     ) -> Result<bool, EncodeError> {
-        let start = self.checkpoint();
+        let start = self.checkpoint()?;
         for &allowed_modes in self.attempts {
-            match self.try_encode(config, plan, allowed_modes, frame, packet) {
+            match self.try_encode(config, plan, allowed_modes, frame, packet)? {
                 Attempt::Encoded => return Ok(true),
                 Attempt::Dropped => return Ok(false),
                 Attempt::TooLarge => self.restore(&start),
@@ -538,8 +544,8 @@ impl FrameEncoder {
         allowed_modes: AllowedModes,
         frame: &mut FrameBuffer,
         packet: &mut Vec<u8>,
-    ) -> Attempt {
-        self.encode_macroblocks(config, plan, allowed_modes, frame);
+    ) -> Result<Attempt, EncodeError> {
+        self.encode_macroblocks(config, plan, allowed_modes, frame)?;
         let macroblocks = self.mb_rows * self.mb_cols;
         if !plan.is_key && !self.refreshes.golden && !self.refreshes.alt_ref {
             self.ref_frame_probs = RefFrameProbs::from_counts(&self.statistics.ref_frames);
@@ -551,7 +557,7 @@ impl FrameEncoder {
             .rate_control
             .drops_overshoot(plan.kind, plan.q.index, estimated_size, prediction_error)
         {
-            return Attempt::Dropped;
+            return Ok(Attempt::Dropped);
         }
 
         let coef_probs = self.tokens.probabilities();
@@ -599,13 +605,13 @@ impl FrameEncoder {
             &mut self.mv_costs,
             self.max_first_partition_len,
             packet,
-        ) {
-            return Attempt::TooLarge;
+        )? {
+            return Ok(Attempt::TooLarge);
         }
         self.last_mvs.update(&self.modes, self.mb_rows);
         self.rate_control
             .end_frame(plan.kind, plan.q, estimated_size, packet.len(), self.frames_since_key);
-        Attempt::Encoded
+        Ok(Attempt::Encoded)
     }
 
     /// Chooses the level of the loop filter, and filters the frame.
@@ -647,7 +653,7 @@ impl FrameEncoder {
         plan: &FramePlan,
         allowed_modes: AllowedModes,
         frame: &mut FrameBuffer,
-    ) {
+    ) -> Result<(), EncodeError> {
         let macroblocks = self.mb_rows * self.mb_cols;
         let weights = RateDistortion::new(plan.q.index, plan.q.over_quant);
         self.thresholds.start_frame(&plan.features, &weights);
@@ -791,7 +797,7 @@ impl FrameEncoder {
                     left.reset(has_y2);
                     self.statistics.skipped_mbs += 1;
                 } else {
-                    self.tokens.push_mb(&quantized, &mut self.above[col], &mut left);
+                    self.tokens.push_mb(&quantized, &mut self.above[col], &mut left)?;
                 }
                 let info = ModeInfo { skip_coeff, ..info };
                 self.statistics.refreshed_mbs += usize::from(segment_id == REFRESHED);
@@ -802,6 +808,7 @@ impl FrameEncoder {
             }
             predict::extend_right_of_row(frame, row);
         }
+        Ok(())
     }
 }
 

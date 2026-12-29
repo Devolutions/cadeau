@@ -3,11 +3,15 @@
 use crate::common::context::EdgeContext;
 use crate::common::tables::{COEF_BANDS, COEF_UPDATE_PROBS, DEFAULT_COEF_PROBS, ZIGZAG};
 use crate::encoder::bool_encoder::{best_prob, branch_cost, cost, count_branches, BoolEncoder, BranchCounts, Path};
+use crate::encoder::error::EncodeError;
 use crate::encoder::quantizer::QuantizedBlock;
 
 /// Number of contexts: 4 types of blocks, 8 bands of coefficients, and 3 contexts from the coefficients before.
 const CONTEXTS: usize = 4 * 8 * 3;
 const NODES: usize = 11;
+
+/// Largest number of tokens of a macroblock: 16 for each block of luma and chroma, and for the one of the averages.
+const MAX_MB_TOKENS: usize = 25 * 16;
 
 const TOKENS: usize = 12;
 const ZERO: u8 = 0;
@@ -144,7 +148,17 @@ impl TokenList {
     }
 
     /// Adds the coefficients of a macroblock that is not empty.
-    pub(crate) fn push_mb(&mut self, mb: &QuantizedMb, above: &mut EdgeContext, left: &mut EdgeContext) {
+    ///
+    /// Returns an error, without any change, if there is not enough memory.
+    pub(crate) fn push_mb(
+        &mut self,
+        mb: &QuantizedMb,
+        above: &mut EdgeContext,
+        left: &mut EdgeContext,
+    ) -> Result<(), EncodeError> {
+        self.tokens
+            .try_reserve(MAX_MB_TOKENS)
+            .map_err(|_| EncodeError::OutOfMemory)?;
         let (y_type, first) = match &mb.y2 {
             Some(block) => {
                 self.push_block(1, 0, block, &mut above.y2, &mut left.y2);
@@ -160,6 +174,7 @@ impl TokenList {
                 self.push_block(2, 0, block, &mut above.uv[plane][i % 2], &mut left.uv[plane][i / 2]);
             }
         }
+        Ok(())
     }
 
     fn push_block(

@@ -1,12 +1,12 @@
 //! Background refresh: a few macroblocks of each frame get a better quality, in turn.
 
+use crate::common::memory::{copied, filled};
 use crate::common::modes::{MbMode, ModeInfo, RefFrame};
 use crate::encoder::config::ScreenContent;
 
 /// The segment of the macroblocks that get a better quality.
 pub(crate) const REFRESHED: u8 = 1;
 
-#[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct BackgroundRefresh {
     /// Whether each macroblock can be refreshed: it can if this is zero. Negative values are the number of rounds to
@@ -30,12 +30,29 @@ pub(crate) struct RefreshInput {
 }
 
 impl BackgroundRefresh {
-    pub(crate) fn new(macroblocks: usize) -> Self {
-        Self {
-            states: vec![0; macroblocks],
-            is_refreshed: vec![false; macroblocks],
+    /// Returns `None` if there is not enough memory.
+    pub(crate) fn new(macroblocks: usize) -> Option<Self> {
+        Some(Self {
+            states: filled(0, macroblocks)?,
+            is_refreshed: filled(false, macroblocks)?,
             next: 0,
-        }
+        })
+    }
+
+    /// Returns a copy, or `None` if there is not enough memory.
+    pub(crate) fn try_clone(&self) -> Option<Self> {
+        Some(Self {
+            states: copied(&self.states)?,
+            is_refreshed: copied(&self.is_refreshed)?,
+            next: self.next,
+        })
+    }
+
+    /// Goes back to a copy, without any allocation.
+    pub(crate) fn restore(&mut self, copy: &Self) {
+        self.states.copy_from_slice(&copy.states);
+        self.is_refreshed.copy_from_slice(&copy.is_refreshed);
+        self.next = copy.next;
     }
 
     /// Chooses the macroblocks to refresh in a frame.

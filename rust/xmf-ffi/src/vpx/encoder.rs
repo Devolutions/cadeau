@@ -216,6 +216,7 @@ macro_rules! codec {
 }
 
 codec!(vp8, xmf_vp8, |error: &_| match error {
+    EncodeError::OutOfMemory => codec_error::MEM_ERROR,
     EncodeError::TooManyModeBits => codec_error::ERROR,
     _ => codec_error::INVALID_PARAM,
 });

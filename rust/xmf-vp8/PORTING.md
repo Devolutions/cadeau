@@ -82,7 +82,7 @@ What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryptio
 
 A positive `cpu_used` is `Speed::Automatic`, and a negative one is `Speed::Fixed` with the opposite value.
 
-The values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), except `TooManyModeBits`: `VPX_CODEC_ERROR` (1). The `ConfigError`s are `VPX_CODEC_INVALID_PARAM` too, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
+The values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), except `TooManyModeBits`: `VPX_CODEC_ERROR` (1). The `ConfigError`s are `VPX_CODEC_INVALID_PARAM` too. In both, `OutOfMemory` is `VPX_CODEC_MEM_ERROR` (2).
 
 `XmfVpxFrame_GetFlags` returns the sum of:
 

@@ -11,6 +11,7 @@ use core::ops::Range;
 
 use crate::common::context::EdgeContext;
 use crate::common::frame::FrameBuffer;
+use crate::common::memory::filled;
 use crate::common::modes::{MbEdges, ModeGrid, RefFrame};
 use crate::common::predict::{self, MbPosition, MotionConfig};
 use crate::decoder::bool_decoder::BoolDecoder;
@@ -170,9 +171,6 @@ impl Buffers {
     /// Returns `None` if there is not enough memory.
     fn new(width: u32, height: u32) -> Option<Self> {
         let (mb_cols, mb_rows) = (width.div_ceil(16) as usize, height.div_ceil(16) as usize);
-        let mut above_contexts = Vec::new();
-        above_contexts.try_reserve_exact(mb_cols).ok()?;
-        above_contexts.resize(mb_cols, EdgeContext::default());
         let frame = || Frame::new(width, height);
         Some(Self {
             mb_cols,
@@ -183,7 +181,7 @@ impl Buffers {
             alt_ref: 3,
             shown: 0,
             modes: ModeGrid::new(mb_cols, mb_rows)?,
-            above_contexts,
+            above_contexts: filled(EdgeContext::default(), mb_cols)?,
         })
     }
 

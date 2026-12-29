@@ -6,6 +6,7 @@ pub(crate) mod frame;
 pub(crate) mod inter;
 pub(crate) mod intra;
 pub(crate) mod loop_filter;
+pub(crate) mod memory;
 pub(crate) mod modes;
 pub(crate) mod predict;
 pub(crate) mod quant;

@@ -1,5 +1,7 @@
 //! Arithmetic encoder of the format, and the cost of what it writes.
 
+use crate::encoder::error::EncodeError;
+
 /// Writes bits with their probabilities at the end of a buffer.
 pub(crate) struct BoolEncoder<'a> {
     buffer: &'a mut Vec<u8>,
@@ -7,6 +9,8 @@ pub(crate) struct BoolEncoder<'a> {
     low: u64,
     range: u32,
     pending: u32,
+    /// Whether bytes are missing in the buffer, because there was not enough memory.
+    is_incomplete: bool,
 }
 
 impl<'a> BoolEncoder<'a> {
@@ -16,6 +20,7 @@ impl<'a> BoolEncoder<'a> {
             low: 0,
             range: 255,
             pending: 0,
+            is_incomplete: false,
         }
     }
 
@@ -28,6 +33,7 @@ impl<'a> BoolEncoder<'a> {
         };
         let result = write(&mut local);
         (self.low, self.range, self.pending) = (local.low, local.range, local.pending);
+        self.is_incomplete = local.is_incomplete;
         result
     }
 
@@ -60,7 +66,11 @@ impl<'a> BoolEncoder<'a> {
         if first_bits >> bits != 0 {
             self.propagate_carry();
         }
-        self.buffer.extend_from_slice(&first_bits.to_be_bytes()[8 - BYTES..]);
+        if self.buffer.try_reserve(BYTES).is_ok() {
+            self.buffer.extend_from_slice(&first_bits.to_be_bytes()[8 - BYTES..]);
+        } else {
+            self.is_incomplete = true;
+        }
         self.low &= (1 << remaining_bits) - 1;
         self.pending -= bits;
     }
@@ -109,13 +119,19 @@ impl<'a> BoolEncoder<'a> {
     }
 
     /// Writes the last bits.
-    pub(crate) fn finish(mut self) {
+    ///
+    /// Returns an error if there was not enough memory for all bytes.
+    pub(crate) fn finish(mut self) -> Result<(), EncodeError> {
         for _ in 0..32 {
             self.write_flag(false);
         }
         while self.pending >= 24 {
             self.flush::<1>();
         }
+        if self.is_incomplete {
+            return Err(EncodeError::OutOfMemory);
+        }
+        Ok(())
     }
 }
 
@@ -195,7 +211,7 @@ mod tests {
             encoder.write(bit, prob);
         }
         encoder.write_literal(0x5a5, 11);
-        encoder.finish();
+        assert_eq!(encoder.finish(), Ok(()));
 
         assert_eq!(data[0], 0xff);
         let mut decoder = BoolDecoder::new(&data[1..]);

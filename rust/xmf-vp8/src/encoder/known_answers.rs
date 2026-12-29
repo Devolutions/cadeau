@@ -166,7 +166,7 @@ fn bool_encoder() {
             let bit = if case % 2 == 1 { value >= prob } else { value & 1 == 1 };
             encoder.write(bit, prob as u8);
         }
-        encoder.finish();
+        assert!(encoder.finish().is_ok());
         hash.add(data.len() as u32);
         data.into_iter().for_each(|byte| hash.add(byte.into()));
     }
