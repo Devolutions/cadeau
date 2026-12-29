@@ -350,18 +350,18 @@ fn tile_columns_log2(threads: u32, width: u32) -> u8 {
 ///
 /// # Safety
 ///
-/// `range` must be null, or readable for the size that its first field tells.
+/// `range` must be null, or readable for the size that its first field tells. It does not need to be aligned.
 unsafe fn read_quantizers(range: *const XmfVpxEncoderQuantizerRange) -> Option<(Option<u8>, Option<u8>)> {
     if range.is_null() {
         return Some((None, None));
     }
     // SAFETY: The caller guarantees that at least the first field is readable.
-    let size = unsafe { range.cast::<u32>().read() };
+    let size = unsafe { range.cast::<u32>().read_unaligned() };
     if usize::try_from(size).map_or(true, |size| size < size_of::<XmfVpxEncoderQuantizerRange>()) {
         return None;
     }
     // SAFETY: The caller guarantees that the structure is readable for this size.
-    let range = unsafe { range.read() };
+    let range = unsafe { range.read_unaligned() };
     let check = |quantizer: i32| match u8::try_from(quantizer) {
         Ok(quantizer @ 0..=63) => Some(Some(quantizer)),
         _ if quantizer == UNSET => Some(None),
