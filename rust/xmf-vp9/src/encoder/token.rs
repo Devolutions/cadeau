@@ -180,8 +180,16 @@ pub struct Coding {
 /// Energy of each coefficient of a transform block that was already seen. The others can have any value.
 pub type Energies = [u8; 32 * 32];
 
-/// Cost of the coefficients of a transform block, up to `end` in scan order (`cost_coeffs`).
-pub fn block_cost(costs: &TokenCosts, coding: &Coding, levels: &[i16], end: usize, energies: &mut Energies) -> i32 {
+/// Cost of the coefficients of a transform block, up to `end` in scan order (`cost_coeffs`). Stops as soon as it is more
+/// than `limit`.
+pub fn block_cost(
+    costs: &TokenCosts,
+    coding: &Coding,
+    levels: &[i16],
+    end: usize,
+    limit: i32,
+    energies: &mut Energies,
+) -> i32 {
     let costs: &[[[i32; TOKEN_COSTS]; 2]; 36] = costs[coding.probs..coding.probs + 36]
         .try_into()
         .expect("the slice has this length");
@@ -209,6 +217,9 @@ pub fn block_cost(costs: &TokenCosts, coding: &Coding, levels: &[i16], end: usiz
             }
         };
         cost += extra_cost + costs[set][after_zero][usize::from(value.token)];
+        if cost > limit {
+            return cost;
+        }
         after_zero = usize::from(value.token == ZERO);
         energies[index & 1023] = value.energy;
     }

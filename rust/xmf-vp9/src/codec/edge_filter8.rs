@@ -5,13 +5,13 @@ use wide::{i16x8, i8x16, u16x8, u8x16};
 
 use super::edge_filter::Limits;
 use super::tables::{TX_16X16, TX_4X4};
-use crate::view::{start_of, View};
+use crate::view::{rows_mut, start_of, View};
 
 /// Samples across an edge. Each lane is a position along it. The edge is in the middle.
 type Lines = [u8x16; 16];
 
 /// Filters across a vertical edge, like [`Sample::filter_vertical`](super::sample::Sample::filter_vertical).
-pub fn filter_vertical(data: &mut [u8], at: usize, stride: usize, size: u8, limits: &[Limits]) {
+pub fn filter_vertical(data: &mut [u8], at: usize, stride: usize, size: u8, limits: &[&Limits]) {
     // No filter changes samples that are all equal. This is common in screen recordings.
     if size == TX_16X16 {
         filter_wide_columns(&mut data[at - 8..], stride, limits);
@@ -20,7 +20,7 @@ pub fn filter_vertical(data: &mut [u8], at: usize, stride: usize, size: u8, limi
     }
 }
 
-fn filter_wide_columns(data: &mut [u8], stride: usize, limits: &[Limits]) {
+fn filter_wide_columns(data: &mut [u8], stride: usize, limits: &[&Limits]) {
     let height = 8 * limits.len();
     let mut rows = View::new(data, stride).rows::<16>(height);
     if rows.all(|row| {
@@ -37,7 +37,7 @@ fn filter_wide_columns(data: &mut [u8], stride: usize, limits: &[Limits]) {
     let changed = filter(&mut lines, TX_16X16, limits);
     if changed > 4 {
         let rows = interleave(interleave(interleave(interleave(lines))));
-        for (out, row) in data.chunks_mut(stride).zip(rows).take(height) {
+        for (out, row) in rows_mut(data, stride, height).zip(rows) {
             out[..16].copy_from_slice(row.as_array_ref());
         }
     } else if changed > 0 {
@@ -45,7 +45,7 @@ fn filter_wide_columns(data: &mut [u8], stride: usize, limits: &[Limits]) {
     }
 }
 
-fn filter_columns(data: &mut [u8], stride: usize, size: u8, limits: &[Limits]) {
+fn filter_columns(data: &mut [u8], stride: usize, size: u8, limits: &[&Limits]) {
     let height = 8 * limits.len();
     if View::new(data, stride).rows::<8>(height).all(|row| is_even(row)) {
         return;
@@ -67,13 +67,13 @@ fn filter_columns(data: &mut [u8], stride: usize, size: u8, limits: &[Limits]) {
 fn store_columns(lines: &Lines, data: &mut [u8], stride: usize, height: usize) {
     let columns: [u8x16; 8] = lines[4..12].try_into().expect("the slice has this length");
     let pairs: [[[u8; 8]; 2]; 8] = interleave(interleave(interleave(columns))).map(cast);
-    for (i, out) in data.chunks_mut(stride).take(height).enumerate() {
+    for (i, out) in rows_mut(data, stride, height).enumerate() {
         out[..8].copy_from_slice(&pairs[i / 2 % 8][i % 2]);
     }
 }
 
 /// Filters across a horizontal edge, like [`Sample::filter_horizontal`](super::sample::Sample::filter_horizontal).
-pub fn filter_horizontal(data: &mut [u8], at: usize, stride: usize, size: u8, limits: &[Limits]) {
+pub fn filter_horizontal(data: &mut [u8], at: usize, stride: usize, size: u8, limits: &[&Limits]) {
     match (size == TX_16X16, limits.len()) {
         (false, 1) => filter_rows::<8, 4>(data, at, stride, size, limits),
         (false, _) => filter_rows::<16, 4>(data, at, stride, size, limits),
@@ -88,7 +88,7 @@ fn filter_rows<const WIDTH: usize, const REACH: usize>(
     at: usize,
     stride: usize,
     size: u8,
-    limits: &[Limits],
+    limits: &[&Limits],
 ) {
     let samples = &data[at - REACH * stride..];
     let mut rows = View::new(samples, stride).rows::<WIDTH>(2 * REACH);
@@ -104,7 +104,7 @@ fn filter_rows<const WIDTH: usize, const REACH: usize>(
         *line = u8x16::new(lanes);
     }
     let changed = filter(&mut lines, size, limits);
-    let rows = data[at - changed * stride..].chunks_mut(stride);
+    let rows = rows_mut(&mut data[at - changed * stride..], stride, 2 * changed);
     for (row, line) in rows.zip(&lines[8 - changed..8 + changed]) {
         row[..WIDTH].copy_from_slice(start_of::<WIDTH, _>(line.as_array_ref()));
     }
@@ -175,12 +175,11 @@ fn shift_right_signed<const SHIFT: i32>(values: i8x16) -> i8x16 {
 
 /// Filters the lanes, eight for each of the limits. Gives how many samples on each side of the edge can have changed.
 #[inline(always)]
-fn filter(v: &mut Lines, size: u8, limits: &[Limits]) -> usize {
+fn filter(v: &mut Lines, size: u8, limits: &[&Limits]) -> usize {
     let (first, last) = (limits[0], limits[limits.len() - 1]);
     let has_two = limits.len() > 1;
-    let lanes = |value: fn(&Limits) -> i16| -> u8x16 {
-        cast([value(&first), value(&last)].map(|limit| every_byte(limit as u8)))
-    };
+    let lanes =
+        |value: fn(&Limits) -> i16| -> u8x16 { cast([value(first), value(last)].map(|limit| every_byte(limit as u8))) };
     let is_used: u8x16 = cast([u64::MAX, if has_two { u64::MAX } else { 0 }]);
 
     let (p3, p2, p1, p0) = (v[4], v[5], v[6], v[7]);
@@ -315,18 +314,18 @@ mod tests {
             let mut bytes = samples(&mut state);
             let mut words: Vec<u16> = bytes.iter().map(|&sample| u16::from(sample)).collect();
             let limits = [state >> 26, state >> 20 & 63].map(|level| Limits::new(level as i32, round % 8));
-            let limits = &limits[..=round as usize / 8 % 2];
+            let limits = &[&limits[0], &limits[1]][..=round as usize / 8 % 2];
             let size = [TX_4X4, TX_8X8, TX_16X16][round as usize % 3];
             let at = 8 * 32 + 16;
             if round / 16 % 2 == 0 {
                 filter_vertical(&mut bytes, at, 32, size, limits);
-                for (i, &limits) in limits.iter().enumerate() {
+                for (i, &&limits) in limits.iter().enumerate() {
                     edge_filter::filter_vertical(&mut words, at + 8 * i * 32, 32, size, limits, 8);
                 }
             } else {
                 let at = 16 * 32 + 8;
                 filter_horizontal(&mut bytes, at, 32, size, limits);
-                for (i, &limits) in limits.iter().enumerate() {
+                for (i, &&limits) in limits.iter().enumerate() {
                     edge_filter::filter_horizontal(&mut words, at + 8 * i, 32, size, limits, 8);
                 }
             }

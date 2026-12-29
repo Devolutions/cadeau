@@ -5,7 +5,7 @@ use super::frame::Planes;
 use super::interpolate::interpolate;
 use super::sample::Sample;
 use super::tables::SUBPEL_FILTERS;
-use crate::view::View;
+use crate::view::{rows_mut, View};
 
 /// Filter taps of `filter` (0..3) at sub-sample position `frac` (0..15).
 #[inline(always)]
@@ -56,18 +56,17 @@ pub fn predict<S: Sample>(
 /// Copy the (w + 7) x (h + 7) source window starting at (x0 - 3, y0 - 3) with edge clamping.
 fn fetch_window<S: Sample>(r: &RefPlane<'_, S>, x0: i32, y0: i32, w: usize, h: usize, win: &mut [S]) -> usize {
     let ws = w + 7;
-    for row in 0..h + 7 {
-        let yy = (y0 - 3 + row as i32).clamp(0, r.last_y) as usize;
-        let src = r.row(yy);
-        let dst = &mut win[row * ws..row * ws + ws];
-        let xs = x0 - 3;
-        if xs >= 0 && xs + ws as i32 - 1 <= r.last_x {
-            dst.copy_from_slice(&src[xs as usize..xs as usize + ws]);
-        } else {
-            for (c, d) in dst.iter_mut().enumerate() {
-                *d = src[(xs + c as i32).clamp(0, r.last_x) as usize];
-            }
-        }
+    let first = x0 - 3;
+    // Columns of the window on each side of the reference.
+    let outside = |columns: i32| columns.clamp(0, ws as i32) as usize;
+    let (before, after) = (outside(-first), outside(first + ws as i32 - 1 - r.last_x));
+    let start = first.clamp(0, r.last_x) as usize;
+    for (y, out) in rows_mut(win, ws, h + 7).enumerate() {
+        let row = r.row((y0 - 3 + y as i32).clamp(0, r.last_y) as usize);
+        let inside = &row[start..][..ws - after - before];
+        out[before..ws - after].copy_from_slice(inside);
+        out[..before].fill(row[0]);
+        out[ws - after..ws].fill(row[r.last_x as usize]);
     }
     ws
 }

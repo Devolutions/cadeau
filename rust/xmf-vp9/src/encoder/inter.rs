@@ -4,7 +4,7 @@
 use super::block::{plane_block_size, ModeInfo};
 use super::dsp::View;
 use super::picture::{Picture, Plane};
-use super::tile::TileCoder;
+use super::tile::{Motion, TileCoder};
 use super::vector::allows_high_precision;
 use crate::codec::frame::Mv;
 use crate::codec::interpolate::interpolate;
@@ -13,6 +13,7 @@ use crate::codec::tables::{
     BORDERINPIXELS, COUNTER_TO_CONTEXT, INTERP_EXTEND, MV_BORDER, NUM_4X4_HIGH, NUM_4X4_WIDE, NUM_8X8_HIGH,
     NUM_8X8_WIDE,
 };
+use crate::view::rows_mut;
 
 /// Smallest and largest components of a vector.
 #[derive(Clone, Copy, Debug)]
@@ -225,12 +226,28 @@ impl TileCoder<'_> {
         .clamp([i32::from(self.mode.mv.row) * scale, i32::from(self.mode.mv.col) * scale])
     }
 
-    /// Predicts planes of the current block with its vector and filter.
+    fn motion(&self, distance: [i32; 2]) -> Motion {
+        Motion {
+            reference: self.mode.reference,
+            distance,
+            filter: distance
+                .iter()
+                .any(|component| component % 16 != 0)
+                .then_some(self.mode.filter),
+        }
+    }
+
+    /// Predicts planes of the current block with its vector and filter, unless they already have this prediction.
     pub fn predict_inter(&mut self, planes: impl Iterator<Item = usize>) {
         let reference: &Picture = self.frame.references[self.mode.reference as usize - 1];
         for plane in planes {
             let area = self.area(plane);
             let position = self.position(&area);
+            let motion = Some(self.motion(position));
+            if self.block.predicted[plane] == motion {
+                continue;
+            }
+            self.block.predicted[plane] = motion;
             let out = &mut self.recon.planes[plane];
             let (origin, stride) = (out.at(area.x, area.y), out.stride);
             let out = &mut out.data[origin..];
@@ -249,17 +266,15 @@ impl TileCoder<'_> {
         }
     }
 
-    /// Takes the prediction that was made apart.
+    /// Takes the prediction that was made apart, with the vector and the filter of the block.
     pub fn accept_prediction(&mut self, planes: std::ops::Range<usize>) {
         for plane in planes {
             let area = self.area(plane);
+            self.block.predicted[plane] = Some(self.motion(self.position(&area)));
             let out = &mut self.recon.planes[plane];
             let (origin, stride) = (out.at(area.x, area.y), out.stride);
-            let rows = out.data[origin..].chunks_mut(stride);
-            for (out, row) in rows
-                .zip(self.worker.scratch.prediction[plane].chunks(64))
-                .take(area.height)
-            {
+            let rows = rows_mut(&mut out.data[origin..], stride, area.height);
+            for (out, row) in rows.zip(self.worker.scratch.prediction[plane].chunks(64)) {
                 out[..area.width].copy_from_slice(&row[..area.width]);
             }
         }

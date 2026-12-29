@@ -2,6 +2,7 @@
 //! `vp9_encodeframe.c`).
 
 use std::collections::TryReserveError;
+use std::ops::Range;
 
 use super::block::BILINEAR;
 use super::block::{PARTITION_HORIZONTAL, PARTITION_VERTICAL};
@@ -45,10 +46,11 @@ const STEADY_SAD: u32 = 12_000;
 /// Number of frames that can have the same blocks without a new measure.
 const MAX_COPIES: u8 = 4;
 
-/// What the fastest preset remembers of the superblocks from one frame to the next.
+/// What the fastest preset remembers of the superblocks of a tile from one frame to the next.
 #[derive(Clone, Debug, Default)]
 pub struct SuperblockHistory {
-    /// Superblocks in a row of the frame.
+    /// The first superblock of a row of the tile, and their number.
+    first: usize,
     columns: usize,
     /// The sizes of the blocks the last time that they were measured, for each 8x8 samples.
     sizes: Vec<u8>,
@@ -62,10 +64,12 @@ pub struct SuperblockHistory {
 }
 
 impl SuperblockHistory {
-    /// For a frame with these numbers of rows and columns of 8x8 samples.
-    pub fn new(rows: usize, columns: usize) -> Result<Self, TryReserveError> {
+    /// For a tile with these numbers of rows and columns of 8x8 samples.
+    pub fn new(rows: usize, tile: &Range<usize>) -> Result<Self, TryReserveError> {
+        let columns = tile.len();
         let superblocks = rows.div_ceil(8) * columns.div_ceil(8);
         Ok(SuperblockHistory {
+            first: tile.start / 8,
             columns: columns.div_ceil(8),
             sizes: try_filled(BLOCK_4X4, rows * columns)?,
             copies: try_filled(0, superblocks)?,
@@ -94,7 +98,7 @@ impl SuperblockHistory {
     /// Number of the superblock at a position.
     #[inline]
     fn index(&self, row: usize, column: usize) -> usize {
-        row / 8 * self.columns + column / 8
+        row / 8 * self.columns + column / 8 - self.first
     }
 
     /// For how many frames the superblock at a position has changed little.
@@ -381,9 +385,10 @@ impl TileCoder<'_> {
         self.frame.is_scene_change || matches!(self.superblock.change, Some(change) if change != SourceChange::None)
     }
 
-    /// Finds how much a superblock of the source changed since the last frame.
+    /// Forgets the last superblock, and finds how much the source of this one changed since the last frame.
     pub fn compare_sources(&mut self) {
         self.superblock = Superblock::default();
+        self.block.predicted = [None; 3];
         let frame = self.frame;
         let Some(last) = frame.last_source.filter(|_| frame.features.is_estimating) else {
             return;
@@ -399,9 +404,13 @@ impl TileCoder<'_> {
         };
         self.superblock.change = Some(change);
         if frame.features.speed == Speed::Nine {
-            self.superblock.keeps_average = change != SourceChange::VeryHigh && {
-                let (_, sum) = differences(self.source(0), last, 64, 64);
-                (i64::from(sum) * i64::from(sum)) >> 12 < 25
+            self.superblock.keeps_average = match change {
+                SourceChange::None => true,
+                SourceChange::VeryHigh => false,
+                SourceChange::Low | SourceChange::High => {
+                    let (_, sum) = differences(self.source(0), last, 64, 64);
+                    (i64::from(sum) * i64::from(sum)) >> 12 < 25
+                }
             };
             let index = self.history.index(self.block.row, self.block.column);
             let steady_frames = &mut self.history.steady_frames[index];
@@ -422,10 +431,10 @@ impl TileCoder<'_> {
             return false;
         }
         self.history.copies[index] += 1;
-        let columns = self.modes.columns;
-        let width = 8.min(columns - column);
+        let width = 8.min(self.modes.columns - column);
         for row in row..(row + 8).min(self.modes.rows) {
-            let cells = row * columns + column..row * columns + column + width;
+            let start = self.modes.index(row, column);
+            let cells = start..start + width;
             for (mode, &size) in self.modes.modes[cells.clone()]
                 .iter_mut()
                 .zip(&self.history.sizes[cells])
@@ -445,10 +454,10 @@ impl TileCoder<'_> {
         let (row, column) = (self.block.row, self.block.column);
         let index = self.history.index(row, column);
         self.history.copies[index] = 0;
-        let columns = self.modes.columns;
-        let width = 8.min(columns - column);
+        let width = 8.min(self.modes.columns - column);
         for row in row..(row + 8).min(self.modes.rows) {
-            let cells = row * columns + column..row * columns + column + width;
+            let start = self.modes.index(row, column);
+            let cells = start..start + width;
             for (mode, size) in self.modes.modes[cells.clone()]
                 .iter()
                 .zip(&mut self.history.sizes[cells])
@@ -532,6 +541,7 @@ impl TileCoder<'_> {
             return sad;
         }
         self.predict_inter(0..3);
+        self.superblock.predicted = self.block.predicted;
         if is_fastest && i64::from(sad) > frame.partition_thresholds[0].variances[1] {
             return sad;
         }
@@ -546,7 +556,8 @@ impl TileCoder<'_> {
 
     fn set_size(&mut self, row: usize, column: usize, size: u8) {
         if self.is_inside(row, column) {
-            self.modes.modes[row * self.modes.columns + column].size = size;
+            let index = self.modes.index(row, column);
+            self.modes.modes[index].size = size;
         }
     }
 

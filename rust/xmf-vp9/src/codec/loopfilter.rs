@@ -77,6 +77,72 @@ impl LfFrame {
     }
 }
 
+/// A block, for the filter.
+pub struct Block {
+    pub size: u8,
+    /// Of the kind of plane that is filtered.
+    pub tx_size: u8,
+    pub has_residual: bool,
+    pub level: u8,
+}
+
+/// The blocks of a picture, and how to filter them.
+pub trait Blocks {
+    /// Number of rows and columns of MIs.
+    fn size(&self) -> [usize; 2];
+
+    /// Subsampling of the rows and of the columns of the chroma planes.
+    fn subsampling(&self) -> [usize; 2];
+
+    fn bit_depth(&self) -> u8;
+
+    /// The limits of each level.
+    fn limits(&self) -> &[Limits; 64];
+
+    /// The block at a row and a column of MIs.
+    fn at(&self, row: usize, column: usize, is_chroma: bool) -> Block;
+}
+
+/// The blocks of a decoded frame.
+pub struct Decoded<'a>(pub &'a MiGrid, pub &'a LfFrame);
+
+impl Blocks for Decoded<'_> {
+    #[inline]
+    fn size(&self) -> [usize; 2] {
+        [self.1.mi_rows, self.1.mi_cols]
+    }
+
+    #[inline]
+    fn subsampling(&self) -> [usize; 2] {
+        [self.1.ss_y, self.1.ss_x]
+    }
+
+    #[inline]
+    fn bit_depth(&self) -> u8 {
+        self.1.bit_depth
+    }
+
+    #[inline]
+    fn limits(&self) -> &[Limits; 64] {
+        &self.1.limits
+    }
+
+    #[inline]
+    fn at(&self, row: usize, column: usize, is_chroma: bool) -> Block {
+        let mode = self.0.at(row, column);
+        Block {
+            size: mode.sb_size,
+            tx_size: if is_chroma {
+                uv_tx_size(mode, self.1)
+            } else {
+                mode.tx_size
+            },
+            has_residual: mode.ref_frame[0] <= INTRA_FRAME || !mode.skip,
+            level: self.1.level(mode),
+        }
+    }
+}
+
 /// A mutable view of one plane: sample (x, y) of the plane is `data[(y - oy) * stride + x]`.
 pub struct PlaneView<'a, S> {
     pub data: &'a mut [S],
@@ -85,158 +151,191 @@ pub struct PlaneView<'a, S> {
 }
 
 /// Loop filter one superblock (all planes, both passes) at (`row`, `col`) in MI units (8.8.2).
-pub fn filter_superblock<S: Sample>(
-    views: &mut [PlaneView<'_, S>; 3],
-    mi: &MiGrid,
-    f: &LfFrame,
-    row: usize,
-    col: usize,
-) {
+pub fn filter_superblock<S: Sample>(views: &mut [PlaneView<'_, S>; 3], blocks: &impl Blocks, row: usize, col: usize) {
     let (luma, chroma) = views.split_at_mut(1);
-    for (views, sub) in [(luma, [0, 0]), (chroma, [f.ss_y, f.ss_x])] {
-        filter_edges::<S, VERTICAL>(views, mi, f, sub, [row, col]);
-        filter_edges::<S, HORIZONTAL>(views, mi, f, sub, [row, col]);
+    for (views, sub) in [(luma, [0, 0]), (chroma, blocks.subsampling())] {
+        let units = Units::new(blocks, sub, [row, col], views.len() > 1);
+        for view in views {
+            let origin = (((row * 8) >> sub[0]) - view.oy) * view.stride + ((col * 8) >> sub[1]);
+            filter_vertical_edges(view, origin, &units, blocks);
+            filter_horizontal_edges(view, origin, &units, blocks);
+        }
     }
 }
 
-/// Direction of the edges to filter: the axis of the positions along them, in arrays of a row and a column.
-const VERTICAL: usize = 0;
-const HORIZONTAL: usize = 1;
+/// Axis of the positions, in arrays of a row and a column.
+const ROWS: usize = 0;
+const COLUMNS: usize = 1;
 
-/// An edge of a unit of 8x8 samples.
-#[derive(Clone, Copy)]
-struct Edge {
-    /// The transform size that sets how many samples can change.
-    size: u8,
-    level: u8,
+/// The units at the rows, and at the columns, that are multiples of 1, 2, 4 and 8.
+const MULTIPLES: [[u64; 4]; 2] = [
+    [u64::MAX, 0x00FF_00FF_00FF_00FF, 0x0000_00FF_0000_00FF, 0xFF],
+    [
+        u64::MAX,
+        0x5555_5555_5555_5555,
+        0x1111_1111_1111_1111,
+        0x0101_0101_0101_0101,
+    ],
+];
+
+/// The edges to filter in one direction, by how many samples can change. There is a bit for each unit.
+#[derive(Clone, Copy, Default)]
+struct Edges {
+    /// At the start of the unit, for each of the transform sizes that set the filter.
+    size_16: u64,
+    size_8: u64,
+    size_4: u64,
+    /// In the middle of the unit, between transforms of 4x4 samples.
+    middle: u64,
 }
 
-/// The edges across a line of units, one for each 4 samples of a superblock.
-type EdgeLine = [Option<Edge>; 16];
+impl Edges {
+    /// The edges of the rows from `row`, in the order of the filters: the transform size, the distance to the start of
+    /// the units in samples, and which units have such an edge.
+    #[inline(always)]
+    fn of_rows(&self, row: usize) -> [(u8, usize, u64); 4] {
+        [
+            (TX_16X16, 0, self.size_16 >> (8 * row)),
+            (TX_8X8, 0, self.size_8 >> (8 * row)),
+            (TX_4X4, 0, self.size_4 >> (8 * row)),
+            (TX_4X4, 4, self.middle >> (8 * row)),
+        ]
+    }
+}
 
-/// Filters the edges of a superblock that have the direction `ALONG`, in the luma plane or in both chroma planes.
+/// What to filter in a superblock of a plane, by units of 8x8 samples.
 ///
-/// `sub` is the subsampling of the planes by axis, and `first` the position of the superblock.
-fn filter_edges<S: Sample, const ALONG: usize>(
-    views: &mut [PlaneView<'_, S>],
-    mi: &MiGrid,
-    f: &LfFrame,
-    sub: [usize; 2],
-    first: [usize; 2],
-) {
-    let step = 1 << sub[ALONG];
-    let end = [f.mi_rows, f.mi_cols][ALONG].min(first[ALONG] + 8);
-    let is_chroma = views.len() > 1;
-    // Two lines have separate samples, so their edges can be filtered together.
-    for along in (first[ALONG]..end).step_by(2 * step) {
-        let mut start = first;
-        start[ALONG] = along;
-        let line = edge_line::<ALONG>(mi, f, sub, start, is_chroma);
-        start[ALONG] += step;
-        let next = if start[ALONG] < end {
-            edge_line::<ALONG>(mi, f, sub, start, is_chroma)
-        } else {
-            [None; 16]
+/// The unit at a row and a column has the bit `8 * row + column` of the masks.
+struct Units {
+    /// The edges between rows, and those between columns.
+    edges: [Edges; 2],
+    /// A byte for each unit, by row.
+    levels: [u64; 8],
+}
+
+impl Units {
+    /// Finds the edges of the superblock at `first`, with the subsampling `sub` of the plane.
+    ///
+    /// A unit has the modes of its first MI. This goes from one block to the next, so that large blocks take little time.
+    fn new(blocks: &impl Blocks, sub: [usize; 2], first: [usize; 2], is_chroma: bool) -> Self {
+        let mut units = Units {
+            edges: [Edges::default(); 2],
+            levels: [0; 8],
         };
-        start[ALONG] = along;
-        for view in &mut *views {
-            let origin = (((start[0] * 8) >> sub[0]) - view.oy) * view.stride + ((start[1] * 8) >> sub[1]);
-            let (next_line, across) = if ALONG == VERTICAL {
-                (8 * view.stride, 4)
+        // Rows and columns of MIs in the picture.
+        let size = blocks.size();
+        let inside = [ROWS, COLUMNS].map(|axis| (size[axis] - first[axis]).min(8));
+        let mut left = rectangle([ROWS, COLUMNS].map(|axis| inside[axis].div_ceil(1 << sub[axis])));
+        // The units that are half outside the picture.
+        let is_half = [ROWS, COLUMNS].map(|axis| {
+            if sub[axis] == 1 && inside[axis] % 2 == 1 {
+                MULTIPLES[axis][3] << (inside[axis] / 2 * [8, 1][axis])
             } else {
-                (8, 4 * view.stride)
-            };
-            let mut filter = |at: usize, size: u8, limits: &[Limits]| {
-                if ALONG == VERTICAL {
-                    S::filter_vertical(view.data, at, view.stride, size, limits, f.bit_depth);
+                0
+            }
+        });
+        let all = left;
+        while left != 0 {
+            let unit = left.trailing_zeros() as usize;
+            let (row, column) = (unit / 8, unit % 8);
+            let block = blocks.at(first[0] + (row << sub[0]), first[1] + (column << sub[1]), is_chroma);
+            let size = usize::from(block.size);
+            let [height, width] = [NUM_8X8_HIGH[size] >> sub[0], NUM_8X8_WIDE[size] >> sub[1]].map(|n| n.max(1));
+            let bits = (rectangle([height.into(), width.into()]) << unit) & all;
+            left &= !bits;
+            if block.level == 0 {
+                continue;
+            }
+            for levels in &mut units.levels[row..(row + usize::from(height)).min(8)] {
+                let lanes = u64::MAX >> (64 - 8 * width);
+                *levels |= ((u64::from(block.level) * 0x0101_0101_0101_0101) & lanes) << (8 * column);
+            }
+            for (axis, length) in [(ROWS, height), (COLUMNS, width)] {
+                // Distance between edges. The sizes are powers of two, and the blocks are aligned to them.
+                let step = if block.has_residual {
+                    (1 << block.tx_size >> 1).max(1).min(length)
                 } else {
-                    S::filter_horizontal(view.data, at, view.stride, size, limits, f.bit_depth);
+                    length
+                };
+                let mut starts = bits & MULTIPLES[axis][step.trailing_zeros() as usize & 3];
+                if first[axis] == 0 {
+                    starts &= !MULTIPLES[axis][3];
                 }
-            };
-            for (i, edges) in line.iter().zip(&next).enumerate() {
-                let at = origin + i * across;
-                let limits = |edge: &Edge| f.limits[usize::from(edge.level)];
-                match edges {
-                    (None, None) => {}
-                    (Some(a), Some(b)) if a.size == b.size => filter(at, a.size, &[limits(a), limits(b)]),
-                    (a, b) => {
-                        if let Some(edge) = a {
-                            filter(at, edge.size, &[limits(edge)]);
+                let edges = &mut units.edges[axis];
+                match block.tx_size {
+                    TX_4X4 => {
+                        edges.size_8 |= starts & MULTIPLES[axis][2];
+                        edges.size_4 |= starts & !MULTIPLES[axis][2];
+                        if block.has_residual {
+                            let is_half = is_half[axis] | if axis == ROWS { is_half[COLUMNS] } else { 0 };
+                            edges.middle |= bits & !is_half;
                         }
-                        if let Some(edge) = b {
-                            filter(at + next_line, edge.size, &[limits(edge)]);
-                        }
+                    }
+                    TX_8X8 => edges.size_8 |= starts,
+                    _ => {
+                        edges.size_16 |= starts & !is_half[axis];
+                        edges.size_8 |= starts & is_half[axis];
                     }
                 }
             }
         }
+        units
+    }
+
+    #[inline(always)]
+    fn limits<'a>(&self, blocks: &'a impl Blocks, row: usize, column: usize) -> &'a Limits {
+        &blocks.limits()[(self.levels[row & 7] >> (8 * column)) as usize & 63]
     }
 }
 
-/// Finds the edges that cross a line of units of 8x8 samples of a superblock, from the unit at `start`. Those edges have
-/// the direction `ALONG`.
+/// The units in the first rows and columns.
+#[inline(always)]
+fn rectangle([rows, columns]: [usize; 2]) -> u64 {
+    (MULTIPLES[COLUMNS][3] >> (64 - 8 * rows)) * (0xFF >> (8 - columns))
+}
+
+/// Filters across the edges between columns.
 ///
-/// A unit has the modes of its first MI. This goes across the edges, from one block or transform to the next, so that
-/// large blocks take little time.
-fn edge_line<const ALONG: usize>(
-    mi: &MiGrid,
-    f: &LfFrame,
-    sub: [usize; 2],
-    start: [usize; 2],
-    is_chroma: bool,
-) -> EdgeLine {
-    let mut line = [None; 16];
-    let across = 1 - ALONG;
-    let last = [f.mi_rows, f.mi_cols][across];
-    let end = last.min(start[across] + 8);
-    // Number of MIs of the blocks across the edges, by block size.
-    let block_lengths = if ALONG == VERTICAL {
-        &NUM_8X8_WIDE
-    } else {
-        &NUM_8X8_HIGH
-    };
-    // Half of this unit is outside the picture.
-    let is_last_column = ALONG == HORIZONTAL && sub[1] == 1 && start[1] + 1 == f.mi_cols;
-    let mut position = start[across];
-    while position < end {
-        let mut unit = start;
-        unit[across] = position;
-        let mode = mi.at(unit[0], unit[1]);
-        let tx_size = if is_chroma { uv_tx_size(mode, f) } else { mode.tx_size };
-        let size = if sub[across] == 1 {
-            mode.sb_size.max(BLOCK_16X16)
-        } else {
-            mode.sb_size
-        };
-        let block_length = usize::from(block_lengths[usize::from(size)]);
-        let has_residual = mode.ref_frame[0] <= INTRA_FRAME || !mode.skip;
-        // Distance between edges, in MIs. The sizes are powers of two, and the blocks are aligned to them.
-        let step = if has_residual {
-            ((1 << tx_size >> 1).max(1) << sub[across]).min(block_length)
-        } else {
-            block_length
-        };
-        // In units of 4 samples.
-        let offset = ((position - start[across]) * 2) >> sub[across];
-        let is_last = sub[across] == 1 && position + 1 == last;
-        let level = f.level(mode);
-        if level > 0 {
-            if position > 0 {
-                let size = match tx_size {
-                    TX_4X4 if offset % 8 == 0 => TX_8X8,
-                    TX_4X4 | TX_8X8 => tx_size,
-                    _ if is_last => TX_8X8,
-                    _ => TX_16X16,
+/// Two rows of units have separate samples, so they can be filtered together.
+fn filter_vertical_edges<S: Sample>(view: &mut PlaneView<'_, S>, origin: usize, units: &Units, blocks: &impl Blocks) {
+    for row in (0..8).step_by(2) {
+        let edges = units.edges[COLUMNS].of_rows(row);
+        let used = edges.iter().fold(0, |used, (_, _, units)| used | units);
+        let mut columns = (used | used >> 8) & 0xFF;
+        while columns != 0 {
+            let column = columns.trailing_zeros() as usize;
+            columns &= columns - 1;
+            let limits = [row, row + 1].map(|row| units.limits(blocks, row, column));
+            for (size, offset, units) in edges {
+                let at = origin + 8 * row * view.stride + 8 * column + offset;
+                let (at, filtered) = match (units >> column & 1 != 0, units >> (column + 8) & 1 != 0) {
+                    (true, true) => (at, 0..2),
+                    (true, false) => (at, 0..1),
+                    (false, true) => (at + 8 * view.stride, 1..2),
+                    (false, false) => continue,
                 };
-                line[offset & 15] = Some(Edge { size, level });
-            }
-            if has_residual && tx_size == TX_4X4 && !is_last && !is_last_column {
-                line[(offset + 1) & 15] = Some(Edge { size: TX_4X4, level });
+                S::filter_vertical(view.data, at, view.stride, size, &limits[filtered], blocks.bit_depth());
             }
         }
-        position = (position | (step - 1)) + 1;
     }
-    line
+}
+
+/// Filters across the edges between rows. Units next to each other can be filtered together.
+fn filter_horizontal_edges<S: Sample>(view: &mut PlaneView<'_, S>, origin: usize, units: &Units, blocks: &impl Blocks) {
+    for row in 0..8 {
+        for (size, offset, edges) in units.edges[ROWS].of_rows(row) {
+            let mut columns = edges & 0xFF;
+            while columns != 0 {
+                let column = columns.trailing_zeros() as usize;
+                let at = origin + (8 * row + offset) * view.stride + 8 * column;
+                // 1 when the next unit is filtered too.
+                let next = (columns >> column >> 1 & 1) as usize;
+                let limits = [column, column + next].map(|column| units.limits(blocks, row, column));
+                columns &= !((1 << column) | (1 << (column + next)));
+                S::filter_horizontal(view.data, at, view.stride, size, &limits[..=next], blocks.bit_depth());
+            }
+        }
+    }
 }
 
 /// Transform size of the chroma planes of a block.

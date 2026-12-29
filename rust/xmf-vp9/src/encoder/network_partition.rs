@@ -189,7 +189,7 @@ impl TileCoder<'_> {
             // The blocks after this one look at its prediction, since it is not coded yet.
             self.predict_inter(0..1);
         }
-        self.mode.skip = self.history.old_skip(row * self.modes.columns + column);
+        self.mode.skip = self.history.old_skip(self.modes.index(row, column));
         self.modes.fill(row, column, &self.mode);
         self.worker.nodes[node].whole = choice;
     }

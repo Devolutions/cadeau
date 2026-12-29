@@ -28,15 +28,16 @@ macro_rules! for_each_row {
     ($width:ident, $height:expr, ($a:ident, $b:ident) => $action:expr) => {{
         let (stride_a, stride_b) = ($a.stride, $b.stride);
         assert!(stride_a >= $width && stride_b >= $width, "rows of {} samples", $width);
+        let (mut rest_a, mut rest_b) = ($a.samples, $b.samples);
         // There can be less than a stride after the last row.
-        let before_last = $height - 1;
-        let (first_a, last_a) = $a.samples.split_at(before_last * stride_a);
-        let (first_b, last_b) = $b.samples.split_at(before_last * stride_b);
-        for (a, b) in first_a.chunks_exact(stride_a).zip(first_b.chunks_exact(stride_b)) {
+        for _ in 1..$height {
+            let (a, b);
+            (a, rest_a) = rest_a.split_at(stride_a);
+            (b, rest_b) = rest_b.split_at(stride_b);
             let ($a, $b) = (start_of::<$width, _>(a), start_of::<$width, _>(b));
             $action;
         }
-        let ($a, $b) = (start_of::<$width, _>(last_a), start_of::<$width, _>(last_b));
+        let ($a, $b) = (start_of::<$width, _>(rest_a), start_of::<$width, _>(rest_b));
         $action;
     }};
 }
@@ -53,6 +54,32 @@ fn differences_of<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> (u
     differences.total()
 }
 
+/// The [`differences`] of each square of 8x8 samples of a block, whose width is 16 or more.
+pub fn square_differences(a: View<'_>, b: View<'_>, width: usize, out: &mut [(u32, i32)]) {
+    by_width!(width, square_differences_of(a, b, out));
+}
+
+fn square_differences_of<const W: usize>(a: View<'_>, b: View<'_>, out: &mut [(u32, i32)]) {
+    for (y, out) in out.chunks_exact_mut(W / 8).enumerate() {
+        let (a, b) = (a.at(0, 8 * y), b.at(0, 8 * y));
+        let mut sums = [(i32x4::ZERO, i16x8::ZERO); 8];
+        for_each_row!(W, 8, (a, b) => {
+            let (a, b) = (line_of(a), line_of(b));
+            for (i, sums) in sums.chunks_exact_mut(2).take(vectors(W)).enumerate() {
+                let low = i16x8::from_u8x16_low(a[i]) - i16x8::from_u8x16_low(b[i]);
+                let high = i16x8::from_u8x16_high(a[i]) - i16x8::from_u8x16_high(b[i]);
+                for ((squares, sum), difference) in sums.iter_mut().zip([low, high]) {
+                    *squares += difference.dot(difference);
+                    *sum += difference;
+                }
+            }
+        });
+        for (out, (squares, sum)) in out.iter_mut().zip(sums) {
+            *out = (squares.reduce_add() as u32, sum.dot(i16x8::ONE).reduce_add());
+        }
+    }
+}
+
 /// A row of at most 64 samples.
 type Line = [u8x16; 4];
 
@@ -67,9 +94,7 @@ const fn vectors(width: usize) -> usize {
 fn line_of<const W: usize>(samples: &[u8; W]) -> Line {
     let mut line = [u8x16::ZERO; 4];
     if W < 16 {
-        let mut lanes = [0; 16];
-        lanes[..W].copy_from_slice(samples);
-        line[0] = u8x16::new(lanes);
+        line[0] = vector_of(samples);
     } else {
         for (lanes, samples) in line.iter_mut().zip(samples.chunks_exact(16)) {
             *lanes = u8x16::new(samples.try_into().expect("the chunks have this length"));
@@ -126,7 +151,8 @@ pub fn variance(a: View<'_>, b: View<'_>, width: usize, height: usize) -> (u32, 
 
 #[inline]
 fn remove_mean(squares: u32, sum: i32, samples: usize) -> u32 {
-    squares - (i64::from(sum) * i64::from(sum) / samples as i64) as u32
+    // The number of samples is a power of two.
+    squares - ((i64::from(sum) * i64::from(sum)) >> samples.ilog2()) as u32
 }
 
 /// Variance of the samples, times their number.
@@ -242,18 +268,46 @@ pub fn sad<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> u32 {
     sum_of(sums) as u32
 }
 
-/// Sum of the absolute differences if it is below `limit`. Large blocks give up as soon as it is not.
+/// Sum of the absolute differences if it is below `limit`. This gives up as soon as it is not.
 #[inline]
 pub fn sad_below<const W: usize>(a: View<'_>, b: View<'_>, height: usize, limit: u32) -> Option<u32> {
     let mut sum = 0;
-    let part = height.clamp(1, 16);
-    for y in (0..height).step_by(part) {
-        sum += sad::<W>(a.at(0, y), b.at(0, y), part);
+    for part in 0..height.div_ceil(8) {
+        let y = 8 * part;
+        sum += sad::<W>(a.at(0, y), b.at(0, y), (height - y).min(8));
         if sum >= limit {
             return None;
         }
     }
     Some(sum)
+}
+
+/// Sums of the absolute differences with four blocks of the same plane.
+///
+/// This is faster than one block after the other: the blocks have the same length, so one check for each row is enough
+/// for all of them, and the processor reads them at the same time.
+#[inline(always)]
+pub fn four_sads<const W: usize>(source: View<'_>, blocks: [View<'_>; 4], height: usize) -> [u32; 4] {
+    let (source, source_stride) = (source.samples, source.stride);
+    let [a, b, c, d] = blocks;
+    let stride = a.stride;
+    let len = (height - 1) * stride + W;
+    let (a, b, c, d) = (
+        &a.samples[..len],
+        &b.samples[..len],
+        &c.samples[..len],
+        &d.samples[..len],
+    );
+    let (mut sum_a, mut sum_b, mut sum_c, mut sum_d) = (u64x2::ZERO, u64x2::ZERO, u64x2::ZERO, u64x2::ZERO);
+    for y in 0..height {
+        let row = start_of::<W, _>(&source[y * source_stride..]);
+        let start = y * stride;
+        sum_a += row_sad(row, start_of(&a[start..]));
+        sum_b += row_sad(row, start_of(&b[start..]));
+        sum_c += row_sad(row, start_of(&c[start..]));
+        sum_d += row_sad(row, start_of(&d[start..]));
+    }
+    [sum_a, sum_b, sum_c, sum_d].map(|sums| sum_of(sums) as u32)
 }
 
 /// Variance and sum of the squared errors of a source against samples between those of a reference. `offset` is the
@@ -269,37 +323,111 @@ pub fn interpolated_variance(
     (remove_mean(squares, sum, width * height), squares)
 }
 
+/// Calls a function whose first generic parameter is a distance in eighths. With a constant, the compiler makes a loop
+/// for each distance.
+macro_rules! by_eighths {
+    ($eighths:expr, $function:ident::<_, $width:literal>($($argument:expr),*)) => {
+        match $eighths {
+            0 => $function::<0, $width>($($argument),*),
+            1 => $function::<1, $width>($($argument),*),
+            2 => $function::<2, $width>($($argument),*),
+            3 => $function::<3, $width>($($argument),*),
+            4 => $function::<4, $width>($($argument),*),
+            5 => $function::<5, $width>($($argument),*),
+            6 => $function::<6, $width>($($argument),*),
+            _ => $function::<7, $width>($($argument),*),
+        }
+    };
+}
+
 fn interpolated_differences<const W: usize>(
     source: View<'_>,
     reference: View<'_>,
-    offset: [usize; 2],
+    [horizontal, vertical]: [usize; 2],
     height: usize,
 ) -> (u32, i32) {
-    let [horizontal, vertical] = offset;
-    let line = |samples: &[u8]| line_of::<W>(start_of(samples));
-    let read = |row: &[u8]| {
-        if horizontal == 0 {
-            line(row)
-        } else {
-            blend(line(row), line(&row[1..]), horizontal, W)
-        }
-    };
-    let mut rows = reference.samples.chunks(reference.stride);
-    let mut above = rows.next().map_or([u8x16::ZERO; 4], read);
     let mut differences = Differences::new();
-    if vertical == 0 {
-        for source in source.rows::<W>(height) {
-            differences.add_row(above, line_of(source), W);
-            above = rows.next().map_or(above, read);
-        }
-    } else {
-        for (source, row) in source.rows::<W>(height).zip(rows) {
-            let below = read(row);
-            differences.add_row(blend(above, below, vertical, W), line_of(source), W);
-            above = below;
+    let mut rows = [u8x16::ZERO; 65];
+    let rows = &mut rows[..height + usize::from(vertical != 0)];
+    // One column of vectors after the other, because the processor has enough registers for one.
+    for x in (0..W).step_by(16) {
+        let (source, reference) = (source.at(x, 0), reference.at(x, 0));
+        let differences = &mut differences;
+        match W {
+            4 => {
+                by_eighths!(horizontal, blend_columns::<_, 4>(reference, rows));
+                by_eighths!(vertical, add_blended_rows::<_, 4>(differences, source, rows));
+            }
+            8 => {
+                by_eighths!(horizontal, blend_columns::<_, 8>(reference, rows));
+                by_eighths!(vertical, add_blended_rows::<_, 8>(differences, source, rows));
+            }
+            _ => {
+                by_eighths!(horizontal, blend_columns::<_, 16>(reference, rows));
+                by_eighths!(vertical, add_blended_rows::<_, 16>(differences, source, rows));
+            }
         }
     }
     differences.total()
+}
+
+/// Samples between those of two columns.
+fn blend_columns<const EIGHTHS: usize, const W: usize>(samples: View<'_>, out: &mut [u8x16]) {
+    let mut start = 0;
+    for out in out {
+        *out = if EIGHTHS == 0 {
+            vector_of::<W>(start_of(&samples.samples[start..]))
+        } else {
+            let row = &samples.samples[start..][..=W];
+            blend::<EIGHTHS>(vector_of::<W>(start_of(row)), vector_of::<W>(start_of(&row[1..])))
+        };
+        start += samples.stride;
+    }
+}
+
+/// Adds the differences between a source and the samples between those of two rows.
+fn add_blended_rows<const EIGHTHS: usize, const W: usize>(
+    differences: &mut Differences,
+    source: View<'_>,
+    rows: &[u8x16],
+) {
+    let Some((&first, below)) = rows.split_first() else {
+        return;
+    };
+    let rows = if EIGHTHS == 0 { rows } else { below };
+    let mut above = first;
+    let mut squares = differences.squares;
+    // 16 bits are enough for the sums of 128 differences.
+    let mut sum = i16x8::ZERO;
+    let mut start = 0;
+    for &below in rows {
+        let samples = if EIGHTHS == 0 {
+            below
+        } else {
+            blend::<EIGHTHS>(above, below)
+        };
+        above = below;
+        let source_row = vector_of::<W>(start_of(&source.samples[start..]));
+        start += source.stride;
+        let mut add = |difference: i16x8| {
+            squares += difference.dot(difference);
+            sum += difference;
+        };
+        add(i16x8::from_u8x16_low(samples) - i16x8::from_u8x16_low(source_row));
+        if W > 8 {
+            add(i16x8::from_u8x16_high(samples) - i16x8::from_u8x16_high(source_row));
+        }
+    }
+    differences.squares = squares;
+    differences.sum += sum.dot(i16x8::ONE);
+}
+
+/// Reads at most 16 samples. The others are zeros.
+#[inline(always)]
+fn vector_of<const W: usize>(samples: &[u8; W]) -> u8x16 {
+    let mut lanes = [0; 16];
+    lanes[..W].copy_from_slice(samples);
+    u8x16::new(lanes)
 }
 
 /// Samples between those of two rows, at a distance in eighths: `(a * (8 - eighths) + b * eighths + 4) >> 3`.
@@ -307,25 +435,18 @@ fn interpolated_differences<const W: usize>(
 /// This takes one average for each bit of the distance, because processors have an instruction for 16 of them. Only the
 /// last one rounds up, which gives the same samples.
 #[inline(always)]
-fn blend(a: Line, b: Line, eighths: usize, width: usize) -> Line {
+fn blend<const EIGHTHS: usize>(a: u8x16, b: u8x16) -> u8x16 {
     let (up, down) = (average_up, average_down);
-    match eighths {
-        1 => merge(a, b, width, |a, b| up(a, down(a, down(a, b)))),
-        2 => merge(a, b, width, |a, b| up(a, down(a, b))),
-        3 => merge(a, b, width, |a, b| up(a, down(b, down(a, b)))),
-        4 => merge(a, b, width, up),
-        5 => merge(a, b, width, |a, b| up(b, down(a, down(a, b)))),
-        6 => merge(a, b, width, |a, b| up(b, down(a, b))),
-        _ => merge(a, b, width, |a, b| up(b, down(b, down(a, b)))),
+    match EIGHTHS {
+        0 => a,
+        1 => up(a, down(a, down(a, b))),
+        2 => up(a, down(a, b)),
+        3 => up(a, down(b, down(a, b))),
+        4 => up(a, b),
+        5 => up(b, down(a, down(a, b))),
+        6 => up(b, down(a, b)),
+        _ => up(b, down(b, down(a, b))),
     }
-}
-
-#[inline(always)]
-fn merge(mut a: Line, b: Line, width: usize, average: impl Fn(u8x16, u8x16) -> u8x16) -> Line {
-    for (a, b) in a.iter_mut().zip(b).take(vectors(width)) {
-        *a = average(*a, b);
-    }
-    a
 }
 
 /// Average of a small square of samples.
@@ -468,6 +589,22 @@ mod tests {
                     difference_range(View::new(a, STRIDE), View::new(b, STRIDE)),
                     differences[63].abs() - differences[0].abs()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn squares_are_compared_like_blocks() {
+        for [a, b] in &planes() {
+            let (a, b) = (View::new(a, STRIDE), View::new(b, STRIDE));
+            for width in [16, 32, 64] {
+                let mut squares = [(0, 0); 64];
+                let squares = &mut squares[..width / 8 * 4];
+                square_differences(a, b, width, squares);
+                for (i, &square) in squares.iter().enumerate() {
+                    let (x, y) = (i % (width / 8) * 8, i / (width / 8) * 8);
+                    assert_eq!(square, differences(a.at(x, y), b.at(x, y), 8, 8));
+                }
             }
         }
     }

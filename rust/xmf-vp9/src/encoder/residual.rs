@@ -175,6 +175,7 @@ impl TileCoder<'_> {
             rows: samples.height - y,
         };
         let edges = Edges::new(&source, 4 << tx_size, 255);
+        self.block.predicted[plane] = None;
         let out = &mut self.recon.planes[plane];
         let (origin, stride) = (out.at(x, y), out.stride);
         let out = &mut out.data[origin..];
@@ -226,6 +227,7 @@ impl TileCoder<'_> {
     /// Adds the last dequantized block to the prediction.
     #[inline]
     pub fn reconstruct(&mut self, block: &TxBlock, tx_type: u8, end: u16) {
+        self.block.predicted[block.plane] = None;
         let (x, y) = self.block.origin(block.plane);
         let out = &mut self.recon.planes[block.plane];
         let (origin, stride) = (out.at(x + 4 * block.column, y + 4 * block.row), out.stride);

@@ -6,7 +6,7 @@ use bytemuck::cast;
 use wide::{i16x8, u16x8, CmpGt};
 
 use super::tables::{TX_16X16, TX_4X4};
-use crate::view::View;
+use crate::view::{rows_mut, View};
 
 /// Samples along an edge that are filtered together.
 const LANES: usize = 8;
@@ -98,7 +98,7 @@ fn filter_columns<const SPAN: usize>(
         let values = values[first + 8 * x..][..8]
             .try_into()
             .expect("the slice has this length");
-        for (line, values) in data[start + 8 * x..].chunks_mut(stride).zip(i16x8::transpose(values)) {
+        for (line, values) in rows_mut(&mut data[start + 8 * x..], stride, LANES).zip(i16x8::transpose(values)) {
             store(values, line);
         }
     }
@@ -124,7 +124,7 @@ fn filter_rows<const SPAN: usize>(
         *values = load(row);
     }
     let changed = filter(&mut values, size, limits, bit_depth);
-    let rows = data[start + (SPAN / 2 - changed) * stride..].chunks_mut(stride);
+    let rows = rows_mut(&mut data[start + (SPAN / 2 - changed) * stride..], stride, 2 * changed);
     for (row, &values) in rows.zip(&values[8 - changed..8 + changed]) {
         store(values, row);
     }

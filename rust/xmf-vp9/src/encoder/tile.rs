@@ -95,6 +95,18 @@ pub struct Superblock {
     pub vector: Option<Mv>,
     /// Whether each of the chroma planes changes enough to matter.
     pub uses_chroma: [bool; 2],
+    /// What the planes of the superblock are predicted from. This is true for each block until it is coded.
+    pub predicted: [Option<Motion>; 3],
+}
+
+/// Where the prediction of a plane comes from. Planes with the same motion have the same samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Motion {
+    pub reference: i8,
+    /// Distance in sixteenths of a sample.
+    pub distance: [i32; 2],
+    /// Nothing if the distance is in whole samples.
+    pub filter: Option<u8>,
 }
 
 /// The block that is being coded.
@@ -107,6 +119,8 @@ pub struct Block {
     pub neighbors: Neighbors,
     /// Columns and rows of 4x4 luma blocks that are inside the frame.
     pub visible: [usize; 2],
+    /// The motion of the prediction that is in the planes of the reconstruction, if there is one.
+    pub predicted: [Option<Motion>; 3],
 }
 
 impl Block {
@@ -282,6 +296,7 @@ impl TileCoder<'_> {
                 usize::from(NUM_4X4_WIDE[index]).min((self.modes.columns - column) * 2),
                 usize::from(NUM_4X4_HIGH[index]).min((self.modes.rows - row) * 2),
             ],
+            predicted: self.superblock.predicted,
         };
     }
 

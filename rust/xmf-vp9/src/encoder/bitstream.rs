@@ -1,5 +1,7 @@
 //! Writes a frame from the decisions of the encoder (`vp9_bitstream.c`).
 
+use std::ops::Range;
+
 use super::block::{
     partition_of, tx_probs, ModeGrid, ModeInfo, Neighbors, PartitionContext, PARTITION_HORIZONTAL, PARTITION_NONE,
     PARTITION_SPLIT, PARTITION_VERTICAL,
@@ -91,12 +93,19 @@ impl FrameCounts {
 
 /// The content of a frame.
 pub struct FrameData<'a> {
+    /// In units of 8x8 samples.
+    pub columns: usize,
+    pub tiles: Vec<TileData<'a>>,
+}
+
+/// The content of a tile.
+#[derive(Clone)]
+pub struct TileData<'a> {
+    pub columns: Range<usize>,
     pub modes: &'a ModeGrid,
     /// For the first position of each inter block.
     pub contexts: &'a [InterContext],
-    /// The columns where the tiles start, and the end of the last one.
-    pub tile_columns: &'a [usize],
-    pub tile_tokens: &'a [&'a [Token]],
+    pub tokens: &'a [Token],
 }
 
 /// What the writer learned that the next frames depend on.
@@ -138,32 +147,35 @@ pub fn write_frame(
         fix_filter(header, &counts.modes);
     }
     let compressed = compressed_header(header, probs, counts, coef_search);
-    let mut bits = uncompressed_header(header, data.modes.columns);
+    let mut bits = uncompressed_header(header, data.columns);
     bits.write_literal(compressed.len() as u32, 16);
     let mut out = bits.finish();
     out.extend_from_slice(&compressed);
 
-    let mut writer = TileWriter {
-        header,
-        probs,
-        token_probs: TokenProbs::new(&probs.coef),
-        data,
-        partitions: PartitionContext {
-            above: vec![0; data.modes.columns.div_ceil(8) * 8],
-            left: [0; 8],
-        },
-        encoder: BoolEncoder::new(Vec::new()),
-        first_column: 0,
-        written: Written::default(),
-    };
-    for (i, tokens) in data.tile_tokens.iter().enumerate() {
-        let tile = writer.write_tile(data.tile_columns[i]..data.tile_columns[i + 1], tokens);
-        if i + 1 < data.tile_tokens.len() {
-            out.extend_from_slice(&(tile.len() as u32).to_be_bytes());
+    let token_probs = TokenProbs::new(&probs.coef);
+    let mut written = Written::default();
+    for (i, tile) in data.tiles.iter().enumerate() {
+        let mut writer = TileWriter {
+            header,
+            probs,
+            token_probs: &token_probs,
+            tile,
+            partitions: PartitionContext {
+                above: vec![0; data.columns.div_ceil(8) * 8],
+                left: [0; 8],
+            },
+            encoder: BoolEncoder::new(Vec::new()),
+            written,
+        };
+        writer.write_tile();
+        written = writer.written;
+        let coded = writer.encoder.finish();
+        if i + 1 < data.tiles.len() {
+            out.extend_from_slice(&(coded.len() as u32).to_be_bytes());
         }
-        out.extend_from_slice(&tile);
+        out.extend_from_slice(&coded);
     }
-    (out, writer.written)
+    (out, written)
 }
 
 /// When all the blocks use the same filter, it is a property of the frame.
@@ -371,31 +383,26 @@ fn update_coef_probs(
 struct TileWriter<'a> {
     header: &'a FrameHeader,
     probs: &'a FrameContext,
-    token_probs: TokenProbs,
-    data: &'a FrameData<'a>,
+    token_probs: &'a TokenProbs,
+    tile: &'a TileData<'a>,
     partitions: PartitionContext,
     encoder: BoolEncoder,
-    /// Where the tile starts.
-    first_column: usize,
     written: Written,
 }
 
 impl TileWriter<'_> {
-    fn write_tile(&mut self, columns: std::ops::Range<usize>, tokens: &[Token]) -> Vec<u8> {
-        self.encoder = BoolEncoder::new(Vec::new());
-        self.first_column = columns.start;
-        let mut tokens = tokens.iter();
-        for row in (0..self.data.modes.rows).step_by(8) {
+    fn write_tile(&mut self) {
+        let mut tokens = self.tile.tokens.iter();
+        for row in (0..self.tile.modes.rows).step_by(8) {
             self.partitions.left = [0; 8];
-            for column in columns.clone().step_by(8) {
+            for column in self.tile.columns.clone().step_by(8) {
                 self.write_partition(&mut tokens, row, column, BLOCK_64X64);
             }
         }
-        std::mem::replace(&mut self.encoder, BoolEncoder::new(Vec::new())).finish()
     }
 
     fn write_partition(&mut self, tokens: &mut std::slice::Iter<'_, Token>, row: usize, column: usize, size: u8) {
-        let modes = self.data.modes;
+        let modes = self.tile.modes;
         if row >= modes.rows || column >= modes.columns {
             return;
         }
@@ -442,9 +449,9 @@ impl TileWriter<'_> {
     }
 
     fn write_block(&mut self, tokens: &mut std::slice::Iter<'_, Token>, row: usize, column: usize) {
-        let modes = self.data.modes;
+        let modes = self.tile.modes;
         let mode = modes.at(row, column);
-        let neighbors = modes.neighbors(row, column, self.first_column);
+        let neighbors = modes.neighbors(row, column, self.tile.columns.start);
         let encoder = &mut self.encoder;
         encoder.write(mode.skip, self.probs.skip[neighbors.skip_context()]);
         if self.header.is_key {
@@ -456,7 +463,7 @@ impl TileWriter<'_> {
                 write_tx_size(encoder, self.header, self.probs, mode, &neighbors);
             }
             if mode.is_inter() {
-                self.write_inter_modes(mode, &neighbors, row * modes.columns + column);
+                self.write_inter_modes(mode, &neighbors, modes.index(row, column));
             } else {
                 let group = usize::from(SIZE_GROUP[usize::from(mode.size)]);
                 INTRA_MODE.write(encoder, &self.probs.y_mode[group], usize::from(mode.mode));
@@ -472,7 +479,7 @@ impl TileWriter<'_> {
 
     fn write_inter_modes(&mut self, mode: &ModeInfo, neighbors: &Neighbors, index: usize) {
         let encoder = &mut self.encoder;
-        let context = &self.data.contexts[index];
+        let context = &self.tile.contexts[index];
         let not_last = mode.reference != LAST_FRAME;
         encoder.write(not_last, self.probs.single_ref[neighbors.last_context()][0]);
         if not_last {

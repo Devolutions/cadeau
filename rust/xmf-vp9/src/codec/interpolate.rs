@@ -4,7 +4,7 @@ use wide::i16x8;
 
 use super::sample::Sample;
 use super::spec_tables::SUBPEL_FILTERS;
-use crate::view::{by_width, Rows, View};
+use crate::view::{by_width, rows_mut, Rows, RowsMut, View};
 
 /// Predicts a block of `width` by `height` samples.
 ///
@@ -25,7 +25,7 @@ pub fn interpolate<'a, S: Sample>(
         let start = (usize::from(filter) * 16 + fraction as usize) * 8;
         std::array::from_fn(|i| i16x8::splat(SUBPEL_FILTERS[start + i]))
     };
-    let out = out.chunks_mut(stride).take(height);
+    let out = rows_mut(out, stride, height);
     match (column != 0, row != 0) {
         (false, false) => by_width!(width, copy_rows::<_, S>(from(0, 0).rows(height), out)),
         (true, false) => by_width!(width, filter_rows::<_, S>(from(3, 0), &taps(column), max, out)),
@@ -46,10 +46,7 @@ pub fn interpolate<'a, S: Sample>(
     }
 }
 
-/// Rows where a prediction goes.
-type Output<'a, S> = std::iter::Take<std::slice::ChunksMut<'a, S>>;
-
-fn copy_rows<const W: usize, S: Sample>(rows: Rows<'_, W, S>, out: Output<'_, S>) {
+fn copy_rows<const W: usize, S: Sample>(rows: Rows<'_, W, S>, out: RowsMut<'_, S>) {
     for (out, row) in out.zip(rows) {
         out[..W].copy_from_slice(row);
     }
@@ -63,7 +60,7 @@ fn filter_row<const W: usize, S: Sample>(row: &[S], taps: &[i16x8; 8], max: i32,
     S::filter_line::<W>(rows, taps, max, out);
 }
 
-fn filter_rows<const W: usize, S: Sample>(samples: View<'_, S>, taps: &[i16x8; 8], max: i32, out: Output<'_, S>) {
+fn filter_rows<const W: usize, S: Sample>(samples: View<'_, S>, taps: &[i16x8; 8], max: i32, out: RowsMut<'_, S>) {
     for (y, out) in out.enumerate() {
         filter_row::<W, S>(&samples.samples[y * samples.stride..], taps, max, out);
     }
@@ -73,7 +70,7 @@ fn filter_columns<'a, const W: usize, S: Sample>(
     mut rows: impl Iterator<Item = &'a [S; W]>,
     taps: &[i16x8; 8],
     max: i32,
-    out: Output<'_, S>,
+    out: RowsMut<'_, S>,
 ) {
     let mut window: [&'a [S; W]; 8] = [rows.next().expect("there are eight rows or more"); 8];
     for (row, next) in window[2..].iter_mut().zip(&mut rows) {
@@ -91,7 +88,7 @@ fn filter_both<const W: usize, S: Sample>(
     [across, down]: [&[i16x8; 8]; 2],
     max: i32,
     height: usize,
-    out: Output<'_, S>,
+    out: RowsMut<'_, S>,
 ) {
     let mut lines = [[S::default(); W]; 71];
     let lines = &mut lines[..height + 7];

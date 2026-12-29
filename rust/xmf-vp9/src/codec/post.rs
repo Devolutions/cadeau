@@ -15,7 +15,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 
 use super::frame::{lock, Buffers, Geometry, MiGrid, Pools};
-use super::loopfilter::{filter_superblock, LfFrame, PlaneView};
+use super::loopfilter::{filter_superblock, Decoded, LfFrame, PlaneView};
 use super::sample::Sample;
 use super::tile::Strip;
 use crate::error::Result;
@@ -48,7 +48,7 @@ pub fn filter_row<S: Sample>(planes: &mut Buffers<S>, strides: [usize; 3], mi: &
     };
     let mut views = [view(y, 0), view(u, 1), view(v, 2)];
     for col in (0..lf.mi_cols).step_by(8) {
-        filter_superblock(&mut views, mi, lf, row, col);
+        filter_superblock(&mut views, &Decoded(mi, lf), row, col);
     }
 }
 
@@ -261,7 +261,7 @@ impl<S: Sample> Wave<'_, S> {
                 }
                 let [y, u, v] = &mut *buffer;
                 let mut views = [self.view(y, 0, r), self.view(u, 1, r), self.view(v, 2, r)];
-                filter_superblock(&mut views, self.mi, lf, r * 8, c * 8);
+                filter_superblock(&mut views, &Decoded(self.mi, lf), r * 8, c * 8);
                 // This also changed the end of the column c - 1, for the last time.
                 if c > 0 {
                     self.store(r, c - 1, buffer, &mut planes);

@@ -2,11 +2,17 @@
 
 /// Arithmetic coder that appends to its own buffer.
 pub struct BoolEncoder {
-    low: u32,
+    /// Start of the current range. The eight lowest bits still change with each symbol. Those above are done, except for a
+    /// carry.
+    low: u64,
     range: u32,
-    count: i32,
+    /// Number of bits that are done.
+    done: u32,
     out: Vec<u8>,
 }
+
+/// Number of bits that go to the buffer at once. `low` also has room for the others, for a shift, and for a carry.
+const WRITTEN: u32 = 48;
 
 impl BoolEncoder {
     /// Starts with the marker bit that every partition has.
@@ -14,7 +20,7 @@ impl BoolEncoder {
         let mut encoder = BoolEncoder {
             low: 0,
             range: 255,
-            count: -24,
+            done: 0,
             out,
         };
         encoder.out.clear();
@@ -26,26 +32,25 @@ impl BoolEncoder {
     #[inline]
     pub fn write(&mut self, bit: bool, prob: u8) {
         let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let range = if bit {
-            self.low = self.low.wrapping_add(split);
-            self.range - split
-        } else {
-            split
-        };
-        let mut shift = (range.leading_zeros() - 24) as i32;
+        let (start, range) = if bit { (split, self.range - split) } else { (0, split) };
+        let shift = range.leading_zeros() - 24;
         self.range = range << shift;
-        self.count += shift;
-        if self.count >= 0 {
-            let offset = shift - self.count;
-            if (self.low << (offset - 1)) & 0x8000_0000 != 0 {
-                self.carry();
-            }
-            self.out.push((self.low >> (24 - offset)) as u8);
-            self.low = (self.low << offset) & 0x00ff_ffff;
-            shift = self.count;
-            self.count -= 8;
+        self.low = (self.low + u64::from(start)) << shift;
+        self.done += shift;
+        if self.done >= WRITTEN {
+            self.flush();
         }
-        self.low <<= shift;
+    }
+
+    /// Moves the first bits that are done to the buffer.
+    fn flush(&mut self) {
+        self.done -= WRITTEN;
+        let bits = self.low >> (8 + self.done);
+        if bits >> WRITTEN != 0 {
+            self.carry();
+        }
+        self.out.extend_from_slice(&bits.to_be_bytes()[2..]);
+        self.low &= (1 << (8 + self.done)) - 1;
     }
 
     fn carry(&mut self) {
@@ -73,6 +78,13 @@ impl BoolEncoder {
         for _ in 0..32 {
             self.write_bit(false);
         }
+        // The last two bytes only have padding, and libvpx does not write them.
+        let bytes = self.done / 8;
+        self.low <<= WRITTEN - self.done;
+        self.done = WRITTEN;
+        self.flush();
+        self.out
+            .truncate(self.out.len() + bytes as usize - WRITTEN as usize / 8 - 2);
         if self.out.last().is_some_and(|byte| byte & 0xe0 == 0xc0) {
             self.out.push(0);
         }

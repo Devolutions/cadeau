@@ -1,6 +1,7 @@
 //! What the encoder remembers of each block, and the contexts that depend on the blocks around it.
 
 use std::collections::TryReserveError;
+use std::ops::Range;
 
 use super::picture::try_filled;
 use crate::codec::frame::Mv;
@@ -107,26 +108,39 @@ pub fn partition_of(size: u8, part: u8) -> usize {
     }
 }
 
-/// The modes of a frame.
+/// The modes of a tile.
 #[derive(Clone, Debug, Default)]
 pub struct ModeGrid {
+    /// Size of the frame, in units of 8x8 samples.
     pub rows: usize,
     pub columns: usize,
+    /// First column of the tile, and number of its columns.
+    first: usize,
+    width: usize,
     pub modes: Vec<ModeInfo>,
 }
 
 impl ModeGrid {
-    pub fn new(rows: usize, columns: usize) -> Result<Self, TryReserveError> {
+    /// The grid of a tile, in a frame with these numbers of rows and columns of 8x8 samples.
+    pub fn new(rows: usize, columns: usize, tile: &Range<usize>) -> Result<Self, TryReserveError> {
         Ok(ModeGrid {
             rows,
             columns,
-            modes: try_filled(ModeInfo::default(), rows * columns)?,
+            first: tile.start,
+            width: tile.len(),
+            modes: try_filled(ModeInfo::default(), rows * tile.len())?,
         })
+    }
+
+    /// Number of a position in the tile.
+    #[inline]
+    pub fn index(&self, row: usize, column: usize) -> usize {
+        row * self.width + column - self.first
     }
 
     #[inline]
     pub fn at(&self, row: usize, column: usize) -> &ModeInfo {
-        &self.modes[row * self.columns + column]
+        &self.modes[self.index(row, column)]
     }
 
     /// Stores the mode of a block in all the positions that it covers.
@@ -134,10 +148,8 @@ impl ModeGrid {
     pub fn fill(&mut self, row: usize, column: usize, mode: &ModeInfo) {
         let height = usize::from(NUM_8X8_HIGH[usize::from(mode.size)]).min(self.rows - row);
         let width = usize::from(NUM_8X8_WIDE[usize::from(mode.size)]).min(self.columns - column);
-        for line in self.modes[row * self.columns + column..]
-            .chunks_mut(self.columns)
-            .take(height)
-        {
+        let start = self.index(row, column);
+        for line in self.modes[start..].chunks_mut(self.width).take(height) {
             line[..width].fill(*mode);
         }
     }

@@ -1,7 +1,8 @@
 //! Chooses the quantizer of each frame, and which frames to drop, for a constant bit rate (`vp9_ratectrl.c`).
 
-use super::block::ModeGrid;
+use super::block::ModeInfo;
 use super::dsp::{sad, View};
+use super::frame::Tile;
 use super::picture::Picture;
 use super::quantize::ac_quant;
 use crate::codec::tables::LAST_FRAME;
@@ -516,15 +517,17 @@ impl RateControl {
         self.factors[usize::from(is_key)] = factor.clamp(SMALLEST_FACTOR, LARGEST_FACTOR);
     }
 
-    /// Follows how many blocks do not move, after an inter frame.
-    pub fn measure_motion(&mut self, modes: &ModeGrid) {
+    /// Follows how many blocks of all the tiles do not move, after an inter frame.
+    pub fn measure_motion(&mut self, tiles: &[Tile]) {
         let is_still = |value: i16| value.unsigned_abs() < 16;
-        let still = modes
-            .modes
-            .iter()
-            .filter(|mode| mode.reference == LAST_FRAME && is_still(mode.mv.row) && is_still(mode.mv.col))
-            .count();
-        let percent = (100 * still / modes.modes.len()) as i32;
+        let (mut still, mut blocks) = (0, 0);
+        for modes in tiles.iter().map(|tile| &tile.modes.modes) {
+            let is_still =
+                |mode: &&ModeInfo| mode.reference == LAST_FRAME && is_still(mode.mv.row) && is_still(mode.mv.col);
+            still += modes.iter().filter(is_still).count();
+            blocks += modes.len();
+        }
+        let percent = (100 * still / blocks) as i32;
         self.average_low_motion = (3 * self.average_low_motion + percent) >> 2;
     }
 }

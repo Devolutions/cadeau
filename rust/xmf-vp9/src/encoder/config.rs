@@ -47,8 +47,8 @@ pub struct EncoderConfig {
     pub tile_columns_log2: u8,
     /// Number of threads that share the tile columns, from 1 to 64.
     ///
-    /// This encoder only uses the calling thread for now, whatever the number. The estimates that libvpx keeps from one
-    /// block to the next depend on it, so the packets do too, a little.
+    /// This includes the calling thread. The others only live during [`Encoder::encode`](crate::Encoder::encode). The
+    /// estimates that libvpx keeps from one block to the next depend on the number, so the packets do too, a little.
     pub threads: u32,
 }
 

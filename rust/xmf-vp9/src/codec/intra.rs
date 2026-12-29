@@ -2,6 +2,7 @@
 
 use super::sample::Sample;
 use super::tables::{D117_PRED, D135_PRED, D153_PRED, D207_PRED, D45_PRED, D63_PRED, DC_PRED, H_PRED, TM_PRED, V_PRED};
+use crate::view::rows_mut;
 
 /// The samples around a transform block.
 pub struct Edges<S> {
@@ -78,7 +79,7 @@ impl<S: Sample> Edges<S> {
         let corner = self.above[0];
         let above = &self.above[1..];
         let left = &self.left;
-        let rows = out.chunks_mut(stride).take(N);
+        let rows = rows_mut(out, stride, N);
         // The directional modes read the samples in one line, from the bottom left to the top right.
         let mut line = [S::default(); 65];
         if matches!(mode, D135_PRED | D117_PRED | D153_PRED) {

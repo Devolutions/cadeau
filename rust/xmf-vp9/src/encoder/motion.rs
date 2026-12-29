@@ -1,7 +1,7 @@
 //! Looks for the part of a reference that is the most like a block (`vp9_mcomp.c`).
 
 use super::dsp::{
-    by_width, column_sums, interpolated_variance, row_sums, sad, sad_below, series_variance, variance, View,
+    by_width, column_sums, four_sads, interpolated_variance, row_sums, sad, sad_below, series_variance, variance, View,
 };
 use super::inter::Limits;
 use super::picture::Plane;
@@ -173,21 +173,21 @@ impl Search<'_> {
             // The first round tries all the candidates, and the next ones those that are not close to the last ones.
             let mut last: Option<usize> = None;
             loop {
-                let count = pattern.len();
-                let (first, tried) = last.map_or((0, count), |last| (last + count - 1, 3));
+                let end = pattern.len() - 1;
+                let after = |i: usize| if i == end { 0 } else { i + 1 };
+                let (mut next, tried) = last.map_or((0, pattern.len()), |last| (last.checked_sub(1).unwrap_or(end), 3));
                 let position = best;
                 let mut found = None;
-                for i in (first..first + tried).map(|i| i % count) {
+                for _ in 0..tried {
+                    let i = next;
+                    next = after(i);
                     let candidate = [position[0] + pattern[i][0], position[1] + pattern[i][1]];
                     if !self.limits.contains(candidate) {
                         continue;
                     }
-                    let Some(sad) = self.sad_below(candidate, best_sad) else {
-                        continue;
-                    };
-                    let sad = sad + self.search_cost(candidate);
-                    if sad < best_sad {
-                        best_sad = sad;
+                    let cost = self.search_cost(candidate);
+                    if let Some(sad) = self.sad_below(candidate, best_sad.saturating_sub(cost)) {
+                        best_sad = sad + cost;
                         best = candidate;
                         found = Some(i);
                     }
@@ -213,14 +213,14 @@ impl Search<'_> {
 
     /// Tries candidates that get closer with each step (`vp9_diamond_search_sad_avx`). Gives the best position, and how
     /// many steps did not leave the start.
-    fn search_steps(&self, start: [i32; 2], first_step: u32) -> ([i32; 2], u32) {
-        let mut best = start;
-        let mut best_sad = self.sad(best) + self.search_cost(best);
+    fn search_steps(&self, start: Start, first_step: u32) -> ([i32; 2], u32) {
+        let mut best = start.position;
+        let mut best_sad = start.sad;
         let mut idle = 0;
         for step in (first_step..STEPS).map(|step| 1 << (STEPS - 1 - step)) {
             if let Some(position) = self.best_of_square(best, step, &mut best_sad) {
                 best = position;
-            } else if best == start {
+            } else if best == start.position {
                 idle += 1;
             }
         }
@@ -235,7 +235,11 @@ impl Search<'_> {
             error.wrapping_add(self.error_cost(position.map(|component| component * 8)))
         };
         let last_step = STEPS - 1;
-        let (mut best, idle) = self.search_steps(start, first_step);
+        let from = Start {
+            position: start,
+            sad: self.sad(start) + self.search_cost(start),
+        };
+        let (mut best, idle) = self.search_steps(from, first_step);
         let mut best_error = error(best);
         let mut step = first_step + idle;
         let mut is_settled = step > last_step;
@@ -247,7 +251,7 @@ impl Search<'_> {
                 repeated -= 1;
                 continue;
             }
-            let (position, idle) = self.search_steps(start, step);
+            let (position, idle) = self.search_steps(from, step);
             repeated = idle;
             is_settled |= idle > last_step - step;
             let position_error = error(position);
@@ -333,7 +337,8 @@ impl Search<'_> {
             [row, column + 1],
             [row + 1, column],
         ];
-        let sads = around.map(|position| self.sad(position));
+        let blocks = around.map(|position| self.at(position));
+        let sads = by_width!(width, four_sads(self.source, blocks, height));
         for (position, sad) in around.into_iter().zip(sads) {
             if sad < best_sad {
                 best_sad = sad;
@@ -355,6 +360,13 @@ impl Search<'_> {
     }
 }
 
+/// Where a search starts, and the difference there with the cost of its vector.
+#[derive(Clone, Copy)]
+struct Start {
+    position: [i32; 2],
+    sad: u32,
+}
+
 /// Positions at some distance from another one, and whether they are all inside the limits.
 fn candidates_around<const N: usize>(
     search: &Search<'_>,
@@ -368,16 +380,33 @@ fn candidates_around<const N: usize>(
     (offsets.map(|[y, x]| [row + y * step, column + x * step]), are_allowed)
 }
 
-/// Difference at a position, with the cost of its vector. This is `u32::MAX` if it is not below `limit`.
+/// Differences at some positions, with the costs of their vectors. This is `u32::MAX` if it is not below `limit`.
 #[inline(always)]
-fn total_below<const W: usize>(search: &Search<'_>, position: [i32; 2], limit: u32) -> u32 {
-    match sad_below::<W>(search.source, search.at(position), search.height, limit) {
-        Some(sad) => match sad + search.search_cost(position) {
-            total if total < limit => total,
-            _ => u32::MAX,
-        },
-        None => u32::MAX,
+fn totals_below<const W: usize>(
+    search: &Search<'_>,
+    candidates: [[i32; 2]; GROUP],
+    are_allowed: bool,
+    limit: u32,
+) -> [u32; GROUP] {
+    let mut totals = if are_allowed {
+        let blocks = candidates.map(|candidate| search.at(candidate));
+        four_sads::<W>(search.source, blocks, search.height)
+    } else {
+        candidates.map(|candidate| match search.limits.contains(candidate) {
+            true => sad::<W>(search.at(candidate), search.source, search.height),
+            false => u32::MAX,
+        })
+    };
+    for (total, candidate) in totals.iter_mut().zip(candidates) {
+        // Most of them are not, and need no cost.
+        if *total < limit {
+            *total += search.search_cost(candidate);
+        }
+        if *total >= limit {
+            *total = u32::MAX;
+        }
     }
+    totals
 }
 
 /// When candidates are as good, this takes the same one as the version of libvpx for processors with AVX.
@@ -390,12 +419,8 @@ fn best_of_square<const W: usize>(
     let mut found = None;
     let (candidates, are_allowed) = candidates_around(search, position, SQUARE, step);
     for group in candidates.chunks_exact(GROUP) {
-        let mut totals = [u32::MAX; GROUP];
-        for (total, &candidate) in totals.iter_mut().zip(group) {
-            if are_allowed || search.limits.contains(candidate) {
-                *total = total_below::<W>(search, candidate, *best_sad);
-            }
-        }
+        let group: [[i32; 2]; GROUP] = group.try_into().expect("the chunks have this length");
+        let totals = totals_below::<W>(search, group, are_allowed, *best_sad);
         let smallest = totals.into_iter().fold(u32::MAX, u32::min);
         if smallest == u32::MAX {
             continue;
@@ -411,13 +436,11 @@ fn best_of_square<const W: usize>(
 fn best_of_next<const W: usize>(search: &Search<'_>, position: [i32; 2], best_sad: &mut u32) -> Option<[i32; 2]> {
     let mut found = None;
     let (candidates, are_allowed) = candidates_around(search, position, NEXT, 1);
-    for candidate in candidates {
-        if are_allowed || search.limits.contains(candidate) {
-            let total = total_below::<W>(search, candidate, *best_sad);
-            if total != u32::MAX {
-                *best_sad = total;
-                found = Some(candidate);
-            }
+    let totals = totals_below::<W>(search, candidates, are_allowed, *best_sad);
+    for (total, candidate) in totals.into_iter().zip(candidates) {
+        if total < *best_sad {
+            *best_sad = total;
+            found = Some(candidate);
         }
     }
     found

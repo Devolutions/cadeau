@@ -23,11 +23,11 @@ pub trait Sample: Copy + Default + PartialEq + Into<i32> + Send + Sync + 'static
 
     /// Filters across the vertical edge on the left of the sample `at`. There are eight rows for each of the limits, of
     /// which there are one or two. `size` is the transform size that sets how many samples can change.
-    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8);
+    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8);
 
     /// Filters across the horizontal edge above the sample `at`, with eight columns for each of the limits. See
     /// [`filter_vertical`](Self::filter_vertical).
-    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8);
+    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8);
 
     /// Adds the products of eight rows of samples with the taps, and stores them, rounded.
     fn filter_line<const W: usize>(rows: [&[Self; W]; 8], taps: &[i16x8; 8], max: i32, out: &mut [Self]);
@@ -63,11 +63,11 @@ impl Sample for u8 {
         ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
     }
 
-    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], _bit_depth: u8) {
+    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], _bit_depth: u8) {
         edge_filter8::filter_vertical(data, at, stride, size, limits);
     }
 
-    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], _bit_depth: u8) {
+    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], _bit_depth: u8) {
         edge_filter8::filter_horizontal(data, at, stride, size, limits);
     }
 
@@ -137,14 +137,14 @@ impl Sample for u16 {
         (a + 2 * b + c + 2) >> 2
     }
 
-    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8) {
-        for (i, &limits) in limits.iter().enumerate() {
+    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8) {
+        for (i, &&limits) in limits.iter().enumerate() {
             edge_filter::filter_vertical(data, at + 8 * i * stride, stride, size, limits, bit_depth);
         }
     }
 
-    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8) {
-        for (i, &limits) in limits.iter().enumerate() {
+    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8) {
+        for (i, &&limits) in limits.iter().enumerate() {
             edge_filter::filter_horizontal(data, at + 8 * i, stride, size, limits, bit_depth);
         }
     }

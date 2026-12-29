@@ -3,7 +3,7 @@
 use super::block::plane_block_size;
 use super::cost::cost_bit;
 use super::dsp::{block_error, differences, subtract, View};
-use super::rd::{rd_cost, RdCost, NO_RATE};
+use super::rd::{largest_rate, rd_cost, RdCost, NO_RATE};
 use super::residual::TxBlock;
 use super::speed::BLOCK_32X32;
 use super::tile::{Choice, TileCoder};
@@ -134,6 +134,13 @@ impl TileCoder<'_> {
             if total_cost + rd_cost(multiplier, 0, distortion) > limit {
                 return None;
             }
+            let empty = rd_cost(multiplier, 0, energy);
+            // When the block is too expensive without its levels, a rate above this one ends the search.
+            let largest_rate = if total_cost + empty > limit {
+                largest_rate(multiplier, distortion, limit - total_cost)
+            } else {
+                i32::MAX
+            };
             let any = |flags: &[u8]| usize::from(flags.iter().any(|&flag| flag != 0));
             let coding = Coding {
                 tx_size,
@@ -144,10 +151,17 @@ impl TileCoder<'_> {
             let scratch = &mut self.worker.scratch;
             let levels = &scratch.levels[plane][block.levels()];
             let costs = &self.frame.costs.tokens;
-            let rate = block_cost(costs, &coding, levels, usize::from(end), &mut scratch.energies);
+            let rate = block_cost(
+                costs,
+                &coding,
+                levels,
+                usize::from(end),
+                largest_rate,
+                &mut scratch.energies,
+            );
             above[block.column..][..blocks].fill(u8::from(end > 0));
             left[block.row..][..blocks].fill(u8::from(end > 0));
-            let (coded, empty) = (rd_cost(multiplier, rate, distortion), rd_cost(multiplier, 0, energy));
+            let coded = rd_cost(multiplier, rate, distortion);
             if plane == 0 {
                 let bits = &mut self.zero_blocks[usize::from(tx_size)][block.index / 64];
                 let bit = 1 << (block.index % 64);
@@ -354,7 +368,8 @@ impl TileCoder<'_> {
                     let scratch = &mut self.worker.scratch;
                     let levels = &scratch.levels[0][block.levels()];
                     let costs = &self.frame.costs.tokens;
-                    rate += block_cost(costs, &coding, levels, usize::from(end), &mut scratch.energies);
+                    let energies = &mut scratch.energies;
+                    rate += block_cost(costs, &coding, levels, usize::from(end), i32::MAX, energies);
                     above[column] = u8::from(end > 0);
                     left[row] = u8::from(end > 0);
                     if !self.frame.is_lossless() {

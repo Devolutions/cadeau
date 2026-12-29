@@ -2,9 +2,11 @@
 
 use std::collections::TryReserveError;
 use std::mem;
+use std::ops::Range;
+use std::sync::Mutex;
 
 use super::bitstream::{
-    tile_column_limits, tile_start, write_frame, FrameCounts, FrameData, FrameHeader, InterContext,
+    tile_column_limits, tile_start, write_frame, FrameCounts, FrameData, FrameHeader, InterContext, TileData,
 };
 use super::block::{ModeGrid, ModeInfo, PartitionContext};
 use super::loopfilter;
@@ -18,6 +20,8 @@ use super::speed::{Conditions, Speed, SpeedFeatures};
 use super::tile::{Block, EntropyContext, FrameParams, Superblock, TileCoder, TileState, Worker};
 use super::variance_partition::{PartitionThresholds, SuperblockHistory, ThresholdConditions};
 use super::vector::VectorCosts;
+use crate::codec::frame::lock;
+use crate::codec::post::run_on_threads;
 use crate::codec::probs::FrameContext;
 use crate::codec::tables::TX_MODE_SELECT;
 
@@ -79,13 +83,23 @@ pub struct FrameEncoder {
     /// Which pictures are the last, golden and alternate references.
     references: [usize; 3],
     uses: [bool; 3],
-    modes: ModeGrid,
+    tiles: Vec<Tile>,
+    /// One for each thread.
+    workers: Vec<Worker>,
+}
+
+/// A column of a frame that does not depend on the others, with everything that its thread writes. Most of it stays for
+/// the next frame.
+pub struct Tile {
+    /// In units of 8x8 samples.
+    pub columns: Range<usize>,
+    pub modes: ModeGrid,
+    /// For the first position of each inter block.
     inter: Vec<InterContext>,
     history: SuperblockHistory,
-    tiles: Vec<TileState>,
-    /// The columns where the tiles start, and the end of the last one.
-    tile_columns: Vec<usize>,
-    workers: Vec<Worker>,
+    state: TileState,
+    /// Nothing for the only tile of a frame, which writes to the picture of the frame.
+    recon: Picture,
 }
 
 impl FrameEncoder {
@@ -96,6 +110,21 @@ impl FrameEncoder {
         let (min, max) = tile_column_limits(columns);
         config.tile_columns_log2 = config.tile_columns_log2.max(min).min(max);
         let tiles = 1 << config.tile_columns_log2;
+        let tile = |i: usize| -> Result<Tile, TryReserveError> {
+            let [start, end] = [i, i + 1].map(|tile| tile_start(tile, columns, config.tile_columns_log2));
+            Ok(Tile {
+                columns: start..end,
+                modes: ModeGrid::new(rows, columns, &(start..end))?,
+                inter: try_filled(InterContext::default(), rows * (end - start))?,
+                history: SuperblockHistory::new(rows, &(start..end))?,
+                state: TileState::default(),
+                recon: if tiles > 1 {
+                    Picture::strip(width, height, start * 8..end * 8)?
+                } else {
+                    Picture::default()
+                },
+            })
+        };
         let probs = FrameContext::default();
         let picture = || Picture::new(width, height);
         let sources = [picture()?, picture()?];
@@ -113,13 +142,7 @@ impl FrameEncoder {
             pictures,
             references: [0; 3],
             uses: [false; 3],
-            modes: ModeGrid::new(rows, columns)?,
-            inter: try_filled(InterContext::default(), rows * columns)?,
-            history: SuperblockHistory::new(rows, columns)?,
-            tiles: (0..tiles).map(|_| TileState::default()).collect(),
-            tile_columns: (0..=tiles)
-                .map(|tile| tile_start(tile, columns, config.tile_columns_log2))
-                .collect(),
+            tiles: (0..tiles).map(tile).collect::<Result<_, _>>()?,
             workers: (0..config.threads.min(tiles)).map(|_| Worker::default()).collect(),
         })
     }
@@ -193,11 +216,16 @@ impl FrameEncoder {
             tx_mode,
             high_precision,
         };
-        if is_key {
-            self.history.start_key_frame();
+        if let [tile] = &mut self.tiles[..] {
+            tile.recon = recon;
+            self.code_tiles(&features, &settings);
+            recon = mem::take(&mut self.tiles[0].recon);
+        } else {
+            self.code_tiles(&features, &settings);
+            for tile in &self.tiles {
+                recon.copy_strip(&tile.recon, tile.columns.start * 8..tile.columns.end * 8);
+            }
         }
-        self.code_tiles(&features, &settings, &mut recon);
-        self.history.finish_frame();
         self.has_few_intra_blocks = features.skips_encoding && !is_key && {
             let sum = |is_inter: usize| -> u32 {
                 let contexts = self.workers.iter().flat_map(|worker| &worker.counts.modes.is_inter);
@@ -208,7 +236,7 @@ impl FrameEncoder {
 
         let level = loopfilter::pick_level(qindex, is_key);
         if refresh.contains(&true) {
-            loopfilter::filter_frame(&mut recon, &self.modes, level);
+            loopfilter::filter_frame(&mut recon, &self.tiles, level);
         }
         recon.extend_reference();
         self.pictures[free] = recon;
@@ -234,12 +262,13 @@ impl FrameEncoder {
         self.uses = [true, golden != last, alternate != last && alternate != golden];
         self.rate.finish_frame(is_key, refresh, qindex, data.len());
         if !is_key {
-            self.rate.measure_motion(&self.modes);
+            self.rate.measure_motion(&self.tiles);
         }
         Some(CodedFrame { data, is_key, refresh })
     }
 
-    fn code_tiles(&mut self, features: &SpeedFeatures, settings: &FrameSettings, recon: &mut Picture) {
+    /// Codes the tiles, each worker on its own thread.
+    fn code_tiles(&mut self, features: &SpeedFeatures, settings: &FrameSettings) {
         let FrameSettings {
             is_key,
             qindex,
@@ -288,37 +317,27 @@ impl FrameEncoder {
             threshold_factor: threshold_factor(qindex),
             mode_thresholds: mode_thresholds(threshold_factor(qindex)),
         };
-        let workers = self.workers.len();
+        let threads = self.workers.len();
         // The state of the threads comes from the main one, which does the work of the last one.
-        let last_sad = self.workers[workers - 1].last_sad;
-        for (first, worker) in self.workers.iter_mut().enumerate() {
+        let last_sad = self.workers[threads - 1].last_sad;
+        let mut jobs: Vec<(&mut Worker, Vec<&mut Tile>)> = Vec::with_capacity(threads);
+        for worker in &mut self.workers {
             worker.counts.clear();
             worker.last_sad = last_sad;
-            for index in (first..self.tiles.len()).step_by(workers) {
-                TileCoder {
-                    frame: &frame,
-                    recon,
-                    modes: &mut self.modes,
-                    inter: &mut self.inter,
-                    history: &mut self.history,
-                    columns: self.tile_columns[index]..self.tile_columns[index + 1],
-                    tile: &mut self.tiles[index],
-                    worker,
-                    entropy: EntropyContext::new(frame_columns(&self.tile_columns)),
-                    partitions: PartitionContext {
-                        above: vec![0; frame_columns(&self.tile_columns).div_ceil(8) * 8],
-                        left: [0; 8],
-                    },
-                    block: Block::default(),
-                    mode: ModeInfo::default(),
-                    superblock: Superblock::default(),
-                    best_vectors: [None; 3],
-                    source_variance: 0,
-                    zero_blocks: [[0; 4]; 4],
-                }
-                .code_tile();
-            }
+            jobs.push((worker, Vec::new()));
         }
+        for (i, tile) in self.tiles.iter_mut().enumerate() {
+            jobs[i % threads].1.push(tile);
+        }
+        let jobs = Mutex::new(jobs);
+        let next = || lock(&jobs).pop();
+        run_on_threads(threads, &|| {
+            while let Some((worker, tiles)) = next() {
+                for tile in tiles {
+                    tile.code(&frame, worker);
+                }
+            }
+        });
     }
 
     fn write(&mut self, header: &mut FrameHeader, features: &SpeedFeatures) -> Vec<u8> {
@@ -327,12 +346,15 @@ impl FrameEncoder {
         for worker in others {
             counts.add(&worker.counts);
         }
-        let tokens: Vec<_> = self.tiles.iter().map(|tile| tile.tokens.as_slice()).collect();
+        let tiles = self.tiles.iter().map(|tile| TileData {
+            columns: tile.columns.clone(),
+            modes: &tile.modes,
+            contexts: &tile.inter,
+            tokens: &tile.state.tokens,
+        });
         let data = FrameData {
-            modes: &self.modes,
-            contexts: &self.inter,
-            tile_columns: &self.tile_columns,
-            tile_tokens: &tokens,
+            columns: self.tiles.last().map_or(0, |tile| tile.columns.end),
+            tiles: tiles.collect(),
         };
         let mut probs = self.probs.clone();
         let (data, _) = write_frame(header, &mut probs, counts, &data, features.coef_search);
@@ -340,6 +362,34 @@ impl FrameEncoder {
     }
 }
 
-fn frame_columns(tile_columns: &[usize]) -> usize {
-    tile_columns.last().copied().unwrap_or(0)
+impl Tile {
+    fn code(&mut self, frame: &FrameParams<'_>, worker: &mut Worker) {
+        if frame.is_key {
+            self.history.start_key_frame();
+        }
+        let columns = self.modes.columns;
+        TileCoder {
+            frame,
+            recon: &mut self.recon,
+            modes: &mut self.modes,
+            inter: &mut self.inter,
+            history: &mut self.history,
+            columns: self.columns.clone(),
+            tile: &mut self.state,
+            worker,
+            entropy: EntropyContext::new(columns),
+            partitions: PartitionContext {
+                above: vec![0; columns.div_ceil(8) * 8],
+                left: [0; 8],
+            },
+            block: Block::default(),
+            mode: ModeInfo::default(),
+            superblock: Superblock::default(),
+            best_vectors: [None; 3],
+            source_variance: 0,
+            zero_blocks: [[0; 4]; 4],
+        }
+        .code_tile();
+        self.history.finish_frame();
+    }
 }

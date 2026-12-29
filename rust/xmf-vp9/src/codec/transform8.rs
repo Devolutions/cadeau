@@ -11,6 +11,7 @@ use wide::{i16x8, u8x16};
 use super::tables::{ADST_ADST, ADST_DCT, DCT_ADST, DCT_DCT};
 use super::transform::Residual;
 use crate::lanes::{load_narrow, load_samples, swap4, Pairs, Sums};
+use crate::view::rows_mut;
 
 type Lanes = i16x8;
 
@@ -293,7 +294,7 @@ fn add4(
     let halves = |pair: Lanes| cast::<Lanes, [u64; 2]>(pair).map(|half| cast::<[u64; 2], Lanes>([half, 0]));
     let ([x0, x1], [x2, x3]) = (halves(top), halves(bottom));
     let residual = columns(swap4(rows(swap4([x0, x1, x2, x3]))));
-    for (out, residual) in out.chunks_mut(stride).zip(residual) {
+    for (out, residual) in rows_mut(out, stride, 4).zip(residual) {
         add_row::<4>(out, (residual + Lanes::splat(8)) >> 4);
     }
 }
@@ -336,7 +337,7 @@ fn add<const N: usize, const GROUPS: usize, const SHIFT: i32>(
         for (block, swapped) in lines.chunks_exact_mut(8).zip(&swapped) {
             block.copy_from_slice(&swapped[x..][..8]);
         }
-        for (out, residual) in out.chunks_mut(stride).zip(columns(lines)) {
+        for (out, residual) in rows_mut(out, stride, N).zip(columns(lines)) {
             let rounded = match rounding {
                 Rounding::Wrapping => residual + half,
                 Rounding::Saturating => residual.saturating_add(half),
@@ -399,7 +400,7 @@ fn add_flat(dc: i32, size: usize, shift: u32, out: &mut [u8], stride: usize) {
     let scale = |value: i32| (value * COS[16] + (1 << 13)) >> 14;
     let residual = (scale(scale(i32::from(dc as i16))) + (1 << (shift - 1))) >> shift;
     let residual = Lanes::splat(residual as i16);
-    for row in out.chunks_mut(stride).take(size) {
+    for row in rows_mut(out, stride, size) {
         if size == 4 {
             add_row::<4>(row, residual);
         } else {
@@ -414,7 +415,7 @@ fn add_flat(dc: i32, size: usize, shift: u32, out: &mut [u8], stride: usize) {
 fn add_flat_walsh_hadamard(dc: i32, out: &mut [u8], stride: usize) {
     let transform = |value: i32| [value - (value >> 1), value >> 1, value >> 1, value >> 1];
     let columns = transform(dc >> 2).map(transform);
-    for (y, out) in out.chunks_mut(stride).take(4).enumerate() {
+    for (y, out) in rows_mut(out, stride, 4).enumerate() {
         for (sample, column) in out.iter_mut().zip(&columns) {
             *sample = (i32::from(*sample) + column[y]).clamp(0, 255) as u8;
         }
@@ -435,7 +436,7 @@ fn add_walsh_hadamard(coefs: &[i32], out: &mut [u8], stride: usize) {
         *line = transform([0, 1, 2, 3].map(|i| limited(i) >> 2));
     }
     let columns = [0, 1, 2, 3].map(|x| transform(lines.map(|line| line[x])));
-    for (y, out) in out.chunks_mut(stride).take(4).enumerate() {
+    for (y, out) in rows_mut(out, stride, 4).enumerate() {
         let mut residual = [0; 8];
         for (value, column) in residual.iter_mut().zip(&columns) {
             *value = column[y];

@@ -12,6 +12,7 @@ use crate::codec::sample::Sample;
 use crate::codec::tables::*;
 use crate::codec::transform::Residual;
 use crate::error::{DecodeError, Result};
+use crate::view::rows_mut;
 
 /// round_mv_comp_q2 / q4 (8.5.2.1).
 fn round_q2(v: i32) -> i32 {
@@ -296,6 +297,8 @@ impl<S: Sample> TileDecoder<'_, S> {
         let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
         let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
         let dst = &mut self.strip.planes[plane][y * stride + x - x_off..];
+        // Nothing uses the rows below the last MI.
+        let height = h.min(((self.mi_rows * 8) >> sy) - y);
         for rl in 0..=usize::from(is_compound) {
             // Motion vector selection (8.5.2.1).
             let bm = &b.block_mvs[rl];
@@ -372,7 +375,7 @@ impl<S: Sample> TileDecoder<'_, S> {
                 &rp,
                 [start_y, start_x],
                 [step_y, step_x],
-                [w, h],
+                [w, height],
                 b.interp_filter,
                 (1 << self.bit_depth) - 1,
                 out,
@@ -382,7 +385,7 @@ impl<S: Sample> TileDecoder<'_, S> {
             );
         }
         if is_compound {
-            for (row, second) in dst.chunks_mut(stride).zip(self.pred.chunks_exact(w)).take(h) {
+            for (row, second) in rows_mut(dst, stride, height).zip(self.pred.chunks_exact(w)) {
                 for (d, &s) in row.iter_mut().zip(second) {
                     *d = S::average(*d, s);
                 }

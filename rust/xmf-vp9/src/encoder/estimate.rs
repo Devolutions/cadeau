@@ -2,7 +2,7 @@
 
 use super::block::{plane_block_size, SWITCHABLE_FILTERS};
 use super::cost::cost_bit;
-use super::dsp::{differences, variance, View};
+use super::dsp::{square_differences, variance, View};
 use super::forward::{forward_transform, hadamard, walsh_hadamard};
 use super::partition::samples_log2;
 use super::rd::{model_from_variance, rd_cost};
@@ -127,10 +127,7 @@ impl TileCoder<'_> {
         let columns = width / 8;
         let mut parts = [(0u32, 0i32); 64];
         let parts = &mut parts[..columns * height / 8];
-        for (i, part) in parts.iter_mut().enumerate() {
-            let (x, y) = (i % columns * 8, i / columns * 8);
-            *part = differences(self.source(0).at(x, y), prediction.at(x, y), 8, 8);
-        }
+        square_differences(self.source(0), prediction, width, parts);
         let add = |a: (u32, i32), b: &(u32, i32)| (a.0 + b.0, a.1 + b.1);
         let variance_of = |(squares, sum): (u32, i32), samples_log2: u32| {
             squares - ((i64::from(sum) * i64::from(sum)) >> samples_log2) as u32

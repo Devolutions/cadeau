@@ -14,8 +14,8 @@ mod header;
 mod inter;
 pub(crate) mod interpolate;
 pub(crate) mod intra;
-mod loopfilter;
-mod post;
+pub(crate) mod loopfilter;
+pub(crate) mod post;
 pub(crate) mod probs;
 pub(crate) mod sample;
 #[rustfmt::skip]

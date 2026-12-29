@@ -49,6 +49,15 @@ pub fn rd_cost(multiplier: i32, rate: i32, distortion: i64) -> i64 {
     rate.wrapping_add(distortion.wrapping_shl(7))
 }
 
+/// The largest rate whose [`rd_cost`] is at most `limit`, which must be so without a rate.
+#[inline]
+pub fn largest_rate(multiplier: i32, distortion: i64, limit: i64) -> i32 {
+    let rest = limit - (distortion << 7);
+    let weighted = ((rest + 1) << PROB_COST_SHIFT) - 1 - (1 << (PROB_COST_SHIFT - 1));
+    let rate = weighted.checked_div(i64::from(multiplier));
+    rate.map_or(i32::MAX, |rate| rate.min(i64::from(i32::MAX)) as i32)
+}
+
 /// Like [`rd_cost`], but rounds negative rates away from zero.
 pub fn signed_rd_cost(multiplier: i32, rate: i32, distortion: i64) -> i64 {
     let weighted = rd_cost(multiplier, rate.wrapping_abs(), 0);
@@ -211,4 +220,28 @@ pub fn model_from_variance(variance: u32, samples_log2: u32, step: u32) -> (i32,
     let (rate, distortion) = model_normalized(ratio);
     let rate = ((rate << samples_log2) + (1 << (10 - PROB_COST_SHIFT - 1))) >> (10 - PROB_COST_SHIFT);
     (rate, (i64::from(variance) * i64::from(distortion) + 512) >> 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn largest_rate_is_the_last_one_inside_the_limit() {
+        for (multiplier, distortion) in [(1, 0), (3, 17), (150, 12), (4_096, 99_999), (200_000, 1 << 30)] {
+            for rest in [0, 1, 255, 256, 257, 1_000, 123_456, 1 << 24] {
+                let limit = rd_cost(multiplier, 0, distortion) + rest;
+                let rate = largest_rate(multiplier, distortion, limit);
+                assert!(
+                    rd_cost(multiplier, rate, distortion) <= limit,
+                    "{multiplier} {distortion} {rest}"
+                );
+                assert!(
+                    rate == i32::MAX || rd_cost(multiplier, rate + 1, distortion) > limit,
+                    "{multiplier} {distortion} {rest}"
+                );
+            }
+        }
+        assert_eq!(largest_rate(0, 5, 1_000), i32::MAX);
+    }
 }

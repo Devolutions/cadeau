@@ -129,23 +129,23 @@ impl TileCoder<'_> {
         if !self.is_inside(row, column) {
             return;
         }
-        let choice = if self.frame.is_key && size < BLOCK_16X16 && !self.frame.features.estimates_small_key_blocks {
+        if self.frame.is_key && size < BLOCK_16X16 && !self.frame.features.estimates_small_key_blocks {
             // There are few of them, and the true cost matters for the frames to come.
             let saved = self.save_contexts(row, column);
             let (_, choice) = self.pick_mode(row, column, size, NO_RATE, i64::MAX);
             self.restore_contexts(column, &saved);
-            choice
+            self.code_block(row, column, &choice, true);
         } else {
             self.set_block(row, column, size);
             self.mode.size = size;
             self.mode.skip = false;
-            if self.frame.is_key {
+            let choice = if self.frame.is_key {
                 self.estimate_key_mode()
             } else {
                 self.estimate_inter_mode()
-            }
-        };
-        self.code_block(row, column, &choice, true);
+            };
+            self.code_current_block(&choice, true);
+        }
     }
 
     fn code_key_superblock(&mut self, row: usize, column: usize) {
@@ -163,8 +163,8 @@ impl TileCoder<'_> {
             let above = (row > 0).then(|| (row - 8, column));
             for (row, column) in left.into_iter().chain(above) {
                 for y in row..(row + 8).min(self.modes.rows) {
-                    let line = &self.modes.modes[y * self.modes.columns..][..self.modes.columns];
-                    let line = &line[column..(column + 8).min(line.len())];
+                    let width = 8.min(self.modes.columns - column);
+                    let line = &self.modes.modes[self.modes.index(y, column)..][..width];
                     largest = line.iter().fold(largest, |largest, mode| largest.max(mode.size));
                 }
             }
@@ -445,8 +445,14 @@ impl TileCoder<'_> {
     /// Codes a block with a mode that was chosen before.
     pub fn code_block(&mut self, row: usize, column: usize, choice: &Choice, is_final: bool) {
         self.set_block(row, column, choice.mode.size);
+        self.code_current_block(choice, is_final);
+    }
+
+    fn code_current_block(&mut self, choice: &Choice, is_final: bool) {
+        let (row, column) = (self.block.row, self.block.column);
         self.mode = choice.mode;
-        self.inter[row * self.modes.columns + column] = choice.inter;
+        let index = self.modes.index(row, column);
+        self.inter[index] = choice.inter;
         if !is_final && self.frame.skips_encoding {
             self.modes.fill(row, column, &self.mode);
             return;
@@ -459,7 +465,7 @@ impl TileCoder<'_> {
         }
         self.finish_block(is_final);
         if is_final {
-            self.history.set_skip(row * self.modes.columns + column, self.mode.skip);
+            self.history.set_skip(index, self.mode.skip);
             self.count_block(choice);
         }
         self.modes.fill(row, column, &self.mode);

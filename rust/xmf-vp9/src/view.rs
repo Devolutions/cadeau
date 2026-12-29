@@ -31,7 +31,10 @@ impl<'a, S> View<'a, S> {
     }
 }
 
-/// Rows of `W` samples. Unlike `chunks`, it needs no division.
+/// Rows of `W` samples.
+///
+/// The iterators of the standard library first compute how many chunks a slice has when they are combined with others.
+/// This takes a division, which is slow next to the work for a small block.
 pub struct Rows<'a, const W: usize, S = u8> {
     samples: &'a [S],
     stride: usize,
@@ -52,6 +55,39 @@ impl<'a, const W: usize, S> Iterator for Rows<'a, W, S> {
             row
         };
         Some(start_of(row))
+    }
+}
+
+/// The first `height` rows, up to the next one. The last row has all the samples that are left.
+#[inline(always)]
+pub fn rows_mut<S>(samples: &mut [S], stride: usize, height: usize) -> RowsMut<'_, S> {
+    RowsMut {
+        samples,
+        stride,
+        height,
+    }
+}
+
+/// Rows that can be changed. It needs no division, like [`Rows`].
+pub struct RowsMut<'a, S> {
+    samples: &'a mut [S],
+    stride: usize,
+    height: usize,
+}
+
+impl<'a, S> Iterator for RowsMut<'a, S> {
+    type Item = &'a mut [S];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.height = self.height.checked_sub(1)?;
+        let samples = std::mem::take(&mut self.samples);
+        if self.height == 0 {
+            return Some(samples);
+        }
+        let (row, rest) = samples.split_at_mut(self.stride);
+        self.samples = rest;
+        Some(row)
     }
 }
 

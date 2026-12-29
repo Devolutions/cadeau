@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, u16x8, u64x2, CmpEq, CmpGt, CmpLt};
+use wide::{i16x8, i32x4, u16x8, u64x2, CmpGt, CmpLt};
 
 use super::dsp::{squares, sum_of};
 use crate::codec::spec_tables::{AC_QLOOKUP, DC_QLOOKUP};
@@ -38,6 +38,8 @@ struct Step {
     /// The inverse of the step size is `(65536 + factor) / 2^(16 + log2)`.
     factor: i32,
     log2: u32,
+    /// The same as `zero_bin` for the faster variant.
+    fast_zero_bin: i32,
     fast_round: i32,
     fast_factor: i32,
     size: i32,
@@ -58,13 +60,17 @@ impl Step {
             (_, false) => 42,
         };
         let log2 = size.ilog2();
+        let fast_round = (fast_round_factor * size) >> 7;
+        let fast_factor = (1 << 16) / size;
         Step {
             zero_bin: (zero_bin_factor * size + 64) >> 7,
             round: (round_factor * size) >> 7,
             factor: 1 + (1 << (16 + log2)) / size - (1 << 16),
             log2,
-            fast_round: (fast_round_factor * size) >> 7,
-            fast_factor: (1 << 16) / size,
+            // The product with the factor must have more than 16 bits.
+            fast_zero_bin: ((1 << 16) + fast_factor - 1) / fast_factor - fast_round,
+            fast_round,
+            fast_factor,
             size,
         }
     }
@@ -78,6 +84,7 @@ struct Steps {
     factor: i16x8,
     /// `2^(16 - log2)`
     scale: i16x8,
+    fast_zero_bin: i16x8,
     fast_round: i16x8,
     fast_factor: i16x8,
     size: i16x8,
@@ -95,6 +102,7 @@ impl Steps {
             round: lanes(|step| step.round),
             factor: lanes(|step| step.factor),
             scale: lanes(|step| 1 << (16 - step.log2)),
+            fast_zero_bin: lanes(|step| step.fast_zero_bin),
             fast_round: lanes(|step| step.fast_round),
             fast_factor: lanes(|step| step.fast_factor),
             size: lanes(|step| step.size),
@@ -220,9 +228,15 @@ impl Quantizer {
     pub fn quantize(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8, tx_type: u8) -> u16 {
         let positions = scan_positions(tx_size, tx_type);
         if tx_size == TX_32X32 {
-            self.run::<true>(coefficients, out, positions, Steps::quantize_large)
+            self.run::<true>(
+                coefficients,
+                out,
+                positions,
+                |steps| halve_up(steps.zero_bin),
+                Steps::quantize_large,
+            )
         } else {
-            self.run::<false>(coefficients, out, positions, Steps::quantize)
+            self.run::<false>(coefficients, out, positions, |steps| steps.zero_bin, Steps::quantize)
         }
     }
 
@@ -230,9 +244,21 @@ impl Quantizer {
     pub fn quantize_fast(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8) -> u16 {
         let positions = scan_positions(tx_size, 0);
         if tx_size == TX_32X32 {
-            self.run::<true>(coefficients, out, positions, Steps::quantize_fast_large)
+            self.run::<true>(
+                coefficients,
+                out,
+                positions,
+                |steps| steps.size >> 2,
+                Steps::quantize_fast_large,
+            )
         } else {
-            self.run::<false>(coefficients, out, positions, Steps::quantize_fast)
+            self.run::<false>(
+                coefficients,
+                out,
+                positions,
+                |steps| steps.fast_zero_bin,
+                Steps::quantize_fast,
+            )
         }
     }
 
@@ -256,13 +282,15 @@ impl Quantizer {
         (sum.reduce_add(), sum_of(error))
     }
 
-    /// The dequantized coefficients of large transforms are half as large.
+    /// `zero_bin` gives magnitudes under which the levels are zeros. The dequantized coefficients of large transforms are
+    /// half as large.
     #[inline(always)]
     fn run<const IS_LARGE: bool>(
         &self,
         coefficients: &[i16],
         out: Quantized<'_>,
         positions: &[i16],
+        zero_bin: impl Fn(&Steps) -> i16x8,
         quantize: impl Fn(&Steps, i16x8) -> i16x8,
     ) -> u16 {
         let len = positions.len();
@@ -274,11 +302,12 @@ impl Quantizer {
         let mut end = i16x8::ZERO;
         for ((coefficients, positions), (levels, dequantized)) in inputs.zip(outputs) {
             let (magnitudes, signs) = split(load(coefficients));
-            let magnitudes = quantize(steps, magnitudes);
-            if magnitudes.cmp_eq(i16x8::ZERO).move_mask() == 0xFF {
+            // Most of the coefficients of a transform are small.
+            if magnitudes.cmp_lt(zero_bin(steps)).move_mask() == 0xFF {
                 levels.fill(0);
                 dequantized.fill(0);
             } else {
+                let magnitudes = quantize(steps, magnitudes);
                 let values = (magnitudes ^ signs) - signs;
                 store(values, levels);
                 let mut products = values.mul_widen(steps.size);

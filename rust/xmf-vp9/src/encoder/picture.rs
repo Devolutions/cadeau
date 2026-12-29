@@ -1,6 +1,7 @@
 //! 8-bit 4:2:0 pictures with a border, as sources, references and reconstructions.
 
 use std::collections::TryReserveError;
+use std::ops::Range;
 
 /// Samples around the visible part of the luma plane (`VP9_ENC_BORDER_IN_PIXELS`).
 pub const BORDER: usize = 160;
@@ -10,6 +11,9 @@ const INNER_BORDER: usize = 96;
 
 /// Border of the sources.
 const SOURCE_BORDER: usize = 16;
+
+/// Border of the strips: the largest blocks can start inside the frame and end after it.
+const STRIP_BORDER: usize = 64;
 
 /// A vector of `len` copies of `value`, if there is enough memory.
 pub fn try_filled<T: Clone>(value: T, len: usize) -> Result<Vec<T>, TryReserveError> {
@@ -25,6 +29,8 @@ pub struct Plane {
     pub data: Vec<u8>,
     pub stride: usize,
     origin: usize,
+    /// First column that is in `data`, after a border.
+    first: usize,
     /// Size with the padding that makes it a whole number of 8x8 luma blocks.
     pub width: usize,
     pub height: usize,
@@ -45,6 +51,7 @@ impl Plane {
             data: try_filled(0, (height + 2 * border).saturating_mul(stride))?,
             stride,
             origin: border * stride + border,
+            first: 0,
             width,
             height,
             crop_width,
@@ -55,13 +62,13 @@ impl Plane {
     /// Index of a sample.
     #[inline]
     pub fn at(&self, x: usize, y: usize) -> usize {
-        self.origin + y * self.stride + x
+        self.origin + y * self.stride + x - self.first
     }
 
     /// Index of a sample that can be in the border.
     #[inline]
     pub fn at_signed(&self, x: isize, y: isize) -> usize {
-        (self.origin as isize + y * self.stride as isize + x) as usize
+        (self.origin as isize + y * self.stride as isize + x - self.first as isize) as usize
     }
 
     /// Copies the border columns and rows from the edges of the visible part.
@@ -93,25 +100,52 @@ pub struct Picture {
 
 impl Picture {
     pub fn new(width: usize, height: usize) -> Result<Self, TryReserveError> {
+        Picture::with_columns(width, height, 0..(width + 7) & !7, BORDER)
+    }
+
+    /// Some of the columns of a picture, for the reconstruction of a tile. The size of the planes is the one of the whole
+    /// picture.
+    pub fn strip(width: usize, height: usize, columns: Range<usize>) -> Result<Self, TryReserveError> {
+        Picture::with_columns(width, height, columns, STRIP_BORDER)
+    }
+
+    fn with_columns(
+        width: usize,
+        height: usize,
+        columns: Range<usize>,
+        border: usize,
+    ) -> Result<Self, TryReserveError> {
         let (aligned_width, aligned_height) = ((width + 7) & !7, (height + 7) & !7);
-        let stride = (aligned_width + 2 * BORDER + 31) & !31;
-        let chroma = || {
-            Plane::new(
-                (width + 1) / 2,
-                (height + 1) / 2,
-                aligned_width / 2,
-                aligned_height / 2,
-                stride / 2,
-                BORDER / 2,
-            )
+        let stride = (columns.len() + 2 * border + 31) & !31;
+        let plane = |shift: usize| -> Result<Plane, TryReserveError> {
+            let plane = Plane::new(
+                (width + shift) >> shift,
+                (height + shift) >> shift,
+                aligned_width >> shift,
+                aligned_height >> shift,
+                stride >> shift,
+                border >> shift,
+            )?;
+            Ok(Plane {
+                first: columns.start >> shift,
+                ..plane
+            })
         };
         Ok(Picture {
-            planes: [
-                Plane::new(width, height, aligned_width, aligned_height, stride, BORDER)?,
-                chroma()?,
-                chroma()?,
-            ],
+            planes: [plane(0)?, plane(1)?, plane(1)?],
         })
+    }
+
+    /// Copies the columns that a strip has. They are those of the luma.
+    pub fn copy_strip(&mut self, strip: &Picture, columns: Range<usize>) {
+        for (i, (plane, strip)) in self.planes.iter_mut().zip(&strip.planes).enumerate() {
+            let shift = usize::from(i > 0);
+            let (first, width) = (columns.start >> shift, columns.len() >> shift);
+            for y in 0..plane.height {
+                let start = plane.at(first, y);
+                plane.data[start..start + width].copy_from_slice(&strip.data[strip.at(first, y)..][..width]);
+            }
+        }
     }
 
     /// Extends the borders of a reconstruction, so that it can be a reference.
