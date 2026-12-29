@@ -31,12 +31,23 @@ pub(crate) struct Residual {
     pub(crate) uv: [[Block; 4]; 2],
 }
 
+impl Residual {
+    /// Makes all blocks empty.
+    pub(crate) fn clear(&mut self) {
+        for block in self.y.iter_mut().chain(self.uv.iter_mut().flatten()) {
+            if block.content != BlockContent::Empty {
+                *block = Block::default();
+            }
+        }
+    }
+}
+
 /// Probabilities of a type of block, by band, context and node.
 type BlockProbs = [[[u8; 11]; 3]; 8];
 
 /// Reads the coefficients of a macroblock. Returns whether there is at least one.
 ///
-/// All blocks of `residual` must be empty.
+/// All blocks of `residual` must be empty, except the one of the DC coefficients.
 pub(crate) fn read_residual(
     reader: &mut BoolDecoder<'_>,
     probs: &[BlockProbs; 4],

@@ -61,7 +61,10 @@ pub(crate) enum EdgeFilter {
 
 impl EdgeFilter {
     /// Returns whether some samples changed.
-    #[inline]
+    ///
+    /// Always inline, so that the samples stay in registers.
+    #[allow(clippy::inline_always)] // Much faster.
+    #[inline(always)]
     fn apply(self, samples: &mut Samples, limits: &Limits) -> bool {
         match self {
             Self::Macroblock => filter_mb_edge(samples, limits),
@@ -116,8 +119,8 @@ impl EdgeFilter {
         }
         if self.apply(&mut samples, limits) {
             // The farthest samples never change.
-            for (i, samples) in samples.iter().enumerate().take(7).skip(1) {
-                write_row(&mut plane.data, start + i * stride, samples.as_array_ref());
+            for i in 1..7 {
+                write_row(&mut plane.data, start + i * stride, samples[i].as_array_ref());
             }
         }
     }
@@ -135,11 +138,10 @@ impl EdgeFilter {
             return;
         }
         if self.apply(&mut samples, limits) {
-            for (i, samples) in samples.into_iter().enumerate().take(7).skip(1) {
-                let halves: [[u8; 8]; 2] = cast(samples);
-                for (plane, half) in planes.iter_mut().zip(&halves) {
-                    write_row(&mut plane.data, start + i * stride, half);
-                }
+            for i in 1..7 {
+                let [first, second]: [[u8; 8]; 2] = cast(samples[i]);
+                write_row(&mut planes[0].data, start + i * stride, &first);
+                write_row(&mut planes[1].data, start + i * stride, &second);
             }
         }
     }
@@ -302,6 +304,8 @@ fn filter_simple(samples: &mut Samples, limit: u8x16) -> bool {
     true
 }
 
+#[allow(clippy::inline_always)] // See `EdgeFilter::apply`.
+#[inline(always)]
 fn filter_block_edge(samples: &mut Samples, limits: &Limits) -> bool {
     let (mask, is_high) = masks(samples, limits.block_edge, limits);
     if mask.none() {
@@ -317,6 +321,8 @@ fn filter_block_edge(samples: &mut Samples, limits: &Limits) -> bool {
     true
 }
 
+#[allow(clippy::inline_always)] // See `EdgeFilter::apply`.
+#[inline(always)]
 fn filter_mb_edge(samples: &mut Samples, limits: &Limits) -> bool {
     let (mask, is_high) = masks(samples, limits.mb_edge, limits);
     if mask.none() {

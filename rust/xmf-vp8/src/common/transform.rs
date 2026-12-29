@@ -6,6 +6,8 @@
 use bytemuck::cast;
 use wide::{i16x8, u8x16};
 
+use crate::common::rows::{read_row, write_row};
+
 /// `sqrt(2) * cos(pi / 8) - 1` in 1/65536.
 const COS_MINUS_1: i32 = 20_091;
 /// `sqrt(2) * sin(pi / 8)` in 1/65536.
@@ -28,35 +30,71 @@ fn idct_1d([i0, i1, i2, i3]: [Lanes; 4]) -> [Lanes; 4] {
 
 /// Transposes the first four lanes.
 #[inline]
-fn transpose(rows: [Lanes; 4]) -> [Lanes; 4] {
-    let [r0, r1, r2, r3] = rows.map(Lanes::to_array);
-    [0, 1, 2, 3].map(|x| Lanes::new([r0[x], r1[x], r2[x], r3[x], 0, 0, 0, 0]))
+fn transpose([r0, r1, r2, r3]: [Lanes; 4]) -> [Lanes; 4] {
+    let ([even, _], [odd, _]) = (interleave(r0, r2), interleave(r1, r3));
+    let [first, last] = interleave(even, odd);
+    [first, upper_half(first), last, upper_half(last)]
 }
 
-/// Adds the inverse DCT of `coeffs` to the 4x4 block at the start of `dst`.
+/// Alternates the lanes of `a` and `b`: those of their first halves, then those of their last halves.
 #[inline]
-pub(crate) fn idct_add(coeffs: &[i16; 16], dst: &mut [u8], stride: usize) {
-    let c = coeffs;
-    let rows = [0, 4, 8, 12].map(|y| Lanes::new([c[y], c[y + 1], c[y + 2], c[y + 3], 0, 0, 0, 0]));
-    let [mut first, other @ ..] = transpose(idct_1d(rows));
+fn interleave(a: Lanes, b: Lanes) -> [Lanes; 2] {
+    #[cfg(target_feature = "sse2")]
+    let lanes = [
+        cast(safe_arch::unpack_low_i16_m128i(cast(a), cast(b))),
+        cast(safe_arch::unpack_high_i16_m128i(cast(a), cast(b))),
+    ];
+    #[cfg(not(target_feature = "sse2"))]
+    let lanes = portable_interleave(a, b);
+    lanes
+}
+
+#[cfg(any(test, not(target_feature = "sse2")))]
+#[inline]
+fn portable_interleave(a: Lanes, b: Lanes) -> [Lanes; 2] {
+    let (a, b) = (a.to_array(), b.to_array());
+    [0, 4].map(|first| {
+        Lanes::new(core::array::from_fn(|i| {
+            if i % 2 == 0 {
+                a[first + i / 2]
+            } else {
+                b[first + i / 2]
+            }
+        }))
+    })
+}
+
+/// Moves the last four lanes to the first ones.
+#[inline]
+fn upper_half(lanes: Lanes) -> Lanes {
+    let [_, upper]: [[i16; 4]; 2] = cast(lanes);
+    cast([upper; 2])
+}
+
+/// Adds the inverse DCT of `coeffs` to the 4x4 block at `position`.
+#[inline]
+pub(crate) fn idct_add(coeffs: &[i16; 16], samples: &mut [u8], position: usize, stride: usize) {
+    let rows: [[i16; 4]; 4] = cast(*coeffs);
+    let [mut first, other @ ..] = transpose(idct_1d(rows.map(|row| cast([row; 2]))));
     first += Lanes::splat(4);
     let residual = transpose(idct_1d([first, other[0], other[1], other[2]]));
-    add_rows(residual.map(|row| row >> 3), dst, stride);
+    add_rows(residual.map(|row| row >> 3), samples, position, stride);
 }
 
 /// Same as [`idct_add`] when only the first coefficient is not zero.
 #[inline]
-pub(crate) fn idct_dc_add(dc: i16, dst: &mut [u8], stride: usize) {
-    add_rows([Lanes::splat(dc.wrapping_add(4) >> 3); 4], dst, stride);
+pub(crate) fn idct_dc_add(dc: i16, samples: &mut [u8], position: usize, stride: usize) {
+    add_rows([Lanes::splat(dc.wrapping_add(4) >> 3); 4], samples, position, stride);
 }
 
 #[inline]
-fn add_rows(residual: [Lanes; 4], dst: &mut [u8], stride: usize) {
-    for (row, residual) in dst.chunks_mut(stride).zip(residual) {
-        let samples = u32::from_ne_bytes([row[0], row[1], row[2], row[3]]);
-        let samples = Lanes::from_u8x16_low(cast([samples, 0, 0, 0]));
-        let sum = samples.saturating_add(residual);
-        row[..4].copy_from_slice(&u8x16::narrow_i16x8(sum, sum).as_array_ref()[..4]);
+fn add_rows(residual: [Lanes; 4], samples: &mut [u8], position: usize, stride: usize) {
+    for (y, residual) in residual.into_iter().enumerate() {
+        let position = position + y * stride;
+        let row = u32::from_ne_bytes(read_row(samples, position));
+        let sum = Lanes::from_u8x16_low(cast([row, 0, 0, 0])).saturating_add(residual);
+        let [row, ..]: [[u8; 4]; 4] = cast(u8x16::narrow_i16x8(sum, sum));
+        write_row(samples, position, &row);
     }
 }
 
@@ -91,4 +129,20 @@ pub(crate) fn inverse_walsh(input: &[i16; 16]) -> [i16; 16] {
 /// Same as [`inverse_walsh`] when only the first coefficient is not zero: the result is the same for all blocks.
 pub(crate) fn inverse_walsh_dc(dc: i16) -> i16 {
     ((i32::from(dc) + 3) >> 3) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanes_are_interleaved() {
+        let (a, b) = (
+            Lanes::new([0, 1, 2, 3, 4, 5, 6, 7]),
+            Lanes::new([10, 11, 12, 13, 14, 15, 16, 17]),
+        );
+        let expected = [[0, 10, 1, 11, 2, 12, 3, 13], [4, 14, 5, 15, 6, 16, 7, 17]];
+        assert_eq!(interleave(a, b).map(Lanes::to_array), expected);
+        assert_eq!(portable_interleave(a, b).map(Lanes::to_array), expected);
+    }
 }

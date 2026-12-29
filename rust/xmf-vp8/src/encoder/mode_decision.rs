@@ -9,7 +9,7 @@ use crate::common::tables::{
 };
 use crate::encoder::bitstream::{mv_mode_probs, RefFrameProbs, Y_MODES};
 use crate::encoder::bool_encoder::{cost, symbol_cost};
-use crate::encoder::distortion::{block_sse, distortion, sad, sse, Distortion, Reference};
+use crate::encoder::distortion::{block_sse, distortion, sad, sads, sse, Distortion, Reference};
 use crate::encoder::macroblock::encode_block;
 use crate::encoder::motion_search::{FullMv, MotionSearch, MvBounds, SAD_PER_BIT};
 use crate::encoder::motion_vectors::MvCosts;
@@ -571,31 +571,36 @@ struct MvCandidates {
 impl MvCandidates {
     fn new(settings: &FrameSettings<'_>, input: &MbInput<'_>, modes: &ModeGrid, frame: &FrameBuffer) -> Self {
         let MbPosition { row, col } = input.position;
-        // Similarity with a macroblock, or the lowest one if it is out of the frame.
-        let similarity = |frame: &FrameBuffer, is_inside: bool, row_offset: isize, col_offset: isize| {
-            if !is_inside {
-                return i32::MAX as u32;
-            }
-            let luma = &frame.planes[0];
-            let x = (col as isize + col_offset) as usize * 16;
-            let y = (row as isize + row_offset) as usize * 16;
-            sad(&input.src.y, &luma.data[luma.at(x, y)..], luma.stride)
-        };
+        /// Samples of a macroblock, or `None` if it is out of the frame.
+        fn samples(
+            frame: &FrameBuffer,
+            MbPosition { row, col }: MbPosition,
+            (is_inside, row_offset, col_offset): (bool, isize, isize),
+        ) -> Option<&[u8]> {
+            is_inside.then(|| {
+                let luma = &frame.planes[0];
+                let x = (col as isize + col_offset) as usize * 16;
+                let y = (row as isize + row_offset) as usize * 16;
+                &luma.data[luma.at(x, y)..]
+            })
+        }
 
         let neighbors = modes.neighbors(modes.index(row, col));
-        let mut sorted = [(0, RefFrame::Intra, Mv::ZERO); 8];
+        // A macroblock out of the frame has the lowest similarity.
+        let mut sorted = [(i32::MAX as u32, RefFrame::Intra, Mv::ZERO); 8];
+        let mut predictions = [None; 8];
         let mut len = 0;
-        let mut push = |candidate| {
-            sorted[len] = candidate;
+        let mut push = |prediction, ref_frame, mv| {
+            (sorted[len].1, sorted[len].2) = (ref_frame, mv);
+            predictions[len] = prediction;
             len += 1;
         };
-        for (info, is_inside, row_offset, col_offset) in [
-            (neighbors.above, row > 0, -1, 0),
-            (neighbors.left, col > 0, 0, -1),
-            (neighbors.above_left, row > 0 && col > 0, -1, -1),
+        for (info, offset) in [
+            (neighbors.above, (row > 0, -1, 0)),
+            (neighbors.left, (col > 0, 0, -1)),
+            (neighbors.above_left, (row > 0 && col > 0, -1, -1)),
         ] {
-            let similarity = similarity(frame, is_inside, row_offset, col_offset);
-            push((similarity, info.ref_frame, info.mv));
+            push(samples(frame, input.position, offset), info.ref_frame, info.mv);
         }
         if let Some(last_mvs) = settings.last_mvs {
             let offsets = [
@@ -605,11 +610,22 @@ impl MvCandidates {
                 (col + 1 < settings.mb_cols, 0, 1),
                 (row + 1 < settings.mb_rows, 1, 0),
             ];
-            for ((ref_frame, mv), (is_inside, row_offset, col_offset)) in
-                last_mvs.around(input.position).into_iter().zip(offsets)
-            {
-                let similarity = similarity(settings.last_frame, is_inside, row_offset, col_offset);
-                push((similarity, ref_frame, mv));
+            for ((ref_frame, mv), offset) in last_mvs.around(input.position).into_iter().zip(offsets) {
+                push(samples(settings.last_frame, input.position, offset), ref_frame, mv);
+            }
+        }
+        let (src, stride) = (&input.src.y, frame.planes[0].stride);
+        for (candidates, predictions) in sorted.chunks_exact_mut(4).zip(predictions.chunks_exact(4)) {
+            if let &[Some(a), Some(b), Some(c), Some(d)] = predictions {
+                for (candidate, sad) in candidates.iter_mut().zip(sads(src, [a, b, c, d], stride)) {
+                    candidate.0 = sad;
+                }
+                continue;
+            }
+            for (candidate, prediction) in candidates.iter_mut().zip(predictions) {
+                if let Some(prediction) = prediction {
+                    candidate.0 = sad(src, prediction, stride);
+                }
             }
         }
 

@@ -3,6 +3,7 @@
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{MbMode, ModeInfo};
 use crate::common::predict::{self, MbPosition};
+use crate::common::rows::write_row;
 use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh, inverse_walsh_dc};
 use crate::decoder::tokens::{Block, BlockContent, Residual};
 
@@ -24,12 +25,12 @@ pub(crate) fn predict_intra(
     let above_right = predict::above_right(luma, position);
     for (block, &mode) in info.block_modes.iter().enumerate() {
         let rows = predict::block_neighborhood(luma, position, block, above_right).predict(mode);
-        let dst = &mut luma.data[position + predict::block_offset(block, stride)..];
-        for (dst, row) in dst.chunks_mut(stride).zip(rows) {
-            dst[..4].copy_from_slice(&row);
+        let position = position + predict::block_offset(block, stride);
+        for (y, row) in rows.iter().enumerate() {
+            write_row(&mut luma.data, position + y * stride, row);
         }
         if let Some(residual) = residual {
-            add_block(&residual.y[block], dst, stride);
+            add_block(&residual.y[block], &mut luma.data, position, stride);
         }
     }
 }
@@ -67,14 +68,14 @@ fn add_blocks(plane: &mut PlaneBuffer, position: usize, cols: usize, blocks: &[B
     let stride = plane.stride;
     for (i, block) in blocks.iter().enumerate() {
         let position = position + 4 * (i / cols * stride + i % cols);
-        add_block(block, &mut plane.data[position..], stride);
+        add_block(block, &mut plane.data, position, stride);
     }
 }
 
-fn add_block(block: &Block, dst: &mut [u8], stride: usize) {
+fn add_block(block: &Block, samples: &mut [u8], position: usize, stride: usize) {
     match block.content {
         BlockContent::Empty => {}
-        BlockContent::DcOnly => idct_dc_add(block.coeffs[0], dst, stride),
-        BlockContent::Full => idct_add(&block.coeffs, dst, stride),
+        BlockContent::DcOnly => idct_dc_add(block.coeffs[0], samples, position, stride),
+        BlockContent::Full => idct_add(&block.coeffs, samples, position, stride),
     }
 }

@@ -57,6 +57,18 @@ pub(crate) fn dct_8x8(residual: [i16x8; 8]) -> [[i16; 16]; 4] {
     [(0, 0), (0, 1), (4, 0), (4, 1)].map(|(y, x)| cast([rows[y][x], rows[y + 1][x], rows[y + 2][x], rows[y + 3][x]]))
 }
 
+/// First coefficients of the DCT of the four 4x4 blocks of an 8x8 block, from its rows.
+#[inline]
+pub(crate) fn first_coeffs_8x8(residual: [i16x8; 8]) -> [i16; 4] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = residual;
+    let sums = |rows: i16x8| -> [i16; 2] {
+        let [a, b, c, d] = rows.dot(i16x8::ONE).to_array();
+        [a + b, c + d].map(|sum| ((sum * 8 + 7) >> 4) as i16)
+    };
+    let ([a, b], [c, d]) = (sums(r0 + r1 + r2 + r3), sums(r4 + r5 + r6 + r7));
+    [a, b, c, d]
+}
+
 /// Forward DCT of a 4x4 block.
 #[inline]
 pub(crate) fn dct(residual: &[i16; 16]) -> [i16; 16] {
@@ -118,7 +130,7 @@ mod tests {
         for seed in 0..1000 {
             let residual = noise(seed, 127);
             let mut pixels = [128; 16];
-            idct_add(&dct(&residual), &mut pixels, 4);
+            idct_add(&dct(&residual), &mut pixels, 0, 4);
             for (pixel, residual) in pixels.into_iter().zip(residual) {
                 assert!((i16::from(pixel) - 128 - residual).abs() <= 2);
             }
@@ -132,6 +144,7 @@ mod tests {
             let rows = [0, 1, 2, 3, 4, 5, 6, 7]
                 .map(|y| i16x8::new(core::array::from_fn(|x| blocks[y / 4 * 2 + x / 4][y % 4 * 4 + x % 4])));
             assert_eq!(dct_8x8(rows), blocks.map(|block| dct(&block)));
+            assert_eq!(first_coeffs_8x8(rows), blocks.map(|block| dct(&block)[0]));
         }
     }
 

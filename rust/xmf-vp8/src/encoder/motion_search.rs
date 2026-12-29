@@ -353,6 +353,9 @@ impl MotionSearch<'_> {
 
         let mut best = start;
         let mut best_error = best.distortion.variance + self.error_cost(best.mv);
+        // The last vectors: a round looks again at some of those of the round before.
+        let mut seen = [start; 8];
+        let mut seen_count = 0;
         // From here, the vectors are in quarters of a pixel.
         for step in [2, 1] {
             for _ in 0..MAX_ROUNDS {
@@ -362,9 +365,15 @@ impl MotionSearch<'_> {
                     if !rows.contains(&row) || !cols.contains(&col) {
                         return u32::MAX;
                     }
-                    let candidate = self.matched(Mv {
+                    let mv = Mv {
                         row: (row * 2) as i16,
                         col: (col * 2) as i16,
+                    };
+                    let candidate = seen.iter().find(|seen| seen.mv == mv).copied().unwrap_or_else(|| {
+                        let candidate = self.matched(mv);
+                        seen_count += 1;
+                        seen[seen_count % 8] = candidate;
+                        candidate
                     });
                     let cost = self.costs.component(0, row - reference.0) + self.costs.component(1, col - reference.1);
                     let error = candidate.distortion.variance + ((cost * self.error_per_bit + 128) >> 8) as u32;

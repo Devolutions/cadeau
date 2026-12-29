@@ -1,34 +1,32 @@
 //! Encoding of a macroblock whose modes are chosen: residual, quantization and reconstruction.
 
-use wide::{i16x8, u8x16};
+use wide::i16x8;
 
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{BlockMode, MbMode, ModeInfo};
 use crate::common::predict::{self, MbPosition};
+use crate::common::rows::load_row;
 use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh, inverse_walsh_dc};
+use crate::encoder::distortion::{chroma_sad, half_block_sads};
 use crate::encoder::quantizer::{BlockQuantizer, QuantizedBlock, Quantizer};
 use crate::encoder::source::SourceMb;
 use crate::encoder::tokens::QuantizedMb;
-use crate::encoder::transform::{dct, dct_8x8, walsh};
+use crate::encoder::transform::{dct, dct_8x8, first_coeffs_8x8, walsh};
 
-/// Transforms the differences between an 8x8 block and its prediction. Returns the coefficients of its 4x4 blocks.
+/// Differences between an 8x8 block and its prediction, by row.
 #[inline]
-fn transform_8x8(src: &[u8], src_stride: usize, prediction: &[u8], stride: usize) -> [[i16; 16]; 4] {
-    let load = |samples: &[u8], start: usize| {
-        let mut row = [0; 16];
-        row[..8].copy_from_slice(&samples[start..][..8]);
-        i16x8::from_u8x16_low(u8x16::new(row))
-    };
-    dct_8x8([0, 1, 2, 3, 4, 5, 6, 7].map(|y| load(src, y * src_stride) - load(prediction, y * stride)))
+fn residual_8x8(src: &[u8], src_stride: usize, prediction: &[u8], stride: usize) -> [i16x8; 8] {
+    let load = |samples: &[u8], position: usize| i16x8::from_u8x16_low(load_row::<8>(samples, position));
+    [0, 1, 2, 3, 4, 5, 6, 7].map(|y| load(src, y * src_stride) - load(prediction, y * stride))
 }
 
 /// Adds the residual of a block to its prediction.
 #[inline]
-fn add_block(block: &QuantizedBlock, dst: &mut [u8], stride: usize) {
+fn add_block(block: &QuantizedBlock, samples: &mut [u8], position: usize, stride: usize) {
     if block.len > 1 {
-        idct_add(&block.coeffs, dst, stride);
+        idct_add(&block.coeffs, samples, position, stride);
     } else if block.coeffs[0] != 0 {
-        idct_dc_add(block.coeffs[0], dst, stride);
+        idct_dc_add(block.coeffs[0], samples, position, stride);
     }
 }
 
@@ -42,27 +40,45 @@ pub(crate) fn encode_luma(
 ) {
     let (position, stride) = (luma.at(col * 16, row * 16), luma.stride);
     let dst = &mut luma.data[position..];
-    let mut coeffs = [[0; 16]; 16];
+    let sads = half_block_sads(&src.y, dst, stride);
+    let max_empty_sad = quantizer.y1.max_empty_sads[0];
+    let mut first_coeffs = [0; 16];
+    // Blocks with small differences only need their first coefficient. They are common, and this is faster.
+    let mut is_empty = [false; 16];
     for first_block in [0, 2, 8, 10] {
-        let src = &src.y[predict::block_offset(first_block, 16)..];
-        let prediction = &dst[predict::block_offset(first_block, stride)..];
-        let [above_left, above_right, below_left, below_right] = transform_8x8(src, 16, prediction, stride);
-        coeffs[first_block] = above_left;
-        coeffs[first_block + 1] = above_right;
-        coeffs[first_block + 4] = below_left;
-        coeffs[first_block + 5] = below_right;
+        let residual = residual_8x8(
+            &src.y[predict::block_offset(first_block, 16)..],
+            16,
+            &dst[predict::block_offset(first_block, stride)..],
+            stride,
+        );
+        let blocks = [0, 1, 4, 5].map(|block| first_block + block);
+        let (row, column) = (first_block / 4, first_block % 4 / 2);
+        if sads[row][column].max(sads[row + 1][column]) <= max_empty_sad {
+            for (block, first_coeff) in blocks.into_iter().zip(first_coeffs_8x8(residual)) {
+                first_coeffs[block] = first_coeff;
+                is_empty[block] = true;
+            }
+        } else {
+            for (block, coeffs) in blocks.into_iter().zip(dct_8x8(residual)) {
+                first_coeffs[block] = coeffs[0];
+                output.y[block] = quantizer.y1.quantize(&coeffs);
+            }
+        }
     }
-    let y2 = quantizer.y2.quantize(&walsh(&coeffs.map(|coeffs| coeffs[0])));
+    let y2 = quantizer.y2.quantize(&walsh(&first_coeffs));
     let first_coeffs = if y2.len > 1 {
         inverse_walsh(&y2.coeffs)
     } else {
         [inverse_walsh_dc(y2.coeffs[0]); 16]
     };
     output.y2 = Some(y2);
-    for (block, (output, coeffs)) in output.y.iter_mut().zip(&coeffs).enumerate() {
-        *output = quantizer.y1.quantize(coeffs);
+    for (block, output) in output.y.iter_mut().enumerate() {
+        if is_empty[block] {
+            *output = QuantizedBlock::default();
+        }
         output.coeffs[0] = first_coeffs[block];
-        add_block(output, &mut dst[predict::block_offset(block, stride)..], stride);
+        add_block(output, dst, predict::block_offset(block, stride), stride);
     }
 }
 
@@ -78,10 +94,14 @@ pub(crate) fn encode_chroma(
     for ((plane, src), output) in planes {
         let (position, stride) = (plane.at(col * 8, row * 8), plane.stride);
         let dst = &mut plane.data[position..];
-        let coeffs = transform_8x8(src, 8, dst, stride);
+        if chroma_sad(src, dst, stride) <= quantizer.uv.max_empty_sads[1] {
+            *output = [QuantizedBlock::default(); 4];
+            continue;
+        }
+        let coeffs = dct_8x8(residual_8x8(src, 8, dst, stride));
         for (block, (output, coeffs)) in output.iter_mut().zip(&coeffs).enumerate() {
             *output = quantizer.uv.quantize(coeffs);
-            add_block(output, &mut dst[4 * (block / 2 * stride + block % 2)..], stride);
+            add_block(output, dst, 4 * (block / 2 * stride + block % 2), stride);
         }
     }
 }
@@ -103,7 +123,7 @@ pub(crate) fn encode_block(
     let src = src.block(block);
     let residual = core::array::from_fn(|i| i16::from(src[i / 4][i % 4]) - i16::from(prediction[i / 4][i % 4]));
     let quantized = quantizer.quantize(&dct(&residual));
-    add_block(&quantized, dst, stride);
+    add_block(&quantized, dst, 0, stride);
     quantized
 }
 

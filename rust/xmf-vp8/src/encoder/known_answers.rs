@@ -108,10 +108,10 @@ fn inverse_transforms() {
             .for_each(|coeff| hash.add_signed(coeff));
         let samples: [u8; 16] = core::array::from_fn(|_| random.next() as u8);
         let mut block = samples;
-        idct_add(&coeffs, &mut block, 4);
+        idct_add(&coeffs, &mut block, 0, 4);
         block.into_iter().for_each(|sample| hash.add(sample.into()));
         block = samples;
-        idct_dc_add(coeffs[0], &mut block, 4);
+        idct_dc_add(coeffs[0], &mut block, 0, 4);
         block.into_iter().for_each(|sample| hash.add(sample.into()));
     }
     assert_eq!(hash.0, 0x260a_b9fc_d3f4_7170);

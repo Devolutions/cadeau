@@ -131,28 +131,30 @@ What no caller can reach:
 
 ## Speed
 
-One thread, `wide` for the vector instructions, `safe_arch` for the two that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
+One thread, `wide` for the vector instructions, `safe_arch` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
 
 These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`: for the median frame, for the 95th percentile, and for all frames together. The encoder and libvpx encode the same frames in turn, and the shortest time of 3 or 4 rounds counts for each frame. Each number is the highest of 3 such runs. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
 
 | | Recording | Synthetic desktop |
 | --- | --- | --- |
-| Decoder | 1.16, 1.24, 1.18 | 1.12, 1.02, 1.06 |
-| Encoder, speed 4, settings of the preset default | 0.97, 1.15, 0.99 | 1.15, 1.31, 1.13 |
-| Encoder, speed 8, settings of the preset sane | 0.97, 1.17, 1.02 | 1.09, 1.21, 1.10 |
-| Encoder, speed 12, settings of the preset best performance | 0.96, 1.09, 1.00 | 1.04, 1.23, 1.06 |
-| Encoder, speed 4, settings of the recorder | 0.95, 1.07, 0.99 | 1.14, 1.20, 1.14 |
+| Decoder | 0.96, 1.11, 1.01 | 0.98, 0.98, 0.98 |
+| Encoder, speed 4, settings of the preset default | 0.88, 0.99, 0.91 | 1.01, 1.12, 1.04 |
+| Encoder, speed 8, settings of the preset sane | 0.91, 1.02, 0.93 | 1.01, 1.22, 1.01 |
+| Encoder, speed 12, settings of the preset best performance | 0.87, 1.00, 0.89 | 0.94, 1.10, 0.95 |
+| Encoder, speed 4, settings of the recorder | 0.88, 1.00, 0.92 | 1.03, 1.19, 1.08 |
 
-Other contents are slower at speed 4 with the settings of the preset default: 1.5 for a film with noise, and 1.1 when the whole screen changes at each frame.
+Other contents are slower at speed 4 with the settings of the preset default: 1.4 for a film with noise, and 1.1 when the whole screen changes at each frame.
 
-With an automatic speed, which can hide a part of the difference, the median and the 95th percentile on the recording are 0.95 and 1.01 for `XmfVpxEncoder` with the preset default, 0.94 and 1.09 with sane, 1.02 and 1.02 with best performance, and 0.90 and 1.00 for `XmfRecorder` with 24 frames per second and quality 5.
+With an automatic speed, which can hide a part of the difference, the median and the 95th percentile on the recording are 0.89 and 0.92 for `XmfVpxEncoder` with the preset default, 0.88 and 0.95 with sane, 0.92 and 0.93 with best performance, and 0.86 and 1.02 for `XmfRecorder` with 24 frames per second and quality 5.
 
 What made the most difference, compared with a direct port:
 
 - Rows are read at computed positions. `chunks` divides by the stride each time.
-- Rows of 8 samples go to vector registers as integers. A copy to an array of rows, read again as vectors, makes the processor wait.
+- Rows of 8 samples go to vector registers as integers. A copy to an array of rows, read again as vectors, makes the processor wait. For the same reason, the filters of the edges are always inline.
 - The search for the level of the loop filter copies, filters and compares one row of macroblocks at a time, because a frame does not fit in the cache. The luma with the best level is kept, so that it is not filtered again.
 - The motion search reuses what it already computed, and stops the sums of absolute differences that are too large.
+- The encoder does not transform the blocks whose differences are so small that all coefficients would be zero. `max_empty_sad` in `quantizer.rs` explains the limits.
+- The decoder keeps the same buffer for the coefficients of all macroblocks, and clears only the blocks that it used.
 
 ## Tests
 

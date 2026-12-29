@@ -334,6 +334,8 @@ impl Stream {
             has_full_pixel_chroma: tag.has_full_pixel_chroma(),
         };
         let mut is_complete = true;
+        // Always empty between two macroblocks. Its size makes it slow to move.
+        let mut residual = Residual::default();
 
         above_contexts.fill(EdgeContext::default());
         predict::fill_above_frame(frame);
@@ -346,23 +348,21 @@ impl Stream {
             for (col, above_context) in above_contexts.iter_mut().enumerate() {
                 let info = modes.get_mut(modes.index(row, col));
                 let has_y2 = !info.mode.is_4x4();
-                let mut residual = None;
+                let mut has_residual = false;
                 if info.skip_coeff {
                     above_context.reset(has_y2);
                     left_context.reset(has_y2);
                 } else if !reader.is_past_end() {
-                    let mut coeffs = Residual::default();
-                    let has_coeffs = tokens::read_residual(
+                    has_residual = tokens::read_residual(
                         reader,
                         &self.persistent.probs.coefs,
                         &header.dequantizers[usize::from(info.segment_id)],
                         has_y2,
                         above_context,
                         &mut left_context,
-                        &mut coeffs,
+                        &mut residual,
                     );
-                    info.skip_coeff = !has_coeffs;
-                    residual = has_coeffs.then_some(coeffs);
+                    info.skip_coeff = !has_residual;
                 }
 
                 let position = MbPosition { row, col };
@@ -372,7 +372,7 @@ impl Stream {
                     RefFrame::Golden => Some(*golden),
                     RefFrame::AltRef => Some(*alt_ref),
                 };
-                if let (Some(reference), None, true) = (reference, &residual, info.is_copy()) {
+                if let (Some(reference), false, true) = (reference, has_residual, info.is_copy()) {
                     if copies.0 != reference || copies.1.end != col {
                         copy_macroblocks(frame, frames, row, &copies);
                         copies = (reference, col..col);
@@ -386,7 +386,7 @@ impl Stream {
                         // The prediction uses the macroblock on the left.
                         copy_macroblocks(frame, frames, row, &copies);
                         copies.1 = 0..0;
-                        reconstruct::predict_intra(frame, position, info, residual.as_ref());
+                        reconstruct::predict_intra(frame, position, info, has_residual.then_some(&residual));
                     }
                     Some(reference) => predict::predict_inter(
                         frame,
@@ -397,8 +397,9 @@ impl Stream {
                         &MbEdges::new(row, col, mb_rows, mb_cols),
                     ),
                 }
-                if let Some(residual) = &mut residual {
-                    reconstruct::add_residual(frame, position, info.mode, residual);
+                if has_residual {
+                    reconstruct::add_residual(frame, position, info.mode, &mut residual);
+                    residual.clear();
                 }
                 is_complete &= !reader.is_past_end();
             }
