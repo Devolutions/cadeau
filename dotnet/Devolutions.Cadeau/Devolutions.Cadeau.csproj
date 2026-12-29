@@ -91,6 +91,7 @@
 
   <ItemGroup>
     <Content Include="Devolutions.Cadeau.targets" PackagePath="build/Devolutions.Cadeau.targets" Pack="true" />
+    <None Include="../../THIRD-PARTY-NOTICES.md" PackagePath="THIRD-PARTY-NOTICES.md" Pack="true" />
   </ItemGroup>
 
   <ItemGroup>

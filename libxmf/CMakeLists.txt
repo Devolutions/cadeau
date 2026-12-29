@@ -42,7 +42,7 @@ add_library(${MODULE_NAME} SHARED
 set_target_properties(${MODULE_NAME} PROPERTIES LINKER_LANGUAGE C)
 add_rust_static_library(xmf-ffi CRATE xmf-ffi)
 
-target_link_libraries(${MODULE_NAME} PRIVATE xmf-ffi ${CONAN_TARGETS})
+target_link_libraries(${MODULE_NAME} PRIVATE xmf-ffi)
 
 export_static_functions(${MODULE_NAME}
     FILE "${CMAKE_CURRENT_SOURCE_DIR}/exports-rust.txt")
@@ -61,6 +61,9 @@ if(CADEAU_INSTALL)
         EXPORT cadeau-targets
         ARCHIVE DESTINATION lib
         LIBRARY DESTINATION lib)
+
+    # The licenses of the software in the library.
+    install(FILES "${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md" DESTINATION share/doc/cadeau)
 
     export(TARGETS ${MODULE_NAME}
         APPEND FILE ${PROJECT_BINARY_DIR}/cadeau-targets.cmake)

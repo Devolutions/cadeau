@@ -18,36 +18,23 @@ Media foundation library built on top of the core performance primitives that su
 
  * JPEG: libjpeg-turbo
  * PNG: the [png](https://crates.io/crates/png) crate, with a zlib implementation in Rust
- * WebM: libvpx for the video, and Rust code for the files
+ * WebM: Rust code derived from libwebm for the files, and from libvpx for the VP8 and VP9 video
 
-libxmf is being ported to Rust. The parts written in Rust are in the `rust` directory, and CMake builds them with `cargo`, so [Rust](https://rustup.rs) is needed to build the library. When building for another platform, add its target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
+libxmf is written in Rust. Its code is in the `rust` directory, and CMake builds it with `cargo`, so [Rust](https://rustup.rs) is needed to build the library. When building for another platform, add its target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
 
 libxmf is built as a shared library to faciliate importing all dependencies at once, but also to make it possible to load it as an optional runtime component. Advanced users may prefer to link everything statically into their application and that's fine too, it's just a bit more work.
 
-## Conan 1 / Conan 2 migration workflow
+## Building
 
-Cadeau now supports Conan 1 and Conan 2 side by side while the dependency chain migrates.
-
-1. Create local versioned Conan commands:
+With CMake, Rust, and [Halide](https://github.com/halide/Halide/releases), whose directory is in `HALIDE_ROOT_DIR`:
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\scripts\setup-conan-venvs.ps1
-conan1 --version
-conan2 --version
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
-2. Build with Conan 1 (default lane):
+`-DWITH_HALIDE=OFF` builds without Halide.
 
-```powershell
-cmake -S . -B build -G Ninja -DUSE_CONAN=ON -DCADEAU_CONAN_MAJOR=1
-cmake --build build --config Release
-```
+## Third-party software
 
-3. Build with Conan 2 (migration lane):
-
-```powershell
-cmake -S . -B build -G Ninja -DUSE_CONAN=ON -DCADEAU_CONAN_MAJOR=2
-cmake --build build --config Release
-```
-
-Use explicit `conan1`/`conan2` commands when working on dependency setup to avoid mixing Conan 1 and Conan 2 state.
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) has the licenses of the third-party software in the XMF library. It must be distributed along with the library.

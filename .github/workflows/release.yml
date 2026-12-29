@@ -80,7 +80,8 @@ jobs:
           Get-Item -Path ".\$NugetName\runtimes\*" | ForEach-Object {
             $LibFile = Get-Item -Path "$($_.FullName)\native\*xmf*"
             $ArchiveName = "cadeau-$($_.Name).zip"
-            Compress-Archive -Path $LibFile -DestinationPath $ArchiveName -CompressionLevel Optimal
+            $NoticesFile = ".\$NugetName\THIRD-PARTY-NOTICES.md"
+            Compress-Archive -Path $LibFile, $NoticesFile -DestinationPath $ArchiveName -CompressionLevel Optimal
           }
 
       - name: Clean
