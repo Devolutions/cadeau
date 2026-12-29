@@ -53,6 +53,25 @@ fn growing_keeps_the_content_in_order() {
 }
 
 #[test]
+fn peeking_replaces_the_content_of_the_block() {
+    let buffer = buffer(4096);
+    buffer.write_all(&[1; 4096]).expect("room");
+    buffer.consume(4000);
+    buffer.write_all(&[2; 4]).expect("room");
+
+    let mut block = vec![9; 200];
+    assert!(buffer.peek_block_into(0, &mut block));
+    assert_eq!(block, [1; 96]);
+    assert!(buffer.peek_exact_into(98, &mut block));
+    assert_eq!(block, [[1; 96].as_slice(), &[2; 2]].concat());
+
+    assert!(!buffer.peek_exact_into(101, &mut block));
+    assert!(block.is_empty());
+    buffer.clear();
+    assert!(!buffer.peek_block_into(0, &mut block));
+}
+
+#[test]
 fn consume_stops_at_the_end_of_the_first_block() {
     let buffer = buffer(4096);
     buffer.write_all(&[1; 4096]).expect("room");

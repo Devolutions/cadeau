@@ -10,7 +10,7 @@ Replaces `libxmf/XmfBipBuffer.c`, `libxmf/XmfNamedPipe.c`, and the buffer and pi
 | `XmfBipBuffer_Grow`, `_Clear`, `_UsedSize`, `_BufferSize` | `grow`, `clear`, `len`, `capacity` |
 | `XmfBipBuffer_Read`, `_Write` | `read`, `write` |
 | `XmfBipBuffer_GetSignaledState`, `_SetSignaledState` | `is_signaled`, `set_signaled` |
-| `XmfBipBuffer_ReadTryReserve`, `_ReadReserve`, `_ReadCommit` | `peek_block`, `peek_exact`, `consume` |
+| `XmfBipBuffer_ReadTryReserve`, `_ReadReserve`, `_ReadCommit` | `peek_block`, `peek_exact`, `consume`. The `_into` versions reuse the memory of the caller |
 | `XmfBipBuffer_WriteTryReserve`, `_WriteReserve`, `_WriteCommit` | `contiguous_space`, `grow`, `write_all`, on a block owned by the caller |
 | `XmfMkvWriter_Write` with a `XmfBipBuffer` | `BufferWriter` (`Write`), or `BipBuffer::write_all` |
 | `XmfMkvStream.Read` (.NET) | `BufferReader` (`Read`) |
@@ -23,7 +23,8 @@ Replaces `libxmf/XmfBipBuffer.c`, `libxmf/XmfNamedPipe.c`, and the buffer and pi
 ## Deliberate differences
 
 - **Thread safety.** The C code has none. Here every method is atomic, and the memory lives until the last handle is
-  dropped.
+  dropped. This has a cost when only one thread uses the buffer: about 10 ns for each call that moves bytes. The length,
+  the capacity, the signaled state and reading from an empty buffer take no lock.
 - **Signaled state.** `XmfBipBuffer_SetSignaledState` ignores its argument and always stores `true`, so the state never
   goes back to `false`. Here it is `true` when there is something to read. `set_signaled` can only add to that, so that
   resetting the state cannot hide data that arrived in the meantime.

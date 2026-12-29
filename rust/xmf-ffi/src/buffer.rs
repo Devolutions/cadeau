@@ -17,9 +17,17 @@ const MAX_LEN: usize = c_int::MAX as usize;
 pub struct XmfBipBuffer {
     buffer: BipBuffer,
     /// Block lent to C by the last write reservation. It is only added to the buffer when it is committed.
-    write_block: Mutex<Vec<u8>>,
+    write_block: Mutex<WriteBlock>,
     /// Copy lent to C by the last read reservation. It stays valid if the buffer grows meanwhile.
     read_block: Mutex<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct WriteBlock {
+    /// Keeps the bytes of the previous reservations, as clearing them would take longer than copying the new ones.
+    data: Vec<u8>,
+    /// Number of bytes that can be committed.
+    reserved: usize,
 }
 
 impl XmfBipBuffer {
@@ -35,24 +43,22 @@ impl XmfBipBuffer {
         }))
     }
 
-    /// Lends a block of zeros, to be committed later.
+    /// Lends a block, to be committed later.
     fn reserve_write(&self, size: usize) -> Option<*mut u8> {
-        let mut block = lock(&self.write_block);
-        block.clear();
-        block.try_reserve_exact(size).ok()?;
-        block.resize(size, 0);
-        Some(block.as_mut_ptr())
-    }
-
-    fn lend_read(&self, data: Vec<u8>) -> *mut u8 {
-        let mut block = lock(&self.read_block);
-        *block = data;
-        block.as_mut_ptr()
+        let block = &mut *lock(&self.write_block);
+        block.reserved = 0;
+        if block.data.len() < size {
+            block.data.clear();
+            block.data.try_reserve_exact(size).ok()?;
+            block.data.resize(size, 0);
+        }
+        block.reserved = size;
+        Some(block.data.as_mut_ptr())
     }
 }
 
 /// The blocks have no invariant that a panic could break.
-fn lock(block: &Mutex<Vec<u8>>) -> MutexGuard<'_, Vec<u8>> {
+fn lock<T>(block: &Mutex<T>) -> MutexGuard<'_, T> {
     block.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -110,7 +116,7 @@ pub unsafe extern "C" fn XmfBipBuffer_Grow(ctx: *mut XmfBipBuffer, size: usize) 
 #[no_mangle]
 pub unsafe extern "C" fn XmfBipBuffer_Clear(ctx: *mut XmfBipBuffer) {
     let body = |ctx: &XmfBipBuffer| {
-        lock(&ctx.write_block).clear();
+        lock(&ctx.write_block).reserved = 0;
         ctx.buffer.clear();
     };
     // SAFETY: Same contract.
@@ -196,10 +202,10 @@ pub unsafe extern "C" fn XmfBipBuffer_WriteTryReserve(
 pub unsafe extern "C" fn XmfBipBuffer_WriteCommit(ctx: *mut XmfBipBuffer, size: usize) {
     let body = |ctx: &XmfBipBuffer| {
         let mut block = lock(&ctx.write_block);
-        let size = size.min(block.len());
+        let size = size.min(block.reserved);
         // There is no way to report an error. It can only be a lack of memory.
-        let _ = ctx.buffer.write_all(&block[..size]);
-        block.clear();
+        let _ = ctx.buffer.write_all(&block.data[..size]);
+        block.reserved = 0;
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, (), body) };
@@ -214,9 +220,11 @@ pub unsafe extern "C" fn XmfBipBuffer_WriteCommit(ctx: *mut XmfBipBuffer, size: 
 #[no_mangle]
 pub unsafe extern "C" fn XmfBipBuffer_ReadReserve(ctx: *mut XmfBipBuffer, size: usize) -> *mut u8 {
     let body = |ctx: &XmfBipBuffer| {
-        ctx.buffer
-            .peek_exact(size)
-            .map_or(ptr::null_mut(), |data| ctx.lend_read(data))
+        let mut block = lock(&ctx.read_block);
+        if !ctx.buffer.peek_exact_into(size, &mut block) {
+            return ptr::null_mut();
+        }
+        block.as_mut_ptr()
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, ptr::null_mut(), body) }
@@ -240,10 +248,14 @@ pub unsafe extern "C" fn XmfBipBuffer_ReadTryReserve(
         if reserved.is_null() {
             return ptr::null_mut();
         }
-        let data = ctx.buffer.peek_block(size);
+        let mut block = lock(&ctx.read_block);
+        let has_data = ctx.buffer.peek_block_into(size, &mut block);
         // SAFETY: `reserved` is not null, so the caller guarantees that it is writable.
-        unsafe { reserved.write(data.as_ref().map_or(0, Vec::len)) };
-        data.map_or(ptr::null_mut(), |data| ctx.lend_read(data))
+        unsafe { reserved.write(block.len()) };
+        if !has_data {
+            return ptr::null_mut();
+        }
+        block.as_mut_ptr()
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, ptr::null_mut(), body) }

@@ -235,7 +235,7 @@ impl State {
         }
     }
 
-    pub(crate) fn peek_block(&self, max: usize) -> Option<Vec<u8>> {
+    pub(crate) fn peek_block(&self, max: usize) -> Option<&[u8]> {
         if self.primary.size == 0 {
             return None;
         }
@@ -244,12 +244,10 @@ impl State {
             0 => self.primary.size,
             max => max.min(self.primary.size),
         };
-        let mut block = allocate(size).ok()?;
-        block.extend_from_slice(&self.primary_bytes()[..size]);
-        Some(block)
+        Some(&self.primary_bytes()[..size])
     }
 
-    pub(crate) fn peek_exact(&mut self, size: usize) -> Option<Vec<u8>> {
+    pub(crate) fn peek_exact(&mut self, size: usize) -> Option<&[u8]> {
         if size == 0 || self.len() < size {
             return None;
         }

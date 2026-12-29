@@ -190,11 +190,22 @@ fn buffer_blocks_are_reserved_and_committed() {
         assert!(XmfBipBuffer_BufferSize(buffer) >= 5003);
         assert!(XmfBipBuffer_GetSignaledState(buffer));
 
+        // A smaller block than the previous one cannot commit more than its own size.
+        let block = XmfBipBuffer_WriteReserve(buffer, 1);
+        block.write(3);
+        XmfBipBuffer_WriteCommit(buffer, 2);
+        XmfBipBuffer_WriteCommit(buffer, 1);
+        assert_eq!(XmfBipBuffer_UsedSize(buffer), 5004);
+
         let block = XmfBipBuffer_ReadReserve(buffer, 4);
         assert_eq!(slice::from_raw_parts(block, 4), [1, 1, 1, 2]);
+        assert!(XmfBipBuffer_ReadReserve(buffer, 5005).is_null());
         XmfBipBuffer_ReadCommit(buffer, 4);
         let block = XmfBipBuffer_ReadTryReserve(buffer, 0, &mut reserved);
-        assert_eq!(slice::from_raw_parts(block, reserved), vec![2; 4999]);
+        assert_eq!(
+            slice::from_raw_parts(block, reserved),
+            [vec![2; 4999], vec![3]].concat()
+        );
 
         let mut out = [0; 8];
         assert_eq!(XmfBipBuffer_Read(buffer, out.as_mut_ptr(), 8), 8);
