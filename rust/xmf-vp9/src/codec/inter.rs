@@ -2,7 +2,6 @@
 //! clamping, for unscaled (step 16) and scaled references.
 
 use super::frame::Planes;
-use super::interpolate::interpolate;
 use super::sample::Sample;
 use super::tables::SUBPEL_FILTERS;
 use crate::view::{rows_mut, View};
@@ -97,7 +96,7 @@ fn predict_unscaled<S: Sample>(
         (&*win, ws, 3 * ws + 3)
     };
     let from = |left: usize, up: usize| View::new(&samples[origin - up * stride - left..], stride);
-    interpolate(from, fractions, filter, [w, h], max, out, os);
+    S::interpolate(from, fractions, filter, [w, h], max, out, os);
 }
 
 /// General process of 8.5.2.4 (any step).

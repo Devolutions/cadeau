@@ -21,7 +21,7 @@ pub const PARTITION_SPLIT: usize = 3;
 /// The interpolation filters, as they are coded.
 pub const EIGHTTAP: u8 = 0;
 pub const EIGHTTAP_SMOOTH: u8 = 1;
-pub const BILINEAR: u8 = 3;
+pub use crate::codec::interpolate::BILINEAR;
 /// Number of filters that a block can choose from. An intra block has this value instead of a filter.
 pub const SWITCHABLE_FILTERS: u8 = 3;
 

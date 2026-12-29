@@ -6,11 +6,18 @@
 use std::array;
 
 use bytemuck::cast;
-use wide::{i16x8, CmpGt, CmpLt};
+use wide::{i16x8, CmpEq, CmpGt, CmpLt};
 
+use super::dsp::RESIDUAL_STRIDE;
 use crate::codec::tables::{ADST_ADST, ADST_DCT, DCT_ADST, TX_16X16, TX_4X4, TX_8X8};
 use crate::codec::transform8::{COS, SIN};
-use crate::lanes::{load, store, swap4, Pairs, Sums};
+use crate::lanes::{load, store, swap4, swap4_pair, Pairs, Sums};
+
+/// The rows of a residual that have `N` values. The compiler then sees that they are all inside.
+#[inline(always)]
+fn block<const N: usize>(residual: &[i16]) -> &[i16] {
+    &residual[..(N - 1) * RESIDUAL_STRIDE + N]
+}
 
 /// The same position of eight columns or rows, transformed together.
 type Lanes = i16x8;
@@ -96,7 +103,7 @@ fn dct16(x: [Lanes; 16]) -> [Lanes; 16] {
 /// The butterflies of a stage replace pairs of values, so there is nothing to copy between the stages. The values are
 /// scaled down after the second stage in the second pass.
 #[inline(always)]
-fn dct32(x: &mut [Lanes; 32], scale: impl Fn(Lanes) -> Lanes) {
+fn dct32(x: &mut [Lanes; 32], out: &mut [Lanes; 32], scale: impl Fn(Lanes) -> Lanes) {
     // The sum goes to the first position, and the difference between the first and the second one to the second position.
     let butterfly = |x: &mut [Lanes; 32], a: usize, b: usize| (x[a], x[b]) = (x[a] + x[b], x[a] - x[b]);
     // Each output replaces an input.
@@ -164,15 +171,14 @@ fn dct32(x: &mut [Lanes; 32], scale: impl Fn(Lanes) -> Lanes) {
         butterfly(x, i + 3, i + 2);
     }
 
-    let last = *x;
     for (i, position) in [0, 16, 8, 24, 4, 20, 12, 28].into_iter().enumerate() {
-        x[position] = last[i];
+        out[position] = x[i];
     }
     for (i, angle) in [30, 14, 22, 6].into_iter().enumerate() {
-        (x[32 - angle], x[angle]) = rotate(last[8 + i], last[15 - i], angle);
+        (out[32 - angle], out[angle]) = rotate(x[8 + i], x[15 - i], angle);
     }
     for (i, angle) in [31, 15, 23, 7, 27, 11, 19, 3].into_iter().enumerate() {
-        (x[32 - angle], x[angle]) = rotate(last[16 + i], last[31 - i], angle);
+        (out[32 - angle], out[angle]) = rotate(x[16 + i], x[31 - i], angle);
     }
 }
 
@@ -291,35 +297,37 @@ fn quarter_up_if_positive(values: Lanes) -> Lanes {
     (values + Lanes::ONE - values.cmp_gt(Lanes::ZERO)) >> 2
 }
 
-/// Transforms the columns, then the rows, eight at a time. `GROUPS` is the number of groups of eight.
+/// Transforms the columns, then the rows, eight at a time. `GROUPS` is the number of groups of eight. `columns` and `rows`
+/// can change their input.
 #[inline(always)]
 fn transform<const N: usize, const GROUPS: usize>(
     residual: &[i16],
-    stride: usize,
     out: &mut [i16],
-    columns: impl Fn(&mut [Lanes; N]),
+    columns: impl Fn(&mut [Lanes; N], &mut [Lanes; N]),
     middle: impl Fn(Lanes) -> Lanes,
-    rows: impl Fn(&mut [Lanes; N]),
+    rows: impl Fn(&mut [Lanes; N], &mut [Lanes; N]),
     end: impl Fn(Lanes) -> Lanes,
 ) {
     // For each group of eight columns, the blocks of 8x8 values from top to bottom, with their rows and columns swapped.
+    let residual = block::<N>(residual);
     let mut swapped = [[Lanes::ZERO; N]; GROUPS];
-    for (x, lines) in swapped.iter_mut().enumerate() {
+    let mut lines = [Lanes::ZERO; N];
+    for (x, out) in swapped.iter_mut().enumerate() {
         for (y, line) in lines.iter_mut().enumerate() {
-            *line = load(&residual[y * stride + 8 * x..]) << 2;
+            *line = load(&residual[y * RESIDUAL_STRIDE + 8 * x..]) << 2;
         }
-        columns(lines);
-        for block in lines.chunks_exact_mut(8) {
+        columns(&mut lines, out);
+        for block in out.chunks_exact_mut(8) {
             swap8(block, &middle);
         }
     }
-    let mut lines = [Lanes::ZERO; N];
+    let mut transformed = [Lanes::ZERO; N];
     for (y, out) in out[..N * N].chunks_exact_mut(8 * N).enumerate() {
         for (lines, swapped) in lines.chunks_exact_mut(8).zip(&swapped) {
             lines.copy_from_slice(&swapped[8 * y..][..8]);
         }
-        rows(&mut lines);
-        for (x, block) in lines.chunks_exact_mut(8).enumerate() {
+        rows(&mut lines, &mut transformed);
+        for (x, block) in transformed.chunks_exact_mut(8).enumerate() {
             swap8(block, &end);
             for (&line, out) in block.iter().zip(out.chunks_exact_mut(N)) {
                 store(line, &mut out[8 * x..]);
@@ -347,14 +355,15 @@ fn swap8(block: &mut [Lanes], change: impl Fn(Lanes) -> Lanes) {
 
 macro_rules! square_transform {
     ($name:ident, $n:literal, $dct:ident, $adst:ident, $middle:expr, $end:expr) => {
-        fn $name(residual: &[i16], stride: usize, out: &mut [i16], tx_type: u8) {
-            let dct = |x: &mut [Lanes; $n]| *x = $dct(*x);
-            let adst = |x: &mut [Lanes; $n]| *x = $adst(*x);
+        #[inline(never)]
+        fn $name(residual: &[i16], out: &mut [i16], tx_type: u8) {
+            let dct = |x: &mut [Lanes; $n], out: &mut [Lanes; $n]| *out = $dct(*x);
+            let adst = |x: &mut [Lanes; $n], out: &mut [Lanes; $n]| *out = $adst(*x);
             match tx_type {
-                ADST_DCT => transform::<$n, { $n / 8 }>(residual, stride, out, adst, $middle, dct, $end),
-                DCT_ADST => transform::<$n, { $n / 8 }>(residual, stride, out, dct, $middle, adst, $end),
-                ADST_ADST => transform::<$n, { $n / 8 }>(residual, stride, out, adst, $middle, adst, $end),
-                _ => transform::<$n, { $n / 8 }>(residual, stride, out, dct, $middle, dct, $end),
+                ADST_DCT => transform::<$n, { $n / 8 }>(residual, out, adst, $middle, dct, $end),
+                DCT_ADST => transform::<$n, { $n / 8 }>(residual, out, dct, $middle, adst, $end),
+                ADST_ADST => transform::<$n, { $n / 8 }>(residual, out, adst, $middle, adst, $end),
+                _ => transform::<$n, { $n / 8 }>(residual, out, dct, $middle, dct, $end),
             }
         }
     };
@@ -364,20 +373,21 @@ square_transform!(forward8, 8, dct8, adst8, |v| v, halve);
 square_transform!(forward16, 16, dct16, adst16, quarter_up_if_negative, |v| v);
 
 /// The 16x16 DCT rounds between the passes in another way than the other types.
-fn forward16_dct(residual: &[i16], stride: usize, out: &mut [i16]) {
-    let dct = |x: &mut [Lanes; 16]| *x = dct16(*x);
-    transform::<16, 2>(residual, stride, out, dct, quarter, dct, |v| v);
+#[inline(never)]
+fn forward16_dct(residual: &[i16], out: &mut [i16]) {
+    let dct = |x: &mut [Lanes; 16], out: &mut [Lanes; 16]| *out = dct16(*x);
+    transform::<16, 2>(residual, out, dct, quarter, dct, |v| v);
 }
 
 /// The variant for rate-distortion decisions, with less precision. The presets of XMF use it everywhere.
-fn forward32(residual: &[i16], stride: usize, out: &mut [i16]) {
+#[inline(never)]
+fn forward32(residual: &[i16], out: &mut [i16]) {
     transform::<32, 4>(
         residual,
-        stride,
         out,
-        |x| dct32(x, |v| v),
+        |x, out| dct32(x, out, |v| v),
         quarter_up_if_positive,
-        |x| dct32(x, quarter_up_if_negative),
+        |x, out| dct32(x, out, quarter_up_if_negative),
         |v| v,
     );
 }
@@ -386,13 +396,13 @@ fn forward32(residual: &[i16], stride: usize, out: &mut [i16]) {
 #[inline(always)]
 fn transform4(
     residual: &[i16],
-    stride: usize,
     out: &mut [i16],
     columns: impl Fn([Lanes; 4]) -> [Lanes; 4],
     rows: impl Fn([Lanes; 4]) -> [Lanes; 4],
 ) {
+    let residual = block::<4>(residual);
     let mut input: [Lanes; 4] = array::from_fn(|y| {
-        let row: [i16; 4] = residual[y * stride..][..4]
+        let row: [i16; 4] = residual[y * RESIDUAL_STRIDE..][..4]
             .try_into()
             .expect("the slice has this length");
         cast::<[[i16; 4]; 2], Lanes>([row, [0; 4]]) << 4
@@ -404,28 +414,80 @@ fn transform4(
     }
 }
 
-fn forward4(residual: &[i16], stride: usize, out: &mut [i16], tx_type: u8) {
+/// The DCT of two blocks of 4x4 values next to each other, in the first and in the last lanes. The rows and the columns
+/// are swapped.
+#[inline(always)]
+pub fn forward4_pair(residual: &[i16]) -> [Lanes; 4] {
+    let residual = &residual[..3 * RESIDUAL_STRIDE + 8];
+    let mut input: [Lanes; 4] = array::from_fn(|y| load(&residual[y * RESIDUAL_STRIDE..]) << 4);
+    // One more for the first value of each block, unless it is zero.
+    let ones = Lanes::new([1, 0, 0, 0, 1, 0, 0, 0]);
+    input[0] += !input[0].cmp_eq(Lanes::ZERO) & ones;
+    dct4(swap4_pair(dct4(input))).map(quarter)
+}
+
+/// One pass of the DCT of a single block. It takes the rows 0 and 1, then 3 and 2, and gives the values in the order for
+/// the next pass, with the rows and the columns swapped.
+#[inline(always)]
+fn dct4_pass([first, last]: [Lanes; 2]) -> [Lanes; 2] {
+    // The first four lanes with the last ones.
+    let pairs_of = |values: Lanes| {
+        let [a, b]: [u64; 2] = cast(values);
+        Pairs::new(values, cast([b, a])).first()
+    };
+    let (sums, differences) = (pairs_of(first + last), pairs_of(first - last));
+    let dot = |pairs: Lanes, a: i32, b: i32| {
+        let (a, b) = (a as i16, b as i16);
+        pairs.dot(Lanes::new([a, b, a, b, a, b, a, b]))
+    };
+    let out01 = Sums::new(dot(sums, COS[16], COS[16]), dot(differences, COS[8], COS[24]));
+    let out23 = Sums::new(dot(sums, COS[16], -COS[16]), dot(differences, COS[24], -COS[8]));
+    // The rows 0 and 1, then 2 and 3, become columns.
+    let pairs = Pairs::new(round(out01), round(out23));
+    let pairs = Pairs::new(pairs.first(), pairs.last());
+    let [line2, line3]: [u64; 2] = cast(pairs.last());
+    [pairs.first(), cast([line3, line2])]
+}
+
+fn forward4_dct(residual: &[i16], out: &mut [i16]) {
+    let residual = block::<4>(residual);
+    let row = |y: usize| -> [i16; 4] {
+        let row = &residual[y * RESIDUAL_STRIDE..][..4];
+        row.try_into().expect("the slice has this length")
+    };
+    let mut first = cast::<[[i16; 4]; 2], Lanes>([row(0), row(1)]) << 4;
+    let last = cast::<[[i16; 4]; 2], Lanes>([row(3), row(2)]) << 4;
+    first += Lanes::new([i16::from(residual[0] != 0), 0, 0, 0, 0, 0, 0, 0]);
+    let [first, last] = dct4_pass(dct4_pass([first, last])).map(quarter);
+    let [line3, line2]: [u64; 2] = cast(last);
+    store(first, out);
+    store(cast([line2, line3]), &mut out[8..]);
+}
+
+fn forward4(residual: &[i16], out: &mut [i16], tx_type: u8) {
     match tx_type {
-        ADST_DCT => transform4(residual, stride, out, adst4, dct4),
-        DCT_ADST => transform4(residual, stride, out, dct4, adst4),
-        ADST_ADST => transform4(residual, stride, out, adst4, adst4),
-        _ => transform4(residual, stride, out, dct4, dct4),
+        ADST_DCT => transform4(residual, out, adst4, dct4),
+        DCT_ADST => transform4(residual, out, dct4, adst4),
+        ADST_ADST => transform4(residual, out, adst4, adst4),
+        _ => forward4_dct(residual, out),
     }
 }
 
 /// Transforms a block of `4 << tx_size` samples per side.
-pub fn forward_transform(residual: &[i16], stride: usize, out: &mut [i16], tx_size: u8, tx_type: u8) {
+///
+/// The functions for the larger sizes stay apart, because they save many registers, and the smallest blocks are common.
+pub fn forward_transform(residual: &[i16], out: &mut [i16], tx_size: u8, tx_type: u8) {
     match (tx_size, tx_type) {
-        (TX_4X4, _) => forward4(residual, stride, out, tx_type),
-        (TX_8X8, _) => forward8(residual, stride, out, tx_type),
-        (TX_16X16, 0) => forward16_dct(residual, stride, out),
-        (TX_16X16, _) => forward16(residual, stride, out, tx_type),
-        _ => forward32(residual, stride, out),
+        (TX_4X4, _) => forward4(residual, out, tx_type),
+        (TX_8X8, _) => forward8(residual, out, tx_type),
+        (TX_16X16, 0) => forward16_dct(residual, out),
+        (TX_16X16, _) => forward16(residual, out, tx_type),
+        _ => forward32(residual, out),
     }
 }
 
 /// Lossless transform (`vp9_fwht4x4`).
-pub fn walsh_hadamard(residual: &[i16], stride: usize, out: &mut [i16]) {
+pub fn walsh_hadamard(residual: &[i16], out: &mut [i16]) {
     let pass = |[mut a, mut b, mut c, mut d]: [i32; 4]| {
         a += b;
         d -= c;
@@ -436,7 +498,8 @@ pub fn walsh_hadamard(residual: &[i16], stride: usize, out: &mut [i16]) {
         d += b;
         [a, c, d, b]
     };
-    let columns: [[i32; 4]; 4] = array::from_fn(|x| pass(array::from_fn(|y| i32::from(residual[y * stride + x]))));
+    let columns: [[i32; 4]; 4] =
+        array::from_fn(|x| pass(array::from_fn(|y| i32::from(residual[y * RESIDUAL_STRIDE + x]))));
     for (y, row) in out[..16].chunks_exact_mut(4).enumerate() {
         row.copy_from_slice(&pass(array::from_fn(|x| columns[x][y])).map(|v| (v * 4) as i16));
     }
@@ -452,40 +515,42 @@ fn hadamard8(x: [Lanes; 8]) -> [Lanes; 8] {
     [b0 + b4, b2 - b6, b0 - b4, b2 + b6, b3 + b7, b3 - b7, b1 - b5, b1 + b5]
 }
 
-/// Gives the columns of the transform: the coefficients are only added up, so their order does not matter, but for the
-/// first one.
+/// Hadamard transform of 8x8 samples. It costs less than a DCT, and is good enough for an estimate.
+///
+/// The coefficients are only added up, so their order does not matter, but for the first one. 16 bits are enough for the
+/// residuals of 8-bit samples, even for 16x16 of them: 256 of them, halved, make at most 32,640.
 #[inline(always)]
-fn hadamard8x8(residual: &[i16], stride: usize) -> [Lanes; 8] {
+pub fn hadamard8x8(residual: &[i16]) -> [Lanes; 8] {
+    let residual = block::<8>(residual);
     let mut rows = [Lanes::ZERO; 8];
     for (y, row) in rows.iter_mut().enumerate() {
-        *row = load(&residual[y * stride..]);
+        *row = load(&residual[y * RESIDUAL_STRIDE..]);
     }
     hadamard8(Lanes::transpose(hadamard8(rows)))
 }
 
-/// Hadamard transform of 8x8 or 16x16 samples. It costs less than a DCT, and is good enough for an estimate.
-///
-/// 16 bits are enough for the residuals of 8-bit samples: 256 of them, halved, make at most 32,640.
-pub fn hadamard(residual: &[i16], stride: usize, out: &mut [i16], tx_size: u8) {
-    if tx_size == TX_8X8 {
-        let columns = hadamard8x8(residual, stride);
-        for (column, out) in columns.into_iter().zip(out[..64].chunks_exact_mut(8)) {
-            store(column, out);
-        }
-        return;
-    }
-    let quarter = |i: usize| hadamard8x8(&residual[i / 2 * 8 * stride + i % 2 * 8..], stride);
+/// Hadamard transform of 16x16 samples, see [`hadamard8x8`].
+#[inline(always)]
+pub fn hadamard16x16(residual: &[i16]) -> [Lanes; 32] {
+    let quarter = |i: usize| hadamard8x8(&residual[i / 2 * 8 * RESIDUAL_STRIDE + i % 2 * 8..]);
     let (first, second, third, fourth) = (quarter(0), quarter(1), quarter(2), quarter(3));
-    let (top, bottom) = out[..256].split_at_mut(128);
-    let ((out0, out1), (out2, out3)) = (top.split_at_mut(64), bottom.split_at_mut(64));
-    for i in 0..8 {
+    let mut out = [Lanes::ZERO; 32];
+    for (i, out) in out.chunks_exact_mut(4).enumerate() {
         let (a, b) = ((first[i] + second[i]) >> 1, (first[i] - second[i]) >> 1);
         let (c, d) = ((third[i] + fourth[i]) >> 1, (third[i] - fourth[i]) >> 1);
-        store(a + c, &mut out0[8 * i..]);
-        store(b + d, &mut out1[8 * i..]);
-        store(a - c, &mut out2[8 * i..]);
-        store(b - d, &mut out3[8 * i..]);
+        out.copy_from_slice(&[a + c, b + d, a - c, b - d]);
     }
+    out
+}
+
+/// A residual of `n` by `n` values, with [`RESIDUAL_STRIDE`] values from a row to the next one.
+#[cfg(test)]
+pub fn in_rows(residual: &[i16], n: usize) -> Vec<i16> {
+    let mut rows = vec![0; n * RESIDUAL_STRIDE];
+    for (out, row) in rows.chunks_exact_mut(RESIDUAL_STRIDE).zip(residual.chunks_exact(n)) {
+        out[..n].copy_from_slice(row);
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -523,7 +588,7 @@ mod tests {
                     })
                     .collect();
                 let mut coefficients = vec![0; n * n];
-                forward_transform(&residual, n, &mut coefficients, tx_size, tx_type);
+                forward_transform(&in_rows(&residual, n), &mut coefficients, tx_size, tx_type);
                 let mut out = vec![128u8; n * n];
                 inverse_transform(&coefficients, tx_size, tx_type, &mut out);
                 for (i, (&got, &want)) in out.iter().zip(&residual).enumerate() {
@@ -555,7 +620,7 @@ mod tests {
                 let mut coefficients = vec![0; n * n];
                 for tx_type in 0..if tx_size == 3 { 1 } else { 4 } {
                     let mut out = prediction.clone();
-                    forward_transform(&residual, n, &mut coefficients, tx_size, tx_type);
+                    forward_transform(&in_rows(&residual, n), &mut coefficients, tx_size, tx_type);
                     inverse_transform(&coefficients, tx_size, tx_type, &mut out);
                     for (&got, &white) in out.iter().zip(&is_white) {
                         let error = i32::from(got) - if white { 255 } else { 0 };

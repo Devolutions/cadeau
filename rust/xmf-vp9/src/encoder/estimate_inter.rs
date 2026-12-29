@@ -6,6 +6,7 @@ use super::bitstream::InterContext;
 use super::block::{ModeInfo, EIGHTTAP, EIGHTTAP_SMOOTH, SWITCHABLE_FILTERS};
 use super::dsp::{by_width, sad as sad_of, View};
 use super::estimate::{CoefCost, LumaModel, Skip};
+use super::motion::Found;
 use super::partition::samples_log2;
 use super::rd::rd_cost;
 use super::rdo_inter::{mode_threshold, ReferenceState};
@@ -94,15 +95,16 @@ impl TileCoder<'_> {
         let mut search = self.search(LAST_FRAME, nearest);
         search.limit_distance();
         let start = [i32::from(state.start.row) >> 3, i32::from(state.start.col) >> 3];
-        let position = if let Some(vector) = self.superblock.vector {
-            [i32::from(vector.row) >> 3, i32::from(vector.col) >> 3]
+        let found = if let Some(vector) = self.superblock.vector {
+            Found::from([i32::from(vector.row) >> 3, i32::from(vector.col) >> 3])
         } else if frame.has_motion {
             search.search_squares(start, 2)
         } else if frame.features.speed == Speed::Nine {
-            search.search_cross(start)
+            search.search_cross(start).into()
         } else {
             search.search_squares(start, 6)
         };
+        let position = found.position;
         let whole = Mv::new(position[0] * 8, position[1] * 8);
         let mode_rate =
             frame.inter_costs.mode[usize::from(state.candidates.mode_context)][usize::from(NEWMV - NEARESTMV)];
@@ -115,7 +117,7 @@ impl TileCoder<'_> {
         } else {
             frame.features.precision
         };
-        let vector = search.refine(position, precision.rounds());
+        let vector = search.refine(found, precision.rounds());
         Some((vector, frame.motion.rate(vector, nearest)))
     }
 
@@ -134,7 +136,7 @@ impl TileCoder<'_> {
         // The rate is that of the vector before the last improvements.
         let rate = self.frame.motion.rate(vector, nearest);
         let position = [i32::from(vector.row) >> 3, i32::from(vector.col) >> 3];
-        let vector = search.refine(position, self.frame.features.precision.rounds());
+        let vector = search.refine(position.into(), self.frame.features.precision.rounds());
         Some((vector, rate))
     }
 

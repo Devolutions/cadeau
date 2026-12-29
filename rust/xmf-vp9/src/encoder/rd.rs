@@ -5,7 +5,7 @@ use std::collections::TryReserveError;
 use super::cost::{cost_bit, tree_costs, PROB_COST_SHIFT};
 use super::picture::try_filled;
 use super::quantize::dc_quant;
-use super::token::{fill_token_costs, TokenCosts, PROB_SETS, TOKEN_COSTS};
+use super::token::{fill_token_costs, TokenCosts, ALL_COSTS};
 use super::vector::VectorCosts;
 use crate::codec::probs::FrameContext;
 use crate::codec::spec_tables::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS};
@@ -110,7 +110,7 @@ pub struct Costs {
 impl Costs {
     /// Fails if there is not enough memory.
     pub fn new(probs: &FrameContext) -> Result<Self, TryReserveError> {
-        let mut tokens: Box<TokenCosts> = try_filled([[0; TOKEN_COSTS]; 2], PROB_SETS)?
+        let mut tokens: Box<TokenCosts> = try_filled(0, ALL_COSTS)?
             .try_into()
             .unwrap_or_else(|_| unreachable!("the length is right"));
         fill_token_costs(&mut tokens, &probs.coef);
@@ -214,7 +214,7 @@ const RATIO_TABLE: [i32; 104] = [
 fn model_normalized(ratio: i32) -> (i32, i32) {
     let offset = (ratio >> 2) + 8;
     let k = offset.ilog2() as i32 - 3;
-    let index = ((k << 3) + ((offset >> k) & 7)) as usize;
+    let index = (((k << 3) + ((offset >> k) & 7)) as usize).min(RATIO_TABLE.len() - 2);
     let a = ((ratio - RATIO_TABLE[index]) << 10) >> (2 + k);
     let b = 1024 - a;
     let interpolate = |table: &[i32; 104]| (table[index] * b + table[index + 1] * a) >> 10;

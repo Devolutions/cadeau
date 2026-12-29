@@ -225,6 +225,13 @@ impl VectorCosts {
         self.components[0][0] != 0
     }
 
+    /// Prices of a component at `value - distance`, `value` and `value + distance`.
+    #[inline(always)]
+    pub fn around(&self, component: usize, value: i32, distance: i32) -> [i32; 3] {
+        let costs = &self.components[component];
+        [value - distance, value, value + distance].map(|value| costs[(MAX + value) as usize])
+    }
+
     /// Price of a difference, in the units of [`PROB_COST_SHIFT`].
     #[inline]
     pub fn cost(&self, row: i32, column: i32) -> i32 {

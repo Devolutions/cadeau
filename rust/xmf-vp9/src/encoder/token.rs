@@ -101,8 +101,8 @@ static VALUES: [Value; SMALL_VALUES] = small_values();
 
 /// The costs of the extra bits of the values, with their sign.
 struct ExtraCosts {
-    /// Next to what the values depend on, to look for both at the same time.
-    small: [(u16, Value); SMALL_VALUES],
+    /// Next to what the values depend on, to look for both at the same time. The value 0 is in the middle.
+    small: [(u16, Value); 2 * SMALL_VALUES - 1],
     /// For the last category, the costs of the lowest 8 bits and those of the bits above.
     low: [u16; 256],
     high: [u16; 256],
@@ -119,7 +119,8 @@ fn extra_costs() -> &'static ExtraCosts {
         let sign = cost_bit(128, false) as u16;
         let (high, low) = CAT_PROBS[6].split_at(6);
         ExtraCosts {
-            small: std::array::from_fn(|value| {
+            small: std::array::from_fn(|i| {
+                let value = i.abs_diff(SMALL_VALUES - 1);
                 let (category, _, base) = EXTRA_BITS[usize::from(VALUES[value].token)];
                 let extra = bits_cost(CAT_PROBS[usize::from(category)], value - usize::from(base));
                 (if value == 0 { 0 } else { extra + sign }, VALUES[value])
@@ -131,15 +132,17 @@ fn extra_costs() -> &'static ExtraCosts {
     })
 }
 
-/// Costs of the tokens in each set of probabilities, after a token that is not zero and after a zero. No end of block
-/// can follow a zero.
-pub type TokenCosts = [[[i32; TOKEN_COSTS]; 2]; PROB_SETS];
+/// Costs of the tokens in each set of probabilities: [`TOKEN_COSTS`] after a token that is not zero, then as many after a
+/// zero. No end of block can follow a zero.
+pub type TokenCosts = [i32; ALL_COSTS];
 
 /// Length of the costs of the tokens. It is a power of two, so that it takes less time to find them.
-pub const TOKEN_COSTS: usize = 16;
+const TOKEN_COSTS: usize = 16;
+const SET_COSTS: usize = 2 * TOKEN_COSTS;
+pub const ALL_COSTS: usize = PROB_SETS * SET_COSTS;
 
 pub fn fill_token_costs(costs: &mut TokenCosts, probs: &CoefProbs) {
-    for (set, costs) in costs.iter_mut().enumerate() {
+    for (set, costs) in costs.chunks_exact_mut(SET_COSTS).enumerate() {
         if set % 6 >= contexts(set / 6 % 6) {
             continue;
         }
@@ -147,8 +150,8 @@ pub fn fill_token_costs(costs: &mut TokenCosts, probs: &CoefProbs) {
         let all: [i32; TOKENS] = tree_costs(&TOKEN_TREE, &nodes);
         // Without the first node.
         let end_check = cost_bit(nodes[0], true) as i32;
-        costs[0][..TOKENS].copy_from_slice(&all);
-        costs[1][..TOKENS].copy_from_slice(&all.map(|cost| cost - end_check));
+        costs[..TOKENS].copy_from_slice(&all);
+        costs[TOKEN_COSTS..][..TOKENS].copy_from_slice(&all.map(|cost| cost - end_check));
     }
 }
 
@@ -194,41 +197,43 @@ pub fn block_cost(
     limit: i32,
     energies: &mut Energies,
 ) -> i32 {
-    let costs: &[[[i32; TOKEN_COSTS]; 2]; 36] = costs[coding.probs..coding.probs + 36]
-        .try_into()
-        .expect("the slice has this length");
+    // One slice, for a single check of its length for each coefficient.
+    let costs = &costs[coding.probs * SET_COSTS..][..36 * SET_COSTS];
+    let end_cost = |set: usize| costs[set * SET_COSTS + usize::from(END_OF_BLOCK)];
     if end == 0 {
-        return costs[coding.context][0][usize::from(END_OF_BLOCK)];
+        return end_cost(coding.context);
     }
     let extra = extra_costs();
     let order = order(coding.tx_size, coding.tx_type);
     let levels = &levels[..order.len()];
-    let mut set = coding.context;
-    let mut after_zero = 0;
+    let mut start = coding.context * SET_COSTS;
     let mut cost = 0;
-    for (i, position) in order[..end].iter().enumerate() {
-        let index = usize::from(position.index);
-        if i > 0 {
-            set = position.set(energies);
-        }
-        let magnitude = usize::from(levels[index].unsigned_abs());
-        let (extra_cost, value) = match extra.small.get(magnitude) {
-            Some(&(cost, value)) => (i32::from(cost), value),
-            None => {
-                let bits = magnitude - SMALL_VALUES;
-                let cost = i32::from(extra.low[bits & 255]) + i32::from(extra.high[(bits >> 8) & 255]);
-                (cost, Value::LARGE)
+    // It takes less time to compare with the limit now and then.
+    for (i, positions) in order[..end].chunks(16).enumerate() {
+        for (j, position) in positions.iter().enumerate() {
+            if i + j > 0 {
+                start += position.set(energies) * SET_COSTS;
             }
-        };
-        cost += extra_cost + costs[set][after_zero][usize::from(value.token)];
+            let index = usize::from(position.index);
+            let level = levels[index];
+            let (extra_cost, value) = match extra.small.get((i32::from(level) + SMALL_VALUES as i32 - 1) as usize) {
+                Some(&(cost, value)) => (i32::from(cost), value),
+                None => {
+                    let bits = usize::from(level.unsigned_abs()) - SMALL_VALUES;
+                    let cost = i32::from(extra.low[bits & 255]) + i32::from(extra.high[(bits >> 8) & 255]);
+                    (cost, Value::LARGE)
+                }
+            };
+            cost += extra_cost + costs[start + usize::from(value.token)];
+            start = usize::from(value.token == ZERO) * TOKEN_COSTS;
+            energies[index & 1023] = value.energy;
+        }
         if cost > limit {
             return cost;
         }
-        after_zero = usize::from(value.token == ZERO);
-        energies[index & 1023] = value.energy;
     }
     if let Some(position) = order.get(end) {
-        cost += costs[position.set(energies)][0][usize::from(END_OF_BLOCK)];
+        cost += end_cost(position.set(energies));
     }
     cost
 }
@@ -281,7 +286,9 @@ pub fn tokenize(
     let order = order(coding.tx_size, coding.tx_type);
     let mut set = coding.probs + coding.context;
     let mut after_zero = false;
-    for (i, position) in order[..end].iter().enumerate() {
+    let levels = &levels[..order.len()];
+    // The length is known, so there is a single check of the capacity.
+    tokens.extend(order[..end].iter().enumerate().map(|(i, position)| {
         let index = usize::from(position.index);
         if i > 0 {
             set = coding.probs + position.set(energies);
@@ -294,14 +301,14 @@ pub fn tokenize(
         }
         counts.tokens[set][usize::from(token)] += 1;
         let base = EXTRA_BITS[usize::from(token)].2;
-        tokens.push(Token {
+        after_zero = token == ZERO;
+        energies[index & 1023] = energy;
+        Token {
             probs: set as u16,
             extra: ((magnitude - base) << 1) | u16::from(level < 0),
             token,
-        });
-        after_zero = token == ZERO;
-        energies[index & 1023] = energy;
-    }
+        }
+    }));
     if let Some(position) = order.get(end) {
         if end > 0 {
             set = coding.probs + position.set(energies);
@@ -333,6 +340,14 @@ impl TokenProbs {
 
     /// Writes the tokens of a prediction block, up to its separator.
     pub fn write_block(&self, encoder: &mut BoolEncoder, tokens: &mut std::slice::Iter<'_, Token>) {
+        // The compiler only keeps a local variable in registers.
+        let mut local = std::mem::take(encoder);
+        self.write_tokens(&mut local, tokens);
+        *encoder = local;
+    }
+
+    #[inline(always)]
+    fn write_tokens(&self, encoder: &mut BoolEncoder, tokens: &mut std::slice::Iter<'_, Token>) {
         let mut after_zero = false;
         for token in tokens {
             if token.token == SEPARATOR {
@@ -355,7 +370,7 @@ impl TokenProbs {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn write_value(encoder: &mut BoolEncoder, probs: &[u8; 11], token: &Token) {
     encoder.write(token.token != ONE, probs[2]);
     if token.token >= CATEGORY_1 {
@@ -453,7 +468,9 @@ mod tests {
     #[test]
     fn costs_of_extra_bits() {
         let costs = extra_costs();
-        let small = costs.small.map(|(cost, _)| cost);
+        let small: [u16; SMALL_VALUES] = std::array::from_fn(|value| costs.small[SMALL_VALUES - 1 + value].0);
+        let costs_of_both_signs = costs.small.iter().map(|&(cost, _)| cost);
+        assert!(costs_of_both_signs.clone().eq(costs_of_both_signs.rev()));
         assert_eq!(
             small[..12],
             [0, 512, 512, 512, 512, 864, 1229, 1256, 1453, 1696, 1893, 1652]

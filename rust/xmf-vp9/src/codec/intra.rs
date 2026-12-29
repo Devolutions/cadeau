@@ -31,9 +31,20 @@ pub struct EdgeSource<'a, S> {
 }
 
 impl<S: Sample> Edges<S> {
-    /// `max` is the largest sample.
+    /// `size` is the one of a side of the block, and `max` the largest sample.
     #[inline]
     pub fn new(source: &EdgeSource<'_, S>, size: usize, max: i32) -> Self {
+        match size {
+            4 => Self::around::<4>(source, max),
+            8 => Self::around::<8>(source, max),
+            16 => Self::around::<16>(source, max),
+            _ => Self::around::<32>(source, max),
+        }
+    }
+
+    /// The samples around a block of `N` by `N` samples. The lengths of the copies are constants, unless the block goes
+    /// beyond the end of the plane.
+    fn around<const N: usize>(source: &EdgeSource<'_, S>, max: i32) -> Self {
         let EdgeSource {
             samples,
             stride,
@@ -50,21 +61,30 @@ impl<S: Sample> Edges<S> {
             has_left: source.has_left,
         };
         if source.has_left {
-            let available = source.rows.min(size);
-            for (y, sample) in edges.left[..available].iter_mut().enumerate() {
-                *sample = samples[origin + y * stride - 1];
+            let available = source.rows.min(N);
+            for (sample, row) in edges.left[..available]
+                .iter_mut()
+                .zip(samples[origin - 1..].chunks(stride))
+            {
+                *sample = row[0];
             }
             let last = edges.left[available - 1];
-            edges.left[available..size].fill(last);
+            edges.left[available..N].fill(last);
         }
         if source.has_above {
             let row = origin - stride;
             // Only the smallest blocks look further than their own width.
-            let wanted = if source.has_right && size == 4 { 8 } else { size };
+            let wanted = if source.has_right && N == 4 { 8 } else { N };
             let available = source.columns.min(wanted);
-            edges.above[1..=available].copy_from_slice(&samples[row..row + available]);
-            let last = edges.above[available];
-            edges.above[available + 1..=2 * size].fill(last);
+            if available == N {
+                edges.above[1..=N].copy_from_slice(&samples[row..row + N]);
+                let last = edges.above[N];
+                edges.above[N + 1..=2 * N].fill(last);
+            } else {
+                edges.above[1..=available].copy_from_slice(&samples[row..row + available]);
+                let last = edges.above[available];
+                edges.above[available + 1..=2 * N].fill(last);
+            }
             edges.above[0] = if source.has_left {
                 samples[row - 1]
             } else {

@@ -118,33 +118,62 @@ Two passes, lookahead, alternate reference frames, compound prediction, variable
 
 The vector instructions come from `wide`, and on x86 from `safe_arch` for the averages and the sums of absolute differences of bytes. There is no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
 
-These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide at 1000 kbit/s: a real recording, and a made-up desktop. They come from Rust 1.84 with `codegen-units = 1`, and are the lowest and highest of three runs:
+These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide: a real recording and a made-up desktop at 1000 kbit/s, and changes of the whole screen and a made-up video at 4000 kbit/s. They come from Rust 1.84 with `codegen-units = 1`, and are the lowest and highest of three runs. "Before" is the version before the last changes for speed.
 
-| One thread | Median frame before | Median frame | All the frames | 95th percentile |
-| --- | --- | --- | --- | --- |
-| Encoder, speed 4 (default) | 1.11 to 1.15 | 0.94 to 1.01 | 0.95 to 1.01 | 0.93 to 1.08 |
-| Encoder, speed 6 (sane) | 1.04 to 1.19 | 0.92 to 0.98 | 0.94 to 0.98 | 1.00 to 1.07 |
-| Encoder, speed 9 (best performance) | 1.03 to 1.13 | 0.84 to 0.91 | 0.87 to 0.90 | 0.90 to 1.08 |
-| Decoder | 1.02 to 1.13 | 0.90 to 1.04 | 0.93 to 1.02 | 0.91 to 1.20 |
+The first table is for one thread on an efficiency core of a Core Ultra 9 285HX:
 
-The recording has 60 frames there. Over all its 579 frames, with more changes, all the frames take 0.95 times as long as with libvpx for speed 4, 1.04 for speed 6 and 0.98 for speed 9.
+| Content | | Median before | Median | All the frames before | All the frames | 95th percentile |
+| --- | --- | --- | --- | --- | --- | --- |
+| Recording and desktop | Encoder, speed 4 (default) | 0.94 to 1.00 | 0.71 to 0.75 | 0.95 to 1.00 | 0.77 to 0.80 | 0.76 to 0.92 |
+| | Encoder, speed 6 (sane) | 0.91 to 0.96 | 0.85 to 0.91 | 0.92 to 0.97 | 0.84 to 0.87 | 0.82 to 0.89 |
+| | Encoder, speed 9 (best performance) | 0.82 to 0.91 | 0.81 to 0.87 | 0.86 to 0.88 | 0.82 to 0.83 | 0.79 to 0.87 |
+| | Decoder | 0.87 to 1.00 | 0.84 to 1.01 | 0.93 to 1.01 | 0.92 to 0.99 | 0.90 to 1.18 |
+| Changes of the whole screen | Encoder, speed 4 | 1.19 to 1.20 | 0.93 to 0.94 | 1.10 to 1.11 | 0.96 to 0.97 | 0.98 to 0.99 |
+| | Encoder, speed 6 | 1.09 to 1.10 | 0.94 to 0.96 | 1.20 to 1.21 | 0.93 to 0.95 | 0.93 to 0.95 |
+| | Encoder, speed 9 | 1.11 to 1.17 | 0.89 to 0.90 | 1.21 to 1.23 | 0.98 | 1.08 to 1.09 |
+| | Decoder | 1.17 to 1.28 | 1.12 to 1.17 | 1.16 to 1.17 | 1.11 to 1.12 | 1.12 to 1.13 |
+| Made-up video | Encoder, speed 4 | 1.23 to 1.26 | 1.06 to 1.10 | 1.19 to 1.20 | 1.03 | 1.08 to 1.09 |
+| | Encoder, speed 6 | 1.02 to 1.05 | 0.88 to 0.93 | 1.08 to 1.09 | 0.90 to 0.91 | 0.91 to 0.95 |
+| | Encoder, speed 9 | 1.11 to 1.13 | 0.90 to 0.92 | 1.12 to 1.13 | 0.92 to 0.93 | 0.98 to 1.01 |
+| | Decoder | 1.17 to 1.22 | 1.09 to 1.16 | 1.16 to 1.18 | 1.11 to 1.13 | 1.16 to 1.19 |
 
-For a median frame, the encoder takes about 40, 9 and 6 ms, and the decoder 2 to 2.4 ms.
+libvpx gains more from a performance core of the same processor:
 
-The workers of `xmf.dll` run one after the other, so several threads do not make it much faster. Here, the encoder and the decoder share the tile columns between threads:
+| Content | | Median before | Median | All the frames before | All the frames |
+| --- | --- | --- | --- | --- | --- |
+| Recording and desktop | Encoder, speed 4 | 1.01 to 1.07 | 0.76 to 0.81 | 1.00 to 1.06 | 0.82 to 0.86 |
+| | Encoder, speed 6 | 0.99 to 1.08 | 0.94 to 0.99 | 1.01 to 1.04 | 0.91 to 0.96 |
+| | Encoder, speed 9 | 0.89 to 1.00 | 0.88 to 0.97 | 0.93 to 0.96 | 0.89 to 0.92 |
+| | Decoder | 1.01 to 1.16 | 1.01 to 1.17 | 1.00 to 1.12 | 1.00 to 1.10 |
+| Changes of the whole screen | Encoder, speed 4 | 1.19 to 1.24 | 0.99 to 1.04 | 1.13 | 1.00 to 1.01 |
+| | Encoder, speed 6 | 1.08 to 1.09 | 0.96 to 0.98 | 1.15 to 1.16 | 0.92 |
+| | Encoder, speed 9 | 1.13 to 1.15 | 0.91 to 0.92 | 1.20 to 1.21 | 0.97 |
+| | Decoder | 1.23 to 1.28 | 1.21 to 1.25 | 1.16 to 1.18 | 1.14 |
+| Made-up video | Encoder, speed 4 | 1.39 to 1.41 | 1.23 to 1.24 | 1.26 to 1.27 | 1.12 to 1.13 |
+| | Encoder, speed 6 | 1.10 to 1.13 | 0.97 to 0.98 | 1.11 | 0.95 |
+| | Encoder, speed 9 | 1.19 to 1.22 | 0.98 to 0.99 | 1.14 to 1.15 | 0.94 to 0.95 |
+| | Decoder | 1.33 to 1.36 | 1.24 to 1.26 | 1.22 to 1.23 | 1.19 |
+
+The recording has 60 frames there. Over all its 579 frames, with more changes and in one run, all the frames take 0.76, 0.89 and 0.86 times as long as with libvpx for speeds 4, 6 and 9 on an efficiency core, and 0.82, 0.95 and 0.92 times on a performance core.
+
+For a median frame of the recording or the desktop, the encoder takes about 28, 7 and 5 ms on an efficiency core, and the decoder about 2 ms.
+
+The workers of `xmf.dll` run one after the other, so several threads do not make it much faster. Here, the encoder and the decoder share the tile columns between threads (three runs for the recording and the desktop, one for the others):
 
 | Median frame | 2 threads | 4 threads | 8 threads |
 | --- | --- | --- | --- |
-| Encoder | 0.59 to 0.83 | 0.34 to 0.67 | 0.33 to 0.64 |
-| Decoder | 0.80 to 0.98 | 0.62 to 0.74 | 0.58 to 0.77 |
+| Encoder, recording and desktop | 0.43 to 0.80 | 0.30 to 0.72 | 0.29 to 0.69 |
+| Encoder, whole screen and video | 0.56 to 0.69 | 0.33 to 0.46 | 0.37 to 0.53 |
+| Decoder, recording and desktop | 0.82 to 1.02 | 0.58 to 0.70 | 0.53 to 0.79 |
+| Decoder, whole screen and video | 0.86 to 0.88 | 0.57 to 0.62 | 0.52 to 0.54 |
 
-Pictures that change a lot take longer. With one thread, the median frame takes between 1.1 and 1.2 times the time of libvpx for a made-up video, and between 1.1 and 1.3 times for changes of the whole screen.
+What still takes longer than in libvpx, which has AVX2 or SSSE3 versions of it: in the decoder, the interpolation with eight taps, which has no fast equivalent of `pmaddubsw` in SSE2, and a little the loop filter; in the encoder at speed 4, the quantizer and the transform of 32 by 32 values.
 
 With one thread, the decoder filters a row of superblocks once the next one is decoded, while its samples are still in the caches of the processor. With several threads, it decodes the tile columns separately, then puts them together and filters them row by row.
 
 Rust 1.82 compiles some loops over the smallest and largest of the differences of bytes to wrong code in release builds. `difference_range` in `src/encoder/dsp.rs` uses explicit vectors because of this, and a test checks it.
 
-The decoder keeps 8-bit frames as bytes and the others as 16-bit words: `codec/sample.rs` has what differs, and the rest is generic. The encoder uses the same intra prediction, interpolation, loop filter of an edge and inverse transforms.
+The decoder keeps 8-bit frames as bytes and the others as 16-bit words: `codec/sample.rs` has what differs, `codec/interpolate8.rs` is the interpolation of bytes, and the rest is generic. The encoder uses the same intra prediction, interpolation, loop filter of an edge and inverse transforms.
 
 # Tests
 

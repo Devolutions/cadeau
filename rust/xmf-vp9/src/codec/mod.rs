@@ -13,6 +13,7 @@ pub(crate) mod frame;
 mod header;
 mod inter;
 pub(crate) mod interpolate;
+pub(crate) mod interpolate8;
 pub(crate) mod intra;
 pub(crate) mod loopfilter;
 pub(crate) mod post;

@@ -159,6 +159,9 @@ pub fn write_frame(
     let token_probs = TokenProbs::new(&probs.coef);
     let mut written = Written::default();
     for (i, tile) in data.tiles.iter().enumerate() {
+        // Most tiles need less than this. The others take more memory while they are written.
+        let mut buffer = Vec::new();
+        buffer.try_reserve(tile.tokens.len() / 2)?;
         let mut writer = TileWriter {
             header,
             probs,
@@ -168,7 +171,7 @@ pub fn write_frame(
                 above: vec![0; data.columns.div_ceil(8) * 8],
                 left: [0; 8],
             },
-            encoder: BoolEncoder::new(Vec::new()),
+            encoder: BoolEncoder::new(buffer),
             written,
         };
         writer.write_tile();

@@ -100,7 +100,10 @@ impl<S: Sample> TileDecoder<'_, S> {
                                 let out = &mut self.strip.planes[plane][o..];
                                 S::add_residual(&residual, self.bit_depth, out, stride);
                                 let size = 4 << tx_sz;
-                                if eob > 2 * size {
+                                if tx_sz == TX_4X4 {
+                                    // This one does not need a call.
+                                    self.coefs[..16].fill(0);
+                                } else if eob > 2 * size {
                                     self.coefs[..rows * size].fill(0);
                                 } else {
                                     for position in &order(tx_sz, tx_type)[..eob] {

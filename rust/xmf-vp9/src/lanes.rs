@@ -10,6 +10,11 @@ use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
 pub struct Sums([i32x4; 2]);
 
 impl Sums {
+    #[inline(always)]
+    pub fn new(first: i32x4, last: i32x4) -> Self {
+        Sums([first, last])
+    }
+
     /// Adds half of `1 << SHIFT`, and removes this scale. The results must have 16 bits.
     #[inline(always)]
     pub fn round<const SHIFT: i32>(self) -> i16x8 {
@@ -113,6 +118,20 @@ pub fn swap4(x: [i16x8; 4]) -> [i16x8; 4] {
     let pairs = Pairs::new(even, odd);
     let ([y0, y1], [y2, y3]): ([u64; 2], [u64; 2]) = (cast(pairs.first()), cast(pairs.last()));
     [y0, y1, y2, y3].map(|line| cast([line, 0]))
+}
+
+/// Swaps the rows and the columns of two blocks of 4x4 values, in the first and in the last lanes.
+#[inline(always)]
+pub fn swap4_pair(x: [i16x8; 4]) -> [i16x8; 4] {
+    let (even, odd) = (Pairs::new(x[0], x[2]), Pairs::new(x[1], x[3]));
+    let first = Pairs::new(even.first(), odd.first());
+    let second = Pairs::new(even.last(), odd.last());
+    let join = |a: i16x8, b: i16x8| {
+        let ([a0, a1], [b0, b1]): ([u64; 2], [u64; 2]) = (cast(a), cast(b));
+        [cast([a0, b0]), cast([a1, b1])]
+    };
+    let ([y0, y1], [y2, y3]) = (join(first.first(), second.first()), join(first.last(), second.last()));
+    [y0, y1, y2, y3]
 }
 
 /// Averages of two samples, rounded up.

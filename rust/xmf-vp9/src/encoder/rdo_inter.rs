@@ -118,9 +118,27 @@ pub struct ReferenceState {
     new_vector: Option<Mv>,
     /// Whether the other references are so much better that only new vectors are worth a try.
     is_poor: bool,
+    /// The vectors that were tried, with their rates.
+    tried: [Option<(Mv, i32)>; 4],
 }
 
 impl ReferenceState {
+    /// Whether the same vector was already tried with a rate that is not larger. The rest of the cost is the same, so this
+    /// one cannot be better.
+    fn was_tried(&mut self, vector: Mv, rate: i32) -> bool {
+        for tried in &mut self.tried {
+            match *tried {
+                Some((other, other_rate)) if other == vector && other_rate <= rate => return true,
+                Some(_) => {}
+                None => {
+                    *tried = Some((vector, rate));
+                    break;
+                }
+            }
+        }
+        false
+    }
+
     fn vector(&self, mode: u8) -> Mv {
         match mode {
             NEARESTMV => self.candidates.vectors[0],
@@ -226,7 +244,7 @@ impl TileCoder<'_> {
         search.limit_distance();
         let position = search.search_hexagons([i32::from(state.start.row) >> 3, i32::from(state.start.col) >> 3]);
         search.limits = self.search_limits();
-        let vector = search.refine(position, self.frame.features.precision.rounds());
+        let vector = search.refine(position.into(), self.frame.features.precision.rounds());
         self.best_vectors[index] = Some(vector);
         Some((vector, self.frame.motion.rate(vector, center)))
     }
@@ -374,6 +392,9 @@ impl TileCoder<'_> {
         let mode_cost = costs[usize::from(mode - NEARESTMV)];
         rate += if is_cheaper { mode_cost.min(costs[0]) } else { mode_cost };
         if rd_cost(multiplier, rate, 0) > limit && mode != NEARESTMV {
+            return None;
+        }
+        if states[index].was_tried(vector, rate) {
             return None;
         }
         rate += self.pick_filter(limit)?;

@@ -3,6 +3,7 @@
 use std::collections::TryReserveError;
 
 /// Arithmetic coder that appends to its own buffer.
+#[derive(Default)]
 pub struct BoolEncoder {
     /// Start of the current range. The eight lowest bits still change with each symbol. Those above are done, except for a
     /// carry.
@@ -34,7 +35,7 @@ impl BoolEncoder {
     }
 
     /// Writes one symbol whose probability of being false is `prob / 256`.
-    #[inline]
+    #[inline(always)]
     pub fn write(&mut self, bit: bool, prob: u8) {
         let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
         let (start, range) = if bit { (split, self.range - split) } else { (0, split) };
@@ -48,27 +49,12 @@ impl BoolEncoder {
     }
 
     /// Moves the first bits that are done to the buffer.
+    #[inline(always)]
     fn flush(&mut self) {
-        const BYTES: usize = WRITTEN as usize / 8;
         self.done -= WRITTEN;
         let bits = self.low >> (8 + self.done);
-        if bits >> WRITTEN != 0 {
-            self.carry();
-        }
-        match self.out.try_reserve(BYTES) {
-            Ok(()) => self.out.extend_from_slice(&bits.to_be_bytes()[8 - BYTES..]),
-            Err(error) => self.error = Some(error),
-        }
         self.low &= (1 << (8 + self.done)) - 1;
-    }
-
-    fn carry(&mut self) {
-        for byte in self.out.iter_mut().rev() {
-            *byte = byte.wrapping_add(1);
-            if *byte != 0 {
-                break;
-            }
-        }
+        append(&mut self.out, &mut self.error, bits);
     }
 
     #[inline]
@@ -103,6 +89,25 @@ impl BoolEncoder {
             self.out.push(0);
         }
         Ok(self.out)
+    }
+}
+
+/// Adds bits, and a carry above them, to the buffer.
+///
+/// It does not take the encoder, so that one that is a local variable can stay in registers.
+fn append(out: &mut Vec<u8>, error: &mut Option<TryReserveError>, bits: u64) {
+    const BYTES: usize = WRITTEN as usize / 8;
+    if bits >> WRITTEN != 0 {
+        for byte in out.iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                break;
+            }
+        }
+    }
+    match out.try_reserve(BYTES) {
+        Ok(()) => out.extend_from_slice(&bits.to_be_bytes()[8 - BYTES..]),
+        Err(new) => *error = Some(new),
     }
 }
 

@@ -3,7 +3,7 @@
 use super::block::{plane_block_size, SWITCHABLE_FILTERS};
 use super::cost::cost_bit;
 use super::dsp::{square_differences, variance, View};
-use super::forward::{forward_transform, hadamard, walsh_hadamard};
+use super::forward::{forward4_pair, forward_transform, hadamard16x16, hadamard8x8, walsh_hadamard};
 use super::partition::samples_log2;
 use super::rd::{model_from_variance, rd_cost};
 use super::residual::TxBlock;
@@ -13,6 +13,7 @@ use crate::codec::tables::{
     BLOCK_16X16, BLOCK_8X8, DCT_DCT, DC_PRED, H_PRED, INTRA_FRAME, MAX_TXSIZE, NUM_4X4_HIGH, NUM_4X4_WIDE, TX_16X16,
     TX_4X4, TX_8X8, TX_MODE_TO_BIGGEST_TX_SIZE,
 };
+use crate::lanes::load;
 
 /// Which coefficients are likely to be zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,36 +211,52 @@ impl TileCoder<'_> {
         (cost, [variance, squares])
     }
 
-    /// Transforms and quantizes a luma block that is predicted, and gives the sum of its levels and its error.
-    fn estimate_coefs(&mut self, block: &TxBlock) -> (i32, i64) {
-        let start = self.subtract(block);
-        let scratch = &mut self.worker.scratch;
-        let residual = &scratch.residual[0][start..];
-        let coefs = &mut scratch.coefs[..];
-        if block.tx_size > TX_4X4 {
-            hadamard(residual, 64, coefs, block.tx_size);
-        } else if self.frame.is_lossless() {
-            walsh_hadamard(residual, 64, coefs);
-        } else {
-            forward_transform(residual, 64, coefs, TX_4X4, DCT_DCT);
-        }
-        let (sum, error) = self
-            .frame
-            .quantizer
-            .estimate(&coefs[..block.samples() * block.samples()]);
+    /// Transforms and quantizes a luma block whose residual is computed, and gives the sum of its levels and its error.
+    fn estimate_coefs(&self, block: &TxBlock) -> (i32, i64) {
+        let residual = &self.worker.scratch.residual[0][block.start()..];
+        let quantizer = &self.frame.quantizer;
+        let (sum, error) = match block.tx_size {
+            TX_4X4 => {
+                let mut coefs = [0; 16];
+                if self.frame.is_lossless() {
+                    walsh_hadamard(residual, &mut coefs);
+                } else {
+                    forward_transform(residual, &mut coefs, TX_4X4, DCT_DCT);
+                }
+                quantizer.estimate(&[load(&coefs), load(&coefs[8..])])
+            }
+            TX_8X8 => quantizer.estimate(&hadamard8x8(residual)),
+            _ => quantizer.estimate(&hadamard16x16(residual)),
+        };
         (sum, error >> 2)
     }
 
     /// Estimates the cost of the coefficients of the luma, which is predicted. The transform size is at most 16x16.
     /// `squares` is the error of the prediction, if a block without any coefficients is worth less.
     pub fn estimate_luma(&mut self, tx_size: u8, squares: Option<u32>) -> CoefCost {
+        self.subtract_plane(0);
         let mut total = CoefCost::default();
         let (mut levels, mut blocks) = (0, 0);
-        for block in self.tx_blocks(0, tx_size) {
-            let (sum, error) = self.estimate_coefs(&block);
-            levels += sum;
-            blocks += 1;
-            total.distortion += error;
+        if tx_size == TX_4X4 && !self.frame.is_lossless() {
+            // Two blocks take the same time as one. Their number is even, because the smallest blocks have 8x8 samples.
+            let [columns, rows] = self.block.visible(0);
+            let residual = &self.worker.scratch.residual[0];
+            for row in 0..rows {
+                for column in (0..columns).step_by(2) {
+                    let coefs = forward4_pair(&residual[(row * 64 + column) * 4..]);
+                    let (sum, errors) = self.frame.quantizer.estimate_pair(&coefs);
+                    levels += sum;
+                    total.distortion += (errors[0] >> 2) + (errors[1] >> 2);
+                }
+            }
+            blocks = (rows * columns) as i32;
+        } else {
+            for block in self.tx_blocks(0, tx_size) {
+                let (sum, error) = self.estimate_coefs(&block);
+                levels += sum;
+                blocks += 1;
+                total.distortion += error;
+            }
         }
         total.is_empty = levels == 0;
         match squares {
@@ -289,6 +306,7 @@ impl TileCoder<'_> {
             for block in self.tx_blocks(0, tx_size) {
                 self.predict_intra(&block, mode, false);
                 if is_counted {
+                    self.subtract(&block);
                     let (levels, error) = self.estimate_coefs(&block);
                     total.rate += (levels << 11) + (1 << 9);
                     total.distortion += error;

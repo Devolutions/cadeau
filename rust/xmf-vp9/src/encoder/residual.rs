@@ -1,15 +1,55 @@
 //! Codes what is left of a block after its prediction (`vp9_encodemb.c`, `vp9_tokenize.c`).
 
 use super::block::plane_block_size;
-use super::dsp::{energy, subtract, View};
+use super::dsp::{energy, subtract, View, RESIDUAL_STRIDE};
 use super::forward::{forward_transform, walsh_hadamard};
 use super::quantize::Quantized;
 use super::tile::{Choice, TileCoder};
 use super::token::{prob_set, tokenize, Coding, Token, END_OF_BLOCK, SEPARATOR};
 use crate::codec::intra::{EdgeSource, Edges};
-use crate::codec::tables::{B_WIDTH_LOG2, DCT_DCT, NUM_4X4_HIGH, NUM_4X4_WIDE, TX_4X4};
+use crate::codec::tables::{B_WIDTH_LOG2, DCT_DCT, NUM_4X4_HIGH, NUM_4X4_WIDE, TX_16X16, TX_4X4, TX_8X8};
 use crate::codec::transform::Residual;
 use crate::codec::transform8::add_residual;
+
+/// Whether one of the flags of the 4x4 blocks at a side of a transform block is set.
+#[inline(always)]
+pub fn any_flag(flags: &[u8], tx_size: u8) -> bool {
+    // The lengths are constants, for the compiler to use one instruction.
+    match tx_size {
+        TX_4X4 => flags[0] != 0,
+        TX_8X8 => flags[..2] != [0; 2],
+        TX_16X16 => flags[..4] != [0; 4],
+        _ => flags[..8] != [0; 8],
+    }
+}
+
+/// A copy of the flags of the `count` 4x4 blocks at a side of a block.
+#[inline(always)]
+pub fn copy_flags(flags: &[u8], count: u8) -> [u8; 16] {
+    let mut copy = [0; 16];
+    macro_rules! copy_of {
+        ($($len:literal),*) => {
+            match count {
+                $($len => copy[..$len].copy_from_slice(&flags[..$len]),)*
+                _ => copy.copy_from_slice(&flags[..16]),
+            }
+        };
+    }
+    copy_of!(1, 2, 4, 8);
+    copy
+}
+
+/// Sets the flags of the 4x4 blocks at a side of a transform block.
+#[inline(always)]
+pub fn set_flags(flags: &mut [u8], tx_size: u8, value: impl Fn(usize) -> bool) {
+    let value = |i: usize| u8::from(value(i));
+    match tx_size {
+        TX_4X4 => flags[0] = value(0),
+        TX_8X8 => flags[..2].copy_from_slice(&[value(0), value(1)]),
+        TX_16X16 => flags[..4].copy_from_slice(&std::array::from_fn::<_, 4, _>(value)),
+        _ => flags[..8].copy_from_slice(&std::array::from_fn::<_, 8, _>(value)),
+    }
+}
 
 /// A transform block of the current block.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +68,12 @@ impl TxBlock {
     #[inline]
     pub fn samples(&self) -> usize {
         4 << self.tx_size
+    }
+
+    /// Where its residual is in the buffer of the plane.
+    #[inline]
+    pub fn start(&self) -> usize {
+        (self.row * RESIDUAL_STRIDE + self.column) * 4
     }
 
     /// Where its levels are in the buffer of the plane.
@@ -116,25 +162,26 @@ impl TileCoder<'_> {
     #[inline]
     fn entropy_context(&self, block: &TxBlock) -> usize {
         let (above, left) = self.context_start(block.plane);
-        let blocks = 1usize << block.tx_size;
-        let any = |flags: &[u8]| usize::from(flags.iter().any(|&flag| flag != 0));
-        any(&self.entropy.above[block.plane][above + block.column..][..blocks])
-            + any(&self.entropy.left[block.plane][left + block.row..][..blocks])
+        usize::from(any_flag(
+            &self.entropy.above[block.plane][above + block.column..],
+            block.tx_size,
+        )) + usize::from(any_flag(
+            &self.entropy.left[block.plane][left + block.row..],
+            block.tx_size,
+        ))
     }
 
     #[inline]
     fn set_entropy_context(&mut self, block: &TxBlock, has_levels: bool) {
         let (above, left) = self.context_start(block.plane);
         let [columns, rows] = self.block.visible(block.plane);
-        let blocks = 1usize << block.tx_size;
         for (flags, start, visible) in [
             (&mut self.entropy.above[block.plane][above..], block.column, columns),
             (&mut self.entropy.left[block.plane][left..], block.row, rows),
         ] {
-            let flags = &mut flags[start..start + blocks];
-            flags.fill(0);
-            let len = blocks.min(visible - start);
-            flags[..len].fill(u8::from(has_levels));
+            set_flags(&mut flags[start..], block.tx_size, |i| {
+                has_levels && i < visible - start
+            });
         }
     }
 
@@ -191,13 +238,24 @@ impl TileCoder<'_> {
     /// levels are zeros. The coefficients and the levels are then not up to date.
     #[inline]
     pub fn transform_if_needed(&mut self, block: &TxBlock, start: usize, tx_type: u8, is_fast: bool) -> u16 {
+        self.measure_energy(block, start);
         let scratch = &mut self.worker.scratch;
-        scratch.energy = energy(&scratch.residual[block.plane][start..], 64, block.samples());
         if self.frame.quantizer.gives_only_zeros(scratch.energy, block.tx_size) {
             scratch.ends[block.plane][block.index] = 0;
             return 0;
         }
         self.transform(block, start, tx_type, is_fast)
+    }
+
+    /// Computes the energy of the residual of a transform block, which is at `residual[start..]`.
+    #[inline]
+    pub fn measure_energy(&mut self, block: &TxBlock, start: usize) {
+        let scratch = &mut self.worker.scratch;
+        scratch.energy = energy(
+            &scratch.residual[block.plane][start..],
+            RESIDUAL_STRIDE,
+            block.samples(),
+        );
     }
 
     /// Transforms and quantizes a transform block, whose residual is at `residual[start..]`.
@@ -206,9 +264,9 @@ impl TileCoder<'_> {
         let scratch = &mut self.worker.scratch;
         let residual = &scratch.residual[block.plane][start..];
         if self.frame.is_lossless() {
-            walsh_hadamard(residual, 64, &mut scratch.coefs[..]);
+            walsh_hadamard(residual, &mut scratch.coefs[..]);
         } else {
-            forward_transform(residual, 64, &mut scratch.coefs[..], block.tx_size, tx_type);
+            forward_transform(residual, &mut scratch.coefs[..], block.tx_size, tx_type);
         }
         let out = Quantized {
             levels: &mut scratch.levels[block.plane][block.levels()],
@@ -274,7 +332,7 @@ impl TileCoder<'_> {
     pub fn subtract(&mut self, block: &TxBlock) -> usize {
         let (x, y) = self.block.origin(block.plane);
         let (x, y) = (x + 4 * block.column, y + 4 * block.row);
-        let start = (block.row * 64 + block.column) * 4;
+        let start = block.start();
         let size = block.samples();
         subtract(
             &mut self.worker.scratch.residual[block.plane][start..],
@@ -303,13 +361,15 @@ impl TileCoder<'_> {
             return;
         }
         for plane in 0..3 {
+            if plane > 0 || choice.zero_blocks != [u64::MAX; 4] {
+                self.subtract_plane(plane);
+            }
             for block in self.tx_blocks(plane, self.plane_tx_size(plane)) {
                 if plane == 0 && choice.zero_blocks[block.index / 64] >> (block.index % 64) & 1 != 0 {
                     self.worker.scratch.ends[plane][block.index] = 0;
                     continue;
                 }
-                let start = self.subtract(&block);
-                let end = self.transform_if_needed(&block, start, DCT_DCT, true);
+                let end = self.transform_if_needed(&block, block.start(), DCT_DCT, true);
                 if end > 0 {
                     self.reconstruct(&block, DCT_DCT, end);
                     self.mode.skip = false;

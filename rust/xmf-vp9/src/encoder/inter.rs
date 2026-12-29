@@ -7,7 +7,7 @@ use super::picture::{Picture, Plane};
 use super::tile::{Motion, TileCoder};
 use super::vector::allows_high_precision;
 use crate::codec::frame::Mv;
-use crate::codec::interpolate::interpolate;
+use crate::codec::interpolate8::interpolate;
 use crate::codec::spec_tables::{MODE_2_COUNTER, MV_REF_BLOCKS};
 use crate::codec::tables::{
     BORDERINPIXELS, COUNTER_TO_CONTEXT, INTERP_EXTEND, MV_BORDER, NUM_4X4_HIGH, NUM_4X4_WIDE, NUM_8X8_HIGH,
@@ -287,5 +287,5 @@ fn predict(reference: &Plane, area: &Area, position: [i32; 2], filter: u8, out: 
     let y = area.y as isize + (row >> 4) as isize;
     let from = |left, up| View::around(reference, x - left as isize, y - up as isize);
     let fractions = position.map(|component| component & 15);
-    interpolate(from, fractions, filter, [area.width, area.height], 255, out, stride);
+    interpolate(from, fractions, filter, [area.width, area.height], out, stride);
 }

@@ -91,10 +91,13 @@ struct Steps {
 }
 
 impl Steps {
-    fn new(first: &Step, others: &Step) -> Self {
+    /// The first coefficient of a transform block is at the positions `firsts`.
+    fn new(first: &Step, others: &Step, firsts: &[usize]) -> Self {
         let lanes = |value: fn(&Step) -> i32| {
             let mut lanes = [value(others) as i16; 8];
-            lanes[0] = value(first) as i16;
+            for &position in firsts {
+                lanes[position] = value(first) as i16;
+            }
             i16x8::new(lanes)
         };
         Steps {
@@ -171,6 +174,8 @@ pub struct Quantizer {
     ac: Step,
     /// Steps of the first eight coefficients.
     first: Steps,
+    /// Steps of the first four coefficients of two blocks.
+    firsts: Steps,
     others: Steps,
     /// For each transform size, the residuals with less energy than this have no levels but zeros.
     empty_below: [u32; 4],
@@ -203,8 +208,9 @@ impl Quantizer {
             empty_below,
             dc,
             ac,
-            first: Steps::new(&dc, &ac),
-            others: Steps::new(&ac, &ac),
+            first: Steps::new(&dc, &ac, &[0]),
+            firsts: Steps::new(&dc, &ac, &[0, 4]),
+            others: Steps::new(&ac, &ac, &[]),
         }
     }
 
@@ -263,12 +269,27 @@ impl Quantizer {
     }
 
     /// Sum of the levels of [`quantize_fast`](Self::quantize_fast), and error of the coefficients, for transforms of up to
-    /// 16x16 samples.
-    pub fn estimate(&self, coefficients: &[i16]) -> (i32, i64) {
-        let mut steps = &self.first;
-        let (mut sum, mut error) = (i32x4::ZERO, u64x2::ZERO);
-        for coefficients in coefficients.chunks_exact(8) {
-            let (magnitudes, signs) = split(load(coefficients));
+    /// 16x16 samples. Only the first coefficient needs to be at its place.
+    #[inline(always)]
+    pub fn estimate(&self, coefficients: &[i16x8]) -> (i32, i64) {
+        let (sum, errors) = self.estimate_with(&self.first, coefficients);
+        (sum, sum_of(errors))
+    }
+
+    /// Like [`estimate`](Self::estimate), for two blocks of 4x4 samples. The first one is in the first half of each vector.
+    /// Gives the error of each block.
+    #[inline(always)]
+    pub fn estimate_pair(&self, coefficients: &[i16x8; 4]) -> (i32, [i64; 2]) {
+        let (sum, errors) = self.estimate_with(&self.firsts, coefficients);
+        (sum, cast(errors))
+    }
+
+    #[inline(always)]
+    fn estimate_with(&self, first: &Steps, coefficients: &[i16x8]) -> (i32, u64x2) {
+        let mut steps = first;
+        let (mut sum, mut errors) = (i32x4::ZERO, u64x2::ZERO);
+        for &coefficients in coefficients {
+            let (magnitudes, signs) = split(coefficients);
             let levels = steps.quantize_fast(magnitudes);
             sum += levels.dot(i16x8::ONE);
             // The dequantized values have 16 bits with their sign.
@@ -276,10 +297,10 @@ impl Quantizer {
             let products: u16x8 = cast(levels * steps.size);
             // The smallest of the two.
             let dequantized = products - products.saturating_sub(largest);
-            error += squares(magnitudes - cast::<u16x8, i16x8>(dequantized));
+            errors += squares(magnitudes - cast::<u16x8, i16x8>(dequantized));
             steps = &self.others;
         }
-        (sum.reduce_add(), sum_of(error))
+        (sum.reduce_add(), errors)
     }
 
     /// `zero_bin` gives magnitudes under which the levels are zeros. The dequantized coefficients of large transforms are
@@ -345,7 +366,7 @@ fn scan_positions(tx_size: u8, tx_type: u8) -> &'static [i16] {
 #[cfg(test)]
 mod tests {
     use super::super::dsp::{block_error, energy};
-    use super::super::forward::forward_transform;
+    use super::super::forward::{forward_transform, in_rows};
     use super::*;
 
     /// The definition of libvpx, for one coefficient.
@@ -408,7 +429,8 @@ mod tests {
                 quantizer.quantize_fast(&coefficients, out, 2);
                 let sum = levels.iter().map(|&level| i32::from(level).abs()).sum();
                 let (error, _) = block_error(&coefficients, &dequantized);
-                assert_eq!(quantizer.estimate(&coefficients), (sum, error));
+                let lanes: Vec<i16x8> = coefficients.chunks_exact(8).map(load).collect();
+                assert_eq!(quantizer.estimate(&lanes), (sum, error));
             }
         }
     }
@@ -419,7 +441,12 @@ mod tests {
         let (mut coefficients, mut levels, mut dequantized) = ([0; 1024], [0; 1024], [0; 1024]);
         let mut any_level = |quantizer: &Quantizer, residual: &[i16], tx_size: u8, tx_type: u8| {
             let len = residual.len();
-            forward_transform(residual, 4 << tx_size, &mut coefficients[..len], tx_size, tx_type);
+            forward_transform(
+                &in_rows(residual, 4 << tx_size),
+                &mut coefficients[..len],
+                tx_size,
+                tx_type,
+            );
             [false, true].into_iter().any(|is_fast| {
                 let out = Quantized {
                     levels: &mut levels,

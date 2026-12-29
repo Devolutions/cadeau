@@ -4,7 +4,7 @@ use bytemuck::cast;
 use wide::{i16x8, i32x4, u64x2, u8x16};
 
 use super::picture::Plane;
-use crate::lanes::{absolute_differences, average_down, average_up, load, load_narrow, load_samples};
+use crate::lanes::{absolute_differences, average_down, average_up, load, load_narrow, load_samples, store};
 pub(super) use crate::view::by_width;
 use crate::view::start_of;
 pub use crate::view::View;
@@ -50,7 +50,11 @@ pub fn differences(a: View<'_>, b: View<'_>, width: usize, height: usize) -> (u3
 
 fn differences_of<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> (u32, i32) {
     let mut differences = Differences::new();
-    for_each_row!(W, height, (a, b) => differences.add_row(line_of(a), line_of(b), W));
+    for y in (0..height).step_by(ROWS_OF_SUMS) {
+        let (a, b) = (a.at(0, y), b.at(0, y));
+        for_each_row!(W, ROWS_OF_SUMS.min(height - y), (a, b) => differences.add_row(line_of(a), line_of(b), W));
+        differences.widen_sums();
+    }
     differences.total()
 }
 
@@ -103,9 +107,14 @@ fn line_of<const W: usize>(samples: &[u8; W]) -> Line {
     line
 }
 
+/// Number of rows of 64 differences whose sums have 16 bits.
+const ROWS_OF_SUMS: usize = 16;
+
 /// Adds up the differences of the rows of a block.
 struct Differences {
     squares: i32x4,
+    /// Sums that are not in `sum` yet.
+    sums: i16x8,
     sum: i32x4,
 }
 
@@ -114,17 +123,17 @@ impl Differences {
     fn new() -> Self {
         Differences {
             squares: i32x4::ZERO,
+            sums: i16x8::ZERO,
             sum: i32x4::ZERO,
         }
     }
 
+    /// Adds a row. [`widen_sums`](Self::widen_sums) is needed after [`ROWS_OF_SUMS`].
     #[inline(always)]
     fn add_row(&mut self, a: Line, b: Line, width: usize) {
-        // 16 bits are enough for the sums of a row.
-        let mut row_sum = i16x8::ZERO;
         let mut add = |difference: i16x8| {
             self.squares += difference.dot(difference);
-            row_sum += difference;
+            self.sums += difference;
         };
         for i in 0..vectors(width) {
             add(i16x8::from_u8x16_low(a[i]) - i16x8::from_u8x16_low(b[i]));
@@ -132,7 +141,12 @@ impl Differences {
                 add(i16x8::from_u8x16_high(a[i]) - i16x8::from_u8x16_high(b[i]));
             }
         }
-        self.sum += row_sum.dot(i16x8::ONE);
+    }
+
+    #[inline(always)]
+    fn widen_sums(&mut self) {
+        self.sum += self.sums.dot(i16x8::ONE);
+        self.sums = i16x8::ZERO;
     }
 
     /// Sum of the squared differences, and sum of the differences.
@@ -165,14 +179,15 @@ fn spread_of<const W: usize>(samples: View<'_>, height: usize) -> (u32, i32) {
     let mut sums = Differences::new();
     for row in samples.rows::<W>(height) {
         sums.add_row(line_of(row), [u8x16::ZERO; 4], W);
+        sums.widen_sums();
     }
     sums.total()
 }
 
-/// Values in a row of a residual.
-const RESIDUAL_STRIDE: usize = 64;
+/// From a row of a residual to the next one.
+pub const RESIDUAL_STRIDE: usize = 64;
 
-/// Stores `source - prediction`. There are 64 values in a row of the output.
+/// Stores `source - prediction`. The output has rows of [`RESIDUAL_STRIDE`] values.
 pub fn subtract(out: &mut [i16], source: View<'_>, prediction: View<'_>, width: usize, height: usize) {
     by_width!(width, subtract_of(out, source, prediction, height));
 }
@@ -181,14 +196,16 @@ fn subtract_of<const W: usize>(out: &mut [i16], source: View<'_>, prediction: Vi
     let mut rows = out.chunks_mut(RESIDUAL_STRIDE);
     for_each_row!(W, height, (source, prediction) => {
         let out = &mut rows.next().expect("the residual has as many rows")[..W];
-        if W < 8 {
-            let difference = load_samples::<4>(source) - load_samples::<4>(prediction);
+        if W <= 8 {
+            let difference = load_samples::<W>(source) - load_samples::<W>(prediction);
             out.copy_from_slice(&difference.as_array_ref()[..W]);
         } else {
-            let samples = source.chunks_exact(8).zip(prediction.chunks_exact(8));
-            for (out, (source, prediction)) in out.chunks_exact_mut(8).zip(samples) {
-                let difference = load_samples::<8>(source) - load_samples::<8>(prediction);
-                out.copy_from_slice(difference.as_array_ref());
+            let (source, prediction) = (line_of(source), line_of(prediction));
+            for (i, out) in out.chunks_exact_mut(16).enumerate() {
+                let low = i16x8::from_u8x16_low(source[i]) - i16x8::from_u8x16_low(prediction[i]);
+                let high = i16x8::from_u8x16_high(source[i]) - i16x8::from_u8x16_high(prediction[i]);
+                store(low, out);
+                store(high, &mut out[8..]);
             }
         }
     });
@@ -282,32 +299,80 @@ pub fn sad_below<const W: usize>(a: View<'_>, b: View<'_>, height: usize, limit:
     Some(sum)
 }
 
-/// Sums of the absolute differences with four blocks of the same plane.
+/// A block to compare with many parts of a reference.
+///
+/// The rows of a narrow block are next to each other, so there is less to read and to check for each comparison.
+pub struct Packed<'a> {
+    source: View<'a>,
+    /// One row of 16 samples, or two rows of 8, in each vector.
+    vectors: [u8x16; 32],
+}
+
+impl<'a> Packed<'a> {
+    pub fn new<const W: usize>(source: View<'a>, height: usize) -> Self {
+        let mut vectors = [u8x16::ZERO; 32];
+        if W == 16 {
+            for (vector, row) in vectors.iter_mut().zip(source.rows::<W>(height)) {
+                *vector = vector_of(row);
+            }
+        } else if W == 8 {
+            for (y, vector) in vectors[..height / 2].iter_mut().enumerate() {
+                *vector = two_rows(source.samples, source.stride, 2 * y);
+            }
+        }
+        Packed { source, vectors }
+    }
+}
+
+/// The first eight samples of a row and of the next one.
+#[inline(always)]
+fn two_rows(samples: &[u8], stride: usize, y: usize) -> u8x16 {
+    let row = |y: usize| *start_of::<8, _>(&samples[y * stride..]);
+    cast([row(y), row(y + 1)])
+}
+
+/// Sums of the absolute differences with four blocks of a plane, which start at `starts`.
 ///
 /// This is faster than one block after the other: the blocks have the same length, so one check for each row is enough
 /// for all of them, and the processor reads them at the same time.
 #[inline(always)]
-pub fn four_sads<const W: usize>(source: View<'_>, blocks: [View<'_>; 4], height: usize) -> [u32; 4] {
-    let (source, source_stride) = (source.samples, source.stride);
-    let [a, b, c, d] = blocks;
-    let stride = a.stride;
+pub fn four_sads<const W: usize>(source: &Packed<'_>, plane: &Plane, starts: [usize; 4], height: usize) -> i32x4 {
+    let stride = plane.stride;
     let len = (height - 1) * stride + W;
-    let (a, b, c, d) = (
-        &a.samples[..len],
-        &b.samples[..len],
-        &c.samples[..len],
-        &d.samples[..len],
-    );
+    let [a, b, c, d] = starts;
+    let block = |start: usize| &plane.data[start..][..len];
+    let (a, b, c, d) = (block(a), block(b), block(c), block(d));
     let (mut sum_a, mut sum_b, mut sum_c, mut sum_d) = (u64x2::ZERO, u64x2::ZERO, u64x2::ZERO, u64x2::ZERO);
-    for y in 0..height {
-        let row = start_of::<W, _>(&source[y * source_stride..]);
-        let start = y * stride;
-        sum_a += row_sad(row, start_of(&a[start..]));
-        sum_b += row_sad(row, start_of(&b[start..]));
-        sum_c += row_sad(row, start_of(&c[start..]));
-        sum_d += row_sad(row, start_of(&d[start..]));
+    if W == 16 {
+        for (y, &row) in source.vectors[..height].iter().enumerate() {
+            let start = y * stride;
+            let sad = |block: &[u8]| absolute_differences(row, vector_of::<16>(start_of(&block[start..])));
+            sum_a += sad(a);
+            sum_b += sad(b);
+            sum_c += sad(c);
+            sum_d += sad(d);
+        }
+    } else if W == 8 {
+        for (y, &rows) in source.vectors[..height / 2].iter().enumerate() {
+            let sad = |block: &[u8]| absolute_differences(rows, two_rows(block, stride, 2 * y));
+            sum_a += sad(a);
+            sum_b += sad(b);
+            sum_c += sad(c);
+            sum_d += sad(d);
+        }
+    } else {
+        for y in 0..height {
+            let row = start_of::<W, _>(&source.source.samples[y * source.source.stride..]);
+            let start = y * stride;
+            sum_a += row_sad(row, start_of(&a[start..]));
+            sum_b += row_sad(row, start_of(&b[start..]));
+            sum_c += row_sad(row, start_of(&c[start..]));
+            sum_d += row_sad(row, start_of(&d[start..]));
+        }
     }
-    [sum_a, sum_b, sum_c, sum_d].map(|sums| sum_of(sums) as u32)
+    // Each sum fits in the first half of its lane.
+    let (ab, cd): ([u64; 2], [u64; 2]) = (cast(sum_a | sum_b << 32), cast(sum_c | sum_d << 32));
+    cast::<[u64; 2], i32x4>([ab[0], cd[0]]) + cast::<[u64; 2], i32x4>([ab[1], cd[1]])
 }
 
 /// Variance and sum of the squared errors of a source against samples between those of a reference. `offset` is the
@@ -319,7 +384,19 @@ pub fn interpolated_variance(
     width: usize,
     height: usize,
 ) -> (u32, u32) {
-    let (squares, sum) = by_width!(width, interpolated_differences(source, reference, offset, height));
+    /// Calls the function for blocks of up to this height. The buffer of the smaller ones takes less time to clear.
+    macro_rules! up_to {
+        ($height:literal) => {
+            match width {
+                4 => interpolated_differences::<4, { $height + 1 }>(source, reference, offset, height),
+                8 => interpolated_differences::<8, { $height + 1 }>(source, reference, offset, height),
+                16 => interpolated_differences::<16, { $height + 1 }>(source, reference, offset, height),
+                32 => interpolated_differences::<32, { $height + 1 }>(source, reference, offset, height),
+                _ => interpolated_differences::<64, { $height + 1 }>(source, reference, offset, height),
+            }
+        };
+    }
+    let (squares, sum) = if height <= 16 { up_to!(16) } else { up_to!(64) };
     (remove_mean(squares, sum, width * height), squares)
 }
 
@@ -340,14 +417,14 @@ macro_rules! by_eighths {
     };
 }
 
-fn interpolated_differences<const W: usize>(
+fn interpolated_differences<const W: usize, const ROWS: usize>(
     source: View<'_>,
     reference: View<'_>,
     [horizontal, vertical]: [usize; 2],
     height: usize,
 ) -> (u32, i32) {
     let mut differences = Differences::new();
-    let mut rows = [u8x16::ZERO; 65];
+    let mut rows = [u8x16::ZERO; ROWS];
     let rows = &mut rows[..height + usize::from(vertical != 0)];
     // One column of vectors after the other, because the processor has enough registers for one.
     for x in (0..W).step_by(16) {

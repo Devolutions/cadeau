@@ -4,7 +4,7 @@ use super::block::plane_block_size;
 use super::cost::cost_bit;
 use super::dsp::{block_error, differences, subtract, View};
 use super::rd::{largest_rate, rd_cost, RdCost, NO_RATE};
-use super::residual::TxBlock;
+use super::residual::{any_flag, copy_flags, set_flags, TxBlock};
 use super::speed::BLOCK_32X32;
 use super::tile::{Choice, TileCoder};
 use super::token::{block_cost, prob_set, Coding};
@@ -91,12 +91,9 @@ impl TileCoder<'_> {
         }
         let multiplier = self.frame.multiplier;
         let (start_above, start_left) = self.context_start(plane);
-        let (mut above, mut left) = ([0u8; 16], [0u8; 16]);
-        let len = if plane == 0 { 16 } else { 8 };
-        let available = (self.entropy.above[plane].len() - start_above).min(len);
-        above[..available].copy_from_slice(&self.entropy.above[plane][start_above..][..available]);
-        left[..len - start_left].copy_from_slice(&self.entropy.left[plane][start_left..len]);
-        let blocks = 1usize << tx_size;
+        let size = usize::from(plane_block_size(self.block.size, plane));
+        let mut above = copy_flags(&self.entropy.above[plane][start_above..], NUM_4X4_WIDE[size]);
+        let mut left = copy_flags(&self.entropy.left[plane][start_left..], NUM_4X4_HIGH[size]);
         let is_inter = self.mode.is_inter();
         let from_source = !is_inter && !self.frame.is_key && self.frame.skips_encoding;
         let probs = prob_set(tx_size, plane, is_inter);
@@ -107,13 +104,24 @@ impl TileCoder<'_> {
             is_empty: true,
         };
         let mut total_cost = 0i64;
+        // To look for blocks without levels only saves time where there are some.
+        let mut may_be_empty = true;
         for block in self.tx_blocks(plane, tx_size) {
             let end = if is_inter {
                 let start = (block.row * 64 + block.column) * 4;
-                self.transform_if_needed(&block, start, DCT_DCT, false)
+                if may_be_empty || self.frame.features.is_estimating {
+                    self.transform_if_needed(&block, start, DCT_DCT, false)
+                } else {
+                    let end = self.transform(&block, start, DCT_DCT, false);
+                    if end == 0 {
+                        self.measure_energy(&block, start);
+                    }
+                    end
+                }
             } else {
                 self.code_intra(&block, from_source)
             };
+            may_be_empty = end == 0;
             let (mut distortion, mut energy) = if self.frame.features.is_estimating {
                 // The faster presets never ask for the error of the coefficients.
                 let energy = i64::from(self.worker.scratch.energy);
@@ -141,12 +149,12 @@ impl TileCoder<'_> {
             } else {
                 i32::MAX
             };
-            let any = |flags: &[u8]| usize::from(flags.iter().any(|&flag| flag != 0));
+            let (above, left) = (&mut above[block.column..], &mut left[block.row..]);
             let coding = Coding {
                 tx_size,
                 tx_type: self.tx_type(&block),
                 probs,
-                context: any(&above[block.column..][..blocks]) + any(&left[block.row..][..blocks]),
+                context: usize::from(any_flag(above, tx_size)) + usize::from(any_flag(left, tx_size)),
             };
             let scratch = &mut self.worker.scratch;
             let levels = &scratch.levels[plane][block.levels()];
@@ -159,8 +167,8 @@ impl TileCoder<'_> {
                 largest_rate,
                 &mut scratch.energies,
             );
-            above[block.column..][..blocks].fill(u8::from(end > 0));
-            left[block.row..][..blocks].fill(u8::from(end > 0));
+            set_flags(above, tx_size, |_| end > 0);
+            set_flags(left, tx_size, |_| end > 0);
             let coded = rd_cost(multiplier, rate, distortion);
             if plane == 0 {
                 let bits = &mut self.zero_blocks[usize::from(tx_size)][block.index / 64];
@@ -185,7 +193,7 @@ impl TileCoder<'_> {
     }
 
     /// Computes the residual of a whole plane.
-    fn subtract_plane(&mut self, plane: usize) {
+    pub fn subtract_plane(&mut self, plane: usize) {
         let size = usize::from(plane_block_size(self.block.size, plane));
         let (x, y) = self.block.origin(plane);
         subtract(
