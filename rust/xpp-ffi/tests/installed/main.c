@@ -7,6 +7,7 @@
 #include <xpp/platform.h>
 #include <xpp/primitive.h>
 #include <xpp/simd.h>
+#include <xpp/threads.h>
 #include <xpp/xpp.h>
 
 static int failures = 0;
@@ -148,12 +149,26 @@ static void test_primitives(void)
 	CHECK(Xpp_SimdAuto() == Xpp_SimdGet());
 }
 
+static void test_threads(void)
+{
+	CHECK(Xpp_ThreadsSet(3) == 3);
+	CHECK(Xpp_ThreadsGet() == 3);
+	CHECK(Xpp_ThreadsSet(XPP_THREADS_AUTO) >= 1);
+
+	CHECK(Xpp_ThreadPoolGet());
+	Xpp_ThreadPoolSet(false);
+	CHECK(!Xpp_ThreadPoolGet());
+	Xpp_ThreadPoolSet(true);
+	CHECK(Xpp_ThreadPoolGet());
+}
+
 int main(void)
 {
 	test_copy_and_compare();
 	test_colors();
 	test_alpha_and_math();
 	test_primitives();
+	test_threads();
 	printf("%d failures\n", failures);
 	return failures ? 1 : 0;
 }

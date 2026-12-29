@@ -12,6 +12,7 @@ results differ from C. This file is about the C interface.
 | `XppA710.c`, `XppAlpha.c`, `XppYCoCgR.c` | `color.rs` |
 | `XppYCbCr.c` | The crate `xpp-ffi-ycbcr`, see "With `xmf`" |
 | The versions in `simd` and `halide`, `XppGeneric.h` | none, there is a single version of each function |
+| The thread pool of Halide | `pool.rs` and `threads.rs` |
 
 ## How images are read
 
@@ -36,25 +37,51 @@ Where the rows of an output overlap, or an input and an output do:
 `Xpp_Copy`, `Xpp_Compare32` and the four YCoCg conversions work in another way for large images, in `src/large.rs` and
 `src/uncached.rs`:
 
-- **From 2 million pixels, up to 4 threads share the rows**, and never more than the available cores. The caller is one of them. The
-  others start and end during the call: there is no pool. If one cannot start, the rest do its work. For smaller images, no
-  thread ever starts.
+- **From 250,000 pixels, several threads share the rows**, see "Threads". For smaller images, no thread ever starts.
 - **From 8 million pixels, x86 processors write without going through the caches**, with non-temporal instructions. BGRA to YCoCg
   4:2:0 does not, because it gains nothing. Each row is made in a small buffer, then copied, and each thread ends with a fence.
-- **YCoCg to BGRA from 2 million pixels, and `Xpp_Copy` from 8 million, load their input in advance** on x86, with prefetch
-  instructions, for 256 pixels at a time. YCoCg 4:2:0 to BGRA gains nothing up to 3840x2160. It was not tried for the conversions from BGRA, which are already faster than C.
+- **YCoCg to BGRA and `Xpp_Compare32` from 250,000 pixels, and `Xpp_Copy` from 8 million, load their input in advance** on x86, with
+  prefetch instructions, for 256 bytes or pixels at a time. YCoCg 4:2:0 to BGRA gains nothing up to 3840x2160. It was not tried for the conversions from BGRA, which are already faster than C.
 
 The first two need outputs whose rows overlap nothing, neither each other nor an input. Otherwise one thread does all the rows in
 order, with ordinary writes. The check looks at the memory from the first to the last byte of each image, so planes that alternate
 in the same rows also use one thread.
 
-`Xpp_Compare32` writes nothing, so it only uses the threads. It first compares the top and the bottom of the images, 1/32 of the
+`Xpp_Compare32` writes nothing. It first compares the top and the bottom of the images, 1/32 of the
 rows each, on the thread of the caller. When everything changed, this gives the result, in less time than it takes to start a
 thread. The threads then share the rest, and the result is the smallest rectangle that contains those of all parts. The parts
 start at a multiple of 16 rows, so that they have the same tiles as the whole image.
 
-The result is the same in all cases. The limits are constants, and there is no setting. `DllMain` must not call these functions
-with large images: it would wait for threads that cannot start before it returns.
+The result is the same in all cases.
+
+## Threads
+
+The C library used the thread pool of Halide for `Xpp_Copy` and the YCoCg conversions: one thread per core, from the first call for
+an image of any size, until the end of the process. Here, `src/pool.rs` has a pool too, for these functions and `Xpp_Compare32`:
+
+- A call uses one thread for each 100,000 pixels, up to 8 or the number of cores. The caller is one of them.
+- The others start when a call first needs them. Then they stay alive, and sleep between the calls. All callers share them.
+- A call never waits for a thread that has not taken a part of its work. If the others are busy, or cannot start, the caller does
+  everything. So it also works in `DllMain`, where no thread can start.
+
+There are two settings, for the whole process, in `xpp/threads.h`:
+
+| | Function | Environment, read at the first use |
+|---|---|---|
+| Only the thread of the caller | `Xpp_ThreadsSet(1)` | `XPP_THREADS=1` |
+| Up to `n` threads, at most 256 | `Xpp_ThreadsSet(n)` | `XPP_THREADS=n` |
+| No pool | `Xpp_ThreadPoolSet(false)` | `XPP_THREAD_POOL=0` |
+
+Without the pool, each call from 2 million pixels starts its threads and ends them, up to 4 if `XPP_THREADS` is not set. Smaller
+images only use the caller, because starting threads takes too long. `HL_NUM_THREADS`, the variable of Halide, has no effect.
+
+`Xpp_ThreadPoolSet(false)` also ends the threads of the pool. This matters for a DLL that contains `xpp.lib`:
+
+- On Windows, the threads keep the DLL in memory, so unloading it has no effect until they end. In C, it never returned.
+- On other systems, they must end before `dlclose`.
+- `DllMain` must not call it: it waits for threads that cannot end before `DllMain` returns.
+
+After `fork`, the new process does not have the threads, so its calls only use the caller. It must not call `Xpp_ThreadPoolSet(false)`.
 
 ## Invalid arguments
 
@@ -89,7 +116,7 @@ trusted: the library cannot know how long the memory is. A panic, which would be
 - The object files of C asked the linker to export the functions, so a program or a DLL that contained `xpp.lib` exported the
   functions that it used. List them in a `.def` file if that is needed.
 - `xpp.lib` also contained functions that are in no header: `*_generic`, `*_simd`, `*_halide`, `init_simd`, `get_simd`,
-  `auto_simd`, `set_simd` and the Halide runtime. They are gone.
+  `auto_simd`, `set_simd` and the Halide runtime. They are gone. `xpp/threads.h` replaces `halide_set_num_threads`.
 
 ## Linking
 
@@ -136,15 +163,15 @@ Best times:
 
 | Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Copy | 0.14 | 0.06 | 0.03 | 0.01 | 0.14 | 0.21 | 0.71 | 0.66 | 0.71 | 0.73 | 1.14 | 0.89 |
+| Copy | 0.14 | 0.13 | 0.01 | 0.01 | 0.07 | 0.07 | 0.11 | 0.18 | 0.20 | 0.23 | 0.71 | 0.68 |
 | Move up | 1.13 | 1.18 | 1.22 | 1.00 | 0.98 | 0.91 | 0.79 | 0.78 | 0.77 | 0.88 | 0.98 | 1.04 |
 | Move down | 1.12 | 1.27 | 1.23 | 1.01 | 0.98 | 0.91 | 0.78 | 0.78 | 0.81 | 0.86 | 1.08 | 1.19 |
 | Move right |  | 0.53 | 1.06 | 0.86 | 0.91 | 1.00 | 1.00 | 0.95 | 1.02 | 1.01 | 0.96 | 1.07 |
-| Compare32 equal | 1.33 | 0.88 | 0.76 | 0.86 | 0.69 | 0.65 | 1.01 | 0.71 | 0.70 | 0.59 | 0.59 | 0.57 |
-| Compare32 first pixel | 0.73 | 0.92 | 0.92 | 0.90 | 0.86 | 0.81 | 1.00 | 0.73 | 0.69 | 0.63 | 0.59 | 0.56 |
-| Compare32 middle pixel | 0.73 | 0.94 | 1.00 | 1.07 | 0.78 | 0.73 | 0.94 | 0.73 | 0.68 | 0.66 | 0.63 | 0.61 |
-| Compare32 last pixel | 0.73 | 0.85 | 0.80 | 0.94 | 0.68 | 0.66 | 0.96 | 0.78 | 0.69 | 0.66 | 0.56 | 0.58 |
-| Compare32 all pixels | 0.73 | 1.05 | 0.87 | 0.77 | 0.06 | 0.01 | 0.01 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 |
+| Compare32 equal | 1.33 | 0.84 | 0.76 | 0.86 | 0.68 | 0.54 | 0.27 | 0.25 | 0.24 | 0.23 | 0.27 | 0.41 |
+| Compare32 first pixel | 0.81 | 0.92 | 0.92 | 0.97 | 0.85 | 0.54 | 0.27 | 0.26 | 0.24 | 0.24 | 0.27 | 0.41 |
+| Compare32 middle pixel | 0.81 | 0.97 | 1.02 | 1.09 | 0.78 | 0.55 | 0.27 | 0.25 | 0.25 | 0.23 | 0.26 | 0.41 |
+| Compare32 last pixel | 0.81 | 0.84 | 0.79 | 0.93 | 0.69 | 0.54 | 0.26 | 0.26 | 0.25 | 0.23 | 0.27 | 0.42 |
+| Compare32 all pixels | 0.81 | 0.92 | 0.88 | 0.76 | 0.07 | 0.04 | 0.01 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 |
 | Compare8 equal | 1.59 | 0.27 | 0.14 | 0.20 | 0.32 | 0.31 | 0.62 | 0.53 | 0.54 | 0.48 | 0.51 | 0.57 |
 | Compare8 first pixel | 0.97 | 0.48 | 0.15 | 0.21 | 0.40 | 0.35 | 0.58 | 0.58 | 0.67 | 0.47 | 0.58 | 0.58 |
 | Compare8 middle pixel | 0.97 | 0.43 | 0.17 | 0.20 | 0.33 | 0.33 | 0.55 | 0.64 | 0.55 | 0.49 | 0.56 | 0.55 |
@@ -152,10 +179,10 @@ Best times:
 | Compare8 all pixels | 0.93 | 0.11 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
 | Multiply alpha | 1.66 | 0.61 | 0.59 | 0.64 | 0.61 | 0.62 | 0.61 | 0.62 | 0.61 | 0.62 | 0.62 | 0.64 |
 | Unmultiply alpha | 0.97 | 0.25 | 0.24 | 0.26 | 0.21 | 0.21 | 0.21 | 0.22 | 0.23 | 0.23 | 0.28 | 0.27 |
-| BGRA to YCoCg | 0.22 | 0.02 | 0.01 | 0.01 | 0.07 | 0.13 | 0.39 | 0.28 | 0.30 | 0.41 | 0.64 | 0.67 |
-| YCoCg to BGRA | 0.21 | 0.11 | 0.04 | 0.05 | 0.17 | 0.33 | 0.86 | 0.74 | 0.77 | 0.96 | 1.19 | 1.03 |
-| BGRA to YCoCg 4:2:0 | 0.29 | 0.00 | 0.03 | 0.03 | 0.13 | 0.30 | 0.61 | 0.45 | 0.42 | 0.52 | 0.78 | 0.83 |
-| YCoCg 4:2:0 to BGRA |  | 0.02 | 0.04 | 0.04 | 0.18 | 0.40 | 0.79 | 0.68 | 0.62 | 0.68 | 0.97 | 1.00 |
+| BGRA to YCoCg | 0.22 | 0.05 | 0.01 | 0.01 | 0.04 | 0.04 | 0.05 | 0.09 | 0.07 | 0.12 | 0.36 | 0.50 |
+| YCoCg to BGRA | 0.21 | 0.01 | 0.02 | 0.02 | 0.14 | 0.16 | 0.18 | 0.23 | 0.25 | 0.32 | 0.98 | 0.72 |
+| BGRA to YCoCg 4:2:0 | 0.29 | 0.00 | 0.01 | 0.01 | 0.09 | 0.10 | 0.08 | 0.13 | 0.15 | 0.17 | 0.35 | 0.54 |
+| YCoCg 4:2:0 to BGRA |  | 0.01 | 0.03 | 0.04 | 0.16 | 0.15 | 0.18 | 0.19 | 0.23 | 0.24 | 0.73 | 0.67 |
 | BGRA to A710 | 3.34 | 0.56 | 0.25 | 0.25 | 0.25 | 0.22 | 0.28 | 0.29 | 0.33 | 0.39 | 0.49 | 0.48 |
 | A710 to BGRA | 4.49 | 0.43 | 0.29 | 0.34 | 0.13 | 0.12 | 0.12 | 0.13 | 0.13 | 0.15 | 0.16 | 0.15 |
 | BGRA to YCbCr 4:2:0 | 1.59 | 0.46 | 0.32 | 0.38 | 0.32 | 0.32 | 0.33 | 0.33 | 0.33 | 0.37 | 0.43 | 0.50 |
@@ -169,15 +196,15 @@ Median times:
 
 | Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Copy | 0.14 | 0.00 | 0.01 | 0.00 | 0.10 | 0.16 | 0.64 | 0.75 | 0.90 | 0.80 | 1.13 | 0.93 |
+| Copy | 0.07 | 0.00 | 0.00 | 0.00 | 0.02 | 0.06 | 0.08 | 0.11 | 0.12 | 0.15 | 0.40 | 0.68 |
 | Move up | 1.13 | 1.14 | 1.21 | 1.00 | 0.98 | 0.91 | 0.78 | 0.76 | 0.76 | 0.86 | 0.98 | 1.01 |
 | Move down | 1.14 | 1.27 | 1.23 | 1.01 | 0.98 | 0.84 | 0.77 | 0.79 | 0.79 | 0.85 | 1.04 | 1.13 |
 | Move right |  | 0.51 | 1.06 | 0.86 | 0.92 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 1.03 | 0.99 |
-| Compare32 equal | 1.32 | 0.91 | 0.76 | 0.86 | 0.69 | 0.69 | 1.02 | 0.82 | 0.75 | 0.66 | 0.53 | 0.56 |
-| Compare32 first pixel | 0.80 | 0.92 | 0.92 | 0.92 | 0.84 | 0.79 | 0.97 | 0.83 | 0.77 | 0.62 | 0.53 | 0.52 |
-| Compare32 middle pixel | 0.80 | 0.99 | 0.99 | 1.06 | 0.78 | 0.75 | 0.95 | 0.81 | 0.76 | 0.43 | 0.52 | 0.54 |
-| Compare32 last pixel | 0.80 | 0.90 | 0.79 | 0.94 | 0.69 | 0.70 | 0.99 | 0.83 | 0.68 | 0.41 | 0.53 | 0.49 |
-| Compare32 all pixels | 0.81 | 0.92 | 0.89 | 0.77 | 0.06 | 0.01 | 0.01 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 |
+| Compare32 equal | 1.31 | 0.88 | 0.76 | 0.83 | 0.68 | 0.57 | 0.29 | 0.29 | 0.28 | 0.29 | 0.30 | 0.41 |
+| Compare32 first pixel | 0.82 | 0.92 | 0.93 | 0.97 | 0.85 | 0.70 | 0.29 | 0.29 | 0.28 | 0.29 | 0.28 | 0.42 |
+| Compare32 middle pixel | 0.83 | 1.02 | 1.00 | 1.09 | 0.77 | 0.63 | 0.29 | 0.29 | 0.27 | 0.28 | 0.29 | 0.40 |
+| Compare32 last pixel | 0.83 | 0.88 | 0.79 | 0.93 | 0.69 | 0.57 | 0.29 | 0.29 | 0.28 | 0.26 | 0.29 | 0.41 |
+| Compare32 all pixels | 0.83 | 0.92 | 0.90 | 0.77 | 0.07 | 0.04 | 0.01 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 |
 | Compare8 equal | 1.56 | 0.28 | 0.14 | 0.20 | 0.32 | 0.35 | 0.62 | 0.57 | 0.51 | 0.42 | 0.53 | 0.52 |
 | Compare8 first pixel | 1.02 | 0.49 | 0.15 | 0.21 | 0.40 | 0.42 | 0.67 | 0.57 | 0.60 | 0.57 | 0.64 | 0.59 |
 | Compare8 middle pixel | 1.03 | 0.44 | 0.17 | 0.20 | 0.37 | 0.39 | 0.55 | 0.58 | 0.52 | 0.47 | 0.60 | 0.56 |
@@ -185,10 +212,10 @@ Median times:
 | Compare8 all pixels | 1.02 | 0.12 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
 | Multiply alpha | 1.67 | 0.59 | 0.58 | 0.58 | 0.60 | 0.61 | 0.61 | 0.58 | 0.61 | 0.62 | 0.59 | 0.78 |
 | Unmultiply alpha | 0.98 | 0.23 | 0.23 | 0.23 | 0.21 | 0.22 | 0.21 | 0.22 | 0.23 | 0.24 | 0.29 | 0.29 |
-| BGRA to YCoCg | 0.14 | 0.00 | 0.01 | 0.01 | 0.07 | 0.10 | 0.30 | 0.34 | 0.31 | 0.50 | 0.72 | 0.68 |
-| YCoCg to BGRA | 0.21 | 0.01 | 0.03 | 0.02 | 0.13 | 0.30 | 0.76 | 0.81 | 0.86 | 1.08 | 1.10 | 1.06 |
-| BGRA to YCoCg 4:2:0 | 0.29 | 0.00 | 0.02 | 0.01 | 0.11 | 0.27 | 0.54 | 0.44 | 0.48 | 0.62 | 0.94 | 0.86 |
-| YCoCg 4:2:0 to BGRA |  | 0.01 | 0.02 | 0.02 | 0.14 | 0.34 | 0.67 | 0.74 | 0.68 | 0.75 | 0.93 | 0.98 |
+| BGRA to YCoCg | 0.12 | 0.00 | 0.00 | 0.00 | 0.02 | 0.03 | 0.04 | 0.06 | 0.05 | 0.09 | 0.33 | 0.51 |
+| YCoCg to BGRA | 0.21 | 0.00 | 0.01 | 0.01 | 0.05 | 0.12 | 0.11 | 0.17 | 0.18 | 0.16 | 0.88 | 0.73 |
+| BGRA to YCoCg 4:2:0 | 0.29 | 0.00 | 0.00 | 0.01 | 0.03 | 0.05 | 0.04 | 0.08 | 0.07 | 0.09 | 0.39 | 0.55 |
+| YCoCg 4:2:0 to BGRA |  | 0.00 | 0.01 | 0.01 | 0.07 | 0.08 | 0.10 | 0.12 | 0.14 | 0.15 | 0.69 | 0.71 |
 | BGRA to A710 | 3.37 | 0.56 | 0.25 | 0.25 | 0.25 | 0.27 | 0.28 | 0.30 | 0.37 | 0.47 | 0.51 | 0.48 |
 | A710 to BGRA | 4.44 | 0.44 | 0.27 | 0.31 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.15 | 0.16 | 0.15 |
 | BGRA to YCbCr 4:2:0 | 1.63 | 0.46 | 0.32 | 0.38 | 0.33 | 0.32 | 0.34 | 0.35 | 0.34 | 0.40 | 0.45 | 0.45 |
@@ -201,24 +228,60 @@ Median times:
 To know the noise, the program also timed C against itself. In half of the cases, the ratio was at most 0.02 away from 1. In 90% of them, it was at
 most 0.11 away from 1 for the images from 100x37. For the best times, it was 0.40 at 16x16 and 0.16 at 64x64.
 
-`c_interface_speed` also measures rows with padding, images that are not aligned to 16 bytes, and regions of a larger image. This makes 950 cases
-from 16x16. In 886 of them, both ratios are at most 1.05. Those above are:
+`c_interface_speed` also measures rows with padding, images that are not aligned to 16 bytes, and regions of a larger image. From 16x16, the cases
+where a ratio is above 1.05 are:
 
-- **YCoCg to BGRA at 3840x2160**, 1.10 to 1.27, and up to 1.09 at 2560x1440 and 7680x4320. Halide uses all the cores, and their caches. With
-  6 threads, the ratios at 3840x2160 were 1.17 and 1.14 instead of 1.27 and 1.29, and with 8, 1.27 and 1.18. At 1920x1080, 8 threads
-  took longer than 4.
-- **Copy at 3840x2160**, 1.13 to 1.35. 6 or 8 threads did not make it faster.
 - **Move, for small images**: up to 1.27 at 16x16, which is 2 ns, and 1.23 at 64x64, which is 21 ns. The latter was between 1.02 and 1.06
-  in other builds of the same code. With padding, the median was up to 1.31 at 100x37. Moving down at 7680x4320 is at 1.05 to 1.19.
+  in other builds of the same code. With padding, the median was up to 1.31 at 100x37. Moving down at 7680x4320 was at 1.05 to 1.19 in some runs, and 0.91 to 1.03 in others.
 - **Compare32 with one change, for small images that are unaligned or part of a larger one**: up to 1.25 at 64x64, 1.17 at 100x37 and 1.15 at 320x200.
+  For aligned images, only 1.09 at 100x37.
 - **A few cases where only the median or the best time is above**, and which change between runs.
 
 For one pixel, the functions check their arguments, and C does not. In the medians, this takes up to 24 ns more for the A710 functions,
 11 ns for BGRA to YCbCr 4:2:0, and 5 ns for the others.
 
+### With a single thread
+
+The same functions, with `threads=1` for both libraries. This compares the code itself, without the pools. The other functions use no
+thread in both libraries.
+
+Best times:
+
+| Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Copy | 0.15 | 0.16 | 0.22 | 0.15 | 0.65 | 0.77 | 1.02 | 0.99 | 0.99 | 0.99 | 0.56 | 0.61 |
+| Compare32 equal | 1.33 | 0.85 | 0.76 | 0.86 | 0.68 | 0.82 | 1.03 | 1.01 | 1.00 | 1.01 | 0.98 | 1.16 |
+| Compare32 first pixel | 0.79 | 0.92 | 0.93 | 0.98 | 0.85 | 0.82 | 1.04 | 1.01 | 0.92 | 1.01 | 0.98 | 1.19 |
+| Compare32 middle pixel | 0.79 | 0.97 | 1.02 | 1.11 | 0.78 | 0.85 | 1.07 | 1.07 | 1.03 | 1.12 | 1.08 | 1.14 |
+| Compare32 last pixel | 0.79 | 0.86 | 0.80 | 0.94 | 0.69 | 0.82 | 0.96 | 1.00 | 0.96 | 0.99 | 0.98 | 1.15 |
+| BGRA to YCoCg | 0.14 | 0.10 | 0.08 | 0.06 | 0.13 | 0.14 | 0.16 | 0.16 | 0.17 | 0.21 | 0.19 | 0.20 |
+| YCoCg to BGRA | 0.21 | 0.22 | 0.20 | 0.14 | 0.17 | 0.20 | 0.24 | 0.26 | 0.25 | 0.27 | 0.29 | 0.30 |
+| BGRA to YCoCg 4:2:0 | 0.29 | 0.05 | 0.15 | 0.10 | 0.17 | 0.17 | 0.19 | 0.18 | 0.18 | 0.20 | 0.25 | 0.27 |
+| YCoCg 4:2:0 to BGRA |  | 0.18 | 0.18 | 0.11 | 0.18 | 0.19 | 0.19 | 0.19 | 0.18 | 0.19 | 0.23 | 0.26 |
+
+Median times:
+
+| Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Copy | 0.15 | 0.16 | 0.22 | 0.15 | 0.65 | 0.76 | 0.95 | 0.99 | 0.99 | 0.97 | 0.56 | 0.62 |
+| Compare32 equal | 1.30 | 0.89 | 0.75 | 0.85 | 0.68 | 0.81 | 1.04 | 1.02 | 1.01 | 0.99 | 1.13 | 1.16 |
+| Compare32 first pixel | 0.80 | 0.92 | 0.92 | 0.98 | 0.85 | 0.81 | 1.04 | 1.02 | 0.98 | 1.00 | 1.11 | 1.16 |
+| Compare32 middle pixel | 0.80 | 1.01 | 1.00 | 1.08 | 0.77 | 0.84 | 1.08 | 1.07 | 1.09 | 1.20 | 1.14 | 1.18 |
+| Compare32 last pixel | 0.80 | 0.89 | 0.79 | 0.93 | 0.69 | 0.81 | 1.02 | 1.00 | 0.97 | 0.97 | 1.10 | 1.16 |
+| BGRA to YCoCg | 0.14 | 0.10 | 0.08 | 0.06 | 0.13 | 0.14 | 0.16 | 0.17 | 0.18 | 0.24 | 0.22 | 0.23 |
+| YCoCg to BGRA | 0.21 | 0.22 | 0.20 | 0.14 | 0.17 | 0.20 | 0.24 | 0.25 | 0.26 | 0.29 | 0.32 | 0.36 |
+| BGRA to YCoCg 4:2:0 | 0.29 | 0.05 | 0.15 | 0.10 | 0.17 | 0.18 | 0.19 | 0.18 | 0.19 | 0.21 | 0.28 | 0.29 |
+| YCoCg 4:2:0 to BGRA |  | 0.18 | 0.18 | 0.11 | 0.18 | 0.19 | 0.19 | 0.18 | 0.18 | 0.19 | 0.22 | 0.27 |
+
+`Xpp_Compare32` loads its input in advance from 250,000 pixels, which took it from 1.14 to 0.98 for the best time at 3840x2160. At 7680x4320 it
+still takes 1.14 to 1.19 times as long as C, and at 3840x2160 the median is 1.10 to 1.14. A change in the middle of the image gives up to 1.20 from 1280x720.
+With the pool, it takes less than half of the time of C for these sizes.
+
 ### Choices
 
-- At 1280x720, one thread is already faster than C, so there is little to gain from others.
+- With the pool, 8 threads were the best or nearly for all sizes from 640x480 to 3840x2160, also when the calls are 8 ms apart
+  (`mode=paced`) and the threads sleep in between. 12 threads gained little more.
+- Without the pool, starting threads gains nothing at 1280x720.
 - Writes that do not use the caches make the call faster from 2560x1440, but at this size the median of the call and one read of the result took
   1.2 to 1.4 times as long, because the result must come back from the memory. So they start at a higher limit.
 - They go through a buffer with the length of a row, or less, at the same place in a page as the destination. Copying straight from the source was
@@ -234,10 +297,13 @@ For one pixel, the functions check their arguments, and C does not. In the media
 - `src/large.rs`: whether rows overlap, for random layouts, against a comparison of all their bytes. The steps are positive,
   negative, null, or shorter than a row, and the planes alternate.
 - `src/uncached.rs`: writes at all alignments, of whole rows and in parts.
+- `src/pool.rs`: several callers at the same time, while the threads end and start again, and panics.
+- `tests/threads.rs`: the settings, and the same results with all of them.
 - `tests/simd.rs`: the value of the `Xpp_Simd` functions.
 - `tests/reference.rs`: all functions against the C library, called with the same addresses on copies of the same memory. All
   of the memory is compared, so writes outside of the images are found too. Ignored by default. Run them with
   `cargo test --release -p xpp-ffi -- --include-ignored`, and `XPP_REFERENCE_LIBRARY` set to a DLL made from the C library.
   The notes of `xmf-xpp` tell how to make it.
-- `tests/installed`: a C program that links the installed library, see its `CMakeLists.txt`.
+- `tests/installed`: a C program that links the installed library, and one that unloads a DLL while it has threads. See its
+  `CMakeLists.txt`.
 - `cargo run --release -p xpp-ffi --example c_interface_speed`: the measurements above.

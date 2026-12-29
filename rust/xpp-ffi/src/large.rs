@@ -1,17 +1,13 @@
-//! Shares the rows of large images between threads, which only live as long as the call.
+//! Shares the rows of large images between threads.
 
-use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
 
 use xmf_xpp::Size;
 use xpp_ffi_rows::Span;
 
+use crate::threads;
 use crate::uncached::Writes;
-
-/// Number of threads, with the one of the caller. More gain little, because the memory is the limit.
-const MAX_THREADS: usize = 4;
 
 /// How many parts there are for each thread. The fast threads take more parts than the others.
 const PARTS_PER_THREAD: usize = 4;
@@ -30,9 +26,9 @@ impl Limits {
         uncached: usize::MAX,
     };
 
-    /// 1920x1080 is above. For smaller images, starting the threads takes as long as what they gain.
+    /// 640x480 is above. `threads` chooses their number, which can be 1.
     pub(crate) const THREADS: Self = Self {
-        threads: 2_000_000,
+        threads: 250_000,
         ..Self::NONE
     };
 
@@ -98,9 +94,7 @@ fn for_large_image(
     let threads = if pixels < limits.threads {
         1
     } else {
-        thread::available_parallelism()
-            .map_or(1, NonZeroUsize::get)
-            .min(MAX_THREADS)
+        threads::count_for(pixels)
     };
     if threads == 1 {
         return convert(0..height, writes);
@@ -118,15 +112,7 @@ fn for_large_image(
             is_ok.store(false, Ordering::Relaxed);
         }
     };
-    thread::scope(|scope| {
-        for _ in 1..threads {
-            // Without another thread, the others do its parts.
-            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
-    });
+    threads::run_on(threads, work);
     is_ok.into_inner().then_some(())
 }
 
@@ -142,10 +128,14 @@ fn are_separate(inputs: &[Span], outputs: &[Span]) -> bool {
 mod tests {
     use core::ptr;
     use std::sync::Mutex;
+    use std::thread;
 
     use xpp_ffi_rows::Rows;
 
     use super::*;
+
+    /// Enough pixels in a row for all the threads. Its memory is never used.
+    const WIDE: usize = 1_000_000;
 
     const ALWAYS: Limits = Limits {
         threads: 0,
@@ -282,7 +272,7 @@ mod tests {
     #[test]
     fn each_row_is_in_one_part() {
         for height in (1..200).chain([1080, 2160, 4321]) {
-            let parts = parts(Size { width: 10, height }, ALWAYS, &[]);
+            let parts = parts(Size { width: WIDE, height }, ALWAYS, &[]);
             let mut end = 0;
             for (part, writes) in parts {
                 assert_eq!(part.start, end, "height {height}");
@@ -310,13 +300,23 @@ mod tests {
             });
             assert_eq!(result, Some(()));
         }
-        let parts = parts(Size { width: 10, height: 100 }, limits, &[]);
-        assert!(parts.len() > 1 || thread::available_parallelism().map_or(1, NonZeroUsize::get) == 1);
+        let parts = parts(
+            Size {
+                width: WIDE,
+                height: 100,
+            },
+            limits,
+            &[],
+        );
+        assert!(parts.len() > 1 || threads::Xpp_ThreadsGet() == 1);
     }
 
     #[test]
     fn images_that_overlap_have_a_single_part() {
-        let size = Size { width: 100, height: 10 };
+        let size = Size {
+            width: WIDE,
+            height: 10,
+        };
         let image = Image {
             address: 5000,
             step: 99,
@@ -329,7 +329,10 @@ mod tests {
 
     #[test]
     fn a_part_that_fails_makes_the_call_fail() {
-        let size = Size { width: 10, height: 100 };
+        let size = Size {
+            width: WIDE,
+            height: 100,
+        };
         let result = for_all_rows(size, ALWAYS, &[], &[], |part, _| (!part.contains(&50)).then_some(()));
         assert_eq!(result, None);
     }

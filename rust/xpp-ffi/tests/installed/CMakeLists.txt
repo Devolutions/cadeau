@@ -22,6 +22,13 @@ if(TARGET xmf)
     list(APPEND PROGRAMS xpp-xmf-test xmf-xpp-test)
 endif()
 
+# A library that contains xpp, and a program that unloads it while the thread pool exists.
+add_library(xpp-inside MODULE inside.c)
+target_link_libraries(xpp-inside PRIVATE xpp)
+add_executable(unload-test unload.c)
+target_link_libraries(unload-test PRIVATE ${CMAKE_DL_LIBS})
+list(APPEND PROGRAMS xpp-inside unload-test)
+
 if(MSVC AND NOT CMAKE_MSVC_RUNTIME_LIBRARY)
     # The default runtime of cadeau, see MSVC_RUNTIME.
     set_target_properties(${PROGRAMS} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -30,3 +37,5 @@ endif()
 enable_testing()
 # The other programs are only linked: they would need to find the shared library xmf.
 add_test(NAME xpp-test COMMAND xpp-test)
+add_test(NAME unload-test COMMAND unload-test $<TARGET_FILE:xpp-inside>)
+set_tests_properties(unload-test PROPERTIES TIMEOUT 60)

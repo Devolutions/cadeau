@@ -2,10 +2,12 @@
 
 #![allow(unused_crate_dependencies)] // The library's dependencies are visible here too.
 
+use core::cell::Cell;
+
 use xmf_xpp::rows::{
-    a710_to_bgra_row, bgra_to_a710_row, bgra_to_chroma, bgra_to_luma, bgra_to_ycocg_row, compare32_rows, compare8_rows,
-    multiply_alpha_row, multiply_alpha_row_in_place, unmultiply_alpha_row, unmultiply_alpha_row_in_place,
-    ycocg420_to_bgra_row, ycocg_to_bgra_row,
+    a710_to_bgra_row, bgra_to_a710_row, bgra_to_chroma, bgra_to_luma, bgra_to_ycocg_row, compare32_rows,
+    compare32_rows_with_hint, compare8_rows, multiply_alpha_row, multiply_alpha_row_in_place, unmultiply_alpha_row,
+    unmultiply_alpha_row_in_place, ycocg420_to_bgra_row, ycocg_to_bgra_row,
 };
 use xmf_xpp::{Plane, PlaneError, PlaneMut, PlaneName, Rect, Size};
 
@@ -128,6 +130,36 @@ fn comparisons_match() {
         assert_eq!(Ok(compare32_rows(SIZE, row)), xmf_xpp::compare32(a, b, SIZE));
         assert_eq!(Ok(compare8_rows(bytes, row)), xmf_xpp::compare8(a, b, bytes));
         second[(changes * 613 + 500) % first.len()] ^= 1;
+    }
+}
+
+/// The callback gets the parts in order, the same ones of both rows, and changes nothing.
+#[test]
+fn comparisons_with_a_hint_match() {
+    for (width, height) in [(1, 5), (17, 20), (63, 3), (64, 3), (200, 33), (1000, 18)] {
+        let row_len = width * 4;
+        let size = Size { width, height };
+        let first = noise(row_len * height);
+        let mut second = first.clone();
+        let whole_parts = row_len / 256;
+        let seen = Cell::new(0);
+        let before_part = |[first_part, second_part]: [&[u8]; 2]| {
+            assert_eq!((first_part.len(), second_part.len()), (256, 256));
+            assert_eq!(first_part, second_part, "equal until the last row");
+            seen.set(seen.get() + 1);
+        };
+        let compare = |second: &[u8], before_part: &dyn Fn([&[u8]; 2])| {
+            let row = |y: usize| [&first[y * row_len..][..row_len], &second[y * row_len..][..row_len]];
+            let result = compare32_rows_with_hint(size, row, before_part);
+            assert_eq!(result, compare32_rows(size, row));
+            result
+        };
+        assert_eq!(compare(&second, &before_part), None);
+        let expected = if row_len > 64 { whole_parts * height } else { 0 };
+        assert_eq!(seen.get(), expected, "{width}x{height}");
+
+        second[row_len * height - 1] ^= 1;
+        assert!(compare(&second, &|_| ()).is_some());
     }
 }
 

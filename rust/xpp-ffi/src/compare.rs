@@ -1,12 +1,13 @@
 use core::ops::Range;
 use std::sync::Mutex;
 
-use xmf_xpp::rows::{compare32_rows, compare8_rows};
+use xmf_xpp::rows::{compare32_rows, compare32_rows_with_hint, compare8_rows};
 use xmf_xpp::{Rect, Size};
 use xpp_ffi_rows::{image_size, is_empty, status, Rows, XppStatus, BYTES_PER_PIXEL, XPP_FAILURE};
 
 use crate::large::{for_all_rows, Limits};
 use crate::simd;
+use crate::uncached::load_ahead;
 
 /// `XppRect` in C. The right and bottom edges are outside of the rectangle.
 #[repr(C)]
@@ -108,10 +109,14 @@ pub unsafe extern "C" fn Xpp_Compare8(
 fn compare_large<'a>(size: Size, row_pair: impl Fn(usize) -> [&'a [u8]; 2] + Copy + Sync) -> Option<Option<Rect>> {
     /// Parts that start with a row of tiles have the same tiles as the whole image.
     const TILE: usize = 16;
+    /// In bytes. Between 4096 and 16384, there is little difference.
+    const DISTANCE: usize = 8192;
 
     let compare = |rows: Range<usize>| {
         let height = rows.len();
-        let changed = compare32_rows(Size { height, ..size }, move |y| row_pair(rows.start + y));
+        let size = Size { height, ..size };
+        let load_ahead = |parts: [&[u8]; 2]| parts.into_iter().for_each(|part| load_ahead(part, DISTANCE));
+        let changed = compare32_rows_with_hint(size, move |y| row_pair(rows.start + y), load_ahead);
         changed.map(|rect| Rect {
             y: rows.start + rect.y,
             ..rect

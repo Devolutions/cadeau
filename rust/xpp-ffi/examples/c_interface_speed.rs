@@ -2,7 +2,7 @@
 //!
 //! ```powershell
 //! $env:XPP_REFERENCE_LIBRARY = 'C:\path\to\xppref.dll'
-//! cargo run --release -p xpp-ffi --example c_interface_speed -- [size=1920x1080] [layout=aligned] [case=copy] [mode=cold]
+//! cargo run --release -p xpp-ffi --example c_interface_speed -- [size=1920x1080] [layout=aligned] [case=copy] [mode=cold] [threads=1]
 //! ```
 //!
 //! Prints a table with tabs between the columns. The times are in ms for a call: the best one, then the median.
@@ -10,8 +10,10 @@
 //! - `size`, `layout` and `case` select a part of the measurements. `case` is a part of the names, such as `compare`.
 //! - `mode=cold` reads other memory before each call, so that the images are not in the caches. Otherwise they are, as far as
 //!   they fit.
+//! - `mode=paced` waits before each call, as a program that shows some images per second. The threads then sleep in between.
 //! - `mode=read` adds the time to read the whole result once after each call.
 //! - `mode=noise` times the C library against itself. The ratios are then the noise of the measurements.
+//! - `threads` is how many threads each call can use, for both libraries. By default, each one chooses.
 //!
 //! Each library makes a few calls in a row, then the other one, so that other work on the computer slows both equally. The
 //! first call of each turn is not counted: the threads of Halide leave the images in the caches of other cores.
@@ -24,11 +26,11 @@ mod support;
 
 use core::hint::black_box;
 use core::ops::Range;
-use std::env;
 use std::time::{Duration, Instant};
+use std::{env, thread};
 
 use support::{call_compare, call_join, call_packed, call_split, reference, Functions, Memory, Noise, Place, RUST};
-use xpp_ffi::XPP_SUCCESS;
+use xpp_ffi::{Xpp_ThreadsSet, XPP_SUCCESS};
 
 const SIZES: [(usize, usize); 12] = [
     (1, 1),
@@ -53,6 +55,8 @@ const MIN_SAMPLES: usize = 20;
 const SAMPLES_PER_TURN: usize = 5;
 /// The shortest measurement, much longer than the precision of the clock. Short calls are repeated.
 const MIN_SAMPLE: Duration = Duration::from_micros(40);
+/// The time between two calls with `mode=paced`.
+const PAUSE: Duration = Duration::from_millis(8);
 /// Larger than the caches.
 const OTHER_MEMORY: usize = 128 << 20;
 
@@ -60,6 +64,7 @@ const OTHER_MEMORY: usize = 128 << 20;
 enum Mode {
     InCaches,
     NotInCaches,
+    Paced,
     ReadResult,
     Noise,
 }
@@ -139,9 +144,13 @@ impl Timer {
             return;
         }
         let is_cold = self.mode == Mode::NotInCaches;
+        let is_single = is_cold || self.mode == Mode::Paced;
         let other_memory = vec![1u64; if is_cold { OTHER_MEMORY / 8 } else { 0 }];
         let mut sample = |functions: &Functions, calls: u32| {
             black_box(other_memory.iter().sum::<u64>());
+            if self.mode == Mode::Paced {
+                thread::sleep(PAUSE);
+            }
             let start = Instant::now();
             for _ in 0..calls {
                 call(black_box(functions), memory);
@@ -155,7 +164,7 @@ impl Timer {
         let first = if self.mode == Mode::Noise { &self.c } else { &RUST };
         let mut libraries = [first, &self.c].map(|functions| {
             let mut calls_per_sample = 1;
-            while !is_cold && sample(functions, calls_per_sample) < MIN_SAMPLE {
+            while !is_single && sample(functions, calls_per_sample) < MIN_SAMPLE {
                 calls_per_sample *= 2;
             }
             Times {
@@ -439,8 +448,14 @@ fn main() {
             ("layout", layout) => wanted_layout = Some(layout.to_owned()),
             ("case", part) => part.clone_into(&mut case),
             ("mode", "cold") => mode = Mode::NotInCaches,
+            ("mode", "paced") => mode = Mode::Paced,
             ("mode", "read") => mode = Mode::ReadResult,
             ("mode", "noise") => mode = Mode::Noise,
+            ("threads", count) => {
+                // The C library reads this when it starts its threads, and has no other setting in its headers.
+                env::set_var("HL_NUM_THREADS", count);
+                Xpp_ThreadsSet(count.parse().expect("a number"));
+            }
             _ => panic!("unknown argument {argument}"),
         }
     }

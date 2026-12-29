@@ -1,4 +1,4 @@
-//! Writes that do not go through the caches of the processor, for large images.
+//! Writes that do not go through the caches of the processor, and reads in advance, for large images.
 //!
 //! For an ordinary write, the processor first reads the memory that it is about to replace. x86 processors have
 //! instructions, called non-temporal, that write whole vectors without this. They only help for images that do not fit in
@@ -107,6 +107,12 @@ impl Writer<u8, 1> {
         }
         Some(())
     }
+}
+
+/// Asks the processor to load the bytes that come at this distance after those of `part`. There can be nothing there.
+#[inline]
+pub(crate) fn load_ahead(part: &[u8], distance: usize) {
+    stream::prefetch(part.as_ptr().wrapping_add(distance), part.len());
 }
 
 /// Room for a row, in the caches.

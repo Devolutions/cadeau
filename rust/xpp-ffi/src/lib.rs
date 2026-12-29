@@ -20,8 +20,10 @@ mod compare;
 mod copy;
 mod large;
 mod math;
+mod pool;
 mod primitive;
 mod simd;
+mod threads;
 mod uncached;
 
 #[cfg(test)]
@@ -33,5 +35,6 @@ pub use copy::*;
 pub use math::*;
 pub use primitive::*;
 pub use simd::*;
+pub use threads::*;
 pub use xpp_ffi_rows::{XppStatus, XPP_FAILURE, XPP_SUCCESS};
 pub use xpp_ffi_ycbcr::*;

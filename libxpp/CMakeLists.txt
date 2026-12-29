@@ -7,6 +7,7 @@ set(${MODULE_PREFIX}_HEADERS
     "${${MODULE_PREFIX}_INCLUDE_DIR}/xpp.h"
     "${${MODULE_PREFIX}_INCLUDE_DIR}/platform.h"
     "${${MODULE_PREFIX}_INCLUDE_DIR}/simd.h"
+    "${${MODULE_PREFIX}_INCLUDE_DIR}/threads.h"
     "${${MODULE_PREFIX}_INCLUDE_DIR}/primitive.h"
     "${${MODULE_PREFIX}_INCLUDE_DIR}/copy.h"
     "${${MODULE_PREFIX}_INCLUDE_DIR}/compare.h"

@@ -45,9 +45,37 @@ pub fn compare8(first: Plane<'_, u8>, second: Plane<'_, u8>, size: Size) -> Resu
 /// It can be called several times for the same row. What is missing from one of the two rows counts as equal.
 #[inline]
 pub fn compare32_rows<'a>(size: Size, rows: impl Fn(usize) -> [&'a [u8]; 2] + Copy) -> Option<Rect> {
-    const TILE: usize = 16;
+    compare32_tiles(size, rows, |row_len| {
+        changed_wide_rows::<TILE32>(rows, row_len, size.height)
+    })
+}
 
-    let area = changed_area::<{ TILE * BYTES_PER_PIXEL }, TILE>(rows, pixel_row_len(size.width), size.height)?;
+/// Does the same as [`compare32_rows`], and calls `before_part` with each part of two long rows before it reads them.
+///
+/// This cannot change the result, but it can ask the processor to load what comes after. A part has 256 bytes.
+#[inline]
+pub fn compare32_rows_with_hint<'a>(
+    size: Size,
+    rows: impl Fn(usize) -> [&'a [u8]; 2] + Copy,
+    before_part: impl Fn([&[u8]; 2]) + Copy,
+) -> Option<Rect> {
+    compare32_tiles(size, rows, |row_len| {
+        changed_wide_rows_with_hint::<TILE32>(rows, before_part, row_len, size.height)
+    })
+}
+
+/// Width and height of the tiles of [`compare32`].
+const TILE32: usize = 16;
+
+/// `find_wide_rows` is a version of [`changed_wide_rows`], which gets the length of a row.
+#[inline]
+fn compare32_tiles<'a>(
+    size: Size,
+    rows: impl Fn(usize) -> [&'a [u8]; 2] + Copy,
+    find_wide_rows: impl Fn(usize) -> Option<(usize, usize)>,
+) -> Option<Rect> {
+    let row_len = pixel_row_len(size.width);
+    let area = changed_area::<{ TILE32 * BYTES_PER_PIXEL }, TILE32>(rows, find_wide_rows, row_len, size.height)?;
     let (left, right) = (area.left / BYTES_PER_PIXEL, area.right / BYTES_PER_PIXEL);
     Some(Rect {
         x: left,
@@ -64,7 +92,8 @@ pub fn compare32_rows<'a>(size: Size, rows: impl Fn(usize) -> [&'a [u8]; 2] + Co
 pub fn compare8_rows<'a>(size: Size, rows: impl Fn(usize) -> [&'a [u8]; 2] + Copy) -> Option<Rect> {
     const TILE: usize = 4;
 
-    let area = changed_area::<TILE, TILE>(rows, size.width, size.height)?;
+    let find_wide_rows = |row_len| changed_wide_rows::<TILE>(rows, row_len, size.height);
+    let area = changed_area::<TILE, TILE>(rows, find_wide_rows, size.width, size.height)?;
     Some(Rect {
         x: area.left,
         y: area.top,
@@ -83,10 +112,11 @@ struct Area {
     bottom: usize,
 }
 
-/// `WIDTH` is the one of a tile in bytes, and `HEIGHT` is in rows.
+/// `WIDTH` is the one of a tile in bytes, and `HEIGHT` is in rows. See [`compare32_tiles`] for `find_wide_rows`.
 #[inline]
 fn changed_area<'a, const WIDTH: usize, const HEIGHT: usize>(
     rows: impl Fn(usize) -> [&'a [u8]; 2] + Copy,
+    find_wide_rows: impl Fn(usize) -> Option<(usize, usize)>,
     row_len: usize,
     height: usize,
 ) -> Option<Area> {
@@ -98,7 +128,7 @@ fn changed_area<'a, const WIDTH: usize, const HEIGHT: usize>(
     } else if row_len <= BLOCK {
         changed_narrow_rows::<HEIGHT>(rows, row_len, height)
     } else {
-        changed_wide_rows::<HEIGHT>(rows, row_len, height)
+        find_wide_rows(row_len)
     }?;
     let (top, bottom) = (first_row / HEIGHT * HEIGHT, (last_row / HEIGHT + 1) * HEIGHT);
     let (left, right) = if row_len <= WIDTH {
@@ -163,6 +193,29 @@ fn changed_wide_rows<'a, const HEIGHT: usize>(
     height: usize,
 ) -> Option<(usize, usize)> {
     changed_rows::<HEIGHT>(rows, row_len, height, differ)
+}
+
+/// Does the same as [`changed_wide_rows`], and calls `before_part` with each part of the rows before it reads it.
+///
+/// It is apart because the other one is slower for small images when they share more code.
+#[inline(never)]
+fn changed_wide_rows_with_hint<'a, const HEIGHT: usize>(
+    rows: impl Fn(usize) -> [&'a [u8]; 2] + Copy,
+    before_part: impl Fn([&[u8]; 2]) + Copy,
+    row_len: usize,
+    height: usize,
+) -> Option<(usize, usize)> {
+    const PART: usize = 256;
+
+    changed_rows::<HEIGHT>(rows, row_len, height, |first, second| {
+        let mut parts = first.chunks_exact(PART).zip(second.chunks_exact(PART));
+        let have_difference = |(first, second): (&[u8], &[u8])| {
+            before_part([first, second]);
+            different_bits(first, second) != u8x16::ZERO
+        };
+        let rest = first.len() / PART * PART;
+        parts.any(have_difference) || (rest < first.len() && differ(&first[rest..], &second[rest..]))
+    })
 }
 
 /// Returns the left edge of the first tiles that have a difference, and the right edge of the last ones, in bytes.
