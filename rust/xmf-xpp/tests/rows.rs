@@ -2,7 +2,11 @@
 
 #![allow(unused_crate_dependencies)] // The library's dependencies are visible here too.
 
-use xmf_xpp::rows::{bgra_to_chroma, bgra_to_luma, compare32_rows, compare8_rows, ycocg420_to_bgra_row};
+use xmf_xpp::rows::{
+    a710_to_bgra_row, bgra_to_a710_row, bgra_to_chroma, bgra_to_luma, bgra_to_ycocg_row, compare32_rows, compare8_rows,
+    multiply_alpha_row, multiply_alpha_row_in_place, unmultiply_alpha_row, unmultiply_alpha_row_in_place,
+    ycocg420_to_bgra_row, ycocg_to_bgra_row,
+};
 use xmf_xpp::{Plane, PlaneError, PlaneMut, PlaneName, Rect, Size};
 
 const SIZE: Size = Size { width: 46, height: 10 };
@@ -15,6 +19,14 @@ fn noise(len: usize) -> Vec<u8> {
         state.to_le_bytes()[3]
     };
     (0..len).map(|_| next()).collect()
+}
+
+fn refs<T>([first, second, third]: &[T; 3]) -> [&T; 3] {
+    [first, second, third]
+}
+
+fn muts<T>([first, second, third]: &mut [T; 3]) -> [&mut T; 3] {
+    [first, second, third]
 }
 
 /// Splits an image into rows that are not in one buffer.
@@ -135,6 +147,87 @@ fn comparisons_accept_any_row() {
     assert_eq!(compare32_rows(size, |_| [&[], &ones]), None);
     let shrinking = |y: usize| [&zeros[..200 - 60 * y], &ones[..200 - 60 * y]];
     assert!(compare8_rows(size, shrinking).is_some());
+}
+
+/// The functions for one row do the same as those for an image, and refuse rows that are too short.
+#[test]
+fn rows_of_three_planes_match() {
+    type Split = fn(&[u8], [&mut [i16]; 3]) -> Result<(), PlaneError>;
+    type Join = fn([&[i16]; 3], &mut [u8]) -> Result<(), PlaneError>;
+    type SplitImage = fn(Plane<'_, u8>, &mut [PlaneMut<'_, i16>; 3], Size) -> Result<(), PlaneError>;
+    type JoinImage = fn([Plane<'_, i16>; 3], &mut PlaneMut<'_, u8>, Size) -> Result<(), PlaneError>;
+    let formats: [(Split, SplitImage, Join, JoinImage); 2] = [
+        (
+            bgra_to_a710_row,
+            xmf_xpp::bgra_to_a710,
+            a710_to_bgra_row,
+            xmf_xpp::a710_to_bgra,
+        ),
+        (
+            bgra_to_ycocg_row,
+            xmf_xpp::bgra_to_ycocg,
+            ycocg_to_bgra_row,
+            xmf_xpp::ycocg_to_bgra,
+        ),
+    ];
+    for (split_row, split, join_row, join) in formats {
+        for width in 1..70 {
+            let size = Size { width, height: 1 };
+            let bgra = noise(width * 4);
+
+            let mut planes = [(); 3].map(|()| vec![0; width]);
+            split_row(&bgra, muts(&mut planes).map(Vec::as_mut_slice)).expect("valid rows");
+            let mut expected = [(); 3].map(|()| vec![0; width]);
+            let mut whole = muts(&mut expected).map(|plane| PlaneMut::new(plane, 0));
+            split(Plane::new(&bgra, 0), &mut whole, size).expect("valid planes");
+            assert_eq!(planes, expected, "width {width}");
+
+            let mut image = vec![0; width * 4];
+            join_row(refs(&planes).map(Vec::as_slice), &mut image).expect("valid rows");
+            let mut expected = vec![0; width * 4];
+            let whole = refs(&planes).map(|plane| Plane::new(plane, 0));
+            join(whole, &mut PlaneMut::new(&mut expected, 0), size).expect("valid planes");
+            assert_eq!(image, expected, "width {width}");
+        }
+
+        let out_of_bounds = |result| matches!(result, Err(PlaneError::OutOfBounds { .. }));
+        let (mut a, mut b, mut c) = ([9; 4], [9; 4], [9; 4]);
+        assert!(out_of_bounds(split_row(&[0; 15], [&mut a, &mut b, &mut c])));
+        assert!(out_of_bounds(split_row(&[0; 16], [&mut a, &mut b[..3], &mut c])));
+        assert!(out_of_bounds(split_row(&[0; 16], [&mut a, &mut b, &mut c[..3]])));
+        assert_eq!([a, b, c], [[9; 4]; 3]);
+        let mut bgra = [9; 16];
+        assert!(out_of_bounds(join_row([&a, &b[..3], &c], &mut bgra)));
+        assert!(out_of_bounds(join_row([&a, &b, &c[..3]], &mut bgra)));
+        assert!(out_of_bounds(join_row([&a, &b, &c], &mut bgra[..15])));
+        assert_eq!(bgra, [9; 16]);
+    }
+}
+
+#[test]
+fn rows_with_alpha_match() {
+    type Convert = fn(&[u8], &mut [u8]) -> Result<(), PlaneError>;
+    type ConvertImage = fn(Plane<'_, u8>, &mut PlaneMut<'_, u8>, Size) -> Result<(), PlaneError>;
+    type Functions = (Convert, fn(&mut [u8]), ConvertImage);
+    let functions: [Functions; 2] = [
+        (multiply_alpha_row, multiply_alpha_row_in_place, xmf_xpp::multiply_alpha),
+        (
+            unmultiply_alpha_row,
+            unmultiply_alpha_row_in_place,
+            xmf_xpp::unmultiply_alpha,
+        ),
+    ];
+    let bgra = noise(ROW_LEN);
+    let size = Size { height: 1, ..SIZE };
+    for (convert, convert_in_place, convert_image) in functions {
+        let (mut separate, mut in_place, mut expected) = (vec![0; ROW_LEN], bgra.clone(), vec![0; ROW_LEN]);
+        convert(&bgra, &mut separate).expect("valid rows");
+        convert_in_place(&mut in_place);
+        convert_image(Plane::new(&bgra, 0), &mut PlaneMut::new(&mut expected, 0), size).expect("valid planes");
+        assert_eq!(separate, expected);
+        assert_eq!(in_place, expected);
+        assert!(convert(&bgra[1..], &mut separate).is_err());
+    }
 }
 
 /// There is no row to read in an empty image.

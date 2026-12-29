@@ -1,5 +1,5 @@
 use crate::error::{PlaneError, PlaneName};
-use crate::plane::{pixel_row_len, Plane, PlaneMut, BYTES_PER_PIXEL};
+use crate::plane::{pixel_row_len, row_start, Plane, PlaneMut, BYTES_PER_PIXEL};
 use crate::Size;
 
 /// Multiplies the colors of each pixel by its alpha, and rounds down.
@@ -39,6 +39,36 @@ pub fn unmultiply_alpha(src: Plane<'_, u8>, dst: &mut PlaneMut<'_, u8>, size: Si
 /// Fails without writing anything when the plane cannot hold an image of this size.
 pub fn unmultiply_alpha_in_place(image: &mut PlaneMut<'_, u8>, size: Size) -> Result<(), PlaneError> {
     convert_in_place(image, size, unmultiply)
+}
+
+/// Does the same as [`multiply_alpha`](crate::multiply_alpha) for one row. The length of `dst` gives the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when `src` is too short.
+pub fn multiply_alpha_row(src: &[u8], dst: &mut [u8]) -> Result<(), PlaneError> {
+    convert_row(row_start(PlaneName::Source, src, dst.len())?, dst, multiply);
+    Ok(())
+}
+
+/// Does the same as [`multiply_alpha_in_place`](crate::multiply_alpha_in_place) for one row.
+pub fn multiply_alpha_row_in_place(row: &mut [u8]) {
+    convert_row_in_place(row, multiply);
+}
+
+/// Does the same as [`unmultiply_alpha`](crate::unmultiply_alpha) for one row. The length of `dst` gives the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when `src` is too short.
+pub fn unmultiply_alpha_row(src: &[u8], dst: &mut [u8]) -> Result<(), PlaneError> {
+    convert_row(row_start(PlaneName::Source, src, dst.len())?, dst, unmultiply);
+    Ok(())
+}
+
+/// Does the same as [`unmultiply_alpha_in_place`](crate::unmultiply_alpha_in_place) for one row.
+pub fn unmultiply_alpha_row_in_place(row: &mut [u8]) {
+    convert_row_in_place(row, unmultiply);
 }
 
 type Pixel = [u8; BYTES_PER_PIXEL];
@@ -89,13 +119,19 @@ fn convert(
         return Ok(());
     }
     for y in 0..size.height {
-        let src = src.row(y, row_len).chunks_exact(BYTES_PER_PIXEL);
-        let dst = dst.row_mut(y, row_len).chunks_exact_mut(BYTES_PER_PIXEL);
-        for (src, dst) in src.zip(dst) {
-            dst.copy_from_slice(&convert_pixel([src[0], src[1], src[2], src[3]]));
-        }
+        convert_row(src.row(y, row_len), dst.row_mut(y, row_len), &convert_pixel);
     }
     Ok(())
+}
+
+#[inline]
+fn convert_row(src: &[u8], dst: &mut [u8], convert_pixel: impl Fn(Pixel) -> Pixel) {
+    let pixels = src
+        .chunks_exact(BYTES_PER_PIXEL)
+        .zip(dst.chunks_exact_mut(BYTES_PER_PIXEL));
+    for (src, dst) in pixels {
+        dst.copy_from_slice(&convert_pixel([src[0], src[1], src[2], src[3]]));
+    }
 }
 
 fn convert_in_place(
@@ -110,9 +146,14 @@ fn convert_in_place(
         return Ok(());
     }
     for y in 0..size.height {
-        for pixel in image.row_mut(y, row_len).chunks_exact_mut(BYTES_PER_PIXEL) {
-            pixel.copy_from_slice(&convert_pixel([pixel[0], pixel[1], pixel[2], pixel[3]]));
-        }
+        convert_row_in_place(image.row_mut(y, row_len), &convert_pixel);
     }
     Ok(())
+}
+
+#[inline]
+fn convert_row_in_place(row: &mut [u8], convert_pixel: impl Fn(Pixel) -> Pixel) {
+    for pixel in row.chunks_exact_mut(BYTES_PER_PIXEL) {
+        pixel.copy_from_slice(&convert_pixel([pixel[0], pixel[1], pixel[2], pixel[3]]));
+    }
 }

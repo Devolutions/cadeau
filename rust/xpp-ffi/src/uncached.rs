@@ -4,10 +4,12 @@
 //! instructions, called non-temporal, that write whole vectors without this. They only help for images that do not fit in
 //! the caches, because the memory is slower, and because the pixels are not in the caches for whoever reads them next.
 
+use core::iter;
 use core::mem::size_of;
+use core::ops::Range;
 
 use bytemuck::Pod;
-use xpp_ffi_rows::Rows;
+use xpp_ffi_rows::{Rows, BYTES_PER_PIXEL};
 
 use self::stream::Stream;
 
@@ -58,6 +60,55 @@ impl<T: Pod + Default, const N: usize> Writer<T, N> {
     }
 }
 
+impl Writer<u8, 1> {
+    /// Calls `make` for each part of a row of BGRA pixels, with its columns and the bytes to write.
+    ///
+    /// Before each part, it asks the processor to load what the next ones need. This is faster for images that are not in the
+    /// caches, because there are more reads at the same time. `sources` has the row of each input, with its bytes per pixel.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Writer::write`]. The sources can be anywhere.
+    pub(crate) unsafe fn write_parts<const M: usize>(
+        &mut self,
+        y: usize,
+        sources: [(*const u8, usize); M],
+        make: impl Fn(Range<usize>, &mut [u8]) -> Option<()>,
+    ) -> Option<()> {
+        /// In pixels.
+        const PART: usize = 256;
+        /// In bytes. Between 1024 and 4096, there is no clear difference.
+        const DISTANCE: usize = 4096;
+        const CACHE_LINE: usize = 64;
+
+        let [plane] = self.planes;
+        // SAFETY: Same contract.
+        let row = unsafe { plane.row_mut(y) };
+        // The first part ends where a cache line does. When each part shared one with the next, a copy to an unaligned image
+        // took 1.5 times as long. This cannot be avoided if its address is not a multiple of 4.
+        let before_line = row.as_ptr().align_offset(CACHE_LINE) / BYTES_PER_PIXEL % PART;
+        let (first, others) = row.split_at_mut((before_line * BYTES_PER_PIXEL).min(row.len()));
+        let mut start = 0;
+        for part in iter::once(first).chain(others.chunks_mut(PART * BYTES_PER_PIXEL)) {
+            let columns = start..start + part.len() / BYTES_PER_PIXEL;
+            for (source, pixel_len) in sources {
+                let ahead = source.wrapping_add(columns.start * pixel_len + DISTANCE);
+                stream::prefetch(ahead, columns.len() * pixel_len);
+            }
+            start = columns.end;
+            if let Some((stream, [buffer])) = &mut self.uncached {
+                let pixels = &mut buffer.row_for(part.as_mut_ptr())[..part.len()];
+                make(columns, pixels)?;
+                // SAFETY: Same contract.
+                unsafe { stream.copy(pixels, part) };
+            } else {
+                make(columns, part)?;
+            }
+        }
+        Some(())
+    }
+}
+
 /// Room for a row, in the caches.
 struct Buffer<T> {
     values: Vec<T>,
@@ -86,13 +137,23 @@ impl<T: Pod + Default> Buffer<T> {
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
 mod stream {
     #[cfg(target_arch = "x86")]
-    use core::arch::x86::{__m128i, _mm_loadu_si128, _mm_sfence, _mm_stream_si128};
+    use core::arch::x86::{__m128i, _mm_loadu_si128, _mm_prefetch, _mm_sfence, _mm_stream_si128, _MM_HINT_T0};
     #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_sfence, _mm_stream_si128};
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_prefetch, _mm_sfence, _mm_stream_si128, _MM_HINT_T0};
     use core::mem::size_of;
 
     /// Size of a vector, and what its address must be a multiple of.
     const VECTOR: usize = size_of::<__m128i>();
+
+    /// Starts to load `len` bytes into the caches, without waiting for them.
+    pub(super) fn prefetch(address: *const u8, len: usize) {
+        const CACHE_LINE: usize = 64;
+
+        for offset in (0..len).step_by(CACHE_LINE) {
+            // SAFETY: This is a hint, which does nothing for an address that cannot be read.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(address.wrapping_add(offset).cast()) };
+        }
+    }
 
     /// Copies without going through the caches. This can take effect late, but not after this is dropped.
     pub(super) struct Stream(());
@@ -140,6 +201,9 @@ mod stream {
 
 #[cfg(not(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2")))]
 mod stream {
+    /// Does nothing: these processors were not measured.
+    pub(super) fn prefetch(_address: *const u8, _len: usize) {}
+
     /// An ordinary copy, never used.
     pub(super) struct Stream;
 
@@ -192,6 +256,34 @@ mod tests {
                 }
                 drop(writer);
                 assert!(memory == expected, "length {row_len} at {start}");
+            }
+        }
+    }
+
+    /// The parts of a row must have all its pixels, once and in order.
+    #[test]
+    fn parts_make_a_whole_row() {
+        for width in [1, 255, 256, 257, 700] {
+            let row_len = width * BYTES_PER_PIXEL;
+            let source: Vec<u8> = (0..row_len)
+                .map(|x| u8::try_from(x % 251).expect("below 256"))
+                .collect();
+            for (start, writes) in (0..33).flat_map(|start| [(start, Writes::Ordinary), (start, Writes::Uncached)]) {
+                let mut memory = vec![255; start + row_len + 40];
+                let mut expected = memory.clone();
+                expected[start..start + row_len].copy_from_slice(&source);
+
+                let rows = Rows::new(memory[start..].as_mut_ptr(), 0, row_len, 1).expect("valid");
+                let mut writer = Writer::new([rows], writes);
+                let make = |columns: Range<usize>, part: &mut [u8]| {
+                    part.copy_from_slice(&source[columns.start * BYTES_PER_PIXEL..columns.end * BYTES_PER_PIXEL]);
+                    Some(())
+                };
+                // SAFETY: The row is inside of the memory, which nothing else uses.
+                let result = unsafe { writer.write_parts(0, [(source.as_ptr(), BYTES_PER_PIXEL)], make) };
+                assert_eq!(result, Some(()));
+                drop(writer);
+                assert!(memory == expected, "width {width} at {start}, {writes:?}");
             }
         }
     }

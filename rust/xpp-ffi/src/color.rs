@@ -1,11 +1,13 @@
+use core::mem::size_of;
+use core::ops::Range;
 use core::ptr;
 
-use xmf_xpp::{rows, Plane, PlaneError, PlaneMut, Size};
-use xpp_ffi_rows::{bgra_len, image_size, is_empty, one_row, read_planes, signed, status, Rows, XppStatus};
+use xmf_xpp::{rows, PlaneError, Size};
+use xpp_ffi_rows::{bgra_len, image_size, is_empty, read_planes, signed, status, Rows, XppStatus};
 
 use crate::large::{for_all_rows, Limits};
+use crate::simd;
 use crate::uncached::Writer;
-use crate::Xpp_SimdInit;
 
 /// Multiplies B, G and R by the alpha of each pixel.
 ///
@@ -21,7 +23,7 @@ pub unsafe extern "C" fn Xpp_MultiplyAlpha(
     width: u32,
     height: u32,
 ) -> XppStatus {
-    let (to, in_place) = (xmf_xpp::multiply_alpha, xmf_xpp::multiply_alpha_in_place);
+    let (to, in_place) = (rows::multiply_alpha_row, rows::multiply_alpha_row_in_place);
     // SAFETY: Same contract.
     status(|| unsafe { convert_alpha((src, src_step), (dst, dst_step), (width, height), to, in_place) })
 }
@@ -40,7 +42,7 @@ pub unsafe extern "C" fn Xpp_UnmultiplyAlpha(
     width: u32,
     height: u32,
 ) -> XppStatus {
-    let (to, in_place) = (xmf_xpp::unmultiply_alpha, xmf_xpp::unmultiply_alpha_in_place);
+    let (to, in_place) = (rows::unmultiply_alpha_row, rows::unmultiply_alpha_row_in_place);
     // SAFETY: Same contract.
     status(|| unsafe { convert_alpha((src, src_step), (dst, dst_step), (width, height), to, in_place) })
 }
@@ -68,7 +70,7 @@ pub unsafe extern "C" fn Xpp_RGBToA710_16s_P3AC4R(
             (dst, dst_step),
             (width, height),
             Limits::NONE,
-            xmf_xpp::bgra_to_a710,
+            rows::bgra_to_a710_row,
         )
     })
 }
@@ -96,7 +98,7 @@ pub unsafe extern "C" fn Xpp_A710ToRGB_16s_P3AC4R(
             (dst, dst_step),
             (width, height),
             Limits::NONE,
-            xmf_xpp::a710_to_bgra,
+            rows::a710_to_bgra_row,
         )
     })
 }
@@ -115,7 +117,7 @@ pub unsafe extern "C" fn Xpp_YCoCgRToRGB_16s_P3AC4R(
     width: u32,
     height: u32,
 ) -> XppStatus {
-    Xpp_SimdInit();
+    simd::init();
     // SAFETY: Same contract.
     status(|| unsafe {
         join(
@@ -123,7 +125,7 @@ pub unsafe extern "C" fn Xpp_YCoCgRToRGB_16s_P3AC4R(
             (dst, dst_step),
             (width, height),
             Limits::THREADS_AND_UNCACHED,
-            xmf_xpp::ycocg_to_bgra,
+            rows::ycocg_to_bgra_row,
         )
     })
 }
@@ -142,7 +144,7 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR_16s_P3AC4R(
     width: u32,
     height: u32,
 ) -> XppStatus {
-    Xpp_SimdInit();
+    simd::init();
     // SAFETY: Same contract.
     status(|| unsafe {
         split(
@@ -150,7 +152,7 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR_16s_P3AC4R(
             (dst, dst_step),
             (width, height),
             Limits::THREADS_AND_UNCACHED,
-            xmf_xpp::bgra_to_ycocg,
+            rows::bgra_to_ycocg_row,
         )
     })
 }
@@ -171,7 +173,7 @@ pub unsafe extern "C" fn Xpp_YCoCgR420ToRGB_8u_P3AC4R(
     width: u32,
     height: u32,
 ) -> XppStatus {
-    Xpp_SimdInit();
+    simd::init();
     status(|| {
         let size = image_size(width & !1, height & !1)?;
         if is_empty(size) {
@@ -213,7 +215,7 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR420_8u_P3AC4R(
     width: u32,
     height: u32,
 ) -> XppStatus {
-    Xpp_SimdInit();
+    simd::init();
     status(|| {
         let size = image_size(width, height)?;
         if is_empty(size) {
@@ -246,11 +248,6 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR420_8u_P3AC4R(
     })
 }
 
-type Convert = fn(Plane<'_, u8>, &mut PlaneMut<'_, u8>, Size) -> Result<(), PlaneError>;
-type ConvertInPlace = fn(&mut PlaneMut<'_, u8>, Size) -> Result<(), PlaneError>;
-type Split = fn(Plane<'_, u8>, &mut [PlaneMut<'_, i16>; 3], Size) -> Result<(), PlaneError>;
-type Join = fn([Plane<'_, i16>; 3], &mut PlaneMut<'_, u8>, Size) -> Result<(), PlaneError>;
-
 /// # Safety
 ///
 /// Same as [`Xpp_MultiplyAlpha`].
@@ -258,8 +255,8 @@ unsafe fn convert_alpha(
     (src, src_step): (*const u8, u32),
     (dst, dst_step): (*mut u8, u32),
     (width, height): (u32, u32),
-    convert: Convert,
-    convert_in_place: ConvertInPlace,
+    convert: impl Fn(&[u8], &mut [u8]) -> Result<(), PlaneError>,
+    convert_in_place: impl Fn(&mut [u8]),
 ) -> Option<()> {
     let size = image_size(width, height)?;
     if is_empty(size) {
@@ -276,14 +273,13 @@ unsafe fn convert_alpha(
             let from = unsafe { src.row(y) };
             // SAFETY: The caller guarantees that the row is writable, and it does not overlap the other one.
             let to = unsafe { dst.row_mut(y) };
-            convert(Plane::new(from, 0), &mut PlaneMut::new(to, 0), one_row(size)).ok()?;
+            convert(from, to).ok()?;
         } else {
             // Same image, or one that is moved by a few pixels.
             // SAFETY: The caller guarantees that both rows are valid. They can overlap.
             unsafe { ptr::copy(from.cast_const(), to, row_len) };
             // SAFETY: The caller guarantees that the row is writable.
-            let to = unsafe { dst.row_mut(y) };
-            convert_in_place(&mut PlaneMut::new(to, 0), one_row(size)).ok()?;
+            convert_in_place(unsafe { dst.row_mut(y) });
         }
     }
     Some(())
@@ -299,7 +295,7 @@ unsafe fn split(
     (dst, dst_step): (*const *mut i16, *const u32),
     (width, height): (u32, u32),
     limits: Limits,
-    convert: Split,
+    convert: impl Fn(&[u8], [&mut [i16]; 3]) -> Result<(), PlaneError> + Sync,
 ) -> Option<()> {
     let size = image_size(width, height)?;
     if is_empty(size) {
@@ -315,11 +311,8 @@ unsafe fn split(
         let mut writer = Writer::new(planes, writes);
         for y in part {
             // SAFETY: The caller guarantees that the row is readable.
-            let bgra = Plane::new(unsafe { bgra.row(y) }, 0);
-            let convert_row = |planes: [&mut [i16]; 3]| {
-                let mut planes = planes.map(|plane| PlaneMut::new(plane, 0));
-                convert(bgra, &mut planes, one_row(size))
-            };
+            let bgra = unsafe { bgra.row(y) };
+            let convert_row = |planes: [&mut [i16]; 3]| convert(bgra, planes);
             // SAFETY: The caller guarantees that the rows are writable, and do not overlap the image. Only this part has them.
             unsafe { writer.write(y, convert_row) }.ok()?;
         }
@@ -337,7 +330,7 @@ unsafe fn join(
     (dst, dst_step): (*mut u8, u32),
     (width, height): (u32, u32),
     limits: Limits,
-    convert: Join,
+    convert: impl Fn([&[i16]; 3], &mut [u8]) -> Result<(), PlaneError> + Sync,
 ) -> Option<()> {
     let size = image_size(width, height)?;
     if is_empty(size) {
@@ -353,10 +346,19 @@ unsafe fn join(
         let mut writer = Writer::new([bgra], writes);
         for y in part {
             // SAFETY: The caller guarantees that the rows are readable.
-            let planes = planes.map(|plane| Plane::new(unsafe { plane.row(y) }, 0));
-            let convert_row = |[bgra]: [&mut [u8]; 1]| convert(planes, &mut PlaneMut::new(bgra, 0), one_row(size));
-            // SAFETY: The caller guarantees that the row is writable, and overlaps no input. Only this part has it.
-            unsafe { writer.write(y, convert_row) }.ok()?;
+            let planes = planes.map(|plane| unsafe { plane.row(y) });
+            if limits.are_above(size) {
+                let convert_row = |[bgra]: [&mut [u8]; 1]| convert(planes, bgra);
+                // SAFETY: The caller guarantees that the row is writable, and overlaps no input. Only this part has it.
+                unsafe { writer.write(y, convert_row) }.ok()?;
+            } else {
+                let sources = planes.map(|plane| (plane.as_ptr().cast(), size_of::<i16>()));
+                let convert_part = |columns: Range<usize>, bgra: &mut [u8]| {
+                    convert(planes.map(|plane| &plane[columns.clone()]), bgra).ok()
+                };
+                // SAFETY: Same as above.
+                unsafe { writer.write_parts(y, sources, convert_part) }?;
+            }
         }
         Some(())
     })

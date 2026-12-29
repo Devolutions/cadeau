@@ -3,7 +3,8 @@
 #![allow(unused_crate_dependencies)] // The library's dependencies are visible here too.
 
 use xmf_color::{
-    bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, ConvertError, Plane, PlaneMut, PlaneName, Size, Yuv420Mut,
+    bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, yuv420_row_to_bgra, yuv420_to_bgra, ConvertError, Plane,
+    PlaneMut, PlaneName, Size, Yuv420, Yuv420Mut,
 };
 
 fn noise(len: usize) -> Vec<u8> {
@@ -53,6 +54,25 @@ fn rows_match_the_whole_frame() {
             assert_eq!((&u[..chroma.0], &v[..chroma.0]), expected, "{width}x{height}");
             assert_eq!((u[chroma.0], v[chroma.0]), (7, 7));
         }
+
+        let plane = |data, stride| Plane { data, stride };
+        let src = Yuv420 {
+            y: plane(&y, width),
+            u: plane(&u, chroma.0),
+            v: plane(&v, chroma.0),
+        };
+        let mut decoded = vec![0; bgra.len()];
+        let mut dst = PlaneMut {
+            data: &mut decoded,
+            stride,
+        };
+        yuv420_to_bgra(src, &mut dst, Size { width, height }).expect("valid planes");
+        for (row, expected) in decoded.chunks_exact(stride).enumerate() {
+            let mut image = vec![0; stride];
+            let (y, start) = (&y[row * width..][..width], row / 2 * chroma.0);
+            yuv420_row_to_bgra(y, &u[start..], &v[start..], &mut image).expect("valid rows");
+            assert_eq!(image, expected, "{width}x{height}");
+        }
     }
 }
 
@@ -77,4 +97,15 @@ fn short_rows_are_refused() {
         refused(PlaneName::V, 1, 2)
     );
     assert_eq!((u, v), ([9; 2], [9; 2]));
+
+    let mut bgra = [9; 12];
+    for (u_len, v_len, bgra_len, error) in [
+        (1, 2, 12, refused(PlaneName::U, 1, 2)),
+        (2, 1, 12, refused(PlaneName::V, 1, 2)),
+        (2, 2, 11, refused(PlaneName::Bgra, 11, 12)),
+    ] {
+        let result = yuv420_row_to_bgra(&[0; 3], &u[..u_len], &v[..v_len], &mut bgra[..bgra_len]);
+        assert_eq!(result, error);
+    }
+    assert_eq!(bgra, [9; 12]);
 }

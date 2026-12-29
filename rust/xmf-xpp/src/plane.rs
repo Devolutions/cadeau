@@ -65,11 +65,13 @@ impl<'a, T> PlaneMut<'a, T> {
 }
 
 /// Returns the length in bytes of a row of pixels. A row that is too long does not fit in any buffer.
+#[inline]
 pub(crate) fn pixel_row_len(width: usize) -> usize {
     width.saturating_mul(BYTES_PER_PIXEL)
 }
 
 /// Returns the first elements of a row that was given apart from its plane.
+#[inline]
 pub(crate) fn row_start<T>(plane: PlaneName, row: &[T], required: usize) -> Result<&[T], PlaneError> {
     let len = row.len();
     row.get(..required).ok_or(PlaneError::OutOfBounds { plane, len })

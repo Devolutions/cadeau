@@ -41,7 +41,8 @@ pub mod scalar;
 mod simd;
 
 pub use convert::{
-    bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, bgra_to_yuv420_rect, yuv420_to_bgra, yuv420_to_bgra_rect,
+    bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, bgra_to_yuv420_rect, yuv420_row_to_bgra, yuv420_to_bgra,
+    yuv420_to_bgra_rect,
 };
 pub use error::{ConvertError, PlaneName};
 pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut};

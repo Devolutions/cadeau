@@ -6,8 +6,8 @@
 
 mod support;
 
-use support::{call_join, call_split, Direction, Layout, Memory, Noise, Place, RUST};
-use xpp_ffi::XPP_SUCCESS;
+use support::{call_compare, call_join, call_split, Direction, Layout, Memory, Noise, Place, RUST};
+use xpp_ffi::{XppRect, XPP_SUCCESS};
 
 /// More pixels than any limit, with sizes that are not multiples of anything.
 const WIDTH: usize = 3851;
@@ -170,5 +170,61 @@ fn ycocg420_to_bgra() {
             let status = call_join(RUST.ycocg420_to_bgra, memory, src, from_row(dst, y), size(height));
             assert_eq!(status, XPP_SUCCESS);
         });
+    }
+}
+
+/// Several threads compare the images. The rectangle must be the one of the tiles that contain all the changes.
+#[test]
+fn compare() {
+    let noise = &mut Noise::new(1);
+    let mut layout = Layout::new();
+    let images = [(); 2].map(|()| layout.place(WIDTH * 4, HEIGHT, 0, Direction::Down));
+    let mut memory = Memory::noise(noise, layout.len());
+    for index in 0..WIDTH * 4 * HEIGHT {
+        memory.set_byte(images[1].start + index, memory.byte(images[0].start + index));
+    }
+    let size = (WIDTH.try_into().expect("small"), HEIGHT.try_into().expect("small"));
+    let edge = |value: usize| i16::try_from(value).expect("small image");
+    let mut check = |changes: &[(usize, usize)]| {
+        let mut expected = XppRect::default();
+        for (index, (x, y)) in changes.iter().enumerate() {
+            let place = images[0].row(*y) + x * 4 + index % 4;
+            memory.set_byte(images[1].row(*y) + x * 4 + index % 4, !memory.byte(place));
+            let tile = XppRect {
+                left: edge(x / 16 * 16),
+                top: edge(y / 16 * 16),
+                right: edge((x / 16 * 16 + 16).min(WIDTH)),
+                bottom: edge((y / 16 * 16 + 16).min(HEIGHT)),
+            };
+            expected = if index == 0 {
+                tile
+            } else {
+                XppRect {
+                    left: expected.left.min(tile.left),
+                    top: expected.top.min(tile.top),
+                    right: expected.right.max(tile.right),
+                    bottom: expected.bottom.max(tile.bottom),
+                }
+            };
+        }
+        let result = call_compare(RUST.compare32, &mut memory, images, size);
+        assert_eq!(result, (i32::from(!changes.is_empty()), expected), "{changes:?}");
+        for (index, (x, y)) in changes.iter().enumerate() {
+            let offset = x * 4 + index % 4;
+            memory.set_byte(images[1].row(*y) + offset, memory.byte(images[0].row(*y) + offset));
+        }
+    };
+    let (right, bottom) = (WIDTH - 1, HEIGHT - 1);
+    check(&[]);
+    for corner in [(0, 0), (right, 0), (0, bottom), (right, bottom)] {
+        check(&[corner]);
+    }
+    check(&[(0, 0), (right, bottom)]);
+    check(&[(right, 0), (0, bottom)]);
+    // The top and the bottom do not have all the columns, but the middle does.
+    check(&[(100, 3), (120, bottom), (0, 1000), (right, 1100)]);
+    for count in (1..4).cycle().take(40) {
+        let changes: Vec<_> = (0..count).map(|_| (noise.below(WIDTH), noise.below(HEIGHT))).collect();
+        check(&changes);
     }
 }

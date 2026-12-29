@@ -42,26 +42,54 @@ impl Limits {
         uncached: 8_000_000,
         ..Self::THREADS
     };
+
+    /// For the caller that already knows that the image is large.
+    pub(crate) const THREADS_FOR_ANY_SIZE: Self = Self {
+        threads: 0,
+        ..Self::NONE
+    };
+
+    /// Tells whether an image of this size is treated like a small one.
+    #[inline]
+    pub(crate) fn are_above(self, size: Size) -> bool {
+        size.width.saturating_mul(size.height) < self.threads.min(self.uncached)
+    }
 }
 
 /// Calls `convert` with all the rows of an image, and how to write them.
 ///
 /// `inputs` and `outputs` are the memory that it uses. If each row of the outputs is separate from the rest, there can be several
-/// calls at the same time, for parts that start with an even row. Otherwise the order of the rows matters, and there is a
+/// calls at the same time, for parts that start with a multiple of 16 rows. Otherwise the order of the rows matters, and there is a
 /// single call.
 ///
 /// So when `convert` only writes the rows of its part, or half of it for smaller planes, no other call uses them.
+#[inline]
 pub(crate) fn for_all_rows(
+    size: Size,
+    limits: Limits,
+    inputs: &[Span],
+    outputs: &[Span],
+    convert: impl Fn(Range<usize>, Writes) -> Option<()> + Sync,
+) -> Option<()> {
+    if limits.are_above(size) {
+        return convert(0..size.height, Writes::Ordinary);
+    }
+    for_large_image(size, limits, inputs, outputs, convert)
+}
+
+/// Apart, so that small images skip all of this.
+#[inline(never)]
+fn for_large_image(
     Size { width, height }: Size,
     limits: Limits,
     inputs: &[Span],
     outputs: &[Span],
     convert: impl Fn(Range<usize>, Writes) -> Option<()> + Sync,
 ) -> Option<()> {
-    let pixels = width.saturating_mul(height);
-    if pixels < limits.threads.min(limits.uncached) || !are_separate(inputs, outputs) {
+    if !are_separate(inputs, outputs) {
         return convert(0..height, Writes::Ordinary);
     }
+    let pixels = width.saturating_mul(height);
     let writes = if pixels < limits.uncached {
         Writes::Ordinary
     } else {
@@ -78,7 +106,7 @@ pub(crate) fn for_all_rows(
         return convert(0..height, writes);
     }
 
-    let part = height.div_ceil(threads * PARTS_PER_THREAD).next_multiple_of(2);
+    let part = height.div_ceil(threads * PARTS_PER_THREAD).next_multiple_of(16);
     let next_part = AtomicUsize::new(0);
     let is_ok = AtomicBool::new(true);
     let work = || loop {
@@ -258,7 +286,7 @@ mod tests {
             let mut end = 0;
             for (part, writes) in parts {
                 assert_eq!(part.start, end, "height {height}");
-                assert_eq!(part.start % 2, 0, "height {height}");
+                assert_eq!(part.start % 16, 0, "height {height}");
                 assert_eq!(writes, Writes::Uncached);
                 assert!(part.end > part.start);
                 end = part.end;
@@ -282,7 +310,7 @@ mod tests {
             });
             assert_eq!(result, Some(()));
         }
-        let parts = parts(Size { width: 100, height: 10 }, limits, &[]);
+        let parts = parts(Size { width: 10, height: 100 }, limits, &[]);
         assert!(parts.len() > 1 || thread::available_parallelism().map_or(1, NonZeroUsize::get) == 1);
     }
 

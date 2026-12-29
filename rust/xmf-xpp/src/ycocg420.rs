@@ -23,7 +23,7 @@ use bytemuck::cast;
 use wide::{i16x8, i32x4, i32x8, u8x16};
 
 use crate::error::{PlaneError, PlaneName};
-use crate::pixels::{load_bgr, pad, store_bgr, write, LANES, OPAQUE};
+use crate::pixels::{last_block, load_bgr, pad, store_bgr, write, LANES, OPAQUE};
 use crate::plane::{pixel_row_len, row_start, Plane, PlaneMut, BYTES_PER_PIXEL};
 use crate::ycocg::from_bgr;
 use crate::Size;
@@ -139,44 +139,40 @@ pub fn ycocg420_to_bgra_row(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) 
 }
 
 fn convert_luma(bgra: &[u8], luma: &mut [u8]) {
-    let mut bgra = bgra.chunks_exact(BYTES);
-    let mut luma = luma.chunks_exact_mut(PIXELS);
-    for (bgra, luma) in bgra.by_ref().zip(luma.by_ref()) {
+    for (bgra, luma) in bgra.chunks_exact(BYTES).zip(luma.chunks_exact_mut(PIXELS)) {
         write(luma, &luma_block(bgra));
     }
-
-    let luma = luma.into_remainder();
-    if !luma.is_empty() {
-        write(luma, &luma_block(bgra.remainder()));
+    if let Some(start) = last_block::<PIXELS>(luma.len()) {
+        write(&mut luma[start..], &luma_block(&bgra[start * BYTES_PER_PIXEL..]));
     }
 }
 
-#[inline]
+#[allow(clippy::inline_always)] // Otherwise it is only inlined if it is called once.
+#[inline(always)]
 fn luma_block(bgra: &[u8]) -> [u8; PIXELS] {
     let [low, high] = load_ycocg(bgra).map(|[luma, _, _]| luma);
     u8x16::narrow_i16x8(low, high).to_array()
 }
 
 fn convert_chroma(top: &[u8], bottom: &[u8], co: &mut [u8], cg: &mut [u8]) {
-    let mut bgra = (top.chunks_exact(BYTES), bottom.chunks_exact(BYTES));
-    let mut planes = (co.chunks_exact_mut(LANES), cg.chunks_exact_mut(LANES));
-    let blocks = bgra.0.by_ref().zip(bgra.1.by_ref());
-    for ((top, bottom), (co, cg)) in blocks.zip(planes.0.by_ref().zip(planes.1.by_ref())) {
+    let bgra = top.chunks_exact(BYTES).zip(bottom.chunks_exact(BYTES));
+    let planes = co.chunks_exact_mut(LANES).zip(cg.chunks_exact_mut(LANES));
+    for ((top, bottom), (co, cg)) in bgra.zip(planes) {
         let block = chroma_block(top, bottom);
         write(co, &block[0]);
         write(cg, &block[1]);
     }
-
-    let (co, cg) = (planes.0.into_remainder(), planes.1.into_remainder());
-    if !co.is_empty() {
-        let block = chroma_block(bgra.0.remainder(), bgra.1.remainder());
-        write(co, &block[0]);
-        write(cg, &block[1]);
+    if let Some(start) = last_block::<LANES>(co.len()) {
+        let first = start * 2 * BYTES_PER_PIXEL;
+        let block = chroma_block(&top[first..], &bottom[first..]);
+        write(&mut co[start..], &block[0]);
+        write(&mut cg[start..], &block[1]);
     }
 }
 
 /// `Co = (sum of the Co of 4 pixels + 1024) >> 3`, and the same for Cg.
-#[inline]
+#[allow(clippy::inline_always)] // Otherwise it is only inlined if it is called once.
+#[inline(always)]
 fn chroma_block(top: &[u8], bottom: &[u8]) -> [[u8; LANES]; 2] {
     let (top, bottom) = (load_ycocg(top), load_ycocg(bottom));
     let average = |plane: usize| {
@@ -200,20 +196,14 @@ fn load_ycocg(bgra: &[u8]) -> [[i16x8; 3]; 2] {
 }
 
 fn convert_to_bgra(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) {
-    let mut luma = luma.chunks_exact(PIXELS);
-    let mut chroma = (co.chunks_exact(LANES), cg.chunks_exact(LANES));
-    let mut bgra = bgra.chunks_exact_mut(BYTES);
-    let planes = luma.by_ref().zip(chroma.0.by_ref().zip(chroma.1.by_ref()));
-    for ((luma, (co, cg)), bgra) in planes.zip(bgra.by_ref()) {
+    let chroma = co.chunks_exact(LANES).zip(cg.chunks_exact(LANES));
+    let planes = luma.chunks_exact(PIXELS).zip(chroma);
+    for ((luma, (co, cg)), bgra) in planes.zip(bgra.chunks_exact_mut(BYTES)) {
         write(bgra, &bgra_block(luma, co, cg));
     }
-
-    let bgra = bgra.into_remainder();
-    if !bgra.is_empty() {
-        write(
-            bgra,
-            &bgra_block(luma.remainder(), chroma.0.remainder(), chroma.1.remainder()),
-        );
+    if let Some(start) = last_block::<LANES>(co.len()) {
+        let block = bgra_block(&luma[2 * start..], &co[start..], &cg[start..]);
+        write(&mut bgra[start * 2 * BYTES_PER_PIXEL..], &block);
     }
 }
 
@@ -225,7 +215,8 @@ fn convert_to_bgra(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) {
 /// B = Y - Cg - Co + 256
 /// R = Y - Cg + Co + 1
 /// ```
-#[inline]
+#[allow(clippy::inline_always)] // Otherwise it is only inlined if it is called once.
+#[inline(always)]
 fn bgra_block(luma: &[u8], co: &[u8], cg: &[u8]) -> [u8; BYTES] {
     let luma: i16x8 = cast(pad::<_, PIXELS>(luma));
     let [co, cg] = [co, cg].map(|plane| i16x8::from_u8x16_low(cast([pad(plane), [0; LANES]])));

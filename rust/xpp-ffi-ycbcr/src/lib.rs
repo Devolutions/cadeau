@@ -3,10 +3,8 @@
 //! A program that links `xmf.dll` before `xpp` takes them from there, and must not get them again with the other functions of
 //! `xpp`. The linker takes whole object files, and there is one per crate, so they have their own.
 
-use xmf_color::{bgra_row_to_luma, bgra_rows_to_chroma, yuv420_to_bgra, Plane, PlaneMut, Yuv420};
-use xpp_ffi_rows::{
-    bgra_len, half_rounded_up, image_size, is_empty, one_row, read_planes, signed, status, Rows, XppStatus,
-};
+use xmf_color::{bgra_row_to_luma, bgra_rows_to_chroma, yuv420_row_to_bgra};
+use xpp_ffi_rows::{bgra_len, half_rounded_up, image_size, is_empty, read_planes, signed, status, Rows, XppStatus};
 
 /// Converts YCbCr 4:2:0, full range BT.709, to BGRA with an alpha of 255. U and V have half the size, rounded up.
 ///
@@ -38,13 +36,7 @@ pub unsafe extern "C" fn Xpp_YCbCr420ToRGB_8u_P3AC4R(
             let [luma, u, v] = [(luma, y), (u, y / 2), (v, y / 2)].map(|(plane, y)| unsafe { plane.row(y) });
             // SAFETY: The caller guarantees that the row is writable, and overlaps no other one.
             let bgra = unsafe { bgra.row_mut(y) };
-            let [y, u, v] = [luma, u, v].map(|data| Plane {
-                data,
-                stride: data.len(),
-            });
-            let stride = bgra.len();
-            let mut bgra = PlaneMut { data: bgra, stride };
-            yuv420_to_bgra(Yuv420 { y, u, v }, &mut bgra, one_row(size)).ok()?;
+            yuv420_row_to_bgra(luma, u, v, bgra).ok()?;
         }
         Some(())
     })

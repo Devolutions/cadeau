@@ -82,6 +82,7 @@ pub fn yuv420_to_bgra_rect(
 /// # Errors
 ///
 /// Fails without writing anything when `bgra` is too short.
+#[inline]
 pub fn bgra_row_to_luma(bgra: &[u8], y: &mut [u8]) -> Result<(), ConvertError> {
     let bgra = row_start(PlaneName::Bgra, bgra, y.len().saturating_mul(BYTES_PER_PIXEL))?;
     Simd::luma_row(bgra, y);
@@ -95,6 +96,7 @@ pub fn bgra_row_to_luma(bgra: &[u8], y: &mut [u8]) -> Result<(), ConvertError> {
 /// # Errors
 ///
 /// Fails without writing anything when a row is too short.
+#[inline]
 pub fn bgra_rows_to_chroma(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) -> Result<(), ConvertError> {
     let width = top.len() / BYTES_PER_PIXEL;
     let (row_len, chroma_width) = (width * BYTES_PER_PIXEL, width.div_ceil(2));
@@ -106,6 +108,21 @@ pub fn bgra_rows_to_chroma(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]
     row_start(PlaneName::U, u, chroma_width)?;
     row_start(PlaneName::V, v, chroma_width)?;
     Simd::chroma_row(&top[..row_len], bottom, &mut u[..chroma_width], &mut v[..chroma_width]);
+    Ok(())
+}
+
+/// Converts one row of luma, U and V to BGRA, for images that are not a single slice. The length of `y` is the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when a row is too short.
+#[inline]
+pub fn yuv420_row_to_bgra(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) -> Result<(), ConvertError> {
+    let (row_len, chroma_width) = (y.len().saturating_mul(BYTES_PER_PIXEL), y.len().div_ceil(2));
+    let u = row_start(PlaneName::U, u, chroma_width)?;
+    let v = row_start(PlaneName::V, v, chroma_width)?;
+    row_start(PlaneName::Bgra, bgra, row_len)?;
+    Simd::bgra_row(y, u, v, &mut bgra[..row_len]);
     Ok(())
 }
 

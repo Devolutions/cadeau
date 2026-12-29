@@ -26,6 +26,7 @@ pub const BYTES_PER_PIXEL: usize = 4;
 /// Runs the body of an exported function, which returns `None` when it refuses its arguments.
 ///
 /// No panic is expected, but one must not go through C code.
+#[inline]
 pub fn status(body: impl FnOnce() -> Option<()>) -> XppStatus {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Some(())) => XPP_SUCCESS,
@@ -57,12 +58,14 @@ pub struct Span {
 impl Span {
     /// Tells whether no row of this image overlaps another one.
     #[must_use]
+    #[inline]
     pub fn has_separate_rows(&self) -> bool {
         self.has_separate_rows
     }
 
     /// Tells whether two images have bytes in common, or alternate in the same memory.
     #[must_use]
+    #[inline]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.bytes.start < other.bytes.end && other.bytes.start < self.bytes.end
     }
@@ -74,6 +77,7 @@ impl<T: Copy> Rows<T> {
     ///
     /// `step` is in bytes. It does not matter for a single row.
     #[must_use]
+    #[inline]
     pub fn new(first: *mut T, step: i32, len: usize, height: usize) -> Option<Self> {
         let step = isize::try_from(step).ok()?;
         let row_size = isize::try_from(len.checked_mul(size_of::<T>())?).ok()?;
@@ -87,18 +91,21 @@ impl<T: Copy> Rows<T> {
 
     /// Same as [`Rows::new`], for rows to read.
     #[must_use]
+    #[inline]
     pub fn new_const(first: *const T, step: i32, len: usize, height: usize) -> Option<Self> {
         Self::new(first.cast_mut(), step, len, height)
     }
 
     /// Returns the number of elements in a row.
     #[must_use]
+    #[inline]
     pub fn row_len(self) -> usize {
         self.len
     }
 
     /// Returns the memory of the first `height` rows. It is not above the height given to [`Rows::new`].
     #[must_use]
+    #[inline]
     pub fn span(self, height: usize) -> Span {
         let (first, last) = (self.first as usize, self.address(height.saturating_sub(1)) as usize);
         let row_size = self.len * size_of::<T>();
@@ -110,6 +117,7 @@ impl<T: Copy> Rows<T> {
 
     /// Returns the address of row `y`, which is below the height given to [`Rows::new`].
     #[must_use]
+    #[inline]
     pub fn address(self, y: usize) -> *mut T {
         // The distance to the last row was checked.
         let distance = self.step.unsigned_abs().wrapping_mul(y);
@@ -127,6 +135,7 @@ impl<T: Copy> Rows<T> {
     /// # Safety
     ///
     /// Row `y` must be readable during `'a`, and nothing may write to it meanwhile.
+    #[inline]
     pub unsafe fn row<'a>(self, y: usize) -> &'a [T] {
         // SAFETY: The address is aligned, the length was checked, and the caller guarantees the rest.
         unsafe { slice::from_raw_parts(self.address(y), self.len) }
@@ -137,6 +146,7 @@ impl<T: Copy> Rows<T> {
     /// # Safety
     ///
     /// Row `y` must be readable and writable during `'a`, and nothing else may use it meanwhile.
+    #[inline]
     pub unsafe fn row_mut<'a>(self, y: usize) -> &'a mut [T] {
         // SAFETY: The address is aligned, the length was checked, and the caller guarantees the rest.
         unsafe { slice::from_raw_parts_mut(self.address(y), self.len) }
@@ -152,6 +162,7 @@ impl<T: Copy + Default> Rows<T> {
     /// # Safety
     ///
     /// The rows must be readable and writable, and nothing else may use them meanwhile.
+    #[inline]
     pub unsafe fn write_rows<const N: usize, R>(
         planes: [Self; N],
         y: usize,
@@ -181,6 +192,7 @@ impl<T: Copy + Default> Rows<T> {
 
 /// Returns the size of an image, or `None` if it does not fit in memory.
 #[must_use]
+#[inline]
 pub fn image_size(width: u32, height: u32) -> Option<Size> {
     Some(Size {
         width: usize::try_from(width).ok()?,
@@ -190,12 +202,14 @@ pub fn image_size(width: u32, height: u32) -> Option<Size> {
 
 /// Tells whether an image has no pixel. Its addresses do not matter then.
 #[must_use]
+#[inline]
 pub fn is_empty(size: Size) -> bool {
     size.width == 0 || size.height == 0
 }
 
 /// Reads a step that the headers declare as unsigned. The C code uses it as a signed one.
 #[must_use]
+#[inline]
 pub fn signed(step: u32) -> i32 {
     i32::from_ne_bytes(step.to_ne_bytes())
 }
@@ -206,6 +220,7 @@ pub fn signed(step: u32) -> i32 {
 ///
 /// `planes` and `steps` must be null, or point to three readable values.
 #[must_use]
+#[inline]
 pub unsafe fn read_planes<T: Copy, P: Address<T>>(
     planes: *const P,
     steps: *const u32,
@@ -245,18 +260,21 @@ impl<T> Address<T> for *mut T {
 
 /// Returns the length of a row of BGRA, or `None` if it does not fit in memory.
 #[must_use]
+#[inline]
 pub fn bgra_len(size: Size) -> Option<usize> {
     size.width.checked_mul(BYTES_PER_PIXEL)
 }
 
 /// Returns the size of one row of an image.
 #[must_use]
+#[inline]
 pub fn one_row(size: Size) -> Size {
     Size { height: 1, ..size }
 }
 
 /// Returns the size of the U and V planes.
 #[must_use]
+#[inline]
 pub fn half_rounded_up(size: Size) -> Size {
     Size {
         width: size.width.div_ceil(2),

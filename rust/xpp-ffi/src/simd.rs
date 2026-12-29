@@ -19,10 +19,22 @@ static LEVEL: AtomicU32 = AtomicU32::new(UNKNOWN);
 /// Detects the instructions of the processor, unless this was done before or [`Xpp_SimdSet`] was called.
 #[no_mangle]
 pub extern "C" fn Xpp_SimdInit() -> u32 {
+    init()
+}
+
+/// Same as [`Xpp_SimdInit`], which the compiler does not inline.
+#[inline]
+pub(crate) fn init() -> u32 {
     let level = LEVEL.load(Ordering::Relaxed);
     if level != UNKNOWN {
         return level;
     }
+    init_from_processor()
+}
+
+#[cold]
+#[inline(never)]
+fn init_from_processor() -> u32 {
     let level = detect();
     LEVEL.store(level, Ordering::Relaxed);
     level

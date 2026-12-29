@@ -65,69 +65,32 @@ have no C function. They are not ported.
 `xpp-ffi` exports the C functions of `include/xpp`, and builds the static library. Its `PORTING.md` tells what it does with
 negative steps, areas that overlap, invalid arguments and the tables of functions.
 
-The functions in `rows` are for it: each row is a slice, so the images can have any layout.
+The functions in `rows` are for it: each row is a slice, so the images can have any layout. They also cost less than those for
+whole planes when the image is small, because they check less.
 
 ## Speed
 
-Times in ms for 1920x1200 pixels, on an Intel Core Ultra 9 285HX with 24 cores. `compare_speed` ran 2 to 4 times for each
-function, while other programs used less than 40% of the processor. The table has the best time, the median of the
-medians, and Rust / C for both. For the comparisons, the name is the place of the differences. Halide uses several threads
-for copy, YCoCg and YCoCg 4:2:0. This crate uses one, and `xpp-ffi` up to 4 for large images.
-
-| Function | Rust best | Rust median | C best | C median | Rust / C: best, median |
-|---|---|---|---|---|---|
-| Copy | 0.32 | 0.41 | 0.29 | 0.39 | 1.08, 1.05 |
-| Move up by 8 rows | 0.21 | 0.24 | 0.29 | 0.33 | 0.74, 0.73 |
-| Move down by 8 rows | 0.23 | 0.25 | 0.30 | 0.33 | 0.76, 0.78 |
-| Multiply alpha | 1.48 | 1.72 | 2.51 | 2.88 | 0.59, 0.60 |
-| Unmultiply alpha | 1.70 | 1.94 | 8.27 | 8.96 | 0.21, 0.22 |
-| Compare32, equal images | 0.34 | 0.39 | 0.33 | 0.39 | 1.03, 1.01 |
-| Compare32, first and last rows | 0.36 | 0.42 | 0.32 | 0.39 | 1.11, 1.07 |
-| Compare32, column 0 | 0.35 | 0.41 | 0.35 | 0.41 | 1.02, 1.01 |
-| Compare32, column 960 | 0.30 | 0.41 | 0.30 | 0.39 | 1.02, 1.05 |
-| Compare32, column 1919 | 0.28 | 0.38 | 0.27 | 0.37 | 1.02, 1.03 |
-| Compare32, columns 0 to 99 | 0.33 | 0.48 | 0.31 | 0.46 | 1.04, 1.03 |
-| Compare32, left half | 0.19 | 0.27 | 0.17 | 0.24 | 1.12, 1.13 |
-| Compare32, 800x600 window | 0.26 | 0.38 | 0.25 | 0.34 | 1.05, 1.12 |
-| Compare32, everything | 0.003 | 0.004 | 0.010 | 0.015 | 0.30, 0.27 |
-| Compare8, equal images | 0.32 | 0.41 | 0.53 | 0.68 | 0.61, 0.60 |
-| Compare8, first and last rows | 0.36 | 0.47 | 0.52 | 0.64 | 0.68, 0.74 |
-| Compare8, column 0 | 0.35 | 0.45 | 0.53 | 0.70 | 0.66, 0.64 |
-| Compare8, column 960 | 0.35 | 0.42 | 0.48 | 0.69 | 0.73, 0.60 |
-| Compare8, column 1919 | 0.36 | 0.44 | 0.55 | 0.75 | 0.64, 0.59 |
-| Compare8, columns 0 to 99 | 0.38 | 0.42 | 0.58 | 0.77 | 0.65, 0.54 |
-| Compare8, left half | 0.23 | 0.29 | 0.90 | 1.11 | 0.26, 0.26 |
-| Compare8, 800x600 window | 0.31 | 0.37 | 0.67 | 0.89 | 0.46, 0.41 |
-| Compare8, everything | 0.004 | 0.004 | 1.23 | 1.47 | under 0.01, under 0.01 |
-| BGRA to YCoCg | 0.59 | 0.80 | 0.87 | 1.06 | 0.67, 0.76 |
-| YCoCg to BGRA | 0.46 | 0.69 | 0.32 | 0.40 | 1.41, 1.74 |
-| BGRA to YCoCg 4:2:0 | 0.61 | 0.71 | 0.60 | 0.70 | 1.02, 1.01 |
-| YCoCg 4:2:0 to BGRA | 0.32 | 0.41 | 0.30 | 0.37 | 1.05, 1.11 |
-| BGRA to A710 | 0.69 | 0.87 | 1.93 | 2.23 | 0.36, 0.39 |
-| A710 to BGRA | 0.74 | 0.89 | 2.51 | 2.91 | 0.29, 0.31 |
-| `mul_c`, 4.6 million values | 0.24 | 0.50 | 1.16 | 1.45 | 0.21, 0.34 |
-| `div_c`, 4.6 million values | 5.52 | 5.75 | 5.51 | 5.77 | 1.00, 1.00 |
-
-YCoCg to BGRA is the only function above 1.5 times the time of C at this size, and only in some runs. The ratio of the best
-times was between 1.3 and 1.7 when the images were in the caches, and between 1.3 and 2.1 when they were not. The medians
-were 1.4 to 1.9 here, and up to 2.5 on a busy computer. The notes of `xpp-ffi` have the other sizes, and
-the times with its threads. The threads of Halide are the difference. With `HL_NUM_THREADS=1`, in 1 to 3 runs:
-
-| Function | Rust best | Rust median | C best | C median | Rust / C: best, median |
-|---|---|---|---|---|---|
-| Copy | 0.37 | 0.43 | 0.39 | 0.46 | 0.95, 0.93 |
-| BGRA to YCoCg | 0.60 | 0.77 | 3.06 | 3.35 | 0.20, 0.23 |
-| YCoCg to BGRA | 0.51 | 0.69 | 1.77 | 1.93 | 0.29, 0.35 |
-| BGRA to YCoCg 4:2:0 | 0.57 | 0.71 | 2.90 | 3.34 | 0.20, 0.21 |
-| YCoCg 4:2:0 to BGRA | 0.33 | 0.43 | 1.80 | 1.93 | 0.18, 0.22 |
-
-In the cache of the processor, YCoCg to BGRA takes 0.34 ms for the same number of pixels: the rest is the time to reach 23
-MB of memory. Reading the next row ahead, or writing to a small buffer first, did not make it faster.
+The notes of [`xpp-ffi`](../xpp-ffi/PORTING.md) compare each function with C for 12 sizes, from one pixel to 7680x4320, and tell where C is
+faster. `cargo run --release -p xmf-xpp --example compare_speed` does the same for the functions of this crate, which always use one
+thread.
 
 The comparisons read each byte at most about once, wherever the differences are.
 
 The conversions use the `wide` crate, like `xmf-color`. The loops keep whole blocks apart from the last one of each row:
 with a single loop, the compiler goes through memory for each block, and the conversions to BGRA take twice the time.
+
+### How the loops are written
+
+- **Division**: `div_c` multiplies by the inverse of the divisor, in 16 bits, and shifts when it is a power of 2. An ignored test
+  checks all pairs of a value and a divisor.
+- **Comparisons**: the first loop only looks for a row that differs, 256 bytes at a time. The search for the columns starts
+  at that row, and skips what is between the edges found so far. Rows of less than 16 bytes and of up to 64 bytes have their own loops.
+- **End of a row**: the last block of a conversion ends with the row, so it does some pixels twice. In-place functions and rows
+  shorter than a block copy the rest to a block of its own. Fewer than 4 pixels are converted one at a time.
+- **Copies of a constant size**: the compiler calls `memcpy` for short rests of variable size, which took more time than the conversion of
+  a small image. They are split into parts whose sizes are constants.
+- **Calls**: a function or a closure used at two places of a loop is often not inlined, and then its vectors go through memory. `map`
+  on an array did the same. This doubled the time of YCoCg to BGRA, so the blocks are functions with `#[inline(always)]`.
 
 ## Tests
 

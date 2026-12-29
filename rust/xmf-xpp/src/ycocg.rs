@@ -1,7 +1,7 @@
 use wide::i16x8;
 
 use crate::error::{PlaneError, PlaneName};
-use crate::pixels::{join_planes, split_planes};
+use crate::pixels::{join_checked_row, join_planes, split_checked_row, split_planes};
 use crate::plane::{Plane, PlaneMut};
 use crate::Size;
 
@@ -15,10 +15,16 @@ const NAMES: [PlaneName; 3] = [PlaneName::Y, PlaneName::Co, PlaneName::Cg];
 ///
 /// Fails without writing anything when a plane cannot hold an image of this size.
 pub fn bgra_to_ycocg(src: Plane<'_, u8>, dst: &mut [PlaneMut<'_, i16>; 3], size: Size) -> Result<(), PlaneError> {
-    split_planes(src, dst, NAMES, size, |bgr| {
-        let [luma, co, cg] = from_bgr(bgr);
-        [luma - i16x8::splat(128), co, cg]
-    })
+    split_planes(src, dst, NAMES, size, from_bgr_centered)
+}
+
+/// Does the same as [`bgra_to_ycocg`](crate::bgra_to_ycocg) for one row. The length of the first plane is the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when a row is too short.
+pub fn bgra_to_ycocg_row(bgra: &[u8], planes: [&mut [i16]; 3]) -> Result<(), PlaneError> {
+    split_checked_row(bgra, planes, NAMES, from_bgr_centered)
 }
 
 /// Converts YCoCg-R planes, in the order Y, Co and Cg, to BGRA with an alpha of 255.
@@ -30,6 +36,22 @@ pub fn bgra_to_ycocg(src: Plane<'_, u8>, dst: &mut [PlaneMut<'_, i16>; 3], size:
 /// Fails without writing anything when a plane cannot hold an image of this size.
 pub fn ycocg_to_bgra(src: [Plane<'_, i16>; 3], dst: &mut PlaneMut<'_, u8>, size: Size) -> Result<(), PlaneError> {
     join_planes(src, NAMES, dst, size, to_bgr)
+}
+
+/// Does the same as [`ycocg_to_bgra`](crate::ycocg_to_bgra) for one row. The length of the first plane is the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when a row is too short.
+pub fn ycocg_to_bgra_row(planes: [&[i16]; 3], bgra: &mut [u8]) -> Result<(), PlaneError> {
+    join_checked_row(planes, NAMES, bgra, to_bgr)
+}
+
+/// Returns Y minus 128, then Co and Cg.
+#[inline]
+fn from_bgr_centered(bgr: [i16x8; 3]) -> [i16x8; 3] {
+    let [luma, co, cg] = from_bgr(bgr);
+    [luma - i16x8::splat(128), co, cg]
 }
 
 /// Returns Y, from 0 to 255, then Co and Cg.

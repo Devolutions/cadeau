@@ -29,6 +29,42 @@ fn comparisons_match() {
     check_compare(cases(), 1, xmf_xpp::compare8, scalar::compare8);
 }
 
+/// All lengths of a row, because the search has several parts, with a change at each place where one can start or end.
+#[test]
+fn comparisons_match_for_all_lengths() {
+    let height = 6;
+    for width in 1..=600 {
+        let stride = isize::try_from(width).expect("small");
+        let first = vec![7; width * height];
+        let near = |x: usize| [x.saturating_sub(1), x, x + 1];
+        let places = (0..=width).step_by(16).flat_map(near).chain(near(width - 1));
+        for (index, x) in places.filter(|x| *x < width).enumerate() {
+            let mut second = first.clone();
+            second[index % height * width + x] = 8;
+            let images = [&first, &second].map(|image| Plane::new(image, stride));
+            let check = |size, compare: Compare, expected: Compare| {
+                let result = compare(images[0], images[1], size);
+                assert!(matches!(result, Ok(Some(_))), "width {width}, column {x}");
+                assert_eq!(
+                    result,
+                    expected(images[0], images[1], size),
+                    "width {width}, column {x}"
+                );
+            };
+            check(Size { width, height }, xmf_xpp::compare8, scalar::compare8);
+            if width % 4 == 0 {
+                let size = Size {
+                    width: width / 4,
+                    height,
+                };
+                check(size, xmf_xpp::compare32, scalar::compare32);
+            }
+        }
+    }
+}
+
+type Compare = fn(Plane<'_, u8>, Plane<'_, u8>, Size) -> Result<Option<Rect>, PlaneError>;
+
 #[test]
 fn alpha_matches() {
     check_packed(cases(), |_| {}, xmf_xpp::multiply_alpha, scalar::multiply_alpha);

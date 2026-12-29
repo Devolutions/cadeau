@@ -251,6 +251,45 @@ fn all_columns_are_compared() {
     assert_eq!(result, (1, expected));
 }
 
+/// All lengths of short rows, and some around the length from which another function copies them, with all kinds of overlap.
+#[test]
+fn moves_of_all_widths() {
+    const STEP: usize = 600 * 4;
+    let mut memory = Memory::noise(&mut Noise::new(1), STEP * 8);
+    let int = |value: usize| i32::try_from(value).expect("small image");
+    for width in (1..=70).chain([127, 128, 129, 200, 500, 511, 512, 513]) {
+        for (from, to) in [
+            (0, 1),
+            (1, 0),
+            (0, 5),
+            (5, 0),
+            (3, 40),
+            (40, 3),
+            (0, 80),
+            (80, 0),
+            (9, 9),
+        ] {
+            for (from_y, to_y) in [(0, 2), (2, 0), (1, 1)] {
+                let mut expected = memory.clone();
+                for y in 0..5 {
+                    for x in 0..width * 4 {
+                        let value = memory.byte((from_y + y) * STEP + from * 4 + x);
+                        expected.set_byte((to_y + y) * STEP + to * 4 + x, value);
+                    }
+                }
+                let [step, from_x, from_y, to_x, to_y] = [STEP, from, from_y, to, to_y].map(int);
+                // SAFETY: Both rectangles are inside of the memory.
+                let status = unsafe { Xpp_Move(memory.at(0), step, to_x, to_y, int(width), 5, from_x, from_y) };
+                assert_eq!(status, XPP_SUCCESS);
+                assert!(
+                    memory == expected,
+                    "width {width} from {from}, {from_y} to {to}, {to_y}"
+                );
+            }
+        }
+    }
+}
+
 /// The C library divides by zero, which stops the process.
 #[test]
 fn transparent_pixels_become_black() {
