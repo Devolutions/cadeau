@@ -1,6 +1,8 @@
 use core::fmt;
+use std::sync::Arc;
 
-use crate::codec::frame::Frame as CodecFrame;
+use crate::codec::frame::{Frame as CodecFrame, Planes, Samples};
+use crate::codec::sample::Sample;
 use crate::error::{DecodeError, Result};
 
 /// Chroma subsampling of a frame.
@@ -69,10 +71,13 @@ pub enum ColorRange {
 }
 
 /// One plane of a [`Frame`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// Two planes are equal if their samples are, whatever their stride.
+#[derive(Clone, Copy)]
 pub struct Plane<'a> {
     data: &'a [u8],
     stride: usize,
+    row_len: usize,
     width: u32,
     height: u32,
 }
@@ -80,7 +85,8 @@ pub struct Plane<'a> {
 impl<'a> Plane<'a> {
     /// Samples of the plane: `stride * height` bytes.
     ///
-    /// A sample is one byte if the bit depth is 8. Otherwise it is two bytes, in native byte order.
+    /// A sample is one byte if the bit depth is 8. Otherwise it is two bytes, in native byte order. There can be padding
+    /// at the end of the rows, with any values.
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
@@ -102,10 +108,18 @@ impl<'a> Plane<'a> {
 
     /// The rows from top to bottom, in bytes, without padding.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
-        // There is no padding: see `Frame::copy_from`.
-        self.data.chunks_exact(self.stride)
+        let row_len = self.row_len;
+        self.data.chunks_exact(self.stride).map(move |row| &row[..row_len])
     }
 }
+
+impl PartialEq for Plane<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.width, self.height) == (other.width, other.height) && self.rows().eq(other.rows())
+    }
+}
+
+impl Eq for Plane<'_> {}
 
 impl fmt::Debug for Plane<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,7 +134,7 @@ impl fmt::Debug for Plane<'_> {
 /// A decoded frame, returned by [`Decoder::next_frame`].
 ///
 /// [`Decoder::next_frame`]: crate::Decoder::next_frame
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Frame {
     width: u32,
     height: u32,
@@ -132,14 +146,26 @@ pub struct Frame {
     color_range: ColorRange,
     chroma_width: u32,
     chroma_height: u32,
-    planes: [Vec<u8>; 3],
+    storage: Storage,
+}
+
+/// Where the samples of a frame are.
+#[derive(Clone)]
+enum Storage {
+    /// In a frame of the decoder. This is faster, but only possible if each plane is in one piece and has 8 bits.
+    Shared(Arc<CodecFrame>),
+    /// In rows without padding.
+    Copied([Vec<u8>; 3]),
 }
 
 impl Frame {
-    /// Bytes allocated for the planes.
+    /// Bytes allocated for the copies of the planes.
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
-        self.planes.iter().map(Vec::capacity).sum()
+        match &self.storage {
+            Storage::Shared(_) => 0,
+            Storage::Copied(planes) => planes.iter().map(Vec::capacity).sum(),
+        }
     }
 
     /// Width of the frame, in pixels.
@@ -190,44 +216,48 @@ impl Frame {
     /// The Y, U and V planes.
     pub fn planes(&self) -> [Plane<'_>; 3] {
         let bytes_per_sample = if self.bit_depth == 8 { 1 } else { 2 };
-        let [y, u, v] = &self.planes;
-        let plane = |data, width: u32, height| Plane {
-            data,
-            stride: width as usize * bytes_per_sample,
-            width,
-            height,
+        let plane = |p: usize, width: u32, height: u32| {
+            let row_len = width as usize * bytes_per_sample;
+            let (data, stride) = match &self.storage {
+                Storage::Shared(frame) => shared_plane(frame, p).expect("only such frames are shared"),
+                Storage::Copied(planes) => (planes[p].as_slice(), row_len),
+            };
+            Plane {
+                data,
+                stride,
+                row_len,
+                width,
+                height,
+            }
         };
         [
-            plane(y, self.width, self.height),
-            plane(u, self.chroma_width, self.chroma_height),
-            plane(v, self.chroma_width, self.chroma_height),
+            plane(0, self.width, self.height),
+            plane(1, self.chroma_width, self.chroma_height),
+            plane(2, self.chroma_width, self.chroma_height),
         ]
     }
 
-    /// Copies the visible part of `source`, without padding, into the buffers of `recycled` if they have the same size.
-    pub(crate) fn copy_from(source: &CodecFrame, recycled: Option<Self>) -> Result<Self> {
-        let info = &source.info;
-        let mut planes = recycled.map(|frame| frame.planes).unwrap_or_default();
-        for (p, dst) in planes.iter_mut().enumerate() {
-            let (width, height) = source.vis[p];
-            let bytes_per_sample = if info.bit_depth == 8 { 1 } else { 2 };
-            let size = width * height * bytes_per_sample;
-            if dst.len() != size {
-                // Do not keep the memory of a larger frame.
-                *dst = Vec::new();
-            }
-            dst.clear();
-            dst.try_reserve_exact(size).map_err(|_| DecodeError::OutOfMemory)?;
-            for y in 0..height {
-                let row = &source.row(p, y)[..width];
-                if info.bit_depth == 8 {
-                    #[allow(clippy::cast_possible_truncation)] // 8-bit samples are at most 255.
-                    dst.extend(row.iter().map(|&sample| sample as u8));
-                } else {
-                    dst.extend(row.iter().flat_map(|sample| sample.to_ne_bytes()));
-                }
-            }
+    /// The buffers for the next frame, if this one is a copy.
+    pub(crate) fn into_buffers(self) -> [Vec<u8>; 3] {
+        match self.storage {
+            Storage::Shared(_) => Default::default(),
+            Storage::Copied(planes) => planes,
         }
+    }
+
+    /// The visible part of `source`. If it has to be copied, this uses the `buffers` that have the same size.
+    pub(crate) fn new(source: Arc<CodecFrame>, buffers: [Vec<u8>; 3]) -> Result<Self> {
+        let info = source.info;
+        let storage = if (0..3).all(|p| shared_plane(&source, p).is_some()) {
+            Storage::Shared(source)
+        } else {
+            Storage::Copied(match &source.samples {
+                Samples::Bytes(planes) => copy_planes(planes, 1, buffers, |out, row| out.extend_from_slice(row)),
+                Samples::Words(planes) => copy_planes(planes, 2, buffers, |out, row| {
+                    out.extend(row.iter().flat_map(|sample| sample.to_ne_bytes()));
+                }),
+            }?)
+        };
         Ok(Self {
             width: info.width,
             height: info.height,
@@ -248,9 +278,55 @@ impl Frame {
             },
             chroma_width: (info.width + u32::from(info.ss_x)) >> u32::from(info.ss_x),
             chroma_height: (info.height + u32::from(info.ss_y)) >> u32::from(info.ss_y),
-            planes,
+            storage,
         })
     }
+}
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        let format = |frame: &Self| {
+            (
+                (frame.render_width, frame.render_height),
+                (frame.bit_depth, frame.chroma_format),
+                (frame.color_space, frame.color_range),
+            )
+        };
+        format(self) == format(other) && self.planes() == other.planes()
+    }
+}
+
+impl Eq for Frame {}
+
+/// The visible rows of a plane and their stride, if they are in one piece and have 8 bits.
+fn shared_plane(frame: &CodecFrame, plane: usize) -> Option<(&[u8], usize)> {
+    match &frame.samples {
+        Samples::Bytes(planes) => Some((planes.whole_plane(plane)?, planes.strides[plane])),
+        Samples::Words(_) => None,
+    }
+}
+
+/// Copies the visible part of planes, as bytes, into the given buffers if they have the right size.
+fn copy_planes<S: Sample>(
+    source: &Planes<S>,
+    bytes_per_sample: usize,
+    mut planes: [Vec<u8>; 3],
+    append: impl Fn(&mut Vec<u8>, &[S]),
+) -> Result<[Vec<u8>; 3]> {
+    for (p, plane) in planes.iter_mut().enumerate() {
+        let (width, height) = source.vis[p];
+        let size = width * height * bytes_per_sample;
+        if plane.len() != size {
+            // Do not keep the memory of a larger frame.
+            *plane = Vec::new();
+        }
+        plane.clear();
+        plane.try_reserve_exact(size).map_err(|_| DecodeError::OutOfMemory)?;
+        for y in 0..height {
+            append(plane, &source.row(p, y)[..width]);
+        }
+    }
+    Ok(planes)
 }
 
 impl fmt::Debug for Frame {

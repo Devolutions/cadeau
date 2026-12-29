@@ -1,9 +1,8 @@
-//! 2D inverse transforms and reconstruction (8.6.2, 8.7.2), see `transform8.rs` for 8-bit streams. The 1D DCT / ADST butterflies are
-//! generated from the specification's step lists (`transform_gen.rs`); ADST4 (8.7.1.6) and the
-//! Walsh-Hadamard transform (8.7.1.10) are written out here.
+//! 2D inverse transforms and reconstruction (8.6.2, 8.7.2) for streams with more than 8 bits, see `transform8.rs` for the
+//! others. The 1D DCT / ADST butterflies are generated from the specification's step lists (`transform_gen.rs`); ADST4
+//! (8.7.1.6) and the Walsh-Hadamard transform (8.7.1.10) are written out here.
 
 use super::tables::{ADST_ADST, ADST_DCT, DCT_ADST, DCT_DCT};
-use super::transform8::{add_dc8, add_walsh_hadamard8, inverse_transform_add8, Sample8};
 use super::transform_gen::wide;
 use super::{first_n, first_n_mut};
 
@@ -94,45 +93,33 @@ fn tx1d_wide(buf: &mut [i64], n: usize, adst: bool) {
     }
 }
 
-/// A sample of a reconstructed plane.
-pub trait Sample: Sample8 {
-    /// Adds a residual and clips the result to `0..=max`, where `max` fits in the type.
-    fn add(self, residual: i32, max: i32) -> Self;
+/// The coefficients of a transform block.
+pub struct Residual<'a> {
+    /// Dequantized, by rows. There can be more than those of the block.
+    pub coefs: &'a [i32],
+    pub tx_size: u8,
+    pub tx_type: u8,
+    pub is_lossless: bool,
+    /// End of the coefficients in the scan order.
+    pub end: usize,
+    /// Number of rows at the start that can hold other values than zero.
+    pub rows: usize,
 }
 
-impl Sample for u16 {
-    #[inline(always)]
-    fn add(self, residual: i32, max: i32) -> Self {
-        (self as i32 + residual).max(0).min(max) as u16
-    }
-}
-
-impl Sample for u8 {
-    #[inline(always)]
-    fn add(self, residual: i32, _max: i32) -> Self {
-        (self as i32 + residual).clamp(0, 255) as u8
-    }
-}
-
-/// Inverse transform `coefs` (row-major n x n dequantized coefficients, `rows` = number of leading
-/// rows that can hold non-zero values) and add the residual to `dst` (8.6.2 step 4).
-pub fn inverse_transform_add<S: Sample>(
-    coefs: &[i32],
-    tx_size: u8,
-    tx_type: u8,
-    lossless: bool,
-    eob: usize,
-    rows: usize,
-    bit_depth: u8,
-    dst: &mut [S],
-    stride: usize,
-) {
+/// Inverse transforms the coefficients and adds the result to the samples (8.6.2 step 4).
+pub fn add_residual(residual: &Residual<'_>, bit_depth: u8, dst: &mut [u16], stride: usize) {
+    let &Residual {
+        coefs,
+        tx_size,
+        tx_type,
+        is_lossless,
+        end,
+        rows,
+    } = residual;
     let n = 4usize << tx_size;
     let max = (1i32 << bit_depth) - 1;
-    if lossless && bit_depth == 8 && eob > 1 {
-        return add_walsh_hadamard8(coefs, dst, stride);
-    }
-    if lossless {
+    let add = |sample: &mut u16, residual: i32| *sample = (i32::from(*sample) + residual).max(0).min(max) as u16;
+    if is_lossless {
         let mut t = [0i32; 16];
         for i in 0..4 {
             let c = coefs
@@ -146,18 +133,14 @@ pub fn inverse_transform_add<S: Sample>(
         for j in 0..4 {
             let r = iwht4([t[j], t[4 + j], t[8 + j], t[12 + j]], 0);
             for i in 0..4 {
-                let p = &mut dst[i * stride + j];
-                *p = p.add(r[i].clamp(-(1 << 20), 1 << 20), max);
+                add(&mut dst[i * stride + j], r[i].clamp(-(1 << 20), 1 << 20));
             }
         }
         return;
     }
     let shift = (tx_size as u32 + 4).min(6);
     let round = 1i32 << (shift - 1);
-    if eob == 1 && tx_type == DCT_DCT {
-        if bit_depth == 8 {
-            return add_dc8(coefs[0], n, shift, dst, stride);
-        }
+    if end == 1 && tx_type == DCT_DCT {
         // Only the DC coefficient is present: every output of both passes is equal (8.7.2 with a
         // single non-zero input).
         let dc = coefs[0] as i64;
@@ -166,13 +149,10 @@ pub fn inverse_transform_add<S: Sample>(
         let v = ((b + round as i64) >> shift).clamp(-(1 << 20), 1 << 20) as i32;
         for i in 0..n {
             for p in dst[i * stride..i * stride + n].iter_mut() {
-                *p = p.add(v, max);
+                add(p, v);
             }
         }
         return;
-    }
-    if bit_depth == 8 {
-        return inverse_transform_add8(coefs, tx_size, tx_type, rows, dst, stride);
     }
     let row_adst = matches!(tx_type, DCT_ADST | ADST_ADST);
     let col_adst = matches!(tx_type, ADST_DCT | ADST_ADST);
@@ -185,10 +165,10 @@ pub fn inverse_transform_add<S: Sample>(
         max,
     };
     match tx_size {
-        0 => itx_wide::<4, _>(coefs, &p, dst, stride),
-        1 => itx_wide::<8, _>(coefs, &p, dst, stride),
-        2 => itx_wide::<16, _>(coefs, &p, dst, stride),
-        _ => itx_wide::<32, _>(coefs, &p, dst, stride),
+        0 => itx_wide::<4>(coefs, &p, dst, stride),
+        1 => itx_wide::<8>(coefs, &p, dst, stride),
+        2 => itx_wide::<16>(coefs, &p, dst, stride),
+        _ => itx_wide::<32>(coefs, &p, dst, stride),
     }
 }
 
@@ -202,7 +182,7 @@ struct TxParams {
 }
 
 /// 2D inverse transform of size N with 64-bit intermediates (high bit depth).
-fn itx_wide<const N: usize, S: Sample>(coefs: &[i32], p: &TxParams, dst: &mut [S], stride: usize) {
+fn itx_wide<const N: usize>(coefs: &[i32], p: &TxParams, dst: &mut [u16], stride: usize) {
     let lim = 1i64 << 40;
     let mut t = [[0i64; N]; N];
     for (i, row) in t.iter_mut().enumerate().take(p.rows.min(N)) {
@@ -223,13 +203,14 @@ fn itx_wide<const N: usize, S: Sample>(coefs: &[i32], p: &TxParams, dst: &mut [S
         for i in 0..N {
             let d = &mut dst[i * stride + j];
             let r = ((col[i].clamp(-lim, lim) + p.round as i64) >> p.shift).clamp(-(1 << 30), 1 << 30) as i32;
-            *d = d.add(r, p.max);
+            *d = (i32::from(*d) + r).max(0).min(p.max) as u16;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::transform8;
     use super::*;
 
     /// Reference inverse DCT (orthonormal, scaled like VP9: DC gain 1/sqrt(2) per pass times
@@ -312,11 +293,20 @@ mod tests {
             for dc in [-5000, -37, -1, 1, 2, 57, 1234, 9999] {
                 let mut coefs = vec![0i32; n * n];
                 coefs[0] = dc;
-                let mut a = vec![128u16; n * n];
-                let mut b = vec![128u16; n * n];
-                inverse_transform_add(&coefs, tx, DCT_DCT, false, 1, 1, 8, &mut a, n);
-                inverse_transform_add(&coefs, tx, DCT_DCT, false, 2, n, 8, &mut b, n);
-                assert_eq!(a, b, "tx {tx} dc {dc}");
+                let samples = |end: usize, rows: usize| {
+                    let mut samples = vec![128u16; n * n];
+                    let residual = Residual {
+                        coefs: &coefs,
+                        tx_size: tx,
+                        tx_type: DCT_DCT,
+                        is_lossless: false,
+                        end,
+                        rows,
+                    };
+                    add_residual(&residual, 10, &mut samples, n);
+                    samples
+                };
+                assert_eq!(samples(1, 1), samples(2, n), "tx {tx} dc {dc}");
             }
         }
     }
@@ -345,31 +335,22 @@ mod tests {
                     }
                 })
                 .collect();
-            let shift = (u32::from(tx_size) + 4).min(6);
-            let p = TxParams {
-                row_adst: matches!(tx_type, DCT_ADST | ADST_ADST),
-                col_adst: matches!(tx_type, ADST_DCT | ADST_ADST),
+            let residual = Residual {
+                coefs: &coefs,
+                tx_size,
+                tx_type,
+                is_lossless: false,
+                end: n * n,
                 rows,
-                shift,
-                round: 1 << (shift - 1),
-                max: 255,
             };
             let stride = n + 5;
-            let base: Vec<u16> = (0..n * stride).map(|_| (rnd() % 256) as u16).collect();
-            let mut bytes: Vec<u8> = base.iter().map(|&v| v as u8).collect();
-            let (mut a, mut b) = (base.clone(), base);
-            inverse_transform_add8(&coefs, tx_size, tx_type, rows, &mut a, stride);
-            inverse_transform_add8(&coefs, tx_size, tx_type, rows, &mut bytes, stride);
-            match tx_size {
-                0 => itx_wide::<4, _>(&coefs, &p, &mut b, stride),
-                1 => itx_wide::<8, _>(&coefs, &p, &mut b, stride),
-                2 => itx_wide::<16, _>(&coefs, &p, &mut b, stride),
-                _ => itx_wide::<32, _>(&coefs, &p, &mut b, stride),
-            }
-            assert_eq!(a, b, "size {n} type {tx_type} case {case}");
+            let mut bytes: Vec<u8> = (0..n * stride).map(|_| rnd() as u8).collect();
+            let mut words: Vec<u16> = bytes.iter().map(|&v| v.into()).collect();
+            transform8::add_residual(&residual, &mut bytes, stride);
+            add_residual(&residual, 8, &mut words, stride);
             assert!(
-                a.iter().zip(&bytes).all(|(&a, &b)| a == u16::from(b)),
-                "size {n} type {tx_type}"
+                words.iter().zip(&bytes).all(|(&a, &b)| a == u16::from(b)),
+                "size {n} type {tx_type} case {case}"
             );
         }
     }
@@ -381,7 +362,15 @@ mod tests {
         let mut coefs = [0i32; 16];
         coefs[0] = 4 * 4;
         let mut dst = [100u16; 16];
-        inverse_transform_add(&coefs, 0, DCT_DCT, true, 1, 4, 8, &mut dst, 4);
+        let residual = Residual {
+            coefs: &coefs,
+            tx_size: 0,
+            tx_type: DCT_DCT,
+            is_lossless: true,
+            end: 1,
+            rows: 4,
+        };
+        add_residual(&residual, 10, &mut dst, 4);
         let sum: i32 = dst.iter().map(|&v| v as i32 - 100).sum();
         assert_eq!(sum, 16);
     }

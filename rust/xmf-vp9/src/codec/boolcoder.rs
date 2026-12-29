@@ -15,6 +15,7 @@ use crate::error::{corrupt, Result};
 /// Added to `count` once all the data is in the window, so that it can no longer reach zero.
 const LOTS_OF_BITS: i32 = 0x4000_0000;
 
+#[derive(Clone)]
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
     pos: usize,
@@ -43,32 +44,34 @@ impl<'a> BoolDecoder<'a> {
         Ok(d)
     }
 
-    fn fill(&mut self) {
-        let rest = &self.data[self.pos..];
+    /// Puts more input bits in the window.
+    ///
+    /// It takes and gives values, so that a decoder that is a local variable can stay in registers.
+    fn refill(data: &[u8], mut pos: usize, mut value: u64, mut count: i32) -> (usize, u64, i32) {
+        let rest = &data[pos..];
         // Room for whole bytes below the top 8 bits and the `count` valid bits.
-        let mut shift = 48 - self.count;
+        let mut shift = 48 - count;
         if let (true, Some(&bytes)) = (rest.len() > 8, first_n::<_, 8>(rest)) {
             let bits = (shift & !7) + 8;
-            self.value |= (u64::from_be_bytes(bytes) >> (64 - bits)) << (shift & 7);
-            self.pos += (bits / 8) as usize;
-            self.count += bits;
-            return;
+            value |= (u64::from_be_bytes(bytes) >> (64 - bits)) << (shift & 7);
+            return (pos + (bits / 8) as usize, value, count + bits);
         }
         let bits_over = shift + 8 - rest.len() as i32 * 8;
         let mut loop_end = 0;
         if bits_over >= 0 {
-            self.count += LOTS_OF_BITS;
+            count += LOTS_OF_BITS;
             loop_end = bits_over;
         }
         for &b in rest {
             if shift < loop_end {
                 break;
             }
-            self.value |= (b as u64) << shift;
-            self.pos += 1;
-            self.count += 8;
+            value |= (b as u64) << shift;
+            pos += 1;
+            count += 8;
             shift -= 8;
         }
+        (pos, value, count)
     }
 
     /// Whether more bits were read than there are in the data (`vpx_reader_has_error`).
@@ -90,7 +93,7 @@ impl<'a> BoolDecoder<'a> {
     #[inline(always)]
     pub fn read_bool(&mut self, p: u8) -> bool {
         if self.count < 0 {
-            self.fill();
+            (self.pos, self.value, self.count) = Self::refill(self.data, self.pos, self.value, self.count);
         }
         let split = 1 + (((self.range - 1) * p as u32) >> 8);
         let bigsplit = (split as u64) << 56;

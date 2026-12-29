@@ -1,21 +1,18 @@
 //! Predicts blocks from the references, and finds the vectors that they can share with the blocks around them
 //! (`vp9_reconinter.c`, `vp9_mvref_common.c`).
 
-use bytemuck::cast;
-use wide::{i16x8, u16x8, u8x16};
-
 use super::block::{plane_block_size, ModeInfo};
-use super::dsp::{by_width, Rows, View};
+use super::dsp::View;
 use super::picture::{Picture, Plane};
 use super::tile::TileCoder;
 use super::vector::allows_high_precision;
 use crate::codec::frame::Mv;
-use crate::codec::spec_tables::{MODE_2_COUNTER, MV_REF_BLOCKS, SUBPEL_FILTERS};
+use crate::codec::interpolate::interpolate;
+use crate::codec::spec_tables::{MODE_2_COUNTER, MV_REF_BLOCKS};
 use crate::codec::tables::{
     BORDERINPIXELS, COUNTER_TO_CONTEXT, INTERP_EXTEND, MV_BORDER, NUM_4X4_HIGH, NUM_4X4_WIDE, NUM_8X8_HIGH,
     NUM_8X8_WIDE,
 };
-use crate::lanes::load_samples;
 
 /// Smallest and largest components of a vector.
 #[derive(Clone, Copy, Debug)]
@@ -271,99 +268,9 @@ impl TileCoder<'_> {
 
 fn predict(reference: &Plane, area: &Area, position: [i32; 2], filter: u8, out: &mut [u8], stride: usize) {
     let [row, column] = position;
-    let taps = |fraction: i32| -> [i16x8; 8] {
-        let start = (usize::from(filter) * 16 + (fraction & 15) as usize) * 8;
-        std::array::from_fn(|i| i16x8::splat(SUBPEL_FILTERS[start + i]))
-    };
     let x = area.x as isize + (column >> 4) as isize;
     let y = area.y as isize + (row >> 4) as isize;
-    let from = |left, up| View::around(reference, x - left, y - up);
-    let height = area.height;
-    let out = out.chunks_mut(stride).take(height);
-    match (column & 15 != 0, row & 15 != 0) {
-        (false, false) => by_width!(area.width, copy_rows(from(0, 0).rows(height), out)),
-        (true, false) => by_width!(area.width, filter_rows(from(3, 0), &taps(column), out)),
-        (false, true) => by_width!(area.width, filter_columns(from(0, 3).rows(height + 7), &taps(row), out)),
-        (true, true) => {
-            let (across, down) = (taps(column), taps(row));
-            by_width!(area.width, filter_both(from(3, 3), [&across, &down], height, out));
-        }
-    }
-}
-
-/// Rows where a prediction goes.
-type Output<'a> = std::iter::Take<std::slice::ChunksMut<'a, u8>>;
-
-fn copy_rows<const W: usize>(rows: Rows<'_, W>, out: Output<'_>) {
-    for (out, row) in out.zip(rows) {
-        out[..W].copy_from_slice(row);
-    }
-}
-
-/// Eight samples of a filtered row. The values are modulo 2^16 and have an offset, so that they are in order when they
-/// are signed: no positive sum of a filter reaches 0xc000, and the negative ones are all above it.
-const OFFSET: i16 = 0x4000;
-
-/// Adds the products of eight rows of samples with the taps, and stores them, rounded.
-#[inline(always)]
-fn filter_line<const W: usize>(rows: [&[u8; W]; 8], taps: &[i16x8; 8], out: &mut [u8]) {
-    let filter = |x: usize| {
-        let mut sums = i16x8::splat(64 - OFFSET);
-        for (row, &tap) in rows.iter().zip(taps) {
-            sums += tap
-                * if W < 8 {
-                    load_samples::<4>(&row[..])
-                } else {
-                    load_samples::<8>(&row[x..])
-                };
-        }
-        // Negative sums become zero.
-        let sums: u16x8 = cast(sums.max(i16x8::splat(-OFFSET)) + i16x8::splat(OFFSET));
-        cast::<u16x8, i16x8>(sums >> 7)
-    };
-    let out = &mut out[..W];
-    if W < 16 {
-        let samples = filter(0);
-        out.copy_from_slice(&u8x16::narrow_i16x8(samples, samples).as_array_ref()[..W]);
-    } else {
-        for (i, out) in out.chunks_exact_mut(16).enumerate() {
-            let samples = u8x16::narrow_i16x8(filter(16 * i), filter(16 * i + 8));
-            out.copy_from_slice(samples.as_array_ref());
-        }
-    }
-}
-
-/// Filters a row that has seven more samples than the output.
-#[inline(always)]
-fn filter_row<const W: usize>(row: &[u8], taps: &[i16x8; 8], out: &mut [u8]) {
-    let row = &row[..W + 7];
-    let rows = std::array::from_fn(|i| row[i..i + W].try_into().expect("the slice has this length"));
-    filter_line::<W>(rows, taps, out);
-}
-
-fn filter_rows<const W: usize>(samples: View<'_>, taps: &[i16x8; 8], out: Output<'_>) {
-    for (y, out) in out.enumerate() {
-        filter_row::<W>(&samples.samples[y * samples.stride..], taps, out);
-    }
-}
-
-fn filter_columns<'a, const W: usize>(mut rows: impl Iterator<Item = &'a [u8; W]>, taps: &[i16x8; 8], out: Output<'_>) {
-    let mut window: [&'a [u8; W]; 8] = [&[0; W]; 8];
-    for (row, next) in window[1..].iter_mut().zip(&mut rows) {
-        *row = next;
-    }
-    for (out, next) in out.zip(rows) {
-        window.rotate_left(1);
-        window[7] = next;
-        filter_line::<W>(window, taps, out);
-    }
-}
-
-fn filter_both<const W: usize>(samples: View<'_>, [across, down]: [&[i16x8; 8]; 2], height: usize, out: Output<'_>) {
-    let mut lines = [[0; W]; 71];
-    let lines = &mut lines[..height + 7];
-    for (y, line) in lines.iter_mut().enumerate() {
-        filter_row::<W>(&samples.samples[y * samples.stride..], across, line);
-    }
-    filter_columns::<W>(lines.iter(), down, out);
+    let from = |left, up| View::around(reference, x - left as isize, y - up as isize);
+    let fractions = position.map(|component| component & 15);
+    interpolate(from, fractions, filter, [area.width, area.height], 255, out, stride);
 }

@@ -9,6 +9,7 @@ use bytemuck::cast;
 use wide::{i16x8, u8x16};
 
 use super::tables::{ADST_ADST, ADST_DCT, DCT_ADST, DCT_DCT};
+use super::transform::Residual;
 use crate::lanes::{load_narrow, load_samples, swap4, Pairs, Sums};
 
 type Lanes = i16x8;
@@ -22,30 +23,36 @@ pub const COS: [i32; 32] = [
 /// `sqrt(2) * sin(i * PI / 9) * 2 / 3` with 14 fractional bits, from 1.
 pub const SIN: [i32; 4] = [5283, 9929, 13377, 15212];
 
-/// A sample of a plane whose samples have 8 bits.
-pub trait Sample8: Copy {
-    /// Adds the first `N` lanes to as many samples.
-    fn add_row<const N: usize>(samples: &mut [Self; N], residual: Lanes);
-}
-
-impl Sample8 for u8 {
-    #[inline(always)]
-    fn add_row<const N: usize>(samples: &mut [Self; N], residual: Lanes) {
-        let sum = load_samples::<N>(samples) + residual;
-        let limited = u8x16::narrow_i16x8(sum, sum).to_array();
-        samples.copy_from_slice(&limited[..N]);
+/// Inverse transforms the coefficients and adds the result to the samples.
+#[inline]
+pub fn add_residual(residual: &Residual<'_>, out: &mut [u8], stride: usize) {
+    let &Residual {
+        coefs,
+        tx_size,
+        tx_type,
+        is_lossless,
+        end,
+        rows,
+    } = residual;
+    // libvpx only has a function for this if there is a single coefficient.
+    if is_lossless && end == 1 {
+        add_flat_walsh_hadamard(coefs[0], out, stride);
+    } else if is_lossless {
+        add_walsh_hadamard(coefs, out, stride);
+    } else if end == 1 && tx_type == DCT_DCT {
+        add_flat(coefs[0], 4 << tx_size, (u32::from(tx_size) + 4).min(6), out, stride);
+    } else {
+        add_transform(coefs, tx_size, tx_type, rows, out, stride);
     }
 }
 
-impl Sample8 for u16 {
-    #[inline(always)]
-    fn add_row<const N: usize>(samples: &mut [Self; N], residual: Lanes) {
-        let mut lanes = [0u16; 8];
-        lanes[..N].copy_from_slice(&samples[..]);
-        let sum = cast::<[u16; 8], Lanes>(lanes) + residual;
-        let limited: [u16; 8] = cast(sum.max(Lanes::ZERO).min(Lanes::splat(255)));
-        samples.copy_from_slice(&limited[..N]);
-    }
+/// Adds the first `N` lanes to as many samples.
+#[inline(always)]
+fn add_row<const N: usize>(samples: &mut [u8], residual: Lanes) {
+    let samples = &mut samples[..N];
+    let sum = load_samples::<N>(samples) + residual;
+    let limited = u8x16::narrow_i16x8(sum, sum).to_array();
+    samples.copy_from_slice(&limited[..N]);
 }
 
 /// `a * by_a + b * by_b`, and the same with `a * by_b - b * by_a`.
@@ -275,9 +282,9 @@ fn adst16(x: [Lanes; 16]) -> [Lanes; 16] {
 
 /// Transforms 4x4 coefficients and adds the result to the samples.
 #[inline(always)]
-fn add4<S: Sample8>(
+fn add4(
     coefs: &[i32],
-    out: &mut [S],
+    out: &mut [u8],
     stride: usize,
     rows: impl Fn([Lanes; 4]) -> [Lanes; 4],
     columns: impl Fn([Lanes; 4]) -> [Lanes; 4],
@@ -287,8 +294,7 @@ fn add4<S: Sample8>(
     let ([x0, x1], [x2, x3]) = (halves(top), halves(bottom));
     let residual = columns(swap4(rows(swap4([x0, x1, x2, x3]))));
     for (out, residual) in out.chunks_mut(stride).zip(residual) {
-        let row: &mut [S; 4] = (&mut out[..4]).try_into().expect("the slice has this length");
-        S::add_row(row, (residual + Lanes::splat(8)) >> 4);
+        add_row::<4>(out, (residual + Lanes::splat(8)) >> 4);
     }
 }
 
@@ -302,10 +308,10 @@ enum Rounding {
 /// Transforms coefficients and adds the result to the samples. Only the first rows, up to `row_count`, have
 /// coefficients. `GROUPS` is `N / 8`.
 #[inline(always)]
-fn add<const N: usize, const GROUPS: usize, const SHIFT: i32, S: Sample8>(
+fn add<const N: usize, const GROUPS: usize, const SHIFT: i32>(
     coefs: &[i32],
     row_count: usize,
-    out: &mut [S],
+    out: &mut [u8],
     stride: usize,
     rounding: Rounding,
     rows: impl Fn([Lanes; N]) -> [Lanes; N],
@@ -335,8 +341,7 @@ fn add<const N: usize, const GROUPS: usize, const SHIFT: i32, S: Sample8>(
                 Rounding::Wrapping => residual + half,
                 Rounding::Saturating => residual.saturating_add(half),
             };
-            let row: &mut [S; 8] = (&mut out[x..][..8]).try_into().expect("the slice has this length");
-            S::add_row(row, rounded >> SHIFT);
+            add_row::<8>(&mut out[x..], rounded >> SHIFT);
         }
     }
 }
@@ -368,14 +373,7 @@ macro_rules! by_type {
 
 /// Transforms the coefficients of a block of `4 << tx_size` by as many samples, and adds the result to the samples. Only
 /// the first rows, up to `row_count`, have coefficients.
-pub fn inverse_transform_add8<S: Sample8>(
-    coefs: &[i32],
-    tx_size: u8,
-    tx_type: u8,
-    row_count: usize,
-    out: &mut [S],
-    stride: usize,
-) {
+fn add_transform(coefs: &[i32], tx_size: u8, tx_type: u8, row_count: usize, out: &mut [u8], stride: usize) {
     use Rounding::{Saturating, Wrapping};
     match tx_size {
         0 => by_type!(tx_type, dct4, adst4, |rows, columns| add4(
@@ -385,35 +383,46 @@ pub fn inverse_transform_add8<S: Sample8>(
             // libvpx has two functions, which do not round in the same way.
             let rounding = if tx_type == DCT_DCT { Wrapping } else { Saturating };
             by_type!(tx_type, dct8, adst8, |rows, columns| {
-                add::<8, 1, 5, _>(coefs, row_count, out, stride, rounding, rows, columns)
+                add::<8, 1, 5>(coefs, row_count, out, stride, rounding, rows, columns)
             });
         }
         2 => by_type!(tx_type, dct16, adst16, |rows, columns| {
-            add::<16, 2, 6, _>(coefs, row_count, out, stride, Saturating, rows, columns)
+            add::<16, 2, 6>(coefs, row_count, out, stride, Saturating, rows, columns)
         }),
-        _ => add::<32, 4, 6, _>(coefs, row_count, out, stride, Saturating, dct32, dct32),
+        _ => add::<32, 4, 6>(coefs, row_count, out, stride, Saturating, dct32, dct32),
     }
 }
 
 /// Adds the result of a transform that only has the first coefficient to a block of `size` by `size` samples.
-pub fn add_dc8<S: Sample8>(dc: i32, size: usize, shift: u32, out: &mut [S], stride: usize) {
+fn add_flat(dc: i32, size: usize, shift: u32, out: &mut [u8], stride: usize) {
     // Unlike the others, this coefficient wraps around.
     let scale = |value: i32| (value * COS[16] + (1 << 13)) >> 14;
     let residual = (scale(scale(i32::from(dc as i16))) + (1 << (shift - 1))) >> shift;
     let residual = Lanes::splat(residual as i16);
     for row in out.chunks_mut(stride).take(size) {
         if size == 4 {
-            S::add_row::<4>((&mut row[..4]).try_into().expect("the slice has this length"), residual);
+            add_row::<4>(row, residual);
         } else {
             for samples in row[..size].chunks_exact_mut(8) {
-                S::add_row::<8>(samples.try_into().expect("the chunks have this length"), residual);
+                add_row::<8>(samples, residual);
             }
         }
     }
 }
 
-/// Inverse Walsh-Hadamard transform of a lossless block that has more than the first coefficient.
-pub fn add_walsh_hadamard8<S: Sample8>(coefs: &[i32], out: &mut [S], stride: usize) {
+/// Inverse Walsh-Hadamard transform of a lossless block that only has the first coefficient.
+fn add_flat_walsh_hadamard(dc: i32, out: &mut [u8], stride: usize) {
+    let transform = |value: i32| [value - (value >> 1), value >> 1, value >> 1, value >> 1];
+    let columns = transform(dc >> 2).map(transform);
+    for (y, out) in out.chunks_mut(stride).take(4).enumerate() {
+        for (sample, column) in out.iter_mut().zip(&columns) {
+            *sample = (i32::from(*sample) + column[y]).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Inverse Walsh-Hadamard transform of the other lossless blocks.
+fn add_walsh_hadamard(coefs: &[i32], out: &mut [u8], stride: usize) {
     fn transform([a, c, d, b]: [i16; 4]) -> [i16; 4] {
         let (a, d) = (a.wrapping_add(c), d.wrapping_sub(b));
         let half = ((i32::from(a) - i32::from(d)) >> 1) as i16;
@@ -431,8 +440,7 @@ pub fn add_walsh_hadamard8<S: Sample8>(coefs: &[i32], out: &mut [S], stride: usi
         for (value, column) in residual.iter_mut().zip(&columns) {
             *value = column[y];
         }
-        let row: &mut [S; 4] = (&mut out[..4]).try_into().expect("the slice has this length");
-        S::add_row(row, Lanes::new(residual));
+        add_row::<4>(out, Lanes::new(residual));
     }
 }
 
@@ -440,13 +448,13 @@ pub fn add_walsh_hadamard8<S: Sample8>(coefs: &[i32], out: &mut [S], stride: usi
 mod tests {
     use md5::{Digest, Md5};
 
-    use super::super::tables::{scan, DCT_ADST, TX_16X16};
-    use super::super::transform::inverse_transform_add;
+    use super::super::tables::{scan, TX_16X16};
+    use super::*;
 
     const STRIDE: usize = 40;
 
     /// Transforms made-up blocks, most of which need more than 16 bits, and gives a checksum of the samples.
-    fn checksum(tx_size: u8, tx_type: u8, lossless: bool) -> String {
+    fn checksum(tx_size: u8, tx_type: u8, is_lossless: bool) -> String {
         let mut seed = 0x9e37_79b9u32;
         let mut random = |limit: u32| {
             seed ^= seed << 13;
@@ -472,10 +480,15 @@ mod tests {
             let rows = coefs.chunks(size).rposition(|row| row.iter().any(|&coef| coef != 0));
             let rows = rows.expect("there is a coefficient") + 1;
             let mut bytes: Vec<u8> = (0..STRIDE * size).map(|_| random(256) as u8).collect();
-            let mut words: Vec<u16> = bytes.iter().map(|&sample| sample.into()).collect();
-            inverse_transform_add(&coefs, tx_size, tx_type, lossless, end, rows, 8, &mut bytes, STRIDE);
-            inverse_transform_add(&coefs, tx_size, tx_type, lossless, end, rows, 8, &mut words, STRIDE);
-            assert!(bytes.iter().zip(&words).all(|(&a, &b)| u16::from(a) == b));
+            let residual = Residual {
+                coefs: &coefs,
+                tx_size,
+                tx_type,
+                is_lossless,
+                end,
+                rows,
+            };
+            add_residual(&residual, &mut bytes, STRIDE);
             samples.extend(bytes);
         }
         format!("{:x}", Md5::digest(samples))
@@ -515,7 +528,15 @@ mod tests {
             *coef = level * 1369;
         }
         let mut samples = [128u8; 256];
-        inverse_transform_add(&coefs, TX_16X16, DCT_ADST, false, 214, 9, 8, &mut samples, 16);
+        let residual = Residual {
+            coefs: &coefs,
+            tx_size: TX_16X16,
+            tx_type: DCT_ADST,
+            is_lossless: false,
+            end: 214,
+            rows: 9,
+        };
+        add_residual(&residual, &mut samples, 16);
         let expected = [116, 0, 0, 148, 107, 0, 255, 129, 131, 255, 0, 130, 148, 0, 0, 144];
         assert_eq!(samples[..16], expected);
     }

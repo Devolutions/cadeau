@@ -3,12 +3,13 @@
 use super::block::plane_block_size;
 use super::dsp::{subtract, View};
 use super::forward::{forward_transform, walsh_hadamard};
-use super::intra::{EdgeSource, Edges};
 use super::quantize::Quantized;
 use super::tile::{Choice, TileCoder};
 use super::token::{prob_set, tokenize, Coding, Token, END_OF_BLOCK, SEPARATOR};
+use crate::codec::intra::{EdgeSource, Edges};
 use crate::codec::tables::{B_WIDTH_LOG2, DCT_DCT, NUM_4X4_HIGH, NUM_4X4_WIDE, TX_4X4};
-use crate::codec::transform::inverse_transform_add;
+use crate::codec::transform::Residual;
+use crate::codec::transform8::add_residual;
 
 /// A transform block of the current block.
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +174,7 @@ impl TileCoder<'_> {
             columns: samples.width - x,
             rows: samples.height - y,
         };
-        let edges = Edges::new(&source, 4 << tx_size);
+        let edges = Edges::new(&source, 4 << tx_size, 255);
         let out = &mut self.recon.planes[plane];
         let (origin, stride) = (out.at(x, y), out.stride);
         let out = &mut out.data[origin..];
@@ -221,17 +222,15 @@ impl TileCoder<'_> {
             .chunks_exact(size)
             .rposition(|row| row.iter().any(|&coef| coef != 0))
             .map_or(1, |row| row + 1);
-        inverse_transform_add(
+        let residual = Residual {
             coefs,
-            block.tx_size,
+            tx_size: block.tx_size,
             tx_type,
-            self.frame.is_lossless(),
-            usize::from(end),
+            is_lossless: self.frame.is_lossless(),
+            end: usize::from(end),
             rows,
-            8,
-            &mut out.data[origin..],
-            stride,
-        );
+        };
+        add_residual(&residual, &mut out.data[origin..], stride);
     }
 
     /// Predicts, transforms and reconstructs a transform block. With `keeps_prediction`, the reconstruction is the

@@ -5,20 +5,11 @@ use wide::{i16x8, i32x4, u64x2, u8x16};
 
 use super::picture::Plane;
 use crate::lanes::{load, load_narrow, load_samples};
-
-/// A position in a plane. The samples after it are at `stride` from one row to the next.
-#[derive(Clone, Copy)]
-pub struct View<'a> {
-    pub samples: &'a [u8],
-    pub stride: usize,
-}
+pub(super) use crate::view::by_width;
+use crate::view::start_of;
+pub use crate::view::View;
 
 impl<'a> View<'a> {
-    #[inline]
-    pub fn new(samples: &'a [u8], stride: usize) -> Self {
-        View { samples, stride }
-    }
-
     #[inline]
     pub fn of(plane: &'a Plane, x: usize, y: usize) -> Self {
         View::new(&plane.data[plane.at(x, y)..], plane.stride)
@@ -29,52 +20,6 @@ impl<'a> View<'a> {
     pub fn around(plane: &'a Plane, x: isize, y: isize) -> Self {
         View::new(&plane.data[plane.at_signed(x, y)..], plane.stride)
     }
-
-    #[inline]
-    pub fn at(self, x: usize, y: usize) -> Self {
-        View::new(&self.samples[y * self.stride + x..], self.stride)
-    }
-
-    /// The first `W` samples of the first `height` rows.
-    #[inline(always)]
-    pub fn rows<const W: usize>(self, height: usize) -> Rows<'a, W> {
-        // With this, there is only one length to check for each row.
-        assert!(self.stride >= W, "rows of {W} samples in {}", self.stride);
-        Rows {
-            samples: self.samples,
-            stride: self.stride,
-            height,
-        }
-    }
-}
-
-/// Rows of `W` samples. Unlike `chunks`, it needs no division.
-pub struct Rows<'a, const W: usize> {
-    samples: &'a [u8],
-    stride: usize,
-    height: usize,
-}
-
-impl<'a, const W: usize> Iterator for Rows<'a, W> {
-    type Item = &'a [u8; W];
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.height = self.height.checked_sub(1)?;
-        let row = if self.height == 0 {
-            self.samples
-        } else {
-            let (row, rest) = self.samples.split_at(self.stride);
-            self.samples = rest;
-            row
-        };
-        Some(start_of(row))
-    }
-}
-
-#[inline(always)]
-fn start_of<const W: usize>(row: &[u8]) -> &[u8; W] {
-    row[..W].try_into().expect("the slice has this length")
 }
 
 /// Does something with each row of two blocks. This is the fastest way to go through them, because the compiler sees that
@@ -88,27 +33,13 @@ macro_rules! for_each_row {
         let (first_a, last_a) = $a.samples.split_at(before_last * stride_a);
         let (first_b, last_b) = $b.samples.split_at(before_last * stride_b);
         for (a, b) in first_a.chunks_exact(stride_a).zip(first_b.chunks_exact(stride_b)) {
-            let ($a, $b) = (start_of::<$width>(a), start_of::<$width>(b));
+            let ($a, $b) = (start_of::<$width, _>(a), start_of::<$width, _>(b));
             $action;
         }
-        let ($a, $b) = (start_of::<$width>(last_a), start_of::<$width>(last_b));
+        let ($a, $b) = (start_of::<$width, _>(last_a), start_of::<$width, _>(last_b));
         $action;
     }};
 }
-
-/// Calls a function that is generic over the width of a block.
-macro_rules! by_width {
-    ($width:expr, $function:ident($($argument:expr),*)) => {
-        match $width {
-            4 => $function::<4>($($argument),*),
-            8 => $function::<8>($($argument),*),
-            16 => $function::<16>($($argument),*),
-            32 => $function::<32>($($argument),*),
-            _ => $function::<64>($($argument),*),
-        }
-    };
-}
-pub(super) use by_width;
 
 /// Sum of the squared differences, and sum of the differences.
 #[inline]

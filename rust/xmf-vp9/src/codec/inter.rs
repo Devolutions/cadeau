@@ -1,9 +1,11 @@
 //! Block inter prediction process (8.5.2.4): separable 8-tap sub-sample interpolation with edge
 //! clamping, for unscaled (step 16) and scaled references.
 
-use super::frame::Frame;
+use super::frame::Planes;
+use super::interpolate::interpolate;
+use super::sample::Sample;
 use super::tables::SUBPEL_FILTERS;
-use super::{first_n, first_n_mut};
+use crate::view::View;
 
 /// Filter taps of `filter` (0..3) at sub-sample position `frac` (0..15).
 #[inline(always)]
@@ -13,50 +15,47 @@ fn taps(filter: u8, frac: usize) -> &'static [i16] {
 }
 
 /// Plane `plane` of a reference frame, valid for x <= last_x, y <= last_y. Rows are read through
-/// [`Frame::row`] / [`Frame::span`].
-pub struct RefPlane<'a> {
-    pub frame: &'a Frame,
+/// [`Planes::row`] / [`Planes::span`].
+pub struct RefPlane<'a, S> {
+    pub planes: &'a Planes<S>,
     pub plane: usize,
     pub last_x: i32,
     pub last_y: i32,
 }
 
-impl RefPlane<'_> {
+impl<S: Sample> RefPlane<'_, S> {
     #[inline]
-    fn row(&self, y: usize) -> &[u16] {
-        self.frame.row(self.plane, y)
+    fn row(&self, y: usize) -> &[S] {
+        self.planes.row(self.plane, y)
     }
 }
 
-/// Predict a `w` x `h` block whose top-left sample is at (`x`, `y`) in 1/16 sample units of the
-/// reference, stepping `step_x` / `step_y` (16 = unscaled). Output samples go to `out` (stride
-/// `os`). `tmp` must hold at least `(h * step_y / 16 + 8) * w` entries, `win` at least
-/// `(w + 7) * (h + 7)` (edge-clamped source window).
+/// Predict a `w` x `h` block whose top-left sample is at `position` (row, column) in 1/16 sample units of the
+/// reference, stepping `steps` (16 = unscaled). Output samples go to `out` (stride `os`). `win` must hold at least
+/// `(w + 7) * (h + 7)` entries (edge-clamped source window), and `tmp` at least `(h * step_y / 16 + 8) * w` if the
+/// reference is scaled.
 #[allow(clippy::too_many_arguments)]
-pub fn predict(
-    r: &RefPlane<'_>,
-    x: i32,
-    y: i32,
-    step_x: i32,
-    step_y: i32,
-    w: usize,
-    h: usize,
+pub fn predict<S: Sample>(
+    r: &RefPlane<'_, S>,
+    position: [i32; 2],
+    steps: [i32; 2],
+    size: [usize; 2],
     filter: u8,
-    bit_depth: u8,
-    out: &mut [u16],
+    max: i32,
+    out: &mut [S],
     os: usize,
-    tmp: &mut [u16],
-    win: &mut [u16],
+    tmp: &mut [S],
+    win: &mut [S],
 ) {
-    if step_x == 16 && step_y == 16 {
-        predict_unscaled(r, x, y, w, h, filter, bit_depth, out, os, tmp, win);
+    if steps == [16, 16] {
+        predict_unscaled(r, position, size, filter, max, out, os, win);
     } else {
-        predict_scaled(r, x, y, step_x, step_y, w, h, filter, bit_depth, out, os, tmp);
+        predict_scaled(r, position, steps, size, filter, max, out, os, tmp);
     }
 }
 
 /// Copy the (w + 7) x (h + 7) source window starting at (x0 - 3, y0 - 3) with edge clamping.
-fn fetch_window(r: &RefPlane<'_>, x0: i32, y0: i32, w: usize, h: usize, win: &mut [u16]) -> usize {
+fn fetch_window<S: Sample>(r: &RefPlane<'_, S>, x0: i32, y0: i32, w: usize, h: usize, win: &mut [S]) -> usize {
     let ws = w + 7;
     for row in 0..h + 7 {
         let yy = (y0 - 3 + row as i32).clamp(0, r.last_y) as usize;
@@ -75,203 +74,56 @@ fn fetch_window(r: &RefPlane<'_>, x0: i32, y0: i32, w: usize, h: usize, win: &mu
 }
 
 #[allow(clippy::too_many_arguments)]
-fn predict_unscaled(
-    r: &RefPlane<'_>,
-    x: i32,
-    y: i32,
-    w: usize,
-    h: usize,
+fn predict_unscaled<S: Sample>(
+    r: &RefPlane<'_, S>,
+    [y, x]: [i32; 2],
+    [w, h]: [usize; 2],
     filter: u8,
-    bit_depth: u8,
-    out: &mut [u16],
+    max: i32,
+    out: &mut [S],
     os: usize,
-    tmp: &mut [u16],
-    win: &mut [u16],
+    win: &mut [S],
 ) {
     let (x0, y0) = (x >> 4, y >> 4);
-    let (fx, fy) = ((x & 15) as usize, (y & 15) as usize);
-    let max = (1i32 << bit_depth) - 1;
-    let inside = x0 - 3 >= 0 && y0 - 3 >= 0 && x0 + w as i32 + 4 <= r.last_x && y0 + h as i32 + 4 <= r.last_y;
-    // Source view with origin at (x0 - 3, y0 - 3): the reference band itself when the window
-    // lies inside the picture and inside one band.
-    let span = if inside {
-        r.frame.span(r.plane, (y0 - 3) as usize, (y0 + h as i32 + 5) as usize)
+    let fractions = [y & 15, x & 15];
+    // Samples that the filters need before and after the block.
+    let [(up, down), (left, right)] = fractions.map(|fraction| if fraction == 0 { (0, 0) } else { (3, 4) });
+    let is_inside =
+        x0 >= left && y0 >= up && x0 + w as i32 + right - 1 <= r.last_x && y0 + h as i32 + down - 1 <= r.last_y;
+    // The reference band itself, when it has all these samples.
+    let span = if is_inside {
+        r.planes
+            .span(r.plane, (y0 - up) as usize, (y0 + h as i32 + down) as usize)
     } else {
         None
     };
-    let (src, ss, so): (&[u16], usize, usize) = match span {
-        Some((data, o)) => (data, r.frame.strides[r.plane], o + (x0 - 3) as usize),
+    let (samples, stride, origin) = match span {
+        Some((data, start)) => {
+            let stride = r.planes.strides[r.plane];
+            (data, stride, start + up as usize * stride + x0 as usize)
+        }
         None => {
             let ws = fetch_window(r, x0, y0, w, h, win);
-            (&win[..], ws, 0)
+            (&*win, ws, 3 * ws + 3)
         }
     };
-    match (fx, fy) {
-        (0, 0) => {
-            for i in 0..h {
-                let s = so + (i + 3) * ss + 3;
-                out[i * os..i * os + w].copy_from_slice(&src[s..s + w]);
-            }
-        }
-        (_, 0) => {
-            let f = taps(filter, fx);
-            for i in 0..h {
-                filter_h(&src[so + (i + 3) * ss..], f, max, &mut out[i * os..i * os + w]);
-            }
-        }
-        (0, _) => {
-            let f = taps(filter, fy);
-            for i in 0..h {
-                filter_v(&src[so + i * ss + 3..], ss, f, max, &mut out[i * os..i * os + w]);
-            }
-        }
-        _ => {
-            let fh = taps(filter, fx);
-            let fv = taps(filter, fy);
-            for i in 0..h + 7 {
-                filter_h(&src[so + i * ss..], fh, max, &mut tmp[i * w..i * w + w]);
-            }
-            for i in 0..h {
-                filter_v(&tmp[i * w..], w, fv, max, &mut out[i * os..i * os + w]);
-            }
-        }
-    }
-}
-
-/// Horizontal 8-tap filter of one row: `o[j]` from `s[j..j + 8]`. The taps are the outer loop
-/// so that the row vectorizes (same sums, same order of the exact integer additions).
-#[inline(always)]
-fn filter_h(s: &[u16], f: &[i16], max: i32, o: &mut [u16]) {
-    match o.len() {
-        4 => filter_h_n::<4>(s, f, max, o),
-        8 => filter_h_n::<8>(s, f, max, o),
-        16 => filter_h_n::<16>(s, f, max, o),
-        32 => filter_h_n::<32>(s, f, max, o),
-        64 => filter_h_n::<64>(s, f, max, o),
-        _ => {
-            for (j, d) in o.iter_mut().enumerate() {
-                let acc: i32 = (0..8).map(|t| f[t] as i32 * s[j + t] as i32).sum();
-                *d = ((acc + 64) >> 7).clamp(0, max) as u16;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn filter_h_n<const W: usize>(s: &[u16], f: &[i16], max: i32, o: &mut [u16]) {
-    let Some(o) = first_n_mut::<_, W>(o) else {
-        return;
-    };
-    if max == 255 {
-        let mut acc = [64u16; W];
-        for t in 0..8 {
-            let c = f[t] as u16;
-            let Some(p) = s.get(t..).and_then(first_n::<_, W>) else {
-                return;
-            };
-            for j in 0..W {
-                acc[j] = acc[j].wrapping_add(c.wrapping_mul(p[j]));
-            }
-        }
-        narrow8(&acc, o);
-        return;
-    }
-    let mut acc = [64i32; W];
-    for t in 0..8 {
-        let c = f[t] as i32;
-        let Some(p) = s.get(t..).and_then(first_n::<_, W>) else {
-            return;
-        };
-        for j in 0..W {
-            acc[j] += c * p[j] as i32;
-        }
-    }
-    for j in 0..W {
-        o[j] = (acc[j] >> 7).clamp(0, max) as u16;
-    }
-}
-
-/// Round2(sum, 7) clipped to 8 bits, from 8-bit filter sums kept modulo 2^16 (8 lanes per
-/// vector instead of 4). With 8-bit samples every sum of the VP9 filters (whose positive taps
-/// add up to at most 182 and negative taps to at most -54) plus the rounding term 64 lies in
-/// [-13706, 46474]: wrapped, the non-negative ones stay below 0xC000 and the negative ones
-/// (which clip to 0) land above it.
-#[inline(always)]
-fn narrow8<const W: usize>(acc: &[u16; W], o: &mut [u16; W]) {
-    for j in 0..W {
-        o[j] = if acc[j] < 0xC000 { (acc[j] >> 7).min(255) } else { 0 };
-    }
-}
-
-/// Vertical 8-tap filter of one row: `o[j]` from `s[j + t * ss]`, t = 0..8.
-#[inline(always)]
-fn filter_v(s: &[u16], ss: usize, f: &[i16], max: i32, o: &mut [u16]) {
-    match o.len() {
-        4 => filter_v_n::<4>(s, ss, f, max, o),
-        8 => filter_v_n::<8>(s, ss, f, max, o),
-        16 => filter_v_n::<16>(s, ss, f, max, o),
-        32 => filter_v_n::<32>(s, ss, f, max, o),
-        64 => filter_v_n::<64>(s, ss, f, max, o),
-        _ => {
-            for (j, d) in o.iter_mut().enumerate() {
-                let acc: i32 = (0..8).map(|t| f[t] as i32 * s[j + t * ss] as i32).sum();
-                *d = ((acc + 64) >> 7).clamp(0, max) as u16;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn filter_v_n<const W: usize>(s: &[u16], ss: usize, f: &[i16], max: i32, o: &mut [u16]) {
-    let Some(o) = first_n_mut::<_, W>(o) else {
-        return;
-    };
-    if max == 255 {
-        let mut acc = [64u16; W];
-        for t in 0..8 {
-            let c = f[t] as u16;
-            let Some(p) = s.get(t * ss..).and_then(first_n::<_, W>) else {
-                return;
-            };
-            for j in 0..W {
-                acc[j] = acc[j].wrapping_add(c.wrapping_mul(p[j]));
-            }
-        }
-        narrow8(&acc, o);
-        return;
-    }
-    let mut acc = [64i32; W];
-    for t in 0..8 {
-        let c = f[t] as i32;
-        let Some(p) = s.get(t * ss..).and_then(first_n::<_, W>) else {
-            return;
-        };
-        for j in 0..W {
-            acc[j] += c * p[j] as i32;
-        }
-    }
-    for j in 0..W {
-        o[j] = (acc[j] >> 7).clamp(0, max) as u16;
-    }
+    let from = |left: usize, up: usize| View::new(&samples[origin - up * stride - left..], stride);
+    interpolate(from, fractions, filter, [w, h], max, out, os);
 }
 
 /// General process of 8.5.2.4 (any step).
 #[allow(clippy::too_many_arguments)]
-fn predict_scaled(
-    r: &RefPlane<'_>,
-    x: i32,
-    y: i32,
-    step_x: i32,
-    step_y: i32,
-    w: usize,
-    h: usize,
+fn predict_scaled<S: Sample>(
+    r: &RefPlane<'_, S>,
+    [y, x]: [i32; 2],
+    [step_y, step_x]: [i32; 2],
+    [w, h]: [usize; 2],
     filter: u8,
-    bit_depth: u8,
-    out: &mut [u16],
+    max: i32,
+    out: &mut [S],
     os: usize,
-    tmp: &mut [u16],
+    tmp: &mut [S],
 ) {
-    let max = (1i32 << bit_depth) - 1;
     let ih = ((((h as i32 - 1) * step_y + 15) >> 4) + 8) as usize;
     for row in 0..ih {
         let yy = ((y >> 4) + row as i32 - 3).clamp(0, r.last_y) as usize;
@@ -281,9 +133,9 @@ fn predict_scaled(
             let f = taps(filter, (p & 15) as usize);
             let mut acc = 0i32;
             for t in 0..8 {
-                acc += f[t] as i32 * src[((p >> 4) + t as i32 - 3).clamp(0, r.last_x) as usize] as i32;
+                acc += f[t] as i32 * src[((p >> 4) + t as i32 - 3).clamp(0, r.last_x) as usize].into();
             }
-            tmp[row * w + c] = ((acc + 64) >> 7).clamp(0, max) as u16;
+            tmp[row * w + c] = S::clip((acc + 64) >> 7, max);
         }
     }
     for rr in 0..h {
@@ -293,9 +145,9 @@ fn predict_scaled(
         for c in 0..w {
             let mut acc = 0i32;
             for t in 0..8 {
-                acc += f[t] as i32 * tmp[(base + t) * w + c] as i32;
+                acc += f[t] as i32 * tmp[(base + t) * w + c].into();
             }
-            out[rr * os + c] = ((acc + 64) >> 7).clamp(0, max) as u16;
+            out[rr * os + c] = S::clip((acc + 64) >> 7, max);
         }
     }
 }
@@ -326,14 +178,9 @@ mod tests {
             full[y * 64..y * 64 + w].copy_from_slice(&data[y * w..y * w + w]);
         }
         let chroma = vec![0u16; 32 * 32];
-        let frame = Frame::whole(
-            info,
-            &Geometry::new(&info),
-            [full, chroma.clone(), chroma],
-            Default::default(),
-        );
+        let planes = Planes::whole(&Geometry::new(&info), [full, chroma.clone(), chroma]);
         let r = RefPlane {
-            frame: &frame,
+            planes: &planes,
             plane: 0,
             last_x: w as i32 - 1,
             last_y: h as i32 - 1,
@@ -351,8 +198,9 @@ mod tests {
                 for &(bw, bh) in &[(4usize, 4usize), (8, 8), (16, 8)] {
                     let mut a = vec![0u16; bw * bh];
                     let mut b = vec![0u16; bw * bh];
-                    predict_unscaled(&r, x, y, bw, bh, filter, 8, &mut a, bw, &mut tmp, &mut [0u16; 71 * 71]);
-                    predict_scaled(&r, x, y, 16, 16, bw, bh, filter, 8, &mut b, bw, &mut tmp);
+                    let size = [bw, bh];
+                    predict_unscaled(&r, [y, x], size, filter, 255, &mut a, bw, &mut [0u16; 71 * 71]);
+                    predict_scaled(&r, [y, x], [16, 16], size, filter, 255, &mut b, bw, &mut tmp);
                     assert_eq!(a, b, "filter {filter} pos ({x},{y}) {bw}x{bh}");
                 }
             }

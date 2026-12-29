@@ -17,7 +17,8 @@ pub struct DecoderConfig {
     /// Largest accepted frame, in pixels (width × height).
     ///
     /// This bounds memory use, since a damaged header can ask for 65536 × 65536 pixels. The decoder keeps up to 8
-    /// reference frames, and needs up to 6 bytes per pixel for each of them (3 bytes with 4:2:0 subsampling).
+    /// reference frames, and needs up to 6 bytes per pixel for each of them: half as much with 8 bits, and half as much
+    /// again with 4:2:0 subsampling.
     pub max_frame_pixels: u64,
 }
 
@@ -67,7 +68,7 @@ impl Default for DecoderConfig {
 /// ```
 pub struct Decoder {
     frames: FrameDecoder,
-    /// The last frame shown. Kept once returned, to reuse its buffers.
+    /// The last frame shown. Kept once returned, until the next packet.
     output: Option<Frame>,
     /// Whether `next_frame` must return `output`.
     is_output_ready: bool,
@@ -97,6 +98,8 @@ impl Decoder {
         if packet.is_empty() {
             return Err(DecodeError::EmptyPacket);
         }
+        // This also lets the next frame use the memory of this one, if it is not a reference.
+        let buffers = self.output.take().map(Frame::into_buffers).unwrap_or_default();
         let mut shown = None;
         let mut rest = packet;
         match SuperframeIndex::parse(packet)? {
@@ -120,7 +123,7 @@ impl Decoder {
             }
         }
         if let Some(shown) = shown {
-            self.output = Some(Frame::copy_from(&shown, self.output.take())?);
+            self.output = Some(Frame::new(shown, buffers)?);
             self.is_output_ready = true;
         }
         Ok(())
@@ -200,15 +203,15 @@ mod tests {
             let len = u32::from_le_bytes([ivf[32], ivf[33], ivf[34], ivf[35]]);
             &ivf[44..][..usize::try_from(len).expect("small packet")]
         };
-        let large = key_frame(include_bytes!("../tests/data/cadeau-tiles.ivf"));
-        let small = key_frame(include_bytes!("../tests/data/cadeau.ivf"));
+        let large = key_frame(include_bytes!("../tests/data/i422-10bit.ivf"));
+        let small = key_frame(include_bytes!("../tests/data/i420-12bit.ivf"));
         let mut decoder = Decoder::new(DecoderConfig::default());
         let mut capacity = |packet| {
             decoder.decode(packet).expect("the packet is valid");
             decoder.next_frame().expect("the frame is shown").capacity()
         };
-        assert_eq!(capacity(large), 1088 * 130 * 3 / 2);
-        assert_eq!(capacity(small), 176 * 144 * 3 / 2);
+        assert_eq!(capacity(large), 66 * 50 * 2 * 2);
+        assert_eq!(capacity(small), 66 * 50 * 2 * 3 / 2);
     }
 
     fn frame_sizes(packet: &[u8]) -> Result<Option<Vec<usize>>> {

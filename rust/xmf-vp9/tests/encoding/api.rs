@@ -74,8 +74,7 @@ fn frames_with_several_tile_columns_can_be_decoded() {
         let packet = packet.expect("the image is valid").expect("frames are not dropped");
         let frames = decoders.each_mut().map(|decoder| {
             decoder.decode(packet.data).expect("the packet is valid");
-            let frame = decoder.next_frame().expect("the frame is shown");
-            frame.planes().map(|plane| plane.data().to_vec())
+            decoder.next_frame().expect("the frame is shown").clone()
         });
         assert!(frames[0] == frames[1], "frame {time}");
     }

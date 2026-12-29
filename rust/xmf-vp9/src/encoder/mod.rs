@@ -16,7 +16,6 @@ mod forward;
 mod frame;
 mod image;
 mod inter;
-mod intra;
 mod loopfilter;
 mod motion;
 mod network_partition;

@@ -1,18 +1,22 @@
 //! VP9 bitstream decoding, one frame at a time.
 //!
 //! Derived from `filmcraft-vp9` 0.9.0 and `filmcraft-bitstream` 0.9.0 (MIT OR Apache-2.0). See `NOTICE.md` for the
-//! list of changes. Section numbers refer to the VP9 Bitstream & Decoding Process Specification, version 0.6.
+//! list of changes, and for the files that follow libvpx instead. Section numbers refer to the VP9 Bitstream &
+//! Decoding Process Specification, version 0.6.
 
 mod bit_reader;
 pub(crate) mod boolcoder;
 pub(crate) mod decoder;
+pub(crate) mod edge_filter;
 pub(crate) mod frame;
 mod header;
 mod inter;
+pub(crate) mod interpolate;
 pub(crate) mod intra;
 mod loopfilter;
 mod post;
 pub(crate) mod probs;
+pub(crate) mod sample;
 #[rustfmt::skip]
 #[allow(dead_code)] // The tables are kept whole, as in the specification.
 pub(crate) mod spec_tables;

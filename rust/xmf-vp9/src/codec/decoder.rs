@@ -5,13 +5,14 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::first_n;
-use super::frame::{lock, Frame, Geometry, MiGrid, Pools};
+use super::frame::{lock, Frame, FrameInfo, Geometry, MiGrid, Planes, Pools};
 use super::header::{
     is_valid_ref_size, parse_compressed, parse_uncompressed, FrameHeader, HeaderState, Segmentation, Slots, KEY_FRAME,
 };
 use super::loopfilter::LfFrame;
 use super::post::{assemble_mi, build_bands, filter_whole, recycle_strips, run_on_threads};
 use super::probs::{adapt_coef_probs, adapt_noncoef_probs, Counts, FrameContext};
+use super::sample::Sample;
 use super::tables::*;
 use super::tile::{FrameShared, RefUse, Strip, TileDecoder};
 use crate::error::{corrupt, DecodeError, Result};
@@ -40,6 +41,28 @@ pub struct FrameDecoder {
     geometry: Option<Geometry>,
     threads: usize,
     max_pixels: u64,
+}
+
+/// A frame to decode, once its headers are read.
+struct Job<'a> {
+    h: &'a FrameHeader,
+    fc: &'a FrameContext,
+    tiles: &'a [&'a [u8]],
+    info: FrameInfo,
+    geo: Geometry,
+    /// Mode info of the previous frame when UsePrevFrameMvs is 1.
+    prev_mi: Option<&'a MiGrid>,
+    counting: bool,
+}
+
+/// What the tiles of a frame give.
+struct Reconstruction {
+    frame: Frame,
+    mi: MiGrid,
+    seg_ids: Vec<u8>,
+    counts: Box<Counts>,
+    /// Bytes of tile data used.
+    tiles_len: usize,
 }
 
 /// Mode info columns or rows of tile `i` (6.4.1).
@@ -121,57 +144,27 @@ impl FrameDecoder {
 
         // Backward adaptation needs the number of occurrences of each symbol.
         let counting = !h.error_resilient_mode && !h.frame_parallel_decoding_mode;
-        let shared = FrameShared {
+        let job = Job {
             h: &h,
             fc: &fc,
-            seg: &self.st.seg,
-            prev_seg_ids: &self.prev_seg_ids,
+            tiles: &tiles,
+            info,
+            geo,
             prev_mi: self.prev_mi.as_ref().filter(|_| use_prev_mvs),
-            refs: scaled_references(&h, &self.slots),
-            seg_q: segment_quantizers(&h, &self.st.seg),
             counting,
-            pools: &self.pools,
         };
-        let threads = if h.sb64_cols as usize > MIN_PARALLEL_SB_COLS {
-            self.threads
+        let Reconstruction {
+            frame,
+            mi,
+            seg_ids,
+            counts,
+            tiles_len,
+        } = if info.bit_depth == 8 {
+            self.reconstruct::<u8>(&job)?
         } else {
-            1
-        };
-        let (mut strips, tiles_len) = decode_tiles(&shared, &tiles, threads)?;
-        let mut counts = Box::<Counts>::default();
-        if counting {
-            for strip in &strips {
-                counts.add(&strip.counts);
-            }
-        }
-
-        let (mi, seg_ids) = assemble_mi(&mut strips, mi_rows, mi_cols, &self.pools)?;
-        let lf = (self.st.lf.level > 0).then(|| {
-            LfFrame::new(
-                &self.st.lf,
-                &self.st.seg,
-                mi_rows,
-                mi_cols,
-                info.ss_x,
-                info.ss_y,
-                info.bit_depth,
-            )
-        });
-        let frame = match strips.as_mut_slice() {
-            [strip] if threads == 1 => {
-                let mut planes = core::mem::take(&mut strip.planes);
-                if let Some(lf) = &lf {
-                    filter_whole(&mut planes, &geo, &mi, lf);
-                }
-                Frame::whole(info, &geo, planes, Arc::clone(&self.pools))
-            }
-            _ => {
-                let bands = build_bands(&info, &geo, &strips, &mi, lf.as_ref(), &self.pools, threads)?;
-                Frame::banded(info, &geo, bands, Arc::clone(&self.pools))
-            }
+            self.reconstruct::<u16>(&job)?
         };
         let frame = Arc::new(frame);
-        recycle_strips(strips, &self.pools);
 
         if h.refresh_frame_context {
             if counting {
@@ -193,6 +186,69 @@ impl FrameDecoder {
         Ok(Decoded {
             consumed: tiles_start + tiles_len,
             shown: h.show_frame.then_some(frame),
+        })
+    }
+
+    /// Decodes the tiles of a frame, and applies the loop filter.
+    fn reconstruct<S: Sample>(&self, job: &Job<'_>) -> Result<Reconstruction> {
+        let Job { h, info, geo, .. } = job;
+        let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
+        let shared = FrameShared::<S> {
+            h,
+            fc: job.fc,
+            seg: &self.st.seg,
+            prev_seg_ids: &self.prev_seg_ids,
+            prev_mi: job.prev_mi,
+            refs: scaled_references(h, &self.slots),
+            seg_q: segment_quantizers(h, &self.st.seg),
+            counting: job.counting,
+            pools: &self.pools,
+        };
+        let threads = if h.sb64_cols as usize > MIN_PARALLEL_SB_COLS {
+            self.threads
+        } else {
+            1
+        };
+        let (mut strips, tiles_len) = decode_tiles(&shared, job.tiles, threads)?;
+        let mut counts = Box::<Counts>::default();
+        if job.counting {
+            for strip in &strips {
+                counts.add(&strip.counts);
+            }
+        }
+
+        let (mi, seg_ids) = assemble_mi(&mut strips, mi_rows, mi_cols, &self.pools)?;
+        let lf = (self.st.lf.level > 0).then(|| {
+            LfFrame::new(
+                &self.st.lf,
+                &self.st.seg,
+                mi_rows,
+                mi_cols,
+                info.ss_x,
+                info.ss_y,
+                info.bit_depth,
+            )
+        });
+        let planes = match strips.as_mut_slice() {
+            [strip] if threads == 1 => {
+                let mut planes = core::mem::take(&mut strip.planes);
+                if let Some(lf) = &lf {
+                    filter_whole(&mut planes, geo, &mi, lf);
+                }
+                Planes::whole(geo, planes)
+            }
+            _ => {
+                let bands = build_bands(info, geo, &strips, &mi, lf.as_ref(), &self.pools, threads)?;
+                Planes::banded(info, geo, bands)
+            }
+        };
+        recycle_strips(strips, &self.pools);
+        Ok(Reconstruction {
+            frame: Frame::new(*info, planes, Arc::clone(&self.pools)),
+            mi,
+            seg_ids,
+            counts,
+            tiles_len,
         })
     }
 
@@ -247,7 +303,7 @@ fn split_tiles<'a>(h: &FrameHeader, mut data: &'a [u8]) -> Result<Vec<&'a [u8]>>
 }
 
 /// The reference frames of an inter frame, with their scale (8.5.2.3).
-fn scaled_references<'a>(h: &FrameHeader, slots: &'a Slots) -> [Option<RefUse<'a>>; 3] {
+fn scaled_references<'a, S: Sample>(h: &FrameHeader, slots: &'a Slots) -> [Option<RefUse<'a, S>>; 3] {
     h.ref_frame_idx.map(|slot| {
         let frame = slots[slot as usize].as_deref().filter(|_| !h.frame_is_intra)?;
         if !is_valid_ref_size(&frame.info, h) {
@@ -258,7 +314,9 @@ fn scaled_references<'a>(h: &FrameHeader, slots: &'a Slots) -> [Option<RefUse<'a
         let x_scale = scale(frame.info.width, h.width);
         let y_scale = scale(frame.info.height, h.height);
         Some(RefUse {
-            frame,
+            info: &frame.info,
+            // The header parser checks that the references have the same bit depth.
+            planes: S::planes(frame)?,
             x_scale,
             y_scale,
             x_step: (16 * x_scale) >> 14,
@@ -288,13 +346,17 @@ fn segment_quantizers(h: &FrameHeader, seg: &Segmentation) -> [[[i32; 2]; 2]; 8]
 /// Decodes the tiles into one strip per tile column, or into a single strip with one thread.
 ///
 /// Also returns the number of bytes of tile data used.
-fn decode_tiles(shared: &FrameShared<'_>, tiles: &[&[u8]], threads: usize) -> Result<(Vec<Strip>, usize)> {
+fn decode_tiles<S: Sample>(
+    shared: &FrameShared<'_, S>,
+    tiles: &[&[u8]],
+    threads: usize,
+) -> Result<(Vec<Strip<S>>, usize)> {
     let h = shared.h;
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
     let tile_rows = 1usize << h.tile_rows_log2;
     let tile_cols = 1usize << h.tile_cols_log2;
     // Decodes a tile column and returns the end of its last tile.
-    let decode_column = |td: &mut TileDecoder<'_>, col: usize| -> Result<usize> {
+    let decode_column = |td: &mut TileDecoder<'_, S>, col: usize| -> Result<usize> {
         let mut end = 0;
         for row in 0..tile_rows {
             end = td.decode_tile(
@@ -367,7 +429,7 @@ mod tests {
 
     /// Number of samples and of mode info in the unused buffers.
     fn pooled(pools: &Pools) -> (usize, usize) {
-        (pools.samples.pooled_len(), pools.mi.pooled_len())
+        (pools.bytes.pooled_len(), pools.mi.pooled_len())
     }
 
     #[test]

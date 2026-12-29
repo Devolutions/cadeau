@@ -49,6 +49,8 @@ mod frame;
 #[allow(unreachable_pub, clippy::cast_possible_truncation, clippy::inline_always)]
 // The values are in the range of the lanes.
 mod lanes;
+#[allow(unreachable_pub, clippy::inline_always)]
+mod view;
 
 pub use decoder::{Decoder, DecoderConfig};
 pub use encoder::{

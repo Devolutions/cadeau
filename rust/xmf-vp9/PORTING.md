@@ -13,10 +13,10 @@ How this crate replaces libvpx 1.10.0 behind `XmfVpxDecoder`, `XmfVpxImage` and 
 | `XmfVpxDecoder_GetNextFrame` | `Decoder::next_frame`. `None` is `NO_FRAME_AVAILABLE`. |
 | `XmfVpxDecoder_Destroy` | `Drop` |
 | `XmfVpxImage_GetWidth`, `GetHeight` | `Frame::width`, `Frame::height` |
-| `XmfVpxImage_GetPlane`, `GetStride` | `Plane::data`, `Plane::stride`, in bytes. The rows have no padding or alignment. |
+| `XmfVpxImage_GetPlane`, `GetStride` | `Plane::data`, `Plane::stride`, in bytes. As with libvpx, there can be padding at the end of the rows. |
 | `XmfVpxImage_GetColorSpace`, `GetColorRange` | `Frame::color_space() as i32`, `Frame::color_range() as i32` |
 
-A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to keep it longer.
+A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to keep it longer: with 8 bits, this does not copy the samples, but keeps the memory of the decoder in use.
 
 `XmfVpxImage_GetFormat` returns a `vpx_img_fmt_t`: `0x102` for `I420`, `0x105` for `I422`, `0x106` for `I444`, `0x107` for `I440`, plus `0x800` if the bit depth is not 8. Samples then take two bytes.
 
@@ -125,9 +125,13 @@ These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1
 | Encoder, speed 4 (default) | 1.3 | 1.2 |
 | Encoder, speed 6 (sane) | 1.2 | 1.4 |
 | Encoder, speed 9 (best performance) | 1.2 | 1.4 |
-| Decoder | 2.6 to 2.8 | 1.9 to 2.5 |
+| Decoder | 1.2 to 1.4 | 1.2 to 1.4 |
 
-The slowest frames of the encoder, which are changes of the whole screen, take 1.1 to 1.6 times as long as with libvpx. For a median frame, the encoder takes 38, 10 and 8 ms, and the decoder 5 ms.
+The slowest frames of the encoder, which are changes of the whole screen, take 1.1 to 1.6 times as long as with libvpx. For a median frame, the encoder takes 38, 10 and 8 ms, and the decoder 2 to 3 ms.
+
+On made-up videos of the same size, a median frame takes the decoder 1.3 to 1.6 times as long as libvpx, and up to 1.8 times for small frames between changes of the whole screen. Two threads help little for a recording of a screen. With four, a median frame takes about as long as with libvpx on one thread, or less.
+
+The decoder keeps 8-bit frames as bytes and the others as 16-bit words: `codec/sample.rs` has what differs, and the rest is generic. The encoder uses the same intra prediction, interpolation, loop filter of an edge and inverse transforms.
 
 # Tests
 

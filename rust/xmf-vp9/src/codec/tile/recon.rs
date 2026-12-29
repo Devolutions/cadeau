@@ -5,9 +5,10 @@ use super::{Blk, TileDecoder};
 use crate::codec::boolcoder::BoolDecoder;
 use crate::codec::frame::Mv;
 use crate::codec::inter::{self, RefPlane};
-use crate::codec::intra::{self, IntraEdge};
+use crate::codec::intra::{EdgeSource, Edges};
+use crate::codec::sample::Sample;
 use crate::codec::tables::*;
-use crate::codec::transform;
+use crate::codec::transform::Residual;
 use crate::error::{DecodeError, Result};
 
 /// round_mv_comp_q2 / q4 (8.5.2.1).
@@ -18,7 +19,7 @@ fn round_q4(v: i32) -> i32 {
     (if v < 0 { v - 2 } else { v + 2 }) / 4
 }
 
-impl TileDecoder<'_> {
+impl<S: Sample> TileDecoder<'_, S> {
     pub(super) fn residual(&mut self, bd: &mut BoolDecoder<'_>, b: &mut Blk) -> Result<()> {
         let bsize = b.size.max(BLOCK_8X8) as usize;
         let (ssx, ssy) = (self.ss_x, self.ss_y);
@@ -52,6 +53,10 @@ impl TileDecoder<'_> {
                     self.predict_inter(b, plane, base_x, base_y, n4w * 4, n4h * 4, 0)?;
                 }
             }
+            if b.is_inter && b.skip {
+                self.set_nonzero(plane, [base_x >> 2, base_y >> 2], [n4w, n4h], false);
+                continue;
+            }
             let max_x = (self.mi_cols * 8) >> sx;
             let max_y = (self.mi_rows * 8) >> sy;
             let mut block_idx = 0;
@@ -70,25 +75,9 @@ impl TileDecoder<'_> {
                             } else {
                                 b.sub_modes[block_idx]
                             };
-                            let edge = IntraEdge {
-                                have_left: b.avail_l || x > 0,
-                                have_above: b.avail_u || y > 0,
-                                not_on_right: x + step < n4w,
-                                tx_size: tx_sz,
-                                max_x: max_x - 1,
-                                max_y: max_y - 1,
-                                bit_depth: self.bit_depth,
-                            };
-                            let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
-                            intra::predict(
-                                &mut self.strip.planes[plane],
-                                stride,
-                                x_off,
-                                start_x,
-                                start_y,
-                                mode,
-                                &edge,
-                            );
+                            // Neighbors on the left, above, and above on the right.
+                            let neighbors = [b.avail_l || x > 0, b.avail_u || y > 0, x + step < n4w];
+                            self.predict_intra(plane, [start_x, start_y], tx_sz, mode, neighbors);
                         }
                         if !b.skip {
                             let (eob, rows) = self.tokens(bd, b, plane, start_x, start_y, tx_sz, tx_type);
@@ -97,17 +86,16 @@ impl TileDecoder<'_> {
                             if eob > 0 {
                                 let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
                                 let o = start_y * stride + start_x - x_off;
-                                transform::inverse_transform_add(
-                                    &self.coefs,
-                                    tx_sz,
+                                let residual = Residual {
+                                    coefs: &self.coefs[..],
+                                    tx_size: tx_sz,
                                     tx_type,
-                                    self.h.lossless,
-                                    eob,
+                                    is_lossless: self.h.lossless,
+                                    end: eob,
                                     rows,
-                                    self.bit_depth,
-                                    &mut self.strip.planes[plane][o..],
-                                    stride,
-                                );
+                                };
+                                let out = &mut self.strip.planes[plane][o..];
+                                S::add_residual(&residual, self.bit_depth, out, stride);
                                 let sc = scan(tx_sz, tx_type);
                                 for &p in &sc[..eob] {
                                     self.coefs[p as usize] = 0;
@@ -115,19 +103,26 @@ impl TileDecoder<'_> {
                             }
                         }
                     }
-                    let ax = start_x >> 2;
-                    let ly = start_y >> 2;
-                    let an = &mut self.above_nonzero[plane];
-                    let e = (ax + step).min(an.len());
-                    an[ax.min(e)..e].fill(nonzero as u8);
-                    let ln = &mut self.left_nonzero[plane];
-                    let e = (ly + step).min(ln.len());
-                    ln[ly.min(e)..e].fill(nonzero as u8);
+                    self.set_nonzero(plane, [start_x >> 2, start_y >> 2], [step, step], nonzero);
                     block_idx += 1;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Keeps whether blocks of 4x4 samples have coefficients, for the contexts of the next blocks.
+    #[inline]
+    fn set_nonzero(&mut self, plane: usize, [x4, y4]: [usize; 2], [width, height]: [usize; 2], nonzero: bool) {
+        let set = |contexts: &mut [u8], start: usize, len: usize| {
+            let end = (start + len).min(contexts.len());
+            // Most blocks are small, and not worth a call.
+            for context in &mut contexts[start.min(end)..end] {
+                *context = nonzero as u8;
+            }
+        };
+        set(&mut self.above_nonzero[plane], x4, width);
+        set(&mut self.left_nonzero[plane], y4, height);
     }
 
     /// Transform type (6.4.25).
@@ -154,7 +149,7 @@ impl TileDecoder<'_> {
     #[allow(clippy::too_many_arguments)]
     fn tokens(
         &mut self,
-        bd: &mut BoolDecoder<'_>,
+        reader: &mut BoolDecoder<'_>,
         b: &Blk,
         plane: usize,
         start_x: usize,
@@ -163,9 +158,10 @@ impl TileDecoder<'_> {
         tx_type: u8,
     ) -> (usize, usize) {
         let seg_eob = 16usize << (tx_sz << 1);
-        let sc = scan(tx_sz, tx_type);
-        let nb = neighbors(tx_sz, tx_type);
+        let sc = &scan(tx_sz, tx_type)[..seg_eob];
+        let nb = &neighbors(tx_sz, tx_type)[..seg_eob];
         let bands: &[u8] = if tx_sz == 0 { &COEFBAND_4X4 } else { &COEFBAND_8X8PLUS };
+        let bands = &bands[..seg_eob];
         let ptype = (plane > 0) as usize;
         let rtype = b.is_inter as usize;
         let probs = &self.fc.coef[tx_sz as usize][ptype][rtype];
@@ -189,14 +185,16 @@ impl TileDecoder<'_> {
         let dq_shift = (tx_sz == TX_32X32) as u32;
         let pareto = pareto_full();
         let counting = self.s.counting;
-        let log2n = 2 + tx_sz as usize;
         let bit_depth = self.bit_depth;
-        let mut max_row = 0usize;
+        let mut max_pos = 0usize;
         let mut check_eob = true;
         let mut c = 0usize;
         let tc = &mut self.token_cache;
         let coefs = &mut self.coefs;
-        let counts = &mut self.strip.counts;
+        let more_counts = &mut self.strip.counts.more_coefs[tx_sz as usize][ptype][rtype];
+        let token_counts = &mut self.strip.counts.token[tx_sz as usize][ptype][rtype];
+        // The compiler only keeps a local variable in registers.
+        let mut bd = reader.clone();
         while c < seg_eob {
             let pos = sc[c] as usize;
             let band = bands[c] as usize;
@@ -210,7 +208,7 @@ impl TileDecoder<'_> {
             if check_eob {
                 let more = bd.read_bool(p[0]);
                 if counting {
-                    counts.more_coefs[tx_sz as usize][ptype][rtype][band][ctx][more as usize] += 1;
+                    more_counts[band][ctx][more as usize] += 1;
                 }
                 if !more {
                     break;
@@ -219,7 +217,7 @@ impl TileDecoder<'_> {
             if !bd.read_bool(p[1]) {
                 tc[pos] = 0;
                 if counting {
-                    counts.token[tx_sz as usize][ptype][rtype][band][ctx][0] += 1;
+                    token_counts[band][ctx][0] += 1;
                 }
                 check_eob = false;
                 c += 1;
@@ -230,13 +228,13 @@ impl TileDecoder<'_> {
             let coef: i64;
             if !bd.read_bool(p[2]) {
                 if counting {
-                    counts.token[tx_sz as usize][ptype][rtype][band][ctx][1] += 1;
+                    token_counts[band][ctx][1] += 1;
                 }
                 token = 1;
                 coef = 1;
             } else {
                 if counting {
-                    counts.token[tx_sz as usize][ptype][rtype][band][ctx][2] += 1;
+                    token_counts[band][ctx][2] += 1;
                 }
                 let pp = &pareto[p[2].max(1) as usize - 1];
                 token = if !bd.read_bool(pp[0]) {
@@ -287,10 +285,44 @@ impl TileDecoder<'_> {
             let qv = if pos == 0 { q[0] } else { q[1] } as i64;
             let d = ((coef * qv) >> dq_shift) as i32;
             coefs[pos] = if sign { d.wrapping_neg() } else { d };
-            max_row = max_row.max(pos >> log2n);
+            max_pos = max_pos.max(pos);
             c += 1;
         }
-        (c, max_row + 1)
+        *reader = bd;
+        (c, (max_pos >> (2 + tx_sz)) + 1)
+    }
+
+    /// Intra prediction process (8.5.1) for one transform block.
+    fn predict_intra(
+        &mut self,
+        plane: usize,
+        [x, y]: [usize; 2],
+        tx_size: u8,
+        mode: u8,
+        [has_left, has_above, has_right]: [bool; 3],
+    ) {
+        let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
+        let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
+        let samples = &mut self.strip.planes[plane];
+        let origin = y * stride + x - x_off;
+        let source = EdgeSource {
+            samples,
+            stride,
+            origin,
+            has_above,
+            has_left,
+            has_right,
+            columns: ((self.mi_cols * 8) >> sx) - x,
+            rows: ((self.mi_rows * 8) >> sy) - y,
+        };
+        let edges = Edges::new(&source, 4 << tx_size, (1 << self.bit_depth) - 1);
+        let out = &mut samples[origin..];
+        match tx_size {
+            TX_4X4 => edges.predict::<4>(mode, out, stride),
+            TX_8X8 => edges.predict::<8>(mode, out, stride),
+            TX_16X16 => edges.predict::<16>(mode, out, stride),
+            _ => edges.predict::<32>(mode, out, stride),
+        }
     }
 
     /// Inter prediction process (8.5.2) for one block region.
@@ -351,31 +383,29 @@ impl TileDecoder<'_> {
             };
             // Motion vector scaling (8.5.2.3).
             let (x_scale, y_scale) = (rf.x_scale as i64, rf.y_scale as i64);
-            let (start_x, start_y, step_x, step_y) =
-                if rf.x_step == 16 && rf.y_step == 16 && x_scale == 1 << 14 && y_scale == 1 << 14 {
-                    (((x as i32) << 4) + cmv_col, ((y as i32) << 4) + cmv_row, 16, 16)
-                } else {
-                    let base_x = (x as i64 * x_scale) >> 14;
-                    let base_y = (y as i64 * y_scale) >> 14;
-                    let luma_x = (x << sx) as i64;
-                    let luma_y = (y << sy) as i64;
-                    let frac_x = ((16 * luma_x * x_scale) >> 14) & 15;
-                    let frac_y = ((16 * luma_y * y_scale) >> 14) & 15;
-                    let dx = ((cmv_col as i64 * x_scale) >> 14) + frac_x;
-                    let dy = ((cmv_row as i64 * y_scale) >> 14) + frac_y;
-                    (
-                        ((base_x << 4) + dx) as i32,
-                        ((base_y << 4) + dy) as i32,
-                        rf.x_step,
-                        rf.y_step,
-                    )
-                };
-            let f = rf.frame;
+            let (start_x, start_y, step_x, step_y) = if rf.x_step == 16 && rf.y_step == 16 && !rf.is_scaled() {
+                (((x as i32) << 4) + cmv_col, ((y as i32) << 4) + cmv_row, 16, 16)
+            } else {
+                let base_x = (x as i64 * x_scale) >> 14;
+                let base_y = (y as i64 * y_scale) >> 14;
+                let luma_x = (x << sx) as i64;
+                let luma_y = (y << sy) as i64;
+                let frac_x = ((16 * luma_x * x_scale) >> 14) & 15;
+                let frac_y = ((16 * luma_y * y_scale) >> 14) & 15;
+                let dx = ((cmv_col as i64 * x_scale) >> 14) + frac_x;
+                let dy = ((cmv_row as i64 * y_scale) >> 14) + frac_y;
+                (
+                    ((base_x << 4) + dx) as i32,
+                    ((base_y << 4) + dy) as i32,
+                    rf.x_step,
+                    rf.y_step,
+                )
+            };
             let rp = RefPlane {
-                frame: f,
+                planes: rf.planes,
                 plane,
-                last_x: ((f.info.width as i32 + sx as i32) >> sx) - 1,
-                last_y: ((f.info.height as i32 + sy as i32) >> sy) - 1,
+                last_x: ((rf.info.width as i32 + sx as i32) >> sx) - 1,
+                last_y: ((rf.info.height as i32 + sy as i32) >> sy) - 1,
             };
             // The second prediction of a compound block is averaged with the first one.
             let (out, out_stride) = if rl == 0 {
@@ -385,14 +415,11 @@ impl TileDecoder<'_> {
             };
             inter::predict(
                 &rp,
-                start_x,
-                start_y,
-                step_x,
-                step_y,
-                w,
-                h,
+                [start_y, start_x],
+                [step_y, step_x],
+                [w, h],
                 b.interp_filter,
-                self.bit_depth,
+                (1 << self.bit_depth) - 1,
                 out,
                 out_stride,
                 &mut self.mc_tmp,
@@ -402,7 +429,7 @@ impl TileDecoder<'_> {
         if is_compound {
             for (row, second) in dst.chunks_mut(stride).zip(self.pred.chunks_exact(w)).take(h) {
                 for (d, &s) in row.iter_mut().zip(second) {
-                    *d = ((*d as u32 + s as u32 + 1) >> 1) as u16;
+                    *d = S::average(*d, s);
                 }
             }
         }

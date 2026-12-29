@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::sample::Sample;
 use super::tables::{INTRA_FRAME, NONE};
 use crate::error::{DecodeError, Result};
 
@@ -80,7 +81,7 @@ impl MiGrid {
 pub const BAND_PAD: usize = 8;
 
 /// Consecutive rows of a frame, per plane.
-pub type Band = [Vec<u16>; 3];
+pub type Band<S> = [Vec<S>; 3];
 
 /// Frame metadata from the frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,51 +123,70 @@ impl Geometry {
 }
 
 /// A decoded frame, also used as reference.
-///
-/// Its samples are either in a single band (`pad` = 0), or in one band per superblock row, each with `pad` scratch rows
-/// on top of its own rows. The second form is what the parallel loop filter produces.
 pub struct Frame {
     pub info: FrameInfo,
+    pub samples: Samples,
+    pools: Arc<Pools>,
+}
+
+/// The planes of a frame.
+pub enum Samples {
+    /// 8 bits per sample.
+    Bytes(Planes<u8>),
+    /// 10 or 12 bits per sample.
+    Words(Planes<u16>),
+}
+
+/// The samples of a frame.
+///
+/// They are either in a single band (`pad` = 0), or in one band per superblock row, each with `pad` scratch rows on top of
+/// its own rows. The second form is what the parallel loop filter produces.
+pub struct Planes<S> {
     pub strides: [usize; 3],
     /// Visible (cropped) plane sizes.
     pub vis: [(usize, usize); 3],
     /// Rows per band of each plane, without the scratch rows.
     band_h: [usize; 3],
     pad: usize,
-    bands: Vec<Band>,
-    pools: Arc<Pools>,
+    bands: Vec<Band<S>>,
 }
 
 impl Frame {
-    /// A frame made of one band that holds the whole planes.
-    pub fn whole(info: FrameInfo, geo: &Geometry, planes: Band, pools: Arc<Pools>) -> Self {
+    pub fn new<S: Sample>(info: FrameInfo, planes: Planes<S>, pools: Arc<Pools>) -> Self {
         Self {
             info,
+            samples: S::wrap(planes),
+            pools,
+        }
+    }
+}
+
+impl<S: Sample> Planes<S> {
+    /// Planes in a single band.
+    pub fn whole(geo: &Geometry, band: Band<S>) -> Self {
+        Self {
             strides: geo.strides,
             vis: geo.vis,
             band_h: geo.heights,
             pad: 0,
-            bands: vec![planes],
-            pools,
+            bands: vec![band],
         }
     }
 
-    /// A frame made of one band per superblock row, with [`BAND_PAD`] scratch rows each.
-    pub fn banded(info: FrameInfo, geo: &Geometry, bands: Vec<Band>, pools: Arc<Pools>) -> Self {
+    /// Planes in one band per superblock row, with [`BAND_PAD`] scratch rows each.
+    pub fn banded(info: &FrameInfo, geo: &Geometry, bands: Vec<Band<S>>) -> Self {
         Self {
-            info,
             strides: geo.strides,
             vis: geo.vis,
-            band_h: band_heights(&info),
+            band_h: band_heights(info),
             pad: BAND_PAD,
             bands,
-            pools,
         }
     }
 
     /// Row `y` of plane `p` (all `strides[p]` samples).
     #[inline]
-    pub fn row(&self, p: usize, y: usize) -> &[u16] {
+    pub fn row(&self, p: usize, y: usize) -> &[S] {
         let bh = self.band_h[p];
         let s = self.strides[p];
         let o = (y % bh + self.pad) * s;
@@ -176,7 +196,7 @@ impl Frame {
     /// Rows `y0..y1` of plane `p` as one slice with stride `strides[p]` when they lie in one band:
     /// (band samples, offset of row y0).
     #[inline]
-    pub fn span(&self, p: usize, y0: usize, y1: usize) -> Option<(&[u16], usize)> {
+    pub fn span(&self, p: usize, y0: usize, y1: usize) -> Option<(&[S], usize)> {
         let bh = self.band_h[p];
         let r = y0 / bh;
         if (y1 - 1) / bh != r {
@@ -184,12 +204,26 @@ impl Frame {
         }
         Some((&self.bands[r][p], (y0 % bh + self.pad) * self.strides[p]))
     }
+
+    /// The visible rows of plane `p` as one slice with stride `strides[p]`, if they are in a single band.
+    pub fn whole_plane(&self, p: usize) -> Option<&[S]> {
+        let rows = self.vis[p].1;
+        let (samples, start) = self.span(p, 0, rows)?;
+        samples.get(start..start + rows * self.strides[p])
+    }
+
+    fn recycle(&mut self, pools: &Pools) {
+        for plane in self.bands.drain(..).flatten() {
+            S::pool(pools).put(plane);
+        }
+    }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        for plane in self.bands.drain(..).flatten() {
-            self.pools.samples.put(plane);
+        match &mut self.samples {
+            Samples::Bytes(planes) => planes.recycle(&self.pools),
+            Samples::Words(planes) => planes.recycle(&self.pools),
         }
     }
 }
@@ -263,14 +297,16 @@ impl<T: Clone> Pool<T> {
 /// The buffer pools of a decoder, for frames of one size and format.
 #[derive(Default)]
 pub struct Pools {
-    pub samples: Pool<u16>,
+    pub bytes: Pool<u8>,
+    pub words: Pool<u16>,
     pub mi: Pool<MiInfo>,
 }
 
 impl Pools {
     /// Frees the unused buffers, and from now on those of the frames that still use these pools, once dropped.
     pub fn close(&self) {
-        self.samples.close();
+        self.bytes.close();
+        self.words.close();
         self.mi.close();
     }
 }

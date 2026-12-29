@@ -5,25 +5,33 @@
 use core::ops::Range;
 
 use crate::codec::boolcoder::BoolDecoder;
-use crate::codec::frame::{Frame, MiGrid, MiInfo, Mv, Pools};
+use crate::codec::frame::{FrameInfo, MiGrid, MiInfo, Mv, Planes, Pools};
 use crate::codec::header::{FrameHeader, Segmentation};
 use crate::codec::probs::{Counts, FrameContext};
+use crate::codec::sample::Sample;
 use crate::codec::tables::*;
 use crate::error::{corrupt, DecodeError, Result};
 
 mod recon;
 
 /// A reference frame as used by the current frame, with its scale factors (8.5.2.3).
-pub struct RefUse<'a> {
-    pub frame: &'a Frame,
+pub struct RefUse<'a, S> {
+    pub info: &'a FrameInfo,
+    pub planes: &'a Planes<S>,
     pub x_scale: i32,
     pub y_scale: i32,
     pub x_step: i32,
     pub y_step: i32,
 }
 
+impl<S> RefUse<'_, S> {
+    pub fn is_scaled(&self) -> bool {
+        self.x_scale != 1 << 14 || self.y_scale != 1 << 14
+    }
+}
+
 /// Read-only data shared by all tile columns of a frame.
-pub struct FrameShared<'a> {
+pub struct FrameShared<'a, S> {
     pub h: &'a FrameHeader,
     pub fc: &'a FrameContext,
     pub seg: &'a Segmentation,
@@ -32,7 +40,7 @@ pub struct FrameShared<'a> {
     /// Mode info of the previous frame when UsePrevFrameMvs is 1.
     pub prev_mi: Option<&'a MiGrid>,
     /// References for LAST, GOLDEN, ALTREF. `None` if the size of the reference is invalid.
-    pub refs: [Option<RefUse<'a>>; 3],
+    pub refs: [Option<RefUse<'a, S>>; 3],
     /// Quantizers per segment: [segment][plane > 0][dc = 0 / ac = 1].
     pub seg_q: [[[i32; 2]; 2]; 8],
     /// Whether syntax elements need to be counted (backward adaptation enabled).
@@ -41,13 +49,13 @@ pub struct FrameShared<'a> {
 }
 
 /// Output of a tile decoder: samples, mode info and segment ids of its columns.
-pub struct Strip {
+pub struct Strip<S> {
     pub mi_col_start: usize,
     pub mi_col_end: usize,
     /// Mode info, (mi_col_end - mi_col_start) x MiRows.
     pub mi: Vec<MiInfo>,
     pub seg_ids: Vec<u8>,
-    pub planes: [Vec<u16>; 3],
+    pub planes: [Vec<S>; 3],
     pub strides: [usize; 3],
     /// Plane x coordinate of the first column of each plane buffer.
     pub x_off: [usize; 3],
@@ -81,11 +89,11 @@ struct Blk {
     eob_total: u32,
 }
 
-pub struct TileDecoder<'a> {
-    s: &'a FrameShared<'a>,
+pub struct TileDecoder<'a, S> {
+    s: &'a FrameShared<'a, S>,
     h: &'a FrameHeader,
     fc: &'a FrameContext,
-    pub strip: Strip,
+    pub strip: Strip<S>,
     /// Columns of the current tile.
     tile_cols: Range<usize>,
     mi_cols: usize,
@@ -108,16 +116,17 @@ pub struct TileDecoder<'a> {
     near_mv: [Mv; 2],
     best_mv: [Mv; 2],
     // Scratch.
-    coefs: Vec<i32>,
-    token_cache: Vec<u8>,
-    pred: Vec<u16>,
-    mc_tmp: Vec<u16>,
-    mc_win: Vec<u16>,
+    coefs: Box<[i32; 1024]>,
+    token_cache: Box<[u8; 1024]>,
+    pred: Vec<S>,
+    /// Rows of the scaled prediction.
+    mc_tmp: Vec<S>,
+    mc_win: Vec<S>,
 }
 
-impl<'a> TileDecoder<'a> {
+impl<'a, S: Sample> TileDecoder<'a, S> {
     /// A decoder for the tiles of columns `mi_col_start..mi_col_end`.
-    pub fn new(s: &'a FrameShared<'a>, mi_col_start: usize, mi_col_end: usize) -> Result<Self> {
+    pub fn new(s: &'a FrameShared<'a, S>, mi_col_start: usize, mi_col_end: usize) -> Result<Self> {
         let h = s.h;
         let (mi_cols, mi_rows) = (h.mi_cols as usize, h.mi_rows as usize);
         let (ss_x, ss_y) = (h.color.subsampling_x as usize, h.color.subsampling_y as usize);
@@ -128,9 +137,9 @@ impl<'a> TileDecoder<'a> {
         let x0 = mi_col_start * 8;
         let uv_len = (strip_w >> ss_x) * (strip_h >> ss_y);
         let planes = [
-            s.pools.samples.take(strip_w * strip_h, 0)?,
-            s.pools.samples.take(uv_len, 0)?,
-            s.pools.samples.take(uv_len, 0)?,
+            S::pool(s.pools).take(strip_w * strip_h, S::default())?,
+            S::pool(s.pools).take(uv_len, S::default())?,
+            S::pool(s.pools).take(uv_len, S::default())?,
         ];
         let mi_w = mi_col_end - mi_col_start;
         let strip = Strip {
@@ -168,23 +177,16 @@ impl<'a> TileDecoder<'a> {
             nearest_mv: [Mv::ZERO; 2],
             near_mv: [Mv::ZERO; 2],
             best_mv: [Mv::ZERO; 2],
-            coefs: vec![0; 1024],
-            token_cache: vec![0; 1024],
-            pred: vec![0; 64 * 64],
-            // Scaled prediction reads up to 5x the block height (8.5.2.3), unscaled h + 7 rows.
-            mc_tmp: vec![
-                0;
-                if s.refs
-                    .iter()
-                    .flatten()
-                    .any(|r| r.x_scale != 1 << 14 || r.y_scale != 1 << 14)
-                {
-                    64 * (64 * 5 + 16)
-                } else {
-                    64 * 71
-                }
-            ],
-            mc_win: vec![0; 71 * 71],
+            coefs: Box::new([0; 1024]),
+            token_cache: Box::new([0; 1024]),
+            pred: vec![S::default(); 64 * 64],
+            // Scaled prediction reads up to 5x the block height (8.5.2.3).
+            mc_tmp: if s.refs.iter().flatten().any(RefUse::is_scaled) {
+                vec![S::default(); 64 * (64 * 5 + 16)]
+            } else {
+                Vec::new()
+            },
+            mc_win: vec![S::default(); 71 * 71],
         })
     }
 

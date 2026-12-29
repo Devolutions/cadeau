@@ -491,7 +491,22 @@ pub fn hadamard(residual: &[i16], stride: usize, out: &mut [i32], tx_size: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::transform::inverse_transform_add;
+    use crate::codec::transform::Residual;
+    use crate::codec::transform8::add_residual;
+
+    /// Transforms all the coefficients of a block back.
+    fn inverse_transform(coefs: &[i32], tx_size: u8, tx_type: u8, out: &mut [u8]) {
+        let size = 4 << tx_size;
+        let residual = Residual {
+            coefs,
+            tx_size,
+            tx_type,
+            is_lossless: false,
+            end: size * size,
+            rows: size,
+        };
+        add_residual(&residual, out, size);
+    }
 
     /// The forward and inverse transforms cancel, with a scale of 8 (4 for the largest size), up to the rounding.
     #[test]
@@ -509,7 +524,7 @@ mod tests {
                 let mut coefficients = vec![0i32; n * n];
                 forward_transform(&residual, n, &mut coefficients, tx_size, tx_type);
                 let mut out = vec![128u8; n * n];
-                inverse_transform_add(&coefficients, tx_size, tx_type, false, n * n, n, 8, &mut out, n);
+                inverse_transform(&coefficients, tx_size, tx_type, &mut out);
                 for (i, (&got, &want)) in out.iter().zip(&residual).enumerate() {
                     let error = i32::from(got) - 128 - i32::from(want);
                     assert!(error.abs() <= 2, "size {n} type {tx_type} sample {i}: {got} for {want}");
@@ -540,7 +555,7 @@ mod tests {
                 for tx_type in 0..if tx_size == 3 { 1 } else { 4 } {
                     let mut out = prediction.clone();
                     forward_transform(&residual, n, &mut coefficients, tx_size, tx_type);
-                    inverse_transform_add(&coefficients, tx_size, tx_type, false, n * n, n, 8, &mut out, n);
+                    inverse_transform(&coefficients, tx_size, tx_type, &mut out);
                     for (&got, &white) in out.iter().zip(&is_white) {
                         let error = i32::from(got) - if white { 255 } else { 0 };
                         assert!(

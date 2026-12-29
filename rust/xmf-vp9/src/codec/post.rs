@@ -16,6 +16,7 @@ use std::thread;
 
 use super::frame::{band_heights, lock, Band, FrameInfo, Geometry, MiGrid, Pools, BAND_PAD};
 use super::loopfilter::{filter_superblock, LfFrame, PlaneView};
+use super::sample::Sample;
 use super::tile::Strip;
 use crate::error::Result;
 
@@ -35,12 +36,11 @@ pub fn run_on_threads(threads: usize, work: &(dyn Fn() + Sync)) {
 }
 
 /// Loop filters whole planes in place.
-pub fn filter_whole(planes: &mut Band, geo: &Geometry, mi: &MiGrid, lf: &LfFrame) {
+pub fn filter_whole<S: Sample>(planes: &mut Band<S>, geo: &Geometry, mi: &MiGrid, lf: &LfFrame) {
     let [y, u, v] = planes;
     let view = |data, p: usize| PlaneView {
         data,
         stride: geo.strides[p],
-        ox: 0,
         oy: 0,
     };
     let mut views = [view(y, 0), view(u, 1), view(v, 2)];
@@ -52,21 +52,21 @@ pub fn filter_whole(planes: &mut Band, geo: &Geometry, mi: &MiGrid, lf: &LfFrame
 }
 
 /// Builds the bands of a frame from its tile columns, and loop filters them if `lf` is given.
-pub fn build_bands(
+pub fn build_bands<S: Sample>(
     info: &FrameInfo,
     geo: &Geometry,
-    strips: &[Strip],
+    strips: &[Strip<S>],
     mi: &MiGrid,
     lf: Option<&LfFrame>,
     pools: &Pools,
     threads: usize,
-) -> Result<Vec<Band>> {
+) -> Result<Vec<Band<S>>> {
     let sb_rows = geo.heights[0] / 64;
     let sb_cols = geo.strides[0] / 64;
     let band_h = band_heights(info);
     let rows = (0..sb_rows)
         .map(|_| {
-            let take = |height: usize, p: usize| pools.samples.take(height * geo.strides[p], 0);
+            let take = |height: usize, p: usize| S::pool(pools).take(height * geo.strides[p], S::default());
             Ok(Row {
                 done: Mutex::new(0),
                 progress: Condvar::new(),
@@ -81,7 +81,7 @@ pub fn build_bands(
                 ]),
             })
         })
-        .collect::<Result<Vec<Row>>>()?;
+        .collect::<Result<Vec<Row<S>>>>()?;
     let wave = Wave {
         geo,
         band_h,
@@ -102,7 +102,7 @@ pub fn build_bands(
 
     let bands = wave.rows.into_iter().map(|row| {
         for plane in row.bottom.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            pools.samples.put(plane);
+            S::pool(pools).put(plane);
         }
         row.band.into_inner().unwrap_or_else(PoisonError::into_inner)
     });
@@ -110,20 +110,20 @@ pub fn build_bands(
 }
 
 /// One superblock row of the wavefront.
-struct Row {
+struct Row<S> {
     /// Superblocks filtered.
     done: Mutex<usize>,
     /// Signaled when `done` changes.
     progress: Condvar,
     /// The bottom `BAND_PAD` rows of the band of each plane, shared superblock column by column
     /// once final for this row, for the row below.
-    bottom: Mutex<Band>,
+    bottom: Mutex<Band<S>>,
     /// Locked by the thread that filters the row, then by the one that filters the row below, to write its scratch
     /// rows back.
-    band: Mutex<Band>,
+    band: Mutex<Band<S>>,
 }
 
-impl Row {
+impl<S> Row<S> {
     /// Waits until the row has filtered `need` superblocks. Returns false if `failed` is set.
     fn wait(&self, need: usize, failed: &AtomicBool) -> bool {
         let mut done = lock(&self.done);
@@ -143,14 +143,14 @@ impl Row {
 }
 
 /// The shared state of a frame's loop filter wavefront.
-struct Wave<'a> {
+struct Wave<'a, S> {
     geo: &'a Geometry,
     band_h: [usize; 3],
-    strips: &'a [Strip],
+    strips: &'a [Strip<S>],
     mi: &'a MiGrid,
     lf: Option<&'a LfFrame>,
     sb_cols: usize,
-    rows: Vec<Row>,
+    rows: Vec<Row<S>>,
     /// The next row to take.
     next: AtomicUsize,
     /// Set when a thread panics, so that the others do not wait for its row forever.
@@ -158,9 +158,9 @@ struct Wave<'a> {
 }
 
 /// Wakes the other threads if the current one panics.
-struct PanicGuard<'a, 'b>(&'a Wave<'b>);
+struct PanicGuard<'a, 'b, S>(&'a Wave<'b, S>);
 
-impl Drop for PanicGuard<'_, '_> {
+impl<S> Drop for PanicGuard<'_, '_, S> {
     fn drop(&mut self) {
         if thread::panicking() {
             self.0.failed.store(true, Ordering::SeqCst);
@@ -172,7 +172,7 @@ impl Drop for PanicGuard<'_, '_> {
     }
 }
 
-impl Wave<'_> {
+impl<S: Sample> Wave<'_, S> {
     /// Take rows and filter them until none is left. A row is only taken by a running thread, so
     /// a row waiting for the one above always waits for a thread that is making progress.
     fn work(&self) {
@@ -193,7 +193,7 @@ impl Wave<'_> {
     }
 
     /// Copies row `r` from the tile columns.
-    fn build_band(&self, r: usize, band: &mut Band) {
+    fn build_band(&self, r: usize, band: &mut Band<S>) {
         for (p, dst) in band.iter_mut().enumerate() {
             let (stride, bh) = (self.geo.strides[p], self.band_h[p]);
             for strip in self.strips {
@@ -209,7 +209,7 @@ impl Wave<'_> {
     }
 
     /// Filters row `r`. Returns false if another thread panicked.
-    fn filter_row(&self, r: usize, band: &mut Band, lf: &LfFrame) -> bool {
+    fn filter_row(&self, r: usize, band: &mut Band<S>, lf: &LfFrame) -> bool {
         let sb_cols = self.sb_cols;
         let above = r.checked_sub(1).map(|above| &self.rows[above]);
         for c in 0..sb_cols {
@@ -253,7 +253,7 @@ impl Wave<'_> {
     }
 
     /// Share the bottom rows of superblock column `c` of row `r`'s band (final for this row).
-    fn share_bottom(&self, r: usize, band: &Band, c: usize) {
+    fn share_bottom(&self, r: usize, band: &Band<S>, c: usize) {
         let mut bottom = lock(&self.rows[r].bottom);
         for p in 0..3 {
             let src = &band[p][self.band_h[p] * self.geo.strides[p]..];
@@ -262,7 +262,7 @@ impl Wave<'_> {
     }
 
     /// Copy the first `BAND_PAD` rows of superblock column `c` of plane `p`.
-    fn copy_column(&self, p: usize, c: usize, src: &[u16], dst: &mut [u16]) {
+    fn copy_column(&self, p: usize, c: usize, src: &[S], dst: &mut [S]) {
         let stride = self.geo.strides[p];
         let width = stride / self.sb_cols;
         let columns = c * width..(c + 1) * width;
@@ -277,25 +277,20 @@ impl Wave<'_> {
 
     /// The loop filter's view of band `r` of plane `p`: the band's rows plus (below row 0) the
     /// scratch rows holding the bottom of band r - 1.
-    fn band_view<'a>(&self, data: &'a mut [u16], p: usize, r: usize) -> PlaneView<'a> {
+    fn band_view<'a>(&self, data: &'a mut [S], p: usize, r: usize) -> PlaneView<'a, S> {
         let stride = self.geo.strides[p];
         let (data, oy) = if r == 0 {
             (&mut data[BAND_PAD * stride..], 0)
         } else {
             (data, r * self.band_h[p] - BAND_PAD)
         };
-        PlaneView {
-            data,
-            stride,
-            ox: 0,
-            oy,
-        }
+        PlaneView { data, stride, oy }
     }
 }
 
 /// Mode info and segment ids of the whole frame from the tile column strips (whose mode info
 /// buffers go back to the pool).
-pub fn assemble_mi(strips: &mut [Strip], rows: usize, cols: usize, pools: &Pools) -> Result<(MiGrid, Vec<u8>)> {
+pub fn assemble_mi<S>(strips: &mut [Strip<S>], rows: usize, cols: usize, pools: &Pools) -> Result<(MiGrid, Vec<u8>)> {
     if let [strip] = strips {
         let mi = core::mem::take(&mut strip.mi);
         let seg_ids = core::mem::take(&mut strip.seg_ids);
@@ -320,10 +315,10 @@ pub fn assemble_mi(strips: &mut [Strip], rows: usize, cols: usize, pools: &Pools
 }
 
 /// Gives the buffers of the strips back to the pools.
-pub fn recycle_strips(strips: Vec<Strip>, pools: &Pools) {
+pub fn recycle_strips<S: Sample>(strips: Vec<Strip<S>>, pools: &Pools) {
     for strip in strips {
         for plane in strip.planes {
-            pools.samples.put(plane);
+            S::pool(pools).put(plane);
         }
         pools.mi.put(strip.mi);
     }
