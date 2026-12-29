@@ -3,6 +3,7 @@
 #![allow(dead_code)] // Each user needs only a part of this.
 
 use core::mem::ManuallyDrop;
+use core::ops::Range;
 use std::env;
 use std::path::PathBuf;
 
@@ -145,6 +146,12 @@ impl Memory {
         let mut bytes = self.0[offset / 2].to_le_bytes();
         bytes[offset % 2] = value;
         self.0[offset / 2] = i16::from_le_bytes(bytes);
+    }
+
+    /// Reads some of the bytes, and their neighbours if the range is not even.
+    pub(crate) fn sum(&self, range: &Range<usize>) -> i64 {
+        let words = &self.0[range.start / 2..range.end.div_ceil(2)];
+        words.iter().map(|word| i64::from(*word)).sum()
     }
 
     pub(crate) fn words(&mut self) -> &mut [i16] {

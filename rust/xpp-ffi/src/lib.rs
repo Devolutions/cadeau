@@ -18,9 +18,11 @@
 mod color;
 mod compare;
 mod copy;
+mod large;
 mod math;
 mod primitive;
 mod simd;
+mod uncached;
 
 #[cfg(test)]
 use libloading as _; // Used by the integration tests.

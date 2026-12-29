@@ -17,6 +17,7 @@ crate-type = ["staticlib", "rlib"]
 workspace = true
 
 [dependencies]
+bytemuck = "1"
 xmf-xpp = { path = "../xmf-xpp" }
 xpp-ffi-rows = { path = "../xpp-ffi-rows" }
 xpp-ffi-ycbcr = { path = "../xpp-ffi-ycbcr" }

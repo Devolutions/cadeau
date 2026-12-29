@@ -631,6 +631,7 @@ dependencies = [
 name = "xpp-ffi"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "libloading",
  "xmf-xpp",
  "xpp-ffi-rows",

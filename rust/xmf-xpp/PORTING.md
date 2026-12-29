@@ -72,7 +72,7 @@ The functions in `rows` are for it: each row is a slice, so the images can have 
 Times in ms for 1920x1200 pixels, on an Intel Core Ultra 9 285HX with 24 cores. `compare_speed` ran 2 to 4 times for each
 function, while other programs used less than 40% of the processor. The table has the best time, the median of the
 medians, and Rust / C for both. For the comparisons, the name is the place of the differences. Halide uses several threads
-for copy, YCoCg and YCoCg 4:2:0. Rust uses one.
+for copy, YCoCg and YCoCg 4:2:0. This crate uses one, and `xpp-ffi` up to 4 for large images.
 
 | Function | Rust best | Rust median | C best | C median | Rust / C: best, median |
 |---|---|---|---|---|---|
@@ -110,8 +110,8 @@ for copy, YCoCg and YCoCg 4:2:0. Rust uses one.
 
 YCoCg to BGRA is the only function above 1.5 times the time of C at this size, and only in some runs. The ratio of the best
 times was between 1.3 and 1.7 when the images were in the caches, and between 1.3 and 2.1 when they were not. The medians
-were 1.4 to 1.9 here, and up to 2.5 on a busy computer. The notes of `xpp-ffi` have the other sizes: at 3840x2160, all the
-functions with threads in Halide are above 1.5. These threads are the difference. With `HL_NUM_THREADS=1`, in 1 to 3 runs:
+were 1.4 to 1.9 here, and up to 2.5 on a busy computer. The notes of `xpp-ffi` have the other sizes, and
+the times with its threads. The threads of Halide are the difference. With `HL_NUM_THREADS=1`, in 1 to 3 runs:
 
 | Function | Rust best | Rust median | C best | C median | Rust / C: best, median |
 |---|---|---|---|---|---|

@@ -358,6 +358,60 @@ fn ycbcr420() {
     );
 }
 
+/// The functions that use several threads and uncached writes, at sizes below and above the limits. The addresses are not
+/// multiples of 16.
+#[test]
+#[ignore = "needs XPP_REFERENCE_LIBRARY"]
+fn large_images() {
+    let c = reference();
+    let noise = &mut Noise::new(9);
+    for (width, height) in [(1278, 722), (1926, 1082), (2562, 1446), (3846, 2164)] {
+        for padding in [0, 8] {
+            let mut layout = Layout::new();
+            let mut image = |row_len: usize, height: usize| layout.place(row_len, height, padding, Direction::Down);
+            let bgra = [(); 2].map(|()| image(width * 4, height));
+            let words = [(); 3].map(|()| image(width * 2, height));
+            let bytes = [
+                image(width, height),
+                image(width / 2, height / 2),
+                image(width / 2, height / 2),
+            ];
+            let size = sizes((width, height));
+            let mut memory = Memory::noise(noise, layout.len());
+            assert_eq!(
+                call_split(RUST.bgra_to_ycocg, &mut memory, bgra[0], words, size),
+                XPP_SUCCESS
+            );
+
+            let case = |name: &str| format!("{name}, {width}x{height}, padding {padding}");
+            let copy = |functions: &Functions, memory: &mut Memory| {
+                let (from, to) = (memory.at(bgra[0].start), memory.at(bgra[1].start));
+                let int = |value: usize| i32::try_from(value).expect("small image");
+                let (width, height) = (int(width), int(height));
+                // SAFETY: Both images are inside of the memory.
+                no_rect(unsafe { (functions.copy)(to, bgra[1].step, 0, 0, width, height, from, bgra[0].step, 0, 0) })
+            };
+            check(&memory, &case("copy"), copy, &c);
+            let split = |functions: &Functions, memory: &mut Memory| {
+                no_rect(call_split(functions.bgra_to_ycocg, memory, bgra[0], words, size))
+            };
+            check(&memory, &case("BGRA to YCoCg"), split, &c);
+            let join = |functions: &Functions, memory: &mut Memory| {
+                no_rect(call_join(functions.ycocg_to_bgra, memory, words, bgra[1], size))
+            };
+            check(&memory, &case("YCoCg to BGRA"), join, &c);
+            let split = |functions: &Functions, memory: &mut Memory| {
+                no_rect(call_split(functions.bgra_to_ycocg420, memory, bgra[0], bytes, size))
+            };
+            check(&memory, &case("BGRA to YCoCg 4:2:0"), split, &c);
+            let join = |functions: &Functions, memory: &mut Memory| {
+                no_rect(call_join(functions.ycocg420_to_bgra, memory, bytes, bgra[1], size))
+            };
+            check(&memory, &case("YCoCg 4:2:0 to BGRA"), join, &c);
+        }
+    }
+}
+
 /// All the functions about values, for all the values.
 #[test]
 #[ignore = "needs XPP_REFERENCE_LIBRARY"]

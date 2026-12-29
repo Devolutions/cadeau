@@ -3,6 +3,8 @@ use core::ptr;
 use xmf_xpp::{rows, Plane, PlaneError, PlaneMut, Size};
 use xpp_ffi_rows::{bgra_len, image_size, is_empty, one_row, read_planes, signed, status, Rows, XppStatus};
 
+use crate::large::{for_all_rows, Limits};
+use crate::uncached::Writer;
 use crate::Xpp_SimdInit;
 
 /// Multiplies B, G and R by the alpha of each pixel.
@@ -60,7 +62,15 @@ pub unsafe extern "C" fn Xpp_RGBToA710_16s_P3AC4R(
     height: u32,
 ) -> XppStatus {
     // SAFETY: Same contract.
-    status(|| unsafe { split((src, src_step), (dst, dst_step), (width, height), xmf_xpp::bgra_to_a710) })
+    status(|| unsafe {
+        split(
+            (src, src_step),
+            (dst, dst_step),
+            (width, height),
+            Limits::NONE,
+            xmf_xpp::bgra_to_a710,
+        )
+    })
 }
 
 /// Converts A710, in the order Y, U and V, to BGRA with an alpha of 255.
@@ -80,7 +90,15 @@ pub unsafe extern "C" fn Xpp_A710ToRGB_16s_P3AC4R(
     height: u32,
 ) -> XppStatus {
     // SAFETY: Same contract.
-    status(|| unsafe { join((src, src_step), (dst, dst_step), (width, height), xmf_xpp::a710_to_bgra) })
+    status(|| unsafe {
+        join(
+            (src, src_step),
+            (dst, dst_step),
+            (width, height),
+            Limits::NONE,
+            xmf_xpp::a710_to_bgra,
+        )
+    })
 }
 
 /// Converts 16-bit YCoCg-R to BGRA with an alpha of 255. Colors that are out of range are clamped.
@@ -104,6 +122,7 @@ pub unsafe extern "C" fn Xpp_YCoCgRToRGB_16s_P3AC4R(
             (src, src_step),
             (dst, dst_step),
             (width, height),
+            Limits::THREADS_AND_UNCACHED,
             xmf_xpp::ycocg_to_bgra,
         )
     })
@@ -130,6 +149,7 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR_16s_P3AC4R(
             (src, src_step),
             (dst, dst_step),
             (width, height),
+            Limits::THREADS_AND_UNCACHED,
             xmf_xpp::bgra_to_ycocg,
         )
     })
@@ -162,13 +182,20 @@ pub unsafe extern "C" fn Xpp_YCoCgR420ToRGB_8u_P3AC4R(
         let [luma, co, cg] = unsafe { read_planes(src, src_step, [size, chroma, chroma]) }?;
         let bgra = Rows::new(dst, signed(dst_step), bgra_len(size)?, size.height)?;
 
-        for y in 0..size.height {
-            // SAFETY: The caller guarantees that the rows are readable.
-            let [luma, co, cg] = [(luma, y), (co, y / 2), (cg, y / 2)].map(|(plane, y)| unsafe { plane.row(y) });
-            // SAFETY: The caller guarantees that the row is writable, and overlaps no other one.
-            rows::ycocg420_to_bgra_row(luma, co, cg, unsafe { bgra.row_mut(y) }).ok()?;
-        }
-        Some(())
+        let inputs = [luma.span(size.height), co.span(chroma.height), cg.span(chroma.height)];
+        let outputs = [bgra.span(size.height)];
+        for_all_rows(size, Limits::THREADS_AND_UNCACHED, &inputs, &outputs, |part, writes| {
+            let mut writer = Writer::new([bgra], writes);
+            for y in part {
+                let pixels = [(luma, y), (co, y / 2), (cg, y / 2)];
+                // SAFETY: The caller guarantees that the rows are readable.
+                let [luma, co, cg] = pixels.map(|(plane, y)| unsafe { plane.row(y) });
+                let convert_row = |[bgra]: [&mut [u8]; 1]| rows::ycocg420_to_bgra_row(luma, co, cg, bgra);
+                // SAFETY: The caller guarantees that the row is writable, and overlaps no input. Only this part has it.
+                unsafe { writer.write(y, convert_row) }.ok()?;
+            }
+            Some(())
+        })
     })
 }
 
@@ -197,19 +224,25 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR420_8u_P3AC4R(
         // SAFETY: Same contract.
         let [luma, co, cg] = unsafe { read_planes(dst, dst_step, [size, chroma, chroma]) }?;
 
-        for y in 0..size.height {
-            // SAFETY: The caller guarantees that the row is readable.
-            let row = unsafe { bgra.row(y) };
-            // SAFETY: The caller guarantees that the row is writable, and does not overlap the image.
-            rows::bgra_to_luma(row, unsafe { luma.row_mut(y) }).ok()?;
-            if y % 2 == 1 {
-                // SAFETY: Same as the other row of the image.
-                let top = unsafe { bgra.row(y - 1) };
-                // SAFETY: Same as the row of Y.
-                unsafe { Rows::write_rows([co, cg], y / 2, |[co, cg]| rows::bgra_to_chroma(top, row, co, cg)) }.ok()?;
+        let inputs = [bgra.span(size.height)];
+        let outputs = [luma.span(size.height), co.span(chroma.height), cg.span(chroma.height)];
+        // The planes are so small that uncached writes gain nothing.
+        for_all_rows(size, Limits::THREADS, &inputs, &outputs, |part, _| {
+            for y in part {
+                // SAFETY: The caller guarantees that the row is readable.
+                let row = unsafe { bgra.row(y) };
+                // SAFETY: The caller guarantees that the row is writable, and does not overlap the image. Only this part has it.
+                rows::bgra_to_luma(row, unsafe { luma.row_mut(y) }).ok()?;
+                if y % 2 == 1 {
+                    // SAFETY: Same as the other row of the image.
+                    let top = unsafe { bgra.row(y - 1) };
+                    let convert_row = |[co, cg]: [&mut [u8]; 2]| rows::bgra_to_chroma(top, row, co, cg);
+                    // SAFETY: Same as the row of Y. The part starts with an even row, so it has both rows of the pair.
+                    unsafe { Rows::write_rows([co, cg], y / 2, convert_row) }.ok()?;
+                }
             }
-        }
-        Some(())
+            Some(())
+        })
     })
 }
 
@@ -265,6 +298,7 @@ unsafe fn split(
     (src, src_step): (*const u8, u32),
     (dst, dst_step): (*const *mut i16, *const u32),
     (width, height): (u32, u32),
+    limits: Limits,
     convert: Split,
 ) -> Option<()> {
     let size = image_size(width, height)?;
@@ -275,17 +309,22 @@ unsafe fn split(
     // SAFETY: Same contract.
     let planes = unsafe { read_planes(dst, dst_step, [size; 3]) }?;
 
-    for y in 0..size.height {
-        // SAFETY: The caller guarantees that the row is readable.
-        let bgra = Plane::new(unsafe { bgra.row(y) }, 0);
-        let convert_row = |planes: [&mut [i16]; 3]| {
-            let mut planes = planes.map(|plane| PlaneMut::new(plane, 0));
-            convert(bgra, &mut planes, one_row(size))
-        };
-        // SAFETY: The caller guarantees that the rows are writable, and do not overlap the image.
-        unsafe { Rows::write_rows(planes, y, convert_row) }.ok()?;
-    }
-    Some(())
+    let inputs = [bgra.span(size.height)];
+    let outputs = planes.map(|plane| plane.span(size.height));
+    for_all_rows(size, limits, &inputs, &outputs, |part, writes| {
+        let mut writer = Writer::new(planes, writes);
+        for y in part {
+            // SAFETY: The caller guarantees that the row is readable.
+            let bgra = Plane::new(unsafe { bgra.row(y) }, 0);
+            let convert_row = |planes: [&mut [i16]; 3]| {
+                let mut planes = planes.map(|plane| PlaneMut::new(plane, 0));
+                convert(bgra, &mut planes, one_row(size))
+            };
+            // SAFETY: The caller guarantees that the rows are writable, and do not overlap the image. Only this part has them.
+            unsafe { writer.write(y, convert_row) }.ok()?;
+        }
+        Some(())
+    })
 }
 
 /// Converts three planes of the same size to BGRA.
@@ -297,6 +336,7 @@ unsafe fn join(
     (src, src_step): (*const *const i16, *const u32),
     (dst, dst_step): (*mut u8, u32),
     (width, height): (u32, u32),
+    limits: Limits,
     convert: Join,
 ) -> Option<()> {
     let size = image_size(width, height)?;
@@ -307,14 +347,19 @@ unsafe fn join(
     let planes = unsafe { read_planes(src, src_step, [size; 3]) }?;
     let bgra = Rows::new(dst, signed(dst_step), bgra_len(size)?, size.height)?;
 
-    for y in 0..size.height {
-        // SAFETY: The caller guarantees that the rows are readable.
-        let planes = planes.map(|plane| Plane::new(unsafe { plane.row(y) }, 0));
-        // SAFETY: The caller guarantees that the row is writable, and overlaps no other one.
-        let bgra = unsafe { bgra.row_mut(y) };
-        convert(planes, &mut PlaneMut::new(bgra, 0), one_row(size)).ok()?;
-    }
-    Some(())
+    let inputs = planes.map(|plane| plane.span(size.height));
+    let outputs = [bgra.span(size.height)];
+    for_all_rows(size, limits, &inputs, &outputs, |part, writes| {
+        let mut writer = Writer::new([bgra], writes);
+        for y in part {
+            // SAFETY: The caller guarantees that the rows are readable.
+            let planes = planes.map(|plane| Plane::new(unsafe { plane.row(y) }, 0));
+            let convert_row = |[bgra]: [&mut [u8]; 1]| convert(planes, &mut PlaneMut::new(bgra, 0), one_row(size));
+            // SAFETY: The caller guarantees that the row is writable, and overlaps no input. Only this part has it.
+            unsafe { writer.write(y, convert_row) }.ok()?;
+        }
+        Some(())
+    })
 }
 
 fn half(size: Size) -> Size {

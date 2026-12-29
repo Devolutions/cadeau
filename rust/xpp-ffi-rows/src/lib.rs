@@ -4,6 +4,7 @@
 //! files.
 
 use core::mem::{align_of, size_of};
+use core::ops::Range;
 use core::ptr;
 use core::slice;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -43,6 +44,30 @@ pub struct Rows<T> {
     len: usize,
 }
 
+// SAFETY: This is only an address. The functions that use the memory are unsafe, and their callers prevent data races.
+unsafe impl<T: Sync> Sync for Rows<T> {}
+
+/// The memory from the first to the last byte of an image.
+#[derive(Debug, Clone)]
+pub struct Span {
+    bytes: Range<usize>,
+    has_separate_rows: bool,
+}
+
+impl Span {
+    /// Tells whether no row of this image overlaps another one.
+    #[must_use]
+    pub fn has_separate_rows(&self) -> bool {
+        self.has_separate_rows
+    }
+
+    /// Tells whether two images have bytes in common, or alternate in the same memory.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.bytes.start < other.bytes.end && other.bytes.start < self.bytes.end
+    }
+}
+
 impl<T: Copy> Rows<T> {
     /// Describes `height` rows of `len` elements. Returns `None` when they cannot exist: the address of one of them is
     /// null or not aligned, or they do not fit in memory.
@@ -64,6 +89,23 @@ impl<T: Copy> Rows<T> {
     #[must_use]
     pub fn new_const(first: *const T, step: i32, len: usize, height: usize) -> Option<Self> {
         Self::new(first.cast_mut(), step, len, height)
+    }
+
+    /// Returns the number of elements in a row.
+    #[must_use]
+    pub fn row_len(self) -> usize {
+        self.len
+    }
+
+    /// Returns the memory of the first `height` rows. It is not above the height given to [`Rows::new`].
+    #[must_use]
+    pub fn span(self, height: usize) -> Span {
+        let (first, last) = (self.first as usize, self.address(height.saturating_sub(1)) as usize);
+        let row_size = self.len * size_of::<T>();
+        Span {
+            bytes: first.min(last)..first.max(last).saturating_add(row_size),
+            has_separate_rows: height < 2 || self.step.unsigned_abs() >= row_size,
+        }
     }
 
     /// Returns the address of row `y`, which is below the height given to [`Rows::new`].

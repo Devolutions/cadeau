@@ -1,7 +1,10 @@
 use core::ptr;
 
+use xmf_xpp::Size;
 use xpp_ffi_rows::{image_size, is_empty, status, Rows, XppStatus, BYTES_PER_PIXEL};
 
+use crate::large::{for_all_rows, Limits};
+use crate::uncached::{Writer, Writes};
 use crate::Xpp_SimdInit;
 
 /// Copies a rectangle of 4-byte pixels from an image to another one, or to another place of the same image.
@@ -32,11 +35,33 @@ pub unsafe extern "C" fn Xpp_Copy(
         };
         let dst = rectangle(dst, dst_step, (dst_x, dst_y), row_len, height)?;
         let src = rectangle(src.cast_mut(), src_step, (src_x, src_y), row_len, height)?;
-        for y in 0..height {
-            // SAFETY: The caller guarantees that both rows are in their images.
-            unsafe { copy_row(src, dst, y, row_len) };
-        }
-        Some(())
+        let size = Size {
+            width: row_len / BYTES_PER_PIXEL,
+            height,
+        };
+        let limits = Limits::THREADS_AND_UNCACHED;
+        for_all_rows(
+            size,
+            limits,
+            &[src.span(height)],
+            &[dst.span(height)],
+            |part, writes| {
+                let mut writer = Writer::new([dst], writes);
+                for y in part {
+                    match writes {
+                        // SAFETY: The caller guarantees that both rows are in their images. If they overlap, there is one part.
+                        Writes::Ordinary => unsafe { copy_row(src, dst, y, row_len) },
+                        Writes::Uncached => {
+                            // SAFETY: The caller guarantees that the row is readable.
+                            let from = unsafe { src.row(y) };
+                            // SAFETY: The caller guarantees that the row is writable. Only this part has it, and it overlaps no other.
+                            unsafe { writer.write(y, |[to]| to.copy_from_slice(from)) };
+                        }
+                    }
+                }
+                Some(())
+            },
+        )
     })
 }
 

@@ -6,7 +6,7 @@ Cadeau 🎁 (pronounced /kado/, the French word for "gift") is a project providi
 
 Core performance primitives inspired by the [Intel Integrated Performance Primitives](https://www.intel.com/content/www/us/en/developer/tools/oneapi/ipp.html): color conversion, copy, move, comparison and alpha.
 
-libxpp is a static library with a C interface, whose headers are in `include/xpp`. It is written in Rust, with SIMD code for all processors that have SSE2 or NEON. With CMake:
+libxpp is a static library with a C interface, whose headers are in `include/xpp`. It is written in Rust, with SIMD code for all processors that have SSE2 or NEON. For images of 2 million pixels or more, copy and the YCoCg conversions use up to 4 threads during the call. With CMake:
 
 ```cmake
 find_package(cadeau REQUIRED CONFIG) # Set cadeau_DIR to lib/cmake/xpp in the folder of `cmake --install`.
