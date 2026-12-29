@@ -290,6 +290,38 @@ fn moves_of_all_widths() {
     }
 }
 
+/// Moves as wide as the image, whose rows follow each other in memory, and moves that overlap in each row. There is another way to
+/// copy them for each range of sizes.
+#[test]
+fn moves_of_many_bytes() {
+    for (width, height) in [(16, 40), (100, 37), (640, 480), (900, 700), (1300, 1000), (3000, 2800)] {
+        for extra in [0, 3] {
+            let step = (width + extra) * 4;
+            let source: Vec<u8> = (0..step * (height + 3) + 100)
+                .map(|index: usize| (index * 7 % 251).to_le_bytes()[0])
+                .collect();
+            let int = |value: usize| i32::try_from(value).expect("small image");
+            for (from, to) in [((0, 0), (0, 2)), ((0, 2), (0, 0)), ((0, 1), (3, 1)), ((3, 1), (0, 1))] {
+                let offset = |(x, y): (usize, usize)| y * step + x * 4;
+                let mut expected = source.clone();
+                for y in 0..height {
+                    let row = offset(from) + y * step;
+                    expected[offset(to) + y * step..][..width * 4].copy_from_slice(&source[row..row + width * 4]);
+                }
+                let mut memory = source.clone();
+                let [to_x, to_y, from_x, from_y] = [to.0, to.1, from.0, from.1].map(int);
+                // SAFETY: Both rectangles are inside of the memory.
+                let status = unsafe {
+                    let data = memory.as_mut_ptr();
+                    Xpp_Move(data, int(step), to_x, to_y, int(width), int(height), from_x, from_y)
+                };
+                assert_eq!(status, XPP_SUCCESS);
+                assert!(memory == expected, "{width}x{height} + {extra} from {from:?} to {to:?}");
+            }
+        }
+    }
+}
+
 /// The C library divides by zero, which stops the process.
 #[test]
 fn transparent_pixels_become_black() {

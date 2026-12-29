@@ -109,10 +109,10 @@ impl Writer<u8, 1> {
     }
 }
 
-/// Asks the processor to load the bytes that come at this distance after those of `part`. There can be nothing there.
+/// Asks the processor to load the `len` bytes that come at a distance after `data`. There can be nothing there.
 #[inline]
-pub(crate) fn load_ahead(part: &[u8], distance: usize) {
-    stream::prefetch(part.as_ptr().wrapping_add(distance), part.len());
+pub(crate) fn load_ahead(data: *const u8, len: usize, distance: usize) {
+    stream::prefetch(data.wrapping_add(distance), len);
 }
 
 /// Room for a row, in the caches.
@@ -152,6 +152,7 @@ mod stream {
     const VECTOR: usize = size_of::<__m128i>();
 
     /// Starts to load `len` bytes into the caches, without waiting for them.
+    #[inline]
     pub(super) fn prefetch(address: *const u8, len: usize) {
         const CACHE_LINE: usize = 64;
 
@@ -208,6 +209,7 @@ mod stream {
 #[cfg(not(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2")))]
 mod stream {
     /// Does nothing: these processors were not measured.
+    #[inline]
     pub(super) fn prefetch(_address: *const u8, _len: usize) {}
 
     /// An ordinary copy, never used.

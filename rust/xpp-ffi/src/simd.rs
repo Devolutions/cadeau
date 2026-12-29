@@ -32,9 +32,10 @@ pub(crate) fn init() -> u32 {
     init_from_processor()
 }
 
+/// With `extern "C"`, the compiler knows that no panic comes from here. So the functions that call it have less to do.
 #[cold]
 #[inline(never)]
-fn init_from_processor() -> u32 {
+extern "C" fn init_from_processor() -> u32 {
     let level = detect();
     LEVEL.store(level, Ordering::Relaxed);
     level

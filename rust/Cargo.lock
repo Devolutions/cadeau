@@ -633,6 +633,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "libloading",
+ "wide",
  "xmf-xpp",
  "xpp-ffi-rows",
  "xpp-ffi-ycbcr",

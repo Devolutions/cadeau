@@ -46,12 +46,14 @@ pub fn unmultiply_alpha_in_place(image: &mut PlaneMut<'_, u8>, size: Size) -> Re
 /// # Errors
 ///
 /// Fails without writing anything when `src` is too short.
+#[inline]
 pub fn multiply_alpha_row(src: &[u8], dst: &mut [u8]) -> Result<(), PlaneError> {
     convert_row(row_start(PlaneName::Source, src, dst.len())?, dst, multiply);
     Ok(())
 }
 
 /// Does the same as [`multiply_alpha_in_place`](crate::multiply_alpha_in_place) for one row.
+#[inline]
 pub fn multiply_alpha_row_in_place(row: &mut [u8]) {
     convert_row_in_place(row, multiply);
 }
@@ -61,18 +63,21 @@ pub fn multiply_alpha_row_in_place(row: &mut [u8]) {
 /// # Errors
 ///
 /// Fails without writing anything when `src` is too short.
+#[inline]
 pub fn unmultiply_alpha_row(src: &[u8], dst: &mut [u8]) -> Result<(), PlaneError> {
     convert_row(row_start(PlaneName::Source, src, dst.len())?, dst, unmultiply);
     Ok(())
 }
 
 /// Does the same as [`unmultiply_alpha_in_place`](crate::unmultiply_alpha_in_place) for one row.
+#[inline]
 pub fn unmultiply_alpha_row_in_place(row: &mut [u8]) {
     convert_row_in_place(row, unmultiply);
 }
 
 type Pixel = [u8; BYTES_PER_PIXEL];
 
+#[inline]
 fn multiply([b, g, r, a]: Pixel) -> Pixel {
     let [b, g, r] = [b, g, r].map(|color| low_byte(u32::from(color) * u32::from(a) / 255));
     [b, g, r, a]
@@ -95,12 +100,14 @@ const INVERSES: [u32; 256] = {
 };
 
 /// Computes `color * 255 / alpha` without a division, which is slow.
+#[inline]
 fn unmultiply([b, g, r, a]: Pixel) -> Pixel {
     let inverse = INVERSES[usize::from(a)];
     let [b, g, r] = [b, g, r].map(|color| low_byte((u32::from(color) * inverse) >> 16));
     [b, g, r, a]
 }
 
+#[inline]
 fn low_byte(value: u32) -> u8 {
     value.to_le_bytes()[0]
 }

@@ -13,8 +13,8 @@ use crate::Size;
 /// Pixels in a vector of 16-bit values.
 pub(crate) const LANES: usize = 8;
 
-/// Below this width, pixels are converted one by one. Filling up a block takes longer.
-const FEW_PIXELS: usize = 4;
+/// Below this width, pixels are converted one by one with `convert_pixel`. Filling up a block takes longer.
+const FEW_PIXELS: usize = LANES;
 
 /// Selects the low byte of each 16-bit lane.
 const LOW_BYTES: i16x8 = i16x8::new([0xFF; 8]);
@@ -108,6 +108,7 @@ pub(crate) fn split_planes(
     names: [PlaneName; 3],
     size: Size,
     convert: impl Fn([i16x8; 3]) -> [i16x8; 3],
+    convert_pixel: impl Fn([i16; 3]) -> [i16; 3],
 ) -> Result<(), PlaneError> {
     let (width, row_len) = (size.width, pixel_row_len(size.width));
     src.check(PlaneName::Source, row_len, size.height)?;
@@ -125,7 +126,7 @@ pub(crate) fn split_planes(
             second.row_mut(y, width),
             third.row_mut(y, width),
         ];
-        split_row(src.row(y, row_len), planes, &convert);
+        split_row(src.row(y, row_len), planes, &convert, &convert_pixel);
     }
     Ok(())
 }
@@ -136,7 +137,15 @@ pub(crate) fn split_row(
     bgra: &[u8],
     [first, second, third]: [&mut [i16]; 3],
     convert: impl Fn([i16x8; 3]) -> [i16x8; 3],
+    convert_pixel: impl Fn([i16; 3]) -> [i16; 3],
 ) {
+    if first.len() < FEW_PIXELS {
+        // First, because preparing the other loop takes a noticeable time for such a row.
+        for (x, bgra) in bgra.chunks_exact(BYTES_PER_PIXEL).enumerate().take(first.len()) {
+            [first[x], second[x], third[x]] = convert_pixel([bgra[0], bgra[1], bgra[2]].map(i16::from));
+        }
+        return;
+    }
     let planes = first
         .chunks_exact_mut(LANES)
         .zip(second.chunks_exact_mut(LANES))
@@ -144,13 +153,7 @@ pub(crate) fn split_row(
     for (bgra, ((first, second), third)) in bgra.chunks_exact(LANES * BYTES_PER_PIXEL).zip(planes) {
         split_block(bgra, [first, second, third], &convert);
     }
-    if first.len() < FEW_PIXELS {
-        let planes = first.iter_mut().zip(second).zip(third);
-        for (bgra, ((first, second), third)) in bgra.chunks_exact(BYTES_PER_PIXEL).zip(planes) {
-            let values = convert([bgra[0], bgra[1], bgra[2]].map(|value| i16x8::splat(value.into())));
-            [*first, *second, *third] = values.map(first_lane);
-        }
-    } else if let Some(start) = last_block::<LANES>(first.len()) {
+    if let Some(start) = last_block::<LANES>(first.len()) {
         split_block(
             &bgra[start * BYTES_PER_PIXEL..],
             [&mut first[start..], &mut second[start..], &mut third[start..]],
@@ -169,11 +172,6 @@ fn split_block(bgra: &[u8], planes: [&mut [i16]; 3], convert: impl Fn([i16x8; 3]
     }
 }
 
-#[inline]
-fn first_lane(values: i16x8) -> i16 {
-    values.as_array_ref()[0]
-}
-
 /// Returns where the last block of a row starts, if the row does not end with a whole block.
 #[inline]
 pub(crate) fn last_block<const N: usize>(width: usize) -> Option<usize> {
@@ -186,13 +184,19 @@ pub(crate) fn split_checked_row(
     planes: [&mut [i16]; 3],
     names: [PlaneName; 3],
     convert: impl Fn([i16x8; 3]) -> [i16x8; 3],
+    convert_pixel: impl Fn([i16; 3]) -> [i16; 3],
 ) -> Result<(), PlaneError> {
     let [first, second, third] = planes;
     let width = first.len();
     let bgra = row_start(PlaneName::Source, bgra, pixel_row_len(width))?;
     row_start(names[1], second, width)?;
     row_start(names[2], third, width)?;
-    split_row(bgra, [first, &mut second[..width], &mut third[..width]], convert);
+    split_row(
+        bgra,
+        [first, &mut second[..width], &mut third[..width]],
+        convert,
+        convert_pixel,
+    );
     Ok(())
 }
 
@@ -206,6 +210,7 @@ pub(crate) fn join_planes(
     dst: &mut PlaneMut<'_, u8>,
     size: Size,
     convert: impl Fn([i16x8; 3]) -> [i16x8; 3],
+    convert_pixel: impl Fn([i32; 3]) -> [i32; 3],
 ) -> Result<(), PlaneError> {
     let (width, row_len) = (size.width, pixel_row_len(size.width));
     for (plane, name) in src.iter().zip(names) {
@@ -217,7 +222,12 @@ pub(crate) fn join_planes(
     }
 
     for y in 0..size.height {
-        join_row(src.map(|plane| plane.row(y, width)), dst.row_mut(y, row_len), &convert);
+        join_row(
+            src.map(|plane| plane.row(y, width)),
+            dst.row_mut(y, row_len),
+            &convert,
+            &convert_pixel,
+        );
     }
     Ok(())
 }
@@ -228,9 +238,20 @@ pub(crate) fn join_row(
     [first, second, third]: [&[i16]; 3],
     bgra: &mut [u8],
     convert: impl Fn([i16x8; 3]) -> [i16x8; 3],
+    convert_pixel: impl Fn([i32; 3]) -> [i32; 3],
 ) {
     const PIXELS: usize = 2 * LANES;
 
+    if first.len() < FEW_PIXELS {
+        let planes = first.iter().zip(second).zip(third);
+        for (((first, second), third), bgra) in planes.zip(bgra.chunks_exact_mut(BYTES_PER_PIXEL)) {
+            let values = convert_pixel([*first, *second, *third].map(i32::from));
+            let [b, g, r] = values.map(|value| value.clamp(-128, 127).to_le_bytes()[0]);
+            let pixel = u32::from_ne_bytes([b, g, r, 0]) ^ u32::from_ne_bytes(OPAQUE_FROM_SIGNED);
+            bgra.copy_from_slice(&pixel.to_ne_bytes());
+        }
+        return;
+    }
     let planes = first
         .chunks_exact(PIXELS)
         .zip(second.chunks_exact(PIXELS))
@@ -238,15 +259,7 @@ pub(crate) fn join_row(
     for (((first, second), third), bgra) in planes.zip(bgra.chunks_exact_mut(PIXELS * BYTES_PER_PIXEL)) {
         write(bgra, &join_block([first, second, third], &convert));
     }
-    if first.len() < FEW_PIXELS {
-        let planes = first.iter().zip(second).zip(third);
-        for (((first, second), third), bgra) in planes.zip(bgra.chunks_exact_mut(BYTES_PER_PIXEL)) {
-            let values = convert([*first, *second, *third].map(i16x8::splat));
-            let [b, g, r] = values.map(|values| first_lane(values).clamp(-128, 127).to_le_bytes()[0]);
-            let pixel = u32::from_ne_bytes([b, g, r, 0]) ^ u32::from_ne_bytes(OPAQUE_FROM_SIGNED);
-            bgra.copy_from_slice(&pixel.to_ne_bytes());
-        }
-    } else if let Some(start) = last_block::<PIXELS>(first.len()) {
+    if let Some(start) = last_block::<PIXELS>(first.len()) {
         let block = join_block([&first[start..], &second[start..], &third[start..]], &convert);
         write(&mut bgra[start * BYTES_PER_PIXEL..], &block);
     }
@@ -273,11 +286,12 @@ pub(crate) fn join_checked_row(
     names: [PlaneName; 3],
     bgra: &mut [u8],
     convert: impl Fn([i16x8; 3]) -> [i16x8; 3],
+    convert_pixel: impl Fn([i32; 3]) -> [i32; 3],
 ) -> Result<(), PlaneError> {
     let (width, row_len) = (first.len(), pixel_row_len(first.len()));
     let second = row_start(names[1], second, width)?;
     let third = row_start(names[2], third, width)?;
     row_start(PlaneName::Destination, bgra, row_len)?;
-    join_row([first, second, third], &mut bgra[..row_len], convert);
+    join_row([first, second, third], &mut bgra[..row_len], convert, convert_pixel);
     Ok(())
 }

@@ -32,9 +32,14 @@ use std::{env, thread};
 use support::{call_compare, call_join, call_packed, call_split, reference, Functions, Memory, Noise, Place, RUST};
 use xpp_ffi::{Xpp_ThreadsSet, XPP_SUCCESS};
 
-const SIZES: [(usize, usize); 12] = [
+const SIZES: [(usize, usize); 17] = [
     (1, 1),
+    (2, 2),
+    (3, 3),
+    (4, 4),
+    (8, 8),
     (16, 16),
+    (33, 20),
     (64, 64),
     (100, 37),
     (320, 200),
@@ -94,8 +99,13 @@ impl Layout {
 /// Gives a place to each image, one after the other.
 struct Images {
     layout: Layout,
+    /// The offset of an address that is a multiple of [`ALIGNMENT`].
+    aligned: usize,
     end: usize,
 }
+
+/// Aligned images start at a multiple of this.
+const ALIGNMENT: usize = 64;
 
 impl Images {
     fn place(&mut self, pixel: usize, width: usize, height: usize) -> Place {
@@ -106,7 +116,7 @@ impl Images {
             Layout::Unaligned => (pixel, row_len),
             Layout::Region => (pixel * 101, pixel * 1920),
         };
-        let start = self.end.next_multiple_of(64) + offset;
+        let start = self.aligned + (self.end - self.aligned).next_multiple_of(ALIGNMENT) + offset;
         self.end = start + step * height + 64;
         let step = i32::try_from(step).expect("small step");
         Place { start, step }
@@ -207,19 +217,22 @@ fn time_all(timer: &Timer, layout: Layout) {
     let unsigned = |value: usize| u32::try_from(value).expect("small image");
     let (size, signed_size) = ((unsigned(width), unsigned(height)), (int(width), int(height)));
 
-    let mut images = Images { layout, end: 0 };
-    let first = images.place(4, width, height);
-    let second = images.place(4, width, height);
-    let words = [(); 3].map(|()| images.place(2, width, height));
-    // YCbCr rounds the size of the small planes up, and YCoCg rounds it down.
-    let half = (width.div_ceil(2), height.div_ceil(2));
-    let bytes = [
-        images.place(1, width, height),
-        images.place(1, half.0, half.1),
-        images.place(1, half.0, half.1),
-    ];
-
-    let mut memory = Memory::noise(&mut Noise::new(1), images.end);
+    let place_all = |aligned: usize| {
+        let mut images = Images {
+            layout,
+            aligned,
+            end: aligned,
+        };
+        let bgra = [(); 2].map(|()| images.place(4, width, height));
+        let words = [(); 3].map(|()| images.place(2, width, height));
+        // YCbCr rounds the size of the small planes up, and YCoCg rounds it down.
+        let half = (width.div_ceil(2), height.div_ceil(2));
+        let bytes = [(width, height), half, half].map(|(width, height)| images.place(1, width, height));
+        (bgra, words, bytes, images.end)
+    };
+    let (.., end) = place_all(ALIGNMENT);
+    let mut memory = Memory::noise(&mut Noise::new(1), end);
+    let ([first, second], words, bytes, _) = place_all(memory.at(0).align_offset(ALIGNMENT));
     for y in 0..height {
         for x in 0..width {
             // C divides by the alpha.
@@ -242,7 +255,7 @@ fn time_all(timer: &Timer, layout: Layout) {
     };
     let to_bgra = all_of(second, 4, height);
     let to_words = words[0].start..all_of(words[2], 2, height).end;
-    let to_bytes = bytes[0].start..all_of(bytes[1], 1, half.1).end;
+    let to_bytes = bytes[0].start..all_of(bytes[1], 1, height.div_ceil(2)).end;
 
     if layout == Layout::Region {
         // Only for the functions that are used on parts of a screen.

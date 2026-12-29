@@ -24,7 +24,9 @@ mod pool;
 mod primitive;
 mod simd;
 mod threads;
+mod tiles;
 mod uncached;
+mod vectors;
 
 #[cfg(test)]
 use libloading as _; // Used by the integration tests.

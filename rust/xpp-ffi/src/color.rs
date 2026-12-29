@@ -5,7 +5,7 @@ use core::ptr;
 use xmf_xpp::{rows, PlaneError, Size};
 use xpp_ffi_rows::{bgra_len, image_size, is_empty, read_planes, signed, status, Rows, XppStatus};
 
-use crate::large::{for_all_rows, Limits};
+use crate::large::{are_separate, for_all_rows, Limits};
 use crate::simd;
 use crate::uncached::Writer;
 
@@ -184,9 +184,13 @@ pub unsafe extern "C" fn Xpp_YCoCgR420ToRGB_8u_P3AC4R(
         let [luma, co, cg] = unsafe { read_planes(src, src_step, [size, chroma, chroma]) }?;
         let bgra = Rows::new(dst, signed(dst_step), bgra_len(size)?, size.height)?;
 
-        let inputs = [luma.span(size.height), co.span(chroma.height), cg.span(chroma.height)];
-        let outputs = [bgra.span(size.height)];
-        for_all_rows(size, Limits::THREADS_AND_UNCACHED, &inputs, &outputs, |part, writes| {
+        let are_separate = || {
+            are_separate(
+                &[luma.span(size.height), co.span(chroma.height), cg.span(chroma.height)],
+                &[bgra.span(size.height)],
+            )
+        };
+        for_all_rows(size, Limits::THREADS_AND_UNCACHED, are_separate, |part, writes| {
             let mut writer = Writer::new([bgra], writes);
             for y in part {
                 let pixels = [(luma, y), (co, y / 2), (cg, y / 2)];
@@ -226,10 +230,14 @@ pub unsafe extern "C" fn Xpp_RGBToYCoCgR420_8u_P3AC4R(
         // SAFETY: Same contract.
         let [luma, co, cg] = unsafe { read_planes(dst, dst_step, [size, chroma, chroma]) }?;
 
-        let inputs = [bgra.span(size.height)];
-        let outputs = [luma.span(size.height), co.span(chroma.height), cg.span(chroma.height)];
+        let are_separate = || {
+            are_separate(
+                &[bgra.span(size.height)],
+                &[luma.span(size.height), co.span(chroma.height), cg.span(chroma.height)],
+            )
+        };
         // The planes are so small that uncached writes gain nothing.
-        for_all_rows(size, Limits::THREADS, &inputs, &outputs, |part, _| {
+        for_all_rows(size, Limits::THREADS, are_separate, |part, _| {
             for y in part {
                 // SAFETY: The caller guarantees that the row is readable.
                 let row = unsafe { bgra.row(y) };
@@ -305,14 +313,21 @@ unsafe fn split(
     // SAFETY: Same contract.
     let planes = unsafe { read_planes(dst, dst_step, [size; 3]) }?;
 
-    let inputs = [bgra.span(size.height)];
-    let outputs = planes.map(|plane| plane.span(size.height));
-    for_all_rows(size, limits, &inputs, &outputs, |part, writes| {
+    // SAFETY: The caller guarantees that the row is readable.
+    let row = |y| unsafe { bgra.row(y) };
+
+    if limits.are_above(size) {
+        // Without the rest, this takes half the time for a few pixels.
+        return (0..size.height).try_for_each(|y| {
+            // SAFETY: The caller guarantees that the rows are writable, and do not overlap the image.
+            unsafe { Rows::write_rows(planes, y, |planes| convert(row(y), planes)) }.ok()
+        });
+    }
+    let are_separate = || are_separate(&[bgra.span(size.height)], &planes.map(|plane| plane.span(size.height)));
+    for_all_rows(size, limits, are_separate, |part, writes| {
         let mut writer = Writer::new(planes, writes);
         for y in part {
-            // SAFETY: The caller guarantees that the row is readable.
-            let bgra = unsafe { bgra.row(y) };
-            let convert_row = |planes: [&mut [i16]; 3]| convert(bgra, planes);
+            let convert_row = |planes: [&mut [i16]; 3]| convert(row(y), planes);
             // SAFETY: The caller guarantees that the rows are writable, and do not overlap the image. Only this part has them.
             unsafe { writer.write(y, convert_row) }.ok()?;
         }
@@ -340,25 +355,26 @@ unsafe fn join(
     let planes = unsafe { read_planes(src, src_step, [size; 3]) }?;
     let bgra = Rows::new(dst, signed(dst_step), bgra_len(size)?, size.height)?;
 
-    let inputs = planes.map(|plane| plane.span(size.height));
-    let outputs = [bgra.span(size.height)];
-    for_all_rows(size, limits, &inputs, &outputs, |part, writes| {
+    // SAFETY: The caller guarantees that the rows are readable.
+    let rows = |y| planes.map(|plane| unsafe { plane.row(y) });
+
+    if limits.are_above(size) {
+        return (0..size.height).try_for_each(|y| {
+            // SAFETY: The caller guarantees that the row is writable, and overlaps no input.
+            convert(rows(y), unsafe { bgra.row_mut(y) }).ok()
+        });
+    }
+    let are_separate = || are_separate(&planes.map(|plane| plane.span(size.height)), &[bgra.span(size.height)]);
+    for_all_rows(size, limits, are_separate, |part, writes| {
         let mut writer = Writer::new([bgra], writes);
         for y in part {
-            // SAFETY: The caller guarantees that the rows are readable.
-            let planes = planes.map(|plane| unsafe { plane.row(y) });
-            if limits.are_above(size) {
-                let convert_row = |[bgra]: [&mut [u8]; 1]| convert(planes, bgra);
-                // SAFETY: The caller guarantees that the row is writable, and overlaps no input. Only this part has it.
-                unsafe { writer.write(y, convert_row) }.ok()?;
-            } else {
-                let sources = planes.map(|plane| (plane.as_ptr().cast(), size_of::<i16>()));
-                let convert_part = |columns: Range<usize>, bgra: &mut [u8]| {
-                    convert(planes.map(|plane| &plane[columns.clone()]), bgra).ok()
-                };
-                // SAFETY: Same as above.
-                unsafe { writer.write_parts(y, sources, convert_part) }?;
-            }
+            let planes = rows(y);
+            let sources = planes.map(|plane| (plane.as_ptr().cast(), size_of::<i16>()));
+            let convert_part = |columns: Range<usize>, bgra: &mut [u8]| {
+                convert(planes.map(|plane| &plane[columns.clone()]), bgra).ok()
+            };
+            // SAFETY: The caller guarantees that the row is writable, and overlaps no input. Only this part has it.
+            unsafe { writer.write_parts(y, sources, convert_part) }?;
         }
         Some(())
     })

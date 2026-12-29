@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 bytemuck = "1"
+wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
 xmf-xpp = { path = "../xmf-xpp" }
 xpp-ffi-rows = { path = "../xpp-ffi-rows" }
 xpp-ffi-ycbcr = { path = "../xpp-ffi-ycbcr" }

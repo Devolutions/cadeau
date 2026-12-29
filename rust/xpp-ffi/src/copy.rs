@@ -1,12 +1,18 @@
+#![allow(clippy::inline_always)] // The callers have the instructions for the vectors, and a call would do without them.
+
 use core::ops::Range;
 use core::ptr;
 
+use wide::u8x16;
 use xmf_xpp::Size;
 use xpp_ffi_rows::{image_size, is_empty, status, Rows, XppStatus, BYTES_PER_PIXEL};
 
-use crate::large::{for_all_rows, Limits};
+use crate::large::{are_separate, for_all_rows, Limits};
 use crate::simd;
 use crate::uncached::{Writer, Writes};
+#[cfg(target_arch = "x86_64")]
+use crate::vectors::Bytes32;
+use crate::vectors::{Instructions, Vector};
 
 /// Copies a rectangle of 4-byte pixels from an image to another one, or to another place of the same image.
 ///
@@ -44,8 +50,7 @@ pub unsafe extern "C" fn Xpp_Copy(
         for_all_rows(
             size,
             limits,
-            &[src.span(height)],
-            &[dst.span(height)],
+            || are_separate(&[src.span(height)], &[dst.span(height)]),
             |part, writes| {
                 let mut writer = Writer::new([dst], writes);
                 for y in part {
@@ -88,6 +93,9 @@ pub unsafe extern "C" fn Xpp_Move(
     src_x: i32,
     src_y: i32,
 ) -> XppStatus {
+    /// Between these sizes, `memmove` for the whole image is slower than one row at a time.
+    const SEPARATE: Range<usize> = 2_000_000..100_000_000;
+
     simd::init();
     status(|| {
         let Some((row_len, height)) = rectangle_size(width, height)? else {
@@ -104,7 +112,16 @@ pub unsafe extern "C" fn Xpp_Move(
         } else {
             (height - 1, -step)
         };
-        let (from, to) = (src.address(first).cast_const(), dst.address(first));
+        let (mut from, mut to) = (src.address(first).cast_const(), dst.address(first));
+        let (mut row_len, mut height) = (row_len, height);
+        let len = row_len.saturating_mul(height);
+        if step.unsigned_abs() == row_len && !SEPARATE.contains(&len) {
+            // The rows follow each other in memory, so they are copied as a single one.
+            if step < 0 {
+                (from, to) = (src.address(0).cast_const(), dst.address(0));
+            }
+            (row_len, height) = (len, 1);
+        }
         // SAFETY: The caller guarantees that both rectangles are in the image.
         unsafe { copy_rows(from, to, step, row_len, height) };
         Some(())
@@ -136,152 +153,311 @@ fn rectangle(data: *mut u8, step: i32, (x, y): (i32, i32), row_len: usize, heigh
 ///
 /// # Safety
 ///
-/// `height` rows must be readable from `from` and writable from `to`. `len` is a multiple of 4.
+/// `height` rows must be readable from `from` and writable from `to`. `len` is at least 4.
 unsafe fn copy_rows(from: *const u8, to: *mut u8, step: isize, len: usize, height: usize) {
-    /// From this length, the time to call `memmove` does not matter.
-    const LONG: usize = 2048;
-
-    // All rows have the same distance.
-    let distance = (to as usize).wrapping_sub(from as usize);
-    if len >= LONG {
+    match Instructions::detect() {
         // SAFETY: Same contract.
-        for_each_row((from, to), step, len, height, |from, to, len| unsafe {
-            ptr::copy(from, to, len)
-        });
-    } else if distance >= len {
-        // SAFETY: Same contract.
-        for_each_row((from, to), step, len, height, |from, to, len| unsafe {
-            copy_forward(from, to, len)
-        });
-    } else {
-        // SAFETY: Same contract.
-        for_each_row((from, to), step, len, height, |from, to, len| unsafe {
-            copy_backward(from, to, len)
-        });
+        Instructions::Common => unsafe { copy_rows_common(from, to, step, len, height) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Same contract, and the processor has these instructions.
+        Instructions::Avx2(_) => unsafe { copy_rows_avx2(from, to, step, len, height) },
     }
 }
 
-/// Calls `copy_row` with the addresses of each row, and its length.
+/// # Safety
 ///
-/// It is not inlined, which leaves more registers for each of the three loops.
+/// Same as [`copy_rows`].
 #[inline(never)]
-fn for_each_row(
-    (mut from, mut to): (*const u8, *mut u8),
+unsafe fn copy_rows_common(from: *const u8, to: *mut u8, step: isize, len: usize, height: usize) {
+    // SAFETY: Same contract.
+    unsafe { copy_rows_with::<u8x16, 8>(from, to, step, len, height) }
+}
+
+/// Does the same with vectors of 32 bytes.
+///
+/// # Safety
+///
+/// Same as [`copy_rows`], and the processor must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_rows_avx2(from: *const u8, to: *mut u8, step: isize, len: usize, height: usize) {
+    // SAFETY: Same contract.
+    unsafe { copy_rows_with::<Bytes32, 4>(from, to, step, len, height) }
+}
+
+/// Does the same as [`copy_rows`], with blocks of `N` vectors. It becomes a part of its caller, which has the instructions.
+///
+/// # Safety
+///
+/// Same as [`copy_rows`], and the processor must have the instructions of `V`.
+#[inline(always)]
+unsafe fn copy_rows_with<V: Vector, const N: usize>(
+    mut from: *const u8,
+    mut to: *mut u8,
     step: isize,
     len: usize,
     height: usize,
-    copy_row: impl Fn(*const u8, *mut u8, usize),
 ) {
-    for _ in 0..height {
-        copy_row(from, to, len);
-        (from, to) = (from.wrapping_offset(step), to.wrapping_offset(step));
+    /// From this length, the time to call `memmove` does not matter.
+    const LONG: usize = 2048;
+    /// When a row overlaps its copy, `memmove` is only faster than `copy_backward` for areas of these sizes.
+    const MEDIUM: Range<usize> = 4_000_000..32_000_000;
+
+    // All rows have the same distance.
+    let distance = (to as usize).wrapping_sub(from as usize);
+    // There is a loop for each kind, which leaves more registers for each one.
+    macro_rules! for_each_row {
+        ($copy:expr) => {
+            for _ in 0..height {
+                // SAFETY: Same contract.
+                unsafe { $copy(from, to, len) };
+                (from, to) = (from.wrapping_offset(step), to.wrapping_offset(step));
+            }
+        };
     }
+    if len < V::LEN {
+        for_each_row!(copy_short)
+    } else if len <= 2 * V::LEN {
+        for_each_row!(copy_two_vectors::<V>)
+    } else if len >= LONG && (distance >= len || MEDIUM.contains(&len.saturating_mul(height))) {
+        for_each_row!(ptr::copy)
+    } else if distance < len {
+        if len >= ALIGNED_FROM {
+            for_each_row!(copy_backward::<V, N, true>)
+        } else {
+            for_each_row!(copy_backward::<V, N, false>)
+        }
+    } else if len >= ALIGNED_FROM {
+        for_each_row!(copy_aligned::<V, N>)
+    } else {
+        for_each_row!(copy_forward::<V, N>)
+    }
+}
+
+/// Copies less than a vector.
+///
+/// # Safety
+///
+/// `from` must be readable and `to` writable for `len` bytes, from 4 to 32.
+#[inline(always)]
+unsafe fn copy_short(from: *const u8, to: *mut u8, len: usize) {
+    if len >= 16 {
+        // SAFETY: There are at least 16 bytes.
+        unsafe { copy_both_ends::<16>(from, to, len) }
+    } else if len >= 8 {
+        // SAFETY: There are at least 8 bytes.
+        unsafe { copy_both_ends::<8>(from, to, len) }
+    } else {
+        // SAFETY: Same contract.
+        unsafe { copy_both_ends::<4>(from, to, len) }
+    }
+}
+
+/// Copies the first and the last `N` bytes, which can have some in common. All are read before any is written.
+///
+/// # Safety
+///
+/// `from` must be readable and `to` writable for `len` bytes, at least `N`.
+#[inline(always)]
+unsafe fn copy_both_ends<const N: usize>(from: *const u8, to: *mut u8, len: usize) {
+    let last = len - N;
+    // SAFETY: Same contract. An array of bytes has no alignment.
+    let start = unsafe { from.cast::<[u8; N]>().read() };
+    // SAFETY: Same as above.
+    let end = unsafe { from.wrapping_add(last).cast::<[u8; N]>().read() };
+    // SAFETY: Same as above.
+    unsafe { to.cast::<[u8; N]>().write(start) };
+    // SAFETY: Same as above.
+    unsafe { to.wrapping_add(last).cast::<[u8; N]>().write(end) };
+}
+
+/// Copies the first and the last vector, which can have some bytes in common. Both are read before one is written.
+///
+/// # Safety
+///
+/// `from` must be readable and `to` writable for `len` bytes, at least a vector. The processor must have the instructions.
+#[inline(always)]
+unsafe fn copy_two_vectors<V: Vector>(from: *const u8, to: *mut u8, len: usize) {
+    let last = len - V::LEN;
+    // SAFETY: There is at least a vector.
+    let start = unsafe { V::load(from) };
+    // SAFETY: Same as above.
+    let end = unsafe { V::load(from.wrapping_add(last)) };
+    // SAFETY: Same as above.
+    unsafe { start.store(to) };
+    // SAFETY: Same as above.
+    unsafe { end.store(to.wrapping_add(last)) };
+}
+
+/// Does the same as [`copy_forward`], for at least [`ALIGNED_FROM`] bytes.
+///
+/// # Safety
+///
+/// Same as [`copy_forward`].
+#[inline(always)]
+unsafe fn copy_aligned<V: Vector, const N: usize>(from: *const u8, to: *mut u8, len: usize) {
+    let last = len - V::LEN;
+    // SAFETY: There is at least a vector.
+    let head = unsafe { V::load(from) };
+    // SAFETY: Same as above.
+    let tail = unsafe { V::load(from.wrapping_add(last)) };
+    let mut start = (to as usize).wrapping_neg() % V::LEN;
+    while len - start >= N * V::LEN {
+        // SAFETY: There are as many bytes after `start`.
+        unsafe { copy_vectors::<V, N>(from.wrapping_add(start), to.wrapping_add(start)) };
+        start += N * V::LEN;
+    }
+    while start < last {
+        // SAFETY: There is a vector after `start`.
+        unsafe { copy_vectors::<V, 1>(from.wrapping_add(start), to.wrapping_add(start)) };
+        start += V::LEN;
+    }
+    // SAFETY: Same as above.
+    unsafe { head.store(to) };
+    // SAFETY: Same as above.
+    unsafe { tail.store(to.wrapping_add(last)) };
 }
 
 /// Copies a row from its start. Each byte is read before it is replaced, unless `to` is after `from` in the row.
 ///
 /// # Safety
 ///
-/// `from` must be readable and `to` writable for `len` bytes, a multiple of 4.
-#[inline]
-unsafe fn copy_forward(from: *const u8, to: *mut u8, len: usize) {
+/// `from` must be readable and `to` writable for `len` bytes, at least a vector. The processor must have the instructions.
+#[inline(always)]
+unsafe fn copy_forward<V: Vector, const N: usize>(from: *const u8, to: *mut u8, len: usize) {
     let mut start = 0;
-    while len - start >= 128 {
-        // SAFETY: There are at least 128 bytes after `start`.
-        unsafe { copy_upward::<8>(from.wrapping_add(start), to.wrapping_add(start)) };
-        start += 128;
+    while len - start >= N * V::LEN {
+        // SAFETY: There are as many bytes after `start`.
+        unsafe { copy_vectors::<V, N>(from.wrapping_add(start), to.wrapping_add(start)) };
+        start += N * V::LEN;
     }
-    macro_rules! copy_rest {
-        ($($size:literal $copy:expr;)*) => {
-            $(if len & $size != 0 {
-                // SAFETY: What is left is `len % 128`, and the larger parts of it are done.
-                unsafe { $copy(from.wrapping_add(start), to.wrapping_add(start)) };
-                start += $size;
-            })*
-        };
+    while len - start >= V::LEN {
+        // SAFETY: There is a vector after `start`.
+        unsafe { copy_vectors::<V, 1>(from.wrapping_add(start), to.wrapping_add(start)) };
+        start += V::LEN;
     }
-    copy_rest! {
-        64 copy_upward::<4>;
-        32 copy_upward::<2>;
-        16 copy_upward::<1>;
-        8 copy_block::<8>;
-        4 copy_block::<4>;
+    if start < len {
+        // SAFETY: The rest is a multiple of 4 bytes, less than a vector.
+        unsafe { copy_short(from.wrapping_add(start), to.wrapping_add(start), len - start) };
     }
-    debug_assert_eq!(start, len);
 }
 
 /// Copies a row from its end, for when `to` is after `from` in the row.
 ///
+/// `IS_ALIGNED` is for at least [`ALIGNED_FROM`] bytes.
+///
 /// # Safety
 ///
 /// Same as [`copy_forward`].
-#[inline]
-unsafe fn copy_backward(from: *const u8, to: *mut u8, len: usize) {
+#[inline(always)]
+unsafe fn copy_backward<V: Vector, const N: usize, const IS_ALIGNED: bool>(from: *const u8, to: *mut u8, len: usize) {
+    let last = len - V::LEN;
+    // SAFETY: There is at least a vector.
+    let head = unsafe { V::load(from) };
     let mut end = len;
-    while end >= 128 {
-        end -= 128;
-        // SAFETY: There were at least 128 bytes before `end`.
-        unsafe { copy_block::<128>(from.wrapping_add(end), to.wrapping_add(end)) };
+    if IS_ALIGNED {
+        end -= (to as usize).wrapping_add(len) % V::LEN;
+        // SAFETY: Same as above.
+        let tail = unsafe { V::load(from.wrapping_add(last)) };
+        let block = end - V::LEN;
+        // The tail replaces a part of the next vector to copy, so this one is read before.
+        // SAFETY: There are more than two vectors.
+        let next = unsafe { V::load(from.wrapping_add(block)) };
+        // SAFETY: Same as above.
+        unsafe { tail.store(to.wrapping_add(last)) };
+        // SAFETY: Same as above.
+        unsafe { next.store(to.wrapping_add(block)) };
+        end = block;
     }
-    macro_rules! copy_rest {
-        ($($size:literal)*) => {
-            $(if len & $size != 0 {
-                end -= $size;
-                // SAFETY: What is left is `len % 128`, and the larger parts of it are done.
-                unsafe { copy_block::<$size>(from.wrapping_add(end), to.wrapping_add(end)) };
-            })*
-        };
+    while end >= N * V::LEN {
+        end -= N * V::LEN;
+        // SAFETY: There were as many bytes before `end`.
+        unsafe { copy_vectors::<V, N>(from.wrapping_add(end), to.wrapping_add(end)) };
     }
-    copy_rest!(64 32 16 8 4);
-    debug_assert_eq!(end, 0);
+    while end > V::LEN {
+        end -= V::LEN;
+        // SAFETY: There was more than a vector before `end`.
+        unsafe { copy_vectors::<V, 1>(from.wrapping_add(end), to.wrapping_add(end)) };
+    }
+    // SAFETY: Same as the load.
+    unsafe { head.store(to) };
 }
 
-/// Copies `N` bytes. All are read before any is written, so both places can overlap.
+/// From this length, rows are copied to addresses that are a multiple of the size of a vector. Otherwise half of the vectors of 32
+/// bytes can be in two cache lines, and then writing them takes twice as long.
+const ALIGNED_FROM: usize = 192;
+
+/// Copies `N` vectors. All are read before any is written.
+///
+/// They are written in ascending order. When the next block comes after this one, processors are faster than in the other
+/// order, which the compiler uses for a single larger value.
 ///
 /// # Safety
 ///
-/// `from` must be readable and `to` writable for these bytes.
-#[inline]
-unsafe fn copy_block<const N: usize>(from: *const u8, to: *mut u8) {
-    // SAFETY: Same contract. An array of bytes has no alignment.
-    let block = unsafe { from.cast::<[u8; N]>().read() };
-    // SAFETY: Same as above.
-    unsafe { to.cast::<[u8; N]>().write(block) };
-}
-
-/// Copies `N` vectors of 16 bytes. All are read before any is written.
-///
-/// The compiler writes the vectors of a block in descending order. Processors are up to 20% faster in ascending order when
-/// the next block comes after this one.
-///
-/// # Safety
-///
-/// `from` must be readable and `to` writable for these bytes.
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::cast_ptr_alignment)] // The functions for vectors accept any address.
-#[inline]
-unsafe fn copy_upward<const N: usize>(from: *const u8, to: *mut u8) {
-    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
-
-    let (from, to) = (from.cast::<__m128i>(), to.cast::<__m128i>());
+/// `from` must be readable and `to` writable for these bytes. The processor must have the instructions.
+#[inline(always)]
+unsafe fn copy_vectors<V: Vector, const N: usize>(from: *const u8, to: *mut u8) {
     // SAFETY: Same contract.
-    let vectors: [__m128i; N] = core::array::from_fn(|index| unsafe { _mm_loadu_si128(from.wrapping_add(index)) });
-    for (index, vector) in vectors.into_iter().enumerate() {
+    let mut vectors = [unsafe { V::zero() }; N];
+    let mut index = 0;
+    while index < N {
         // SAFETY: Same contract.
-        unsafe { _mm_storeu_si128(to.wrapping_add(index), vector) };
+        vectors[index] = unsafe { V::load(from.wrapping_add(index * V::LEN)) };
+        index += 1;
+    }
+    index = 0;
+    while index < N {
+        // SAFETY: Same contract.
+        unsafe { vectors[index].store(to.wrapping_add(index * V::LEN)) };
+        index += 1;
     }
 }
 
-/// Copies `N` vectors of 16 bytes. All are read before any is written.
-///
-/// # Safety
-///
-/// `from` must be readable and `to` writable for these bytes.
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-unsafe fn copy_upward<const N: usize>(from: *const u8, to: *mut u8) {
-    // SAFETY: Same contract.
-    let vectors = unsafe { from.cast::<[[u8; 16]; N]>().read() };
-    // SAFETY: Same contract.
-    unsafe { to.cast::<[[u8; 16]; N]>().write(vectors) };
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Moves rows by any distance, with all the kinds of vectors, and checks all the memory.
+    #[test]
+    fn rows_can_overlap_their_copy() {
+        const MIDDLE: usize = 700;
+        const HEIGHT: usize = 3;
+
+        type CopyRows = unsafe fn(*const u8, *mut u8, isize, usize, usize);
+        let functions: [CopyRows; 2] = [copy_rows, copy_rows_common];
+        let lens = (4..=300).step_by(4).chain([508, 512, 516, 2044, 2048, 2052]);
+        for (len, copy) in lens.flat_map(|len| functions.map(|copy| (len, copy))) {
+            let step = len + 1;
+            let source: Vec<u8> = (0..2 * MIDDLE + HEIGHT * step)
+                .map(|index| u8::try_from(index * 7 % 251).expect("below 256"))
+                .collect();
+            let distances = [1, 4, 8, 12, 16, 28, 32, 36, 64, 100, 124, 128, 132, 256, 400, 640];
+            for to in distances
+                .iter()
+                .flat_map(|distance| [MIDDLE + distance, MIDDLE - distance])
+                .chain([MIDDLE])
+            {
+                // Each row must be read before another one replaces it.
+                let rows: Vec<_> = if to < MIDDLE {
+                    (0..HEIGHT).collect()
+                } else {
+                    (0..HEIGHT).rev().collect()
+                };
+                let mut expected = source.clone();
+                for y in &rows {
+                    expected.copy_within(MIDDLE + y * step..MIDDLE + y * step + len, to + y * step);
+                }
+
+                let mut memory = source.clone();
+                let start = memory.as_mut_ptr();
+                let first = rows[0] * step;
+                let signed_step = isize::try_from(step).expect("small");
+                let signed_step = if to < MIDDLE { signed_step } else { -signed_step };
+                let (from, to_row) = (start.wrapping_add(MIDDLE + first), start.wrapping_add(to + first));
+                // SAFETY: All the rows are inside of the memory.
+                unsafe { copy(from, to_row, signed_step, len, HEIGHT) };
+                assert!(memory == expected, "{len} bytes from {MIDDLE} to {to}");
+            }
+        }
+    }
 }

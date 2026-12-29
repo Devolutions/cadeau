@@ -103,6 +103,13 @@ impl<T: Copy> Rows<T> {
         self.len
     }
 
+    /// Returns the distance in bytes from a row to the next one.
+    #[must_use]
+    #[inline]
+    pub fn step(self) -> isize {
+        self.step
+    }
+
     /// Returns the memory of the first `height` rows. It is not above the height given to [`Rows::new`].
     #[must_use]
     #[inline]
@@ -113,6 +120,14 @@ impl<T: Copy> Rows<T> {
             bytes: first.min(last)..first.max(last).saturating_add(row_size),
             has_separate_rows: height < 2 || self.step.unsigned_abs() >= row_size,
         }
+    }
+
+    /// Returns the same image without its first `y` rows. This is not above the height given to [`Rows::new`].
+    #[must_use]
+    #[inline]
+    pub fn below(self, y: usize) -> Self {
+        let first = self.address(y);
+        Self { first, ..self }
     }
 
     /// Returns the address of row `y`, which is below the height given to [`Rows::new`].
@@ -179,6 +194,21 @@ impl<T: Copy + Default> Rows<T> {
             return write(planes.map(|plane| unsafe { plane.row_mut(y) }));
         }
 
+        // SAFETY: Same contract.
+        unsafe { Self::write_copies(planes, y, write) }
+    }
+
+    /// Does the same as [`Rows::write_rows`] for rows that overlap.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Rows::write_rows`].
+    #[cold]
+    unsafe fn write_copies<const N: usize, R>(
+        planes: [Self; N],
+        y: usize,
+        write: impl FnOnce([&mut [T]; N]) -> R,
+    ) -> R {
         let mut copies = planes.map(|plane| vec![T::default(); plane.len]);
         let mut slices = copies.iter_mut();
         let result = write(planes.map(|_| slices.next().map(Vec::as_mut_slice).unwrap_or_default()));
@@ -220,7 +250,8 @@ pub fn signed(step: u32) -> i32 {
 ///
 /// `planes` and `steps` must be null, or point to three readable values.
 #[must_use]
-#[inline]
+#[allow(clippy::inline_always)] // Returning so many values through memory takes longer than reading them.
+#[inline(always)]
 pub unsafe fn read_planes<T: Copy, P: Address<T>>(
     planes: *const P,
     steps: *const u32,
@@ -229,15 +260,16 @@ pub unsafe fn read_planes<T: Copy, P: Address<T>>(
     if planes.is_null() || steps.is_null() {
         return None;
     }
-    // SAFETY: It is not null, and the caller guarantees the rest.
-    let [first, second, third] = unsafe { planes.cast::<[P; 3]>().read_unaligned() };
-    // SAFETY: Same as above.
-    let steps = unsafe { steps.cast::<[u32; 3]>().read_unaligned() };
-    let rows = |address: P, index: usize| {
+    // One by one: if the caller has just written them, the processor cannot read several at once before the caches have them.
+    let rows = |index: usize| {
+        // SAFETY: It is not null, and the caller guarantees that there are three.
+        let address = unsafe { planes.wrapping_add(index).read_unaligned() };
+        // SAFETY: Same as above.
+        let step = unsafe { steps.wrapping_add(index).read_unaligned() };
         let Size { width, height } = sizes[index];
-        Rows::new(address.into_mut(), signed(steps[index]), width, height)
+        Rows::new(address.into_mut(), signed(step), width, height)
     };
-    Some([rows(first, 0)?, rows(second, 1)?, rows(third, 2)?])
+    Some([rows(0)?, rows(1)?, rows(2)?])
 }
 
 /// The two kinds of pointers in the arrays of planes. [`Rows`] keeps the mutable one for both.

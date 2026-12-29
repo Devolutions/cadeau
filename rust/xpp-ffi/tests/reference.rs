@@ -101,7 +101,9 @@ fn move_rect() {
     for _ in 0..ROUNDS {
         let (width, height) = size(noise);
         let mut layout = Layout::new();
-        let mut image = layout.place((width + 9) * 4, height + 5, noise.below(9), Direction::Down);
+        // Without a margin, all the rows follow each other. There is always enough memory for the largest places below.
+        let margin = noise.pick(&[0, 9]);
+        let mut image = layout.place((width + margin) * 4, height + 13, noise.below(9), Direction::Down);
         if noise.below(4) == 0 {
             image.step = -image.step;
         }

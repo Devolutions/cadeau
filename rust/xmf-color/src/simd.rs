@@ -2,7 +2,7 @@
 //!
 //! BGRA to YCbCr uses 128-bit vectors from the `wide` crate, which are SSE2 on x86-64 and NEON
 //! on arm64, because the compiler does not vectorise that direction well by itself. It does for
-//! YCbCr to BGRA. What is left at the end of a row goes through the scalar version.
+//! YCbCr to BGRA. What is left at the end of a row goes through the scalar version, up to 3 pixels.
 
 use bytemuck::cast;
 use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
@@ -15,14 +15,17 @@ use crate::scalar;
 pub(crate) struct Simd;
 
 impl Kernels for Simd {
+    #[inline]
     fn luma_row(bgra: &[u8], y: &mut [u8]) {
         luma_row(bgra, y);
     }
 
+    #[inline]
     fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
         chroma_row(top, bottom, u, v);
     }
 
+    #[inline]
     fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
         bgra_row(y, u, v, bgra);
     }
@@ -40,6 +43,7 @@ const LOW_BYTES: i16x8 = i16x8::new([0xFF; 8]);
 /// Selects the low half of each 64-bit lane.
 const LOW_HALVES: u64x2 = u64x2::new([0xFFFF_FFFF; 2]);
 
+#[inline]
 fn luma_row(bgra: &[u8], y: &mut [u8]) {
     let mut bgra = bgra.chunks_exact(BYTES);
     let mut y = y.chunks_exact_mut(PIXELS);
@@ -52,9 +56,19 @@ fn luma_row(bgra: &[u8], y: &mut [u8]) {
         y.copy_from_slice(&narrow(luma).to_array());
     }
 
+    let mut bgra = bgra.remainder().chunks_exact(BYTES / 4);
+    let mut y = y.into_remainder().chunks_exact_mut(PIXELS / 4);
+
+    for (bgra, y) in bgra.by_ref().zip(y.by_ref()) {
+        let (br, ga) = split_channels(load_vector(bgra));
+        let [luma, ..]: [[u8; PIXELS / 4]; 4] = cast(narrow([weigh(br, ga, [18, 54], 183) >> 8; 4]));
+        y.copy_from_slice(&luma);
+    }
+
     scalar::luma_row(bgra.remainder(), y.into_remainder());
 }
 
+#[inline]
 fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
     if bottom.is_empty() {
         return scalar::chroma_row(top, bottom, u, v);
@@ -75,9 +89,7 @@ fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
         let mut chroma = [i32x4::ZERO; 4];
 
         for ((chroma, top), bottom) in chroma.iter_mut().zip(top).zip(bottom) {
-            let (top_br, top_ga) = split_channels(top);
-            let (bottom_br, bottom_ga) = split_channels(bottom);
-            *chroma = chroma_pairs(average(top_br + bottom_br), average(top_ga + bottom_ga));
+            *chroma = chroma_of_blocks(top, bottom);
         }
 
         // U and V alternate, so each 16-bit lane has a U in its low byte and a V in its high byte.
@@ -88,7 +100,38 @@ fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
         v.copy_from_slice(&planes[1]);
     }
 
+    // Then 4 pixels at once.
+    let blocks = top_rest.len() / (BYTES / 4) * 2;
+    let (top, top_rest) = top_rest.split_at(blocks * 2 * BYTES_PER_PIXEL);
+    let (bottom, bottom_rest) = bottom_rest.split_at(blocks * 2 * BYTES_PER_PIXEL);
+    let (u, u_rest) = u_rest.split_at_mut(blocks);
+    let (v, v_rest) = v_rest.split_at_mut(blocks);
+
+    let rows = top.chunks_exact(BYTES / 4).zip(bottom.chunks_exact(BYTES / 4));
+    for ((top, bottom), (u, v)) in rows.zip(u.chunks_exact_mut(2).zip(v.chunks_exact_mut(2))) {
+        let chroma = chroma_of_blocks(load_vector(top), load_vector(bottom));
+        let [u0, v0, u1, v1, ..] = narrow([chroma; 4]).to_array();
+        u.copy_from_slice(&[u0, u1]);
+        v.copy_from_slice(&[v0, v1]);
+    }
+
     scalar::chroma_row(top_rest, bottom_rest, u_rest, v_rest);
+}
+
+/// Computes U and V for two blocks of 2x2 pixels, in the order U0, V0, U1, V1.
+#[inline]
+fn chroma_of_blocks(top: i16x8, bottom: i16x8) -> i32x4 {
+    let (top_br, top_ga) = split_channels(top);
+    let (bottom_br, bottom_ga) = split_channels(bottom);
+    chroma_pairs(average(top_br + bottom_br), average(top_ga + bottom_ga))
+}
+
+/// Loads 4 pixels.
+#[inline]
+fn load_vector(bgra: &[u8]) -> i16x8 {
+    let mut bytes = [0; BYTES / 4];
+    bytes.copy_from_slice(bgra);
+    cast(bytes)
 }
 
 /// Loads 16 pixels, 4 per vector.
@@ -143,6 +186,7 @@ fn narrow(values: [i32x4; 4]) -> u8x16 {
 ///
 /// Whole multiples of 256 can be taken out of the shift: `(256 Y + 403 V) >> 8` is equal to
 /// `Y + V + ((147 V) >> 8)`, and `(256 Y + 475 U) >> 8` to `Y + U + ((219 U) >> 8)`.
+#[inline]
 fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
     let mut y = y.chunks_exact(2);
     let mut bgra = bgra.chunks_exact_mut(2 * BYTES_PER_PIXEL);

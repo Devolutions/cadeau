@@ -54,23 +54,22 @@ impl Limits {
 
 /// Calls `convert` with all the rows of an image, and how to write them.
 ///
-/// `inputs` and `outputs` are the memory that it uses. If each row of the outputs is separate from the rest, there can be several
+/// `are_separate` tells whether each row of the outputs is separate from the rest, see [`are_separate`]. Then there can be several
 /// calls at the same time, for parts that start with a multiple of 16 rows. Otherwise the order of the rows matters, and there is a
-/// single call.
+/// single call. It is not called for small images, which skip this work.
 ///
 /// So when `convert` only writes the rows of its part, or half of it for smaller planes, no other call uses them.
 #[inline]
 pub(crate) fn for_all_rows(
     size: Size,
     limits: Limits,
-    inputs: &[Span],
-    outputs: &[Span],
+    are_separate: impl FnOnce() -> bool,
     convert: impl Fn(Range<usize>, Writes) -> Option<()> + Sync,
 ) -> Option<()> {
     if limits.are_above(size) {
         return convert(0..size.height, Writes::Ordinary);
     }
-    for_large_image(size, limits, inputs, outputs, convert)
+    for_large_image(size, limits, are_separate, convert)
 }
 
 /// Apart, so that small images skip all of this.
@@ -78,11 +77,10 @@ pub(crate) fn for_all_rows(
 fn for_large_image(
     Size { width, height }: Size,
     limits: Limits,
-    inputs: &[Span],
-    outputs: &[Span],
+    are_separate: impl FnOnce() -> bool,
     convert: impl Fn(Range<usize>, Writes) -> Option<()> + Sync,
 ) -> Option<()> {
-    if !are_separate(inputs, outputs) {
+    if !are_separate() {
         return convert(0..height, Writes::Ordinary);
     }
     let pixels = width.saturating_mul(height);
@@ -117,7 +115,7 @@ fn for_large_image(
 }
 
 /// Tells whether each row of the outputs has its own memory, which no other row of any image uses.
-fn are_separate(inputs: &[Span], outputs: &[Span]) -> bool {
+pub(crate) fn are_separate(inputs: &[Span], outputs: &[Span]) -> bool {
     outputs.iter().enumerate().all(|(index, output)| {
         let mut others = inputs.iter().chain(&outputs[..index]);
         output.has_separate_rows() && !others.any(|other| output.overlaps(other))
@@ -259,10 +257,15 @@ mod tests {
     /// Calls `for_all_rows`, and returns the parts and how they are written.
     fn parts(size: Size, limits: Limits, outputs: &[Span]) -> Vec<(Range<usize>, Writes)> {
         let calls = Mutex::new(Vec::new());
-        let result = for_all_rows(size, limits, &[], outputs, |part, writes| {
-            calls.lock().expect("no panic").push((part, writes));
-            Some(())
-        });
+        let result = for_all_rows(
+            size,
+            limits,
+            || are_separate(&[], outputs),
+            |part, writes| {
+                calls.lock().expect("no panic").push((part, writes));
+                Some(())
+            },
+        );
         assert_eq!(result, Some(()));
         let mut calls = calls.into_inner().expect("no panic");
         calls.sort_by_key(|(part, _)| part.start);
@@ -293,11 +296,16 @@ mod tests {
         };
         let caller = thread::current().id();
         for (width, writes) in [(49, Writes::Ordinary), (50, Writes::Uncached), (99, Writes::Uncached)] {
-            let result = for_all_rows(Size { width, height: 10 }, limits, &[], &[], |part, actual| {
-                assert_eq!((part, actual), (0..10, writes));
-                assert_eq!(thread::current().id(), caller);
-                Some(())
-            });
+            let result = for_all_rows(
+                Size { width, height: 10 },
+                limits,
+                || true,
+                |part, actual| {
+                    assert_eq!((part, actual), (0..10, writes));
+                    assert_eq!(thread::current().id(), caller);
+                    Some(())
+                },
+            );
             assert_eq!(result, Some(()));
         }
         let parts = parts(
@@ -333,7 +341,7 @@ mod tests {
             width: WIDE,
             height: 100,
         };
-        let result = for_all_rows(size, ALWAYS, &[], &[], |part, _| (!part.contains(&50)).then_some(()));
+        let result = for_all_rows(size, ALWAYS, || true, |part, _| (!part.contains(&50)).then_some(()));
         assert_eq!(result, None);
     }
 }

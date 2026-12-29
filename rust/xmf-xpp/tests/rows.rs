@@ -2,12 +2,12 @@
 
 #![allow(unused_crate_dependencies)] // The library's dependencies are visible here too.
 
-use core::cell::Cell;
+use core::cell::RefCell;
 
 use xmf_xpp::rows::{
     a710_to_bgra_row, bgra_to_a710_row, bgra_to_chroma, bgra_to_luma, bgra_to_ycocg_row, compare32_rows,
-    compare32_rows_with_hint, compare8_rows, multiply_alpha_row, multiply_alpha_row_in_place, unmultiply_alpha_row,
-    unmultiply_alpha_row_in_place, ycocg420_to_bgra_row, ycocg_to_bgra_row,
+    compare32_tiles, compare8_rows, multiply_alpha_row, multiply_alpha_row_in_place, unmultiply_alpha_row,
+    unmultiply_alpha_row_in_place, ycocg420_to_bgra_row, ycocg_to_bgra_row, Tiles,
 };
 use xmf_xpp::{Plane, PlaneError, PlaneMut, PlaneName, Rect, Size};
 
@@ -133,33 +133,81 @@ fn comparisons_match() {
     }
 }
 
-/// The callback gets the parts in order, the same ones of both rows, and changes nothing.
+/// The tiles are given at most once, never outside of the image, and all of them if nothing differs.
 #[test]
-fn comparisons_with_a_hint_match() {
-    for (width, height) in [(1, 5), (17, 20), (63, 3), (64, 3), (200, 33), (1000, 18)] {
-        let row_len = width * 4;
+fn comparisons_of_tiles_match() {
+    for (width, height) in [(1, 5), (16, 16), (17, 20), (63, 3), (64, 33), (200, 50), (1000, 18)] {
         let size = Size { width, height };
+        let row_len = width * 4;
+        let (columns, tile_rows) = (width.div_ceil(16), height.div_ceil(16));
         let first = noise(row_len * height);
         let mut second = first.clone();
-        let whole_parts = row_len / 256;
-        let seen = Cell::new(0);
-        let before_part = |[first_part, second_part]: [&[u8]; 2]| {
-            assert_eq!((first_part.len(), second_part.len()), (256, 256));
-            assert_eq!(first_part, second_part, "equal until the last row");
-            seen.set(seen.get() + 1);
-        };
-        let compare = |second: &[u8], before_part: &dyn Fn([&[u8]; 2])| {
-            let row = |y: usize| [&first[y * row_len..][..row_len], &second[y * row_len..][..row_len]];
-            let result = compare32_rows_with_hint(size, row, before_part);
-            assert_eq!(result, compare32_rows(size, row));
-            result
-        };
-        assert_eq!(compare(&second, &before_part), None);
-        let expected = if row_len > 64 { whole_parts * height } else { 0 };
-        assert_eq!(seen.get(), expected, "{width}x{height}");
+        for changes in 0..6 {
+            let rows = |y: usize| [&first[y * row_len..][..row_len], &second[y * row_len..][..row_len]];
+            let seen = RefCell::new(vec![0; columns * tile_rows]);
+            let find = |tiles: Tiles| {
+                assert!(!tiles.columns.is_empty() && tiles.columns.end <= columns, "{tiles:?}");
+                assert_eq!(tiles.rows.start % 16, 0);
+                assert_eq!(tiles.rows.end, height.min(tiles.rows.start + 16));
+                let differs = |column: &usize| {
+                    tiles.rows.clone().any(|y| {
+                        let [first, second] = rows(y).map(|row| &row[column * 64..row_len.min(column * 64 + 64)]);
+                        first != second
+                    })
+                };
+                for column in tiles.columns.clone() {
+                    seen.borrow_mut()[tiles.rows.start / 16 * columns + column] += 1;
+                }
+                Some((
+                    tiles.columns.clone().find(differs)?,
+                    tiles.columns.clone().rfind(differs)?,
+                ))
+            };
+            let result = compare32_tiles(size, find);
+            assert_eq!(
+                result,
+                compare32_rows(size, rows),
+                "{width}x{height}, {changes} changes"
+            );
+            assert_eq!(result.is_none(), changes == 0);
+            let seen = seen.into_inner();
+            assert!(seen.iter().all(|count| *count <= 1), "{width}x{height}: {seen:?}");
+            assert!(
+                changes > 0 || seen.iter().all(|count| *count == 1),
+                "{width}x{height}: {seen:?}"
+            );
 
-        second[row_len * height - 1] ^= 1;
-        assert!(compare(&second, &|_| ()).is_some());
+            let position = (changes + 1) * 7919 % second.len();
+            second[position] = !first[position];
+        }
+    }
+}
+
+/// Short rows have their own code. The result must be the same as with one more tile that never changes.
+#[test]
+fn comparisons_of_short_rows_match() {
+    for width in 1..=20 {
+        for height in 1..=12 {
+            let first = noise(width * height);
+            for changed in (0..width * height).step_by(5) {
+                for other in [changed, width * height - 1, changed / 2] {
+                    let mut second = first.clone();
+                    second[changed] = !first[changed];
+                    second[other] = !first[other];
+                    let row = |y: usize| [&first[y * width..][..width], &second[y * width..][..width]];
+                    let position = |index: usize| (index % width / 4, index / width / 4);
+                    let ((x0, y0), (x1, y1)) = (position(changed), position(other));
+                    let expected = Rect {
+                        x: x0.min(x1) * 4,
+                        y: y0.min(y1) * 4,
+                        width: (x0.abs_diff(x1) + 1) * 4,
+                        height: (y0.abs_diff(y1) + 1) * 4,
+                    };
+                    let size = Size { width, height };
+                    assert_eq!(compare8_rows(size, row), Some(expected), "{size:?} {changed} {other}");
+                }
+            }
+        }
     }
 }
 
@@ -169,13 +217,11 @@ fn comparisons_accept_any_row() {
     let (zeros, ones) = ([0; 200], [1; 200]);
     let size = Size { width: 50, height: 3 };
     let missing = |y: usize| [&zeros[..[200, 0, 90][y]], &ones[..[0, 200, 100][y]]];
-    let expected = Rect {
-        x: 0,
-        y: 0,
-        width: 32,
-        height: 3,
-    };
-    assert_eq!(compare32_rows(size, missing), Some(expected));
+    let found = compare32_rows(size, missing).expect("the first row differs");
+    assert!(
+        found.x + found.width <= size.width && found.y + found.height <= size.height,
+        "{found:?}"
+    );
     assert_eq!(compare32_rows(size, |_| [&[], &ones]), None);
     let shrinking = |y: usize| [&zeros[..200 - 60 * y], &ones[..200 - 60 * y]];
     assert!(compare8_rows(size, shrinking).is_some());

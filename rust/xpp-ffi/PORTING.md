@@ -32,6 +32,15 @@ Where the rows of an output overlap, or an input and an output do:
 - When two output planes share a row, both are computed apart, then copied one after the other.
 - The other conversions must not write to their input, like in C.
 
+Two functions use pointers for whole parts of an image, because this is faster:
+
+- `Xpp_Compare32`, in `src/tiles.rs`. It compares tiles of 16x16 pixels one after the other, as C did, instead of whole rows. So the
+  processor reads 32 rows of the memory at the same time, 16 of each image, and guesses what comes next in all of them.
+- `Xpp_Move`, in `src/copy.rs`.
+
+On x86-64 processors with AVX2, these two use vectors of 32 bytes. `src/vectors.rs` asks the processor once, at the first call. All the
+other code uses vectors of 16 bytes, as C did.
+
 ## Large images
 
 `Xpp_Copy`, `Xpp_Compare32` and the four YCoCg conversions work in another way for large images, in `src/large.rs` and
@@ -41,7 +50,7 @@ Where the rows of an output overlap, or an input and an output do:
 - **From 8 million pixels, x86 processors write without going through the caches**, with non-temporal instructions. BGRA to YCoCg
   4:2:0 does not, because it gains nothing. Each row is made in a small buffer, then copied, and each thread ends with a fence.
 - **YCoCg to BGRA and `Xpp_Compare32` from 250,000 pixels, and `Xpp_Copy` from 8 million, load their input in advance** on x86, with
-  prefetch instructions, for 256 bytes or pixels at a time. YCoCg 4:2:0 to BGRA gains nothing up to 3840x2160. It was not tried for the conversions from BGRA, which are already faster than C.
+  prefetch instructions. YCoCg 4:2:0 to BGRA gains nothing up to 3840x2160. It was not tried for the conversions from BGRA, which are already faster than C.
 
 The first two need outputs whose rows overlap nothing, neither each other nor an input. Otherwise one thread does all the rows in
 order, with ordinary writes. The check looks at the memory from the first to the last byte of each image, so planes that alternate
@@ -155,127 +164,127 @@ came first. The program in `tests/installed` checks both orders.
 ## Speed
 
 Measured through the C functions with `c_interface_speed`, on an Intel Core Ultra 9 285HX with 24 cores, Windows 11 and Rust 1.84.0.
-The numbers are the time of Rust divided by the time of C, so 1.00 is the same and less is faster. Each one is the median of 3 separate
-runs. The images are aligned, without padding, and in the caches if they fit. The comparisons have one changed pixel, except
-"equal" and "all pixels". The math functions have as many values as the image has pixels.
-
-Best times:
-
-| Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Copy | 0.14 | 0.13 | 0.01 | 0.01 | 0.07 | 0.07 | 0.11 | 0.18 | 0.20 | 0.23 | 0.71 | 0.68 |
-| Move up | 1.13 | 1.18 | 1.22 | 1.00 | 0.98 | 0.91 | 0.79 | 0.78 | 0.77 | 0.88 | 0.98 | 1.04 |
-| Move down | 1.12 | 1.27 | 1.23 | 1.01 | 0.98 | 0.91 | 0.78 | 0.78 | 0.81 | 0.86 | 1.08 | 1.19 |
-| Move right |  | 0.53 | 1.06 | 0.86 | 0.91 | 1.00 | 1.00 | 0.95 | 1.02 | 1.01 | 0.96 | 1.07 |
-| Compare32 equal | 1.33 | 0.84 | 0.76 | 0.86 | 0.68 | 0.54 | 0.27 | 0.25 | 0.24 | 0.23 | 0.27 | 0.41 |
-| Compare32 first pixel | 0.81 | 0.92 | 0.92 | 0.97 | 0.85 | 0.54 | 0.27 | 0.26 | 0.24 | 0.24 | 0.27 | 0.41 |
-| Compare32 middle pixel | 0.81 | 0.97 | 1.02 | 1.09 | 0.78 | 0.55 | 0.27 | 0.25 | 0.25 | 0.23 | 0.26 | 0.41 |
-| Compare32 last pixel | 0.81 | 0.84 | 0.79 | 0.93 | 0.69 | 0.54 | 0.26 | 0.26 | 0.25 | 0.23 | 0.27 | 0.42 |
-| Compare32 all pixels | 0.81 | 0.92 | 0.88 | 0.76 | 0.07 | 0.04 | 0.01 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 |
-| Compare8 equal | 1.59 | 0.27 | 0.14 | 0.20 | 0.32 | 0.31 | 0.62 | 0.53 | 0.54 | 0.48 | 0.51 | 0.57 |
-| Compare8 first pixel | 0.97 | 0.48 | 0.15 | 0.21 | 0.40 | 0.35 | 0.58 | 0.58 | 0.67 | 0.47 | 0.58 | 0.58 |
-| Compare8 middle pixel | 0.97 | 0.43 | 0.17 | 0.20 | 0.33 | 0.33 | 0.55 | 0.64 | 0.55 | 0.49 | 0.56 | 0.55 |
-| Compare8 last pixel | 1.00 | 0.37 | 0.16 | 0.23 | 0.32 | 0.32 | 0.53 | 0.57 | 0.53 | 0.47 | 0.49 | 0.52 |
-| Compare8 all pixels | 0.93 | 0.11 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
-| Multiply alpha | 1.66 | 0.61 | 0.59 | 0.64 | 0.61 | 0.62 | 0.61 | 0.62 | 0.61 | 0.62 | 0.62 | 0.64 |
-| Unmultiply alpha | 0.97 | 0.25 | 0.24 | 0.26 | 0.21 | 0.21 | 0.21 | 0.22 | 0.23 | 0.23 | 0.28 | 0.27 |
-| BGRA to YCoCg | 0.22 | 0.05 | 0.01 | 0.01 | 0.04 | 0.04 | 0.05 | 0.09 | 0.07 | 0.12 | 0.36 | 0.50 |
-| YCoCg to BGRA | 0.21 | 0.01 | 0.02 | 0.02 | 0.14 | 0.16 | 0.18 | 0.23 | 0.25 | 0.32 | 0.98 | 0.72 |
-| BGRA to YCoCg 4:2:0 | 0.29 | 0.00 | 0.01 | 0.01 | 0.09 | 0.10 | 0.08 | 0.13 | 0.15 | 0.17 | 0.35 | 0.54 |
-| YCoCg 4:2:0 to BGRA |  | 0.01 | 0.03 | 0.04 | 0.16 | 0.15 | 0.18 | 0.19 | 0.23 | 0.24 | 0.73 | 0.67 |
-| BGRA to A710 | 3.34 | 0.56 | 0.25 | 0.25 | 0.25 | 0.22 | 0.28 | 0.29 | 0.33 | 0.39 | 0.49 | 0.48 |
-| A710 to BGRA | 4.49 | 0.43 | 0.29 | 0.34 | 0.13 | 0.12 | 0.12 | 0.13 | 0.13 | 0.15 | 0.16 | 0.15 |
-| BGRA to YCbCr 4:2:0 | 1.59 | 0.46 | 0.32 | 0.38 | 0.32 | 0.32 | 0.33 | 0.33 | 0.33 | 0.37 | 0.43 | 0.50 |
-| YCbCr 4:2:0 to BGRA | 1.16 | 0.66 | 0.39 | 0.35 | 0.34 | 0.31 | 0.30 | 0.30 | 0.29 | 0.31 | 0.28 | 0.27 |
-| Multiply by 3 | 1.12 | 0.10 | 0.06 | 0.06 | 0.08 | 0.10 | 0.10 | 0.14 | 0.16 | 0.17 | 0.18 | 0.27 |
-| Divide by 3 | 1.18 | 0.24 | 0.23 | 0.24 | 0.24 | 0.23 | 0.23 | 0.23 | 0.23 | 0.25 | 0.25 | 0.25 |
-| Divide by 7 | 1.11 | 0.24 | 0.23 | 0.23 | 0.23 | 0.23 | 0.24 | 0.23 | 0.23 | 0.24 | 0.26 | 0.26 |
-| Divide by 64 | 0.96 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.05 | 0.05 | 0.08 |
-
-Median times:
-
-| Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Copy | 0.07 | 0.00 | 0.00 | 0.00 | 0.02 | 0.06 | 0.08 | 0.11 | 0.12 | 0.15 | 0.40 | 0.68 |
-| Move up | 1.13 | 1.14 | 1.21 | 1.00 | 0.98 | 0.91 | 0.78 | 0.76 | 0.76 | 0.86 | 0.98 | 1.01 |
-| Move down | 1.14 | 1.27 | 1.23 | 1.01 | 0.98 | 0.84 | 0.77 | 0.79 | 0.79 | 0.85 | 1.04 | 1.13 |
-| Move right |  | 0.51 | 1.06 | 0.86 | 0.92 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 1.03 | 0.99 |
-| Compare32 equal | 1.31 | 0.88 | 0.76 | 0.83 | 0.68 | 0.57 | 0.29 | 0.29 | 0.28 | 0.29 | 0.30 | 0.41 |
-| Compare32 first pixel | 0.82 | 0.92 | 0.93 | 0.97 | 0.85 | 0.70 | 0.29 | 0.29 | 0.28 | 0.29 | 0.28 | 0.42 |
-| Compare32 middle pixel | 0.83 | 1.02 | 1.00 | 1.09 | 0.77 | 0.63 | 0.29 | 0.29 | 0.27 | 0.28 | 0.29 | 0.40 |
-| Compare32 last pixel | 0.83 | 0.88 | 0.79 | 0.93 | 0.69 | 0.57 | 0.29 | 0.29 | 0.28 | 0.26 | 0.29 | 0.41 |
-| Compare32 all pixels | 0.83 | 0.92 | 0.90 | 0.77 | 0.07 | 0.04 | 0.01 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 |
-| Compare8 equal | 1.56 | 0.28 | 0.14 | 0.20 | 0.32 | 0.35 | 0.62 | 0.57 | 0.51 | 0.42 | 0.53 | 0.52 |
-| Compare8 first pixel | 1.02 | 0.49 | 0.15 | 0.21 | 0.40 | 0.42 | 0.67 | 0.57 | 0.60 | 0.57 | 0.64 | 0.59 |
-| Compare8 middle pixel | 1.03 | 0.44 | 0.17 | 0.20 | 0.37 | 0.39 | 0.55 | 0.58 | 0.52 | 0.47 | 0.60 | 0.56 |
-| Compare8 last pixel | 1.02 | 0.38 | 0.16 | 0.22 | 0.33 | 0.35 | 0.56 | 0.50 | 0.35 | 0.53 | 0.53 | 0.54 |
-| Compare8 all pixels | 1.02 | 0.12 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
-| Multiply alpha | 1.67 | 0.59 | 0.58 | 0.58 | 0.60 | 0.61 | 0.61 | 0.58 | 0.61 | 0.62 | 0.59 | 0.78 |
-| Unmultiply alpha | 0.98 | 0.23 | 0.23 | 0.23 | 0.21 | 0.22 | 0.21 | 0.22 | 0.23 | 0.24 | 0.29 | 0.29 |
-| BGRA to YCoCg | 0.12 | 0.00 | 0.00 | 0.00 | 0.02 | 0.03 | 0.04 | 0.06 | 0.05 | 0.09 | 0.33 | 0.51 |
-| YCoCg to BGRA | 0.21 | 0.00 | 0.01 | 0.01 | 0.05 | 0.12 | 0.11 | 0.17 | 0.18 | 0.16 | 0.88 | 0.73 |
-| BGRA to YCoCg 4:2:0 | 0.29 | 0.00 | 0.00 | 0.01 | 0.03 | 0.05 | 0.04 | 0.08 | 0.07 | 0.09 | 0.39 | 0.55 |
-| YCoCg 4:2:0 to BGRA |  | 0.00 | 0.01 | 0.01 | 0.07 | 0.08 | 0.10 | 0.12 | 0.14 | 0.15 | 0.69 | 0.71 |
-| BGRA to A710 | 3.37 | 0.56 | 0.25 | 0.25 | 0.25 | 0.27 | 0.28 | 0.30 | 0.37 | 0.47 | 0.51 | 0.48 |
-| A710 to BGRA | 4.44 | 0.44 | 0.27 | 0.31 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.15 | 0.16 | 0.15 |
-| BGRA to YCbCr 4:2:0 | 1.63 | 0.46 | 0.32 | 0.38 | 0.33 | 0.32 | 0.34 | 0.35 | 0.34 | 0.40 | 0.45 | 0.45 |
-| YCbCr 4:2:0 to BGRA | 1.10 | 0.67 | 0.39 | 0.35 | 0.35 | 0.31 | 0.31 | 0.30 | 0.30 | 0.31 | 0.29 | 0.28 |
-| Multiply by 3 | 1.13 | 0.10 | 0.06 | 0.06 | 0.08 | 0.08 | 0.11 | 0.15 | 0.17 | 0.13 | 0.17 | 0.25 |
-| Divide by 3 | 0.89 | 0.24 | 0.24 | 0.25 | 0.25 | 0.25 | 0.24 | 0.24 | 0.25 | 0.26 | 0.26 | 0.27 |
-| Divide by 7 | 0.90 | 0.25 | 0.24 | 0.24 | 0.25 | 0.25 | 0.24 | 0.24 | 0.23 | 0.27 | 0.27 | 0.26 |
-| Divide by 64 | 1.11 | 0.05 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.05 | 0.05 | 0.07 | 0.09 |
-
-To know the noise, the program also timed C against itself. In half of the cases, the ratio was at most 0.02 away from 1. In 90% of them, it was at
-most 0.11 away from 1 for the images from 100x37. For the best times, it was 0.40 at 16x16 and 0.16 at 64x64.
-
-`c_interface_speed` also measures rows with padding, images that are not aligned to 16 bytes, and regions of a larger image. From 16x16, the cases
-where a ratio is above 1.05 are:
-
-- **Move, for small images**: up to 1.27 at 16x16, which is 2 ns, and 1.23 at 64x64, which is 21 ns. The latter was between 1.02 and 1.06
-  in other builds of the same code. With padding, the median was up to 1.31 at 100x37. Moving down at 7680x4320 was at 1.05 to 1.19 in some runs, and 0.91 to 1.03 in others.
-- **Compare32 with one change, for small images that are unaligned or part of a larger one**: up to 1.25 at 64x64, 1.17 at 100x37 and 1.15 at 320x200.
-  For aligned images, only 1.09 at 100x37.
-- **A few cases where only the median or the best time is above**, and which change between runs.
-
-For one pixel, the functions check their arguments, and C does not. In the medians, this takes up to 24 ns more for the A710 functions,
-11 ns for BGRA to YCbCr 4:2:0, and 5 ns for the others.
+The numbers are the time of Rust divided by the time of C, so 1.00 is the same and less is faster. They come from one run of the program,
+except those of the moves from 3840x2160, measured again after their last change. The images start at a multiple of 64 bytes, without padding, and are
+in the caches if they fit. The comparisons have one changed pixel, except "equal" and "all pixels". The math functions have as many values as
+the image has pixels, and `Xpp_Compare8` compares as many bytes as `Xpp_Compare32`.
 
 ### With a single thread
 
-The same functions, with `threads=1` for both libraries. This compares the code itself, without the pools. The other functions use no
-thread in both libraries.
+With `threads=1` for both libraries. This compares the code itself, without the pools.
 
 Best times:
 
-| Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Copy | 0.15 | 0.16 | 0.22 | 0.15 | 0.65 | 0.77 | 1.02 | 0.99 | 0.99 | 0.99 | 0.56 | 0.61 |
-| Compare32 equal | 1.33 | 0.85 | 0.76 | 0.86 | 0.68 | 0.82 | 1.03 | 1.01 | 1.00 | 1.01 | 0.98 | 1.16 |
-| Compare32 first pixel | 0.79 | 0.92 | 0.93 | 0.98 | 0.85 | 0.82 | 1.04 | 1.01 | 0.92 | 1.01 | 0.98 | 1.19 |
-| Compare32 middle pixel | 0.79 | 0.97 | 1.02 | 1.11 | 0.78 | 0.85 | 1.07 | 1.07 | 1.03 | 1.12 | 1.08 | 1.14 |
-| Compare32 last pixel | 0.79 | 0.86 | 0.80 | 0.94 | 0.69 | 0.82 | 0.96 | 1.00 | 0.96 | 0.99 | 0.98 | 1.15 |
-| BGRA to YCoCg | 0.14 | 0.10 | 0.08 | 0.06 | 0.13 | 0.14 | 0.16 | 0.16 | 0.17 | 0.21 | 0.19 | 0.20 |
-| YCoCg to BGRA | 0.21 | 0.22 | 0.20 | 0.14 | 0.17 | 0.20 | 0.24 | 0.26 | 0.25 | 0.27 | 0.29 | 0.30 |
-| BGRA to YCoCg 4:2:0 | 0.29 | 0.05 | 0.15 | 0.10 | 0.17 | 0.17 | 0.19 | 0.18 | 0.18 | 0.20 | 0.25 | 0.27 |
-| YCoCg 4:2:0 to BGRA |  | 0.18 | 0.18 | 0.11 | 0.18 | 0.19 | 0.19 | 0.19 | 0.18 | 0.19 | 0.23 | 0.26 |
+| Function | 1x1 | 2x2 | 3x3 | 4x4 | 8x8 | 16x16 | 33x20 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BGRA to A710 | 1.82 | 2.00 | 2.00 | 1.93 | 0.87 | 0.49 | 0.39 | 0.24 | 0.24 | 0.26 | 0.26 | 0.29 | 0.29 | 0.30 | 0.34 | 0.40 | 0.46 |
+| BGRA to YCoCg | 0.11 | 0.09 | 0.09 | 0.09 | 0.06 | 0.09 | 0.06 | 0.08 | 0.06 | 0.13 | 0.14 | 0.17 | 0.16 | 0.17 | 0.20 | 0.19 | 0.20 |
+| BGRA to YCoCg 4:2:0 | 0.26 | 0.17 | 0.18 | 0.08 | 0.07 | 0.05 | 0.12 | 0.15 | 0.10 | 0.17 | 0.18 | 0.19 | 0.19 | 0.19 | 0.19 | 0.25 | 0.27 |
+| BGRA to YCbCr 4:2:0 | 1.78 | 1.74 | 1.70 | 1.21 | 0.74 | 0.45 | 0.34 | 0.32 | 0.34 | 0.32 | 0.32 | 0.33 | 0.33 | 0.33 | 0.34 | 0.43 | 0.49 |
+| A710 to BGRA | 1.71 | 1.71 | 1.59 | 1.54 | 0.90 | 0.34 | 0.45 | 0.28 | 0.33 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.13 | 0.14 | 0.16 |
+| YCoCg to BGRA | 0.10 | 0.09 | 0.10 | 0.12 | 0.11 | 0.16 | 0.10 | 0.17 | 0.12 | 0.17 | 0.20 | 0.26 | 0.25 | 0.27 | 0.29 | 0.29 | 0.32 |
+| YCbCr 4:2:0 to BGRA | 1.16 | 1.35 | 0.98 | 1.08 | 0.89 | 0.58 | 0.43 | 0.38 | 0.35 | 0.34 | 0.32 | 0.31 | 0.38 | 0.30 | 0.30 | 0.29 | 0.30 |
+| Multiply alpha | 1.66 | 1.37 | 1.28 | 0.57 | 0.59 | 0.59 | 0.58 | 0.58 | 0.59 | 0.61 | 0.61 | 0.61 | 0.61 | 0.61 | 0.63 | 0.63 | 0.64 |
+| Unmultiply alpha | 0.93 | 0.50 | 0.33 | 0.29 | 0.24 | 0.22 | 0.21 | 0.21 | 0.22 | 0.21 | 0.21 | 0.21 | 0.21 | 0.21 | 0.21 | 0.22 | 0.22 |
+| Copy | 0.12 | 0.09 | 0.09 | 0.09 | 0.09 | 0.16 | 0.15 | 0.16 | 0.15 | 0.66 | 0.76 | 1.01 | 0.99 | 0.99 | 1.00 | 0.51 | 0.62 |
+| Move up | 1.16 | 0.80 | 0.73 | 0.61 | 0.67 | 0.89 | 0.63 | 0.53 | 0.46 | 0.95 | 0.72 | 0.79 | 0.77 | 0.77 | 0.86 | 0.80 | 0.79 |
+| Move down | 1.15 | 0.80 | 0.70 | 0.61 | 0.67 | 0.94 | 0.52 | 0.56 | 0.50 | 0.83 | 0.93 | 0.78 | 0.82 | 0.81 | 0.86 | 0.77 | 0.89 |
+| Compare32 equal | 0.95 | 0.78 | 0.46 | 1.12 | 0.89 | 0.80 | 0.63 | 0.45 | 0.61 | 0.55 | 0.57 | 0.98 | 1.01 | 0.99 | 1.00 | 0.87 | 0.93 |
+| Compare8 equal | 0.72 | 0.77 | 0.48 | 1.51 | 0.45 | 0.27 | 0.34 | 0.15 | 0.20 | 0.33 | 0.38 | 0.68 | 0.68 | 0.62 | 0.58 | 0.68 | 0.71 |
+| Compare32 first pixel | 0.64 | 0.64 | 0.63 | 0.65 | 0.65 | 0.65 | 0.70 | 0.48 | 0.64 | 0.56 | 0.58 | 0.98 | 1.00 | 0.96 | 1.00 | 0.89 | 0.88 |
+| Compare8 first pixel | 0.54 | 0.94 | 0.58 | 1.53 | 0.91 | 0.49 | 0.36 | 0.15 | 0.22 | 0.40 | 0.42 | 0.76 | 0.77 | 0.71 | 0.65 | 0.72 | 0.62 |
+| Compare32 middle pixel | 0.64 | 0.63 | 0.63 | 0.69 | 0.77 | 0.87 | 0.69 | 0.48 | 0.63 | 0.56 | 0.58 | 0.96 | 1.00 | 0.97 | 1.00 | 0.90 | 0.85 |
+| Compare8 middle pixel | 0.57 | 0.86 | 0.57 | 1.56 | 0.91 | 0.47 | 0.40 | 0.18 | 0.22 | 0.37 | 0.39 | 0.72 | 0.73 | 0.67 | 0.59 | 0.70 | 0.64 |
+| Compare32 last pixel | 0.64 | 0.63 | 0.57 | 0.74 | 0.86 | 0.85 | 0.65 | 0.44 | 0.61 | 0.55 | 0.57 | 0.95 | 1.00 | 0.95 | 1.00 | 0.90 | 0.86 |
+| Compare8 last pixel | 0.57 | 0.89 | 0.55 | 1.53 | 0.65 | 0.38 | 0.41 | 0.17 | 0.22 | 0.34 | 0.38 | 0.68 | 0.68 | 0.63 | 0.56 | 0.67 | 0.58 |
+| Compare32 all pixels | 0.64 | 0.64 | 0.63 | 0.65 | 0.65 | 0.65 | 1.72 | 0.76 | 0.79 | 0.06 | 0.02 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| Compare8 all pixels | 0.54 | 0.77 | 0.44 | 1.15 | 0.34 | 0.11 | 0.06 | 0.01 | 0.02 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| Multiply by 3 | 1.11 | 1.16 | 0.95 | 0.45 | 0.13 | 0.10 | 0.07 | 0.06 | 0.06 | 0.08 | 0.10 | 0.07 | 0.14 | 0.15 | 0.17 | 0.17 | 0.35 |
+| Divide by 3 | 0.89 | 1.04 | 0.47 | 0.30 | 0.24 | 0.24 | 0.24 | 0.24 | 0.23 | 0.23 | 0.23 | 0.23 | 0.23 | 0.23 | 0.23 | 0.24 | 0.28 |
+| Divide by 7 | 0.89 | 1.05 | 0.47 | 0.30 | 0.24 | 0.24 | 0.24 | 0.24 | 0.23 | 0.23 | 0.23 | 0.23 | 0.23 | 0.23 | 0.23 | 0.24 | 0.28 |
+| Divide by 64 | 0.92 | 0.70 | 0.56 | 0.16 | 0.06 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.05 | 0.10 |
+| YCoCg 4:2:0 to BGRA |  | 0.26 | 0.26 | 0.27 | 0.25 | 0.18 | 0.18 | 0.19 | 0.11 | 0.18 | 0.19 | 0.19 | 0.19 | 0.19 | 0.19 | 0.24 | 0.27 |
+| Move right |  |  |  |  |  | 0.59 | 0.89 | 0.84 | 0.62 | 0.85 | 0.93 | 0.98 | 0.99 | 1.00 | 0.99 | 0.88 | 0.86 |
 
 Median times:
 
-| Function | 1x1 | 16x16 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Copy | 0.15 | 0.16 | 0.22 | 0.15 | 0.65 | 0.76 | 0.95 | 0.99 | 0.99 | 0.97 | 0.56 | 0.62 |
-| Compare32 equal | 1.30 | 0.89 | 0.75 | 0.85 | 0.68 | 0.81 | 1.04 | 1.02 | 1.01 | 0.99 | 1.13 | 1.16 |
-| Compare32 first pixel | 0.80 | 0.92 | 0.92 | 0.98 | 0.85 | 0.81 | 1.04 | 1.02 | 0.98 | 1.00 | 1.11 | 1.16 |
-| Compare32 middle pixel | 0.80 | 1.01 | 1.00 | 1.08 | 0.77 | 0.84 | 1.08 | 1.07 | 1.09 | 1.20 | 1.14 | 1.18 |
-| Compare32 last pixel | 0.80 | 0.89 | 0.79 | 0.93 | 0.69 | 0.81 | 1.02 | 1.00 | 0.97 | 0.97 | 1.10 | 1.16 |
-| BGRA to YCoCg | 0.14 | 0.10 | 0.08 | 0.06 | 0.13 | 0.14 | 0.16 | 0.17 | 0.18 | 0.24 | 0.22 | 0.23 |
-| YCoCg to BGRA | 0.21 | 0.22 | 0.20 | 0.14 | 0.17 | 0.20 | 0.24 | 0.25 | 0.26 | 0.29 | 0.32 | 0.36 |
-| BGRA to YCoCg 4:2:0 | 0.29 | 0.05 | 0.15 | 0.10 | 0.17 | 0.18 | 0.19 | 0.18 | 0.19 | 0.21 | 0.28 | 0.29 |
-| YCoCg 4:2:0 to BGRA |  | 0.18 | 0.18 | 0.11 | 0.18 | 0.19 | 0.19 | 0.18 | 0.18 | 0.19 | 0.22 | 0.27 |
+| Function | 1x1 | 2x2 | 3x3 | 4x4 | 8x8 | 16x16 | 33x20 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BGRA to A710 | 1.73 | 1.96 | 1.99 | 1.90 | 0.83 | 0.49 | 0.39 | 0.24 | 0.24 | 0.26 | 0.26 | 0.30 | 0.29 | 0.31 | 0.37 | 0.45 | 0.49 |
+| BGRA to YCoCg | 0.11 | 0.10 | 0.09 | 0.09 | 0.06 | 0.09 | 0.06 | 0.08 | 0.06 | 0.13 | 0.14 | 0.17 | 0.16 | 0.17 | 0.21 | 0.20 | 0.23 |
+| BGRA to YCoCg 4:2:0 | 0.26 | 0.16 | 0.18 | 0.08 | 0.07 | 0.05 | 0.12 | 0.15 | 0.10 | 0.17 | 0.18 | 0.19 | 0.19 | 0.19 | 0.20 | 0.28 | 0.32 |
+| BGRA to YCbCr 4:2:0 | 1.74 | 1.76 | 1.71 | 1.26 | 0.75 | 0.45 | 0.34 | 0.32 | 0.34 | 0.32 | 0.32 | 0.34 | 0.34 | 0.33 | 0.35 | 0.47 | 0.50 |
+| A710 to BGRA | 1.73 | 1.69 | 1.62 | 1.56 | 0.90 | 0.34 | 0.45 | 0.28 | 0.30 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.15 | 0.15 | 0.18 |
+| YCoCg to BGRA | 0.10 | 0.09 | 0.10 | 0.12 | 0.11 | 0.16 | 0.10 | 0.17 | 0.12 | 0.16 | 0.21 | 0.28 | 0.28 | 0.26 | 0.33 | 0.31 | 0.38 |
+| YCbCr 4:2:0 to BGRA | 1.08 | 1.29 | 0.97 | 1.06 | 0.89 | 0.59 | 0.43 | 0.38 | 0.35 | 0.34 | 0.31 | 0.30 | 0.30 | 0.29 | 0.29 | 0.29 | 0.29 |
+| Multiply alpha | 1.65 | 1.39 | 1.27 | 0.57 | 0.59 | 0.59 | 0.58 | 0.57 | 0.58 | 0.60 | 0.60 | 0.61 | 0.60 | 0.60 | 0.64 | 0.64 | 0.65 |
+| Unmultiply alpha | 0.94 | 0.45 | 0.34 | 0.29 | 0.24 | 0.22 | 0.23 | 0.22 | 0.30 | 0.21 | 0.21 | 0.21 | 0.22 | 0.21 | 0.21 | 0.22 | 0.23 |
+| Copy | 0.12 | 0.09 | 0.10 | 0.09 | 0.09 | 0.16 | 0.15 | 0.16 | 0.17 | 0.65 | 0.77 | 0.99 | 1.00 | 0.97 | 0.93 | 0.56 | 0.64 |
+| Move up | 1.15 | 0.82 | 0.72 | 0.62 | 0.68 | 0.92 | 0.65 | 0.53 | 0.47 | 0.95 | 0.71 | 0.79 | 0.77 | 0.76 | 0.86 | 0.71 | 0.77 |
+| Move down | 1.15 | 0.82 | 0.71 | 0.62 | 0.68 | 0.91 | 0.49 | 0.56 | 0.51 | 0.83 | 0.92 | 0.78 | 0.81 | 0.81 | 0.85 | 0.77 | 0.94 |
+| Compare32 equal | 0.96 | 0.78 | 0.47 | 1.12 | 0.92 | 0.85 | 0.64 | 0.45 | 0.62 | 0.55 | 0.57 | 1.01 | 1.01 | 0.81 | 0.99 | 0.87 | 0.89 |
+| Compare8 equal | 0.72 | 0.72 | 0.55 | 1.67 | 0.49 | 0.29 | 0.34 | 0.15 | 0.20 | 0.19 | 0.36 | 0.65 | 0.67 | 0.60 | 0.54 | 0.65 | 0.72 |
+| Compare32 first pixel | 0.64 | 0.64 | 0.64 | 0.64 | 0.65 | 0.65 | 0.70 | 0.48 | 0.64 | 0.56 | 0.57 | 0.99 | 1.01 | 0.96 | 0.99 | 0.85 | 0.99 |
+| Compare8 first pixel | 0.54 | 0.90 | 0.64 | 1.66 | 0.92 | 0.50 | 0.36 | 0.15 | 0.22 | 0.40 | 0.42 | 0.75 | 0.74 | 0.72 | 0.50 | 0.63 | 0.58 |
+| Compare32 middle pixel | 0.63 | 0.64 | 0.63 | 0.70 | 0.80 | 0.93 | 0.70 | 0.47 | 0.62 | 0.56 | 0.57 | 0.98 | 1.00 | 0.95 | 0.97 | 0.85 | 0.85 |
+| Compare8 middle pixel | 0.54 | 0.89 | 0.61 | 1.64 | 0.91 | 0.48 | 0.43 | 0.18 | 0.22 | 0.37 | 0.39 | 0.67 | 0.70 | 0.66 | 0.46 | 0.58 | 0.62 |
+| Compare32 last pixel | 0.64 | 0.64 | 0.56 | 0.77 | 0.90 | 0.88 | 0.66 | 0.44 | 0.62 | 0.56 | 0.57 | 0.96 | 1.01 | 0.96 | 1.00 | 0.87 | 0.86 |
+| Compare8 last pixel | 0.54 | 0.91 | 0.61 | 1.64 | 0.65 | 0.39 | 0.41 | 0.16 | 0.22 | 0.33 | 0.36 | 0.65 | 0.65 | 0.62 | 0.45 | 0.64 | 0.55 |
+| Compare32 all pixels | 0.64 | 0.63 | 0.63 | 0.65 | 0.65 | 0.65 | 1.72 | 0.79 | 0.79 | 0.07 | 0.02 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 |
+| Compare8 all pixels | 0.54 | 0.81 | 0.49 | 1.20 | 0.34 | 0.11 | 0.06 | 0.01 | 0.02 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| Multiply by 3 | 1.10 | 1.08 | 0.97 | 0.45 | 0.13 | 0.10 | 0.07 | 0.06 | 0.06 | 0.08 | 0.10 | 0.07 | 0.15 | 0.16 | 0.18 | 0.18 | 0.36 |
+| Divide by 3 | 0.89 | 1.04 | 0.47 | 0.30 | 0.24 | 0.24 | 0.24 | 0.24 | 0.24 | 0.23 | 0.24 | 0.23 | 0.23 | 0.24 | 0.23 | 0.24 | 0.29 |
+| Divide by 7 | 0.89 | 1.04 | 0.47 | 0.30 | 0.24 | 0.24 | 0.24 | 0.23 | 0.24 | 0.23 | 0.24 | 0.23 | 0.24 | 0.23 | 0.24 | 0.24 | 0.29 |
+| Divide by 64 | 0.69 | 0.70 | 0.56 | 0.16 | 0.06 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | 0.05 | 0.05 | 0.14 |
+| YCoCg 4:2:0 to BGRA |  | 0.26 | 0.26 | 0.27 | 0.25 | 0.18 | 0.17 | 0.19 | 0.11 | 0.18 | 0.19 | 0.19 | 0.19 | 0.18 | 0.19 | 0.35 | 0.26 |
+| Move right |  |  |  |  |  | 0.60 | 0.88 | 0.85 | 0.63 | 0.86 | 0.94 | 0.99 | 1.00 | 1.00 | 1.00 | 0.80 | 0.86 |
 
-`Xpp_Compare32` loads its input in advance from 250,000 pixels, which took it from 1.14 to 0.98 for the best time at 3840x2160. At 7680x4320 it
-still takes 1.14 to 1.19 times as long as C, and at 3840x2160 the median is 1.10 to 1.14. A change in the middle of the image gives up to 1.20 from 1280x720.
-With the pool, it takes less than half of the time of C for these sizes.
+### With the default settings
+
+Only for the functions that use threads in one of the libraries. For the others, the numbers are those above.
+
+Best times:
+
+| Function | 1x1 | 2x2 | 3x3 | 4x4 | 8x8 | 16x16 | 33x20 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BGRA to YCoCg | 0.17 | 0.11 | 0.10 | 0.09 | 0.02 | 0.01 | 0.00 | 0.01 | 0.01 | 0.07 | 0.06 | 0.08 | 0.06 | 0.06 | 0.10 | 0.37 | 0.51 |
+| BGRA to YCoCg 4:2:0 | 0.26 | 0.12 | 0.15 | 0.06 | 0.01 | 0.00 | 0.01 | 0.01 | 0.01 | 0.10 | 0.06 | 0.11 | 0.06 | 0.13 | 0.16 | 0.33 | 0.53 |
+| YCoCg to BGRA | 0.09 | 0.09 | 0.11 | 0.13 | 0.11 | 0.06 | 0.09 | 0.02 | 0.02 | 0.17 | 0.20 | 0.25 | 0.29 | 0.27 | 0.33 | 0.92 | 0.71 |
+| Copy | 0.12 | 0.09 | 0.13 | 0.09 | 0.09 | 0.03 | 0.05 | 0.17 | 0.01 | 0.11 | 0.11 | 0.20 | 0.18 | 0.17 | 0.26 | 0.85 | 0.67 |
+| Compare32 equal | 0.96 | 0.76 | 0.46 | 1.13 | 0.87 | 0.81 | 0.64 | 0.45 | 0.61 | 0.56 | 0.40 | 0.23 | 0.23 | 0.25 | 0.25 | 0.26 | 0.37 |
+| Compare32 first pixel | 0.61 | 0.61 | 0.61 | 0.64 | 0.64 | 0.64 | 0.71 | 0.48 | 0.63 | 0.56 | 0.39 | 0.24 | 0.25 | 0.25 | 0.22 | 0.25 | 0.37 |
+| Compare32 middle pixel | 0.62 | 0.61 | 0.62 | 0.70 | 0.78 | 0.86 | 0.68 | 0.48 | 0.62 | 0.56 | 0.41 | 0.19 | 0.23 | 0.21 | 0.23 | 0.26 | 0.36 |
+| Compare32 last pixel | 0.62 | 0.61 | 0.56 | 0.74 | 0.88 | 0.83 | 0.65 | 0.43 | 0.61 | 0.56 | 0.37 | 0.24 | 0.25 | 0.25 | 0.23 | 0.24 | 0.36 |
+| Compare32 all pixels | 0.62 | 0.62 | 0.62 | 0.64 | 0.64 | 0.64 | 1.71 | 0.77 | 0.79 | 0.06 | 0.02 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| YCoCg 4:2:0 to BGRA |  | 0.25 | 0.25 | 0.25 | 0.08 | 0.01 | 0.14 | 0.02 | 0.06 | 0.16 | 0.15 | 0.17 | 0.20 | 0.22 | 0.25 | 0.66 | 0.67 |
+
+Median times:
+
+| Function | 1x1 | 2x2 | 3x3 | 4x4 | 8x8 | 16x16 | 33x20 | 64x64 | 100x37 | 320x200 | 640x480 | 1280x720 | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160 | 7680x4320 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BGRA to YCoCg | 0.09 | 0.07 | 0.07 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.02 | 0.04 | 0.05 | 0.06 | 0.05 | 0.07 | 0.31 | 0.51 |
+| BGRA to YCoCg 4:2:0 | 0.25 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.01 | 0.05 | 0.04 | 0.07 | 0.05 | 0.06 | 0.08 | 0.28 | 0.55 |
+| YCoCg to BGRA | 0.10 | 0.07 | 0.09 | 0.11 | 0.01 | 0.00 | 0.01 | 0.01 | 0.01 | 0.07 | 0.13 | 0.14 | 0.21 | 0.18 | 0.24 | 0.86 | 0.73 |
+| Copy | 0.12 | 0.03 | 0.07 | 0.01 | 0.00 | 0.00 | 0.00 | 0.01 | 0.00 | 0.03 | 0.11 | 0.10 | 0.11 | 0.11 | 0.14 | 0.77 | 0.69 |
+| Compare32 equal | 0.95 | 0.76 | 0.47 | 1.12 | 0.93 | 0.85 | 0.64 | 0.45 | 0.61 | 0.55 | 0.51 | 0.28 | 0.29 | 0.29 | 0.26 | 0.28 | 0.40 |
+| Compare32 first pixel | 0.62 | 0.61 | 0.62 | 0.64 | 0.65 | 0.65 | 0.70 | 0.48 | 0.64 | 0.57 | 0.49 | 0.28 | 0.29 | 0.30 | 0.28 | 0.29 | 0.38 |
+| Compare32 middle pixel | 0.62 | 0.62 | 0.62 | 0.71 | 0.81 | 0.90 | 0.69 | 0.47 | 0.62 | 0.56 | 0.45 | 0.27 | 0.29 | 0.31 | 0.25 | 0.30 | 0.38 |
+| Compare32 last pixel | 0.62 | 0.62 | 0.57 | 0.78 | 0.93 | 0.89 | 0.66 | 0.44 | 0.61 | 0.56 | 0.53 | 0.28 | 0.29 | 0.30 | 0.27 | 0.27 | 0.38 |
+| Compare32 all pixels | 0.62 | 0.62 | 0.61 | 0.64 | 0.64 | 0.65 | 1.70 | 0.79 | 0.78 | 0.07 | 0.02 | 0.01 | 0.01 | 0.00 | 0.00 | 0.00 | 0.00 |
+| YCoCg 4:2:0 to BGRA |  | 0.07 | 0.07 | 0.03 | 0.02 | 0.00 | 0.01 | 0.01 | 0.01 | 0.09 | 0.07 | 0.09 | 0.11 | 0.10 | 0.14 | 0.67 | 0.71 |
+
+### Where C is still faster
+
+`c_interface_speed` also measures rows with padding, images that start 4 bytes after a multiple of 64, and regions of a larger image. In all these cases,
+with one thread or several, a best and a median time that are both above those of C only remain here:
+
+- **Images of 4x4 pixels or less**, by up to 18 ns for each call. The functions check their arguments, which C does not, and the conversions
+  to and from A710 and YCbCr 4:2:0 compute a few pixels one by one. They take up to twice as long as C, for example 29 ns instead of 15 for BGRA to A710 at 4x4.
+- **`Xpp_Compare32` when all pixels of an image of 33x20 differ**, by 10 ns.
+- **`Xpp_Move` at 16x16**, by about 1 ns with padding.
+- **`Xpp_Move` to the right at 64x64**, by 18 ns, when the image starts 16 bytes after a multiple of 64. The other places give 0.75 to 0.84.
+- **Ties**, up to 1.04, which change between runs: `Xpp_Copy`, `Xpp_Compare32` and `Xpp_Move` to the right from 1280x720 to 2560x1440. There, both
+  libraries wait for the memory.
 
 ### Choices
 
@@ -286,16 +295,28 @@ With the pool, it takes less than half of the time of C for these sizes.
   1.2 to 1.4 times as long, because the result must come back from the memory. So they start at a higher limit.
 - They go through a buffer with the length of a row, or less, at the same place in a page as the destination. Copying straight from the source was
   not faster, and took longer when the source was a little before the destination in a page.
+- `Xpp_Compare32` asks for the memory that is 256 bytes after each tile. Since it compares whole tiles, this makes no clear difference.
+- The rectangle of the comparisons is written at once. With one write for each field, a caller that reads them together waits for about
+  4 ns, as long as the rest of the call for a single pixel.
 - Loading the input in advance took 13 to 18% off the best time of YCoCg to BGRA from 2560x1440 to 3840x2160.
+- `Xpp_Move` has its own loops for rows of less than 2048 bytes, and calls `memmove` for the others. For longer ones that overlap their copy, `memmove`
+  is only the fastest from 4 to 32 million bytes in the rectangle.
+- Rows that follow each other in memory, as in a move of the full width of an image, are moved as a single one below 2 million bytes and from
+  100 million. In between, `memmove` took up to 1.9 times as long as C.
+- From 192 bytes, the loops write at addresses that are a multiple of the size of a vector. With 32 bytes, half of the other addresses are in two cache
+  lines, which takes up to twice as long.
 
 ## Tests
 
 - `tests/c_interface.rs`: invalid arguments, places and layouts of images, tables, and moves of all short widths with all kinds of
-  overlap.
+  overlap, and of each range of sizes that has its own way, up to 34 million bytes. The one from 100 million was
+  only checked once, with an image of 5100x5000, because it takes too much memory and time.
 - `tests/large_images.rs`: the functions that use threads, above the limits and with several layouts, against the same functions
   called for two rows at a time. The rectangles of the comparison are checked against the tiles of the changes.
 - `src/large.rs`: whether rows overlap, for random layouts, against a comparison of all their bytes. The steps are positive,
   negative, null, or shorter than a row, and the planes alternate.
+- `src/tiles.rs` and `src/copy.rs`: images of many widths, with and without AVX2, against the known changes and against a copy of the
+  memory. The bytes around the rows differ, so reading one of them would change the result.
 - `src/uncached.rs`: writes at all alignments, of whole rows and in parts.
 - `src/pool.rs`: several callers at the same time, while the threads end and start again, and panics.
 - `tests/threads.rs`: the settings, and the same results with all of them.

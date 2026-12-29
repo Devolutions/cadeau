@@ -45,6 +45,7 @@ pub fn yuv420_to_bgra(src: Yuv420<'_>, dst: &mut PlaneMut<'_>, size: Size) -> Re
 /// `Y = (54 R + 183 G + 18 B) >> 8`
 ///
 /// The factors add up to 255, not 256, so white has a luma of 254.
+#[inline]
 pub(crate) fn luma_row(bgra: &[u8], y: &mut [u8]) {
     for (pixel, y) in bgra.chunks_exact(BYTES_PER_PIXEL).zip(y) {
         let [b, g, r] = [pixel[0], pixel[1], pixel[2]].map(i32::from);
@@ -56,6 +57,7 @@ pub(crate) fn luma_row(bgra: &[u8], y: &mut [u8]) {
 ///
 /// R, G and B are the sums over the block divided by 4, rounded down. Blocks cut by an odd edge
 /// only have 1 or 2 pixels, but C still divides by 4, which weakens their chroma. This is kept.
+#[inline]
 pub(crate) fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
     const BLOCK: usize = 2 * BYTES_PER_PIXEL;
 
@@ -63,26 +65,27 @@ pub(crate) fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) 
 
     for ((top, u), v) in top.chunks(BLOCK).zip(u).zip(v) {
         let bottom = bottom.next().unwrap_or_default();
-        let mut sums = [0; 3];
-
-        for pixel in top
-            .chunks_exact(BYTES_PER_PIXEL)
-            .chain(bottom.chunks_exact(BYTES_PER_PIXEL))
-        {
-            for (sum, channel) in sums.iter_mut().zip(pixel) {
-                *sum += i32::from(*channel);
-            }
-        }
-
-        let [b, g, r] = sums.map(|sum| sum >> 2);
+        let (top, bottom) = (sum_pixels(top), sum_pixels(bottom));
+        let [b, g, r] = [0, 1, 2].map(|channel| (top[channel] + bottom[channel]) >> 2);
         *u = clamp_to_u8(((-29 * r - 99 * g + 128 * b) >> 8) + 128);
         *v = clamp_to_u8(((128 * r - 116 * g - 12 * b) >> 8) + 128);
+    }
+}
+
+/// Adds B, G and R of up to two pixels.
+#[inline]
+fn sum_pixels(pixels: &[u8]) -> [i32; 3] {
+    match *pixels {
+        [b0, g0, r0, _, b1, g1, r1, _] => [[b0, b1], [g0, g1], [r0, r1]].map(|[a, b]| i32::from(a) + i32::from(b)),
+        [b, g, r, _] => [b, g, r].map(i32::from),
+        _ => [0; 3],
     }
 }
 
 /// `R = (256 Y + 403 V) >> 8`, `G = (256 Y - 48 U - 120 V) >> 8` and `B = (256 Y + 475 U) >> 8`
 ///
 /// 128 is first subtracted from U and V.
+#[inline]
 pub(crate) fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
     for (x, (y, pixel)) in y.iter().zip(bgra.chunks_exact_mut(BYTES_PER_PIXEL)).enumerate() {
         let y = i32::from(*y) << 8;
@@ -96,6 +99,7 @@ pub(crate) fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
     }
 }
 
+#[inline]
 fn clamp_to_u8(value: i32) -> u8 {
     value.clamp(0, 255).to_le_bytes()[0]
 }
