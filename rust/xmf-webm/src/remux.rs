@@ -180,6 +180,8 @@ impl<R: Read + Seek> Recording<R> {
             .ok_or(MuxError::TimestampOutOfRange)?;
 
         for frame in &block.frames {
+            data.try_reserve(frame.len.saturating_sub(data.len()))
+                .map_err(|_| ParseError::Io(io::ErrorKind::OutOfMemory.into()))?;
             data.resize(frame.len, 0);
             self.source.read_at(frame.offset, data)?;
             muxer.write_frame(Frame {
