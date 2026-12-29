@@ -31,7 +31,7 @@ Replaces `libxmf/XmfBipBuffer.c`, `libxmf/XmfNamedPipe.c`, and the buffer and pi
   large enough but not contiguous. `write_all` moves the content to the start instead. It never stores part of its data.
 - **Growth of `write_all`.** The capacity is multiplied by at least 1.5, instead of growing by a page and copying the
   whole backlog for every 4 KiB written while the reader is stalled.
-- **Huge sizes.** Requests that overflowed `size_t` wrapped around and succeeded. They fail with `OutOfMemory`.
+- **Huge sizes.** Requests that cannot be allocated fail with `OutOfMemory`, and leave the buffer unchanged.
 - **Empty writes.** `write(&[])` returns 0 on a full buffer. The C code returned -1.
 - **`peek_exact`** joins the two blocks at the same capacity. `XmfBipBuffer_ReadReserve` grew the buffer each time, even
   if there was always room. `peek_exact(0)` returns `None` like the C code, but has no other effect.

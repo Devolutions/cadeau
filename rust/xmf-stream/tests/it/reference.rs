@@ -241,7 +241,7 @@ fn check(reference: &Reference, seed: u64) {
                 let is_split = size <= buffer.len() && buffer.peek_block(0).is_some_and(|block| block.len() < size);
                 assert_eq!(native.read_reserve(size), buffer.peek_exact(size), "{context}");
                 if is_split {
-                    // Only the C code grows to join the blocks. Do the same, to compare what follows.
+                    // `peek_exact` joins the blocks at the same capacity. Grow here, to compare what follows.
                     buffer.grow(buffer.capacity() + 1).expect("memory");
                 }
                 let consumed = random.up_to(size);
@@ -266,7 +266,7 @@ fn check(reference: &Reference, seed: u64) {
     }
 }
 
-/// Pins the bugs of the C code that this crate does not reproduce.
+/// Pins what this crate does differently, listed in `PORTING.md`.
 #[test]
 fn known_differences() {
     let Some(reference) = Reference::open() else { return };
@@ -283,7 +283,7 @@ fn known_differences() {
     assert_eq!(native.write(&[1; 4096]), 4096);
     assert_eq!(native.write(&[]), -1);
 
-    // A size close to the limit wraps around, and is reported as a success.
+    // This crate gives `OutOfMemory`.
     assert!(native.grow(usize::MAX));
     assert_eq!(native.capacity(), 4096);
 
@@ -305,7 +305,7 @@ fn known_differences() {
     assert_eq!(native.capacity(), 4098);
 }
 
-/// `XmfBipBuffer_WriteReserve` does not tell that the block is smaller than requested, so that filling it overflows.
+/// This crate has no equivalent: `write_all` takes the data, and stores all of it.
 #[test]
 fn native_write_reserve_returns_short_blocks() {
     let Some(reference) = Reference::open() else { return };
