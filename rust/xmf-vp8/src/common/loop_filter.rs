@@ -122,7 +122,7 @@ impl LoopFilter {
     }
 
     /// Filters the chroma of a row of macroblocks. The simple filter does nothing.
-    pub(crate) fn filter_chroma_row(&self, frame: &mut FrameBuffer, mb_row: usize, infos: &[ModeInfo]) {
+    fn filter_chroma_row(&self, frame: &mut FrameBuffer, mb_row: usize, infos: &[ModeInfo]) {
         if self.kind == FilterKind::Simple {
             return;
         }

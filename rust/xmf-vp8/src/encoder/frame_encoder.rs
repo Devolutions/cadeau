@@ -1,7 +1,7 @@
 //! Encoding of the frames, one after the other.
 
 use crate::common::context::EdgeContext;
-use crate::common::frame::{FrameBuffer, PlaneBuffer};
+use crate::common::frame::FrameBuffer;
 use crate::common::inter::Interpolation;
 use crate::common::loop_filter::{LevelDeltas, LoopFilter};
 use crate::common::modes::{MbEdges, MbMode, ModeGrid, ModeInfo, RefFrame};
@@ -12,7 +12,7 @@ use crate::encoder::bitstream::{
 };
 use crate::encoder::config::{EncoderConfig, ScreenContent};
 use crate::encoder::error::EncodeError;
-use crate::encoder::filter_level::FilterSearch;
+use crate::encoder::filter_level::{FilterSearch, FilteredRow, MAX_LEVELS};
 use crate::encoder::macroblock::{encode_chroma, encode_intra, encode_luma};
 use crate::encoder::mode_decision::{
     choose_inter_frame_mode, choose_key_frame_mode, ref_frame_costs, AllowedModes, FrameSettings, LastFrameMvs,
@@ -76,7 +76,7 @@ pub(crate) struct FrameEncoder {
     frames: [FrameBuffer; 4],
     references: ReferenceSlots,
     /// For the choice of the level of the loop filter.
-    filtered_luma: [PlaneBuffer; 2],
+    filtered_rows: [FilteredRow; MAX_LEVELS],
 
     /// Number of frames, with the dropped ones.
     frame_count: u32,
@@ -230,7 +230,7 @@ impl FrameEncoder {
         let (mb_cols, mb_rows) = (mbs(config.width), mbs(config.height));
         let macroblocks = mb_cols * mb_rows;
         let new_frame = || FrameBuffer::new(mb_cols, mb_rows);
-        let new_luma = || PlaneBuffer::new_luma(mb_cols, mb_rows);
+        let filtered_row = || FilteredRow::new(mb_cols);
         let source = new_frame()?;
         let mut errors = Box::new([0; 1024]);
         errors[0] = macroblocks as u32;
@@ -238,7 +238,7 @@ impl FrameEncoder {
             mb_rows,
             mb_cols,
             rate_control: RateControl::new(config, macroblocks),
-            filtered_luma: [new_luma()?, new_luma()?],
+            filtered_rows: [filtered_row()?, filtered_row()?, filtered_row()?],
             source,
             frames: [new_frame()?, new_frame()?, new_frame()?, new_frame()?],
             references: ReferenceSlots {
@@ -613,7 +613,7 @@ impl FrameEncoder {
         let mut search = FilterSearch {
             source: &self.source,
             frame,
-            filtered: &mut self.filtered_luma,
+            filtered: &mut self.filtered_rows,
             modes: &self.modes,
             kind: plan.features.filter_kind,
             deltas: &FILTER_DELTAS,
@@ -634,17 +634,8 @@ impl FrameEncoder {
                 Some(&FILTER_DELTAS),
                 plan.is_key,
             );
-            let is_luma_filtered = plan.features.has_full_filter_search;
-            if is_luma_filtered {
-                core::mem::swap(&mut frame.planes[0], &mut self.filtered_luma[0]);
-            }
             for mb_row in 0..self.mb_rows {
-                let infos = self.modes.row(mb_row);
-                if is_luma_filtered {
-                    filter.filter_chroma_row(frame, mb_row, infos);
-                } else {
-                    filter.filter_row(frame, mb_row, infos);
-                }
+                filter.filter_row(frame, mb_row, self.modes.row(mb_row));
             }
         }
         frame.extend();

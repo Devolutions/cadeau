@@ -3,19 +3,16 @@
 use bytemuck::cast;
 use wide::{i16x8, i32x4, CmpEq};
 
+use crate::common::transform::{interleave, transpose};
+
 /// Multiplies the pairs of `a` and `b` by two constants, adds the products and `rounding`, and shifts the sums.
 ///
-/// The sums have 32 bits, and the results have 16 bits.
+/// The sums have 32 bits, and the results fit in 16 bits.
 #[inline]
-fn rotate<const SHIFT: i32>(a: i16x8, b: i16x8, by: [i16; 2], rounding: i32) -> i16x8 {
-    let low_half = i32x4::splat(0xFFFF);
-    let (a, b): (i32x4, i32x4) = (cast(a), cast(b));
-    let [x, y] = by;
+fn rotate<const SHIFT: i32>(a: i16x8, b: i16x8, [x, y]: [i16; 2], rounding: i32) -> i16x8 {
     let by = i16x8::new([x, y, x, y, x, y, x, y]);
-    let rotate = |pairs: i32x4| -> i32x4 { (cast::<_, i16x8>(pairs).dot(by) + i32x4::splat(rounding)) >> SHIFT };
-    let even = rotate((a & low_half) | (b << 16));
-    let odd = rotate(((a >> 16) & low_half) | (b & !low_half));
-    cast((even & low_half) | (odd << 16))
+    let halves = interleave(a, b).map(|pairs| -> i32x4 { (pairs.dot(by) + i32x4::splat(rounding)) >> SHIFT });
+    i16x8::from_i32x8_saturate(cast(halves))
 }
 
 /// First dimension of the DCT. Each lane is a row.
@@ -72,15 +69,9 @@ pub(crate) fn first_coeffs_8x8(residual: [i16x8; 8]) -> [i16; 4] {
 /// Forward DCT of a 4x4 block.
 #[inline]
 pub(crate) fn dct(residual: &[i16; 16]) -> [i16; 16] {
-    let transpose = |rows: [[i16; 4]; 4]| -> [i16x8; 4] {
-        [0, 1, 2, 3].map(|x| i16x8::new([rows[0][x], rows[1][x], rows[2][x], rows[3][x], 0, 0, 0, 0]))
-    };
-    let first_lanes = |row: i16x8| {
-        let [i0, i1, i2, i3, ..] = row.to_array();
-        [i0, i1, i2, i3]
-    };
-    let rows = dct_rows(transpose(cast(*residual))).map(first_lanes);
-    cast(dct_columns(transpose(rows)).map(first_lanes))
+    let rows: [[i16; 4]; 4] = cast(*residual);
+    let columns = dct_rows(transpose(rows.map(|row| cast([row; 2]))));
+    cast(dct_columns(transpose(columns)).map(|row| cast::<_, [u64; 2]>(row)[0]))
 }
 
 /// Forward Walsh-Hadamard transform of the first coefficients of the luma blocks.

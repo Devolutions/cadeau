@@ -2,6 +2,8 @@
 
 use wide::{i16x8, u8x16};
 
+use crate::common::rows::{load_row, read_row, write_row};
+
 /// Filters that libvpx calls "six-tap", by position in 1/8 of a pixel. The sum of each one is 128.
 const SIX_TAP: [[i16; 6]; 8] = [
     [0, 0, 128, 0, 0, 0],
@@ -73,8 +75,8 @@ impl Interpolation {
 /// Copies a block of `W` x `H` samples.
 #[inline]
 pub(crate) fn copy<const W: usize, const H: usize>(src: &[u8], src_stride: usize, dst: &mut [u8], dst_stride: usize) {
-    for (dst, src) in dst.chunks_mut(dst_stride).zip(src.chunks(src_stride)).take(H) {
-        dst[..W].copy_from_slice(&src[..W]);
+    for y in 0..H {
+        write_row::<W>(dst, y * dst_stride, &read_row(src, y * src_stride));
     }
 }
 
@@ -90,35 +92,24 @@ fn six_tap<const W: usize, const H: usize>(
     let (first_row, row_count) = if at.y == 0 { (2, H) } else { (0, H + 5) };
     let start = at.position + first_row * src_stride - 2 * src_stride - 2;
     let filter = SixTap::new(at.x);
-    for (out, row) in rows[first_row..][..row_count]
-        .iter_mut()
-        .zip(src[start..].chunks(src_stride))
-    {
-        let mut samples = [0; 16 + 5];
-        samples[..W + 5].copy_from_slice(&row[..W + 5]);
+    for (y, out) in rows[first_row..][..row_count].iter_mut().enumerate() {
+        let position = start + y * src_stride;
         *out = if at.x == 0 {
-            load(&samples[2..])
+            load_row::<W>(src, position + 2)
         } else {
-            filter.apply::<W>(core::array::from_fn(|tap| load(&samples[tap..])))
+            filter.apply::<W>(core::array::from_fn(|tap| load_row::<W>(src, position + tap)))
         };
     }
 
     let filter = SixTap::new(at.y);
-    for (y, out) in dst.chunks_mut(dst_stride).take(H).enumerate() {
+    for y in 0..H {
         let row = if at.y == 0 {
             rows[y + 2]
         } else {
             filter.apply::<W>(core::array::from_fn(|tap| rows[y + tap]))
         };
-        out[..W].copy_from_slice(&row.as_array_ref()[..W]);
+        dst[y * dst_stride..][..W].copy_from_slice(&row.as_array_ref()[..W]);
     }
-}
-
-#[inline]
-fn load(samples: &[u8]) -> u8x16 {
-    let mut array = [0; 16];
-    array.copy_from_slice(&samples[..16]);
-    u8x16::new(array)
 }
 
 /// One of the [`SIX_TAP`] filters, ready to be applied.

@@ -1,11 +1,12 @@
 //! Encoding of a macroblock whose modes are chosen: residual, quantization and reconstruction.
 
-use wide::i16x8;
+use bytemuck::cast;
+use wide::{i16x8, u8x16};
 
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{BlockMode, MbMode, ModeInfo};
 use crate::common::predict::{self, MbPosition};
-use crate::common::rows::load_row;
+use crate::common::rows::{load_row, write_row};
 use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh, inverse_walsh_dc};
 use crate::encoder::distortion::{chroma_sad, half_block_sads};
 use crate::encoder::quantizer::{BlockQuantizer, QuantizedBlock, Quantizer};
@@ -116,14 +117,17 @@ pub(crate) fn encode_block(
     quantizer: &BlockQuantizer,
 ) -> QuantizedBlock {
     let stride = luma.stride;
-    let dst = &mut luma.data[mb_position + predict::block_offset(block, stride)..];
-    for (dst, row) in dst.chunks_mut(stride).zip(prediction) {
-        dst[..4].copy_from_slice(row);
+    let position = mb_position + predict::block_offset(block, stride);
+    for (y, row) in prediction.iter().enumerate() {
+        write_row(&mut luma.data, position + y * stride, row);
     }
-    let src = src.block(block);
-    let residual = core::array::from_fn(|i| i16::from(src[i / 4][i % 4]) - i16::from(prediction[i / 4][i % 4]));
-    let quantized = quantizer.quantize(&dct(&residual));
-    add_block(&quantized, dst, 0, stride);
+    let (src, prediction): (u8x16, u8x16) = (cast(src.block(block)), cast(*prediction));
+    let residual = [
+        i16x8::from_u8x16_low(src) - i16x8::from_u8x16_low(prediction),
+        i16x8::from_u8x16_high(src) - i16x8::from_u8x16_high(prediction),
+    ];
+    let quantized = quantizer.quantize(&dct(&cast(residual)));
+    add_block(&quantized, &mut luma.data, position, stride);
     quantized
 }
 

@@ -133,26 +133,26 @@ What no caller can reach:
 
 One thread, `wide` for the vector instructions, `safe_arch` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
 
-These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`: for the median frame, for the 95th percentile, and for all frames together. The encoder and libvpx encode the same frames in turn, and the shortest time of 3 or 4 rounds counts for each frame. Each number is the highest of 3 such runs. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
+These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`: for the median frame, for the 95th percentile, and for all frames together. The encoder and libvpx encode the same frames in turn, and the shortest time of 3 or 4 rounds counts for each frame. Each number is the highest of 3 such runs. The frames of the decoder are short, so that it has 16 rounds and 6 runs instead. Two runs differ by up to 5%. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
 
 | | Recording | Synthetic desktop |
 | --- | --- | --- |
-| Decoder | 0.96, 1.11, 1.01 | 0.98, 0.98, 0.98 |
-| Encoder, speed 4, settings of the preset default | 0.88, 0.99, 0.91 | 1.01, 1.12, 1.04 |
-| Encoder, speed 8, settings of the preset sane | 0.91, 1.02, 0.93 | 1.01, 1.22, 1.01 |
-| Encoder, speed 12, settings of the preset best performance | 0.87, 1.00, 0.89 | 0.94, 1.10, 0.95 |
-| Encoder, speed 4, settings of the recorder | 0.88, 1.00, 0.92 | 1.03, 1.19, 1.08 |
+| Decoder | 0.95, 1.05, 0.97 | 1.02, 0.99, 0.96 |
+| Encoder, speed 4, settings of the preset default | 0.81, 0.88, 0.83 | 0.95, 1.07, 0.96 |
+| Encoder, speed 8, settings of the preset sane | 0.82, 1.00, 0.86 | 0.94, 1.18, 0.95 |
+| Encoder, speed 12, settings of the preset best performance | 0.84, 0.97, 0.85 | 0.89, 1.14, 0.91 |
+| Encoder, speed 4, settings of the recorder | 0.83, 0.89, 0.83 | 0.91, 1.05, 0.96 |
 
-Other contents are slower at speed 4 with the settings of the preset default: 1.4 for a film with noise, and 1.1 when the whole screen changes at each frame.
+Other contents are slower at speed 4 with the settings of the preset default: 1.2 for a film with noise, and 1.0 when the whole screen changes at each frame.
 
-With an automatic speed, which can hide a part of the difference, the median and the 95th percentile on the recording are 0.89 and 0.92 for `XmfVpxEncoder` with the preset default, 0.88 and 0.95 with sane, 0.92 and 0.93 with best performance, and 0.86 and 1.02 for `XmfRecorder` with 24 frames per second and quality 5.
+With an automatic speed, which can hide a part of the difference, the median and the 95th percentile on the recording are 0.80 and 0.94 for `XmfVpxEncoder` with the preset default, 0.83 and 0.96 with sane, 0.92 and 0.91 with best performance, and 0.77 and 0.94 for `XmfRecorder` with 24 frames per second and quality 5.
 
 What made the most difference, compared with a direct port:
 
 - Rows are read at computed positions. `chunks` divides by the stride each time.
 - Rows of 8 samples go to vector registers as integers. A copy to an array of rows, read again as vectors, makes the processor wait. For the same reason, the filters of the edges are always inline.
-- The search for the level of the loop filter copies, filters and compares one row of macroblocks at a time, because a frame does not fit in the cache. The luma with the best level is kept, so that it is not filtered again.
-- The motion search reuses what it already computed, and stops the sums of absolute differences that are too large.
+- The search for the level of the loop filter copies, filters and compares one row of macroblocks at a time, for up to three levels at once, in small buffers that stay in the cache. A frame does not fit in it.
+- The motion search reuses what it already computed, and stops the sums of absolute differences that are too large. It compares the macroblock with those of its neighbors only when the result matters.
 - The encoder does not transform the blocks whose differences are so small that all coefficients would be zero. `max_empty_sad` in `quantizer.rs` explains the limits.
 - The decoder keeps the same buffer for the coefficients of all macroblocks, and clears only the blocks that it used.
 

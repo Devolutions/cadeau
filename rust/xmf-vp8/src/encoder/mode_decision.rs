@@ -415,12 +415,10 @@ pub(crate) fn choose_inter_frame_mode(
                 MbMode::NearestMv => mv = nearest_mv,
                 MbMode::NearMv => mv = near_mv,
                 MbMode::NewMv => {
-                    let candidates = mv_candidates.get_or_insert_with(|| {
-                        if features.predicts_mvs {
-                            MvCandidates::new(settings, input, modes, frame)
-                        } else {
-                            MvCandidates::default()
-                        }
+                    let predicted = features.predicts_mvs.then(|| {
+                        mv_candidates
+                            .get_or_insert_with(|| MvCandidates::new(settings, input.position, modes))
+                            .predict(settings, input, frame, ref_frame)
                     });
                     let search = MotionSearch {
                         src: &src.y,
@@ -431,7 +429,7 @@ pub(crate) fn choose_inter_frame_mode(
                         error_per_bit: weights.error_per_bit,
                         costs: settings.mv_costs,
                     };
-                    let (new_mv, distortion) = search_mv(&search, features, candidates, ref_frame, &edges);
+                    let (new_mv, distortion) = search_mv(&search, features, predicted, &edges);
                     mv = new_mv;
                     searched = distortion;
                     rate += settings.mv_costs.approximate(mv, best_mv);
@@ -524,8 +522,7 @@ pub(crate) fn choose_inter_frame_mode(
 fn search_mv(
     search: &MotionSearch<'_>,
     features: &SpeedFeatures,
-    candidates: &MvCandidates,
-    ref_frame: RefFrame,
+    predicted: Option<(Mv, usize)>,
     edges: &MbEdges,
 ) -> (Mv, Option<Distortion>) {
     // The first steps are not useful when the start is good.
@@ -534,11 +531,9 @@ fn search_mv(
         6 | 7 => 2,
         _ => 3,
     };
-    let (start, first_step) = if features.predicts_mvs {
-        let (start, good_steps) = candidates.predict(ref_frame);
-        (edges.clamp(start), good_steps.max(1) + speed_steps)
-    } else {
-        (search.best, 1 + speed_steps)
+    let (start, first_step) = match predicted {
+        Some((start, good_steps)) => (edges.clamp(start), good_steps.max(1) + speed_steps),
+        None => (search.best, 1 + speed_steps),
     };
     let start = FullMv::from_mv(start);
     let found = if features.has_diamond_search {
@@ -559,102 +554,148 @@ fn search_mv(
     (edges.clamp(found.mv), Some(found.distortion))
 }
 
-/// Vectors of the neighbors in the frame and in the last frame, from the most to the least similar macroblock.
-#[derive(Debug, Clone, Default)]
+/// Largest number of [`MvCandidates`].
+const MAX_CANDIDATES: usize = 8;
+
+/// Where the [`MvCandidates`] come from: whether the macroblock is inside, and the offsets of its row and column.
+///
+/// The first three are in the current frame, and the others in the last frame.
+fn candidate_offsets(
+    settings: &FrameSettings<'_>,
+    MbPosition { row, col }: MbPosition,
+) -> [(bool, isize, isize); MAX_CANDIDATES] {
+    let (above, left) = ((row > 0, -1, 0), (col > 0, 0, -1));
+    [
+        above,
+        left,
+        (row > 0 && col > 0, -1, -1),
+        (true, 0, 0),
+        above,
+        left,
+        (col + 1 < settings.mb_cols, 0, 1),
+        (row + 1 < settings.mb_rows, 1, 0),
+    ]
+}
+
+/// Vectors of the neighbors in the frame and in the last frame.
+#[derive(Debug, Clone)]
 struct MvCandidates {
-    /// Similarity, reference frame and vector. Only the first `len` ones are used.
-    sorted: [(u32, RefFrame, Mv); 8],
+    /// Only the first `len` ones are used. Those out of the frame are intra.
+    mvs: [(RefFrame, Mv); MAX_CANDIDATES],
     len: usize,
     median: Mv,
+    /// Differences between the macroblock and those of the candidates, once they are needed.
+    differences: Option<[u32; MAX_CANDIDATES]>,
 }
 
 impl MvCandidates {
-    fn new(settings: &FrameSettings<'_>, input: &MbInput<'_>, modes: &ModeGrid, frame: &FrameBuffer) -> Self {
-        let MbPosition { row, col } = input.position;
-        /// Samples of a macroblock, or `None` if it is out of the frame.
-        fn samples(
-            frame: &FrameBuffer,
-            MbPosition { row, col }: MbPosition,
-            (is_inside, row_offset, col_offset): (bool, isize, isize),
-        ) -> Option<&[u8]> {
-            is_inside.then(|| {
-                let luma = &frame.planes[0];
-                let x = (col as isize + col_offset) as usize * 16;
-                let y = (row as isize + row_offset) as usize * 16;
-                &luma.data[luma.at(x, y)..]
-            })
+    fn new(settings: &FrameSettings<'_>, position: MbPosition, modes: &ModeGrid) -> Self {
+        let neighbors = modes.neighbors(modes.index(position.row, position.col));
+        let mut mvs = [(RefFrame::Intra, Mv::ZERO); MAX_CANDIDATES];
+        for (mv, info) in mvs
+            .iter_mut()
+            .zip([neighbors.above, neighbors.left, neighbors.above_left])
+        {
+            *mv = (info.ref_frame, info.mv);
         }
-
-        let neighbors = modes.neighbors(modes.index(row, col));
-        // A macroblock out of the frame has the lowest similarity.
-        let mut sorted = [(i32::MAX as u32, RefFrame::Intra, Mv::ZERO); 8];
-        let mut predictions = [None; 8];
-        let mut len = 0;
-        let mut push = |prediction, ref_frame, mv| {
-            (sorted[len].1, sorted[len].2) = (ref_frame, mv);
-            predictions[len] = prediction;
-            len += 1;
-        };
-        for (info, offset) in [
-            (neighbors.above, (row > 0, -1, 0)),
-            (neighbors.left, (col > 0, 0, -1)),
-            (neighbors.above_left, (row > 0 && col > 0, -1, -1)),
-        ] {
-            push(samples(frame, input.position, offset), info.ref_frame, info.mv);
-        }
+        let mut len = 3;
         if let Some(last_mvs) = settings.last_mvs {
-            let offsets = [
-                (true, 0, 0),
-                (row > 0, -1, 0),
-                (col > 0, 0, -1),
-                (col + 1 < settings.mb_cols, 0, 1),
-                (row + 1 < settings.mb_rows, 1, 0),
-            ];
-            for ((ref_frame, mv), offset) in last_mvs.around(input.position).into_iter().zip(offsets) {
-                push(samples(settings.last_frame, input.position, offset), ref_frame, mv);
-            }
-        }
-        let (src, stride) = (&input.src.y, frame.planes[0].stride);
-        for (candidates, predictions) in sorted.chunks_exact_mut(4).zip(predictions.chunks_exact(4)) {
-            if let &[Some(a), Some(b), Some(c), Some(d)] = predictions {
-                for (candidate, sad) in candidates.iter_mut().zip(sads(src, [a, b, c, d], stride)) {
-                    candidate.0 = sad;
-                }
-                continue;
-            }
-            for (candidate, prediction) in candidates.iter_mut().zip(predictions) {
-                if let Some(prediction) = prediction {
-                    candidate.0 = sad(src, prediction, stride);
-                }
-            }
+            mvs[len..].copy_from_slice(&last_mvs.around(position));
+            len = MAX_CANDIDATES;
         }
 
-        let candidates = &mut sorted[..len];
         let median = |component: fn(Mv) -> i16| {
-            let mut values = [0; 8];
-            let values = &mut values[..candidates.len()];
-            for (value, &(_, ref_frame, mv)) in values.iter_mut().zip(candidates.iter()) {
+            let mut values = [0; MAX_CANDIDATES];
+            let values = &mut values[..len];
+            for (value, &(ref_frame, mv)) in values.iter_mut().zip(&mvs) {
                 *value = if ref_frame == RefFrame::Intra { 0 } else { component(mv) };
             }
             values.sort_unstable();
-            values[values.len() / 2]
+            values[len / 2]
         };
         let median = Mv {
             row: median(|mv| mv.row),
             col: median(|mv| mv.col),
         };
-        candidates.sort_by_key(|&(similarity, ..)| similarity);
-        Self { sorted, len, median }
+        Self {
+            mvs,
+            len,
+            median,
+            differences: None,
+        }
     }
 
-    /// Predicts a vector. Also returns how many steps of the motion search can be left out.
-    fn predict(&self, ref_frame: RefFrame) -> (Mv, usize) {
-        let candidates = &self.sorted[..self.len];
-        let found = candidates.iter().position(|&(_, candidate, _)| candidate == ref_frame);
-        match found {
-            Some(position) => (candidates[position].2, if position < 3 { 3 } else { 2 }),
-            None => (self.median, 0),
+    /// Predicts a vector: the one of the most similar macroblock that uses the same reference.
+    ///
+    /// Also returns how many steps of the motion search can be left out.
+    fn predict(
+        &mut self,
+        settings: &FrameSettings<'_>,
+        input: &MbInput<'_>,
+        frame: &FrameBuffer,
+        ref_frame: RefFrame,
+    ) -> (Mv, usize) {
+        let mvs = &self.mvs[..self.len];
+        let mut same_reference = mvs.iter().filter(|candidate| candidate.0 == ref_frame);
+        let Some(&(_, first)) = same_reference.next() else {
+            return (self.median, 0);
+        };
+        // Often, the differences do not matter.
+        if same_reference.all(|&(_, mv)| mv == first)
+            && mvs.iter().filter(|candidate| candidate.0 != ref_frame).count() < 3
+        {
+            return (first, 3);
         }
+
+        let len = self.len;
+        let differences = &*self
+            .differences
+            .get_or_insert_with(|| Self::differences(settings, input, frame, len));
+        let key = |i: usize| (differences[i], i);
+        let best = (0..len)
+            .filter(|&i| mvs[i].0 == ref_frame)
+            .min_by_key(|&i| key(i))
+            .unwrap_or_default(); // There is at least the first one.
+        let more_similar = (0..len).filter(|&i| key(i) < key(best)).count();
+        (mvs[best].1, if more_similar < 3 { 3 } else { 2 })
+    }
+
+    fn differences(
+        settings: &FrameSettings<'_>,
+        input: &MbInput<'_>,
+        frame: &FrameBuffer,
+        len: usize,
+    ) -> [u32; MAX_CANDIDATES] {
+        let MbPosition { row, col } = input.position;
+        let mut samples = [None; MAX_CANDIDATES];
+        for (i, (is_inside, row_offset, col_offset)) in candidate_offsets(settings, input.position)
+            .into_iter()
+            .enumerate()
+            .take(len)
+        {
+            let luma = &if i < 3 { frame } else { settings.last_frame }.planes[0];
+            if is_inside {
+                let x = (col as isize + col_offset) as usize * 16;
+                let y = (row as isize + row_offset) as usize * 16;
+                samples[i] = Some(&luma.data[luma.at(x, y)..]);
+            }
+        }
+
+        let (src, stride) = (&input.src.y, frame.planes[0].stride);
+        // A macroblock out of the frame is the least similar.
+        let mut differences = [i32::MAX as u32; MAX_CANDIDATES];
+        for (differences, samples) in differences.chunks_exact_mut(4).zip(samples.chunks_exact(4)) {
+            if let &[Some(a), Some(b), Some(c), Some(d)] = samples {
+                differences.copy_from_slice(&sads(src, [a, b, c, d], stride));
+                continue;
+            }
+            for (difference, samples) in differences.iter_mut().zip(samples) {
+                if let Some(samples) = samples {
+                    *difference = sad(src, samples, stride);
+                }
+            }
+        }
+        differences
     }
 }
 

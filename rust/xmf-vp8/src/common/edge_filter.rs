@@ -1,7 +1,7 @@
 //! Filters for the edges between blocks, on 16 positions along an edge at once.
 
 use bytemuck::cast;
-use wide::{i16x16, i16x8, i8x16, u16x8, u64x2, u8x16};
+use wide::{i16x16, i16x8, i8x16, u16x8, u8x16};
 
 use crate::common::frame::PlaneBuffer;
 use crate::common::rows::{load_row, read_row, write_row};
@@ -80,10 +80,10 @@ impl EdgeFilter {
         let stride = plane.stride;
         let start = position - 4;
         let rows = core::array::from_fn(|i| read_two_rows(&plane.data, start + 2 * i * stride, stride));
-        if are_flat(&rows) {
+        let mut samples = rows_to_samples(rows);
+        if are_flat(&samples) {
             return;
         }
-        let mut samples = rows_to_samples(rows);
         if self.apply(&mut samples, limits) {
             for (i, rows) in samples_to_rows(samples).into_iter().enumerate() {
                 write_two_rows(&mut plane.data, start + 2 * i * stride, stride, rows);
@@ -97,10 +97,10 @@ impl EdgeFilter {
         let stride = planes[0].stride;
         let start = position - 4;
         let rows = core::array::from_fn(|i| read_two_rows(&planes[i / 4].data, start + 2 * (i % 4) * stride, stride));
-        if are_flat(&rows) {
+        let mut samples = rows_to_samples(rows);
+        if are_flat(&samples) {
             return;
         }
-        let mut samples = rows_to_samples(rows);
         if self.apply(&mut samples, limits) {
             for (i, rows) in samples_to_rows(samples).into_iter().enumerate() {
                 write_two_rows(&mut planes[i / 4].data, start + 2 * (i % 4) * stride, stride, rows);
@@ -114,7 +114,7 @@ impl EdgeFilter {
         let stride = plane.stride;
         let start = position - 4 * stride;
         let mut samples: Samples = core::array::from_fn(|i| load_row::<16>(&plane.data, start + i * stride));
-        if are_samples_flat(&samples) {
+        if are_flat(&samples) {
             return;
         }
         if self.apply(&mut samples, limits) {
@@ -134,7 +134,7 @@ impl EdgeFilter {
             let row = |plane: &PlaneBuffer| u64::from_ne_bytes(read_row(&plane.data, start + i * stride));
             cast([row(&planes[0]), row(&planes[1])])
         });
-        if are_samples_flat(&samples) {
+        if are_flat(&samples) {
             return;
         }
         if self.apply(&mut samples, limits) {
@@ -147,29 +147,11 @@ impl EdgeFilter {
     }
 }
 
-/// Whether the two samples on each side of the edge are the same, in each row. If so, no filter changes them.
+/// Whether the two samples on each side of the edge are the same, at each position. If so, no filter changes them.
 ///
 /// This is common on screens, and faster than the filters.
 #[inline]
-fn are_flat(rows: &[u8x16; 8]) -> bool {
-    // Compares the samples 2 to 4 with the next ones.
-    const MASK: u64 = u64::from_ne_bytes([0, 0, 0xff, 0xff, 0xff, 0, 0, 0]);
-    let steps = rows.iter().fold(u64x2::ZERO, |steps, &rows| {
-        let rows: u64x2 = cast(rows);
-        let next = if cfg!(target_endian = "little") {
-            rows >> 8
-        } else {
-            rows << 8
-        };
-        steps | (rows ^ next)
-    });
-    let [first, second]: [u64; 2] = cast(steps);
-    (first | second) & MASK == 0
-}
-
-/// Same as [`are_flat`] once the samples are transposed.
-#[inline]
-fn are_samples_flat(&[_, _, p1, p0, q0, q1, _, _]: &Samples) -> bool {
+fn are_flat(&[_, _, p1, p0, q0, q1, _, _]: &Samples) -> bool {
     let [low, high]: [u64; 2] = cast((p1 ^ p0) | (p0 ^ q0) | (q0 ^ q1));
     low | high == 0
 }

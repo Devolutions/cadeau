@@ -30,7 +30,7 @@ fn idct_1d([i0, i1, i2, i3]: [Lanes; 4]) -> [Lanes; 4] {
 
 /// Transposes the first four lanes.
 #[inline]
-fn transpose([r0, r1, r2, r3]: [Lanes; 4]) -> [Lanes; 4] {
+pub(crate) fn transpose([r0, r1, r2, r3]: [Lanes; 4]) -> [Lanes; 4] {
     let ([even, _], [odd, _]) = (interleave(r0, r2), interleave(r1, r3));
     let [first, last] = interleave(even, odd);
     [first, upper_half(first), last, upper_half(last)]
@@ -38,7 +38,7 @@ fn transpose([r0, r1, r2, r3]: [Lanes; 4]) -> [Lanes; 4] {
 
 /// Alternates the lanes of `a` and `b`: those of their first halves, then those of their last halves.
 #[inline]
-fn interleave(a: Lanes, b: Lanes) -> [Lanes; 2] {
+pub(crate) fn interleave(a: Lanes, b: Lanes) -> [Lanes; 2] {
     #[cfg(target_feature = "sse2")]
     let lanes = [
         cast(safe_arch::unpack_low_i16_m128i(cast(a), cast(b))),

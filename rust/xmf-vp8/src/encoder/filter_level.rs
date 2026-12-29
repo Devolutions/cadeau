@@ -10,15 +10,29 @@ pub(crate) struct FilterSearch<'a> {
     pub(crate) source: &'a FrameBuffer,
     /// The frame to filter.
     pub(crate) frame: &'a FrameBuffer,
-    /// Filtered copies of the luma of the frame: with the best level, then with another one.
-    ///
-    /// After [`full`](Self::full), the first copy is complete, except for its borders.
-    pub(crate) filtered: &'a mut [PlaneBuffer; 2],
+    /// A buffer for each level that is compared at once, as wide as the frame.
+    pub(crate) filtered: &'a mut [FilteredRow; MAX_LEVELS],
     pub(crate) modes: &'a ModeGrid,
     pub(crate) kind: FilterKind,
     pub(crate) deltas: &'a LevelDeltas,
     pub(crate) is_key_frame: bool,
     pub(crate) q_index: i32,
+}
+
+/// Largest number of levels to compare at once.
+pub(crate) const MAX_LEVELS: usize = 3;
+
+/// Filtered luma of a row of macroblocks, which is the second one of the buffer.
+///
+/// The last rows of samples of the first one are those above.
+#[derive(Debug)]
+pub(crate) struct FilteredRow(PlaneBuffer);
+
+impl FilteredRow {
+    /// Returns `None` if there is not enough memory.
+    pub(crate) fn new(mb_cols: usize) -> Option<Self> {
+        PlaneBuffer::new_luma(mb_cols, 2).map(Self)
+    }
 }
 
 /// The rows of macroblocks that are filtered to compare the levels.
@@ -43,47 +57,50 @@ impl FilterSearch<'_> {
         LoopFilter::new(self.kind, [level as u8; 4], 0, Some(self.deltas), self.is_key_frame)
     }
 
-    /// Difference between the source and the filtered frame, which goes to the second copy.
-    fn error(&mut self, level: i32, area: Area) -> i32 {
-        let filter = self.filter(level);
+    /// Differences between the source and the frame filtered with each level. There are at most [`MAX_LEVELS`].
+    ///
+    /// This does all steps for a row of macroblocks, then for the next one, because a frame does not fit in the cache.
+    fn errors(&mut self, levels: &[i32], area: Area) -> [i32; MAX_LEVELS] {
+        /// Number of rows that the filter of an edge reads on each side.
+        const OVERLAP: usize = 4;
+
+        let filters = [0, 1, 2].map(|i| levels.get(i).map(|&level| self.filter(level)));
         let (source, luma) = (&self.source.planes[0], &self.frame.planes[0]);
-        let filtered = &mut self.filtered[1];
-        // The position is the one of the first sample of the rows.
-        let copy_rows = |filtered: &mut PlaneBuffer, position: usize, count: usize| {
-            let start = position - luma.border;
-            let range = start..start + count * luma.stride;
-            filtered.data[range.clone()].copy_from_slice(&luma.data[range]);
-        };
-
-        let mut error = 0u32;
-        let first_row = area.first_mb_row * 16;
+        let mut errors = [0u32; MAX_LEVELS];
         let end_mb_row = area.first_mb_row + area.mb_rows;
-        if area.is_partial {
-            // The filter reads some rows above. They are in the border if the frame has a single row of macroblocks.
-            copy_rows(filtered, luma.at(0, first_row) - 4 * luma.stride, 4);
-        }
-        let mut row = first_row;
-        // All steps for a row of macroblocks, then for the next one, because a whole frame does not fit in the cache.
         for mb_row in area.first_mb_row..end_mb_row {
-            copy_rows(filtered, luma.at(0, mb_row * 16), 16);
+            let (is_first, is_last) = (mb_row == area.first_mb_row, mb_row + 1 == end_mb_row);
             let has_top_edge = area.is_partial || mb_row > 0;
-            filter.filter_luma_row(filtered, mb_row, has_top_edge, self.modes.row(mb_row));
-
             // The next row of macroblocks still changes the last rows of samples.
-            let end_row = (mb_row + 1) * 16 - if mb_row + 1 < end_mb_row { 4 } else { 0 };
-            while row < end_row {
-                let samples = |plane: &'_ PlaneBuffer| {
-                    let start = plane.at(0, row);
-                    start..start + plane.width
+            let start = if is_first { 16 } else { 16 - OVERLAP };
+            let end = if is_last { 32 } else { 32 - OVERLAP };
+
+            for ((filter, FilteredRow(filtered)), error) in filters.iter().zip(&mut *self.filtered).zip(&mut errors) {
+                let Some(filter) = filter else {
+                    continue;
                 };
-                error = error.wrapping_add(row_sse(
-                    &source.data[samples(source)],
-                    &filtered.data[samples(filtered)],
-                ));
-                row += 1;
+                // The filter reads some rows above. They are not filtered at the start of a part of the frame.
+                let copied = if is_first && has_top_edge { 16 - OVERLAP } else { 16 };
+                let luma_start = luma.at(0, mb_row * 16) - (16 - copied) * luma.stride;
+                let rows = filtered.at(0, copied)..filtered.at(0, 32);
+                let len = rows.len();
+                filtered.data[rows].copy_from_slice(&luma.data[luma_start..luma_start + len]);
+                filter.filter_luma_row(filtered, 1, has_top_edge, self.modes.row(mb_row));
+
+                for y in start..end {
+                    let source_start = source.at(0, mb_row * 16) + y * source.stride - 16 * source.stride;
+                    let filtered_start = filtered.at(0, y);
+                    *error = error.wrapping_add(row_sse(
+                        &source.data[source_start..source_start + source.width],
+                        &filtered.data[filtered_start..filtered_start + source.width],
+                    ));
+                }
+                let last_rows = filtered.at(0, 32 - OVERLAP)..filtered.at(0, 32);
+                let above = filtered.at(0, 16 - OVERLAP);
+                filtered.data.copy_within(last_rows, above);
             }
         }
-        error as i32
+        errors.map(|error| error as i32)
     }
 
     /// Tries levels around the one of the last frame, on a part of the frame.
@@ -98,11 +115,11 @@ impl FilterSearch<'_> {
         let min_level = self.min_level();
         let start = i32::from(last_level).max(min_level);
         let mut best = start;
-        let mut best_error = self.error(start, area);
+        let mut best_error = self.errors(&[start], area)[0];
 
         let mut level = start - step(start);
         while level >= min_level {
-            let error = self.error(level, area);
+            let error = self.errors(&[level], area)[0];
             if error >= best_error {
                 break;
             }
@@ -115,7 +132,7 @@ impl FilterSearch<'_> {
             // A higher level must be clearly better.
             best_error -= best_error >> 10;
             while level < MAX_LEVEL {
-                let error = self.error(level, area);
+                let error = self.errors(&[level], area)[0];
                 if error >= best_error {
                     break;
                 }
@@ -135,34 +152,39 @@ impl FilterSearch<'_> {
             is_partial: false,
         };
         let min_level = self.min_level();
-        let mut has_tried = [false; MAX_LEVEL as usize + 1];
+        let mut errors = [None; MAX_LEVEL as usize + 1];
         let mut middle = i32::from(last_level).max(min_level);
-        let mut best = middle;
-        let mut best_error = self.error(middle, area);
-        self.filtered.swap(0, 1);
-        has_tried[middle as usize] = true;
         let mut step = if middle < 16 { 4 } else { middle / 4 };
         let mut direction = 0;
         while step > 0 {
-            for (side, level) in [
-                (-1, (middle - step).max(min_level)),
-                (1, (middle + step).min(MAX_LEVEL)),
-            ] {
-                if direction == -side || level == middle {
-                    continue;
-                }
-                // No level that was tried before is better than the best one.
-                if has_tried[level as usize] {
-                    continue;
-                }
-                has_tried[level as usize] = true;
-                let error = self.error(level, area);
-                if error < best_error {
-                    best_error = error;
-                    best = level;
-                    self.filtered.swap(0, 1);
+            let lower = (middle - step).max(min_level);
+            let higher = (middle + step).min(MAX_LEVEL);
+            // The levels on the side that the search comes from are not better.
+            let levels = [
+                Some(middle),
+                (direction <= 0).then_some(lower),
+                (direction >= 0).then_some(higher),
+            ];
+
+            let mut new_levels = [0; MAX_LEVELS];
+            let mut new_count = 0;
+            for level in levels.into_iter().flatten() {
+                if errors[level as usize].is_none() && !new_levels[..new_count].contains(&level) {
+                    new_levels[new_count] = level;
+                    new_count += 1;
                 }
             }
+            let new_levels = &new_levels[..new_count];
+            for (&level, error) in new_levels.iter().zip(self.errors(new_levels, area)) {
+                errors[level as usize] = Some(error);
+            }
+
+            // The first one of the best levels.
+            let best = levels
+                .into_iter()
+                .flatten()
+                .min_by_key(|&level| errors[level as usize])
+                .unwrap_or(middle);
             if best == middle {
                 step /= 2;
                 direction = 0;
@@ -171,6 +193,6 @@ impl FilterSearch<'_> {
                 middle = best;
             }
         }
-        best as u8
+        middle as u8
     }
 }
