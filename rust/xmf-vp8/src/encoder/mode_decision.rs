@@ -415,13 +415,13 @@ pub(crate) fn choose_inter_frame_mode(
                 MbMode::NearestMv => mv = nearest_mv,
                 MbMode::NearMv => mv = near_mv,
                 MbMode::NewMv => {
-                    let candidates = match (&mut mv_candidates, features.predicts_mvs) {
-                        (candidates @ None, true) => {
-                            candidates.insert(MvCandidates::new(settings, input, modes, frame))
+                    let candidates = mv_candidates.get_or_insert_with(|| {
+                        if features.predicts_mvs {
+                            MvCandidates::new(settings, input, modes, frame)
+                        } else {
+                            MvCandidates::default()
                         }
-                        (Some(candidates), _) => candidates,
-                        (None, false) => &MvCandidates::default(),
-                    };
+                    });
                     let search = MotionSearch {
                         src: &src.y,
                         reference,
