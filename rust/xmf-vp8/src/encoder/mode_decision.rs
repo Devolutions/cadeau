@@ -541,22 +541,20 @@ fn search_mv(
         (search.best, 1 + speed_steps)
     };
     let start = FullMv::from_mv(start);
-    let mv = if features.has_diamond_search {
+    let found = if features.has_diamond_search {
         search.diamonds(start, first_step)
     } else {
-        search.hexagon(start)
-    };
-    let found = match features.sub_pixel {
-        SubPixelSearch::Iterative => search.sub_pixel_iterative(mv),
-        SubPixelSearch::Quarter => search.sub_pixel(mv, true),
-        SubPixelSearch::Half => search.sub_pixel(mv, false),
-        SubPixelSearch::None => {
-            let mv = Mv {
-                row: (mv.row * 8) as i16,
-                col: (mv.col * 8) as i16,
-            };
+        let mv = search.hexagon(start).to_mv();
+        if features.sub_pixel == SubPixelSearch::None {
             return (edges.clamp(mv), None);
         }
+        search.matched(mv)
+    };
+    let found = match features.sub_pixel {
+        SubPixelSearch::Iterative => search.sub_pixel_iterative(found),
+        SubPixelSearch::Quarter => search.sub_pixel(found, true),
+        SubPixelSearch::Half => search.sub_pixel(found, false),
+        SubPixelSearch::None => return (edges.clamp(found.mv), None),
     };
     (edges.clamp(found.mv), Some(found.distortion))
 }
@@ -564,8 +562,9 @@ fn search_mv(
 /// Vectors of the neighbors in the frame and in the last frame, from the most to the least similar macroblock.
 #[derive(Debug, Clone, Default)]
 struct MvCandidates {
-    /// With whether they are in the current frame.
-    sorted: Vec<(RefFrame, Mv, bool)>,
+    /// Similarity, reference frame and vector. Only the first `len` ones are used.
+    sorted: [(u32, RefFrame, Mv); 8],
+    len: usize,
     median: Mv,
 }
 
@@ -584,14 +583,19 @@ impl MvCandidates {
         };
 
         let neighbors = modes.neighbors(modes.index(row, col));
-        let mut candidates = Vec::with_capacity(8);
+        let mut sorted = [(0, RefFrame::Intra, Mv::ZERO); 8];
+        let mut len = 0;
+        let mut push = |candidate| {
+            sorted[len] = candidate;
+            len += 1;
+        };
         for (info, is_inside, row_offset, col_offset) in [
             (neighbors.above, row > 0, -1, 0),
             (neighbors.left, col > 0, 0, -1),
             (neighbors.above_left, row > 0 && col > 0, -1, -1),
         ] {
             let similarity = similarity(frame, is_inside, row_offset, col_offset);
-            candidates.push((similarity, info.ref_frame, info.mv, true));
+            push((similarity, info.ref_frame, info.mv));
         }
         if let Some(last_mvs) = settings.last_mvs {
             let offsets = [
@@ -605,15 +609,17 @@ impl MvCandidates {
                 last_mvs.around(input.position).into_iter().zip(offsets)
             {
                 let similarity = similarity(settings.last_frame, is_inside, row_offset, col_offset);
-                candidates.push((similarity, ref_frame, mv, false));
+                push((similarity, ref_frame, mv));
             }
         }
 
+        let candidates = &mut sorted[..len];
         let median = |component: fn(Mv) -> i16| {
-            let mut values: Vec<i16> = candidates
-                .iter()
-                .map(|&(_, ref_frame, mv, _)| if ref_frame == RefFrame::Intra { 0 } else { component(mv) })
-                .collect();
+            let mut values = [0; 8];
+            let values = &mut values[..candidates.len()];
+            for (value, &(_, ref_frame, mv)) in values.iter_mut().zip(candidates.iter()) {
+                *value = if ref_frame == RefFrame::Intra { 0 } else { component(mv) };
+            }
             values.sort_unstable();
             values[values.len() / 2]
         };
@@ -622,20 +628,15 @@ impl MvCandidates {
             col: median(|mv| mv.col),
         };
         candidates.sort_by_key(|&(similarity, ..)| similarity);
-        Self {
-            sorted: candidates
-                .into_iter()
-                .map(|(_, ref_frame, mv, is_current)| (ref_frame, mv, is_current))
-                .collect(),
-            median,
-        }
+        Self { sorted, len, median }
     }
 
     /// Predicts a vector. Also returns how many steps of the motion search can be left out.
     fn predict(&self, ref_frame: RefFrame) -> (Mv, usize) {
-        let found = self.sorted.iter().position(|&(candidate, ..)| candidate == ref_frame);
+        let candidates = &self.sorted[..self.len];
+        let found = candidates.iter().position(|&(_, candidate, _)| candidate == ref_frame);
         match found {
-            Some(position) => (self.sorted[position].1, if position < 3 { 3 } else { 2 }),
+            Some(position) => (candidates[position].2, if position < 3 { 3 } else { 2 }),
             None => (self.median, 0),
         }
     }

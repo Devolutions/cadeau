@@ -289,8 +289,8 @@ fn motion_searches() {
         let hexagon = search.hexagon(start);
         for found in [
             search.sub_pixel_iterative(search.diamonds(start, first_step)),
-            search.sub_pixel(hexagon, true),
-            search.sub_pixel(hexagon, false),
+            search.sub_pixel(search.matched(hexagon.to_mv()), true),
+            search.sub_pixel(search.matched(hexagon.to_mv()), false),
         ] {
             hash.add_signed(found.mv.row);
             hash.add_signed(found.mv.col);

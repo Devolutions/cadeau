@@ -78,12 +78,8 @@ impl LoopFilter {
 
     /// Filters a row of macroblocks. The rows above must be filtered before.
     pub(crate) fn filter_row(&self, frame: &mut FrameBuffer, mb_row: usize, infos: &[ModeInfo]) {
-        let [luma, chroma @ ..] = &mut frame.planes;
-        self.filter_luma_row(luma, mb_row, mb_row > 0, infos);
-        if self.kind == FilterKind::Normal {
-            // Together, a row of both planes has as many samples as a row of luma.
-            self.filter_chroma_row(chroma, mb_row, infos);
-        }
+        self.filter_luma_row(&mut frame.planes[0], mb_row, mb_row > 0, infos);
+        self.filter_chroma_row(frame, mb_row, infos);
     }
 
     /// Filters the luma of a row of macroblocks.
@@ -125,8 +121,13 @@ impl LoopFilter {
         }
     }
 
-    /// Filters the chroma of a row of macroblocks, with the normal filter.
-    fn filter_chroma_row(&self, planes: &mut [PlaneBuffer; 2], mb_row: usize, infos: &[ModeInfo]) {
+    /// Filters the chroma of a row of macroblocks. The simple filter does nothing.
+    pub(crate) fn filter_chroma_row(&self, frame: &mut FrameBuffer, mb_row: usize, infos: &[ModeInfo]) {
+        if self.kind == FilterKind::Simple {
+            return;
+        }
+        // Together, a row of both planes has as many samples as a row of luma.
+        let [_, planes @ ..] = &mut frame.planes;
         let (mb_edge, block_edge) = (EdgeFilter::Macroblock, EdgeFilter::Block);
         let stride = planes[0].stride;
         for (mb_col, info) in infos.iter().enumerate() {

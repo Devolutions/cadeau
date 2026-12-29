@@ -4,6 +4,7 @@ use bytemuck::cast;
 use wide::{i16x8, i32x4, u8x16};
 
 use crate::common::modes::Mv;
+use crate::common::rows::load_row;
 
 /// Sum of the squared differences, and variance of the differences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,16 +16,52 @@ pub(crate) struct Distortion {
 /// Sum of the absolute differences between a macroblock and a prediction.
 #[inline]
 pub(crate) fn sad(src: &[u8; 256], prediction: &[u8], stride: usize) -> u32 {
-    let mut sum = 0;
-    for (src, prediction) in src.chunks_exact(16).zip(prediction.chunks(stride)) {
-        // With 32 bits, the compiler finds the instruction for sums of absolute differences.
-        sum += src
-            .iter()
-            .zip(&prediction[..16])
-            .map(|(&a, &b)| (i32::from(a) - i32::from(b)).unsigned_abs())
-            .sum::<u32>();
+    sad_below(src, prediction, stride, u32::MAX)
+}
+
+/// Same as [`sad`], but any value from `limit` can be returned if the sum is not below it. This is faster.
+#[inline]
+pub(crate) fn sad_below(src: &[u8; 256], prediction: &[u8], stride: usize, limit: u32) -> u32 {
+    let mut sums = i32x4::ZERO;
+    for y in 0..16 {
+        sums += row_sad(load_row::<16>(src, y * 16), load_row::<16>(prediction, y * stride));
+        if y == 7 && sums.reduce_add() as u32 >= limit {
+            break;
+        }
     }
-    sum
+    sums.reduce_add() as u32
+}
+
+/// Same as [`sad`] for several predictions, which is faster than one by one.
+#[inline]
+pub(crate) fn sads<const N: usize>(src: &[u8; 256], predictions: [&[u8]; N], stride: usize) -> [u32; N] {
+    let mut sums = [i32x4::ZERO; N];
+    for y in 0..16 {
+        let src = load_row::<16>(src, y * 16);
+        for (sums, prediction) in sums.iter_mut().zip(predictions) {
+            *sums += row_sad(src, load_row::<16>(prediction, y * stride));
+        }
+    }
+    sums.map(|sums| sums.reduce_add() as u32)
+}
+
+/// Absolute differences, whose sum is the sum of the lanes.
+#[inline]
+fn row_sad(a: u8x16, b: u8x16) -> i32x4 {
+    // The compiler does not find this instruction in most loops.
+    #[cfg(target_feature = "sse2")]
+    let sad = cast(safe_arch::sum_of_u8_abs_diff_m128i(cast(a), cast(b)));
+    #[cfg(not(target_feature = "sse2"))]
+    let sad = portable_row_sad(a, b);
+    sad
+}
+
+#[cfg(any(test, not(target_feature = "sse2")))]
+#[inline]
+fn portable_row_sad(a: u8x16, b: u8x16) -> i32x4 {
+    let differences = a.as_array_ref().iter().zip(b.as_array_ref());
+    let sum: u32 = differences.map(|(&a, &b)| u32::from(a.abs_diff(b))).sum();
+    i32x4::new([sum as i32, 0, 0, 0])
 }
 
 /// Adds up the differences of the rows of a block.
@@ -42,18 +79,14 @@ impl Accumulator {
         }
     }
 
-    /// Adds eight samples. The sum has enough bits for a macroblock.
+    /// Adds the first `SIZE` samples of two rows. The sum has enough bits for a macroblock.
     #[inline]
-    fn add(&mut self, a: i16x8, b: i16x8) {
-        let difference = a - b;
-        self.sse += difference.dot(difference);
-        self.sum += difference;
-    }
-
-    #[inline]
-    fn add_row(&mut self, a: u8x16, b: u8x16) {
-        self.add(i16x8::from_u8x16_low(a), i16x8::from_u8x16_low(b));
-        self.add(i16x8::from_u8x16_high(a), i16x8::from_u8x16_high(b));
+    fn add_row<const SIZE: usize>(&mut self, a: Row, b: Row) {
+        for (a, b) in a.into_iter().zip(b).take(half_count(SIZE)) {
+            let difference = a - b;
+            self.sse += difference.dot(difference);
+            self.sum += difference;
+        }
     }
 
     /// Differences of a macroblock.
@@ -69,30 +102,55 @@ impl Accumulator {
     }
 }
 
-/// Reads the first `N` samples in a vector.
+/// A row of samples. The second half is only used for more than 8 samples.
+type Row = [i16x8; 2];
+
+/// Number of halves of a [`Row`] that `size` samples use.
 #[inline]
-fn load<const N: usize>(samples: &[u8]) -> u8x16 {
-    let mut array = [0; 16];
-    array[..N].copy_from_slice(&samples[..N]);
-    u8x16::new(array)
+const fn half_count(size: usize) -> usize {
+    if size > 8 {
+        2
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn widen(samples: u8x16) -> Row {
+    [i16x8::from_u8x16_low(samples), i16x8::from_u8x16_high(samples)]
 }
 
 /// Differences between a macroblock and a prediction.
 #[inline]
 pub(crate) fn distortion(src: &[u8; 256], prediction: &[u8], stride: usize) -> Distortion {
     let mut differences = Accumulator::new();
-    for (src, prediction) in src.chunks_exact(16).zip(prediction.chunks(stride)) {
-        differences.add_row(load::<16>(src), load::<16>(prediction));
+    for y in 0..16 {
+        differences.add_row::<16>(
+            widen(load_row::<16>(src, y * 16)),
+            widen(load_row::<16>(prediction, y * stride)),
+        );
     }
     differences.distortion()
+}
+
+/// Sum of the squared differences between two rows, whose length is a multiple of 16 and at most 16384.
+pub(crate) fn row_sse(a: &[u8], b: &[u8]) -> u32 {
+    let mut differences = Accumulator::new();
+    for (a, b) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
+        differences.add_row::<16>(widen(load_row::<16>(a, 0)), widen(load_row::<16>(b, 0)));
+    }
+    differences.sse.reduce_add() as u32
 }
 
 /// Sum of the squared differences between two square blocks of at most 16x16 samples.
 #[inline]
 pub(crate) fn sse<const SIZE: usize>(src: &[u8], src_stride: usize, other: &[u8], stride: usize) -> u32 {
     let mut differences = Accumulator::new();
-    for (src, other) in src.chunks(src_stride).zip(other.chunks(stride)).take(SIZE) {
-        differences.add_row(load::<SIZE>(src), load::<SIZE>(other));
+    for y in 0..SIZE {
+        differences.add_row::<SIZE>(
+            widen(load_row::<SIZE>(src, y * src_stride)),
+            widen(load_row::<SIZE>(other, y * stride)),
+        );
     }
     differences.sse.reduce_add() as u32
 }
@@ -101,7 +159,7 @@ pub(crate) fn sse<const SIZE: usize>(src: &[u8], src_stride: usize, other: &[u8]
 #[inline]
 pub(crate) fn block_sse(src: &[[u8; 4]; 4], other: &[[u8; 4]; 4]) -> u32 {
     let mut differences = Accumulator::new();
-    differences.add_row(cast(*src), cast(*other));
+    differences.add_row::<16>(widen(cast(*src)), widen(cast(*other)));
     differences.sse.reduce_add() as u32
 }
 
@@ -128,24 +186,24 @@ impl<'a> Reference<'a> {
         let reference = self.at(row >> 3, col >> 3);
         let (horizontal, vertical) = (Bilinear::new(col), Bilinear::new(row));
         let read_row = |y: usize| {
-            let row = &reference[y * self.stride..][..=SIZE];
-            let samples = load::<SIZE>(row);
+            let position = y * self.stride;
+            let samples = widen(load_row::<SIZE>(reference, position));
             if horizontal.is_identity {
                 samples
             } else {
-                horizontal.apply::<SIZE>(samples, load::<SIZE>(&row[1..]))
+                horizontal.apply::<SIZE>(samples, widen(load_row::<SIZE>(reference, position + 1)))
             }
         };
         let mut differences = Accumulator::new();
         let mut above = read_row(0);
-        for (y, src) in src.chunks_exact(SIZE).enumerate() {
+        for y in 0..SIZE {
             let below = read_row(y + 1);
             let prediction = if vertical.is_identity {
                 above
             } else {
                 vertical.apply::<SIZE>(above, below)
             };
-            differences.add_row(load::<SIZE>(src), prediction);
+            differences.add_row::<SIZE>(widen(load_row::<SIZE>(src, y * SIZE)), prediction);
             above = below;
         }
         differences
@@ -177,31 +235,64 @@ impl<'a> Reference<'a> {
 
 /// Average of two samples, weighted by the fraction of a vector.
 struct Bilinear {
-    first: i16x8,
-    second: i16x8,
+    /// Weight of the second sample, in 1/128.
+    weight: i16x8,
     is_identity: bool,
 }
 
 impl Bilinear {
     #[inline]
     fn new(position: i32) -> Self {
-        let second = (position & 7) as i16 * 16;
+        let weight = (position & 7) as i16 * 16;
         Self {
-            first: i16x8::splat(128 - second),
-            second: i16x8::splat(second),
-            is_identity: second == 0,
+            weight: i16x8::splat(weight),
+            is_identity: weight == 0,
         }
     }
 
     #[inline]
-    fn apply<const SIZE: usize>(&self, a: u8x16, b: u8x16) -> u8x16 {
-        let average = |a: i16x8, b: i16x8| (a * self.first + b * self.second + i16x8::splat(64)) >> 7;
-        let low = average(i16x8::from_u8x16_low(a), i16x8::from_u8x16_low(b));
-        let high = if SIZE > 8 {
-            average(i16x8::from_u8x16_high(a), i16x8::from_u8x16_high(b))
-        } else {
-            i16x8::ZERO
+    fn apply<const SIZE: usize>(&self, mut a: Row, b: Row) -> Row {
+        for (a, b) in a.iter_mut().zip(b).take(half_count(SIZE)) {
+            *a += ((b - *a) * self.weight + i16x8::splat(64)) >> 7;
+        }
+        a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_differences_are_added() {
+        const STRIDE: usize = 19;
+        let mut state = 1u32;
+        let mut random = |mask: u8| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as u8 & mask
         };
-        u8x16::narrow_i16x8(low, high)
+        for case in 0..200 {
+            let mask = [0xff, 0x80, 0x03, 0][case % 4];
+            let plane: [u8; STRIDE * 19] = core::array::from_fn(|_| random(mask));
+            let src: [u8; 256] = core::array::from_fn(|_| random(0xff));
+            let predictions = [0, 3, STRIDE, 3 * STRIDE + 2].map(|start| &plane[start..]);
+            let expected = predictions.map(|prediction| {
+                let differences = |i: usize| u32::from(src[i].abs_diff(prediction[i / 16 * STRIDE + i % 16]));
+                (0..256).map(differences).sum::<u32>()
+            });
+            assert_eq!(sads(&src, predictions, STRIDE), expected);
+            for (prediction, expected) in predictions.into_iter().zip(expected) {
+                assert_eq!(sad(&src, prediction, STRIDE), expected);
+                for limit in [0, 1, expected / 2, expected, expected + 1] {
+                    let sad = sad_below(&src, prediction, STRIDE, limit);
+                    assert!(
+                        sad == expected || (limit..expected).contains(&sad),
+                        "{sad} {expected} {limit}"
+                    );
+                }
+            }
+            let [a, b] = [&src[..], &plane].map(|samples| load_row::<16>(samples, case));
+            assert_eq!(row_sad(a, b).reduce_add(), portable_row_sad(a, b).reduce_add());
+        }
     }
 }

@@ -8,4 +8,6 @@ mod conformance;
 mod reference;
 mod sequence;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use safe_arch as _;
 use {bytemuck as _, wide as _}; // Used by the library.

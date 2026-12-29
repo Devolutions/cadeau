@@ -1,9 +1,10 @@
 //! Filters for the edges between blocks, on 16 positions along an edge at once.
 
 use bytemuck::cast;
-use wide::{i16x16, i16x8, i8x16, u16x8, u8x16};
+use wide::{i16x16, i16x8, i8x16, u16x8, u64x2, u8x16};
 
 use crate::common::frame::PlaneBuffer;
+use crate::common::rows::{load_row, read_row, write_row};
 
 /// The four samples on each side of an edge, from the farthest one before it to the farthest one after it.
 ///
@@ -74,15 +75,16 @@ impl EdgeFilter {
     #[inline]
     pub(crate) fn filter_vertical(self, plane: &mut PlaneBuffer, position: usize, limits: &Limits) {
         let stride = plane.stride;
-        let data = &mut plane.data[position - 4..];
-        let mut rows = [0; 16];
-        read_rows(data, stride, &mut rows);
+        let start = position - 4;
+        let rows = core::array::from_fn(|i| read_two_rows(&plane.data, start + 2 * i * stride, stride));
         if are_flat(&rows) {
             return;
         }
         let mut samples = rows_to_samples(rows);
         if self.apply(&mut samples, limits) {
-            write_rows(&samples_to_rows(samples), data, stride);
+            for (i, rows) in samples_to_rows(samples).into_iter().enumerate() {
+                write_two_rows(&mut plane.data, start + 2 * i * stride, stride, rows);
+            }
         }
     }
 
@@ -90,18 +92,15 @@ impl EdgeFilter {
     #[inline]
     pub(crate) fn filter_vertical_chroma(self, planes: &mut [PlaneBuffer; 2], position: usize, limits: &Limits) {
         let stride = planes[0].stride;
-        let mut rows = [0; 16];
-        for (plane, rows) in planes.iter().zip(rows.chunks_exact_mut(8)) {
-            read_rows(&plane.data[position - 4..], stride, rows);
-        }
+        let start = position - 4;
+        let rows = core::array::from_fn(|i| read_two_rows(&planes[i / 4].data, start + 2 * (i % 4) * stride, stride));
         if are_flat(&rows) {
             return;
         }
         let mut samples = rows_to_samples(rows);
         if self.apply(&mut samples, limits) {
-            let rows = samples_to_rows(samples);
-            for (plane, rows) in planes.iter_mut().zip(rows.chunks_exact(8)) {
-                write_rows(rows, &mut plane.data[position - 4..], stride);
+            for (i, rows) in samples_to_rows(samples).into_iter().enumerate() {
+                write_two_rows(&mut planes[i / 4].data, start + 2 * (i % 4) * stride, stride, rows);
             }
         }
     }
@@ -110,18 +109,15 @@ impl EdgeFilter {
     #[inline]
     pub(crate) fn filter_horizontal(self, plane: &mut PlaneBuffer, position: usize, limits: &Limits) {
         let stride = plane.stride;
-        let data = &mut plane.data[position - 4 * stride..];
-        let mut samples = Samples::default();
-        for (samples, row) in samples.iter_mut().zip(data.chunks(stride)) {
-            *samples = u8x16::new(first(row));
-        }
+        let start = position - 4 * stride;
+        let mut samples: Samples = core::array::from_fn(|i| load_row::<16>(&plane.data, start + i * stride));
         if are_samples_flat(&samples) {
             return;
         }
         if self.apply(&mut samples, limits) {
             // The farthest samples never change.
-            for (samples, row) in samples.iter().zip(data.chunks_mut(stride)).take(7).skip(1) {
-                row[..16].copy_from_slice(samples.as_array_ref());
+            for (i, samples) in samples.iter().enumerate().take(7).skip(1) {
+                write_row(&mut plane.data, start + i * stride, samples.as_array_ref());
             }
         }
     }
@@ -131,46 +127,42 @@ impl EdgeFilter {
     pub(crate) fn filter_horizontal_chroma(self, planes: &mut [PlaneBuffer; 2], position: usize, limits: &Limits) {
         let stride = planes[0].stride;
         let start = position - 4 * stride;
-        let mut rows = [[0; 8]; 2];
-        for (plane, rows) in planes.iter().zip(&mut rows) {
-            read_rows(&plane.data[start..], stride, rows);
-        }
-        let mut samples: Samples = core::array::from_fn(|i| cast([rows[0][i], rows[1][i]]));
+        let mut samples: Samples = core::array::from_fn(|i| {
+            let row = |plane: &PlaneBuffer| u64::from_ne_bytes(read_row(&plane.data, start + i * stride));
+            cast([row(&planes[0]), row(&planes[1])])
+        });
         if are_samples_flat(&samples) {
             return;
         }
         if self.apply(&mut samples, limits) {
-            let halves: [[u64; 2]; 8] = cast(samples);
-            for (p, plane) in planes.iter_mut().enumerate() {
-                write_rows(&halves.map(|halves| halves[p]), &mut plane.data[start..], stride);
+            for (i, samples) in samples.into_iter().enumerate().take(7).skip(1) {
+                let halves: [[u8; 8]; 2] = cast(samples);
+                for (plane, half) in planes.iter_mut().zip(&halves) {
+                    write_row(&mut plane.data, start + i * stride, half);
+                }
             }
         }
     }
-}
-
-/// The first `N` bytes of a slice.
-#[inline]
-fn first<const N: usize>(data: &[u8]) -> [u8; N] {
-    let mut bytes = [0; N];
-    bytes.copy_from_slice(&data[..N]);
-    bytes
 }
 
 /// Whether the two samples on each side of the edge are the same, in each row. If so, no filter changes them.
 ///
 /// This is common on screens, and faster than the filters.
 #[inline]
-fn are_flat(rows: &[u64; 16]) -> bool {
+fn are_flat(rows: &[u8x16; 8]) -> bool {
     // Compares the samples 2 to 4 with the next ones.
     const MASK: u64 = u64::from_ne_bytes([0, 0, 0xff, 0xff, 0xff, 0, 0, 0]);
-    let next = |row: u64| {
-        if cfg!(target_endian = "little") {
-            row >> 8
+    let steps = rows.iter().fold(u64x2::ZERO, |steps, &rows| {
+        let rows: u64x2 = cast(rows);
+        let next = if cfg!(target_endian = "little") {
+            rows >> 8
         } else {
-            row << 8
-        }
-    };
-    rows.iter().fold(0, |steps, &row| steps | (row ^ next(row))) & MASK == 0
+            rows << 8
+        };
+        steps | (rows ^ next)
+    });
+    let [first, second]: [u64; 2] = cast(steps);
+    (first | second) & MASK == 0
 }
 
 /// Same as [`are_flat`] once the samples are transposed.
@@ -180,32 +172,31 @@ fn are_samples_flat(&[_, _, p1, p0, q0, q1, _, _]: &Samples) -> bool {
     low | high == 0
 }
 
-/// Reads the first 8 samples of rows.
+/// Reads 8 samples of two rows.
 #[inline]
-fn read_rows(data: &[u8], stride: usize, rows: &mut [u64]) {
-    for (row, data) in rows.iter_mut().zip(data.chunks(stride)) {
-        *row = u64::from_ne_bytes(first(data));
-    }
+fn read_two_rows(data: &[u8], position: usize, stride: usize) -> u8x16 {
+    // As integers, which the compiler puts in a vector without going through the memory.
+    cast([position, position + stride].map(|position| u64::from_ne_bytes(read_row(data, position))))
 }
 
 #[inline]
-fn write_rows(rows: &[u64], data: &mut [u8], stride: usize) {
-    for (row, data) in rows.iter().zip(data.chunks_mut(stride)) {
-        data[..8].copy_from_slice(&row.to_ne_bytes());
-    }
+fn write_two_rows(data: &mut [u8], position: usize, stride: usize, rows: u8x16) {
+    let [first, second]: [[u8; 8]; 2] = cast(rows);
+    write_row(data, position, &first);
+    write_row(data, position + stride, &second);
 }
 
 /// Transposes 16 rows of 8 samples.
 #[inline]
-fn rows_to_samples(rows: [u64; 16]) -> Samples {
+fn rows_to_samples(rows: [u8x16; 8]) -> Samples {
     // Each round moves the index of the row by one bit to the end of the position of the samples.
-    interleave(interleave(interleave(interleave(cast(rows)))))
+    interleave(interleave(interleave(interleave(rows))))
 }
 
 /// Inverse of [`rows_to_samples`].
 #[inline]
-fn samples_to_rows(samples: Samples) -> [u64; 16] {
-    cast(interleave(interleave(interleave(samples))))
+fn samples_to_rows(samples: Samples) -> [u8x16; 8] {
+    interleave(interleave(interleave(samples)))
 }
 
 /// Alternates the 64 samples of the first half with those of the second half.

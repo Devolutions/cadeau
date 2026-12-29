@@ -3,15 +3,17 @@
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::loop_filter::{FilterKind, LevelDeltas, LoopFilter, MAX_LEVEL};
 use crate::common::modes::ModeGrid;
-use crate::encoder::distortion::sse;
+use crate::encoder::distortion::row_sse;
 
 /// What the choice of the level depends on.
 pub(crate) struct FilterSearch<'a> {
     pub(crate) source: &'a FrameBuffer,
     /// The frame to filter.
     pub(crate) frame: &'a FrameBuffer,
-    /// Copy of the luma of the frame.
-    pub(crate) scratch: &'a mut PlaneBuffer,
+    /// Filtered copies of the luma of the frame: with the best level, then with another one.
+    ///
+    /// After [`full`](Self::full), the first copy is complete, except for its borders.
+    pub(crate) filtered: &'a mut [PlaneBuffer; 2],
     pub(crate) modes: &'a ModeGrid,
     pub(crate) kind: FilterKind,
     pub(crate) deltas: &'a LevelDeltas,
@@ -41,29 +43,47 @@ impl FilterSearch<'_> {
         LoopFilter::new(self.kind, [level as u8; 4], 0, Some(self.deltas), self.is_key_frame)
     }
 
-    /// Difference between the source and the filtered frame.
+    /// Difference between the source and the filtered frame, which goes to the second copy.
     fn error(&mut self, level: i32, area: Area) -> i32 {
-        let luma = &self.frame.planes[0];
-        // The filter changes some rows above.
-        let start = luma.at(0, area.first_mb_row * 16) - luma.border - 4 * luma.stride;
-        let end = start + (area.mb_rows * 16 + 4) * luma.stride;
-        self.scratch.data[start..end].copy_from_slice(&luma.data[start..end]);
-
         let filter = self.filter(level);
-        let mut error = 0i32;
-        for mb_row in area.first_mb_row..area.first_mb_row + area.mb_rows {
-            let has_top_edge = area.is_partial || mb_row > 0;
-            filter.filter_luma_row(self.scratch, mb_row, has_top_edge, self.modes.row(mb_row));
+        let (source, luma) = (&self.source.planes[0], &self.frame.planes[0]);
+        let filtered = &mut self.filtered[1];
+        // The position is the one of the first sample of the rows.
+        let copy_rows = |filtered: &mut PlaneBuffer, position: usize, count: usize| {
+            let start = position - luma.border;
+            let range = start..start + count * luma.stride;
+            filtered.data[range.clone()].copy_from_slice(&luma.data[range]);
+        };
+
+        let mut error = 0u32;
+        let first_row = area.first_mb_row * 16;
+        let end_mb_row = area.first_mb_row + area.mb_rows;
+        if area.is_partial {
+            // The filter reads some rows above. They are in the border if the frame has a single row of macroblocks.
+            copy_rows(filtered, luma.at(0, first_row) - 4 * luma.stride, 4);
         }
-        let source = &self.source.planes[0];
-        for mb_row in area.first_mb_row..area.first_mb_row + area.mb_rows {
-            for x in (0..source.width).step_by(16) {
-                let filtered = &self.scratch.data[self.scratch.at(x, mb_row * 16)..];
-                let source_mb = &source.data[source.at(x, mb_row * 16)..];
-                error = error.wrapping_add(sse::<16>(source_mb, source.stride, filtered, self.scratch.stride) as i32);
+        let mut row = first_row;
+        // All steps for a row of macroblocks, then for the next one, because a whole frame does not fit in the cache.
+        for mb_row in area.first_mb_row..end_mb_row {
+            copy_rows(filtered, luma.at(0, mb_row * 16), 16);
+            let has_top_edge = area.is_partial || mb_row > 0;
+            filter.filter_luma_row(filtered, mb_row, has_top_edge, self.modes.row(mb_row));
+
+            // The next row of macroblocks still changes the last rows of samples.
+            let end_row = (mb_row + 1) * 16 - if mb_row + 1 < end_mb_row { 4 } else { 0 };
+            while row < end_row {
+                let samples = |plane: &'_ PlaneBuffer| {
+                    let start = plane.at(0, row);
+                    start..start + plane.width
+                };
+                error = error.wrapping_add(row_sse(
+                    &source.data[samples(source)],
+                    &filtered.data[samples(filtered)],
+                ));
+                row += 1;
             }
         }
-        error
+        error as i32
     }
 
     /// Tries levels around the one of the last frame, on a part of the frame.
@@ -115,11 +135,12 @@ impl FilterSearch<'_> {
             is_partial: false,
         };
         let min_level = self.min_level();
-        let mut errors = [None; MAX_LEVEL as usize + 1];
+        let mut has_tried = [false; MAX_LEVEL as usize + 1];
         let mut middle = i32::from(last_level).max(min_level);
         let mut best = middle;
         let mut best_error = self.error(middle, area);
-        errors[middle as usize] = Some(best_error);
+        self.filtered.swap(0, 1);
+        has_tried[middle as usize] = true;
         let mut step = if middle < 16 { 4 } else { middle / 4 };
         let mut direction = 0;
         while step > 0 {
@@ -130,12 +151,16 @@ impl FilterSearch<'_> {
                 if direction == -side || level == middle {
                     continue;
                 }
-                // A null error is computed again, which gives the same result.
-                let error = errors[level as usize].unwrap_or_else(|| self.error(level, area));
-                errors[level as usize] = Some(error);
+                // No level that was tried before is better than the best one.
+                if has_tried[level as usize] {
+                    continue;
+                }
+                has_tried[level as usize] = true;
+                let error = self.error(level, area);
                 if error < best_error {
                     best_error = error;
                     best = level;
+                    self.filtered.swap(0, 1);
                 }
             }
             if best == middle {

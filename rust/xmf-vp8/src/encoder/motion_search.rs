@@ -1,7 +1,7 @@
 //! Motion search.
 
 use crate::common::modes::Mv;
-use crate::encoder::distortion::{distortion, sad, Distortion, Reference};
+use crate::encoder::distortion::{distortion, sad_below, sads, Distortion, Reference};
 use crate::encoder::motion_vectors::MvCosts;
 
 /// Approximate cost of a component of a vector, by magnitude in pixels, in 1/256 of a bit.
@@ -56,7 +56,7 @@ impl FullMv {
         }
     }
 
-    fn to_mv(self) -> Mv {
+    pub(crate) fn to_mv(self) -> Mv {
         Mv {
             row: (self.row * 8) as i16,
             col: (self.col * 8) as i16,
@@ -148,8 +148,15 @@ pub(crate) struct Match {
 }
 
 impl MotionSearch<'_> {
-    fn sad(&self, mv: FullMv) -> u32 {
-        sad(self.src, self.reference.at(mv.row, mv.col), self.reference.stride)
+    /// Sum of absolute differences, or any value from `limit` if it is not below it.
+    fn sad_below(&self, mv: FullMv, limit: u32) -> u32 {
+        let prediction = self.reference.at(mv.row, mv.col);
+        sad_below(self.src, prediction, self.reference.stride, limit)
+    }
+
+    /// Sum of absolute differences, and cost of the vector.
+    fn total_sad(&self, mv: FullMv) -> u32 {
+        self.sad_below(mv, u32::MAX) + self.sad_cost(mv)
     }
 
     /// Cost of a vector, to add to a sum of absolute differences.
@@ -173,17 +180,31 @@ impl MotionSearch<'_> {
         is_valid: impl Fn(FullMv) -> bool,
     ) -> Option<usize> {
         let mut best_site = None;
-        for (i, &site) in sites.iter().enumerate() {
-            let mv = center.offset(site);
-            if !is_valid(mv) {
-                continue;
-            }
-            let mut sad = self.sad(mv);
+        let mut check = |i: usize, mv: FullMv, sad: u32, best_sad: &mut u32| {
             if sad < *best_sad {
-                sad += self.sad_cost(mv);
+                let sad = sad + self.sad_cost(mv);
                 if sad < *best_sad {
                     *best_sad = sad;
                     best_site = Some(i);
+                }
+            }
+        };
+        for (group, sites) in sites.chunks(4).enumerate() {
+            if let &[a, b, c, d] = sites {
+                let mvs = [a, b, c, d].map(|site| center.offset(site));
+                if mvs.iter().all(|&mv| is_valid(mv)) {
+                    let predictions = mvs.map(|mv| self.reference.at(mv.row, mv.col));
+                    let sads = sads(self.src, predictions, self.reference.stride);
+                    for (i, (mv, sad)) in mvs.into_iter().zip(sads).enumerate() {
+                        check(4 * group + i, mv, sad, best_sad);
+                    }
+                    continue;
+                }
+            }
+            for (i, &site) in sites.iter().enumerate() {
+                let mv = center.offset(site);
+                if is_valid(mv) {
+                    check(4 * group + i, mv, self.sad_below(mv, *best_sad), best_sad);
                 }
             }
         }
@@ -200,7 +221,7 @@ impl MotionSearch<'_> {
         let bounds = self.bounds.around(self.best);
         let is_valid = |mv| bounds.contains(mv);
         let mut center = bounds.clamp(start);
-        let mut best_sad = self.sad(center) + self.sad_cost(center);
+        let mut best_sad = self.total_sad(center);
         if let Some(mut vertex) = self.best_site(center, &HEXAGON, &mut best_sad, is_valid) {
             center = center.offset(HEXAGON[vertex]);
             for _ in 1..MAX_MOVES {
@@ -223,8 +244,20 @@ impl MotionSearch<'_> {
     }
 
     /// Runs diamond searches from the first step, then from the next ones, and returns the best result.
-    pub(crate) fn diamonds(&self, start: FullMv, first_step: usize) -> FullMv {
-        let (mut best, mut best_error, first_idle_steps) = self.diamond(start, first_step);
+    pub(crate) fn diamonds(&self, start: FullMv, first_step: usize) -> Match {
+        let bounds = self.bounds.around(self.best);
+        let start = bounds.clamp(start);
+        let start_sad = self.total_sad(start);
+        let matched = |mv: FullMv| {
+            let found = Match {
+                mv: mv.to_mv(),
+                distortion: distortion(self.src, self.reference.at(mv.row, mv.col), self.reference.stride),
+            };
+            (found, found.distortion.variance + self.error_cost(found.mv))
+        };
+
+        let (mut best_mv, first_idle_steps) = self.diamond(&bounds, start, start_sad, first_step);
+        let (mut best, mut best_error) = matched(best_mv);
         let mut n = first_idle_steps;
         let mut idle_steps = 0;
         while n + first_step + 1 < DIAMOND_STEPS {
@@ -234,11 +267,14 @@ impl MotionSearch<'_> {
                 idle_steps -= 1;
                 continue;
             }
-            let (mv, error, idle) = self.diamond(start, first_step + n);
+            let (mv, idle) = self.diamond(&bounds, start, start_sad, first_step + n);
             idle_steps = idle;
+            if mv == best_mv {
+                continue;
+            }
+            let (found, error) = matched(mv);
             if error < best_error {
-                best = mv;
-                best_error = error;
+                (best_mv, best, best_error) = (mv, found, error);
             }
         }
         best
@@ -246,12 +282,9 @@ impl MotionSearch<'_> {
 
     /// Looks at the eight vectors around the best one, with shorter and shorter distances.
     ///
-    /// Also returns the error, and the number of steps at the start that changed nothing.
-    fn diamond(&self, start: FullMv, first_step: usize) -> (FullMv, u32, usize) {
-        let bounds = self.bounds.around(self.best);
-        let start = bounds.clamp(start);
+    /// `best_sad` is the one of `start`. Also returns the number of steps at the start that changed nothing.
+    fn diamond(&self, bounds: &MvBounds, start: FullMv, mut best_sad: u32, first_step: usize) -> (FullMv, usize) {
         let mut center = start;
-        let mut best_sad = self.sad(center) + self.sad_cost(center);
         let mut idle_steps = 0;
         for step in first_step..DIAMOND_STEPS {
             let d = 1 << (DIAMOND_STEPS - 1 - step);
@@ -262,15 +295,10 @@ impl MotionSearch<'_> {
                 idle_steps += 1;
             }
         }
-        let error = distortion(
-            self.src,
-            self.reference.at(center.row, center.col),
-            self.reference.stride,
-        );
-        (center, error.variance + self.error_cost(center.to_mv()), idle_steps)
+        (center, idle_steps)
     }
 
-    fn matched(&self, mv: Mv) -> Match {
+    pub(crate) fn matched(&self, mv: Mv) -> Match {
         Match {
             mv,
             distortion: self.reference.distortion(self.src, mv),
@@ -278,8 +306,8 @@ impl MotionSearch<'_> {
     }
 
     /// Refines a vector to half a pixel, then to a quarter of a pixel if `has_quarters` is set.
-    pub(crate) fn sub_pixel(&self, start: FullMv, has_quarters: bool) -> Match {
-        let mut best = self.matched(start.to_mv());
+    pub(crate) fn sub_pixel(&self, start: Match, has_quarters: bool) -> Match {
+        let mut best = start;
         let mut best_error = best.distortion.variance + self.error_cost(best.mv);
         self.sub_pixel_step(4, &mut best, &mut best_error);
         if has_quarters {
@@ -314,7 +342,7 @@ impl MotionSearch<'_> {
     }
 
     /// Refines a vector to a quarter of a pixel, with several rounds and a more exact cost of the vectors.
-    pub(crate) fn sub_pixel_iterative(&self, start: FullMv) -> Match {
+    pub(crate) fn sub_pixel_iterative(&self, start: Match) -> Match {
         const MAX_ROUNDS: usize = 3;
         let reference = (i32::from(self.best.row) >> 1, i32::from(self.best.col) >> 1);
         let (min, max) = (&self.bounds.min, &self.bounds.max);
@@ -323,7 +351,7 @@ impl MotionSearch<'_> {
         let cols = (min.col * 4).max(reference.1 - MAX_QUARTER_DISTANCE)
             ..=(max.col * 4).min(reference.1 + MAX_QUARTER_DISTANCE);
 
-        let mut best = self.matched(start.to_mv());
+        let mut best = start;
         let mut best_error = best.distortion.variance + self.error_cost(best.mv);
         // From here, the vectors are in quarters of a pixel.
         for step in [2, 1] {

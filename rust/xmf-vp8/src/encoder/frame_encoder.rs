@@ -75,7 +75,8 @@ pub(crate) struct FrameEncoder {
     /// The reference frames, and a buffer for the next frame.
     frames: [FrameBuffer; 4],
     references: ReferenceSlots,
-    scratch_luma: PlaneBuffer,
+    /// For the choice of the level of the loop filter.
+    filtered_luma: [PlaneBuffer; 2],
 
     /// Number of frames, with the dropped ones.
     frame_count: u32,
@@ -229,6 +230,7 @@ impl FrameEncoder {
         let (mb_cols, mb_rows) = (mbs(config.width), mbs(config.height));
         let macroblocks = mb_cols * mb_rows;
         let new_frame = || FrameBuffer::new(mb_cols, mb_rows);
+        let new_luma = || PlaneBuffer::new_luma(mb_cols, mb_rows);
         let source = new_frame()?;
         let mut errors = Box::new([0; 1024]);
         errors[0] = macroblocks as u32;
@@ -236,7 +238,7 @@ impl FrameEncoder {
             mb_rows,
             mb_cols,
             rate_control: RateControl::new(config, macroblocks),
-            scratch_luma: source.planes[0].clone(),
+            filtered_luma: [new_luma()?, new_luma()?],
             source,
             frames: [new_frame()?, new_frame()?, new_frame()?, new_frame()?],
             references: ReferenceSlots {
@@ -611,7 +613,7 @@ impl FrameEncoder {
         let mut search = FilterSearch {
             source: &self.source,
             frame,
-            scratch: &mut self.scratch_luma,
+            filtered: &mut self.filtered_luma,
             modes: &self.modes,
             kind: plan.features.filter_kind,
             deltas: &FILTER_DELTAS,
@@ -632,8 +634,17 @@ impl FrameEncoder {
                 Some(&FILTER_DELTAS),
                 plan.is_key,
             );
+            let is_luma_filtered = plan.features.has_full_filter_search;
+            if is_luma_filtered {
+                core::mem::swap(&mut frame.planes[0], &mut self.filtered_luma[0]);
+            }
             for mb_row in 0..self.mb_rows {
-                filter.filter_row(frame, mb_row, self.modes.row(mb_row));
+                let infos = self.modes.row(mb_row);
+                if is_luma_filtered {
+                    filter.filter_chroma_row(frame, mb_row, infos);
+                } else {
+                    filter.filter_row(frame, mb_row, infos);
+                }
             }
         }
         frame.extend();

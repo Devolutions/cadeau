@@ -9,5 +9,6 @@ pub(crate) mod loop_filter;
 pub(crate) mod modes;
 pub(crate) mod predict;
 pub(crate) mod quant;
+pub(crate) mod rows;
 pub(crate) mod tables;
 pub(crate) mod transform;

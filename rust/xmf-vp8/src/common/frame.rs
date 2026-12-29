@@ -18,6 +18,11 @@ pub(crate) struct PlaneBuffer {
 }
 
 impl PlaneBuffer {
+    /// Creates the luma plane of a frame, all zeros, or returns `None` if there is not enough memory.
+    pub(crate) fn new_luma(mb_cols: usize, mb_rows: usize) -> Option<Self> {
+        Self::new(mb_cols * 16, mb_rows * 16, BORDER)
+    }
+
     /// Returns `None` if there is not enough memory.
     fn new(width: usize, height: usize, border: usize) -> Option<Self> {
         let stride = width + 2 * border;
@@ -76,7 +81,7 @@ impl FrameBuffer {
     pub(crate) fn new(mb_cols: usize, mb_rows: usize) -> Option<Self> {
         Some(Self {
             planes: [
-                PlaneBuffer::new(mb_cols * 16, mb_rows * 16, BORDER)?,
+                PlaneBuffer::new_luma(mb_cols, mb_rows)?,
                 PlaneBuffer::new(mb_cols * 8, mb_rows * 8, BORDER / 2)?,
                 PlaneBuffer::new(mb_cols * 8, mb_rows * 8, BORDER / 2)?,
             ],
