@@ -952,7 +952,8 @@ fn play_scenario(functions: Functions, seed: u32, directory: &TempDir) -> (Vec<u
     (results, movie)
 }
 
-/// The packets differ, since the speed of the encoder depends on the time it takes.
+/// The packets differ, since the speed of the encoder depends on the time it takes. For the same reason, the pictures can
+/// be too different when the computer is busy, even between two runs of the reference.
 #[test]
 #[ignore = "needs XMF_REFERENCE_LIBRARY, the path of an XMF library with the C recorder"]
 fn recordings_are_like_those_of_the_reference() {
