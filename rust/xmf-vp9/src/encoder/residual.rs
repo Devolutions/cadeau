@@ -1,7 +1,7 @@
 //! Codes what is left of a block after its prediction (`vp9_encodemb.c`, `vp9_tokenize.c`).
 
 use super::block::plane_block_size;
-use super::dsp::{subtract, View};
+use super::dsp::{energy, subtract, View};
 use super::forward::{forward_transform, walsh_hadamard};
 use super::quantize::Quantized;
 use super::tile::{Choice, TileCoder};
@@ -186,6 +186,19 @@ impl TileCoder<'_> {
         }
     }
 
+    /// Like [`transform`](Self::transform), but does nothing more when the energy of the residual shows that all the
+    /// levels are zeros. The coefficients and the levels are then not up to date.
+    #[inline]
+    pub fn transform_if_needed(&mut self, block: &TxBlock, start: usize, tx_type: u8, is_fast: bool) -> u16 {
+        let scratch = &mut self.worker.scratch;
+        scratch.energy = energy(&scratch.residual[block.plane][start..], 64, block.samples());
+        if self.frame.quantizer.gives_only_zeros(scratch.energy, block.tx_size) {
+            scratch.ends[block.plane][block.index] = 0;
+            return 0;
+        }
+        self.transform(block, start, tx_type, is_fast)
+    }
+
     /// Transforms and quantizes a transform block, whose residual is at `residual[start..]`.
     #[inline]
     pub fn transform(&mut self, block: &TxBlock, start: usize, tx_type: u8, is_fast: bool) -> u16 {
@@ -244,7 +257,7 @@ impl TileCoder<'_> {
         let tx_type = self.tx_type(block);
         self.predict_intra(block, mode, keeps_prediction);
         let start = self.subtract(block);
-        let end = self.transform(block, start, tx_type, false);
+        let end = self.transform_if_needed(block, start, tx_type, false);
         if end > 0 {
             if !keeps_prediction {
                 self.reconstruct(block, tx_type, end);
@@ -294,7 +307,7 @@ impl TileCoder<'_> {
                     continue;
                 }
                 let start = self.subtract(&block);
-                let end = self.transform(&block, start, DCT_DCT, true);
+                let end = self.transform_if_needed(&block, start, DCT_DCT, true);
                 if end > 0 {
                     self.reconstruct(&block, DCT_DCT, end);
                     self.mode.skip = false;

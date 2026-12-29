@@ -99,7 +99,7 @@ impl Decoder {
             return Err(DecodeError::EmptyPacket);
         }
         // This also lets the next frame use the memory of this one, if it is not a reference.
-        let buffers = self.output.take().map(Frame::into_buffers).unwrap_or_default();
+        self.output = None;
         let mut shown = None;
         let mut rest = packet;
         match SuperframeIndex::parse(packet)? {
@@ -123,7 +123,7 @@ impl Decoder {
             }
         }
         if let Some(shown) = shown {
-            self.output = Some(Frame::new(shown, buffers)?);
+            self.output = Some(Frame::new(shown));
             self.is_output_ready = true;
         }
         Ok(())
@@ -195,24 +195,6 @@ impl<'a> SuperframeIndex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn output_buffers_of_another_size_are_freed() {
-        // The first packet of an IVF file, a key frame.
-        let key_frame = |ivf: &'static [u8]| {
-            let len = u32::from_le_bytes([ivf[32], ivf[33], ivf[34], ivf[35]]);
-            &ivf[44..][..usize::try_from(len).expect("small packet")]
-        };
-        let large = key_frame(include_bytes!("../tests/data/i422-10bit.ivf"));
-        let small = key_frame(include_bytes!("../tests/data/i420-12bit.ivf"));
-        let mut decoder = Decoder::new(DecoderConfig::default());
-        let mut capacity = |packet| {
-            decoder.decode(packet).expect("the packet is valid");
-            decoder.next_frame().expect("the frame is shown").capacity()
-        };
-        assert_eq!(capacity(large), 66 * 50 * 2 * 2);
-        assert_eq!(capacity(small), 66 * 50 * 2 * 3 / 2);
-    }
 
     fn frame_sizes(packet: &[u8]) -> Result<Option<Vec<usize>>> {
         Ok(SuperframeIndex::parse(packet)?.map(|index| index.frame_sizes().collect()))

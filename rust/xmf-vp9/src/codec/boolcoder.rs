@@ -110,6 +110,29 @@ impl<'a> BoolDecoder<'a> {
         bit
     }
 
+    /// The same as [`read_bool`](Self::read_bool), for a caller that branches on the result: the processor can then guess
+    /// both the result and the next state, and go on.
+    #[inline(always)]
+    pub fn read_branch(&mut self, p: u8) -> bool {
+        if self.count < 0 {
+            (self.pos, self.value, self.count) = Self::refill(self.data, self.pos, self.value, self.count);
+        }
+        let split = 1 + (((self.range - 1) * p as u32) >> 8);
+        let bigsplit = (split as u64) << 56;
+        let bit = self.value >= bigsplit;
+        if bit {
+            self.value -= bigsplit;
+            self.range -= split;
+        } else {
+            self.range = split;
+        }
+        let shift = self.range.leading_zeros() - 24;
+        self.range <<= shift;
+        self.value <<= shift;
+        self.count -= shift as i32;
+        bit
+    }
+
     /// read_literal (9.2.4).
     pub fn read_literal(&mut self, n: u32) -> u32 {
         let mut x = 0;

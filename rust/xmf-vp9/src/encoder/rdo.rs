@@ -2,7 +2,7 @@
 
 use super::block::plane_block_size;
 use super::cost::cost_bit;
-use super::dsp::{block_error, differences, energy, subtract, View};
+use super::dsp::{block_error, differences, subtract, View};
 use super::rd::{rd_cost, RdCost, NO_RATE};
 use super::residual::TxBlock;
 use super::speed::BLOCK_32X32;
@@ -45,6 +45,18 @@ fn is_unlikely(mode: u8, best: u8) -> bool {
 }
 
 impl TileCoder<'_> {
+    /// Squared error of the visible part of a transform block that has no levels.
+    #[inline]
+    fn residual_error(&self, block: &TxBlock) -> u32 {
+        let [columns, rows] = self.block.visible(block.plane);
+        let last = [block.column, block.row].map(|start| start + (1 << block.tx_size));
+        if last[0] <= columns && last[1] <= rows {
+            self.worker.scratch.energy
+        } else {
+            self.sample_error(block)
+        }
+    }
+
     /// Squared error of the visible part of a transform block of the prediction.
     fn sample_error(&self, block: &TxBlock) -> u32 {
         let [columns, rows] = self.block.visible(block.plane);
@@ -98,21 +110,18 @@ impl TileCoder<'_> {
         for block in self.tx_blocks(plane, tx_size) {
             let end = if is_inter {
                 let start = (block.row * 64 + block.column) * 4;
-                self.transform(&block, start, DCT_DCT, false)
+                self.transform_if_needed(&block, start, DCT_DCT, false)
             } else {
                 self.code_intra(&block, from_source)
             };
             let (mut distortion, mut energy) = if self.frame.features.is_estimating {
                 // The faster presets never ask for the error of the coefficients.
-                let size = block.samples();
-                let start = (block.row * 64 + block.column) * 4;
-                let residual = &self.worker.scratch.residual[plane][start..];
-                let energy = i64::from(energy(residual, 64, size));
+                let energy = i64::from(self.worker.scratch.energy);
                 (i64::from(self.sample_error(&block)) * 16, energy * 16)
             } else if end > 0 {
                 self.coef_error(tx_size)
             } else {
-                let error = i64::from(self.sample_error(&block)) * 16;
+                let error = i64::from(self.residual_error(&block)) * 16;
                 (error, error)
             };
             if from_source && end > 0 {

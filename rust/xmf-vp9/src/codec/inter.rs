@@ -14,8 +14,7 @@ fn taps(filter: u8, frac: usize) -> &'static [i16] {
     &SUBPEL_FILTERS[o..o + 8]
 }
 
-/// Plane `plane` of a reference frame, valid for x <= last_x, y <= last_y. Rows are read through
-/// [`Planes::row`] / [`Planes::span`].
+/// Plane `plane` of a reference frame, valid for x <= last_x, y <= last_y.
 pub struct RefPlane<'a, S> {
     pub planes: &'a Planes<S>,
     pub plane: usize,
@@ -26,7 +25,7 @@ pub struct RefPlane<'a, S> {
 impl<S: Sample> RefPlane<'_, S> {
     #[inline]
     fn row(&self, y: usize) -> &[S] {
-        self.planes.row(self.plane, y)
+        &self.planes.rows_from(self.plane, y)[..self.planes.strides[self.plane]]
     }
 }
 
@@ -90,22 +89,13 @@ fn predict_unscaled<S: Sample>(
     let [(up, down), (left, right)] = fractions.map(|fraction| if fraction == 0 { (0, 0) } else { (3, 4) });
     let is_inside =
         x0 >= left && y0 >= up && x0 + w as i32 + right - 1 <= r.last_x && y0 + h as i32 + down - 1 <= r.last_y;
-    // The reference band itself, when it has all these samples.
-    let span = if is_inside {
-        r.planes
-            .span(r.plane, (y0 - up) as usize, (y0 + h as i32 + down) as usize)
+    let (samples, stride, origin) = if is_inside {
+        let stride = r.planes.strides[r.plane];
+        let samples = r.planes.rows_from(r.plane, (y0 - up) as usize);
+        (samples, stride, up as usize * stride + x0 as usize)
     } else {
-        None
-    };
-    let (samples, stride, origin) = match span {
-        Some((data, start)) => {
-            let stride = r.planes.strides[r.plane];
-            (data, stride, start + up as usize * stride + x0 as usize)
-        }
-        None => {
-            let ws = fetch_window(r, x0, y0, w, h, win);
-            (&*win, ws, 3 * ws + 3)
-        }
+        let ws = fetch_window(r, x0, y0, w, h, win);
+        (&*win, ws, 3 * ws + 3)
     };
     let from = |left: usize, up: usize| View::new(&samples[origin - up * stride - left..], stride);
     interpolate(from, fractions, filter, [w, h], max, out, os);
@@ -178,7 +168,7 @@ mod tests {
             full[y * 64..y * 64 + w].copy_from_slice(&data[y * w..y * w + w]);
         }
         let chroma = vec![0u16; 32 * 32];
-        let planes = Planes::whole(&Geometry::new(&info), [full, chroma.clone(), chroma]);
+        let planes = Planes::new(&Geometry::new(&info), [full, chroma.clone(), chroma]);
         let r = RefPlane {
             planes: &planes,
             plane: 0,

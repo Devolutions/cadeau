@@ -8,6 +8,7 @@ mod bit_reader;
 pub(crate) mod boolcoder;
 pub(crate) mod decoder;
 pub(crate) mod edge_filter;
+mod edge_filter8;
 pub(crate) mod frame;
 mod header;
 mod inter;

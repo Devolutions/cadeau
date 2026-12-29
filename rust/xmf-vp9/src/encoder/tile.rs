@@ -172,10 +172,12 @@ pub fn child_node(node: usize, part: usize) -> usize {
 pub struct Scratch {
     /// For each plane, what is left after the prediction. There are 64 values in a row.
     pub residual: [Vec<i16>; 3],
-    pub coefs: Box<[i32; 1024]>,
+    /// Energy of the residual of the last transform block.
+    pub energy: u32,
+    pub coefs: Box<[i16; 1024]>,
     pub dequantized: Box<[i32; 1024]>,
     /// For each plane, the quantized coefficients of all the transform blocks, one after the other.
-    pub levels: [Vec<i32>; 3],
+    pub levels: [Vec<i16>; 3],
     /// For each plane and transform block, the position after the last level that is not zero.
     pub ends: [[u16; 256]; 3],
     /// For the contexts of the coefficients.
@@ -188,6 +190,7 @@ impl Default for Scratch {
     fn default() -> Self {
         Scratch {
             residual: std::array::from_fn(|_| vec![0; 64 * 64]),
+            energy: 0,
             coefs: Box::new([0; 1024]),
             dequantized: Box::new([0; 1024]),
             levels: std::array::from_fn(|_| vec![0; 64 * 64]),

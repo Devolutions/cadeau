@@ -1,9 +1,10 @@
 //! The loop filter of an edge between blocks, for eight positions along it at once (`vpx_dsp/loopfilter.c`).
+//!
+//! This is for samples of 16 bits. [`edge_filter8`](super::edge_filter8) gives the same results for bytes.
 
 use bytemuck::cast;
 use wide::{i16x8, u16x8, CmpGt};
 
-use super::sample::Sample;
 use super::tables::{TX_16X16, TX_4X4};
 use crate::view::View;
 
@@ -17,11 +18,11 @@ type Lines = [i16x8; 16];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
     /// Largest difference between neighbors on the same side of the edge.
-    limit: i16,
+    pub limit: i16,
     /// The same across the edge.
-    edge_limit: i16,
+    pub edge_limit: i16,
     /// Differences beyond this one on the same side make the filter change fewer samples.
-    threshold: i16,
+    pub threshold: i16,
 }
 
 impl Limits {
@@ -43,26 +44,26 @@ impl Limits {
 
 /// Filters across the vertical edge on the left of the sample `at`. `size` is the transform size that sets how many
 /// samples can change.
-pub fn filter_vertical<S: Sample>(data: &mut [S], at: usize, stride: usize, size: u8, limits: Limits, bit_depth: u8) {
+pub fn filter_vertical(data: &mut [u16], at: usize, stride: usize, size: u8, limits: Limits, bit_depth: u8) {
     if size == TX_16X16 {
-        filter_columns::<S, 16>(data, at - 8, stride, size, limits, bit_depth);
+        filter_columns::<16>(data, at - 8, stride, size, limits, bit_depth);
     } else {
-        filter_columns::<S, 8>(data, at - 4, stride, size, limits, bit_depth);
+        filter_columns::<8>(data, at - 4, stride, size, limits, bit_depth);
     }
 }
 
 /// Filters across the horizontal edge above the sample `at`. See [`filter_vertical`].
-pub fn filter_horizontal<S: Sample>(data: &mut [S], at: usize, stride: usize, size: u8, limits: Limits, bit_depth: u8) {
+pub fn filter_horizontal(data: &mut [u16], at: usize, stride: usize, size: u8, limits: Limits, bit_depth: u8) {
     if size == TX_16X16 {
-        filter_rows::<S, 16>(data, at - 8 * stride, stride, size, limits, bit_depth);
+        filter_rows::<16>(data, at - 8 * stride, stride, size, limits, bit_depth);
     } else {
-        filter_rows::<S, 8>(data, at - 4 * stride, stride, size, limits, bit_depth);
+        filter_rows::<8>(data, at - 4 * stride, stride, size, limits, bit_depth);
     }
 }
 
 /// Filters the `SPAN` columns from the sample `start`.
-fn filter_columns<S: Sample, const SPAN: usize>(
-    data: &mut [S],
+fn filter_columns<const SPAN: usize>(
+    data: &mut [u16],
     start: usize,
     stride: usize,
     size: u8,
@@ -79,11 +80,11 @@ fn filter_columns<S: Sample, const SPAN: usize>(
     for (x, values) in values[first..first + SPAN].chunks_exact_mut(8).enumerate() {
         let mut block = [i16x8::ZERO; 8];
         for (values, line) in block.iter_mut().zip(lines.rows::<SPAN>(LANES)) {
-            *values = S::load(&line[8 * x..]);
+            *values = load(&line[8 * x..]);
         }
         values.copy_from_slice(&i16x8::transpose(block));
     }
-    let changed = filter::<S>(&mut values, size, limits, bit_depth);
+    let changed = filter(&mut values, size, limits, bit_depth);
     if changed == 0 {
         return;
     }
@@ -98,14 +99,14 @@ fn filter_columns<S: Sample, const SPAN: usize>(
             .try_into()
             .expect("the slice has this length");
         for (line, values) in data[start + 8 * x..].chunks_mut(stride).zip(i16x8::transpose(values)) {
-            S::store(values, line);
+            store(values, line);
         }
     }
 }
 
 /// Filters the `SPAN` rows from the sample `start`.
-fn filter_rows<S: Sample, const SPAN: usize>(
-    data: &mut [S],
+fn filter_rows<const SPAN: usize>(
+    data: &mut [u16],
     start: usize,
     stride: usize,
     size: u8,
@@ -120,13 +121,25 @@ fn filter_rows<S: Sample, const SPAN: usize>(
     let mut values = [i16x8::ZERO; 16];
     let rows = View::new(&data[start..], stride).rows::<LANES>(SPAN);
     for (values, row) in values[(16 - SPAN) / 2..].iter_mut().zip(rows) {
-        *values = S::load(row);
+        *values = load(row);
     }
-    let changed = filter::<S>(&mut values, size, limits, bit_depth);
+    let changed = filter(&mut values, size, limits, bit_depth);
     let rows = data[start + (SPAN / 2 - changed) * stride..].chunks_mut(stride);
     for (row, &values) in rows.zip(&values[8 - changed..8 + changed]) {
-        S::store(values, row);
+        store(values, row);
     }
+}
+
+#[inline(always)]
+fn load(samples: &[u16]) -> i16x8 {
+    let samples: [u16; 8] = samples[..8].try_into().expect("the slice has this length");
+    cast(samples)
+}
+
+/// Stores eight values, which must be samples.
+#[inline(always)]
+fn store(values: i16x8, out: &mut [u16]) {
+    out[..8].copy_from_slice(&cast::<i16x8, [u16; 8]>(values));
 }
 
 /// The absolute value of the difference.
@@ -143,8 +156,8 @@ fn select(mask: i16x8, a: i16x8, b: i16x8) -> i16x8 {
 
 /// Filters the lanes, and gives how many samples on each side of the edge can have changed.
 #[inline(always)]
-fn filter<S: Sample>(v: &mut Lines, size: u8, limits: Limits, bit_depth: u8) -> usize {
-    let scale = S::extra_bits(bit_depth);
+fn filter(v: &mut Lines, size: u8, limits: Limits, bit_depth: u8) -> usize {
+    let scale = i32::from(bit_depth) - 8;
     let is_above = |values: i16x8, limit: i16| values.cmp_gt(i16x8::splat(limit << scale));
     let any = |mask: i16x8| mask.move_mask() != 0;
 

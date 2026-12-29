@@ -18,6 +18,9 @@ workspace = true
 bytemuck = "1.14"
 wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
 
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+safe_arch = { version = "0.7", features = ["bytemuck"] } # The version of `wide`, for what it does not have.
+
 [dev-dependencies]
 libloading = "0.8"
 md-5 = "0.10"

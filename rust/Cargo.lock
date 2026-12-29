@@ -606,6 +606,7 @@ dependencies = [
  "bytemuck",
  "libloading",
  "md-5",
+ "safe_arch",
  "wide",
 ]
 

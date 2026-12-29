@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use super::boolcoder::BoolEncoder;
 use super::cost::{cost_bit, tree_costs};
 use crate::codec::probs::CoefProbs;
-use crate::codec::spec_tables::{COEFBAND_4X4, COEFBAND_8X8PLUS, ENERGY_CLASS};
-use crate::codec::tables::{neighbors, pareto_full, scan, CAT_PROBS, EXTRA_BITS, TX_4X4};
+use crate::codec::spec_tables::ENERGY_CLASS;
+use crate::codec::tables::{order, pareto_full, CAT_PROBS, EXTRA_BITS};
 
 pub const ZERO: u8 = 0;
 pub const ONE: u8 = 1;
@@ -66,15 +66,16 @@ struct Value {
 }
 
 impl Value {
+    const LARGE: Value = Value::new(CATEGORY_6);
+
     const fn new(token: u8) -> Self {
         let energy = ENERGY_CLASS[token as usize];
         Value { token, energy }
     }
 
     #[inline]
-    fn of(magnitude: u32) -> Self {
-        const LARGE: Value = Value::new(CATEGORY_6);
-        VALUES.get(magnitude as usize).copied().unwrap_or(LARGE)
+    fn of(magnitude: u16) -> Self {
+        VALUES.get(usize::from(magnitude)).copied().unwrap_or(Self::LARGE)
     }
 }
 
@@ -96,7 +97,8 @@ static VALUES: [Value; SMALL_VALUES] = small_values();
 
 /// The costs of the extra bits of the values, with their sign.
 struct ExtraCosts {
-    small: [u16; SMALL_VALUES],
+    /// Next to what the values depend on, to look for both at the same time.
+    small: [(u16, Value); SMALL_VALUES],
     /// For the last category, the costs of the lowest 8 bits and those of the bits above.
     low: [u16; 256],
     high: [u16; 256],
@@ -116,11 +118,7 @@ fn extra_costs() -> &'static ExtraCosts {
             small: std::array::from_fn(|value| {
                 let (category, _, base) = EXTRA_BITS[usize::from(VALUES[value].token)];
                 let extra = bits_cost(CAT_PROBS[usize::from(category)], value - usize::from(base));
-                if value == 0 {
-                    0
-                } else {
-                    extra + sign
-                }
+                (if value == 0 { 0 } else { extra + sign }, VALUES[value])
             }),
             low: std::array::from_fn(|value| bits_cost(low, value) + sign),
             // Eight bit video has six of these bits. No level needs more.
@@ -131,7 +129,10 @@ fn extra_costs() -> &'static ExtraCosts {
 
 /// Costs of the tokens in each set of probabilities, after a token that is not zero and after a zero. No end of block
 /// can follow a zero.
-pub type TokenCosts = [[[i32; TOKENS]; 2]; PROB_SETS];
+pub type TokenCosts = [[[i32; TOKEN_COSTS]; 2]; PROB_SETS];
+
+/// Length of the costs of the tokens. It is a power of two, so that it takes less time to find them.
+pub const TOKEN_COSTS: usize = 16;
 
 pub fn fill_token_costs(costs: &mut TokenCosts, probs: &CoefProbs) {
     for (set, costs) in costs.iter_mut().enumerate() {
@@ -142,7 +143,8 @@ pub fn fill_token_costs(costs: &mut TokenCosts, probs: &CoefProbs) {
         let all: [i32; TOKENS] = tree_costs(&TOKEN_TREE, &nodes);
         // Without the first node.
         let end_check = cost_bit(nodes[0], true) as i32;
-        *costs = [all, all.map(|cost| cost - end_check)];
+        costs[0][..TOKENS].copy_from_slice(&all);
+        costs[1][..TOKENS].copy_from_slice(&all.map(|cost| cost - end_check));
     }
 }
 
@@ -175,56 +177,14 @@ pub struct Coding {
     pub context: usize,
 }
 
-/// A position of the scan order.
-#[derive(Clone, Copy, Debug)]
-struct Position {
-    /// Which coefficient is there.
-    index: u16,
-    /// Two coefficients that come before, and give the context.
-    neighbors: (u16, u16),
-    /// Number of the first set of probabilities of its band, relative to the band 0.
-    band: u8,
-}
-
-/// The scan order of a transform.
-fn order(tx_size: u8, tx_type: u8) -> &'static [Position] {
-    static ORDERS: OnceLock<Vec<Vec<Position>>> = OnceLock::new();
-    let all = ORDERS.get_or_init(|| {
-        let order = |tx_size, tx_type| {
-            let bands: &[u8] = if tx_size == TX_4X4 {
-                &COEFBAND_4X4
-            } else {
-                &COEFBAND_8X8PLUS
-            };
-            let positions = scan(tx_size, tx_type).iter().zip(neighbors(tx_size, tx_type));
-            positions
-                .zip(bands)
-                .map(|((&index, &neighbors), &band)| Position {
-                    index,
-                    neighbors,
-                    band: band * 6,
-                })
-                .collect()
-        };
-        (0..16).map(|i| order(i / 4, i % 4)).collect()
-    });
-    &all[usize::from(tx_size * 4 + tx_type)]
-}
-
 /// Energy of each coefficient of a transform block that was already seen. The others can have any value.
 pub type Energies = [u8; 32 * 32];
 
-/// Set of probabilities of a position after the first one, relative to the band 0.
-#[inline]
-fn set_of(position: &Position, energies: &Energies) -> usize {
-    let (a, b) = position.neighbors;
-    let energy = 1 + energies[usize::from(a) & 1023] + energies[usize::from(b) & 1023];
-    usize::from(position.band) + usize::from(energy >> 1)
-}
-
 /// Cost of the coefficients of a transform block, up to `end` in scan order (`cost_coeffs`).
-pub fn block_cost(costs: &TokenCosts, coding: &Coding, levels: &[i32], end: usize, energies: &mut Energies) -> i32 {
-    let costs = &costs[coding.probs..coding.probs + 36];
+pub fn block_cost(costs: &TokenCosts, coding: &Coding, levels: &[i16], end: usize, energies: &mut Energies) -> i32 {
+    let costs: &[[[i32; TOKEN_COSTS]; 2]; 36] = costs[coding.probs..coding.probs + 36]
+        .try_into()
+        .expect("the slice has this length");
     if end == 0 {
         return costs[coding.context][0][usize::from(END_OF_BLOCK)];
     }
@@ -237,22 +197,23 @@ pub fn block_cost(costs: &TokenCosts, coding: &Coding, levels: &[i32], end: usiz
     for (i, position) in order[..end].iter().enumerate() {
         let index = usize::from(position.index);
         if i > 0 {
-            set = set_of(position, energies);
+            set = position.set(energies);
         }
-        let magnitude = levels[index].unsigned_abs();
-        let value = Value::of(magnitude);
-        cost += if value.token < CATEGORY_6 {
-            i32::from(extra.small[magnitude as usize])
-        } else {
-            let bits = magnitude as usize - SMALL_VALUES;
-            i32::from(extra.low[bits & 255]) + i32::from(extra.high[(bits >> 8) & 255])
+        let magnitude = usize::from(levels[index].unsigned_abs());
+        let (extra_cost, value) = match extra.small.get(magnitude) {
+            Some(&(cost, value)) => (i32::from(cost), value),
+            None => {
+                let bits = magnitude - SMALL_VALUES;
+                let cost = i32::from(extra.low[bits & 255]) + i32::from(extra.high[(bits >> 8) & 255]);
+                (cost, Value::LARGE)
+            }
         };
-        cost += costs[set][after_zero][usize::from(value.token)];
+        cost += extra_cost + costs[set][after_zero][usize::from(value.token)];
         after_zero = usize::from(value.token == ZERO);
         energies[index & 1023] = value.energy;
     }
     if let Some(position) = order.get(end) {
-        cost += costs[set_of(position, energies)][0][usize::from(END_OF_BLOCK)];
+        cost += costs[position.set(energies)][0][usize::from(END_OF_BLOCK)];
     }
     cost
 }
@@ -298,7 +259,7 @@ pub fn tokenize(
     tokens: &mut Vec<Token>,
     counts: &mut TokenCounts,
     coding: &Coding,
-    levels: &[i32],
+    levels: &[i16],
     end: usize,
     energies: &mut Energies,
 ) {
@@ -308,7 +269,7 @@ pub fn tokenize(
     for (i, position) in order[..end].iter().enumerate() {
         let index = usize::from(position.index);
         if i > 0 {
-            set = coding.probs + set_of(position, energies);
+            set = coding.probs + position.set(energies);
         }
         let level = levels[index];
         let magnitude = level.unsigned_abs();
@@ -317,10 +278,10 @@ pub fn tokenize(
             counts.end_checks[set] += 1;
         }
         counts.tokens[set][usize::from(token)] += 1;
-        let base = u32::from(EXTRA_BITS[usize::from(token)].2);
+        let base = EXTRA_BITS[usize::from(token)].2;
         tokens.push(Token {
             probs: set as u16,
-            extra: ((magnitude - base) << 1) as u16 | u16::from(level < 0),
+            extra: ((magnitude - base) << 1) | u16::from(level < 0),
             token,
         });
         after_zero = token == ZERO;
@@ -328,7 +289,7 @@ pub fn tokenize(
     }
     if let Some(position) = order.get(end) {
         if end > 0 {
-            set = coding.probs + set_of(position, energies);
+            set = coding.probs + position.set(energies);
         }
         counts.end_checks[set] += 1;
         counts.tokens[set][usize::from(END_OF_BLOCK)] += 1;
@@ -411,11 +372,12 @@ mod tests {
     use super::*;
     use crate::codec::boolcoder::BoolDecoder;
     use crate::codec::probs::FrameContext;
+    use crate::codec::tables::scan;
 
     #[test]
     fn tokens_can_be_read_back() {
         let probs = FrameContext::default().coef;
-        let mut levels = vec![0i32; 1024];
+        let mut levels = vec![0i16; 1024];
         for (i, value) in [3, -1, 0, 0, 900, -17, 2, 0, 0, 0, 5, -70, 1, 7000]
             .into_iter()
             .enumerate()
@@ -476,11 +438,12 @@ mod tests {
     #[test]
     fn costs_of_extra_bits() {
         let costs = extra_costs();
+        let small = costs.small.map(|(cost, _)| cost);
         assert_eq!(
-            costs.small[..12],
+            small[..12],
             [0, 512, 512, 512, 512, 864, 1229, 1256, 1453, 1696, 1893, 1652]
         );
-        assert_eq!(costs.small[66], 3773);
+        assert_eq!(small[66], 3773);
         assert_eq!((costs.low[0], costs.low[255]), (3378, 6982));
         assert_eq!((costs.high[0], costs.high[1], costs.high[63]), (88, 2251, 18684));
     }

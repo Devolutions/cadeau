@@ -4,13 +4,14 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::boolcoder::BoolDecoder;
 use super::first_n;
 use super::frame::{lock, Frame, FrameInfo, Geometry, MiGrid, Planes, Pools};
 use super::header::{
     is_valid_ref_size, parse_compressed, parse_uncompressed, FrameHeader, HeaderState, Segmentation, Slots, KEY_FRAME,
 };
 use super::loopfilter::LfFrame;
-use super::post::{assemble_mi, build_bands, filter_whole, recycle_strips, run_on_threads};
+use super::post::{assemble_mi, assemble_planes, filter_row, recycle_strips, run_on_threads};
 use super::probs::{adapt_coef_probs, adapt_noncoef_probs, Counts, FrameContext};
 use super::sample::Sample;
 use super::tables::*;
@@ -181,7 +182,7 @@ impl FrameDecoder {
             }
         }
         if let Some(old) = self.prev_mi.replace(mi) {
-            self.pools.mi.put(old.mi);
+            old.recycle(&self.pools);
         }
         Ok(Decoded {
             consumed: tiles_start + tiles_len,
@@ -209,15 +210,6 @@ impl FrameDecoder {
         } else {
             1
         };
-        let (mut strips, tiles_len) = decode_tiles(&shared, job.tiles, threads)?;
-        let mut counts = Box::<Counts>::default();
-        if job.counting {
-            for strip in &strips {
-                counts.add(&strip.counts);
-            }
-        }
-
-        let (mi, seg_ids) = assemble_mi(&mut strips, mi_rows, mi_cols, &self.pools)?;
         let lf = (self.st.lf.level > 0).then(|| {
             LfFrame::new(
                 &self.st.lf,
@@ -229,19 +221,24 @@ impl FrameDecoder {
                 info.bit_depth,
             )
         });
-        let planes = match strips.as_mut_slice() {
-            [strip] if threads == 1 => {
-                let mut planes = core::mem::take(&mut strip.planes);
-                if let Some(lf) = &lf {
-                    filter_whole(&mut planes, geo, &mi, lf);
-                }
-                Planes::whole(geo, planes)
-            }
-            _ => {
-                let bands = build_bands(info, geo, &strips, &mi, lf.as_ref(), &self.pools, threads)?;
-                Planes::banded(info, geo, bands)
-            }
+        let (mut strips, tiles_len) = if threads == 1 {
+            decode_and_filter(&shared, job.tiles, lf.as_ref())?
+        } else {
+            decode_tiles(&shared, job.tiles, threads)?
         };
+        let mut counts = Box::<Counts>::default();
+        if job.counting {
+            for strip in &strips {
+                counts.add(&strip.counts);
+            }
+        }
+
+        let (mi, seg_ids) = assemble_mi(&mut strips, mi_rows, mi_cols, &self.pools)?;
+        let samples = match strips.as_mut_slice() {
+            [strip] if threads == 1 => core::mem::take(&mut strip.planes),
+            _ => assemble_planes(geo, &strips, &mi, lf.as_ref(), &self.pools, threads)?,
+        };
+        let planes = Planes::new(geo, samples);
         recycle_strips(strips, &self.pools);
         Ok(Reconstruction {
             frame: Frame::new(*info, planes, Arc::clone(&self.pools)),
@@ -343,7 +340,52 @@ fn segment_quantizers(h: &FrameHeader, seg: &Segmentation) -> [[[i32; 2]; 2]; 8]
     })
 }
 
-/// Decodes the tiles into one strip per tile column, or into a single strip with one thread.
+/// Position of the end of the tile data that a frame uses. `end` is this position in the last tile.
+fn tiles_end(tiles: &[&[u8]], end: usize) -> usize {
+    let before_last = &tiles[..tiles.len() - 1];
+    before_last.iter().map(|tile| 4 + tile.len()).sum::<usize>() + end
+}
+
+/// Decodes the tiles on this thread into a single strip, and applies the loop filter.
+///
+/// This goes through the superblocks of the frame from top to bottom, to filter them while they are still in the caches of
+/// the processor. A row can only be filtered when the next one is decoded, because the intra predictions use the samples
+/// before the filter.
+///
+/// Also returns the number of bytes of tile data used.
+fn decode_and_filter<S: Sample>(
+    shared: &FrameShared<'_, S>,
+    tiles: &[&[u8]],
+    lf: Option<&LfFrame>,
+) -> Result<(Vec<Strip<S>>, usize)> {
+    let h = shared.h;
+    let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
+    let mut decoder = TileDecoder::new(shared, 0, mi_cols)?;
+    let mut end = 0;
+    for (tile_row, tiles) in tiles.chunks_exact(1 << h.tile_cols_log2).enumerate() {
+        let mut readers = Vec::with_capacity(tiles.len());
+        for tile in tiles {
+            readers.push(BoolDecoder::new(tile)?);
+        }
+        for row in tile_range(tile_row, mi_rows, h.tile_rows_log2).step_by(8) {
+            for (tile_col, reader) in readers.iter_mut().enumerate() {
+                decoder.decode_row(reader, row, tile_range(tile_col, mi_cols, h.tile_cols_log2))?;
+            }
+            if let (Some(lf), Some(row)) = (lf, row.checked_sub(8)) {
+                let strip = &mut decoder.strip;
+                filter_row(&mut strip.planes, strip.strides, &strip.mi, lf, row);
+            }
+        }
+        end = readers.last().map_or(0, BoolDecoder::end);
+    }
+    if let Some(lf) = lf {
+        let strip = &mut decoder.strip;
+        filter_row(&mut strip.planes, strip.strides, &strip.mi, lf, (mi_rows - 1) & !7);
+    }
+    Ok((vec![decoder.strip], tiles_end(tiles, end)))
+}
+
+/// Decodes the tiles on several threads, into one strip per tile column.
 ///
 /// Also returns the number of bytes of tile data used.
 fn decode_tiles<S: Sample>(
@@ -353,65 +395,54 @@ fn decode_tiles<S: Sample>(
 ) -> Result<(Vec<Strip<S>>, usize)> {
     let h = shared.h;
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
-    let tile_rows = 1usize << h.tile_rows_log2;
     let tile_cols = 1usize << h.tile_cols_log2;
-    // Decodes a tile column and returns the end of its last tile.
-    let decode_column = |td: &mut TileDecoder<'_, S>, col: usize| -> Result<usize> {
+    let decode_column = |col: usize| -> Result<(Strip<S>, usize)> {
+        let columns = tile_range(col, mi_cols, h.tile_cols_log2);
+        let mut decoder = TileDecoder::new(shared, columns.start, columns.end)?;
         let mut end = 0;
-        for row in 0..tile_rows {
-            end = td.decode_tile(
-                tiles[row * tile_cols + col],
-                tile_range(row, mi_rows, h.tile_rows_log2),
-                tile_range(col, mi_cols, h.tile_cols_log2),
-            )?;
+        for (row, tiles) in tiles.chunks_exact(tile_cols).enumerate() {
+            let mut reader = BoolDecoder::new(tiles[col])?;
+            for row in tile_range(row, mi_rows, h.tile_rows_log2).step_by(8) {
+                decoder.decode_row(&mut reader, row, columns.clone())?;
+            }
+            end = reader.end();
         }
-        Ok(end)
+        Ok((decoder.strip, end))
     };
 
+    // The columns with the most data first, because the frame takes at least the time of the last one.
+    let mut order: Vec<usize> = (0..tile_cols).collect();
+    let bytes = |col: usize| -> usize { tiles.iter().skip(col).step_by(tile_cols).map(|tile| tile.len()).sum() };
+    order.sort_by_key(|&col| core::cmp::Reverse(bytes(col)));
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = (0..tile_cols).map(|_| Mutex::new(None)).collect();
+    run_on_threads(threads.min(tile_cols), &|| loop {
+        let next_col = order.get(next.fetch_add(1, Ordering::Relaxed));
+        let Some(&col) = next_col else { return };
+        let decoded = decode_column(col);
+        if decoded.is_err() {
+            // The frame is lost: skip the columns that are not started.
+            next.store(tile_cols, Ordering::Relaxed);
+        }
+        *lock(&results[col]) = Some(decoded);
+    });
+    let mut strips = Vec::with_capacity(tile_cols);
     let mut end = 0;
-    let strips = if threads == 1 || tile_cols == 1 {
-        let mut td = TileDecoder::new(shared, 0, mi_cols)?;
-        for col in 0..tile_cols {
-            end = decode_column(&mut td, col)?;
-        }
-        vec![td.strip]
-    } else {
-        let next = AtomicUsize::new(0);
-        let results: Vec<_> = (0..tile_cols).map(|_| Mutex::new(None)).collect();
-        run_on_threads(threads.min(tile_cols), &|| loop {
-            let col = next.fetch_add(1, Ordering::Relaxed);
-            let Some(result) = results.get(col) else { return };
-            let columns = tile_range(col, mi_cols, h.tile_cols_log2);
-            let decoded = TileDecoder::new(shared, columns.start, columns.end).and_then(|mut td| {
-                let end = decode_column(&mut td, col)?;
-                Ok((td.strip, end))
-            });
-            if decoded.is_err() {
-                // The frame is lost: skip the columns that are not started.
-                next.store(tile_cols, Ordering::Relaxed);
+    let mut missing = false;
+    for result in results {
+        match result.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(decoded) => {
+                let (strip, column_end) = decoded?;
+                strips.push(strip);
+                end = column_end;
             }
-            *lock(result) = Some(decoded);
-        });
-        let mut strips = Vec::with_capacity(tile_cols);
-        let mut missing = false;
-        for result in results {
-            match result.into_inner().unwrap_or_else(PoisonError::into_inner) {
-                Some(decoded) => {
-                    let (strip, column_end) = decoded?;
-                    strips.push(strip);
-                    end = column_end;
-                }
-                None => missing = true,
-            }
+            None => missing = true,
         }
-        if missing {
-            return Err(corrupt("tile not decoded"));
-        }
-        strips
-    };
-    let last = tiles.last().map_or(0, |tile| tile.len());
-    let total: usize = tiles.iter().map(|tile| tile.len()).sum::<usize>() + 4 * (tiles.len() - 1);
-    Ok((strips, total - last + end))
+    }
+    if missing {
+        return Err(corrupt("tile not decoded"));
+    }
+    Ok((strips, tiles_end(tiles, end)))
 }
 
 #[cfg(test)]
@@ -429,7 +460,7 @@ mod tests {
 
     /// Number of samples and of mode info in the unused buffers.
     fn pooled(pools: &Pools) -> (usize, usize) {
-        (pools.bytes.pooled_len(), pools.mi.pooled_len())
+        (pools.bytes.pooled_len(), pools.positions.pooled_len())
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::cost::{cost_bit, tree_costs, PROB_COST_SHIFT};
 use super::quantize::dc_quant;
-use super::token::{fill_token_costs, TokenCosts, PROB_SETS, TOKENS};
+use super::token::{fill_token_costs, TokenCosts, PROB_SETS, TOKEN_COSTS};
 use super::vector::VectorCosts;
 use crate::codec::probs::FrameContext;
 use crate::codec::spec_tables::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS};
@@ -97,7 +97,7 @@ pub struct Costs {
 
 impl Costs {
     pub fn new(probs: &FrameContext) -> Self {
-        let mut tokens: Box<TokenCosts> = vec![[[0; TOKENS]; 2]; PROB_SETS]
+        let mut tokens: Box<TokenCosts> = vec![[[0; TOKEN_COSTS]; 2]; PROB_SETS]
             .try_into()
             .unwrap_or_else(|_| unreachable!("the length is right"));
         fill_token_costs(&mut tokens, &probs.coef);

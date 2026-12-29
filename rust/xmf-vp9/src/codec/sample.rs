@@ -3,10 +3,12 @@
 use bytemuck::cast;
 use wide::{i16x8, u16x8, u8x16};
 
+use super::edge_filter::{self, Limits};
+use super::edge_filter8;
 use super::frame::{Frame, Planes, Pool, Pools, Samples};
 use super::transform::{self, Residual};
 use super::transform8;
-use crate::lanes::{load_samples, store_samples};
+use crate::lanes::load_samples;
 
 /// A sample of a plane.
 pub trait Sample: Copy + Default + PartialEq + Into<i32> + Send + Sync + 'static {
@@ -19,14 +21,13 @@ pub trait Sample: Copy + Default + PartialEq + Into<i32> + Send + Sync + 'static
     /// `(a + 2 * b + c) / 4`, rounded.
     fn average3(a: Self, b: Self, c: Self) -> Self;
 
-    /// Bits that the samples have beyond 8.
-    fn extra_bits(bit_depth: u8) -> i32;
+    /// Filters across the vertical edge on the left of the sample `at`. There are eight rows for each of the limits, of
+    /// which there are one or two. `size` is the transform size that sets how many samples can change.
+    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8);
 
-    /// The first eight samples.
-    fn load(samples: &[Self]) -> i16x8;
-
-    /// Stores eight values, which must be samples.
-    fn store(values: i16x8, out: &mut [Self]);
+    /// Filters across the horizontal edge above the sample `at`, with eight columns for each of the limits. See
+    /// [`filter_vertical`](Self::filter_vertical).
+    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8);
 
     /// Adds the products of eight rows of samples with the taps, and stores them, rounded.
     fn filter_line<const W: usize>(rows: [&[Self; W]; 8], taps: &[i16x8; 8], max: i32, out: &mut [Self]);
@@ -62,19 +63,12 @@ impl Sample for u8 {
         ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
     }
 
-    #[inline(always)]
-    fn extra_bits(_bit_depth: u8) -> i32 {
-        0
+    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], _bit_depth: u8) {
+        edge_filter8::filter_vertical(data, at, stride, size, limits);
     }
 
-    #[inline(always)]
-    fn load(samples: &[Self]) -> i16x8 {
-        load_samples::<8>(samples)
-    }
-
-    #[inline(always)]
-    fn store(values: i16x8, out: &mut [Self]) {
-        store_samples(values, out);
+    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], _bit_depth: u8) {
+        edge_filter8::filter_horizontal(data, at, stride, size, limits);
     }
 
     #[inline(always)]
@@ -143,20 +137,16 @@ impl Sample for u16 {
         (a + 2 * b + c + 2) >> 2
     }
 
-    #[inline(always)]
-    fn extra_bits(bit_depth: u8) -> i32 {
-        i32::from(bit_depth) - 8
+    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8) {
+        for (i, &limits) in limits.iter().enumerate() {
+            edge_filter::filter_vertical(data, at + 8 * i * stride, stride, size, limits, bit_depth);
+        }
     }
 
-    #[inline(always)]
-    fn load(samples: &[Self]) -> i16x8 {
-        let samples: [u16; 8] = samples[..8].try_into().expect("the slice has this length");
-        cast(samples)
-    }
-
-    #[inline(always)]
-    fn store(values: i16x8, out: &mut [Self]) {
-        out[..8].copy_from_slice(&cast::<i16x8, [u16; 8]>(values));
+    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[Limits], bit_depth: u8) {
+        for (i, &limits) in limits.iter().enumerate() {
+            edge_filter::filter_horizontal(data, at + 8 * i, stride, size, limits, bit_depth);
+        }
     }
 
     #[inline(always)]

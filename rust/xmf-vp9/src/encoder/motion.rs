@@ -1,6 +1,8 @@
 //! Looks for the part of a reference that is the most like a block (`vp9_mcomp.c`).
 
-use super::dsp::{by_width, column_sums, interpolated_variance, row_sums, sad, series_variance, variance, View};
+use super::dsp::{
+    by_width, column_sums, interpolated_variance, row_sums, sad, sad_below, series_variance, variance, View,
+};
 use super::inter::Limits;
 use super::picture::Plane;
 use super::quantize::ac_quant;
@@ -96,6 +98,14 @@ impl Search<'_> {
         by_width!(self.width, sad(self.source, self.at(position), self.height))
     }
 
+    #[inline]
+    fn sad_below(&self, position: [i32; 2], limit: u32) -> Option<u32> {
+        by_width!(
+            self.width,
+            sad_below(self.source, self.at(position), self.height, limit)
+        )
+    }
+
     /// Cost of a vector as a sum of absolute differences.
     #[inline]
     fn search_cost(&self, [row, column]: [i32; 2]) -> u32 {
@@ -172,10 +182,9 @@ impl Search<'_> {
                     if !self.limits.contains(candidate) {
                         continue;
                     }
-                    let sad = self.sad(candidate);
-                    if sad >= best_sad {
+                    let Some(sad) = self.sad_below(candidate, best_sad) else {
                         continue;
-                    }
+                    };
                     let sad = sad + self.search_cost(candidate);
                     if sad < best_sad {
                         best_sad = sad;
@@ -362,13 +371,12 @@ fn candidates_around<const N: usize>(
 /// Difference at a position, with the cost of its vector. This is `u32::MAX` if it is not below `limit`.
 #[inline(always)]
 fn total_below<const W: usize>(search: &Search<'_>, position: [i32; 2], limit: u32) -> u32 {
-    let sad = sad::<W>(search.source, search.at(position), search.height);
-    if sad >= limit {
-        return u32::MAX;
-    }
-    match sad + search.search_cost(position) {
-        total if total < limit => total,
-        _ => u32::MAX,
+    match sad_below::<W>(search.source, search.at(position), search.height, limit) {
+        Some(sad) => match sad + search.search_cost(position) {
+            total if total < limit => total,
+            _ => u32::MAX,
+        },
+        None => u32::MAX,
     }
 }
 

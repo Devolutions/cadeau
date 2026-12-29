@@ -1,5 +1,6 @@
 //! Decoded frame storage and the per-8x8 mode info grid.
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::sample::Sample;
@@ -61,27 +62,81 @@ impl Default for MiInfo {
     }
 }
 
-/// Mode info of a whole frame (MiRows x MiCols).
+/// Mode info of the blocks in some columns of a frame, by MI.
+///
+/// There is only one for each block, because large blocks have many positions.
 #[derive(Debug, Default)]
 pub struct MiGrid {
     pub cols: usize,
-    pub mi: Vec<MiInfo>,
+    /// For each position, which block is there. The positions that are not decoded have the first block.
+    positions: Vec<u32>,
+    /// The first one does not belong to the frame.
+    blocks: Vec<MiInfo>,
 }
 
 impl MiGrid {
+    pub fn new(rows: usize, cols: usize, pools: &Pools) -> Result<Self> {
+        let mut positions = pools.positions.take(rows * cols, 0)?;
+        positions.fill(0);
+        let mut blocks = pools.blocks.take_any();
+        blocks.clear();
+        blocks.push(MiInfo::default());
+        Ok(MiGrid {
+            cols,
+            positions,
+            blocks,
+        })
+    }
+
     #[inline]
     pub fn at(&self, r: usize, c: usize) -> &MiInfo {
-        &self.mi[r * self.cols + c]
+        &self.blocks[self.positions[r * self.cols + c] as usize]
+    }
+
+    /// Adds a block at these rows and columns.
+    #[inline]
+    pub fn add(&mut self, rows: Range<usize>, cols: Range<usize>, info: MiInfo) -> Result<()> {
+        if self.blocks.len() == self.blocks.capacity() {
+            let more = self.blocks.len();
+            self.blocks.try_reserve(more).map_err(|_| DecodeError::OutOfMemory)?;
+        }
+        let block = self.blocks.len() as u32;
+        self.blocks.push(info);
+        for r in rows {
+            let row = &mut self.positions[r * self.cols..][cols.clone()];
+            // Most blocks are small, and not worth a call.
+            for position in row {
+                *position = block;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds all the blocks of a grid with the same rows, from the column `first`.
+    pub fn append(&mut self, other: &Self, first: usize) -> Result<()> {
+        let base = self.blocks.len() as u32;
+        self.blocks
+            .try_reserve(other.blocks.len())
+            .map_err(|_| DecodeError::OutOfMemory)?;
+        self.blocks.extend_from_slice(&other.blocks);
+        let rows = self.positions.chunks_exact_mut(self.cols);
+        for (row, others) in rows.zip(other.positions.chunks_exact(other.cols)) {
+            for (position, other) in row[first..].iter_mut().zip(others) {
+                *position = base + other;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the buffers back.
+    pub fn recycle(self, pools: &Pools) {
+        pools.positions.put(self.positions);
+        pools.blocks.put(self.blocks);
     }
 }
 
-/// Scratch rows above the samples of every band: the loop filter of superblock row r reads 8
-/// and modifies up to 7 rows of row r - 1 (the 16-wide filter of the horizontal edges on top of
-/// row r), so those rows are copied there while row r is filtered (see `post`).
-pub const BAND_PAD: usize = 8;
-
-/// Consecutive rows of a frame, per plane.
-pub type Band<S> = [Vec<S>; 3];
+/// A buffer for each plane.
+pub type Buffers<S> = [Vec<S>; 3];
 
 /// Frame metadata from the frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,17 +193,11 @@ pub enum Samples {
 }
 
 /// The samples of a frame.
-///
-/// They are either in a single band (`pad` = 0), or in one band per superblock row, each with `pad` scratch rows on top of
-/// its own rows. The second form is what the parallel loop filter produces.
 pub struct Planes<S> {
     pub strides: [usize; 3],
     /// Visible (cropped) plane sizes.
     pub vis: [(usize, usize); 3],
-    /// Rows per band of each plane, without the scratch rows.
-    band_h: [usize; 3],
-    pad: usize,
-    bands: Vec<Band<S>>,
+    samples: Buffers<S>,
 }
 
 impl Frame {
@@ -162,58 +211,28 @@ impl Frame {
 }
 
 impl<S: Sample> Planes<S> {
-    /// Planes in a single band.
-    pub fn whole(geo: &Geometry, band: Band<S>) -> Self {
+    /// `samples` has the sizes of `geo`.
+    pub fn new(geo: &Geometry, samples: Buffers<S>) -> Self {
         Self {
             strides: geo.strides,
             vis: geo.vis,
-            band_h: geo.heights,
-            pad: 0,
-            bands: vec![band],
+            samples,
         }
     }
 
-    /// Planes in one band per superblock row, with [`BAND_PAD`] scratch rows each.
-    pub fn banded(info: &FrameInfo, geo: &Geometry, bands: Vec<Band<S>>) -> Self {
-        Self {
-            strides: geo.strides,
-            vis: geo.vis,
-            band_h: band_heights(info),
-            pad: BAND_PAD,
-            bands,
-        }
-    }
-
-    /// Row `y` of plane `p` (all `strides[p]` samples).
+    /// The rows of plane `p` from the row `y`, `strides[p]` samples each.
     #[inline]
-    pub fn row(&self, p: usize, y: usize) -> &[S] {
-        let bh = self.band_h[p];
-        let s = self.strides[p];
-        let o = (y % bh + self.pad) * s;
-        &self.bands[y / bh][p][o..o + s]
+    pub fn rows_from(&self, p: usize, y: usize) -> &[S] {
+        &self.samples[p][y * self.strides[p]..]
     }
 
-    /// Rows `y0..y1` of plane `p` as one slice with stride `strides[p]` when they lie in one band:
-    /// (band samples, offset of row y0).
-    #[inline]
-    pub fn span(&self, p: usize, y0: usize, y1: usize) -> Option<(&[S], usize)> {
-        let bh = self.band_h[p];
-        let r = y0 / bh;
-        if (y1 - 1) / bh != r {
-            return None;
-        }
-        Some((&self.bands[r][p], (y0 % bh + self.pad) * self.strides[p]))
-    }
-
-    /// The visible rows of plane `p` as one slice with stride `strides[p]`, if they are in a single band.
-    pub fn whole_plane(&self, p: usize) -> Option<&[S]> {
-        let rows = self.vis[p].1;
-        let (samples, start) = self.span(p, 0, rows)?;
-        samples.get(start..start + rows * self.strides[p])
+    /// The visible rows of plane `p`, `strides[p]` samples each.
+    pub fn visible_rows(&self, p: usize) -> &[S] {
+        &self.samples[p][..self.vis[p].1 * self.strides[p]]
     }
 
     fn recycle(&mut self, pools: &Pools) {
-        for plane in self.bands.drain(..).flatten() {
+        for plane in core::mem::take(&mut self.samples) {
             S::pool(pools).put(plane);
         }
     }
@@ -228,12 +247,6 @@ impl Drop for Frame {
     }
 }
 
-/// Rows of a superblock row in each plane.
-pub fn band_heights(info: &FrameInfo) -> [usize; 3] {
-    let chroma = 64 >> info.ss_y as usize;
-    [64, chroma, chroma]
-}
-
 /// Recycled buffers (strip / frame planes, mode info), so that steady-state decoding does not
 /// allocate (and page-fault) megabytes per frame.
 pub struct Pool<T> {
@@ -241,7 +254,7 @@ pub struct Pool<T> {
     bufs: Mutex<Option<Vec<Vec<T>>>>,
 }
 
-/// More than the buffers of a frame made of bands, so that the buffers of a frame are all reused.
+/// More than the buffers that a frame needs, so that they are all reused.
 const MAX_POOLED: usize = 1024;
 
 impl<T> Default for Pool<T> {
@@ -269,6 +282,11 @@ impl<T: Clone> Pool<T> {
         v.try_reserve_exact(len).map_err(|_| DecodeError::OutOfMemory)?;
         v.resize(len, fill);
         Ok(v)
+    }
+
+    /// A buffer of any length with unspecified contents.
+    pub fn take_any(&self) -> Vec<T> {
+        lock(&self.bufs).as_mut().and_then(Vec::pop).unwrap_or_default()
     }
 
     /// Keeps a buffer for later, or frees it if the pool is closed.
@@ -299,7 +317,9 @@ impl<T: Clone> Pool<T> {
 pub struct Pools {
     pub bytes: Pool<u8>,
     pub words: Pool<u16>,
-    pub mi: Pool<MiInfo>,
+    /// See [`MiGrid`].
+    pub positions: Pool<u32>,
+    pub blocks: Pool<MiInfo>,
 }
 
 impl Pools {
@@ -307,7 +327,8 @@ impl Pools {
     pub fn close(&self) {
         self.bytes.close();
         self.words.close();
-        self.mi.close();
+        self.positions.close();
+        self.blocks.close();
     }
 }
 

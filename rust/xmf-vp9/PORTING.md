@@ -16,7 +16,7 @@ How this crate replaces libvpx 1.10.0 behind `XmfVpxDecoder`, `XmfVpxImage` and 
 | `XmfVpxImage_GetPlane`, `GetStride` | `Plane::data`, `Plane::stride`, in bytes. As with libvpx, there can be padding at the end of the rows. |
 | `XmfVpxImage_GetColorSpace`, `GetColorRange` | `Frame::color_space() as i32`, `Frame::color_range() as i32` |
 
-A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to keep it longer: with 8 bits, this does not copy the samples, but keeps the memory of the decoder in use.
+A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to keep it longer: this does not copy the samples, but keeps the memory of the decoder in use.
 
 `XmfVpxImage_GetFormat` returns a `vpx_img_fmt_t`: `0x102` for `I420`, `0x105` for `I422`, `0x106` for `I444`, `0x107` for `I440`, plus `0x800` if the bit depth is not 8. Samples then take two bytes.
 
@@ -116,20 +116,31 @@ Two passes, lookahead, alternate reference frames, compound prediction, variable
 
 # Speed
 
-One thread, `wide` for the vector instructions, no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
+The vector instructions come from `wide`, and on x86 from `safe_arch` for the averages and the sums of absolute differences of bytes. There is no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
 
-These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`, on a real recording of 1920 × 1200 pixels at 1000 kbit/s:
+These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide at 1000 kbit/s: a real recording, and a made-up desktop. They come from Rust 1.82 with `codegen-units = 1`, and are the lowest and highest of three runs:
 
-| | Median frame | 95th percentile |
-| --- | --- | --- |
-| Encoder, speed 4 (default) | 1.3 | 1.2 |
-| Encoder, speed 6 (sane) | 1.2 | 1.4 |
-| Encoder, speed 9 (best performance) | 1.2 | 1.4 |
-| Decoder | 1.2 to 1.4 | 1.2 to 1.4 |
+| One thread | Median frame before | Median frame | All the frames | 95th percentile |
+| --- | --- | --- | --- | --- |
+| Encoder, speed 4 (default) | 1.20 to 1.29 | 1.12 to 1.16 | 1.10 to 1.17 | 1.07 to 1.26 |
+| Encoder, speed 6 (sane) | 1.14 to 1.22 | 1.05 to 1.19 | 1.13 to 1.16 | 1.14 to 1.26 |
+| Encoder, speed 9 (best performance) | 1.12 to 1.22 | 1.09 to 1.18 | 1.10 to 1.13 | 1.09 to 1.37 |
+| Decoder | 1.11 to 1.31 | 0.98 to 1.10 | 1.01 to 1.09 | 1.02 to 1.25 |
 
-The slowest frames of the encoder, which are changes of the whole screen, take 1.1 to 1.6 times as long as with libvpx. For a median frame, the encoder takes 38, 10 and 8 ms, and the decoder 2 to 3 ms.
+For a median frame, the encoder takes about 45, 10 and 7.5 ms, and the decoder 2 to 2.5 ms.
 
-On made-up videos of the same size, a median frame takes the decoder 1.3 to 1.6 times as long as libvpx, and up to 1.8 times for small frames between changes of the whole screen. Two threads help little for a recording of a screen. With four, a median frame takes about as long as with libvpx on one thread, or less.
+The workers of `xmf.dll` run one after the other, so several threads do not make it faster. Here, this is also the case of the encoder, but not of the decoder:
+
+| Median frame | 2 threads | 4 threads | 8 threads |
+| --- | --- | --- | --- |
+| Encoder | 1.05 to 1.22 | 1.01 to 1.25 | 1.02 to 1.24 |
+| Decoder | 0.78 to 1.18 | 0.60 to 0.79 | 0.57 to 0.80 |
+
+Pictures that change a lot take longer: between 1.2 and 1.3 times the time of libvpx for a made-up video, and 1.2 to 1.5 times for changes of the whole screen.
+
+With one thread, the decoder filters a row of superblocks once the next one is decoded, while its samples are still in the caches of the processor. With several threads, it decodes the tile columns separately, then puts them together and filters them row by row.
+
+Rust 1.82 compiles some loops over the smallest and largest of the differences of bytes to wrong code in release builds. `difference_range` in `src/encoder/dsp.rs` uses explicit vectors because of this, and a test checks it.
 
 The decoder keeps 8-bit frames as bytes and the others as 16-bit words: `codec/sample.rs` has what differs, and the rest is generic. The encoder uses the same intra prediction, interpolation, loop filter of an edge and inverse transforms.
 

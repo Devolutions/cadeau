@@ -1,6 +1,8 @@
 //! Residual syntax (6.4.21 - 6.4.26) with the prediction and reconstruction processes it
 //! triggers (8.5, 8.6).
 
+use bytemuck::{cast_slice, cast_slice_mut};
+
 use super::{Blk, TileDecoder};
 use crate::codec::boolcoder::BoolDecoder;
 use crate::codec::frame::Mv;
@@ -96,9 +98,13 @@ impl<S: Sample> TileDecoder<'_, S> {
                                 };
                                 let out = &mut self.strip.planes[plane][o..];
                                 S::add_residual(&residual, self.bit_depth, out, stride);
-                                let sc = scan(tx_sz, tx_type);
-                                for &p in &sc[..eob] {
-                                    self.coefs[p as usize] = 0;
+                                let size = 4 << tx_sz;
+                                if eob > 2 * size {
+                                    self.coefs[..rows * size].fill(0);
+                                } else {
+                                    for position in &order(tx_sz, tx_type)[..eob] {
+                                        self.coefs[usize::from(position.index)] = 0;
+                                    }
                                 }
                             }
                         }
@@ -157,14 +163,11 @@ impl<S: Sample> TileDecoder<'_, S> {
         tx_sz: u8,
         tx_type: u8,
     ) -> (usize, usize) {
-        let seg_eob = 16usize << (tx_sz << 1);
-        let sc = &scan(tx_sz, tx_type)[..seg_eob];
-        let nb = &neighbors(tx_sz, tx_type)[..seg_eob];
-        let bands: &[u8] = if tx_sz == 0 { &COEFBAND_4X4 } else { &COEFBAND_8X8PLUS };
-        let bands = &bands[..seg_eob];
+        let order = order(tx_sz, tx_type);
         let ptype = (plane > 0) as usize;
         let rtype = b.is_inter as usize;
-        let probs = &self.fc.coef[tx_sz as usize][ptype][rtype];
+        // By band, then by context.
+        let probs: &[[u8; 3]] = &cast_slice(&self.fc.coef[tx_sz as usize][ptype][rtype])[..36];
         let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
         let max_x4 = (2 * self.mi_cols) >> sx;
         let max_y4 = (2 * self.mi_rows) >> sy;
@@ -180,116 +183,68 @@ impl<S: Sample> TileDecoder<'_, S> {
                 left |= self.left_nonzero[plane][y4 + i];
             }
         }
-        let ctx0 = (above + left) as usize;
-        let q = self.s.seg_q[b.seg_id as usize][ptype];
+        let q = self.s.seg_q[b.seg_id as usize][ptype].map(i64::from);
         let dq_shift = (tx_sz == TX_32X32) as u32;
         let pareto = pareto_full();
         let counting = self.s.counting;
         let bit_depth = self.bit_depth;
         let mut max_pos = 0usize;
         let mut check_eob = true;
-        let mut c = 0usize;
-        let tc = &mut self.token_cache;
-        let coefs = &mut self.coefs;
-        let more_counts = &mut self.strip.counts.more_coefs[tx_sz as usize][ptype][rtype];
-        let token_counts = &mut self.strip.counts.token[tx_sz as usize][ptype][rtype];
+        let energies = &mut *self.token_cache;
+        let coefs = &mut *self.coefs;
+        let counts = &mut self.strip.counts;
+        let more_counts: &mut [[u32; 2]] =
+            &mut cast_slice_mut(&mut counts.more_coefs[tx_sz as usize][ptype][rtype])[..36];
+        let token_counts: &mut [[u32; 3]] = &mut cast_slice_mut(&mut counts.token[tx_sz as usize][ptype][rtype])[..36];
         // The compiler only keeps a local variable in registers.
         let mut bd = reader.clone();
-        while c < seg_eob {
-            let pos = sc[c] as usize;
-            let band = bands[c] as usize;
-            let ctx = if c == 0 {
-                ctx0
+        let mut end = order.len();
+        for (c, position) in order.iter().enumerate() {
+            let pos = usize::from(position.index) & 1023;
+            let set = if c == 0 {
+                usize::from(above + left)
             } else {
-                let (a, bb) = nb[c];
-                ((1 + tc[a as usize] + tc[bb as usize]) >> 1) as usize
+                position.set(energies)
             };
-            let p = &probs[band][ctx];
+            let p = &probs[set];
             if check_eob {
-                let more = bd.read_bool(p[0]);
+                let more = bd.read_branch(p[0]);
                 if counting {
-                    more_counts[band][ctx][more as usize] += 1;
+                    more_counts[set][usize::from(more)] += 1;
                 }
                 if !more {
+                    end = c;
                     break;
                 }
             }
-            if !bd.read_bool(p[1]) {
-                tc[pos] = 0;
+            if !bd.read_branch(p[1]) {
+                energies[pos] = 0;
                 if counting {
-                    token_counts[band][ctx][0] += 1;
+                    token_counts[set][0] += 1;
                 }
                 check_eob = false;
-                c += 1;
                 continue;
             }
             check_eob = true;
-            let token: usize;
-            let coef: i64;
-            if !bd.read_bool(p[2]) {
-                if counting {
-                    token_counts[band][ctx][1] += 1;
-                }
-                token = 1;
-                coef = 1;
-            } else {
-                if counting {
-                    token_counts[band][ctx][2] += 1;
-                }
-                let pp = &pareto[p[2].max(1) as usize - 1];
-                token = if !bd.read_bool(pp[0]) {
-                    if !bd.read_bool(pp[1]) {
-                        2
-                    } else if !bd.read_bool(pp[2]) {
-                        3
-                    } else {
-                        4
-                    }
-                } else if !bd.read_bool(pp[3]) {
-                    if !bd.read_bool(pp[4]) {
-                        5
-                    } else {
-                        6
-                    }
-                } else if !bd.read_bool(pp[5]) {
-                    if !bd.read_bool(pp[6]) {
-                        7
-                    } else {
-                        8
-                    }
-                } else if !bd.read_bool(pp[7]) {
-                    9
-                } else {
-                    10
-                };
-                // read_coef (6.4.26)
-                let (cat, num_extra, base) = EXTRA_BITS[token];
-                let mut v = base as i64;
-                if token == 10 {
-                    for e in 0..(bit_depth as u32 - 8) {
-                        if bd.read_bool(255) {
-                            v += 1 << (5 + bit_depth as u32 - e);
-                        }
-                    }
-                }
-                let cp = CAT_PROBS[cat as usize];
-                for e in 0..num_extra as usize {
-                    if bd.read_bool(cp[e]) {
-                        v += 1 << (num_extra as usize - 1 - e);
-                    }
-                }
-                coef = v;
+            let is_large = bd.read_branch(p[2]);
+            if counting {
+                token_counts[set][1 + usize::from(is_large)] += 1;
             }
-            tc[pos] = ENERGY_CLASS[token];
+            let (energy, coef) = if is_large {
+                let token = read_large_token(&mut bd, &pareto[usize::from(p[2].max(1)) - 1]);
+                (ENERGY_CLASS[token], read_value(&mut bd, token, bit_depth))
+            } else {
+                (ENERGY_CLASS[1], 1)
+            };
+            energies[pos] = energy;
             let sign = bd.read_bool(128);
-            let qv = if pos == 0 { q[0] } else { q[1] } as i64;
-            let d = ((coef * qv) >> dq_shift) as i32;
-            coefs[pos] = if sign { d.wrapping_neg() } else { d };
+            let d = ((coef * q[usize::from(pos > 0)]) >> dq_shift) as i32;
+            // The opposite if there is a sign.
+            coefs[pos] = (d ^ -i32::from(sign)).wrapping_add(i32::from(sign));
             max_pos = max_pos.max(pos);
-            c += 1;
         }
         *reader = bd;
-        (c, (max_pos >> (2 + tx_sz)) + 1)
+        (end, (max_pos >> (2 + tx_sz)) + 1)
     }
 
     /// Intra prediction process (8.5.1) for one transform block.
@@ -435,4 +390,38 @@ impl<S: Sample> TileDecoder<'_, S> {
         }
         Ok(())
     }
+}
+
+/// Reads the rest of a token for a value of 2 or more.
+#[inline(always)]
+fn read_large_token(bd: &mut BoolDecoder<'_>, probs: &[u8; 8]) -> usize {
+    if !bd.read_branch(probs[0]) {
+        if !bd.read_branch(probs[1]) {
+            2
+        } else {
+            3 + usize::from(bd.read_bool(probs[2]))
+        }
+    } else if !bd.read_branch(probs[3]) {
+        5 + usize::from(bd.read_bool(probs[4]))
+    } else if !bd.read_branch(probs[5]) {
+        7 + usize::from(bd.read_bool(probs[6]))
+    } else {
+        9 + usize::from(bd.read_bool(probs[7]))
+    }
+}
+
+/// Reads the bits of a value that its token does not give (read_coef, 6.4.26).
+#[inline(always)]
+fn read_value(bd: &mut BoolDecoder<'_>, token: usize, bit_depth: u8) -> i64 {
+    let (category, bits, base) = EXTRA_BITS[token];
+    let mut extra = 0;
+    if token == 10 {
+        for _ in 8..bit_depth {
+            extra = extra * 2 + i64::from(bd.read_bool(255));
+        }
+    }
+    for &prob in &CAT_PROBS[usize::from(category)][..usize::from(bits)] {
+        extra = extra * 2 + i64::from(bd.read_bool(prob));
+    }
+    i64::from(base) + extra
 }

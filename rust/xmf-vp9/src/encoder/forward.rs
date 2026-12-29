@@ -10,7 +10,7 @@ use wide::{i16x8, CmpGt, CmpLt};
 
 use crate::codec::tables::{ADST_ADST, ADST_DCT, DCT_ADST, TX_16X16, TX_4X4, TX_8X8};
 use crate::codec::transform8::{COS, SIN};
-use crate::lanes::{load, store_wide, swap4, widen_low, Pairs, Sums};
+use crate::lanes::{load, store, swap4, Pairs, Sums};
 
 /// The same position of eight columns or rows, transformed together.
 type Lanes = i16x8;
@@ -296,7 +296,7 @@ fn quarter_up_if_positive(values: Lanes) -> Lanes {
 fn transform<const N: usize, const GROUPS: usize>(
     residual: &[i16],
     stride: usize,
-    out: &mut [i32],
+    out: &mut [i16],
     columns: impl Fn(&mut [Lanes; N]),
     middle: impl Fn(Lanes) -> Lanes,
     rows: impl Fn(&mut [Lanes; N]),
@@ -322,7 +322,7 @@ fn transform<const N: usize, const GROUPS: usize>(
         for (x, block) in lines.chunks_exact_mut(8).enumerate() {
             swap8(block, &end);
             for (&line, out) in block.iter().zip(out.chunks_exact_mut(N)) {
-                store_wide(line, &mut out[8 * x..]);
+                store(line, &mut out[8 * x..]);
             }
         }
     }
@@ -347,7 +347,7 @@ fn swap8(block: &mut [Lanes], change: impl Fn(Lanes) -> Lanes) {
 
 macro_rules! square_transform {
     ($name:ident, $n:literal, $dct:ident, $adst:ident, $middle:expr, $end:expr) => {
-        fn $name(residual: &[i16], stride: usize, out: &mut [i32], tx_type: u8) {
+        fn $name(residual: &[i16], stride: usize, out: &mut [i16], tx_type: u8) {
             let dct = |x: &mut [Lanes; $n]| *x = $dct(*x);
             let adst = |x: &mut [Lanes; $n]| *x = $adst(*x);
             match tx_type {
@@ -364,13 +364,13 @@ square_transform!(forward8, 8, dct8, adst8, |v| v, halve);
 square_transform!(forward16, 16, dct16, adst16, quarter_up_if_negative, |v| v);
 
 /// The 16x16 DCT rounds between the passes in another way than the other types.
-fn forward16_dct(residual: &[i16], stride: usize, out: &mut [i32]) {
+fn forward16_dct(residual: &[i16], stride: usize, out: &mut [i16]) {
     let dct = |x: &mut [Lanes; 16]| *x = dct16(*x);
     transform::<16, 2>(residual, stride, out, dct, quarter, dct, |v| v);
 }
 
 /// The variant for rate-distortion decisions, with less precision. The presets of XMF use it everywhere.
-fn forward32(residual: &[i16], stride: usize, out: &mut [i32]) {
+fn forward32(residual: &[i16], stride: usize, out: &mut [i16]) {
     transform::<32, 4>(
         residual,
         stride,
@@ -387,7 +387,7 @@ fn forward32(residual: &[i16], stride: usize, out: &mut [i32]) {
 fn transform4(
     residual: &[i16],
     stride: usize,
-    out: &mut [i32],
+    out: &mut [i16],
     columns: impl Fn([Lanes; 4]) -> [Lanes; 4],
     rows: impl Fn([Lanes; 4]) -> [Lanes; 4],
 ) {
@@ -400,11 +400,11 @@ fn transform4(
     input[0] += Lanes::new([i16::from(residual[0] != 0), 0, 0, 0, 0, 0, 0, 0]);
     let output = swap4(rows(swap4(columns(input))));
     for (out, line) in out[..16].chunks_exact_mut(4).zip(output) {
-        out.copy_from_slice(&widen_low(quarter(line)));
+        out.copy_from_slice(&quarter(line).as_array_ref()[..4]);
     }
 }
 
-fn forward4(residual: &[i16], stride: usize, out: &mut [i32], tx_type: u8) {
+fn forward4(residual: &[i16], stride: usize, out: &mut [i16], tx_type: u8) {
     match tx_type {
         ADST_DCT => transform4(residual, stride, out, adst4, dct4),
         DCT_ADST => transform4(residual, stride, out, dct4, adst4),
@@ -414,7 +414,7 @@ fn forward4(residual: &[i16], stride: usize, out: &mut [i32], tx_type: u8) {
 }
 
 /// Transforms a block of `4 << tx_size` samples per side.
-pub fn forward_transform(residual: &[i16], stride: usize, out: &mut [i32], tx_size: u8, tx_type: u8) {
+pub fn forward_transform(residual: &[i16], stride: usize, out: &mut [i16], tx_size: u8, tx_type: u8) {
     match (tx_size, tx_type) {
         (TX_4X4, _) => forward4(residual, stride, out, tx_type),
         (TX_8X8, _) => forward8(residual, stride, out, tx_type),
@@ -425,7 +425,7 @@ pub fn forward_transform(residual: &[i16], stride: usize, out: &mut [i32], tx_si
 }
 
 /// Lossless transform (`vp9_fwht4x4`).
-pub fn walsh_hadamard(residual: &[i16], stride: usize, out: &mut [i32]) {
+pub fn walsh_hadamard(residual: &[i16], stride: usize, out: &mut [i16]) {
     let pass = |[mut a, mut b, mut c, mut d]: [i32; 4]| {
         a += b;
         d -= c;
@@ -438,7 +438,7 @@ pub fn walsh_hadamard(residual: &[i16], stride: usize, out: &mut [i32]) {
     };
     let columns: [[i32; 4]; 4] = array::from_fn(|x| pass(array::from_fn(|y| i32::from(residual[y * stride + x]))));
     for (y, row) in out[..16].chunks_exact_mut(4).enumerate() {
-        row.copy_from_slice(&pass(array::from_fn(|x| columns[x][y])).map(|v| v * 4));
+        row.copy_from_slice(&pass(array::from_fn(|x| columns[x][y])).map(|v| (v * 4) as i16));
     }
 }
 
@@ -466,11 +466,11 @@ fn hadamard8x8(residual: &[i16], stride: usize) -> [Lanes; 8] {
 /// Hadamard transform of 8x8 or 16x16 samples. It costs less than a DCT, and is good enough for an estimate.
 ///
 /// 16 bits are enough for the residuals of 8-bit samples: 256 of them, halved, make at most 32,640.
-pub fn hadamard(residual: &[i16], stride: usize, out: &mut [i32], tx_size: u8) {
+pub fn hadamard(residual: &[i16], stride: usize, out: &mut [i16], tx_size: u8) {
     if tx_size == TX_8X8 {
         let columns = hadamard8x8(residual, stride);
         for (column, out) in columns.into_iter().zip(out[..64].chunks_exact_mut(8)) {
-            store_wide(column, out);
+            store(column, out);
         }
         return;
     }
@@ -481,10 +481,10 @@ pub fn hadamard(residual: &[i16], stride: usize, out: &mut [i32], tx_size: u8) {
     for i in 0..8 {
         let (a, b) = ((first[i] + second[i]) >> 1, (first[i] - second[i]) >> 1);
         let (c, d) = ((third[i] + fourth[i]) >> 1, (third[i] - fourth[i]) >> 1);
-        store_wide(a + c, &mut out0[8 * i..]);
-        store_wide(b + d, &mut out1[8 * i..]);
-        store_wide(a - c, &mut out2[8 * i..]);
-        store_wide(b - d, &mut out3[8 * i..]);
+        store(a + c, &mut out0[8 * i..]);
+        store(b + d, &mut out1[8 * i..]);
+        store(a - c, &mut out2[8 * i..]);
+        store(b - d, &mut out3[8 * i..]);
     }
 }
 
@@ -495,10 +495,11 @@ mod tests {
     use crate::codec::transform8::add_residual;
 
     /// Transforms all the coefficients of a block back.
-    fn inverse_transform(coefs: &[i32], tx_size: u8, tx_type: u8, out: &mut [u8]) {
+    fn inverse_transform(coefficients: &[i16], tx_size: u8, tx_type: u8, out: &mut [u8]) {
         let size = 4 << tx_size;
+        let coefs: Vec<i32> = coefficients.iter().map(|&coefficient| coefficient.into()).collect();
         let residual = Residual {
-            coefs,
+            coefs: &coefs,
             tx_size,
             tx_type,
             is_lossless: false,
@@ -521,7 +522,7 @@ mod tests {
                         (state >> 25) as i16 - 64
                     })
                     .collect();
-                let mut coefficients = vec![0i32; n * n];
+                let mut coefficients = vec![0; n * n];
                 forward_transform(&residual, n, &mut coefficients, tx_size, tx_type);
                 let mut out = vec![128u8; n * n];
                 inverse_transform(&coefficients, tx_size, tx_type, &mut out);
@@ -551,7 +552,7 @@ mod tests {
                 let residual: Vec<i16> = is_white.iter().map(|&white| if white { 255 } else { -255 }).collect();
                 // From black to white, or from white to black.
                 let prediction: Vec<u8> = is_white.iter().map(|&white| if white { 0 } else { 255 }).collect();
-                let mut coefficients = vec![0i32; n * n];
+                let mut coefficients = vec![0; n * n];
                 for tx_type in 0..if tx_size == 3 { 1 } else { 4 } {
                     let mut out = prediction.clone();
                     forward_transform(&residual, n, &mut coefficients, tx_size, tx_type);

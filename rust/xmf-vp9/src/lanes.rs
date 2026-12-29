@@ -3,7 +3,7 @@
 use std::ops::{Add, Sub};
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, i32x8, u8x16};
+use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
 
 /// Eight values of 32 bits.
 #[derive(Clone, Copy)]
@@ -99,24 +99,10 @@ pub fn load_samples<const N: usize>(samples: &[u8]) -> i16x8 {
     i16x8::from_u8x16_low(u8x16::new(bytes))
 }
 
-/// Stores eight samples, limited to 8 bits.
-#[inline(always)]
-pub fn store_samples(samples: i16x8, out: &mut [u8]) {
-    let bytes = u8x16::narrow_i16x8(samples, samples).to_array();
-    out[..8].copy_from_slice(&bytes[..8]);
-}
-
 /// Stores eight values.
 #[inline(always)]
-pub fn store_wide(values: i16x8, out: &mut [i32]) {
-    out[..8].copy_from_slice(i32x8::from_i16x8(values).as_array_ref());
-}
-
-/// The first four values.
-#[inline(always)]
-pub fn widen_low(values: i16x8) -> [i32; 4] {
-    let [low, _]: [i32x4; 2] = cast(i32x8::from_i16x8(values));
-    low.to_array()
+pub fn store(values: i16x8, out: &mut [i16]) {
+    out[..8].copy_from_slice(values.as_array_ref());
 }
 
 /// Swaps the rows and the columns of 4x4 values, in the first four lanes.
@@ -127,4 +113,70 @@ pub fn swap4(x: [i16x8; 4]) -> [i16x8; 4] {
     let pairs = Pairs::new(even, odd);
     let ([y0, y1], [y2, y3]): ([u64; 2], [u64; 2]) = (cast(pairs.first()), cast(pairs.last()));
     [y0, y1, y2, y3].map(|line| cast([line, 0]))
+}
+
+/// Averages of two samples, rounded up.
+#[inline(always)]
+pub fn average_up(a: u8x16, b: u8x16) -> u8x16 {
+    // Not all the versions of the compiler find this instruction.
+    #[cfg(target_feature = "sse2")]
+    let average = cast(safe_arch::average_u8_m128i(cast(a), cast(b)));
+    #[cfg(not(target_feature = "sse2"))]
+    let average = portable_average_up(a, b);
+    average
+}
+
+/// Averages of two samples, rounded down.
+#[inline(always)]
+pub fn average_down(a: u8x16, b: u8x16) -> u8x16 {
+    average_up(a, b) - ((a ^ b) & u8x16::splat(1))
+}
+
+#[cfg(any(test, not(target_feature = "sse2")))]
+#[inline(always)]
+fn portable_average_up(a: u8x16, b: u8x16) -> u8x16 {
+    let halves: u64x2 = cast((a ^ b) & u8x16::splat(0xFE));
+    (a | b) - cast::<u64x2, u8x16>(halves >> 1)
+}
+
+/// Absolute differences, whose sum is the sum of the lanes.
+#[inline(always)]
+pub fn absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
+    #[cfg(target_feature = "sse2")]
+    let sums = cast(safe_arch::sum_of_u8_abs_diff_m128i(cast(a), cast(b)));
+    #[cfg(not(target_feature = "sse2"))]
+    let sums = portable_absolute_differences(a, b);
+    sums
+}
+
+#[cfg(any(test, not(target_feature = "sse2")))]
+#[inline(always)]
+fn portable_absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
+    let pairs = a.to_array().into_iter().zip(b.to_array());
+    let sum: u32 = pairs.map(|(a, b)| (i32::from(a) - i32::from(b)).unsigned_abs()).sum();
+    u64x2::new([sum.into(), 0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All the pairs of samples.
+    #[test]
+    fn averages_and_differences_are_those_of_the_samples() {
+        for (a, start) in (0..=255).flat_map(|a| (0..=240).step_by(16).map(move |start| (a, start))) {
+            let others: [u8; 16] = std::array::from_fn(|i| start + i as u8);
+            let average = |round: u16| others.map(|b| ((u16::from(a) + u16::from(b) + round) / 2) as u8);
+            let (a, b) = (u8x16::splat(a), u8x16::new(others));
+            assert_eq!(average_up(a, b).to_array(), average(1));
+            assert_eq!(average_down(a, b).to_array(), average(0));
+            assert_eq!(portable_average_up(a, b).to_array(), average(1));
+
+            let sum = |sums: u64x2| sums.to_array().into_iter().sum::<u64>();
+            assert_eq!(
+                sum(absolute_differences(a, b)),
+                sum(portable_absolute_differences(a, b))
+            );
+        }
+    }
 }

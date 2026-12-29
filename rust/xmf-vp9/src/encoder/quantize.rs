@@ -8,7 +8,7 @@ use wide::{i16x8, i32x4, u16x8, u64x2, CmpEq, CmpGt, CmpLt};
 use super::dsp::{squares, sum_of};
 use crate::codec::spec_tables::{AC_QLOOKUP, DC_QLOOKUP};
 use crate::codec::tables::{scan, TX_32X32};
-use crate::lanes::{load, load_narrow, store_wide};
+use crate::lanes::{load, store};
 
 /// Quantizer index of each of the 64 levels that a configuration can name.
 pub fn quantizer_to_qindex(quantizer: u32) -> i32 {
@@ -152,7 +152,7 @@ fn double_high_product(a: i16x8, b: i16x8) -> i16x8 {
 
 /// Where the output of a quantizer goes.
 pub struct Quantized<'a> {
-    pub levels: &'a mut [i32],
+    pub levels: &'a mut [i16],
     pub dequantized: &'a mut [i32],
 }
 
@@ -164,12 +164,35 @@ pub struct Quantizer {
     /// Steps of the first eight coefficients.
     first: Steps,
     others: Steps,
+    /// For each transform size, the residuals with less energy than this have no levels but zeros.
+    empty_below: [u32; 4],
 }
+
+/// Most that the rounding steps of the forward transform of each size can add to a coefficient.
+///
+/// These are the sums of the largest errors of the steps, each times its weight in the coefficient.
+const ROUNDING_ERRORS: [i32; 4] = [2, 9, 26, 23];
 
 impl Quantizer {
     pub fn new(qindex: i32) -> Self {
         let (dc, ac) = (Step::new(qindex, true), Step::new(qindex, false));
+        // Both quantizers give zeros for smaller magnitudes.
+        let limits = [dc, ac].map(|step| step.zero_bin.min(step.size - step.fast_round));
+        let limit = limits[0].min(limits[1]);
+        let empty_below = std::array::from_fn(|tx_size| {
+            // Without the rounding, the energy of the coefficients is 64 times the one of the residual, or 16 times for
+            // the largest size. No coefficient has more than all of it.
+            let (limit, scale) = if tx_size == usize::from(TX_32X32) {
+                ((limit - 1) / 2, 16)
+            } else {
+                (limit, 64)
+            };
+            let largest = (limit - ROUNDING_ERRORS[tx_size]).max(0);
+            // A residual without any energy only gives zeros.
+            ((largest * largest) as u32).div_ceil(scale).max(1)
+        });
         Quantizer {
+            empty_below,
             dc,
             ac,
             first: Steps::new(&dc, &ac),
@@ -187,10 +210,14 @@ impl Quantizer {
         [self.dc.zero_bin, self.ac.zero_bin].map(|v| (v * v) as u32)
     }
 
+    /// Whether all the levels of a residual are certainly zeros. This takes less time than to find them.
+    #[inline]
+    pub fn gives_only_zeros(&self, energy: u32, tx_size: u8) -> bool {
+        energy < self.empty_below[usize::from(tx_size)]
+    }
+
     /// Quantizes a transform block, and returns the position after the last level that is not zero.
-    ///
-    /// The coefficients must have 16 bits, as those of [`forward_transform`](super::forward::forward_transform).
-    pub fn quantize(&self, coefficients: &[i32], out: Quantized<'_>, tx_size: u8, tx_type: u8) -> u16 {
+    pub fn quantize(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8, tx_type: u8) -> u16 {
         let positions = scan_positions(tx_size, tx_type);
         if tx_size == TX_32X32 {
             self.run::<true>(coefficients, out, positions, Steps::quantize_large)
@@ -200,7 +227,7 @@ impl Quantizer {
     }
 
     /// The faster and less precise variant. It always takes the order of the DCT.
-    pub fn quantize_fast(&self, coefficients: &[i32], out: Quantized<'_>, tx_size: u8) -> u16 {
+    pub fn quantize_fast(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8) -> u16 {
         let positions = scan_positions(tx_size, 0);
         if tx_size == TX_32X32 {
             self.run::<true>(coefficients, out, positions, Steps::quantize_fast_large)
@@ -211,11 +238,11 @@ impl Quantizer {
 
     /// Sum of the levels of [`quantize_fast`](Self::quantize_fast), and error of the coefficients, for transforms of up to
     /// 16x16 samples.
-    pub fn estimate(&self, coefficients: &[i32]) -> (i32, i64) {
+    pub fn estimate(&self, coefficients: &[i16]) -> (i32, i64) {
         let mut steps = &self.first;
         let (mut sum, mut error) = (i32x4::ZERO, u64x2::ZERO);
         for coefficients in coefficients.chunks_exact(8) {
-            let (magnitudes, signs) = split(load_narrow(coefficients));
+            let (magnitudes, signs) = split(load(coefficients));
             let levels = steps.quantize_fast(magnitudes);
             sum += levels.dot(i16x8::ONE);
             // The dequantized values have 16 bits with their sign.
@@ -233,7 +260,7 @@ impl Quantizer {
     #[inline(always)]
     fn run<const IS_LARGE: bool>(
         &self,
-        coefficients: &[i32],
+        coefficients: &[i16],
         out: Quantized<'_>,
         positions: &[i16],
         quantize: impl Fn(&Steps, i16x8) -> i16x8,
@@ -246,14 +273,14 @@ impl Quantizer {
         let mut steps = &self.first;
         let mut end = i16x8::ZERO;
         for ((coefficients, positions), (levels, dequantized)) in inputs.zip(outputs) {
-            let (magnitudes, signs) = split(load_narrow(coefficients));
+            let (magnitudes, signs) = split(load(coefficients));
             let magnitudes = quantize(steps, magnitudes);
             if magnitudes.cmp_eq(i16x8::ZERO).move_mask() == 0xFF {
                 levels.fill(0);
                 dequantized.fill(0);
             } else {
                 let values = (magnitudes ^ signs) - signs;
-                store_wide(values, levels);
+                store(values, levels);
                 let mut products = values.mul_widen(steps.size);
                 if IS_LARGE {
                     // Toward zero.
@@ -288,7 +315,8 @@ fn scan_positions(tx_size: u8, tx_type: u8) -> &'static [i16] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dsp::block_error;
+    use super::super::dsp::{block_error, energy};
+    use super::super::forward::forward_transform;
     use super::*;
 
     /// The definition of libvpx, for one coefficient.
@@ -311,8 +339,8 @@ mod tests {
             let quantizer = Quantizer::new(qindex);
             for tx_size in [0, 3] {
                 let len = 16 << (2 * tx_size);
-                let coefficients: Vec<i32> = (0..len)
-                    .map(|i| (i * 7919 + qindex * 104_729) % 65_535 - 32_767)
+                let coefficients: Vec<i16> = (0..len)
+                    .map(|i| ((i * 7919 + qindex * 104_729) % 65_535 - 32_767) as i16)
                     .collect();
                 let out = Quantized {
                     levels: &mut levels,
@@ -321,9 +349,9 @@ mod tests {
                 let end = quantizer.quantize(&coefficients, out, tx_size, 0);
                 for (i, &coefficient) in coefficients.iter().enumerate() {
                     let step = if i == 0 { &quantizer.dc } else { &quantizer.ac };
-                    let level = quantize_one(step, coefficient, tx_size == TX_32X32);
+                    let level = quantize_one(step, coefficient.into(), tx_size == TX_32X32);
                     let divisor = if tx_size == TX_32X32 { 2 } else { 1 };
-                    assert_eq!(levels[i], level, "{coefficient} with {qindex}");
+                    assert_eq!(i32::from(levels[i]), level, "{coefficient} with {qindex}");
                     assert_eq!(
                         dequantized[i],
                         level * step.size / divisor,
@@ -343,15 +371,75 @@ mod tests {
             let quantizer = Quantizer::new(qindex);
             for scale in [1, 100, 251] {
                 // The last ones go beyond 16 bits when they are dequantized.
-                let coefficients: Vec<i32> = (0..256).map(|i| (i - 128) * scale + (i % 5 - 2) * scale / 2).collect();
+                let coefficients: Vec<i16> = (0..256).map(|i| (i - 128) * scale + (i % 5 - 2) * scale / 2).collect();
                 let out = Quantized {
                     levels: &mut levels,
                     dequantized: &mut dequantized,
                 };
                 quantizer.quantize_fast(&coefficients, out, 2);
-                let sum = levels.iter().map(|level| level.abs()).sum();
+                let sum = levels.iter().map(|&level| i32::from(level).abs()).sum();
                 let (error, _) = block_error(&coefficients, &dequantized);
                 assert_eq!(quantizer.estimate(&coefficients), (sum, error));
+            }
+        }
+    }
+
+    /// A residual with a single frequency has almost all its energy in one coefficient.
+    #[test]
+    fn residuals_with_little_energy_give_only_zeros() {
+        let (mut coefficients, mut levels, mut dequantized) = ([0; 1024], [0; 1024], [0; 1024]);
+        let mut any_level = |quantizer: &Quantizer, residual: &[i16], tx_size: u8, tx_type: u8| {
+            let len = residual.len();
+            forward_transform(residual, 4 << tx_size, &mut coefficients[..len], tx_size, tx_type);
+            [false, true].into_iter().any(|is_fast| {
+                let out = Quantized {
+                    levels: &mut levels,
+                    dequantized: &mut dequantized,
+                };
+                let end = if is_fast {
+                    quantizer.quantize_fast(&coefficients[..len], out, tx_size)
+                } else {
+                    quantizer.quantize(&coefficients[..len], out, tx_size, tx_type)
+                };
+                end > 0
+            })
+        };
+        for tx_size in 0..4u8 {
+            let n = 4usize << tx_size;
+            let wave = |frequency: usize, position: usize| {
+                let angle = ((2 * position + 1) * frequency) as f64 * std::f64::consts::PI / (2 * n) as f64;
+                angle.cos()
+            };
+            for qindex in [0, 1, 20, 60, 100, 140, 180, 220, 255] {
+                let quantizer = Quantizer::new(qindex);
+                let mut has_level_above = false;
+                for (row, column) in (0..64).map(|i| (i / 8 % n, i % 8 * n / 8)) {
+                    let residual = |amplitude: f64| -> Vec<i16> {
+                        let value = |i: usize| wave(row, i / n) * wave(column, i % n) * amplitude;
+                        (0..n * n).map(|i| value(i).round() as i16).collect()
+                    };
+                    let energy = |residual: &[i16]| energy(residual, n, n);
+                    let tx_types = 0..if tx_size == TX_32X32 { 1 } else { 4 };
+                    // The largest one that is certain to give zeros, and one with more energy.
+                    let amplitudes = (1..=1000).map(|step| f64::from(step) / 4.0);
+                    let last = amplitudes
+                        .take_while(|&amplitude| quantizer.gives_only_zeros(energy(&residual(amplitude)), tx_size))
+                        .last();
+                    for tx_type in tx_types {
+                        if let Some(last) = last {
+                            assert!(
+                                !any_level(&quantizer, &residual(last), tx_size, tx_type),
+                                "size {tx_size}, type {tx_type}, quantizer {qindex}, frequencies {row} and {column}"
+                            );
+                        }
+                        let more = residual(last.unwrap_or_default() * 1.2 + 6.0);
+                        has_level_above |= any_level(&quantizer, &more, tx_size, tx_type);
+                    }
+                }
+                assert!(
+                    has_level_above,
+                    "the limit is low for size {tx_size} and quantizer {qindex}"
+                );
             }
         }
     }

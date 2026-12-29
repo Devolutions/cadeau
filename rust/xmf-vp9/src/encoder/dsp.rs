@@ -4,7 +4,7 @@ use bytemuck::cast;
 use wide::{i16x8, i32x4, u64x2, u8x16};
 
 use super::picture::Plane;
-use crate::lanes::{load, load_narrow, load_samples};
+use crate::lanes::{absolute_differences, average_down, average_up, load, load_narrow, load_samples};
 pub(super) use crate::view::by_width;
 use crate::view::start_of;
 pub use crate::view::View;
@@ -54,17 +54,25 @@ fn differences_of<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> (u
 }
 
 /// A row of at most 64 samples.
-type Line = [i16x8; 8];
+type Line = [u8x16; 4];
 
-/// Reads a row of `W` samples.
+/// Number of vectors of a row.
+#[inline(always)]
+const fn vectors(width: usize) -> usize {
+    width.div_ceil(16)
+}
+
+/// Reads a row of `W` samples. The others are zeros.
 #[inline(always)]
 fn line_of<const W: usize>(samples: &[u8; W]) -> Line {
-    let mut line = [i16x8::ZERO; 8];
-    if W < 8 {
-        line[0] = load_samples::<4>(samples);
+    let mut line = [u8x16::ZERO; 4];
+    if W < 16 {
+        let mut lanes = [0; 16];
+        lanes[..W].copy_from_slice(samples);
+        line[0] = u8x16::new(lanes);
     } else {
-        for (lanes, samples) in line.iter_mut().zip(samples.chunks_exact(8)) {
-            *lanes = load_samples::<8>(samples);
+        for (lanes, samples) in line.iter_mut().zip(samples.chunks_exact(16)) {
+            *lanes = u8x16::new(samples.try_into().expect("the chunks have this length"));
         }
     }
     line
@@ -89,10 +97,15 @@ impl Differences {
     fn add_row(&mut self, a: Line, b: Line, width: usize) {
         // 16 bits are enough for the sums of a row.
         let mut row_sum = i16x8::ZERO;
-        for i in 0..width.div_ceil(8) {
-            let difference = a[i] - b[i];
+        let mut add = |difference: i16x8| {
             self.squares += difference.dot(difference);
             row_sum += difference;
+        };
+        for i in 0..vectors(width) {
+            add(i16x8::from_u8x16_low(a[i]) - i16x8::from_u8x16_low(b[i]));
+            if width > 8 {
+                add(i16x8::from_u8x16_high(a[i]) - i16x8::from_u8x16_high(b[i]));
+            }
         }
         self.sum += row_sum.dot(i16x8::ONE);
     }
@@ -125,7 +138,7 @@ pub fn spread(samples: View<'_>, width: usize, height: usize) -> u32 {
 fn spread_of<const W: usize>(samples: View<'_>, height: usize) -> (u32, i32) {
     let mut sums = Differences::new();
     for row in samples.rows::<W>(height) {
-        sums.add_row(line_of(row), [i16x8::ZERO; 8], W);
+        sums.add_row(line_of(row), [u8x16::ZERO; 4], W);
     }
     sums.total()
 }
@@ -157,13 +170,22 @@ fn subtract_of<const W: usize>(out: &mut [i16], source: View<'_>, prediction: Vi
 
 /// Sum of the squares of a square of differences, whose side is `size`.
 pub fn energy(differences: &[i16], stride: usize, size: usize) -> u32 {
+    by_width!(size, energy_of(View::new(differences, stride)))
+}
+
+fn energy_of<const W: usize>(differences: View<'_, i16>) -> u32 {
     let mut squares = i32x4::ZERO;
-    for row in differences.chunks(stride).take(size) {
-        for values in row[..size].chunks(8) {
+    for row in differences.rows::<W>(W) {
+        if W < 8 {
             let mut lanes = [0; 8];
-            lanes[..values.len()].copy_from_slice(values);
+            lanes[..W].copy_from_slice(row);
             let lanes = i16x8::new(lanes);
             squares += lanes.dot(lanes);
+        } else {
+            for values in row.chunks_exact(8) {
+                let lanes = load(values);
+                squares += lanes.dot(lanes);
+            }
         }
     }
     squares.reduce_add() as u32
@@ -183,11 +205,11 @@ pub fn sum_of(sums: u64x2) -> i64 {
     (a + b) as i64
 }
 
-/// Error of the dequantized coefficients, and energy of the coefficients. The values are limited to 16 bits.
-pub fn block_error(coefs: &[i32], dequantized: &[i32]) -> (i64, i64) {
+/// Error of the dequantized coefficients, and energy of the coefficients. The dequantized ones are limited to 16 bits.
+pub fn block_error(coefs: &[i16], dequantized: &[i32]) -> (i64, i64) {
     let (mut error, mut energy) = (u64x2::ZERO, u64x2::ZERO);
     for (coefs, dequantized) in coefs.chunks_exact(8).zip(dequantized.chunks_exact(8)) {
-        let coefs = load_narrow(coefs);
+        let coefs = load(coefs);
         let difference = coefs - load_narrow(dequantized);
         error += squares(difference);
         energy += squares(coefs);
@@ -195,36 +217,43 @@ pub fn block_error(coefs: &[i32], dequantized: &[i32]) -> (i64, i64) {
     (sum_of(error), sum_of(energy))
 }
 
-/// Sum of the absolute differences of two rows.
+/// Absolute differences of two rows, whose sum is the sum of the lanes.
 #[inline(always)]
-fn row_sad<const W: usize>(a: &[u8; W], b: &[u8; W]) -> u32 {
-    // The compiler knows an instruction for this, when the values have 32 bits and there are at most 16 of them.
-    let part = |a: &[u8], b: &[u8]| -> u32 {
-        let pairs = a.iter().zip(b);
-        pairs.map(|(&a, &b)| (i32::from(a) - i32::from(b)).unsigned_abs()).sum()
-    };
-    if W < 16 {
-        part(a, b)
-    } else {
-        a.chunks_exact(16)
-            .zip(b.chunks_exact(16))
-            .map(|(a, b)| part(a, b))
-            .sum()
+fn row_sad<const W: usize>(a: &[u8; W], b: &[u8; W]) -> u64x2 {
+    let (a, b) = (line_of(a), line_of(b));
+    let mut sums = u64x2::ZERO;
+    for i in 0..vectors(W) {
+        sums += absolute_differences(a[i], b[i]);
     }
+    sums
 }
 
 /// Sum of a row.
 #[inline(always)]
 fn row_sum<const W: usize>(row: &[u8; W]) -> u32 {
-    row_sad(row, &[0; W])
+    sum_of(row_sad(row, &[0; W])) as u32
 }
 
 /// Sum of the absolute differences.
 #[inline]
 pub fn sad<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> u32 {
+    let mut sums = u64x2::ZERO;
+    for_each_row!(W, height, (a, b) => sums += row_sad(a, b));
+    sum_of(sums) as u32
+}
+
+/// Sum of the absolute differences if it is below `limit`. Large blocks give up as soon as it is not.
+#[inline]
+pub fn sad_below<const W: usize>(a: View<'_>, b: View<'_>, height: usize, limit: u32) -> Option<u32> {
     let mut sum = 0;
-    for_each_row!(W, height, (a, b) => sum += row_sad(a, b));
-    sum
+    let part = height.clamp(1, 16);
+    for y in (0..height).step_by(part) {
+        sum += sad::<W>(a.at(0, y), b.at(0, y), part);
+        if sum >= limit {
+            return None;
+        }
+    }
+    Some(sum)
 }
 
 /// Variance and sum of the squared errors of a source against samples between those of a reference. `offset` is the
@@ -247,8 +276,8 @@ fn interpolated_differences<const W: usize>(
     height: usize,
 ) -> (u32, i32) {
     let [horizontal, vertical] = offset;
+    let line = |samples: &[u8]| line_of::<W>(start_of(samples));
     let read = |row: &[u8]| {
-        let line = |samples: &[u8]| line_of::<W>(samples[..W].try_into().expect("the slice has this length"));
         if horizontal == 0 {
             line(row)
         } else {
@@ -256,7 +285,7 @@ fn interpolated_differences<const W: usize>(
         }
     };
     let mut rows = reference.samples.chunks(reference.stride);
-    let mut above = rows.next().map_or([i16x8::ZERO; 8], read);
+    let mut above = rows.next().map_or([u8x16::ZERO; 4], read);
     let mut differences = Differences::new();
     if vertical == 0 {
         for source in source.rows::<W>(height) {
@@ -273,19 +302,28 @@ fn interpolated_differences<const W: usize>(
     differences.total()
 }
 
-/// Samples between those of two rows, at a distance in eighths.
+/// Samples between those of two rows, at a distance in eighths: `(a * (8 - eighths) + b * eighths + 4) >> 3`.
+///
+/// This takes one average for each bit of the distance, because processors have an instruction for 16 of them. Only the
+/// last one rounds up, which gives the same samples.
 #[inline(always)]
-fn blend(mut a: Line, b: Line, eighths: usize, width: usize) -> Line {
-    let lanes = a.iter_mut().zip(b).take(width.div_ceil(8));
-    if eighths == 4 {
-        for (a, b) in lanes {
-            *a = (*a + b + i16x8::ONE) >> 1;
-        }
-    } else {
-        let weight = i16x8::splat(eighths as i16);
-        for (a, b) in lanes {
-            *a += ((b - *a) * weight + i16x8::splat(4)) >> 3;
-        }
+fn blend(a: Line, b: Line, eighths: usize, width: usize) -> Line {
+    let (up, down) = (average_up, average_down);
+    match eighths {
+        1 => merge(a, b, width, |a, b| up(a, down(a, down(a, b)))),
+        2 => merge(a, b, width, |a, b| up(a, down(a, b))),
+        3 => merge(a, b, width, |a, b| up(a, down(b, down(a, b)))),
+        4 => merge(a, b, width, up),
+        5 => merge(a, b, width, |a, b| up(b, down(a, down(a, b)))),
+        6 => merge(a, b, width, |a, b| up(b, down(a, b))),
+        _ => merge(a, b, width, |a, b| up(b, down(b, down(a, b)))),
+    }
+}
+
+#[inline(always)]
+fn merge(mut a: Line, b: Line, width: usize, average: impl Fn(u8x16, u8x16) -> u8x16) -> Line {
+    for (a, b) in a.iter_mut().zip(b).take(vectors(width)) {
+        *a = average(*a, b);
     }
     a
 }
@@ -298,16 +336,20 @@ pub fn average<const W: usize>(samples: View<'_>) -> i32 {
 }
 
 /// Difference between the largest and the smallest absolute difference of 8x8 samples.
+///
+/// The vectors are explicit because Rust 1.82 gives wrong results for the smallest and largest of a loop over the samples.
 pub fn difference_range(a: View<'_>, b: View<'_>) -> i32 {
-    let (mut smallest, mut largest) = (255, 0);
+    let (mut smallest, mut largest) = (u8x16::splat(255), u8x16::ZERO);
     for (a, b) in a.rows::<8>(8).zip(b.rows::<8>(8)) {
-        for (&a, &b) in a.iter().zip(b) {
-            let difference = a.abs_diff(b);
-            smallest = smallest.min(difference);
-            largest = largest.max(difference);
-        }
+        // The row twice, for all the lanes to have a difference.
+        let [a, b] = [a, b].map(|row| cast::<[[u8; 8]; 2], u8x16>([*row; 2]));
+        let difference = a.saturating_sub(b) | b.saturating_sub(a);
+        smallest = smallest.min(difference);
+        largest = largest.max(difference);
     }
-    i32::from(largest) - i32::from(smallest)
+    let smallest = smallest.to_array().into_iter().map(i32::from).fold(255, i32::min);
+    let largest = largest.to_array().into_iter().map(i32::from).fold(0, i32::max);
+    largest - smallest
 }
 
 /// Sums of the columns of a block, scaled by its height, which is a power of two.
@@ -410,6 +452,34 @@ mod tests {
                         interpolated_variance(View::new(a, STRIDE), View::new(b, STRIDE), [x, y], width, height);
                     assert_eq!(result, (remove_mean(squares, sum, width * height), squares), "{x} {y}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_are_those_of_the_differences() {
+        for [a, b] in &planes() {
+            for start in 0..STRIDE {
+                let (a, b) = (&a[start..], &b[start..]);
+                let positions = (0..64).map(|i| i / 8 * STRIDE + i % 8);
+                let mut differences: Vec<i32> = positions.map(|i| i32::from(a[i]) - i32::from(b[i])).collect();
+                differences.sort_unstable_by_key(|difference| difference.abs());
+                assert_eq!(
+                    difference_range(View::new(a, STRIDE), View::new(b, STRIDE)),
+                    differences[63].abs() - differences[0].abs()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn differences_are_only_added_up_to_the_limit() {
+        for [a, b] in &planes() {
+            for (width, height) in [(4, 8), (16, 32), (64, 64)] {
+                let (a, b) = (View::new(a, STRIDE), View::new(b, STRIDE));
+                let sum = by_width!(width, sad(a, b, height));
+                let below = |limit| by_width!(width, sad_below(a, b, height, limit));
+                assert_eq!([below(sum + 1), below(sum), below(1)], [Some(sum), None, None]);
             }
         }
     }

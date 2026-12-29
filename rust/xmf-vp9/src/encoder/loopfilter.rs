@@ -4,7 +4,8 @@ use super::bitstream::LOOP_FILTER_REFERENCE_DELTAS;
 use super::block::{ModeGrid, ModeInfo};
 use super::picture::{Picture, Plane};
 use super::quantize::ac_quant;
-use crate::codec::edge_filter::{filter_horizontal, filter_vertical, Limits};
+use crate::codec::edge_filter::Limits;
+use crate::codec::sample::Sample;
 use crate::codec::tables::{BLOCK_16X16, MAX_LOOP_FILTER, NUM_8X8_HIGH, NUM_8X8_WIDE, TX_16X16, TX_4X4, TX_8X8};
 
 /// Strength of the filter for a quantizer.
@@ -111,10 +112,10 @@ impl PlaneFilter<'_> {
                 let edges = self.edges(self.modes.at(row, column), column, 1);
                 let at = plane.at(column * samples, row * samples);
                 if let Some(size) = edges.start {
-                    filter_vertical(&mut plane.data, at, plane.stride, size, edges.limits, 8);
+                    u8::filter_vertical(&mut plane.data, at, plane.stride, size, &[edges.limits], 8);
                 }
                 if edges.has_middle && !(self.is_chroma && column + 1 == self.modes.columns) {
-                    filter_vertical(&mut plane.data, at + 4, plane.stride, TX_4X4, edges.limits, 8);
+                    u8::filter_vertical(&mut plane.data, at + 4, plane.stride, TX_4X4, &[edges.limits], 8);
                 }
             }
         }
@@ -128,16 +129,16 @@ impl PlaneFilter<'_> {
                 let edges = self.edges(self.modes.at(row, column), row, 0);
                 let at = plane.at(column * samples, row * samples);
                 if let Some(size) = edges.start {
-                    filter_horizontal(&mut plane.data, at, plane.stride, size, edges.limits, 8);
+                    u8::filter_horizontal(&mut plane.data, at, plane.stride, size, &[edges.limits], 8);
                 }
                 let is_last = row + 1 == self.modes.rows || column + 1 == self.modes.columns;
                 if edges.has_middle && !(self.is_chroma && is_last) {
-                    filter_horizontal(
+                    u8::filter_horizontal(
                         &mut plane.data,
                         at + 4 * plane.stride,
                         plane.stride,
                         TX_4X4,
-                        edges.limits,
+                        &[edges.limits],
                         8,
                     );
                 }

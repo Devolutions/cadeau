@@ -10,4 +10,6 @@ mod reference;
 #[path = "../../src/encoder/scene.rs"]
 mod scene;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use safe_arch as _;
 use {bytemuck as _, md5 as _, wide as _}; // Used by the library and by the tests of the decoder.

@@ -1,6 +1,8 @@
 //! Constants, small lookup tables and decode trees of the VP9 specification (sections 3, 6, 9.3
 //! and 10.2). The large tables are extracted from the specification text into `spec_tables`.
 
+use std::sync::OnceLock;
+
 pub use super::spec_tables::*;
 
 // Block sizes (7.4.3).
@@ -186,7 +188,6 @@ pub const BINARY_TREE: [i8; 2] = [0, -1];
 /// Probabilities of the full token tree for each model probability (9.3.2 pareto): row
 /// `p - 1` holds the probabilities of token-tree nodes 2..9 when `coef_probs[..][2] == p`.
 pub fn pareto_full() -> &'static [[u8; 8]; 255] {
-    use std::sync::OnceLock;
     static T: OnceLock<[[u8; 8]; 255]> = OnceLock::new();
     T.get_or_init(|| {
         let mut t = [[0u8; 8]; 255];
@@ -223,7 +224,6 @@ pub fn scan(tx_size: u8, tx_type: u8) -> &'static [u16] {
 /// Coefficient context neighbours (9.3.2, `nb`) for every scan position of a transform size and
 /// type: `[c] = (nb0, nb1)` positions in the block.
 pub fn neighbors(tx_size: u8, tx_type: u8) -> &'static [(u16, u16)] {
-    use std::sync::OnceLock;
     static T: OnceLock<Vec<Vec<(u16, u16)>>> = OnceLock::new();
     let all = T.get_or_init(|| {
         let mut v = Vec::new();
@@ -304,4 +304,50 @@ mod tests {
             }
         }
     }
+}
+
+/// A position of a scan order.
+#[derive(Clone, Copy, Debug)]
+pub struct Position {
+    /// Which coefficient is there.
+    pub index: u16,
+    /// Two coefficients that come before, and give the context.
+    pub neighbors: (u16, u16),
+    /// Number of the first set of probabilities of its band. There are six for each band.
+    pub band: u8,
+}
+
+impl Position {
+    /// Set of probabilities of a position after the first one. `energies` has the classes of the coefficients before it.
+    #[inline(always)]
+    pub fn set(&self, energies: &[u8; 1024]) -> usize {
+        let (a, b) = self.neighbors;
+        let energy = 1 + energies[usize::from(a) & 1023] + energies[usize::from(b) & 1023];
+        usize::from(self.band) + usize::from(energy >> 1)
+    }
+}
+
+/// The scan order of a transform, with what the contexts of the coefficients depend on.
+pub fn order(tx_size: u8, tx_type: u8) -> &'static [Position] {
+    static ORDERS: OnceLock<Vec<Vec<Position>>> = OnceLock::new();
+    let all = ORDERS.get_or_init(|| {
+        let order = |tx_size, tx_type| {
+            let bands: &[u8] = if tx_size == TX_4X4 {
+                &COEFBAND_4X4
+            } else {
+                &COEFBAND_8X8PLUS
+            };
+            let positions = scan(tx_size, tx_type).iter().zip(neighbors(tx_size, tx_type));
+            positions
+                .zip(bands)
+                .map(|((&index, &neighbors), &band)| Position {
+                    index,
+                    neighbors,
+                    band: band * 6,
+                })
+                .collect()
+        };
+        (0..16).map(|i| order(i / 4, i % 4)).collect()
+    });
+    &all[usize::from(tx_size * 4 + tx_type)]
 }

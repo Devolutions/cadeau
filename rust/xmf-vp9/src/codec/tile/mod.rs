@@ -52,8 +52,8 @@ pub struct FrameShared<'a, S> {
 pub struct Strip<S> {
     pub mi_col_start: usize,
     pub mi_col_end: usize,
-    /// Mode info, (mi_col_end - mi_col_start) x MiRows.
-    pub mi: Vec<MiInfo>,
+    /// Mode info from the column `mi_col_start`.
+    pub mi: MiGrid,
     pub seg_ids: Vec<u8>,
     pub planes: [Vec<S>; 3],
     pub strides: [usize; 3],
@@ -89,6 +89,55 @@ struct Blk {
     eob_total: u32,
 }
 
+/// The first two different candidates for a motion vector.
+#[derive(Default)]
+struct MvList {
+    mvs: [Mv; 2],
+    count: usize,
+}
+
+impl MvList {
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.count == 2
+    }
+
+    #[inline]
+    fn add(&mut self, mv: Mv) {
+        if !self.is_full() && (self.count == 0 || mv != self.mvs[0]) {
+            self.mvs[self.count] = mv;
+            self.count += 1;
+        }
+    }
+
+    /// Adds the vector `block` of a neighbor for the same reference (if_same_ref_frame_add).
+    #[inline]
+    fn add_same_reference(&mut self, m: &MiInfo, ref_frame: i8, block: usize) {
+        if let Some(j) = m.ref_frame.iter().position(|&reference| reference == ref_frame) {
+            self.add(m.mv[j][block]);
+        }
+    }
+
+    /// Adds the vectors of a neighbor for the other references (if_diff_ref_frame_add).
+    #[inline]
+    fn add_other_references(&mut self, m: &MiInfo, ref_frame: i8, bias: &[bool; 4]) {
+        let scale = |f: i8, mv: Mv| -> Mv {
+            if bias[f as usize] != bias[ref_frame as usize] {
+                Mv::new(-(mv.row as i32), -(mv.col as i32))
+            } else {
+                mv
+            }
+        };
+        let mvs = [m.mv[0][3], m.mv[1][3]];
+        if m.ref_frame[0] > INTRA_FRAME && m.ref_frame[0] != ref_frame {
+            self.add(scale(m.ref_frame[0], mvs[0]));
+        }
+        if m.ref_frame[1] > INTRA_FRAME && m.ref_frame[1] != ref_frame && mvs[0] != mvs[1] {
+            self.add(scale(m.ref_frame[1], mvs[1]));
+        }
+    }
+}
+
 pub struct TileDecoder<'a, S> {
     s: &'a FrameShared<'a, S>,
     h: &'a FrameHeader,
@@ -110,7 +159,6 @@ pub struct TileDecoder<'a, S> {
     left_seg_pred: Vec<u8>,
     // MV prediction state.
     ref_list_mv: [Mv; 2],
-    ref_mv_count: usize,
     mode_context: [u8; 4],
     nearest_mv: [Mv; 2],
     near_mv: [Mv; 2],
@@ -145,7 +193,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let strip = Strip {
             mi_col_start,
             mi_col_end,
-            mi: s.pools.mi.take(mi_w * mi_rows, MiInfo::default())?,
+            mi: MiGrid::new(mi_rows, mi_w, s.pools)?,
             seg_ids: vec![0; mi_w * mi_rows],
             planes,
             strides: [strip_w, strip_w >> ss_x, strip_w >> ss_x],
@@ -172,7 +220,6 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             above_seg_pred: vec![0; sb_cols * 8 + 8],
             left_seg_pred: vec![0; sb_rows * 8 + 8],
             ref_list_mv: [Mv::ZERO; 2],
-            ref_mv_count: 0,
             mode_context: [0; 4],
             nearest_mv: [Mv::ZERO; 2],
             near_mv: [Mv::ZERO; 2],
@@ -192,29 +239,26 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
 
     #[inline]
     fn mi_at(&self, r: usize, c: usize) -> &MiInfo {
-        &self.strip.mi[r * (self.strip.mi_col_end - self.strip.mi_col_start) + c - self.strip.mi_col_start]
+        self.strip.mi.at(r, c - self.strip.mi_col_start)
     }
 
-    /// decode_tile (6.4.2). Returns the position of the first byte of `data` that was not needed.
-    pub fn decode_tile(&mut self, data: &[u8], mi_rows: Range<usize>, mi_cols: Range<usize>) -> Result<usize> {
-        let mut bd = BoolDecoder::new(data)?;
+    /// Decodes a row of superblocks of a tile, which has the columns `mi_cols` (decode_tile, 6.4.2).
+    pub fn decode_row(&mut self, bd: &mut BoolDecoder<'_>, r: usize, mi_cols: Range<usize>) -> Result<()> {
         let (cs, ce) = (mi_cols.start, mi_cols.end);
         self.tile_cols = mi_cols;
-        for r in mi_rows.step_by(8) {
-            // clear_left_context
-            for p in 0..3 {
-                let sy = if p > 0 { self.ss_y } else { 0 };
-                let s = (r * 2) >> sy;
-                let e = (s + (16 >> sy)).min(self.left_nonzero[p].len());
-                self.left_nonzero[p][s..e].fill(0);
-            }
-            self.left_partition[r..r + 8].fill(0);
-            self.left_seg_pred[r..r + 8].fill(0);
-            for c in (cs..ce).step_by(8) {
-                self.decode_partition(&mut bd, r, c, BLOCK_64X64)?;
-            }
+        // clear_left_context
+        for p in 0..3 {
+            let sy = if p > 0 { self.ss_y } else { 0 };
+            let s = (r * 2) >> sy;
+            let e = (s + (16 >> sy)).min(self.left_nonzero[p].len());
+            self.left_nonzero[p][s..e].fill(0);
         }
-        Ok(bd.end())
+        self.left_partition[r..r + 8].fill(0);
+        self.left_seg_pred[r..r + 8].fill(0);
+        for c in (cs..ce).step_by(8) {
+            self.decode_partition(bd, r, c, BLOCK_64X64)?;
+        }
+        Ok(())
     }
 
     fn decode_partition(&mut self, bd: &mut BoolDecoder<'_>, r: usize, c: usize, bsize: u8) -> Result<()> {
@@ -326,13 +370,13 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let bw = NUM_8X8_WIDE[b.size as usize] as usize;
         let mi_w = self.strip.mi_col_end - self.strip.mi_col_start;
         let (y1, x1) = ((r + bh).min(self.mi_rows), (c + bw).min(self.strip.mi_col_end));
-        for y in r..y1 {
-            let row = y * mi_w;
-            for x in c..x1 {
-                self.strip.mi[row + x - self.strip.mi_col_start] = info;
-                self.strip.seg_ids[row + x - self.strip.mi_col_start] = b.seg_id;
+        let columns = c - self.strip.mi_col_start..x1 - self.strip.mi_col_start;
+        if b.seg_id > 0 {
+            for y in r..y1 {
+                self.strip.seg_ids[y * mi_w..][columns.clone()].fill(b.seg_id);
             }
         }
+        self.strip.mi.add(r..y1, columns, info)?;
         if bd.is_exhausted() {
             return Err(corrupt("truncated tile"));
         }
@@ -353,12 +397,12 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         b.ref_frame = [INTRA_FRAME, NONE];
         b.is_inter = false;
         let above_mi = if b.avail_u {
-            Some(*self.mi_at(b.r - 1, b.c))
+            Some(self.mi_at(b.r - 1, b.c))
         } else {
             None
         };
         let left_mi = if b.avail_l {
-            Some(*self.mi_at(b.r, b.c - 1))
+            Some(self.mi_at(b.r, b.c - 1))
         } else {
             None
         };
@@ -1077,48 +1121,6 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         r >= 0 && (r as usize) < self.mi_rows && c >= self.tile_cols.start as isize && (c as usize) < self.tile_cols.end
     }
 
-    #[inline]
-    fn add_mv_ref_list(&mut self, mv: Mv) {
-        if self.ref_mv_count >= 2 {
-            return;
-        }
-        if self.ref_mv_count > 0 && mv == self.ref_list_mv[0] {
-            return;
-        }
-        self.ref_list_mv[self.ref_mv_count] = mv;
-        self.ref_mv_count += 1;
-    }
-
-    fn if_same_ref_frame_add(&mut self, m: &MiInfo, ref_frame: i8) {
-        for j in 0..2 {
-            if m.ref_frame[j] == ref_frame {
-                self.add_mv_ref_list(m.mv[j][3]);
-                return;
-            }
-        }
-    }
-
-    fn if_diff_ref_frame_add(&mut self, m: &MiInfo, ref_frame: i8) {
-        let bias = &self.h.ref_frame_sign_bias;
-        let mvs = [m.mv[0][3], m.mv[1][3]];
-        let same = mvs[0] == mvs[1];
-        let scale = |f: i8, mv: Mv| -> Mv {
-            if bias[f as usize] != bias[ref_frame as usize] {
-                Mv::new(-(mv.row as i32), -(mv.col as i32))
-            } else {
-                mv
-            }
-        };
-        if m.ref_frame[0] > INTRA_FRAME && m.ref_frame[0] != ref_frame {
-            let mv = scale(m.ref_frame[0], mvs[0]);
-            self.add_mv_ref_list(mv);
-        }
-        if m.ref_frame[1] > INTRA_FRAME && m.ref_frame[1] != ref_frame && !same {
-            let mv = scale(m.ref_frame[1], mvs[1]);
-            self.add_mv_ref_list(mv);
-        }
-    }
-
     fn clamp_mv_row(&self, b: &Blk, v: i32, border: i32) -> i32 {
         let bh = NUM_8X8_HIGH[b.size as usize] as i32;
         let to_top = -((b.r as i32 * 8) * 8);
@@ -1135,63 +1137,50 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
 
     /// find_mv_refs (6.5.1) for `ref_frame`; `block` is -1 or the sub-8x8 block index.
     fn find_mv_refs(&mut self, b: &Blk, ref_frame: i8, block: i32) {
-        self.ref_mv_count = 0;
-        self.ref_list_mv = [Mv::ZERO; 2];
-        let mut different_ref_found = false;
-        let mut context_counter = 0usize;
+        let mut list = MvList::default();
         let search = &MV_REF_BLOCKS[b.size as usize * 16..b.size as usize * 16 + 16];
-        let (r, c) = (b.r as isize, b.c as isize);
+        let candidate = |i: usize| {
+            let (r, c) = (
+                b.r as isize + search[i * 2] as isize,
+                b.c as isize + search[i * 2 + 1] as isize,
+            );
+            self.is_inside(r, c).then(|| self.mi_at(r as usize, c as usize))
+        };
+        let mut context_counter = 0usize;
         for i in 0..2 {
-            let (cr, cc) = (r + search[i * 2] as isize, c + search[i * 2 + 1] as isize);
-            if self.is_inside(cr, cc) {
-                let m = *self.mi_at(cr as usize, cc as usize);
-                different_ref_found = true;
+            if let Some(m) = candidate(i) {
                 context_counter += MODE_2_COUNTER[m.y_mode as usize] as usize;
-                for j in 0..2 {
-                    if m.ref_frame[j] == ref_frame {
-                        let idx = if block >= 0 {
-                            IDX_N_COLUMN_TO_SUBBLOCK[block as usize][(search[i * 2 + 1] == 0) as usize] as usize
-                        } else {
-                            3
-                        };
-                        self.add_mv_ref_list(m.mv[j][idx]);
-                        break;
-                    }
+                let idx = if block >= 0 {
+                    IDX_N_COLUMN_TO_SUBBLOCK[block as usize][(search[i * 2 + 1] == 0) as usize] as usize
+                } else {
+                    3
+                };
+                list.add_same_reference(m, ref_frame, idx);
+            }
+        }
+        // The others can only fill the list.
+        if !list.is_full() {
+            for m in (2..8).filter_map(candidate) {
+                list.add_same_reference(m, ref_frame, 3);
+            }
+            let prev = self.s.prev_mi.map(|g| g.at(b.r, b.c));
+            if let Some(p) = prev {
+                list.add_same_reference(p, ref_frame, 3);
+            }
+            if !list.is_full() {
+                let bias = &self.h.ref_frame_sign_bias;
+                for m in (0..8).filter_map(candidate).chain(prev) {
+                    list.add_other_references(m, ref_frame, bias);
                 }
             }
-        }
-        for i in 2..8 {
-            let (cr, cc) = (r + search[i * 2] as isize, c + search[i * 2 + 1] as isize);
-            if self.is_inside(cr, cc) {
-                different_ref_found = true;
-                let m = *self.mi_at(cr as usize, cc as usize);
-                self.if_same_ref_frame_add(&m, ref_frame);
-            }
-        }
-        let prev = self.s.prev_mi.map(|g| *g.at(b.r, b.c));
-        if let Some(p) = &prev {
-            self.if_same_ref_frame_add(p, ref_frame);
-        }
-        if different_ref_found {
-            for i in 0..8 {
-                let (cr, cc) = (r + search[i * 2] as isize, c + search[i * 2 + 1] as isize);
-                if self.is_inside(cr, cc) {
-                    let m = *self.mi_at(cr as usize, cc as usize);
-                    self.if_diff_ref_frame_add(&m, ref_frame);
-                }
-            }
-        }
-        if let Some(p) = &prev {
-            self.if_diff_ref_frame_add(p, ref_frame);
         }
         self.mode_context[ref_frame as usize] = COUNTER_TO_CONTEXT[context_counter.min(18)];
-        for i in 0..2 {
-            let mv = self.ref_list_mv[i];
-            self.ref_list_mv[i] = Mv::new(
+        self.ref_list_mv = list.mvs.map(|mv| {
+            Mv::new(
                 self.clamp_mv_row(b, mv.row as i32, MV_BORDER),
                 self.clamp_mv_col(b, mv.col as i32, MV_BORDER),
-            );
-        }
+            )
+        });
     }
 
     /// find_best_ref_mvs (6.5.12).
