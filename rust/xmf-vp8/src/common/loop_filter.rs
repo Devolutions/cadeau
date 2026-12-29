@@ -3,6 +3,7 @@
 use crate::common::edge_filter::{EdgeFilter, Limits};
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{MbMode, ModeInfo, RefFrame};
+use crate::common::predict::MbPosition;
 
 /// Strongest filter level.
 pub(crate) const MAX_LEVEL: i32 = 63;
@@ -21,6 +22,14 @@ pub(crate) struct LevelDeltas {
     pub(crate) by_ref_frame: [i8; 4],
     /// For [`MbMode::Blocks`], [`MbMode::ZeroMv`], other whole vectors, and [`MbMode::SplitMv`].
     pub(crate) by_mode: [i8; 4],
+}
+
+/// Which edges of a macroblock to filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edges {
+    /// Those between columns, which are the first ones.
+    Vertical,
+    Horizontal,
 }
 
 /// Filter of a whole frame.
@@ -76,73 +85,117 @@ impl LoopFilter {
         self.levels[usize::from(info.segment_id)][info.ref_frame as usize][mode_class]
     }
 
-    /// Filters a row of macroblocks. The rows above must be filtered before.
-    pub(crate) fn filter_row(&self, frame: &mut FrameBuffer, mb_row: usize, infos: &[ModeInfo]) {
-        self.filter_luma_row(&mut frame.planes[0], mb_row, mb_row > 0, infos);
-        self.filter_chroma_row(frame, mb_row, infos);
-    }
-
-    /// Filters the luma of a row of macroblocks.
+    /// Filters rows of macroblocks, from `first_mb_row`. The rows above must be filtered before.
     ///
-    /// `has_top_edge` tells whether to filter the edge with the row above.
-    pub(crate) fn filter_luma_row(
+    /// Each edge depends on the one before, so the processor waits a lot. It does more at once when edges that do not
+    /// depend on each other alternate: those of luma and chroma, and those of different rows.
+    pub(crate) fn filter_rows<const ROWS: usize>(
         &self,
-        plane: &mut PlaneBuffer,
-        mb_row: usize,
-        has_top_edge: bool,
-        infos: &[ModeInfo],
+        frame: &mut FrameBuffer,
+        first_mb_row: usize,
+        infos: [&[ModeInfo]; ROWS],
     ) {
-        let (mb_edge, block_edge) = match self.kind {
-            FilterKind::Normal => (EdgeFilter::Macroblock, EdgeFilter::Block),
-            FilterKind::Simple => (EdgeFilter::SimpleMacroblock, EdgeFilter::SimpleBlock),
-        };
-        let stride = plane.stride;
-        for (mb_col, info) in infos.iter().enumerate() {
-            let Some(limits) = self.limits(info) else {
-                continue;
-            };
-            let position = plane.at(mb_col * 16, mb_row * 16);
-            if has_inner_edges(info) {
-                block_edge.filter_macroblock_vertical((mb_col > 0).then_some(mb_edge), plane, position, limits);
-            } else if mb_col > 0 {
-                mb_edge.filter_vertical(plane, position, limits);
-            }
-            if has_top_edge {
-                mb_edge.filter_horizontal(plane, position, limits);
-            }
-            if has_inner_edges(info) {
-                for y in [4, 8, 12] {
-                    block_edge.filter_horizontal(plane, position + y * stride, limits);
+        /// How many macroblocks each row is behind the row above. The next macroblock above changes what is needed.
+        const DELAY: usize = 2;
+
+        let mb_cols = infos.iter().map(|infos| infos.len()).max().unwrap_or(0);
+        for step in 0..mb_cols + DELAY * ROWS.saturating_sub(1) {
+            for edges in [Edges::Vertical, Edges::Horizontal] {
+                let mbs = || {
+                    infos.iter().enumerate().filter_map(|(i, infos)| {
+                        let col = step.checked_sub(DELAY * i)?;
+                        let row = first_mb_row + i;
+                        Some((MbPosition { row, col }, infos.get(col)?))
+                    })
+                };
+                for (position, info) in mbs() {
+                    self.filter_luma(&mut frame.planes[0], position, position.row > 0, info, edges);
+                }
+                for (position, info) in mbs() {
+                    self.filter_chroma(frame, position, info, edges);
                 }
             }
         }
     }
 
-    /// Filters the chroma of a row of macroblocks. The simple filter does nothing.
-    fn filter_chroma_row(&self, frame: &mut FrameBuffer, mb_row: usize, infos: &[ModeInfo]) {
+    /// Filters the edges of the luma of a macroblock in a direction: first the vertical ones, then the horizontal ones.
+    ///
+    /// `has_top_edge` tells whether to filter the edge with the macroblock above.
+    #[inline]
+    pub(crate) fn filter_luma(
+        &self,
+        plane: &mut PlaneBuffer,
+        MbPosition { row, col }: MbPosition,
+        has_top_edge: bool,
+        info: &ModeInfo,
+        edges: Edges,
+    ) {
+        let (mb_edge, block_edge) = match self.kind {
+            FilterKind::Normal => (EdgeFilter::Macroblock, EdgeFilter::Block),
+            FilterKind::Simple => (EdgeFilter::SimpleMacroblock, EdgeFilter::SimpleBlock),
+        };
+        let Some(limits) = self.limits(info) else {
+            return;
+        };
+        let (position, stride) = (plane.at(col * 16, row * 16), plane.stride);
+        match edges {
+            Edges::Vertical if has_inner_edges(info) => {
+                block_edge.filter_macroblock_vertical((col > 0).then_some(mb_edge), plane, position, limits);
+            }
+            Edges::Vertical => {
+                if col > 0 {
+                    mb_edge.filter_vertical(plane, position, limits);
+                }
+            }
+            Edges::Horizontal => {
+                if has_top_edge {
+                    mb_edge.filter_horizontal(plane, position, limits);
+                }
+                if has_inner_edges(info) {
+                    for y in [4, 8, 12] {
+                        block_edge.filter_horizontal(plane, position + y * stride, limits);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Same as [`filter_luma`](Self::filter_luma) for the chroma. The simple filter does nothing.
+    #[inline]
+    fn filter_chroma(
+        &self,
+        frame: &mut FrameBuffer,
+        MbPosition { row, col }: MbPosition,
+        info: &ModeInfo,
+        edges: Edges,
+    ) {
         if self.kind == FilterKind::Simple {
             return;
         }
+        let Some(limits) = self.limits(info) else {
+            return;
+        };
         // Together, a row of both planes has as many samples as a row of luma.
         let [_, planes @ ..] = &mut frame.planes;
         let (mb_edge, block_edge) = (EdgeFilter::Macroblock, EdgeFilter::Block);
-        let stride = planes[0].stride;
-        for (mb_col, info) in infos.iter().enumerate() {
-            let Some(limits) = self.limits(info) else {
-                continue;
-            };
-            let position = planes[0].at(mb_col * 8, mb_row * 8);
-            if mb_col > 0 {
-                mb_edge.filter_vertical_chroma(planes, position, limits);
+        let (position, stride) = (planes[0].at(col * 8, row * 8), planes[0].stride);
+        match edges {
+            Edges::Vertical if has_inner_edges(info) => {
+                let left_edge = (col > 0).then_some(mb_edge);
+                block_edge.filter_macroblock_vertical_chroma(left_edge, planes, position, limits);
             }
-            if has_inner_edges(info) {
-                block_edge.filter_vertical_chroma(planes, position + 4, limits);
+            Edges::Vertical => {
+                if col > 0 {
+                    mb_edge.filter_vertical_chroma(planes, position, limits);
+                }
             }
-            if mb_row > 0 {
-                mb_edge.filter_horizontal_chroma(planes, position, limits);
-            }
-            if has_inner_edges(info) {
-                block_edge.filter_horizontal_chroma(planes, position + 4 * stride, limits);
+            Edges::Horizontal => {
+                if row > 0 {
+                    mb_edge.filter_horizontal_chroma(planes, position, limits);
+                }
+                if has_inner_edges(info) {
+                    block_edge.filter_horizontal_chroma(planes, position + 4 * stride, limits);
+                }
             }
         }
     }

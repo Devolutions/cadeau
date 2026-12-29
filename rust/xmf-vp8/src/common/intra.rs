@@ -53,8 +53,8 @@ impl<const N: usize> Neighborhood<N> {
         }
     }
 
-    /// Average of the samples that are in the frame.
-    fn average(&self) -> u8 {
+    /// Average of the samples that are in the frame, which is the prediction for [`MbMode::Dc`].
+    pub(crate) fn average(&self) -> u8 {
         let sum = |samples: &[u8; N]| samples.iter().map(|&sample| u32::from(sample)).sum::<u32>();
         let n = N as u32;
         let average = match (self.has_above, self.has_left) {

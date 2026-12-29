@@ -161,7 +161,7 @@ fn state_of_large_pictures_that_does_not_fit_is_an_error() {
     // There is more than one macroblock for each byte of `MIN_SIZE`.
     let sequence = Sequence::new(2048, 1040, false);
     let count = sequence.check_creation();
-    assert!(count >= 25, "{count} allocations");
+    assert!(count >= 22, "{count} allocations");
 
     let mut expected = sequence.new_encoder();
     let mut encoder = sequence.new_encoder();

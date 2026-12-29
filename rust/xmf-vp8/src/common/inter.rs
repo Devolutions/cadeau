@@ -1,8 +1,10 @@
 //! Prediction from another frame, at fractions of a pixel.
 
-use wide::{i16x8, u8x16};
+use bytemuck::cast;
+use wide::{i16x8, u16x8, u8x16};
 
 use crate::common::rows::{load_row, read_row, widen, write_row, Row};
+use crate::common::transform::interleave;
 
 /// Filters that libvpx calls "six-tap", by position in 1/8 of a pixel. The sum of each one is 128.
 const SIX_TAP: [[i16; 6]; 8] = [
@@ -90,67 +92,107 @@ fn six_tap<const W: usize, const H: usize>(
     // Horizontal pass. The filter for whole pixels leaves the samples unchanged.
     let mut rows = [Row::default(); MAX_ROWS];
     let (first_row, row_count) = if at.y == 0 { (2, H) } else { (0, H + 5) };
-    let start = at.position + first_row * src_stride - 2 * src_stride - 2;
+    let src = &src[at.position + first_row * src_stride - 2 * src_stride - 2..];
+    let output = &mut rows[first_row..][..row_count];
     let filter = SixTap::new(at.x);
-    for (y, out) in rows[first_row..][..row_count].iter_mut().enumerate() {
-        let position = start + y * src_stride;
-        *out = if at.x == 0 {
-            widen(load_row::<W>(src, position + 2))
-        } else {
-            filter.apply::<W>(core::array::from_fn(|tap| widen(load_row::<W>(src, position + tap))))
-        };
+    match at.x {
+        0 => {
+            for (y, row) in output.iter_mut().enumerate() {
+                *row = widen(load_row::<W>(src, y * src_stride + 2));
+            }
+        }
+        4 => filter_columns::<W>(src, src_stride, output, |samples| filter.apply_symmetric(samples)),
+        2 | 6 => filter_columns::<W>(src, src_stride, output, |samples| filter.apply(samples)),
+        _ => filter_columns::<W>(src, src_stride, output, |samples| filter.apply_inner(samples)),
     }
 
     let filter = SixTap::new(at.y);
-    for y in 0..H {
-        let row = if at.y == 0 {
-            rows[y + 2]
+    match at.y {
+        0 => filter_rows::<W, H>(&rows, dst, dst_stride, |samples| samples[2]),
+        4 => filter_rows::<W, H>(&rows, dst, dst_stride, |samples| filter.apply_symmetric(samples)),
+        2 | 6 => filter_rows::<W, H>(&rows, dst, dst_stride, |samples| filter.apply(samples)),
+        _ => filter_rows::<W, H>(&rows, dst, dst_stride, |samples| filter.apply_inner(samples)),
+    }
+}
+
+/// Filters rows of `W` samples, which start 2 samples before the first result.
+#[inline]
+fn filter_columns<const W: usize>(src: &[u8], stride: usize, rows: &mut [Row], filter: impl Fn([i16x8; 6]) -> i16x8) {
+    // The filters return negative values where the result is zero.
+    let filter = |samples| filter(samples).max(i16x8::ZERO);
+    for (y, row) in rows.iter_mut().enumerate() {
+        let src = &src[y * stride..][..W + 5];
+        *row = if W == 16 {
+            // The samples at even and at odd positions, which takes fewer instructions than 6 times 16 samples.
+            let split = |position: usize| -> [i16x8; 2] {
+                let samples: u16x8 = cast(load_row::<16>(src, position));
+                [cast(samples & u16x8::splat(0xff)), cast::<u16x8, _>(samples >> 8)]
+            };
+            let ([s0, s1], [s2, s3], [s4, s5], [_, s6]) = (split(0), split(2), split(4), split(5));
+            interleave(filter([s0, s1, s2, s3, s4, s5]), filter([s1, s2, s3, s4, s5, s6]))
         } else {
-            filter.apply::<W>(core::array::from_fn(|tap| rows[y + tap]))
+            let samples = core::array::from_fn(|tap| i16x8::from_u8x16_low(load_row::<W>(src, tap)));
+            [filter(samples), i16x8::ZERO]
         };
-        let row = u8x16::narrow_i16x8(row[0], row[1]);
-        dst[y * dst_stride..][..W].copy_from_slice(&row.as_array_ref()[..W]);
+    }
+}
+
+/// Filters columns of `H` samples. `rows` starts 2 rows before the first result.
+#[inline]
+fn filter_rows<const W: usize, const H: usize>(
+    rows: &[Row; MAX_ROWS],
+    dst: &mut [u8],
+    stride: usize,
+    filter: impl Fn([i16x8; 6]) -> i16x8,
+) {
+    for y in 0..H {
+        let samples = |half: usize| core::array::from_fn(|tap| rows[y + tap][half]);
+        let low = filter(samples(0));
+        let high = if W > 8 { filter(samples(1)) } else { low };
+        // This also replaces negative values by zero.
+        let row = u8x16::narrow_i16x8(low, high);
+        dst[y * stride..][..W].copy_from_slice(&row.as_array_ref()[..W]);
     }
 }
 
 /// One of the [`SIX_TAP`] filters, ready to be applied.
-struct SixTap {
-    taps: [i16x8; 6],
-    /// Whether the first and last taps are not both zero.
-    has_outer_taps: bool,
-}
+///
+/// The results are at most 255, and can be negative where they should be zero.
+struct SixTap([i16x8; 6]);
 
 impl SixTap {
     #[inline]
     fn new(fraction: usize) -> Self {
-        Self {
-            taps: SIX_TAP[fraction].map(i16x8::splat),
-            has_outer_taps: SIX_TAP[fraction][0] != 0 || SIX_TAP[fraction][5] != 0,
-        }
+        Self(SIX_TAP[fraction].map(i16x8::splat))
     }
 
-    /// Filters the first `W` lanes. `samples` has the samples for each tap.
+    /// Filters 8 positions. `samples` has the samples for each tap.
     #[inline]
-    fn apply<const W: usize>(&self, samples: [Row; 6]) -> Row {
-        let low = self.apply_half(samples.map(|row| row[0]));
-        let high = if W > 8 {
-            self.apply_half(samples.map(|row| row[1]))
-        } else {
-            low
-        };
-        [low, high]
+    fn apply(&self, [s0, s1, s2, s3, s4, s5]: [i16x8; 6]) -> i16x8 {
+        let [t0, t1, t2, t3, t4, t5] = self.0;
+        Self::finish(s0 * t0 + s5 * t5 + s1 * t1 + s4 * t4 + s2 * t2, s3 * t3)
     }
 
+    /// Same as [`apply`](Self::apply) when the first and last taps are zero.
     #[inline]
-    fn apply_half(&self, samples: [i16x8; 6]) -> i16x8 {
-        let product = |tap: usize| samples[tap] * self.taps[tap];
-        // Only the last large product can be too large for 16 bits, and the result is then 255 as it should.
-        let mut sum = product(1) + product(4) + product(2);
-        if self.has_outer_taps {
-            sum += product(0) + product(5);
-        }
-        let sum: i16x8 = sum.saturating_add(product(3)).saturating_add(i16x8::splat(64)) >> 7;
-        sum.max(i16x8::ZERO).min(i16x8::splat(255))
+    fn apply_inner(&self, [_, s1, s2, s3, s4, _]: [i16x8; 6]) -> i16x8 {
+        let [_, t1, t2, t3, t4, _] = self.0;
+        Self::finish(s1 * t1 + s4 * t4 + s2 * t2, s3 * t3)
+    }
+
+    /// Same as [`apply`](Self::apply) for half a pixel, whose taps are symmetric.
+    #[inline]
+    fn apply_symmetric(&self, [s0, s1, s2, s3, s4, s5]: [i16x8; 6]) -> i16x8 {
+        let [t0, t1, t2, ..] = self.0;
+        Self::finish((s0 + s5) * t0 + (s1 + s4) * t1 + s2 * t2, s3 * t2)
+    }
+
+    /// Adds the products and divides them by 128.
+    ///
+    /// Only the last one can make the sum too large for 16 bits. It is then the largest value, which gives 255.
+    #[inline]
+    fn finish(sum: i16x8, last: i16x8) -> i16x8 {
+        sum.saturating_add(last).saturating_add(i16x8::splat(64)) >> 7
     }
 }
 

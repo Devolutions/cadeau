@@ -1,13 +1,15 @@
 //! Choice of the level of the loop filter.
 
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
-use crate::common::loop_filter::{FilterKind, LevelDeltas, LoopFilter, MAX_LEVEL};
+use crate::common::loop_filter::{Edges, FilterKind, LevelDeltas, LoopFilter, MAX_LEVEL};
 use crate::common::modes::ModeGrid;
+use crate::common::predict::MbPosition;
 use crate::encoder::distortion::row_sse;
+use crate::encoder::image::Image;
 
 /// What the choice of the level depends on.
 pub(crate) struct FilterSearch<'a> {
-    pub(crate) source: &'a FrameBuffer,
+    pub(crate) image: &'a Image<'a>,
     /// The frame to filter.
     pub(crate) frame: &'a FrameBuffer,
     /// A buffer for each level that is compared at once, as wide as the frame.
@@ -65,7 +67,7 @@ impl FilterSearch<'_> {
         const OVERLAP: usize = 4;
 
         let filters = [0, 1, 2].map(|i| levels.get(i).map(|&level| self.filter(level)));
-        let (source, luma) = (&self.source.planes[0], &self.frame.planes[0]);
+        let luma = &self.frame.planes[0];
         let mut errors = [0u32; MAX_LEVELS];
         let end_mb_row = area.first_mb_row + area.mb_rows;
         for mb_row in area.first_mb_row..end_mb_row {
@@ -75,24 +77,34 @@ impl FilterSearch<'_> {
             let start = if is_first { 16 } else { 16 - OVERLAP };
             let end = if is_last { 32 } else { 32 - OVERLAP };
 
-            for ((filter, FilteredRow(filtered)), error) in filters.iter().zip(&mut *self.filtered).zip(&mut errors) {
-                let Some(filter) = filter else {
-                    continue;
-                };
-                // The filter reads some rows above. They are not filtered at the start of a part of the frame.
-                let copied = if is_first && has_top_edge { 16 - OVERLAP } else { 16 };
-                let luma_start = luma.at(0, mb_row * 16) - (16 - copied) * luma.stride;
+            let mut levels: [Option<(&LoopFilter, &mut PlaneBuffer)>; MAX_LEVELS] = Default::default();
+            for ((level, filter), FilteredRow(filtered)) in levels.iter_mut().zip(&filters).zip(&mut *self.filtered) {
+                *level = filter.as_ref().map(|filter| (filter, filtered));
+            }
+
+            // The filter reads some rows above. They are not filtered at the start of a part of the frame.
+            let copied = if is_first && has_top_edge { 16 - OVERLAP } else { 16 };
+            let luma_start = luma.at(0, mb_row * 16) - (16 - copied) * luma.stride;
+            for (_, filtered) in levels.iter_mut().flatten() {
                 let rows = filtered.at(0, copied)..filtered.at(0, 32);
                 let len = rows.len();
                 filtered.data[rows].copy_from_slice(&luma.data[luma_start..luma_start + len]);
-                filter.filter_luma_row(filtered, 1, has_top_edge, self.modes.row(mb_row));
+            }
+            // The levels alternate for the same reason as the rows in `LoopFilter::filter_rows`.
+            for (col, info) in self.modes.row(mb_row).iter().enumerate() {
+                for edges in [Edges::Vertical, Edges::Horizontal] {
+                    for (filter, filtered) in levels.iter_mut().flatten() {
+                        filter.filter_luma(filtered, MbPosition { row: 1, col }, has_top_edge, info, edges);
+                    }
+                }
+            }
 
+            for ((_, filtered), error) in levels.iter_mut().flatten().zip(&mut errors) {
                 for y in start..end {
-                    let source_start = source.at(0, mb_row * 16) + y * source.stride - 16 * source.stride;
                     let filtered_start = filtered.at(0, y);
                     *error = error.wrapping_add(row_sse(
-                        &source.data[source_start..source_start + source.width],
-                        &filtered.data[filtered_start..filtered_start + source.width],
+                        self.image.row(0, mb_row * 16 + y - 16),
+                        &filtered.data[filtered_start..filtered_start + luma.width],
                     ));
                 }
                 let last_rows = filtered.at(0, 32 - OVERLAP)..filtered.at(0, 32);
@@ -115,11 +127,17 @@ impl FilterSearch<'_> {
         let min_level = self.min_level();
         let start = i32::from(last_level).max(min_level);
         let mut best = start;
-        let mut best_error = self.errors(&[start], area)[0];
-
         let mut level = start - step(start);
+        // Two levels at once take less time than one after the other.
+        let first_levels = [start, level];
+        let count = if level >= min_level { 2 } else { 1 };
+        let [mut best_error, first_error, _] = self.errors(&first_levels[..count], area);
         while level >= min_level {
-            let error = self.errors(&[level], area)[0];
+            let error = if level == first_levels[1] {
+                first_error
+            } else {
+                self.errors(&[level], area)[0]
+            };
             if error >= best_error {
                 break;
             }

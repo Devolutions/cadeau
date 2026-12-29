@@ -110,12 +110,7 @@ impl EdgeFilter {
         columns[LEFT..].copy_from_slice(&transpose(rows));
         let mut has_changed = false;
         if let Some(left_edge) = left_edge {
-            let start = position - LEFT;
-            let rows = core::array::from_fn(|i| {
-                cast([0, 1, 2, 3].map(|y| u32::from_ne_bytes(read_row(&plane.data, start + (4 * i + y) * stride))))
-            });
-            let left = interleave_4(interleave_4(interleave_4(interleave_4(rows))));
-            columns[..LEFT].copy_from_slice(&left);
+            columns[..LEFT].copy_from_slice(&read_4_columns(|y| (&plane.data, position - LEFT + y * stride)));
             has_changed = left_edge.apply_unless_flat(&mut columns, 0, limits);
         }
         for first in [4, 8, 12] {
@@ -130,10 +125,8 @@ impl EdgeFilter {
             write_row(&mut plane.data, position + y * stride, row.as_array_ref());
         }
         if left_edge.is_some() {
-            for (i, rows) in interleave_4(interleave_4([l0, l1, l2, l3])).into_iter().enumerate() {
-                for (y, row) in cast::<u8x16, [[u8; LEFT]; 4]>(rows).iter().enumerate() {
-                    write_row(&mut plane.data, position - LEFT + (4 * i + y) * stride, row);
-                }
+            for (y, row) in columns_to_rows([l0, l1, l2, l3]).iter().enumerate() {
+                write_row(&mut plane.data, position - LEFT + y * stride, row);
             }
         }
     }
@@ -141,13 +134,51 @@ impl EdgeFilter {
     /// Filters the edge in the middle of 8 columns. Returns whether some samples changed.
     #[allow(clippy::inline_always)] // See `apply`.
     #[inline(always)]
-    fn apply_unless_flat(self, columns: &mut [u8x16; 20], first: usize, limits: &Limits) -> bool {
-        let mut samples: Samples = core::array::from_fn(|i| columns[first + i]);
+    fn apply_unless_flat(self, columns: &mut [u8x16], first: usize, limits: &Limits) -> bool {
+        let columns = &mut columns[first..first + 8];
+        let mut samples: Samples = core::array::from_fn(|i| columns[i]);
         if are_flat(&samples) || !self.apply(&mut samples, limits) {
             return false;
         }
-        columns[first..first + 8].copy_from_slice(&samples);
+        columns.copy_from_slice(&samples);
         true
+    }
+
+    /// Same as [`filter_macroblock_vertical`](Self::filter_macroblock_vertical) for the chroma planes, which are alike.
+    pub(crate) fn filter_macroblock_vertical_chroma(
+        self,
+        left_edge: Option<Self>,
+        planes: &mut [PlaneBuffer; 2],
+        position: usize,
+        limits: &Limits,
+    ) {
+        const LEFT: usize = 4;
+
+        let stride = planes[0].stride;
+        let start = |i: usize| position + 2 * (i % 4) * stride;
+        let rows = core::array::from_fn(|i| read_two_rows(&planes[i / 4].data, start(i), stride));
+        let mut columns = [u8x16::ZERO; LEFT + 8];
+        columns[LEFT..].copy_from_slice(&rows_to_samples(rows));
+        let mut has_changed = false;
+        if let Some(left_edge) = left_edge {
+            let left = read_4_columns(|y| (&planes[y / 8].data, position - LEFT + y % 8 * stride));
+            columns[..LEFT].copy_from_slice(&left);
+            has_changed = left_edge.apply_unless_flat(&mut columns, 0, limits);
+        }
+        has_changed |= self.apply_unless_flat(&mut columns, LEFT, limits);
+        if !has_changed {
+            return;
+        }
+
+        let [l0, l1, l2, l3, inside @ ..] = columns;
+        for (i, rows) in samples_to_rows(inside).into_iter().enumerate() {
+            write_two_rows(&mut planes[i / 4].data, start(i), stride, rows);
+        }
+        if left_edge.is_some() {
+            for (y, row) in columns_to_rows([l0, l1, l2, l3]).iter().enumerate() {
+                write_row(&mut planes[y / 8].data, position - LEFT + y % 8 * stride, row);
+            }
+        }
     }
 
     /// Same as [`filter_vertical`](Self::filter_vertical) for 8 rows of the two chroma planes, which are alike.
@@ -253,6 +284,25 @@ fn transpose(rows: [u8x16; 16]) -> [u8x16; 16] {
     let ([c0, c1, c2, c3, c4, c5, c6, c7], [c8, c9, c10, c11, c12, c13, c14, c15]) =
         (half(u8x16::unpack_low), half(u8x16::unpack_high));
     [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15]
+}
+
+/// Reads 4 samples of 16 rows, and transposes them. `row` returns where each row starts.
+#[inline]
+fn read_4_columns<'a>(row: impl Fn(usize) -> (&'a [u8], usize)) -> [u8x16; 4] {
+    // As integers, see `read_two_rows`.
+    let rows = core::array::from_fn(|i| {
+        cast([0, 1, 2, 3].map(|y| {
+            let (data, position) = row(4 * i + y);
+            u32::from_ne_bytes(read_row(data, position))
+        }))
+    });
+    interleave_4(interleave_4(interleave_4(interleave_4(rows))))
+}
+
+/// Transposes 4 columns back to 16 rows.
+#[inline]
+fn columns_to_rows(columns: [u8x16; 4]) -> [[u8; 4]; 16] {
+    cast(interleave_4(interleave_4(columns)))
 }
 
 /// Same as [`interleave`] for 4 vectors: two rounds change 4 columns to 16 rows, and four rounds do the inverse.
@@ -551,6 +601,20 @@ mod tests {
                 inner_edge.filter_macroblock_vertical(left_edge, &mut plane, 4, &limits);
                 assert_eq!(plane, expected, "{left_edge:?} {inner_edge:?} {limits:?}");
                 changes += i32::from(plane != before);
+
+                // The first and the last 8 rows, as two chroma planes.
+                let [first, last] = [0, 8].map(|y| PlaneBuffer {
+                    data: before.data[y * STRIDE..][..8 * STRIDE].to_vec(),
+                    ..before.clone()
+                });
+                let mut planes = [first, last];
+                let mut expected = planes.clone();
+                if let Some(left_edge) = left_edge {
+                    left_edge.filter_vertical_chroma(&mut expected, 4, &limits);
+                }
+                inner_edge.filter_vertical_chroma(&mut expected, 4 + 4, &limits);
+                inner_edge.filter_macroblock_vertical_chroma(left_edge, &mut planes, 4, &limits);
+                assert_eq!(planes, expected, "{left_edge:?} {inner_edge:?} {limits:?}");
             }
         }
         assert!(changes > 200, "{changes}");

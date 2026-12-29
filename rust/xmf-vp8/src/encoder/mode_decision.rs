@@ -10,7 +10,9 @@ use crate::common::tables::{
 };
 use crate::encoder::bitstream::{mv_mode_probs, RefFrameProbs, Y_MODES};
 use crate::encoder::bool_encoder::{cost, symbol_cost};
-use crate::encoder::distortion::{block_sse, distortion, sad, sads, sse, Distortion, Reference, WideMb};
+use crate::encoder::distortion::{
+    block_sse, distortion, flat_distortion, sad, sads, sse, Distortion, LazyWideMb, Reference,
+};
 use crate::encoder::macroblock::encode_block;
 use crate::encoder::motion_search::{FullMv, MotionSearch, MvBounds, SAD_PER_BIT};
 use crate::encoder::motion_vectors::MvCosts;
@@ -313,6 +315,8 @@ pub(crate) fn ref_frame_costs(probs: RefFrameProbs) -> [i32; 4] {
 }
 
 /// Chooses the mode of a macroblock of an inter frame. Leaves intermediate results in the area of the macroblock.
+///
+/// The content of `wide_src` does not matter. It is an argument because clearing it for each macroblock takes time.
 pub(crate) fn choose_inter_frame_mode(
     settings: &FrameSettings<'_>,
     input: &MbInput<'_>,
@@ -320,6 +324,7 @@ pub(crate) fn choose_inter_frame_mode(
     frame: &mut FrameBuffer,
     thresholds: &mut ModeThresholds,
     errors: &mut ErrorHistogram,
+    wide_src: &mut LazyWideMb,
 ) -> Decision {
     let MbPosition { row, col } = input.position;
     let index = modes.index(row, col);
@@ -372,7 +377,7 @@ pub(crate) fn choose_inter_frame_mode(
     let mut best_index = 0;
     let mut mv_candidates = None;
     let mut intra_neighbors = None;
-    let mut wide_src = None;
+    wide_src.clear();
 
     thresholds.tested_mbs += 1;
     for (mode_index, &ModeSlot { mode, ref_slot }) in MODES.iter().enumerate() {
@@ -423,7 +428,7 @@ pub(crate) fn choose_inter_frame_mode(
                     });
                     let search = MotionSearch {
                         src: &src.y,
-                        wide_src: wide_src.get_or_insert_with(|| WideMb::new(&src.y)),
+                        wide_src: wide_src.get(&src.y),
                         reference,
                         bounds,
                         best: best_mv,
@@ -446,7 +451,7 @@ pub(crate) fn choose_inter_frame_mode(
                 Some(distortion) => distortion,
                 // Often, no other vector is tried.
                 None if mv.is_zero() => distortion(&src.y, reference.at(0, 0), reference.stride),
-                None => reference.distortion(wide_src.get_or_insert_with(|| WideMb::new(&src.y)), mv),
+                None => reference.distortion(wide_src.get(&src.y), mv),
             };
             total_cost = weights.cost(rate, result.variance as i32);
             if !settings.is_screen
@@ -458,7 +463,8 @@ pub(crate) fn choose_inter_frame_mode(
             }
 
             let y_step = input.quantizer.y1_ac_step();
-            if result.sse < ((y_step * y_step) >> 4).max(settings.static_threshold) {
+            // Without a threshold, the chroma does not matter.
+            if settings.static_threshold > 0 && result.sse < ((y_step * y_step) >> 4).max(settings.static_threshold) {
                 let sse: u32 = reference_frame.planes[1..]
                     .iter()
                     .zip(&src.uv)
@@ -485,9 +491,14 @@ pub(crate) fn choose_inter_frame_mode(
             total_cost = weights.cost(rate, result.variance as i32);
         } else {
             let neighbors = intra_neighbors.get_or_insert_with(|| read_luma_neighbors(frame, input.position));
-            let mut prediction = [0; 256];
-            neighbors.predict(mode, &mut prediction, 16);
-            result = distortion(&src.y, &prediction, 16);
+            result = if mode == MbMode::Dc {
+                // This is the only mode that is often tried.
+                flat_distortion(&src.y, neighbors.average())
+            } else {
+                let mut prediction = [0; 256];
+                neighbors.predict(mode, &mut prediction, 16);
+                distortion(&src.y, &prediction, 16)
+            };
             rate += settings.mode_costs.y[0][mode as usize];
             total_cost = weights.cost(rate, result.variance as i32);
         }

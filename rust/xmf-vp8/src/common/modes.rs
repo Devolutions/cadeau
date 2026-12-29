@@ -236,20 +236,16 @@ impl NearMvs {
         let mut counts = [0; 4];
         let mut found = 0;
         for (info, weight) in [(neighbors.above, 2), (neighbors.left, 2), (neighbors.above_left, 1)] {
-            if info.ref_frame == RefFrame::Intra {
-                continue;
-            }
-            if info.mv.is_zero() {
-                counts[0] += weight;
-                continue;
-            }
+            // Branches would be hard to predict when the content is noisy.
+            let is_inter = info.ref_frame != RefFrame::Intra;
             let is_inverted = sign_bias[info.ref_frame as usize] != sign_bias[ref_frame as usize];
             let mv = if is_inverted { -info.mv } else { info.mv };
-            if found == 0 || mv != mvs[found] {
-                found += 1;
-                mvs[found] = mv;
-            }
-            counts[found] += weight;
+            let mv = if is_inter { mv } else { Mv::ZERO };
+            let is_zero = mv.is_zero();
+            found += usize::from(!is_zero & (mv != mvs[found]));
+            let slot = if is_zero { 0 } else { found };
+            mvs[slot] = mv;
+            counts[slot] += if is_inter { weight } else { 0 };
         }
         // The three neighbors have vectors, and the last one is the same as the first one.
         if counts[3] > 0 && mvs[3] == mvs[1] {

@@ -1,6 +1,5 @@
 //! The pictures that the caller gives.
 
-use crate::common::frame::FrameBuffer;
 use crate::encoder::EncodeError;
 
 /// Samples of a plane, one byte each.
@@ -50,22 +49,17 @@ impl<'a> Image<'a> {
         self.height
     }
 
+    #[inline]
     fn plane_size(&self, p: usize) -> (usize, usize) {
         let size = |size: u32| if p == 0 { size } else { size / 2 + size % 2 } as usize;
         (size(self.width), size(self.height))
     }
 
-    /// Copies the image, and repeats its last samples up to the end of the macroblocks.
-    pub(crate) fn copy_to(&self, frame: &mut FrameBuffer) {
-        for (p, (src, dst)) in self.planes.iter().zip(&mut frame.planes).enumerate() {
-            let (width, height) = self.plane_size(p);
-            for y in 0..dst.height {
-                let src = &src.data[y.min(height - 1) * src.stride..][..width];
-                let start = dst.at(0, y);
-                let row = &mut dst.data[start..][..dst.width];
-                row[..width].copy_from_slice(src);
-                row[width..].fill(src[width - 1]);
-            }
-        }
+    /// Samples of a row of a plane. The last row is repeated below the image.
+    #[inline]
+    pub(crate) fn row(&self, p: usize, y: usize) -> &'a [u8] {
+        let (width, height) = self.plane_size(p);
+        let plane = &self.planes[p];
+        &plane.data[y.min(height - 1) * plane.stride..][..width]
     }
 }

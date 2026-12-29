@@ -12,6 +12,7 @@ use crate::encoder::bitstream::{
     FrameToWrite, RefFrameCounts, RefFrameProbs, Refreshes, Segmentation, MAX_FIRST_PARTITION_LEN,
 };
 use crate::encoder::config::{EncoderConfig, ScreenContent};
+use crate::encoder::distortion::LazyWideMb;
 use crate::encoder::error::EncodeError;
 use crate::encoder::filter_level::{FilterSearch, FilteredRow, MAX_LEVELS};
 use crate::encoder::macroblock::{encode_chroma, encode_intra, encode_luma};
@@ -72,7 +73,6 @@ pub(crate) struct FrameEncoder {
     mb_cols: usize,
     rate_control: RateControl,
 
-    source: FrameBuffer,
     /// The reference frames, and a buffer for the next frame.
     frames: [FrameBuffer; 4],
     references: ReferenceSlots,
@@ -232,7 +232,6 @@ impl FrameEncoder {
         let macroblocks = mb_cols * mb_rows;
         let new_frame = || FrameBuffer::new(mb_cols, mb_rows);
         let filtered_row = || FilteredRow::new(mb_cols);
-        let source = new_frame()?;
         let mut errors = Box::new([0; 1024]);
         errors[0] = macroblocks as u32;
         Some(Self {
@@ -240,7 +239,6 @@ impl FrameEncoder {
             mb_cols,
             rate_control: RateControl::new(config, macroblocks),
             filtered_rows: [filtered_row()?, filtered_row()?, filtered_row()?],
-            source,
             frames: [new_frame()?, new_frame()?, new_frame()?, new_frame()?],
             references: ReferenceSlots {
                 slots: [1, 2, 3],
@@ -363,10 +361,9 @@ impl FrameEncoder {
         } = request;
         let start = self.checkpoint()?;
         self.apply_reference_flags(flags);
-        image.copy_to(&mut self.source);
         self.rate_control.set_framerate(framerate);
 
-        let result = self.encode_unless_dropped(config, flags.force_key_frame, packet, choose_speed);
+        let result = self.encode_unless_dropped(config, image, flags.force_key_frame, packet, choose_speed);
         if result.is_err() {
             self.restore(&start);
         } else {
@@ -389,6 +386,7 @@ impl FrameEncoder {
     fn encode_unless_dropped(
         &mut self,
         config: &EncoderConfig,
+        image: &Image<'_>,
         is_forced: bool,
         packet: &mut Vec<u8>,
         choose_speed: impl FnOnce(f64) -> u8,
@@ -423,13 +421,7 @@ impl FrameEncoder {
         let q = self.rate_control.choose_quantizer(kind, self.frames_since_key);
         let is_screen = config.screen_content != ScreenContent::Off;
         if !is_screen {
-            skin::detect(
-                &mut self.skin_map,
-                &self.source,
-                (config.width, config.height),
-                self.mb_cols,
-                &self.static_frames,
-            );
+            skin::detect(&mut self.skin_map, image, self.mb_cols, &self.static_frames);
         }
         let has_background_refresh = !(self.rate_control.forces_worst_quantizer()
             || (config.screen_content.limits_overshoot() && self.refreshes.golden));
@@ -474,7 +466,7 @@ impl FrameEncoder {
         };
         let slot = self.references.free_slot();
         let mut frame = core::mem::take(&mut self.frames[slot]);
-        let is_encoded = self.encode_planned(config, &plan, &mut frame, packet);
+        let is_encoded = self.encode_planned(config, image, &plan, &mut frame, packet);
         self.frames[slot] = frame;
         if !is_encoded? {
             return Ok(None);
@@ -522,13 +514,14 @@ impl FrameEncoder {
     fn encode_planned(
         &mut self,
         config: &EncoderConfig,
+        image: &Image<'_>,
         plan: &FramePlan,
         frame: &mut FrameBuffer,
         packet: &mut Vec<u8>,
     ) -> Result<bool, EncodeError> {
         let start = self.checkpoint()?;
         for &allowed_modes in self.attempts {
-            match self.try_encode(config, plan, allowed_modes, frame, packet)? {
+            match self.try_encode(config, image, plan, allowed_modes, frame, packet)? {
                 Attempt::Encoded => return Ok(true),
                 Attempt::Dropped => return Ok(false),
                 Attempt::TooLarge => self.restore(&start),
@@ -540,12 +533,13 @@ impl FrameEncoder {
     fn try_encode(
         &mut self,
         config: &EncoderConfig,
+        image: &Image<'_>,
         plan: &FramePlan,
         allowed_modes: AllowedModes,
         frame: &mut FrameBuffer,
         packet: &mut Vec<u8>,
     ) -> Result<Attempt, EncodeError> {
-        self.encode_macroblocks(config, plan, allowed_modes, frame)?;
+        self.encode_macroblocks(config, image, plan, allowed_modes, frame)?;
         let macroblocks = self.mb_rows * self.mb_cols;
         if !plan.is_key && !self.refreshes.golden && !self.refreshes.alt_ref {
             self.ref_frame_probs = RefFrameProbs::from_counts(&self.statistics.ref_frames);
@@ -567,7 +561,7 @@ impl FrameEncoder {
         }
         let estimated_size = estimated_size.saturating_sub(savings).max(0);
 
-        self.filter_frame(plan, frame);
+        self.filter_frame(image, plan, frame);
 
         if !plan.is_key {
             self.ref_frame_probs = RefFrameProbs::from_counts(&self.statistics.ref_frames);
@@ -615,9 +609,9 @@ impl FrameEncoder {
     }
 
     /// Chooses the level of the loop filter, and filters the frame.
-    fn filter_frame(&mut self, plan: &FramePlan, frame: &mut FrameBuffer) {
+    fn filter_frame(&mut self, image: &Image<'_>, plan: &FramePlan, frame: &mut FrameBuffer) {
         let mut search = FilterSearch {
-            source: &self.source,
+            image,
             frame,
             filtered: &mut self.filtered_rows,
             modes: &self.modes,
@@ -640,8 +634,12 @@ impl FrameEncoder {
                 Some(&FILTER_DELTAS),
                 plan.is_key,
             );
-            for mb_row in 0..self.mb_rows {
-                filter.filter_row(frame, mb_row, self.modes.row(mb_row));
+            let row = |mb_row: usize| self.modes.row(mb_row);
+            for mb_row in (1..self.mb_rows).step_by(2).map(|last| last - 1) {
+                filter.filter_rows(frame, mb_row, [row(mb_row), row(mb_row + 1)]);
+            }
+            if self.mb_rows % 2 == 1 {
+                filter.filter_rows(frame, self.mb_rows - 1, [row(self.mb_rows - 1)]);
             }
         }
         frame.extend();
@@ -650,6 +648,7 @@ impl FrameEncoder {
     fn encode_macroblocks(
         &mut self,
         config: &EncoderConfig,
+        image: &Image<'_>,
         plan: &FramePlan,
         allowed_modes: AllowedModes,
         frame: &mut FrameBuffer,
@@ -695,6 +694,8 @@ impl FrameEncoder {
         // By segment.
         let quantizers = [plan.q.index, plan.q.index / 2].map(|q| Quantizer::new(q, &plan.q_deltas));
         let mut checked_mbs = 0;
+        let mut src = SourceMb::new();
+        let mut wide_src = LazyWideMb::new();
         let mut quantized = QuantizedMb::default();
 
         predict::fill_above_frame(frame);
@@ -705,7 +706,7 @@ impl FrameEncoder {
                 let position = MbPosition { row, col };
                 let mb = row * self.mb_cols + col;
                 let index = self.modes.index(row, col);
-                let src = SourceMb::read(&self.source, position);
+                src.read(image, position);
                 let mut segment_id = if plan.has_background_refresh {
                     self.background_refresh.segment(mb)
                 } else {
@@ -741,6 +742,7 @@ impl FrameEncoder {
                         frame,
                         &mut self.thresholds,
                         &mut self.errors,
+                        &mut wide_src,
                     );
                     let is_static = decision.mode == MbMode::ZeroMv && decision.ref_frame == RefFrame::Last;
                     if segment_id == REFRESHED && !is_static {

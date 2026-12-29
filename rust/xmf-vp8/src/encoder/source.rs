@@ -1,8 +1,8 @@
 //! The picture to encode.
 
-use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::predict::MbPosition;
-use crate::common::rows::{read_row, write_row};
+use crate::common::rows::read_row;
+use crate::encoder::image::Image;
 
 /// Samples of a macroblock.
 #[derive(Debug, Clone)]
@@ -13,21 +13,20 @@ pub(crate) struct SourceMb {
 }
 
 impl SourceMb {
-    pub(crate) fn read(frame: &FrameBuffer, MbPosition { row, col }: MbPosition) -> Self {
-        /// Reads `SIZE` x `SIZE` samples.
-        #[inline]
-        fn read<const SIZE: usize, const LEN: usize>(plane: &PlaneBuffer, row: usize, col: usize) -> [u8; LEN] {
-            let start = plane.at(col * SIZE, row * SIZE);
-            let mut samples = [0; LEN];
-            for y in 0..SIZE {
-                write_row::<SIZE>(&mut samples, y * SIZE, &read_row(&plane.data, start + y * plane.stride));
-            }
-            samples
-        }
-        let [y, u, v] = &frame.planes;
+    pub(crate) fn new() -> Self {
         Self {
-            y: read::<16, 256>(y, row, col),
-            uv: [u, v].map(|plane| read::<8, 64>(plane, row, col)),
+            y: [0; 256],
+            uv: [[0; 64]; 2],
+        }
+    }
+
+    /// Reads a macroblock. The last samples of the image are repeated outside of it.
+    ///
+    /// This changes `self`, because returning the samples copies them once more.
+    pub(crate) fn read(&mut self, image: &Image<'_>, MbPosition { row, col }: MbPosition) {
+        read_block::<16>(image, 0, row, col, &mut self.y);
+        for (i, samples) in self.uv.iter_mut().enumerate() {
+            read_block::<8>(image, 1 + i, row, col, samples);
         }
     }
 
@@ -35,5 +34,21 @@ impl SourceMb {
     pub(crate) fn block(&self, block: usize) -> [[u8; 4]; 4] {
         let start = 16 * 4 * (block / 4) + 4 * (block % 4);
         core::array::from_fn(|y| read_row(&self.y, start + y * 16))
+    }
+}
+
+/// Reads the `SIZE` x `SIZE` samples of a plane that are in a macroblock.
+#[inline]
+fn read_block<const SIZE: usize>(image: &Image<'_>, p: usize, row: usize, col: usize, samples: &mut [u8]) {
+    let start = col * SIZE;
+    for (y, samples) in samples.chunks_exact_mut(SIZE).enumerate() {
+        let src = &image.row(p, row * SIZE + y)[start..];
+        if src.len() >= SIZE {
+            samples.copy_from_slice(&src[..SIZE]);
+        } else {
+            let (inside, outside) = samples.split_at_mut(src.len());
+            inside.copy_from_slice(src);
+            outside.fill(src[src.len() - 1]);
+        }
     }
 }

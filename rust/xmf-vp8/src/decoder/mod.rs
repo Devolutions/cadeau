@@ -407,10 +407,10 @@ impl Stream {
             // The filter is one row late, because intra prediction uses samples that are not filtered.
             if let Some(filter) = &header.loop_filter {
                 if row > 0 {
-                    filter.filter_row(frame, row - 1, modes.row(row - 1));
+                    filter.filter_rows(frame, row - 1, [modes.row(row - 1)]);
                 }
                 if row + 1 == mb_rows {
-                    filter.filter_row(frame, row, modes.row(row));
+                    filter.filter_rows(frame, row, [modes.row(row)]);
                 }
             }
         }

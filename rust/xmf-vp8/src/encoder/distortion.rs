@@ -141,8 +141,49 @@ const fn half_count(size: usize) -> usize {
 pub(crate) struct WideMb([Row; 16]);
 
 impl WideMb {
+    #[cfg(test)]
     pub(crate) fn new(src: &[u8; 256]) -> Self {
-        Self(core::array::from_fn(|y| widen(load_row::<16>(src, y * 16))))
+        let mut samples = Self([Row::default(); 16]);
+        samples.fill(src);
+        samples
+    }
+
+    #[inline]
+    fn fill(&mut self, src: &[u8; 256]) {
+        for (y, row) in self.0.iter_mut().enumerate() {
+            *row = widen(load_row::<16>(src, y * 16));
+        }
+    }
+}
+
+/// A [`WideMb`] that is only computed when it is needed.
+pub(crate) struct LazyWideMb {
+    samples: WideMb,
+    is_ready: bool,
+}
+
+impl LazyWideMb {
+    pub(crate) fn new() -> Self {
+        Self {
+            samples: WideMb([Row::default(); 16]),
+            is_ready: false,
+        }
+    }
+
+    /// Prepares for another macroblock.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.is_ready = false;
+    }
+
+    /// `src` must be the same at each call until [`clear`](Self::clear).
+    #[inline]
+    pub(crate) fn get(&mut self, src: &[u8; 256]) -> &WideMb {
+        if !self.is_ready {
+            self.samples.fill(src);
+            self.is_ready = true;
+        }
+        &self.samples
     }
 }
 
@@ -159,11 +200,30 @@ pub(crate) fn distortion(src: &[u8; 256], prediction: &[u8], stride: usize) -> D
     differences.distortion()
 }
 
-/// Sum of the squared differences between two rows, whose length is a multiple of 16 and at most 16384.
-pub(crate) fn row_sse(a: &[u8], b: &[u8]) -> u32 {
+/// Same as [`distortion`] for a prediction whose samples all have the same value.
+#[inline]
+pub(crate) fn flat_distortion(src: &[u8; 256], prediction: u8) -> Distortion {
+    let prediction = [i16x8::splat(prediction.into()); 2];
     let mut differences = Accumulator::new();
-    for (a, b) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
-        differences.add_row::<16>(widen(load_row::<16>(a, 0)), widen(load_row::<16>(b, 0)));
+    for y in 0..16 {
+        differences.add_row::<16>(widen(load_row::<16>(src, y * 16)), prediction);
+    }
+    differences.distortion()
+}
+
+/// Sum of the squared differences between a row of the source and a row of a frame, of at most 16384 samples.
+///
+/// The length of the row of the frame is a multiple of 16. The last sample of the source is repeated up to it.
+pub(crate) fn row_sse(src: &[u8], row: &[u8]) -> u32 {
+    let mut differences = Accumulator::new();
+    let (src_chunks, chunks) = (src.chunks_exact(16), row.chunks_exact(16));
+    if let (&[.., last], Some(end)) = (src_chunks.remainder(), chunks.clone().last()) {
+        let mut src_end = [last; 16];
+        src_end[..src.len() % 16].copy_from_slice(src_chunks.remainder());
+        differences.add_row::<16>(widen(u8x16::new(src_end)), widen(load_row::<16>(end, 0)));
+    }
+    for (src, samples) in src_chunks.zip(chunks) {
+        differences.add_row::<16>(widen(load_row::<16>(src, 0)), widen(load_row::<16>(samples, 0)));
     }
     differences.sse.reduce_add() as u32
 }
@@ -188,6 +248,9 @@ pub(crate) fn block_sse(src: &[[u8; 4]; 4], other: &[[u8; 4]; 4]) -> u32 {
     differences.add_row::<16>(widen(cast(*src)), widen(cast(*other)));
     differences.sse.reduce_add() as u32
 }
+
+/// Largest size of the blocks that are compared.
+const MAX_SIZE: usize = 16;
 
 /// A plane of a reference frame, seen from a macroblock.
 #[derive(Clone, Copy)]
@@ -251,11 +314,23 @@ impl<'a> Reference<'a> {
             blend::<X>(load_row::<SIZE>(samples, 0), load_row::<SIZE>(samples, 1), x_fraction)
         };
         let mut differences = Accumulator::new();
-        let mut above = read_row(0);
+        if Y == 0 {
+            for y in 0..SIZE {
+                differences.add_row::<SIZE>(widen(read_row(y)), src(y));
+            }
+            return differences;
+        }
+        // All averages go through the memory. With only the last one in a register, the compiler uses 16-bit values.
+        let mut rows = [u8x16::ZERO; MAX_SIZE + 1];
+        if X != 0 {
+            for (y, row) in rows[..=SIZE].iter_mut().enumerate() {
+                *row = read_row(y);
+            }
+        }
+        let row = |y: usize| if X == 0 { read_row(y) } else { rows[y] };
         for y in 0..SIZE {
-            let below = read_row(y + 1);
-            differences.add_row::<SIZE>(widen(blend::<Y>(above, below, y_fraction)), src(y));
-            above = below;
+            let blended = blend::<Y>(row(y), row(y + 1), y_fraction);
+            differences.add_row::<SIZE>(widen(blended), src(y));
         }
         differences
     }
@@ -388,6 +463,8 @@ mod tests {
                     );
                 }
             }
+            let flat = random(0xff);
+            assert_eq!(flat_distortion(&src, flat), distortion(&src, &[flat; 256], 16));
             let [a, b] = [&src[..], &plane].map(|samples| load_row::<16>(samples, case));
             assert_eq!(row_sad(a, b), portable_row_sad(a, b));
         }

@@ -77,72 +77,122 @@ const CATEGORIES: [(u16, &[u8]); 6] = [
     (67, &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]),
 ];
 
-/// A coefficient, or the end of a block.
-#[derive(Debug, Clone, Copy)]
-struct Token {
-    symbol: u8,
-    /// Which probabilities to use.
-    context: u8,
-    /// Whether the block cannot end here, because the coefficient before is zero.
-    follows_zero: bool,
-    is_negative: bool,
-    /// Difference with the first value of the category.
-    offset: u16,
+/// A coefficient, or the end of a block. From the lowest bit:
+/// - 1 bit: whether the block cannot end here, because the coefficient before is zero;
+/// - 11 bits: the symbol, plus [`TOKENS`] times the context, which tells which probabilities to use;
+/// - 1 bit: whether the coefficient is negative;
+/// - 3 bits: the category, from 1, or 0 for a symbol without one;
+/// - 16 bits: difference with the first value of the category.
+#[derive(Debug, Clone, Copy, Default)]
+struct Token(u32);
+
+impl Token {
+    const SYMBOL_SHIFT: u32 = 1;
+    const SIGN_SHIFT: u32 = 12;
+    const CATEGORY_SHIFT: u32 = 13;
+    const OFFSET_SHIFT: u32 = 16;
+
+    /// Token of a positive value, in the first context.
+    const fn new(value: u16) -> Self {
+        let mut category = CATEGORIES.len();
+        while category > 0 && CATEGORIES[category - 1].0 > value {
+            category -= 1;
+        }
+        let (symbol, offset) = if category == 0 {
+            (value as u32, 0)
+        } else {
+            (
+                FIRST_CATEGORY as u32 + category as u32 - 1,
+                (value - CATEGORIES[category - 1].0) as u32,
+            )
+        };
+        Self(symbol << Self::SYMBOL_SHIFT | (category as u32) << Self::CATEGORY_SHIFT | offset << Self::OFFSET_SHIFT)
+    }
+
+    /// Symbol and context.
+    #[inline]
+    fn index(self) -> usize {
+        (self.0 >> Self::SYMBOL_SHIFT) as usize & 0x7ff
+    }
+
+    #[inline]
+    fn is_negative(self) -> bool {
+        self.0 >> Self::SIGN_SHIFT & 1 == 1
+    }
+
+    #[inline]
+    fn category(self) -> usize {
+        (self.0 >> Self::CATEGORY_SHIFT) as usize & 7
+    }
 }
+
+/// The tokens of small values, by value.
+static SMALL_VALUES: [Token; 67] = {
+    let mut tokens = [Token(0); 67];
+    let mut value = 0;
+    while value < tokens.len() {
+        tokens[value] = Token::new(value as u16);
+        value += 1;
+    }
+    tokens
+};
 
 /// Largest number of bits of a symbol, with the sign.
 const MAX_SYMBOL_BITS: usize = 8;
 /// Largest number of bits of a token.
 const MAX_TOKEN_BITS: usize = MAX_SYMBOL_BITS + 11;
 
-/// Bits of the symbols with the probabilities of a context. The first index is [`Token::follows_zero`].
+/// Bits of the symbols with the probabilities of the frame. The index is in the lowest 12 bits of the [`Token`].
 ///
 /// The last bit is the sign, which is not set, except for zeros and ends of blocks.
-type SymbolBits = [[[CodedBit; MAX_SYMBOL_BITS]; TOKENS]; 2];
-
-/// Number of bits of each symbol in [`SymbolBits`].
-static SYMBOL_LENGTHS: [[u8; TOKENS]; 2] = {
-    let mut lengths = [[0; TOKENS]; 2];
-    let mut symbol = 0;
-    while symbol < TOKENS {
-        let has_sign = symbol != ZERO as usize && symbol != END_OF_BLOCK as usize;
-        let len = PATHS[symbol].len() as u8 + has_sign as u8;
-        lengths[0][symbol] = len;
-        lengths[1][symbol] = len - 1;
-        symbol += 1;
-    }
-    lengths
-};
-
-fn symbol_bits(probs: &[u8; NODES]) -> SymbolBits {
-    [0, 1].map(|skipped| {
-        PATHS.map(|path| {
-            let mut bits = [CodedBit::new(false, 128); MAX_SYMBOL_BITS];
-            for (out, &(node, bit)) in bits.iter_mut().zip(&path[skipped..]) {
-                *out = CodedBit::new(bit, probs[usize::from(node)]);
-            }
-            bits
-        })
-    })
+struct SymbolBits {
+    bits: [[CodedBit; MAX_SYMBOL_BITS]; 2 * TOKENS * CONTEXTS],
+    lengths: [u8; 2 * TOKENS * CONTEXTS],
 }
 
-impl Token {
-    /// Puts the bits of the token at the start of `output`, which has [`MAX_TOKEN_BITS`], and returns their number.
+impl SymbolBits {
+    fn new() -> Self {
+        Self {
+            bits: [[CodedBit::default(); MAX_SYMBOL_BITS]; 2 * TOKENS * CONTEXTS],
+            lengths: [1; 2 * TOKENS * CONTEXTS],
+        }
+    }
+
+    fn set_context(&mut self, context: usize, probs: &[u8; NODES]) {
+        let first = 2 * TOKENS * context;
+        let bits = self.bits[first..]
+            .chunks_exact_mut(2)
+            .zip(self.lengths[first..].chunks_exact_mut(2));
+        for (symbol, (path, (bits, lengths))) in PATHS.iter().zip(bits).enumerate() {
+            let has_sign = symbol != usize::from(ZERO) && symbol != usize::from(END_OF_BLOCK);
+            for skipped in 0..2 {
+                let path = &path[skipped..];
+                let bits = &mut bits[skipped];
+                *bits = [CodedBit::even(false); MAX_SYMBOL_BITS];
+                for (bit, &(node, value)) in bits.iter_mut().zip(path) {
+                    *bit = CodedBit::new(value, probs[usize::from(node)]);
+                }
+                lengths[skipped] = path.len() as u8 + u8::from(has_sign);
+            }
+        }
+    }
+
+    /// Puts the bits of a token at the start of `output`, which has [`MAX_TOKEN_BITS`], and returns their number.
     #[inline]
-    fn expand(self, symbols: &SymbolBits, output: &mut [CodedBit]) -> usize {
-        let (skipped, symbol) = (usize::from(self.follows_zero), usize::from(self.symbol));
+    fn expand(&self, token: Token, output: &mut [CodedBit]) -> usize {
+        let index = token.0 as usize & 0xfff;
         // Always copying all bits avoids a branch that is hard to predict.
-        output[..MAX_SYMBOL_BITS].copy_from_slice(&symbols[skipped][symbol]);
-        let mut last = usize::from(SYMBOL_LENGTHS[skipped][symbol]) - 1;
-        if (FIRST_CATEGORY..END_OF_BLOCK).contains(&self.symbol) {
-            let (_, bits) = CATEGORIES[usize::from(self.symbol - FIRST_CATEGORY)];
+        output[..MAX_SYMBOL_BITS].copy_from_slice(&self.bits[index]);
+        let mut last = usize::from(self.lengths[index]).wrapping_sub(1);
+        if token.category() > 0 {
+            let (_, bits) = CATEGORIES[token.category() - 1];
             for (bit, &prob) in (0..bits.len()).rev().zip(bits) {
-                output[last] = CodedBit::new(self.offset >> bit & 1 == 1, prob);
+                output[last] = CodedBit::new(token.0 >> (Token::OFFSET_SHIFT + bit as u32) & 1 == 1, prob);
                 last += 1;
             }
-            output[last] = CodedBit::new(false, 128);
+            output[last] = CodedBit::even(false);
         }
-        output[last].set(self.is_negative);
+        output[last].set_even(token.is_negative());
         last + 1
     }
 }
@@ -168,21 +218,21 @@ impl QuantizedMb {
 
 /// Coefficients of a frame.
 pub(crate) struct TokenList {
+    /// The first `len` tokens, then any values.
     tokens: Vec<Token>,
-    counts: Box<[[u32; TOKENS]; CONTEXTS]>,
+    len: usize,
 }
 
 impl TokenList {
     pub(crate) fn new() -> Self {
         Self {
             tokens: Vec::new(),
-            counts: Box::new([[0; TOKENS]; CONTEXTS]),
+            len: 0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.tokens.clear();
-        *self.counts = [[0; TOKENS]; CONTEXTS];
+        self.len = 0;
     }
 
     /// Adds the coefficients of a macroblock that is not empty.
@@ -194,37 +244,67 @@ impl TokenList {
         above: &mut EdgeContext,
         left: &mut EdgeContext,
     ) -> Result<(), EncodeError> {
-        self.tokens
-            .try_reserve(MAX_MB_TOKENS)
-            .map_err(|_| EncodeError::OutOfMemory)?;
-        let (tokens, counts) = (&mut self.tokens, &mut *self.counts);
-        let (y_type, first) = match &mb.y2 {
+        let needed = self.len + MAX_MB_TOKENS;
+        if self.tokens.len() < needed {
+            self.tokens
+                .try_reserve(needed - self.tokens.len())
+                .map_err(|_| EncodeError::OutOfMemory)?;
+            self.tokens.resize(self.tokens.capacity(), Token::default());
+        }
+        let (blocks, _) = self.tokens[self.len..].split_at_mut(MAX_MB_TOKENS);
+        let mut count = 0;
+        let mut push = |kind: (usize, usize), block: &QuantizedBlock, context: [&mut bool; 2]| {
+            if let Ok(tokens) = <&mut [Token; 16]>::try_from(&mut blocks[count..count + 16]) {
+                count += push_block(tokens, kind, block, context);
+            }
+        };
+        let y_kind = match &mb.y2 {
             Some(block) => {
-                push_block(tokens, counts, (1, 0), block, [&mut above.y2, &mut left.y2]);
+                push((1, 0), block, [&mut above.y2, &mut left.y2]);
                 (0, 1)
             }
             None => (3, 0),
         };
         for (i, block) in mb.y.iter().enumerate() {
-            let context = [&mut above.y[i % 4], &mut left.y[i / 4]];
-            push_block(tokens, counts, (y_type, first), block, context);
+            push(y_kind, block, [&mut above.y[i % 4], &mut left.y[i / 4]]);
         }
         for (plane, blocks) in mb.uv.iter().enumerate() {
             for (i, block) in blocks.iter().enumerate() {
-                let context = [&mut above.uv[plane][i % 2], &mut left.uv[plane][i / 2]];
-                push_block(tokens, counts, (2, 0), block, context);
+                push((2, 0), block, [&mut above.uv[plane][i % 2], &mut left.uv[plane][i / 2]]);
             }
         }
+        self.len += count;
         Ok(())
+    }
+
+    /// Number of times that each symbol is used, by context.
+    fn counts(&self) -> [[u32; TOKENS]; CONTEXTS] {
+        // One more pass over the tokens is faster than to count them one block at a time. Two consecutive tokens have
+        // different counters, because a change that follows another one of the same counter waits for it.
+        let mut counts = [[0u32; TOKENS * CONTEXTS]; 2];
+        for tokens in self.tokens[..self.len].chunks(2) {
+            for (token, counts) in tokens.iter().zip(&mut counts) {
+                counts[token.index()] += 1;
+            }
+        }
+        let [first, second] = &counts;
+        core::array::from_fn(|context| {
+            core::array::from_fn(|symbol| {
+                let index = TOKENS * context + symbol;
+                first[index] + second[index]
+            })
+        })
     }
 
     /// Finds the best probabilities of the frame.
     pub(crate) fn probabilities(&self) -> CoefProbs {
         let mut probs = CoefProbs {
             updates: Box::new([[None; NODES]; CONTEXTS]),
+            is_used: [false; CONTEXTS],
             savings: 0,
         };
-        for (context, counts) in self.counts.iter().enumerate() {
+        for (context, counts) in self.counts().iter().enumerate() {
+            probs.is_used[context] = *counts != [0; TOKENS];
             let branches: [BranchCounts; NODES] = count_branches(&PATHS, counts);
             for (node, &branches) in branches.iter().enumerate() {
                 let new = best_prob(branches);
@@ -243,113 +323,83 @@ impl TokenList {
 
     /// Writes all coefficients.
     pub(crate) fn write(&self, probs: &CoefProbs, writer: &mut BoolEncoder<'_>) {
-        let mut symbols = [SymbolBits::default(); CONTEXTS];
-        for (context, (symbols, updates)) in symbols.iter_mut().zip(probs.updates.iter()).enumerate() {
-            if self.counts[context] != [0; TOKENS] {
+        let mut symbols = SymbolBits::new();
+        for (context, updates) in probs.updates.iter().enumerate() {
+            if probs.is_used[context] {
                 let defaults = prob(&DEFAULT_COEF_PROBS, context);
-                *symbols = symbol_bits(&core::array::from_fn(|node| updates[node].unwrap_or(defaults[node])));
+                symbols.set_context(
+                    context,
+                    &core::array::from_fn(|node| updates[node].unwrap_or(defaults[node])),
+                );
             }
         }
-        const TOKENS_AT_ONCE: usize = 64;
+        const TOKENS_AT_ONCE: usize = 16;
         let mut bits = [CodedBit::default(); TOKENS_AT_ONCE * MAX_TOKEN_BITS];
-        for tokens in self.tokens.chunks(TOKENS_AT_ONCE) {
+        for tokens in self.tokens[..self.len].chunks(TOKENS_AT_ONCE) {
             let mut len = 0;
-            for token in tokens {
+            for &token in tokens {
                 let output = &mut bits[len..len + MAX_TOKEN_BITS];
-                len += token.expand(&symbols[usize::from(token.context)], output);
+                len += symbols.expand(token, output);
             }
             writer.write_bits(&bits[..len]);
         }
     }
 }
 
-/// Adds the coefficients of a block from the coefficient `first`. `contexts` tells which blocks around it have some.
+/// For each coefficient in coding order: its position in the block, and the value to add to its token for its band.
+static COEFFS: [(u8, u32); 16] = {
+    let mut coeffs = [(0, 0); 16];
+    let mut i = 0;
+    while i < 16 {
+        coeffs[i] = (
+            ZIGZAG[i] as u8,
+            ((COEF_BANDS[i] * 3 * TOKENS) << Token::SYMBOL_SHIFT) as u32,
+        );
+        i += 1;
+    }
+    coeffs
+};
+
+/// Writes the coefficients of a block from the coefficient `first` at the start of `tokens`, and returns their number.
 ///
-/// The tokens and the counts are separate arguments, so that the compiler knows that they do not overlap.
+/// `contexts` tells which blocks around it have some.
+#[inline]
 fn push_block(
-    tokens: &mut Vec<Token>,
-    counts: &mut [[u32; TOKENS]; CONTEXTS],
+    tokens: &mut [Token; 16],
     (block_type, first): (usize, usize),
     block: &QuantizedBlock,
     [above, left]: [&mut bool; 2],
-) {
-    let mut level = usize::from(*above) + usize::from(*left);
+) -> usize {
     let len = usize::from(block.len).min(16);
+    let mut level = u32::from(*above) + u32::from(*left);
     let is_coded = first < len;
     *above = is_coded;
     *left = is_coded;
 
-    let mut push = |i: usize, level: usize, token: Token| {
-        let context = (block_type * 8 + COEF_BANDS[i]) * 3 + level;
-        counts[context][usize::from(token.symbol)] += 1;
-        tokens.push(Token {
-            context: context as u8,
-            ..token
-        });
-    };
-    let mut follows_zero = false;
-    for i in first..len {
-        let value = block.levels[ZIGZAG[i]];
-        let (symbol, offset) = symbol(value.unsigned_abs());
-        push(
-            i,
-            level,
-            Token {
-                symbol,
-                context: 0,
-                follows_zero,
-                is_negative: value < 0,
-                offset,
-            },
-        );
-        follows_zero = symbol == ZERO;
-        level = usize::from(symbol.min(2));
+    let type_offset = ((block_type * 8 * 3 * TOKENS) << Token::SYMBOL_SHIFT) as u32;
+    let context_offset =
+        |band_offset: u32, level: u32| type_offset + band_offset + level * ((TOKENS as u32) << Token::SYMBOL_SHIFT);
+    let mut count = 0;
+    let mut follows_zero = 0;
+    for &(position, band_offset) in COEFFS.iter().take(len).skip(first) {
+        let value = block.levels[usize::from(position % 16)];
+        let magnitude = value.unsigned_abs();
+        let Token(symbol) = match SMALL_VALUES.get(usize::from(magnitude)) {
+            Some(&token) => token,
+            None => Token::new(magnitude),
+        };
+        let sign = u32::from(value < 0) << Token::SIGN_SHIFT;
+        tokens[count % 16] = Token((symbol + context_offset(band_offset, level)) | sign | follows_zero);
+        count += 1;
+        follows_zero = u32::from(magnitude == 0);
+        level = u32::from(magnitude.min(2));
     }
-    let end = first.max(len);
-    if end < 16 {
-        push(
-            end,
-            level,
-            Token {
-                symbol: END_OF_BLOCK,
-                context: 0,
-                follows_zero: false,
-                is_negative: false,
-                offset: 0,
-            },
-        );
+    if let Some(&(_, band_offset)) = COEFFS.get(first.max(len)) {
+        let symbol = u32::from(END_OF_BLOCK) << Token::SYMBOL_SHIFT;
+        tokens[count % 16] = Token(symbol + context_offset(band_offset, level));
+        count += 1;
     }
-}
-
-/// Symbol of a value, and difference with the first value of its category.
-#[inline]
-fn symbol(value: u16) -> (u8, u16) {
-    /// First value of the last category.
-    const LARGE: usize = CATEGORIES[CATEGORIES.len() - 1].0 as usize;
-    static SYMBOLS: [(u8, u16); LARGE] = {
-        let mut symbols = [(0, 0); LARGE];
-        let mut value = 0;
-        while value < LARGE {
-            let mut category = 0;
-            while category < CATEGORIES.len() && CATEGORIES[category].0 as usize <= value {
-                category += 1;
-            }
-            symbols[value] = if category == 0 {
-                (value as u8, 0)
-            } else {
-                (
-                    FIRST_CATEGORY + category as u8 - 1,
-                    value as u16 - CATEGORIES[category - 1].0,
-                )
-            };
-            value += 1;
-        }
-        symbols
-    };
-    match SYMBOLS.get(usize::from(value)) {
-        Some(&symbol) => symbol,
-        None => (END_OF_BLOCK - 1, value - LARGE as u16),
-    }
+    count
 }
 
 fn prob(table: &'static [[[[u8; NODES]; 3]; 8]; 4], context: usize) -> &'static [u8; NODES] {
@@ -360,6 +410,8 @@ fn prob(table: &'static [[[[u8; NODES]; 3]; 8]; 4], context: usize) -> &'static 
 pub(crate) struct CoefProbs {
     /// The probabilities that replace the default ones.
     updates: Box<[[Option<u8>; NODES]; CONTEXTS]>,
+    /// Whether there are coefficients in each context.
+    is_used: [bool; CONTEXTS],
     /// Bits saved by the updates.
     pub(crate) savings: i32,
 }

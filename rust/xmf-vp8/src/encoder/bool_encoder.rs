@@ -13,20 +13,31 @@ pub(crate) struct BoolEncoder<'a> {
     is_incomplete: bool,
 }
 
-/// A bit and the probability of `false`, which is in the lowest byte.
+/// A bit and its probability, as the factor of the range of the encoder in 1/65536. It is odd when the bit is `true`.
+///
+/// The ranges are one less than their values. For a range `r` and a probability `p`, the next range is `r * p / 256` for
+/// `false`, and `r - r * p / 256 - 1` for `true`. This is also `(r * (256 - p) - 1) / 256`, and `r` is too small for a
+/// difference when the subtraction is done before the product.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CodedBit(u16);
 
 impl CodedBit {
     #[inline]
     pub(crate) fn new(bit: bool, prob: u8) -> Self {
-        Self(u16::from(bit) << 8 | u16::from(prob))
+        let prob = u16::from(prob);
+        Self(if bit { ((255 - prob) << 8) + 255 } else { prob << 8 })
     }
 
-    /// Changes the bit from `false` to `bit`.
+    /// A bit that is as often `true` as `false`.
     #[inline]
-    pub(crate) fn set(&mut self, bit: bool) {
-        self.0 |= u16::from(bit) << 8;
+    pub(crate) fn even(bit: bool) -> Self {
+        Self((128 << 8) - u16::from(bit))
+    }
+
+    /// Changes a bit from [`even(false)`](Self::even) to `even(bit)`, or keeps any bit if `bit` is `false`.
+    #[inline]
+    pub(crate) fn set_even(&mut self, bit: bool) {
+        self.0 -= u16::from(bit);
     }
 }
 
@@ -56,37 +67,28 @@ impl<'a> BoolEncoder<'a> {
     /// Writes a bit. `prob` is the probability of `false`, in 1/256.
     #[inline]
     pub(crate) fn write(&mut self, bit: bool, prob: u8) {
-        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        if bit {
-            self.low += u64::from(split);
-            self.range -= split;
-        } else {
-            self.range = split;
-        }
-        // The range stays between 128 and 255.
-        let shift = self.range.leading_zeros() - 24;
-        self.range <<= shift;
-        self.low <<= shift;
-        self.pending += shift;
-        // At least 16 bits have to stay, because the end of the data would be longer without them.
-        if self.pending >= 48 {
-            self.flush::<4>();
-        }
+        self.write_all([CodedBit::new(bit, prob)]);
     }
 
     /// Writes bits that are hard to predict, and does not depend on the prediction of branches.
     pub(crate) fn write_bits(&mut self, bits: &[CodedBit]) {
+        self.write_all(bits.iter().copied());
+    }
+
+    #[inline]
+    fn write_all(&mut self, bits: impl IntoIterator<Item = CodedBit>) {
         // The compiler keeps local variables in registers.
         let (mut low, mut range, mut pending) = (self.low, self.range - 1, self.pending);
-        for &CodedBit(bit) in bits {
-            let split = (range * u32::from(bit & 0xff)) >> 8;
-            let mask = u32::from(bit >> 8).wrapping_neg();
-            low += u64::from((split + 1) & mask);
-            // `split` or `range - split - 1`.
-            let (new_range, shift) = NORMALIZED_RANGES[usize::from((split ^ mask).wrapping_add(range & mask) as u8)];
+        for CodedBit(factor) in bits {
+            // Each range waits for the one before, so this has as few operations as possible.
+            let new_range = (range * u32::from(factor)) >> 16;
+            let mask = u32::from(factor & 1).wrapping_neg();
+            low += u64::from((range - new_range) & mask);
+            let (new_range, shift) = NORMALIZED_RANGES[usize::from(new_range as u8)];
             range = u32::from(new_range);
             low <<= shift;
             pending += u32::from(shift);
+            // At least 16 bits have to stay, because the end of the data would be longer without them.
             if pending >= 48 {
                 (self.low, self.pending) = (low, pending);
                 self.flush::<4>();
