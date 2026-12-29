@@ -176,7 +176,7 @@ mod tests {
         for value in 0..4 {
             INTER_MODE.write(&mut encoder, &probs, value);
         }
-        let data = encoder.finish();
+        let data = encoder.finish().expect("there is enough memory");
         let mut decoder = BoolDecoder::new(&data).expect("the marker bit is valid");
         for value in 0..10 {
             assert_eq!(decoder.read_tree(&INTRA_MODE_TREE, &probs), value);

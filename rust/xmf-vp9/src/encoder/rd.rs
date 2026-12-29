@@ -1,6 +1,9 @@
 //! Weighs rate against distortion (`vp9_rd.c`).
 
+use std::collections::TryReserveError;
+
 use super::cost::{cost_bit, tree_costs, PROB_COST_SHIFT};
+use super::picture::try_filled;
 use super::quantize::dc_quant;
 use super::token::{fill_token_costs, TokenCosts, PROB_SETS, TOKEN_COSTS};
 use super::vector::VectorCosts;
@@ -105,8 +108,9 @@ pub struct Costs {
 }
 
 impl Costs {
-    pub fn new(probs: &FrameContext) -> Self {
-        let mut tokens: Box<TokenCosts> = vec![[[0; TOKEN_COSTS]; 2]; PROB_SETS]
+    /// Fails if there is not enough memory.
+    pub fn new(probs: &FrameContext) -> Result<Self, TryReserveError> {
+        let mut tokens: Box<TokenCosts> = try_filled([[0; TOKEN_COSTS]; 2], PROB_SETS)?
             .try_into()
             .unwrap_or_else(|_| unreachable!("the length is right"));
         fill_token_costs(&mut tokens, &probs.coef);
@@ -128,7 +132,7 @@ impl Costs {
                 }
             }
         }
-        Costs {
+        Ok(Costs {
             tokens,
             partition: [
                 probs.partition.map(|probs| tree_costs(&PARTITION_TREE, &probs)),
@@ -144,12 +148,12 @@ impl Costs {
             ],
             filter: probs.interp_filter.map(|probs| tree_costs(&INTERP_FILTER_TREE, &probs)),
             tx_size,
-        }
+        })
     }
 }
 
 /// The costs of inter blocks. The faster presets only fill them now and then, and use zeros before that.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InterCosts {
     /// By the context, then `mode - NEARESTMV`.
     pub mode: [[i32; 4]; 7],
@@ -158,11 +162,19 @@ pub struct InterCosts {
 }
 
 impl InterCosts {
+    /// Fails if there is not enough memory.
+    pub fn new() -> Result<Self, TryReserveError> {
+        Ok(InterCosts {
+            mode: [[0; 4]; 7],
+            vectors: [VectorCosts::new()?, VectorCosts::new()?],
+        })
+    }
+
     pub fn fill(&mut self, probs: &FrameContext, high_precision: bool) {
         self.mode = probs.inter_mode.map(|probs| tree_costs(&INTER_MODE_TREE, &probs));
         let vectors = &mut self.vectors[usize::from(high_precision)];
         if vectors.joint == [0; 4] || !vectors.is_filled() {
-            *vectors = VectorCosts::new(probs, high_precision);
+            vectors.fill(probs, high_precision);
         }
         let joint = vectors.joint;
         self.vectors[usize::from(!high_precision)].joint = joint;

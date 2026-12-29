@@ -91,7 +91,7 @@ The output of libvpx does not depend on how long the encoding takes: its VP9 enc
 | `0x20000` | `updated_references.golden` |
 | `0x40000` | `updated_references.alt_ref` |
 
-All the values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), and so are the `ConfigError`s, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
+The values of `EncodeError` and `ConfigError` are `VPX_CODEC_INVALID_PARAM` (8), except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2). A frame that fails because of this is like a dropped one: the next frames do not depend on it.
 
 ## Left out, because no caller can reach it
 

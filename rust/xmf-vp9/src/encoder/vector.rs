@@ -1,10 +1,13 @@
 //! Motion vectors as symbols: how they are counted, priced and written (`vp9_encodemv.c`).
 
+use std::collections::TryReserveError;
+
 use super::boolcoder::BoolEncoder;
 use super::cost::{
     binary_prob, branch_counts, cost_bit, cost_branch, cost_one, cost_zero, tree_costs, MV_CLASS, MV_FRACTION,
     MV_JOINT, PROB_COST_SHIFT,
 };
+use super::picture::try_filled;
 use super::subexp::DIFF_UPDATE_PROB;
 use crate::codec::frame::Mv;
 use crate::codec::probs::{Counts, FrameContext};
@@ -155,19 +158,19 @@ pub struct VectorCosts {
     components: [Vec<i32>; 2],
 }
 
-impl Default for VectorCosts {
-    /// Everything is free until the encoder fills the tables.
-    fn default() -> Self {
-        VectorCosts {
-            joint: [0; 4],
-            components: std::array::from_fn(|_| vec![0; 2 * MAX as usize + 1]),
-        }
-    }
-}
-
 impl VectorCosts {
-    pub fn new(probs: &FrameContext, high_precision: bool) -> Self {
-        let component = |i: usize| {
+    /// Everything is free until the encoder fills the tables. Fails if there is not enough memory.
+    pub fn new() -> Result<Self, TryReserveError> {
+        let component = || try_filled(0, 2 * MAX as usize + 1);
+        Ok(VectorCosts {
+            joint: [0; 4],
+            components: [component()?, component()?],
+        })
+    }
+
+    /// The prices for these probabilities.
+    pub fn fill(&mut self, probs: &FrameContext, high_precision: bool) {
+        for (i, costs) in self.components.iter_mut().enumerate() {
             let classes: [i32; 11] = tree_costs(&MV_CLASS_TREE, &probs.mv_class[i]);
             let small_fractions = probs.mv_class0_fr[i].map(|probs| tree_costs::<4>(&MV_FR_TREE, &probs));
             let fractions: [i32; 4] = tree_costs(&MV_FR_TREE, &probs.mv_fr[i]);
@@ -191,37 +194,31 @@ impl VectorCosts {
                 }
                 cost
             };
-            let mut costs = vec![0; 2 * MAX as usize + 1];
             for value in 1..=MAX {
                 let cost = cost(value);
                 costs[(MAX + value) as usize] = cost + cost_zero(probs.mv_sign[i]) as i32;
                 costs[(MAX - value) as usize] = cost + cost_one(probs.mv_sign[i]) as i32;
             }
-            costs
-        };
-        VectorCosts {
-            joint: tree_costs(&MV_JOINT_TREE, &probs.mv_joint),
-            components: [component(0), component(1)],
         }
+        self.joint = tree_costs(&MV_JOINT_TREE, &probs.mv_joint);
     }
 
     /// The prices that the search on whole samples uses. They only grow with the logarithm of the difference.
-    pub fn for_search() -> Self {
-        let component = || {
-            let ln_2 = f64::from(std::f32::consts::LN_2);
-            let mut costs = vec![0; 2 * MAX as usize + 1];
-            for value in 1..=MAX {
-                let log2 = f64::from(8 * value).ln() / ln_2;
-                let cost = (256.0 * (2.0 * (log2 + 0.6))) as i32;
-                costs[(MAX + value) as usize] = cost;
-                costs[(MAX - value) as usize] = cost;
+    ///
+    /// Fails if there is not enough memory.
+    pub fn for_search() -> Result<Self, TryReserveError> {
+        let ln_2 = f64::from(std::f32::consts::LN_2);
+        let mut costs = Self::new()?;
+        costs.joint = [600, 300, 300, 300];
+        for value in 1..=MAX {
+            let log2 = f64::from(8 * value).ln() / ln_2;
+            let cost = (256.0 * (2.0 * (log2 + 0.6))) as i32;
+            for component in &mut costs.components {
+                component[(MAX + value) as usize] = cost;
+                component[(MAX - value) as usize] = cost;
             }
-            costs
-        };
-        VectorCosts {
-            joint: [600, 300, 300, 300],
-            components: [component(), component()],
         }
+        Ok(costs)
     }
 
     pub fn is_filled(&self) -> bool {

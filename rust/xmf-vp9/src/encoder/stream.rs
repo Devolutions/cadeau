@@ -127,7 +127,8 @@ impl Encoder {
     /// # Errors
     ///
     /// Returns an error if the image does not have the size of the configuration, if the duration is zero, if the time
-    /// is out of range, or if the flags contradict each other. The encoder stays usable.
+    /// is out of range, if the flags contradict each other, or if there is not enough memory. The encoder stays usable,
+    /// and the next frame does not depend on the one that failed.
     pub fn encode(
         &mut self,
         image: &Image<'_>,
@@ -159,13 +160,14 @@ impl Encoder {
 
         image.copy_to(self.frames.next_source());
         let sets_updates = !kept_references.is_empty() || update_golden || update_alt_ref;
-        let frame = self.frames.encode(&FrameRequest {
+        let request = FrameRequest {
             start: time.start,
             end: time.end,
             is_key: force_key_frame,
             uses: (!unused_references.is_empty()).then(|| unused_references.complement()),
             replaces: sets_updates.then(|| kept_references.complement()),
-        });
+        };
+        let frame = self.frames.encode(&request).map_err(|_| EncodeError::OutOfMemory)?;
         let Some(frame) = frame else { return Ok(None) };
         self.packet = frame.data;
         let [last, golden, alt_ref] = frame.refresh;

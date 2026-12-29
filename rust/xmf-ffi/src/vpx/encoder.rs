@@ -223,7 +223,10 @@ codec!(vp8, xmf_vp8, |error: &_| match error {
     EncodeError::TooManyModeBits => codec_error::ERROR,
     _ => codec_error::INVALID_PARAM,
 });
-codec!(vp9, xmf_vp9, |_: &_| codec_error::INVALID_PARAM);
+codec!(vp9, xmf_vp9, |error: &_| match error {
+    EncodeError::OutOfMemory => codec_error::MEM_ERROR,
+    _ => codec_error::INVALID_PARAM,
+});
 
 fn select(condition: bool, flag: u32) -> u32 {
     if condition {

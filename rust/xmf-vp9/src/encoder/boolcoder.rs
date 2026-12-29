@@ -1,5 +1,7 @@
 //! The boolean encoder (`vpx_dsp/bitwriter`) and the plain bit writer of the uncompressed header.
 
+use std::collections::TryReserveError;
+
 /// Arithmetic coder that appends to its own buffer.
 pub struct BoolEncoder {
     /// Start of the current range. The eight lowest bits still change with each symbol. Those above are done, except for a
@@ -9,6 +11,8 @@ pub struct BoolEncoder {
     /// Number of bits that are done.
     done: u32,
     out: Vec<u8>,
+    /// Why some bytes are missing, if there was not enough memory.
+    error: Option<TryReserveError>,
 }
 
 /// Number of bits that go to the buffer at once. `low` also has room for the others, for a shift, and for a carry.
@@ -22,6 +26,7 @@ impl BoolEncoder {
             range: 255,
             done: 0,
             out,
+            error: None,
         };
         encoder.out.clear();
         encoder.write_bit(false);
@@ -44,12 +49,16 @@ impl BoolEncoder {
 
     /// Moves the first bits that are done to the buffer.
     fn flush(&mut self) {
+        const BYTES: usize = WRITTEN as usize / 8;
         self.done -= WRITTEN;
         let bits = self.low >> (8 + self.done);
         if bits >> WRITTEN != 0 {
             self.carry();
         }
-        self.out.extend_from_slice(&bits.to_be_bytes()[2..]);
+        match self.out.try_reserve(BYTES) {
+            Ok(()) => self.out.extend_from_slice(&bits.to_be_bytes()[8 - BYTES..]),
+            Err(error) => self.error = Some(error),
+        }
         self.low &= (1 << (8 + self.done)) - 1;
     }
 
@@ -74,7 +83,9 @@ impl BoolEncoder {
     }
 
     /// Flushes the coder. The padding byte keeps the end from looking like a superframe marker.
-    pub fn finish(mut self) -> Vec<u8> {
+    ///
+    /// Fails if there was not enough memory for all the bytes.
+    pub fn finish(mut self) -> Result<Vec<u8>, TryReserveError> {
         for _ in 0..32 {
             self.write_bit(false);
         }
@@ -83,12 +94,15 @@ impl BoolEncoder {
         self.low <<= WRITTEN - self.done;
         self.done = WRITTEN;
         self.flush();
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         self.out
             .truncate(self.out.len() + bytes as usize - WRITTEN as usize / 8 - 2);
         if self.out.last().is_some_and(|byte| byte & 0xe0 == 0xc0) {
             self.out.push(0);
         }
-        self.out
+        Ok(self.out)
     }
 }
 
@@ -142,7 +156,7 @@ mod tests {
         for &(bit, prob) in &symbols {
             encoder.write(bit, prob);
         }
-        let data = encoder.finish();
+        let data = encoder.finish().expect("there is enough memory");
         let mut decoder = BoolDecoder::new(&data).expect("the marker bit is valid");
         for (i, &(bit, prob)) in symbols.iter().enumerate() {
             assert_eq!(decoder.read_bool(prob), bit, "symbol {i}");
@@ -154,7 +168,7 @@ mod tests {
         for value in 0..4096 {
             let mut encoder = BoolEncoder::new(Vec::new());
             encoder.write_literal(value, 12);
-            let data = encoder.finish();
+            let data = encoder.finish().expect("there is enough memory");
             assert_ne!(data[data.len() - 1] & 0xe0, 0xc0, "{value}");
         }
     }

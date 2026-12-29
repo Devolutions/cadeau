@@ -3,7 +3,7 @@
 use std::collections::TryReserveError;
 use std::mem;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use super::bitstream::{
     tile_column_limits, tile_start, write_frame, FrameCounts, FrameData, FrameHeader, InterContext, TileData,
@@ -76,6 +76,8 @@ pub struct FrameEncoder {
     /// Whether the last frame had few intra blocks, so that the next one can take shortcuts.
     has_few_intra_blocks: bool,
     is_after_drop: bool,
+    /// Whether the last frame was a key frame that failed, so that the next one has to be a key frame.
+    is_key_missing: bool,
     /// The current source and the one before it.
     sources: [Picture; 2],
     /// Enough pictures for the references and the new frame.
@@ -132,12 +134,13 @@ impl FrameEncoder {
         Ok(FrameEncoder {
             config,
             rate: RateControl::new(config.rate),
-            costs: Costs::new(&probs),
+            costs: Costs::new(&probs)?,
             probs,
-            inter_costs: InterCosts::default(),
-            search_costs: VectorCosts::for_search(),
+            inter_costs: InterCosts::new()?,
+            search_costs: VectorCosts::for_search()?,
             has_few_intra_blocks: false,
             is_after_drop: false,
+            is_key_missing: false,
             sources,
             pictures,
             references: [0; 3],
@@ -160,12 +163,15 @@ impl FrameEncoder {
     }
 
     /// Codes the next source, or drops it.
-    pub fn encode(&mut self, request: &FrameRequest) -> Option<CodedFrame> {
+    ///
+    /// Fails if there is not enough memory. The references stay the same, so the next frame can still be decoded.
+    pub fn encode(&mut self, request: &FrameRequest) -> Result<Option<CodedFrame>, TryReserveError> {
         self.sources[0].extend_source();
         if let Some(uses) = request.uses {
             self.uses = uses;
         }
-        let (is_key, refreshes_golden) = self.rate.start_frame(request.start, request.end, request.is_key);
+        let wants_key = request.is_key || mem::take(&mut self.is_key_missing);
+        let (is_key, refreshes_golden) = self.rate.start_frame(request.start, request.end, wants_key);
         let refresh = if is_key {
             [true; 3]
         } else {
@@ -175,9 +181,19 @@ impl FrameEncoder {
         self.rate.detect_scene_change(&self.sources[0], last_source);
         if !is_key && !self.rate.is_scene_change && self.rate.drops_frame() {
             self.is_after_drop = true;
-            return None;
+            return Ok(None);
         }
+        let result = self.code(is_key, refresh);
+        if result.is_err() {
+            // The next frame is compared with a source that was not coded, like after a dropped frame.
+            self.is_after_drop = true;
+            self.is_key_missing = is_key;
+        }
+        result.map(Some)
+    }
 
+    /// Codes the next source.
+    fn code(&mut self, is_key: bool, refresh: [bool; 3]) -> Result<CodedFrame, TryReserveError> {
         let RateConfig { width, height, .. } = self.config.rate;
         let features = SpeedFeatures::new(
             self.config.speed,
@@ -216,12 +232,19 @@ impl FrameEncoder {
             tx_mode,
             high_precision,
         };
-        if let [tile] = &mut self.tiles[..] {
-            tile.recon = recon;
-            self.code_tiles(&features, &settings);
-            recon = mem::take(&mut self.tiles[0].recon);
-        } else {
-            self.code_tiles(&features, &settings);
+        let has_strips = self.tiles.len() > 1;
+        if !has_strips {
+            mem::swap(&mut self.tiles[0].recon, &mut recon);
+        }
+        let result = self.code_tiles(&features, &settings);
+        if !has_strips {
+            mem::swap(&mut self.tiles[0].recon, &mut recon);
+        }
+        if let Err(error) = result {
+            self.pictures[free] = recon;
+            return Err(error);
+        }
+        if has_strips {
             for tile in &self.tiles {
                 recon.copy_strip(&tile.recon, tile.columns.start * 8..tile.columns.end * 8);
             }
@@ -253,7 +276,7 @@ impl FrameEncoder {
             filter_level: level,
             tile_columns_log2: self.config.tile_columns_log2,
         };
-        let data = self.write(&mut header, &features);
+        let data = self.write(&mut header, &features)?;
 
         for (reference, _) in self.references.iter_mut().zip(refresh).filter(|(_, refresh)| *refresh) {
             *reference = free;
@@ -264,11 +287,11 @@ impl FrameEncoder {
         if !is_key {
             self.rate.measure_motion(&self.tiles);
         }
-        Some(CodedFrame { data, is_key, refresh })
+        Ok(CodedFrame { data, is_key, refresh })
     }
 
-    /// Codes the tiles, each worker on its own thread.
-    fn code_tiles(&mut self, features: &SpeedFeatures, settings: &FrameSettings) {
+    /// Codes the tiles, each worker on its own thread. Fails if there is not enough memory.
+    fn code_tiles(&mut self, features: &SpeedFeatures, settings: &FrameSettings) -> Result<(), TryReserveError> {
         let FrameSettings {
             is_key,
             qindex,
@@ -331,16 +354,20 @@ impl FrameEncoder {
         }
         let jobs = Mutex::new(jobs);
         let next = || lock(&jobs).pop();
+        let result = Mutex::new(Ok(()));
         run_on_threads(threads, &|| {
             while let Some((worker, tiles)) = next() {
                 for tile in tiles {
-                    tile.code(&frame, worker);
+                    if let Err(error) = tile.code(&frame, worker) {
+                        *lock(&result) = Err(error);
+                    }
                 }
             }
         });
+        result.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&mut self, header: &mut FrameHeader, features: &SpeedFeatures) -> Vec<u8> {
+    fn write(&mut self, header: &mut FrameHeader, features: &SpeedFeatures) -> Result<Vec<u8>, TryReserveError> {
         let (first, others) = self.workers.split_first_mut().expect("there is always a worker");
         let counts: &mut FrameCounts = &mut first.counts;
         for worker in others {
@@ -357,13 +384,13 @@ impl FrameEncoder {
             tiles: tiles.collect(),
         };
         let mut probs = self.probs.clone();
-        let (data, _) = write_frame(header, &mut probs, counts, &data, features.coef_search);
-        data
+        let (data, _) = write_frame(header, &mut probs, counts, &data, features.coef_search)?;
+        Ok(data)
     }
 }
 
 impl Tile {
-    fn code(&mut self, frame: &FrameParams<'_>, worker: &mut Worker) {
+    fn code(&mut self, frame: &FrameParams<'_>, worker: &mut Worker) -> Result<(), TryReserveError> {
         if frame.is_key {
             self.history.start_key_frame();
         }
@@ -389,7 +416,8 @@ impl Tile {
             source_variance: 0,
             zero_blocks: [[0; 4]; 4],
         }
-        .code_tile();
+        .code_tile()?;
         self.history.finish_frame();
+        Ok(())
     }
 }

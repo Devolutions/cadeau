@@ -54,6 +54,10 @@ pub struct Token {
     pub token: u8,
 }
 
+/// The most tokens of a superblock: one for each coefficient, one for the end of each transform block, and a separator
+/// for each block.
+pub const SUPERBLOCK_TOKENS: usize = (64 * 64 + 16 * 16) * 3 / 2 + 8 * 8;
+
 /// The largest value whose token and cost come from a table.
 const SMALL_VALUES: usize = 67;
 
@@ -405,7 +409,7 @@ mod tests {
         tokenize(&mut tokens, &mut counts, &coding, &levels, 14, &mut [9; 1024]);
         let mut encoder = BoolEncoder::new(Vec::new());
         TokenProbs::new(&probs).write_block(&mut encoder, &mut tokens.iter());
-        let data = encoder.finish();
+        let data = encoder.finish().expect("there is enough memory");
 
         let mut decoder = BoolDecoder::new(&data).expect("the marker bit is there");
         let mut after_zero = false;

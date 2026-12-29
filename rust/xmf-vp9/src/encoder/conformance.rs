@@ -83,7 +83,8 @@ fn check(case: &Case, speed: Speed) {
             is_key: case.key_frame == Some(time),
             ..FrameRequest::default()
         };
-        let packet = encoder.encode(&request).expect("the bitrate is high enough");
+        let packet = encoder.encode(&request).expect("there is enough memory");
+        let packet = packet.expect("the bitrate is high enough");
         assert_eq!(packet.is_key, time == 0 || case.key_frame == Some(time));
         total = hash(total, &packet.data);
 

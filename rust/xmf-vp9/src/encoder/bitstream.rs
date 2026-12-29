@@ -1,5 +1,7 @@
 //! Writes a frame from the decisions of the encoder (`vp9_bitstream.c`).
 
+use std::collections::TryReserveError;
+use std::mem::size_of;
 use std::ops::Range;
 
 use super::block::{
@@ -136,17 +138,19 @@ pub fn tile_start(tile: usize, mode_columns: usize, tile_columns_log2: u32) -> u
 }
 
 /// Writes a frame, and updates the header and the probabilities the way that a decoder will see them.
+///
+/// Fails if there is not enough memory for the data.
 pub fn write_frame(
     header: &mut FrameHeader,
     probs: &mut FrameContext,
     counts: &FrameCounts,
     data: &FrameData<'_>,
     coef_search: CoefSearch,
-) -> (Vec<u8>, Written) {
+) -> Result<(Vec<u8>, Written), TryReserveError> {
     if !header.is_key {
         fix_filter(header, &counts.modes);
     }
-    let compressed = compressed_header(header, probs, counts, coef_search);
+    let compressed = compressed_header(header, probs, counts, coef_search)?;
     let mut bits = uncompressed_header(header, data.columns);
     bits.write_literal(compressed.len() as u32, 16);
     let mut out = bits.finish();
@@ -169,13 +173,14 @@ pub fn write_frame(
         };
         writer.write_tile();
         written = writer.written;
-        let coded = writer.encoder.finish();
+        let coded = writer.encoder.finish()?;
+        out.try_reserve(size_of::<u32>() + coded.len())?;
         if i + 1 < data.tiles.len() {
             out.extend_from_slice(&(coded.len() as u32).to_be_bytes());
         }
         out.extend_from_slice(&coded);
     }
-    (out, written)
+    Ok((out, written))
 }
 
 /// When all the blocks use the same filter, it is a property of the frame.
@@ -260,7 +265,7 @@ fn compressed_header(
     probs: &mut FrameContext,
     counts: &FrameCounts,
     coef_search: CoefSearch,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, TryReserveError> {
     let mut encoder = BoolEncoder::new(Vec::new());
     let modes = &counts.modes;
     if header.qindex == 0 {

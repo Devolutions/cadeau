@@ -1,9 +1,12 @@
 //! Divides the superblocks into blocks, and codes the blocks (`vp9_encodeframe.c`).
 
+use std::collections::TryReserveError;
+
 use super::block::{partition_of, PARTITION_HORIZONTAL, PARTITION_NONE, PARTITION_SPLIT, PARTITION_VERTICAL};
 use super::dsp::spread;
 use super::rd::{signed_rd_cost, RdCost, NO_RATE};
 use super::tile::{child_node, Choice, TileCoder};
+use super::token::SUPERBLOCK_TOKENS;
 use super::vector;
 use crate::codec::tables::{
     BLOCK_16X16, BLOCK_64X64, BLOCK_8X8, B_HEIGHT_LOG2, B_WIDTH_LOG2, LAST_FRAME, MAX_TXSIZE, NEARESTMV, NUM_8X8_WIDE,
@@ -25,13 +28,14 @@ fn touches_border(position: usize, blocks: usize, end: usize) -> bool {
 }
 
 impl TileCoder<'_> {
-    /// Codes the tile.
-    pub fn code_tile(&mut self) {
+    /// Codes the tile. Fails if there is not enough memory for its tokens.
+    pub fn code_tile(&mut self) -> Result<(), TryReserveError> {
         self.tile.tokens.clear();
         for row in (0..self.modes.rows).step_by(8) {
             self.entropy.left = [[0; 16]; 3];
             self.partitions.left = [0; 8];
             for column in self.columns.clone().step_by(8) {
+                self.tile.tokens.try_reserve(SUPERBLOCK_TOKENS)?;
                 if self.frame.features.uses_network_partition {
                     self.best_vectors = [None; 3];
                     self.code_small_superblock(row, column);
@@ -52,6 +56,7 @@ impl TileCoder<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Finds the modes of the blocks of a square, whose sizes are already in the grid.

@@ -35,6 +35,8 @@ pub enum EncodeError {
     TimeOutOfRange,
     /// A reference must be both kept and updated.
     ConflictingFlags,
+    /// There is not enough memory.
+    OutOfMemory,
 }
 
 impl fmt::Display for EncodeError {
@@ -45,6 +47,7 @@ impl fmt::Display for EncodeError {
             EncodeError::ZeroDuration => "zero duration",
             EncodeError::TimeOutOfRange => "time out of range",
             EncodeError::ConflictingFlags => "conflicting flags",
+            EncodeError::OutOfMemory => "out of memory",
         })
     }
 }
