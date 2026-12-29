@@ -139,6 +139,21 @@ fn hidden_frame_can_be_shown_later() {
 }
 
 #[test]
+fn clones_share_the_samples() {
+    for threads in [1, 4] {
+        let mut decoder = decoder(threads);
+        decoder
+            .decode(&fixture("cadeau-tiles")[0])
+            .expect("the packet is valid");
+        let frame = decoder.next_frame().expect("the frame is shown");
+        let clone = frame.clone();
+        for (plane, cloned) in frame.planes().iter().zip(clone.planes()) {
+            assert_eq!(plane.data().as_ptr(), cloned.data().as_ptr(), "{threads} threads");
+        }
+    }
+}
+
+#[test]
 fn frame_size_and_format_can_change() {
     let names = ["cadeau", "cadeau-tiles", "i444", "i420-12bit", "cadeau", "i422-10bit"];
     let mut shared = decoder(4);

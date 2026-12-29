@@ -37,11 +37,18 @@ pub struct FrameDecoder {
     prev_seg_ids: Vec<u8>,
     last_size: Option<(u32, u32)>,
     last_show_frame: bool,
-    /// Buffers for frames of the sizes in `geometry`.
+    /// Buffers for frames with the planes of `geometry`.
     pools: Arc<Pools>,
     geometry: Option<Geometry>,
     threads: usize,
     max_pixels: u64,
+}
+
+impl Drop for FrameDecoder {
+    /// Frames that outlive the decoder must not keep its unused buffers.
+    fn drop(&mut self) {
+        self.pools.close();
+    }
 }
 
 /// A frame to decode, once its headers are read.
@@ -498,5 +505,50 @@ mod tests {
             assert_eq!(pooled(&decoder.pools), pooled(&small_only.pools), "{threads} threads");
             assert_eq!(pooled(&large_pools), (0, 0), "{threads} threads");
         }
+    }
+
+    #[test]
+    fn few_buffers_of_released_frames_are_kept() {
+        for threads in [1, 4] {
+            let mut decoder = FrameDecoder::new(threads, u64::MAX);
+            let mut decode = || decoder.decode_frame(key_frame(LARGE)).expect("the frame is valid");
+            let frames: Vec<_> = (0..30).map(|_| decode()).collect();
+            let geo = Geometry::new(&frames[0].shown.as_ref().expect("the frame is shown").info);
+            let frame_len: usize = geo
+                .strides
+                .iter()
+                .zip(geo.heights)
+                .map(|(stride, height)| stride * height)
+                .sum();
+
+            let before = pooled(&decoder.pools).0;
+            drop(frames);
+            // All but the last one, which is a reference.
+            assert_eq!(pooled(&decoder.pools).0, before + 10 * frame_len, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn frame_that_outlives_the_decoder_keeps_no_unused_buffer() {
+        for threads in [1, 4] {
+            let mut decoder = FrameDecoder::new(threads, u64::MAX);
+            let frame = decoder.decode_frame(key_frame(LARGE)).expect("the frame is valid");
+            decoder.decode_frame(key_frame(LARGE)).expect("the frame is valid");
+            let pools = Arc::clone(&decoder.pools);
+            drop(decoder);
+            assert_eq!(pooled(&pools), (0, 0), "{threads} threads");
+            drop(frame);
+            assert_eq!(pooled(&pools), (0, 0), "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn samples_of_another_size_need_other_buffers() {
+        let mut decoder = FrameDecoder::new(1, u64::MAX);
+        let decoded = decoder.decode_frame(key_frame(SMALL)).expect("the frame is valid");
+        let info = decoded.shown.expect("the frame is shown").info;
+        let with_depth = |bit_depth| Geometry::new(&FrameInfo { bit_depth, ..info });
+        assert_ne!(with_depth(8), with_depth(10));
+        assert_eq!(with_depth(10), with_depth(12));
     }
 }

@@ -152,7 +152,7 @@ pub struct FrameInfo {
     pub render_height: u32,
 }
 
-/// Sizes of the planes of a frame.
+/// Sizes of the planes of a frame, and of their samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     /// Allocated plane widths (whole superblocks) = row strides.
@@ -161,6 +161,8 @@ pub struct Geometry {
     pub heights: [usize; 3],
     /// Visible (cropped) plane sizes.
     pub vis: [(usize, usize); 3],
+    /// Whether the samples have more than 8 bits. They are then in other buffers.
+    pub has_words: bool,
 }
 
 impl Geometry {
@@ -173,6 +175,7 @@ impl Geometry {
             strides: [aw, aw >> sx, aw >> sx],
             heights: [ah, ah >> sy, ah >> sy],
             vis: [(width, height), chroma, chroma],
+            has_words: info.bit_depth > 8,
         }
     }
 }
@@ -232,9 +235,7 @@ impl<S: Sample> Planes<S> {
     }
 
     fn recycle(&mut self, pools: &Pools) {
-        for plane in core::mem::take(&mut self.samples) {
-            S::pool(pools).put(plane);
-        }
+        S::pool(pools).put_frame(core::mem::take(&mut self.samples));
     }
 }
 
@@ -254,8 +255,11 @@ pub struct Pool<T> {
     bufs: Mutex<Option<Vec<Vec<T>>>>,
 }
 
-/// More than the buffers that a frame needs, so that they are all reused.
-const MAX_POOLED: usize = 1024;
+/// Number of unused frames worth keeping: a frame can replace the 8 references, and the last two shown.
+///
+/// The caller can release any number of frames. The other buffers never leave the decoder, so it cannot have more of them
+/// than it needs.
+const MAX_UNUSED_FRAMES: usize = 10;
 
 impl<T> Default for Pool<T> {
     fn default() -> Self {
@@ -295,8 +299,21 @@ impl<T: Clone> Pool<T> {
             return;
         }
         if let Some(bufs) = lock(&self.bufs).as_mut() {
-            if bufs.len() < MAX_POOLED {
-                bufs.push(v);
+            bufs.push(v);
+        }
+    }
+
+    /// Keeps the planes of a frame for later, or frees them if the pool is closed or has enough of them.
+    fn put_frame(&self, planes: [Vec<T>; 3]) {
+        // Planes with the same length, like those of the chroma, replace each other.
+        let lens = [planes[0].len(), planes[1].len(), planes[2].len()];
+        let planes_per_frame = lens.map(|len| lens.iter().filter(|&&other| other == len).count());
+        if let Some(bufs) = lock(&self.bufs).as_mut() {
+            for (plane, per_frame) in planes.into_iter().zip(planes_per_frame) {
+                let unused = bufs.iter().filter(|buf| buf.len() == plane.len()).count();
+                if !plane.is_empty() && unused < MAX_UNUSED_FRAMES * per_frame {
+                    bufs.push(plane);
+                }
             }
         }
     }

@@ -23,7 +23,7 @@ Changes made here:
 
 ## Encoder, and code that it shares with the decoder
 
-`src/encoder` is a translation of the VP9 encoder of libvpx 1.10.0 to Rust, limited to what XMF can use. In `src/codec`, `transform8.rs`, `intra.rs`, `interpolate.rs` and `edge_filter.rs` follow libvpx too, and both the encoder and the decoder use them. The encoder also uses the tables and probabilities of the decoder.
+`src/encoder` is a translation of the VP9 encoder of libvpx 1.10.0 to Rust, limited to what XMF can use. In `src/codec`, `sample.rs`, `transform8.rs`, `intra.rs`, `interpolate.rs`, `edge_filter.rs` and `edge_filter8.rs` follow libvpx too, and both the encoder and the decoder use them. The encoder also uses the tables and probabilities of the decoder.
 
 - Source: <https://chromium.googlesource.com/webm/libvpx>, tag `v1.10.0`.
 - License: BSD-3-Clause, in [`LICENSE-libvpx`](LICENSE-libvpx), with the patent grant of [`PATENTS-libvpx`](PATENTS-libvpx).
