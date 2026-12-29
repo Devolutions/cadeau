@@ -102,13 +102,10 @@ impl LoopFilter {
                 continue;
             };
             let position = plane.at(mb_col * 16, mb_row * 16);
-            if mb_col > 0 {
-                mb_edge.filter_vertical(plane, position, limits);
-            }
             if has_inner_edges(info) {
-                for x in [4, 8, 12] {
-                    block_edge.filter_vertical(plane, position + x, limits);
-                }
+                block_edge.filter_macroblock_vertical((mb_col > 0).then_some(mb_edge), plane, position, limits);
+            } else if mb_col > 0 {
+                mb_edge.filter_vertical(plane, position, limits);
             }
             if has_top_edge {
                 mb_edge.filter_horizontal(plane, position, limits);

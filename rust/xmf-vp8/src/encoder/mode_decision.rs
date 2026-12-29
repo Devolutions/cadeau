@@ -10,7 +10,7 @@ use crate::common::tables::{
 };
 use crate::encoder::bitstream::{mv_mode_probs, RefFrameProbs, Y_MODES};
 use crate::encoder::bool_encoder::{cost, symbol_cost};
-use crate::encoder::distortion::{block_sse, distortion, sad, sads, sse, Distortion, Reference};
+use crate::encoder::distortion::{block_sse, distortion, sad, sads, sse, Distortion, Reference, WideMb};
 use crate::encoder::macroblock::encode_block;
 use crate::encoder::motion_search::{FullMv, MotionSearch, MvBounds, SAD_PER_BIT};
 use crate::encoder::motion_vectors::MvCosts;
@@ -372,6 +372,7 @@ pub(crate) fn choose_inter_frame_mode(
     let mut best_index = 0;
     let mut mv_candidates = None;
     let mut intra_neighbors = None;
+    let mut wide_src = None;
 
     thresholds.tested_mbs += 1;
     for (mode_index, &ModeSlot { mode, ref_slot }) in MODES.iter().enumerate() {
@@ -422,6 +423,7 @@ pub(crate) fn choose_inter_frame_mode(
                     });
                     let search = MotionSearch {
                         src: &src.y,
+                        wide_src: wide_src.get_or_insert_with(|| WideMb::new(&src.y)),
                         reference,
                         bounds,
                         best: best_mv,
@@ -440,7 +442,12 @@ pub(crate) fn choose_inter_frame_mode(
                 continue;
             }
             rate += symbol_cost(trees::mv_mode(mode), &mv_mode_probs);
-            result = searched.unwrap_or_else(|| reference.distortion(&src.y, mv));
+            result = match searched {
+                Some(distortion) => distortion,
+                // Often, no other vector is tried.
+                None if mv.is_zero() => distortion(&src.y, reference.at(0, 0), reference.stride),
+                None => reference.distortion(wide_src.get_or_insert_with(|| WideMb::new(&src.y)), mv),
+            };
             total_cost = weights.cost(rate, result.variance as i32);
             if !settings.is_screen
                 && mode == MbMode::ZeroMv
@@ -583,7 +590,6 @@ struct MvCandidates {
     /// Only the first `len` ones are used. Those out of the frame are intra.
     mvs: [(RefFrame, Mv); MAX_CANDIDATES],
     len: usize,
-    median: Mv,
     /// Differences between the macroblock and those of the candidates, once they are needed.
     differences: Option<[u32; MAX_CANDIDATES]>,
 }
@@ -603,25 +609,26 @@ impl MvCandidates {
             mvs[len..].copy_from_slice(&last_mvs.around(position));
             len = MAX_CANDIDATES;
         }
-
-        let median = |component: fn(Mv) -> i16| {
-            let mut values = [0; MAX_CANDIDATES];
-            let values = &mut values[..len];
-            for (value, &(ref_frame, mv)) in values.iter_mut().zip(&mvs) {
-                *value = if ref_frame == RefFrame::Intra { 0 } else { component(mv) };
-            }
-            values.sort_unstable();
-            values[len / 2]
-        };
-        let median = Mv {
-            row: median(|mv| mv.row),
-            col: median(|mv| mv.col),
-        };
         Self {
             mvs,
             len,
-            median,
             differences: None,
+        }
+    }
+
+    fn median(&self) -> Mv {
+        let median = |component: fn(Mv) -> i16| {
+            let mut values = [0; MAX_CANDIDATES];
+            let values = &mut values[..self.len];
+            for (value, &(ref_frame, mv)) in values.iter_mut().zip(&self.mvs) {
+                *value = if ref_frame == RefFrame::Intra { 0 } else { component(mv) };
+            }
+            values.sort_unstable();
+            values[self.len / 2]
+        };
+        Mv {
+            row: median(|mv| mv.row),
+            col: median(|mv| mv.col),
         }
     }
 
@@ -638,7 +645,7 @@ impl MvCandidates {
         let mvs = &self.mvs[..self.len];
         let mut same_reference = mvs.iter().filter(|candidate| candidate.0 == ref_frame);
         let Some(&(_, first)) = same_reference.next() else {
-            return (self.median, 0);
+            return (self.median(), 0);
         };
         // Often, the differences do not matter.
         if same_reference.all(|&(_, mv)| mv == first)

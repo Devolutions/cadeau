@@ -2,7 +2,10 @@
 //!
 //! Positions are faster than `chunks`, which divides by the stride.
 
-use wide::u8x16;
+use wide::{i16x8, u8x16};
+
+/// Samples of a row with 16 bits. The second half is only used for more than 8 samples.
+pub(crate) type Row = [i16x8; 2];
 
 /// The `N` samples from a position.
 #[inline]
@@ -18,6 +21,12 @@ pub(crate) fn load_row<const N: usize>(samples: &[u8], position: usize) -> u8x16
     let mut lanes = [0; 16];
     lanes[..N].copy_from_slice(&samples[position..position + N]);
     u8x16::new(lanes)
+}
+
+/// Converts samples to 16 bits.
+#[inline]
+pub(crate) fn widen(samples: u8x16) -> Row {
+    [i16x8::from_u8x16_low(samples), i16x8::from_u8x16_high(samples)]
 }
 
 /// Changes the `N` samples from a position.

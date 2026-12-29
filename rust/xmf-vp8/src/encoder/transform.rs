@@ -42,16 +42,22 @@ fn dct_columns([i0, i1, i2, i3]: [i16x8; 4]) -> [i16x8; 4] {
     ]
 }
 
+/// Coefficients of a 4x4 block, by rows. Each vector has two rows.
+///
+/// These are vectors rather than an array, because reading a vector just after writing its parts makes the processor wait.
+pub(crate) type Coeffs = [i16x8; 2];
+
 /// Forward DCT of the four 4x4 blocks of an 8x8 block, from its rows. The differences have at most 9 bits.
 #[inline]
-pub(crate) fn dct_8x8(residual: [i16x8; 8]) -> [[i16; 16]; 4] {
+pub(crate) fn dct_8x8(residual: [i16x8; 8]) -> [Coeffs; 4] {
     let on_halves = |f: fn([i16x8; 4]) -> [i16x8; 4], [i0, i1, i2, i3, i4, i5, i6, i7]: [i16x8; 8]| {
         let ([o0, o1, o2, o3], [o4, o5, o6, o7]) = (f([i0, i1, i2, i3]), f([i4, i5, i6, i7]));
         [o0, o1, o2, o3, o4, o5, o6, o7]
     };
     let rows = i16x8::transpose(on_halves(dct_rows, i16x8::transpose(residual)));
     let rows: [[u64; 2]; 8] = cast(on_halves(dct_columns, rows));
-    [(0, 0), (0, 1), (4, 0), (4, 1)].map(|(y, x)| cast([rows[y][x], rows[y + 1][x], rows[y + 2][x], rows[y + 3][x]]))
+    let two_rows = |y: usize, x: usize| cast([rows[y][x], rows[y + 1][x]]);
+    [(0, 0), (0, 1), (4, 0), (4, 1)].map(|(y, x)| [two_rows(y, x), two_rows(y + 2, x)])
 }
 
 /// First coefficients of the DCT of the four 4x4 blocks of an 8x8 block, from its rows.
@@ -68,10 +74,12 @@ pub(crate) fn first_coeffs_8x8(residual: [i16x8; 8]) -> [i16; 4] {
 
 /// Forward DCT of a 4x4 block.
 #[inline]
-pub(crate) fn dct(residual: &[i16; 16]) -> [i16; 16] {
-    let rows: [[i16; 4]; 4] = cast(*residual);
-    let columns = dct_rows(transpose(rows.map(|row| cast([row; 2]))));
-    cast(dct_columns(transpose(columns)).map(|row| cast::<_, [u64; 2]>(row)[0]))
+pub(crate) fn dct(residual: Coeffs) -> Coeffs {
+    let rows: [[u64; 2]; 2] = cast(residual);
+    let [[r0, r1], [r2, r3]] = rows;
+    let columns = dct_rows(transpose([r0, r1, r2, r3].map(|row| cast([row; 2]))));
+    let [r0, r1, r2, r3] = dct_columns(transpose(columns)).map(|row| cast::<_, [u64; 2]>(row)[0]);
+    [cast([r0, r1]), cast([r2, r3])]
 }
 
 /// Forward Walsh-Hadamard transform of the first coefficients of the luma blocks.
@@ -121,7 +129,7 @@ mod tests {
         for seed in 0..1000 {
             let residual = noise(seed, 127);
             let mut pixels = [128; 16];
-            idct_add(&dct(&residual), &mut pixels, 0, 4);
+            idct_add(&cast(dct(cast(residual))), &mut pixels, 0, 4);
             for (pixel, residual) in pixels.into_iter().zip(residual) {
                 assert!((i16::from(pixel) - 128 - residual).abs() <= 2);
             }
@@ -134,8 +142,11 @@ mod tests {
             let blocks = [0, 1, 2, 3].map(|block| noise(seed * 4 + block, 255));
             let rows = [0, 1, 2, 3, 4, 5, 6, 7]
                 .map(|y| i16x8::new(core::array::from_fn(|x| blocks[y / 4 * 2 + x / 4][y % 4 * 4 + x % 4])));
-            assert_eq!(dct_8x8(rows), blocks.map(|block| dct(&block)));
-            assert_eq!(first_coeffs_8x8(rows), blocks.map(|block| dct(&block)[0]));
+            assert_eq!(dct_8x8(rows), blocks.map(|block| dct(cast(block))));
+            assert_eq!(
+                first_coeffs_8x8(rows),
+                blocks.map(|block| dct(cast(block))[0].to_array()[0])
+            );
         }
     }
 

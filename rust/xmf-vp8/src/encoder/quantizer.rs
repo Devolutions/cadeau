@@ -4,9 +4,29 @@ use bytemuck::cast;
 use wide::{i16x8, CmpEq};
 
 use crate::common::quant::{Dequantizer, QuantDeltas, Steps};
+use crate::encoder::transform::Coeffs;
 
 /// When each coefficient is coded. This is the inverse of [`ZIGZAG`](crate::common::tables::ZIGZAG).
-static CODING_ORDER: [u8; 16] = [0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15];
+const CODING_ORDER: [u8; 16] = [0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15];
+
+/// Number of coefficients in coding order, without the zeros at the end, for each half of the coefficients.
+///
+/// The index has a bit for each coefficient of the half that is not zero. A loop on these bits would be hard to predict.
+static LENGTHS: [[u8; 256]; 2] = {
+    let mut lengths = [[0; 256]; 2];
+    let mut i = 0;
+    while i < 16 {
+        let mut mask = 0;
+        while mask < 256 {
+            if mask >> (i % 8) & 1 == 1 && CODING_ORDER[i] >= lengths[i / 8][mask] {
+                lengths[i / 8][mask] = CODING_ORDER[i] + 1;
+            }
+            mask += 1;
+        }
+        i += 1;
+    }
+    lengths
+};
 
 /// Quantizer of a kind of block. The values are for each half of the coefficients.
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,25 +72,21 @@ impl BlockQuantizer {
     }
 
     #[inline]
-    pub(crate) fn quantize(&self, coeffs: &[i16; 16]) -> QuantizedBlock {
-        let coeffs: [i16x8; 2] = cast(*coeffs);
+    pub(crate) fn quantize(&self, coeffs: Coeffs) -> QuantizedBlock {
         let levels: [i16x8; 2] = [0, 1].map(|half| {
             let coeffs = coeffs[half];
             let magnitude = i16x8::mul_keep_high(coeffs.abs() + self.rounding[half], self.inverse[half]);
             let sign = coeffs >> 15;
             (magnitude ^ sign) - sign
         });
-        let zeros = levels.map(|half| half.cmp_eq(i16x8::ZERO).move_mask() as u32);
-        let mut positions = !(zeros[0] | zeros[1] << 8) & 0xFFFF;
-        let mut len = 0;
-        while positions != 0 {
-            len = len.max(CODING_ORDER[positions.trailing_zeros() as usize] + 1);
-            positions &= positions - 1;
-        }
+        let len = |half: usize| {
+            let zeros = levels[half].cmp_eq(i16x8::ZERO).move_mask() as u8;
+            LENGTHS[half][usize::from(!zeros)]
+        };
         QuantizedBlock {
             levels: cast(levels),
-            coeffs: cast([levels[0] * self.step[0], levels[1] * self.step[1]]),
-            len,
+            coeffs: [levels[0] * self.step[0], levels[1] * self.step[1]],
+            len: len(0).max(len(1)),
         }
     }
 
@@ -86,9 +102,24 @@ pub(crate) struct QuantizedBlock {
     /// What the stream has.
     pub(crate) levels: [i16; 16],
     /// What the decoder computes from the levels.
-    pub(crate) coeffs: [i16; 16],
+    pub(crate) coeffs: Coeffs,
     /// Number of coefficients in coding order, without the zeros at the end.
     pub(crate) len: u8,
+}
+
+impl QuantizedBlock {
+    #[inline]
+    pub(crate) fn first_coeff(&self) -> i16 {
+        self.coeffs[0].as_array_ref()[0]
+    }
+
+    /// Changes the first coefficient, but not its level.
+    #[inline]
+    pub(crate) fn set_first_coeff(&mut self, value: i16) {
+        // See `Coeffs`.
+        let others: i16x8 = cast([!0xffff, !0u64]);
+        self.coeffs[0] = (self.coeffs[0] & others) | cast::<[u64; 2], i16x8>([u64::from(value as u16), 0]);
+    }
 }
 
 /// Quantizers of a macroblock.
@@ -155,7 +186,7 @@ mod tests {
                         };
                         residual[4 * y + x] += invert * y_signs[y] * x_signs[x];
                     }
-                    quantizer.quantize(&dct(&residual)).levels
+                    quantizer.quantize(dct(cast(residual))).levels
                 };
                 let [max_ac, max_all] = quantizer.max_empty_sads;
                 if max_ac >= 0 {

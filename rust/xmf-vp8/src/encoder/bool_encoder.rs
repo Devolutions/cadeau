@@ -13,6 +13,35 @@ pub(crate) struct BoolEncoder<'a> {
     is_incomplete: bool,
 }
 
+/// A bit and the probability of `false`, which is in the lowest byte.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CodedBit(u16);
+
+impl CodedBit {
+    #[inline]
+    pub(crate) fn new(bit: bool, prob: u8) -> Self {
+        Self(u16::from(bit) << 8 | u16::from(prob))
+    }
+
+    /// Changes the bit from `false` to `bit`.
+    #[inline]
+    pub(crate) fn set(&mut self, bit: bool) {
+        self.0 |= u16::from(bit) << 8;
+    }
+}
+
+/// By range, how to bring it back between 128 and 255: the new range and the shift. The ranges are one less.
+static NORMALIZED_RANGES: [(u8, u8); 256] = {
+    let mut table = [(0, 0); 256];
+    let mut range = 1;
+    while range < 256 {
+        let shift = (range as u8).leading_zeros();
+        table[range - 1] = (((range << shift) - 1) as u8, shift as u8);
+        range += 1;
+    }
+    table
+};
+
 impl<'a> BoolEncoder<'a> {
     pub(crate) fn new(buffer: &'a mut Vec<u8>) -> Self {
         Self {
@@ -22,19 +51,6 @@ impl<'a> BoolEncoder<'a> {
             pending: 0,
             is_incomplete: false,
         }
-    }
-
-    /// Runs a function with a local copy, which is faster because the state can stay in registers.
-    #[inline]
-    pub(crate) fn with_local<R>(&mut self, write: impl FnOnce(&mut BoolEncoder<'_>) -> R) -> R {
-        let mut local = BoolEncoder {
-            buffer: &mut *self.buffer,
-            ..*self
-        };
-        let result = write(&mut local);
-        (self.low, self.range, self.pending) = (local.low, local.range, local.pending);
-        self.is_incomplete = local.is_incomplete;
-        result
     }
 
     /// Writes a bit. `prob` is the probability of `false`, in 1/256.
@@ -56,6 +72,28 @@ impl<'a> BoolEncoder<'a> {
         if self.pending >= 48 {
             self.flush::<4>();
         }
+    }
+
+    /// Writes bits that are hard to predict, and does not depend on the prediction of branches.
+    pub(crate) fn write_bits(&mut self, bits: &[CodedBit]) {
+        // The compiler keeps local variables in registers.
+        let (mut low, mut range, mut pending) = (self.low, self.range - 1, self.pending);
+        for &CodedBit(bit) in bits {
+            let split = (range * u32::from(bit & 0xff)) >> 8;
+            let mask = u32::from(bit >> 8).wrapping_neg();
+            low += u64::from((split + 1) & mask);
+            // `split` or `range - split - 1`.
+            let (new_range, shift) = NORMALIZED_RANGES[usize::from((split ^ mask).wrapping_add(range & mask) as u8)];
+            range = u32::from(new_range);
+            low <<= shift;
+            pending += u32::from(shift);
+            if pending >= 48 {
+                (self.low, self.pending) = (low, pending);
+                self.flush::<4>();
+                (low, pending) = (self.low, self.pending);
+            }
+        }
+        (self.low, self.range, self.pending) = (low, range + 1, pending);
     }
 
     /// Moves the first `BYTES` bytes to the buffer.
@@ -211,6 +249,11 @@ mod tests {
             encoder.write(bit, prob);
         }
         encoder.write_literal(0x5a5, 11);
+        let coded: Vec<_> = (0..20_000)
+            .map(bits)
+            .map(|(bit, prob)| CodedBit::new(bit, prob))
+            .collect();
+        encoder.write_bits(&coded);
         assert_eq!(encoder.finish(), Ok(()));
 
         assert_eq!(data[0], 0xff);
@@ -222,5 +265,8 @@ mod tests {
             (0..11).fold(0, |value, _| value << 1 | u32::from(decoder.read_flag())),
             0x5a5
         );
+        for (bit, prob) in (0..20_000).map(bits) {
+            assert_eq!(decoder.read(prob), bit);
+        }
     }
 }

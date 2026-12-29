@@ -91,6 +91,65 @@ impl EdgeFilter {
         }
     }
 
+    /// Filters the vertical edges of a luma macroblock: with `self` inside it, and with `left_edge` on its left.
+    ///
+    /// This is faster than one edge after the other, which would read samples just after a part of them was written.
+    pub(crate) fn filter_macroblock_vertical(
+        self,
+        left_edge: Option<Self>,
+        plane: &mut PlaneBuffer,
+        position: usize,
+        limits: &Limits,
+    ) {
+        /// Number of columns on the left of the macroblock.
+        const LEFT: usize = 4;
+
+        let stride = plane.stride;
+        let rows = core::array::from_fn(|y| load_row::<16>(&plane.data, position + y * stride));
+        let mut columns = [u8x16::ZERO; LEFT + 16];
+        columns[LEFT..].copy_from_slice(&transpose(rows));
+        let mut has_changed = false;
+        if let Some(left_edge) = left_edge {
+            let start = position - LEFT;
+            let rows = core::array::from_fn(|i| {
+                cast([0, 1, 2, 3].map(|y| u32::from_ne_bytes(read_row(&plane.data, start + (4 * i + y) * stride))))
+            });
+            let left = interleave_4(interleave_4(interleave_4(interleave_4(rows))));
+            columns[..LEFT].copy_from_slice(&left);
+            has_changed = left_edge.apply_unless_flat(&mut columns, 0, limits);
+        }
+        for first in [4, 8, 12] {
+            has_changed |= self.apply_unless_flat(&mut columns, first, limits);
+        }
+        if !has_changed {
+            return;
+        }
+
+        let [l0, l1, l2, l3, inside @ ..] = columns;
+        for (y, row) in transpose(inside).iter().enumerate() {
+            write_row(&mut plane.data, position + y * stride, row.as_array_ref());
+        }
+        if left_edge.is_some() {
+            for (i, rows) in interleave_4(interleave_4([l0, l1, l2, l3])).into_iter().enumerate() {
+                for (y, row) in cast::<u8x16, [[u8; LEFT]; 4]>(rows).iter().enumerate() {
+                    write_row(&mut plane.data, position - LEFT + (4 * i + y) * stride, row);
+                }
+            }
+        }
+    }
+
+    /// Filters the edge in the middle of 8 columns. Returns whether some samples changed.
+    #[allow(clippy::inline_always)] // See `apply`.
+    #[inline(always)]
+    fn apply_unless_flat(self, columns: &mut [u8x16; 20], first: usize, limits: &Limits) -> bool {
+        let mut samples: Samples = core::array::from_fn(|i| columns[first + i]);
+        if are_flat(&samples) || !self.apply(&mut samples, limits) {
+            return false;
+        }
+        columns[first..first + 8].copy_from_slice(&samples);
+        true
+    }
+
     /// Same as [`filter_vertical`](Self::filter_vertical) for 8 rows of the two chroma planes, which are alike.
     #[inline]
     pub(crate) fn filter_vertical_chroma(self, planes: &mut [PlaneBuffer; 2], position: usize, limits: &Limits) {
@@ -181,6 +240,26 @@ fn rows_to_samples(rows: [u8x16; 8]) -> Samples {
 #[inline]
 fn samples_to_rows(samples: Samples) -> [u8x16; 8] {
     interleave(interleave(interleave(samples)))
+}
+
+/// Transposes 16 rows of 16 samples.
+#[inline]
+fn transpose(rows: [u8x16; 16]) -> [u8x16; 16] {
+    let half = |merge: fn(u8x16, u8x16) -> u8x16| {
+        interleave(interleave(interleave(core::array::from_fn(|i| {
+            merge(rows[i], rows[i + 8])
+        }))))
+    };
+    let ([c0, c1, c2, c3, c4, c5, c6, c7], [c8, c9, c10, c11, c12, c13, c14, c15]) =
+        (half(u8x16::unpack_low), half(u8x16::unpack_high));
+    [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15]
+}
+
+/// Same as [`interleave`] for 4 vectors: two rounds change 4 columns to 16 rows, and four rounds do the inverse.
+#[inline]
+fn interleave_4(v: [u8x16; 4]) -> [u8x16; 4] {
+    let (low, high) = (u8x16::unpack_low, u8x16::unpack_high);
+    [low(v[0], v[2]), high(v[0], v[2]), low(v[1], v[3]), high(v[1], v[3])]
 }
 
 /// Alternates the 64 samples of the first half with those of the second half.
@@ -434,6 +513,47 @@ mod tests {
             }
         }
         assert!(changes.iter().all(|&changes| changes > 1000), "{changes:?}");
+    }
+
+    #[test]
+    fn edges_of_a_macroblock_are_filtered_like_one_after_the_other() {
+        const STRIDE: usize = 24;
+        let mut state = 7u32;
+        let mut random = |end: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % end
+        };
+        let mut changes = 0;
+        for level in 1..=63 {
+            let limits = Limits::new(level, level % 8, level % 2 == 0);
+            for (left_edge, inner_edge) in [
+                (None, EdgeFilter::Block),
+                (Some(EdgeFilter::Macroblock), EdgeFilter::Block),
+                (None, EdgeFilter::SimpleBlock),
+                (Some(EdgeFilter::SimpleMacroblock), EdgeFilter::SimpleBlock),
+            ] {
+                let parts = [rows(&mut random), rows(&mut random), rows(&mut random)];
+                let mut plane = PlaneBuffer {
+                    data: (0..16)
+                        .flat_map(|y| parts.iter().flat_map(move |rows| rows[y]))
+                        .collect(),
+                    stride: STRIDE,
+                    ..PlaneBuffer::default()
+                };
+                let before = plane.clone();
+                let mut expected = plane.clone();
+                if let Some(left_edge) = left_edge {
+                    left_edge.filter_vertical(&mut expected, 4, &limits);
+                }
+                for x in [4, 8, 12] {
+                    inner_edge.filter_vertical(&mut expected, 4 + x, &limits);
+                }
+                inner_edge.filter_macroblock_vertical(left_edge, &mut plane, 4, &limits);
+                assert_eq!(plane, expected, "{left_edge:?} {inner_edge:?} {limits:?}");
+                changes += i32::from(plane != before);
+            }
+        }
+        assert!(changes > 200, "{changes}");
     }
 
     fn check_directions(filter: EdgeFilter, rows: &[[u8; 8]; 16], expected: &[[u8; 8]; 16], limits: &Limits) {

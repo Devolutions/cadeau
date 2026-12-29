@@ -1,6 +1,6 @@
 //! Encoding of a macroblock whose modes are chosen: residual, quantization and reconstruction.
 
-use bytemuck::cast;
+use bytemuck::{cast, cast_ref};
 use wide::{i16x8, u8x16};
 
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
@@ -25,9 +25,9 @@ fn residual_8x8(src: &[u8], src_stride: usize, prediction: &[u8], stride: usize)
 #[inline]
 fn add_block(block: &QuantizedBlock, samples: &mut [u8], position: usize, stride: usize) {
     if block.len > 1 {
-        idct_add(&block.coeffs, samples, position, stride);
-    } else if block.coeffs[0] != 0 {
-        idct_dc_add(block.coeffs[0], samples, position, stride);
+        idct_add(cast_ref(&block.coeffs), samples, position, stride);
+    } else if block.first_coeff() != 0 {
+        idct_dc_add(block.first_coeff(), samples, position, stride);
     }
 }
 
@@ -62,23 +62,23 @@ pub(crate) fn encode_luma(
             }
         } else {
             for (block, coeffs) in blocks.into_iter().zip(dct_8x8(residual)) {
-                first_coeffs[block] = coeffs[0];
-                output.y[block] = quantizer.y1.quantize(&coeffs);
+                first_coeffs[block] = coeffs[0].to_array()[0];
+                output.y[block] = quantizer.y1.quantize(coeffs);
             }
         }
     }
-    let y2 = quantizer.y2.quantize(&walsh(&first_coeffs));
+    let y2 = quantizer.y2.quantize(cast(walsh(&first_coeffs)));
     let first_coeffs = if y2.len > 1 {
-        inverse_walsh(&y2.coeffs)
+        inverse_walsh(cast_ref(&y2.coeffs))
     } else {
-        [inverse_walsh_dc(y2.coeffs[0]); 16]
+        [inverse_walsh_dc(y2.first_coeff()); 16]
     };
     output.y2 = Some(y2);
     for (block, output) in output.y.iter_mut().enumerate() {
         if is_empty[block] {
             *output = QuantizedBlock::default();
         }
-        output.coeffs[0] = first_coeffs[block];
+        output.set_first_coeff(first_coeffs[block]);
         add_block(output, dst, predict::block_offset(block, stride), stride);
     }
 }
@@ -100,7 +100,7 @@ pub(crate) fn encode_chroma(
             continue;
         }
         let coeffs = dct_8x8(residual_8x8(src, 8, dst, stride));
-        for (block, (output, coeffs)) in output.iter_mut().zip(&coeffs).enumerate() {
+        for (block, (output, coeffs)) in output.iter_mut().zip(coeffs).enumerate() {
             *output = quantizer.uv.quantize(coeffs);
             add_block(output, dst, 4 * (block / 2 * stride + block % 2), stride);
         }
@@ -126,7 +126,7 @@ pub(crate) fn encode_block(
         i16x8::from_u8x16_low(src) - i16x8::from_u8x16_low(prediction),
         i16x8::from_u8x16_high(src) - i16x8::from_u8x16_high(prediction),
     ];
-    let quantized = quantizer.quantize(&dct(&cast(residual)));
+    let quantized = quantizer.quantize(dct(residual));
     add_block(&quantized, &mut luma.data, position, stride);
     quantized
 }

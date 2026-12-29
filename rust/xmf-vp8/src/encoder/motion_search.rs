@@ -1,7 +1,7 @@
 //! Motion search.
 
 use crate::common::modes::Mv;
-use crate::encoder::distortion::{distortion, sad_below, sads, Distortion, Reference};
+use crate::encoder::distortion::{sad_below, sads, Distortion, Reference, WideMb};
 use crate::encoder::motion_vectors::MvCosts;
 
 /// Approximate cost of a component of a vector, by magnitude in pixels, in 1/256 of a bit.
@@ -130,6 +130,8 @@ impl MvBounds {
 /// Search of the best vector of a macroblock.
 pub(crate) struct MotionSearch<'a> {
     pub(crate) src: &'a [u8; 256],
+    /// The same samples as `src`.
+    pub(crate) wide_src: &'a WideMb,
     pub(crate) reference: Reference<'a>,
     /// Where the vector can be. The searches by whole pixels also stay close to the prediction.
     pub(crate) bounds: MvBounds,
@@ -249,10 +251,7 @@ impl MotionSearch<'_> {
         let start = bounds.clamp(start);
         let start_sad = self.total_sad(start);
         let matched = |mv: FullMv| {
-            let found = Match {
-                mv: mv.to_mv(),
-                distortion: distortion(self.src, self.reference.at(mv.row, mv.col), self.reference.stride),
-            };
+            let found = self.matched(mv.to_mv());
             (found, found.distortion.variance + self.error_cost(found.mv))
         };
 
@@ -301,7 +300,7 @@ impl MotionSearch<'_> {
     pub(crate) fn matched(&self, mv: Mv) -> Match {
         Match {
             mv,
-            distortion: self.reference.distortion(self.src, mv),
+            distortion: self.reference.distortion(self.wide_src, mv),
         }
     }
 

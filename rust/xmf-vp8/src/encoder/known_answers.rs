@@ -3,13 +3,15 @@
 //! Each test makes pseudo-random cases, and hashes the results. A C program that is linked with the library that XMF
 //! used makes the same cases, and gave the expected hashes. The tests of `tests/encoding` cover whole frames.
 
+use bytemuck::cast;
+
 use crate::common::loop_filter::FilterKind;
 use crate::common::modes::{MbEdges, Mv};
 use crate::common::quant::QuantDeltas;
 use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh};
 use crate::encoder::bool_encoder::BoolEncoder;
 use crate::encoder::config::{EncoderConfig, RateControlMode, ScreenContent, Timebase};
-use crate::encoder::distortion::{distortion, sad, sse, Reference};
+use crate::encoder::distortion::{distortion, sad, sse, Reference, WideMb};
 use crate::encoder::motion_search::{FullMv, MotionSearch, MvBounds, SAD_PER_BIT};
 use crate::encoder::motion_vectors::MvCosts;
 use crate::encoder::quantizer::Quantizer;
@@ -87,8 +89,10 @@ fn transforms() {
     let mut random = Random::new(6);
     let mut hash = Hash::new();
     for case in 0..4000 {
-        let residual = core::array::from_fn(|_| random.amplitude(case, 255));
-        dct(&residual).into_iter().for_each(|coeff| hash.add_signed(coeff));
+        let residual: [i16; 16] = core::array::from_fn(|_| random.amplitude(case, 255));
+        cast::<_, [i16; 16]>(dct(cast(residual)))
+            .into_iter()
+            .for_each(|coeff| hash.add_signed(coeff));
         let input = core::array::from_fn(|_| random.amplitude(case, 2040));
         walsh(&input).into_iter().for_each(|coeff| hash.add_signed(coeff));
     }
@@ -135,8 +139,9 @@ fn quantizers() {
             let quantizer = Quantizer::new(q_index, &deltas);
             for (quantizer, max) in [(quantizer.y1, 2400), (quantizer.y2, 16320), (quantizer.uv, 2400)] {
                 for (kind, max) in [40, 400, max, max].into_iter().enumerate() {
-                    let block = quantizer.quantize(&core::array::from_fn(|_| random.amplitude(kind, max)));
-                    for (level, coeff) in block.levels.into_iter().zip(block.coeffs) {
+                    let block =
+                        quantizer.quantize(cast(core::array::from_fn::<_, 16, _>(|_| random.amplitude(kind, max))));
+                    for (level, coeff) in block.levels.into_iter().zip(cast::<_, [i16; 16]>(block.coeffs)) {
                         hash.add_signed(level);
                         hash.add_signed(coeff);
                     }
@@ -218,7 +223,7 @@ fn distortions() {
         hash.add(sad(&src, reference.at(0, 0), STRIDE));
         for row in 0..8 {
             for col in 0..8 {
-                let differences = reference.distortion(&src, Mv { row, col });
+                let differences = reference.distortion(&WideMb::new(&src), Mv { row, col });
                 hash.add(differences.variance);
                 hash.add(differences.sse);
             }
@@ -226,7 +231,7 @@ fn distortions() {
         hash.add(sse::<4>(&src, 16, &plane[POSITION..], STRIDE));
         assert_eq!(
             distortion(&src, &plane[POSITION..], STRIDE),
-            reference.distortion(&src, Mv::ZERO)
+            reference.distortion(&WideMb::new(&src), Mv::ZERO)
         );
     }
     assert_eq!(hash.0, 0x80d9_b31a_c85e_9b8a);
@@ -275,6 +280,7 @@ fn motion_searches() {
         let bounds = MvBounds::new(mb_row, mb_col, MBS, MBS);
         let search = MotionSearch {
             src: &src,
+            wide_src: &WideMb::new(&src),
             reference: Reference {
                 data: &plane,
                 stride: STRIDE,

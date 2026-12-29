@@ -2,7 +2,7 @@
 
 use wide::{i16x8, u8x16};
 
-use crate::common::rows::{load_row, read_row, write_row};
+use crate::common::rows::{load_row, read_row, widen, write_row, Row};
 
 /// Filters that libvpx calls "six-tap", by position in 1/8 of a pixel. The sum of each one is 128.
 const SIX_TAP: [[i16; 6]; 8] = [
@@ -88,16 +88,16 @@ fn six_tap<const W: usize, const H: usize>(
     dst_stride: usize,
 ) {
     // Horizontal pass. The filter for whole pixels leaves the samples unchanged.
-    let mut rows = [u8x16::ZERO; MAX_ROWS];
+    let mut rows = [Row::default(); MAX_ROWS];
     let (first_row, row_count) = if at.y == 0 { (2, H) } else { (0, H + 5) };
     let start = at.position + first_row * src_stride - 2 * src_stride - 2;
     let filter = SixTap::new(at.x);
     for (y, out) in rows[first_row..][..row_count].iter_mut().enumerate() {
         let position = start + y * src_stride;
         *out = if at.x == 0 {
-            load_row::<W>(src, position + 2)
+            widen(load_row::<W>(src, position + 2))
         } else {
-            filter.apply::<W>(core::array::from_fn(|tap| load_row::<W>(src, position + tap)))
+            filter.apply::<W>(core::array::from_fn(|tap| widen(load_row::<W>(src, position + tap))))
         };
     }
 
@@ -108,6 +108,7 @@ fn six_tap<const W: usize, const H: usize>(
         } else {
             filter.apply::<W>(core::array::from_fn(|tap| rows[y + tap]))
         };
+        let row = u8x16::narrow_i16x8(row[0], row[1]);
         dst[y * dst_stride..][..W].copy_from_slice(&row.as_array_ref()[..W]);
     }
 }
@@ -115,6 +116,8 @@ fn six_tap<const W: usize, const H: usize>(
 /// One of the [`SIX_TAP`] filters, ready to be applied.
 struct SixTap {
     taps: [i16x8; 6],
+    /// Whether the first and last taps are not both zero.
+    has_outer_taps: bool,
 }
 
 impl SixTap {
@@ -122,27 +125,32 @@ impl SixTap {
     fn new(fraction: usize) -> Self {
         Self {
             taps: SIX_TAP[fraction].map(i16x8::splat),
+            has_outer_taps: SIX_TAP[fraction][0] != 0 || SIX_TAP[fraction][5] != 0,
         }
     }
 
     /// Filters the first `W` lanes. `samples` has the samples for each tap.
     #[inline]
-    fn apply<const W: usize>(&self, samples: [u8x16; 6]) -> u8x16 {
-        let low = self.apply_half(samples.map(i16x8::from_u8x16_low));
+    fn apply<const W: usize>(&self, samples: [Row; 6]) -> Row {
+        let low = self.apply_half(samples.map(|row| row[0]));
         let high = if W > 8 {
-            self.apply_half(samples.map(i16x8::from_u8x16_high))
+            self.apply_half(samples.map(|row| row[1]))
         } else {
             low
         };
-        u8x16::narrow_i16x8(low, high)
+        [low, high]
     }
 
     #[inline]
     fn apply_half(&self, samples: [i16x8; 6]) -> i16x8 {
         let product = |tap: usize| samples[tap] * self.taps[tap];
         // Only the last large product can be too large for 16 bits, and the result is then 255 as it should.
-        let sum = product(0) + product(5) + product(1) + product(4) + product(2);
-        sum.saturating_add(product(3)).saturating_add(i16x8::splat(64)) >> 7
+        let mut sum = product(1) + product(4) + product(2);
+        if self.has_outer_taps {
+            sum += product(0) + product(5);
+        }
+        let sum: i16x8 = sum.saturating_add(product(3)).saturating_add(i16x8::splat(64)) >> 7;
+        sum.max(i16x8::ZERO).min(i16x8::splat(255))
     }
 }
 
