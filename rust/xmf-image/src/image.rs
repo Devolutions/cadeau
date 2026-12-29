@@ -1,6 +1,6 @@
 use core::fmt;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Cursor, Seek, Write as _};
+use std::io::{self, BufRead, BufReader, Cursor, Seek, Write as _};
 use std::path::Path;
 
 use crate::{bmp, png, ImageError, ImageFormat};
@@ -9,6 +9,9 @@ pub(crate) const BYTES_PER_PIXEL: u32 = 4;
 
 /// Enough for a 16384x16384 image, while a corrupt header cannot ask for all the memory.
 const DEFAULT_MAX_DECODED_BYTES: usize = 1 << 30;
+
+/// Size of the reads of a file. Larger ones do not make loading faster.
+const READ_BLOCK_LEN: usize = 64 * 1024;
 
 /// Settings for loading an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,29 +41,58 @@ pub struct EncodeOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum PngCompression {
-    /// Fastest, with files slightly larger than the ones made by libpng.
-    #[default]
+    /// Fastest, but the files can be several times larger than with [`Balanced`](Self::Balanced), above all when the image
+    /// is simple.
     Fast,
-    /// Files about as small as the ones made by libpng, several times slower than [`Fast`](Self::Fast).
+    /// Files about as small as the ones made by libpng, and still faster.
+    #[default]
     Balanced,
     /// Much slower than [`Balanced`](Self::Balanced), for slightly smaller files.
     High,
 }
 
+/// Memory for the pixels of a loaded image.
+///
+/// [`Image`] uses a `Vec`. Another type avoids copying the pixels afterwards, see
+/// [`load_file_into`](Image::load_file_into).
+pub trait PixelBuffer: Sized {
+    /// Allocates `len` bytes, or returns `None` if there is not enough memory.
+    ///
+    /// `len` comes from the header of the file, which may have no pixels. Memory should thus not be touched yet.
+    fn allocate(len: usize) -> Option<Self>;
+
+    /// Returns the first `len` bytes, which are zero until they are written. `len` is at most the allocated size.
+    ///
+    /// The last call before the image is returned asks for all of them.
+    fn prefix_mut(&mut self, len: usize) -> &mut [u8];
+}
+
+impl PixelBuffer for Vec<u8> {
+    fn allocate(len: usize) -> Option<Self> {
+        allocate(len).ok()
+    }
+
+    fn prefix_mut(&mut self, len: usize) -> &mut [u8] {
+        if self.len() < len {
+            self.resize(len, 0);
+        }
+        &mut self[..len]
+    }
+}
+
 /// A loaded image, which owns its pixels.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Image {
-    // INVARIANT: `ImageView::required_len` accepts the dimensions, and data.len() == step * height.
-    data: Vec<u8>,
+pub struct Image<B = Vec<u8>> {
+    // INVARIANT: `ImageView::required_len` accepts the dimensions, and `data` has step * height bytes.
+    data: B,
     width: u32,
     height: u32,
     step: u32,
 }
 
-impl Image {
+impl<B> Image<B> {
     /// Callers must uphold the invariant of `data`.
-    pub(crate) fn from_parts(data: Vec<u8>, width: u32, height: u32, step: u32) -> Self {
-        debug_assert_eq!(data.len() as u64, u64::from(step) * u64::from(height));
+    pub(crate) fn from_parts(data: B, width: u32, height: u32, step: u32) -> Self {
         Self {
             data,
             width,
@@ -69,6 +101,62 @@ impl Image {
         }
     }
 
+    /// Width in pixels, never zero.
+    #[inline]
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels, never zero.
+    #[inline]
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Distance in bytes between the start of two rows, at least `width * 4`.
+    #[inline]
+    #[must_use]
+    pub fn step(&self) -> u32 {
+        self.step
+    }
+
+    /// Consumes the image and returns its pixels, exactly `step * height` bytes.
+    #[inline]
+    #[must_use]
+    pub fn into_data(self) -> B {
+        self.data
+    }
+}
+
+impl<B: PixelBuffer> Image<B> {
+    /// Loads an image from a file into another kind of memory, whatever its extension.
+    ///
+    /// # Errors
+    ///
+    /// See [`load_file_with`](Image::load_file_with).
+    pub fn load_file_into(
+        path: impl AsRef<Path>,
+        format: ImageFormat,
+        options: &DecodeOptions,
+    ) -> Result<Self, ImageError> {
+        Self::read(
+            BufReader::with_capacity(READ_BLOCK_LEN, File::open(path)?),
+            format,
+            options,
+        )
+    }
+
+    fn read(reader: impl BufRead + Seek, format: ImageFormat, options: &DecodeOptions) -> Result<Self, ImageError> {
+        match format {
+            ImageFormat::Png => png::decode(reader, options),
+            ImageFormat::Bmp => bmp::decode(reader, options),
+        }
+    }
+}
+
+impl Image {
     /// Decodes an image held in memory, with the default options.
     ///
     /// # Errors
@@ -107,14 +195,7 @@ impl Image {
         format: ImageFormat,
         options: &DecodeOptions,
     ) -> Result<Self, ImageError> {
-        Self::read(BufReader::new(File::open(path)?), format, options)
-    }
-
-    fn read(reader: impl BufRead + Seek, format: ImageFormat, options: &DecodeOptions) -> Result<Self, ImageError> {
-        match format {
-            ImageFormat::Png => png::decode(reader, options),
-            ImageFormat::Bmp => bmp::decode(reader, options),
-        }
+        Self::load_file_into(path, format, options)
     }
 
     /// Saves the image to a file, whose extension gives the format.
@@ -138,27 +219,6 @@ impl Image {
         }
     }
 
-    /// Width in pixels, never zero.
-    #[inline]
-    #[must_use]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// Height in pixels, never zero.
-    #[inline]
-    #[must_use]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    /// Distance in bytes between the start of two rows, at least `width * 4`.
-    #[inline]
-    #[must_use]
-    pub fn step(&self) -> u32 {
-        self.step
-    }
-
     /// BGRA pixels, exactly `step * height` bytes.
     #[inline]
     #[must_use]
@@ -171,13 +231,6 @@ impl Image {
     #[must_use]
     pub fn data_mut(&mut self) -> &mut [u8] {
         &mut self.data
-    }
-
-    /// Consumes the image and returns its pixels, exactly `step * height` bytes.
-    #[inline]
-    #[must_use]
-    pub fn into_data(self) -> Vec<u8> {
-        self.data
     }
 }
 
@@ -288,17 +341,17 @@ impl<'a> ImageView<'a> {
         options: &EncodeOptions,
     ) -> Result<(), ImageError> {
         let path = path.as_ref();
-        let encoded = self.encode_with(format, options)?;
-        let mut file = File::create(path)?;
-
-        if let Err(error) = file.write_all(&encoded) {
-            drop(file);
-            // The write error is the one worth reporting.
-            let _ = fs::remove_file(path);
-            return Err(error.into());
-        }
-
-        Ok(())
+        let written = match format {
+            ImageFormat::Png => {
+                let encoded = png::encode(self, options)?;
+                create_with(path, |file| file.write_all(&encoded))
+            }
+            ImageFormat::Bmp => {
+                let headers = bmp::headers(self)?;
+                create_with(path, |file| bmp::write(self, &headers, file))
+            }
+        };
+        written.map_err(ImageError::Io)
     }
 
     /// Width in pixels, never zero.
@@ -331,6 +384,11 @@ impl<'a> ImageView<'a> {
             .map(move |row| &row[..row_len])
     }
 
+    /// Returns all the pixels, unless there is padding between the rows.
+    pub(crate) fn packed_pixels(&self) -> Option<&'a [u8]> {
+        (self.step as usize == self.width as usize * BYTES_PER_PIXEL as usize).then(|| &self.data[..self.packed_len()])
+    }
+
     /// Returns the size in bytes of the pixels without padding.
     pub(crate) fn packed_len(&self) -> usize {
         // Cannot overflow: this is at most `required_len`.
@@ -342,6 +400,19 @@ impl fmt::Debug for ImageView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug_image(f, "ImageView", *self)
     }
+}
+
+/// Creates a file, and removes it if `write` fails.
+fn create_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = File::create(path)?;
+
+    let result = write(&mut file);
+    if result.is_err() {
+        drop(file);
+        // The write error is the one worth reporting.
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 /// Leaves the pixels out, as they would fill the logs.

@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
-use xmf_image::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView};
+use xmf_image::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer};
+
+use crate::generator::Random;
 
 /// A directory removed when dropped.
 pub(crate) struct TempDir(PathBuf);
@@ -62,6 +64,58 @@ fn files_are_saved_and_loaded() {
         let copy = dir.path().join(format!("copy of {name}"));
         image.save_file(&copy).expect("saved");
         assert_eq!(Image::load_file(&copy).expect("loaded"), image, "{name}");
+    }
+}
+
+#[test]
+fn files_have_the_same_content_as_encoded_images() {
+    let dir = TempDir::new("content");
+    let mut random = Random::new(5);
+    // The last ones take several writes and reads.
+    for (width, height) in [(3, 2), (100, 81), (100, 82), (600, 500)] {
+        for step in [width * 4, width * 4 + 12] {
+            let pixels = random.bytes(ImageView::required_len(width, height, step).expect("valid dimensions"));
+            let view = ImageView::new(&pixels, width, height, step).expect("valid view");
+
+            for format in [ImageFormat::Png, ImageFormat::Bmp] {
+                let context = format!("{format} {width}x{height} step {step}");
+                let path = dir.path().join("image");
+                view.save_file_with(&path, format, &EncodeOptions::default())
+                    .expect("saved");
+                let encoded = view.encode(format).expect("encoded");
+                assert!(fs::read(&path).expect("file") == encoded, "{context}");
+
+                let image = Image::load_file_with(&path, format, &DecodeOptions::default()).expect("loaded");
+                assert!(image == Image::decode(&encoded, format).expect("decoded"), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn files_are_loaded_into_the_memory_of_the_caller() {
+    struct Pixels(Box<[u8]>);
+
+    impl PixelBuffer for Pixels {
+        fn allocate(len: usize) -> Option<Self> {
+            Some(Self(vec![0; len].into()))
+        }
+
+        fn prefix_mut(&mut self, len: usize) -> &mut [u8] {
+            &mut self.0[..len]
+        }
+    }
+
+    let dir = TempDir::new("memory");
+    for format in [ImageFormat::Png, ImageFormat::Bmp] {
+        let path = dir.path().join("image");
+        sample()
+            .save_file_with(&path, format, &EncodeOptions::default())
+            .expect("saved");
+
+        let image = Image::<Pixels>::load_file_into(&path, format, &DecodeOptions::default()).expect("loaded");
+        assert_eq!((image.width(), image.height(), image.step()), (2, 1, 8), "{format}");
+        assert_eq!(*image.into_data().0, [1, 2, 3, 4, 5, 6, 7, 8], "{format}");
     }
 }
 

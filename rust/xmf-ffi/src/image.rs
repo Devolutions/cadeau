@@ -1,8 +1,9 @@
 use core::ffi::c_char;
-use core::{ptr, slice};
-use std::alloc::{alloc, dealloc, Layout};
+use core::ptr::NonNull;
+use core::{mem, slice};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 
-use xmf_image::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView};
+use xmf_image::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer};
 
 use crate::{guard, path};
 
@@ -155,7 +156,7 @@ pub unsafe extern "C" fn XmfBmp_SaveFile(
 pub unsafe extern "C" fn XmfImage_FreeData(data: *mut u8) {
     guard((), || {
         // SAFETY: Same contract.
-        unsafe { free_pixels(data) }
+        drop(unsafe { Pixels::from_raw(data) });
     });
 }
 
@@ -185,19 +186,13 @@ unsafe fn load(filename: *const c_char, format: Option<ImageFormat>, output: Out
             return false;
         }
 
-        let image = match format {
-            Some(format) => Image::load_file_with(path, format, &DecodeOptions::default()),
-            None => Image::load_file(path),
-        };
+        let image = format
+            .map_or_else(|| ImageFormat::from_path(&path), Ok)
+            .and_then(|format| Image::<Pixels>::load_file_into(&path, format, &DecodeOptions::default()));
         let Ok(image) = image else {
             return false;
         };
-        let Some(pixels) = copy_pixels(image.data()) else {
-            return false;
-        };
 
-        // SAFETY: The pointer is not null, so the caller guarantees that it is writable.
-        unsafe { data.write(pixels) };
         // SAFETY: Same as above.
         unsafe { width.write(image.width()) };
         // SAFETY: Same as above.
@@ -206,6 +201,8 @@ unsafe fn load(filename: *const c_char, format: Option<ImageFormat>, output: Out
             // SAFETY: Same as above.
             unsafe { step.write(image.step()) };
         }
+        // SAFETY: Same as above.
+        unsafe { data.write(image.into_data().into_raw()) };
         true
     })
 }
@@ -283,40 +280,69 @@ fn layout(len: usize) -> Option<Layout> {
     Layout::from_size_align(len.checked_add(HEADER_LEN)?, HEADER_LEN).ok()
 }
 
-/// Copies the pixels to a new allocation, which [`free_pixels`] releases.
-fn copy_pixels(pixels: &[u8]) -> Option<*mut u8> {
-    let layout = layout(pixels.len())?;
-    // SAFETY: The size is never zero.
-    let allocation = unsafe { alloc(layout) };
-    if allocation.is_null() {
-        return None;
-    }
-    #[allow(clippy::cast_ptr_alignment)] // The alignment is `HEADER_LEN`.
-    // SAFETY: The allocation starts with a header that is large enough for a `usize`, and aligned enough.
-    unsafe {
-        allocation.cast::<usize>().write(pixels.len());
-    };
-    // SAFETY: The allocation is larger than its header.
-    let data = unsafe { allocation.add(HEADER_LEN) };
-    // SAFETY: The allocation has room for the pixels after its header, and is not part of `pixels`.
-    unsafe { ptr::copy_nonoverlapping(pixels.as_ptr(), data, pixels.len()) };
-    Some(data)
+/// Pixels of a loaded image, which start after a header.
+struct Pixels {
+    allocation: NonNull<u8>,
+    layout: Layout,
 }
 
-/// # Safety
-///
-/// `data` must be null or come from [`copy_pixels`], and must not be used again.
-unsafe fn free_pixels(data: *mut u8) {
-    if data.is_null() {
-        return;
+impl Pixels {
+    /// Gives up the ownership of the pixels, to be released with [`from_raw`](Self::from_raw).
+    fn into_raw(self) -> *mut u8 {
+        #[allow(clippy::cast_ptr_alignment)] // The alignment is `HEADER_LEN`.
+        let header = self.allocation.as_ptr().cast::<usize>();
+        // SAFETY: The allocation starts with a header that is large enough for a `usize`, and aligned enough.
+        unsafe { header.write(self.layout.size() - HEADER_LEN) };
+        let pixels = self.data();
+        mem::forget(self);
+        pixels
     }
-    // SAFETY: `copy_pixels` returns a pointer that is `HEADER_LEN` after the start of the allocation.
-    let allocation = unsafe { data.sub(HEADER_LEN) };
-    #[allow(clippy::cast_ptr_alignment)] // The alignment is `HEADER_LEN`.
-    // SAFETY: `copy_pixels` wrote the length there.
-    let len = unsafe { allocation.cast::<usize>().read() };
-    if let Some(layout) = layout(len) {
-        // SAFETY: The allocation was made with this layout.
-        unsafe { dealloc(allocation, layout) };
+
+    /// Takes back the ownership of the pixels.
+    ///
+    /// # Safety
+    ///
+    /// `pixels` must be null or come from [`into_raw`](Self::into_raw), and must not be used again.
+    unsafe fn from_raw(pixels: *mut u8) -> Option<Self> {
+        if pixels.is_null() {
+            return None;
+        }
+        // SAFETY: `into_raw` returns a pointer that is `HEADER_LEN` after the start of the allocation.
+        let allocation = unsafe { pixels.sub(HEADER_LEN) };
+        #[allow(clippy::cast_ptr_alignment)] // The alignment is `HEADER_LEN`.
+        // SAFETY: `into_raw` wrote the length there.
+        let len = unsafe { allocation.cast::<usize>().read() };
+        Some(Self {
+            allocation: NonNull::new(allocation)?,
+            layout: layout(len)?,
+        })
+    }
+
+    fn data(&self) -> *mut u8 {
+        // SAFETY: The allocation is at least as large as its header.
+        unsafe { self.allocation.as_ptr().add(HEADER_LEN) }
+    }
+}
+
+impl PixelBuffer for Pixels {
+    /// The system gives large blocks that are already zero, so they are only touched when the pixels are written.
+    fn allocate(len: usize) -> Option<Self> {
+        let layout = layout(len)?;
+        // SAFETY: The size is never zero.
+        let allocation = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        Some(Self { allocation, layout })
+    }
+
+    fn prefix_mut(&mut self, len: usize) -> &mut [u8] {
+        let len = len.min(self.layout.size() - HEADER_LEN);
+        // SAFETY: These bytes are after the header, in the allocation, and initialized. `self` owns them.
+        unsafe { slice::from_raw_parts_mut(self.data(), len) }
+    }
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        // SAFETY: The allocation was made with this layout, and nothing else releases it.
+        unsafe { dealloc(self.allocation.as_ptr(), self.layout) };
     }
 }

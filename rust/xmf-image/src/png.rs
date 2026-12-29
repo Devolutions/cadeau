@@ -6,7 +6,7 @@ use ::png::{
 };
 
 use crate::image::{allocate, decoded_len, packed_row_len, BYTES_PER_PIXEL};
-use crate::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, PngCompression};
+use crate::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer, PngCompression};
 
 /// Largest width and height allowed by the PNG specification.
 const MAX_DIMENSION: u32 = (1 << 31) - 1;
@@ -27,7 +27,10 @@ fn encoding_error(error: EncodingError) -> ImageError {
     }
 }
 
-pub(crate) fn decode(reader: impl BufRead + Seek, options: &DecodeOptions) -> Result<Image, ImageError> {
+pub(crate) fn decode<B: PixelBuffer>(
+    reader: impl BufRead + Seek,
+    options: &DecodeOptions,
+) -> Result<Image<B>, ImageError> {
     let mut decode_options = ::png::DecodeOptions::default();
     decode_options.set_ignore_adler32(false);
     decode_options.set_ignore_text_chunk(true);
@@ -49,7 +52,9 @@ pub(crate) fn decode(reader: impl BufRead + Seek, options: &DecodeOptions) -> Re
     let layout = PixelLayout::new(reader.output_color_type())?;
 
     let step_len = step as usize;
-    let mut data = allocate(len)?;
+    let mut data = B::allocate(len).ok_or(ImageError::OutOfMemory)?;
+    // Grows with the rows, so that a file without pixels does not use the memory of a whole image.
+    let mut decoded_len = 0;
     let mut pass_row = Vec::new();
 
     if reader.info().interlaced {
@@ -60,23 +65,22 @@ pub(crate) fn decode(reader: impl BufRead + Seek, options: &DecodeOptions) -> Re
     while let Some(row) = reader.next_interlaced_row().map_err(decoding_error)? {
         match row.interlace() {
             InterlaceInfo::Null(_) => {
-                let start = data.len();
-                data.resize(start + step_len, 0);
-                layout.write_bgra(row.data(), &mut data[start..]);
+                let start = decoded_len;
+                decoded_len += step_len;
+                layout.write_bgra(row.data(), &mut data.prefix_mut(decoded_len)[start..]);
             }
             InterlaceInfo::Adam7(pass) => {
                 let pass_len = row.data().len() / layout.bytes_per_pixel() * BYTES_PER_PIXEL as usize;
                 let pass_row = &mut pass_row[..pass_len];
                 layout.write_bgra(row.data(), pass_row);
-                // Grows with the rows of the first pass, which are 8 rows apart, so that a file without pixels does not
-                // use the memory of a whole image.
-                data.resize(data.len().saturating_add(step_len.saturating_mul(8)).min(len), 0);
-                expand_interlaced_row(&mut data, step_len, pass_row, pass, 32);
+                // The rows of the first pass are 8 rows apart.
+                decoded_len = decoded_len.saturating_add(step_len.saturating_mul(8)).min(len);
+                expand_interlaced_row(data.prefix_mut(decoded_len), step_len, pass_row, pass, 32);
             }
         }
     }
 
-    if data.len() != len {
+    if decoded_len != len {
         return Err(ImageError::malformed(ImageFormat::Png, "missing rows"));
     }
 
