@@ -1,18 +1,12 @@
 cmake_minimum_required(VERSION 3.15)
 
 set(CMAKE_C_STANDARD 99)
-set(CMAKE_CXX_STANDARD 11)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 
-project(Cadeau C CXX)
+project(Cadeau C)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
-
-option(WITH_SIMD "Use SIMD optimization" ON)
-option(WITH_HALIDE "Use Halide optimization" ON)
 
 option(WITH_XMF "Build Media Foundation library (XMF)" ON)
 
@@ -57,7 +51,6 @@ if(WIN32)
     set(C_FLAGS "${C_FLAGS} -D_WINSOCK_DEPRECATED_NO_WARNINGS")
     set(C_FLAGS "${C_FLAGS} -DWINVER=0x0601 -D_WIN32_WINNT=0x0601")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${C_FLAGS}")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${C_FLAGS}")
 endif()
 
 if(CMAKE_GENERATOR MATCHES "Ninja")
@@ -68,33 +61,7 @@ endif()
 
 set(CMAKE_EXPORT_DIR "lib/cmake/xpp")
 
-# Halide
-
-if(WITH_HALIDE)
-    find_path(HALIDE_ROOT_DIR
-        NAMES "include/Halide.h"
-        HINTS
-            ${HALIDE_ROOT_DIR}
-            ENV HALIDE_ROOT_DIR)
-
-    if(NOT HALIDE_ROOT_DIR)
-        message(FATAL_ERROR "Halide could not be found! - set HALIDE_ROOT_DIR")
-    endif()
-
-    message(STATUS "HALIDE_ROOT_DIR: ${HALIDE_ROOT_DIR}")
-    
-    set(HALIDE_ROOT_DIR "${HALIDE_ROOT_DIR}" CACHE PATH "Halide root directory")
-    set(HALIDE_INCLUDE_DIR "${HALIDE_ROOT_DIR}/include" CACHE PATH "Halide include directory")
-    set(HALIDE_LIBRARY_DIR "${HALIDE_ROOT_DIR}/lib" CACHE PATH "Halide library directory")
-
-    include_directories("${HALIDE_INCLUDE_DIR}")
-endif()
-
 # XPP: eXtreme Performance Primitives
-
-add_definitions(-DXPP_EXPORTS)
-
-include_directories(include)
 
 add_subdirectory(libxpp)
 
@@ -111,6 +78,9 @@ endif()
 # installation
 
 if(CADEAU_INSTALL)
+    # The licenses of the software in the libraries.
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/THIRD-PARTY-NOTICES.md" DESTINATION share/doc/cadeau)
+
     export(PACKAGE xpp)
 
     configure_package_config_file(

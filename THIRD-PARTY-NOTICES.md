@@ -1,9 +1,9 @@
 # Third-party notices
 
-The XMF library of Cadeau (`xmf.dll`, `libxmf.so` and `libxmf.dylib`) contains the third-party software below. Cadeau itself is distributed under the MIT license or the Apache License 2.0, at your option.
+The XMF library of Cadeau (`xmf.dll`, `libxmf.so` and `libxmf.dylib`) contains the third-party software below. The XPP library (`xpp.lib` and `libxpp.a`) contains only a part of it: the code from libjpeg-turbo, which is not in the XMF library, the crates `bytemuck`, `safe_arch` and `wide`, and the Rust standard library with the crates that it uses. Cadeau itself is distributed under the MIT license or the Apache License 2.0, at your option.
 
 <!--
-To list the crates again: `cargo tree -p xmf-ffi -e normal --target all` in the `rust` directory.
+To list the crates again: `cargo tree -p xmf-ffi -p xpp-ffi -e normal --target all` in the `rust` directory.
 Where a crate offers several licenses, this file has the text of one of them.
 -->
 
@@ -108,6 +108,30 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## filmcraft-vp9 and filmcraft-bitstream
 
 The VP9 decoder is derived from the crates [filmcraft-vp9](https://crates.io/crates/filmcraft-vp9/0.9.0) and [filmcraft-bitstream](https://crates.io/crates/filmcraft-bitstream/0.9.0) 0.9.0, which are distributed under the MIT license or the Apache License 2.0. They name no copyright holder. The text of the [MIT license](#mit-license) is below.
+
+## libjpeg-turbo
+
+The conversions between BGRA and 8-bit YCoCg 4:2:0 replace C code that was a port of the SSE2 color conversions of [libjpeg-turbo](https://libjpeg-turbo.org), and are partly derived from it. They have been altered: they are written in Rust, with other formulas.
+
+```text
+Copyright (C) 1999-2006, MIYASAKA Masaru.
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```
 
 ## Rust crates
 

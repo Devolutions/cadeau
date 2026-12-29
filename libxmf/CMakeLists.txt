@@ -62,9 +62,6 @@ if(CADEAU_INSTALL)
         ARCHIVE DESTINATION lib
         LIBRARY DESTINATION lib)
 
-    # The licenses of the software in the library.
-    install(FILES "${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md" DESTINATION share/doc/cadeau)
-
     export(TARGETS ${MODULE_NAME}
         APPEND FILE ${PROJECT_BINARY_DIR}/cadeau-targets.cmake)
 

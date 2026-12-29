@@ -4,37 +4,40 @@ Cadeau 🎁 (pronounced /kado/, the French word for "gift") is a project providi
 
 ## XPP: eXtreme Performance Primitives
 
-Core performance primitivates inspired by the [Intel Integrated Performance Primitives](https://www.intel.com/content/www/us/en/developer/tools/oneapi/ipp.html). This library is designed to provide optimized image processing functions with minimal dependencies (libc only), using three approaches:
+Core performance primitives inspired by the [Intel Integrated Performance Primitives](https://www.intel.com/content/www/us/en/developer/tools/oneapi/ipp.html): color conversion, copy, move, comparison and alpha.
 
- * generic: naive, unoptimized implementation in pure C
- * SIMD: optimized implementation using SIMD intrinsics in C
- * Halide: optimized implementation using SIMD and Halide AOT
+libxpp is a static library with a C interface, whose headers are in `include/xpp`. It is written in Rust, with SIMD code for all processors that have SSE2 or NEON. With CMake:
 
-[Halide](https://halide-lang.org/) is a fairly complex *build-time* dependency, but we use it to generate functions ahead-of-time (AOT) rather than just-in-time (JIT). The resulting code is linked within the library with a minimal Halide runtime. The CMake build system streamlines Halide usage so you don't have to deal with it directly, and benefit from optimized functions that frequently *beat* their handcrafted SIMD equivalents. Yes, Halide is THAT good!
+```cmake
+find_package(cadeau REQUIRED CONFIG) # Set cadeau_DIR to lib/cmake/xpp in the folder of `cmake --install`.
+target_link_libraries(program PRIVATE xpp)
+```
+
+Without CMake, define `XPP_STATIC` on Windows, and link the system libraries that Rust needs: `kernel32 ntdll userenv ws2_32 dbghelp advapi32` on Windows, `pthread dl m` on Linux. [Its notes](rust/xpp-ffi/PORTING.md) tell what to do when a program contains other Rust static libraries.
 
 ## XMF: eXtreme Media Foundation
 
 Media foundation library built on top of the core performance primitives that supports image and video formats, using third-party dependencies:
 
- * JPEG: libjpeg-turbo
+ * BMP: Rust code of this repository
  * PNG: the [png](https://crates.io/crates/png) crate, with a zlib implementation in Rust
  * WebM: Rust code derived from libwebm for the files, and from libvpx for the VP8 and VP9 video
 
-libxmf is written in Rust. Its code is in the `rust` directory, and CMake builds it with `cargo`, so [Rust](https://rustup.rs) is needed to build the library. When building for another platform, add its target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
+libxmf is written in Rust too.
 
 libxmf is built as a shared library to faciliate importing all dependencies at once, but also to make it possible to load it as an optional runtime component. Advanced users may prefer to link everything statically into their application and that's fine too, it's just a bit more work.
 
 ## Building
 
-With CMake, Rust, and [Halide](https://github.com/halide/Halide/releases), whose directory is in `HALIDE_ROOT_DIR`:
+With CMake and [Rust](https://rustup.rs). The code is in the `rust` directory, and CMake builds it with `cargo`:
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-`-DWITH_HALIDE=OFF` builds without Halide.
+When building for another platform, add its Rust target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
 
 ## Third-party software
 
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) has the licenses of the third-party software in the XMF library. It must be distributed along with the library.
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) has the licenses of the third-party software in the XPP and XMF libraries. It must be distributed along with them.

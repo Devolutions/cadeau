@@ -96,12 +96,6 @@ jobs:
           add_to_path: true
           set_llvm_dir: true
 
-      - name: Setup Halide
-        uses: Devolutions/actions-public/setup-halide@v1
-        with:
-          version: "14.0.0"
-          prebuilt_version: "v2023.1.0"
-
       - name: Setup CBake
         uses: Devolutions/actions-public/setup-cbake@v1
         if: matrix.os == 'linux'
@@ -127,7 +121,6 @@ jobs:
           
           $CMakeArgs = @("-DCMAKE_BUILD_TYPE=Release")
           $CMakeArgs += @("-DCMAKE_INSTALL_PREFIX=$InstallPath")
-          $CMakeArgs += @("-DHALIDE_ROOT_DIR=$($Env:HALIDE_ROOT_DIR)")
           $CMakeArgs += @("-DWITH_XMF=ON")
 
           if ($DotNetOs -eq 'win') {
