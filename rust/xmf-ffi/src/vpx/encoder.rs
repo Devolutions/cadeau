@@ -119,6 +119,9 @@ pub struct XmfVpxEncoder {
     codec: Codec,
     /// Output of the last frame, unless it was dropped.
     output: Option<Arc<XmfVpxFrame>>,
+    /// Whether an encoded frame may be lost, because there was not enough memory for its copy. The next one must then be a
+    /// key frame, because it cannot be decoded without the lost one.
+    needs_key_frame: bool,
     last_error: XmfVpxEncoderError,
 }
 
@@ -384,7 +387,7 @@ impl XmfVpxEncoder {
         // SAFETY: Same contract.
         let planes = unsafe { image.i420_planes() };
         self.output = None;
-        let frame = self.codec.encode(&Input {
+        let result = self.codec.encode(&Input {
             picture: planes.map(|planes| Picture {
                 width: image.width(),
                 height: image.height(),
@@ -392,9 +395,14 @@ impl XmfVpxEncoder {
             }),
             timestamp,
             duration,
-            flags,
-        })?;
-        self.output = frame.map(Arc::new);
+            flags: flags | select(self.needs_key_frame, encode_flag::FORCE_KEY_FRAME),
+        });
+        match result {
+            Ok(Some(_)) => self.needs_key_frame = false,
+            Err(codec_error::MEM_ERROR) => self.needs_key_frame = true,
+            _ => {}
+        }
+        self.output = result?.map(Arc::new);
         Ok(())
     }
 
@@ -456,6 +464,7 @@ pub unsafe extern "C" fn XmfVpxEncoder_CreateEx(
         Box::into_raw(Box::new(XmfVpxEncoder {
             codec,
             output: None,
+            needs_key_frame: false,
             last_error: XmfVpxEncoderError::NONE,
         }))
     })
