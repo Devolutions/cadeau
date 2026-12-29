@@ -1,0 +1,17 @@
+[package]
+name = "xpp-ffi-rows"
+version = "0.0.0"
+description = "Images that the callers of the C functions of XPP own"
+publish = false # Only for `xpp-ffi`.
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }

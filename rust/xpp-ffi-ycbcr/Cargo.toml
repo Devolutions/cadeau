@@ -1,0 +1,18 @@
+[package]
+name = "xpp-ffi-ycbcr"
+version = "0.0.0"
+description = "C functions of XPP for YCbCr"
+publish = false # Only for `xmf-ffi` and `xpp-ffi`.
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }
+xpp-ffi-rows = { path = "../xpp-ffi-rows" }

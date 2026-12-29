@@ -10,6 +10,8 @@ members = [
   "xmf-xpp",
   "xmf-stream",
   "xmf-ffi",
+  "xpp-ffi-rows",
+  "xpp-ffi-ycbcr",
 ]
 resolver = "2"
 

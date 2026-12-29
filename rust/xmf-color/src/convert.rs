@@ -1,4 +1,4 @@
-use crate::error::ConvertError;
+use crate::error::{ConvertError, PlaneName};
 use crate::plane::{check_planes, Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, BYTES_PER_PIXEL};
 use crate::simd::Simd;
 
@@ -75,6 +75,44 @@ pub fn yuv420_to_bgra_rect(
     rect: Rect,
 ) -> Result<(), ConvertError> {
     backward::<Simd>(src, dst, size, rect)
+}
+
+/// Converts one row of BGRA to luma, for images that are not a single slice. The length of `y` is the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when `bgra` is too short.
+pub fn bgra_row_to_luma(bgra: &[u8], y: &mut [u8]) -> Result<(), ConvertError> {
+    let bgra = row_start(PlaneName::Bgra, bgra, y.len().saturating_mul(BYTES_PER_PIXEL))?;
+    Simd::luma_row(bgra, y);
+    Ok(())
+}
+
+/// Converts two rows of BGRA to a row of U and a row of V, for images that are not a single slice.
+///
+/// The length of `top` gives the width. `bottom` is empty for the last row of an odd height.
+///
+/// # Errors
+///
+/// Fails without writing anything when a row is too short.
+pub fn bgra_rows_to_chroma(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) -> Result<(), ConvertError> {
+    let width = top.len() / BYTES_PER_PIXEL;
+    let (row_len, chroma_width) = (width * BYTES_PER_PIXEL, width.div_ceil(2));
+    let bottom = if bottom.is_empty() {
+        bottom
+    } else {
+        row_start(PlaneName::Bgra, bottom, row_len)?
+    };
+    row_start(PlaneName::U, u, chroma_width)?;
+    row_start(PlaneName::V, v, chroma_width)?;
+    Simd::chroma_row(&top[..row_len], bottom, &mut u[..chroma_width], &mut v[..chroma_width]);
+    Ok(())
+}
+
+fn row_start(plane: PlaneName, row: &[u8], required: usize) -> Result<&[u8], ConvertError> {
+    let len = row.len();
+    row.get(..required)
+        .ok_or(ConvertError::BufferTooSmall { plane, len, required })
 }
 
 pub(crate) fn forward<K: Kernels>(

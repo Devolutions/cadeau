@@ -1,5 +1,17 @@
 # Porting notes
 
+## Color functions
+
+`Xpp_RGBToYCbCr420_8u_P3AC4R` and `Xpp_YCbCr420ToRGB_8u_P3AC4R` are in the crate `xpp-ffi-ycbcr`, which the static library `xpp`
+uses too. As in C, a step can be negative, for rows that go up in memory, or shorter than a row. Null pointers give
+`XppFailure`. The colors are computed by `xmf-color`, which has its own notes.
+
+`tests/color.rs` compares them with the C functions of another library:
+
+```powershell
+$env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-ffi --test color -- --include-ignored
+```
+
 ## Recorder
 
 How this crate replaces `XmfRecorder.c`, `XmfWebM.c`, `XmfFile.c`, `XmfString.c` and `XmfTime.c`.

@@ -561,6 +561,7 @@ dependencies = [
  "xmf-vp8",
  "xmf-vp9",
  "xmf-webm",
+ "xpp-ffi-ycbcr",
 ]
 
 [[package]]
@@ -623,6 +624,21 @@ dependencies = [
  "libloading",
  "wide",
  "xmf-color",
+]
+
+[[package]]
+name = "xpp-ffi-rows"
+version = "0.0.0"
+dependencies = [
+ "xmf-color",
+]
+
+[[package]]
+name = "xpp-ffi-ycbcr"
+version = "0.0.0"
+dependencies = [
+ "xmf-color",
+ "xpp-ffi-rows",
 ]
 
 [[package]]

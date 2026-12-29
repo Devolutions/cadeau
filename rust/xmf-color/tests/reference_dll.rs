@@ -50,7 +50,7 @@ fn forward_matches_c() {
     }
 }
 
-/// At an odd height, C writes one more row than the frame has. Everything else must be equal.
+/// Only the rows of the frame are compared.
 #[test]
 fn backward_matches_c() {
     let Some(reference) = reference() else { return };
@@ -89,13 +89,6 @@ fn backward_matches_c() {
                 actual[visible..].iter().all(|byte| *byte == FILL),
                 "wrote below {size:?}"
             );
-            if size.height % 2 == 1 {
-                assert_ne!(
-                    expected[visible..],
-                    actual[visible..],
-                    "C no longer writes below {size:?}"
-                );
-            }
         }
     }
 }

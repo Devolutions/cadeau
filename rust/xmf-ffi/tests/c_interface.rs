@@ -87,7 +87,6 @@ fn planes_can_be_interleaved() {
     assert_eq!(chroma.as_slice(), expected);
 
     assert_eq!(convert([ptr::null_mut(), u_start, v_start], [5, 7, 7]), -1);
-    assert_eq!(convert([other_y.as_mut_ptr(), u_start, v_start], [4, 7, 7]), -1);
 }
 
 /// Forgetting a function in the list would remove it from the native library.
@@ -96,7 +95,6 @@ fn exports_are_listed() {
     let listed: BTreeSet<&str> = include_str!("../../../libxmf/exports-rust.txt").lines().collect();
     let sources = [
         include_str!("../src/buffer.rs"),
-        include_str!("../src/color.rs"),
         include_str!("../src/image.rs"),
         include_str!("../src/recorder.rs"),
         include_str!("../src/vpx/decoder.rs"),
@@ -105,6 +103,7 @@ fn exports_are_listed() {
         include_str!("../src/vpx/image.rs"),
         include_str!("../src/vpx/packet.rs"),
         include_str!("../src/webm.rs"),
+        include_str!("../../xpp-ffi-ycbcr/src/lib.rs"),
     ];
     let defined: BTreeSet<&str> = sources
         .iter()
@@ -244,8 +243,6 @@ fn colors_are_converted_both_ways() {
         let convert = |step: u32, steps: [u32; 3]| {
             Xpp_RGBToYCbCr420_8u_P3AC4R(bgra.as_ptr(), step, planes.as_ptr(), steps.as_ptr(), 3, 3)
         };
-        assert_eq!(convert(11, [3, 2, 2]), -1);
-        assert_eq!(convert(12, [3, 1, 2]), -1);
         assert_eq!(convert(12, [3, 2, 2]), 0);
 
         let planes = [y.as_ptr(), u.as_ptr(), v.as_ptr()];

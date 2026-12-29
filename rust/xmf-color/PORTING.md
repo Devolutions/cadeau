@@ -1,7 +1,8 @@
 # Porting notes
 
 This crate replaces two functions from `libxpp/XppYCbCr.c`. The other `libxpp` conversions
-(YCoCg, A710, Halide and SIMD) are not exported by `xmf.dll`. They are in `xmf-xpp`.
+(YCoCg, A710, Halide and SIMD) are not exported by `xmf.dll`. They are in `xmf-xpp`. The C functions are
+in `xpp-ffi-ycbcr`, for `xmf.dll` and the static library `xpp`.
 
 ## API
 
@@ -24,16 +25,10 @@ The C names say RGB, but the bytes are in B, G, R, A order.
 
 ## Differences
 
-- `Xpp_YCbCr420ToRGB_8u_P3AC4R` computes `lastRow` but never uses it. At an odd height it reads
-  one more row of luma and writes one more row of BGRA than the frame has, which is out of
-  bounds if the buffers are not padded. The Rust version stops at the last row. At an odd width,
-  C already skips the extra column, and so does Rust.
-- Strides shorter than a row, short buffers and sizes that overflow give an error. C trusts its
-  arguments.
+- The tests compare the rows of the frame with C, and nothing else at an odd height.
+- Strides shorter than a row, short buffers and sizes that overflow give an error.
 - The rectangle functions are new. A rectangle with odd edges is grown to whole 2x2 blocks, so
   the result is always the same as converting the whole frame.
-
-`Xpp_RGBToYCbCr420_8u_P3AC4R` has no out of bounds access: it tests for the odd edges.
 
 ## How the recorder uses it
 

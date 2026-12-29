@@ -13,7 +13,6 @@
 //! rather than undefined behavior. Panics stop at this interface, and become errors.
 
 mod buffer;
-mod color;
 mod image;
 mod path;
 mod recorder;
@@ -29,11 +28,11 @@ use libloading as _; // Used by the integration tests.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use buffer::*;
-pub use color::*;
 pub use image::*;
 pub use recorder::*;
 pub use vpx::*;
 pub use webm::*;
+pub use xpp_ffi_ycbcr::*;
 
 /// Runs the body of an exported function, and returns `error` if it panics.
 fn guard<T>(error: T, body: impl FnOnce() -> T) -> T {

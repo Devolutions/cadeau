@@ -1,11 +1,10 @@
 use core::ffi::c_char;
-use core::ptr;
+use core::{ptr, slice};
 use std::path::PathBuf;
 
 use xmf_color::{Plane, Size};
 use xmf_stream::BipBuffer;
 
-use crate::color::plane;
 use crate::recording::{Recording, RecordingConfig};
 use crate::time_source::TimeSource;
 use crate::writer::Destination;
@@ -391,4 +390,27 @@ pub unsafe extern "C" fn XmfRecorder_SetBipBuffer(ctx: *mut XmfRecorder, buffer:
 #[no_mangle]
 pub extern "C" fn XmfRecorder_CalculateBitRate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
     bitrate(width, height, frame_rate, quality)
+}
+
+/// # Safety
+///
+/// `data` must be null or readable for `rows` rows of `row` bytes that are `stride` bytes apart, and between the rows.
+unsafe fn plane<'a>(data: *const u8, stride: u32, row: usize, rows: usize) -> Option<Plane<'a>> {
+    let stride = usize::try_from(stride).ok()?;
+    let len = plane_len(stride, row, rows)?;
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: It is not null, and the caller guarantees the rest.
+    let data = unsafe { slice::from_raw_parts(data, len) };
+    Some(Plane { data, stride })
+}
+
+/// Returns the size of a plane, up to the end of its last row.
+fn plane_len(stride: usize, row: usize, rows: usize) -> Option<usize> {
+    let Some(last) = rows.checked_sub(1) else {
+        return Some(0);
+    };
+    let len = stride.checked_mul(last)?.checked_add(row)?;
+    (row <= stride && isize::try_from(len).is_ok()).then_some(len)
 }

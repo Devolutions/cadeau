@@ -23,6 +23,7 @@ xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }
 xmf-webm = { path = "../xmf-webm" }
+xpp-ffi-ycbcr = { path = "../xpp-ffi-ycbcr" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_SystemInformation"] }
