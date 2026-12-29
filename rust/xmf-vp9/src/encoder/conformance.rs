@@ -202,6 +202,17 @@ fn high_contrast_matches_libvpx() {
     }
 }
 
+/// Among vectors that are as good, the search takes the same one as the vector functions of libvpx.
+#[test]
+fn equal_vectors_match_libvpx() {
+    let case = Case {
+        frames: 4,
+        content: scene::moving_squares,
+        ..case(64, 292, 200, 0x3229_75e1_10b1_cede)
+    };
+    check(&case, Speed::Six);
+}
+
 /// The packets are not those of `xmf.dll`, but decoders show what the encoder expects.
 #[test]
 fn several_threads_give_correct_streams() {

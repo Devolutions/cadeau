@@ -16,8 +16,11 @@ const MAX_COMPONENT: i32 = (1 << 14) - 1;
 /// A search with steps can try distances from 1024 samples down to one.
 const STEPS: u32 = 11;
 
-/// The candidates of each step, in units of its distance.
+/// The candidates of each step, in units of its distance. They are compared in groups of [`GROUP`].
 const SQUARE: [[i32; 2]; 8] = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]];
+
+/// How many candidates of a step libvpx compares at once.
+const GROUP: usize = 4;
 
 /// The four closest positions.
 const NEXT: [[i32; 2]; 4] = [[-1, 0], [0, -1], [0, 1], [1, 0]];
@@ -189,20 +192,25 @@ impl Search<'_> {
         best
     }
 
-    /// Finds the best of some candidates around a position, if one is better than `best_sad`.
-    fn best_around(&self, position: [i32; 2], offsets: &[[i32; 2]], step: i32, best_sad: &mut u32) -> Option<[i32; 2]> {
-        by_width!(self.width, best_around_of(self, position, offsets, step, best_sad))
+    /// Finds the best of the candidates of a step, if one is better than `best_sad`.
+    fn best_of_square(&self, position: [i32; 2], step: i32, best_sad: &mut u32) -> Option<[i32; 2]> {
+        by_width!(self.width, best_of_square(self, position, step, best_sad))
     }
 
-    /// Tries candidates that get closer with each step (`vp9_diamond_search_sad`). Gives the best position, and how many
-    /// steps did not leave the start.
+    /// Finds the best of the four closest positions, if one is better than `best_sad`.
+    fn best_of_next(&self, position: [i32; 2], best_sad: &mut u32) -> Option<[i32; 2]> {
+        by_width!(self.width, best_of_next(self, position, best_sad))
+    }
+
+    /// Tries candidates that get closer with each step (`vp9_diamond_search_sad_avx`). Gives the best position, and how
+    /// many steps did not leave the start.
     fn search_steps(&self, start: [i32; 2], first_step: u32) -> ([i32; 2], u32) {
         let mut best = start;
         let mut best_sad = self.sad(best) + self.search_cost(best);
         let mut idle = 0;
         for step in (first_step..STEPS).map(|step| 1 << (STEPS - 1 - step)) {
-            if let Some(offset) = self.best_around(best, &SQUARE, step, &mut best_sad) {
-                best = [best[0] + offset[0] * step, best[1] + offset[1] * step];
+            if let Some(position) = self.best_of_square(best, step, &mut best_sad) {
+                best = position;
             } else if best == start {
                 idle += 1;
             }
@@ -242,10 +250,10 @@ impl Search<'_> {
             let mut position = best;
             let mut sad = self.sad(position) + self.search_cost(position);
             for _ in 0..8 {
-                let Some(offset) = self.best_around(position, &NEXT, 1, &mut sad) else {
+                let Some(next) = self.best_of_next(position, &mut sad) else {
                     break;
                 };
-                position = [position[0] + offset[0], position[1] + offset[1]];
+                position = next;
             }
             if error(position) < best_error {
                 best = position;
@@ -338,29 +346,70 @@ impl Search<'_> {
     }
 }
 
-fn best_around_of<const W: usize>(
+/// Positions at some distance from another one, and whether they are all inside the limits.
+fn candidates_around<const N: usize>(
+    search: &Search<'_>,
+    [row, column]: [i32; 2],
+    offsets: [[i32; 2]; N],
+    step: i32,
+) -> ([[i32; 2]; N], bool) {
+    let are_allowed = [-step, step]
+        .iter()
+        .all(|distance| search.limits.contains([row + distance, column + distance]));
+    (offsets.map(|[y, x]| [row + y * step, column + x * step]), are_allowed)
+}
+
+/// Difference at a position, with the cost of its vector. This is `u32::MAX` if it is not below `limit`.
+#[inline(always)]
+fn total_below<const W: usize>(search: &Search<'_>, position: [i32; 2], limit: u32) -> u32 {
+    let sad = sad::<W>(search.source, search.at(position), search.height);
+    if sad >= limit {
+        return u32::MAX;
+    }
+    match sad + search.search_cost(position) {
+        total if total < limit => total,
+        _ => u32::MAX,
+    }
+}
+
+/// When candidates are as good, this takes the same one as the version of libvpx for processors with AVX.
+fn best_of_square<const W: usize>(
     search: &Search<'_>,
     position: [i32; 2],
-    offsets: &[[i32; 2]],
     step: i32,
     best_sad: &mut u32,
 ) -> Option<[i32; 2]> {
     let mut found = None;
-    let [first, last] = [-step, step].map(|step| [position[0] + step, position[1] + step]);
-    let all_allowed = search.limits.contains(first) && search.limits.contains(last);
-    for offset in offsets {
-        let candidate = [position[0] + offset[0] * step, position[1] + offset[1] * step];
-        if !all_allowed && !search.limits.contains(candidate) {
+    let (candidates, are_allowed) = candidates_around(search, position, SQUARE, step);
+    for group in candidates.chunks_exact(GROUP) {
+        let mut totals = [u32::MAX; GROUP];
+        for (total, &candidate) in totals.iter_mut().zip(group) {
+            if are_allowed || search.limits.contains(candidate) {
+                *total = total_below::<W>(search, candidate, *best_sad);
+            }
+        }
+        let smallest = totals.into_iter().fold(u32::MAX, u32::min);
+        if smallest == u32::MAX {
             continue;
         }
-        let sad = sad::<W>(search.source, search.at(candidate), search.height);
-        if sad >= *best_sad {
-            continue;
-        }
-        let sad = sad + search.search_cost(candidate);
-        if sad < *best_sad {
-            *best_sad = sad;
-            found = Some(*offset);
+        // The totals that need more than 16 bits are compared in another way, which prefers the third to the second.
+        let order = if smallest < 0xFFFF { [0, 1, 2, 3] } else { [0, 2, 1, 3] };
+        found = order.into_iter().find(|&i| totals[i] == smallest).map(|i| group[i]);
+        *best_sad = smallest;
+    }
+    found
+}
+
+fn best_of_next<const W: usize>(search: &Search<'_>, position: [i32; 2], best_sad: &mut u32) -> Option<[i32; 2]> {
+    let mut found = None;
+    let (candidates, are_allowed) = candidates_around(search, position, NEXT, 1);
+    for candidate in candidates {
+        if are_allowed || search.limits.contains(candidate) {
+            let total = total_below::<W>(search, candidate, *best_sad);
+            if total != u32::MAX {
+                *best_sad = total;
+                found = Some(candidate);
+            }
         }
     }
     found

@@ -102,7 +102,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if a setting is out of its range, or if there is not enough memory.
+    /// Returns an error if a setting is out of its range, or if there is not enough memory for the frames.
+    /// As anywhere else in Rust, the program stops if a small allocation fails.
     pub fn new(config: EncoderConfig) -> Result<Self, ConfigError> {
         let frames = FrameEncoder::new(config.to_stream_config()?).map_err(|_| ConfigError::OutOfMemory)?;
         Ok(Self {

@@ -3,6 +3,9 @@
 //!
 //! libvpx tries both choices if the output of a network is exactly zero. This is so unlikely that it is not worth the
 //! code: here, such a block stays whole.
+//!
+//! The last bit of a logarithm depends on the platform. Only a block with an output that is almost zero could be divided in
+//! another way, and the stream would still be correct.
 
 use super::block::{BILINEAR, PARTITION_NONE, PARTITION_SPLIT};
 use super::dsp::{differences, View};

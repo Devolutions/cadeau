@@ -53,6 +53,10 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 
 `src/encoder` gives the same bytes as libvpx, for everything that `XmfVpxEncoder` can ask for: one pass in real time, constant bitrate, no lookahead, error resilient, profile 0 with 8 bits, screen content.
 
+The reference is libvpx on a processor with AVX2. Its functions for AVX break one kind of tie differently from those in C, when they compare motion vectors: see `best_of_square` in `src/encoder/motion.rs`. The other vector functions that the encoder needs give the same results as those in C, for the values that they can receive.
+
+The packets do not depend on the processor here, but they could depend on the platform, in rare cases: the last bit of the logarithms and powers of floating-point numbers is not specified. The streams are correct anyway.
+
 The output of libvpx does not depend on how long the encoding takes: its VP9 encoder only measures time for statistics, and the presets have a fixed speed. This is different for VP8.
 
 ## API
@@ -98,6 +102,7 @@ Two passes, lookahead, alternate reference frames, compound prediction, variable
 - The first frame sets the origin of the timestamps, even if it is then refused, unless its duration is zero.
 - The timestamps are converted to units of 100 ns and back, which can change them if the unit of the caller is shorter.
 - A forced golden or alternate frame also updates the other references that no flag protects.
+- With millions of large coefficients in a frame, the estimated costs of the probabilities wrap at 32 bits. The probabilities are then not the best ones, but the stream is correct.
 - When a frame is dropped, the references that its flags forbid are also forbidden for the next frame.
 - The faster presets keep some state from one block or frame to the next: the threads start each frame with what the last one knew about its last block, and an estimate of a filter starts with what the estimate of the previous filter found out.
 - For blocks that are partly outside the frame, the estimate of the intra modes also looks at the samples outside, where libvpx has the prediction of the first inter mode that it tried.

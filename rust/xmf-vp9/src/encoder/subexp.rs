@@ -86,6 +86,13 @@ fn is_worth_a_search(old_cost: i32) -> bool {
     old_cost > update_cost() + (MIN_DELTA_BITS << PROB_COST_SHIFT) as i32
 }
 
+/// What a new value saves. Like in libvpx, the costs wrap when a frame has millions of tokens.
+fn savings(old_cost: i32, new_cost: i32, new: u8, old: u8) -> i32 {
+    old_cost
+        .wrapping_sub(new_cost)
+        .wrapping_sub(delta_cost(new, old) + update_cost())
+}
+
 /// Looks for the value between `target` and `old` that saves the most, and returns it with what it saves.
 pub fn search(counts: [u32; 2], old: u8, target: u8) -> (u8, i32) {
     let old_cost = cost_branch(counts, old) as i32;
@@ -93,9 +100,7 @@ pub fn search(counts: [u32; 2], old: u8, target: u8) -> (u8, i32) {
     if is_worth_a_search(old_cost) {
         let mut new = target;
         while new != old {
-            let savings = old_cost
-                .wrapping_sub(cost_branch(counts, new) as i32)
-                .wrapping_sub(delta_cost(new, old) + update_cost());
+            let savings = savings(old_cost, cost_branch(counts, new) as i32, new, old);
             if savings > best.1 {
                 best = (new, savings);
             }
@@ -126,9 +131,7 @@ pub fn search_model(counts: &[[u32; 2]; 11], old: u8, target: u8, step: i32) -> 
             // A step can jump over the valid range.
             if (1..=255).contains(&new) {
                 let prob = new as u8;
-                let savings = old_cost
-                    .wrapping_sub(cost(prob))
-                    .wrapping_sub(delta_cost(prob, old) + update_cost());
+                let savings = savings(old_cost, cost(prob), prob, old);
                 if savings > best.1 {
                     best = (prob, savings);
                 }
@@ -160,6 +163,23 @@ mod tests {
             for new in (1..=255u8).filter(|&new| new != old) {
                 let code = delta_code(new, old) as usize;
                 assert!(!std::mem::replace(&mut seen[code], true), "{old} -> {new}");
+            }
+        }
+    }
+
+    /// Large frames of noise with a low quantizer have so many tokens that the costs do not fit.
+    #[test]
+    fn costs_of_many_tokens_wrap() {
+        for count in [100_000, 1_000_000, 10_000_000] {
+            for [zeros, ones] in [[count, 0], [0, count], [count, count]] {
+                let counts = [zeros, ones];
+                for old in 1..=255 {
+                    let target = binary_prob(counts);
+                    let (new, savings) = search(counts, old, target);
+                    assert_eq!(savings > 0, new != old, "{counts:?} with {old}");
+                    let (new, savings) = search_model(&[counts; 11], old, target, 1);
+                    assert_eq!(savings > 0, new != old, "{counts:?} with {old}");
+                }
             }
         }
     }

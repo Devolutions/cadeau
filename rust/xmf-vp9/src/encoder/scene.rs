@@ -2,9 +2,11 @@
 
 /// Repeatable noise.
 fn noise(x: usize, y: usize, seed: usize) -> usize {
+    // 64 bits on all platforms.
+    let [x, y, seed] = [x, y, seed].map(|value| value as u64);
     let value = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca6b) ^ seed.wrapping_mul(0xc2b2_ae35);
     let value = (value ^ (value >> 15)) & 0xffff_ffff;
-    (value.wrapping_mul(0x2c1b_3c6d) >> 12) & 0xff
+    ((value.wrapping_mul(0x2c1b_3c6d) >> 12) & 0xff) as usize
 }
 
 fn luma(x: usize, y: usize, width: usize, height: usize, time: usize) -> usize {
@@ -54,6 +56,24 @@ pub fn squares(width: usize, height: usize, time: usize) -> Vec<u8> {
             let size = [1, 2, 3, 4, 5, 7, 8, 16][(x / 64 + y / 64 * 3) % 8];
             let is_white = ((x + time) / size + y / size) % 2 == 1;
             u8::from(is_white) * 255
+        }));
+    }
+    samples.resize(width * height + 2 * chroma_size, 128);
+    samples
+}
+
+/// Small squares without colors that move diagonally: many parts of a frame are exactly as different from a block.
+pub fn moving_squares(width: usize, height: usize, time: usize) -> Vec<u8> {
+    let chroma_size = width.div_ceil(2) * height.div_ceil(2);
+    let mut samples = Vec::with_capacity(width * height + 2 * chroma_size);
+    for y in 0..height {
+        samples.extend((0..width).map(|x| {
+            let is_light = ((x + 13 * time) / 4 + (y + 7 * time) / 4) % 2 == 1;
+            if is_light {
+                235
+            } else {
+                20
+            }
         }));
     }
     samples.resize(width * height + 2 * chroma_size, 128);

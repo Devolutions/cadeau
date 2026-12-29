@@ -6,7 +6,7 @@ use core::fmt;
 pub enum ConfigError {
     /// The named setting is out of its range.
     OutOfRange(&'static str),
-    /// There is not enough memory for frames of this size.
+    /// There is not enough memory for the buffers that depend on the size of the frames.
     OutOfMemory,
 }
 

@@ -54,7 +54,7 @@ fn decoded_frames_look_like_the_source() {
     }
 }
 
-/// The encoder must give the same packets whatever the number of columns that decoders can use.
+/// The frames must not depend on the number of threads of the decoder.
 #[test]
 fn frames_with_several_tile_columns_can_be_decoded() {
     let (width, height) = (1100, 40);

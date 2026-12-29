@@ -495,6 +495,25 @@ fn high_contrast_is_coded_like_the_reference() {
     ]);
 }
 
+/// Many vectors are as good for such pictures.
+#[test]
+#[ignore = "needs XMF_REFERENCE_LIBRARY"]
+fn equal_vectors_are_chosen_like_the_reference() {
+    let case = |width, quantizers| Settings {
+        width,
+        height: 292,
+        quantizers,
+        content: scene::moving_squares,
+        ..USUAL
+    };
+    check_all(&[
+        case(64, (0, 63)),
+        case(207, (50, 63)),
+        case(350, (0, 20)),
+        case(350, (0, 63)),
+    ]);
+}
+
 /// With several threads, only lossy streams differ from those of the reference: the loop filter has another order.
 #[test]
 #[ignore = "needs XMF_REFERENCE_LIBRARY"]
