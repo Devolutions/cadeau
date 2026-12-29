@@ -292,3 +292,42 @@ fn encoder_applies_quantizer_range() {
         "min quantizer 50: {floored} bytes, unbounded: {unbounded} bytes"
     );
 }
+
+#[cfg(not(feature = "dlopen"))]
+#[test]
+fn encoded_frames_have_the_duration_of_the_caller() {
+    use super::{VpxCodec, VpxDecoder, VpxEncoder};
+
+    let mut decoder = VpxDecoder::builder().threads(1).build().expect("create decoder");
+    decoder
+        .decode(RED_321X241_VP8_KEY_FRAME)
+        .expect("decode synthetic red frame");
+    let image = decoder.next_frame().expect("decoded image");
+
+    for codec in [VpxCodec::VP8, VpxCodec::VP9] {
+        let mut encoder = VpxEncoder::builder()
+            .codec(codec)
+            .width(image.width())
+            .height(image.height())
+            .bitrate(1000)
+            .timebase_num(1)
+            .timebase_den(1000)
+            .threads(1)
+            .build()
+            .expect("create encoder");
+        encoder.encode_frame(&image, 0, 1500, 0).expect("encode");
+        let frame = {
+            let packet = encoder.packet_iterator().next().expect("packet");
+            packet.frame().expect("frame")
+        };
+        assert_eq!((frame.pts(), frame.duration()), (0, 1500));
+        let buffer = frame.buffer().expect("buffer");
+        assert_eq!(buffer.len(), frame.size());
+        assert_eq!(frame.buffer(), Some(buffer.clone()));
+        assert_eq!(encoder.next_frame().expect("encoded frame"), Some(buffer));
+
+        // Its lowest 32 bits are a valid duration.
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        assert!(encoder.encode_frame(&image, 1500, (1 << 32) + 7, 0).is_err());
+    }
+}

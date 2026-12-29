@@ -1,3 +1,5 @@
+use std::ffi::c_ulong;
+
 use xmf_sys::{
     XmfVpxEncoder, XmfVpxEncoderConfig, XmfVpxEncoderErrorCode, XmfVpxEncoderQuantizerRange, XmfVpxEncoder_Create,
     XmfVpxEncoder_CreateEx, XmfVpxEncoder_Destroy, XmfVpxEncoder_EncodeFrame, XmfVpxEncoder_Flush,
@@ -38,6 +40,9 @@ impl VpxEncoder {
         VpxEncoderBuilder::new()
     }
 
+    /// Encodes an image, which is shown at `pts` during `duration`, in units of the timebase.
+    ///
+    /// On Windows, durations above [`u32::MAX`] are refused.
     pub fn encode_frame(
         &mut self,
         image: &VpxImage<'_>,
@@ -45,6 +50,9 @@ impl VpxEncoder {
         duration: usize,
         flags: u32,
     ) -> Result<(), VpxError> {
+        // `unsigned long` has 32 bits on Windows.
+        let duration = c_ulong::try_from(duration).map_err(|_| VpxError::Other("frame duration is too long"))?;
+
         // SAFETY: Per invariant, the pointer is valid.
         let ret = unsafe { XmfVpxEncoder_EncodeFrame(self.ptr, image.ptr, pts, duration, flags) };
 

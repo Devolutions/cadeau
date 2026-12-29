@@ -23,8 +23,8 @@ keywords = ["multimedia", "codec", "decoder", "image", "bindings"]
 rust-version = "1.74.0"
 
 [workspace.dependencies]
-cadeau = { version = "0.5.4", path = "./cadeau" }
-xmf-sys = { version = "0.4.3", path = "./xmf-sys" }
+cadeau = { version = "0.6.0", path = "./cadeau" }
+xmf-sys = { version = "0.5.0", path = "./xmf-sys" }
 
 [profile.release]
 codegen-units = 1 # The video encoders are noticeably faster.

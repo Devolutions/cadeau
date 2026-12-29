@@ -3,15 +3,15 @@ use core::mem::MaybeUninit;
 use std::ffi::c_int;
 
 use xmf_sys::{
-    XmfVpxCodecType, XmfVpxDecoderError, XmfVpxEncoder, XmfVpxEncoderError, XmfVpxFrame, XmfVpxFrame_Destroy,
-    XmfVpxFrame_GetBuffer, XmfVpxFrame_GetDuration, XmfVpxFrame_GetFlags, XmfVpxFrame_GetHeight,
-    XmfVpxFrame_GetPartitionId, XmfVpxFrame_GetPts, XmfVpxFrame_GetSize, XmfVpxFrame_GetSpatialLayerEncoded,
-    XmfVpxFrame_GetWidth, XmfVpxImage, XmfVpxImage_Destroy, XmfVpxImage_GetColorRange, XmfVpxImage_GetColorSpace,
-    XmfVpxImage_GetFormat, XmfVpxImage_GetHeight, XmfVpxImage_GetPlane, XmfVpxImage_GetStride, XmfVpxImage_GetWidth,
-    XmfVpxPacket, XmfVpxPacketKind, XmfVpxPacket_Destroy, XmfVpxPacket_GetFrame, XmfVpxPacket_GetKind,
-    XmfVpxPacket_IsEmpty, VPX_CR_FULL_RANGE, VPX_CR_STUDIO_RANGE, VPX_CS_BT_2020, VPX_CS_BT_601, VPX_CS_BT_709,
-    VPX_CS_RESERVED, VPX_CS_SMPTE_170, VPX_CS_SMPTE_240, VPX_CS_SRGB, VPX_CS_UNKNOWN, VPX_IMG_FMT_I420, VPX_PLANE_U,
-    VPX_PLANE_V, VPX_PLANE_Y,
+    XmfVpxCodecType, XmfVpxDecoderError, XmfVpxEncoder, XmfVpxEncoderError, XmfVpxEncoder_FreeEncodedFrame,
+    XmfVpxFrame, XmfVpxFrame_Destroy, XmfVpxFrame_GetBuffer, XmfVpxFrame_GetDuration, XmfVpxFrame_GetFlags,
+    XmfVpxFrame_GetHeight, XmfVpxFrame_GetPartitionId, XmfVpxFrame_GetPts, XmfVpxFrame_GetSize,
+    XmfVpxFrame_GetSpatialLayerEncoded, XmfVpxFrame_GetWidth, XmfVpxImage, XmfVpxImage_Destroy,
+    XmfVpxImage_GetColorRange, XmfVpxImage_GetColorSpace, XmfVpxImage_GetFormat, XmfVpxImage_GetHeight,
+    XmfVpxImage_GetPlane, XmfVpxImage_GetStride, XmfVpxImage_GetWidth, XmfVpxPacket, XmfVpxPacketKind,
+    XmfVpxPacket_Destroy, XmfVpxPacket_GetFrame, XmfVpxPacket_GetKind, XmfVpxPacket_IsEmpty, VPX_CR_FULL_RANGE,
+    VPX_CR_STUDIO_RANGE, VPX_CS_BT_2020, VPX_CS_BT_601, VPX_CS_BT_709, VPX_CS_RESERVED, VPX_CS_SMPTE_170,
+    VPX_CS_SMPTE_240, VPX_CS_SRGB, VPX_CS_UNKNOWN, VPX_IMG_FMT_I420, VPX_PLANE_U, VPX_PLANE_V, VPX_PLANE_Y,
 };
 
 mod decoder;
@@ -387,7 +387,9 @@ impl VpxFrame {
 
     pub fn duration(&self) -> u64 {
         // SAFETY: FFI call with no outstanding precondition.
-        unsafe { XmfVpxFrame_GetDuration(self.ptr) }
+        let duration = unsafe { XmfVpxFrame_GetDuration(self.ptr) };
+        #[allow(clippy::useless_conversion)] // `unsigned long` has 32 bits on Windows.
+        u64::from(duration)
     }
 
     pub fn flags(&self) -> u32 {
@@ -428,6 +430,11 @@ impl VpxFrame {
             // SAFETY: Copying the buffer to the vec is safe, since the buffer is valid and the size is correct.
             unsafe {
                 std::ptr::copy_nonoverlapping(buffer, vec.as_mut_ptr(), size);
+            }
+
+            // SAFETY: XmfVpxFrame_GetBuffer allocated this copy for us, and it is not used after this call.
+            unsafe {
+                XmfVpxEncoder_FreeEncodedFrame(buffer.cast_mut());
             }
 
             Some(vec)

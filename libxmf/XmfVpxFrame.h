@@ -21,6 +21,15 @@ extern "C"
     XMF_EXPORT unsigned int XmfVpxFrame_GetWidth(const XmfVpxFrame *frame, int layer);
     XMF_EXPORT unsigned int XmfVpxFrame_GetHeight(const XmfVpxFrame *frame, int layer);
     XMF_EXPORT uint8_t XmfVpxFrame_GetSpatialLayerEncoded(const XmfVpxFrame *frame, int layer);
+
+    /**
+     * Copies the compressed data.
+     *
+     * @param frame  Pointer to the frame instance.
+     * @param buffer Receives the copy. It must be freed with XmfVpxEncoder_FreeEncodedFrame.
+     * @param size   Receives the size of the copy, in bytes.
+     * @return 0 on success, non-zero on failure.
+     */
     XMF_EXPORT int XmfVpxFrame_GetBuffer(const XmfVpxFrame *frame, const uint8_t **buffer, size_t *size);
 
 #ifdef __cplusplus

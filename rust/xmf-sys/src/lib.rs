@@ -6,7 +6,7 @@
 mod macros;
 mod vpx;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_ulong, c_void};
 
 pub type XmfBipBuffer = c_void;
 
@@ -70,7 +70,7 @@ pub mod raw {
             // VPX Encoder
             fn XmfVpxEncoder_Create(config: XmfVpxEncoderConfig) -> *mut XmfVpxEncoder,
             fn XmfVpxEncoder_CreateEx(config: XmfVpxEncoderConfig, quantizer_range: *const XmfVpxEncoderQuantizerRange) -> *mut XmfVpxEncoder,
-            fn XmfVpxEncoder_EncodeFrame(ctx: *mut XmfVpxEncoder, image: *const XmfVpxImage, pts: i64, duration: usize, flags: u32) -> c_int,
+            fn XmfVpxEncoder_EncodeFrame(ctx: *mut XmfVpxEncoder, image: *const XmfVpxImage, pts: i64, duration: c_ulong, flags: u32) -> c_int,
             fn XmfVpxEncoder_GetEncodedFrame(ctx: *mut XmfVpxEncoder, output: *mut *mut u8, output_size: *mut usize) -> c_int,
             fn XmfVpxEncoder_Flush(ctx: *mut XmfVpxEncoder) -> c_int,
             fn XmfVpxEncoder_Destroy(ctx: *mut XmfVpxEncoder) -> c_int,
@@ -106,7 +106,7 @@ pub mod raw {
             fn XmfVpxFrame_Destroy(frame: *mut XmfVpxFrame) -> (),
             fn XmfVpxFrame_GetSize(frame: *const XmfVpxFrame) -> usize,
             fn XmfVpxFrame_GetPts(frame: *const XmfVpxFrame) -> i64,
-            fn XmfVpxFrame_GetDuration(frame: *const XmfVpxFrame) -> u64,
+            fn XmfVpxFrame_GetDuration(frame: *const XmfVpxFrame) -> c_ulong,
             fn XmfVpxFrame_GetFlags(frame: *const XmfVpxFrame) -> u32,
             fn XmfVpxFrame_GetPartitionId(frame: *const XmfVpxFrame) -> c_int,
             fn XmfVpxFrame_GetWidth(frame: *const XmfVpxFrame, layer: c_int) -> u32,
