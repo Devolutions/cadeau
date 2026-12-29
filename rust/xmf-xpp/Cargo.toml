@@ -2,9 +2,9 @@
 name = "xmf-xpp"
 version = "0.0.0"
 description = "Pure Rust image primitives for XMF"
-publish = false # Not released until it replaces the native implementation.
+publish = false # The C library made from it is `xpp-ffi`.
 edition.workspace = true
-license.workspace = true
+license = "(MIT OR Apache-2.0) AND Zlib" # The conversions of YCoCg 4:2:0 are partly derived from libjpeg-turbo.
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true

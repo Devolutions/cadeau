@@ -43,16 +43,14 @@ have no C function. They are not ported.
 | BGRA to YCoCg 4:2:0, odd sizes | Halide writes all of Y, SSE2 and generic skip the last column or row | Writes all of Y |
 | YCoCg 4:2:0 to BGRA, odd sizes | Halide stops the process, SSE2 and generic skip the last column or row | Skips it: these pixels are not written |
 | 16-bit YCoCg to BGRA, values out of range | Halide wraps around (white can become black), generic clamps | Clamps |
-| Planes whose rows go up | Halide stops the process for 16-bit planes, SSE2 and generic access wrong addresses for 4:2:0 | Supported |
+| Planes whose rows go up | Some versions do not support them | Supported |
 
 ## Other differences
 
 - `Xpp_UnmultiplyAlpha` divides by zero, which stops the process, for each transparent pixel. Rust gives 0.
 - `Xpp_DivC_16s_I` does the same for a divisor of 0. Rust takes a `NonZeroI16`.
-- `Xpp_Compare32_generic` writes out of bounds above 16384 rows.
 - Rectangles use `usize`. `XppRect` is in 16 bits, and C cuts off larger values.
-- Short buffers, sizes that overflow and strides shorter than a row give an error, and nothing is written. C trusts its
-  arguments.
+- Short buffers, sizes that overflow and strides shorter than a row give an error, and nothing is written.
 
 ## Preserved quirks
 
@@ -62,31 +60,12 @@ have no C function. They are not ported.
 - The C names say RGB, but the bytes are in B, G, R, A order. The conversions ignore the alpha of their input, and write
   255. Copy, move and the functions about alpha keep it, and `compare32` compares it.
 
-## Exposing the C functions
+## C functions
 
-- A step can be negative, also in the `uint32_t` parameters, where it must be converted to `int32_t` first. The slice then
-  starts at the last row: `data - (height - 1) * |step|`, with a `start` of `(height - 1) * |step|`.
-- The YCbCr functions cannot take rows that go up, because the stride of `xmf_color::Plane` is a `usize`.
-  `Xpp_YCbCr420ToRGB_8u_P3AC4R` accepts negative steps for all planes, so its replacement needs a change in `xmf-color`, or
-  copies of these images in the usual order. `Xpp_RGBToYCbCr420_8u_P3AC4R` adds its steps as unsigned values, so it cannot
-  use them on 64-bit processors.
-- 16-bit planes have a stride in elements. Return `XppFailure` for an odd step or a pointer that is not aligned.
-- `Xpp_Copy` and `Xpp_Move` take coordinates. Add them to the pointer or to the start of the rectangle. For the same results
-  as C, replace a negative step of `Xpp_Move` by `4 * width`.
-- `Xpp_Copy` with areas that overlap, which includes different rows of the same image, must not create a `&mut` slice over
-  the source. Call `move_rect` when the steps are equal, or copy to a temporary buffer.
-- `Xpp_MultiplyAlpha` and `Xpp_UnmultiplyAlpha` with `pSrc == pDst` must call the `_in_place` functions.
-- Three planes that alternate in the same rows of one buffer, for example Co and Cg side by side, cannot be given as three
-  `&mut` slices. C accepts them.
-- `Xpp_Compare32` and `Xpp_Compare8` return 1 with a rectangle, or 0 with an empty one. XPP has no error value for them
-  other than -1, `XppFailure`.
-- `XppPrimitives_Init` returns `false` for a null pointer. Otherwise it calls `Xpp_SimdInit`, clears the 8 pointers and returns `true` if a bit
-  of `XPP_PRIMITIVES_ALL` is set. The same functions can be used for all flags. C leaves the pointers that a version does
-  not have at null: both 16-bit YCoCg functions for SIMD, and `Compare32`, `Compare8` and `Move` for Halide.
-- The four `Xpp_Simd` functions need one atomic `u32`, which starts at `0xFFFFFFFF`. `Init` detects the value if it is
-  still that one: 1 on x86, 2 on ARM, 0 if `SIMD_FORCENONE` is `1`. `Get` returns it, `Set` replaces it and `Auto`
-  detects it again. The functions that go through the table call `XppPrimitives_Init` the first time, so `Get` returns
-  `0xFFFFFFFF` before any call, and 1 after one `Xpp_Copy`.
+`xpp-ffi` exports the C functions of `include/xpp`, and builds the static library. Its `PORTING.md` tells what it does with
+negative steps, areas that overlap, invalid arguments and the tables of functions.
+
+The functions in `rows` are for it: each row is a slice, so the images can have any layout.
 
 ## Speed
 
@@ -129,8 +108,10 @@ for copy, YCoCg and YCoCg 4:2:0. Rust uses one.
 | `mul_c`, 4.6 million values | 0.24 | 0.50 | 1.16 | 1.45 | 0.21, 0.34 |
 | `div_c`, 4.6 million values | 5.52 | 5.75 | 5.51 | 5.77 | 1.00, 1.00 |
 
-YCoCg to BGRA is the only function above 1.5 times the time of C, and only in some runs: 1.4 to 1.9 for the medians on this
-quiet computer, and up to 2.5 on a busy one. The difference is the threads of Halide. With `HL_NUM_THREADS=1`, in 1 to 3 runs:
+YCoCg to BGRA is the only function above 1.5 times the time of C at this size, and only in some runs. The ratio of the best
+times was between 1.3 and 1.7 when the images were in the caches, and between 1.3 and 2.1 when they were not. The medians
+were 1.4 to 1.9 here, and up to 2.5 on a busy computer. The notes of `xpp-ffi` have the other sizes: at 3840x2160, all the
+functions with threads in Halide are above 1.5. These threads are the difference. With `HL_NUM_THREADS=1`, in 1 to 3 runs:
 
 | Function | Rust best | Rust median | C best | C median | Rust / C: best, median |
 |---|---|---|---|---|---|
@@ -159,7 +140,14 @@ with a single loop, the compiler goes through memory for each block, and the con
   without it.
 - `cargo run --release -p xmf-xpp --example compare_speed`: the measurements above.
 
-`xpp.lib` is a static library. To make a DLL that exports all versions, list the names of the functions in a `.def` file,
+The C code is no longer in the repository. For the DLL with its functions, build commit `c1a2a62`, whose README tells how, with
+Halide:
+
+```powershell
+git worktree add ../cadeau-c c1a2a62
+```
+
+Its `xpp.lib` is a static library. To make a DLL that exports all versions, list the names of the functions in a `.def` file,
 one per line after `EXPORTS`, and link in a Visual Studio x64 prompt:
 
 ```text

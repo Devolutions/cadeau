@@ -627,6 +627,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xpp-ffi"
+version = "0.0.0"
+dependencies = [
+ "libloading",
+ "xmf-xpp",
+ "xpp-ffi-rows",
+ "xpp-ffi-ycbcr",
+]
+
+[[package]]
 name = "xpp-ffi-rows"
 version = "0.0.0"
 dependencies = [

@@ -10,6 +10,7 @@ members = [
   "xmf-xpp",
   "xmf-stream",
   "xmf-ffi",
+  "xpp-ffi",
   "xpp-ffi-rows",
   "xpp-ffi-ycbcr",
 ]

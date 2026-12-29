@@ -1,9 +1,30 @@
+// This replaces C code that was a port of the SSE2 color conversions of libjpeg-turbo, and is partly derived from it. It has
+// been altered. The notice of the original:
+//
+// Copyright (C) 1999-2006, MIYASAKA Masaru.
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+//
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+//
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+
 use bytemuck::cast;
 use wide::{i16x8, i32x4, i32x8, u8x16};
 
 use crate::error::{PlaneError, PlaneName};
 use crate::pixels::{load_bgr, pad, store_bgr, write, LANES, OPAQUE};
-use crate::plane::{pixel_row_len, Plane, PlaneMut, BYTES_PER_PIXEL};
+use crate::plane::{pixel_row_len, row_start, Plane, PlaneMut, BYTES_PER_PIXEL};
 use crate::ycocg::from_bgr;
 use crate::Size;
 
@@ -35,7 +56,7 @@ pub fn bgra_to_ycocg420(src: Plane<'_, u8>, dst: &mut [PlaneMut<'_, u8>; 3], siz
         return Ok(());
     }
     for y in 0..height {
-        luma_row(src.row(y, row_len), luma.row_mut(y, width));
+        convert_luma(src.row(y, row_len), luma.row_mut(y, width));
     }
     if blocks == 0 {
         return Ok(());
@@ -43,7 +64,7 @@ pub fn bgra_to_ycocg420(src: Plane<'_, u8>, dst: &mut [PlaneMut<'_, u8>; 3], siz
     for y in 0..block_rows {
         // Drops the last column of an odd width.
         let [top, bottom] = [2 * y, 2 * y + 1].map(|y| &src.row(y, row_len)[..blocks * 2 * BYTES_PER_PIXEL]);
-        chroma_row(top, bottom, co.row_mut(y, blocks), cg.row_mut(y, blocks));
+        convert_chroma(top, bottom, co.row_mut(y, blocks), cg.row_mut(y, blocks));
     }
     Ok(())
 }
@@ -71,12 +92,53 @@ pub fn ycocg420_to_bgra(src: [Plane<'_, u8>; 3], dst: &mut PlaneMut<'_, u8>, siz
     }
     for y in 0..height {
         let (co, cg) = (co.row(y / 2, blocks), cg.row(y / 2, blocks));
-        bgra_row(luma.row(y, width), co, cg, dst.row_mut(y, row_len));
+        convert_to_bgra(luma.row(y, width), co, cg, dst.row_mut(y, row_len));
     }
     Ok(())
 }
 
-fn luma_row(bgra: &[u8], luma: &mut [u8]) {
+/// Converts one row of BGRA to Y. The length of `luma` is the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when `bgra` is too short.
+pub fn bgra_to_luma(bgra: &[u8], luma: &mut [u8]) -> Result<(), PlaneError> {
+    let bgra = row_start(PlaneName::Source, bgra, pixel_row_len(luma.len()))?;
+    convert_luma(bgra, luma);
+    Ok(())
+}
+
+/// Converts two rows of BGRA to a row of Co and a row of Cg. The length of `co` is half the width, rounded down.
+///
+/// # Errors
+///
+/// Fails without writing anything when a row is too short.
+pub fn bgra_to_chroma(top: &[u8], bottom: &[u8], co: &mut [u8], cg: &mut [u8]) -> Result<(), PlaneError> {
+    let blocks = co.len();
+    let row_len = pixel_row_len(blocks.saturating_mul(2));
+    let top = row_start(PlaneName::Source, top, row_len)?;
+    let bottom = row_start(PlaneName::Source, bottom, row_len)?;
+    row_start(PlaneName::Cg, cg, blocks)?;
+    convert_chroma(top, bottom, co, &mut cg[..blocks]);
+    Ok(())
+}
+
+/// Converts one row of Y, with its row of Co and Cg, to BGRA. The length of `co` is half the width.
+///
+/// # Errors
+///
+/// Fails without writing anything when a row is too short.
+pub fn ycocg420_to_bgra_row(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) -> Result<(), PlaneError> {
+    let width = co.len().saturating_mul(2);
+    let row_len = pixel_row_len(width);
+    let luma = row_start(PlaneName::Y, luma, width)?;
+    let cg = row_start(PlaneName::Cg, cg, co.len())?;
+    row_start(PlaneName::Destination, bgra, row_len)?;
+    convert_to_bgra(luma, co, cg, &mut bgra[..row_len]);
+    Ok(())
+}
+
+fn convert_luma(bgra: &[u8], luma: &mut [u8]) {
     let mut bgra = bgra.chunks_exact(BYTES);
     let mut luma = luma.chunks_exact_mut(PIXELS);
     for (bgra, luma) in bgra.by_ref().zip(luma.by_ref()) {
@@ -95,7 +157,7 @@ fn luma_block(bgra: &[u8]) -> [u8; PIXELS] {
     u8x16::narrow_i16x8(low, high).to_array()
 }
 
-fn chroma_row(top: &[u8], bottom: &[u8], co: &mut [u8], cg: &mut [u8]) {
+fn convert_chroma(top: &[u8], bottom: &[u8], co: &mut [u8], cg: &mut [u8]) {
     let mut bgra = (top.chunks_exact(BYTES), bottom.chunks_exact(BYTES));
     let mut planes = (co.chunks_exact_mut(LANES), cg.chunks_exact_mut(LANES));
     let blocks = bgra.0.by_ref().zip(bgra.1.by_ref());
@@ -137,7 +199,7 @@ fn load_ycocg(bgra: &[u8]) -> [[i16x8; 3]; 2] {
     halves.map(|half| from_bgr(load_bgr(half)))
 }
 
-fn bgra_row(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) {
+fn convert_to_bgra(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) {
     let mut luma = luma.chunks_exact(PIXELS);
     let mut chroma = (co.chunks_exact(LANES), cg.chunks_exact(LANES));
     let mut bgra = bgra.chunks_exact_mut(BYTES);

@@ -39,6 +39,7 @@ mod error;
 mod math;
 mod pixels;
 mod plane;
+pub mod rows;
 mod ycocg;
 mod ycocg420;
 

@@ -1,0 +1,25 @@
+[package]
+name = "xpp-ffi"
+version = "0.0.0"
+description = "C interface of the image primitives of Cadeau, built as the XPP static library"
+publish = false # Only built by CMake, as the native library.
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND Zlib" # The conversions of YCoCg 4:2:0 are partly derived from libjpeg-turbo.
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-xpp = { path = "../xmf-xpp" }
+xpp-ffi-rows = { path = "../xpp-ffi-rows" }
+xpp-ffi-ycbcr = { path = "../xpp-ffi-ycbcr" }
+
+[dev-dependencies]
+libloading = "0.8" # Loads the reference native library.

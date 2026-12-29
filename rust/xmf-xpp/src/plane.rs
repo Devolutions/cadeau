@@ -43,7 +43,7 @@ impl<'a, T> Plane<'a, T> {
 
     /// Returns a row. The plane must have been checked for this row and this length.
     pub(crate) fn row(&self, y: usize, len: usize) -> &'a [T] {
-        &self.data[row_start(self.start, self.stride, y)..][..len]
+        &self.data[row_offset(self.start, self.stride, y)..][..len]
     }
 }
 
@@ -60,13 +60,19 @@ impl<'a, T> PlaneMut<'a, T> {
 
     /// Returns a row. The plane must have been checked for this row and this length.
     pub(crate) fn row_mut(&mut self, y: usize, len: usize) -> &mut [T] {
-        &mut self.data[row_start(self.start, self.stride, y)..][..len]
+        &mut self.data[row_offset(self.start, self.stride, y)..][..len]
     }
 }
 
 /// Returns the length in bytes of a row of pixels. A row that is too long does not fit in any buffer.
 pub(crate) fn pixel_row_len(width: usize) -> usize {
     width.saturating_mul(BYTES_PER_PIXEL)
+}
+
+/// Returns the first elements of a row that was given apart from its plane.
+pub(crate) fn row_start<T>(plane: PlaneName, row: &[T], required: usize) -> Result<&[T], PlaneError> {
+    let len = row.len();
+    row.get(..required).ok_or(PlaneError::OutOfBounds { plane, len })
 }
 
 /// Checks that all rows are inside the buffer and do not overlap.
@@ -103,7 +109,7 @@ fn check(
 }
 
 /// Never wraps for a row that was checked.
-fn row_start(start: usize, stride: isize, y: usize) -> usize {
+fn row_offset(start: usize, stride: isize, y: usize) -> usize {
     let distance = y.wrapping_mul(stride.unsigned_abs());
     if stride < 0 {
         start.wrapping_sub(distance)
