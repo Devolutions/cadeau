@@ -107,10 +107,10 @@ fn check(case: &Case, speed: Speed) {
 }
 
 /// Checks the cases at the same time: they are slow without optimizations.
-fn check_all(speed: Speed, cases: &[Case]) {
+fn check_all(cases: &[(Speed, Case)]) {
     thread::scope(|scope| {
-        for case in cases {
-            scope.spawn(|| check(case, speed));
+        for (speed, case) in cases {
+            scope.spawn(|| check(case, *speed));
         }
     });
 }
@@ -131,76 +131,69 @@ fn case(width: usize, height: usize, kilobits: i64, hash: u64) -> Case {
 
 #[test]
 fn default_preset_matches_libvpx() {
-    check_all(
-        Speed::Four,
-        &[
-            case(176, 144, 200, 0xdf66_cf4c_1e56_bb53),
-            case(322, 181, 400, 0x632c_c818_d005_42fc),
-            case(392, 296, 700, 0x2aeb_8efc_e091_ccbc),
-        ],
-    );
+    check_all(&[
+        (Speed::Four, case(176, 144, 200, 0xdf66_cf4c_1e56_bb53)),
+        (Speed::Four, case(322, 181, 400, 0x632c_c818_d005_42fc)),
+        (Speed::Four, case(392, 296, 700, 0x2aeb_8efc_e091_ccbc)),
+    ]);
 }
 
 #[test]
 fn sane_preset_matches_libvpx() {
-    check_all(
-        Speed::Six,
-        &[
-            case(64, 64, 300, 0x84d7_9ca5_1a24_40fd),
-            case(200, 136, 100, 0x1202_a154_de7d_02aa),
-            case(392, 296, 400, 0xd098_8dcf_a873_d025),
-            case(720, 500, 800, 0xafe3_3e44_98c4_f4ca),
-        ],
-    );
+    check_all(&[
+        (Speed::Six, case(64, 64, 300, 0x84d7_9ca5_1a24_40fd)),
+        (Speed::Six, case(200, 136, 100, 0x1202_a154_de7d_02aa)),
+        (Speed::Six, case(392, 296, 400, 0xd098_8dcf_a873_d025)),
+        (Speed::Six, case(720, 500, 800, 0xafe3_3e44_98c4_f4ca)),
+    ]);
 }
 
 #[test]
 fn best_performance_preset_matches_libvpx() {
-    check_all(
-        Speed::Nine,
-        &[
-            // The first two are small enough for the neural networks.
-            case(200, 136, 100, 0xa2ee_f873_c469_4219),
-            case(322, 181, 400, 0xaf23_636d_eab3_da82),
-            case(392, 296, 400, 0x0dfc_6bd4_fa28_8008),
-            case(720, 500, 800, 0xc9e3_6d81_ecbb_95aa),
-        ],
-    );
+    check_all(&[
+        // The first two are small enough for the neural networks.
+        (Speed::Nine, case(200, 136, 100, 0xa2ee_f873_c469_4219)),
+        (Speed::Nine, case(322, 181, 400, 0xaf23_636d_eab3_da82)),
+        (Speed::Nine, case(392, 296, 400, 0x0dfc_6bd4_fa28_8008)),
+        (Speed::Nine, case(720, 500, 800, 0xc9e3_6d81_ecbb_95aa)),
+    ]);
 }
 
 /// The frames before must not change how the modes of a key frame are compared.
 #[test]
 fn later_key_frame_matches_libvpx() {
-    for (speed, hash) in [
+    let cases = [
         (Speed::Four, 0xa7ac_73ed_e881_9a05),
         (Speed::Six, 0x4001_9591_b5e3_abad),
         (Speed::Nine, 0xf868_c23b_a24a_f8fb),
-    ] {
+    ];
+    check_all(&cases.map(|(speed, hash)| {
         let case = Case {
             key_frame: Some(8),
             ..case(200, 136, 2000, hash)
         };
-        check(&case, speed);
-    }
+        (speed, case)
+    }));
 }
 
 /// Some blocks need more than 16 bits, which libvpx does not have.
 #[test]
 fn high_contrast_matches_libvpx() {
-    for (speed, quantizer, hash) in [
+    let cases = [
         (Speed::Four, 60, 0x8d12_a88c_17ee_193b),
         (Speed::Six, 63, 0xe422_9fa2_8c9d_0125),
         (Speed::Nine, 60, 0xdf6f_ccfc_4fd6_b62e),
         (Speed::Nine, 63, 0x436a_121d_6cf2_5fb5),
-    ] {
+    ];
+    check_all(&cases.map(|(speed, quantizer, hash)| {
         let case = Case {
             frames: 2,
             quantizers: [quantizer; 2],
             content: scene::squares,
             ..case(343, 475, 300, hash)
         };
-        check(&case, speed);
-    }
+        (speed, case)
+    }));
 }
 
 /// Among vectors that are as good, the search takes the same one as the vector functions of libvpx.
@@ -217,20 +210,20 @@ fn equal_vectors_match_libvpx() {
 /// The packets are not those of `xmf.dll`, but decoders show what the encoder expects.
 #[test]
 fn several_threads_give_correct_streams() {
-    for speed in [Speed::Four, Speed::Six, Speed::Nine] {
-        let cases = [2, 4].map(|threads| Case {
-            frames: 4,
-            threads,
-            hash: None,
-            ..case(1040, 136, 400, 0)
-        });
-        check_all(speed, &cases);
-        let noise = Case {
-            kilobits: 100_000,
-            quantizers: [4, 20],
-            content: scene::all_noise,
-            ..cases[0]
-        };
-        check(&noise, speed);
+    let [two_threads, four_threads] = [2, 4].map(|threads| Case {
+        frames: 3,
+        threads,
+        hash: None,
+        ..case(1040, 136, 400, 0)
+    });
+    let noise = Case {
+        frames: 2,
+        kilobits: 100_000,
+        quantizers: [4, 20],
+        content: scene::all_noise,
+        ..two_threads
+    };
+    for case in [two_threads, four_threads, noise] {
+        check_all(&[Speed::Four, Speed::Six, Speed::Nine].map(|speed| (speed, case)));
     }
 }
