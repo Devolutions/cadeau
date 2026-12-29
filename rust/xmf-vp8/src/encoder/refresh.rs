@@ -6,6 +6,8 @@ use crate::encoder::config::ScreenContent;
 /// The segment of the macroblocks that get a better quality.
 pub(crate) const REFRESHED: u8 = 1;
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct BackgroundRefresh {
     /// Whether each macroblock can be refreshed: it can if this is zero. Negative values are the number of rounds to
     /// wait. Macroblocks that move are positive, and have to become static first.

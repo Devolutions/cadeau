@@ -10,6 +10,8 @@ mod frame_encoder;
 mod image;
 #[cfg(test)]
 mod known_answers;
+#[cfg(test)]
+mod large_partitions;
 mod macroblock;
 mod mode_decision;
 mod motion_search;
@@ -191,6 +193,11 @@ impl Encoder {
     ///
     /// Returns an error if the duration is zero and, unless the bitrate is zero, if the image does not have the size of
     /// the configuration, if the time is out of range, or if the flags contradict each other. The encoder stays usable.
+    ///
+    /// The format limits the size of the modes and of the vectors to 524,287 bytes. Large and detailed frames that need
+    /// more are encoded again with fewer modes, which takes longer. If this is not enough, which is only possible close
+    /// to the largest size, the error is [`EncodeError::TooManyModeBits`], and the frame changes nothing for the next
+    /// ones.
     pub fn encode(
         &mut self,
         image: &Image<'_>,
@@ -239,7 +246,7 @@ impl Encoder {
                 .add_frame(u32::try_from(time.as_micros()).unwrap_or(i32::MAX as u32));
         }
 
-        Ok(frame.map(|frame| {
+        Ok(frame?.map(|frame| {
             let (timestamp, duration) = self.timing.to_packet(ticks);
             Packet {
                 data: &self.packet,

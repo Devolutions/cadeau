@@ -12,6 +12,9 @@ use crate::encoder::motion_vectors::{MvCosts, MvCounts, MvProbs};
 use crate::encoder::tokens::{CoefProbs, TokenList};
 use crate::encoder::trees;
 
+/// Largest size of the first partition, which has the modes and the vectors: the header has 19 bits for it.
+pub(crate) const MAX_FIRST_PARTITION_LEN: usize = (1 << 19) - 1;
+
 /// Segments of a frame. The macroblocks of the second one have a better quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Segmentation {
@@ -88,13 +91,17 @@ pub(crate) struct Refreshes {
 
 impl FrameToWrite<'_> {
     /// Replaces the content of `packet` with the frame.
+    ///
+    /// Returns `false` if the first partition has more than `max_first_partition_len` bytes. The packet is then not valid.
+    #[must_use]
     pub(crate) fn write(
         &self,
         tokens: &TokenList,
         coef_probs: &CoefProbs,
         mv_costs: &mut MvCosts,
+        max_first_partition_len: usize,
         packet: &mut Vec<u8>,
-    ) {
+    ) -> bool {
         packet.clear();
         packet.extend([0; 3]);
         if self.is_key_frame {
@@ -112,12 +119,17 @@ impl FrameToWrite<'_> {
         writer.finish();
 
         const SHOW_FRAME: usize = 1 << 4;
-        let tag = (packet.len() - start) << 5 | SHOW_FRAME | usize::from(!self.is_key_frame);
+        let first_partition_len = packet.len() - start;
+        if first_partition_len > max_first_partition_len {
+            return false;
+        }
+        let tag = first_partition_len << 5 | SHOW_FRAME | usize::from(!self.is_key_frame);
         packet[..3].copy_from_slice(&tag.to_le_bytes()[..3]);
 
         let mut writer = BoolEncoder::new(packet);
         tokens.write(coef_probs, &mut writer);
         writer.finish();
+        true
     }
 
     fn write_header(&self, writer: &mut BoolEncoder<'_>) {

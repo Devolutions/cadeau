@@ -48,6 +48,8 @@ fn visit_component(magnitude: usize, probs: &Probs, mut visit: impl FnMut(bool, 
 /// Costs of the vectors, in 1/256 of a bit.
 ///
 /// They follow the probabilities of the last frames, even if these probabilities are not kept for the next frames.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct MvCosts {
     /// By component plus [`MAX`], for rows then columns.
     components: [Box<[i32; 2 * MAX + 1]>; 2],

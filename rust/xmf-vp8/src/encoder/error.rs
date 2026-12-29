@@ -35,6 +35,8 @@ pub enum EncodeError {
     TimeOutOfRange,
     /// A reference must be both kept and updated.
     ConflictingFlags,
+    /// The modes and the vectors of the frame do not fit in the format, even with the ones that take the least space.
+    TooManyModeBits,
 }
 
 impl fmt::Display for EncodeError {
@@ -45,6 +47,7 @@ impl fmt::Display for EncodeError {
             EncodeError::ZeroDuration => "zero duration",
             EncodeError::TimeOutOfRange => "time out of range",
             EncodeError::ConflictingFlags => "conflicting flags",
+            EncodeError::TooManyModeBits => "the modes of the frame are too large for the format",
         })
     }
 }

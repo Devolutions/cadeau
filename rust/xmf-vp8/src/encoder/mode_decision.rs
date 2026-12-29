@@ -18,6 +18,16 @@ use crate::encoder::source::SourceMb;
 use crate::encoder::speed::{ErrorHistogram, SpeedFeatures, SubPixelSearch};
 use crate::encoder::trees;
 
+/// Which modes can be chosen. Large and detailed frames may need less space for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllowedModes {
+    All,
+    /// No macroblock has modes for its 4x4 blocks, which take the most space.
+    WholeMacroblocks,
+    /// The mode that takes the least space: no motion, or [`MbMode::Dc`] without a reference frame.
+    Cheapest,
+}
+
 /// A mode to try.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModeSlot {
@@ -142,6 +152,8 @@ fn power_5_4(value: u64) -> i32 {
 }
 
 /// Errors under which the modes are not tried. They adapt to which modes are useful.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct ModeThresholds {
     /// For the current frame. `None` never tries the mode.
     baselines: [Option<i32>; MODE_COUNT],
@@ -247,6 +259,7 @@ pub(crate) struct FrameSettings<'a> {
     /// Vectors of the last frame, if it was not a key frame.
     pub(crate) last_mvs: Option<&'a LastFrameMvs>,
     pub(crate) features: &'a SpeedFeatures,
+    pub(crate) allowed_modes: AllowedModes,
     pub(crate) weights: RateDistortion,
     pub(crate) mode_costs: &'a ModeCosts,
     pub(crate) mv_costs: &'a MvCosts,
@@ -362,10 +375,18 @@ pub(crate) fn choose_inter_frame_mode(
 
     thresholds.tested_mbs += 1;
     for (mode_index, &ModeSlot { mode, ref_slot }) in MODES.iter().enumerate() {
-        if best_cost <= thresholds.current[mode_index] || ref_slot >= slot_count {
+        let is_forced = match settings.allowed_modes {
+            AllowedModes::All => false,
+            AllowedModes::WholeMacroblocks if mode == MbMode::Blocks => continue,
+            AllowedModes::WholeMacroblocks => false,
+            // The first two modes are the one without motion and `Dc`.
+            AllowedModes::Cheapest if mode_index == usize::from(slot_count == 1) => true,
+            AllowedModes::Cheapest => continue,
+        };
+        if (best_cost <= thresholds.current[mode_index] && !is_forced) || ref_slot >= slot_count {
             continue;
         }
-        let period = features.periods[mode_index];
+        let period = if is_forced { 0 } else { features.periods[mode_index] };
         if period > 1
             && thresholds.hits[mode_index] > 0
             && thresholds.tested_mbs <= period * thresholds.hits[mode_index]
@@ -493,7 +514,7 @@ pub(crate) fn choose_inter_frame_mode(
         thresholds.lower(best_index, thresholds.multipliers[best_index] >> 3);
     }
     errors[(decision.distortion as usize >> 7).min(errors.len() - 1)] += 1;
-    if decision.ref_frame == RefFrame::Intra {
+    if decision.ref_frame == RefFrame::Intra && settings.allowed_modes != AllowedModes::Cheapest {
         decision.uv_mode = choose_chroma_mode(src, frame, input.position);
     }
     decision
@@ -748,23 +769,31 @@ fn choose_block_modes(
 
 /// Chooses the mode of a macroblock of a key frame. Also returns the size of the mode, in 1/256 of a bit.
 pub(crate) fn choose_key_frame_mode(
-    weights: &RateDistortion,
-    mode_costs: &ModeCosts,
+    FrameSettings {
+        weights,
+        mode_costs,
+        allowed_modes,
+        ..
+    }: &FrameSettings<'_>,
     input: &MbInput<'_>,
     modes: &ModeGrid,
     frame: &mut FrameBuffer,
 ) -> (ModeInfo, i32) {
     let src = input.src;
-    let mut info = ModeInfo {
-        uv_mode: choose_chroma_mode(src, frame, input.position),
-        ..ModeInfo::default()
+    let mut info = ModeInfo::default();
+    let y_modes = if *allowed_modes == AllowedModes::Cheapest {
+        info.uv_mode = MbMode::Dc;
+        &Y_MODES[..1]
+    } else {
+        info.uv_mode = choose_chroma_mode(src, frame, input.position);
+        &Y_MODES[..4]
     };
     let mode_costs_y = &mode_costs.y[1];
     let neighbors = read_luma_neighbors(frame, input.position);
     let mut best_cost = i32::MAX;
     let mut best_sse = 0;
     let mut best_rate = 0;
-    for (&mode, &rate) in Y_MODES[..4].iter().zip(mode_costs_y) {
+    for (&mode, &rate) in y_modes.iter().zip(mode_costs_y) {
         let mut prediction = [0; 256];
         neighbors.predict(mode, &mut prediction, 16);
         let result = distortion(&src.y, &prediction, 16);
@@ -775,6 +804,10 @@ pub(crate) fn choose_key_frame_mode(
             best_rate = rate;
             info.mode = mode;
         }
+    }
+
+    if *allowed_modes != AllowedModes::All {
+        return (info, best_rate);
     }
 
     let around = modes.neighbors(modes.index(input.position.row, input.position.col));

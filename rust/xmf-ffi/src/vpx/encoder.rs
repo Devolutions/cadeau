@@ -129,8 +129,10 @@ enum Codec {
 }
 
 /// Defines the functions for one of the codecs, whose crates have the same interface with other types.
+///
+/// `$encode_error` gives the [`codec_error`] of an `EncodeError`.
 macro_rules! codec {
-    ($name:ident, $codec:ident) => {
+    ($name:ident, $codec:ident, $encode_error:expr) => {
         mod $name {
             use $codec::{ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, References};
 
@@ -183,7 +185,7 @@ macro_rules! codec {
                 let planes = picture.planes.map(|(data, stride)| ImagePlane { data, stride });
                 let packet = Image::new(picture.width, picture.height, planes)
                     .and_then(|image| encoder.encode(&image, input.timestamp, input.duration.into(), flags))
-                    .map_err(|_: EncodeError| codec_error::INVALID_PARAM)?;
+                    .map_err(|error: EncodeError| $encode_error(&error))?;
                 let Some(packet) = packet else { return Ok(None) };
 
                 let mut data = Vec::new();
@@ -213,8 +215,11 @@ macro_rules! codec {
     };
 }
 
-codec!(vp8, xmf_vp8);
-codec!(vp9, xmf_vp9);
+codec!(vp8, xmf_vp8, |error: &_| match error {
+    EncodeError::TooManyModeBits => codec_error::ERROR,
+    _ => codec_error::INVALID_PARAM,
+});
+codec!(vp9, xmf_vp9, |_: &_| codec_error::INVALID_PARAM);
 
 fn select(condition: bool, flag: u32) -> u32 {
     if condition {

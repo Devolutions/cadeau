@@ -7,13 +7,16 @@ use crate::common::loop_filter::{LevelDeltas, LoopFilter};
 use crate::common::modes::{MbEdges, MbMode, ModeGrid, ModeInfo, RefFrame};
 use crate::common::predict::{self, MbPosition, MotionConfig};
 use crate::common::quant::QuantDeltas;
-use crate::encoder::bitstream::{FrameToWrite, RefFrameCounts, RefFrameProbs, Refreshes, Segmentation};
+use crate::encoder::bitstream::{
+    FrameToWrite, RefFrameCounts, RefFrameProbs, Refreshes, Segmentation, MAX_FIRST_PARTITION_LEN,
+};
 use crate::encoder::config::{EncoderConfig, ScreenContent};
+use crate::encoder::error::EncodeError;
 use crate::encoder::filter_level::FilterSearch;
 use crate::encoder::macroblock::{encode_chroma, encode_intra, encode_luma};
 use crate::encoder::mode_decision::{
-    choose_inter_frame_mode, choose_key_frame_mode, ref_frame_costs, FrameSettings, LastFrameMvs, MbInput, ModeCosts,
-    ModeThresholds, RateDistortion,
+    choose_inter_frame_mode, choose_key_frame_mode, ref_frame_costs, AllowedModes, FrameSettings, LastFrameMvs,
+    MbInput, ModeCosts, ModeThresholds, RateDistortion,
 };
 use crate::encoder::motion_vectors::{MvCosts, MvCounts};
 use crate::encoder::quantizer::Quantizer;
@@ -42,6 +45,13 @@ const INITIAL_REF_FRAME_PROBS: RefFrameProbs = RefFrameProbs {
     last: 128,
     golden: 128,
 };
+
+/// The modes to allow until the first partition is small enough.
+const ATTEMPTS: &[AllowedModes] = &[
+    AllowedModes::All,
+    AllowedModes::WholeMacroblocks,
+    AllowedModes::Cheapest,
+];
 
 /// What the caller has to know about a frame.
 pub(crate) struct EncodedFrame {
@@ -92,10 +102,41 @@ pub(crate) struct FrameEncoder {
     tokens: TokenList,
     statistics: Statistics,
     mv_counts: MvCounts,
+    /// [`MAX_FIRST_PARTITION_LEN`], except in the tests.
+    pub(super) max_first_partition_len: usize,
+    /// [`ATTEMPTS`], except in the tests.
+    pub(super) attempts: &'static [AllowedModes],
+}
+
+/// What a frame changes before it is certain that it can be written.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) struct Checkpoint {
+    rate_control: RateControl,
+    enabled_references: References,
+    refreshes: Refreshes,
+    static_frames: Vec<u8>,
+    unchecked_frames: Vec<u8>,
+    background_refresh: BackgroundRefresh,
+    mv_costs: MvCosts,
+    thresholds: ModeThresholds,
+    errors: Box<ErrorHistogram>,
+    ref_frame_probs: RefFrameProbs,
+    filter_level: u8,
+    statistics: Statistics,
+}
+
+/// Result of an attempt to encode a frame.
+enum Attempt {
+    Encoded,
+    /// The frame has to be dropped.
+    Dropped,
+    /// The first partition is too large.
+    TooLarge,
 }
 
 /// What is counted while a frame is encoded.
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Statistics {
     y_modes: [u32; 5],
     uv_modes: [u32; 4],
@@ -231,10 +272,73 @@ impl FrameEncoder {
             tokens: TokenList::new(),
             statistics: Statistics::default(),
             mv_counts: MvCounts::new(),
+            max_first_partition_len: MAX_FIRST_PARTITION_LEN,
+            attempts: ATTEMPTS,
         })
     }
 
+    /// The frame that the next ones are predicted from, unless their flags say otherwise.
+    #[cfg(test)]
+    pub(super) fn last_frame(&self) -> &FrameBuffer {
+        &self.frames[self.references.slots[0]]
+    }
+
+    /// The modes of the macroblocks of the last frame.
+    #[cfg(test)]
+    pub(super) fn modes(&self) -> impl Iterator<Item = MbMode> + '_ {
+        (0..self.mb_rows).flat_map(|row| self.modes.row(row).iter().map(|info| info.mode))
+    }
+
+    pub(super) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            rate_control: self.rate_control.clone(),
+            enabled_references: self.references.enabled,
+            refreshes: self.refreshes,
+            static_frames: self.static_frames.clone(),
+            unchecked_frames: self.unchecked_frames.clone(),
+            background_refresh: self.background_refresh.clone(),
+            mv_costs: self.mv_costs.clone(),
+            thresholds: self.thresholds.clone(),
+            errors: self.errors.clone(),
+            ref_frame_probs: self.ref_frame_probs,
+            filter_level: self.filter_level,
+            statistics: self.statistics.clone(),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: &Checkpoint) {
+        // Without `..`, so that a new field cannot be forgotten.
+        let Checkpoint {
+            rate_control,
+            enabled_references,
+            refreshes,
+            static_frames,
+            unchecked_frames,
+            background_refresh,
+            mv_costs,
+            thresholds,
+            errors,
+            ref_frame_probs,
+            filter_level,
+            statistics,
+        } = checkpoint;
+        self.rate_control.clone_from(rate_control);
+        self.references.enabled = *enabled_references;
+        self.refreshes = *refreshes;
+        self.static_frames.clone_from(static_frames);
+        self.unchecked_frames.clone_from(unchecked_frames);
+        self.background_refresh.clone_from(background_refresh);
+        self.mv_costs.clone_from(mv_costs);
+        self.thresholds.clone_from(thresholds);
+        self.errors.clone_from(errors);
+        self.ref_frame_probs = *ref_frame_probs;
+        self.filter_level = *filter_level;
+        self.statistics.clone_from(statistics);
+    }
+
     /// Encodes a frame in `packet`. Returns `None` if it is dropped.
+    ///
+    /// After an error, the encoder is as if this frame had not been given.
     ///
     /// `choose_speed` takes the frame rate. It is called if the frame is not dropped before it is encoded.
     pub(crate) fn encode(
@@ -243,20 +347,25 @@ impl FrameEncoder {
         request: FrameRequest<'_>,
         packet: &mut Vec<u8>,
         choose_speed: impl FnOnce(f64) -> u8,
-    ) -> Option<EncodedFrame> {
+    ) -> Result<Option<EncodedFrame>, EncodeError> {
         let FrameRequest {
             image,
             flags,
             framerate,
         } = request;
+        let start = self.checkpoint();
         self.apply_reference_flags(flags);
         image.copy_to(&mut self.source);
         self.rate_control.set_framerate(framerate);
 
-        let is_encoded = self.encode_unless_dropped(config, flags.force_key_frame, packet, choose_speed);
-        self.frame_count = self.frame_count.wrapping_add(1);
-        self.frames_since_key = self.frames_since_key.saturating_add(1);
-        is_encoded
+        let result = self.encode_unless_dropped(config, flags.force_key_frame, packet, choose_speed);
+        if result.is_err() {
+            self.restore(&start);
+        } else {
+            self.frame_count = self.frame_count.wrapping_add(1);
+            self.frames_since_key = self.frames_since_key.saturating_add(1);
+        }
+        result
     }
 
     fn apply_reference_flags(&mut self, flags: FrameFlags) {
@@ -275,7 +384,7 @@ impl FrameEncoder {
         is_forced: bool,
         packet: &mut Vec<u8>,
         choose_speed: impl FnOnce(f64) -> u8,
-    ) -> Option<EncodedFrame> {
+    ) -> Result<Option<EncodedFrame>, EncodeError> {
         let is_first = self.frame_count == 0;
         let is_key = is_first
             || is_forced
@@ -301,7 +410,7 @@ impl FrameEncoder {
             since_key: self.frames_since_key,
         };
         if !self.rate_control.start_frame(kind, is_forced, count) {
-            return None;
+            return Ok(None);
         }
         let q = self.rate_control.choose_quantizer(kind, self.frames_since_key);
         let is_screen = config.screen_content != ScreenContent::Off;
@@ -359,8 +468,8 @@ impl FrameEncoder {
         let mut frame = core::mem::take(&mut self.frames[slot]);
         let is_encoded = self.encode_planned(config, &plan, &mut frame, packet);
         self.frames[slot] = frame;
-        if !is_encoded {
-            return None;
+        if !is_encoded? {
+            return Ok(None);
         }
 
         self.references.update(slot, self.refreshes, self.frame_count);
@@ -374,10 +483,10 @@ impl FrameEncoder {
         if is_key {
             self.frames_since_key = 0;
         }
-        Some(EncodedFrame {
+        Ok(Some(EncodedFrame {
             is_key,
             updated_references: References { last, golden, alt_ref },
-        })
+        }))
     }
 
     /// Estimates how often each reference frame will be used.
@@ -401,15 +510,34 @@ impl FrameEncoder {
         probs.golden = 255;
     }
 
-    /// Returns `false` if the frame has to be dropped.
+    /// Encodes the frame, with fewer modes if they take too much space. Returns `false` if the frame has to be dropped.
     fn encode_planned(
         &mut self,
         config: &EncoderConfig,
         plan: &FramePlan,
         frame: &mut FrameBuffer,
         packet: &mut Vec<u8>,
-    ) -> bool {
-        self.encode_macroblocks(config, plan, frame);
+    ) -> Result<bool, EncodeError> {
+        let start = self.checkpoint();
+        for &allowed_modes in self.attempts {
+            match self.try_encode(config, plan, allowed_modes, frame, packet) {
+                Attempt::Encoded => return Ok(true),
+                Attempt::Dropped => return Ok(false),
+                Attempt::TooLarge => self.restore(&start),
+            }
+        }
+        Err(EncodeError::TooManyModeBits)
+    }
+
+    fn try_encode(
+        &mut self,
+        config: &EncoderConfig,
+        plan: &FramePlan,
+        allowed_modes: AllowedModes,
+        frame: &mut FrameBuffer,
+        packet: &mut Vec<u8>,
+    ) -> Attempt {
+        self.encode_macroblocks(config, plan, allowed_modes, frame);
         let macroblocks = self.mb_rows * self.mb_cols;
         if !plan.is_key && !self.refreshes.golden && !self.refreshes.alt_ref {
             self.ref_frame_probs = RefFrameProbs::from_counts(&self.statistics.ref_frames);
@@ -421,7 +549,7 @@ impl FrameEncoder {
             .rate_control
             .drops_overshoot(plan.kind, plan.q.index, estimated_size, prediction_error)
         {
-            return false;
+            return Attempt::Dropped;
         }
 
         let coef_probs = self.tokens.probabilities();
@@ -431,7 +559,6 @@ impl FrameEncoder {
         }
         let estimated_size = estimated_size.saturating_sub(savings).max(0);
 
-        self.last_mvs.update(&self.modes, self.mb_rows);
         self.filter_frame(plan, frame);
 
         if !plan.is_key {
@@ -444,7 +571,7 @@ impl FrameEncoder {
                 ((macroblocks - self.statistics.refreshed_mbs) * 255 / macroblocks).max(1) as u8,
             ],
         });
-        FrameToWrite {
+        let frame_to_write = FrameToWrite {
             width: config.width,
             height: config.height,
             is_key_frame: plan.is_key,
@@ -463,11 +590,20 @@ impl FrameEncoder {
             y_mode_counts: &self.statistics.y_modes,
             uv_mode_counts: &self.statistics.uv_modes,
             mv_counts: &self.mv_counts,
+        };
+        if !frame_to_write.write(
+            &self.tokens,
+            &coef_probs,
+            &mut self.mv_costs,
+            self.max_first_partition_len,
+            packet,
+        ) {
+            return Attempt::TooLarge;
         }
-        .write(&self.tokens, &coef_probs, &mut self.mv_costs, packet);
+        self.last_mvs.update(&self.modes, self.mb_rows);
         self.rate_control
             .end_frame(plan.kind, plan.q, estimated_size, packet.len(), self.frames_since_key);
-        true
+        Attempt::Encoded
     }
 
     /// Chooses the level of the loop filter, and filters the frame.
@@ -503,7 +639,13 @@ impl FrameEncoder {
         frame.extend();
     }
 
-    fn encode_macroblocks(&mut self, config: &EncoderConfig, plan: &FramePlan, frame: &mut FrameBuffer) {
+    fn encode_macroblocks(
+        &mut self,
+        config: &EncoderConfig,
+        plan: &FramePlan,
+        allowed_modes: AllowedModes,
+        frame: &mut FrameBuffer,
+    ) {
         let macroblocks = self.mb_rows * self.mb_cols;
         let weights = RateDistortion::new(plan.q.index, plan.q.over_quant);
         self.thresholds.start_frame(&plan.features, &weights);
@@ -532,6 +674,7 @@ impl FrameEncoder {
             last_frame: &self.frames[self.references.slots[0]],
             last_mvs: (!self.is_last_frame_key).then_some(&self.last_mvs),
             features: &plan.features,
+            allowed_modes,
             weights,
             mode_costs: &self.mode_costs,
             mv_costs: &self.mv_costs,
@@ -570,8 +713,7 @@ impl FrameEncoder {
                         is_skin: false,
                         is_static: false,
                     };
-                    let (key_info, rate) =
-                        choose_key_frame_mode(&settings.weights, settings.mode_costs, &input, &self.modes, frame);
+                    let (key_info, rate) = choose_key_frame_mode(&settings, &input, &self.modes, frame);
                     info = key_info;
                     self.statistics.rate = self.statistics.rate.wrapping_add(rate);
                 } else {

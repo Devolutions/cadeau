@@ -82,7 +82,7 @@ What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryptio
 
 A positive `cpu_used` is `Speed::Automatic`, and a negative one is `Speed::Fixed` with the opposite value.
 
-All the values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), and so are the `ConfigError`s, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
+The values of `EncodeError` are `VPX_CODEC_INVALID_PARAM` (8), except `TooManyModeBits`: `VPX_CODEC_ERROR` (1). The `ConfigError`s are `VPX_CODEC_INVALID_PARAM` too, except `OutOfMemory`: `VPX_CODEC_MEM_ERROR` (2).
 
 `XmfVpxFrame_GetFlags` returns the sum of:
 
@@ -114,6 +114,9 @@ The real-time mode only uses the speeds from 4 to 16.
 - All values of the static threshold are accepted. No function of XMF sets this threshold.
 - Times that would overflow the conversions give `TimeOutOfRange`. libvpx computes with overflows, or accepts some of them. The limit is about 100 times lower than the overflow of libvpx, which only matters for timebases with a very large denominator that has few common factors with 10,000,000: about 9 seconds for 1/999999937. It is 292 years for 1/1000.
 - For frames of at most 16 rows, the choice of the filter level in libvpx reads rows that it did not initialize. They are zeros here.
+
+- Motion vectors are at most 4095 pixels long, so that they fit in 16 bits after the search between the pixels.
+- The first partition of a frame has at most 524,287 bytes, because its size has 19 bits. A frame that needs more, which is only possible from about 8192x4352 pixels with fine details everywhere, is encoded again without the modes of 4x4 blocks, then with only the cheapest mode. If that is still too large, `encode` returns `TooManyModeBits`, and the frame changes nothing for the next ones.
 
 ### Left out
 

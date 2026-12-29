@@ -62,6 +62,8 @@ pub(crate) struct FrameQuantizer {
     pub(crate) over_quant: i32,
 }
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct RateControl {
     macroblocks: i32,
     is_cbr: bool,
@@ -114,7 +116,7 @@ pub(crate) struct RateControl {
 }
 
 /// Number of frames to drop between two frames, to let the buffer fill.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Decimation {
     factor: i32,
     count: i32,

@@ -103,6 +103,8 @@ The functions that no library exported are gone from the headers: `XmfVpxFrame_C
   VP8 key frames of more than 35,651,584 pixels (8192x4352) in a packet too short to be complete with
   `VPX_CODEC_CORRUPT_FRAME`, before it allocates the picture. The encoder accepts all the sizes of the codec, and allocates
   its memory at the creation: about 10 bytes per pixel.
+- If the modes of a VP8 frame do not fit in the format, even with the ones that take the least space, the encoder gives
+  `VPX_CODEC_ERROR`. This is only possible close to 16383x16383.
 - The decoder refuses the same damaged VP9 packets and shows the same images, but the `vpx_codec_err_t` is not always the same.
 - The differences of the codecs. The main one is that VP9 streams with several tile columns, and the images decoded with several
   threads, are correct: the loop filter of the C library went through the rows in the wrong order.
