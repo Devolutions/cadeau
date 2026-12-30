@@ -220,3 +220,19 @@ $env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-ffi 
 ```
 
 Its test of the tile columns fails with a library that has the C code, for the reason above.
+
+## WebM reader and writer
+
+`XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in
+`webm_file.rs`, over the `Muxer` of `xmf-webm`:
+
+- It refuses a frame that is older than the previous one of its track, or than the last picture. The muxer does not compare the
+  sound that it holds. A picture can be older than this sound: files made by FFmpeg need it, since their Opus frames come a few
+  milliseconds early.
+- The private data of VP9 and AV1 comes from the first frame of the track, so the header waits for it, and the frames of other tracks
+  with it. With VP9, where this data is optional, this stops after one second. An AV1 track that never gets a frame does not stop the
+  other ones: it gets private data without a sequence header.
+- A language that is not three letters, such as `fr-CA`, goes in `LanguageBCP47`, with `und` in the older field.
+- The duration of a frame is not stored: the format only allows it in a `BlockGroup`, that players support less well than a
+  `SimpleBlock`. It only counts for the duration of the file.
+- The index only has key frames.

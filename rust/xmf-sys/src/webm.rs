@@ -3,6 +3,7 @@ use std::mem::size_of;
 use std::ptr;
 
 pub type XmfWebMReader = c_void;
+pub type XmfWebMWriter = c_void;
 
 pub const XMF_WEBM_ERROR_OPEN: c_int = -1001;
 pub const XMF_WEBM_ERROR_INVALID_FILE: c_int = -1002;
@@ -12,6 +13,11 @@ pub const XMF_WEBM_ERROR_INCOMPLETE_FILE: c_int = -1004;
 pub const XMF_WEBM_ERROR_READ: c_int = -1005;
 pub const XMF_WEBM_ERROR_ARGUMENT: c_int = -1006;
 pub const XMF_WEBM_ERROR_INTERNAL: c_int = -1007;
+/// The frame is older than the previous one.
+pub const XMF_WEBM_ERROR_ORDER: c_int = -1008;
+pub const XMF_WEBM_ERROR_NO_FRAME: c_int = -1009;
+/// Too many frames wait for one of another track.
+pub const XMF_WEBM_ERROR_TOO_MUCH_WAITING: c_int = -1010;
 
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;

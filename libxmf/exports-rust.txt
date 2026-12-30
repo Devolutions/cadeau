@@ -91,5 +91,13 @@ XmfWebMReader_NextFrame
 XmfWebMReader_Open
 XmfWebMReader_Refresh
 XmfWebMReader_Seek
+XmfWebMWriter_AddTrack
+XmfWebMWriter_Finish
+XmfWebMWriter_Free
+XmfWebMWriter_New
+XmfWebMWriter_SetBipBuffer
+XmfWebMWriter_SetCuesRoom
+XmfWebMWriter_SetFileName
+XmfWebMWriter_WriteFrame
 Xpp_RGBToYCbCr420_8u_P3AC4R
 Xpp_YCbCr420ToRGB_8u_P3AC4R

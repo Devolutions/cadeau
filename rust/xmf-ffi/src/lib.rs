@@ -22,7 +22,10 @@ mod recording;
 mod time_source;
 mod vpx;
 mod webm;
+mod webm_file;
 mod webm_reader;
+mod webm_types;
+mod webm_writer;
 mod writer;
 
 #[cfg(test)]
@@ -36,6 +39,8 @@ pub use recorder::*;
 pub use vpx::*;
 pub use webm::*;
 pub use webm_reader::*;
+pub use webm_types::*;
+pub use webm_writer::*;
 pub use xpp_ffi_ycbcr::*;
 
 /// Runs the body of an exported function, and returns `error` if it panics.

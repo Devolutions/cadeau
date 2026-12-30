@@ -31,7 +31,9 @@ field, and because the parser has to tolerate the same damage. The existing crat
   the previous content is lost and an incomplete file is left.
 - After a failure of the output, all the calls to a `Muxer` return an error, including `finalize`. libwebm carries on.
 - A video frame can come more than 32.767 s after audio that is held for it. The audio then goes before the cluster of
-  the video frame, whereas libwebm fails.
+  the video frame, whereas libwebm fails. More than 32.767 s of audio can also come after a video frame.
+- Audio tracks can be late compared with each other. The held frames are sorted when they could not be written otherwise,
+  where libwebm fails.
 - Some errors are now `Parse` where libxmf returned `-1003`: an invalid first block, a cluster without a timecode, a tag
   without a name or a text, and a file that ends in the ID of its first cluster. Failures to read a frame are `Parse` too, where libxmf returned `1`.
 - Values out of range are errors where libwebm wraps them around and writes a file that cannot be used: dimensions and
@@ -51,6 +53,7 @@ The output is the one of libwebm unless one of these is used:
 
 - `SegmentHeader::cues_room` keeps room for the cues before the clusters. libwebm rewrites the file instead, in two passes.
   When the cues are too large, every second one is left out until they fit. They are at the end when none fits.
+- `Muxer::set_end` tells when the last frame ends, for the duration.
 - `SegmentHeader::has_only_keyframe_cues` leaves out the cues that do not lead to a keyframe.
 - `RemuxOptions::cues_first` calculates the room from the input. A little of it is left empty.
 - `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video and audio tracks are copied,

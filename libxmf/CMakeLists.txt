@@ -16,6 +16,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfVpxTypes.h
     XmfWebMReader.h
     XmfWebMTypes.h
+    XmfWebMWriter.h
     )
 
 set(${MODULE_PREFIX}_RESOURCES "")

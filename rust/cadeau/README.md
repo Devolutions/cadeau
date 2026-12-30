@@ -14,6 +14,12 @@ The plane does not expose a single byte slice, because libvpx may leave the padd
 Code that takes a base pointer and a stride, such as a C or SIMD color converter, can use the unsafe `as_ptr()` with `stride()`, `width()` and `height()`.
 Its safety section lists what the caller must uphold: read only the `width()` pixel bytes of each row, and stop using the pointer before the image is dropped.
 
+## Read and write WebM files
+
+`xmf::webm::WebmReader` gives the encoded frames of a file, from the start or from any time, even while the file is being
+written. `xmf::webm::WebmWriter` writes the frames of `VpxEncoder`, or of another encoder, with sound if there is some. The example
+`convert` uses both.
+
 ## Example: generate a WebM file from a PNG image
 
 ```rust,no_run

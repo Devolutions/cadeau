@@ -149,6 +149,7 @@ pub struct Muxer<W> {
     last_track_timestamps_ns: Vec<u64>,
     /// In timecode units. Defaults to the timestamp of the last frame.
     duration: Option<f64>,
+    end_ns: u64,
     /// Whether a call failed after it changed the output or the state, which cannot be trusted anymore.
     has_failed: bool,
 }
@@ -255,6 +256,7 @@ impl<W: Write> Muxer<W> {
             queued_bytes: 0,
             last_timestamp_ns: 0,
             duration: None,
+            end_ns: 0,
             has_failed: false,
         })
     }
@@ -269,9 +271,16 @@ impl<W: Write> Muxer<W> {
         self.duration = Some(duration);
     }
 
+    /// Tells when the last frame ends. [`finalize`](Self::finalize) then writes this as the duration of the file, instead of
+    /// the timestamp of the last frame, unless that one is later.
+    pub fn set_end(&mut self, end_ns: u64) {
+        self.end_ns = end_ns;
+    }
+
     /// Writes a frame.
     ///
-    /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted.
+    /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted. A video frame
+    /// can also be older than the audio frames that are held.
     ///
     /// AV1 frames are temporal units. What a file should not have is removed: temporal delimiters, padding and repeated
     /// frame headers. They are only marked as keyframes if they are, since the format forbids it otherwise.
@@ -280,8 +289,7 @@ impl<W: Write> Muxer<W> {
     ///
     /// - [`MuxError::UnknownTrack`], [`MuxError::InvalidFrame`], [`MuxError::NonMonotonicTimestamp`] and
     ///   [`MuxError::TooMuchQueuedAudio`]: the frame is ignored, and the muxer can still be used.
-    /// - [`MuxError::Io`] when the output fails, and [`MuxError::TimestampOutOfRange`] when audio frames held for the
-    ///   next video frame turn out not to be in order: the output is incomplete, and every later call returns
+    /// - [`MuxError::Io`] when the output fails: the output is incomplete, and every later call returns
     ///   [`MuxError::AlreadyFailed`].
     pub fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
         if self.write_frame_unless_empty(frame)? {
@@ -367,7 +375,7 @@ impl<W: Write> Muxer<W> {
         if needs_cluster {
             self.start_cluster(frame.timestamp_ns)?;
         }
-        self.write_all_queued()?;
+        self.write_queued_in_reach()?;
 
         let reference_ns = self.last_track_timestamps_ns.get(frame.track.index()).copied();
         self.write_block(frame, reference_ns.unwrap_or_default())?;
@@ -377,7 +385,7 @@ impl<W: Write> Muxer<W> {
 
     /// Writes the remaining frames, the cues and, for a seekable output, the final sizes. Then flushes the output.
     ///
-    /// The duration is the timestamp of the last frame. The cues go in the [room](SegmentHeader::cues_room) that was kept
+    /// The duration is the timestamp of the last frame, or the [end](Self::set_end) that was given. The cues go in the [room](SegmentHeader::cues_room) that was kept
     /// for them, if any. A segment that is dropped without being finalized is still
     /// readable, up to its last frame.
     ///
@@ -398,7 +406,7 @@ impl<W: Write> Muxer<W> {
         let duration = self
             .duration
             .filter(|duration| *duration > 0.0)
-            .unwrap_or_else(|| ratio(self.last_timestamp_ns, self.header.timecode_scale_ns));
+            .unwrap_or_else(|| ratio(self.last_timestamp_ns.max(self.end_ns), self.header.timecode_scale_ns));
         // A segment with a single frame at zero keeps the placeholder, like with libwebm.
         if duration > 0.0 {
             let mut bytes = Vec::new();
@@ -448,16 +456,45 @@ impl<W: Write> Muxer<W> {
         });
     }
 
+    /// Writes the queued frames that the current cluster can hold. The next ones are later than the last video frame.
+    fn write_queued_in_reach(&mut self) -> Result<(), MuxError> {
+        while self.queue.front().is_some_and(|frame| self.is_in_reach(frame)) {
+            if let Some(frame) = self.queue.pop_front() {
+                self.write_queued(&frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes all the queued frames, in new clusters where needed.
     fn write_all_queued(&mut self) -> Result<(), MuxError> {
+        self.write_queued_in_reach()?;
+        self.queue.make_contiguous().sort_by_key(|frame| frame.timestamp_ns);
         while let Some(frame) = self.queue.pop_front() {
+            if !self.is_in_reach(&frame) {
+                self.open_cluster(self.timecode(frame.timestamp_ns))?;
+            }
             self.write_queued(&frame)?;
         }
         Ok(())
     }
 
-    /// Writes the queued frames that end before `timestamp_ns`, taking the start of the next one as the end of each.
+    /// Returns whether the current cluster can hold the frame.
+    fn is_in_reach(&self, frame: &QueuedFrame) -> bool {
+        let timecode = self.timecode(frame.timestamp_ns);
+        let age = self
+            .cluster
+            .as_ref()
+            .and_then(|cluster| timecode.checked_sub(cluster.timecode));
+        age.is_some_and(|age| age <= MAX_BLOCK_TIMECODE)
+    }
+
+    /// Writes the queued frames that end before `timestamp_ns` in the current cluster, until one that it cannot hold. The
+    /// start of the next frame is taken as the end of each.
     fn write_queued_before(&mut self, timestamp_ns: u64) -> Result<(), MuxError> {
-        while self.queue.get(1).is_some_and(|next| next.timestamp_ns <= timestamp_ns) {
+        while self.queue.get(1).is_some_and(|next| next.timestamp_ns <= timestamp_ns)
+            && self.queue.front().is_some_and(|frame| self.is_in_reach(frame))
+        {
             if let Some(frame) = self.queue.pop_front() {
                 self.write_queued(&frame)?;
             }
@@ -486,6 +523,7 @@ impl<W: Write> Muxer<W> {
         if self.cluster.is_some() {
             self.write_queued_before(timestamp_ns)?;
         }
+        self.sort_queue_if_needed(timestamp_ns);
         self.write_queued_out_of_reach(timestamp_ns)?;
 
         let start_ns = self
@@ -495,22 +533,36 @@ impl<W: Write> Muxer<W> {
         self.open_cluster(self.timecode(start_ns))
     }
 
+    /// Puts the queued frames in order when one of them could not be written otherwise, in a cluster that starts with the
+    /// first one or with the frame at `timestamp_ns`.
+    ///
+    /// They are not in order when a track is late compared with another one. libwebm fails here. It keeps the order when it
+    /// can, and so does this.
+    fn sort_queue_if_needed(&mut self, timestamp_ns: u64) {
+        let Some(first) = self.queue.front() else { return };
+        let start_ns = first.timestamp_ns.min(timestamp_ns);
+        let timecode = self.timecode(timestamp_ns);
+        let is_lost = |frame: &QueuedFrame| {
+            let is_out_of_reach = timecode.saturating_sub(self.timecode(frame.timestamp_ns)) > MAX_BLOCK_TIMECODE;
+            frame.timestamp_ns < start_ns || is_out_of_reach
+        };
+        if self.queue.iter().any(is_lost) {
+            let frames = self.queue.make_contiguous();
+            frames.sort_by_key(|frame| frame.timestamp_ns);
+        }
+    }
+
     /// Writes the queued frames that cannot be in the same cluster as a frame at `timestamp_ns`.
     ///
     /// They go in the current cluster, or in new ones when it cannot hold them. libwebm fails instead.
     fn write_queued_out_of_reach(&mut self, timestamp_ns: u64) -> Result<(), MuxError> {
         let timecode = self.timecode(timestamp_ns);
-        let is_reachable = |from: u64, to: u64| to.saturating_sub(from) <= MAX_BLOCK_TIMECODE;
         while let Some(queued) = self.queue.front() {
             let queued_timecode = self.timecode(queued.timestamp_ns);
-            if is_reachable(queued_timecode, timecode) {
+            if timecode.saturating_sub(queued_timecode) <= MAX_BLOCK_TIMECODE {
                 break;
             }
-            let fits = self
-                .cluster
-                .as_ref()
-                .is_some_and(|cluster| is_reachable(cluster.timecode, queued_timecode));
-            if !fits {
+            if !self.is_in_reach(queued) {
                 self.open_cluster(queued_timecode)?;
             }
             if let Some(frame) = self.queue.pop_front() {

@@ -1,0 +1,76 @@
+//! See `XmfWebMTypes.h`.
+
+use core::ffi::{c_char, c_int};
+use core::mem::size_of;
+
+pub(crate) const ERROR_OPEN: c_int = -1001;
+pub(crate) const ERROR_INVALID_FILE: c_int = -1002;
+pub(crate) const ERROR_WRITE: c_int = -1003;
+pub(crate) const ERROR_INCOMPLETE_FILE: c_int = -1004;
+pub(crate) const ERROR_READ: c_int = -1005;
+pub(crate) const ERROR_ARGUMENT: c_int = -1006;
+pub(crate) const ERROR_INTERNAL: c_int = -1007;
+pub(crate) const ERROR_ORDER: c_int = -1008;
+pub(crate) const ERROR_NO_FRAME: c_int = -1009;
+pub(crate) const ERROR_TOO_MUCH_WAITING: c_int = -1010;
+
+pub(crate) const KEY_FRAME: u32 = 1;
+
+/// Settings of a track.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMTrackInfo {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub codec: u32,
+    pub width: u32,
+    pub height: u32,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub color_primaries: u32,
+    pub color_transfer: u32,
+    pub color_matrix: u32,
+    pub color_range: u32,
+    pub channels: u32,
+    pub sampling_frequency: f64,
+    pub codec_delay: u64,
+    pub seek_pre_roll: u64,
+    pub default_duration: u64,
+    pub codec_private: *const u8,
+    pub codec_private_size: usize,
+    pub codec_id: *const c_char,
+    pub name: *const c_char,
+    pub language: *const c_char,
+}
+
+/// Encoded frame.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMFrame {
+    pub struct_size: u32,
+    pub track: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub time: u64,
+    pub duration: u64,
+    pub discard_padding: i64,
+    pub data: *const u8,
+    pub size: usize,
+}
+
+/// Reads the size that the caller set at the start of a structure. Returns `None` if it has no room for `T`.
+///
+/// # Safety
+///
+/// `structure` must be null or readable for that size, which is a `u32`.
+pub(crate) unsafe fn checked_size<T>(structure: *const T) -> Option<u32> {
+    if structure.is_null() {
+        return None;
+    }
+    // SAFETY: It is not null, and the caller guarantees the rest.
+    let size = unsafe { structure.cast::<u32>().read() };
+    usize::try_from(size)
+        .ok()
+        .filter(|size| *size >= size_of::<T>())
+        .map(|_| size)
+}

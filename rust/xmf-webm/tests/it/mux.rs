@@ -3,8 +3,8 @@
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
 use xmf_webm::{
-    CodecId, Colour, Dimensions, Frame, MuxError, Muxer, Projection, SegmentHeader, SimpleTag, StereoMode, Tag, Track,
-    TrackNumber,
+    CodecId, Colour, Dimensions, Frame, MuxError, Muxer, Projection, Reader, SegmentHeader, SimpleTag, StereoMode, Tag,
+    Track, TrackNumber,
 };
 
 use crate::ebml::{
@@ -557,4 +557,63 @@ fn held_audio_does_not_prevent_a_long_gap() {
         ],
     );
     assert_eq!(timecodes(&file), [vec![0, 1_000], vec![50_000], vec![100_000]]);
+}
+
+/// Tracks can be late compared with each other: a frame is then refused, or it is in the file.
+#[test]
+fn late_tracks_never_break_the_output() {
+    let mut random = 1u64;
+    let mut next = |limit: u64| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (random >> 33) % limit
+    };
+    for round in 0..300 {
+        let mut header = SegmentHeader::new("test");
+        let video = header
+            .add_track(Track::video(CodecId::Vp8, Dimensions::new(2, 2)))
+            .expect("there is room for the track");
+        let sound = [(); 2].map(|()| {
+            header
+                .add_track(Track::audio(CodecId::Vorbis, 48_000.0, 2))
+                .expect("there is room for the track")
+        });
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+        // The largest steps are longer than a cluster.
+        let max_step = [100, 5_000, 50_000][round % 3];
+        let mut times = [0; 3];
+        let mut expected = Vec::new();
+        for _ in 0..200 {
+            let index = usize::try_from(next(3)).expect("the index is small");
+            times[index] += next(max_step);
+            let track = [video, sound[0], sound[1]][index];
+            let result = muxer.write_frame(Frame {
+                track,
+                timestamp_ns: times[index] * 1_000_000,
+                is_keyframe: index != 0 || next(4) == 0,
+                discard_padding_ns: None,
+                data: b"frame",
+            });
+            match result {
+                Ok(()) => expected.push((track.get(), times[index])),
+                Err(MuxError::NonMonotonicTimestamp { .. }) => {}
+                Err(error) => panic!("round {round}: {error}"),
+            }
+        }
+        if !expected.iter().any(|(track, _)| *track == video.get()) {
+            continue;
+        }
+        let file = muxer.finalize().expect("the output cannot fail").into_inner();
+        let mut reader = Reader::new(Cursor::new(file)).expect("the file is valid");
+        let mut found = Vec::new();
+        while let Some(packet) = reader.next_frame().expect("the file is valid") {
+            found.push((packet.frame.track.get(), packet.frame.timestamp_ns / 1_000_000));
+        }
+        for track in 1..=3 {
+            let of_track = |frames: &[(u8, u64)]| -> Vec<u64> {
+                let frames = frames.iter().filter(|(number, _)| *number == track);
+                frames.map(|(_, time)| *time).collect()
+            };
+            assert_eq!(of_track(&found), of_track(&expected), "round {round}, track {track}");
+        }
+    }
 }

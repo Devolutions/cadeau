@@ -20,6 +20,12 @@ typedef enum
 	XMF_WEBM_ERROR_ARGUMENT = -1006,
 	/** Internal error. */
 	XMF_WEBM_ERROR_INTERNAL = -1007,
+	/** The frame is older than the previous one of its track, or than the last picture. */
+	XMF_WEBM_ERROR_ORDER = -1008,
+	/** There is nothing to write. */
+	XMF_WEBM_ERROR_NO_FRAME = -1009,
+	/** Too many frames wait for one of another track. */
+	XMF_WEBM_ERROR_TOO_MUCH_WAITING = -1010,
 } XmfWebMError;
 
 typedef enum
@@ -54,7 +60,11 @@ typedef struct
 	/** Size at which players show the pictures, or 0 if it is the same. Its unit is usually the pixel. */
 	uint32_t display_width;
 	uint32_t display_height;
-	/** Colors, as codes of ITU-T H.273 where 2 means unknown. If color_range is also 0, all of them are unknown. */
+	/**
+	 * Colors, as codes of ITU-T H.273 where 2 means unknown. They are unknown too when all four values are 0.
+	 *
+	 * The recordings of XmfRecorder have 1, 13, 1 and the full range.
+	 */
 	uint32_t color_primaries;
 	uint32_t color_transfer;
 	uint32_t color_matrix;

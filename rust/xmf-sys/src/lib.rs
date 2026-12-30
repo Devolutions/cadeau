@@ -98,6 +98,16 @@ pub mod raw {
             fn XmfWebMReader_Seek(reader: *mut XmfWebMReader, time: u64, keyTime: *mut u64) -> c_int,
             fn XmfWebMReader_Refresh(reader: *mut XmfWebMReader) -> c_int,
 
+            // Writer
+            fn XmfWebMWriter_New() -> *mut XmfWebMWriter,
+            fn XmfWebMWriter_Free(writer: *mut XmfWebMWriter) -> (),
+            fn XmfWebMWriter_SetFileName(writer: *mut XmfWebMWriter, path: *const c_char) -> c_int,
+            fn XmfWebMWriter_SetBipBuffer(writer: *mut XmfWebMWriter, buffer: *mut XmfBipBuffer) -> c_int,
+            fn XmfWebMWriter_SetCuesRoom(writer: *mut XmfWebMWriter, size: u32) -> c_int,
+            fn XmfWebMWriter_AddTrack(writer: *mut XmfWebMWriter, info: *const XmfWebMTrackInfo) -> c_int,
+            fn XmfWebMWriter_WriteFrame(writer: *mut XmfWebMWriter, frame: *const XmfWebMFrame) -> c_int,
+            fn XmfWebMWriter_Finish(writer: *mut XmfWebMWriter) -> c_int,
+
             // Image
             fn XmfImage_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,
             fn XmfImage_SaveFile(filename: *const c_char, data: *const u8, width: u32, height: u32, step: u32) -> bool,
