@@ -10,6 +10,7 @@ macro_rules! numbered {
         #[repr(u8)]
         pub enum $name { $($(#[$variant_doc])* $variant),* }
 
+        #[allow(dead_code)] // Not all enumerations need all of them.
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
             pub const COUNT: usize = Self::ALL.len();

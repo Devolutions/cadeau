@@ -60,7 +60,6 @@ pub struct Block<'a, S> {
     pub stride: usize,
     pub height: usize,
     pub strengths: Strengths,
-    pub bit_depth: u8,
     pub around: Around,
 }
 
@@ -604,14 +603,13 @@ mod tests {
             let mut near = Near::default();
             let mut from_bytes = [0u8; 64];
             let mut from_words = [0u16; 64];
-            let (stride, height, start, bit_depth, around) = (STRIDE, 8, START, 8, is_inside);
+            let (stride, height, start, around) = (STRIDE, 8, START, is_inside);
             let bytes = Block {
                 samples: &bytes,
                 start,
                 stride,
                 height,
                 strengths,
-                bit_depth,
                 around,
             };
             let words = Block {
@@ -620,7 +618,6 @@ mod tests {
                 stride,
                 height,
                 strengths,
-                bit_depth,
                 around,
             };
             bytes.filter::<8>(&mut near, &mut from_bytes, 8);

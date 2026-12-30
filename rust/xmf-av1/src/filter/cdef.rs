@@ -35,8 +35,7 @@ pub fn filter<S: Sample>(
     out: &mut [Plane<S>; 3],
 ) {
     let colour = &frame.sequence.colour;
-    let bit_depth = colour.bit_depth;
-    let scale = bit_depth - 8;
+    let scale = colour.bit_depth - 8;
     let BlockRow { is_coded, indices, .. } = *blocks;
     let mut near = Near::default();
     for column in (0..is_coded.len()).filter(|column| is_coded[*column]) {
@@ -90,7 +89,6 @@ pub fn filter<S: Sample>(
                 stride: source.stride,
                 height: 8 >> y,
                 strengths,
-                bit_depth,
                 around: Around {
                     has_above: blocks.frame_row > 0,
                     has_below: blocks.frame_row + 8 < frame.rows * 4,

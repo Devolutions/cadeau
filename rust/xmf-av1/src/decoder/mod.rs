@@ -73,6 +73,8 @@ pub struct Decoder {
 
 /// A frame whose tiles are not all read.
 struct PendingFrame<'data> {
+    /// The sequence that the header was read with. Another one can come before the last tiles.
+    sequence: Arc<SequenceHeader>,
     header: FrameHeader,
     tiles: Vec<&'data [u8]>,
 }
@@ -160,7 +162,7 @@ impl Decoder {
                     let layers = unit.layers.unwrap_or_default();
                     let header = match UncompressedHeader::parse(&mut r, &sequence, &self.headers, layers)? {
                         UncompressedHeader::ShowExisting(shown) => {
-                            self.show_existing(shown.slot, &sequence)?;
+                            self.show_existing(shown.slot)?;
                             continue;
                         }
                         UncompressedHeader::Frame(header) => *header,
@@ -173,6 +175,7 @@ impl Decoder {
                         });
                     }
                     let mut frame = PendingFrame {
+                        sequence,
                         header,
                         tiles: Vec::new(),
                     };
@@ -192,8 +195,8 @@ impl Decoder {
 
             let is_complete = |frame: &mut PendingFrame<'_>| frame.tiles.len() == frame.header.tiles.count();
             if pending.as_mut().is_some_and(is_complete) {
-                if let (Some(frame), Some(sequence)) = (pending.take(), self.sequence.clone()) {
-                    self.decode_frame(&sequence, frame)?;
+                if let Some(frame) = pending.take() {
+                    self.decode_frame(frame)?;
                 }
             }
         }
@@ -204,12 +207,12 @@ impl Decoder {
     }
 
     /// Shows a frame that is already decoded.
-    fn show_existing(&mut self, slot: usize, sequence: &SequenceHeader) -> Result<()> {
+    fn show_existing(&mut self, slot: usize) -> Result<()> {
         let frame = self.slots[slot].clone().ok_or(DecodeError::MissingReference)?;
         if !frame.header.is_showable {
             return Err(DecodeError::Corrupt("a frame cannot be shown again"));
         }
-        self.show(&frame, sequence);
+        self.show(&frame);
         if frame.header.frame_type == FrameType::Key {
             // It starts the stream again, as if it was just decoded.
             self.store(u8::MAX, &frame);
@@ -217,14 +220,15 @@ impl Decoder {
         Ok(())
     }
 
-    fn show(&mut self, frame: &StoredFrame, sequence: &SequenceHeader) {
+    fn show(&mut self, frame: &StoredFrame) {
+        let colour = &frame.sequence.colour;
         let samples = match &frame.header.film_grain {
             None => Arc::clone(&frame.samples),
             Some(params) => {
                 let mut samples = Samples::clone(&frame.samples);
                 match &mut samples {
-                    Samples::Eight(planes) => grain::add(planes, params, &sequence.colour),
-                    Samples::Ten(planes) => grain::add(planes, params, &sequence.colour),
+                    Samples::Eight(planes) => grain::add(planes, params, colour),
+                    Samples::Ten(planes) => grain::add(planes, params, colour),
                 }
                 Arc::new(samples)
             }
@@ -245,15 +249,15 @@ impl Decoder {
         }
     }
 
-    fn decode_frame(&mut self, sequence: &SequenceHeader, frame: PendingFrame<'_>) -> Result<()> {
-        let frame = if sequence.colour.bit_depth == 8 {
-            self.decode_samples::<u8>(sequence, frame)?
+    fn decode_frame(&mut self, frame: PendingFrame<'_>) -> Result<()> {
+        let frame = if frame.sequence.colour.bit_depth == 8 {
+            self.decode_samples::<u8>(frame)?
         } else {
-            self.decode_samples::<u16>(sequence, frame)?
+            self.decode_samples::<u16>(frame)?
         };
         let frame = Arc::new(frame);
         if frame.header.is_shown {
-            self.show(&frame, sequence);
+            self.show(&frame);
         }
         self.store(frame.header.refreshed_slots, &frame);
         Ok(())
@@ -261,8 +265,11 @@ impl Decoder {
 
     fn decode_samples<S: StoredSample>(
         &mut self,
-        sequence: &SequenceHeader,
-        PendingFrame { header, tiles }: PendingFrame<'_>,
+        PendingFrame {
+            sequence,
+            header,
+            tiles,
+        }: PendingFrame<'_>,
     ) -> Result<StoredFrame> {
         let size = header.size;
         let format = Format::new(&sequence.colour);
@@ -309,7 +316,7 @@ impl Decoder {
 
         let info = |motion_field| {
             let segments = previous_segments.as_ref().map(|segments| segments.as_slice());
-            FrameInfo::new(sequence, &header, motion_field, segments, is_scaled)
+            FrameInfo::new(&sequence, &header, motion_field, segments, is_scaled)
         };
         let motion_field = header.uses_ref_frame_mvs.then(|| {
             let saved = stored.each_ref().map(|stored| stored.as_ref()?.motion.as_ref());
@@ -335,6 +342,7 @@ impl Decoder {
         let motion = decoded.motion;
 
         Ok(StoredFrame {
+            sequence,
             header: Arc::new(header),
             samples: Arc::new(S::wrap(decoded.planes)),
             format,

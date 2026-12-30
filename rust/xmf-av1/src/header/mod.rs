@@ -6,7 +6,7 @@ mod write;
 
 pub use frame::{
     CdefParams, DeltaParams, FilmGrain, FrameHeader, FrameSize, FrameType, GlobalMotion, GrainPlane, InterpFilter,
-    LoopFilterParams, MotionType, QuantParams, References, RestorationParams, RestorationType, Segmentation,
-    ShownFrame, TileInfo, TxMode, UncompressedHeader, REFS_PER_FRAME, REF_SLOTS, SEGMENTS,
+    LoopFilterParams, MotionType, QuantParams, References, RestorationParams, RestorationType, Segmentation, TileInfo,
+    TxMode, UncompressedHeader, REFS_PER_FRAME, REF_SLOTS, SEGMENTS,
 };
-pub use sequence::{Colour, DecoderModel, OperatingPoint, SequenceHeader, Toggle};
+pub use sequence::{Colour, OperatingPoint, SequenceHeader, Toggle};

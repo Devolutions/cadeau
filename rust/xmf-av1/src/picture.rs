@@ -35,10 +35,6 @@ impl<S: Copy + Default> Plane<S> {
         &self.samples[row * self.stride..][..self.width]
     }
 
-    pub fn row_mut(&mut self, row: usize) -> &mut [S] {
-        &mut self.samples[row * self.stride..][..self.width]
-    }
-
     /// Copies the visible samples of `other` to a position.
     pub fn paste(&mut self, row: usize, column: usize, other: &Self) {
         let width = other.width.min(self.width.saturating_sub(column));
@@ -95,21 +91,12 @@ impl<T: Copy> Grid<T> {
         self.columns = columns;
     }
 
-    pub fn columns(&self) -> usize {
-        self.columns
-    }
-
     pub fn rows(&self) -> usize {
         self.cells.len().checked_div(self.columns).unwrap_or(0)
     }
 
     pub fn as_slice(&self) -> &[T] {
         &self.cells
-    }
-
-    #[inline(always)]
-    pub fn get(&self, row: usize, column: usize) -> T {
-        self.cells[row * self.columns + column]
     }
 
     #[inline(always)]

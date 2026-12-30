@@ -7,13 +7,14 @@ use crate::block::SavedMvs;
 use crate::entropy::Cdfs;
 use crate::filter::RowBuffer;
 use crate::frame::{Format, Samples};
-use crate::header::FrameHeader;
+use crate::header::{FrameHeader, SequenceHeader};
 use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
 
 /// What the next frames can use of a frame: section 7.20 of the specification.
 #[derive(Debug)]
 pub struct StoredFrame {
+    pub sequence: Arc<SequenceHeader>,
     pub header: Arc<FrameHeader>,
     pub samples: Arc<Samples>,
     pub format: Format,

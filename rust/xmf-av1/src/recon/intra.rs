@@ -4,7 +4,7 @@ use super::{Reconstruction, Surroundings};
 use crate::block::{Block, ColourMap};
 use crate::picture::Plane;
 use crate::predict::intra::{
-    predict, predict_direction, predict_filter, predict_palette, EdgeFilter, Edges, LumaDetail, Target,
+    predict, predict_direction, predict_filter, predict_palette, EdgeFilter, LumaDetail, Target,
 };
 use crate::sample::Sample;
 use crate::types::{FilterIntraMode, IntraMode, TxSize};

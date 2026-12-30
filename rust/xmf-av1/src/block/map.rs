@@ -78,9 +78,4 @@ impl BlockMap {
             _ => lines.for_each(|line| line[..width].fill(number)),
         }
     }
-
-    /// Returns the last block that was added.
-    pub fn last_mut(&mut self) -> Option<&mut BlockInfo> {
-        self.blocks.last_mut()
-    }
 }

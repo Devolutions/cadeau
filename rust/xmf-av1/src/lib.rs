@@ -5,8 +5,6 @@
 //! The code is our own, written from the AV1 specification. See `PORTING.md`.
 
 #![forbid(unsafe_code)]
-// Until the encoder uses everything.
-#![allow(dead_code, unused_imports)]
 // The items are public inside of the crate. Only what this file exports is public.
 #![allow(unreachable_pub)]
 // A codec converts integers all the time, and its inner functions have to be inlined to use vectors.
@@ -31,6 +29,7 @@ use {md5 as _, xmf_vp9 as _}; // Used by the integration tests and by an example
 mod bits;
 mod block;
 mod decoder;
+#[allow(dead_code, unused_imports)] // Parts of it are still being written.
 mod encoder;
 mod entropy;
 mod error;

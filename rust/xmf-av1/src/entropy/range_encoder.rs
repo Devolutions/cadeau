@@ -78,6 +78,7 @@ impl RangeEncoder {
     }
 
     /// Returns about how many bits are written, in 1/8 of a bit.
+    #[allow(dead_code)] // For the choices of the encoder.
     pub fn position(&self) -> u64 {
         let whole = 8 * self.data.len() as u64 + u64::from(self.pending);
         // The logarithm of the range, with straight lines between the powers of 2.

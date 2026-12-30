@@ -90,6 +90,7 @@ impl<S: Sample> Edges<S> {
     ///
     /// `above_count` and `left_count` say how many samples there are above and on the left, up to `width + height`. The
     /// last one is repeated.
+    #[cfg(test)]
     pub fn new(
         samples: &[S],
         stride: usize,

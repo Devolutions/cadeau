@@ -61,6 +61,61 @@ fn truncated_key_frames_are_errors() {
     }
 }
 
+/// Another sequence between the header of a frame and its tiles is only for the next frames.
+#[test]
+fn sequence_before_the_last_tiles_is_for_the_next_frames() {
+    /// `OBU_SEQUENCE_HEADER`
+    const SEQUENCE: u8 = 1;
+    /// `OBU_TILE_GROUP`
+    const TILES: u8 = 4;
+
+    let packets = fixture("tiles");
+    let units = units(&packets[0]);
+    let last_tiles = units.iter().rposition(|unit| unit[0] >> 3 & 15 == TILES);
+    let last_tiles = last_tiles.expect("the tiles have their own units");
+    let mut clean = decoder(1);
+    clean.decode(&packets[0]).expect("the packet is valid");
+    let expected = clean.next_frame().map(frame_md5);
+
+    for name in FIXTURES {
+        let others = self::units(&fixture(name)[0]);
+        let sequence = others.into_iter().find(|unit| unit[0] >> 3 & 15 == SEQUENCE);
+        let mut damaged = units.clone();
+        damaged.insert(last_tiles, sequence.expect("a stream starts with its sequence"));
+        for threads in [1, 3] {
+            let mut decoder = decoder(threads);
+            assert_eq!(decoder.decode(&damaged.concat()), Ok(()), "{name}");
+            assert_eq!(decoder.next_frame().map(frame_md5), expected, "{name}");
+            // The next frames can be wrong, but only give errors.
+            for packet in &packets[1..] {
+                let _ = decoder.decode(packet);
+            }
+        }
+    }
+}
+
+/// Cuts a packet into its units. Each has its size.
+fn units(packet: &[u8]) -> Vec<Vec<u8>> {
+    let mut units = Vec::new();
+    let mut rest = packet;
+    while !rest.is_empty() {
+        assert_eq!(rest[0] & 2, 2, "the unit has a size");
+        let mut start = if rest[0] & 4 == 0 { 1 } else { 2 };
+        let mut size = 0;
+        for shift in (0..).step_by(7) {
+            size |= usize::from(rest[start] & 127) << shift;
+            start += 1;
+            if rest[start - 1] < 128 {
+                break;
+            }
+        }
+        let (unit, next) = rest.split_at(start + size);
+        units.push(unit.to_vec());
+        rest = next;
+    }
+    units
+}
+
 #[test]
 fn damaged_streams_do_not_panic() {
     let streams = FIXTURES.map(fixture);

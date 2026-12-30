@@ -1,6 +1,5 @@
 //! Vectors for the transforms: 16 bits are enough when the samples have 8 bits.
 
-use bytemuck::cast;
 use wide::{i16x8, i32x4, i32x8};
 
 use crate::vector::{dot, interleave, pack};

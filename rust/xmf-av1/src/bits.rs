@@ -109,6 +109,7 @@ impl BitWriter {
     }
 
     /// `ns(n)`: integer below `limit`.
+    #[cfg(test)] // The encoder does not write any.
     pub fn below(&mut self, value: u32, limit: u32) {
         let width = u32::BITS - limit.leading_zeros();
         let short_count = (1 << width) - limit;
@@ -117,11 +118,6 @@ impl BitWriter {
         } else {
             self.bits(value + short_count, width);
         }
-    }
-
-    /// Fills the last byte with zeros.
-    pub fn align(&mut self) {
-        self.used = 0;
     }
 
     /// Ends the payload of a unit: a one, then zeros.
