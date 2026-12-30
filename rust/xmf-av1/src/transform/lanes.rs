@@ -3,6 +3,8 @@
 use bytemuck::cast;
 use wide::{i16x8, i32x4, i32x8};
 
+use crate::vector::{dot, interleave, pack};
+
 /// Scale of the factors.
 const FACTOR_BITS: i32 = 12;
 
@@ -27,7 +29,8 @@ pub trait Lanes: Copy {
     const ZERO: Self;
 
     fn from_array(values: [i32; 8]) -> Self;
-    fn to_array(self) -> [i32; 8];
+    /// The values, which have to fit in 16 bits.
+    fn to_words(self) -> i16x8;
 
     /// The sum and the difference, within the range: `H()` in the specification.
     fn sum_and_difference(self, other: Self, range: Range) -> [Self; 2];
@@ -59,8 +62,8 @@ impl Lanes for i32x8 {
     }
 
     #[inline(always)]
-    fn to_array(self) -> [i32; 8] {
-        self.to_array()
+    fn to_words(self) -> i16x8 {
+        i16x8::from_i32x8_saturate(self)
     }
 
     #[inline(always)]
@@ -129,8 +132,8 @@ impl Lanes for i16x8 {
     }
 
     #[inline(always)]
-    fn to_array(self) -> [i32; 8] {
-        i32x8::from_i16x8(self).to_array()
+    fn to_words(self) -> i16x8 {
+        self
     }
 
     #[inline(always)]
@@ -179,27 +182,10 @@ impl Lanes for i16x8 {
     }
 }
 
-/// Alternates the lanes: those of the first halves, then those of the last halves.
-#[inline(always)]
-fn interleave(a: i16x8, b: i16x8) -> [i16x8; 2] {
-    // The compiler sees that this only interleaves.
-    let widen = |values: i16x8| -> [i32x4; 2] { cast(i32x8::from_u16x8(cast(values))) };
-    let ([a0, a1], [b0, b1]) = (widen(a), widen(b));
-    [cast(a0 | b0 << 16), cast(a1 | b1 << 16)]
-}
-
-/// `a * by_a + b * by_b` for interleaved values.
-#[inline(always)]
-fn dot(pairs: [i16x8; 2], by_a: i32, by_b: i32) -> [i32x4; 2] {
-    let (a, b) = (by_a as i16, by_b as i16);
-    let factors = i16x8::new([a, b, a, b, a, b, a, b]);
-    pairs.map(|pairs| pairs.dot(factors))
-}
-
 /// Removes the scale of the factors, then divides by `1 << shift`. Both round. The result is limited to 16 bits.
 #[inline(always)]
 fn narrow(values: [i32x4; 2], shift: i32) -> i16x8 {
     let round = |values: i32x4, shift: i32| (values + i32x4::splat((1 << shift) >> 1)) >> shift;
     let values = values.map(|values| round(round(values, FACTOR_BITS), shift));
-    i16x8::from_i32x8_saturate(cast(values))
+    pack(values)
 }

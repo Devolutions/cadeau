@@ -20,7 +20,8 @@
     clippy::similar_names,
     clippy::too_many_arguments,
     clippy::type_complexity,
-    clippy::useless_let_if_seq
+    clippy::useless_let_if_seq,
+    single_use_lifetimes // An `impl Trait` cannot have an anonymous one.
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
@@ -45,6 +46,7 @@ mod tables;
 mod threads;
 mod transform;
 mod types;
+mod vector;
 
 pub use decoder::{Decoder, DecoderConfig};
 pub use encoder::{ConfigError, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet};

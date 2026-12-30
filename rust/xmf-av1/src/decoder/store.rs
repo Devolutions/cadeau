@@ -1,9 +1,11 @@
 //! Frames that the decoder keeps, and the memory of those that it does not need anymore.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use super::tile::{TileParts, WorkMemory};
 use crate::block::SavedMvs;
 use crate::entropy::Cdfs;
+use crate::filter::RowBuffer;
 use crate::frame::{Format, Samples};
 use crate::header::FrameHeader;
 use crate::picture::{Grid, Plane};
@@ -25,19 +27,53 @@ pub struct StoredFrame {
 /// Frames that can be used again.
 const MAX_POOLED: usize = 3;
 
+/// Memory for the samples and the tiles of frames with one type of samples.
+#[derive(Debug)]
+pub struct SamplePool<S> {
+    planes: Vec<[Plane<S>; 3]>,
+    /// For the tiles of a frame.
+    pub parts: Vec<TileParts<S>>,
+    /// Rows between the decoding and the filters, when these have their own thread.
+    pub rows: Vec<RowBuffer<S>>,
+    /// One for each thread.
+    pub work: Mutex<Vec<WorkMemory<S>>>,
+}
+
+impl<S> Default for SamplePool<S> {
+    fn default() -> Self {
+        Self {
+            planes: Vec::new(),
+            parts: Vec::new(),
+            rows: Vec::new(),
+            work: Mutex::default(),
+        }
+    }
+}
+
+impl<S> SamplePool<S> {
+    /// Returns the memory of an old frame, or empty planes.
+    pub fn take_planes(&mut self) -> [Plane<S>; 3]
+    where
+        S: Default,
+    {
+        self.planes.pop().unwrap_or_default()
+    }
+}
+
 /// Memory of old frames.
 #[derive(Debug, Default)]
 pub struct Pool {
-    eight: Vec<[Plane<u8>; 3]>,
-    ten: Vec<[Plane<u16>; 3]>,
+    eight: SamplePool<u8>,
+    ten: SamplePool<u16>,
+    pub motion: Vec<SavedMvs>,
 }
 
 impl Pool {
     /// Takes the memory of a frame, when nothing else uses it.
     pub fn recycle(&mut self, samples: Arc<Samples>) {
         match Arc::into_inner(samples) {
-            Some(Samples::Eight(planes)) if self.eight.len() < MAX_POOLED => self.eight.push(planes),
-            Some(Samples::Ten(planes)) if self.ten.len() < MAX_POOLED => self.ten.push(planes),
+            Some(Samples::Eight(planes)) if self.eight.planes.len() < MAX_POOLED => self.eight.planes.push(planes),
+            Some(Samples::Ten(planes)) if self.ten.planes.len() < MAX_POOLED => self.ten.planes.push(planes),
             _ => (),
         }
     }
@@ -50,8 +86,7 @@ pub trait StoredSample: Sample {
 
     fn wrap(planes: [Plane<Self>; 3]) -> Samples;
 
-    /// Returns the memory of an old frame, or empty planes.
-    fn take_planes(pool: &mut Pool) -> [Plane<Self>; 3];
+    fn pool(pool: &mut Pool) -> &mut SamplePool<Self>;
 }
 
 impl StoredSample for u8 {
@@ -66,8 +101,8 @@ impl StoredSample for u8 {
         Samples::Eight(planes)
     }
 
-    fn take_planes(pool: &mut Pool) -> [Plane<Self>; 3] {
-        pool.eight.pop().unwrap_or_default()
+    fn pool(pool: &mut Pool) -> &mut SamplePool<Self> {
+        &mut pool.eight
     }
 }
 
@@ -83,7 +118,7 @@ impl StoredSample for u16 {
         Samples::Ten(planes)
     }
 
-    fn take_planes(pool: &mut Pool) -> [Plane<Self>; 3] {
-        pool.ten.pop().unwrap_or_default()
+    fn pool(pool: &mut Pool) -> &mut SamplePool<Self> {
+        &mut pool.ten
     }
 }

@@ -7,7 +7,7 @@ use crate::picture::Plane;
 use crate::predict::blend::{
     difference_mask, distance_weight, fade_mask, overlap_above, overlap_left, wedge_mask, FadeMode, Halves, Mask,
 };
-use crate::predict::inter::{predict, predict_scaled, Interpolation, Output, ScaledPosition, SourceBuffer};
+use crate::predict::inter::{copy, predict, predict_scaled, Interpolation, Output, ScaledPosition, SourceBuffer};
 use crate::predict::round2_signed;
 use crate::predict::warp::{self, Shear, WarpParams};
 use crate::sample::Sample;
@@ -62,6 +62,10 @@ fn predict_area<S: Sample, O: Output<S>>(
             horizontal,
             vertical,
         };
+        if (interpolation.x, interpolation.y) == (0, 0) {
+            copy(plane.region(x >> 4, y >> 4, size, buffer), size, out, out_stride);
+            return;
+        }
         let source = plane.block(x >> 4, y >> 4, size, buffer);
         predict(source, interpolation, size, setting.bit_depth, out, out_stride);
         return;
@@ -226,20 +230,21 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             scale: None,
         };
         let mv = block.info.mvs[0];
-        let out = &mut self.other;
+        let out = &mut self.scratch.other;
         predict_area(
             setting,
             &source,
             area,
             mv,
             &block.info,
-            &mut self.source,
+            &mut self.scratch.source,
             out,
             area.width,
         );
+        let start = self.position(area.plane, area.y, area.x);
         let plane = &mut self.planes[area.plane];
-        let lines = plane.samples[area.y * plane.stride + area.x..].chunks_mut(plane.stride);
-        for (line, other) in lines.zip(self.other.chunks_exact(area.width)).take(area.height) {
+        let lines = plane.samples[start..].chunks_mut(plane.stride);
+        for (line, other) in lines.zip(self.scratch.other.chunks_exact(area.width)).take(area.height) {
             line[..area.width].copy_from_slice(other);
         }
     }
@@ -250,15 +255,16 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         let Some(reference) = self.reference(block, 0) else {
             return;
         };
+        let start = self.position(area.plane, area.y, area.x);
         let plane = &mut self.planes[area.plane];
-        let out = &mut plane.samples[area.y * plane.stride + area.x..];
+        let out = &mut plane.samples[start..];
         predict_area(
             setting,
             &reference,
             area,
             block.mvs[0],
             block,
-            &mut self.source,
+            &mut self.scratch.source,
             out,
             plane.stride,
         );
@@ -276,9 +282,18 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         let Some(reference) = self.reference(&block.info, 0) else {
             return;
         };
+        let start = self.position(area.plane, area.y, area.x);
         let plane = &mut self.planes[area.plane];
-        let out = &mut plane.samples[area.y * plane.stride + area.x..];
-        predict_warped(setting, &reference, area, &warp, &mut self.source, out, plane.stride);
+        let out = &mut plane.samples[start..];
+        predict_warped(
+            setting,
+            &reference,
+            area,
+            &warp,
+            &mut self.scratch.source,
+            out,
+            plane.stride,
+        );
     }
 
     /// Predicts from two references.
@@ -290,14 +305,31 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             let Some(reference) = self.reference(info, list) else {
                 return;
             };
-            let out = &mut self.halves[list];
+            let out = &mut self.scratch.halves[list];
             match warp {
                 Some(warp) => {
-                    predict_warped(setting, &reference, area, &warp, &mut self.source, out, area.width);
+                    predict_warped(
+                        setting,
+                        &reference,
+                        area,
+                        &warp,
+                        &mut self.scratch.source,
+                        out,
+                        area.width,
+                    );
                 }
                 None => {
                     let mv = info.mvs[list];
-                    predict_area(setting, &reference, area, mv, info, &mut self.source, out, area.width);
+                    predict_area(
+                        setting,
+                        &reference,
+                        area,
+                        mv,
+                        info,
+                        &mut self.scratch.source,
+                        out,
+                        area.width,
+                    );
                 }
             }
         }
@@ -305,13 +337,14 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         let size = (area.width, area.height);
         let count = area.width * area.height;
         let halves = Halves {
-            first: &self.halves[0][..count],
-            second: &self.halves[1][..count],
+            first: &self.scratch.halves[0][..count],
+            second: &self.scratch.halves[1][..count],
         };
         let bit_depth = setting.bit_depth;
+        let start = self.position(area.plane, area.y, area.x);
         let plane = &mut self.planes[area.plane];
         let stride = plane.stride;
-        let out = &mut plane.samples[area.y * stride + area.x..];
+        let out = &mut plane.samples[start..];
         let is_halved = setting.shifts.0 == 1;
         match block.compound {
             Compound::Average => halves.average(size, bit_depth, out, stride),
@@ -327,10 +360,10 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             }
             Compound::Difference { is_inverse } => {
                 if area.plane == 0 {
-                    difference_mask(halves, bit_depth, is_inverse, &mut self.mask);
+                    difference_mask(halves, bit_depth, is_inverse, &mut self.scratch.mask);
                 }
                 let mask = Mask {
-                    weights: &self.mask,
+                    weights: &self.scratch.mask,
                     stride: info.size.width(),
                     is_halved,
                 };
@@ -362,9 +395,17 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             return;
         };
         let warp = self.global_warp(block, 0, area);
-        let out = &mut self.other;
+        let out = &mut self.scratch.other;
         match warp {
-            Some(warp) => predict_warped(setting, &reference, area, &warp, &mut self.source, out, area.width),
+            Some(warp) => predict_warped(
+                setting,
+                &reference,
+                area,
+                &warp,
+                &mut self.scratch.source,
+                out,
+                area.width,
+            ),
             None => {
                 let mv = block.info.mvs[0];
                 predict_area(
@@ -373,7 +414,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
                     area,
                     mv,
                     &block.info,
-                    &mut self.source,
+                    &mut self.scratch.source,
                     out,
                     area.width,
                 );
@@ -383,9 +424,9 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         let size = (area.width, area.height);
         let mask = match inter_intra.wedge {
             None => {
-                fade_mask(inter_intra.mode, size, &mut self.mask);
+                fade_mask(inter_intra.mode, size, &mut self.scratch.mask);
                 Mask {
-                    weights: &self.mask,
+                    weights: &self.scratch.mask,
                     stride: area.width,
                     is_halved: false,
                 }
@@ -398,9 +439,10 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
                 None => return,
             },
         };
+        let start = self.position(area.plane, area.y, area.x);
         let plane = &mut self.planes[area.plane];
-        let out = &mut plane.samples[area.y * plane.stride + area.x..];
-        mask.blend(&self.other, size, out, plane.stride);
+        let out = &mut plane.samples[start..];
+        mask.blend(&self.scratch.other, size, out, plane.stride);
     }
 
     /// Overlapped motion compensation process: blends the predictions with the motion of the blocks around.
@@ -462,24 +504,25 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         let Some(reference) = self.reference(other, 0) else {
             return;
         };
-        let out = &mut self.other;
+        let out = &mut self.scratch.other;
         predict_area(
             setting,
             &reference,
             area,
             other.mvs[0],
             other,
-            &mut self.source,
+            &mut self.scratch.source,
             out,
             area.width,
         );
+        let start = self.position(area.plane, area.y, area.x);
         let plane = &mut self.planes[area.plane];
-        let out = &mut plane.samples[area.y * plane.stride + area.x..];
+        let out = &mut plane.samples[start..];
         let size = (area.width, area.height);
         if is_above {
-            overlap_above(&self.other, size, out, plane.stride);
+            overlap_above(&self.scratch.other, size, out, plane.stride);
         } else {
-            overlap_left(&self.other, size, out, plane.stride);
+            overlap_left(&self.scratch.other, size, out, plane.stride);
         }
     }
 }

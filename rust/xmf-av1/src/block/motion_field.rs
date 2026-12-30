@@ -1,7 +1,7 @@
 //! Motion of other frames: sections 7.9 and 7.19 of the specification.
 
 use super::tile::FrameInfo;
-use super::BlockMap;
+use super::{BlockInfo, BlockMap};
 use crate::types::{
     MotionVector, RefFrame, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME,
     LAST_FRAME, NO_REF,
@@ -38,36 +38,48 @@ pub struct SavedMvs {
     pub blocks: Vec<SavedMotion>,
     /// `SavedOrderHints`, from `LAST_FRAME`.
     pub ref_order_hints: [u32; 7],
+    /// Motion of each block of a tile. This is only here to use its memory again.
+    of_blocks: Vec<SavedMotion>,
 }
 
 impl SavedMvs {
-    pub fn new(frame: &FrameInfo<'_>) -> Self {
-        let (rows, columns) = (frame.rows / 2, frame.columns / 2);
-        Self {
-            rows,
-            columns,
-            blocks: vec![SavedMotion::NONE; rows * columns],
-            ref_order_hints: frame.header.ref_order_hints,
-        }
+    /// Starts another frame. All blocks have to be saved after this.
+    pub fn reset(&mut self, frame: &FrameInfo<'_>) {
+        (self.rows, self.columns) = (frame.rows / 2, frame.columns / 2);
+        self.blocks.resize(self.rows * self.columns, SavedMotion::NONE);
+        self.ref_order_hints = frame.header.ref_order_hints;
     }
 
     /// Motion field motion vector storage process, for the blocks of a tile.
     pub fn save(&mut self, frame: &FrameInfo<'_>, map: &BlockMap) {
-        for row in map.rows().start / 2..map.rows().end / 2 {
-            for column in map.columns().start / 2..map.columns().end / 2 {
-                let Some(block) = map.get(2 * row + 1, 2 * column + 1) else {
-                    continue;
-                };
-                let mut saved = SavedMotion::NONE;
-                for (reference, mv) in block.refs.into_iter().zip(block.mvs) {
-                    let is_short = mv.row.abs() <= MAX_SAVED && mv.column.abs() <= MAX_SAVED;
-                    if reference > INTRA_FRAME && frame.distance(reference) < 0 && is_short {
-                        saved = SavedMotion { mv, reference };
-                    }
+        // Whether the motion towards each reference is saved. Only those that are shown before this frame are.
+        let mut is_saved = [false; ALTREF_FRAME as usize + 1];
+        for reference in LAST_FRAME..=ALTREF_FRAME {
+            is_saved[reference as usize] = frame.distance(reference) < 0;
+        }
+        let motion = |block: &BlockInfo| {
+            let mut saved = SavedMotion::NONE;
+            for (reference, mv) in block.refs.into_iter().zip(block.mvs) {
+                let is_short = mv.row.abs() <= MAX_SAVED && mv.column.abs() <= MAX_SAVED;
+                if reference > INTRA_FRAME && is_saved[reference as usize] && is_short {
+                    saved = SavedMotion { mv, reference };
                 }
-                self.blocks[row * self.columns + column] = saved;
+            }
+            saved
+        };
+        // Most blocks cover many places, so this finds the motion of each block once.
+        let mut motions = std::mem::take(&mut self.of_blocks);
+        motions.clear();
+        motions.push(SavedMotion::NONE);
+        motions.extend(map.blocks().iter().map(motion));
+        let (first_column, columns) = (map.columns().start / 2, map.columns().len() / 2);
+        for row in map.rows().start / 2..map.rows().end / 2 {
+            let places = &mut self.blocks[row * self.columns + first_column..][..columns];
+            for (place, numbers) in places.iter_mut().zip(map.numbers(2 * row + 1).chunks_exact(2)) {
+                *place = motions[numbers[1] as usize];
             }
         }
+        self.of_blocks = motions;
     }
 }
 

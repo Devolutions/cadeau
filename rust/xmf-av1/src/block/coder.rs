@@ -26,6 +26,15 @@ pub trait Coder {
     /// An integer below `limit`.
     fn below(&mut self, limit: u32, value: u32) -> u32;
 
+    /// Runs a loop that codes many symbols. A reader can keep its state in registers during this time.
+    #[inline(always)]
+    fn run<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        work(self)
+    }
+
     /// A symbol that is the position of a value in `all`.
     #[inline(always)]
     fn choice<T: Copy + PartialEq, const LEN: usize>(&mut self, cdf: &mut Cdf<LEN>, all: &[T], value: T) -> T {
@@ -40,6 +49,15 @@ pub trait Coder {
 
 impl Coder for RangeDecoder<'_> {
     const IS_READER: bool = true;
+
+    #[inline(always)]
+    fn run<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
+        // Nothing else can see this copy.
+        let mut decoder = self.clone();
+        let result = work(&mut decoder);
+        *self = decoder;
+        result
+    }
 
     #[inline(always)]
     fn symbol<const LEN: usize>(&mut self, cdf: &mut Cdf<LEN>, symbol_count: usize, _: usize) -> usize {

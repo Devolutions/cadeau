@@ -16,7 +16,7 @@ The source is the text of the AV1 specification, version 1.0.0 with Errata 1. Co
 | `encoder` | | Our own methods. The specification only says how to read a stream. |
 | `block` | 5.11, 7.9, 7.10, 8.3.2 | The same functions read and write the blocks. |
 | `recon` | 7.11, 7.12.3 | From the blocks to the samples, for the decoder and the encoder. |
-| `filter` | 7.14 to 7.18 | They change the frame in place. CDEF and the restoration first keep the rows around their bands. |
+| `filter` | 7.14 to 7.18 | The loop filter and CDEF work on a few rows, between the prediction and the frame. The restoration changes the frame in place, and first keeps the rows around its bands. |
 | `obu.rs`, `decoder` | 5.3, 5.9 to 5.11, 7.4, 7.18, 7.20, 7.21 | |
 
 # Checking the tables again
@@ -30,7 +30,10 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 
 # Choices
 
-- `forbid(unsafe_code)`. Vectors come from the crate `wide`.
+- `forbid(unsafe_code)`. Vectors come from the crate `wide`, and have 128 bits. `vector.rs` has what `wide` misses.
+- A frame with one tile is decoded one row of superblocks after the other, in a small memory that stays in the cache (`filter/rows.rs`). The filters write the rows that are done to the frame. With more than one thread, they run on their own one, at the same time (`pipeline` in `threads.rs`). The tiles of a frame with several of them are decoded at the same time, and then the whole frame is filtered.
+- The decoder keeps the memory of old frames and tiles for the next ones.
+- Screens have large areas with one colour. The filters look for them first, because they do not change them.
 - 8 and 10 bits, 4:2:0, 4:4:4 or luma only. Not 12 bits, nor 4:2:2, nor large scale tiles.
 - A packet gives at most one frame: the last one that it shows. With layers, this is the largest one.
 - Functions on samples are generic: bytes for 8 bits, and 16-bit words for 10 bits.

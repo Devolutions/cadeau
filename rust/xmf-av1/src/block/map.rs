@@ -51,6 +51,18 @@ impl BlockMap {
         self.blocks.get((self.numbers[index] as usize).wrapping_sub(1))
     }
 
+    /// All blocks, in the order of the stream.
+    pub fn blocks(&self) -> &[BlockInfo] {
+        &self.blocks
+    }
+
+    /// Numbers of the blocks in a row of the tile: 0 where there is none, or else one more than the index in
+    /// [`blocks`](Self::blocks).
+    pub fn numbers(&self, row: usize) -> &[u32] {
+        let columns = self.columns.len();
+        &self.numbers[(row - self.rows.start) * columns..][..columns]
+    }
+
     /// Adds a block. Its part outside of the tile is ignored.
     pub fn insert(&mut self, row: usize, column: usize, block: BlockInfo) {
         self.blocks.push(block);
@@ -58,8 +70,12 @@ impl BlockMap {
         let width = block.size.width4().min(self.columns.end - column);
         let height = block.size.height4().min(self.rows.end - row);
         let start = (row - self.rows.start) * self.columns.len() + column - self.columns.start;
-        for line in self.numbers[start..].chunks_mut(self.columns.len()).take(height) {
-            line[..width].fill(number);
+        let lines = self.numbers[start..].chunks_mut(self.columns.len()).take(height);
+        match width {
+            1 => lines.for_each(|line| line[0] = number),
+            2 => lines.for_each(|line| line[..2].fill(number)),
+            4 => lines.for_each(|line| line[..4].fill(number)),
+            _ => lines.for_each(|line| line[..width].fill(number)),
         }
     }
 

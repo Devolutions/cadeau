@@ -24,7 +24,7 @@ pub use map::BlockMap;
 pub use motion_field::{MotionField, SavedMvs};
 pub use mv_stack::MvStack;
 pub use palette::{ColourMap, MAX_COLOURS};
-pub use tile::{FrameInfo, TileCoder};
+pub use tile::{FrameInfo, TileCoder, TileMemory};
 pub use transform::{chroma_tx_size, TransformTree};
 
 use crate::header::InterpFilter;

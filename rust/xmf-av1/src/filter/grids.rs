@@ -1,5 +1,7 @@
 //! What the filters after the prediction need to know about the blocks, by position.
 
+use wide::u8x16;
+
 use crate::block::{BlockInfo, FrameInfo};
 use crate::picture::Grid;
 use crate::types::{BlockSize, TxSize};
@@ -39,6 +41,43 @@ impl EdgeCell {
     pub fn has_above(self) -> bool {
         self.0 & Self::ABOVE != 0
     }
+
+    /// Calls `work` with the position of each cell whose left edge is filtered, in at least one of two rows.
+    #[inline(always)]
+    pub fn for_each_left(rows: [&[Self]; 2], mut work: impl FnMut(usize)) {
+        for start in (0..rows[0].len()).step_by(16) {
+            let cells = Self::load(&rows[0][start..]) | Self::load(&rows[1][start..]);
+            // This moves the bit to the top of the bytes.
+            let mut marks = (cells + cells).move_mask();
+            while marks != 0 {
+                work(start + marks.trailing_zeros() as usize);
+                marks &= marks - 1;
+            }
+        }
+    }
+
+    /// Calls `work` with the position of each pair of cells where at least one of the edges above is filtered.
+    #[inline(always)]
+    pub fn for_each_above(row: &[Self], mut work: impl FnMut(usize)) {
+        for start in (0..row.len()).step_by(16) {
+            let marks = Self::load(&row[start..]).move_mask();
+            let mut marks = (marks | marks >> 1) & 0x5555;
+            while marks != 0 {
+                work(start + marks.trailing_zeros() as usize);
+                marks &= marks - 1;
+            }
+        }
+    }
+
+    /// The first 16 cells. When there are fewer, the last lanes are zeros.
+    #[inline(always)]
+    fn load(cells: &[Self]) -> u8x16 {
+        let lanes = match cells.first_chunk::<16>() {
+            Some(cells) => cells.map(|cell| cell.0),
+            None => std::array::from_fn(|index| cells.get(index).map_or(0, |cell| cell.0)),
+        };
+        u8x16::new(lanes)
+    }
 }
 
 /// Value of [`BlockGrids::cdef`] for blocks of 64x64 without filter.
@@ -55,8 +94,6 @@ pub struct BlockGrids {
     pub is_coded: Grid<bool>,
     /// Index of the strengths of CDEF for each block of 64x64, or [`NO_CDEF`].
     pub cdef: Grid<u8>,
-    /// Segments, by blocks of 4x4. Empty when the frame has none.
-    pub segments: Grid<u8>,
     /// Subsampling of the columns and of the rows of the chroma planes.
     shifts: (usize, usize),
 }
@@ -64,29 +101,34 @@ pub struct BlockGrids {
 impl BlockGrids {
     /// The size is in units of 4 samples.
     pub fn new(frame: &FrameInfo<'_>, rows: usize, columns: usize) -> Self {
+        let mut grids = Self::default();
+        grids.reset(frame, rows, columns);
+        grids
+    }
+
+    /// Removes all values, and takes another size.
+    pub fn reset(&mut self, frame: &FrameInfo<'_>, rows: usize, columns: usize) {
         let colour = &frame.sequence.colour;
         let header = frame.header;
-        let shifts = (usize::from(colour.subsampling_x), usize::from(colour.subsampling_y));
-        let mut grids = Self {
-            shifts,
-            ..Self::default()
-        };
-        let levels = header.loop_filter.levels;
-        if levels[0] > 0 || levels[1] > 0 {
-            grids.edges[0] = Grid::new(rows, columns, EdgeCell::default());
-            if !colour.is_monochrome {
-                grids.edges[1] = Grid::new(rows >> shifts.1, columns >> shifts.0, EdgeCell::default());
-            }
-            grids.levels = Grid::new(rows, columns, [0; 4]);
-        }
-        if header.cdef.is_some() {
-            grids.is_coded = Grid::new(rows / 2, columns / 2, false);
-            grids.cdef = Grid::new(rows.div_ceil(16), columns.div_ceil(16), NO_CDEF);
-        }
-        if header.segmentation.is_enabled {
-            grids.segments = Grid::new(rows, columns, 0);
-        }
-        grids
+        self.shifts = (usize::from(colour.subsampling_x), usize::from(colour.subsampling_y));
+        let size_if = |is_used: bool, (y, x): (usize, usize)| if is_used { (rows >> y, columns >> x) } else { (0, 0) };
+
+        let has_loop_filter = Self::uses_loop_filter(frame);
+        let luma = size_if(has_loop_filter, (0, 0));
+        let chroma = size_if(has_loop_filter && !colour.is_monochrome, (self.shifts.1, self.shifts.0));
+        self.edges[0].reset(luma.0, luma.1, EdgeCell::default());
+        self.edges[1].reset(chroma.0, chroma.1, EdgeCell::default());
+        self.levels.reset(luma.0, luma.1, [0; 4]);
+
+        let coded = size_if(header.cdef.is_some(), (1, 1));
+        self.is_coded.reset(coded.0, coded.1, false);
+        let (rows, columns) = size_if(header.cdef.is_some(), (0, 0));
+        self.cdef.reset(rows.div_ceil(16), columns.div_ceil(16), NO_CDEF);
+    }
+
+    pub fn uses_loop_filter(frame: &FrameInfo<'_>) -> bool {
+        let levels = frame.header.loop_filter.levels;
+        levels[0] > 0 || levels[1] > 0
     }
 
     pub fn has_loop_filter(&self) -> bool {
@@ -97,7 +139,6 @@ impl BlockGrids {
     pub fn set_block(&mut self, (row, column): (usize, usize), block: &BlockInfo, levels: [u8; 4]) {
         let size = (block.size.height4(), block.size.width4());
         self.levels.fill((row, column), size, levels);
-        self.segments.fill((row, column), size, block.segment);
         if !block.skip {
             let size = (size.0.div_ceil(2), size.1.div_ceil(2));
             self.is_coded.fill((row / 2, column / 2), size, true);
@@ -112,11 +153,14 @@ impl BlockGrids {
         if plane == 2 || grid.rows() == 0 {
             return;
         }
-        let (height, width) = (size.height4(), size.width4());
-        grid.fill((row, column), (height, width), EdgeCell(cell.0 & 63));
-        grid.fill((row, column), (1, width), EdgeCell(cell.0 & !EdgeCell::LEFT));
-        grid.fill((row, column), (height, 1), EdgeCell(cell.0 & !EdgeCell::ABOVE));
-        grid.fill((row, column), (1, 1), cell);
+        // Only the first cells are at the edges of the transform.
+        let (above, left) = (EdgeCell(cell.0 & !EdgeCell::LEFT), EdgeCell(cell.0 & !EdgeCell::ABOVE));
+        let inside = EdgeCell(cell.0 & !(EdgeCell::LEFT | EdgeCell::ABOVE));
+        grid.fill_lines((row, column), (size.height4(), size.width4()), |line, index| {
+            let (first, others) = if index == 0 { (cell, above) } else { (left, inside) };
+            line.fill(others);
+            line[0] = first;
+        });
     }
 
     /// Stores what a superblock says about CDEF.
@@ -128,6 +172,16 @@ impl BlockGrids {
         }
     }
 
+    /// Copies rows of a whole frame to this, which has the size of these rows. `row` is in units of 4 samples.
+    pub fn load(&mut self, frame: &Self, row: usize) {
+        let y = self.shifts.1;
+        self.edges[0].load(&frame.edges[0], row);
+        self.edges[1].load(&frame.edges[1], row >> y);
+        self.levels.load(&frame.levels, row);
+        self.is_coded.load(&frame.is_coded, row / 2);
+        self.cdef.load(&frame.cdef, row / 16);
+    }
+
     /// Copies the values of a tile to its position, in units of 4 samples.
     pub fn paste(&mut self, (row, column): (usize, usize), tile: &Self) {
         let (x, y) = self.shifts;
@@ -136,6 +190,5 @@ impl BlockGrids {
         self.levels.paste(row, column, &tile.levels);
         self.is_coded.paste(row / 2, column / 2, &tile.is_coded);
         self.cdef.paste(row / 16, column / 16, &tile.cdef);
-        self.segments.paste(row, column, &tile.segments);
     }
 }

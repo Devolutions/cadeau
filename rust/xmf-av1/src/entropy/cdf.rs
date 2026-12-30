@@ -1,5 +1,8 @@
 //! Probabilities of the symbols, and how they adapt.
 
+use bytemuck::cast;
+use wide::{i16x8, u16x8, CmpEq, CmpLt};
+
 use super::default_cdfs;
 
 /// Probabilities of a symbol with up to `LEN` values.
@@ -40,18 +43,35 @@ impl<const LEN: usize> Cdf<LEN> {
     }
 
     /// Makes `symbol` more likely.
-    #[inline]
+    #[inline(always)]
     pub(super) fn adapt(&mut self, symbol: usize, symbol_count: usize) {
         let count = self.0[LEN - 1];
         let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + symbol_count.ilog2().min(2);
-        for (index, value) in self.0[..LEN - 1].iter_mut().enumerate() {
-            if index < symbol {
-                *value += ((1 << 15) - *value) >> rate;
+        let next_count = count + u16::from(count < 32);
+        if LEN == 2 {
+            let value = self.0[0];
+            self.0[0] = if symbol > 0 {
+                value + (((1 << 15) - value) >> rate)
             } else {
-                *value -= *value >> rate;
-            }
+                value - (value >> rate)
+            };
+            self.0[1] = next_count;
+            return;
         }
-        self.0[LEN - 1] = count + u16::from(count < 32);
+        // Both values in vectors, then a choice without a branch. The count is in one of them.
+        for (part, values) in self.0.chunks_mut(8).enumerate() {
+            let mut lanes = [0; 8];
+            lanes[..values.len()].copy_from_slice(values);
+            let old = u16x8::new(lanes);
+            let up = old + ((u16x8::splat(1 << 15) - old) >> rate);
+            let down = old - (old >> rate);
+            let indices = i16x8::new([0, 1, 2, 3, 4, 5, 6, 7]) + i16x8::splat(8 * part as i16);
+            let is_up: u16x8 = cast(indices.cmp_lt(i16x8::splat(symbol as i16)));
+            let is_count: u16x8 = cast(indices.cmp_eq(i16x8::splat(LEN as i16 - 1)));
+            let new = (up & is_up) | (down & (is_up ^ u16x8::splat(u16::MAX)));
+            let new = (new & (is_count ^ u16x8::splat(u16::MAX))) | (u16x8::splat(next_count) & is_count);
+            values.copy_from_slice(&new.to_array()[..values.len()]);
+        }
     }
 }
 

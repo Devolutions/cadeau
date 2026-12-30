@@ -1,10 +1,12 @@
 //! Filters of a whole frame, after its tiles: sections 7.14 to 7.18 of the specification.
 
-pub mod cdef;
-pub mod deblock;
+mod cdef;
+mod cdef_block;
+mod deblock;
 pub mod grain;
 mod grids;
 pub mod restoration;
+mod rows;
 pub mod superres;
 
 use crate::block::{unit_counts, FrameInfo, RestorationFilter, RestorationUnit};
@@ -13,6 +15,7 @@ use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
 pub use grids::{BlockGrids, EdgeCell};
 use restoration::StripeEdges;
+pub use rows::{RowBuffer, RowFilter};
 
 /// Filters a frame that will be a reference. At the end, the planes have the size to show.
 ///
@@ -24,30 +27,30 @@ pub fn filter_frame<S: Sample>(
     units: &[RestorationUnit],
     threads: usize,
 ) {
+    let mut filter = RowFilter::new(frame);
+    if filter.is_used() {
+        let mut rows = RowBuffer::default();
+        for row in (0..frame.rows).step_by(frame.superblock4()) {
+            rows.start_superblocks(frame, row);
+            rows.load(frame, planes, grids);
+            filter.push(&mut rows, planes);
+        }
+    }
+    finish_frame(frame, planes, filter.stripe_edges, units, threads);
+}
+
+/// Does the filters that come after the loop filter and CDEF.
+pub fn finish_frame<S: Sample>(
+    frame: &FrameInfo<'_>,
+    planes: &mut [Plane<S>; 3],
+    edges: [Option<StripeEdges<S>>; 3],
+    units: &[RestorationUnit],
+    threads: usize,
+) {
     let colour = &frame.sequence.colour;
     let header = frame.header;
     let size = &header.size;
-    let planes = &mut planes[..colour.plane_count()];
-
-    if grids.has_loop_filter() {
-        deblock::filter(frame, planes, grids, threads);
-    }
-    // The restoration uses samples from before CDEF, but after the super-resolution.
-    let edges: Vec<_> = planes
-        .iter()
-        .enumerate()
-        .map(|(index, plane)| {
-            header.restoration.is_plane_used(index).then(|| {
-                let shift = colour.shifts(index).1;
-                StripeEdges::new(plane, round_up(size.height, shift), shift)
-            })
-        })
-        .collect();
-    if let Some(params) = &header.cdef {
-        cdef::filter(frame, params, planes, grids, threads);
-    }
-
-    for (index, (plane, mut edges)) in planes.iter_mut().zip(edges).enumerate() {
+    for (index, (plane, mut edges)) in planes.iter_mut().zip(edges).enumerate().take(colour.plane_count()) {
         let (x, y) = colour.shifts(index);
         let (coded_width, width) = (round_up(size.width, x), round_up(size.upscaled_width, x));
         let height = round_up(size.height, y);

@@ -180,50 +180,82 @@ fn code_v_colours<C: Coder>(coder: &mut C, colours: &mut [u16], bit_depth: u32) 
 }
 
 /// Order of the colours of a palette for one sample, and the context: `get_palette_color_context()`.
+///
+/// The colours of the samples around come first. The other ones follow in their own order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ColourOrder {
-    colours: [u8; MAX_COLOURS],
+    first: [u8; 3],
+    /// How many of them are different.
+    count: usize,
     context: usize,
 }
 
 impl ColourOrder {
-    #[inline]
-    fn new(above_left: Option<u8>, above: Option<u8>, left: Option<u8>) -> Self {
-        // The colours of the three samples around come first, in the order of their scores, then in their own order.
-        let mut around = [(0u8, 0u8); 3];
-        let mut count = 0;
-        for (colour, score) in [(left, 2), (above_left, 1), (above, 2)] {
-            let Some(colour) = colour else { continue };
-            if let Some(known) = around[..count].iter_mut().find(|known| known.1 == colour) {
-                known.0 += score;
+    #[inline(always)]
+    fn new(above_left: u8, above: u8, left: u8) -> Self {
+        // The sample above and the one on the left count twice.
+        let (first, count, context) = if left == above {
+            if above == above_left {
+                ([above; 3], 1, 4)
             } else {
-                around[count] = (score, colour);
-                count += 1;
+                ([above, above_left, above_left], 2, 3)
             }
-        }
-        let around = &mut around[..count];
-        around.sort_unstable_by_key(|(score, colour)| (u8::MAX - score, *colour));
-
-        let mut colours = [0; MAX_COLOURS];
-        let mut is_used = [false; MAX_COLOURS];
-        let mut hash = 0;
-        for (index, (score, colour)) in around.iter().enumerate() {
-            colours[index] = *colour;
-            is_used[usize::from(*colour) % MAX_COLOURS] = true;
-            hash += usize::from(*score) * [1, 2, 2][index];
-        }
-        let others = (0..MAX_COLOURS as u8).filter(|colour| !is_used[usize::from(*colour)]);
-        for (place, colour) in colours[count..].iter_mut().zip(others) {
-            *place = colour;
-        }
-        // `Palette_Color_Context`
-        let context = match hash {
-            8 => 1,
-            7 => 2,
-            6 => 3,
-            5 => 4,
-            _ => 0,
+        } else if above == above_left {
+            ([above, left, left], 2, 2)
+        } else if left == above_left {
+            ([left, above, above], 2, 2)
+        } else {
+            ([left.min(above), left.max(above), above_left], 3, 1)
         };
-        Self { colours, context }
+        Self { first, count, context }
+    }
+
+    /// The order in the first row or column, where there is only one sample around.
+    fn with_one(colour: u8) -> Self {
+        Self {
+            first: [colour; 3],
+            count: 1,
+            context: 0,
+        }
+    }
+
+    /// Codes a colour.
+    #[inline(always)]
+    fn code<C: Coder>(&self, coder: &mut C, cdfs: &mut [Cdf<8>; 5], colour_count: usize, given: u8) -> u8 {
+        let given = if C::IS_READER { 0 } else { self.position(given) };
+        match coder.symbol(&mut cdfs[self.context], colour_count, given) {
+            0 => self.first[0],
+            position => self.colour(position),
+        }
+    }
+
+    /// The colour at a position.
+    #[inline]
+    fn colour(&self, position: usize) -> u8 {
+        if position < self.count {
+            return self.first[position];
+        }
+        // The colours that are not used go after all others, where they change nothing.
+        let or_last = |index: usize| if index < self.count { self.first[index] } else { u8::MAX };
+        let (a, b, c) = (self.first[0], or_last(1), or_last(2));
+        let (a, b) = (a.min(b), a.max(b));
+        let (b, c) = (b.min(c), b.max(c));
+        let (a, b) = (a.min(b), a.max(b));
+        let mut colour = (position - self.count) as u8;
+        for before in [a, b, c] {
+            colour += u8::from(colour >= before);
+        }
+        colour
+    }
+
+    /// The position of a colour.
+    #[inline(always)]
+    fn position(&self, colour: u8) -> usize {
+        let first = &self.first[..self.count];
+        first.iter().position(|other| *other == colour).unwrap_or_else(|| {
+            let after = first.iter().filter(|other| **other > colour).count();
+            usize::from(colour) + after
+        })
     }
 }
 
@@ -237,17 +269,32 @@ fn code_colour_map<C: Coder>(
 ) {
     const STRIDE: usize = ColourMap::STRIDE;
     map[0] = coder.below(colour_count as u32, u32::from(map[0])) as u8;
-    for diagonal in 1..width + height - 1 {
-        for column in (diagonal.saturating_sub(height - 1)..=diagonal.min(width - 1)).rev() {
-            let position = (diagonal - column) * STRIDE + column;
-            let above = (diagonal > column).then(|| map[position - STRIDE]);
-            let left = (column > 0).then(|| map[position - 1]);
-            let above_left = (diagonal > column && column > 0).then(|| map[position - STRIDE - 1]);
-            let order = ColourOrder::new(above_left, above, left);
-            let cdf = &mut cdfs[order.context];
-            map[position] = coder.choice(cdf, &order.colours[..colour_count], map[position]);
+    coder.run(|coder| {
+        for diagonal in 1..width + height - 1 {
+            // From the top to the bottom.
+            if diagonal < width {
+                let order = ColourOrder::with_one(map[diagonal - 1]);
+                map[diagonal] = order.code(coder, cdfs, colour_count, map[diagonal]);
+            }
+            let first_row = (diagonal + 1).saturating_sub(width).max(1);
+            let last_row = (diagonal - 1).min(height - 1);
+            if first_row <= last_row {
+                // The samples of the diagonal, and those around, are at regular distances.
+                let start = (first_row - 1) * STRIDE + diagonal - first_row - 1;
+                for around in 0..=last_row - first_row {
+                    let position = start + around * (STRIDE - 1);
+                    let window = &mut map[position..position + STRIDE + 2];
+                    let order = ColourOrder::new(window[0], window[1], window[STRIDE]);
+                    window[STRIDE + 1] = order.code(coder, cdfs, colour_count, window[STRIDE + 1]);
+                }
+            }
+            if diagonal < height {
+                let position = diagonal * STRIDE;
+                let order = ColourOrder::with_one(map[position - STRIDE]);
+                map[position] = order.code(coder, cdfs, colour_count, map[position]);
+            }
         }
-    }
+    });
 }
 
 /// Repeats the last samples of the frame in the rest of the block.
@@ -353,5 +400,46 @@ impl<C: Coder> TileCoder<'_, C> {
             code_colour_map(&mut self.coder, cdfs, map, count, coded);
             extend_colour_map(map, coded, whole);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The order as the specification describes it.
+    fn slow_order(above_left: u8, above: u8, left: u8) -> ([u8; MAX_COLOURS], usize) {
+        let mut scores = [0; MAX_COLOURS];
+        for (colour, score) in [(left, 2), (above_left, 1), (above, 2)] {
+            scores[usize::from(colour)] += score;
+        }
+        let mut order: [u8; MAX_COLOURS] = std::array::from_fn(|index| index as u8);
+        order.sort_by_key(|colour| -scores[usize::from(*colour)]);
+        let hash: i32 = order
+            .iter()
+            .zip([1, 2, 2])
+            .map(|(colour, by)| scores[usize::from(*colour)] * by)
+            .sum();
+        (order, [4, 3, 2, 1][(hash - 5) as usize])
+    }
+
+    #[test]
+    fn colours_have_the_order_of_the_specification() {
+        for index in 0..512u16 {
+            let around = [index / 64, index / 8 % 8, index % 8].map(|colour| colour as u8);
+            let order = ColourOrder::new(around[0], around[1], around[2]);
+            let (colours, context) = slow_order(around[0], around[1], around[2]);
+            assert_eq!(order.context, context);
+            assert_eq!(
+                std::array::from_fn(|position| order.colour(position)),
+                colours,
+                "{around:?}"
+            );
+            for (position, colour) in colours.into_iter().enumerate() {
+                assert_eq!(order.position(colour), position);
+            }
+        }
+        let order = ColourOrder::with_one(2);
+        assert_eq!([0, 1, 2, 3].map(|position| order.colour(position)), [2, 0, 1, 3]);
     }
 }

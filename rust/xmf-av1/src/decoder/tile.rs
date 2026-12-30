@@ -3,12 +3,14 @@
 use std::ops::Range;
 
 use crate::block::coefficients::{code, code_all_zero, CoefBlock};
-use crate::block::{Block, BlockMap, CoefContexts, FrameInfo, RestorationFilter, RestorationUnit, TileCoder};
+use crate::block::{
+    Block, BlockMap, CoefContexts, FrameInfo, RestorationFilter, RestorationUnit, TileCoder, TileMemory,
+};
 use crate::entropy::{Cdfs, RangeDecoder};
 use crate::error::{DecodeError, Result};
-use crate::filter::{BlockGrids, EdgeCell};
-use crate::picture::Plane;
-use crate::recon::{Dequantizer, Reconstruction, ReferenceList, Surroundings};
+use crate::filter::{EdgeCell, RowBuffer};
+use crate::picture::Grid;
+use crate::recon::{Dequantizer, Reconstruction, ReferenceList, Scratch, Surroundings};
 use crate::sample::Sample;
 use crate::transform::InverseTransform;
 use crate::types::{BlockSize, Partition, TxSize, TxType, INTRA_FRAME};
@@ -19,19 +21,69 @@ const MAX_COEFS: usize = 32 * 32;
 /// What a tile gives to the frame.
 #[derive(Debug)]
 pub struct DecodedTile<S> {
-    /// Samples before the filters.
-    pub planes: [Plane<S>; 3],
-    /// Probabilities at the end of the tile.
     pub cdfs: Cdfs,
-    pub map: BlockMap,
-    pub grids: BlockGrids,
     pub restoration: Vec<RestorationUnit>,
+    pub parts: TileParts<S>,
+}
+
+impl<S> DecodedTile<S> {
+    /// First row and column, in units of 4 samples.
+    pub fn start(&self) -> (usize, usize) {
+        let blocks = &self.parts.blocks;
+        (blocks.rows().start, blocks.columns().start)
+    }
+}
+
+/// What stays of the blocks of a tile. The memory can be the one of any other tile.
+#[derive(Debug)]
+pub struct TileParts<S> {
+    pub blocks: BlockMap,
+    /// By blocks of 4x4. Empty when the frame has no segments.
+    pub segments: Grid<u8>,
+    /// All rows of the tile, unless they went to the filters.
+    pub rows: RowBuffer<S>,
+}
+
+impl<S> Default for TileParts<S> {
+    fn default() -> Self {
+        Self {
+            blocks: BlockMap::default(),
+            segments: Grid::default(),
+            rows: RowBuffer::default(),
+        }
+    }
+}
+
+/// Takes each row of superblocks when it is done, and gives the memory of another one.
+pub type NextRows<'a, S> = &'a mut dyn FnMut(RowBuffer<S>) -> RowBuffer<S>;
+
+/// Memory for the work on a tile, which another one can use after it.
+#[derive(Debug)]
+pub struct WorkMemory<S> {
+    coder: TileMemory,
+    scratch: Scratch<S>,
+    coefs: Vec<i32>,
+    /// Samples of each plane above the next superblocks.
+    line: [Vec<S>; 3],
+}
+
+impl<S: Sample> Default for WorkMemory<S> {
+    fn default() -> Self {
+        Self {
+            coder: TileMemory::default(),
+            scratch: Scratch::default(),
+            coefs: vec![0; MAX_COEFS],
+            line: Default::default(),
+        }
+    }
 }
 
 struct TileDecoder<'a, 'data, S> {
     coder: TileCoder<'a, RangeDecoder<'data>>,
     recon: Reconstruction<'a, S>,
-    grids: BlockGrids,
+    /// The rows that are being decoded. Their planes are in `recon`.
+    rows: RowBuffer<S>,
+    segments: Grid<u8>,
     /// First row and column of the tile.
     origin: (usize, usize),
     /// Coefficients of a transform. They are zeros between two transforms.
@@ -40,34 +92,61 @@ struct TileDecoder<'a, 'data, S> {
     tx_types: [[TxType; 16]; 16],
 }
 
-/// Decodes the tile that has these rows and columns, in units of 4 samples. `planes` give their memory.
+/// Decodes the tile that has these rows and columns, in units of 4 samples.
+///
+/// With `next_rows`, which is only for a tile as large as the frame, the samples go there. `parts` gives the memory. Also
+/// returns the memory for another tile.
 pub fn decode_tile<'a, S: Sample>(
     frame: &'a FrameInfo<'a>,
     references: &'a ReferenceList<'a, S>,
     (rows, columns): (Range<usize>, Range<usize>),
     data: &[u8],
     cdfs: Cdfs,
-    planes: [Plane<S>; 3],
-) -> Result<DecodedTile<S>> {
-    let recon = Reconstruction::new(frame, references, &rows, &columns, planes);
+    parts: TileParts<S>,
+    mut next_rows: Option<NextRows<'_, S>>,
+    memory: WorkMemory<S>,
+) -> Result<(DecodedTile<S>, WorkMemory<S>)> {
     let origin = (rows.start, columns.start);
-    let grids = BlockGrids::new(frame, rows.len(), columns.len());
     let reader = RangeDecoder::new(data, frame.header.updates_cdfs);
+    let segments_size = if frame.header.segmentation.is_enabled {
+        (rows.len(), columns.len())
+    } else {
+        (0, 0)
+    };
+    let mut segments = parts.segments;
+    segments.reset(segments_size.0, segments_size.1, 0);
     let mut tile = TileDecoder {
-        coder: TileCoder::new(frame, rows.clone(), columns.clone(), reader, cdfs),
-        recon,
-        grids,
+        coder: TileCoder::with_memory(
+            frame,
+            rows.clone(),
+            columns.clone(),
+            reader,
+            cdfs,
+            parts.blocks,
+            memory.coder,
+        ),
+        recon: Reconstruction::with_scratch(frame, references, origin, memory.scratch),
+        rows: parts.rows,
+        segments,
         origin,
-        coefs: vec![0; MAX_COEFS],
+        coefs: memory.coefs,
         tx_types: [[TxType::DctDct; 16]; 16],
     };
+    if next_rows.is_none() {
+        tile.rows.start_tile(frame, rows.len(), columns.len());
+        tile.recon.set_planes(std::mem::take(&mut tile.rows.planes), 0, 0);
+    }
 
     let superblock = if frame.sequence.has_128x128_superblocks {
         BlockSize::B128x128
     } else {
         BlockSize::B64x64
     };
-    for row in rows.step_by(superblock.height4()) {
+    let mut line = memory.line;
+    for row in rows.clone().step_by(superblock.height4()) {
+        if next_rows.is_some() {
+            tile.start_rows(row, &line);
+        }
         tile.coder.start_row();
         for column in columns.clone().step_by(superblock.width4()) {
             tile.coder.start_superblock();
@@ -75,23 +154,55 @@ pub fn decode_tile<'a, S: Sample>(
             tile.coder
                 .code_restoration(row, column, |_, _, _| RestorationFilter::None);
             tile.decode_partition(row, column, superblock)?;
-            let place = (row - origin.0, column - origin.1);
-            tile.grids.set_cdef(place, superblock, tile.coder.cdef_indices);
+            let place = (row - origin.0 - tile.rows.first_row, column - origin.1);
+            tile.rows.grids.set_cdef(place, superblock, tile.coder.cdef_indices);
+        }
+        if let Some(next_rows) = &mut next_rows {
+            tile.rows.planes = std::mem::take(&mut tile.recon.planes);
+            if row + superblock.height4() < rows.end {
+                tile.rows.save_last_line(&mut line);
+            }
+            tile.rows = next_rows(tile.rows);
         }
     }
     if !tile.coder.coder.has_valid_end() {
         return Err(DecodeError::Corrupt("a tile does not end where it should"));
     }
-    Ok(DecodedTile {
-        planes: tile.recon.planes,
-        cdfs: tile.coder.cdfs,
-        map: tile.coder.map,
-        grids: tile.grids,
-        restoration: tile.coder.restoration,
-    })
+    if next_rows.is_none() {
+        tile.rows.planes = std::mem::take(&mut tile.recon.planes);
+    }
+    let cdfs = tile.coder.cdfs.clone();
+    let restoration = std::mem::take(&mut tile.coder.restoration);
+    let (blocks, coder) = tile.coder.finish();
+    let decoded = DecodedTile {
+        cdfs,
+        restoration,
+        parts: TileParts {
+            blocks,
+            segments: tile.segments,
+            rows: tile.rows,
+        },
+    };
+    let memory = WorkMemory {
+        coder,
+        scratch: tile.recon.into_scratch(),
+        coefs: tile.coefs,
+        line,
+    };
+    Ok((decoded, memory))
 }
 
 impl<S: Sample> TileDecoder<'_, '_, S> {
+    /// Prepares the memory for a row of superblocks. `line` has the samples above it.
+    fn start_rows(&mut self, row: usize, line: &[Vec<S>; 3]) {
+        self.rows.start_superblocks(self.coder.frame, row);
+        if row > 0 {
+            self.rows.set_line_above(self.coder.frame, line);
+        }
+        let planes = std::mem::take(&mut self.rows.planes);
+        self.recon.set_planes(planes, row, self.rows.margin);
+    }
+
     fn decode_partition(&mut self, row: usize, column: usize, square: BlockSize) -> Result<()> {
         let frame = self.coder.frame;
         if row >= frame.rows || column >= frame.columns {
@@ -116,13 +227,16 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         let mut block = Block::new(row, column, size);
         self.coder.code_block(&mut block)?;
 
-        let levels = if self.grids.has_loop_filter() {
+        let levels = if self.rows.grids.has_loop_filter() {
             self.coder.filter_levels(&block.info)
         } else {
             [0; 4]
         };
         let place = (row - self.origin.0, column - self.origin.1);
-        self.grids.set_block(place, &block.info, levels);
+        self.segments
+            .fill(place, (size.height4(), size.width4()), block.info.segment);
+        let place = (place.0 - self.rows.first_row, place.1);
+        self.rows.grids.set_block(place, &block.info, levels);
 
         let around = self.recon.surroundings(&self.coder.map, &block);
         if block.info.is_inter {
@@ -142,7 +256,12 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         let size = block.info.size;
         let chroma_size = if x == 1 { size.halved() } else { size };
         let chroma_tx = crate::block::chroma_tx_size(chroma_size, block.is_lossless);
-        let quantizers = [0, 1, 2].map(|plane| self.recon.dequantizer(block, plane));
+        let quantizers = if block.info.skip {
+            // There are no coefficients.
+            [Dequantizer::default(); 3]
+        } else {
+            [0, 1, 2].map(|plane| self.recon.dequantizer(block, plane))
+        };
         let has_leaves = block.info.is_inter && !block.is_lossless;
         let mut leaves = block.transforms.leaves().iter().peekable();
 
@@ -236,7 +355,8 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             column == start.1 || has_inner_edges,
             row == start.0 || has_inner_edges,
         );
-        self.grids.set_transform(plane, (row, column), size, cell);
+        let row = row - (self.rows.first_row >> y);
+        self.rows.grids.set_transform(plane, (row, column), size, cell);
     }
 
     /// `coeffs()`, then `reconstruct()`

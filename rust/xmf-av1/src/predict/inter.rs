@@ -2,10 +2,13 @@
 
 use std::ops::Range;
 
+use wide::i16x8;
+
 use super::{round2, MAX_BLOCK};
 use crate::header::InterpFilter;
 use crate::sample::Sample;
 use crate::tables::filters::interpolation;
+use crate::vector::{dot, interleave, pack};
 
 /// Samples that a filter needs before and after a position.
 const BEFORE: usize = 3;
@@ -120,16 +123,36 @@ pub trait Output<S>: Copy {
     /// Bits to remove after the vertical filter, whose taps are halved.
     const SHIFT: u32;
 
+    /// What to remove from the values, so that they fit in 16 bits.
+    const OFFSET: i32;
+
     /// Converts the result of the filters.
     fn new(value: i32, bit_depth: u8) -> Self;
+
+    /// Writes the first `N` lanes, up to eight. [`Self::OFFSET`] is already removed.
+    fn store<const N: usize>(values: i16x8, bit_depth: u8, out: &mut [Self]);
+
+    /// Writes samples that no filter changes.
+    fn copy(samples: &[S], out: &mut [Self]);
 }
 
 impl<S: Sample> Output<S> for S {
     const SHIFT: u32 = 10;
+    const OFFSET: i32 = 0;
 
     #[inline(always)]
     fn new(value: i32, bit_depth: u8) -> Self {
         S::clip(value, bit_depth)
+    }
+
+    #[inline(always)]
+    fn store<const N: usize>(values: i16x8, bit_depth: u8, out: &mut [Self]) {
+        S::store_clipped::<N>(values, bit_depth, out);
+    }
+
+    #[inline(always)]
+    fn copy(samples: &[S], out: &mut [Self]) {
+        out.copy_from_slice(samples);
     }
 }
 
@@ -140,10 +163,25 @@ pub struct Half(pub i16);
 
 impl<S: Sample> Output<S> for Half {
     const SHIFT: u32 = 6;
+    const OFFSET: i32 = S::PAIR_OFFSET;
 
     #[inline(always)]
     fn new(value: i32, _bit_depth: u8) -> Self {
         Self((value - S::PAIR_OFFSET) as i16)
+    }
+
+    #[inline(always)]
+    fn store<const N: usize>(values: i16x8, _bit_depth: u8, out: &mut [Self]) {
+        let lanes = values.to_array().map(Self);
+        out[..N].copy_from_slice(&lanes[..N]);
+    }
+
+    #[inline(always)]
+    fn copy(samples: &[S], out: &mut [Self]) {
+        for (out, sample) in out.iter_mut().zip(samples) {
+            let sample: i32 = (*sample).into();
+            *out = Self((sample << 4) as i16 - S::PAIR_OFFSET as i16);
+        }
     }
 }
 
@@ -156,7 +194,54 @@ fn apply<T: Copy + Into<i32>>(taps: &[i8; TAPS], values: impl Iterator<Item = T>
 }
 
 /// Predicts a block from a frame that has the same size. `source` comes from [`ReferencePlane::block`].
+///
+/// When the position has no fraction, [`copy`] is faster.
 pub fn predict<S: Sample, O: Output<S>>(
+    source: Source<'_, S>,
+    how: Interpolation,
+    size: (usize, usize),
+    bit_depth: u8,
+    out: &mut [O],
+    out_stride: usize,
+) {
+    match size.0 {
+        2 => predict_strips::<S, O, 2>(source, how, size, bit_depth, out, out_stride),
+        4 => predict_strips::<S, O, 4>(source, how, size, bit_depth, out, out_stride),
+        _ => predict_strips::<S, O, 8>(source, how, size, bit_depth, out, out_stride),
+    }
+}
+
+/// Predicts from a position without fraction. `source` has exactly the samples of the block.
+pub fn copy<S: Sample, O: Output<S>>(
+    source: Source<'_, S>,
+    (width, height): (usize, usize),
+    out: &mut [O],
+    out_stride: usize,
+) {
+    #[inline(always)]
+    fn copy<S: Sample, O: Output<S>, const W: usize>(
+        source: Source<'_, S>,
+        height: usize,
+        out: &mut [O],
+        out_stride: usize,
+    ) {
+        for (out, samples) in out.chunks_mut(out_stride).zip(source.rows()).take(height) {
+            O::copy(&samples[..W], &mut out[..W]);
+        }
+    }
+    match width {
+        2 => copy::<S, O, 2>(source, height, out, out_stride),
+        4 => copy::<S, O, 4>(source, height, out, out_stride),
+        8 => copy::<S, O, 8>(source, height, out, out_stride),
+        16 => copy::<S, O, 16>(source, height, out, out_stride),
+        32 => copy::<S, O, 32>(source, height, out, out_stride),
+        64 => copy::<S, O, 64>(source, height, out, out_stride),
+        _ => copy::<S, O, MAX_BLOCK>(source, height, out, out_stride),
+    }
+}
+
+/// Predicts strips of `W` columns, one after the other.
+fn predict_strips<S: Sample, O: Output<S>, const W: usize>(
     source: Source<'_, S>,
     how: Interpolation,
     (width, height): (usize, usize),
@@ -164,20 +249,135 @@ pub fn predict<S: Sample, O: Output<S>>(
     out: &mut [O],
     out_stride: usize,
 ) {
+    /// Bits that the horizontal filter removes.
+    const FIRST_SHIFT: u32 = 2;
+
     let horizontal = &interpolation(how.horizontal, width)[how.x];
     let vertical = &interpolation(how.vertical, height)[how.y];
-    let mut lines = [[0i16; MAX_BLOCK]; MAX_BLOCK + TAPS - 1];
-    let lines = &mut lines[..height + TAPS - 1];
-    for (line, samples) in lines.iter_mut().zip(source.rows()) {
-        for (value, samples) in line[..width].iter_mut().zip(samples.windows(TAPS)) {
-            *value = round2(apply(horizontal, samples.iter().copied()), 2) as i16;
+    let row_count = height + TAPS - 1;
+    let mut lines = [i16x8::ZERO; MAX_BLOCK + TAPS - 1];
+    for column in (0..width).step_by(W) {
+        let rows = source.rows().map(|samples| &samples[column..]);
+        let out = out.chunks_mut(out_stride).map(|out| &mut out[column..]);
+        if how.y == 0 {
+            // The vertical filter would only multiply by 64.
+            let lines = &mut lines[..height];
+            filter_rows(rows.skip(BEFORE), horizontal, FIRST_SHIFT, lines);
+            let shift = (O::SHIFT - 6) as i32;
+            let round = i16x8::splat(((1 << shift) >> 1) - O::OFFSET as i16);
+            for (out, line) in out.zip(lines) {
+                O::store::<W>((*line + round) >> shift, bit_depth, out);
+            }
+            continue;
+        }
+        let shift = if how.x == 0 {
+            // The horizontal filter would only multiply by 64.
+            for (line, samples) in lines[..row_count].iter_mut().zip(rows) {
+                *line = S::load(&samples[BEFORE..]);
+            }
+            O::SHIFT + FIRST_SHIFT - 6
+        } else {
+            filter_rows(rows, horizontal, FIRST_SHIFT, &mut lines[..row_count]);
+            O::SHIFT
+        };
+        let store = |values, out: &mut [O]| O::store::<W>(values, bit_depth, out);
+        let out = out.take(height);
+        let lines = &lines[..row_count];
+        if how.x == 0 && !S::HAS_WIDE_SUMS {
+            filter_columns::<false, O>(lines, vertical, (shift, O::OFFSET), out, store);
+        } else {
+            filter_columns::<true, O>(lines, vertical, (shift, O::OFFSET), out, store);
         }
     }
-    for (out, lines) in out.chunks_mut(out_stride).zip(lines.windows(TAPS)) {
-        for (column, out) in out[..width].iter_mut().enumerate() {
-            let sum = apply(vertical, lines.iter().map(|line| line[column]));
-            *out = O::new(round2(sum, O::SHIFT), bit_depth);
+}
+
+/// Number of taps in the middle that are used: 4, 6 or 8.
+#[inline(always)]
+fn tap_count(taps: &[i8; TAPS]) -> usize {
+    match taps {
+        [0, 0, .., 0, 0] => 4,
+        [0, .., 0] => 6,
+        _ => 8,
+    }
+}
+
+/// Sum of the products with the `N` taps in the middle, rounded. When it is not wide, the sum must have 16 bits.
+#[inline(always)]
+fn convolve<const N: usize, const IS_WIDE: bool>(
+    values: impl Fn(usize) -> i16x8,
+    taps: &[i8; TAPS],
+    (shift, offset): (u32, i32),
+) -> i16x8 {
+    let first = (TAPS - N) / 2;
+    let round = ((1 << shift) >> 1) - (offset << shift);
+    if IS_WIDE {
+        let mut sums = [wide::i32x4::splat(round); 2];
+        for index in (first..first + N).step_by(2) {
+            let pairs = interleave(values(index), values(index + 1));
+            let products = dot(pairs, taps[index].into(), taps[index + 1].into());
+            sums = [sums[0] + products[0], sums[1] + products[1]];
         }
+        pack(sums.map(|sums| sums >> shift as i32))
+    } else {
+        let mut sums = i16x8::splat(round as i16);
+        for index in first..first + N {
+            sums += values(index) * i16x8::splat(taps[index].into());
+        }
+        sums >> shift as i32
+    }
+}
+
+/// The horizontal filter, for eight samples of each row.
+#[inline(always)]
+fn filter_rows<'a, S: Sample>(rows: impl Iterator<Item = &'a [S]>, taps: &[i8; TAPS], shift: u32, lines: &mut [i16x8]) {
+    #[inline(always)]
+    fn filter<'a, S: Sample, const N: usize>(
+        rows: impl Iterator<Item = &'a [S]>,
+        taps: &[i8; TAPS],
+        shift: u32,
+        lines: &mut [i16x8],
+    ) {
+        for (line, samples) in lines.iter_mut().zip(rows) {
+            let values = |index: usize| S::load(&samples[index..]);
+            *line = if S::HAS_WIDE_SUMS {
+                convolve::<N, true>(values, taps, (shift, 0))
+            } else {
+                convolve::<N, false>(values, taps, (shift, 0))
+            };
+        }
+    }
+    match tap_count(taps) {
+        4 => filter::<S, 4>(rows, taps, shift, lines),
+        6 => filter::<S, 6>(rows, taps, shift, lines),
+        _ => filter::<S, 8>(rows, taps, shift, lines),
+    }
+}
+
+/// The vertical filter. It gives each row of eight values to `store`, with its output.
+#[inline(always)]
+fn filter_columns<'a, const IS_WIDE: bool, O: 'a>(
+    lines: &[i16x8],
+    taps: &[i8; TAPS],
+    scale: (u32, i32),
+    out: impl Iterator<Item = &'a mut [O]>,
+    store: impl Fn(i16x8, &mut [O]),
+) {
+    #[inline(always)]
+    fn filter<'a, const N: usize, const IS_WIDE: bool, O: 'a>(
+        lines: &[i16x8],
+        taps: &[i8; TAPS],
+        scale: (u32, i32),
+        out: impl Iterator<Item = &'a mut [O]>,
+        store: impl Fn(i16x8, &mut [O]),
+    ) {
+        for (out, lines) in out.zip(lines.windows(TAPS)) {
+            store(convolve::<N, IS_WIDE>(|index| lines[index], taps, scale), out);
+        }
+    }
+    match tap_count(taps) {
+        4 => filter::<4, IS_WIDE, O>(lines, taps, scale, out, store),
+        6 => filter::<6, IS_WIDE, O>(lines, taps, scale, out, store),
+        _ => filter::<8, IS_WIDE, O>(lines, taps, scale, out, store),
     }
 }
 
@@ -304,6 +504,75 @@ mod tests {
                 assert_eq!(out, scaled);
             }
         }
+    }
+
+    /// All the shortcuts of [`predict`] give the values of the specification.
+    #[test]
+    fn predictions_have_the_values_of_the_specification() {
+        fn check<S: Sample>(plane: &ReferencePlane<'_, S>, bit_depth: u8) {
+            let mut buffer = SourceBuffer::default();
+            for filter in InterpFilter::ALL {
+                for (width, height) in [(2, 2), (4, 8), (8, 4), (16, 16), (32, 8)] {
+                    for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
+                        let how = Interpolation {
+                            x,
+                            y,
+                            horizontal: filter,
+                            vertical: filter,
+                        };
+                        let source = plane.block(5, 6, (width, height), &mut buffer);
+                        let mut out = vec![S::default(); width * height];
+                        predict(source, how, (width, height), bit_depth, &mut out, width);
+                        let mut halves = vec![Half(0); width * height];
+                        predict::<S, _>(source, how, (width, height), bit_depth, &mut halves, width);
+
+                        let horizontal = &interpolation(filter, width)[x];
+                        let vertical = &interpolation(filter, height)[y];
+                        for index in 0..width * height {
+                            let (row, column) = (3 + index / width, 2 + index % width);
+                            let line = |tap: usize| {
+                                let samples = &plane.samples[(row + tap) * plane.stride + column..];
+                                round2(apply(horizontal, samples[..TAPS].iter().copied()), 2)
+                            };
+                            let sum = apply(vertical, (0..TAPS).map(line));
+                            assert!(out[index] == S::clip(round2(sum, 10), bit_depth), "{how:?} {index}");
+                            assert_eq!(
+                                i32::from(halves[index].0),
+                                round2(sum, 6) - S::PAIR_OFFSET,
+                                "{how:?} {index}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let words: Vec<u16> = samples()
+            .iter()
+            .map(|sample| if sample % 5 == 0 { 1023 } else { sample % 1024 })
+            .collect();
+        check(
+            &ReferencePlane {
+                samples: &words,
+                stride: SIDE,
+                width: SIDE,
+                height: SIDE,
+            },
+            10,
+        );
+        let bytes: Vec<u8> = samples()
+            .iter()
+            .map(|sample| if sample % 5 == 0 { 255 } else { *sample as u8 })
+            .collect();
+        check(
+            &ReferencePlane {
+                samples: &bytes,
+                stride: SIDE,
+                width: SIDE,
+                height: SIDE,
+            },
+            8,
+        );
     }
 
     /// The offset of [`Half`] is only right if no value can overflow.

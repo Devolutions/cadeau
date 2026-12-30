@@ -39,7 +39,7 @@ impl<'data> RangeDecoder<'data> {
     }
 
     /// Reads a symbol with `symbol_count` values, and adapts its probabilities.
-    #[inline]
+    #[inline(always)]
     pub fn symbol<const LEN: usize>(&mut self, cdf: &mut Cdf<LEN>, symbol_count: usize) -> usize {
         debug_assert!(symbol_count <= LEN);
         let value = (self.window >> (Window::BITS - 16)) as u32;
@@ -61,7 +61,7 @@ impl<'data> RangeDecoder<'data> {
     }
 
     /// Reads a symbol with two values.
-    #[inline]
+    #[inline(always)]
     pub fn flag(&mut self, cdf: &mut Cdf<2>) -> bool {
         let value = (self.window >> (Window::BITS - 16)) as u32;
         let current = split(self.range, cdf.0[0], 1);
@@ -78,7 +78,7 @@ impl<'data> RangeDecoder<'data> {
     }
 
     /// `read_bool()`: a bit whose values are as likely.
-    #[inline]
+    #[inline(always)]
     pub fn bit(&mut self) -> bool {
         let value = (self.window >> (Window::BITS - 16)) as u32;
         let current = split(self.range, 1 << 14, 1);
@@ -92,6 +92,7 @@ impl<'data> RangeDecoder<'data> {
     }
 
     /// `read_literal()`: an integer of `count` bits.
+    #[inline(always)]
     pub fn bits(&mut self, count: u32) -> u32 {
         (0..count).fold(0, |value, _| value << 1 | u32::from(self.bit()))
     }
@@ -119,7 +120,7 @@ impl<'data> RangeDecoder<'data> {
     }
 
     /// Goes on with a part of the range.
-    #[inline]
+    #[inline(always)]
     fn consume(&mut self, start: u32, size: u32) {
         let shift = size.leading_zeros() - 16;
         self.window -= Window::from(start) << (Window::BITS - 16);
@@ -132,18 +133,26 @@ impl<'data> RangeDecoder<'data> {
     }
 
     /// Fills the window with whole bytes.
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn refill(&mut self) {
-        // Position of the next byte in the window.
-        let mut shift = Window::BITS as i32 - 24 - self.available;
-        while shift >= 0 {
-            if let Some(byte) = self.data.get(self.next) {
-                self.window ^= Window::from(*byte) << shift;
-            }
-            self.next += 1;
-            shift -= 8;
-            self.available += 8;
-        }
+        (self.window, self.next, self.available) = refill(self.data, self.window, self.next, self.available);
     }
+}
+
+/// Returns the next window, the position of the next byte, and the bits that are available. The decoder itself is not an
+/// argument, so that its state can stay in registers.
+#[cold]
+#[inline(never)]
+fn refill(data: &[u8], mut window: Window, mut next: usize, mut available: i32) -> (Window, usize, i32) {
+    // Position of the next byte in the window.
+    let mut shift = Window::BITS as i32 - 24 - available;
+    while shift >= 0 {
+        if let Some(byte) = data.get(next) {
+            window ^= Window::from(*byte) << shift;
+        }
+        next += 1;
+        shift -= 8;
+        available += 8;
+    }
+    (window, next, available)
 }

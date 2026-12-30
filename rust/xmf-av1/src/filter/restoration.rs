@@ -3,6 +3,7 @@
 //! It works in place, in stripes of 64 rows of luma samples. A stripe does not use the result of the others: around it,
 //! the samples are those from before CDEF, and [`StripeEdges`] has them.
 
+use super::round_up;
 use super::superres::Scaler;
 use crate::block::RestorationFilter;
 use crate::picture::{Grid, Plane};
@@ -49,6 +50,9 @@ const SELF_GUIDED: [[(usize, u32); 2]; 16] = [
 #[derive(Debug, Clone)]
 pub struct StripeEdges<S> {
     rows: Plane<S>,
+    /// Visible rows of the plane, and their subsampling.
+    height: usize,
+    shift: u32,
 }
 
 /// Rows of a stripe, from the first one.
@@ -57,30 +61,39 @@ fn stripe_start(stripe: usize, shift: u32) -> usize {
 }
 
 impl<S: Sample> StripeEdges<S> {
-    /// `height` is the number of visible rows, and `shift` the subsampling of the rows.
-    pub fn new(plane: &Plane<S>, height: usize, shift: u32) -> Self {
-        let mut rows = Plane {
-            stride: plane.stride,
-            width: plane.width,
-            ..Plane::default()
-        };
-        for end in (1..)
-            .map(|stripe| stripe_start(stripe, shift))
-            .take_while(|end| *end < height)
-        {
-            for row in end - EDGE_ROWS..end + EDGE_ROWS {
-                let start = row.min(height - 1) * plane.stride;
-                rows.samples
-                    .extend_from_slice(&plane.samples[start..start + plane.stride]);
-                rows.height += 1;
-            }
+    /// `height` is the number of visible rows of luma samples, and `shift` the subsampling of the rows.
+    pub fn new(height: u32, shift: u32) -> Self {
+        Self {
+            rows: Plane::default(),
+            height: round_up(height, shift),
+            shift,
         }
-        Self { rows }
+    }
+
+    /// Keeps a row if it is needed. They come in order.
+    pub fn add(&mut self, row: usize, samples: &[S]) {
+        // Whether the row is near the start of a stripe that is in the frame, but not the first one.
+        let is_needed = |row: usize| {
+            let position = row + EDGE_ROWS + (STRIPE_OFFSET >> self.shift);
+            let (stripe, distance) = (position / (STRIPE >> self.shift), position % (STRIPE >> self.shift));
+            stripe > 0 && distance < 2 * EDGE_ROWS && stripe_start(stripe, self.shift) < self.height
+        };
+        if row >= self.height {
+            return;
+        }
+        // The last row is repeated.
+        let count = if row + 1 == self.height { EDGE_ROWS } else { 1 };
+        for _ in (row..row + count).filter(|row| is_needed(*row)) {
+            self.rows.samples.extend_from_slice(samples);
+            self.rows.height += 1;
+        }
+        (self.rows.stride, self.rows.width) = (samples.len(), samples.len());
     }
 
     pub fn scale(&self, scaler: &Scaler, bit_depth: u8) -> Self {
         Self {
             rows: scaler.scale(&self.rows, self.rows.height, bit_depth),
+            ..*self
         }
     }
 

@@ -13,7 +13,7 @@ use crate::types::{TxSize, TxType};
 const WEIGHT_BITS: u32 = 5;
 
 /// Quantizer of a plane of a block.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Dequantizer {
     /// Steps of the first coefficient, and of the others.
     steps: [u32; 2],
@@ -100,8 +100,8 @@ impl<S: Sample> Reconstruction<'_, S> {
     /// Adds the residual of a transform. The position is in units of 4 samples of the plane.
     pub fn add_residual(&mut self, plane: usize, (row, column): (usize, usize), transform: &InverseTransform<'_>) {
         let bit_depth = self.bit_depth();
+        let start = self.position(plane, row * 4, column * 4);
         let Plane { samples, stride, .. } = &mut self.planes[plane];
-        let start = (row * *stride + column) * 4;
         S::add_inverse_transform(transform, bit_depth, &mut samples[start..], *stride);
     }
 }

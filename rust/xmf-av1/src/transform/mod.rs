@@ -7,6 +7,7 @@ mod one_dimension;
 mod reference;
 
 use lanes::{Lanes, Range};
+use wide::i16x8;
 
 use crate::sample::Sample;
 use crate::types::{Tx1d, TxSize, TxType};
@@ -29,6 +30,16 @@ pub struct InverseTransform<'a> {
     pub rows: usize,
 }
 
+impl InverseTransform<'_> {
+    /// Whether this is a DCT with the first coefficient alone.
+    fn has_only_dc(&self) -> bool {
+        let column = 1 << self.size.coded_height_log2();
+        self.rows == 1
+            && self.kind == TxType::DctDct
+            && self.coefs.iter().step_by(column).skip(1).all(|coef| *coef == 0)
+    }
+}
+
 /// `Transform_Row_Shift`, by the logarithms of the sides from 0 for 4 samples.
 const fn row_shift(size: TxSize) -> u32 {
     let (width, height) = (size.width_log2(), size.height_log2());
@@ -46,23 +57,81 @@ pub(crate) fn add_inverse_transform<L: Lanes, S: Sample>(
     out: &mut [S],
     stride: usize,
 ) {
-    let size = transform.size;
-    let (width, height) = (size.width(), size.height());
-    let coded_height = 1 << size.coded_height_log2();
-    let coded_width = 1 << size.coded_width_log2();
     if transform.is_lossless {
         add_walsh_hadamard(transform.coefs, bit_depth, out, stride);
         return;
     }
-    let row_range = Range::new(u32::from(bit_depth) + 8);
-    let column_range = Range::new((u32::from(bit_depth) + 6).max(16));
+    if transform.has_only_dc() {
+        add_dc::<L, S>(transform, bit_depth, out, stride);
+        return;
+    }
+    // Most transforms are small, and should not have to clear the memory of the largest one.
+    match transform.size.width().max(transform.size.height()) {
+        4 | 8 => add_with_side::<L, S, 8, 1>(transform, bit_depth, out, stride),
+        16 => add_with_side::<L, S, 16, 2>(transform, bit_depth, out, stride),
+        _ => add_with_side::<L, S, MAX_SIDE, { MAX_SIDE / LANES }>(transform, bit_depth, out, stride),
+    }
+}
+
+/// Does the same as [`add_with_side`] when all samples have the same residual.
+fn add_dc<L: Lanes, S: Sample>(transform: &InverseTransform<'_>, bit_depth: u8, out: &mut [S], stride: usize) {
+    /// The cosine of 45 degrees.
+    const COS: i32 = 2896;
+
+    let size = transform.size;
+    let (row_range, column_range) = ranges(bit_depth);
+    let mut line = L::from_array([transform.coefs[0]; LANES]);
+    if is_two_to_one(size) {
+        line = line.scale(COS, 0, row_range);
+    }
+    let line = line.scale(COS, 0, row_range).round_shift(row_shift(size), column_range);
+    let residual = line.scale(COS, 0, column_range).round_shift(4, column_range).to_words();
+    for samples in out.chunks_mut(stride).take(size.height()) {
+        if size.width() == 4 {
+            add::<S, 4>(residual, bit_depth, samples);
+        } else {
+            for samples in samples[..size.width()].chunks_exact_mut(LANES) {
+                add::<S, LANES>(residual, bit_depth, samples);
+            }
+        }
+    }
+}
+
+/// Adds a residual to the first `N` samples, up to eight.
+#[inline(always)]
+fn add<S: Sample, const N: usize>(residual: i16x8, bit_depth: u8, samples: &mut [S]) {
+    S::store_clipped::<N>(S::load(samples).saturating_add(residual), bit_depth, samples);
+}
+
+/// Ranges of the values in the transforms of the rows and of the columns.
+fn ranges(bit_depth: u8) -> (Range, Range) {
+    let bits = u32::from(bit_depth);
+    (Range::new(bits + 8), Range::new((bits + 6).max(16)))
+}
+
+fn is_two_to_one(size: TxSize) -> bool {
+    size.width_log2().abs_diff(size.height_log2()) == 1
+}
+
+/// `SIDE` is at least 8 and the largest side of the transform, and `GROUPS` is an eighth of this.
+fn add_with_side<L: Lanes, S: Sample, const SIDE: usize, const GROUPS: usize>(
+    transform: &InverseTransform<'_>,
+    bit_depth: u8,
+    out: &mut [S],
+    stride: usize,
+) {
+    let size = transform.size;
+    let (width, height) = (size.width(), size.height());
+    let coded_height = 1 << size.coded_height_log2();
+    let coded_width = 1 << size.coded_width_log2();
+    let (row_range, column_range) = ranges(bit_depth);
     let (vertical, horizontal) = transform.kind.parts();
-    let is_two_to_one = size.width_log2().abs_diff(size.height_log2()) == 1;
+    let is_two_to_one = is_two_to_one(size);
 
     // The residual after the first pass: eight columns together, with one vector for each of their rows.
-    let mut residual = [[L::ZERO; MAX_SIDE]; MAX_SIDE / LANES];
+    let mut residual = [[L::ZERO; SIDE]; GROUPS];
     for first_row in (0..transform.rows.min(coded_height)).step_by(LANES) {
-        let mut lines = [L::ZERO; MAX_SIDE];
+        let mut lines = [L::ZERO; SIDE];
         for (column, line) in lines[..coded_width].iter_mut().enumerate() {
             let coefs = &transform.coefs[column * coded_height + first_row..];
             let mut values = [0; LANES];
@@ -85,9 +154,11 @@ pub(crate) fn add_inverse_transform<L: Lanes, S: Sample>(
         inverse(vertical, lines, height, column_range, 4, column_range);
         for (row, line) in lines[..height].iter().enumerate() {
             let start = row * stride + first_column;
-            let samples = &mut out[start..start + LANES.min(width)];
-            for (sample, residual) in samples.iter_mut().zip(line.to_array()) {
-                *sample = S::clip((*sample).into() + residual, bit_depth);
+            let samples = &mut out[start..];
+            if width == 4 {
+                add::<S, 4>(line.to_words(), bit_depth, samples);
+            } else {
+                add::<S, LANES>(line.to_words(), bit_depth, samples);
             }
         }
     }
@@ -95,9 +166,9 @@ pub(crate) fn add_inverse_transform<L: Lanes, S: Sample>(
 
 /// Inverse transforms the first `length` vectors, then divides the results by `1 << shift` and limits them.
 #[inline(always)]
-fn inverse<L: Lanes>(kind: Tx1d, lines: &mut [L; MAX_SIDE], length: usize, range: Range, shift: u32, out_range: Range) {
+fn inverse<L: Lanes>(kind: Tx1d, lines: &mut [L], length: usize, range: Range, shift: u32, out_range: Range) {
     #[inline(always)]
-    fn apply<L: Lanes, const N: usize>(lines: &mut [L; MAX_SIDE], transform: impl Fn(&[L; N]) -> [L; N]) {
+    fn apply<L: Lanes, const N: usize>(lines: &mut [L], transform: impl Fn(&[L; N]) -> [L; N]) {
         let lines: &mut [L; N] = (&mut lines[..N]).try_into().expect("there are enough lines");
         *lines = transform(lines);
     }

@@ -74,6 +74,17 @@ pub struct Edges<S> {
     has_left: bool,
 }
 
+impl<S: Sample> Default for Edges<S> {
+    fn default() -> Self {
+        Self {
+            above: Edge([S::default(); EDGE]),
+            left: Edge([S::default(); EDGE]),
+            has_above: false,
+            has_left: false,
+        }
+    }
+}
+
 impl<S: Sample> Edges<S> {
     /// Reads the samples around the one at `position`, for a block with these sides.
     ///
@@ -83,29 +94,42 @@ impl<S: Sample> Edges<S> {
         samples: &[S],
         stride: usize,
         position: usize,
+        size: (usize, usize),
+        counts: (usize, usize),
+        bit_depth: u8,
+    ) -> Self {
+        let mut edges = Self::default();
+        edges.load(samples, stride, position, size, counts, bit_depth);
+        edges
+    }
+
+    /// The same as [`Self::new`], in the memory of the edges of another block.
+    pub fn load(
+        &mut self,
+        samples: &[S],
+        stride: usize,
+        position: usize,
         (width, height): (usize, usize),
         (above_count, left_count): (usize, usize),
         bit_depth: u8,
-    ) -> Self {
+    ) {
         let (has_above, has_left) = (above_count > 0, left_count > 0);
         let length = width + height;
-        let mut above = Edge([S::default(); EDGE]);
-        let mut left = Edge([S::default(); EDGE]);
         let middle = 1 << (bit_depth - 1);
 
-        let line = &mut above.0[MARGIN..MARGIN + length];
+        let line = &mut self.above.0[MARGIN..MARGIN + length];
         if has_above {
             let count = above_count.min(length);
-            line[..count].copy_from_slice(&samples[position - stride..][..count]);
+            copy_samples(&mut line[..count], &samples[position - stride..][..count]);
             let last = line[count - 1];
-            line[count..].fill(last);
+            fill_samples(&mut line[count..], last);
         } else if has_left {
             line.fill(samples[position - 1]);
         } else {
             line.fill(S::clip(middle - 1, bit_depth));
         }
 
-        let line = &mut left.0[MARGIN..MARGIN + length];
+        let line = &mut self.left.0[MARGIN..MARGIN + length];
         if has_left {
             let count = left_count.min(length);
             let column = samples[position - 1..].iter().step_by(stride);
@@ -113,7 +137,7 @@ impl<S: Sample> Edges<S> {
                 *out = *sample;
             }
             let last = line[count - 1];
-            line[count..].fill(last);
+            fill_samples(&mut line[count..], last);
         } else if has_above {
             line.fill(samples[position - stride]);
         } else {
@@ -126,14 +150,34 @@ impl<S: Sample> Edges<S> {
             (false, true) => samples[position - 1],
             (false, false) => S::clip(middle, bit_depth),
         };
-        above.set(-1, corner);
-        left.set(-1, corner);
-        Self {
-            above,
-            left,
-            has_above,
-            has_left,
-        }
+        self.above.set(-1, corner);
+        self.left.set(-1, corner);
+        (self.has_above, self.has_left) = (has_above, has_left);
+    }
+}
+
+/// Copies short lines, without a call for most lengths.
+#[inline(always)]
+fn copy_samples<S: Sample>(out: &mut [S], samples: &[S]) {
+    match out.len() {
+        4 => out[..4].copy_from_slice(&samples[..4]),
+        8 => out[..8].copy_from_slice(&samples[..8]),
+        16 => out[..16].copy_from_slice(&samples[..16]),
+        32 => out[..32].copy_from_slice(&samples[..32]),
+        _ => out.copy_from_slice(samples),
+    }
+}
+
+/// Fills short lines, without a call for most lengths.
+#[inline(always)]
+fn fill_samples<S: Sample>(out: &mut [S], value: S) {
+    match out.len() {
+        0 => {}
+        4 => out[..4].fill(value),
+        8 => out[..8].fill(value),
+        16 => out[..16].fill(value),
+        32 => out[..32].fill(value),
+        _ => out.fill(value),
     }
 }
 
@@ -165,7 +209,7 @@ impl<S: Sample> Target<'_, S> {
     }
 
     fn fill(&mut self, value: S) {
-        self.rows().for_each(|row| row.fill(value));
+        self.rows().for_each(|row| fill_samples(row, value));
     }
 }
 
@@ -290,12 +334,12 @@ pub fn predict_direction<S: Sample>(
 ) {
     if angle == 90 {
         let above = edges.above.samples(out.width);
-        out.rows().for_each(|row| row.copy_from_slice(above));
+        out.rows().for_each(|row| copy_samples(row, above));
         return;
     }
     if angle == 180 {
         let left = edges.left.samples(out.height);
-        out.rows().zip(left).for_each(|(row, left)| row.fill(*left));
+        out.rows().zip(left).for_each(|(row, left)| fill_samples(row, *left));
         return;
     }
 

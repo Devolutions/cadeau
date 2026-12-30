@@ -70,6 +70,15 @@ impl<'a> FrameInfo<'a> {
     }
 }
 
+/// Memory of a tile that is done, for the next one.
+#[derive(Debug, Clone, Default)]
+pub struct TileMemory {
+    above: EdgeContexts,
+    left: EdgeContexts,
+    levels: Levels,
+    colour_maps: [ColourMap; 2],
+}
+
 /// Reads or writes a tile.
 #[derive(Debug, Clone)]
 pub struct TileCoder<'a, C> {
@@ -102,9 +111,33 @@ pub struct TileCoder<'a, C> {
 impl<'a, C> TileCoder<'a, C> {
     /// Starts a tile. The positions are in units of 4 samples.
     pub fn new(frame: &'a FrameInfo<'a>, rows: Range<usize>, columns: Range<usize>, coder: C, cdfs: Cdfs) -> Self {
-        let mut map = BlockMap::default();
-        let mut above = EdgeContexts::default();
-        let mut left = EdgeContexts::default();
+        Self::with_memory(
+            frame,
+            rows,
+            columns,
+            coder,
+            cdfs,
+            BlockMap::default(),
+            TileMemory::default(),
+        )
+    }
+
+    /// The same as [`Self::new`], with the memory of another tile. The blocks of `map` are removed.
+    pub fn with_memory(
+        frame: &'a FrameInfo<'a>,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        coder: C,
+        cdfs: Cdfs,
+        mut map: BlockMap,
+        memory: TileMemory,
+    ) -> Self {
+        let TileMemory {
+            mut above,
+            mut left,
+            levels,
+            colour_maps,
+        } = memory;
         above.reset(columns.len());
         left.reset(rows.len());
         map.reset(rows, columns);
@@ -115,8 +148,8 @@ impl<'a, C> TileCoder<'a, C> {
             map,
             above,
             left,
-            levels: Levels::default(),
-            colour_maps: [ColourMap::default(), ColourMap::default()],
+            levels,
+            colour_maps,
             mv_stack: MvStack::default(),
             restoration: Vec::new(),
             restoration_state: RestorationState::default(),
@@ -126,6 +159,17 @@ impl<'a, C> TileCoder<'a, C> {
             cdef_indices: [None; 4],
             cdef_choice: 0,
         }
+    }
+
+    /// Returns the blocks, and the memory for another tile.
+    pub fn finish(self) -> (BlockMap, TileMemory) {
+        let memory = TileMemory {
+            above: self.above,
+            left: self.left,
+            levels: self.levels,
+            colour_maps: self.colour_maps,
+        };
+        (self.map, memory)
     }
 
     /// Prepares the state for a row of superblocks: `clear_left_context()`.

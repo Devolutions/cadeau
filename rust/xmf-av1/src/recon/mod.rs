@@ -13,8 +13,9 @@ pub use inter::SCALE_BITS;
 
 use crate::block::{Block, BlockInfo, BlockMap, FrameInfo};
 use crate::header::{MotionType, REFS_PER_FRAME};
-use crate::picture::Plane;
+use crate::picture::{resize_planes, Plane};
 use crate::predict::inter::{Half, ReferencePlane, SourceBuffer};
+use crate::predict::intra::Edges;
 use crate::predict::warp::{Shear, WarpParams};
 use crate::predict::MAX_BLOCK;
 use crate::sample::Sample;
@@ -49,17 +50,38 @@ pub struct Reconstruction<'a, S> {
     references: &'a ReferenceList<'a, S>,
     global_warps: [Option<(WarpParams, Shear)>; REFS_PER_FRAME],
     pub planes: [Plane<S>; 3],
+    /// Samples of the tile before those of each plane. It is negative when a plane starts with other rows.
+    first_samples: [usize; 3],
     /// First row and column of the tile, in units of 4 samples.
     origin: (usize, usize),
     /// Subsampling of the columns and of the rows of the chroma planes.
     shifts: (u32, u32),
     /// Parts of the superblock that are done.
     done: [DoneMask; 3],
-    // Memory for the inter prediction.
+    scratch: Scratch<S>,
+}
+
+/// Memory for the predictions, which does not have to be the one of the same tile.
+#[derive(Debug, Clone)]
+pub struct Scratch<S> {
+    edges: Edges<S>,
     source: SourceBuffer<S>,
     halves: [Vec<Half>; 2],
     other: Vec<S>,
     mask: Vec<u8>,
+}
+
+impl<S: Sample> Default for Scratch<S> {
+    fn default() -> Self {
+        const LEN: usize = MAX_BLOCK * MAX_BLOCK;
+        Self {
+            edges: Edges::default(),
+            source: SourceBuffer::default(),
+            halves: [vec![Half::default(); LEN], vec![Half::default(); LEN]],
+            other: vec![S::default(); LEN],
+            mask: vec![0; LEN],
+        }
+    }
 }
 
 impl<'a, S: Sample> Reconstruction<'a, S> {
@@ -71,20 +93,23 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         columns: &Range<usize>,
         mut planes: [Plane<S>; 3],
     ) -> Self {
+        let (colour, side) = (&frame.sequence.colour, frame.superblock4());
+        resize_planes(&mut planes, colour, side, (rows.len(), columns.len()), 0);
+        let mut recon = Self::with_scratch(frame, references, (rows.start, columns.start), Scratch::default());
+        recon.planes = planes;
+        recon
+    }
+
+    /// Starts a tile at a row and a column, with the memory of another one. It needs [`Self::set_planes`] before the
+    /// first block.
+    pub fn with_scratch(
+        frame: &'a FrameInfo<'a>,
+        references: &'a ReferenceList<'a, S>,
+        origin: (usize, usize),
+        scratch: Scratch<S>,
+    ) -> Self {
         let colour = &frame.sequence.colour;
         let shifts = (u32::from(colour.subsampling_x), u32::from(colour.subsampling_y));
-        // Blocks can cross the end of the frame.
-        let side = frame.superblock4();
-        let size = (columns.len(), rows.len());
-        let allocated = (columns.len().next_multiple_of(side), rows.len().next_multiple_of(side));
-        planes[colour.plane_count()..].fill(Plane::default());
-        for (index, plane) in planes.iter_mut().enumerate().take(colour.plane_count()) {
-            let (x, y) = if index == 0 { (0, 0) } else { shifts };
-            plane.resize(
-                ((size.0 * 4) >> x, (size.1 * 4) >> y),
-                ((allocated.0 * 4) >> x, (allocated.1 * 4) >> y),
-            );
-        }
         let global_warps = frame.header.global_motion.map(|motion| {
             let is_warp = motion.kind > MotionType::Translation;
             let shear = is_warp.then(|| Shear::new(&motion.params)).flatten();
@@ -94,18 +119,34 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             frame,
             references,
             global_warps,
-            planes,
-            origin: (rows.start, columns.start),
+            planes: Default::default(),
+            first_samples: [0; 3],
+            origin,
             shifts,
             done: [DoneMask::default(); 3],
-            source: SourceBuffer::default(),
-            halves: [
-                vec![Half::default(); MAX_BLOCK * MAX_BLOCK],
-                vec![Half::default(); MAX_BLOCK * MAX_BLOCK],
-            ],
-            other: vec![S::default(); MAX_BLOCK * MAX_BLOCK],
-            mask: vec![0; MAX_BLOCK * MAX_BLOCK],
+            scratch,
         }
+    }
+
+    /// Goes on in other planes, which start with `margin` rows of luma samples and then have the tile from `row`, in
+    /// units of 4 samples. The last of the rows before must have the samples above.
+    pub fn set_planes(&mut self, planes: [Plane<S>; 3], row: usize, margin: usize) {
+        self.planes = planes;
+        for plane in 0..3 {
+            let y = self.shifts(plane).1;
+            let stride = self.planes[plane].stride;
+            self.first_samples[plane] = (((row * 4) >> y) * stride).wrapping_sub((margin >> y) * stride);
+        }
+    }
+
+    pub fn into_scratch(self) -> Scratch<S> {
+        self.scratch
+    }
+
+    /// Where a sample of the tile is in the memory of a plane.
+    #[inline(always)]
+    fn position(&self, plane: usize, row: usize, column: usize) -> usize {
+        (row * self.planes[plane].stride + column).wrapping_sub(self.first_samples[plane])
     }
 
     fn bit_depth(&self) -> u8 {

@@ -57,15 +57,13 @@ impl<S: Sample> Reconstruction<'_, S> {
     }
 
     fn target(&mut self, plane: usize, (row, column): (usize, usize), size: TxSize) -> Target<'_, S> {
-        let bit_depth = self.bit_depth();
-        let plane = &mut self.planes[plane];
-        Target {
-            samples: &mut plane.samples[(row * plane.stride + column) * 4..],
-            stride: plane.stride,
-            width: size.width(),
-            height: size.height(),
-            bit_depth,
-        }
+        let start = self.position(plane, row * 4, column * 4);
+        target(
+            &mut self.planes[plane],
+            self.frame.sequence.colour.bit_depth,
+            start,
+            size,
+        )
     }
 
     /// `predict_intra()`. `is_inside` tells if the block has samples above the rectangle, and on its left.
@@ -104,23 +102,24 @@ impl<S: Sample> Reconstruction<'_, S> {
             rows_left.min(height)
         };
 
+        let start = self.position(plane, row * 4, column * 4);
         let Plane { samples, stride, .. } = &self.planes[plane];
-        let start = (row * stride + column) * 4;
         let counts = (above_count, left_count);
-        let mut edges = Edges::new(samples, *stride, start, (width, height), counts, bit_depth);
+        let edges = &mut self.scratch.edges;
+        edges.load(samples, *stride, start, (width, height), counts, bit_depth);
         let has_edge_filter = self.frame.sequence.enable_intra_edge_filter;
-        let mut target = self.target(plane, (row, column), size);
+        let mut target = target(&mut self.planes[plane], bit_depth, start, size);
         if let Some(filter) = prediction.filter {
-            predict_filter(filter, &edges, &mut target);
+            predict_filter(filter, edges, &mut target);
         } else if prediction.mode.is_directional() {
             let angle = prediction.mode.angle() + 3 * i32::from(prediction.angle_delta);
             let filter = has_edge_filter.then_some(EdgeFilter {
                 is_smooth: around.is_smooth[plane_type],
                 visible: (columns_left.min(width), rows_left.min(height)),
             });
-            predict_direction(angle, filter, &mut edges, &mut target);
+            predict_direction(angle, filter, edges, &mut target);
         } else {
-            predict(prediction.mode, &edges, &mut target);
+            predict(prediction.mode, edges, &mut target);
         }
     }
 
@@ -150,12 +149,23 @@ impl<S: Sample> Reconstruction<'_, S> {
         );
         let luma = &self.planes[0];
         let detail = LumaDetail::new(
-            &luma.samples[(first_row * luma.stride + first_column) * 4..],
+            &luma.samples[self.position(0, first_row * 4, first_column * 4)..],
             luma.stride,
             (size.width(), size.height()),
             visible,
             x == 1,
         );
         detail.add(alpha, &mut self.target(plane, (row, column), size));
+    }
+}
+
+/// The samples of a transform, from this position in the memory of the plane.
+fn target<S: Sample>(plane: &mut Plane<S>, bit_depth: u8, start: usize, size: TxSize) -> Target<'_, S> {
+    Target {
+        samples: &mut plane.samples[start..],
+        stride: plane.stride,
+        width: size.width(),
+        height: size.height(),
+        bit_depth,
     }
 }
