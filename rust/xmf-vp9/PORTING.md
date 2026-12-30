@@ -120,54 +120,54 @@ The vector instructions come from `wide`, and on x86 from `safe_arch` for the av
 
 These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide: a real recording and a made-up desktop at 1000 kbit/s, and changes of the whole screen and a made-up video at 4000 kbit/s. They come from Rust 1.84 with `codegen-units = 1`, and are the lowest and highest of three runs. "Before" is the version before the last changes for speed.
 
-The first table is for one thread on an efficiency core of a Core Ultra 9 285HX:
+The first table is for one thread on a performance core of a Core Ultra 9 285HX, where libvpx gains more from its AVX2 versions:
 
-| Content | | Median before | Median | All the frames before | All the frames | 95th percentile |
+| Content | | Median before | Median | All the frames before | All the frames | 95th percentile before | 95th percentile |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Recording and desktop | Encoder, speed 4 (default) | 0.77 to 0.81 | 0.76 to 0.81 | 0.82 to 0.86 | 0.81 to 0.85 | 0.81 to 0.95 | 0.81 to 0.95 |
+| | Encoder, speed 6 (sane) | 0.96 to 0.98 | 0.93 to 0.96 | 0.92 to 0.97 | 0.90 to 0.93 | 0.88 to 0.96 | 0.86 to 0.94 |
+| | Encoder, speed 9 (best performance) | 0.88 to 0.97 | 0.84 to 0.92 | 0.89 to 0.91 | 0.86 to 0.88 | 0.76 to 0.94 | 0.74 to 0.93 |
+| | Decoder | 1.00 to 1.16 | 0.87 to 1.04 | 1.01 to 1.11 | 0.91 to 1.00 | 1.03 to 1.29 | 0.95 to 1.17 |
+| Changes of the whole screen | Encoder, speed 4 | 1.02 to 1.04 | 1.01 to 1.02 | 0.99 to 1.00 | 0.99 to 1.00 | 1.01 to 1.02 | 1.02 to 1.03 |
+| | Encoder, speed 6 | 0.96 to 0.98 | 0.93 to 0.95 | 0.91 to 0.92 | 0.89 to 0.90 | 0.86 to 0.88 | 0.84 to 0.85 |
+| | Encoder, speed 9 | 0.92 to 0.93 | 0.90 to 0.91 | 0.97 | 0.94 | 1.02 | 1.00 to 1.01 |
+| | Decoder | 1.26 to 1.28 | 1.17 to 1.19 | 1.14 to 1.15 | 1.04 to 1.05 | 1.08 to 1.09 | 1.00 |
+| Made-up video | Encoder, speed 4 | 1.23 to 1.25 | 1.20 to 1.21 | 1.12 to 1.14 | 1.11 to 1.12 | 1.16 | 1.15 to 1.16 |
+| | Encoder, speed 6 | 0.98 to 0.99 | 0.95 to 0.96 | 0.95 to 0.96 | 0.93 | 0.95 to 0.97 | 0.92 |
+| | Encoder, speed 9 | 0.98 | 0.95 | 0.95 | 0.91 | 0.98 | 0.94 to 0.95 |
+| | Decoder | 1.24 to 1.26 | 1.15 to 1.16 | 1.18 to 1.19 | 1.07 | 1.19 to 1.20 | 1.03 to 1.04 |
+
+This is the same on an efficiency core of this processor:
+
+| Content | | Median before | Median | All the frames before | All the frames | 95th percentile before | 95th percentile |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Recording and desktop | Encoder, speed 4 (default) | 0.71 to 0.75 | 0.71 to 0.75 | 0.77 to 0.80 | 0.77 to 0.80 | 0.76 to 0.89 | 0.76 to 0.89 |
+| | Encoder, speed 6 (sane) | 0.85 to 0.88 | 0.83 to 0.88 | 0.85 to 0.87 | 0.82 to 0.85 | 0.82 to 0.88 | 0.80 to 0.85 |
+| | Encoder, speed 9 (best performance) | 0.80 to 0.89 | 0.77 to 0.86 | 0.82 to 0.83 | 0.80 to 0.81 | 0.83 to 0.86 | 0.82 to 0.86 |
+| | Decoder | 0.89 to 1.00 | 0.82 to 0.91 | 0.94 to 1.01 | 0.84 to 0.92 | 0.89 to 1.21 | 0.83 to 1.10 |
+| Changes of the whole screen | Encoder, speed 4 | 0.94 | 0.91 to 0.92 | 0.95 to 0.96 | 0.95 | 0.99 | 1.00 to 1.02 |
+| | Encoder, speed 6 | 0.93 to 0.96 | 0.91 | 0.94 | 0.91 | 0.93 to 0.94 | 0.90 to 0.91 |
+| | Encoder, speed 9 | 0.88 | 0.84 to 0.86 | 0.96 to 0.97 | 0.94 to 0.95 | 1.06 to 1.07 | 1.04 to 1.07 |
+| | Decoder | 1.14 to 1.15 | 1.06 | 1.12 to 1.13 | 1.01 | 1.12 to 1.13 | 1.00 to 1.01 |
+| Made-up video | Encoder, speed 4 | 1.05 to 1.06 | 1.02 to 1.04 | 1.03 | 1.01 to 1.02 | 1.07 to 1.08 | 1.07 to 1.08 |
+| | Encoder, speed 6 | 0.87 to 0.88 | 0.84 to 0.86 | 0.90 to 0.91 | 0.87 to 0.88 | 0.90 to 0.94 | 0.87 to 0.91 |
+| | Encoder, speed 9 | 0.91 to 0.94 | 0.88 to 0.90 | 0.91 to 0.92 | 0.88 to 0.89 | 0.95 to 0.96 | 0.94 to 0.95 |
+| | Decoder | 1.12 to 1.16 | 1.01 to 1.05 | 1.12 to 1.13 | 0.98 to 0.99 | 1.17 to 1.19 | 0.99 to 1.00 |
+
+The recording has 60 frames there. Over all its 579 frames, with more changes and in one run, all the frames take 0.82, 0.93 and 0.89 times as long as with libvpx for speeds 4, 6 and 9 on a performance core, and 1.01 times in the decoder. On an efficiency core, they take 0.76, 0.86, 0.83 and 0.93 times as long.
+
+For these 579 frames on a performance core, the encoder takes about 23, 7 and 5 ms per frame, and the decoder about 2 ms.
+
+The workers of `xmf.dll` run one after the other, so several threads do not make it much faster. Here, the encoder and the decoder share the tile columns between threads:
+
+| Median frame | 2 threads before | 2 threads | 4 threads before | 4 threads | 8 threads before | 8 threads |
 | --- | --- | --- | --- | --- | --- | --- |
-| Recording and desktop | Encoder, speed 4 (default) | 0.94 to 1.00 | 0.71 to 0.75 | 0.95 to 1.00 | 0.77 to 0.80 | 0.76 to 0.92 |
-| | Encoder, speed 6 (sane) | 0.91 to 0.96 | 0.85 to 0.91 | 0.92 to 0.97 | 0.84 to 0.87 | 0.82 to 0.89 |
-| | Encoder, speed 9 (best performance) | 0.82 to 0.91 | 0.81 to 0.87 | 0.86 to 0.88 | 0.82 to 0.83 | 0.79 to 0.87 |
-| | Decoder | 0.87 to 1.00 | 0.84 to 1.01 | 0.93 to 1.01 | 0.92 to 0.99 | 0.90 to 1.18 |
-| Changes of the whole screen | Encoder, speed 4 | 1.19 to 1.20 | 0.93 to 0.94 | 1.10 to 1.11 | 0.96 to 0.97 | 0.98 to 0.99 |
-| | Encoder, speed 6 | 1.09 to 1.10 | 0.94 to 0.96 | 1.20 to 1.21 | 0.93 to 0.95 | 0.93 to 0.95 |
-| | Encoder, speed 9 | 1.11 to 1.17 | 0.89 to 0.90 | 1.21 to 1.23 | 0.98 | 1.08 to 1.09 |
-| | Decoder | 1.17 to 1.28 | 1.12 to 1.17 | 1.16 to 1.17 | 1.11 to 1.12 | 1.12 to 1.13 |
-| Made-up video | Encoder, speed 4 | 1.23 to 1.26 | 1.06 to 1.10 | 1.19 to 1.20 | 1.03 | 1.08 to 1.09 |
-| | Encoder, speed 6 | 1.02 to 1.05 | 0.88 to 0.93 | 1.08 to 1.09 | 0.90 to 0.91 | 0.91 to 0.95 |
-| | Encoder, speed 9 | 1.11 to 1.13 | 0.90 to 0.92 | 1.12 to 1.13 | 0.92 to 0.93 | 0.98 to 1.01 |
-| | Decoder | 1.17 to 1.22 | 1.09 to 1.16 | 1.16 to 1.18 | 1.11 to 1.13 | 1.16 to 1.19 |
+| Encoder, recording and desktop | 0.43 to 0.85 | 0.43 to 0.82 | 0.31 to 0.74 | 0.29 to 0.72 | 0.29 to 0.74 | 0.29 to 0.72 |
+| Encoder, whole screen and video | 0.59 to 0.84 | 0.60 to 0.80 | 0.38 to 0.63 | 0.37 to 0.60 | 0.41 to 0.76 | 0.37 to 0.63 |
+| Decoder, recording and desktop | 0.83 to 1.01 | 0.78 to 0.94 | 0.58 to 0.79 | 0.54 to 0.72 | 0.55 to 0.69 | 0.51 to 0.65 |
+| Decoder, whole screen and video | 0.79 to 0.90 | 0.74 to 0.84 | 0.51 to 0.60 | 0.47 to 0.53 | 0.48 to 0.56 | 0.45 to 0.51 |
 
-libvpx gains more from a performance core of the same processor:
-
-| Content | | Median before | Median | All the frames before | All the frames |
-| --- | --- | --- | --- | --- | --- |
-| Recording and desktop | Encoder, speed 4 | 1.01 to 1.07 | 0.76 to 0.81 | 1.00 to 1.06 | 0.82 to 0.86 |
-| | Encoder, speed 6 | 0.99 to 1.08 | 0.94 to 0.99 | 1.01 to 1.04 | 0.91 to 0.96 |
-| | Encoder, speed 9 | 0.89 to 1.00 | 0.88 to 0.97 | 0.93 to 0.96 | 0.89 to 0.92 |
-| | Decoder | 1.01 to 1.16 | 1.01 to 1.17 | 1.00 to 1.12 | 1.00 to 1.10 |
-| Changes of the whole screen | Encoder, speed 4 | 1.19 to 1.24 | 0.99 to 1.04 | 1.13 | 1.00 to 1.01 |
-| | Encoder, speed 6 | 1.08 to 1.09 | 0.96 to 0.98 | 1.15 to 1.16 | 0.92 |
-| | Encoder, speed 9 | 1.13 to 1.15 | 0.91 to 0.92 | 1.20 to 1.21 | 0.97 |
-| | Decoder | 1.23 to 1.28 | 1.21 to 1.25 | 1.16 to 1.18 | 1.14 |
-| Made-up video | Encoder, speed 4 | 1.39 to 1.41 | 1.23 to 1.24 | 1.26 to 1.27 | 1.12 to 1.13 |
-| | Encoder, speed 6 | 1.10 to 1.13 | 0.97 to 0.98 | 1.11 | 0.95 |
-| | Encoder, speed 9 | 1.19 to 1.22 | 0.98 to 0.99 | 1.14 to 1.15 | 0.94 to 0.95 |
-| | Decoder | 1.33 to 1.36 | 1.24 to 1.26 | 1.22 to 1.23 | 1.19 |
-
-The recording has 60 frames there. Over all its 579 frames, with more changes and in one run, all the frames take 0.76, 0.89 and 0.86 times as long as with libvpx for speeds 4, 6 and 9 on an efficiency core, and 0.82, 0.95 and 0.92 times on a performance core.
-
-For a median frame of the recording or the desktop, the encoder takes about 28, 7 and 5 ms on an efficiency core, and the decoder about 2 ms.
-
-The workers of `xmf.dll` run one after the other, so several threads do not make it much faster. Here, the encoder and the decoder share the tile columns between threads (three runs for the recording and the desktop, one for the others):
-
-| Median frame | 2 threads | 4 threads | 8 threads |
-| --- | --- | --- | --- |
-| Encoder, recording and desktop | 0.43 to 0.80 | 0.30 to 0.72 | 0.29 to 0.69 |
-| Encoder, whole screen and video | 0.56 to 0.69 | 0.33 to 0.46 | 0.37 to 0.53 |
-| Decoder, recording and desktop | 0.82 to 1.02 | 0.58 to 0.70 | 0.53 to 0.79 |
-| Decoder, whole screen and video | 0.86 to 0.88 | 0.57 to 0.62 | 0.52 to 0.54 |
-
-What still takes longer than in libvpx, which has AVX2 or SSSE3 versions of it: in the decoder, the interpolation with eight taps, which has no fast equivalent of `pmaddubsw` in SSE2, and a little the loop filter; in the encoder at speed 4, the quantizer and the transform of 32 by 32 values.
+What still takes longer than in libvpx is mostly the interpolation with eight taps. AVX2 and SSSE3 have `pmaddubsw`, which multiplies bytes and adds the pairs. With SSE2, 16 samples take about 50 instructions instead of 10. At speed 4, the encoder also needs the errors of predictions between samples, where the same instruction helps. These are most of the difference where the times of all the frames are above 1.00: the decoder on changes of the whole screen and on the video, and the encoder at speed 4 on the video.
 
 With one thread, the decoder filters a row of superblocks once the next one is decoded, while its samples are still in the caches of the processor. With several threads, it decodes the tile columns separately, then puts them together and filters them row by row.
 

@@ -322,8 +322,10 @@ fn filter_vertical_edges<S: Sample>(view: &mut PlaneView<'_, S>, origin: usize, 
 
 /// Filters across the edges between rows. Units next to each other can be filtered together.
 fn filter_horizontal_edges<S: Sample>(view: &mut PlaneView<'_, S>, origin: usize, units: &Units, blocks: &impl Blocks) {
-    for row in 0..8 {
-        for (size, offset, edges) in units.edges[ROWS].of_rows(row) {
+    let all = &units.edges[ROWS];
+    let used = all.size_16 | all.size_8 | all.size_4 | all.middle;
+    for row in (0..8).filter(|row| (used >> (8 * row)) & 0xFF != 0) {
+        for (size, offset, edges) in all.of_rows(row) {
             let mut columns = edges & 0xFF;
             while columns != 0 {
                 let column = columns.trailing_zeros() as usize;

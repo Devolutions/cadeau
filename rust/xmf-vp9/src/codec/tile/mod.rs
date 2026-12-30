@@ -158,7 +158,6 @@ pub struct TileDecoder<'a, S> {
     above_seg_pred: Vec<u8>,
     left_seg_pred: Vec<u8>,
     // MV prediction state.
-    ref_list_mv: [Mv; 2],
     mode_context: [u8; 4],
     nearest_mv: [Mv; 2],
     near_mv: [Mv; 2],
@@ -185,9 +184,9 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let x0 = mi_col_start * 8;
         let uv_len = (strip_w >> ss_x) * (strip_h >> ss_y);
         let planes = [
-            S::pool(s.pools).take(strip_w * strip_h, S::default())?,
-            S::pool(s.pools).take(uv_len, S::default())?,
-            S::pool(s.pools).take(uv_len, S::default())?,
+            S::pool(s.pools).take(strip_w * strip_h)?,
+            S::pool(s.pools).take(uv_len)?,
+            S::pool(s.pools).take(uv_len)?,
         ];
         let mi_w = mi_col_end - mi_col_start;
         let strip = Strip {
@@ -219,7 +218,6 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             left_partition: vec![0; sb_rows * 8 + 8],
             above_seg_pred: vec![0; sb_cols * 8 + 8],
             left_seg_pred: vec![0; sb_rows * 8 + 8],
-            ref_list_mv: [Mv::ZERO; 2],
             mode_context: [0; 4],
             nearest_mv: [Mv::ZERO; 2],
             near_mv: [Mv::ZERO; 2],
@@ -644,8 +642,8 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let is_compound = b.ref_frame[1] > INTRA_FRAME;
         for j in 0..=usize::from(is_compound) {
             let rf = b.ref_frame[j];
-            self.find_mv_refs(b, rf, -1);
-            self.find_best_ref_mvs(b, j);
+            let found = self.find_mv_refs(b, rf, -1);
+            self.find_best_ref_mvs(b, j, found);
         }
         b.sub_modes = [DC_PRED; 4];
         if self.s.seg.feature_active(b.seg_id, SEG_LVL_SKIP) {
@@ -1136,7 +1134,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
     }
 
     /// find_mv_refs (6.5.1) for `ref_frame`; `block` is -1 or the sub-8x8 block index.
-    fn find_mv_refs(&mut self, b: &Blk, ref_frame: i8, block: i32) {
+    fn find_mv_refs(&mut self, b: &Blk, ref_frame: i8, block: i32) -> [Mv; 2] {
         let mut list = MvList::default();
         let search = &MV_REF_BLOCKS[b.size as usize * 16..b.size as usize * 16 + 16];
         let candidate = |i: usize| {
@@ -1175,18 +1173,17 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             }
         }
         self.mode_context[ref_frame as usize] = COUNTER_TO_CONTEXT[context_counter.min(18)];
-        self.ref_list_mv = list.mvs.map(|mv| {
+        list.mvs.map(|mv| {
             Mv::new(
                 self.clamp_mv_row(b, mv.row as i32, MV_BORDER),
                 self.clamp_mv_col(b, mv.col as i32, MV_BORDER),
             )
-        });
+        })
     }
 
     /// find_best_ref_mvs (6.5.12).
-    fn find_best_ref_mvs(&mut self, b: &Blk, ref_list: usize) {
-        for i in 0..2 {
-            let mv = self.ref_list_mv[i];
+    fn find_best_ref_mvs(&mut self, b: &Blk, ref_list: usize, found: [Mv; 2]) {
+        let [nearest, near] = found.map(|mv| {
             let (mut dr, mut dc) = (mv.row as i32, mv.col as i32);
             if !self.h.allow_high_precision_mv || !use_mv_hp(mv) {
                 if dr & 1 != 0 {
@@ -1197,21 +1194,21 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
                 }
             }
             let border = (BORDERINPIXELS - INTERP_EXTEND) << 3;
-            self.ref_list_mv[i] = Mv::new(self.clamp_mv_row(b, dr, border), self.clamp_mv_col(b, dc, border));
-        }
-        self.nearest_mv[ref_list] = self.ref_list_mv[0];
-        self.near_mv[ref_list] = self.ref_list_mv[1];
-        self.best_mv[ref_list] = self.ref_list_mv[0];
+            Mv::new(self.clamp_mv_row(b, dr, border), self.clamp_mv_col(b, dc, border))
+        });
+        self.nearest_mv[ref_list] = nearest;
+        self.near_mv[ref_list] = near;
+        self.best_mv[ref_list] = nearest;
     }
 
     /// append_sub8x8_mvs (6.5.14).
     fn append_sub8x8_mvs(&mut self, b: &Blk, block: i32, ref_list: usize) {
-        self.find_mv_refs(b, b.ref_frame[ref_list], block);
+        let found = self.find_mv_refs(b, b.ref_frame[ref_list], block);
         let mut sub = [Mv::ZERO; 2];
         let mut dst;
         let bm = &b.block_mvs[ref_list];
         if block == 0 {
-            sub = self.ref_list_mv;
+            sub = found;
             dst = 2;
         } else if block <= 2 {
             sub[0] = bm[0];
@@ -1226,9 +1223,9 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
                 }
             }
         }
-        for n in 0..2 {
-            if dst < 2 && self.ref_list_mv[n] != sub[0] {
-                sub[dst] = self.ref_list_mv[n];
+        for mv in found {
+            if dst < 2 && mv != sub[0] {
+                sub[dst] = mv;
                 dst += 1;
             }
         }

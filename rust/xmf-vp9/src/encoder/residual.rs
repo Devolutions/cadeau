@@ -221,7 +221,8 @@ impl TileCoder<'_> {
             columns: samples.width - x,
             rows: samples.height - y,
         };
-        let edges = Edges::new(&source, 4 << tx_size, 255);
+        let mut edges = Edges::missing(255);
+        edges.load(&source, 4 << tx_size, mode);
         self.block.predicted[plane] = None;
         let out = &mut self.recon.planes[plane];
         let (origin, stride) = (out.at(x, y), out.stride);

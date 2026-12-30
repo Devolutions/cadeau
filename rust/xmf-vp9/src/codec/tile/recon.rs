@@ -12,7 +12,7 @@ use crate::codec::sample::Sample;
 use crate::codec::tables::*;
 use crate::codec::transform::Residual;
 use crate::error::{DecodeError, Result};
-use crate::view::rows_mut;
+use crate::view::{rows_mut, start_of};
 
 /// round_mv_comp_q2 / q4 (8.5.2.1).
 fn round_q2(v: i32) -> i32 {
@@ -57,7 +57,8 @@ impl<S: Sample> TileDecoder<'_, S> {
                 }
             }
             if b.is_inter && b.skip {
-                self.set_nonzero(plane, [base_x >> 2, base_y >> 2], [n4w, n4h], false);
+                fill_flags(&mut self.above_nonzero[plane][base_x >> 2..], n4w, false);
+                fill_flags(&mut self.left_nonzero[plane][base_y >> 2..], n4h, false);
                 continue;
             }
             let max_x = (self.mi_cols * 8) >> sx;
@@ -83,7 +84,11 @@ impl<S: Sample> TileDecoder<'_, S> {
                             self.predict_intra(plane, [start_x, start_y], tx_sz, mode, neighbors);
                         }
                         if !b.skip {
-                            let (eob, rows) = self.tokens(bd, b, plane, start_x, start_y, tx_sz, tx_type);
+                            let (eob, rows) = if self.s.counting {
+                                self.tokens::<true>(bd, b, plane, start_x, start_y, tx_sz, tx_type)
+                            } else {
+                                self.tokens::<false>(bd, b, plane, start_x, start_y, tx_sz, tx_type)
+                            };
                             nonzero = eob > 0;
                             b.eob_total += nonzero as u32;
                             if eob > 0 {
@@ -101,8 +106,10 @@ impl<S: Sample> TileDecoder<'_, S> {
                                 S::add_residual(&residual, self.bit_depth, out, stride);
                                 let size = 4 << tx_sz;
                                 if tx_sz == TX_4X4 {
-                                    // This one does not need a call.
+                                    // With these lengths, it does not need a call.
                                     self.coefs[..16].fill(0);
+                                } else if tx_sz == TX_8X8 && eob > size {
+                                    self.coefs[..64].fill(0);
                                 } else if eob > 2 * size {
                                     self.coefs[..rows * size].fill(0);
                                 } else {
@@ -113,26 +120,21 @@ impl<S: Sample> TileDecoder<'_, S> {
                             }
                         }
                     }
-                    self.set_nonzero(plane, [start_x >> 2, start_y >> 2], [step, step], nonzero);
+                    for (flags, start, end) in [
+                        (&mut self.above_nonzero[plane], start_x >> 2, max_x >> 2),
+                        (&mut self.left_nonzero[plane], start_y >> 2, max_y >> 2),
+                    ] {
+                        fill_flags(&mut flags[start..], step, nonzero);
+                        if nonzero && start + step > end {
+                            // Outside the frame there are no coefficients.
+                            flags[end..start + step].fill(0);
+                        }
+                    }
                     block_idx += 1;
                 }
             }
         }
         Ok(())
-    }
-
-    /// Keeps whether blocks of 4x4 samples have coefficients, for the contexts of the next blocks.
-    #[inline]
-    fn set_nonzero(&mut self, plane: usize, [x4, y4]: [usize; 2], [width, height]: [usize; 2], nonzero: bool) {
-        let set = |contexts: &mut [u8], start: usize, len: usize| {
-            let end = (start + len).min(contexts.len());
-            // Most blocks are small, and not worth a call.
-            for context in &mut contexts[start.min(end)..end] {
-                *context = nonzero as u8;
-            }
-        };
-        set(&mut self.above_nonzero[plane], x4, width);
-        set(&mut self.left_nonzero[plane], y4, height);
     }
 
     /// Transform type (6.4.25).
@@ -157,7 +159,8 @@ impl<S: Sample> TileDecoder<'_, S> {
     /// tokens (6.4.24): reads and dequantizes the coefficients into `self.coefs`. Returns the end
     /// of block position and the number of leading coefficient rows that may be non-zero.
     #[allow(clippy::too_many_arguments)]
-    fn tokens(
+    #[inline(always)]
+    fn tokens<const COUNTING: bool>(
         &mut self,
         reader: &mut BoolDecoder<'_>,
         b: &Blk,
@@ -172,25 +175,11 @@ impl<S: Sample> TileDecoder<'_, S> {
         let rtype = b.is_inter as usize;
         // By band, then by context.
         let probs: &[[u8; 3]] = &cast_slice(&self.fc.coef[tx_sz as usize][ptype][rtype])[..36];
-        let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
-        let max_x4 = (2 * self.mi_cols) >> sx;
-        let max_y4 = (2 * self.mi_rows) >> sy;
-        let n = 1usize << tx_sz;
-        let (x4, y4) = (start_x >> 2, start_y >> 2);
-        let mut above = 0u8;
-        let mut left = 0u8;
-        for i in 0..n {
-            if x4 + i < max_x4 {
-                above |= self.above_nonzero[plane][x4 + i];
-            }
-            if y4 + i < max_y4 {
-                left |= self.left_nonzero[plane][y4 + i];
-            }
-        }
+        let above = is_any_set(&self.above_nonzero[plane][start_x >> 2..], tx_sz);
+        let left = is_any_set(&self.left_nonzero[plane][start_y >> 2..], tx_sz);
         let q = self.s.seg_q[b.seg_id as usize][ptype].map(i64::from);
         let dq_shift = (tx_sz == TX_32X32) as u32;
         let pareto = pareto_full();
-        let counting = self.s.counting;
         let bit_depth = self.bit_depth;
         let mut max_pos = 0usize;
         let mut check_eob = true;
@@ -206,14 +195,14 @@ impl<S: Sample> TileDecoder<'_, S> {
         for (c, position) in order.iter().enumerate() {
             let pos = usize::from(position.index) & 1023;
             let set = if c == 0 {
-                usize::from(above + left)
+                usize::from(above) + usize::from(left)
             } else {
                 position.set(energies)
             };
             let p = &probs[set];
             if check_eob {
                 let more = bd.read_branch(p[0]);
-                if counting {
+                if COUNTING {
                     more_counts[set][usize::from(more)] += 1;
                 }
                 if !more {
@@ -223,7 +212,7 @@ impl<S: Sample> TileDecoder<'_, S> {
             }
             if !bd.read_branch(p[1]) {
                 energies[pos] = 0;
-                if counting {
+                if COUNTING {
                     token_counts[set][0] += 1;
                 }
                 check_eob = false;
@@ -231,7 +220,7 @@ impl<S: Sample> TileDecoder<'_, S> {
             }
             check_eob = true;
             let is_large = bd.read_branch(p[2]);
-            if counting {
+            if COUNTING {
                 token_counts[set][1 + usize::from(is_large)] += 1;
             }
             let (energy, coef) = if is_large {
@@ -241,7 +230,7 @@ impl<S: Sample> TileDecoder<'_, S> {
                 (ENERGY_CLASS[1], 1)
             };
             energies[pos] = energy;
-            let sign = bd.read_bool(128);
+            let sign = bd.read_even();
             let d = ((coef * q[usize::from(pos > 0)]) >> dq_shift) as i32;
             // The opposite if there is a sign.
             coefs[pos] = (d ^ -i32::from(sign)).wrapping_add(i32::from(sign));
@@ -274,7 +263,8 @@ impl<S: Sample> TileDecoder<'_, S> {
             columns: ((self.mi_cols * 8) >> sx) - x,
             rows: ((self.mi_rows * 8) >> sy) - y,
         };
-        let edges = Edges::new(&source, 4 << tx_size, (1 << self.bit_depth) - 1);
+        let mut edges = Edges::missing((1 << self.bit_depth) - 1);
+        edges.load(&source, 4 << tx_size, mode);
         let out = &mut samples[origin..];
         match tx_size {
             TX_4X4 => edges.predict::<4>(mode, out, stride),
@@ -296,105 +286,148 @@ impl<S: Sample> TileDecoder<'_, S> {
         h: usize,
         block_idx: usize,
     ) -> Result<()> {
-        let is_compound = b.ref_frame[1] > INTRA_FRAME;
-        let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
-        let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
-        let dst = &mut self.strip.planes[plane][y * stride + x - x_off..];
         // Nothing uses the rows below the last MI.
-        let height = h.min(((self.mi_rows * 8) >> sy) - y);
-        for rl in 0..=usize::from(is_compound) {
-            // Motion vector selection (8.5.2.1).
-            let bm = &b.block_mvs[rl];
-            let mv = if plane == 0 || b.size >= BLOCK_8X8 || (sx == 0 && sy == 0) {
-                bm[block_idx]
-            } else if sx == 0 && sy == 1 {
-                Mv::new(
-                    round_q2(bm[block_idx].row as i32 + bm[block_idx + 2].row as i32),
-                    round_q2(bm[block_idx].col as i32 + bm[block_idx + 2].col as i32),
-                )
-            } else if sx == 1 && sy == 0 {
-                Mv::new(
-                    round_q2(bm[block_idx].row as i32 + bm[block_idx + 1].row as i32),
-                    round_q2(bm[block_idx].col as i32 + bm[block_idx + 1].col as i32),
-                )
-            } else {
-                let sr: i32 = bm.iter().map(|m| m.row as i32).sum();
-                let sc: i32 = bm.iter().map(|m| m.col as i32).sum();
-                Mv::new(round_q4(sr), round_q4(sc))
-            };
-            // Motion vector clamping (8.5.2.2).
-            let bh = NUM_8X8_HIGH[b.size as usize] as i32;
-            let bw = NUM_8X8_WIDE[b.size as usize] as i32;
-            let (r, c) = (b.r as i32, b.c as i32);
-            let to_top = (-(r * 8 * 16)) >> sy;
-            let to_bottom = (((self.mi_rows as i32 - bh - r) * 8) * 16) >> sy;
-            let to_left = (-(c * 8 * 16)) >> sx;
-            let to_right = (((self.mi_cols as i32 - bw - c) * 8) * 16) >> sx;
-            let spel_left = (INTERP_EXTEND + ((bw * 8) >> sx)) << 4;
-            let spel_right = spel_left - 16;
-            let spel_top = (INTERP_EXTEND + ((bh * 8) >> sy)) << 4;
-            let spel_bottom = spel_top - 16;
-            let cmv_row =
-                ((2 * mv.row as i32) >> sy).clamp(to_top - spel_top, (to_bottom + spel_bottom).max(to_top - spel_top));
-            let cmv_col = ((2 * mv.col as i32) >> sx)
-                .clamp(to_left - spel_left, (to_right + spel_right).max(to_left - spel_left));
-            let ri = (b.ref_frame[rl] - 1).clamp(0, 2) as usize;
-            let Some(rf) = &self.s.refs[ri] else {
-                return Err(DecodeError::Unsupported("invalid reference frame size"));
-            };
-            // Motion vector scaling (8.5.2.3).
-            let (x_scale, y_scale) = (rf.x_scale as i64, rf.y_scale as i64);
-            let (start_x, start_y, step_x, step_y) = if rf.x_step == 16 && rf.y_step == 16 && !rf.is_scaled() {
-                (((x as i32) << 4) + cmv_col, ((y as i32) << 4) + cmv_row, 16, 16)
-            } else {
-                let base_x = (x as i64 * x_scale) >> 14;
-                let base_y = (y as i64 * y_scale) >> 14;
-                let luma_x = (x << sx) as i64;
-                let luma_y = (y << sy) as i64;
-                let frac_x = ((16 * luma_x * x_scale) >> 14) & 15;
-                let frac_y = ((16 * luma_y * y_scale) >> 14) & 15;
-                let dx = ((cmv_col as i64 * x_scale) >> 14) + frac_x;
-                let dy = ((cmv_row as i64 * y_scale) >> 14) + frac_y;
-                (
-                    ((base_x << 4) + dx) as i32,
-                    ((base_y << 4) + dy) as i32,
-                    rf.x_step,
-                    rf.y_step,
-                )
-            };
-            let rp = RefPlane {
-                planes: rf.planes,
-                plane,
-                last_x: ((rf.info.width as i32 + sx as i32) >> sx) - 1,
-                last_y: ((rf.info.height as i32 + sy as i32) >> sy) - 1,
-            };
+        let sy = if plane > 0 { self.ss_y } else { 0 };
+        let size = [w, h.min(((self.mi_rows * 8) >> sy) - y)];
+        self.predict_from(b, 0, plane, [x, y], size, block_idx)?;
+        if b.ref_frame[1] > INTRA_FRAME {
+            self.predict_from(b, 1, plane, [x, y], size, block_idx)?;
             // The second prediction of a compound block is averaged with the first one.
-            let (out, out_stride) = if rl == 0 {
-                (&mut *dst, stride)
-            } else {
-                (&mut *self.pred, w)
-            };
-            inter::predict(
-                &rp,
-                [start_y, start_x],
-                [step_y, step_x],
-                [w, height],
-                b.interp_filter,
-                (1 << self.bit_depth) - 1,
-                out,
-                out_stride,
-                &mut self.mc_tmp,
-                &mut self.mc_win,
+            let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
+            average_blocks(
+                &mut self.strip.planes[plane][y * stride + x - x_off..],
+                stride,
+                &self.pred,
+                size,
             );
         }
-        if is_compound {
-            for (row, second) in rows_mut(dst, stride, height).zip(self.pred.chunks_exact(w)) {
-                for (d, &s) in row.iter_mut().zip(second) {
-                    *d = S::average(*d, s);
-                }
-            }
-        }
         Ok(())
+    }
+
+    /// Motion vector selection process (8.5.2.1).
+    #[inline(always)]
+    fn selected_mv(&self, b: &Blk, list: usize, plane: usize, block_idx: usize) -> Mv {
+        let mvs = &b.block_mvs[list];
+        if plane == 0 || b.size >= BLOCK_8X8 {
+            return mvs[block_idx];
+        }
+        // The average of the vectors of the luma blocks at the same place.
+        let sum = |blocks: &[usize]| {
+            let sum = |component: fn(&Mv) -> i16| blocks.iter().map(|&i| i32::from(component(&mvs[i]))).sum::<i32>();
+            [sum(|mv| mv.row), sum(|mv| mv.col)]
+        };
+        let ([row, col], round): (_, fn(i32) -> i32) = match (self.ss_x, self.ss_y) {
+            (0, 0) => return mvs[block_idx],
+            (0, _) => (sum(&[block_idx, block_idx + 2]), round_q2),
+            (_, 0) => (sum(&[block_idx, block_idx + 1]), round_q2),
+            _ => (sum(&[0, 1, 2, 3]), round_q4),
+        };
+        Mv::new(round(row), round(col))
+    }
+
+    /// Predicts a block from one of its references. The prediction from the second one goes to `pred`.
+    ///
+    /// There are many small blocks. As a function of its own, this keeps its values in registers.
+    #[inline(never)]
+    fn predict_from(
+        &mut self,
+        b: &Blk,
+        list: usize,
+        plane: usize,
+        [x, y]: [usize; 2],
+        size: [usize; 2],
+        block_idx: usize,
+    ) -> Result<()> {
+        let mv = self.selected_mv(b, list, plane, block_idx);
+        let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
+        // Motion vector clamping (8.5.2.2), in 1/16 samples.
+        let clamped = |mv: i16, first: usize, blocks: u8, count: usize, shift: usize| {
+            let (first, blocks) = (first as i32, i32::from(blocks));
+            let to_start = -(first * 8 * 16) >> shift;
+            let to_end = ((count as i32 - blocks - first) * 8 * 16) >> shift;
+            let border = (INTERP_EXTEND + ((blocks * 8) >> shift)) << 4;
+            let start = to_start - border;
+            ((2 * i32::from(mv)) >> shift).clamp(start, (to_end + border - 16).max(start))
+        };
+        let row = clamped(mv.row, b.r, NUM_8X8_HIGH[usize::from(b.size)], self.mi_rows, sy);
+        let col = clamped(mv.col, b.c, NUM_8X8_WIDE[usize::from(b.size)], self.mi_cols, sx);
+        let reference = (b.ref_frame[list] - 1).clamp(0, 2) as usize;
+        let Some(rf) = &self.s.refs[reference] else {
+            return Err(DecodeError::Unsupported("invalid reference frame size"));
+        };
+        let rp = RefPlane {
+            planes: rf.planes,
+            plane,
+            last_x: ((rf.info.width as i32 + sx as i32) >> sx) - 1,
+            last_y: ((rf.info.height as i32 + sy as i32) >> sy) - 1,
+        };
+        let (out, stride) = if list == 0 {
+            let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
+            (&mut self.strip.planes[plane][y * stride + x - x_off..], stride)
+        } else {
+            (&mut *self.pred, size[0])
+        };
+        let max = (1 << self.bit_depth) - 1;
+        if !rf.is_scaled() {
+            let start = [((y as i32) << 4) + row, ((x as i32) << 4) + col];
+            inter::predict_unscaled(&rp, start, size, b.interp_filter, max, out, stride, &mut self.mc_win);
+            return Ok(());
+        }
+        // Motion vector scaling (8.5.2.3).
+        let scaled = |position: usize, shift: usize, mv: i32, scale: i32| {
+            let scale = i64::from(scale);
+            let base = (position as i64 * scale) >> 14;
+            let fraction = ((16 * (position << shift) as i64 * scale) >> 14) & 15;
+            ((base << 4) + ((i64::from(mv) * scale) >> 14) + fraction) as i32
+        };
+        let start = [scaled(y, sy, row, rf.y_scale), scaled(x, sx, col, rf.x_scale)];
+        let steps = [rf.y_step, rf.x_step];
+        inter::predict_scaled(
+            &rp,
+            start,
+            steps,
+            size,
+            b.interp_filter,
+            max,
+            out,
+            stride,
+            &mut self.mc_tmp,
+        );
+        Ok(())
+    }
+}
+
+/// Averages the samples of a block with those of `second`, whose rows follow each other.
+#[inline(never)]
+fn average_blocks<S: Sample>(samples: &mut [S], stride: usize, second: &[S], [width, height]: [usize; 2]) {
+    for (row, second) in rows_mut(samples, stride, height).zip(second.chunks_exact(width)) {
+        for (sample, &second) in row.iter_mut().zip(second) {
+            *sample = S::average(*sample, second);
+        }
+    }
+}
+
+/// Sets the first flags. `len` is a power of two up to 16. As the compiler knows the lengths, there is no loop or call.
+#[inline(always)]
+fn fill_flags(flags: &mut [u8], len: usize, value: bool) {
+    let value = u8::from(value);
+    match len {
+        1 => flags[0] = value,
+        2 => flags[..2].fill(value),
+        4 => flags[..4].fill(value),
+        8 => flags[..8].fill(value),
+        _ => flags[..16].fill(value),
+    }
+}
+
+/// Whether one of the flags for the length of a transform is set.
+#[inline(always)]
+fn is_any_set(flags: &[u8], tx_size: u8) -> bool {
+    match tx_size {
+        TX_4X4 => flags[0] != 0,
+        TX_8X8 => *start_of(flags) != [0; 2],
+        TX_16X16 => *start_of(flags) != [0; 4],
+        _ => *start_of(flags) != [0; 8],
     }
 }
 

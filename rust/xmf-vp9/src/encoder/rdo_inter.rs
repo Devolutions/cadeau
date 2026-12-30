@@ -1,5 +1,7 @@
 //! Chooses the modes of the blocks of inter frames by their true rate and distortion (`vp9_rdopt.c`).
 
+use std::ops::Range;
+
 use super::bitstream::InterContext;
 use super::block::{plane_block_size, EIGHTTAP, SWITCHABLE_FILTERS};
 use super::cost::cost_bit;
@@ -284,11 +286,34 @@ impl TileCoder<'_> {
         }
     }
 
+    /// Predicts the block, apart from the frame or not, and estimates the rate and the distortion of its residual.
+    ///
+    /// Stops when the cost reaches the limit. This often leaves out the chroma, which takes a third of the time. For small
+    /// blocks, to start twice takes more time than it saves.
+    fn model_prediction(&mut self, is_apart: bool, limit: i64) -> Option<(i32, i64)> {
+        let (mut rate, mut distortion) = (0, 0);
+        let first = if self.block.size < BLOCK_16X16 { 3 } else { 1 };
+        for planes in [0..first, first..3] {
+            if is_apart {
+                self.predict_apart(planes.clone());
+            } else {
+                self.predict_inter(planes.clone());
+            }
+            let (planes_rate, planes_distortion) = self.model_cost(is_apart, planes);
+            rate += planes_rate;
+            distortion += planes_distortion;
+            if rd_cost(self.frame.multiplier, rate, distortion) >= limit {
+                return None;
+            }
+        }
+        Some((rate, distortion))
+    }
+
     /// Estimates the cost of the residual from a prediction, which can be apart.
-    fn model_cost(&self, is_apart: bool) -> (i32, i64) {
+    fn model_cost(&self, is_apart: bool, planes: Range<usize>) -> (i32, i64) {
         let step = self.frame.quantizer.steps()[1] as u32 >> 3;
         let (mut rate, mut distortion) = (0, 0);
-        for plane in 0..3 {
+        for plane in planes {
             let size = plane_block_size(self.block.size, plane);
             let index = usize::from(size);
             let output = if is_apart {
@@ -316,8 +341,13 @@ impl TileCoder<'_> {
         let costs = self.frame.costs.filter[self.block.neighbors.filter_context()];
         let is_too_much = |cost: i64| limit < i64::MAX && cost / 2 > limit;
         self.mode.filter = EIGHTTAP;
-        self.predict_inter(0..3);
-        let (rate, distortion) = self.model_cost(false);
+        // From this cost, it is too much whatever the rate of the filter.
+        let largest = if limit < i64::MAX {
+            limit.saturating_add(1).saturating_mul(2)
+        } else {
+            i64::MAX
+        };
+        let (rate, distortion) = self.model_prediction(false, largest)?;
         let model = rd_cost(multiplier, rate, distortion);
         if self.source_variance < FLAT {
             let cost = rd_cost(multiplier, rate + costs[0], distortion);
@@ -337,15 +367,8 @@ impl TileCoder<'_> {
                 continue;
             }
             self.mode.filter = filter;
-            if is_apart {
-                self.predict_inter(0..3);
-            } else {
-                self.predict_apart(0..3);
-            }
-            let (rate, distortion) = self.model_cost(!is_apart);
-            let cost = rd_cost(multiplier, rate, distortion) + filter_cost;
-            if cost < best.1 {
-                best = (filter, cost);
+            if let Some((rate, distortion)) = self.model_prediction(!is_apart, best.1 - filter_cost) {
+                best = (filter, rd_cost(multiplier, rate, distortion) + filter_cost);
                 is_apart = !is_apart;
             }
         }

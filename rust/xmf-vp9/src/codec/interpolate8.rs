@@ -71,21 +71,34 @@ impl Filter<2> for TwoTaps {
 #[inline(always)]
 pub fn interpolate<'a>(
     from: impl Fn(usize, usize) -> View<'a>,
-    [row, column]: [i32; 2],
+    fractions: [i32; 2],
     filter: u8,
     [width, height]: [usize; 2],
     out: &mut [u8],
     stride: usize,
 ) {
     let out = rows_mut(out, stride, height);
-    if (row, column) == (0, 0) {
+    if fractions == [0, 0] {
         by_width!(width, copy_rows(from(0, 0), height, out));
-    } else if filter == BILINEAR {
-        let filters = [row, column].map(TwoTaps::new);
-        filter_block::<2>(from, [row, column], &filters, [width, height], out);
     } else {
-        let filters = [row, column].map(|fraction| EightTaps::new(filter, fraction));
-        filter_block::<8>(from, [row, column], &filters, [width, height], out);
+        interpolate_between(from, fractions, filter, [width, height], out);
+    }
+}
+
+/// The same between samples. This is not inlined, because it would make copies save the registers for vectors.
+#[inline(never)]
+fn interpolate_between<'a>(
+    from: impl Fn(usize, usize) -> View<'a>,
+    fractions: [i32; 2],
+    filter: u8,
+    size: [usize; 2],
+    out: RowsMut<'_, u8>,
+) {
+    if filter == BILINEAR {
+        filter_block::<2>(from, fractions, &fractions.map(TwoTaps::new), size, out);
+    } else {
+        let filters = fractions.map(|fraction| EightTaps::new(filter, fraction));
+        filter_block::<8>(from, fractions, &filters, size, out);
     }
 }
 

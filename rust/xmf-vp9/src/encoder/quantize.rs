@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use bytemuck::cast;
 use wide::{i16x8, i32x4, u16x8, u64x2, CmpGt, CmpLt};
 
-use super::dsp::{squares, sum_of};
+use super::dsp::{sum_of, sums_of_pairs};
 use crate::codec::spec_tables::{AC_QLOOKUP, DC_QLOOKUP};
 use crate::codec::tables::{scan, TX_32X32};
 use crate::lanes::{load, store};
@@ -287,7 +287,9 @@ impl Quantizer {
     #[inline(always)]
     fn estimate_with(&self, first: &Steps, coefficients: &[i16x8]) -> (i32, u64x2) {
         let mut steps = first;
-        let (mut sum, mut errors) = (i32x4::ZERO, u64x2::ZERO);
+        // An error is at most twice the size of a step, which is less than 2048. The sums of the squares fit in 32 bits
+        // for 256 coefficients.
+        let (mut sum, mut errors) = (i32x4::ZERO, i32x4::ZERO);
         for &coefficients in coefficients {
             let (magnitudes, signs) = split(coefficients);
             let levels = steps.quantize_fast(magnitudes);
@@ -297,10 +299,11 @@ impl Quantizer {
             let products: u16x8 = cast(levels * steps.size);
             // The smallest of the two.
             let dequantized = products - products.saturating_sub(largest);
-            errors += squares(magnitudes - cast::<u16x8, i16x8>(dequantized));
+            let error = magnitudes - cast::<u16x8, i16x8>(dequantized);
+            errors += error.dot(error);
             steps = &self.others;
         }
-        (sum.reduce_add(), errors)
+        (sum.reduce_add(), sums_of_pairs(errors))
     }
 
     /// `zero_bin` gives magnitudes under which the levels are zeros. The dequantized coefficients of large transforms are

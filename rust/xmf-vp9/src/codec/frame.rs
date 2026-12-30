@@ -3,6 +3,9 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use bytemuck::allocation::try_zeroed_slice_box;
+use bytemuck::Zeroable;
+
 use super::sample::Sample;
 use super::tables::{INTRA_FRAME, NONE};
 use crate::error::{DecodeError, Result};
@@ -76,7 +79,7 @@ pub struct MiGrid {
 
 impl MiGrid {
     pub fn new(rows: usize, cols: usize, pools: &Pools) -> Result<Self> {
-        let mut positions = pools.positions.take(rows * cols, 0)?;
+        let mut positions = pools.positions.take(rows * cols)?;
         positions.fill(0);
         let mut blocks = pools.blocks.take_any();
         blocks.clear();
@@ -104,9 +107,13 @@ impl MiGrid {
         self.blocks.push(info);
         for r in rows {
             let row = &mut self.positions[r * self.cols..][cols.clone()];
-            // Most blocks are small, and not worth a call.
-            for position in row {
-                *position = block;
+            // With these lengths, that all the blocks inside the frame have, the compiler needs no loop.
+            match row.len() {
+                1 => row[..1].fill(block),
+                2 => row[..2].fill(block),
+                4 => row[..4].fill(block),
+                8 => row[..8].fill(block),
+                _ => row.fill(block),
             }
         }
         Ok(())
@@ -269,9 +276,9 @@ impl<T> Default for Pool<T> {
     }
 }
 
-impl<T: Clone> Pool<T> {
-    /// A buffer of `len` elements with unspecified contents: those of a recycled buffer, else `fill`.
-    pub fn take(&self, len: usize, fill: T) -> Result<Vec<T>> {
+impl<T: Zeroable> Pool<T> {
+    /// A buffer of `len` elements with unspecified contents: those of a recycled buffer, else zeros.
+    pub fn take(&self, len: usize) -> Result<Vec<T>> {
         let found = {
             let mut bufs = lock(&self.bufs);
             bufs.as_mut().and_then(|bufs| {
@@ -282,12 +289,13 @@ impl<T: Clone> Pool<T> {
         if let Some(v) = found {
             return Ok(v);
         }
-        let mut v = Vec::new();
-        v.try_reserve_exact(len).map_err(|_| DecodeError::OutOfMemory)?;
-        v.resize(len, fill);
-        Ok(v)
+        // The system has cleared most of this memory already. To fill it again would double the time of the first frames.
+        let buffer = try_zeroed_slice_box(len).map_err(|()| DecodeError::OutOfMemory)?;
+        Ok(buffer.into_vec())
     }
+}
 
+impl<T> Pool<T> {
     /// A buffer of any length with unspecified contents.
     pub fn take_any(&self) -> Vec<T> {
         lock(&self.bufs).as_mut().and_then(Vec::pop).unwrap_or_default()

@@ -1,5 +1,7 @@
 //! The loop filter of [`edge_filter`](super::edge_filter) for 8-bit samples, for 16 positions along an edge at once.
 
+use std::ops::{Add, Sub};
+
 use bytemuck::cast;
 use wide::{i16x8, i8x16, u16x8, u8x16};
 
@@ -23,11 +25,7 @@ pub fn filter_vertical(data: &mut [u8], at: usize, stride: usize, size: u8, limi
 
 fn filter_wide_columns(data: &mut [u8], stride: usize, limits: &[&Limits]) {
     let height = 8 * limits.len();
-    let mut rows = View::new(data, stride).rows::<16>(height);
-    if rows.all(|row| {
-        let (first, last) = row.split_at(8);
-        is_even(first) && first == last
-    }) {
+    if are_even::<16>(data, stride, height) {
         return;
     }
     let mut lines = [u8x16::ZERO; 16];
@@ -48,14 +46,16 @@ fn filter_wide_columns(data: &mut [u8], stride: usize, limits: &[&Limits]) {
 
 fn filter_columns(data: &mut [u8], stride: usize, size: u8, limits: &[&Limits]) {
     let height = 8 * limits.len();
-    if View::new(data, stride).rows::<8>(height).all(|row| is_even(row)) {
+    if are_even::<8>(data, stride, height) {
         return;
     }
-    let mut pairs = [[[0u8; 8]; 2]; 8];
-    for (i, row) in View::new(data, stride).rows::<8>(height).enumerate() {
-        pairs[i / 2][i % 2] = *row;
+    let mut rows = [u8x16::ZERO; 16];
+    for (out, row) in rows.iter_mut().zip(View::new(data, stride).rows::<8>(height)) {
+        *out = cast([u64::from_le_bytes(*row), 0]);
     }
-    let columns = interleave(interleave(interleave(interleave(pairs.map(cast)))));
+    // Two rows in each vector. To load them this way would take more time, since the compiler does it through memory.
+    let pairs = std::array::from_fn(|i| u8x16::unpack_low(rows[i], rows[i + 8]));
+    let columns: [u8x16; 8] = interleave(interleave(interleave(pairs)));
     let mut lines = [u8x16::ZERO; 16];
     lines[4..12].copy_from_slice(&columns);
     if filter(&mut lines, size, limits) > 0 {
@@ -67,9 +67,9 @@ fn filter_columns(data: &mut [u8], stride: usize, size: u8, limits: &[&Limits]) 
 #[inline(always)]
 fn store_columns(lines: &Lines, data: &mut [u8], stride: usize, height: usize) {
     let columns: [u8x16; 8] = lines[4..12].try_into().expect("the slice has this length");
-    let pairs: [[[u8; 8]; 2]; 8] = interleave(interleave(interleave(columns))).map(cast);
-    for (i, out) in rows_mut(data, stride, height).enumerate() {
-        out[..8].copy_from_slice(&pairs[i / 2 % 8][i % 2]);
+    let rows: [[u8; 8]; 16] = cast(interleave(interleave(interleave(columns))));
+    for (out, row) in rows_mut(data, stride, height).zip(&rows) {
+        out[..8].copy_from_slice(row);
     }
 }
 
@@ -92,17 +92,17 @@ fn filter_rows<const WIDTH: usize, const REACH: usize>(
     limits: &[&Limits],
 ) {
     let samples = &data[at - REACH * stride..];
-    let mut rows = View::new(samples, stride).rows::<WIDTH>(2 * REACH);
-    let is_even = rows.next().map_or(true, |first| rows.all(|row| row == first));
-    if is_even {
-        return;
-    }
     let mut lines = [u8x16::ZERO; 16];
     let rows = View::new(samples, stride).rows::<WIDTH>(2 * REACH);
     for (line, row) in lines[8 - REACH..].iter_mut().zip(rows) {
         let mut lanes = [0; 16];
         lanes[..WIDTH].copy_from_slice(row);
         *line = u8x16::new(lanes);
+    }
+    let used = &lines[8 - REACH..8 + REACH];
+    let difference = used.iter().fold(u8x16::ZERO, |all, &line| all | (line ^ used[0]));
+    if is_empty(!difference.cmp_eq(u8x16::ZERO)) {
+        return;
     }
     let changed = filter(&mut lines, size, limits);
     let rows = rows_mut(&mut data[at - changed * stride..], stride, 2 * changed);
@@ -111,11 +111,17 @@ fn filter_rows<const WIDTH: usize, const REACH: usize>(
     }
 }
 
-/// Whether eight samples are equal.
+/// Whether the samples of each row are equal. `N` is 8 or 16.
 #[inline(always)]
-fn is_even(samples: &[u8]) -> bool {
-    let samples = u64::from_le_bytes(*start_of(samples));
-    samples == every_byte(samples as u8)
+fn are_even<const N: usize>(data: &[u8], stride: usize, height: usize) -> bool {
+    let difference = |row: &[u8; N]| {
+        let first = u64::from_le_bytes(*start_of(row));
+        let last = u64::from_le_bytes(*start_of(&row[N - 8..]));
+        (first ^ first.rotate_left(8)) | (first ^ last)
+    };
+    let mut rows = View::new(data, stride).rows::<N>(height);
+    // The first row is often enough to know. After it, a test for each row would take more time than it saves.
+    rows.next().map_or(true, |row| difference(row) == 0) && rows.fold(0, |all, row| all | difference(row)) == 0
 }
 
 #[inline(always)]
@@ -244,43 +250,52 @@ fn filter(v: &mut Lines, size: u8, limits: &[&Limits]) -> usize {
         return 2;
     }
     if is_flat != is_very_flat {
-        average::<3>(&original, is_flat, has_two, v);
+        average::<3>(&original, is_flat, middle, v);
     }
     if is_empty(is_very_flat) {
         return 3;
     }
-    average::<4>(&original, is_very_flat, has_two, v);
+    average::<4>(&original, is_very_flat, middle, v);
     7
 }
 
 /// Averages `1 << LOG2` samples around each one that the filter of that length can change. Only changes the lanes where
-/// the mask is set.
+/// the mask is set. There, the samples on each side of the edge are within 1 of the one next to it, and `middle` is the
+/// difference across the edge.
 #[inline(always)]
-fn average<const LOG2: u32>(v: &Lines, mask: u8x16, has_two: bool, out: &mut Lines) {
-    let low = averages::<LOG2>(&v.map(i16x8::from_u8x16_low));
-    let high = if has_two {
-        averages::<LOG2>(&v.map(i16x8::from_u8x16_high))
+fn average<const LOG2: i32>(v: &Lines, mask: u8x16, middle: u8x16, out: &mut Lines) {
+    let round = 1 << (LOG2 - 1);
+    // The sums of the differences from the smallest sample are at most `2 * round * (middle + 2) + round`. They fit in
+    // bytes, unless the edge is high.
+    let is_low = is_within(middle, u8x16::splat((128 / round) as u8 - 3));
+    let averages = if is_empty(mask & !is_low) {
+        let base = v[7].min(v[8]).saturating_sub(u8x16::splat(1));
+        let differences = v.map(|line| line - base);
+        averages::<LOG2, _>(&differences, u8x16::splat(round as u8)).map(|sum| shift_right::<LOG2>(sum) + base)
     } else {
-        low
+        let low = averages::<LOG2, _>(&v.map(i16x8::from_u8x16_low), i16x8::splat(round));
+        let high = averages::<LOG2, _>(&v.map(i16x8::from_u8x16_high), i16x8::splat(round));
+        std::array::from_fn(|i| u8x16::narrow_i16x8(low[i] >> LOG2, high[i] >> LOG2))
     };
-    let n = (1 << (LOG2 - 1)) - 1;
+    let n = usize::from(round as u8) - 1;
     for i in 8 - n..8 + n {
-        out[i] = select(mask, u8x16::narrow_i16x8(low[i], high[i]), out[i]);
+        out[i] = select(mask, averages[i], out[i]);
     }
 }
 
+/// The sums for the averages, which start with `round`.
 #[inline(always)]
-fn averages<const LOG2: u32>(v: &[i16x8; 16]) -> [i16x8; 16] {
+fn averages<const LOG2: i32, V: Copy + Add<Output = V> + Sub<Output = V>>(v: &[V; 16], round: V) -> [V; 16] {
     let n = (1isize << (LOG2 - 1)) - 1;
     let line = |k: isize| v[(k.clamp(-(n + 1), n) + 8) as usize];
-    let mut out = [i16x8::ZERO; 16];
-    let mut sum = i16x8::splat(1 << (LOG2 - 1));
+    let mut out = *v;
+    let mut sum = round;
     for k in -2 * n..=0 {
-        sum += line(k);
+        sum = sum + line(k);
     }
     for k in -n..n {
-        out[(k + 8) as usize] = (sum + line(k)) >> LOG2;
-        sum += line(k + 1 + n) - line(k - n);
+        out[(k + 8) as usize] = sum + line(k);
+        sum = sum + line(k + 1 + n) - line(k - n);
     }
     out
 }

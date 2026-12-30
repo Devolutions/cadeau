@@ -15,6 +15,38 @@ use crate::error::{corrupt, Result};
 /// Added to `count` once all the data is in the window, so that it can no longer reach zero.
 const LOTS_OF_BITS: i32 = 0x4000_0000;
 
+/// How many bits to shift each range, for it to have eight bits.
+static SHIFTS: [u8; 256] = {
+    let mut shifts = [0; 256];
+    let mut range = 1;
+    while range < 256 {
+        shifts[range] = (range as u8).leading_zeros() as u8;
+        range += 1;
+    }
+    shifts
+};
+
+/// Each range once it is shifted.
+static RANGES: [u8; 256] = {
+    let mut ranges = [0; 256];
+    let mut range = 1;
+    while range < 256 {
+        ranges[range] = (range as u8) << (range as u8).leading_zeros();
+        range += 1;
+    }
+    ranges
+};
+
+/// Shifts a range until it has eight bits. Also gives by how many bits.
+///
+/// Each symbol depends on the range that the one before it left. Tables take less time than to count the zeros and to
+/// shift.
+#[inline(always)]
+pub fn normalized(range: u32) -> (u32, u32) {
+    let index = usize::from(range as u8);
+    (u32::from(RANGES[index]), u32::from(SHIFTS[index]))
+}
+
 #[derive(Clone)]
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
@@ -103,10 +135,7 @@ impl<'a> BoolDecoder<'a> {
         self.value -= bigsplit & m;
         let m32 = m as u32;
         self.range = ((self.range - split) & m32) | (split & !m32);
-        let shift = self.range.leading_zeros() - 24;
-        self.range <<= shift;
-        self.value <<= shift;
-        self.count -= shift as i32;
+        self.normalize();
         bit
     }
 
@@ -120,14 +149,40 @@ impl<'a> BoolDecoder<'a> {
         let split = 1 + (((self.range - 1) * p as u32) >> 8);
         let bigsplit = (split as u64) << 56;
         let bit = self.value >= bigsplit;
+        // The end of both cases is the same, but sharing it makes the compiler select the next state.
         if bit {
             self.value -= bigsplit;
             self.range -= split;
+            self.normalize();
+            true
         } else {
             self.range = split;
+            self.normalize();
+            false
         }
-        let shift = self.range.leading_zeros() - 24;
-        self.range <<= shift;
+    }
+
+    /// Shifts until the range has eight bits.
+    #[inline(always)]
+    fn normalize(&mut self) {
+        let (range, shift) = normalized(self.range);
+        self.range = range;
+        self.value <<= shift;
+        self.count -= shift as i32;
+    }
+
+    /// The same as `read_bool(128)`, which needs no multiplication and has at most one bit to shift.
+    #[inline(always)]
+    pub fn read_even(&mut self) -> bool {
+        if self.count < 0 {
+            (self.pos, self.value, self.count) = Self::refill(self.data, self.pos, self.value, self.count);
+        }
+        let bigsplit = u64::from((self.range + 1) >> 1) << 56;
+        let bit = self.value >= bigsplit;
+        self.value -= if bit { bigsplit } else { 0 };
+        // Half of the range is below 128, unless it is that of the zero and the range was the largest one.
+        let shift = u32::from(bit || self.range != 255);
+        self.range = ((self.range + u32::from(!bit)) >> 1) << shift;
         self.value <<= shift;
         self.count -= shift as i32;
         bit
@@ -137,7 +192,7 @@ impl<'a> BoolDecoder<'a> {
     pub fn read_literal(&mut self, n: u32) -> u32 {
         let mut x = 0;
         for _ in 0..n {
-            x = (x << 1) | self.read_bool(128) as u32;
+            x = (x << 1) | self.read_even() as u32;
         }
         x
     }
@@ -236,7 +291,12 @@ mod tests {
             let mut b = SpecDecoder::new(&data);
             for i in 0..len * 12 {
                 let p = (rnd() % 255 + 1) as u8;
-                assert_eq!(a.read_bool(p), b.read(p), "len {len} bit {i}");
+                let bits = match i % 3 {
+                    0 => (a.read_bool(p), b.read(p)),
+                    1 => (a.read_branch(p), b.read(p)),
+                    _ => (a.read_even(), b.read(128)),
+                };
+                assert_eq!(bits.0, bits.1, "len {len} bit {i}");
                 // The window holds 8 bits more than were consumed.
                 assert_eq!(a.is_exhausted(), b.consumed > 8 * (len as i64 - 1), "len {len} bit {i}");
             }

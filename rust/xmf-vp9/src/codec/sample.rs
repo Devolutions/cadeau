@@ -1,5 +1,7 @@
 //! The two ways to keep samples in memory: bytes for 8-bit frames, and 16-bit words for the others.
 
+use bytemuck::Zeroable;
+
 use super::edge_filter::{self, Limits};
 use super::edge_filter8;
 use super::frame::{Frame, Planes, Pool, Pools, Samples};
@@ -9,7 +11,7 @@ use super::{interpolate, interpolate8};
 use crate::view::View;
 
 /// A sample of a plane.
-pub trait Sample: Copy + Default + PartialEq + Into<i32> + Send + Sync + 'static {
+pub trait Sample: Copy + Default + Zeroable + PartialEq + Into<i32> + Send + Sync + 'static {
     /// Limits a value to `0..=max`, where `max` is the largest sample of the frame.
     fn clip(value: i32, max: i32) -> Self;
 

@@ -28,30 +28,6 @@ impl<S: Sample> RefPlane<'_, S> {
     }
 }
 
-/// Predict a `w` x `h` block whose top-left sample is at `position` (row, column) in 1/16 sample units of the
-/// reference, stepping `steps` (16 = unscaled). Output samples go to `out` (stride `os`). `win` must hold at least
-/// `(w + 7) * (h + 7)` entries (edge-clamped source window), and `tmp` at least `(h * step_y / 16 + 8) * w` if the
-/// reference is scaled.
-#[allow(clippy::too_many_arguments)]
-pub fn predict<S: Sample>(
-    r: &RefPlane<'_, S>,
-    position: [i32; 2],
-    steps: [i32; 2],
-    size: [usize; 2],
-    filter: u8,
-    max: i32,
-    out: &mut [S],
-    os: usize,
-    tmp: &mut [S],
-    win: &mut [S],
-) {
-    if steps == [16, 16] {
-        predict_unscaled(r, position, size, filter, max, out, os, win);
-    } else {
-        predict_scaled(r, position, steps, size, filter, max, out, os, tmp);
-    }
-}
-
 /// Copy the (w + 7) x (h + 7) source window starting at (x0 - 3, y0 - 3) with edge clamping.
 fn fetch_window<S: Sample>(r: &RefPlane<'_, S>, x0: i32, y0: i32, w: usize, h: usize, win: &mut [S]) -> usize {
     let ws = w + 7;
@@ -70,38 +46,58 @@ fn fetch_window<S: Sample>(r: &RefPlane<'_, S>, x0: i32, y0: i32, w: usize, h: u
     ws
 }
 
+/// Predicts a block whose first sample is at `position` (row, column) in 1/16 samples of the reference. `size` is the
+/// width and the height. The prediction goes to `out`, with `stride`. `window` must have room for `(width + 7) *
+/// (height + 7)` samples.
 #[allow(clippy::too_many_arguments)]
-fn predict_unscaled<S: Sample>(
+pub fn predict_unscaled<S: Sample>(
     r: &RefPlane<'_, S>,
     [y, x]: [i32; 2],
-    [w, h]: [usize; 2],
+    size: [usize; 2],
     filter: u8,
     max: i32,
     out: &mut [S],
-    os: usize,
-    win: &mut [S],
+    stride: usize,
+    window: &mut [S],
 ) {
     let (x0, y0) = (x >> 4, y >> 4);
+    let [w, h] = size.map(|size| size as i32);
     let fractions = [y & 15, x & 15];
     // Samples that the filters need before and after the block.
     let [(up, down), (left, right)] = fractions.map(|fraction| if fraction == 0 { (0, 0) } else { (3, 4) });
-    let is_inside =
-        x0 >= left && y0 >= up && x0 + w as i32 + right - 1 <= r.last_x && y0 + h as i32 + down - 1 <= r.last_y;
-    let (samples, stride, origin) = if is_inside {
-        let stride = r.planes.strides[r.plane];
-        let samples = r.planes.rows_from(r.plane, (y0 - up) as usize);
-        (samples, stride, up as usize * stride + x0 as usize)
-    } else {
-        let ws = fetch_window(r, x0, y0, w, h, win);
-        (&*win, ws, 3 * ws + 3)
-    };
-    let from = |left: usize, up: usize| View::new(&samples[origin - up * stride - left..], stride);
-    S::interpolate(from, fractions, filter, [w, h], max, out, os);
+    if x0 < left || y0 < up || x0 + w + right - 1 > r.last_x || y0 + h + down - 1 > r.last_y {
+        return predict_from_window(r, [y0, x0], fractions, size, filter, max, out, stride, window);
+    }
+    let width = r.planes.strides[r.plane];
+    let samples = r.planes.rows_from(r.plane, (y0 - up) as usize);
+    let origin = up as usize * width + x0 as usize;
+    let from = |left: usize, up: usize| View::new(&samples[origin - up * width - left..], width);
+    S::interpolate(from, fractions, filter, size, max, out, stride);
 }
 
-/// General process of 8.5.2.4 (any step).
+/// The same for a block that depends on samples outside the reference: they are those at its border.
 #[allow(clippy::too_many_arguments)]
-fn predict_scaled<S: Sample>(
+#[inline(never)]
+fn predict_from_window<S: Sample>(
+    r: &RefPlane<'_, S>,
+    [y, x]: [i32; 2],
+    fractions: [i32; 2],
+    size: [usize; 2],
+    filter: u8,
+    max: i32,
+    out: &mut [S],
+    stride: usize,
+    window: &mut [S],
+) {
+    let width = fetch_window(r, x, y, size[0], size[1], window);
+    let from = |left: usize, up: usize| View::new(&window[(3 - up) * width + 3 - left..], width);
+    S::interpolate(from, fractions, filter, size, max, out, stride);
+}
+
+/// Predicts a block from a reference of another size, `steps` (row, column) in 1/16 samples at a time. `tmp` must have
+/// room for `(height * steps[0] / 16 + 8) * width` samples. See [`predict_unscaled`].
+#[allow(clippy::too_many_arguments)]
+pub fn predict_scaled<S: Sample>(
     r: &RefPlane<'_, S>,
     [y, x]: [i32; 2],
     [step_y, step_x]: [i32; 2],

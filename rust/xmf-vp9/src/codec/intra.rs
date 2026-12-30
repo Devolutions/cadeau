@@ -2,7 +2,7 @@
 
 use super::sample::Sample;
 use super::tables::{D117_PRED, D135_PRED, D153_PRED, D207_PRED, D45_PRED, D63_PRED, DC_PRED, H_PRED, TM_PRED, V_PRED};
-use crate::view::rows_mut;
+use crate::view::{rows_mut, View};
 
 /// The samples around a transform block.
 pub struct Edges<S> {
@@ -31,67 +31,77 @@ pub struct EdgeSource<'a, S> {
 }
 
 impl<S: Sample> Edges<S> {
-    /// `size` is the one of a side of the block, and `max` the largest sample.
-    #[inline]
-    pub fn new(source: &EdgeSource<'_, S>, size: usize, max: i32) -> Self {
-        match size {
-            4 => Self::around::<4>(source, max),
-            8 => Self::around::<8>(source, max),
-            16 => Self::around::<16>(source, max),
-            _ => Self::around::<32>(source, max),
+    /// The values of the edges that a block does not have. `max` is the largest sample.
+    #[inline(always)]
+    pub fn missing(max: i32) -> Self {
+        Edges {
+            above: [S::clip(max >> 1, max); 65],
+            left: [S::clip((max >> 1) + 2, max); 32],
+            max,
+            has_above: false,
+            has_left: false,
         }
     }
 
-    /// The samples around a block of `N` by `N` samples. The lengths of the copies are constants, unless the block goes
-    /// beyond the end of the plane.
-    fn around<const N: usize>(source: &EdgeSource<'_, S>, max: i32) -> Self {
+    /// Loads the edges that a mode depends on. `size` is the one of a side of the block.
+    ///
+    /// This changes the edges in place, because to return them would copy samples that were just stored one by one. The
+    /// processor waits for that.
+    pub fn load(&mut self, source: &EdgeSource<'_, S>, size: usize, mode: u8) {
+        match size {
+            4 => self.load_around::<4>(source, mode),
+            8 => self.load_around::<8>(source, mode),
+            16 => self.load_around::<16>(source, mode),
+            _ => self.load_around::<32>(source, mode),
+        }
+    }
+
+    /// Loads the samples around a block of `N` by `N` samples. The lengths of the copies are constants, unless the block
+    /// goes beyond the end of the plane.
+    #[inline(always)]
+    fn load_around<const N: usize>(&mut self, source: &EdgeSource<'_, S>, mode: u8) {
         let EdgeSource {
             samples,
             stride,
             origin,
-            ..
+            has_above,
+            has_left,
+            has_right,
+            columns,
+            rows,
         } = *source;
-        // Values of the missing samples.
-        let (missing_above, missing_left) = (S::clip(max >> 1, max), S::clip((max >> 1) + 2, max));
-        let mut edges = Edges {
-            above: [missing_above; 65],
-            left: [missing_left; 32],
-            max,
-            has_above: source.has_above,
-            has_left: source.has_left,
-        };
-        if source.has_left {
-            let available = source.rows.min(N);
-            for (sample, row) in edges.left[..available]
-                .iter_mut()
-                .zip(samples[origin - 1..].chunks(stride))
-            {
+        (self.has_above, self.has_left) = (has_above, has_left);
+        if has_left && !matches!(mode, V_PRED | D45_PRED | D63_PRED) {
+            let available = rows.min(N);
+            let column = View::new(&samples[origin - 1..], stride).rows::<1>(available);
+            for (sample, row) in self.left.iter_mut().zip(column) {
                 *sample = row[0];
             }
-            let last = edges.left[available - 1];
-            edges.left[available..N].fill(last);
-        }
-        if source.has_above {
-            let row = origin - stride;
-            // Only the smallest blocks look further than their own width.
-            let wanted = if source.has_right && N == 4 { 8 } else { N };
-            let available = source.columns.min(wanted);
-            if available == N {
-                edges.above[1..=N].copy_from_slice(&samples[row..row + N]);
-                let last = edges.above[N];
-                edges.above[N + 1..=2 * N].fill(last);
-            } else {
-                edges.above[1..=available].copy_from_slice(&samples[row..row + available]);
-                let last = edges.above[available];
-                edges.above[available + 1..=2 * N].fill(last);
+            if available < N {
+                let last = self.left[available - 1];
+                self.left[available..N].fill(last);
             }
-            edges.above[0] = if source.has_left {
-                samples[row - 1]
+        }
+        if has_above && !matches!(mode, H_PRED | D207_PRED) {
+            let above = &samples[origin - stride..];
+            let goes_right = matches!(mode, D45_PRED | D63_PRED);
+            // Only the smallest blocks look further than their own width.
+            let wanted = if has_right && N == 4 { 8 } else { N };
+            let available = columns.min(wanted);
+            if available == N {
+                self.above[1..=N].copy_from_slice(&above[..N]);
             } else {
-                missing_left
+                self.above[1..=available].copy_from_slice(&above[..available]);
+            }
+            if goes_right || available < N {
+                self.above[available + 1..=2 * N].fill(above[available - 1]);
+            }
+            self.above[0] = if has_left {
+                samples[origin - stride - 1]
+            } else {
+                S::clip((self.max >> 1) + 2, self.max)
             };
         }
-        edges
     }
 
     /// Predicts a block of `N` by `N` samples at the start of `out`.
@@ -223,7 +233,9 @@ mod tests {
                     rows: limit,
                 };
                 let mut out = vec![S::default(); N * N];
-                Edges::new(&source, N, max).predict::<N>(mode, &mut out, N);
+                let mut edges = Edges::missing(max);
+                edges.load(&source, N, mode);
+                edges.predict::<N>(mode, &mut out, N);
                 for sample in out {
                     let value: i32 = sample.into();
                     hash.update(value.to_le_bytes());

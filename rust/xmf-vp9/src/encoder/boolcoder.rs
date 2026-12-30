@@ -2,6 +2,8 @@
 
 use std::collections::TryReserveError;
 
+use crate::codec::boolcoder::normalized;
+
 /// Arithmetic coder that appends to its own buffer.
 #[derive(Default)]
 pub struct BoolEncoder {
@@ -39,8 +41,8 @@ impl BoolEncoder {
     pub fn write(&mut self, bit: bool, prob: u8) {
         let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
         let (start, range) = if bit { (split, self.range - split) } else { (0, split) };
-        let shift = range.leading_zeros() - 24;
-        self.range = range << shift;
+        let (range, shift) = normalized(range);
+        self.range = range;
         self.low = (self.low + u64::from(start)) << shift;
         self.done += shift;
         if self.done >= WRITTEN {

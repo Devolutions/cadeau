@@ -66,7 +66,7 @@ pub fn assemble_planes<S: Sample>(
     let sb_heights = geo.heights.map(|height| height / sb_rows);
     // Buffers with some rows of each plane.
     let take = |rows: [usize; 3]| -> Result<Buffers<S>> {
-        let take = |p: usize| S::pool(pools).take(rows[p] * geo.strides[p], S::default());
+        let take = |p: usize| S::pool(pools).take(rows[p] * geo.strides[p]);
         Ok([take(0)?, take(1)?, take(2)?])
     };
     // Rows of superblocks that can be filtered at the same time.

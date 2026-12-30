@@ -238,8 +238,14 @@ fn energy_of<const W: usize>(differences: View<'_, i16>) -> u32 {
 #[inline(always)]
 pub fn squares(values: i16x8) -> u64x2 {
     // A sum of two squares needs all the bits of its lane.
-    let sums: u64x2 = cast(values.dot(values));
-    (sums & u64x2::splat(0xFFFF_FFFF)) + (sums >> 32)
+    sums_of_pairs(values.dot(values))
+}
+
+/// Sums of the first two lanes, and of the last two. They have no sign.
+#[inline(always)]
+pub fn sums_of_pairs(values: i32x4) -> u64x2 {
+    let values: u64x2 = cast(values);
+    (values & u64x2::splat(0xFFFF_FFFF)) + (values >> 32)
 }
 
 #[inline(always)]
@@ -552,16 +558,23 @@ pub fn difference_range(a: View<'_>, b: View<'_>) -> i32 {
 
 /// Sums of the columns of a block, scaled by its height, which is a power of two.
 pub fn column_sums(samples: View<'_>, height: usize, out: &mut [i16]) {
-    let shift = height.ilog2() - 1;
-    for (i, out) in out.chunks_exact_mut(16).enumerate() {
-        let (mut first, mut second) = (i16x8::ZERO, i16x8::ZERO);
-        for row in samples.at(16 * i, 0).rows::<16>(height) {
-            let row = u8x16::new(*row);
-            first += i16x8::from_u8x16_low(row);
-            second += i16x8::from_u8x16_high(row);
+    for (i, out) in out.chunks_mut(64).enumerate() {
+        by_width!(out.len(), column_sums_of(samples.at(64 * i, 0), height, out));
+    }
+}
+
+fn column_sums_of<const W: usize>(samples: View<'_>, height: usize, out: &mut [i16]) {
+    let mut sums = [[i16x8::ZERO; 2]; 4];
+    let sums = &mut sums[..vectors(W)];
+    for row in samples.rows::<W>(height) {
+        for ([first, last], samples) in sums.iter_mut().zip(line_of(row)) {
+            *first += i16x8::from_u8x16_low(samples);
+            *last += i16x8::from_u8x16_high(samples);
         }
-        out[..8].copy_from_slice((first >> shift).as_array_ref());
-        out[8..].copy_from_slice((second >> shift).as_array_ref());
+    }
+    let shift = height.ilog2() - 1;
+    for (out, sums) in out.chunks_exact_mut(8).zip(sums.iter().flatten()) {
+        out.copy_from_slice((*sums >> shift).as_array_ref());
     }
 }
 
