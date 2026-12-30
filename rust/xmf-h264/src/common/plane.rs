@@ -1,5 +1,7 @@
 //! Planes of samples with a border.
 
+use super::memory::filled;
+
 /// Border of a luma plane, on each side.
 pub const LUMA_PADDING: usize = 32;
 /// Border of a chroma plane, on each side.
@@ -26,11 +28,8 @@ impl Plane {
             .checked_div(STRIDE_ALIGNMENT)?
             * STRIDE_ALIGNMENT;
         let len = height.checked_add(2 * padding)?.checked_mul(stride)?;
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(len).ok()?;
-        samples.resize(len, 0);
         Some(Plane {
-            samples,
+            samples: filled(0, len)?,
             stride,
             width,
             height,

@@ -25,6 +25,13 @@ impl BitWriter {
         self.count = 0;
     }
 
+    /// Makes room for this number of bytes, so that writing them does not allocate. Returns `None` if there is not
+    /// enough memory.
+    #[inline]
+    pub(super) fn reserve(&mut self, len: usize) -> Option<()> {
+        self.bytes.try_reserve(len).ok()
+    }
+
     /// Number of bits written so far.
     #[inline]
     pub(super) fn position(&self) -> i32 {
@@ -167,8 +174,11 @@ pub(super) enum NalType {
 }
 
 /// Appends a NAL unit with its start code, and with the bytes that prevent false start codes.
-pub(super) fn append_nal(out: &mut Vec<u8>, kind: NalType, reference: u8, payload: &[u8]) {
-    out.reserve(payload.len() + payload.len() / 64 + 8);
+///
+/// Returns `None` if there is not enough memory.
+pub(super) fn append_nal(out: &mut Vec<u8>, kind: NalType, reference: u8, payload: &[u8]) -> Option<()> {
+    // There is at most one more byte for two bytes.
+    out.try_reserve(5 + payload.len() + payload.len() / 2).ok()?;
     out.extend_from_slice(&[0, 0, 0, 1, (reference << 5) | kind as u8]);
     let mut done = 0;
     let mut zeros = 0;
@@ -185,6 +195,7 @@ pub(super) fn append_nal(out: &mut Vec<u8>, kind: NalType, reference: u8, payloa
         index += 1;
     }
     out.extend_from_slice(&payload[done..]);
+    Some(())
 }
 
 #[cfg(test)]
@@ -223,7 +234,7 @@ mod tests {
     #[test]
     fn prevents_false_start_codes() {
         let mut out = Vec::new();
-        append_nal(&mut out, NalType::Sps, 3, &[0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 3]);
+        append_nal(&mut out, NalType::Sps, 3, &[0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 3]).expect("enough memory");
         assert_eq!(out, [0, 0, 0, 1, 0x67, 0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 4, 0, 0, 3, 3]);
     }
 }

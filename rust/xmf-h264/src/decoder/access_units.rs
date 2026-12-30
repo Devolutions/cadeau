@@ -52,7 +52,8 @@ impl<'a> Iterator for AccessUnits<'a> {
             let rest = &self.stream[start_of_unit..];
             let end = find_start_code(rest).map_or(self.stream.len(), |next| start_of_unit + next);
             if let Some(unit) = Unit::new(&self.stream[start_of_unit..end]) {
-                self.payload.set(unit.data);
+                // If there is not enough memory, the unit is like a damaged one.
+                let _ = self.payload.set(unit.data);
                 match unit.kind {
                     UnitKind::Slice | UnitKind::IdrSlice => {
                         let identity = self.identity(&unit);

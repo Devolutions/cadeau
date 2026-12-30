@@ -10,6 +10,7 @@ pub mod edge_filter;
 pub mod interpolate;
 pub mod intra;
 pub(crate) mod lanes;
+pub(crate) mod memory;
 pub mod plane;
 pub mod tables;
 pub mod transform;

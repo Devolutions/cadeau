@@ -299,6 +299,13 @@ impl CabacWriter {
         }
     }
 
+    /// Makes room for this number of bytes, so that writing them does not allocate. Returns `None` if there is not
+    /// enough memory.
+    #[inline]
+    pub(super) fn reserve(&mut self, len: usize) -> Option<()> {
+        self.coder.bytes.try_reserve(len).ok()
+    }
+
     /// Number of bits written so far, like openh264 counts them for the rate control.
     pub(super) fn position(&self) -> i32 {
         self.coder.bytes.len() as i32 * 8 + self.coder.low_bits as i32 - FIRST_LOW_BITS as i32

@@ -22,7 +22,7 @@ pub(super) struct Differences {
 
 /// A macroblock in the detection.
 #[derive(Debug, Clone, Copy, Default)]
-struct Unit {
+pub(super) struct Unit {
     is_background: bool,
     sad: i32,
     sum: i32,
@@ -79,20 +79,19 @@ impl Unit {
     }
 }
 
-/// Finds the macroblocks of the background.
+/// Finds the macroblocks of the background. `units` is only memory to work with.
 pub(super) fn find_background(
     source: &Picture,
     reference: &Picture,
     sads: &[[i32; 4]],
     differences: &[Differences],
     width: usize,
+    units: &mut Vec<Unit>,
     background: &mut [bool],
 ) {
-    let mut units: Vec<Unit> = sads
-        .iter()
-        .zip(differences)
-        .map(|(&sads, differences)| Unit::new(sads, differences))
-        .collect();
+    units.clear();
+    let new_units = sads.iter().zip(differences);
+    units.extend(new_units.map(|(&sads, differences)| Unit::new(sads, differences)));
     let height = units.len() / width;
     for index in 0..units.len() {
         let (x, y) = (index % width, index / width);

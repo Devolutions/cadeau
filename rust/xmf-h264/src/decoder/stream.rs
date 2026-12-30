@@ -79,9 +79,9 @@ fn decode_macroblocks(
 ) -> Result<usize> {
     if slice.set.uses_cabac {
         let syntax = Cabac::new(reader, slice.header.cabac_model, slice.header.qp);
-        SliceDecoder::new(syntax, slice, picture, infos).decode(filter)
+        SliceDecoder::new(syntax, slice, picture, infos)?.decode(filter)
     } else {
-        SliceDecoder::new(Cavlc::new(reader), slice, picture, infos).decode(filter)
+        SliceDecoder::new(Cavlc::new(reader), slice, picture, infos)?.decode(filter)
     }
 }
 
@@ -191,7 +191,7 @@ impl StreamDecoder {
                     return Err(DecodeError::KeyFrameRequired);
                 }
                 let mut payload = core::mem::take(&mut self.payload);
-                payload.set(unit.data);
+                payload.set(unit.data)?;
                 let result = self.decode_slice(&unit, &payload, decode_macroblocks);
                 self.payload = payload;
                 result
@@ -199,7 +199,7 @@ impl StreamDecoder {
             UnitKind::SequenceSet | UnitKind::PictureSet => {
                 // Parameter sets are only before the first slice of a picture.
                 self.finish_picture()?;
-                self.payload.set(unit.data);
+                self.payload.set(unit.data)?;
                 self.sets.add(unit.kind, &self.payload)
             }
             UnitKind::Partition => Err(DecodeError::Unsupported("data partitions")),
@@ -257,7 +257,7 @@ impl StreamDecoder {
 
         let scaling = set.scaling_lists(&sequence);
         if !self.factors.as_ref().is_some_and(|factors| factors.are_for(&scaling)) {
-            self.factors = Some(Factors::new(&scaling));
+            self.factors = Some(Factors::new(&scaling)?);
         }
         let factors = self.factors.as_ref().expect("the factors were set");
 

@@ -6,6 +6,7 @@ use super::cavlc::{self, Overflow, Prediction};
 use super::config::{Deblocking, Params};
 use super::deblock::{filter_macroblock, Planes};
 use super::distortion::{sad, satd};
+use super::error::EncodeError;
 use super::inter::{InterState, Reference};
 use super::macroblock::{neighbors, Cache, Macroblock, MbKind, MbRecord};
 use super::param_sets::FRAME_NUMBER_BITS;
@@ -14,6 +15,9 @@ use super::rate::{Rate, SliceRate};
 use super::residual::{Chroma, Levels, Luma};
 use super::store::MAX_REFERENCES;
 use crate::common::interpolate;
+
+/// More than the bytes of any macroblock, or than those that end a slice.
+const MAX_MACROBLOCK_BYTES: usize = 8 << 10;
 
 /// Weight of a bit in the cost of a decision, by quantizer.
 static LAMBDAS: [u8; 52] = [
@@ -230,14 +234,16 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// Encodes the slice.
-    pub(super) fn run(mut self, first_mb: usize, count: usize) -> Result<CodedSlice, Overflow> {
+    pub(super) fn run(mut self, first_mb: usize, count: usize) -> Result<CodedSlice, EncodeError> {
         let frame = self.frame;
+        self.reserve()?;
         self.write_header(first_mb);
         if frame.params.cabac {
             self.bits.align_with_ones();
             self.cabac = Some(CabacWriter::new(!frame.key, frame.rate.quantizer));
         }
         for index in first_mb..first_mb + count {
+            self.reserve()?;
             self.start_macroblock(index, first_mb);
             let mark = self.bits.mark();
             let (last_qp, skip_run) = (self.last_qp, self.skip_run);
@@ -249,13 +255,16 @@ impl<'a> SliceCoder<'a> {
             }
             while self.code_macroblock().is_err() {
                 if self.mb.qp >= LAST_QUANTIZER {
-                    return Err(Overflow);
+                    return Err(EncodeError::TooLarge);
                 }
                 self.bits.rewind(mark);
                 (self.last_qp, self.skip_run) = (last_qp, skip_run);
                 self.mb.set_qp(self.mb.qp + QUANTIZER_STEP);
             }
             self.finish_macroblock();
+        }
+        if self.inter.is_out_of_memory() {
+            return Err(EncodeError::OutOfMemory);
         }
         if self.skip_run > 0 {
             self.bits.ue(self.skip_run);
@@ -264,7 +273,9 @@ impl<'a> SliceCoder<'a> {
             self.target.filter_edges(frame.params.mb_width, first_mb, count);
         }
         if let Some(cabac) = self.cabac {
-            self.bits.bytes(&cabac.finish());
+            let bytes = cabac.finish();
+            self.bits.reserve(bytes.len()).ok_or(EncodeError::OutOfMemory)?;
+            self.bits.bytes(&bytes);
         } else {
             self.bits.trailing_bits();
         }
@@ -273,6 +284,16 @@ impl<'a> SliceCoder<'a> {
             rate: self.rate,
             cost_down: self.inter.cost_down,
         })
+    }
+
+    /// Makes room for a macroblock and the end of the slice.
+    #[inline]
+    fn reserve(&mut self) -> Result<(), EncodeError> {
+        match &mut self.cabac {
+            Some(cabac) => cabac.reserve(MAX_MACROBLOCK_BYTES),
+            None => self.bits.reserve(MAX_MACROBLOCK_BYTES),
+        }
+        .ok_or(EncodeError::OutOfMemory)
     }
 
     /// Number of bits written so far.

@@ -5,6 +5,7 @@
 
 use wide::u16x8;
 
+use crate::common::memory::filled;
 use crate::common::plane::Plane;
 
 /// Side of the blocks.
@@ -20,27 +21,37 @@ pub(super) type Lines<'a> = [&'a [u16]; 2];
 /// The lines of a picture, which are only calculated when they are needed.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LineSums {
-    /// Two lines for each column of macroblocks.
-    columns: Vec<u16>,
-    ready_columns: Vec<bool>,
+    /// Two lines for each column of macroblocks. They are empty until they are needed.
+    columns: Vec<Vec<u16>>,
     /// Two lines for a row of macroblocks.
     row: Vec<u16>,
     ready_row: Option<usize>,
     /// Sums of the columns of a block.
     buffer: Vec<u16>,
+    /// Whether some lines were not calculated because there was not enough memory.
+    pub(super) is_out_of_memory: bool,
 }
 
 impl LineSums {
     /// The blocks at the left and at the right of a column of macroblocks. The first ones are 16 rows above the picture.
-    pub(super) fn column(&mut self, plane: &Plane, mb_x: usize) -> Lines<'_> {
+    ///
+    /// Returns `None` if there is not enough memory.
+    pub(super) fn column(&mut self, plane: &Plane, mb_x: usize) -> Option<Lines<'_>> {
         let len = plane.height() + MARGIN;
         if self.columns.is_empty() {
-            let count = plane.width() / 16;
-            self.columns = vec![0; 2 * len * count];
-            self.ready_columns = vec![false; count];
+            let columns = filled(Vec::new(), plane.width() / 16);
+            self.is_out_of_memory |= columns.is_none();
+            self.columns = columns?;
         }
-        let (left, right) = self.columns[2 * len * mb_x..][..2 * len].split_at_mut(len);
-        if !std::mem::replace(&mut self.ready_columns[mb_x], true) {
+        let lines = &mut self.columns[mb_x];
+        let is_ready = !lines.is_empty();
+        if !is_ready {
+            let new = filled(0, 2 * len);
+            self.is_out_of_memory |= new.is_none();
+            *lines = new?;
+        }
+        let (left, right) = lines.split_at_mut(len);
+        if !is_ready {
             let start = plane.position_with_border(16 * mb_x as isize, -(START as isize));
             let mut rows = plane.samples()[start..].chunks(plane.stride()).map(|row| {
                 let sum = |half: &[u8]| half.iter().map(|&sample| u16::from(sample)).sum::<u16>();
@@ -60,14 +71,19 @@ impl LineSums {
                 sums = [sums[0] + new[0] - old[0], sums[1] + new[1] - old[1]];
             }
         }
-        [left, right]
+        Some([left, right])
     }
 
     /// The blocks at the top and at the bottom of a row of macroblocks. The first ones are 16 columns before the picture.
-    pub(super) fn row(&mut self, plane: &Plane, mb_y: usize) -> Lines<'_> {
+    ///
+    /// Returns `None` if there is not enough memory.
+    pub(super) fn row(&mut self, plane: &Plane, mb_y: usize) -> Option<Lines<'_>> {
         let len = plane.width() + MARGIN;
-        self.row.resize(2 * len, 0);
-        self.buffer.resize(len, 0);
+        if self.row.is_empty() {
+            let new = filled(0, 2 * len).zip(filled(0, len));
+            self.is_out_of_memory |= new.is_none();
+            (self.row, self.buffer) = new?;
+        }
         let (top, bottom) = self.row.split_at_mut(len);
         if self.ready_row != Some(mb_y) {
             self.ready_row = Some(mb_y);
@@ -82,7 +98,7 @@ impl LineSums {
                 sums_of_eight(&mut self.buffer, sums);
             }
         }
-        [top, bottom]
+        Some([top, bottom])
     }
 }
 
@@ -175,7 +191,7 @@ mod tests {
             };
             let mut lines = LineSums::default();
             for mb_x in [1, 2, 1] {
-                let columns = lines.column(&plane, mb_x);
+                let columns = lines.column(&plane, mb_x).expect("enough memory");
                 for (part, line) in columns.into_iter().enumerate() {
                     for y in -16..32 + 8 {
                         let x = (16 * mb_x + 8 * part) as isize;
@@ -184,7 +200,7 @@ mod tests {
                 }
             }
             for mb_y in [0, 1, 0] {
-                let rows = lines.row(&plane, mb_y);
+                let rows = lines.row(&plane, mb_y).expect("enough memory");
                 for (part, line) in rows.into_iter().enumerate() {
                     for x in -16..48 + 8 {
                         let y = (16 * mb_y + 8 * part) as isize;

@@ -1,5 +1,7 @@
 use super::sets::ScalingLists;
+use crate::common::memory::filled;
 use crate::common::tables::{DEQUANTIZATION_4X4, DEQUANTIZATION_8X8};
+use crate::error::{DecodeError, Result};
 
 /// Factors of the coefficients, for all the quantizers.
 ///
@@ -12,23 +14,26 @@ pub struct Factors {
 }
 
 impl Factors {
-    pub fn new(lists: &ScalingLists) -> Self {
-        let blocks_4x4 = |list: &[u8; 16]| {
-            std::array::from_fn(|qp| {
+    pub fn new(lists: &ScalingLists) -> Result<Self> {
+        let mut blocks_4x4 = filled([[0; 16]; 52], lists.blocks_4x4.len()).ok_or(DecodeError::OutOfMemory)?;
+        for (factors, list) in blocks_4x4.iter_mut().zip(&lists.blocks_4x4) {
+            for (qp, factors) in factors.iter_mut().enumerate() {
                 // This table is already multiplied by the power of 2.
-                std::array::from_fn(|i| i32::from(list[i]) * i32::from(DEQUANTIZATION_4X4[qp][i % 8]))
-            })
-        };
-        let blocks_8x8 = |list: &[u8; 64]| {
-            std::array::from_fn(|qp| {
-                std::array::from_fn(|i| (i32::from(list[i]) * i32::from(DEQUANTIZATION_8X8[qp % 6][i])) << (qp / 6))
-            })
-        };
-        Self {
-            lists: lists.clone(),
-            blocks_4x4: lists.blocks_4x4.iter().map(blocks_4x4).collect(),
-            blocks_8x8: lists.blocks_8x8.iter().map(blocks_8x8).collect(),
+                *factors = std::array::from_fn(|i| i32::from(list[i]) * i32::from(DEQUANTIZATION_4X4[qp][i % 8]));
+            }
         }
+        let mut blocks_8x8 = filled([[0; 64]; 52], lists.blocks_8x8.len()).ok_or(DecodeError::OutOfMemory)?;
+        for (factors, list) in blocks_8x8.iter_mut().zip(&lists.blocks_8x8) {
+            for (qp, factors) in factors.iter_mut().enumerate() {
+                let factor = |i: usize| i32::from(list[i]) * i32::from(DEQUANTIZATION_8X8[qp % 6][i]);
+                *factors = std::array::from_fn(|i| factor(i) << (qp / 6));
+            }
+        }
+        Ok(Self {
+            lists: lists.clone(),
+            blocks_4x4,
+            blocks_8x8,
+        })
     }
 
     pub fn are_for(&self, lists: &ScalingLists) -> bool {
@@ -60,7 +65,7 @@ mod tests {
 
     #[test]
     fn flat_lists_change_nothing() {
-        let factors = Factors::new(&ScalingLists::FLAT);
+        let factors = Factors::new(&ScalingLists::FLAT).expect("enough memory");
         for qp in 0..52 {
             for i in 0..16 {
                 let factor = factors.blocks_4x4(true, 0, qp)[i];

@@ -1,7 +1,5 @@
 use core::fmt;
 
-use super::cavlc::Overflow;
-
 /// Reason why the settings of an encoder were refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -45,12 +43,10 @@ pub enum EncodeError {
     WrongSize,
     /// The frame needs more bits than a level allows, even with the largest quantizers.
     TooLarge,
-}
-
-impl From<Overflow> for EncodeError {
-    fn from(_: Overflow) -> Self {
-        EncodeError::TooLarge
-    }
+    /// There is not enough memory for the frame.
+    ///
+    /// The encoder can still be used. The next frame will be a key frame.
+    OutOfMemory,
 }
 
 impl fmt::Display for EncodeError {
@@ -59,6 +55,7 @@ impl fmt::Display for EncodeError {
             EncodeError::PlaneTooSmall => "a plane is too small for the size of the image",
             EncodeError::WrongSize => "the image does not have the size of the frames",
             EncodeError::TooLarge => "the frame needs too many bits",
+            EncodeError::OutOfMemory => "out of memory",
         })
     }
 }

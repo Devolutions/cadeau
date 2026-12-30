@@ -43,6 +43,8 @@ use scene::{Change, Judgement, Motion};
 use slice::{CodedSlice, Frame, LongTerm, SliceCoder, Target};
 use store::Store;
 
+use crate::common::memory::filled;
+
 pub use config::{ColorDescription, Complexity, Content, EncoderConfig, EntropyCoding, RateControl};
 pub use error::{ConfigError, EncodeError};
 pub use image::{Image, ImagePlane};
@@ -122,16 +124,12 @@ impl Encoder {
     /// Returns an error if a setting is out of its range, or if there is not enough memory.
     pub fn new(config: EncoderConfig) -> Result<Self, ConfigError> {
         let params = Params::new(&config)?;
-        let mut mbs = Vec::new();
-        mbs.try_reserve_exact(params.mb_count())
-            .map_err(|_| ConfigError::OutOfMemory)?;
-        mbs.resize(params.mb_count(), Macroblock::default());
         Ok(Encoder {
             rate: Rate::new(&params),
             store: Store::new(&params).ok_or(ConfigError::OutOfMemory)?,
-            mbs,
-            analysis: Analysis::new(&params),
-            index: Index::default(),
+            mbs: filled(Macroblock::default(), params.mb_count()).ok_or(ConfigError::OutOfMemory)?,
+            analysis: Analysis::new(&params).ok_or(ConfigError::OutOfMemory)?,
+            index: Index::new().ok_or(ConfigError::OutOfMemory)?,
             packet: Vec::new(),
             key_number: 0,
             number: 0,
@@ -156,7 +154,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the image does not have the size of the frames, or if the frame is too large.
+    /// Returns an error if the image does not have the size of the frames, if the frame is too large, or if there is not
+    /// enough memory.
     pub fn encode(
         &mut self,
         image: &Image<'_>,
@@ -202,7 +201,7 @@ impl Encoder {
         self.packet.clear();
         if key {
             self.store.clear();
-            self.start_key_frame();
+            self.start_key_frame()?;
         } else {
             self.frame_index += 1;
             self.number = (self.number + 1) % (1 << param_sets::FRAME_NUMBER_BITS);
@@ -308,17 +307,18 @@ impl Encoder {
         }
     }
 
-    fn start_key_frame(&mut self) {
+    fn start_key_frame(&mut self) -> Result<(), EncodeError> {
         self.frame_index = 0;
         self.number = 0;
         self.key_number = self.key_number.wrapping_add(1);
         self.good_frames = FIRST_GOOD_FRAMES;
         let mut bits = BitWriter::default();
         param_sets::write_sps(&self.params, &mut bits);
-        append_nal(&mut self.packet, NalType::Sps, HIGHEST_PRIORITY, bits.as_bytes());
+        append_nal(&mut self.packet, NalType::Sps, HIGHEST_PRIORITY, bits.as_bytes())
+            .ok_or(EncodeError::OutOfMemory)?;
         bits.clear();
         param_sets::write_pps(&self.params, &mut bits);
-        append_nal(&mut self.packet, NalType::Pps, HIGHEST_PRIORITY, bits.as_bytes());
+        append_nal(&mut self.packet, NalType::Pps, HIGHEST_PRIORITY, bits.as_bytes()).ok_or(EncodeError::OutOfMemory)
     }
 
     /// Prepares what the encoding needs to know about the source. `reference` is the number of the reference of a P
@@ -385,6 +385,23 @@ impl Encoder {
         }
         let fast = params.complexity == Complexity::Low;
         let mut distance = 0;
+        let reference = reference.map(|reference| &*reference);
+        let mut features = None;
+        if let Some(reference) = reference.filter(|_| search_features) {
+            let decoded = &reference.decoded;
+            let original = if long_term.is_some() {
+                &reference.source
+            } else {
+                decoded
+            };
+            let motion = &self.analysis.motion;
+            let is_known = |block: usize| params.complexity != Complexity::High && motion[block] != Motion::Unknown;
+            let unknown = (0..motion.len()).filter(|&block| !is_known(block));
+            let threshold = features::threshold_8x8(decoded.search_threshold);
+            let index = &mut self.index;
+            let new = Features::new(&current.source, original, decoded, threshold, unknown, index);
+            features = Some(new.ok_or(EncodeError::OutOfMemory)?);
+        }
         let reference = reference.map(|reference| {
             let decoded = &reference.decoded;
             distance = self.number.wrapping_sub(decoded.number + 1) % (1 << param_sets::FRAME_NUMBER_BITS);
@@ -393,13 +410,6 @@ impl Encoder {
             } else {
                 decoded
             };
-            let features = search_features.then(|| {
-                let motion = &self.analysis.motion;
-                let is_known = |block: usize| params.complexity != Complexity::High && motion[block] != Motion::Unknown;
-                let unknown = (0..motion.len()).filter(|&block| !is_known(block));
-                let threshold = features::threshold_8x8(decoded.search_threshold);
-                Features::new(&current.source, original, decoded, threshold, unknown, &mut self.index)
-            });
             Reference {
                 picture: decoded,
                 original,
@@ -409,7 +419,7 @@ impl Encoder {
                 motion: params.screen.then_some(&self.analysis.motion[..]),
                 skip_still: params.complexity != Complexity::High,
                 scroll: self.analysis.scroll,
-                features,
+                features: features.as_ref(),
                 cross_threshold: decoded.search_threshold,
             }
         });
@@ -428,9 +438,13 @@ impl Encoder {
         };
         let start = self.packet.len();
         let slices = code_slices(&frame, current.decoded.target(&mut self.mbs))?;
+        if features.as_ref().is_some_and(Features::is_out_of_memory) {
+            return Err(EncodeError::OutOfMemory);
+        }
         for slice in &slices {
             let nal = if key { NalType::IdrSlice } else { NalType::Slice };
-            append_nal(&mut self.packet, nal, HIGHEST_PRIORITY, slice.bits.as_bytes());
+            append_nal(&mut self.packet, nal, HIGHEST_PRIORITY, slice.bits.as_bytes())
+                .ok_or(EncodeError::OutOfMemory)?;
             self.cost_down = self.cost_down.wrapping_add(slice.cost_down);
         }
         if search_features {
@@ -489,7 +503,7 @@ fn code_slices(frame: &Frame<'_>, mut target: Target<'_>) -> Result<Vec<CodedSli
         .into_iter()
         .map(|result| {
             let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
-            result.expect("every slice is encoded").map_err(EncodeError::from)
+            result.expect("every slice is encoded")
         })
         .collect()
 }

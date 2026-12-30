@@ -3,6 +3,7 @@
 use super::image::Image;
 use super::macroblock::{Macroblock, MbRecord};
 use super::slice::Target;
+use crate::common::memory::filled;
 use crate::common::plane::{Plane, CHROMA_PADDING, LUMA_PADDING};
 
 /// A picture with a size in whole macroblocks.
@@ -24,16 +25,13 @@ impl Picture {
     pub(super) fn new(mb_width: usize, mb_height: usize) -> Option<Self> {
         let chroma = || Plane::new(mb_width * 8, mb_height * 8, CHROMA_PADDING);
         let count = mb_width.checked_mul(mb_height)?;
-        let mut records = Vec::new();
-        records.try_reserve_exact(count).ok()?;
-        records.resize(count, MbRecord::default());
         Some(Picture {
             planes: [
                 Plane::new(mb_width * 16, mb_height * 16, LUMA_PADDING)?,
                 chroma()?,
                 chroma()?,
             ],
-            records,
+            records: filled(MbRecord::default(), count)?,
             key: false,
             number: 0,
             average_quantizer: 0,

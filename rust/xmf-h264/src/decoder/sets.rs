@@ -1,4 +1,5 @@
 use super::bits::BitReader;
+use crate::common::memory::filled;
 use crate::common::tables::{ZIGZAG_4X4, ZIGZAG_8X8};
 use crate::error::{corrupt, DecodeError, Result};
 
@@ -537,7 +538,9 @@ impl SliceGroupMap {
                 if count >= reader.bytes_left() * 8 {
                     return Err(corrupt("truncated slice group map"));
                 }
-                Self::Explicit((0..=count).map(|_| reader.bits(bits) as u8).collect())
+                let mut map = filled(0, count + 1).ok_or(DecodeError::OutOfMemory)?;
+                map.fill_with(|| reader.bits(bits) as u8);
+                Self::Explicit(map)
             }
         })
     }

@@ -41,7 +41,7 @@ pub(super) struct Reference<'a> {
     /// By how much a screen scrolled, in samples.
     pub(super) scroll: Option<[i32; 2]>,
     /// The search of the blocks with the same sum of samples, if it is worth it.
-    pub(super) features: Option<Features<'a>>,
+    pub(super) features: Option<&'a Features<'a>>,
     /// Cost above which a macroblock is searched in its column and in its row.
     pub(super) cross_threshold: u32,
 }
@@ -69,6 +69,13 @@ pub(super) struct InterState {
     is_done: bool,
     /// By how much the search with the features made the costs lower.
     pub(super) cost_down: u32,
+}
+
+impl InterState {
+    /// Whether a part of the search was not possible, so that the slice is not the expected one.
+    pub(super) fn is_out_of_memory(&self) -> bool {
+        self.sums.is_out_of_memory
+    }
 }
 
 impl Default for InterState {
@@ -494,7 +501,7 @@ impl SliceCoder<'_> {
                 Motion::Scrolled => block.stay::<8, 8>(scroll, use_satd),
                 Motion::Unknown => {
                     let mut cost_down = self.inter.cost_down;
-                    let far = reference.features.as_ref().map(|features| FarSearch {
+                    let far = reference.features.map(|features| FarSearch {
                         threshold: features.threshold,
                         features: Some(features),
                         plane: &reference.picture.planes[0],

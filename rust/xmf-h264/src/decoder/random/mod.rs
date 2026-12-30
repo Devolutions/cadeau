@@ -41,7 +41,7 @@ fn write_macroblocks<S: Writer>(
     out: &mut Bits,
 ) -> usize {
     let mean_len = 1 + writer.choices().random.below(infos.len() as u32);
-    let mut decoder = SliceDecoder::new(writer, slice, picture, infos);
+    let mut decoder = SliceDecoder::new(writer, slice, picture, infos).expect("enough memory");
     let mut count = 0;
     let mut address = slice.header.first_macroblock as usize;
     loop {
@@ -386,7 +386,7 @@ impl Maker {
             let escaped = ended.to_unit(unit_header);
             let unit = Unit::new(&escaped[3..]).expect("the unit is valid");
             let mut payload = Payload::default();
-            payload.set(unit.data);
+            payload.set(unit.data).expect("enough memory");
             let mut bits = header;
             let has_slices = self.features.has_slices;
             let choices = Choices {

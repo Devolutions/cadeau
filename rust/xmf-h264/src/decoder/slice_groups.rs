@@ -1,5 +1,6 @@
 use super::sets::{ChangingMap, PictureSet, SequenceSet, SliceGroupMap, SliceGroups};
-use crate::error::{corrupt, Result};
+use crate::common::memory::filled;
+use crate::error::{corrupt, DecodeError, Result};
 
 /// The next macroblock of the same slice group, for each macroblock, if there are several groups.
 ///
@@ -17,7 +18,7 @@ impl MacroblockOrder {
             return Ok(Self::default());
         };
         let map = group_map(groups, sequence.mb_width, sequence.mb_height, change_cycle)?;
-        let mut next = vec![u32::MAX; map.len()];
+        let mut next = filled(u32::MAX, map.len()).ok_or(DecodeError::OutOfMemory)?;
         let mut first = [u32::MAX; 8];
         for (i, &group) in map.iter().enumerate().rev() {
             next[i] = first[usize::from(group)];
@@ -52,23 +53,25 @@ pub fn change_cycle_bits(sequence: &SequenceSet, rate: u32) -> u32 {
 fn group_map(groups: &SliceGroups, width: u32, height: u32, change_cycle: u32) -> Result<Vec<u8>> {
     let len = (width * height) as usize;
     let last_group = (groups.count - 1) as u8;
-    let map = match &groups.map {
+    let mut map = filled(last_group, len).ok_or(DecodeError::OutOfMemory)?;
+    match &groups.map {
         SliceGroupMap::Interleaved(runs) => {
-            let mut map = Vec::with_capacity(len);
+            let mut left = &mut map[..];
             for (group, &run) in runs.iter().enumerate().cycle() {
-                let run = (run as usize).min(len - map.len());
-                map.resize(map.len() + run, group as u8);
-                if map.len() == len {
+                let (cells, rest) = left.split_at_mut((run as usize).min(left.len()));
+                cells.fill(group as u8);
+                if rest.is_empty() {
                     break;
                 }
+                left = rest;
             }
-            map
         }
-        SliceGroupMap::Dispersed => (0..width * height)
-            .map(|i| (((i % width) + (((i / width) * groups.count) >> 1)) % groups.count) as u8)
-            .collect(),
+        SliceGroupMap::Dispersed => {
+            for (i, cell) in (0..).zip(&mut map) {
+                *cell = (((i % width) + (((i / width) * groups.count) >> 1)) % groups.count) as u8;
+            }
+        }
         SliceGroupMap::Foreground(corners) => {
-            let mut map = vec![last_group; len];
             // The first groups are above the others.
             for (group, &[first, last]) in corners.iter().enumerate().rev() {
                 let ([left, top], [right, bottom]) = ([first % width, first / width], [last % width, last / width]);
@@ -80,46 +83,41 @@ fn group_map(groups: &SliceGroups, width: u32, height: u32, change_cycle: u32) -
                     row[left as usize..=right as usize].fill(group as u8);
                 }
             }
-            map
         }
         SliceGroupMap::Changing { kind, reversed, rate } => {
             let units = u64::from(change_cycle) * u64::from(*rate);
             let units = units.min(len as u64) as usize;
             let first_len = if *reversed { len - units } else { units };
             let first_group = u8::from(*reversed);
+            let (width, height) = (width as usize, height as usize);
             match kind {
-                ChangingMap::BoxOut => box_out(width as usize, height as usize, *reversed, units),
-                ChangingMap::Raster => (0..len)
-                    .map(|i| if i < first_len { first_group } else { 1 - first_group })
-                    .collect(),
+                ChangingMap::BoxOut => box_out(&mut map, width, height, *reversed, units),
+                ChangingMap::Raster => {
+                    let (first, second) = map.split_at_mut(first_len);
+                    first.fill(first_group);
+                    second.fill(1 - first_group);
+                }
                 ChangingMap::Wipe => {
-                    let (width, height) = (width as usize, height as usize);
-                    (0..len)
-                        .map(|i| {
-                            let in_columns = i % width * height + i / width;
-                            if in_columns < first_len {
-                                first_group
-                            } else {
-                                1 - first_group
-                            }
-                        })
-                        .collect()
+                    for (i, cell) in map.iter_mut().enumerate() {
+                        let is_first = i % width * height + i / width < first_len;
+                        *cell = if is_first { first_group } else { 1 - first_group };
+                    }
                 }
             }
         }
-        SliceGroupMap::Explicit(map) => {
-            if map.len() != len || map.iter().any(|&group| group > last_group) {
+        SliceGroupMap::Explicit(explicit) => {
+            if explicit.len() != len || explicit.iter().any(|&group| group > last_group) {
                 return Err(corrupt("invalid slice group map"));
             }
-            map.clone()
+            map.copy_from_slice(explicit);
         }
-    };
+    }
     Ok(map)
 }
 
 /// A spiral of `units` macroblocks from the center.
-fn box_out(width: usize, height: usize, reversed: bool, units: usize) -> Vec<u8> {
-    let mut map = vec![1; width * height];
+fn box_out(map: &mut [u8], width: usize, height: usize, reversed: bool, units: usize) {
+    map.fill(1);
     let direction = usize::from(reversed);
     let (mut x, mut y) = ((width - direction) / 2, (height - direction) / 2);
     let [mut left, mut top, mut right, mut bottom] = [x, y, x, y];
@@ -151,7 +149,6 @@ fn box_out(width: usize, height: usize, reversed: bool, units: usize) -> Vec<u8>
             y = y.wrapping_add_signed(dy);
         }
     }
-    map
 }
 
 #[cfg(test)]

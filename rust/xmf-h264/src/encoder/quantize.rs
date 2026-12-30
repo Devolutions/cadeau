@@ -450,4 +450,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn finds_the_blocks_that_become_zeros() {
+        for qp in 0..=51 {
+            for intra in [false, true] {
+                let quantizer = Quantizer::new(qp, intra);
+                for i in 0..64 {
+                    let blocks_with = |value: i16| {
+                        let mut blocks = FourBlocks::default();
+                        blocks[i / 16][i % 16] = value;
+                        blocks
+                    };
+                    let largest = |value| {
+                        let mut block = Block::default();
+                        block[i % 16] = value;
+                        quantizer.block(&mut block)
+                    };
+                    // The smallest value that does not become zero.
+                    let first = (1..i16::MAX)
+                        .find(|&value| largest(value) != 0)
+                        .expect("not always zero");
+                    for (sample, is_zero) in [(first - 1, true), (first, false), (i16::MAX, false)] {
+                        assert_eq!(
+                            quantizer.makes_zeros(&blocks_with(sample)),
+                            is_zero,
+                            "{qp}, {i}, {sample}"
+                        );
+                        assert_eq!(
+                            quantizer.makes_zeros(&blocks_with(-sample)),
+                            is_zero,
+                            "{qp}, {i}, -{sample}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

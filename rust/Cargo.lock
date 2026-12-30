@@ -702,6 +702,7 @@ dependencies = [
  "md-5",
  "safe_arch",
  "wide",
+ "xmf-mp4",
 ]
 
 [[package]]

@@ -12,8 +12,9 @@ use super::slice_header::{SliceHeader, SliceKind};
 use super::syntax::{Syntax, PCM_LEN, PCM_TYPE};
 use super::vectors::Grid;
 use crate::common::intra::{predict_chroma, Around};
+use crate::common::memory::filled;
 use crate::common::tables::CHROMA_QP;
-use crate::error::{corrupt, Result};
+use crate::error::{corrupt, DecodeError, Result};
 
 /// What the macroblocks of a slice have in common.
 #[derive(Debug)]
@@ -62,15 +63,21 @@ pub struct SliceDecoder<'a, S> {
 }
 
 impl<'a, S: Syntax> SliceDecoder<'a, S> {
-    pub fn new(syntax: S, slice: &'a Slice<'a>, picture: &'a mut Picture, infos: &'a mut [MacroblockInfo]) -> Self {
+    pub fn new(
+        syntax: S,
+        slice: &'a Slice<'a>,
+        picture: &'a mut Picture,
+        infos: &'a mut [MacroblockInfo],
+    ) -> Result<Self> {
         let width = slice.sequence.mb_width as usize;
-        Self {
+        let column_count = if S::IS_CABAC { width } else { 0 };
+        Ok(Self {
             syntax,
             slice,
             picture,
             infos,
             differences: Default::default(),
-            column_differences: vec![Default::default(); if S::IS_CABAC { width } else { 0 }],
+            column_differences: filled(VectorDifferences::default(), column_count).ok_or(DecodeError::OutOfMemory)?,
             width,
             address: 0,
             position: [0; 2],
@@ -81,7 +88,7 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
             qp: slice.header.qp as usize,
             has_qp_changed: false,
             coefficients: Box::new([0; 384]),
-        }
+        })
     }
 
     /// Decodes the whole slice. Returns its number of macroblocks.

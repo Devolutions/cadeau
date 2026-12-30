@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-use {libloading as _, md5 as _}; // Used by the integration tests.
+use {libloading as _, md5 as _, xmf_mp4 as _}; // Used by the integration tests.
 
 // Samples, transforms and predictions that the decoder and the encoder share.
 #[allow(

@@ -13,4 +13,4 @@ mod reference;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;
-use {bytemuck as _, wide as _}; // Used by the library.
+use {bytemuck as _, wide as _, xmf_mp4 as _}; // Used by the library and by other tests.

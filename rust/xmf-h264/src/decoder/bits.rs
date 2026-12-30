@@ -1,4 +1,4 @@
-use crate::error::{corrupt, Result};
+use crate::error::{corrupt, DecodeError, Result};
 
 /// Zeros after the data of a [`Payload`], so that reads near the end need no special case.
 const PADDING: usize = 8;
@@ -14,8 +14,12 @@ pub struct Payload {
 
 impl Payload {
     /// Replaces the data with that of a NAL unit. `escaped` starts after the header of the unit.
-    pub fn set(&mut self, escaped: &[u8]) {
+    pub fn set(&mut self, escaped: &[u8]) -> Result<()> {
         self.bytes.clear();
+        self.end = 0;
+        self.bytes
+            .try_reserve(escaped.len() + PADDING)
+            .map_err(|_| DecodeError::OutOfMemory)?;
         let mut copied = 0;
         let mut at = 2;
         // Looks at one byte of three as long as it cannot be in 0, 0, 3.
@@ -36,6 +40,7 @@ impl Payload {
             None => 0,
         };
         self.bytes.extend_from_slice(&[0; PADDING]);
+        Ok(())
     }
 
     pub fn reader(&self) -> BitReader<'_> {
@@ -176,7 +181,7 @@ mod tests {
         ];
         let mut payload = Payload::default();
         for (escaped, expected) in cases {
-            payload.set(escaped);
+            payload.set(escaped).expect("enough memory");
             assert_eq!(payload.bytes[..payload.bytes.len() - PADDING], *expected);
         }
     }
@@ -185,7 +190,9 @@ mod tests {
     fn reads_bits_and_codes() {
         let mut payload = Payload::default();
         // 101, then the codes 1, 010, 00101, 0001000, then the stop bit.
-        payload.set(&[0b1011_0100, 0b0101_0001, 0b0001_0000]);
+        payload
+            .set(&[0b1011_0100, 0b0101_0001, 0b0001_0000])
+            .expect("enough memory");
         let mut reader = payload.reader();
         assert_eq!(reader.bits(0), 0);
         assert_eq!(reader.bits(3), 5);
@@ -202,12 +209,14 @@ mod tests {
     fn reads_long_codes() {
         let mut payload = Payload::default();
         // 16 zeros, 1, 16 zeros, and the stop bit.
-        payload.set(&[0, 0, 0x80, 0, 0x40]);
+        payload.set(&[0, 0, 0x80, 0, 0x40]).expect("enough memory");
         assert_eq!(payload.reader().unsigned(), 0xffff);
         // 31 zeros, then 32 ones.
-        payload.set(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff]);
+        payload
+            .set(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff])
+            .expect("enough memory");
         assert_eq!(payload.reader().unsigned(), u32::MAX - 1);
-        payload.set(&[0, 0, 0, 0, 0xff]);
+        payload.set(&[0, 0, 0, 0, 0xff]).expect("enough memory");
         assert_eq!(payload.reader().unsigned(), u32::MAX);
         assert_eq!(payload.reader().signed(), i32::MIN);
     }

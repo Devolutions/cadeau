@@ -226,6 +226,9 @@ impl<'a> Block<'a> {
         } else {
             sums.row(plane, mb[1])
         };
+        let Some(lines) = lines else {
+            return;
+        };
         let sum = |along: usize, across: usize| {
             let start = if axis == 1 {
                 STRIDE * along + across
