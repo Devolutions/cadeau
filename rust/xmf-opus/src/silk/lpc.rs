@@ -147,7 +147,8 @@ fn synthesis_filter_of_order<const ORDER: usize>(
     for i in 0..signal_q14.len() - MAX_LPC_ORDER {
         let (history, signal) = signal_q14[i + MAX_LPC_ORDER - ORDER..].split_at_mut(ORDER);
         let mut prediction_q10 = ORDER as i32 / 2;
-        for (&s, &a) in history.iter().rev().zip(a_q12) {
+        // The last sample comes last, because it is not ready before.
+        for (&s, &a) in history.iter().zip(a_q12.iter().rev()) {
             prediction_q10 = smlawb(prediction_q10, s, i32::from(a));
         }
         signal[0] = signal[0].saturating_add(lshift_sat32(prediction_q10, 4));

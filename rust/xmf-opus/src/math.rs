@@ -48,6 +48,26 @@ pub(crate) fn ln(x: f64) -> f64 {
     exponent * LN_2_HIGH + (f + (exponent * LN_2_LOW - s * (f - 2.0 * sum)))
 }
 
+/// `1 / n!` for `n` from 2 to 12, in steps of 2.
+const EXP_EVEN: [f64; 6] = [
+    1.0 / 2.0,
+    1.0 / 24.0,
+    1.0 / 720.0,
+    1.0 / 40_320.0,
+    1.0 / 3_628_800.0,
+    1.0 / 479_001_600.0,
+];
+
+/// `1 / n!` for `n` from 3 to 13, in steps of 2.
+const EXP_ODD: [f64; 6] = [
+    1.0 / 6.0,
+    1.0 / 120.0,
+    1.0 / 5040.0,
+    1.0 / 362_880.0,
+    1.0 / 39_916_800.0,
+    1.0 / 6_227_020_800.0,
+];
+
 /// Exponential.
 #[inline]
 pub(crate) fn exp(x: f64) -> f64 {
@@ -70,11 +90,10 @@ pub(crate) fn exp(x: f64) -> f64 {
     }
     let k = (x * LOG2_E + if x < 0.0 { -0.5 } else { 0.5 }) as i64;
     let r = (x - k as f64 * LN_2_HIGH) - k as f64 * LN_2_LOW;
-    let mut sum = 0.0;
-    for divisor in [13.0, 12.0, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0] {
-        sum = (sum + 1.0) * r / divisor;
-    }
-    (1.0 + (r + r * sum)) * power_of_two(k)
+    // Two chains, which the processor computes at the same time
+    let r2 = r * r;
+    let chain = |factors: &[f64; 6]| factors.iter().rev().fold(0.0, |sum, factor| sum * r2 + factor);
+    (1.0 + (r + r2 * (chain(&EXP_EVEN) + r * chain(&EXP_ODD)))) * power_of_two(k)
 }
 
 /// `2^x`
@@ -89,24 +108,44 @@ pub(crate) fn log10(x: f64) -> f64 {
     ln(x) * std::f64::consts::LOG10_E
 }
 
+/// `1 / n!` for `n` from 3 to 17, in steps of 2, with alternate signs.
+const SINE: [f64; 8] = [
+    -1.0 / 6.0,
+    1.0 / 120.0,
+    -1.0 / 5040.0,
+    1.0 / 362_880.0,
+    -1.0 / 39_916_800.0,
+    1.0 / 6_227_020_800.0,
+    -1.0 / 1_307_674_368_000.0,
+    1.0 / 355_687_428_096_000.0,
+];
+
+/// `1 / n!` for `n` from 4 to 18, in steps of 2, with alternate signs.
+const COSINE: [f64; 8] = [
+    1.0 / 24.0,
+    -1.0 / 720.0,
+    1.0 / 40_320.0,
+    -1.0 / 3_628_800.0,
+    1.0 / 479_001_600.0,
+    -1.0 / 87_178_291_200.0,
+    1.0 / 20_922_789_888_000.0,
+    -1.0 / 6_402_373_705_728_000.0,
+];
+
+fn polynomial(factors: &[f64; 8], x: f64) -> f64 {
+    factors.iter().rev().fold(0.0, |sum, factor| sum * x + factor)
+}
+
 /// The series of the sine, up to pi/4.
 fn sin_series(x: f64) -> f64 {
     let x2 = x * x;
-    let mut sum = 0.0;
-    for divisor in [272.0, 210.0, 156.0, 110.0, 72.0, 42.0, 20.0, 6.0] {
-        sum = (sum + 1.0) * -x2 / divisor;
-    }
-    x + x * sum
+    x + x * x2 * polynomial(&SINE, x2)
 }
 
 /// The series of the cosine, up to pi/4.
 fn cos_series(x: f64) -> f64 {
     let x2 = x * x;
-    let mut sum = 0.0;
-    for divisor in [306.0, 240.0, 182.0, 132.0, 90.0, 56.0, 30.0, 12.0] {
-        sum = (sum + 1.0) * -x2 / divisor;
-    }
-    1.0 - (x2 / 2.0 + x2 / 2.0 * sum)
+    1.0 - (0.5 * x2 - x2 * x2 * polynomial(&COSINE, x2))
 }
 
 /// Sine of an angle that is not very large.

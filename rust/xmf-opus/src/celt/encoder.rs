@@ -15,6 +15,7 @@ use super::mode::{
 use super::pitch;
 use super::rate::{self, Request, BIT};
 use super::tables::{SPREAD_ICDF, TAPSET_ICDF, TRIM_ICDF};
+use super::vectors::{absolute_sums, loudest};
 use crate::analysis::Info;
 use crate::range::{ilog, RangeEncoder, BITRES, MAX_FRAME_BYTES};
 use std::f64::consts::PI;
@@ -147,6 +148,9 @@ struct VbrFrame {
 }
 
 fn max_abs(x: &[f32]) -> f32 {
+    if let Some(loudest) = loudest(x) {
+        return loudest;
+    }
     let (mut high, mut low) = (0.0, 0.0);
     for &x in x {
         high = max(high, x);
@@ -792,21 +796,15 @@ impl Encoder {
             tapset: state.spread.tapset,
         };
         let window = Some(&self.mode.window);
-        let sum = |x: &[f32]| {
-            let mut sum = 0.0;
-            for x in x {
-                sum += x.abs();
-            }
-            sum
-        };
-        let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
         for (c, channel) in state.channels.iter().enumerate() {
             let (overlap, out) = input[c][..OVERLAP + len].split_at_mut(OVERLAP);
             overlap.copy_from_slice(&channel.overlap);
-            before[c] = sum(out);
             comb::filter(&samples[c], MAX_PERIOD, out, inverse(old), inverse(new), window);
-            after[c] = sum(out);
         }
+        let before = |c: usize| &samples[c][MAX_PERIOD..MAX_PERIOD + len];
+        let after = |c: usize| &input[c][OVERLAP..OVERLAP + len];
+        let [before0, before1, after0, after1] = absolute_sums([before(0), before(1), after(0), after(1)]);
+        let (before, after) = ([before0, before1], [after0, after1]);
         // The filter must make the signal weaker.
         let cancel = if channels == 2 {
             let limits = [

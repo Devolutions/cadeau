@@ -22,7 +22,7 @@ mod vq;
 pub(crate) use encoder::SilkInfo;
 pub(crate) use fft::Complexes;
 pub(crate) use mode::Mode;
-pub(crate) use vectors::inner_product;
+pub(crate) use vectors::{inner_product, loudest};
 
 /// The change of the time resolution of a band: positive for a better resolution in frequency.
 fn time_change(log_blocks: usize, transient: bool, select: bool, flag: bool) -> i32 {

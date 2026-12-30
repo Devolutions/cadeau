@@ -192,22 +192,29 @@ impl ShapingState {
         let flat = 3 * input.rate_khz;
         let window_length = input.subframe_length + 2 * input.look_ahead;
         let slope = (window_length - flat) / 2;
-        for k in 0..input.subframes {
+        let mut windowed = [[0.0; MAX_WINDOW]; MAX_SUBFRAMES];
+        for (k, windowed) in windowed.iter_mut().enumerate().take(input.subframes) {
             let x = &x[k * input.subframe_length..][..window_length];
-            let mut windowed = [0.0; MAX_WINDOW];
             let windowed = &mut windowed[..window_length];
             apply_sine_window(&mut windowed[..slope], &x[..slope], Slope::Rising);
             windowed[slope..][..flat].copy_from_slice(&x[slope..][..flat]);
             let fall = slope + flat;
             apply_sine_window(&mut windowed[fall..], &x[fall..], Slope::Falling);
+        }
 
-            let mut correlation = [0.0; MAX_SHAPING_ORDER + 1];
-            let correlation = &mut correlation[..=input.order];
-            if warping > 0.0 {
-                warped_autocorrelation(correlation, windowed, warping);
-            } else {
-                autocorrelation(correlation, windowed);
+        let windowed: [_; MAX_SUBFRAMES] = std::array::from_fn(|k| &windowed[k][..window_length]);
+        let windowed = &windowed[..input.subframes];
+        let mut correlations = [[0.0; MAX_SHAPING_ORDER + 1]; MAX_SUBFRAMES];
+        if warping > 0.0 {
+            warped_autocorrelation(&mut correlations, windowed, input.order, warping);
+        } else {
+            for (correlation, windowed) in correlations.iter_mut().zip(windowed) {
+                autocorrelation(&mut correlation[..=input.order], windowed);
             }
+        }
+
+        for (k, correlation) in correlations.iter_mut().enumerate().take(input.subframes) {
+            let correlation = &mut correlation[..=input.order];
             correlation[0] += correlation[0] * WHITE_NOISE + 1.0;
             let mut reflection = [0.0; MAX_SHAPING_ORDER];
             let reflection = &mut reflection[..input.order];

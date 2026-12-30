@@ -245,24 +245,27 @@ struct Level {
 }
 
 /// The two quantized values that are the closest to a residual.
+///
+/// Without branches, because the residual is close to noise.
 #[inline]
 fn closest_levels(residual_q10: i32, offset_q10: i32, lambda_q10: i32) -> [Level; 2] {
     let q_q10 = residual_q10 - offset_q10;
     // For a low rate, prefer the values closer to zero.
     let bias = if lambda_q10 > 2048 { lambda_q10 / 2 - 512 } else { 0 };
-    let q = if q_q10 > bias {
-        (q_q10 - bias) >> 10
-    } else if q_q10 < -bias {
-        (q_q10 + bias) >> 10
-    } else {
-        q_q10 >> 31
+    let q_q10 = {
+        let rest = q_q10 - q_q10.clamp(-bias, bias);
+        // Just below zero, the two values are -1 and 0.
+        if q_q10 < 0 {
+            rest.min(-1)
+        } else {
+            rest
+        }
     };
+    let q = q_q10 >> 10;
     let first_q10 = (q << 10) - q.signum() * QUANT_LEVEL_ADJUST_Q10 + offset_q10;
-    let second_q10 = match q {
-        0 => first_q10 + 1024 - QUANT_LEVEL_ADJUST_Q10,
-        -1 => offset_q10,
-        _ => first_q10 + 1024,
-    };
+    // One of the values is zero, without adjustment.
+    let next_to_zero = i32::from(q == 0) | i32::from(q == -1);
+    let second_q10 = first_q10 + 1024 - next_to_zero * QUANT_LEVEL_ADJUST_Q10;
     [first_q10, second_q10].map(|value_q10| {
         let error_q10 = residual_q10 - value_q10;
         let rate_q20 = smulbb(value_q10.abs(), lambda_q10);
@@ -280,7 +283,8 @@ fn short_term_prediction<const ORDER: usize>(history_q14: &[i32], a_q12: &[i16; 
         .try_into()
         .expect("the slice has this length");
     let mut sum = ORDER as i32 / 2;
-    for j in 0..ORDER {
+    // The last sample comes last, because it is not ready before.
+    for j in (0..ORDER).rev() {
         sum = smlawb(sum, history[ORDER - 1 - j], i32::from(a_q12[j]));
     }
     sum

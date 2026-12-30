@@ -42,9 +42,8 @@ fn index_of(values: &[i32]) -> u32 {
     for (len, &value) in (2..).zip(rest.iter().rev()) {
         index += count(len, sum);
         sum += value.unsigned_abs() as usize;
-        if value < 0 {
-            index += count(len, sum + 1);
-        }
+        // Without a branch, because signs cannot be foreseen
+        index += count(len, sum + 1) & (value >> 31) as u32;
     }
     index
 }

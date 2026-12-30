@@ -502,16 +502,28 @@ impl Decoder {
         const VERY_SMALL: f32 = 1e-30;
         let state = &mut self.state;
         let from = HISTORY - len;
-        if let ([left, right], 1, false) = (&mut state.memory[..], self.downsample, accumulate) {
+        if let ([left, right], 1) = (&mut state.memory[..], self.downsample) {
             let [mut m0, mut m1] = state.deemphasis;
             let channels = left[from..HISTORY].iter().zip(&right[from..HISTORY]);
-            for (out, (left, right)) in out.chunks_exact_mut(2).zip(channels) {
-                let y0 = left + VERY_SMALL + m0;
-                let y1 = right + VERY_SMALL + m1;
-                m0 = PREEMPHASIS * y0;
-                m1 = PREEMPHASIS * y1;
-                out[0] = SCALE * y0;
-                out[1] = SCALE * y1;
+            let frames = out.chunks_exact_mut(2).zip(channels);
+            if accumulate {
+                for (out, (left, right)) in frames {
+                    let y0 = left + m0 + VERY_SMALL;
+                    let y1 = right + m1 + VERY_SMALL;
+                    m0 = PREEMPHASIS * y0;
+                    m1 = PREEMPHASIS * y1;
+                    out[0] += SCALE * y0;
+                    out[1] += SCALE * y1;
+                }
+            } else {
+                for (out, (left, right)) in frames {
+                    let y0 = left + VERY_SMALL + m0;
+                    let y1 = right + VERY_SMALL + m1;
+                    m0 = PREEMPHASIS * y0;
+                    m1 = PREEMPHASIS * y1;
+                    out[0] = SCALE * y0;
+                    out[1] = SCALE * y1;
+                }
             }
             state.deemphasis = [m0, m1];
             return;

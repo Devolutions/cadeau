@@ -50,10 +50,12 @@ impl QuantizerState {
                 };
 
                 // The shaped noise of the past.
-                self.ar_q14.copy_within(..order - 1, 1);
+                for j in (1..order).rev() {
+                    self.ar_q14[j] = self.ar_q14[j - 1];
+                }
                 self.ar_q14[0] = self.difference_q14;
                 let mut ar_q12 = order as i32 / 2;
-                for (&s, &c) in self.ar_q14.iter().zip(filters.shaping_q13) {
+                for (&s, &c) in self.ar_q14[..order].iter().zip(filters.shaping_q13).rev() {
                     ar_q12 = smlawb(ar_q12, s, i32::from(c));
                 }
                 let ar_q12 = smlawb(ar_q12 << 1, self.low_frequency_q14, filters.tilt_q14);

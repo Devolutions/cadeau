@@ -147,13 +147,19 @@ fn bitrate_of(bits: i32, rate: usize, len: usize) -> i32 {
 }
 
 fn is_silent(samples: &[f32], depth: u8) -> bool {
-    let (mut high, mut low) = (0.0f32, 0.0f32);
-    for &x in samples {
-        // The order matters for what is not a number.
-        high = if high > x { high } else { x };
-        low = if low < x { low } else { x };
-    }
-    let loudest = if high > -low { high } else { -low };
+    let loudest = celt::loudest(samples).unwrap_or_else(|| {
+        let (mut high, mut low) = (0.0f32, 0.0f32);
+        for &x in samples {
+            // The order matters for what is not a number.
+            high = if high > x { high } else { x };
+            low = if low < x { low } else { x };
+        }
+        if high > -low {
+            high
+        } else {
+            -low
+        }
+    });
     loudest <= 1.0 / (1 << depth) as f32
 }
 

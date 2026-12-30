@@ -1,6 +1,6 @@
 //! Long-term prediction: the filters that predict a frame from the previous period.
 
-use super::signal::{self, energy, inner_product};
+use super::signal::{self, energy, inner_products};
 use crate::silk::fixed::{fix, lin2log, log2lin, smlawb, smulbb};
 use crate::silk::tables::{LtpCodebook, LTP_CODEBOOKS};
 use crate::silk::{LTP_ORDER, MAX_SUBFRAMES};
@@ -18,12 +18,18 @@ impl Correlations {
         const LAST: usize = LTP_ORDER - 1;
         let x = &signal[start..start + length + LTP_ORDER];
         let past = &signal[start - lag - LTP_ORDER / 2..][..length + LAST];
-        // Delayed by 0 to 4 samples.
-        let delayed = |delay: usize| &past[LAST - delay..][..length];
+        // With the past delayed by 4 to 0 samples.
+        let products = |x: &[f32]| {
+            let mut products = [0.0; LTP_ORDER];
+            inner_products(&mut products, x, past);
+            products
+        };
+        let own = products(&past[LAST..][..length]);
+        let with_x = products(&x[..length]);
 
         let mut matrix = [[0.0f32; LTP_ORDER]; LTP_ORDER];
         for delay in 0..LTP_ORDER {
-            let mut sum = inner_product(delayed(0), delayed(delay));
+            let mut sum = own[LAST - delay];
             matrix[delay][0] = sum as f32;
             matrix[0][delay] = sum as f32;
             for j in 1..LTP_ORDER - delay {
@@ -35,7 +41,7 @@ impl Correlations {
                 matrix[j][delay + j] = sum as f32;
             }
         }
-        let vector: [f32; LTP_ORDER] = std::array::from_fn(|delay| inner_product(delayed(delay), &x[..length]) as f32);
+        let vector: [f32; LTP_ORDER] = std::array::from_fn(|delay| with_x[LAST - delay] as f32);
 
         let energy = energy(x) as f32;
         let floor = 0.03 * 0.5 * (matrix[0][0] + matrix[LAST][LAST]) + 1.0;

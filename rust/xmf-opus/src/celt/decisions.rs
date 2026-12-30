@@ -3,10 +3,10 @@
 use super::bands::{haar, Spectrum};
 use super::coder::Spread;
 use super::energy::MEANS;
-use super::mode::{band_len, band_start, BandValues, BAND_COUNT, MAX_BAND_LEN, MAX_FRAME_LEN, OVERLAP};
+use super::mode::{band_len, band_start, BandValues, BAND_COUNT, MAX_BAND_LEN, MAX_FRAME_LEN, MAX_LOG_BLOCKS, OVERLAP};
 use super::tables::{BANDS, LOG_WIDTH};
 use super::time_change;
-use super::vectors::inner_product;
+use super::vectors::{absolute_sums, inner_product};
 use crate::analysis::Info;
 use crate::math::{acos, exp2f, log2f};
 use crate::range::{RangeEncoder, BITRES};
@@ -124,6 +124,61 @@ pub(super) struct Transients {
     pub(super) channel: usize,
 }
 
+/// Finds what hides each pair of samples: the energy of the sounds before it, and of those just after.
+///
+/// Returns the geometric mean for each channel. Each step waits for the one before, so it is faster to do both channels
+/// together.
+fn mask<const CHANNELS: usize>(
+    channels: [&[f32]; CHANNELS],
+    forward_decay: f32,
+    masks: &mut [[f32; (MAX_FRAME_LEN + OVERLAP) / 2]; 2],
+) -> [f32; 2] {
+    let half = channels[0].len() / 2;
+    let channels = channels.map(|x| &x[..2 * half]);
+    let mut forward = [[0.0f32; CHANNELS]; (MAX_FRAME_LEN + OVERLAP) / 2];
+    let forward = &mut forward[..half];
+    let mut filters = [(0.0f32, 0.0f32); CHANNELS];
+    let mut sums = [0.0f32; CHANNELS];
+    let mut m = [0.0f32; CHANNELS];
+    for (i, forward) in forward.iter_mut().enumerate() {
+        for c in 0..CHANNELS {
+            // High-pass filter
+            let (m0, m1) = &mut filters[c];
+            let mut filter = |x: f32| {
+                let y = *m0 + x;
+                let old = *m0;
+                *m0 = *m0 - x + 0.5 * *m1;
+                *m1 = x - old;
+                y
+            };
+            let mut pair = [filter(channels[c][2 * i]), filter(channels[c][2 * i + 1])];
+            if i < 6 {
+                pair = [0.0; 2];
+            }
+            // Masking after a sound
+            let energy = pair[0] * pair[0] + pair[1] * pair[1];
+            sums[c] += energy;
+            m[c] = energy + (1.0 - forward_decay) * m[c];
+            forward[c] = forward_decay * m[c];
+        }
+    }
+    // Masking before it
+    let mut m = [0.0f32; CHANNELS];
+    let mut loudest = [0.0f32; CHANNELS];
+    for (i, forward) in forward.iter().enumerate().rev() {
+        for c in 0..CHANNELS {
+            m[c] = forward[c] + 0.875 * m[c];
+            masks[c][i] = 0.125 * m[c];
+            loudest[c] = max(loudest[c], 0.125 * m[c]);
+        }
+    }
+    let mut means = [0.0; 2];
+    for ((mean, sum), loudest) in means.iter_mut().zip(sums).zip(loudest) {
+        *mean = (f64::from(sum * loudest) * 0.5 * half as f64).sqrt() as f32;
+    }
+    means
+}
+
 pub(super) fn find_transients(channels: &[&[f32]], allow_weak: bool, tone: Tone) -> Transients {
     /// `6 * 64 / i`
     const INVERSE: [u8; 128] = [
@@ -135,40 +190,18 @@ pub(super) fn find_transients(channels: &[&[f32]], allow_weak: bool, tone: Tone)
     let mut result = Transients::default();
     let forward_decay: f32 = if allow_weak { 0.03125 } else { 0.0625 };
     let mut strongest = 0;
-    let mut filtered = [0.0f32; MAX_FRAME_LEN + OVERLAP];
-    for (channel, x) in channels.iter().enumerate() {
-        let filtered = &mut filtered[..x.len()];
-        // High-pass filter
-        let (mut m0, mut m1) = (0.0f32, 0.0f32);
-        for (y, x) in filtered.iter_mut().zip(*x) {
-            *y = m0 + x;
-            let old = m0;
-            m0 = m0 - x + 0.5 * m1;
-            m1 = x - old;
-        }
-        filtered[..12].fill(0.0);
-        // Masking after a sound, then before it
-        let half = x.len() / 2;
-        let mut mean = 0.0f32;
-        let mut m = 0.0f32;
-        for i in 0..half {
-            let energy = filtered[2 * i] * filtered[2 * i] + filtered[2 * i + 1] * filtered[2 * i + 1];
-            mean += energy;
-            m = energy + (1.0 - forward_decay) * m;
-            filtered[i] = forward_decay * m;
-        }
-        let mut m = 0.0f32;
-        let mut loudest = 0.0f32;
-        for x in filtered[..half].iter_mut().rev() {
-            m = *x + 0.875 * m;
-            *x = 0.125 * m;
-            loudest = max(loudest, 0.125 * m);
-        }
-        let mean = (f64::from(mean * loudest) * 0.5 * half as f64).sqrt() as f32;
+    let mut masks = [[0.0f32; (MAX_FRAME_LEN + OVERLAP) / 2]; 2];
+    let half = channels[0].len() / 2;
+    let means = match *channels {
+        [left, right] => mask([left, right], forward_decay, &mut masks),
+        [x, ..] => mask([x], forward_decay, &mut masks),
+        [] => [0.0; 2],
+    };
+    for (channel, (mask, mean)) in masks.iter().zip(means).enumerate().take(channels.len()) {
         // The harmonic mean of the energy, against the geometric mean above
         let norm = half as f32 / (EPSILON + mean);
         let mut unmasked = 0;
-        for x in filtered[12..half - 5].iter().step_by(4) {
+        for x in mask[12..half - 5].iter().step_by(4) {
             let index = (64.0 * norm * (x + EPSILON)) as usize;
             unmasked += i32::from(INVERSE[index.min(127)]);
         }
@@ -240,36 +273,45 @@ impl TimeResolution {
     ) -> Self {
         let transient = transients.transient;
         let bias = 0.04 * max(-0.25, 0.5 - transients.estimate);
-        let sparsity = |x: &[f32], level: usize| {
-            let mut sum = 0.0;
-            for x in x {
-                sum += x.abs();
-            }
-            sum + level as f32 * bias * sum
-        };
         let mut metrics = [0i32; BAND_COUNT];
+        // The coefficients at each resolution
+        let mut candidates = [[0.0; MAX_BAND_LEN]; MAX_LOG_BLOCKS + 2];
         for (band, metric) in metrics.iter_mut().enumerate().take(end) {
             let len = band_len(band, log_blocks);
             let narrow = band_len(band, 0) == 1;
-            let mut values = [0.0; MAX_BAND_LEN];
-            let values = &mut values[..len];
-            values.copy_from_slice(&x[band_start(band, log_blocks)..][..len]);
-            let mut best = sparsity(values, if transient { log_blocks } else { 0 });
+            candidates[0][..len].copy_from_slice(&x[band_start(band, log_blocks)..][..len]);
+            let steps = log_blocks + usize::from(!(transient || narrow));
+            for k in 0..steps {
+                let (done, next) = candidates.split_at_mut(k + 1);
+                next[0][..len].copy_from_slice(&done[k][..len]);
+                haar(&mut next[0][..len], 1 << k);
+            }
+            let mut count = steps + 1;
+            if transient && !narrow {
+                let (first, rest) = candidates.split_at_mut(count);
+                rest[0][..len].copy_from_slice(&first[0][..len]);
+                haar(&mut rest[0][..len], 1 << log_blocks);
+                count += 1;
+            }
+
+            let mut sums = [0.0; MAX_LOG_BLOCKS + 2];
+            for (sums, candidates) in sums.chunks_mut(4).zip(candidates[..count].chunks(4)) {
+                let four = std::array::from_fn(|i| &candidates[i.min(candidates.len() - 1)][..len]);
+                let absolute = absolute_sums(four);
+                sums.copy_from_slice(&absolute[..sums.len()]);
+            }
+            let sparsity = |candidate: usize, level: usize| sums[candidate] + level as f32 * bias * sums[candidate];
+            let mut best = sparsity(0, if transient { log_blocks } else { 0 });
             let mut best_level = 0;
             if transient && !narrow {
-                let mut more = [0.0; MAX_BAND_LEN];
-                let more = &mut more[..len];
-                more.copy_from_slice(values);
-                haar(more, 1 << log_blocks);
-                let sum = sparsity(more, log_blocks + 1);
+                let sum = sparsity(steps + 1, log_blocks + 1);
                 if sum < best {
                     best = sum;
                     best_level = -1;
                 }
             }
-            for k in 0..log_blocks + usize::from(!(transient || narrow)) {
-                haar(values, 1 << k);
-                let sum = sparsity(values, if transient { log_blocks - k - 1 } else { k + 1 });
+            for k in 0..steps {
+                let sum = sparsity(k + 1, if transient { log_blocks - k - 1 } else { k + 1 });
                 if sum < best {
                     best = sum;
                     best_level = k as i32 + 1;

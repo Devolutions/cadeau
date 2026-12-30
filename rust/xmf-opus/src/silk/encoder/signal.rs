@@ -3,6 +3,7 @@
 use crate::math;
 use crate::silk::fixed::sat16;
 use crate::silk::MAX_LPC_ORDER;
+use wide::f64x4;
 
 /// The highest order of the noise shaping filters.
 pub(super) const MAX_SHAPING_ORDER: usize = 24;
@@ -29,10 +30,14 @@ pub(super) fn to_f32(out: &mut [f32], input: &[i16]) {
 
 /// The product of two signals, added in groups of 4.
 pub(super) fn inner_product(a: &[f32], b: &[f32]) -> f64 {
+    add_products(0.0, a, b)
+}
+
+/// Adds [`inner_product`] to `sum`.
+fn add_products(mut sum: f64, a: &[f32], b: &[f32]) -> f64 {
     let b = &b[..a.len()];
     let (a_groups, b_groups) = (a.chunks_exact(4), b.chunks_exact(4));
     let rest = a_groups.remainder().iter().zip(b_groups.remainder());
-    let mut sum = 0.0;
     for (a, b) in a_groups.zip(b_groups) {
         sum += f64::from(a[0]) * f64::from(b[0])
             + f64::from(a[1]) * f64::from(b[1])
@@ -43,6 +48,37 @@ pub(super) fn inner_product(a: &[f32], b: &[f32]) -> f64 {
         sum += f64::from(a) * f64::from(b);
     }
     sum
+}
+
+/// [`inner_product`] of `x` with `y`, `y[1..]`, `y[2..]` and so on, each one up to the end of one of the signals.
+pub(super) fn inner_products(out: &mut [f64], x: &[f32], y: &[f32]) {
+    let mut groups = out.chunks_exact_mut(4);
+    let mut offset = 0;
+    for out in &mut groups {
+        let y = &y[offset..];
+        // What all four have
+        let common = x.len().min(y.len() - 3) & !3;
+        let mut sums = f64x4::ZERO;
+        for (x, y) in x[..common].chunks_exact(4).zip(y.windows(7).step_by(4)) {
+            let product = |i: usize| {
+                let y = [y[i], y[i + 1], y[i + 2], y[i + 3]];
+                f64x4::splat(f64::from(x[i])) * f64x4::new(y.map(f64::from))
+            };
+            sums += product(0) + product(1) + product(2) + product(3);
+        }
+        for ((k, out), sum) in out.iter_mut().enumerate().zip(sums.to_array()) {
+            let y = &y[k..];
+            let len = x.len().min(y.len());
+            *out = add_products(sum, &x[common..len], &y[common..len]);
+        }
+        offset += 4;
+    }
+    for out in groups.into_remainder() {
+        let y = &y[offset..];
+        let len = x.len().min(y.len());
+        *out = inner_product(&x[..len], &y[..len]);
+        offset += 1;
+    }
 }
 
 pub(super) fn energy(x: &[f32]) -> f64 {
@@ -83,35 +119,49 @@ pub(super) fn cross_correlation(out: &mut [f32], x: &[f32], y: &[f32]) {
 }
 
 pub(super) fn autocorrelation(out: &mut [f32], x: &[f32]) {
-    for (delay, out) in out.iter_mut().enumerate() {
-        *out = inner_product(&x[..x.len() - delay], &x[delay..]) as f32;
+    let mut products = [0.0; MAX_SHAPING_ORDER + 1];
+    let products = &mut products[..out.len()];
+    inner_products(products, x, x);
+    for (out, &product) in out.iter_mut().zip(&*products) {
+        *out = product as f32;
     }
 }
 
-/// Autocorrelation on a frequency scale that is closer to hearing. The order is `out.len() - 1`, and is even.
-pub(super) fn warped_autocorrelation(out: &mut [f32], x: &[f32], warping: f32) {
-    let order = out.len() - 1;
-    let warping = f64::from(warping);
-    let mut states = [0.0f64; MAX_SHAPING_ORDER + 1];
-    let mut sums = [0.0f64; MAX_SHAPING_ORDER + 1];
+/// Autocorrelation of up to four signals on a frequency scale that is closer to hearing.
+///
+/// All have the same length. The order is even, and `out` gets one more value than the order. Each step waits for the one
+/// before, so that four signals together take the time of one.
+pub(super) fn warped_autocorrelation(
+    out: &mut [[f32; MAX_SHAPING_ORDER + 1]],
+    signals: &[&[f32]],
+    order: usize,
+    warping: f32,
+) {
+    let warping = f64x4::splat(f64::from(warping));
+    let mut states = [f64x4::ZERO; MAX_SHAPING_ORDER + 1];
+    let mut sums = [f64x4::ZERO; MAX_SHAPING_ORDER + 1];
     let states = &mut states[..=order];
     let sums = &mut sums[..=order];
-    for &x in x {
-        let x = f64::from(x);
-        let mut tmp1 = x;
-        for i in (0..order).step_by(2) {
-            let tmp2 = states[i] + warping * states[i + 1] - warping * tmp1;
-            states[i] = tmp1;
-            sums[i] += x * tmp1;
-            tmp1 = states[i + 1] + warping * states[i + 2] - warping * tmp2;
-            states[i + 1] = tmp2;
-            sums[i + 1] += x * tmp2;
+    for i in 0..signals[0].len() {
+        let mut x = [0.0; 4];
+        for (x, signal) in x.iter_mut().zip(signals) {
+            *x = f64::from(signal[i]);
         }
-        states[order] = tmp1;
-        sums[order] += x * tmp1;
+        let x = f64x4::new(x);
+        let mut tmp = x;
+        for j in 0..order {
+            let next = states[j] + warping * states[j + 1] - warping * tmp;
+            states[j] = tmp;
+            sums[j] += x * tmp;
+            tmp = next;
+        }
+        states[order] = tmp;
+        sums[order] += x * tmp;
     }
-    for (out, &sum) in out.iter_mut().zip(&*sums) {
-        *out = sum as f32;
+    for (lane, out) in out.iter_mut().enumerate().take(signals.len()) {
+        for (out, sum) in out.iter_mut().zip(&*sums) {
+            *out = sum.as_array_ref()[lane] as f32;
+        }
     }
 }
 
@@ -220,8 +270,10 @@ pub(super) fn burg(a: &mut [f32], x: &[f32], block_length: usize, min_inverse_ga
     let mut c0 = energy(x);
     let mut first_row = [0.0f64; MAX];
     for x in x.chunks_exact(block_length) {
-        for (n, c) in first_row[..order].iter_mut().enumerate() {
-            *c += inner_product(&x[..block_length - n - 1], &x[n + 1..]);
+        let mut products = [0.0; MAX];
+        inner_products(&mut products[..order], x, &x[1..]);
+        for (c, product) in first_row.iter_mut().zip(products) {
+            *c += product;
         }
     }
     let mut last_row = first_row;
@@ -372,6 +424,21 @@ mod tests {
             "{a:?}"
         );
         assert!(residual < 0.2 * energy(&x) as f32);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn products_together_are_the_same() {
+        let signal: Vec<f32> = (0..60).map(|i| ((i * i % 37) as f32).sin()).collect();
+        for len in 20..40 {
+            let (x, y) = (&signal[..len], &signal[3..40]);
+            let mut out = [0.0; 11];
+            inner_products(&mut out, x, y);
+            for (offset, &out) in out.iter().enumerate() {
+                let len = len.min(y.len() - offset);
+                assert_eq!(out, inner_product(&x[..len], &y[offset..][..len]));
+            }
+        }
     }
 
     #[test]

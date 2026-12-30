@@ -6,13 +6,25 @@ use crate::silk::smulww;
 const TINY: f32 = 1e-30;
 const EPSILON: f32 = 1e-15;
 
-fn biquad(samples: &mut [f32], stride: usize, b: [f32; 3], a: [f32; 2], state: &mut [f32]) {
-    for x in samples.iter_mut().step_by(stride) {
-        let input = *x;
-        let out = state[0] + b[0] * input;
-        state[0] = state[1] - out * a[0] + b[1] * input;
-        state[1] = -out * a[1] + b[2] * input + TINY;
-        *x = out;
+/// Filters all the channels. The factors of the input are `b`, `-2b` and `b`, and those of the output are `a`.
+///
+/// Each step waits for the one before, so it is faster to do both channels together.
+fn biquad<const CHANNELS: usize>(samples: &mut [f32], b: f32, a: [f32; 2], state: &mut [f32; 4]) {
+    let mut states = [[0.0f32; 2]; CHANNELS];
+    for (local, state) in states.iter_mut().zip(state.chunks_exact(2)) {
+        local.copy_from_slice(state);
+    }
+    for samples in samples.chunks_exact_mut(CHANNELS) {
+        for (x, state) in samples.iter_mut().zip(&mut states) {
+            let input = b * *x;
+            let out = state[0] + input;
+            state[0] = state[1] - out * a[0] - 2.0 * input;
+            state[1] = -out * a[1] + input + TINY;
+            *x = out;
+        }
+    }
+    for (local, state) in states.iter().zip(state.chunks_exact_mut(2)) {
+        state.copy_from_slice(local);
     }
 }
 
@@ -23,13 +35,15 @@ pub(super) fn high_pass(samples: &mut [f32], cutoff: i32, state: &mut [f32; 4], 
     let radius = (1 << 28) - 471 * angle;
     let short = radius >> 6;
     let scale = |x: i32| x as f32 * (1.0 / (1 << 28) as f32);
-    let b = [scale(radius), scale(-radius << 1), scale(radius)];
+    let b = scale(radius);
     let a = [
         scale(smulww(short, smulww(angle, angle) - (2 << 22))),
         scale(smulww(short, short)),
     ];
-    for (channel, state) in state.chunks_exact_mut(2).enumerate().take(channels) {
-        biquad(&mut samples[channel..], channels, b, a, state);
+    if channels == 1 {
+        biquad::<1>(samples, b, a, state);
+    } else {
+        biquad::<2>(samples, b, a, state);
     }
 }
 
@@ -37,15 +51,24 @@ pub(super) fn high_pass(samples: &mut [f32], cutoff: i32, state: &mut [f32; 4], 
 pub(super) fn remove_offset(samples: &mut [f32], state: &mut [f32; 4], channels: usize, rate: usize) {
     let factor = 6.3 * 3.0 / rate as f32;
     let rest = 1.0 - factor;
-    for (channel, state) in state.iter_mut().step_by(2).enumerate().take(channels) {
-        let mut mean = *state;
-        for x in samples[channel..].iter_mut().step_by(channels) {
-            let input = *x;
-            *x = input - mean;
-            mean = factor * input + TINY + rest * mean;
+    let step = |x: &mut f32, mean: &mut f32| {
+        let input = *x;
+        *x = input - *mean;
+        *mean = factor * input + TINY + rest * *mean;
+    };
+    let [mut left, _, mut right, _] = *state;
+    if channels == 1 {
+        for x in samples {
+            step(x, &mut left);
         }
-        *state = mean;
+    } else {
+        for samples in samples.chunks_exact_mut(2) {
+            step(&mut samples[0], &mut left);
+            step(&mut samples[1], &mut right);
+        }
     }
+    state[0] = left;
+    state[2] = right;
 }
 
 /// Goes from one value to another in 2.5 ms, and then stays.

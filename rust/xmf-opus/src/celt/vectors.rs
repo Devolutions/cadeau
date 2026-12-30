@@ -16,6 +16,39 @@ fn sum(lanes: f32x4) -> f32 {
     (a + c) + (b + d)
 }
 
+/// The largest absolute value, or `None` if there is something that is not a number.
+#[inline]
+pub(crate) fn loudest(x: &[f32]) -> Option<f32> {
+    // For numbers that are not negative, the bits have the same order.
+    let bits = x
+        .iter()
+        .fold(0, |max: i32, x| max.max((x.to_bits() & 0x7fff_ffff) as i32));
+    let loudest = f32::from_bits(bits as u32);
+    (!loudest.is_nan()).then_some(loudest)
+}
+
+/// The sum of the absolute values of each signal. All have the same length.
+///
+/// Each addition waits for the one before, so that four sums together take the time of one.
+pub(crate) fn absolute_sums(signals: [&[f32]; 4]) -> [f32; 4] {
+    let len = signals[0].len();
+    let signals = signals.map(|x| &x[..len]);
+    let mut sums = f32x4::ZERO;
+    let whole = len & !3;
+    for i in (0..whole).step_by(4) {
+        for values in f32x4::transpose(signals.map(|x| load(&x[i..]))) {
+            sums += values.abs();
+        }
+    }
+    let mut sums = sums.to_array();
+    for (sum, x) in sums.iter_mut().zip(signals) {
+        for x in &x[whole..] {
+            *sum += x.abs();
+        }
+    }
+    sums
+}
+
 #[inline]
 pub(crate) fn inner_product(x: &[f32], y: &[f32]) -> f32 {
     let y = &y[..x.len()];

@@ -2,6 +2,9 @@
 //!
 //! Sums wrap where a damaged packet can make them too large.
 
+use bytemuck::cast;
+use wide::{i16x8, i32x4, u16x8};
+
 /// Rounds a constant to `q` fractional bits.
 #[inline]
 pub(super) fn fix(value: f64, q: u32) -> i32 {
@@ -12,6 +15,47 @@ pub(super) fn fix(value: f64, q: u32) -> i32 {
 #[inline]
 pub(super) fn smulwb(a: i32, b: i32) -> i32 {
     ((i64::from(a) * i64::from(b as i16)) >> 16) as i32
+}
+
+/// A factor of 16 bits for four numbers of 32 bits.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Factor4 {
+    /// The factor, for the high halves of the numbers.
+    high: i16x8,
+    /// The factor without sign, for the low halves.
+    low: u16x8,
+    /// The low halves, if the factor is negative.
+    correction: i32x4,
+}
+
+impl Factor4 {
+    /// Another factor for each number.
+    pub(super) fn from_array(factors: [i16; 4]) -> Self {
+        let factors = i32x4::new(factors.map(i32::from));
+        Self {
+            high: cast(factors << 16),
+            low: cast(factors & i32x4::splat(0xFFFF)),
+            correction: (factors >> 31) & i32x4::splat(0xFFFF),
+        }
+    }
+
+    #[inline]
+    pub(super) fn new(factor: i16) -> Self {
+        Self {
+            high: cast(i32x4::splat(i32::from(factor) << 16)),
+            low: cast(i32x4::splat(i32::from(factor as u16))),
+            correction: i32x4::splat(if factor < 0 { 0xFFFF } else { 0 }),
+        }
+    }
+
+    /// [`smulwb`] for each number.
+    #[inline]
+    pub(super) fn smulwb(&self, numbers: i32x4) -> i32x4 {
+        let high = cast::<_, i16x8>(numbers).dot(self.high);
+        let low: i32x4 = cast(cast::<_, u16x8>(numbers).mul_keep_high(self.low));
+        // Without its sign, a negative factor is 65536 too large.
+        high + low - (numbers & self.correction)
+    }
 }
 
 /// `a + (b * c >> 16)`, with the low 16 bits of `c`.
@@ -198,6 +242,24 @@ pub(super) fn sum_sqr_shift(x: &[i16]) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_products() {
+        let mut seed = 1;
+        for _ in 0..100_000 {
+            let mut next = || {
+                seed = rand(seed);
+                (seed ^ seed >> 16) >> (seed as u32 >> 27).min(24)
+            };
+            let values = [next(), next(), next() | 0xFFFF, next() & !0x7FFF];
+            for factor in [next() as i16, i16::MIN, i16::MAX, -1, 0] {
+                assert_eq!(
+                    Factor4::new(factor).smulwb(i32x4::new(values)).to_array(),
+                    values.map(|value| smulwb(value, i32::from(factor)))
+                );
+            }
+        }
+    }
 
     #[test]
     fn logarithm_and_power_are_inverse() {

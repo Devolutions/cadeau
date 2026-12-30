@@ -8,6 +8,9 @@ pub(super) const MAX_HALF_LEN: usize = 1024;
 
 /// Changes a signal to half its rate, with a flatter spectrum. The channels are added.
 pub(super) fn downsample(channels: &[&[f32]], out: &mut [f32]) {
+    /// The order of the filter.
+    const ORDER: usize = 5;
+
     out.fill(0.0);
     for (c, x) in channels.iter().enumerate() {
         let first = 0.25 * x[1] + 0.5 * x[0];
@@ -16,8 +19,10 @@ pub(super) fn downsample(channels: &[&[f32]], out: &mut [f32]) {
         } else {
             out[0] += first;
         }
-        for (i, out) in out.iter_mut().enumerate().skip(1) {
-            let value = 0.25 * x[2 * i - 1] + 0.25 * x[2 * i + 1] + 0.5 * x[2 * i];
+        // `x[2 * i - 1]` and `x[2 * i]`, then `x[2 * i]` and `x[2 * i + 1]`
+        let pairs = x[1..].chunks_exact(2).zip(x[2..].chunks_exact(2));
+        for (out, (before, after)) in out[1..].iter_mut().zip(pairs) {
+            let value = 0.25 * before[0] + 0.25 * after[1] + 0.5 * before[1];
             if c == 0 {
                 *out = value;
             } else {
@@ -44,14 +49,16 @@ pub(super) fn downsample(channels: &[&[f32]], out: &mut [f32]) {
         lpc[3] + 0.8 * lpc[2],
         0.8 * lpc[3],
     ];
-    let mut past = [0.0; 5];
-    for x in out {
-        let mut sum = *x;
-        for (c, past) in filter.iter().zip(&past) {
-            sum += c * past;
-        }
-        past = [*x, past[0], past[1], past[2], past[3]];
-        *x = sum;
+    let mut input = [0.0; ORDER + MAX_HALF_LEN];
+    let input = &mut input[..ORDER + out.len()];
+    input[ORDER..].copy_from_slice(out);
+    for (out, input) in out.iter_mut().zip(input.windows(ORDER + 1)) {
+        *out = input[5]
+            + filter[0] * input[4]
+            + filter[1] * input[3]
+            + filter[2] * input[2]
+            + filter[3] * input[1]
+            + filter[4] * input[0];
     }
 }
 

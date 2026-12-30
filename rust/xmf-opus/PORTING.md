@@ -82,6 +82,36 @@ An error leaves the decoder usable. As in libopus, few damaged packets give an e
 
 `tests/codec/webm.rs` does this. Chrome 159 plays such files, with VP8 or VP9, with the sound at the time of the picture. Its `decodeAudioData` starts 0.5 ms too late, as it does for the files of FFmpeg.
 
+## Speed
+
+Time of this crate, with 1.00 for the "AVX2" build of libopus, on one thread. Both programs run one after the other. "After" is the average of 3 separate runs, which differ by up to 0.05. The crate only uses the instructions that all x86-64 processors have, and libopus also uses AVX2.
+
+| Encoder: sound, bitrate, complexity | Before | After |
+| --- | --- | --- |
+| Stereo, 128 kbit/s, 10 | 1.31 | 0.91 |
+| Stereo, 96 kbit/s, 9 | 1.30 | 0.90 |
+| Stereo, 64 kbit/s, 9 | 1.25 | 0.86 |
+| Stereo, 64 kbit/s, 5 | 1.33 | 0.87 |
+| Stereo, 96 kbit/s, 0 | 1.43 | 0.93 |
+| Stereo, 32 kbit/s, 9 | 1.23 | 0.94 |
+| Mono, 32 kbit/s, 9 | 1.27 | 0.94 |
+| Voice, 32 kbit/s, 9 | 1.25 | 0.92 |
+| Voice, 16 kbit/s, 9 | 1.27 | 0.93 |
+| Voice, 16 kbit/s, 5 | 0.92 | 0.80 |
+| Voice, 16 kbit/s, 1 | 1.12 | 1.00 |
+
+| Decoder | Before | After |
+| --- | --- | --- |
+| The 12 test vectors, average | 1.01 | 0.86 |
+| The slowest one | 1.08 | 0.96 |
+
+What made it faster, without a change of the output:
+
+- `celt::vq`: the search of the pulses estimates all the places with vectors, and compares only the closest ones exactly. libopus trusts the estimates, so that its packets depend on the processor.
+- `silk::encoder::quantizer`: the states of the 4 paths are in the lanes of vectors.
+- Long sums where each addition waits for the one before run side by side: 4 subframes, 4 delays or 4 signals at once. The order of the additions in each sum stays that of libopus.
+- No branches on signs or on noise, which the processor cannot foresee.
+
 ## Left out
 
 - What needs neural networks: DRED, the deep concealment of losses, the enhancement of voices (OSCE). They are off by default in libopus.

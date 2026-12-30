@@ -797,6 +797,8 @@ pub(super) fn code<C: Coder>(frame: &FrameBands<'_>, x: &mut Spectrum, seed: &mu
         avoid_split_noise: blocks > 1,
         resynth,
     };
+    // A copy, because the changes of the time resolution also apply to the lower band.
+    let mut low = [0.0f32; MAX_BAND_LEN];
     let [x, y] = x;
     for band in start..end {
         let last = band == end - 1;
@@ -851,18 +853,13 @@ pub(super) fn code<C: Coder>(frame: &FrameBands<'_>, x: &mut Spectrum, seed: &mu
                 }
             }
         }
-        // A copy, because the changes of the time resolution also apply to the lower band.
-        let copy_low = |folds: &[f32; FOLD_LEN]| {
-            fold.map(|fold| {
-                let mut low = [0.0; MAX_BAND_LEN];
-                low[..len].copy_from_slice(&folds[fold..fold + len]);
-                low
-            })
-        };
         let out = from - offset..from - offset + if last { 0 } else { len };
         macro_rules! low {
-            ($low:ident) => {
-                $low.as_mut().map(|low| &mut low[..len])
+            ($channel:expr) => {
+                fold.map(|fold| {
+                    low[..len].copy_from_slice(&folds[$channel][fold..fold + len]);
+                    &mut low[..len]
+                })
             };
         }
         macro_rules! out {
@@ -875,14 +872,11 @@ pub(super) fn code<C: Coder>(frame: &FrameBands<'_>, x: &mut Spectrum, seed: &mu
             };
         }
         let coded = if dual_stereo {
-            let mut low = copy_low(&folds[0]);
-            let x_mask = ctx.mono(x, bits / 2, blocks, low!(low), log_blocks, out!(0), 1.0, fill[0]);
-            let mut low = copy_low(&folds[1]);
-            let y_mask = ctx.mono(y, bits / 2, blocks, low!(low), log_blocks, out!(1), 1.0, fill[1]);
+            let x_mask = ctx.mono(x, bits / 2, blocks, low!(0), log_blocks, out!(0), 1.0, fill[0]);
+            let y_mask = ctx.mono(y, bits / 2, blocks, low!(1), log_blocks, out!(1), 1.0, fill[1]);
             [x_mask, y_mask]
         } else if channels == 1 {
-            let mut low = copy_low(&folds[0]);
-            [ctx.mono(x, bits, blocks, low!(low), log_blocks, out!(0), 1.0, fill[0] | fill[1]); 2]
+            [ctx.mono(x, bits, blocks, low!(0), log_blocks, out!(0), 1.0, fill[0] | fill[1]); 2]
         } else if search_angles && band < allocation.intensity {
             let fill = fill[0] | fill[1];
             let weights = channel_weights(frame.amplitudes[0][band], frame.amplitudes[1][band]);
@@ -896,8 +890,7 @@ pub(super) fn code<C: Coder>(frame: &FrameBands<'_>, x: &mut Spectrum, seed: &mu
             };
 
             ctx.angle_rounding = -1;
-            let mut low = copy_low(&folds[0]);
-            let mask1 = ctx.stereo(x, y, bits, blocks, low!(low), log_blocks, out!(0), fill);
+            let mask1 = ctx.stereo(x, y, bits, blocks, low!(0), log_blocks, out!(0), fill);
             let likeness1 = likeness(x, y);
             let state1 = ctx.coder.state();
             let (seed1, bits_left1) = (ctx.seed, ctx.bits_left);
@@ -918,8 +911,7 @@ pub(super) fn code<C: Coder>(frame: &FrameBands<'_>, x: &mut Spectrum, seed: &mu
                 prepare_hybrid_fold(&mut folds, start, log_blocks, dual_stereo);
             }
             ctx.angle_rounding = 1;
-            let mut low = copy_low(&folds[0]);
-            let mask2 = ctx.stereo(x, y, bits, blocks, low!(low), log_blocks, out!(0), fill);
+            let mask2 = ctx.stereo(x, y, bits, blocks, low!(0), log_blocks, out!(0), fill);
             if likeness1 >= likeness(x, y) {
                 ctx.coder.restore(state1);
                 ctx.seed = seed1;
@@ -935,8 +927,7 @@ pub(super) fn code<C: Coder>(frame: &FrameBands<'_>, x: &mut Spectrum, seed: &mu
             }
         } else {
             ctx.angle_rounding = 0;
-            let mut low = copy_low(&folds[0]);
-            [ctx.stereo(x, y, bits, blocks, low!(low), log_blocks, out!(0), fill[0] | fill[1]); 2]
+            [ctx.stereo(x, y, bits, blocks, low!(0), log_blocks, out!(0), fill[0] | fill[1]); 2]
         };
         masks[band] = coded.map(|mask| mask as u8);
         balance += allocation.shape[band] + tell;
