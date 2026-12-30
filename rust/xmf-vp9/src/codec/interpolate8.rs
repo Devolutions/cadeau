@@ -5,7 +5,7 @@ use wide::{i16x8, u16x8, u8x16};
 use xmf_vp9_avx2::Avx2;
 
 use super::interpolate::BILINEAR;
-use super::interpolate_avx2::Interpolation;
+use super::interpolate_avx2::{Interpolation, TapPairs};
 use super::spec_tables::SUBPEL_FILTERS;
 use crate::lanes::{load_samples, Pairs};
 use crate::view::{by_width, rows_mut, start_of, RowsMut, View};
@@ -36,12 +36,14 @@ static TAPS: [[i16x8; 8]; 64] = {
 };
 
 /// The taps in 8 bits. The ones without an offset do not fit, and are not used.
-static NARROW_TAPS: [[i8; 8]; 64] = {
-    let mut taps = [[0; 8]; 64];
+static NARROW_TAPS: [TapPairs; 64] = {
+    let mut taps = [[[0; 4]; 4]; 64];
     let mut i = 0;
     while i < 64 * 8 {
-        taps[i / 8][i % 8] = SUBPEL_FILTERS[i] as i8;
-        assert!(i / 8 % 16 == 0 || taps[i / 8][i % 8] as i16 == SUBPEL_FILTERS[i]);
+        let tap = SUBPEL_FILTERS[i] as i8;
+        assert!(i / 8 % 16 == 0 || tap as i16 == SUBPEL_FILTERS[i]);
+        taps[i / 8][i % 8 / 2][i % 2] = tap as u8;
+        taps[i / 8][i % 8 / 2][i % 2 + 2] = tap as u8;
         i += 1;
     }
     taps
@@ -104,6 +106,27 @@ fn interpolate_between<'a>(
     from: impl Fn(usize, usize) -> View<'a>,
     fractions: [i32; 2],
     filter: u8,
+    [width, height]: [usize; 2],
+    out: &mut [u8],
+    stride: usize,
+) {
+    let Some(avx2) = Avx2::detect().filter(|_| filter != BILINEAR) else {
+        return interpolate_with_short_vectors(from, fractions, filter, [width, height], out, stride);
+    };
+    let [down, across] =
+        fractions.map(|fraction| (fraction != 0).then(|| &NARROW_TAPS[usize::from(filter) * 16 + fraction as usize]));
+    let before = |taps: Option<_>| if taps.is_some() { 3 } else { 0 };
+    let from = from(before(across), before(down));
+    #[rustfmt::skip]
+    Interpolation { from, down, across, width, height, out, stride }.run(avx2);
+}
+
+/// The same with vectors of 16 bytes.
+#[inline(never)]
+fn interpolate_with_short_vectors<'a>(
+    from: impl Fn(usize, usize) -> View<'a>,
+    fractions: [i32; 2],
+    filter: u8,
     size: [usize; 2],
     out: &mut [u8],
     stride: usize,
@@ -111,21 +134,6 @@ fn interpolate_between<'a>(
     let rows = |out| rows_mut(out, stride, size[1]);
     if filter == BILINEAR {
         filter_block::<2>(from, fractions, &fractions.map(TwoTaps::new), size, rows(out));
-        return;
-    }
-    // Blocks of 4 columns take more time in longer vectors.
-    if let Some(avx2) = Avx2::detect().filter(|_| size[0] > 4) {
-        let [down, across] = fractions
-            .map(|fraction| (fraction != 0).then(|| &NARROW_TAPS[usize::from(filter) * 16 + fraction as usize]));
-        let before = |taps: Option<_>| if taps.is_some() { 3 } else { 0 };
-        avx2.run(Interpolation {
-            from: from(before(across), before(down)),
-            down,
-            across,
-            size,
-            out,
-            stride,
-        });
         return;
     }
     let filters = fractions.map(|fraction| EightTaps::new(filter, fraction));
@@ -501,15 +509,7 @@ mod tests {
                     let fractions = [position / 16, position % 16];
                     // Each filter, and each position in one direction, comes with all the sizes.
                     let size = SIZES[position as usize % SIZES.len()];
-                    let (mut out, mut expected) = (vec![0; 64 * 64], vec![0; 64 * 64]);
-                    interpolate(
-                        |x, y| View::new(&samples[start(x, y)..], STRIDE),
-                        fractions,
-                        filter,
-                        size,
-                        &mut out,
-                        64,
-                    );
+                    let mut expected = vec![0; 64 * 64];
                     interpolate::interpolate(
                         |x, y| View::new(&wide[start(x, y)..], STRIDE),
                         fractions,
@@ -519,33 +519,48 @@ mod tests {
                         &mut expected,
                         64,
                     );
-                    assert!(
-                        out.iter().map(|&sample| u16::from(sample)).eq(expected),
-                        "filter {filter}, fractions {fractions:?}, size {size:?}"
-                    );
+                    // Everything after the last sample that the filter needs is missing at the end of a plane.
+                    let last = start(0, 0) + (size[1] + 3) * STRIDE + size[0] + 4;
+                    for end in [samples.len(), last] {
+                        let mut out = vec![0; 64 * 64];
+                        interpolate(
+                            |x, y| View::new(&samples[start(x, y)..end], STRIDE),
+                            fractions,
+                            filter,
+                            size,
+                            &mut out,
+                            64,
+                        );
+                        assert!(
+                            out.iter()
+                                .zip(&expected)
+                                .all(|(&sample, &expected)| u16::from(sample) == expected),
+                            "filter {filter}, fractions {fractions:?}, size {size:?}, samples until {end}"
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// The two halves of the sum never go over 16 bits, whatever the samples.
+    /// The parts of the sum never go over 16 bits, whatever the samples.
     #[test]
-    fn halves_of_the_sums_fit() {
+    fn parts_of_the_sums_fit() {
+        // The samples that are added together, and what the sum starts with: first for vectors of 16 lanes, then for AVX2.
+        const PARTS: [(&[usize], i32); 4] = [
+            (&[2, 3, 6], 64),
+            (&[0, 1, 4, 5, 7], 0),
+            (&[0, 1, 4, 5], 0),
+            (&[2, 3, 6, 7], 0),
+        ];
         for (i, taps) in SUBPEL_FILTERS.chunks_exact(8).enumerate() {
-            for (half, rounding) in [([2, 3, 6], 64), ([1, 4, 5], 0)] {
-                let mut taps: Vec<i32> = half.iter().map(|&tap| i32::from(taps[tap])).collect();
-                if rounding == 0 {
-                    taps.push(i32::from(SUBPEL_FILTERS[8 * i]));
-                    taps.push(i32::from(SUBPEL_FILTERS[8 * i + 7]));
-                }
-                let (low, high) = taps
-                    .iter()
-                    .fold((0, 0), |(low, high), &tap| (low + tap.min(0), high + tap.max(0)));
+            for (part, first) in PARTS {
+                let taps = part.iter().map(|&tap| i32::from(taps[tap]));
+                let (low, high) = taps.fold((0, 0), |(low, high), tap| (low + tap.min(0), high + tap.max(0)));
+                let (low, high) = (255 * low, 255 * high + first);
                 assert!(
-                    255 * low >= i32::from(i16::MIN) && 255 * high + rounding <= i32::from(i16::MAX),
-                    "filter {i}: from {} to {}",
-                    255 * low,
-                    255 * high + rounding
+                    low >= i32::from(i16::MIN) && high <= i32::from(i16::MAX),
+                    "filter {i}, samples {part:?}: from {low} to {high}"
                 );
             }
         }

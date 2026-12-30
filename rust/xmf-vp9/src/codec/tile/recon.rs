@@ -3,7 +3,7 @@
 
 use bytemuck::{cast_slice, cast_slice_mut};
 
-use super::{Blk, TileDecoder};
+use super::{Blk, RefUse, TileDecoder};
 use crate::codec::boolcoder::BoolDecoder;
 use crate::codec::frame::Mv;
 use crate::codec::inter::{self, RefPlane};
@@ -32,6 +32,9 @@ impl<S: Sample> TileDecoder<'_, S> {
             b.tx_size
                 .min(MAX_TXSIZE[SS_SIZE_LOOKUP[b.size as usize][ssx][ssy] as usize])
         };
+        if b.is_inter {
+            self.predict_inter(b)?;
+        }
         for plane in 0..3 {
             let tx_sz = if plane > 0 { uv_tx } else { b.tx_size };
             let step = 1usize << tx_sz;
@@ -45,17 +48,6 @@ impl<S: Sample> TileDecoder<'_, S> {
             let n4h = NUM_4X4_HIGH[plane_sz] as usize;
             let base_x = (b.c * 8) >> sx;
             let base_y = (b.r * 8) >> sy;
-            if b.is_inter {
-                if b.size < BLOCK_8X8 {
-                    for y in 0..n4h {
-                        for x in 0..n4w {
-                            self.predict_inter(b, plane, base_x + 4 * x, base_y + 4 * y, 4, 4, y * n4w + x)?;
-                        }
-                    }
-                } else {
-                    self.predict_inter(b, plane, base_x, base_y, n4w * 4, n4h * 4, 0)?;
-                }
-            }
             if b.is_inter && b.skip {
                 fill_first(&mut self.above_nonzero[plane][base_x >> 2..], n4w, 0);
                 fill_first(&mut self.left_nonzero[plane][base_y >> 2..], n4h, 0);
@@ -274,41 +266,55 @@ impl<S: Sample> TileDecoder<'_, S> {
         }
     }
 
-    /// Inter prediction process (8.5.2) for one block region.
-    #[allow(clippy::too_many_arguments)]
-    fn predict_inter(
-        &mut self,
-        b: &Blk,
-        plane: usize,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        block_idx: usize,
-    ) -> Result<()> {
-        // Nothing uses the rows below the last MI.
-        let sy = if plane > 0 { self.ss_y } else { 0 };
-        let size = [w, h.min(((self.mi_rows * 8) >> sy) - y)];
-        self.predict_from(b, 0, plane, [x, y], size, block_idx)?;
-        if b.ref_frame[1] > INTRA_FRAME {
-            self.predict_from(b, 1, plane, [x, y], size, block_idx)?;
-            // The second prediction of a compound block is averaged with the first one.
-            let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
-            average_blocks(
-                &mut self.strip.planes[plane][y * stride + x - x_off..],
-                stride,
-                &self.pred,
-                size,
-            );
+    /// Inter prediction process (8.5.2) for all the planes of a block.
+    fn predict_inter(&mut self, b: &Blk) -> Result<()> {
+        let shared = self.s;
+        let lists = if b.ref_frame[1] > INTRA_FRAME { 2 } else { 1 };
+        for list in 0..lists {
+            let reference = (b.ref_frame[list] - 1).clamp(0, 2) as usize;
+            let Some(reference) = &shared.refs[reference] else {
+                return Err(DecodeError::Unsupported("invalid reference frame size"));
+            };
+            let size = b.size.max(BLOCK_8X8);
+            let mvs = &b.block_mvs[list];
+            // The vectors of large blocks: that of the luma, and the one for both planes of the chroma.
+            let vectors = [0, 1].map(|plane| self.limited_mv(b, mvs[0], plane));
+            for plane in 0..3 {
+                let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
+                let position = [(b.c * 8) >> sx, (b.r * 8) >> sy];
+                let size = usize::from(SS_SIZE_LOOKUP[usize::from(size)][sx][sy]);
+                let (columns, rows) = (usize::from(NUM_4X4_WIDE[size]), usize::from(NUM_4X4_HIGH[size]));
+                if b.size >= BLOCK_8X8 {
+                    // Nothing uses the rows below the last MI.
+                    let height = (4 * rows).min(((self.mi_rows * 8) >> sy) - position[1]);
+                    let mv = vectors[plane.min(1)];
+                    self.predict_from(
+                        reference,
+                        list,
+                        plane,
+                        mv,
+                        position,
+                        [4 * columns, height],
+                        b.interp_filter,
+                    );
+                    continue;
+                }
+                for y in 0..rows {
+                    for x in 0..columns {
+                        let mv = self.limited_mv(b, self.selected_mv(mvs, plane, y * columns + x), plane);
+                        let position = [position[0] + 4 * x, position[1] + 4 * y];
+                        self.predict_from(reference, list, plane, mv, position, [4, 4], b.interp_filter);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Motion vector selection process (8.5.2.1).
+    /// Motion vector selection process (8.5.2.1), for one of the parts of a block below 8x8.
     #[inline(always)]
-    fn selected_mv(&self, b: &Blk, list: usize, plane: usize, block_idx: usize) -> Mv {
-        let mvs = &b.block_mvs[list];
-        if plane == 0 || b.size >= BLOCK_8X8 {
+    fn selected_mv(&self, mvs: &[Mv; 4], plane: usize, block_idx: usize) -> Mv {
+        if plane == 0 {
             return mvs[block_idx];
         }
         // The average of the vectors of the luma blocks at the same place.
@@ -325,23 +331,11 @@ impl<S: Sample> TileDecoder<'_, S> {
         Mv::new(round(row), round(col))
     }
 
-    /// Predicts a block from one of its references. The prediction from the second one goes to `pred`.
-    ///
-    /// There are many small blocks. As a function of its own, this keeps its values in registers.
-    #[inline(never)]
-    fn predict_from(
-        &mut self,
-        b: &Blk,
-        list: usize,
-        plane: usize,
-        [x, y]: [usize; 2],
-        size: [usize; 2],
-        block_idx: usize,
-    ) -> Result<()> {
-        let mv = self.selected_mv(b, list, plane, block_idx);
+    /// Motion vector clamping (8.5.2.2). The result is in 1/16 samples: row, column.
+    #[inline(always)]
+    fn limited_mv(&self, b: &Blk, mv: Mv, plane: usize) -> [i32; 2] {
         let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
-        // Motion vector clamping (8.5.2.2), in 1/16 samples.
-        let clamped = |mv: i16, first: usize, blocks: u8, count: usize, shift: usize| {
+        let limited = |mv: i16, first: usize, blocks: u8, count: usize, shift: usize| {
             let (first, blocks) = (first as i32, i32::from(blocks));
             let to_start = -(first * 8 * 16) >> shift;
             let to_end = ((count as i32 - blocks - first) * 8 * 16) >> shift;
@@ -349,12 +343,25 @@ impl<S: Sample> TileDecoder<'_, S> {
             let start = to_start - border;
             ((2 * i32::from(mv)) >> shift).clamp(start, (to_end + border - 16).max(start))
         };
-        let row = clamped(mv.row(), b.r, NUM_8X8_HIGH[usize::from(b.size)], self.mi_rows, sy);
-        let col = clamped(mv.col(), b.c, NUM_8X8_WIDE[usize::from(b.size)], self.mi_cols, sx);
-        let reference = (b.ref_frame[list] - 1).clamp(0, 2) as usize;
-        let Some(rf) = &self.s.refs[reference] else {
-            return Err(DecodeError::Unsupported("invalid reference frame size"));
-        };
+        [
+            limited(mv.row(), b.r, NUM_8X8_HIGH[usize::from(b.size)], self.mi_rows, sy),
+            limited(mv.col(), b.c, NUM_8X8_WIDE[usize::from(b.size)], self.mi_cols, sx),
+        ]
+    }
+
+    /// Predicts a block from one of its references. The second prediction is averaged with the first one.
+    #[allow(clippy::too_many_arguments)]
+    fn predict_from(
+        &mut self,
+        rf: &RefUse<'_, S>,
+        list: usize,
+        plane: usize,
+        [row, col]: [i32; 2],
+        [x, y]: [usize; 2],
+        size: [usize; 2],
+        filter: u8,
+    ) {
+        let (sx, sy) = if plane > 0 { (self.ss_x, self.ss_y) } else { (0, 0) };
         let rp = RefPlane {
             planes: rf.planes,
             plane,
@@ -370,30 +377,24 @@ impl<S: Sample> TileDecoder<'_, S> {
         let max = (1 << self.bit_depth) - 1;
         if !rf.is_scaled() {
             let start = [((y as i32) << 4) + row, ((x as i32) << 4) + col];
-            inter::predict_unscaled(&rp, start, size, b.interp_filter, max, out, stride, &mut self.mc_win);
-            return Ok(());
+            inter::predict_unscaled(&rp, start, size, filter, max, out, stride, &mut self.mc_win);
+        } else {
+            // Motion vector scaling (8.5.2.3).
+            let scaled = |position: usize, shift: usize, mv: i32, scale: i32| {
+                let scale = i64::from(scale);
+                let base = (position as i64 * scale) >> 14;
+                let fraction = ((16 * (position << shift) as i64 * scale) >> 14) & 15;
+                ((base << 4) + ((i64::from(mv) * scale) >> 14) + fraction) as i32
+            };
+            let start = [scaled(y, sy, row, rf.y_scale), scaled(x, sx, col, rf.x_scale)];
+            let steps = [rf.y_step, rf.x_step];
+            inter::predict_scaled(&rp, start, steps, size, filter, max, out, stride, &mut self.mc_tmp);
         }
-        // Motion vector scaling (8.5.2.3).
-        let scaled = |position: usize, shift: usize, mv: i32, scale: i32| {
-            let scale = i64::from(scale);
-            let base = (position as i64 * scale) >> 14;
-            let fraction = ((16 * (position << shift) as i64 * scale) >> 14) & 15;
-            ((base << 4) + ((i64::from(mv) * scale) >> 14) + fraction) as i32
-        };
-        let start = [scaled(y, sy, row, rf.y_scale), scaled(x, sx, col, rf.x_scale)];
-        let steps = [rf.y_step, rf.x_step];
-        inter::predict_scaled(
-            &rp,
-            start,
-            steps,
-            size,
-            b.interp_filter,
-            max,
-            out,
-            stride,
-            &mut self.mc_tmp,
-        );
-        Ok(())
+        if list > 0 {
+            let (stride, x_off) = (self.strip.strides[plane], self.strip.x_off[plane]);
+            let out = &mut self.strip.planes[plane][y * stride + x - x_off..];
+            average_blocks(out, stride, &self.pred, size);
+        }
     }
 }
 

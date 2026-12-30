@@ -198,11 +198,22 @@ impl<'a> BoolDecoder<'a> {
     }
 
     /// Tree decoding process (9.3.3) with probabilities `probs[node]`.
-    #[inline]
     pub fn read_tree(&mut self, tree: &[i8], probs: &[u8]) -> u8 {
+        self.read_tree_inline(tree, probs)
+    }
+
+    /// The same as [`read_tree`](Self::read_tree), for a decoder that is in registers.
+    #[inline(always)]
+    pub fn read_tree_inline(&mut self, tree: &[i8], probs: &[u8]) -> u8 {
         let mut n = 0i8;
         loop {
-            n = tree[(n + self.read_bool(probs[(n >> 1) as usize]) as i8) as usize];
+            let node = n as usize;
+            // Most bits decide whether there are more of them, so there is a branch for each one anyway.
+            n = if self.read_branch(probs[node / 2]) {
+                tree[node + 1]
+            } else {
+                tree[node]
+            };
             if n <= 0 {
                 return (-n) as u8;
             }

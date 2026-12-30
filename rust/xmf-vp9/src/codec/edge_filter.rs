@@ -19,26 +19,29 @@ type Lines = [i16x8; 16];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
     /// Largest difference between neighbors on the same side of the edge.
-    pub limit: i16,
+    pub limit: u8,
     /// The same across the edge.
-    pub edge_limit: i16,
+    pub edge_limit: u8,
     /// Differences beyond this one on the same side make the filter change fewer samples.
-    pub threshold: i16,
+    pub threshold: u8,
+    /// The level that these limits are for.
+    pub level: u8,
 }
 
 impl Limits {
-    pub fn new(level: i32, sharpness: i32) -> Self {
-        let level = level as i16;
+    /// `level` is below 64, and `sharpness` below 8.
+    pub fn new(level: u8, sharpness: u8) -> Self {
         let limit = match sharpness {
             0 => level,
-            1..=4 => (level >> 1).min(9 - sharpness as i16),
-            _ => (level >> 2).min(9 - sharpness as i16),
+            1..=4 => (level >> 1).min(9 - sharpness),
+            _ => (level >> 2).min(9 - sharpness),
         }
         .max(1);
         Limits {
             limit,
             edge_limit: 2 * (level + 2) + limit,
             threshold: level >> 4,
+            level,
         }
     }
 }
@@ -50,7 +53,7 @@ pub fn filter_units(view: &mut PlaneView<'_, u16>, origin: usize, units: &Units,
         let edges = &units.edges[axis];
         for unit in 0..64 {
             let (row, column) = (unit / 8, unit % 8);
-            let limits = limits[(units.levels[row] >> (8 * column)) as usize & 63];
+            let limits = limits[usize::from(units.levels[row][column]) & 63];
             let at = origin + 8 * row * stride + 8 * column;
             for (size, offset, units) in [
                 (TX_16X16, 0, edges.size_16),
@@ -185,7 +188,7 @@ fn select(mask: i16x8, a: i16x8, b: i16x8) -> i16x8 {
 #[inline(always)]
 fn filter(v: &mut Lines, size: u8, limits: Limits, bit_depth: u8) -> usize {
     let scale = i32::from(bit_depth) - 8;
-    let is_above = |values: i16x8, limit: i16| values.cmp_gt(i16x8::splat(limit << scale));
+    let is_above = |values: i16x8, limit: u8| values.cmp_gt(i16x8::splat(i16::from(limit) << scale));
     let any = |mask: i16x8| mask.move_mask() != 0;
 
     let (p3, p2, p1, p0) = (v[4], v[5], v[6], v[7]);

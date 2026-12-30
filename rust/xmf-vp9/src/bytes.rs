@@ -28,17 +28,20 @@ pub trait Bytes:
     /// Each byte in eight lanes, for as many bytes as fit.
     fn spread(source: Self::Source, bytes: [u8; 4]) -> Self;
 
+    /// The first three bytes of each unit in eight lanes, for as many units as fit.
+    fn spread_units(source: Self::Source, units: [[u8; 4]; 4]) -> [Self; 3];
+
     /// The first samples of the slice.
     fn load(source: Self::Source, samples: &[u8]) -> Self;
 
     /// Stores the bytes at the start of the slice.
     fn store(self, samples: &mut [u8]);
 
-    /// 16 bytes for each half, by its number.
-    fn load_halves<'a>(source: Self::Source, half: impl Fn(usize) -> &'a [u8; 16]) -> Self;
+    /// 16 bytes for each half. Without a second half, this ignores the last ones.
+    fn load_halves(source: Self::Source, first: &[u8; 16], last: &[u8; 16]) -> Self;
 
-    /// Interleaves the eight bytes at 0 and at 8 for the first half, and at 16 and at 24 for the last one.
-    fn load_eights<'a>(source: Self::Source, eight: impl Fn(usize) -> &'a [u8; 8]) -> Self;
+    /// Interleaves the first two for the first half, and the others for the last one.
+    fn load_eights(source: Self::Source, eights: [&[u8; 8]; 4]) -> Self;
 
     /// The two halves. The last one is the same as the first one if there are only 16 bytes.
     fn halves(self) -> [[u8; 16]; 2];
@@ -76,8 +79,8 @@ pub trait Bytes:
 }
 
 #[inline(always)]
-fn every_byte(value: u8) -> u64 {
-    u64::from(value) * 0x0101_0101_0101_0101
+const fn every_byte(value: u8) -> u64 {
+    value as u64 * 0x0101_0101_0101_0101
 }
 
 impl Bytes for u8x16 {
@@ -102,6 +105,11 @@ impl Bytes for u8x16 {
     }
 
     #[inline(always)]
+    fn spread_units((): (), [first, last, ..]: [[u8; 4]; 4]) -> [Self; 3] {
+        [0, 1, 2].map(|i| cast([every_byte(first[i]), every_byte(last[i])]))
+    }
+
+    #[inline(always)]
     fn load((): (), samples: &[u8]) -> Self {
         u8x16::new(*start_of(samples))
     }
@@ -112,15 +120,15 @@ impl Bytes for u8x16 {
     }
 
     #[inline(always)]
-    fn load_halves<'a>((): (), half: impl Fn(usize) -> &'a [u8; 16]) -> Self {
-        u8x16::new(*half(0))
+    fn load_halves((): (), first: &[u8; 16], _: &[u8; 16]) -> Self {
+        u8x16::new(*first)
     }
 
     #[inline(always)]
-    fn load_eights<'a>((): (), eight: impl Fn(usize) -> &'a [u8; 8]) -> Self {
+    fn load_eights((): (), [first, last, ..]: [&[u8; 8]; 4]) -> Self {
         // To load them in one vector would take more time, since the compiler does it through memory.
-        let load = |at| -> u8x16 { cast([u64::from_le_bytes(*eight(at)), 0]) };
-        u8x16::unpack_low(load(0), load(8))
+        let load = |eight: &[u8; 8]| -> u8x16 { cast([u64::from_le_bytes(*eight), 0]) };
+        u8x16::unpack_low(load(first), load(last))
     }
 
     #[inline(always)]
@@ -216,6 +224,21 @@ impl Bytes for U8x32 {
     }
 
     #[inline(always)]
+    fn spread_units(avx2: Avx2, units: [[u8; 4]; 4]) -> [Self; 3] {
+        /// Those of the byte `i` of each unit. There are two units in each half.
+        const fn positions(i: u8) -> [u64; 4] {
+            [every_byte(i), every_byte(i + 4), every_byte(i + 8), every_byte(i + 12)]
+        }
+        let [a, b, c, d] = units.map(u32::from_le_bytes);
+        let units = avx2.from_u32([a, b, c, d, a, b, c, d]);
+        [
+            units.shuffle(avx2.from_u64(positions(0))),
+            units.shuffle(avx2.from_u64(positions(1))),
+            units.shuffle(avx2.from_u64(positions(2))),
+        ]
+    }
+
+    #[inline(always)]
     fn load(avx2: Avx2, samples: &[u8]) -> Self {
         avx2.load(start_of(samples))
     }
@@ -226,15 +249,14 @@ impl Bytes for U8x32 {
     }
 
     #[inline(always)]
-    fn load_halves<'a>(avx2: Avx2, half: impl Fn(usize) -> &'a [u8; 16]) -> Self {
-        avx2.load_halves(half(0), half(1))
+    fn load_halves(avx2: Avx2, first: &[u8; 16], last: &[u8; 16]) -> Self {
+        avx2.load_halves(first, last)
     }
 
     #[inline(always)]
-    fn load_eights<'a>(avx2: Avx2, eight: impl Fn(usize) -> &'a [u8; 8]) -> Self {
-        let load = |at| u64::from_le_bytes(*eight(at));
-        let halves = |at| avx2.from_u64([load(at), 0, load(at + 16), 0]);
-        U8x32::unpack_low(halves(0), halves(8))
+    fn load_eights(avx2: Avx2, eights: [&[u8; 8]; 4]) -> Self {
+        let [a, b, c, d] = eights.map(|eight| u64::from_le_bytes(*eight));
+        U8x32::unpack_low(avx2.from_u64([a, 0, c, 0]), avx2.from_u64([b, 0, d, 0]))
     }
 
     #[inline(always)]

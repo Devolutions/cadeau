@@ -58,7 +58,7 @@ impl LfFrame {
                 }
             }
         }
-        let limits = std::array::from_fn(|level| Limits::new(level as i32, i32::from(lf.sharpness)));
+        let limits = std::array::from_fn(|level| Limits::new(level as u8, lf.sharpness));
         LfFrame {
             lvl,
             limits,
@@ -203,7 +203,7 @@ pub struct Units {
     /// The edges between rows, and those between columns.
     pub edges: [Edges; 2],
     /// A byte for each unit, by row.
-    pub levels: [u64; 8],
+    pub levels: [[u8; 8]; 8],
 }
 
 impl Units {
@@ -213,7 +213,7 @@ impl Units {
     fn new(blocks: &impl Blocks, sub: [usize; 2], first: [usize; 2], is_chroma: bool) -> Self {
         let mut units = Units {
             edges: [Edges::default(); 2],
-            levels: [0; 8],
+            levels: [[0; 8]; 8],
         };
         // Rows and columns of MIs in the picture.
         let size = blocks.size();
@@ -241,7 +241,8 @@ impl Units {
             }
             for levels in &mut units.levels[row..(row + usize::from(height)).min(8)] {
                 let lanes = u64::MAX >> (64 - 8 * width);
-                *levels |= ((u64::from(block.level) * 0x0101_0101_0101_0101) & lanes) << (8 * column);
+                let added = ((u64::from(block.level) * 0x0101_0101_0101_0101) & lanes) << (8 * column);
+                *levels = (u64::from_le_bytes(*levels) | added).to_le_bytes();
             }
             for (axis, length) in [(ROWS, height), (COLUMNS, width)] {
                 // Distance between edges. The sizes are powers of two, and the blocks are aligned to them.

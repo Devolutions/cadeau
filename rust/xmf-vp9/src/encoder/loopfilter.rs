@@ -25,7 +25,7 @@ pub fn filter_frame(picture: &mut Picture, tiles: &[Tile], level: i32) {
     }
     let scale = 1 << (level >> 5);
     let levels = LOOP_FILTER_REFERENCE_DELTAS.map(|delta| (level + delta * scale).clamp(0, MAX_LOOP_FILTER) as u8);
-    let limits = std::array::from_fn(|level| Limits::new(level as i32, 0));
+    let limits = std::array::from_fn(|level| Limits::new(level as u8, 0));
     let [luma, u, v] = &mut picture.planes;
     let mut views = [luma, u, v].map(|plane| {
         let start = plane.at(0, 0);

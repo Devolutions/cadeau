@@ -307,13 +307,13 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let partition = if has_rows && has_cols {
             bd.read_tree(&PARTITION_TREE, probs)
         } else if has_cols {
-            if bd.read_bool(probs[1]) {
+            if bd.read_branch(probs[1]) {
                 3
             } else {
                 1
             }
         } else if has_rows {
-            if bd.read_bool(probs[2]) {
+            if bd.read_branch(probs[2]) {
                 3
             } else {
                 2
@@ -478,7 +478,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             b.skip = true;
         } else {
             let ctx = usize::from(b.above.skip) + usize::from(b.left.skip);
-            b.skip = bd.read_bool(self.fc.skip[ctx]);
+            b.skip = bd.read_branch(self.fc.skip[ctx]);
             if self.s.counting {
                 self.strip.counts.skip[ctx][b.skip as usize] += 1;
             }
@@ -598,7 +598,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             } else {
                 0
             };
-            b.is_inter = bd.read_bool(self.fc.is_inter[ctx]);
+            b.is_inter = bd.read_branch(self.fc.is_inter[ctx]);
             if self.s.counting {
                 self.strip.counts.is_inter[ctx][b.is_inter as usize] += 1;
             }
@@ -734,7 +734,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let h = self.h;
         let comp_mode = if h.reference_mode == 2 {
             let ctx = self.comp_mode_ctx(b);
-            let v = bd.read_bool(self.fc.comp_mode[ctx]);
+            let v = bd.read_branch(self.fc.comp_mode[ctx]);
             if self.s.counting {
                 self.strip.counts.comp_mode[ctx][v as usize] += 1;
             }
@@ -745,7 +745,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         if comp_mode == 1 {
             let idx = h.ref_frame_sign_bias[h.comp_fixed_ref as usize] as usize;
             let ctx = self.comp_ref_ctx(b);
-            let comp_ref = bd.read_bool(self.fc.comp_ref[ctx]);
+            let comp_ref = bd.read_branch(self.fc.comp_ref[ctx]);
             if self.s.counting {
                 self.strip.counts.comp_ref[ctx][comp_ref as usize] += 1;
             }
@@ -753,13 +753,13 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             b.ref_frame[1 - idx] = h.comp_var_ref[comp_ref as usize];
         } else {
             let ctx = Self::single_ref_p1_ctx(b);
-            let p1 = bd.read_bool(self.fc.single_ref[ctx][0]);
+            let p1 = bd.read_branch(self.fc.single_ref[ctx][0]);
             if self.s.counting {
                 self.strip.counts.single_ref[ctx][0][p1 as usize] += 1;
             }
             b.ref_frame[0] = if p1 {
                 let ctx2 = Self::single_ref_p2_ctx(b);
-                let p2 = bd.read_bool(self.fc.single_ref[ctx2][1]);
+                let p2 = bd.read_branch(self.fc.single_ref[ctx2][1]);
                 if self.s.counting {
                     self.strip.counts.single_ref[ctx2][1][p2 as usize] += 1;
                 }
@@ -1021,6 +1021,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
     }
 
     /// The motion vectors of a block, from those that were predicted for its mode (assign_mv, 6.4.18).
+    #[inline(always)]
     fn assign_mv(
         &mut self,
         bd: &mut BoolDecoder<'_>,
@@ -1040,31 +1041,36 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
     }
 
     /// Reads the difference from another vector.
-    fn read_mv(&mut self, bd: &mut BoolDecoder<'_>, best: Mv) -> Mv {
+    #[inline(never)]
+    fn read_mv(&mut self, decoder: &mut BoolDecoder<'_>, best: Mv) -> Mv {
+        // As a local variable, the decoder stays in registers.
+        let mut bd = decoder.clone();
         let use_hp = self.h.allow_high_precision_mv && use_mv_hp(best);
-        let joint = bd.read_tree(&MV_JOINT_TREE, &self.fc.mv_joint);
+        let joint = bd.read_tree_inline(&MV_JOINT_TREE, &self.fc.mv_joint);
         if self.s.counting {
             self.strip.counts.mv_joint[joint as usize] += 1;
         }
         let mut diff = [0i32; 2];
         if joint == 2 || joint == 3 {
-            diff[0] = self.read_mv_component(bd, 0, use_hp);
+            diff[0] = self.read_mv_component(&mut bd, 0, use_hp);
         }
         if joint == 1 || joint == 3 {
-            diff[1] = self.read_mv_component(bd, 1, use_hp);
+            diff[1] = self.read_mv_component(&mut bd, 1, use_hp);
         }
+        *decoder = bd;
         Mv::new(best.row() as i32 + diff[0], best.col() as i32 + diff[1])
     }
 
+    #[inline(always)]
     fn read_mv_component(&mut self, bd: &mut BoolDecoder<'_>, comp: usize, use_hp: bool) -> i32 {
         let fc = self.fc;
         let counting = self.s.counting;
         let counts = &mut self.strip.counts;
         let sign = bd.read_bool(fc.mv_sign[comp]);
-        let class = bd.read_tree(&MV_CLASS_TREE, &fc.mv_class[comp]) as usize;
+        let class = bd.read_tree_inline(&MV_CLASS_TREE, &fc.mv_class[comp]) as usize;
         let mag = if class == 0 {
             let c0 = bd.read_bool(fc.mv_class0_bit[comp]) as usize;
-            let fr = bd.read_tree(&MV_FR_TREE, &fc.mv_class0_fr[comp][c0]) as usize;
+            let fr = bd.read_tree_inline(&MV_FR_TREE, &fc.mv_class0_fr[comp][c0]) as usize;
             let hp = if use_hp {
                 bd.read_bool(fc.mv_class0_hp[comp]) as usize
             } else {
@@ -1086,7 +1092,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
                 d |= bit << i;
             }
             let base = 2usize << (class + 2);
-            let fr = bd.read_tree(&MV_FR_TREE, &fc.mv_fr[comp]) as usize;
+            let fr = bd.read_tree_inline(&MV_FR_TREE, &fc.mv_fr[comp]) as usize;
             let hp = if use_hp {
                 bd.read_bool(fc.mv_hp[comp]) as usize
             } else {

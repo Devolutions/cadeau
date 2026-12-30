@@ -115,6 +115,9 @@ instructions! { Avx2:
     /// Values of eight bytes.
     from_u64(self, values: [u64; 4]) -> U8x32 { U8x32(transmute::<[u64; 4], __m256i>(values)) }
 
+    /// Values of four bytes.
+    from_u32(self, values: [u32; 8]) -> U8x32 { U8x32(transmute::<[u32; 8], __m256i>(values)) }
+
     /// The same byte in all the lanes.
     splat(self, byte: u8) -> U8x32 { U8x32(_mm256_set1_epi8(i8::from_le_bytes([byte]))) }
 
@@ -190,11 +193,17 @@ instructions! { U8x32:
     /// Interleaves the last eight bytes of each half.
     unpack_high(self, other: Self) -> Self { U8x32(_mm256_unpackhi_epi8(self.0, other.0)) }
 
+    /// The first eight bytes of each half of both vectors.
+    first_quarters(self, other: Self) -> Self { U8x32(_mm256_unpacklo_epi64(self.0, other.0)) }
+
+    /// The last eight bytes of each half of both vectors.
+    last_quarters(self, other: Self) -> Self { U8x32(_mm256_unpackhi_epi64(self.0, other.0)) }
+
+    /// The bytes from `START` in each half, followed by the first ones of the other vector.
+    from_byte<const START>(self, other: Self) -> Self { U8x32(_mm256_alignr_epi8::<START>(other.0, self.0)) }
+
     /// The bytes at the given positions, separately for each half. The positions must be under 16.
     shuffle(self, positions: Self) -> Self { U8x32(_mm256_shuffle_epi8(self.0, positions.0)) }
-
-    /// Swaps the second and the third quarters.
-    swap_middle(self) -> Self { U8x32(_mm256_permute4x64_epi64::<0b1101_1000>(self.0)) }
 
     /// The last half, then the first half of the other vector.
     last_and_first(self, other: Self) -> Self { U8x32(_mm256_permute2x128_si256::<0x21>(self.0, other.0)) }
@@ -235,6 +244,12 @@ instructions! { I16x16:
 
     /// Limits the values to bytes. This is the reverse of [`U8x32::widen`].
     narrow(self, last: Self) -> U8x32 { U8x32(_mm256_packus_epi16(self.0, last.0)) }
+
+    /// The first four values of each half of both vectors.
+    first_quarters(self, other: Self) -> Self { I16x16(_mm256_unpacklo_epi64(self.0, other.0)) }
+
+    /// The last four values of each half of both vectors.
+    last_quarters(self, other: Self) -> Self { I16x16(_mm256_unpackhi_epi64(self.0, other.0)) }
 
     /// Adds the products of each pair of neighbors.
     dot(self, other: Self) -> I32x8 { I32x8(_mm256_madd_epi16(self.0, other.0)) }
@@ -378,6 +393,8 @@ mod tests {
             assert_eq!(avx2.load_halves(first, last).to_array(), halves);
             let quarters = std::array::from_fn(|i| u64::from_le_bytes(*part(&a, 8 * i)));
             assert_eq!(avx2.from_u64(quarters).to_array(), a);
+            let eighths = std::array::from_fn(|i| u32::from_le_bytes(*part(&a, 4 * i)));
+            assert_eq!(avx2.from_u32(eighths).to_array(), a);
             assert_eq!(avx2.splat(a[0]).to_array(), [a[0]; 32]);
             let spread = avx2.spread([a[0], a[1], a[2], a[3]]);
             assert_eq!(spread.to_array(), std::array::from_fn(|i| a[i / 8]));
@@ -443,7 +460,27 @@ mod tests {
             check(x.unpack_high(y), &|i, half| either(i, half + 8 + i / 2));
             let positions = y & avx2.splat(15);
             check(x.shuffle(positions), &|i, half| a[half + usize::from(b[half + i] % 16)]);
-            check(x.swap_middle(), &|i, half| a[[0, 16, 8, 24][(half + i) / 8] + i % 8]);
+            check(x.first_quarters(y), &|i, half| {
+                if i < 8 {
+                    a[half + i]
+                } else {
+                    b[half + i - 8]
+                }
+            });
+            check(x.last_quarters(y), &|i, half| {
+                if i < 8 {
+                    a[half + i + 8]
+                } else {
+                    b[half + i]
+                }
+            });
+            check(x.from_byte::<5>(y), &|i, half| {
+                if i < 11 {
+                    a[half + i + 5]
+                } else {
+                    b[half + i - 11]
+                }
+            });
             check(x.last_and_first(y), &|i, half| if half == 0 { a[16 + i] } else { b[i] });
             let [first, last] = x.widen().map(array);
             for i in 0..16 {
@@ -480,6 +517,15 @@ mod tests {
             check(x.multiply_high(y), &|a, b| {
                 (((i32::from(a) * i32::from(b)) + 0x4000) >> 15) as i16
             });
+            let quarter = |i: usize, from: usize| {
+                if i % 8 < 4 {
+                    a[i / 8 * 8 + from + i % 4]
+                } else {
+                    b[i / 8 * 8 + from + i % 4]
+                }
+            };
+            assert_eq!(array(x.first_quarters(y)), std::array::from_fn(|i| quarter(i, 0)));
+            assert_eq!(array(x.last_quarters(y)), std::array::from_fn(|i| quarter(i, 4)));
             check(x + y, &i16::wrapping_add);
             check(x - y, &i16::wrapping_sub);
             let narrow = std::array::from_fn(|i| {

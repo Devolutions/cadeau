@@ -4,175 +4,350 @@ use std::mem;
 
 use xmf_vp9_avx2::{Avx2, I16x16, U8x32, Work};
 
-use crate::view::{rows_mut, start_of, View};
+use crate::view::{rows_mut, start_of, RowsMut, View};
 
-/// Rows of wide blocks that are filtered down before the last ones are moved.
-const ROWS: usize = 8;
+/// Pairs of taps, for the products with pairs of samples. Each pair is there twice, to fill lanes of 32 bits.
+pub type TapPairs = [[u8; 4]; 4];
+
+/// Rows of the highest block, with those that the filter needs around it.
+const ROWS: usize = 64 + 7;
+
+/// Samples of the largest block with those that the filters need around it, see [`Interpolation::columns_to_read`].
+const LARGEST: usize = (64 + 8) * ROWS;
 
 /// A block to filter, down and across, or in one of these directions.
 ///
-/// The width is 8 or more: for 4 columns, vectors of 16 bytes take less time. `from` starts three rows above the block if
-/// it is filtered down, and three columns before it if it is filtered across.
+/// `from` starts three rows above the block if it is filtered down, and three columns before it if it is filtered across.
 pub struct Interpolation<'a> {
     pub from: View<'a>,
-    pub down: Option<&'a [i8; 8]>,
-    pub across: Option<&'a [i8; 8]>,
-    pub size: [usize; 2],
+    pub down: Option<&'a TapPairs>,
+    pub across: Option<&'a TapPairs>,
+    pub width: usize,
+    pub height: usize,
     pub out: &'a mut [u8],
     pub stride: usize,
 }
 
-impl Work for Interpolation<'_> {
+impl Interpolation<'_> {
+    /// Each width and each direction has its own function. They are small, and only save the registers that they need. They
+    /// take a reference: a copy would read pairs of fields that were just written one by one, for which processors wait.
+    #[inline(always)]
+    pub fn run(&mut self, avx2: Avx2) {
+        if self.from.samples.len() < (self.rows() - 1) * self.from.stride + self.columns_to_read() {
+            return self.run_on_copy(avx2);
+        }
+        match self.width {
+            4 => self.filter::<4, 0>(avx2),
+            8 => self.filter::<8, 0>(avx2),
+            16 if self.height <= 16 => self.filter::<16, { 16 * (16 + 7) }>(avx2),
+            16 => self.filter::<16, { 16 * (32 + 7) }>(avx2),
+            32 if self.height <= 32 => self.filter::<32, { 32 * (32 + 7) }>(avx2),
+            32 => self.filter::<32, { 32 * ROWS }>(avx2),
+            _ => self.filter::<64, { 64 * ROWS }>(avx2),
+        }
+    }
+
+    #[inline(always)]
+    fn filter<const W: usize, const BUFFER: usize>(&mut self, avx2: Avx2) {
+        match (self.down, self.across) {
+            (Some(down), Some(across)) => avx2.run(Both::<W, BUFFER>(self, down, across)),
+            (Some(down), None) => avx2.run(Down::<W>(self, down)),
+            (None, Some(across)) => avx2.run(Across::<W>(self, across)),
+            (None, None) => unreachable!("the samples are copied"),
+        }
+    }
+
+    /// Rows to read, with those around the block.
+    #[inline(always)]
+    fn rows(&self) -> usize {
+        self.height + if self.down.is_some() { 7 } else { 0 }
+    }
+
+    /// Columns to read, with those around the block. For whole vectors, there can be more of them than the filter needs.
+    #[inline(always)]
+    fn columns_to_read(&self) -> usize {
+        match (self.width, self.across) {
+            (width, None) => width,
+            (4, _) => 16,
+            (width, _) => width + 8,
+        }
+    }
+
+    /// Filters a block at the end of a plane, where there is not all that would be read.
+    #[cold]
+    #[inline(never)]
+    fn run_on_copy(&mut self, avx2: Avx2) {
+        let mut copy = [0; LARGEST];
+        let stride = self.columns_to_read();
+        let samples = self.from.samples.chunks(self.from.stride);
+        for (out, samples) in copy.chunks_exact_mut(stride).zip(samples).take(self.rows()) {
+            let columns = stride.min(samples.len());
+            out[..columns].copy_from_slice(&samples[..columns]);
+        }
+        let from = View::new(&copy, stride);
+        Interpolation {
+            from,
+            out: &mut *self.out,
+            ..*self
+        }
+        .run(avx2);
+    }
+}
+
+struct Across<'a, 'b, const W: usize>(&'b mut Interpolation<'a>, &'a TapPairs);
+
+impl<const W: usize> Work for Across<'_, '_, W> {
     type Output = ();
 
     #[inline(always)]
     fn run(self, avx2: Avx2) {
-        match self.size[0] {
-            8 => self.filter::<8>(avx2),
-            16 => self.filter::<16>(avx2),
-            32 => self.filter::<32>(avx2),
-            _ => self.filter::<64>(avx2),
-        }
-    }
-}
-
-impl Interpolation<'_> {
-    #[inline(always)]
-    fn filter<const W: usize>(self, avx2: Avx2) {
-        match (self.down, self.across) {
-            (Some(down), Some(across)) => {
-                let across = Across::new::<W>(avx2, across);
-                if W >= 32 {
-                    self.filter_wide_down::<W, true>(avx2, down, &across);
-                } else {
-                    self.filter_down::<W, true>(avx2, down, &across);
-                }
-            }
-            (Some(down), None) => {
-                let across = Across::none(avx2);
-                if W >= 32 {
-                    self.filter_wide_down::<W, false>(avx2, down, &across);
-                } else {
-                    self.filter_down::<W, false>(avx2, down, &across);
-                }
-            }
-            (None, across) => {
-                let across = Across::new::<W>(avx2, across.unwrap_or(&[0; 8]));
-                self.filter_across::<W>(avx2, &across);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn filter_across<const W: usize>(self, avx2: Avx2, across: &Across) {
-        let row = |y: usize| &self.from.samples[y * self.from.stride..];
-        if W >= 32 {
-            for (y, out) in (0..self.size[1]).zip(rows_mut(self.out, self.stride, self.size[1])) {
-                for x in (0..W).step_by(32) {
-                    let samples = wide_line::<true>(avx2, &row(y)[x..], across);
-                    out[x..x + 32].copy_from_slice(&samples.to_array());
-                }
-            }
+        let Across(block, across) = self;
+        let (out, stride) = (&mut *block.out, block.stride);
+        if W == 4 {
+            filter_four_across(avx2, block.from, across, block.height, out, stride);
+        } else if W < 32 {
+            filter_across::<W>(avx2, block.from, across, block.height, out, stride);
         } else {
-            let mut out = self.out;
-            for y in (0..self.size[1]).step_by(2) {
-                let samples = two_lines::<W, true>(avx2, [row(y), row(y + 1)], across);
-                store_two::<W>(samples, &mut out, self.stride);
-            }
-        }
-    }
-
-    /// Filters down blocks of 32 or 64 columns, and before this across if `ACROSS`.
-    #[inline(always)]
-    fn filter_wide_down<const W: usize, const ACROSS: bool>(self, avx2: Avx2, down: &[i8; 8], across: &Across) {
-        let taps = Taps::new(avx2, down);
-        let row = |y: usize| &self.from.samples[y * self.from.stride..];
-        for x in (0..W).step_by(32) {
-            let mut last = wide_line::<ACROSS>(avx2, &row(0)[x..], across);
-            // Each row with the next one, from six rows before those that are filtered.
-            let mut pairs = [[last; 2]; 6 + ROWS];
-            for (y, pair) in pairs[..6].iter_mut().enumerate() {
-                let line = wide_line::<ACROSS>(avx2, &row(y + 1)[x..], across);
-                *pair = [last.unpack_low(line), last.unpack_high(line)];
-                last = line;
-            }
-            let mut out = rows_mut(self.out, self.stride, self.size[1]);
-            for start in (0..self.size[1]).step_by(ROWS) {
-                for (y, out) in (0..ROWS).zip(&mut out) {
-                    let line = wide_line::<ACROSS>(avx2, &row(start + y + 7)[x..], across);
-                    pairs[y + 6] = [last.unpack_low(line), last.unpack_high(line)];
-                    last = line;
-                    let samples = taps.apply_to_rows::<W>([&pairs[y], &pairs[y + 2], &pairs[y + 4], &pairs[y + 6]]);
-                    out[x..x + 32].copy_from_slice(&samples.to_array());
-                }
-                // The last pairs are also above the next rows.
-                for i in 0..6 {
-                    pairs[i] = pairs[ROWS + i];
-                }
-            }
-        }
-    }
-
-    /// Filters down blocks of 8 or 16 columns, and before this across if `ACROSS`.
-    #[inline(always)]
-    fn filter_down<const W: usize, const ACROSS: bool>(self, avx2: Avx2, down: &[i8; 8], across: &Across) {
-        let taps = Taps::new(avx2, down);
-        let height = self.size[1];
-        let row = |y: usize| &self.from.samples[y * self.from.stride..];
-        // Two rows at a time: those that a pair of vectors has in their halves, next to the ones below them.
-        let mut last = two_lines::<W, ACROSS>(avx2, [row(0), row(1)], across);
-        let mut pairs = [[last; 2]; 3];
-        for (i, pair) in pairs.iter_mut().enumerate() {
-            let next = two_lines::<W, ACROSS>(avx2, [row(2 * i + 2), row(2 * i + 3)], across);
-            let below = last.last_and_first(next);
-            *pair = [last.unpack_low(below), last.unpack_high(below)];
-            last = next;
-        }
-        let mut out = self.out;
-        for y in (0..height).step_by(2) {
-            // There is one row less than this reads for the last ones.
-            let rows = [row(y + 8), row((y + 9).min(height + 6))];
-            let next = two_lines::<W, ACROSS>(avx2, rows, across);
-            let below = last.last_and_first(next);
-            let pair = [last.unpack_low(below), last.unpack_high(below)];
-            last = next;
-            let samples = taps.apply_to_rows::<W>([&pairs[0], &pairs[1], &pairs[2], &pair]);
-            store_two::<W>(samples, &mut out, self.stride);
-            pairs = [pairs[1], pairs[2], pair];
+            filter_wide_across::<W>(avx2, block.from, across, block.height, out, stride);
         }
     }
 }
 
-/// Pairs of taps, for the products with pairs of samples.
+struct Down<'a, 'b, const W: usize>(&'b mut Interpolation<'a>, &'a TapPairs);
+
+impl<const W: usize> Work for Down<'_, '_, W> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self, avx2: Avx2) {
+        let Down(block, down) = self;
+        let (out, stride) = (&mut *block.out, block.stride);
+        if W == 4 {
+            filter_four_down(avx2, block.from, &None, down, block.height, out, stride);
+        } else {
+            filter_down::<W>(avx2, block.from, &None, down, block.height, out, stride);
+        }
+    }
+}
+
+/// `BUFFER` is the number of samples that are filtered across before those of 16 or more columns are filtered down.
+struct Both<'a, 'b, const W: usize, const BUFFER: usize>(&'b mut Interpolation<'a>, &'a TapPairs, &'a TapPairs);
+
+impl<const W: usize, const BUFFER: usize> Work for Both<'_, '_, W, BUFFER> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self, avx2: Avx2) {
+        let Both(block, down, across) = self;
+        let (from, height, stride) = (block.from, block.height, block.stride);
+        let out = &mut *block.out;
+        if W == 4 {
+            filter_four_down(
+                avx2,
+                from,
+                &Some(FourAcross::new(avx2, across)),
+                down,
+                height,
+                out,
+                stride,
+            );
+        } else if W == 8 {
+            filter_down::<W>(
+                avx2,
+                from,
+                &Some(EightAcross::new(avx2, across)),
+                down,
+                height,
+                out,
+                stride,
+            );
+        } else {
+            // There are not enough registers to do both at the same time.
+            let mut rows = [0; BUFFER];
+            if W == 16 {
+                filter_across::<W>(avx2, from, across, height + 7, &mut rows, W);
+            } else {
+                filter_wide_across::<W>(avx2, from, across, height + 7, &mut rows, W);
+            }
+            filter_down::<W>(avx2, View::new(&rows, W), &None, down, height, out, stride);
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_four_across(avx2: Avx2, from: View<'_>, across: &TapPairs, height: usize, out: &mut [u8], stride: usize) {
+    let across = FourAcross::new(avx2, across);
+    let mut out = rows_mut(out, stride, height);
+    for y in (0..height).step_by(4) {
+        let rows = across.apply(avx2, from, y, height - 1);
+        store_four(rows.narrow(rows), &mut out);
+    }
+}
+
+/// Filters blocks of 8 or 16 columns.
+#[inline(always)]
+fn filter_across<const W: usize>(
+    avx2: Avx2,
+    from: View<'_>,
+    across: &TapPairs,
+    height: usize,
+    mut out: &mut [u8],
+    stride: usize,
+) {
+    let across = EightAcross::new(avx2, across);
+    for y in (0..height - 1).step_by(2) {
+        let samples = across.two_lines::<W>(avx2, [from.row(y), from.row(y + 1)]);
+        store_two::<W>(samples, &mut out, stride);
+    }
+    if height % 2 == 1 {
+        let last = from.row(height - 1);
+        let samples = across.two_lines::<W>(avx2, [last, last]).to_array();
+        out[..W].copy_from_slice(&samples[..W]);
+    }
+}
+
+/// Filters blocks of 32 or 64 columns.
+#[inline(always)]
+fn filter_wide_across<const W: usize>(
+    avx2: Avx2,
+    from: View<'_>,
+    across: &TapPairs,
+    height: usize,
+    out: &mut [u8],
+    stride: usize,
+) {
+    let across = Taps::new(avx2, across);
+    for (y, out) in (0..height).zip(rows_mut(out, stride, height)) {
+        let row = from.row(y);
+        for x in (0..W).step_by(32) {
+            let samples = wide_line(avx2, &row[x..], &across);
+            out[x..x + 32].copy_from_slice(&samples.to_array());
+        }
+    }
+}
+
+/// Filters 4 columns down, and before this across if there are taps for it.
+#[inline(always)]
+fn filter_four_down(
+    avx2: Avx2,
+    from: View<'_>,
+    across: &Option<FourAcross>,
+    down: &TapPairs,
+    height: usize,
+    out: &mut [u8],
+    stride: usize,
+) {
+    let taps = FourTaps::new(avx2, down);
+    // Pairs of rows from each of two rows, and from those two rows below these, in the halves.
+    let mut current = eight_rows(avx2, from, across, 0, height + 6);
+    let mut pairs = [current; 4];
+    let mut out = rows_mut(out, stride, height);
+    for y in (0..height).step_by(8) {
+        let next = eight_rows(avx2, from, across, y + 8, height + 6);
+        // The rows after each of the first ones.
+        let below = current.last_and_first(current.from_byte::<4>(next));
+        pairs[0] = current.unpack_low(below);
+        pairs[2] = current.unpack_high(below);
+        let below = next.last_and_first(next.from_byte::<4>(next));
+        let (low, high) = (next.unpack_low(below), next.unpack_high(below));
+        pairs[1] = pairs[0].from_byte::<8>(pairs[2]);
+        pairs[3] = pairs[2].from_byte::<8>(low);
+        let rows = taps.apply(avx2, [pairs[0], pairs[1]], [pairs[2], pairs[3]]);
+        store_four(rows.narrow(rows), &mut out);
+        if height - y > 4 {
+            let rows = taps.apply(avx2, [pairs[2], pairs[3]], [low, low.from_byte::<8>(high)]);
+            store_four(rows.narrow(rows), &mut out);
+        }
+        current = next;
+    }
+}
+
+/// Filters down blocks of 8 or more columns, 16 at a time. Those of 8 or 16 are filtered across before if there are taps for
+/// it.
+#[inline(always)]
+fn filter_down<const W: usize>(
+    avx2: Avx2,
+    from: View<'_>,
+    across: &Option<EightAcross>,
+    down: &TapPairs,
+    height: usize,
+    out: &mut [u8],
+    stride: usize,
+) {
+    let taps = Taps::new(avx2, down);
+    if W <= 16 {
+        return filter_strip_down::<W>(avx2, from, across, &taps, height, out, stride);
+    }
+    for x in (0..W).step_by(16) {
+        filter_strip_down::<16>(avx2, from.at(x, 0), &None, &taps, height, &mut out[x..], stride);
+    }
+}
+
+#[inline(always)]
+fn filter_strip_down<const W: usize>(
+    avx2: Avx2,
+    from: View<'_>,
+    across: &Option<EightAcross>,
+    taps: &Taps,
+    height: usize,
+    mut out: &mut [u8],
+    stride: usize,
+) {
+    // Two rows at a time: those that a pair of vectors has in their halves, next to the ones below them.
+    let mut last = two_lines::<W>(avx2, [from.row(0), from.row(1)], across);
+    let mut pairs = [[last; 2]; 3];
+    for (i, pair) in pairs.iter_mut().enumerate() {
+        let next = two_lines::<W>(avx2, [from.row(2 * i + 2), from.row(2 * i + 3)], across);
+        let below = last.last_and_first(next);
+        *pair = [last.unpack_low(below), last.unpack_high(below)];
+        last = next;
+    }
+    for y in (0..height).step_by(2) {
+        // There is one row less than this reads for the last ones.
+        let rows = [from.row(y + 8), from.row((y + 9).min(height + 6))];
+        let next = two_lines::<W>(avx2, rows, across);
+        let below = last.last_and_first(next);
+        let pair = [last.unpack_low(below), last.unpack_high(below)];
+        last = next;
+        let samples = taps.apply_to_rows::<W>([&pairs[0], &pairs[1], &pairs[2], &pair]);
+        store_two::<W>(samples, &mut out, stride);
+        pairs = [pairs[1], pairs[2], pair];
+    }
+}
+
+/// Divides by 128 and rounds, with [`I16x16::multiply_high`].
+#[inline(always)]
+fn divide(avx2: Avx2, sums: I16x16) -> I16x16 {
+    sums.multiply_high(avx2.splat_i16(1 << 8))
+}
+
+/// The four pairs of taps, each in all the lanes of a vector.
 struct Taps {
     pairs: [U8x32; 4],
-    /// Divides by 128, with [`I16x16::multiply_high`].
-    scale: I16x16,
+    avx2: Avx2,
 }
 
 impl Taps {
     #[inline(always)]
-    fn new(avx2: Avx2, taps: &[i8; 8]) -> Self {
-        let [a, b, c, d, e, f, g, h] = *taps;
-        let pair = |first: i8, second: i8| i16::from_le_bytes([first as u8, second as u8]);
+    fn new(avx2: Avx2, [a, b, c, d]: &TapPairs) -> Self {
         Taps {
             pairs: [
-                avx2.splat_i16(pair(a, b)).to_bytes(),
-                avx2.splat_i16(pair(c, d)).to_bytes(),
-                avx2.splat_i16(pair(e, f)).to_bytes(),
-                avx2.splat_i16(pair(g, h)).to_bytes(),
+                avx2.splat_four(*a),
+                avx2.splat_four(*b),
+                avx2.splat_four(*c),
+                avx2.splat_four(*d),
             ],
-            scale: avx2.splat_i16(1 << 8),
+            avx2,
         }
     }
 
-    /// Filters 16 positions. Only the sum of all the products can be over 16 bits, and only when the largest one is added.
+    /// Filters 16 positions. The products of every second pair of taps always fit in 16 bits. The sum of all of them may
+    /// not, but the limit then gives 255 too.
     #[inline(always)]
     fn apply(&self, samples: [U8x32; 4]) -> I16x16 {
-        let (a, d) = (samples[0].dot(self.pairs[0]), samples[3].dot(self.pairs[3]));
-        let (b, c) = (samples[1].dot(self.pairs[1]), samples[2].dot(self.pairs[2]));
-        let sum = (a + d).saturating_add(b.min(c)).saturating_add(b.max(c));
-        sum.multiply_high(self.scale)
+        let even = samples[0].dot(self.pairs[0]) + samples[2].dot(self.pairs[2]);
+        let odd = samples[1].dot(self.pairs[1]) + samples[3].dot(self.pairs[3]);
+        divide(self.avx2, even.saturating_add(odd))
     }
 
     /// Filters eight rows, whose samples are in pairs. The last eight columns of each half are only there for `W >= 16`.
@@ -187,55 +362,110 @@ impl Taps {
     }
 }
 
-/// Where the pairs for the taps are, in halves of a vector that have 16 samples each from 23 (see [`wide_line`]) or eight
-/// samples from each of two positions. The second position is seven samples after the first one.
-struct Positions<const W: usize>;
-
-impl<const W: usize> Positions<W> {
-    const ALL: [[u8; 32]; 4] = {
-        let mut all = [[0; 32]; 4];
-        let mut i = 0;
-        while i < 4 * 32 {
-            let (pair, lane) = (i / 32, i % 32);
-            let position = lane % 16 / 2 + lane % 2 + 2 * pair;
-            all[pair][lane] = (match W {
-                // The second half filters the samples from the ninth one, and starts one before it.
-                16 | 32 | 64 if lane >= 16 => position + 1,
-                8 if position >= 8 => position + 1,
-                _ => position,
-            }) as u8;
-            i += 1;
-        }
-        all
-    };
+/// 32 samples of a row, filtered across.
+#[inline(always)]
+fn wide_line(avx2: Avx2, row: &[u8], across: &Taps) -> U8x32 {
+    // The samples at even positions, then the others. This needs no shuffles for the pairs.
+    const POSITIONS: [u8; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
+    let row: &[u8; 32 + 8] = start_of(row);
+    let even = across.apply([
+        avx2.load(start_of(row)),
+        avx2.load(start_of(&row[2..])),
+        avx2.load(start_of(&row[4..])),
+        avx2.load(start_of(&row[6..])),
+    ]);
+    let odd = across.apply([
+        avx2.load(start_of(&row[1..])),
+        avx2.load(start_of(&row[3..])),
+        avx2.load(start_of(&row[5..])),
+        avx2.load(start_of(&row[7..])),
+    ]);
+    even.narrow(odd).shuffle(avx2.load_halves(&POSITIONS, &POSITIONS))
 }
 
-/// How to filter across.
-struct Across {
+/// The 8 or 16 samples of two rows, each in a half, filtered across if there are taps for it.
+#[inline(always)]
+fn two_lines<const W: usize>(avx2: Avx2, [a, b]: [&[u8]; 2], across: &Option<EightAcross>) -> U8x32 {
+    if let Some(across) = across {
+        across.two_lines::<W>(avx2, [a, b])
+    } else if W == 16 {
+        avx2.load_halves(start_of(a), start_of(b))
+    } else {
+        avx2.from_u64([u64::from_le_bytes(*start_of(a)), 0, u64::from_le_bytes(*start_of(b)), 0])
+    }
+}
+
+/// Eight rows of 4 samples, filtered across if there are taps for it. The rows at even positions are in the first half, and
+/// the others in the last one. `last` is the last row that there is.
+#[inline(always)]
+fn eight_rows(avx2: Avx2, from: View<'_>, across: &Option<FourAcross>, y: usize, last: usize) -> U8x32 {
+    if let Some(across) = across {
+        let first = across.apply(avx2, from, y, last);
+        return first.narrow(across.apply(avx2, from, y + 4, last));
+    }
+    avx2.from_u32([
+        four(from, y, last),
+        four(from, y + 2, last),
+        four(from, y + 4, last),
+        four(from, y + 6, last),
+        four(from, y + 1, last),
+        four(from, y + 3, last),
+        four(from, y + 5, last),
+        four(from, y + 7, last),
+    ])
+}
+
+/// The first 4 samples of a row.
+#[inline(always)]
+fn four(from: View<'_>, y: usize, last: usize) -> u32 {
+    u32::from_le_bytes(*start_of(from.row(y.min(last))))
+}
+
+/// How to filter 8 columns across, from 16 samples in each half.
+struct EightAcross {
     taps: Taps,
     positions: [U8x32; 4],
 }
 
-impl Across {
+impl EightAcross {
     #[inline(always)]
-    fn new<const W: usize>(avx2: Avx2, taps: &[i8; 8]) -> Self {
-        let [a, b, c, d] = &Positions::<W>::ALL;
-        Across {
+    fn new(avx2: Avx2, taps: &TapPairs) -> Self {
+        /// Where the samples for each pair of taps are.
+        const POSITIONS: [[u8; 16]; 4] = {
+            let mut positions = [[0; 16]; 4];
+            let mut i = 0;
+            while i < 4 * 16 {
+                let (pair, lane) = (i / 16, i % 16);
+                positions[pair][lane] = (lane / 2 + lane % 2 + 2 * pair) as u8;
+                i += 1;
+            }
+            positions
+        };
+        let [a, b, c, d] = &POSITIONS;
+        EightAcross {
             taps: Taps::new(avx2, taps),
-            positions: [avx2.load(a), avx2.load(b), avx2.load(c), avx2.load(d)],
+            positions: [
+                avx2.load_halves(a, a),
+                avx2.load_halves(b, b),
+                avx2.load_halves(c, c),
+                avx2.load_halves(d, d),
+            ],
         }
     }
 
-    /// For blocks that are not filtered across.
+    /// Filters 8 or 16 samples of two rows, each in a half.
     #[inline(always)]
-    fn none(avx2: Avx2) -> Self {
-        Across {
-            taps: Taps::new(avx2, &[0; 8]),
-            positions: [avx2.splat(0); 4],
+    fn two_lines<const W: usize>(&self, avx2: Avx2, [a, b]: [&[u8]; 2]) -> U8x32 {
+        if W == 8 {
+            let filtered = self.apply(avx2.load_halves(start_of(a), start_of(b)));
+            return filtered.narrow(filtered);
         }
+        let (a, b): (&[u8; 24], &[u8; 24]) = (start_of(a), start_of(b));
+        let first = self.apply(avx2.load_halves(start_of(a), start_of(b)));
+        let last = self.apply(avx2.load_halves(start_of(&a[8..]), start_of(&b[8..])));
+        first.narrow(last)
     }
 
-    /// Filters 16 positions.
     #[inline(always)]
     fn apply(&self, samples: U8x32) -> I16x16 {
         let [a, b, c, d] = self.positions;
@@ -248,37 +478,58 @@ impl Across {
     }
 }
 
-/// 32 samples of a row, filtered across if `ACROSS`.
-#[inline(always)]
-fn wide_line<const ACROSS: bool>(avx2: Avx2, row: &[u8], across: &Across) -> U8x32 {
-    if !ACROSS {
-        return avx2.load(start_of(row));
+/// The taps for 4 columns: the first two pairs, then the others. Each pair is in a quarter of a vector.
+struct FourTaps([U8x32; 2]);
+
+impl FourTaps {
+    #[inline(always)]
+    fn new(avx2: Avx2, [a, b, c, d]: &TapPairs) -> Self {
+        FourTaps([
+            avx2.splat_four(*a).first_quarters(avx2.splat_four(*b)),
+            avx2.splat_four(*c).first_quarters(avx2.splat_four(*d)),
+        ])
     }
-    let row: &[u8; 32 + 7] = start_of(row);
-    let first = across.apply(avx2.load_halves(start_of(row), start_of(&row[7..])));
-    let last = across.apply(avx2.load_halves(start_of(&row[16..]), start_of(&row[23..])));
-    first.narrow(last).swap_middle()
+
+    /// Filters 4 samples of four rows. Each of the two vectors has two of them, in its halves.
+    #[inline(always)]
+    fn apply(&self, avx2: Avx2, first: [U8x32; 2], last: [U8x32; 2]) -> I16x16 {
+        let a = first[0].dot(self.0[0]) + last[0].dot(self.0[1]);
+        let b = first[1].dot(self.0[0]) + last[1].dot(self.0[1]);
+        // See `Taps::apply`.
+        divide(avx2, a.first_quarters(b).saturating_add(a.last_quarters(b)))
+    }
 }
 
-/// The 8 or 16 samples of two rows, each in a half, filtered across if `ACROSS`.
-#[inline(always)]
-fn two_lines<const W: usize, const ACROSS: bool>(avx2: Avx2, [a, b]: [&[u8]; 2], across: &Across) -> U8x32 {
-    let eight = |samples: &[u8]| u64::from_le_bytes(*start_of(samples));
-    match (W, ACROSS) {
-        (16, false) => avx2.load_halves(start_of(a), start_of(b)),
-        (_, false) => avx2.from_u64([eight(a), 0, eight(b), 0]),
-        (16, true) => {
-            let (a, b): (&[u8; 23], &[u8; 23]) = (start_of(a), start_of(b));
-            let first = across.apply(avx2.load_halves(start_of(a), start_of(&a[7..])));
-            let last = across.apply(avx2.load_halves(start_of(b), start_of(&b[7..])));
-            first.narrow(last).swap_middle()
+/// How to filter 4 columns across, from 16 samples in each half.
+struct FourAcross {
+    taps: FourTaps,
+    positions: [U8x32; 2],
+}
+
+impl FourAcross {
+    #[inline(always)]
+    fn new(avx2: Avx2, taps: &TapPairs) -> Self {
+        const FIRST: [u8; 16] = [0, 1, 1, 2, 2, 3, 3, 4, 2, 3, 3, 4, 4, 5, 5, 6];
+        const LAST: [u8; 16] = [4, 5, 5, 6, 6, 7, 7, 8, 6, 7, 7, 8, 8, 9, 9, 10];
+        FourAcross {
+            taps: FourTaps::new(avx2, taps),
+            positions: [avx2.load_halves(&FIRST, &FIRST), avx2.load_halves(&LAST, &LAST)],
         }
-        (_, true) => {
-            let (a, b): (&[u8; 15], &[u8; 15]) = (start_of(a), start_of(b));
-            let samples = avx2.from_u64([eight(a), eight(&a[7..]), eight(b), eight(&b[7..])]);
-            let filtered = across.apply(samples);
-            filtered.narrow(filtered)
-        }
+    }
+
+    /// Filters 4 samples of four rows. The first half of the result has the first and the third row. `last` is the last row
+    /// that there is.
+    #[inline(always)]
+    fn apply(&self, avx2: Avx2, from: View<'_>, y: usize, last: usize) -> I16x16 {
+        let [a, b, c, d] = [y, y + 1, y + 2, y + 3];
+        let ab = avx2.load_halves(start_of(from.row(a.min(last))), start_of(from.row(b.min(last))));
+        let cd = avx2.load_halves(start_of(from.row(c.min(last))), start_of(from.row(d.min(last))));
+        let [first, last] = self.positions;
+        self.taps.apply(
+            avx2,
+            [ab.shuffle(first), cd.shuffle(first)],
+            [ab.shuffle(last), cd.shuffle(last)],
+        )
     }
 }
 
@@ -292,4 +543,13 @@ fn store_two<const W: usize>(samples: U8x32, out: &mut &mut [u8], stride: usize)
     last[..W].copy_from_slice(&samples[16..16 + W]);
     // Nothing is left after the last rows.
     *out = last.get_mut(stride..).unwrap_or_default();
+}
+
+/// Stores four rows of 4 samples. The first half has the first and the third one.
+#[inline(always)]
+fn store_four(samples: U8x32, out: &mut RowsMut<'_, u8>) {
+    let samples = samples.to_array();
+    for (start, out) in [0, 16, 4, 20].into_iter().zip(out) {
+        out[..4].copy_from_slice(&samples[start..start + 4]);
+    }
 }

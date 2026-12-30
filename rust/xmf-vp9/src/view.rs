@@ -18,6 +18,12 @@ impl<'a, S> View<'a, S> {
         View::new(&self.samples[y * self.stride + x..], self.stride)
     }
 
+    /// The samples from the start of a row.
+    #[inline(always)]
+    pub fn row(self, y: usize) -> &'a [S] {
+        &self.samples[y * self.stride..]
+    }
+
     /// The first `W` samples of the first `height` rows.
     #[inline(always)]
     pub fn rows<const W: usize>(self, height: usize) -> Rows<'a, W, S> {

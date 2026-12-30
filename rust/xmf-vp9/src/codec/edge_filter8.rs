@@ -8,7 +8,7 @@ use xmf_vp9_avx2::{Avx2, U8x32, Work};
 use super::edge_filter::Limits;
 use super::loopfilter::{Edges, PlaneView, Units, COLUMNS, ROWS};
 use crate::bytes::Bytes;
-use crate::view::{rows_mut, start_of, View};
+use crate::view::{rows_mut, View};
 
 /// Samples across an edge. Each lane is a position along it. The edge is in the middle.
 type Lines<V> = [V; 16];
@@ -65,25 +65,27 @@ impl Units {
     ) {
         let edges = &self.edges[COLUMNS];
         for row in (0..8).step_by(V::LANES / 8) {
-            // The units of the first row of units, and of those that are filtered with it.
+            let units = |units: u64| units >> (8 * row);
+            let starts = Kinds::starts(edges).map(units);
+            let middles = Kinds::middles(edges).map(units);
+            // The columns of the units of the first row, and of those that are filtered with it.
             let any = |units: u64| {
-                let units = units >> (8 * row);
                 let units = if V::LANES == 32 { units | units >> 16 } else { units };
                 (units | units >> 8) & 0xFF
             };
-            let [starts, middles] = [any(edges.starts()), any(edges.middle)];
-            let mut columns = starts | middles;
+            let [used_starts, used_middles] = [any(starts.used), any(middles.used)];
+            let mut columns = used_starts | used_middles;
             while columns != 0 {
                 let column = columns.trailing_zeros() as usize;
                 columns &= columns - 1;
-                let levels = std::array::from_fn(|i| (self.levels[(row + i) & 7] >> (8 * column)) as u8);
-                let lanes = |units: u64| (units >> (8 * row + column)) as u32 & 0x0101_0101;
+                let limits = [0, 1, 2, 3].map(|i| limits[usize::from(self.levels[(row + i) & 7][column]) & 63]);
+                let lanes = |units: u64| (units >> column) as u32 & 0x0101_0101;
                 let at = origin + 8 * row * view.stride + 8 * column;
-                for (used, offset) in [(starts, 0), (middles, 4)] {
-                    if used >> column & 1 != 0 {
-                        let edge = Edge::new(edges, offset, lanes, levels);
-                        edge.filter_columns_of::<V>(source, view, at + offset, limits);
-                    }
+                if used_starts >> column & 1 != 0 {
+                    Edge::new(starts.map(lanes), limits).filter_columns_of::<V>(source, view, at);
+                }
+                if used_middles >> column & 1 != 0 {
+                    Edge::new(middles.map(lanes), limits).filter_columns_of::<V>(source, view, at + 4);
                 }
             }
         }
@@ -99,221 +101,267 @@ impl Units {
         limits: &[Limits; 64],
     ) {
         let edges = &self.edges[ROWS];
-        let (starts, middles) = (edges.starts(), edges.middle);
-        let mut rows = starts | middles;
+        let mut rows = edges.starts() | edges.middle;
         while rows != 0 {
             let row = rows.trailing_zeros() as usize / 8;
             rows &= !(0xFF << (8 * row));
-            for (used, offset) in [(starts, 0), (middles, 4)] {
+            for (kinds, offset) in [(Kinds::starts(edges), 0), (Kinds::middles(edges), 4)] {
                 for column in (0..8).step_by(V::LANES / 8) {
-                    let first = 8 * row + column;
-                    if used >> first & ((1 << (V::LANES / 8)) - 1) == 0 {
+                    let units = kinds.map(|units| units >> (8 * row + column));
+                    if units.used & ((1 << (V::LANES / 8)) - 1) == 0 {
                         continue;
                     }
-                    let levels = ((self.levels[row & 7] >> (8 * column)) as u32).to_le_bytes();
+                    let limits = [0, 1, 2, 3].map(|i| limits[usize::from(self.levels[row & 7][(column + i) & 7]) & 63]);
                     // From a bit for each unit to a byte.
-                    let lanes = |units: u64| ((units >> first) as u32 & 0xF).wrapping_mul(0x0020_4081) & 0x0101_0101;
+                    let lanes = |units: u64| (units as u32 & 0xF).wrapping_mul(0x0020_4081) & 0x0101_0101;
                     let at = origin + (8 * row + offset) * view.stride + 8 * column;
-                    let edge = Edge::new(edges, offset, lanes, levels);
-                    edge.filter_rows_of::<V>(source, view, at, limits);
+                    Edge::new(units.map(lanes), limits).filter_rows_of::<V>(source, view, at);
                 }
             }
         }
     }
 }
 
-/// How to filter an edge. Each value has a byte for each unit along it, and the masks have 255 or 0.
+/// The units that have an edge, those where three samples on each side of it can change, and those where seven can.
+#[derive(Clone, Copy)]
+struct Kinds<T> {
+    used: T,
+    long: T,
+    longest: T,
+}
+
+impl Kinds<u64> {
+    /// For the edges at the start of the units.
+    #[inline(always)]
+    fn starts(edges: &Edges) -> Self {
+        Kinds {
+            used: edges.starts(),
+            long: edges.size_16 | edges.size_8,
+            longest: edges.size_16,
+        }
+    }
+
+    /// For the edges in the middle of the units.
+    #[inline(always)]
+    fn middles(edges: &Edges) -> Self {
+        Kinds {
+            used: edges.middle,
+            long: 0,
+            longest: 0,
+        }
+    }
+}
+
+impl<T> Kinds<T> {
+    #[inline(always)]
+    fn map<U>(self, change: impl Fn(T) -> U) -> Kinds<U> {
+        Kinds {
+            used: change(self.used),
+            long: change(self.long),
+            longest: change(self.longest),
+        }
+    }
+}
+
+/// How to filter an edge along four units.
 #[derive(Clone, Copy)]
 struct Edge {
-    /// The units that have the edge.
-    is_used: u32,
-    /// Those where three samples on each side can change.
-    is_long: u32,
-    /// Those where seven samples on each side can change.
-    is_longest: u32,
-    levels: [u8; 4],
+    /// A byte for each unit, 255 or 0.
+    kinds: Kinds<u32>,
+    /// The bytes of the limits of each unit: `limit`, `edge_limit` and `threshold`.
+    limits: [[u8; 4]; 4],
 }
 
 impl Edge {
-    /// The edge of some units at an offset of 0 or 4. `lanes` gives 1 in the byte of each of these units, from all of them.
+    /// `units` has a byte for each unit, 1 or 0.
     #[inline(always)]
-    fn new(edges: &Edges, offset: usize, lanes: impl Fn(u64) -> u32, levels: [u8; 4]) -> Self {
-        let [is_used, is_long, is_longest] = if offset == 0 {
-            [edges.starts(), edges.size_16 | edges.size_8, edges.size_16]
-        } else {
-            [edges.middle, 0, 0]
-        };
+    fn new(units: Kinds<u32>, limits: [Limits; 4]) -> Self {
         Edge {
-            is_used: lanes(is_used) * 0xFF,
-            is_long: lanes(is_long) * 0xFF,
-            is_longest: lanes(is_longest) * 0xFF,
-            levels,
+            kinds: units.map(|units| units * 0xFF),
+            limits: limits.map(|limits| [limits.limit, limits.edge_limit, limits.threshold, limits.level]),
         }
     }
 
     /// If only two of four units have the edge, moves them to the start, and gives how many units there are before them.
     #[inline(always)]
     fn half(self) -> Option<(Self, usize)> {
-        if self.is_used >> 16 == 0 {
+        if self.kinds.used >> 16 == 0 {
             return Some((self, 0));
         }
-        let [.., a, b] = self.levels;
-        (self.is_used & 0xFFFF == 0).then_some((
+        let [.., a, b] = self.limits;
+        (self.kinds.used & 0xFFFF == 0).then_some((
             Edge {
-                is_used: self.is_used >> 16,
-                is_long: self.is_long >> 16,
-                is_longest: self.is_longest >> 16,
-                levels: [a, b, 0, 0],
+                kinds: self.kinds.map(|units| units >> 16),
+                limits: [a, b, a, b],
             },
             2,
         ))
     }
 
     #[inline(always)]
-    fn filter_columns_of<V: Bytes>(
-        self,
-        source: V::Source,
-        view: &mut PlaneView<'_, u8>,
-        at: usize,
-        limits: &[Limits; 64],
-    ) {
+    fn filter_columns_of<V: Bytes>(self, source: V::Source, view: &mut PlaneView<'_, u8>, at: usize) {
         if V::LANES == 32 {
             if let Some((edge, before)) = self.half() {
-                filter_columns::<u8x16>((), view, at + 8 * before * view.stride, edge, limits);
+                filter_columns::<u8x16>((), view, at + 8 * before * view.stride, edge);
                 return;
             }
         }
-        filter_columns::<V>(source, view, at, self, limits);
+        filter_columns::<V>(source, view, at, self);
     }
 
     #[inline(always)]
-    fn filter_rows_of<V: Bytes>(
-        self,
-        source: V::Source,
-        view: &mut PlaneView<'_, u8>,
-        at: usize,
-        limits: &[Limits; 64],
-    ) {
+    fn filter_rows_of<V: Bytes>(self, source: V::Source, view: &mut PlaneView<'_, u8>, at: usize) {
         if V::LANES == 32 {
             if let Some((edge, before)) = self.half() {
-                filter_rows::<u8x16>((), view, at + 8 * before, edge, limits);
+                filter_rows::<u8x16>((), view, at + 8 * before, edge);
                 return;
             }
         }
-        filter_rows::<V>(source, view, at, self, limits);
+        filter_rows::<V>(source, view, at, self);
     }
 }
 
 /// Filters across the vertical edge on the left of the sample `at`.
 #[inline(always)]
-fn filter_columns<V: Bytes>(
-    source: V::Source,
-    view: &mut PlaneView<'_, u8>,
-    at: usize,
-    edge: Edge,
-    limits: &[Limits; 64],
-) {
+fn filter_columns<V: Bytes>(source: V::Source, view: &mut PlaneView<'_, u8>, at: usize, edge: Edge) {
     let stride = view.stride;
-    let mut lines = [V::splat(source, 0); 16];
-    if edge.is_longest == 0 {
-        let data = &mut view.data[at - 4..][..(V::LANES - 1) * stride + 8];
-        // No filter changes samples that are all equal. This is common in screen recordings.
-        if are_even::<8>(data, stride, V::LANES) {
+    if edge.kinds.longest == 0 {
+        let data = &mut view.data[at - 4..];
+        let columns = interleave(interleave(interleave(load_eights::<V>(source, data, stride))));
+        if are_equal(source, &columns) {
             return;
         }
-        let mut columns = [lines[0]; 8];
-        for (i, columns) in columns.iter_mut().enumerate() {
-            let row = |row: usize| start_of(&data[(i + row) * stride..]);
-            *columns = V::load_eights(source, row);
-        }
-        let columns = interleave(interleave(interleave(columns)));
+        let mut lines = [V::splat(source, 0); 16];
         lines[4..12].copy_from_slice(&columns);
-        if filter(source, &mut lines, edge, limits) > 0 {
-            store_columns(&lines, data, stride);
+        if filter(source, &mut lines, edge) > 0 {
+            store_eights(&lines, data, stride);
         }
         return;
     }
-    let data = &mut view.data[at - 8..][..(V::LANES - 1) * stride + 16];
-    if are_even::<16>(data, stride, V::LANES) {
+    let data = &mut view.data[at - 8..];
+    let mut lines = interleave(interleave(interleave(interleave(load_halves::<V>(
+        source, data, stride,
+    )))));
+    if are_equal(source, &lines) {
         return;
     }
-    for (i, line) in lines.iter_mut().enumerate() {
-        *line = V::load_halves(source, |half| start_of(&data[(i + 16 * half) * stride..]));
-    }
-    let mut lines = interleave(interleave(interleave(interleave(lines))));
-    let changed = filter(source, &mut lines, edge, limits);
+    let changed = filter(source, &mut lines, edge);
     if changed > 4 {
         let rows = interleave(interleave(interleave(interleave(lines))));
-        for (i, rows) in rows.iter().enumerate() {
-            for (half, row) in rows.halves()[..V::LANES / 16].iter().enumerate() {
-                data[(i + 16 * half) * stride..][..16].copy_from_slice(row);
+        for half in 0..V::LANES / 16 {
+            for (row, rows) in rows_mut(&mut data[16 * half * stride..], stride, 16).zip(&rows) {
+                row[..16].copy_from_slice(&rows.halves()[half]);
             }
         }
     } else if changed > 0 {
-        store_columns(&lines, &mut data[4..], stride);
+        store_eights(&lines, &mut data[4..], stride);
     }
+}
+
+/// Loads 16 samples from each of the first rows. Each vector has a row, and the one 16 rows below if it has 32 lanes.
+#[inline(always)]
+fn load_halves<V: Bytes>(source: V::Source, data: &[u8], stride: usize) -> Lines<V> {
+    let mut first = View::new(data, stride).rows::<16>(16);
+    let mut last = View::new(&data[(V::LANES - 16) * stride..], stride).rows::<16>(16);
+    let mut lines = [V::splat(source, 0); 16];
+    for line in &mut lines {
+        let Some(first) = first.next() else { break };
+        let last = if V::LANES == 32 { last.next() } else { None };
+        *line = V::load_halves(source, first, last.unwrap_or(first));
+    }
+    lines
+}
+
+/// Loads eight samples from each of the first rows. Each vector has the rows with the same position in groups of eight,
+/// where those of two groups are interleaved.
+#[inline(always)]
+fn load_eights<V: Bytes>(source: V::Source, data: &[u8], stride: usize) -> [V; 8] {
+    let rows = |first: usize| View::new(&data[first * stride..], stride).rows::<8>(8);
+    let (mut a, mut b) = (rows(0), rows(8));
+    let (mut c, mut d) = (rows(V::LANES - 16), rows(V::LANES - 8));
+    let mut vectors = [V::splat(source, 0); 8];
+    for vector in &mut vectors {
+        let (Some(a), Some(b)) = (a.next(), b.next()) else {
+            break;
+        };
+        let (c, d) = if V::LANES == 32 {
+            (c.next(), d.next())
+        } else {
+            (None, None)
+        };
+        *vector = V::load_eights(source, [a, b, c.unwrap_or(a), d.unwrap_or(b)]);
+    }
+    vectors
 }
 
 /// Stores the eight columns in the middle.
 #[inline(always)]
-fn store_columns<V: Bytes>(lines: &Lines<V>, data: &mut [u8], stride: usize) {
+fn store_eights<V: Bytes>(lines: &Lines<V>, data: &mut [u8], stride: usize) {
     let mut columns = [lines[0]; 8];
     columns.copy_from_slice(&lines[4..12]);
+    // Each half has two rows.
     let rows = interleave(interleave(interleave(columns)));
-    for (i, rows) in rows.iter().enumerate() {
-        for (half, rows) in rows.halves()[..V::LANES / 16].iter().enumerate() {
-            let at = (2 * i + 16 * half) * stride;
-            data[at..][..8].copy_from_slice(&rows[..8]);
-            data[at + stride..][..8].copy_from_slice(&rows[8..]);
+    for half in 0..V::LANES / 16 {
+        let mut out = rows_mut(&mut data[16 * half * stride..], stride, 16);
+        for rows in &rows {
+            let rows = rows.halves()[half];
+            if let (Some(a), Some(b)) = (out.next(), out.next()) {
+                a[..8].copy_from_slice(&rows[..8]);
+                b[..8].copy_from_slice(&rows[8..]);
+            }
         }
     }
 }
 
 /// Filters across the horizontal edge above the sample `at`.
 #[inline(always)]
-fn filter_rows<V: Bytes>(
-    source: V::Source,
-    view: &mut PlaneView<'_, u8>,
-    at: usize,
-    edge: Edge,
-    limits: &[Limits; 64],
-) {
+fn filter_rows<V: Bytes>(source: V::Source, view: &mut PlaneView<'_, u8>, at: usize, edge: Edge) {
     let stride = view.stride;
     let mut lines = [V::splat(source, 0); 16];
-    // The number of samples on each side that the filter depends on.
-    let reach = if edge.is_longest == 0 { 4 } else { 8 };
-    let first = at - reach * stride;
-    let data = &view.data[first..][..(2 * reach - 1) * stride + V::LANES];
-    for (i, line) in lines[8 - reach..8 + reach].iter_mut().enumerate() {
-        *line = V::load(source, &data[i * stride..]);
+    // The filter depends on four or eight samples on each side.
+    if edge.kinds.longest == 0 {
+        let rows: [V; 8] = load_rows(source, &view.data[at - 4 * stride..], stride);
+        if are_equal(source, &rows) {
+            return;
+        }
+        lines[4..12].copy_from_slice(&rows);
+    } else {
+        lines = load_rows(source, &view.data[at - 8 * stride..], stride);
+        if are_equal(source, &lines) {
+            return;
+        }
     }
-    let start = lines[8 - reach];
-    let mut difference = V::splat(source, 0);
-    for &line in &lines[8 - reach..8 + reach] {
-        difference = difference | (line ^ start);
-    }
-    // No filter changes samples that are all equal. This is common in screen recordings.
-    if difference.is_zero() {
-        return;
-    }
-    let changed = filter(source, &mut lines, edge, limits);
+    let changed = filter(source, &mut lines, edge);
     let rows = rows_mut(&mut view.data[at - changed * stride..], stride, 2 * changed);
     for (row, line) in rows.zip(&lines[8 - changed..8 + changed]) {
         line.store(row);
     }
 }
 
-/// Whether the samples of each row are equal. `N` is 8 or 16.
+/// Loads the first samples of the first rows.
 #[inline(always)]
-fn are_even<const N: usize>(data: &[u8], stride: usize, height: usize) -> bool {
-    let difference = |row: &[u8; N]| {
-        let first = u64::from_le_bytes(*start_of(row));
-        let last = u64::from_le_bytes(*start_of(&row[N - 8..]));
-        (first ^ first.rotate_left(8)) | (first ^ last)
-    };
-    let mut rows = View::new(data, stride).rows::<N>(height);
-    // The first row is often enough to know. After it, a test for each row would take more time than it saves.
-    rows.next().map_or(true, |row| difference(row) == 0) && rows.fold(0, |all, row| all | difference(row)) == 0
+fn load_rows<V: Bytes, const N: usize>(source: V::Source, mut data: &[u8], stride: usize) -> [V; N] {
+    // With this, there is only one length to check for each row.
+    assert!(stride >= V::LANES, "{} samples in rows of {stride}", V::LANES);
+    let mut lines = [V::splat(source, 0); N];
+    for (i, line) in lines.iter_mut().enumerate() {
+        let mut row = data;
+        if i + 1 < N {
+            (row, data) = data.split_at(stride);
+        }
+        *line = V::load(source, row);
+    }
+    lines
+}
+
+/// Whether all the lines are equal. No filter changes such samples. This is common in screen recordings.
+#[inline(always)]
+fn are_equal<V: Bytes>(source: V::Source, lines: &[V]) -> bool {
+    let mut difference = V::splat(source, 0);
+    for &line in lines {
+        difference = difference | (line ^ lines[0]);
+    }
+    difference.is_zero()
 }
 
 /// Interleaves the lanes of the first half of the vectors with those of the second half, separately for each 16 lanes.
@@ -362,9 +410,9 @@ fn shift_right_signed<V: Bytes, const SHIFT: i32>(source: V::Source, values: V) 
 
 /// Filters the lanes, eight for each unit. Gives how many samples on each side of the edge can have changed.
 #[inline(always)]
-fn filter<V: Bytes>(source: V::Source, v: &mut Lines<V>, edge: Edge, limits: &[Limits; 64]) -> usize {
-    let limits = edge.levels.map(|level| limits[usize::from(level) & 63]);
-    let units = |bytes: [u8; 4]| V::spread(source, bytes);
+fn filter<V: Bytes>(source: V::Source, v: &mut Lines<V>, edge: Edge) -> usize {
+    let [limit, edge_limit, threshold] = V::spread_units(source, edge.limits);
+    let units = |units: u32| V::spread(source, units.to_le_bytes());
     let splat = |byte: u8| V::splat(source, byte);
 
     let (p3, p2, p1, p0) = (v[4], v[5], v[6], v[7]);
@@ -378,35 +426,33 @@ fn filter<V: Bytes>(source: V::Source, v: &mut Lines<V>, edge: Edge, limits: &[L
     let across = middle
         .saturating_add(middle)
         .saturating_add(shift_right::<V, 1>(source, distance(p1, q1)));
-    let mask = units(edge.is_used.to_le_bytes())
-        & is_within(near.max(far), units(limits.map(|limits| limits.limit as u8)))
-        & is_within(across, units(limits.map(|limits| limits.edge_limit as u8)));
+    let mask = units(edge.kinds.used) & is_within(near.max(far), limit) & is_within(across, edge_limit);
     if mask.is_zero() {
         return 0;
     }
-    let is_flat = if edge.is_long == 0 {
+    let is_flat = if edge.kinds.long == 0 {
         splat(0)
     } else {
         let spread = distance(p2, p0)
             .max(distance(q2, q0))
             .max(distance(p3, p0))
             .max(distance(q3, q0));
-        mask & units(edge.is_long.to_le_bytes()) & is_within(near.max(spread), splat(1))
+        mask & units(edge.kinds.long) & is_within(near.max(spread), splat(1))
     };
-    let is_very_flat = if edge.is_longest == 0 {
+    let is_very_flat = if edge.kinds.longest == 0 {
         splat(0)
     } else {
         let mut spread = splat(0);
         for k in 0..4 {
             spread = spread.max(distance(v[k], p0)).max(distance(v[12 + k], q0));
         }
-        is_flat & units(edge.is_longest.to_le_bytes()) & is_within(spread, splat(1))
+        is_flat & units(edge.kinds.longest) & is_within(spread, splat(1))
     };
 
     // Each lane is changed by one of the filters below, or by none.
     let others = mask ^ is_flat;
     if !others.is_zero() {
-        let is_smooth = is_within(near, units(limits.map(|limits| limits.threshold as u8)));
+        let is_smooth = is_within(near, threshold);
         // Signed values around the middle.
         let middle = splat(0x80);
         let (a1, a0, b0, b1) = (p1 ^ middle, p0 ^ middle, q0 ^ middle, q1 ^ middle);
@@ -543,7 +589,7 @@ mod tests {
     fn units(state: &mut u32, density: u32) -> Units {
         let mut units = Units {
             edges: [Edges::default(); 2],
-            levels: [0; 8],
+            levels: [[0; 8]; 8],
         };
         for edges in &mut units.edges {
             for unit in 0..64 {
@@ -554,7 +600,7 @@ mod tests {
             }
         }
         for levels in &mut units.levels {
-            *levels = u64::from_le_bytes(std::array::from_fn(|_| (random(state) % 64) as u8));
+            *levels = std::array::from_fn(|_| (random(state) % 64) as u8);
         }
         units
     }
@@ -566,7 +612,7 @@ mod tests {
         for round in 0..600 {
             let original = samples(&mut state);
             let units = units(&mut state, [1, 4, 8, 16][round % 4]);
-            let limits = std::array::from_fn(|level| Limits::new(level as i32, round as i32 / 4 % 8));
+            let limits = std::array::from_fn(|level| Limits::new(level as u8, round as u8 / 4 % 8));
 
             let mut words: Vec<u16> = original.iter().map(|&sample| u16::from(sample)).collect();
             edge_filter::filter_units(&mut view(&mut words), ORIGIN, &units, &limits, 8);
