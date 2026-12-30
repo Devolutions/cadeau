@@ -15,6 +15,15 @@ The source is the text of the AV1 specification, version 1.0.0 with Errata 1. Co
 | `transform/forward.rs` | 7.13 | The specification only describes the inverse. The steps are those of the inverse, run backwards. |
 | `encoder` | | Our own methods. The specification only says how to read a stream. |
 
+# Checking the tables again
+
+`tools/tables.py` writes the large tables from the text of the specification, and leaves the rest of the files as it is. It only needs Python and a clone of <https://github.com/AOMediaCodec/av1-spec>. The files here come from the commit `5e04f3f75e73a5898d7616c47c52f032144b8f80`.
+
+    python tools/tables.py path/to/av1-spec src
+    cargo fmt -p xmf-av1
+
+After this, `git diff` must show nothing. With `--check` instead of `src`, the script compares the rules that the crate uses for the other tables (scans, matrices, block sizes) with the ones of the specification.
+
 # Choices
 
 - `forbid(unsafe_code)`. Vectors come from the crate `wide`.
