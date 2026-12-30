@@ -19,6 +19,7 @@
 #![allow(dead_code, unused_imports)] // Until the decoder uses everything.
 
 mod bits;
+mod block;
 mod encoder;
 mod entropy;
 mod error;

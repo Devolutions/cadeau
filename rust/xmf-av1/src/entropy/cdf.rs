@@ -24,6 +24,21 @@ impl<const LEN: usize> Cdf<LEN> {
         Self(values)
     }
 
+    /// Makes probabilities for a symbol with two values. `probability` is the one of the second value, in 1/32768.
+    pub fn from_probability(probability: u16) -> Self {
+        let mut values = [0; LEN];
+        values[0] = probability;
+        Self(values)
+    }
+
+    /// Returns the probability of a value, in 1/32768.
+    pub fn probability(&self, symbol: usize) -> u16 {
+        // The last element is the count, and nothing is larger than the last value.
+        let larger_than = |symbol: usize| if symbol < LEN - 1 { self.0[symbol] } else { 0 };
+        let from = if symbol == 0 { 1 << 15 } else { larger_than(symbol - 1) };
+        from - larger_than(symbol)
+    }
+
     /// Makes `symbol` more likely.
     #[inline]
     pub(super) fn adapt(&mut self, symbol: usize, symbol_count: usize) {
