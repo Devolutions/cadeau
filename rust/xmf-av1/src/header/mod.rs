@@ -2,6 +2,7 @@
 
 mod frame;
 mod sequence;
+mod write;
 
 pub use frame::{
     CdefParams, DeltaParams, FilmGrain, FrameHeader, FrameSize, FrameType, GlobalMotion, GrainPlane, InterpFilter,

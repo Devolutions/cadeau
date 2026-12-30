@@ -624,6 +624,7 @@ name = "xmf-av1"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "safe_arch",
  "wide",
 ]
 

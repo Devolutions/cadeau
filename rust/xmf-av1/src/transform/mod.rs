@@ -1,5 +1,6 @@
 //! Inverse transforms: section 7.13 of the specification.
 
+pub mod forward;
 mod lanes;
 mod one_dimension;
 #[cfg(test)]

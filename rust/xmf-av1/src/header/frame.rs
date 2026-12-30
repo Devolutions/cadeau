@@ -86,7 +86,7 @@ pub struct LoopFilterParams {
 impl LoopFilterParams {
     const REF_DELTAS: [i8; 8] = [1, 0, 0, 0, -1, 0, -1, -1];
 
-    fn without_past() -> Self {
+    pub(super) fn without_past() -> Self {
         Self {
             has_deltas: true,
             ref_deltas: Self::REF_DELTAS,

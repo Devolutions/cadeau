@@ -13,10 +13,13 @@
     clippy::type_complexity,
     clippy::useless_let_if_seq
 )]
+// `clippy.toml` has the Rust version of the other crates: this one asks for a newer one.
+#![allow(clippy::incompatible_msrv)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![allow(dead_code, unused_imports)] // Until the decoder uses everything.
 
 mod bits;
+mod encoder;
 mod entropy;
 mod error;
 mod header;

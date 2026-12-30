@@ -5,7 +5,7 @@
 use super::lanes::{Lanes, Range};
 
 /// `cos128()`: `4096 * cos(angle * PI / 128)`, for angles from 0 to 255.
-const fn cos128(angle: usize) -> i32 {
+pub(super) const fn cos128(angle: usize) -> i32 {
     #[rustfmt::skip]
     const TABLE: [i32; 65] = [
         4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857, 3822, 3784, 3745,
@@ -22,12 +22,12 @@ const fn cos128(angle: usize) -> i32 {
     }
 }
 
-const fn sin128(angle: usize) -> i32 {
+pub(super) const fn sin128(angle: usize) -> i32 {
     cos128(angle + 192)
 }
 
 /// `brev()`: the lowest `count` bits in the reverse order.
-const fn reverse_bits(count: u32, value: usize) -> usize {
+pub(super) const fn reverse_bits(count: u32, value: usize) -> usize {
     value.reverse_bits() >> (usize::BITS - count)
 }
 
@@ -157,7 +157,7 @@ pub fn dct<L: Lanes, const N: usize>(input: &[L; N], range: Range) -> [L; N] {
 
 /// All the pairs `(i, j)` with `i < I` and `j < J`.
 #[inline(always)]
-fn pairs<const I: usize, const J: usize>() -> impl Iterator<Item = (usize, usize)> {
+pub(super) fn pairs<const I: usize, const J: usize>() -> impl Iterator<Item = (usize, usize)> {
     (0..I).flat_map(|i| (0..J).map(move |j| (i, j)))
 }
 
