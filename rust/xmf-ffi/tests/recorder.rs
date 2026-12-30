@@ -804,7 +804,7 @@ fn h264_is_in_mp4_files() {
     };
     record();
     let file = Movie::open(&path);
-    assert_eq!((&*file.codec, file.size), ("H264", (322, 180))); // Without the last row.
+    assert_eq!((&*file.codec, file.size), ("H264", (322, 182))); // The last row is there twice.
     assert_eq!(file.times(), [1, 100, 300, 400, 500, 600, 700, 800]);
     assert_eq!(file.duration, Some(899.0)); // The last picture has its real duration.
     for (picture, frame) in file.decode().iter().zip(&frames) {
@@ -853,6 +853,26 @@ fn h264_pictures_can_stay_for_days() {
 }
 
 #[test]
+fn h264_recordings_have_an_even_size() {
+    let directory = TempDir::new("even");
+    let path = directory.join("a.mp4");
+    let recorder = h264_recorder(&path, 65, 47);
+    // The picture has 66 columns, but the recording only has 65. The third frame is too large.
+    for (time, width, level) in [(1000, 65, 40), (1100, 65, 90), (1200, 66, 200), (1300, 65, 140)] {
+        recorder.set_time(time);
+        recorder.set_size(width, 47);
+        recorder.update(&Bgra::grey(width, 47, level));
+    }
+    recorder.set_time(1400);
+    drop(recorder);
+    let movie = Movie::open(&path);
+    assert_eq!(movie.size, (66, 48));
+    for (x, y) in [(8, 8), (65, 8), (8, 47), (65, 47)] {
+        assert_levels(&movie.levels(x, y), &[40, 90, 140]);
+    }
+}
+
+#[test]
 fn h264_files_can_be_read_during_the_recording() {
     let directory = TempDir::new("during");
     let path = directory.join("a.mp4");
@@ -889,8 +909,8 @@ fn h264_has_no_sound_yet() {
     assert!(set_audio(0));
     assert!(recorder.init());
     recorder.uninit();
-    // The smallest size is 16x16.
-    recorder.set_size(15, 16);
+    // The smallest size is 16x16, and an odd one is rounded up.
+    recorder.set_size(14, 16);
     assert!(!recorder.init());
 }
 
@@ -1047,9 +1067,14 @@ fn recordings_can_follow_the_size_of_the_frames() {
         recorder.update(&Bgra::grey(32, 16, 200));
         drop(recorder);
         let movie = Movie::open(&path);
-        let size = if codec == H264 { (64, 46) } else { (65, 47) };
+        let (size, corner) = if codec == H264 {
+            ((66, 48), (65, 47))
+        } else {
+            ((65, 47), (64, 46))
+        };
         assert_eq!((movie.size, movie.key_times()), (size, vec![1]));
         assert_levels(&movie.levels(60, 40), &[40, 40]);
+        assert_levels(&movie.levels(corner.0, corner.1), &[40, 40]);
     }
 }
 

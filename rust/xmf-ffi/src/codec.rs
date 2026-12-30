@@ -31,6 +31,11 @@ impl Codec {
         self != Self::H264
     }
 
+    /// Whether an odd size would lose its last column or row.
+    pub(crate) fn needs_even_size(self) -> bool {
+        self == Self::H264
+    }
+
     /// Longest duration of a frame, in milliseconds. MP4 players support a little more than 6 hours.
     pub(crate) fn max_duration(self) -> Option<u64> {
         (self == Self::H264).then_some(5 * 3_600_000)

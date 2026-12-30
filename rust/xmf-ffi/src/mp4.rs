@@ -42,7 +42,7 @@ impl<W: Write> Mp4Writer<W> {
     pub(crate) fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), MuxError> {
         self.output = match core::mem::replace(&mut self.output, Output::Failed) {
             Output::Empty(output) => {
-                // The size comes from the frame: an odd one loses its last column or row.
+                // The size comes from the frame.
                 let mut video = VideoTrack::new(Codec::H264);
                 video.colour = Some(Colour::full_range_bt709());
                 Output::Started(Box::new((self.create)(output, MovieHeader::new(video))?))

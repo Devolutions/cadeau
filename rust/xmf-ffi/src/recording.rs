@@ -190,8 +190,8 @@ impl Recording {
             return None;
         }
         let picture = match config.resize_mode {
-            ResizeMode::Keep => Picture::new(config.size)?,
-            ResizeMode::Follow => Picture::even(config.size)?,
+            ResizeMode::Keep if !config.codec.needs_even_size() => Picture::new(config.size)?,
+            ResizeMode::Keep | ResizeMode::Follow => Picture::even(config.size)?,
         };
         let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
@@ -254,7 +254,13 @@ impl Recording {
     /// Changes the picture. Returns `false`, without any effect, if the frame must be ignored.
     fn update_picture(&mut self, frame: Plane<'_>, size: Size) -> bool {
         match self.config.resize_mode {
-            ResizeMode::Keep => self.picture.update(frame, size),
+            // The picture can have a column or a row more than the recording.
+            ResizeMode::Keep if size == self.config.size => self.picture.update_all(frame, size),
+            ResizeMode::Keep => {
+                size.width <= self.config.size.width
+                    && size.height <= self.config.size.height
+                    && self.picture.update(frame, size)
+            }
             ResizeMode::Follow if self.picture.is_even_size_of(size) => self.picture.update_all(frame, size),
             ResizeMode::Follow => {
                 let Some(mut picture) = Picture::even(size) else {

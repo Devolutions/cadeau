@@ -55,7 +55,7 @@ pub enum RecorderCodec {
     /// H.264 in MP4, which nearly all devices and programs can play. The file name should end with `.mp4`.
     ///
     /// - The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
-    ///   loses its last column or row, unless the recording follows the size of the frames.
+    ///   is rounded up: the last column or row is there twice.
     /// - There is no sound yet: [`RecorderBuilder::init`] fails with [`RecorderBuilder::audio`].
     /// - A file whose size changes may not play on Apple devices.
     /// - [`RecorderBuilder::cues_first`] has no effect.

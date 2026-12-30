@@ -38,7 +38,7 @@ typedef enum
 	 * H.264 in MP4, which nearly all devices and programs can play. The file name should end with ".mp4".
 	 *
 	 * - The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
-	 *   loses its last column or row, except with XMF_RECORDER_RESIZE_FOLLOW.
+	 *   is rounded up: the last column or row is there twice.
 	 * - There is no sound yet: XmfRecorder_Init returns false if XmfRecorder_SetAudioFormat gave a format.
 	 * - With XMF_RECORDER_RESIZE_FOLLOW, a file whose size changes may not play on Apple devices.
 	 * - XmfRecorder_SetCuesFirst has no effect.
