@@ -51,7 +51,13 @@ pub enum RecorderCodec {
     /// It is made for screens: text stays sharp at a low bitrate. It takes more processor time than VP8, mostly when the
     /// whole screen changes, and old devices cannot play it.
     Av1,
-    /// H.264 in MP4. Not available yet.
+    /// H.264 in MP4, which nearly all devices and programs can play. The file name should end with `.mp4`.
+    ///
+    /// - The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
+    ///   loses its last column or row, unless the recording follows the size of the frames.
+    /// - There is no sound yet: [`RecorderBuilder::init`] fails with [`RecorderBuilder::audio`].
+    /// - A file whose size changes may not play on Apple devices.
+    /// - [`RecorderBuilder::cues_first`] has no effect.
     H264,
 }
 

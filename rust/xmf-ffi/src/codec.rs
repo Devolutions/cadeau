@@ -11,6 +11,7 @@ pub(crate) enum Codec {
     Vp8,
     Vp9,
     Av1,
+    H264,
 }
 
 impl Codec {
@@ -20,8 +21,19 @@ impl Codec {
             0 => Some(Self::Vp8),
             1 => Some(Self::Vp9),
             2 => Some(Self::Av1),
+            3 => Some(Self::H264),
             _ => None,
         }
+    }
+
+    /// Whether the file can also have sound.
+    pub(crate) fn has_sound(self) -> bool {
+        self != Self::H264
+    }
+
+    /// Longest duration of a frame, in milliseconds. MP4 players support a little more than 6 hours.
+    pub(crate) fn max_duration(self) -> Option<u64> {
+        (self == Self::H264).then_some(5 * 3_600_000)
     }
 }
 
@@ -32,6 +44,8 @@ pub(crate) struct EncoderSettings {
     pub(crate) height: u32,
     /// In kbit/s.
     pub(crate) bitrate: u32,
+    /// Highest number of frames per second.
+    pub(crate) frame_rate: u32,
     /// From 1 to 10.
     pub(crate) quality: u32,
     /// Whether the recorder asks for all the key frames that seeking needs.
@@ -71,6 +85,7 @@ pub(crate) fn create_encoder(codec: Codec, settings: EncoderSettings) -> Option<
         Codec::Vp8 => Box::new(vp8(settings)?),
         Codec::Vp9 => Box::new(vp9(settings)?),
         Codec::Av1 => Box::new(Av1Encoder::new(settings)?),
+        Codec::H264 => Box::new(h264(settings)?),
     })
 }
 
@@ -158,6 +173,51 @@ impl FrameEncoder for Av1Encoder {
             data: &self.data,
             timestamp,
             is_key_frame: packet.is_key,
+        }))
+    }
+}
+
+fn h264(settings: EncoderSettings) -> Option<xmf_h264::Encoder> {
+    let mut config = xmf_h264::EncoderConfig::new(settings.width, settings.height);
+    config.content = xmf_h264::Content::Screen;
+    #[allow(clippy::cast_precision_loss)] // It is at most 30.
+    let frame_rate = settings.frame_rate as f32;
+    config.frame_rate = frame_rate;
+    config.bitrate = settings.bitrate.saturating_mul(1000);
+    // Text stays readable, and no frame is dropped.
+    config.rate_control = xmf_h264::RateControl::Quality;
+    config.skip_frames = false;
+    config.entropy_coding = xmf_h264::EntropyCoding::Cabac;
+    // The container also has them, but some players only use those of the stream.
+    config.color = Some(xmf_h264::ColorDescription {
+        full_range: true,
+        primaries: 1,
+        transfer: 13,
+        matrix: 1,
+    });
+    xmf_h264::Encoder::new(config).ok()
+}
+
+impl FrameEncoder for xmf_h264::Encoder {
+    fn encode(
+        &mut self,
+        picture: &Picture,
+        timestamp: i64,
+        duration: u64,
+        force_key_frame: bool,
+    ) -> Result<Option<Packet<'_>>, EncodeError> {
+        checked_time(timestamp, duration)?;
+        let planes = picture
+            .planes()
+            .map(|(data, stride)| xmf_h264::ImagePlane { data, stride });
+        let image = xmf_h264::Image::new(picture.width(), picture.height(), planes).map_err(|_| EncodeError::Failed)?;
+        let mut flags = xmf_h264::FrameFlags::default();
+        flags.force_key_frame = force_key_frame;
+        let packet = self.encode(&image, timestamp, flags).map_err(|_| EncodeError::Failed)?;
+        Ok(packet.map(|packet| Packet {
+            data: packet.data,
+            timestamp,
+            is_key_frame: packet.is_key_frame,
         }))
     }
 }

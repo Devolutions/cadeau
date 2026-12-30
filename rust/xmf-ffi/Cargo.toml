@@ -5,7 +5,7 @@ description = "C interface of the pure Rust parts of XMF, linked into the native
 publish = false # Only built by CMake, as part of the native library.
 edition.workspace = true
 rust-version = "1.84" # For `xmf-av1`.
-license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND BSD-2-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx, `xmf-opus` from libopus. `xmf-av1` has tables of the AV1 specification.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND BSD-2-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx, `xmf-opus` from libopus. `xmf-av1` has tables of the AV1 specification, and `xmf-h264` is derived from openh264.
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -20,7 +20,9 @@ workspace = true
 [dependencies]
 xmf-av1 = { path = "../xmf-av1" }
 xmf-color = { path = "../xmf-color" }
+xmf-h264 = { path = "../xmf-h264" }
 xmf-image = { path = "../xmf-image" }
+xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus" }
 xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }

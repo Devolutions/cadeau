@@ -17,6 +17,7 @@ mod buffer;
 mod codec;
 mod image;
 mod interleave;
+mod mp4;
 mod path;
 mod picture;
 mod recorder;

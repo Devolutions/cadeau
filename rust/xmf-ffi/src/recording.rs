@@ -19,6 +19,10 @@ const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 /// inserts them more often at a high frame rate.
 const KEY_FRAME_INTERVAL: u64 = 15;
 
+/// How many times a picture can be encoded again for one that is too long for the file: 41 days. More is an error of the
+/// clock.
+const MAX_REPEATS: u64 = 200;
+
 /// With sound, how long a picture can stay before it is encoded again, in milliseconds. Players of live streams stop at
 /// the last picture, even if there is sound after it.
 const REPEAT_INTERVAL: i64 = 1000;
@@ -81,6 +85,7 @@ impl RecordingConfig {
             width,
             height,
             bitrate: bitrate(width, height, self.frame_rate, self.quality),
+            frame_rate: self.frame_rate,
             quality: self.quality,
             has_timed_key_frames: self.key_frame_interval.is_some(),
         };
@@ -156,8 +161,11 @@ impl Sound {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, or if the size is not supported.
+    /// Starts a recording. Returns `None` if the file cannot be created, or if the size or the sound is not supported.
     pub(crate) fn new(config: RecordingConfig, destination: Destination) -> Option<Self> {
+        if config.audio.is_some() && !config.codec.has_sound() {
+            return None;
+        }
         let picture = match config.resize_mode {
             ResizeMode::Keep => Picture::new(config.size)?,
             ResizeMode::Follow => Picture::even(config.size)?,
@@ -241,9 +249,11 @@ impl Recording {
             let now = clock.now();
             self.encode_waiting(now, 1);
             self.keep_up(now);
-            return;
+        } else {
+            self.encode_pending(clock, 1);
         }
-        self.encode_pending(clock, 1);
+        // The C interface cannot report that the output failed, and the next frames will fail too.
+        let _ = self.writer.flush();
     }
 
     /// Encodes the last frame, and completes the output.
@@ -288,7 +298,17 @@ impl Recording {
     ///
     /// The encoder is limited to 292 years. The clock can jump further, for example if the application first gives the
     /// time since the start of the system, then a date. The next frames must not be lost.
-    fn encode_for(&mut self, duration: u64) -> Result<(), EncodeError> {
+    fn encode_for(&mut self, mut duration: u64) -> Result<(), EncodeError> {
+        if let Some(max_duration) = self.config.codec.max_duration() {
+            let repeats = duration.saturating_sub(1) / max_duration;
+            if repeats > MAX_REPEATS {
+                return self.encode(1);
+            }
+            for _ in 0..repeats {
+                self.encode(max_duration)?;
+                duration -= max_duration;
+            }
+        }
         match self.encode(duration) {
             Err(EncodeError::TimeOutOfRange) => self.encode(1),
             result => result,
@@ -326,6 +346,7 @@ impl Recording {
                 data: packet.data,
                 size: Dimensions::new(size.0, size.1),
                 timestamp_ns,
+                end_ns: to_ns(end),
                 is_key_frame: packet.is_key_frame,
             };
             if let Some(sound) = &mut self.sound {

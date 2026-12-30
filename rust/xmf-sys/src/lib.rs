@@ -23,7 +23,7 @@ pub const XMF_RECORDER_CODEC_VP8: u32 = 0;
 pub const XMF_RECORDER_CODEC_VP9: u32 = 1;
 /// AV1 in WebM.
 pub const XMF_RECORDER_CODEC_AV1: u32 = 2;
-/// H.264 in MP4. Not available yet.
+/// H.264 in MP4.
 pub const XMF_RECORDER_CODEC_H264: u32 = 3;
 
 /// The size of a recording stays the same. This is the default.

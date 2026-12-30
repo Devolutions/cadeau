@@ -12,6 +12,7 @@ struct Picture {
     data: Vec<u8>,
     size: Dimensions,
     timestamp_ns: u64,
+    end_ns: u64,
     is_key_frame: bool,
 }
 
@@ -33,6 +34,7 @@ impl Interleaver {
             data: frame.data.to_vec(),
             size: frame.size,
             timestamp_ns: frame.timestamp_ns,
+            end_ns: frame.end_ns,
             is_key_frame: frame.is_key_frame,
         });
     }
@@ -78,6 +80,7 @@ impl Interleaver {
                 data: &picture.data,
                 size: picture.size,
                 timestamp_ns: picture.timestamp_ns,
+                end_ns: picture.end_ns,
                 is_key_frame: picture.is_key_frame,
             });
         }

@@ -1,4 +1,4 @@
-//! Writes the encoded frames of a recording, as WebM.
+//! Writes the encoded frames of a recording.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -14,6 +14,7 @@ use xmf_webm::{
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
+use crate::mp4::Mp4Writer;
 
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
 const FILE_BLOCK: usize = 4096;
@@ -34,6 +35,8 @@ pub(crate) struct EncodedFrame<'a> {
     pub(crate) data: &'a [u8],
     pub(crate) size: Dimensions,
     pub(crate) timestamp_ns: u64,
+    /// When the next frame starts, unless this one is repeated or replaced.
+    pub(crate) end_ns: u64,
     pub(crate) is_key_frame: bool,
 }
 
@@ -51,8 +54,68 @@ pub(crate) struct WriterConfig {
 pub(crate) struct RecordingWriter(Output);
 
 enum Output {
-    File(WebmWriter<BufWriter<File>>, PathBuf),
-    Buffer(WebmWriter<BufferWriter>),
+    File(Container<BufWriter<File>>, PathBuf),
+    Buffer(Container<BufferWriter>),
+}
+
+/// The output failed, or cannot have this frame.
+#[derive(Debug)]
+pub(crate) struct WriteError;
+
+impl From<io::Error> for WriteError {
+    fn from(_: io::Error) -> Self {
+        Self
+    }
+}
+
+impl From<MuxError> for WriteError {
+    fn from(_: MuxError) -> Self {
+        Self
+    }
+}
+
+impl From<xmf_mp4::MuxError> for WriteError {
+    fn from(_: xmf_mp4::MuxError) -> Self {
+        Self
+    }
+}
+
+/// Format of the file, which depends on the codec.
+enum Container<W> {
+    Webm(WebmWriter<W>),
+    Mp4(Mp4Writer<W>),
+}
+
+impl<W: Write> Container<W> {
+    fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), WriteError> {
+        match self {
+            Self::Webm(writer) => writer.write(frame)?,
+            Self::Mp4(writer) => writer.write(frame)?,
+        }
+        Ok(())
+    }
+
+    fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), WriteError> {
+        match self {
+            Self::Webm(writer) => Ok(writer.write_sound(packet)?),
+            Self::Mp4(_) => Err(WriteError),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), WriteError> {
+        match self {
+            Self::Webm(_) => {} // Each frame is written at once.
+            Self::Mp4(writer) => writer.flush()?,
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<W, WriteError> {
+        Ok(match self {
+            Self::Webm(writer) => writer.finish()?,
+            Self::Mp4(writer) => writer.finish()?,
+        })
+    }
 }
 
 impl RecordingWriter {
@@ -61,7 +124,11 @@ impl RecordingWriter {
         Ok(Self(match destination {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
-                Output::File(WebmWriter::new(config, file, Muxer::new_seekable), path)
+                let container = match config.codec {
+                    Codec::H264 => Container::Mp4(Mp4Writer::new(file, xmf_mp4::Muxer::new_seekable, false)),
+                    _ => Container::Webm(WebmWriter::new(config, file, Muxer::new_seekable)),
+                };
+                Output::File(container, path)
             }
             Destination::Buffer(buffer) => {
                 let buffer = BufferWriter::new(buffer);
@@ -69,7 +136,10 @@ impl RecordingWriter {
                     has_cues_first: false,
                     ..config
                 };
-                Output::Buffer(WebmWriter::new(config, buffer, Muxer::new_live))
+                Output::Buffer(match config.codec {
+                    Codec::H264 => Container::Mp4(Mp4Writer::new(buffer, xmf_mp4::Muxer::new_live, true)),
+                    _ => Container::Webm(WebmWriter::new(config, buffer, Muxer::new_live)),
+                })
             }
         }))
     }
@@ -77,7 +147,7 @@ impl RecordingWriter {
     /// Writes a frame. After an error in the output, all the next frames fail too.
     ///
     /// The header of the file has the size of the first frame.
-    pub(crate) fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), MuxError> {
+    pub(crate) fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), WriteError> {
         match &mut self.0 {
             Output::File(writer, _) => writer.write(frame),
             Output::Buffer(writer) => writer.write(frame),
@@ -85,15 +155,23 @@ impl RecordingWriter {
     }
 
     /// Writes a packet of sound. This is only possible after the first frame.
-    pub(crate) fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), MuxError> {
+    pub(crate) fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), WriteError> {
         match &mut self.0 {
             Output::File(writer, _) => writer.write_sound(packet),
             Output::Buffer(writer) => writer.write_sound(packet),
         }
     }
 
+    /// Writes the frames that wait for the next one.
+    pub(crate) fn flush(&mut self) -> Result<(), WriteError> {
+        match &mut self.0 {
+            Output::File(writer, _) => writer.flush(),
+            Output::Buffer(writer) => writer.flush(),
+        }
+    }
+
     /// Completes the recording.
-    pub(crate) fn finish(self) -> Result<(), MuxError> {
+    pub(crate) fn finish(self) -> Result<(), WriteError> {
         match self.0 {
             Output::File(writer, _) => {
                 writer.finish()?.into_inner().map_err(io::IntoInnerError::into_error)?;
@@ -206,6 +284,7 @@ impl<W: Write> WebmWriter<W> {
                 let config = Av1Config::from_packet(first.data);
                 Track::av1(&config.ok_or(MuxError::InvalidFrame("no sequence header"))?)
             }
+            Codec::H264 => return Err(MuxError::InvalidHeader("H.264 is in MP4 files")),
         };
         if let Some(video) = track.video_settings_mut() {
             video.colour = Some(Colour::full_range_bt709());

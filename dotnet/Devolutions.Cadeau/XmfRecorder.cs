@@ -45,7 +45,13 @@ namespace Devolutions.Cadeau
         /// </summary>
         Av1 = 2,
 
-        /// <summary>H.264 in MP4. Not available yet.</summary>
+        /// <summary>
+        /// H.264 in MP4, which nearly all devices and programs can play. The file name should end with ".mp4".
+        /// The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
+        /// loses its last column or row, except with <see cref="XmfRecorderResizeMode.Follow"/>. There is no sound yet, so
+        /// <see cref="XmfRecorder.Init"/> fails with an audio format. With <see cref="XmfRecorderResizeMode.Follow"/>, a file whose
+        /// size changes may not play on Apple devices. <see cref="XmfRecorder.SetCuesFirst"/> has no effect.
+        /// </summary>
         H264 = 3,
     }
 

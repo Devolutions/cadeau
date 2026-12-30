@@ -9,6 +9,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use std::ffi::{CStr, CString, OsString};
+use std::io::Cursor;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -299,7 +300,36 @@ impl Movie {
         Self::parse(&fs::read(path).unwrap())
     }
 
-    fn parse(mut data: &[u8]) -> Self {
+    fn parse(data: &[u8]) -> Self {
+        if data.get(4..8) == Some(b"ftyp") {
+            Self::parse_mp4(data)
+        } else {
+            Self::parse_webm(data)
+        }
+    }
+
+    fn parse_mp4(data: &[u8]) -> Self {
+        let recording = xmf_mp4::Recording::parse(Cursor::new(data)).unwrap();
+        let size = recording.dimensions();
+        let mut movie = Self {
+            codec: "H264".to_owned(),
+            size: (size.width.into(), size.height.into()),
+            duration: Some(recording.duration_ns() as f64 / 1e6),
+            ..Self::default()
+        };
+        let mut frames = recording.into_frames();
+        while let Some(frame) = frames.next_frame().unwrap() {
+            movie.frames.push(Frame {
+                // WebM files start at 1 ms, but MP4 files start at 0.
+                time: i64::try_from(frame.timestamp_ns / 1_000_000).unwrap() + 1,
+                is_key: frame.is_keyframe,
+                data: frame.data.to_vec(),
+            });
+        }
+        movie
+    }
+
+    fn parse_webm(mut data: &[u8]) -> Self {
         const SEGMENT: u64 = 0x1853_8067;
         const INFO: u64 = 0x1549_A966;
         const DURATION: u64 = 0x4489;
@@ -404,6 +434,7 @@ impl Movie {
             "V_VP8" => decode!(xmf_vp8),
             "V_VP9" => decode!(xmf_vp9),
             "V_AV1" => decode!(xmf_av1),
+            "H264" => decode!(xmf_h264),
             codec => panic!("{codec}"),
         }
     }
@@ -606,7 +637,7 @@ fn clock_can_jump_very_far() {
     let codecs: &[u32] = if env::var_os("XMF_LIBRARY").is_some() {
         &[0]
     } else {
-        &[0, 1, 2]
+        &[0, 1, 2, 3]
     };
     for (&codec, jump) in codecs
         .iter()
@@ -723,7 +754,7 @@ fn codec_can_change() {
     );
 
     // The codecs that are not available change nothing.
-    for codec in [3, 4, u32::MAX] {
+    for codec in [4, 5, u32::MAX] {
         assert!(!set_codec(codec), "{codec}");
     }
     recorder.set(functions.set_bip_buffer, buffer.ptr);
@@ -739,6 +770,122 @@ fn codec_can_change() {
     recorder.update(&Bgra::grey(322, 181, 0));
     recorder.uninit();
     assert_eq!(Movie::open(&path).codec, "V_VP8");
+}
+
+/// The value of `XMF_RECORDER_CODEC_H264`.
+const H264: u32 = 3;
+
+fn h264_recorder(path: &Path, width: u32, height: u32) -> Recorder {
+    let recorder = recorder(tested(), path, width, height);
+    // SAFETY: The recorder is valid, and only this thread uses it.
+    assert!(unsafe { (tested_new().set_codec)(recorder.ptr, H264) });
+    recorder
+}
+
+#[test]
+fn h264_is_in_mp4_files() {
+    let directory = TempDir::new("h264");
+    let path = directory.join("a.mp4");
+    let recorder = h264_recorder(&path, 322, 181);
+    let frames: Vec<_> = (0..8).map(|i| Bgra::desktop(322, 181, i)).collect();
+    let record = || {
+        for (time, frame) in (1000..).step_by(100).zip(&frames) {
+            recorder.set_time(time);
+            recorder.update(frame);
+        }
+        recorder.set_time(1800);
+        recorder.uninit();
+    };
+    record();
+    let file = Movie::open(&path);
+    assert_eq!((&*file.codec, file.size), ("H264", (322, 180))); // Without the last row.
+    assert_eq!(file.times(), [1, 100, 300, 400, 500, 600, 700, 800]);
+    assert_eq!(file.duration, Some(899.0)); // The last picture has its real duration.
+    for (picture, frame) in file.decode().iter().zip(&frames) {
+        let expected = &frame.data[4 * (10 * 322 + 10)..][..3];
+        let luma = 0.0722 * f64::from(expected[0]) + 0.7152 * f64::from(expected[1]) + 0.2126 * f64::from(expected[2]);
+        assert!((f64::from(picture.color(10, 10)[0]) - luma).abs() < 12.0);
+    }
+
+    // The stream itself has the colors, for the players that ignore those of the container.
+    let mut decoder = xmf_h264::Decoder::new(xmf_h264::DecoderConfig::default());
+    decoder.decode(&file.frames[0].data).unwrap();
+    let color = decoder.next_frame().unwrap().color();
+    assert!(color.full_range && color.matrix == 1);
+
+    let buffer = Buffer::new(tested());
+    recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
+    record();
+    let live = Movie::parse(&buffer.read_all());
+    assert_eq!((live.size, live.frames), (file.size, file.frames));
+}
+
+/// Players of MP4 only support frames of a few hours.
+#[test]
+fn h264_pictures_can_stay_for_days() {
+    const HOUR: u64 = 3_600_000;
+    let directory = TempDir::new("days");
+    let path = directory.join("a.mp4");
+    for (hours, count) in [(6, 2), (14, 3), (24, 5), (41 * 24, 197)] {
+        let recorder = h264_recorder(&path, 32, 32);
+        recorder.update(&Bgra::grey(32, 32, 20));
+        recorder.set_time(1100);
+        recorder.update(&Bgra::grey(32, 32, 60));
+        recorder.set_time(1100 + hours * HOUR);
+        recorder.update(&Bgra::grey(32, 32, 100));
+        recorder.set_time(1200 + hours * HOUR);
+        drop(recorder);
+        let movie = Movie::open(&path);
+        let (first, others) = movie.levels(9, 9).split_first().map(|(a, b)| (*a, b.to_vec())).unwrap();
+        let (last, still) = others.split_last().unwrap();
+        assert_levels(&[first, *last], &[20, 100]);
+        assert_eq!(still.len(), count, "{hours} hours");
+        assert_levels(still, &vec![60; count]);
+        let end = i64::try_from(200 + hours * HOUR).unwrap();
+        assert_eq!((movie.times()[1], *movie.times().last().unwrap()), (100, end));
+    }
+}
+
+#[test]
+fn h264_files_can_be_read_during_the_recording() {
+    let directory = TempDir::new("during");
+    let path = directory.join("a.mp4");
+    let recorder = h264_recorder(&path, 32, 32);
+    for (time, level) in [(1000, 20), (1100, 60), (1200, 100)] {
+        recorder.set_time(time);
+        recorder.update(&Bgra::grey(32, 32, level));
+    }
+    recorder.set_time(1300);
+    recorder.flush();
+    assert_levels(&Movie::open(&path).levels(9, 9), &[20, 60, 100]);
+    // Nothing is lost after this.
+    recorder.flush();
+    recorder.set_time(1400);
+    recorder.update(&Bgra::grey(32, 32, 140));
+    recorder.set_time(4400); // Long enough to be written without another frame.
+    recorder.update(&Bgra::grey(32, 32, 180));
+    assert_levels(&Movie::open(&path).levels(9, 9), &[20, 60, 100, 140]);
+    drop(recorder);
+    let movie = Movie::open(&path);
+    assert_levels(&movie.levels(9, 9), &[20, 60, 100, 140, 180]);
+}
+
+#[test]
+fn h264_has_no_sound_yet() {
+    let directory = TempDir::new("no-sound");
+    let path = directory.join("a.mp4");
+    let recorder = h264_recorder(&path, 32, 32);
+    // SAFETY: The recorder is valid, and only this thread uses it.
+    let set_audio = |format| unsafe { XmfRecorder_SetAudioFormat(recorder.ptr, format, 48_000, 2) };
+    assert!(set_audio(1));
+    assert!(!recorder.init());
+    assert!(!path.exists());
+    assert!(set_audio(0));
+    assert!(recorder.init());
+    recorder.uninit();
+    // The smallest size is 16x16.
+    recorder.set_size(15, 16);
+    assert!(!recorder.init());
 }
 
 /// Records with a time between key frames, and returns the times of the key frames in the file.
@@ -766,7 +913,7 @@ fn key_times_with_interval(
 
 #[test]
 fn key_frames_can_depend_on_the_time() {
-    for codec in [0, 1, 2] {
+    for codec in [0, 1, 2, 3] {
         let regular = |step: u64| (0..10_000 / step).map(move |i| i * step);
         assert_eq!(
             key_times_with_interval(codec, 2000, 10, regular(100)),
@@ -830,7 +977,7 @@ fn recordings_can_follow_the_size_of_the_frames() {
     let functions = tested();
     let directory = TempDir::new("follow");
     let buffer = Buffer::new(functions);
-    for codec in [0, 1, 2] {
+    for codec in [0, 1, 2, 3] {
         let path = directory.join(&format!("{codec}.webm"));
         let recorder = recorder(functions, &path, 64, 48);
         // SAFETY: The recorder is valid, and only this thread uses it.
@@ -861,7 +1008,12 @@ fn recordings_can_follow_the_size_of_the_frames() {
         let movie = Movie::open(&path);
         assert_eq!(movie.size, (402, 302)); // The one of the first frame.
         assert_eq!(movie.times(), [1, 100, 300, 400, 500]);
-        assert_eq!(movie.key_times(), [1, 300, 500]);
+        if codec == H264 {
+            // The other pictures are new scenes for this codec.
+            assert!([1, 300, 500].iter().all(|time| movie.key_times().contains(time)));
+        } else {
+            assert_eq!(movie.key_times(), [1, 300, 500]);
+        }
         let pictures = movie.decode_any_size();
         let sizes: Vec<_> = pictures.iter().map(Picture::size).collect();
         assert_eq!(sizes, [(402, 302), (402, 302), (160, 120), (160, 120), (642, 482)]);
@@ -870,7 +1022,10 @@ fn recordings_can_follow_the_size_of_the_frames() {
             let luma = &picture.0[0];
             let (right, bottom) = (luma[0].len() - 1, luma.len() - 1);
             let corners = [luma[0][right], luma[bottom][0], luma[bottom][right]];
-            assert_levels(&corners, &[level; 3]);
+            // The H.264 encoder completes its blocks with black, which changes the edges.
+            let tolerance = if codec == H264 { 32 } else { 6 };
+            let is_close = |corner: &u8| corner.abs_diff(level) <= tolerance;
+            assert!(corners.iter().all(is_close), "{corners:?} instead of {level}");
         }
 
         recorder.set(functions.set_bip_buffer, buffer.ptr);
@@ -888,7 +1043,8 @@ fn recordings_can_follow_the_size_of_the_frames() {
         recorder.update(&Bgra::grey(32, 16, 200));
         drop(recorder);
         let movie = Movie::open(&path);
-        assert_eq!((movie.size, movie.key_times()), ((65, 47), vec![1]));
+        let size = if codec == H264 { (64, 46) } else { (65, 47) };
+        assert_eq!((movie.size, movie.key_times()), (size, vec![1]));
         assert_levels(&movie.levels(60, 40), &[40, 40]);
     }
 }
@@ -897,7 +1053,7 @@ fn recordings_can_follow_the_size_of_the_frames() {
 fn sizes_that_cannot_be_encoded_do_not_stop_a_recording() {
     let functions = tested();
     let directory = TempDir::new("unsupported");
-    for codec in [0, 1, 2] {
+    for codec in [0, 1, 2, 3] {
         let path = directory.join(&format!("{codec}.webm"));
         let recorder = recorder(functions, &path, 32, 32);
         // SAFETY: The recorder is valid, and only this thread uses it.
