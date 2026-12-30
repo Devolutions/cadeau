@@ -1,0 +1,57 @@
+//! The pictures that the caller gives.
+
+use super::error::EncodeError;
+
+/// Samples of a plane, one byte each.
+#[derive(Debug, Clone, Copy)]
+pub struct ImagePlane<'a> {
+    /// The rows, from top to bottom. The last one can end after its last sample.
+    pub data: &'a [u8],
+    /// Distance between the starts of two rows, in bytes.
+    pub stride: usize,
+}
+
+/// Picture in YCbCr 4:2:0.
+#[derive(Debug, Clone, Copy)]
+pub struct Image<'a> {
+    width: u32,
+    height: u32,
+    planes: [ImagePlane<'a>; 3],
+}
+
+impl<'a> Image<'a> {
+    /// Creates an image from its Y, U and V planes. The chroma planes have half of the size, rounded up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a plane is too small.
+    pub fn new(width: u32, height: u32, planes: [ImagePlane<'a>; 3]) -> Result<Self, EncodeError> {
+        for (p, plane) in planes.iter().enumerate() {
+            let size = |size: u32| if p == 0 { size } else { size / 2 + size % 2 } as usize;
+            let (width, height) = (size(width), size(height));
+            let len = height
+                .checked_sub(1)
+                .and_then(|last_row| last_row.checked_mul(plane.stride)?.checked_add(width));
+            if width == 0 || plane.stride < width || len.map_or(true, |len| plane.data.len() < len) {
+                return Err(EncodeError::PlaneTooSmall);
+            }
+        }
+        Ok(Self { width, height, planes })
+    }
+
+    /// Width, in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height, in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The first `width` samples of a row of a plane.
+    pub(super) fn row(&self, plane: usize, y: usize, width: usize) -> &'a [u8] {
+        let ImagePlane { data, stride } = self.planes[plane];
+        &data[y * stride..][..width]
+    }
+}

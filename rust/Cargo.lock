@@ -654,6 +654,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-h264"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "libloading",
+ "md-5",
+ "safe_arch",
+ "wide",
+]
+
+[[package]]
 name = "xmf-image"
 version = "0.0.0"
 dependencies = [
