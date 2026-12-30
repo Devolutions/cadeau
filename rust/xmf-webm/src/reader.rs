@@ -1,0 +1,637 @@
+//! Reads the frames of a file, and seeks in it.
+//!
+//! The cues only tell where to start looking: what [`Reader::seek`] returns always comes from the blocks. It thus finds the
+//! same frames in files that have no cues, or wrong ones.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Seek};
+use std::vec;
+
+use crate::ebml::id;
+use crate::header::{SegmentHeader, Track, TrackNumber};
+use crate::mux::Frame;
+use crate::parse::{
+    read_block, read_block_group, read_cues, read_header, valid, Block, Cue, Detail, Element, FrameRange, InputHeader,
+    ParseError, Result, Source,
+};
+use crate::remux::{map_all_tracks, TrackMapping};
+
+/// Reads the frames of a WebM file in order, from the start or from any time.
+///
+/// The file may be cut short, or still be growing: the frames that are complete can be read, and
+/// [`refresh`](Self::refresh) looks for more. A live recording, without cues, can also be sought: the reader looks through
+/// the headers of its clusters or blocks, and remembers where they are.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::fs::File;
+///
+/// use xmf_webm::Reader;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut reader = Reader::new(File::open("recording.webm")?)?;
+/// for track in &reader.header().tracks {
+///     println!("{:?}", track.codec_id);
+/// }
+/// // Decoding can start from the last keyframe before 60 seconds.
+/// reader.seek(60_000_000_000)?;
+/// while let Some(packet) = reader.next_frame()? {
+///     println!("{} ns: {} bytes", packet.frame.timestamp_ns, packet.frame.data.len());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct Reader<R> {
+    source: Source<R>,
+    header: SegmentHeader,
+    tracks: Vec<TrackMapping>,
+    segment: Segment,
+    index: Index,
+    cursor: Cursor,
+    block: Option<OpenBlock>,
+    /// The last frame.
+    data: Vec<u8>,
+    /// Whether an error prevents from going further.
+    is_stopped: bool,
+}
+
+/// Frame returned by [`Reader::next_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Packet<'a> {
+    /// The frame, ready for a [`Muxer`](crate::Muxer) that has the same [header](Reader::header).
+    pub frame: Frame<'a>,
+    /// How long the frame lasts, when the file tells it.
+    pub duration_ns: Option<u64>,
+}
+
+/// What may change in the header of a file that is still being written.
+#[derive(Debug)]
+struct Segment {
+    start: u64,
+    duration_ns: Option<u64>,
+    /// End of the segment, when it is known and within the file.
+    stop: Option<u64>,
+    cues_position: Option<u64>,
+}
+
+impl Segment {
+    fn new(input: &InputHeader) -> Self {
+        let info = &input.info;
+        // Checked by the parser: it fits in 63 bits.
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let to_ns = |duration: f64| (duration * info.timecode_scale_ns as f64).round() as u64;
+        // libwebm, and the muxer of this crate, write a duration of 1 until they know it.
+        let is_real = |duration: &f64| *duration > 0.0 && !(input.is_unfinished && (*duration - 1.0).abs() < 0.01);
+        Self {
+            duration_ns: info.duration.filter(is_real).map(to_ns),
+            start: input.segment_start,
+            stop: input.segment_stop(),
+            cues_position: input.cues_position,
+        }
+    }
+}
+
+/// Where clusters are.
+#[derive(Debug, Default)]
+struct Index {
+    /// Position of the first element that may be a cluster.
+    start: u64,
+    /// Clusters found so far, by position.
+    clusters: BTreeMap<u64, KnownCluster>,
+    /// Sorted by position, without duplicates. Absent when they were not read yet.
+    cues: Option<Vec<Cue>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KnownCluster {
+    timecode: i64,
+    /// Where to look for the next one, once it is known.
+    next: Option<u64>,
+}
+
+/// Block whose first frames may have been read.
+#[derive(Debug)]
+struct OpenBlock {
+    track: TrackNumber,
+    /// Timestamp of the next frame.
+    timestamp_ns: u64,
+    /// Duration of each frame.
+    duration_ns: Option<u64>,
+    is_keyframe: bool,
+    discard_padding_ns: Option<i64>,
+    frames: vec::IntoIter<FrameRange>,
+}
+
+/// Position in the elements of the segment and of its clusters.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cursor {
+    position: u64,
+    cluster: Option<OpenCluster>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenCluster {
+    start: u64,
+    timecode: Option<u64>,
+    /// Absent when the size of the cluster is unknown, as in live recordings.
+    stop: Option<u64>,
+}
+
+/// What a cursor moved over.
+#[derive(Debug)]
+enum Step {
+    /// The header of a cluster. The cursor is now inside.
+    Cluster,
+    Block(Block),
+    Other,
+    /// Nothing: the next element is absent or incomplete.
+    End,
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// Reads the headers of a file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails, or when it is not a WebM file. With [`ParseError::Truncated`], the headers are not
+    /// complete: if the file is still being written, this can be tried again later.
+    pub fn new(input: R) -> Result<Self> {
+        let mut source = Source::new(input)?;
+        let input = read_header(&mut source, Detail::All)?;
+        let segment = Segment::new(&input);
+        let start = input.clusters_position();
+
+        let mut header = SegmentHeader::new("Devolutions Cadeau");
+        header.timecode_scale_ns = input.info.timecode_scale_ns;
+        header.title = input.info.title;
+        header.date_utc_ns = input.info.date_utc_ns;
+        header.tags = input.tags;
+        let tracks = map_all_tracks(input.tracks, &mut header);
+        Ok(Self {
+            source,
+            header,
+            tracks,
+            segment,
+            index: Index {
+                start,
+                ..Index::default()
+            },
+            cursor: Cursor::at(start),
+            block: None,
+            data: Vec::new(),
+            is_stopped: false,
+        })
+    }
+
+    /// Returns the tracks and the general information of the file.
+    ///
+    /// This has only video and audio tracks. The frames refer to them by their position here, which is not always their
+    /// number in the file. The name of the application that wrote the file is not kept.
+    pub fn header(&self) -> &SegmentHeader {
+        &self.header
+    }
+
+    /// Returns the duration, or `None` if the file does not tell it, like a recording that is not finished.
+    ///
+    /// [Seeking](Self::seek) to `u64::MAX` gives the time of the last keyframe, which is close to it.
+    pub fn duration_ns(&self) -> Option<u64> {
+        self.segment.duration_ns
+    }
+
+    /// Returns the next frame, or `None` at the end. It is also the end where the file is cut short.
+    ///
+    /// Frames are in the order of the file. Those of different tracks may thus not be in the order of their timestamps. A
+    /// negative timestamp is changed to 0.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file is damaged, or when the input fails. After a damaged cluster whose size is known, this continues
+    /// with the next cluster. Otherwise, there are no more frames until the next [`seek`](Self::seek) or
+    /// [`refresh`](Self::refresh).
+    pub fn next_frame(&mut self) -> Result<Option<Packet<'_>>> {
+        if self.is_stopped {
+            return Ok(None);
+        }
+        // Unless there is a frame, or the end.
+        self.is_stopped = true;
+        let (block, range) = loop {
+            if let Some(block) = &mut self.block {
+                if let Some(range) = block.frames.next() {
+                    break (block, range);
+                }
+                self.block = None;
+            }
+            if !self.advance()? {
+                self.is_stopped = false;
+                return Ok(None);
+            }
+        };
+        self.source.read_frame(range, &mut self.data)?;
+        let timestamp_ns = block.timestamp_ns;
+        block.timestamp_ns = timestamp_ns.saturating_add(block.duration_ns.unwrap_or(0));
+        self.is_stopped = false;
+        Ok(Some(Packet {
+            frame: Frame {
+                track: block.track,
+                timestamp_ns,
+                is_keyframe: block.is_keyframe,
+                discard_padding_ns: block.discard_padding_ns,
+                data: &self.data,
+            },
+            duration_ns: block.duration_ns,
+        }))
+    }
+
+    /// Moves over the next element, and opens it if it is a block. Returns `false` at the end.
+    fn advance(&mut self) -> Result<bool> {
+        let mut cursor = self.cursor;
+        let result = cursor.step(&mut self.source, self.segment.stop).and_then(|step| {
+            if let Step::Block(block) = step {
+                self.block = self.open_block(block, cursor.position)?;
+                return Ok(true);
+            }
+            Ok(!matches!(step, Step::End))
+        });
+        match (&result, cursor.cluster_stop()) {
+            (Ok(_), _) => self.cursor = cursor,
+            (Err(ParseError::Invalid { .. }), Some(stop)) => {
+                self.cursor = Cursor::at(stop);
+                self.is_stopped = false;
+            }
+            // Stays at the element, to read it again.
+            (Err(_), _) => {}
+        }
+        result
+    }
+
+    /// Moves to the last keyframe at or before `time_ns`, and returns its timestamp.
+    ///
+    /// It is a keyframe of the first video track, or of the first audio track when there is no video. The next frames are
+    /// this one and those that follow it in the file, of all the tracks. If all keyframes are later, this moves to the first
+    /// one. Without any keyframe, this moves to the start and returns `None`.
+    ///
+    /// The first time, this can take as long as reading the headers of all the blocks, when the file has no cues.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails. The position does not change then. Where the file is damaged, this ignores what cannot be
+    /// read.
+    pub fn seek(&mut self, time_ns: u64) -> Result<Option<u64>> {
+        self.load_cues()?;
+        let timecode = i64::try_from(time_ns / self.header.timecode_scale_ns).unwrap_or(i64::MAX);
+        let keyframe = match self.last_keyframe(timecode)? {
+            Some(keyframe) => Some(keyframe),
+            None => self.first_keyframe()?,
+        };
+        self.cursor = keyframe.map_or_else(|| Cursor::at(self.index.start), |(cursor, _)| cursor);
+        self.block = None;
+        self.is_stopped = false;
+        Ok(keyframe.map(|(_, timecode)| self.to_ns(timecode).unwrap_or(u64::MAX)))
+    }
+
+    /// Looks for what was added to a file that is still being written. The position does not change.
+    ///
+    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration can also
+    /// become known.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.source.refresh()?;
+        // The header may be read while it is changed. Its tracks never change.
+        if let Some(input) = valid(read_header(&mut self.source, Detail::All))? {
+            let segment = Segment::new(&input);
+            if segment.cues_position != self.segment.cues_position {
+                self.index.cues = None;
+            }
+            self.segment = segment;
+        }
+        self.is_stopped = false;
+        Ok(())
+    }
+
+    /// Returns `None` if the track is not in the header.
+    fn open_block(&self, block: Block, offset: u64) -> Result<Option<OpenBlock>> {
+        let mapping = self.tracks.iter().find(|track| track.input_number == block.track);
+        let Some(track) = mapping.and_then(|mapping| mapping.output) else {
+            return Ok(None);
+        };
+        let too_large = || ParseError::invalid(offset, "a timestamp is too large");
+        let timestamp_ns = self.to_ns(block.timecode).ok_or_else(too_large)?;
+        let block_duration_ns = match block.duration {
+            Some(duration) => {
+                let count = block.frames.len().max(1) as u64;
+                let duration = i64::try_from(duration).ok().and_then(|duration| self.to_ns(duration));
+                Some(duration.ok_or_else(too_large)? / count)
+            }
+            None => None,
+        };
+        let default_duration_ns = self.header.track(track).and_then(|track| track.default_duration_ns);
+        Ok(Some(OpenBlock {
+            track,
+            timestamp_ns,
+            duration_ns: block_duration_ns.or(default_duration_ns),
+            is_keyframe: block.is_keyframe,
+            discard_padding_ns: block.discard_padding_ns,
+            frames: block.frames.into_iter(),
+        }))
+    }
+
+    /// Converts a time, or returns `None` if it is too large.
+    fn to_ns(&self, timecode: i64) -> Option<u64> {
+        u64::try_from(timecode)
+            .unwrap_or(0)
+            .checked_mul(self.header.timecode_scale_ns)
+            .filter(|timestamp| i64::try_from(*timestamp).is_ok())
+    }
+
+    fn load_cues(&mut self) -> Result<()> {
+        if self.index.cues.is_none() {
+            let cues = match self.segment.cues_position {
+                Some(position) => valid(read_cues(&mut self.source, position, self.segment.start))?.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let start = self.index.start;
+            let mut cues: Vec<_> = cues.into_iter().filter(|cue| cue.cluster_position >= start).collect();
+            cues.sort_unstable_by_key(|cue| (cue.cluster_position, cue.timecode));
+            cues.dedup_by_key(|cue| cue.cluster_position);
+            self.index.cues = Some(cues);
+        }
+        Ok(())
+    }
+
+    /// Number in the file of the track whose keyframes are sought.
+    fn main_track(&self) -> Option<u64> {
+        let position_of = |is_video| {
+            self.header
+                .tracks
+                .iter()
+                .position(|track| Track::is_video(track) == is_video)
+        };
+        let index = position_of(true).or_else(|| position_of(false))?;
+        let is_main = |track: &&TrackMapping| track.output.is_some_and(|number| number.index() == index);
+        self.tracks.iter().find(is_main).map(|track| track.input_number)
+    }
+
+    /// Finds the last keyframe at or before `timecode`.
+    ///
+    /// This goes back by steps that double, and reads forward in each of them, since reading backward is slow.
+    fn last_keyframe(&mut self, timecode: i64) -> Result<Option<(Cursor, i64)>> {
+        let Some((first, _)) = self.next_cluster(Cursor::at(self.index.start), None)? else {
+            return Ok(None);
+        };
+        // The clusters from there on were searched.
+        let mut limit = u64::MAX;
+        let mut cue_count = self.index.cues.as_ref().map_or(0, Vec::len);
+        let mut skipped = 0;
+        loop {
+            let start = self
+                .nearest_cluster(timecode, limit, skipped, &mut cue_count)?
+                .unwrap_or(first);
+            let mut positions = vec![start];
+            let mut last = start;
+            while let Some((position, cluster)) = self.cluster_after(last)? {
+                if position >= limit || cluster.timecode > timecode {
+                    break;
+                }
+                positions.push(position);
+                last = position;
+            }
+            let mut step = 1;
+            while !positions.is_empty() {
+                let mut keyframe = None;
+                for position in positions.split_off(positions.len().saturating_sub(step)) {
+                    keyframe = self.keyframe_in(position, Some(timecode))?.or(keyframe);
+                }
+                if keyframe.is_some() {
+                    return Ok(keyframe);
+                }
+                step *= 2;
+            }
+            if start <= first {
+                return Ok(None);
+            }
+            limit = start;
+            skipped = 2 * skipped + 1;
+        }
+    }
+
+    fn first_keyframe(&mut self) -> Result<Option<(Cursor, i64)>> {
+        let mut cluster = self.next_cluster(Cursor::at(self.index.start), None)?;
+        while let Some((position, _)) = cluster {
+            if let Some(keyframe) = self.keyframe_in(position, None)? {
+                return Ok(Some(keyframe));
+            }
+            cluster = self.cluster_after(position)?;
+        }
+        Ok(None)
+    }
+
+    /// Finds the last cluster that is known, or that has a cue, among those that start before `limit` and at or before
+    /// `timecode`. The last `skipped` ones are ignored.
+    ///
+    /// Later calls must have a lower limit, and only use the first `cue_count` cues, which this updates.
+    fn nearest_cluster(
+        &mut self,
+        timecode: i64,
+        limit: u64,
+        skipped: usize,
+        cue_count: &mut usize,
+    ) -> Result<Option<u64>> {
+        let known = self.index.clusters.range(..limit).rev();
+        let mut known = known.filter(|(_, cluster)| cluster.timecode <= timecode);
+        let known = known.nth(skipped).map(|(position, _)| *position);
+
+        *cue_count = cue_count.saturating_sub(skipped);
+        while let Some(last) = cue_count.checked_sub(1) {
+            let Some(cue) = self.index.cues.as_ref().and_then(|cues| cues.get(last)).copied() else {
+                break;
+            };
+            if known.is_some_and(|known| known >= cue.cluster_position) {
+                break;
+            }
+            if cue.cluster_position < limit && cue.timecode <= timecode {
+                match self.next_cluster(Cursor::at(cue.cluster_position), None)? {
+                    Some((position, cluster)) if position == cue.cluster_position => {
+                        if cluster.timecode <= timecode {
+                            return Ok(Some(position));
+                        }
+                    }
+                    // The cues belong to another file, or to a file that was changed.
+                    _ => {
+                        self.index.cues = Some(Vec::new());
+                        break;
+                    }
+                }
+            }
+            *cue_count = last;
+        }
+        Ok(known)
+    }
+
+    /// Finds the cluster that follows a known one.
+    fn cluster_after(&mut self, position: u64) -> Result<Option<(u64, KnownCluster)>> {
+        let next = self.index.clusters.get(&position).and_then(|cluster| cluster.next);
+        let next_cluster = self.next_cluster(Cursor::at(next.unwrap_or(position)), Some(position))?;
+        if let (Some((next, _)), Some(cluster)) = (next_cluster, self.index.clusters.get_mut(&position)) {
+            cluster.next = Some(next);
+        }
+        Ok(next_cluster)
+    }
+
+    /// Finds the next cluster that has a timecode, except the one at `skipped`. The end of the search is the end of the
+    /// file, or where it is damaged.
+    fn next_cluster(&mut self, mut cursor: Cursor, skipped: Option<u64>) -> Result<Option<(u64, KnownCluster)>> {
+        loop {
+            if let Some(cluster) = self.index.clusters.get(&cursor.position).copied() {
+                if cursor.cluster.is_none() && Some(cursor.position) != skipped {
+                    return Ok(Some((cursor.position, cluster)));
+                }
+            }
+            match valid(cursor.step(&mut self.source, self.segment.stop))? {
+                Some(Step::End) | None => return Ok(None),
+                Some(_) => {}
+            }
+            let Some(cluster) = cursor.cluster.filter(|cluster| Some(cluster.start) != skipped) else {
+                continue;
+            };
+            if let Some(timecode) = cluster.timecode.and_then(|timecode| i64::try_from(timecode).ok()) {
+                let known = KnownCluster {
+                    timecode,
+                    next: cluster.stop,
+                };
+                self.index.clusters.insert(cluster.start, known);
+                return Ok(Some((cluster.start, known)));
+            }
+        }
+    }
+
+    /// Finds the last keyframe of a cluster at or before `timecode`, or its first one when there is no timecode.
+    ///
+    /// Returns its timecode, and the cursor to read it.
+    fn keyframe_in(&mut self, position: u64, timecode: Option<i64>) -> Result<Option<(Cursor, i64)>> {
+        let Some(track) = self.main_track() else {
+            return Ok(None);
+        };
+        let mut keyframe = None;
+        let mut next = Cursor::at(position);
+        loop {
+            let cursor = next;
+            match valid(next.step(&mut self.source, self.segment.stop))? {
+                Some(Step::Cluster) if next.cluster.is_some_and(|cluster| cluster.start != position) => break,
+                Some(Step::Block(block)) if block.track == track => {
+                    // Frames are in order.
+                    if timecode.is_some_and(|timecode| block.timecode > timecode) {
+                        break;
+                    }
+                    if block.is_keyframe {
+                        keyframe = Some((cursor, block.timecode));
+                        if timecode.is_none() {
+                            break;
+                        }
+                    }
+                }
+                Some(Step::End) | None => break,
+                Some(_) => {}
+            }
+        }
+        Ok(keyframe)
+    }
+}
+
+impl Cursor {
+    fn at(position: u64) -> Self {
+        Self {
+            position,
+            cluster: None,
+        }
+    }
+
+    /// Moves over the next element, which must be complete. A cluster only has to have a complete header.
+    ///
+    /// After an error, the cursor cannot be used.
+    fn step<R: Read + Seek>(&mut self, source: &mut Source<R>, segment_stop: Option<u64>) -> Result<Step> {
+        if self.cluster_stop().is_some_and(|stop| self.position >= stop) {
+            self.cluster = None;
+        }
+        let start = self.position;
+        let stop = self.cluster_stop().or(segment_stop);
+        if start >= stop.unwrap_or(u64::MAX).min(source.len()) {
+            return Ok(Step::End);
+        }
+        let header = source
+            .read_id(start, stop)
+            .and_then(|(id, offset)| Ok((id, source.read_size(offset, stop)?)));
+        let (id, size) = match header {
+            Ok(header) => header,
+            Err(ParseError::Truncated { .. }) => return Ok(Step::End),
+            Err(error) => return Err(error),
+        };
+
+        // These elements are never in a cluster, hence they end one whose size is unknown.
+        let is_top_level = matches!(
+            id,
+            id::CLUSTER | id::CUES | id::SEEK_HEAD | id::INFO | id::TRACKS | id::TAGS | id::CHAPTERS | id::ATTACHMENTS
+        );
+        if is_top_level && self.cluster_stop().is_none() {
+            self.cluster = None;
+        }
+        let end = size.payload + size.value;
+        if id == id::CLUSTER && self.cluster.is_none() {
+            let cluster_stop = (!size.is_unknown).then_some(end);
+            if segment_stop.is_some_and(|stop| cluster_stop > Some(stop)) {
+                return Err(ParseError::invalid(start, "a cluster overlaps the end of the segment"));
+            }
+            self.cluster = Some(OpenCluster {
+                start,
+                timecode: None,
+                stop: cluster_stop,
+            });
+            self.position = size.payload;
+            return Ok(Step::Cluster);
+        }
+
+        if size.is_unknown {
+            return Err(ParseError::invalid(start, "an element has an unknown size"));
+        }
+        if stop.is_some_and(|stop| end > stop) {
+            return Err(ParseError::invalid(start, "an element overlaps the end of its parent"));
+        }
+        if end > source.len() {
+            return Ok(Step::End);
+        }
+        self.position = end;
+        let element = Element {
+            id,
+            start: size.payload,
+            end,
+        };
+        let Some(cluster) = self.cluster.as_mut().filter(|_| size.value > 0) else {
+            return Ok(Step::Other);
+        };
+        let timecode = cluster
+            .timecode
+            .ok_or_else(|| ParseError::invalid(start, "a cluster has no timecode"));
+        match id {
+            id::TIMECODE => {
+                cluster.timecode = Some(source.uint(element)?);
+                Ok(Step::Other)
+            }
+            id::SIMPLE_BLOCK => read_block(source, element, timecode?).map(Step::Block),
+            id::BLOCK_GROUP => read_block_group(source, element, timecode?).map(Step::Block),
+            _ => Ok(Step::Other),
+        }
+    }
+
+    fn cluster_stop(&self) -> Option<u64> {
+        self.cluster.and_then(|cluster| cluster.stop)
+    }
+}

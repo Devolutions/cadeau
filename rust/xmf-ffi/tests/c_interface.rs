@@ -133,6 +133,7 @@ fn exports_are_listed() {
         include_str!("../src/vpx/image.rs"),
         include_str!("../src/vpx/packet.rs"),
         include_str!("../src/webm.rs"),
+        include_str!("../src/webm_reader.rs"),
         include_str!("../../xpp-ffi-ycbcr/src/lib.rs"),
     ];
     let defined: BTreeSet<&str> = sources

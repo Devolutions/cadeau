@@ -28,6 +28,9 @@ const MAX_TRACK_NUMBER: u64 = 127;
 /// Largest frame that libwebm accepts.
 const MAX_FRAME_LEN: u64 = i32::MAX as u64;
 
+/// Sizes are below 2^56, so that no sum of an offset and a size can overflow.
+const MAX_FILE_LEN: u64 = i64::MAX as u64 / 2;
+
 const TRACK_TYPE_VIDEO: u64 = 1;
 const TRACK_TYPE_AUDIO: u64 = 2;
 
@@ -52,7 +55,7 @@ pub enum ParseError {
 }
 
 impl ParseError {
-    fn invalid(offset: u64, reason: &'static str) -> Self {
+    pub(crate) fn invalid(offset: u64, reason: &'static str) -> Self {
         Self::Invalid { offset, reason }
     }
 }
@@ -82,10 +85,10 @@ impl From<io::Error> for ParseError {
     }
 }
 
-type Result<T, E = ParseError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = ParseError> = std::result::Result<T, E>;
 
 /// Ignores a value that is not valid, for elements that libwebm does not check.
-fn valid<T>(value: Result<T>) -> Result<Option<T>> {
+pub(crate) fn valid<T>(value: Result<T>) -> Result<Option<T>> {
     match value {
         Ok(value) => Ok(Some(value)),
         Err(error @ ParseError::Io(_)) => Err(error),
@@ -113,10 +116,10 @@ pub(crate) struct Source<R> {
 
 /// Element whose payload is known to be within its parent.
 #[derive(Debug, Clone, Copy)]
-struct Element {
-    id: u32,
-    start: u64,
-    end: u64,
+pub(crate) struct Element {
+    pub(crate) id: u32,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
 }
 
 impl Element {
@@ -127,19 +130,18 @@ impl Element {
 
 /// Size field of an element.
 #[derive(Debug, Clone, Copy)]
-struct ElementSize {
-    value: u64,
+pub(crate) struct ElementSize {
+    pub(crate) value: u64,
     /// The size is the reserved value for unknown sizes. `value` is then meaningless.
-    is_unknown: bool,
-    payload: u64,
+    pub(crate) is_unknown: bool,
+    pub(crate) payload: u64,
 }
 
 impl<R: Read + Seek> Source<R> {
     pub(crate) fn new(mut reader: R) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
-        // Sizes are below 2^56, so that no sum of an offset and a size can overflow.
-        if len > i64::MAX as u64 / 2 {
+        if len > MAX_FILE_LEN {
             return Err(ParseError::invalid(0, "the file is too large"));
         }
         Ok(Self {
@@ -148,6 +150,19 @@ impl<R: Read + Seek> Source<R> {
             len,
             metadata_left: MAX_METADATA_BYTES,
         })
+    }
+
+    /// Looks for what was added to the file since it was opened.
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        // Seeking also drops the content of the buffer, which may have changed.
+        let len = self.reader.seek(SeekFrom::End(0))?;
+        self.position = len;
+        if len > MAX_FILE_LEN {
+            return Err(ParseError::invalid(0, "the file is too large"));
+        }
+        self.len = len;
+        self.metadata_left = MAX_METADATA_BYTES;
+        Ok(())
     }
 
     /// Length of the file.
@@ -170,6 +185,14 @@ impl<R: Read + Seek> Source<R> {
         Ok(())
     }
 
+    /// Reads a frame in `data`, which is replaced.
+    pub(crate) fn read_frame(&mut self, range: FrameRange, data: &mut Vec<u8>) -> Result<()> {
+        data.try_reserve(range.len.saturating_sub(data.len()))
+            .map_err(|_| ParseError::Io(io::ErrorKind::OutOfMemory.into()))?;
+        data.resize(range.len, 0);
+        self.read_at(range.offset, data)
+    }
+
     /// Reads a variable-length integer that ends before `stop`, keeping its length marker.
     fn read_vint(&mut self, offset: u64, stop: Option<u64>) -> Result<(u64, u32)> {
         let mut first = [0];
@@ -187,13 +210,13 @@ impl<R: Read + Seek> Source<R> {
     }
 
     /// Reads an element ID. Returns it with the offset that follows.
-    fn read_id(&mut self, offset: u64, stop: Option<u64>) -> Result<(u32, u64)> {
+    pub(crate) fn read_id(&mut self, offset: u64, stop: Option<u64>) -> Result<(u32, u64)> {
         let (id, len) = self.read_vint(offset, stop)?;
         let id = u32::try_from(id).map_err(|_| ParseError::invalid(offset, "an element ID is longer than 4 bytes"))?;
         Ok((id, offset + u64::from(len)))
     }
 
-    fn read_size(&mut self, offset: u64, stop: Option<u64>) -> Result<ElementSize> {
+    pub(crate) fn read_size(&mut self, offset: u64, stop: Option<u64>) -> Result<ElementSize> {
         let (value, len) = self.read_vint(offset, stop)?;
         let mask = (1 << (7 * len)) - 1;
         Ok(ElementSize {
@@ -217,7 +240,7 @@ impl<R: Read + Seek> Source<R> {
         })
     }
 
-    fn uint(&mut self, element: Element) -> Result<u64> {
+    pub(crate) fn uint(&mut self, element: Element) -> Result<u64> {
         let bytes = self.integer_bytes(element)?;
         let value = u64::from_be_bytes(bytes);
         // libwebm handles integers as signed.
@@ -325,6 +348,32 @@ pub(crate) struct InputHeader {
     pub(crate) tracks: Vec<InputTrack>,
     pub(crate) tags: Vec<Tag>,
     pub(crate) clusters: ClusterScanner,
+    /// Positions in the cues are relative to this one.
+    pub(crate) segment_start: u64,
+    /// Whether the size of the segment was not written, as in live recordings.
+    pub(crate) is_unfinished: bool,
+    /// Where the cues are said to be. Only with [`Detail::All`].
+    pub(crate) cues_position: Option<u64>,
+}
+
+impl InputHeader {
+    /// End of the segment, when it is known and within the file.
+    pub(crate) fn segment_stop(&self) -> Option<u64> {
+        self.clusters.segment_stop
+    }
+
+    /// Position of the first element that may be a cluster.
+    pub(crate) fn clusters_position(&self) -> u64 {
+        self.clusters.position
+    }
+}
+
+/// Entry of the index of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cue {
+    pub(crate) timecode: i64,
+    /// From the start of the file.
+    pub(crate) cluster_position: u64,
 }
 
 /// General information about the input.
@@ -367,6 +416,8 @@ pub(crate) struct Block {
     /// Absolute timecode, which may be negative.
     pub(crate) timecode: i64,
     pub(crate) is_keyframe: bool,
+    /// Duration of all the frames together, in timecode units.
+    pub(crate) duration: Option<u64>,
     pub(crate) discard_padding_ns: Option<i64>,
     pub(crate) frames: Vec<FrameRange>,
 }
@@ -378,8 +429,14 @@ pub(crate) struct FrameRange {
 }
 
 pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail) -> Result<InputHeader> {
-    let (mut position, segment_stop) = find_segment(source)?;
+    let InputSegment {
+        start: segment_start,
+        stop: segment_stop,
+        is_unfinished,
+    } = find_segment(source)?;
+    let mut position = segment_start;
 
+    let mut cues_position = None;
     let mut info = None;
     let mut tracks = None;
     let mut tags = None;
@@ -404,6 +461,11 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
             return Err(ParseError::Truncated { offset: position });
         }
         match id {
+            id::SEEK_HEAD if detail == Detail::All && cues_position.is_none() => {
+                let cues = valid(read_seek_head(source, element))?.flatten();
+                cues_position = cues.map(|cues| segment_start + cues);
+            }
+            id::CUES if detail == Detail::All => cues_position = Some(position),
             id::INFO if info.is_some() => return Err(ParseError::invalid(position, "duplicate segment information")),
             id::INFO => info = Some(read_info(source, element, detail)?),
             id::TRACKS if tracks.is_some() => return Err(ParseError::invalid(position, "duplicate tracks")),
@@ -414,16 +476,113 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         position = element.end;
     }
 
+    let missing = |reason| {
+        if segment_stop.is_none() && position >= source.len {
+            ParseError::Truncated { offset: position }
+        } else {
+            ParseError::invalid(position, reason)
+        }
+    };
     Ok(InputHeader {
-        info: info.ok_or_else(|| ParseError::invalid(position, "the segment information is missing"))?,
-        tracks: tracks.ok_or_else(|| ParseError::invalid(position, "the tracks are missing"))?,
+        info: info.ok_or_else(|| missing("the segment information is missing"))?,
+        tracks: tracks.ok_or_else(|| missing("the tracks are missing"))?,
         tags: tags.unwrap_or_default(),
         clusters: ClusterScanner { position, segment_stop },
+        segment_start,
+        is_unfinished,
+        cues_position,
     })
 }
 
-/// Returns the start of the segment payload, and its end when it is known and within the file.
-fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<(u64, Option<u64>)> {
+/// Returns the position of the cues in the segment, if there is one.
+fn read_seek_head<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<u64>> {
+    let mut position = parent.start;
+    while position < parent.end {
+        let seek = source.child(position, parent.end)?;
+        position = seek.end;
+        if seek.id != id::SEEK {
+            continue;
+        }
+        let mut target_id = None;
+        let mut target_position = None;
+        let mut position = seek.start;
+        while position < seek.end {
+            let element = source.child(position, seek.end)?;
+            match element.id {
+                id::SEEK_ID => target_id = Some(source.uint(element)?),
+                id::SEEK_POSITION => target_position = Some(source.uint(element)?),
+                _ => {}
+            }
+            position = element.end;
+        }
+        if target_id == Some(id::CUES.into()) {
+            return Ok(target_position);
+        }
+    }
+    Ok(None)
+}
+
+/// Reads the cues at `position`, up to where they are damaged. Fails if there are no cues there.
+pub(crate) fn read_cues<R: Read + Seek>(source: &mut Source<R>, position: u64, segment_start: u64) -> Result<Vec<Cue>> {
+    let parent = source.child(position, source.len)?;
+    if parent.id != id::CUES {
+        return Err(ParseError::invalid(position, "the cues are not at their position"));
+    }
+    let mut cues = Vec::new();
+    let mut position = parent.start;
+    while position < parent.end {
+        let Some(element) = valid(source.child(position, parent.end))? else {
+            break;
+        };
+        if element.id == id::CUE_POINT {
+            if let Some((timecode, position)) = valid(read_cue_point(source, element))?.flatten() {
+                cues.push(Cue {
+                    timecode,
+                    cluster_position: segment_start + position,
+                });
+            }
+        }
+        position = element.end;
+    }
+    Ok(cues)
+}
+
+/// Returns the time of a cue point, and the first position of a cluster that it gives, whatever its track.
+fn read_cue_point<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<(i64, u64)>> {
+    let mut timecode = None;
+    let mut cluster_position = None;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::CUE_TIME => timecode = i64::try_from(source.uint(element)?).ok(),
+            id::CUE_TRACK_POSITIONS if cluster_position.is_none() => {
+                let mut position = element.start;
+                while position < element.end {
+                    let child = source.child(position, element.end)?;
+                    if child.id == id::CUE_CLUSTER_POSITION {
+                        cluster_position = Some(source.uint(child)?);
+                    }
+                    position = child.end;
+                }
+            }
+            _ => {}
+        }
+        position = element.end;
+    }
+    Ok(timecode.zip(cluster_position))
+}
+
+struct InputSegment {
+    /// Start of the payload.
+    start: u64,
+    /// End of the payload, when it is known and within the file.
+    stop: Option<u64>,
+    /// Whether the size was not written.
+    is_unfinished: bool,
+}
+
+fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> {
     let [first_byte, ..] = id::EBML.to_be_bytes();
     let mut position = 0;
     loop {
@@ -433,14 +592,23 @@ fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<(u64, Option<u
             break;
         }
         position += 1;
-        if position >= MAX_LEADING_BYTES {
+        if position >= MAX_LEADING_BYTES || position == source.len {
             return Err(ParseError::invalid(0, "the EBML header is missing"));
         }
     }
 
-    let ebml = source.child(position, source.len)?;
+    let (id, size_offset) = source.read_id(position, None)?;
+    let size = source.read_size(size_offset, None)?;
+    let ebml = Element {
+        id,
+        start: size.payload,
+        end: size.payload + size.value,
+    };
     if ebml.id != id::EBML {
         return Err(ParseError::invalid(position, "the EBML header is missing"));
+    }
+    if ebml.end > source.len {
+        return Err(ParseError::Truncated { offset: position });
     }
     check_ebml_header(source, ebml)?;
 
@@ -452,7 +620,11 @@ fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<(u64, Option<u
         if id == id::SEGMENT {
             // A segment that ends after the file was cut short, hence its size means nothing.
             let stop = Some(end).filter(|end| !size.is_unknown && *end <= source.len);
-            return Ok((size.payload, stop));
+            return Ok(InputSegment {
+                start: size.payload,
+                stop,
+                is_unfinished: size.is_unknown,
+            });
         }
         if size.is_unknown {
             return Err(ParseError::invalid(position, "an element has an unknown size"));
@@ -1065,9 +1237,14 @@ impl Cluster {
     }
 }
 
-fn read_block_group<R: Read + Seek>(source: &mut Source<R>, parent: Element, cluster_timecode: u64) -> Result<Block> {
+pub(crate) fn read_block_group<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    cluster_timecode: u64,
+) -> Result<Block> {
     let mut block: Option<Block> = None;
     let mut has_reference = false;
+    let mut duration = None;
     let mut discard_padding_ns = None;
 
     let mut position = parent.start;
@@ -1075,9 +1252,7 @@ fn read_block_group<R: Read + Seek>(source: &mut Source<R>, parent: Element, clu
         let element = source.child(position, parent.end)?;
         match element.id {
             id::BLOCK if block.is_none() => block = Some(read_block(source, element, cluster_timecode)?),
-            id::BLOCK_DURATION => {
-                source.uint(element)?;
-            }
+            id::BLOCK_DURATION => duration = Some(source.uint(element)?),
             id::REFERENCE_BLOCK => {
                 source.int(element)?;
                 has_reference = true;
@@ -1091,12 +1266,17 @@ fn read_block_group<R: Read + Seek>(source: &mut Source<R>, parent: Element, clu
     let block = block.ok_or_else(|| ParseError::invalid(parent.start, "a block group has no block"))?;
     Ok(Block {
         is_keyframe: !has_reference,
+        duration,
         discard_padding_ns,
         ..block
     })
 }
 
-fn read_block<R: Read + Seek>(source: &mut Source<R>, element: Element, cluster_timecode: u64) -> Result<Block> {
+pub(crate) fn read_block<R: Read + Seek>(
+    source: &mut Source<R>,
+    element: Element,
+    cluster_timecode: u64,
+) -> Result<Block> {
     const LACING_MASK: u8 = 0x06;
     const KEYFRAME_FLAG: u8 = 0x80;
 
@@ -1132,6 +1312,7 @@ fn read_block<R: Read + Seek>(source: &mut Source<R>, element: Element, cluster_
         track: track.value,
         timecode,
         is_keyframe: flags & KEYFRAME_FLAG != 0,
+        duration: None,
         discard_padding_ns: None,
         frames,
     })

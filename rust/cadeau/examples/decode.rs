@@ -8,15 +8,15 @@
 
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write as _};
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
+use std::time::Duration;
 use std::{env, io};
 
 use cadeau::xmf::vpx::{VpxCodec, VpxDecoder, VpxImage};
-use webm_iterable::matroska_spec::{Block, Master, MatroskaSpec, SimpleBlock};
-use webm_iterable::WebmIterator;
+use cadeau::xmf::webm::{WebmCodec, WebmReader, WebmTrack, WebmTrackKind};
 
-const USAGE: &str = "--in <PATH> --out <FOLDER> [--format <png|bmp>] [--lib-xmf <PATH>]";
+const USAGE: &str = "--in <PATH> --out <FOLDER> [--start <MS>] [--format <png|bmp>] [--lib-xmf <PATH>]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -46,65 +46,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut psv = BufWriter::new(File::create(output_path.join("frame_meta.psv"))?);
     writeln!(psv, "FrameTime|FrameSize|FrameFile")?;
 
-    let input = BufReader::new(File::open(input_path)?);
-    let block_group = MatroskaSpec::BlockGroup(Master::Start);
+    let mut reader = WebmReader::open(input_path)?;
+    let is_video = |track: &WebmTrack| matches!(track.kind, WebmTrackKind::Video { .. });
+    let video = reader.tracks().iter().position(is_video).ok_or("no video track")?;
+    let codec = match &reader.tracks()[video].codec {
+        WebmCodec::Vp8 => VpxCodec::VP8,
+        WebmCodec::Vp9 => VpxCodec::VP9,
+        codec => return Err(format!("unsupported codec: {codec:?}").into()),
+    };
+    if let Some(start) = args.start {
+        let time = reader.seek(Duration::from_millis(start))?.ok_or("no keyframe")?;
+        println!("starting at {} ms", time.as_millis());
+    }
 
-    let mut codec = None;
-    let mut decoder = None;
-    let mut timestamp_scale = 1_000_000; // Nanoseconds per timestamp unit
-    let mut cluster_timestamp = 0;
+    let mut decoder = VpxDecoder::builder().codec(codec).threads(4).build()?;
     let mut frame_count = 0;
 
-    for tag in WebmIterator::new(input, &[block_group]) {
-        let (block_timestamp, data) = match tag? {
-            MatroskaSpec::TimestampScale(scale) => {
-                timestamp_scale = scale;
-                continue;
-            }
-            MatroskaSpec::CodecID(id) => {
-                codec = match id.as_str() {
-                    "V_VP8" => Some(VpxCodec::VP8),
-                    "V_VP9" => Some(VpxCodec::VP9),
-                    _ => return Err(format!("unsupported codec: {id}").into()),
-                };
-                continue;
-            }
-            MatroskaSpec::Timestamp(timestamp) => {
-                cluster_timestamp = timestamp;
-                continue;
-            }
-            MatroskaSpec::SimpleBlock(data) => {
-                let block = SimpleBlock::try_from(&data)?;
-                (block.timestamp, block.raw_frame_data().to_vec())
-            }
-            MatroskaSpec::BlockGroup(Master::Full(children)) => {
-                let data = children
-                    .iter()
-                    .find_map(|child| match child {
-                        MatroskaSpec::Block(data) => Some(data),
-                        _ => None,
-                    })
-                    .ok_or("no block in block group")?;
-                let block = Block::try_from(data)?;
-                (block.timestamp, block.raw_frame_data().to_vec())
-            }
-            _ => continue,
-        };
-
-        if decoder.is_none() {
-            let codec = codec.take().ok_or("no codec found before the first frame")?;
-            decoder = Some(VpxDecoder::builder().codec(codec).threads(4).build()?);
+    while let Some(frame) = reader.next_frame()? {
+        if frame.track != video {
+            continue;
         }
-        let decoder = decoder.as_mut().unwrap();
+        let frame_time = frame.time.as_millis();
 
-        decoder.decode(&data)?;
+        decoder.decode(frame.data)?;
         let image = decoder.next_frame()?;
         let (width, height) = (image.width(), image.height());
-
-        let timestamp = cluster_timestamp
-            .checked_add_signed(i64::from(block_timestamp))
-            .ok_or("invalid block timestamp")?;
-        let frame_time = timestamp * timestamp_scale / 1_000_000;
 
         let frame_file = format!("frame_{frame_count:04}.{}", args.format);
         save_image(&output_path.join(&frame_file), &to_bgra(&image)?, width, height)?;
@@ -174,6 +140,8 @@ fn save_image(path: &Path, bgra: &[u8], width: u32, height: u32) -> Result<(), B
 struct Args<'a> {
     input_path: Option<&'a Path>,
     output_path: Option<&'a Path>,
+    /// Time from which to decode, in milliseconds.
+    start: Option<u64>,
     format: &'a str,
     #[cfg_attr(not(feature = "dlopen"), allow(dead_code))]
     lib_xmf_path: &'a str,
@@ -184,6 +152,7 @@ fn parse_args<'a>(mut input: &[&'a str]) -> io::Result<Args<'a>> {
     let mut args = Args {
         input_path: None,
         output_path: None,
+        start: None,
         format: "png",
         lib_xmf_path: "./libxmf.so",
         show_usage: false,
@@ -201,6 +170,10 @@ fn parse_args<'a>(mut input: &[&'a str]) -> io::Result<Args<'a>> {
             }
             ["--output" | "--out" | "-o", value, rest @ ..] => {
                 args.output_path = Some(Path::new(*value));
+                input = rest;
+            }
+            ["--start", value, rest @ ..] => {
+                args.start = Some(value.parse().map_err(io::Error::other)?);
                 input = rest;
             }
             ["--format", value @ ("png" | "bmp"), rest @ ..] => {

@@ -110,6 +110,8 @@ pub(crate) mod id {
     pub(crate) const CHANNELS: u32 = 0x9F;
     pub(crate) const BIT_DEPTH: u32 = 0x6264;
 
+    pub(crate) const CHAPTERS: u32 = 0x1043_A770;
+    pub(crate) const ATTACHMENTS: u32 = 0x1941_A469;
     pub(crate) const CUES: u32 = 0x1C53_BB6B;
     pub(crate) const CUE_POINT: u32 = 0xBB;
     pub(crate) const CUE_TIME: u32 = 0xB3;

@@ -90,9 +90,9 @@ pub struct Recording<R> {
 
 /// Where the frames of an input track go.
 #[derive(Debug)]
-struct TrackMapping {
-    input_number: u64,
-    output: Option<TrackNumber>,
+pub(crate) struct TrackMapping {
+    pub(crate) input_number: u64,
+    pub(crate) output: Option<TrackNumber>,
 }
 
 impl<R: Read + Seek> Recording<R> {
@@ -315,11 +315,7 @@ impl<R: Read + Seek> Frames<R> {
                 return Ok(None);
             }
         };
-        self.data
-            .try_reserve(range.len.saturating_sub(self.data.len()))
-            .map_err(|_| ParseError::Io(io::ErrorKind::OutOfMemory.into()))?;
-        self.data.resize(range.len, 0);
-        self.recording.source.read_at(range.offset, &mut self.data)?;
+        self.recording.source.read_frame(range, &mut self.data)?;
         self.is_finished = false;
         Ok(Some(Frame {
             track: block.track,
@@ -431,7 +427,7 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
 }
 
 /// Adds the video and audio tracks to `header`, each with its own frames.
-fn map_all_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMapping> {
+pub(crate) fn map_all_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMapping> {
     let to_mapping = |track: InputTrack| TrackMapping {
         input_number: track.number,
         // At most one track is lost, since track numbers are unique and go up to 127.

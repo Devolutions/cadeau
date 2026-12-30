@@ -22,6 +22,8 @@ pub(crate) struct Recording {
     pub(crate) tracks: Vec<u8>,
     pub(crate) tags: Vec<u8>,
     pub(crate) clusters: Vec<Vec<u8>>,
+    /// What follows the clusters.
+    pub(crate) trailer: Vec<u8>,
     /// Whether the segment and its clusters have an unknown size.
     pub(crate) is_live: bool,
 }
@@ -33,6 +35,7 @@ impl Recording {
             tracks: element(TRACKS, &tracks.concat()),
             tags: Vec::new(),
             clusters,
+            trailer: Vec::new(),
             is_live: false,
         }
     }
@@ -53,6 +56,7 @@ impl Recording {
         for cluster in &self.clusters {
             segment.extend(encode(CLUSTER, cluster));
         }
+        segment.extend(&self.trailer);
         let mut file = element(EBML, &element(DOC_TYPE, b"webm"));
         file.extend(encode(SEGMENT, &segment));
         file

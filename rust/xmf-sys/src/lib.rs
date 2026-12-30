@@ -5,6 +5,7 @@
 
 mod macros;
 mod vpx;
+mod webm;
 
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 
@@ -42,6 +43,7 @@ pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
 #[doc(inline)]
 pub use raw::global::*;
 pub use vpx::*;
+pub use webm::*;
 
 pub mod raw {
     use super::*;
@@ -84,6 +86,16 @@ pub mod raw {
             fn XmfWebMMuxer_RemuxEx(ctx: *mut XmfWebMMuxer, inputPath: *const c_char, outputPath: *const c_char, flags: u32) -> c_int,
             fn XmfWebMMuxer_New() -> *mut XmfWebMMuxer,
             fn XmfWebMMuxer_Free(ctx: *mut XmfWebMMuxer) -> (),
+
+            // Reader
+            fn XmfWebMReader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfWebMReader,
+            fn XmfWebMReader_Close(reader: *mut XmfWebMReader) -> (),
+            fn XmfWebMReader_GetTrackCount(reader: *const XmfWebMReader) -> u32,
+            fn XmfWebMReader_GetTrack(reader: *const XmfWebMReader, track: u32, info: *mut XmfWebMTrackInfo) -> c_int,
+            fn XmfWebMReader_GetDuration(reader: *const XmfWebMReader) -> u64,
+            fn XmfWebMReader_NextFrame(reader: *mut XmfWebMReader, frame: *mut XmfWebMFrame) -> c_int,
+            fn XmfWebMReader_Seek(reader: *mut XmfWebMReader, time: u64, keyTime: *mut u64) -> c_int,
+            fn XmfWebMReader_Refresh(reader: *mut XmfWebMReader) -> c_int,
 
             // Image
             fn XmfImage_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,

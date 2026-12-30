@@ -1,0 +1,88 @@
+#ifndef XMF_WEBM_READER_H
+#define XMF_WEBM_READER_H
+
+#include <xmf/xmf.h>
+#include "XmfWebMTypes.h"
+
+/**
+ * Reads the frames of a WebM file, from the start or from any time.
+ *
+ * The file may be cut short, or be a recording that is still being written. It does not need an index: the reader then
+ * looks through the file at the first seek, and remembers what it found.
+ *
+ * A reader can be used from any thread, but only by one at a time.
+ */
+typedef struct xmf_webm_reader XmfWebMReader;
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
+	/**
+	 * Opens a file. Other programs can still write to it.
+	 *
+	 * @param path   Path in UTF-8. On Windows, it can also be in the ANSI code page.
+	 * @param error  Receives 0 or an XmfWebMError. It can be NULL.
+	 * @return The reader, to give to XmfWebMReader_Close, or NULL after an error.
+	 */
+	XMF_EXPORT XmfWebMReader* XmfWebMReader_Open(const char* path, int* error);
+
+	/** Closes the file and frees the reader, which can be NULL. */
+	XMF_EXPORT void XmfWebMReader_Close(XmfWebMReader* reader);
+
+	/** @return The number of video and audio tracks. Other tracks are ignored, and their frames too. */
+	XMF_EXPORT uint32_t XmfWebMReader_GetTrackCount(const XmfWebMReader* reader);
+
+	/**
+	 * Gets the settings of a track.
+	 *
+	 * @param track  Number of the track, from 1 to XmfWebMReader_GetTrackCount. This is not always the number in the file.
+	 * @param info   Receives the settings. Set its struct_size first. What it points to is valid until the reader is closed.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_GetTrack(const XmfWebMReader* reader, uint32_t track, XmfWebMTrackInfo* info);
+
+	/**
+	 * @return The duration in nanoseconds, or 0 if the file does not tell it, like a recording that is not finished.
+	 *         XmfWebMReader_Seek to UINT64_MAX then gives the time of the last key frame.
+	 */
+	XMF_EXPORT uint64_t XmfWebMReader_GetDuration(const XmfWebMReader* reader);
+
+	/**
+	 * Reads the next frame. The frames of all the tracks are in the order of the file.
+	 *
+	 * After XMF_WEBM_ERROR_INVALID_FILE, the next call continues after the damaged part if it can be found, and otherwise
+	 * returns 0.
+	 *
+	 * @param frame  Receives the frame. Set its struct_size first. Its data is valid until the next call with this reader.
+	 * @return 1 if there is a frame, 0 at the end of the file, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_NextFrame(XmfWebMReader* reader, XmfWebMFrame* frame);
+
+	/**
+	 * Moves to the last key frame at or before a time, or to the first one if they are all later.
+	 *
+	 * It is a key frame of the first video track, or of the first audio track when there is no video. The next frames are
+	 * this one and those that follow it in the file, of all the tracks.
+	 *
+	 * @param time     In nanoseconds.
+	 * @param keyTime  Receives the time of the key frame, in nanoseconds. It can be NULL.
+	 * @return 1, or 0 if there is no key frame and the position is the start of the file, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_Seek(XmfWebMReader* reader, uint64_t time, uint64_t* keyTime);
+
+	/**
+	 * Looks for what was added to a file that is still being written. The position does not change.
+	 *
+	 * When XmfWebMReader_NextFrame returned 0, this allows it to return the frames written since then.
+	 *
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_Refresh(XmfWebMReader* reader);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XMF_WEBM_READER_H */

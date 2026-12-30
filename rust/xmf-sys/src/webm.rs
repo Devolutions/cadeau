@@ -1,0 +1,125 @@
+use std::ffi::{c_char, c_int, c_void};
+use std::mem::size_of;
+use std::ptr;
+
+pub type XmfWebMReader = c_void;
+
+pub const XMF_WEBM_ERROR_OPEN: c_int = -1001;
+pub const XMF_WEBM_ERROR_INVALID_FILE: c_int = -1002;
+pub const XMF_WEBM_ERROR_WRITE: c_int = -1003;
+/// The file ends in the middle of its headers.
+pub const XMF_WEBM_ERROR_INCOMPLETE_FILE: c_int = -1004;
+pub const XMF_WEBM_ERROR_READ: c_int = -1005;
+pub const XMF_WEBM_ERROR_ARGUMENT: c_int = -1006;
+pub const XMF_WEBM_ERROR_INTERNAL: c_int = -1007;
+
+pub const XMF_WEBM_VIDEO: u32 = 1;
+pub const XMF_WEBM_AUDIO: u32 = 2;
+
+pub const XMF_WEBM_CODEC_OTHER: u32 = 0;
+pub const XMF_WEBM_CODEC_VP8: u32 = 1;
+pub const XMF_WEBM_CODEC_VP9: u32 = 2;
+pub const XMF_WEBM_CODEC_AV1: u32 = 3;
+pub const XMF_WEBM_CODEC_OPUS: u32 = 4;
+pub const XMF_WEBM_CODEC_VORBIS: u32 = 5;
+
+/// Flag of [`XmfWebMFrame`]: decoding can start there.
+pub const XMF_WEBM_KEY_FRAME: u32 = 1;
+
+#[allow(clippy::cast_possible_truncation)] // The structures are small.
+const fn struct_size<T>() -> u32 {
+    size_of::<T>() as u32
+}
+
+/// Settings of a track. Those that do not apply to it are zero or null.
+///
+/// The default value has the right `struct_size`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMTrackInfo {
+    pub struct_size: u32,
+    /// `XMF_WEBM_VIDEO` or `XMF_WEBM_AUDIO`; `type` in C.
+    pub kind: u32,
+    pub codec: u32,
+    pub width: u32,
+    pub height: u32,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub color_primaries: u32,
+    pub color_transfer: u32,
+    pub color_matrix: u32,
+    pub color_range: u32,
+    pub channels: u32,
+    pub sampling_frequency: f64,
+    pub codec_delay: u64,
+    pub seek_pre_roll: u64,
+    pub default_duration: u64,
+    pub codec_private: *const u8,
+    pub codec_private_size: usize,
+    pub codec_id: *const c_char,
+    pub name: *const c_char,
+    pub language: *const c_char,
+}
+
+impl Default for XmfWebMTrackInfo {
+    fn default() -> Self {
+        Self {
+            struct_size: struct_size::<Self>(),
+            kind: 0,
+            codec: 0,
+            width: 0,
+            height: 0,
+            display_width: 0,
+            display_height: 0,
+            color_primaries: 0,
+            color_transfer: 0,
+            color_matrix: 0,
+            color_range: 0,
+            channels: 0,
+            sampling_frequency: 0.0,
+            codec_delay: 0,
+            seek_pre_roll: 0,
+            default_duration: 0,
+            codec_private: ptr::null(),
+            codec_private_size: 0,
+            codec_id: ptr::null(),
+            name: ptr::null(),
+            language: ptr::null(),
+        }
+    }
+}
+
+/// Encoded frame. Times are in nanoseconds.
+///
+/// The default value has the right `struct_size`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMFrame {
+    pub struct_size: u32,
+    /// 1 for the first track.
+    pub track: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub time: u64,
+    /// 0 if it is unknown.
+    pub duration: u64,
+    pub discard_padding: i64,
+    pub data: *const u8,
+    pub size: usize,
+}
+
+impl Default for XmfWebMFrame {
+    fn default() -> Self {
+        Self {
+            struct_size: struct_size::<Self>(),
+            track: 0,
+            flags: 0,
+            reserved: 0,
+            time: 0,
+            duration: 0,
+            discard_padding: 0,
+            data: ptr::null(),
+            size: 0,
+        }
+    }
+}

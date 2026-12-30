@@ -3,6 +3,7 @@
 //! - [`Muxer`] writes encoded frames to a seekable file, or to a live stream that cannot seek.
 //! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a seekable file.
 //!   [`remux_file`] does the same from one path to another.
+//! - [`Reader`] returns the frames of a file, from the start or from any time, even while the file is being written.
 //! - [`Av1Config`] reads the settings that the track of an AV1 stream needs, and [`Vp9Config`] those of a VP9 stream.
 //!
 //! The output matches what libwebm produces for the same input. This crate is derived from libwebm, which is distributed
@@ -49,6 +50,7 @@ mod ebml;
 mod header;
 mod mux;
 mod parse;
+mod reader;
 mod remux;
 mod vp9;
 
@@ -59,5 +61,6 @@ pub use header::{
 };
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;
+pub use reader::{Packet, Reader};
 pub use remux::{remux_file, remux_file_with, Frames, Recording, RemuxError, RemuxOptions};
 pub use vp9::Vp9Config;

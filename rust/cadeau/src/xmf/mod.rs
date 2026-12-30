@@ -3,6 +3,7 @@ pub mod image;
 pub mod muxer;
 pub mod recorder;
 pub mod vpx;
+pub mod webm;
 
 #[cfg(feature = "dlopen")]
 pub use xmf_sys::init;

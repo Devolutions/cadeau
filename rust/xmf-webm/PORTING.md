@@ -22,7 +22,8 @@ field, and because the parser has to tolerate the same damage. The existing crat
 
 ## Deliberate differences
 
-- A file that ends before its tracks is a parse error.
+- A file that ends before its tracks is a parse error: `ParseError::Truncated`, so that a program can wait for the rest of a
+  recording that has just started.
 - The output is not created when the input is invalid. libxmf created it first.
 - `remux_file` refuses to write over its input, whatever the paths: this is detected by locking the input on Windows, and
   by comparing the device and inode elsewhere. libxmf has the same lock on Windows, and erased the file elsewhere. As in
@@ -57,6 +58,25 @@ The output is the one of libwebm unless one of these is used:
   the clusters, transparency, and the flags of tracks other than default and forced. Invalid values are left out.
 
 In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter.
+
+## Reader
+
+`Reader` is new: libxmf had no function to read a file. It gives the frames of the video and audio tracks in the order of
+the file, and moves to the keyframe before any time. It is based on the parser of the remuxer, with these differences:
+
+- The remuxer copies a file from start to end, and refuses most damage as libwebm does. The reader gives an error for a
+  damaged cluster, then goes on with the next one if the size of the damaged one is known. Without a known size, it stops.
+- It only reads complete elements. It stops before one that is cut short, and `refresh` lets it go on once the file is longer.
+- The cues are only hints. The reader checks that they lead to a keyframe at the right time, and no longer uses them if one
+  is wrong. Without cues, a seek goes through the headers of the clusters and blocks, and the positions of the clusters are
+  kept for the next one.
+- Laced frames are spaced by the default duration of the track, or by the duration of the block divided by their number.
+  Without either, they all have the time of the block.
+- Negative times become 0.
+- The duration is unknown when it is the placeholder of a recording that is not finished.
+- Frames of other tracks are skipped.
+
+`ContentEncodings` is ignored: encrypted frames, or compressed ones in Matroska files, are given as they are in the file.
 
 ## VP9
 
