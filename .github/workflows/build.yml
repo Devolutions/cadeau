@@ -29,6 +29,60 @@ jobs:
           }
           echo "version=$Version" >> $Env:GITHUB_OUTPUT
 
+  test:
+    name: Tests (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win, x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - name: win, x86
+            runner: windows-2022
+            target: i686-pc-windows-msvc
+          - name: win, arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - name: osx, x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: osx, arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - name: linux, x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux, arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          # The version comes from rust-toolchain.toml
+          $Channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $Channel --profile minimal --target ${{ matrix.target }}
+          echo "RUSTUP_TOOLCHAIN=$Channel" >> $Env:GITHUB_ENV
+
+      # With optimizations, since the tests of the codecs are slow without them
+      - name: Test the libraries
+        working-directory: rust
+        run: cargo test --release --locked --no-fail-fast --target ${{ matrix.target }} --workspace --exclude cadeau --exclude xmf-sys
+
+      # With "dlopen", they do not need the native library to link
+      - name: Test the bindings
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }} -p cadeau -p xmf-sys --no-default-features --features xmf,dlopen
+
   build-native:
     name: Native build
     runs-on: ${{ matrix.runner }}
