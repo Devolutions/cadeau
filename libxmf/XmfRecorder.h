@@ -11,6 +11,28 @@
 
 typedef struct xmf_recorder XmfRecorder;
 
+/** Codec of a recording. It also chooses the format of the file. */
+typedef enum
+{
+	/** VP8 in WebM. This is the default. */
+	XMF_RECORDER_CODEC_VP8 = 0,
+
+	/**
+	 * VP9 in WebM.
+	 *
+	 * For the same quality setting, the picture is better than with VP8, and text stays readable when the whole screen
+	 * changes. For this, the recorder can exceed the bitrate for a while. The file is smaller or larger than with VP8,
+	 * depending on what the screen shows. VP9 takes more processor time and memory.
+	 */
+	XMF_RECORDER_CODEC_VP9 = 1,
+
+	/** AV1 in WebM. Not available yet. */
+	XMF_RECORDER_CODEC_AV1 = 2,
+
+	/** H.264 in MP4. Not available yet. */
+	XMF_RECORDER_CODEC_H264 = 3,
+} XmfRecorderCodec;
+
 #include "XmfBipBuffer.h"
 
 #ifdef __cplusplus
@@ -23,6 +45,17 @@ XMF_EXPORT void XMF_API XmfRecorder_UpdateFrame(XmfRecorder* ctx, const uint8_t*
                                  uint32_t updateWidth, uint32_t updateHeight, uint32_t surfaceStep);
 XMF_EXPORT uint32_t XmfRecorder_GetTimeout(XmfRecorder* ctx);
 XMF_EXPORT void XmfRecorder_Timeout(XmfRecorder* ctx);
+
+/**
+ * Changes the codec of the next recording. A recording in progress keeps its own.
+ *
+ * With VP9, prefer an even width and height: some hardware decoders refuse odd sizes, and players then use more processor
+ * time, or cannot play the file.
+ *
+ * @param codec  A value of XmfRecorderCodec.
+ * @return false if this library cannot record with this codec. The current one then stays.
+ */
+XMF_EXPORT bool XmfRecorder_SetCodec(XmfRecorder* ctx, uint32_t codec);
 
 XMF_EXPORT void XmfRecorder_SetMinimumFrameRate(XmfRecorder* ctx, uint32_t frameRate);
 XMF_EXPORT uint32_t XmfRecorder_GetFrameRate(XmfRecorder* ctx);

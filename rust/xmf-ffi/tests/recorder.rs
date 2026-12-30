@@ -15,17 +15,16 @@ use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use xmf_ffi::*;
-use xmf_vp8::{Decoder, DecoderConfig};
 
 /// Declares the functions to call, from this crate or from a native library.
 macro_rules! functions {
-    ($($field:ident: $name:ident($($arg:ty),*) $(-> $result:ty)?;)*) => {
+    (struct $functions:ident; $($field:ident: $name:ident($($arg:ty),*) $(-> $result:ty)?;)*) => {
         #[derive(Clone, Copy)]
-        struct Functions {
+        struct $functions {
             $($field: unsafe extern "C" fn($($arg),*) $(-> $result)?,)*
         }
 
-        impl Functions {
+        impl $functions {
             const LINKED: Self = Self { $($field: $name,)* };
 
             fn load(path: OsString) -> Self {
@@ -42,6 +41,7 @@ macro_rules! functions {
 }
 
 functions! {
+    struct Functions;
     new: XmfRecorder_New() -> *mut XmfRecorder;
     free: XmfRecorder_Free(*mut XmfRecorder);
     init: XmfRecorder_Init(*mut XmfRecorder) -> bool;
@@ -66,6 +66,16 @@ functions! {
     new_muxer: XmfWebMMuxer_New() -> *mut XmfWebMMuxer;
     free_muxer: XmfWebMMuxer_Free(*mut XmfWebMMuxer);
     remux: XmfWebMMuxer_Remux(*mut XmfWebMMuxer, *const c_char, *const c_char) -> c_int;
+}
+
+// What the reference library does not have.
+functions! {
+    struct NewFunctions;
+    set_codec: XmfRecorder_SetCodec(*mut XmfRecorder, u32) -> bool;
+}
+
+fn tested_new() -> NewFunctions {
+    env::var_os("XMF_LIBRARY").map_or(NewFunctions::LINKED, NewFunctions::load)
 }
 
 /// The functions to test.
@@ -265,6 +275,7 @@ struct Frame {
 /// What a WebM file contains.
 #[derive(Debug, Default)]
 struct Movie {
+    codec: String,
     size: (u64, u64),
     /// In milliseconds. Live recordings have none.
     duration: Option<f64>,
@@ -282,6 +293,7 @@ impl Movie {
         const DURATION: u64 = 0x4489;
         const TRACKS: u64 = 0x1654_AE6B;
         const TRACK_ENTRY: u64 = 0xAE;
+        const CODEC_ID: u64 = 0x86;
         const VIDEO: u64 = 0xE0;
         const PIXEL_WIDTH: u64 = 0xB0;
         const PIXEL_HEIGHT: u64 = 0xBA;
@@ -322,6 +334,7 @@ impl Movie {
                         _ => f64::from_be_bytes(content.try_into().unwrap()),
                     });
                 }
+                CODEC_ID => movie.codec = String::from_utf8(content.to_vec()).unwrap(),
                 PIXEL_WIDTH => movie.size.0 = integer(),
                 PIXEL_HEIGHT => movie.size.1 = integer(),
                 TIMECODE => cluster_time = i64::try_from(integer()).unwrap(),
@@ -347,14 +360,30 @@ impl Movie {
 
     /// Decodes all the frames.
     fn decode(&self) -> Vec<Picture> {
-        let mut decoder = Decoder::new(DecoderConfig::default());
-        let decode = |frame: &Frame| {
-            decoder.decode(&frame.data).unwrap();
-            let picture = decoder.next_frame().unwrap();
-            assert_eq!((u64::from(picture.width()), u64::from(picture.height())), self.size);
-            Picture(picture.planes().map(|plane| plane.rows().map(<[u8]>::to_vec).collect()))
-        };
-        self.frames.iter().map(decode).collect()
+        macro_rules! decode {
+            ($codec:ident) => {{
+                let mut decoder = $codec::Decoder::new($codec::DecoderConfig::default());
+                let decode = |frame: &Frame| {
+                    decoder.decode(&frame.data).unwrap();
+                    let picture = decoder.next_frame().unwrap();
+                    assert_eq!(
+                        (u64::from(picture.width()), u64::from(picture.height())),
+                        self.size
+                    );
+                    Picture(
+                        picture
+                            .planes()
+                            .map(|plane| plane.rows().map(<[u8]>::to_vec).collect()),
+                    )
+                };
+                self.frames.iter().map(decode).collect()
+            }};
+        }
+        match self.codec.as_str() {
+            "V_VP8" => decode!(xmf_vp8),
+            "V_VP9" => decode!(xmf_vp9),
+            codec => panic!("{codec}"),
+        }
     }
 
     /// Returns the luma of a pixel in each decoded frame.
@@ -590,6 +619,67 @@ fn key_frames_are_regular() {
     let movie = Movie::open(&path);
     assert_eq!(movie.frames.len(), 66);
     assert_eq!(movie.key_times(), [1, 15_500, 30_500]);
+}
+
+#[test]
+fn codec_can_change() {
+    let functions = tested();
+    let set_codec = tested_new().set_codec;
+    let directory = TempDir::new("codec");
+    let path = directory.join("a.webm");
+    let buffer = Buffer::new(functions);
+    let recorder = recorder(functions, &path, 322, 181);
+    // SAFETY: The recorder is valid, and only this thread uses it.
+    let set_codec = |codec| unsafe { set_codec(recorder.ptr, codec) };
+    let record = || {
+        let frames: Vec<_> = (0..8).map(|i| Bgra::desktop(322, 181, i)).collect();
+        for (time, frame) in (1000..).step_by(100).zip(&frames) {
+            recorder.set_time(time);
+            recorder.update(frame);
+            // Too late for this recording.
+            assert!(set_codec(1));
+        }
+        recorder.set_time(1800);
+        recorder.uninit();
+    };
+
+    record();
+    let vp8 = Movie::open(&path);
+    record();
+    let vp9 = Movie::open(&path);
+    assert_eq!([&*vp8.codec, &*vp9.codec], ["V_VP8", "V_VP9"]);
+    assert_eq!(vp9.times(), vp8.times());
+    assert_eq!(vp9.key_times(), [1]);
+    assert_eq!((vp9.size, vp9.duration), (vp8.size, vp8.duration));
+    for (a, b) in vp9.decode().iter().zip(vp8.decode()) {
+        let differences = a.differences(&b);
+        assert!(
+            differences.iter().all(|&difference| difference < 8.0),
+            "{differences:?}"
+        );
+    }
+
+    // The stream itself has the colors, for the players that ignore those of the container.
+    let mut decoder = xmf_vp9::Decoder::new(xmf_vp9::DecoderConfig::default());
+    decoder.decode(&vp9.frames[0].data).unwrap();
+    let frame = decoder.next_frame().unwrap();
+    assert_eq!(frame.color_space(), xmf_vp9::ColorSpace::Bt709);
+    assert_eq!(frame.color_range(), xmf_vp9::ColorRange::Full);
+
+    // The codecs that are not available change nothing.
+    for codec in [2, 3, 4, u32::MAX] {
+        assert!(!set_codec(codec), "{codec}");
+    }
+    recorder.set(functions.set_bip_buffer, buffer.ptr);
+    record();
+    let live = Movie::parse(&buffer.read_all());
+    assert_eq!((live.codec, live.frames, live.duration), (vp9.codec, vp9.frames, None));
+
+    recorder.set(functions.set_bip_buffer, ptr::null_mut());
+    assert!(set_codec(0));
+    recorder.update(&Bgra::grey(322, 181, 0));
+    recorder.uninit();
+    assert_eq!(Movie::open(&path).codec, "V_VP8");
 }
 
 #[test]

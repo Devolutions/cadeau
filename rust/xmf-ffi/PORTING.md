@@ -63,6 +63,46 @@ Nothing used these, and no header declared them outside of `libxmf`:
   days.
 - The picture starts green instead of undefined, if the first frame is smaller than the recording.
 
+### Codecs
+
+`XmfRecorder_SetCodec` is new. VP8 stays the default, with the settings and the output of the C recorder.
+
+To add a codec: a value of `Codec`, an implementation of `FrameEncoder` in `codec.rs`, and its track in `writer.rs`. The header is
+made from the first packet, since AV1 needs it for its codec private data. For MP4, `Output` gets other variants.
+
+VP9 has speed 6, one thread, one tile column, and a highest quantizer of 50 - 2 x quality. The encoder of `xmf-vp9` always has a
+constant bitrate. Without this limit, it uses less than half of the bits of VP8 for a recording with quiet moments, and leaves
+the text blurred after a change of the whole screen. With it, such changes can exceed the bitrate, as they already do with VP8. When
+the whole screen changes each second, VP9 takes 1.3 times as much as VP8 at quality 5, and 1.8 times at quality 10, for a better
+picture.
+
+Measured on 2026-12-30 with one thread on a performance core of a Core Ultra 9 285HX, 10 frames per second at most, and quality 5.
+Time is the mean and the 95th percentile, in ms per frame. PSNR is the one of the luma: mean, and lowest 5% of the frames.
+
+| Content | Settings | Time | kbit/s | PSNR |
+| --- | --- | --- | --- | --- |
+| Recording of 1920x1200, 236 frames in 57 s | VP8 | 16 / 31 | 536 | 44.0 / 29.8 |
+| | VP9, speed 4 | 49 / 123 | 547 | |
+| | **VP9, speed 6** | 24 / 74 | 431 | 44.5 / 38.0 |
+| | VP9, speed 9 | 16 / 42 | 512 | 43.9 / 37.5 |
+| | VP9, speed 6, no quantizer limit | | 206 | 35.3 / 27.2 |
+| Made-up desktop of 1920x1080 | VP8 | 15 / 20 | 584 | 32.7 / 29.3 |
+| | **VP9, speed 6** | 15 / 24 | 816 | 42.2 / 39.4 |
+| Another page of text each second | VP8 | 17 / 35 | 1592 | 25.1 / 22.9 |
+| | **VP9, speed 6** | 18 / 73 | 2072 | 35.4 / 33.5 |
+| Moving picture in a window | VP8 | 16 / 21 | 608 | 32.0 / 29.4 |
+| | **VP9, speed 6** | 20 / 31 | 710 | 38.2 / 36.1 |
+| Moving picture on the whole screen | VP8 | 23 / 29 | 1249 | 32.4 / 32.0 |
+| | **VP9, speed 6** | 64 / 71 | 845 | 34.2 / 34.2 |
+
+The PSNR of VP8 comes from speed 4, which the automatic speed chooses here: the sizes are the same. For the recording at the other
+ends of the quality, VP9 gives 38.9 dB at 269 kbit/s for quality 1, and 49.3 dB at 647 kbit/s for quality 10. VP8 gives 34.8 dB at
+274 kbit/s, and 51.1 dB at 877 kbit/s.
+
+The VP9 encoder takes 34 MB for 1920x1200, and the VP8 encoder 20 MB. For the first recording above, VP9 takes 10% of a core, and VP8
+6%. With 2 threads, a frame takes 19 ms instead of 25 on average, and with 4 threads 16 ms, for files that are 2% larger. One thread is
+the setting, since it suits a server with many recordings, and VP9 is only slow when the whole screen moves.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,

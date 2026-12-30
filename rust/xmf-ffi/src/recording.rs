@@ -1,9 +1,10 @@
-//! Encodes frames as VP8, and writes them.
+//! Encodes frames, and writes them.
 
-use xmf_color::{bgra_to_yuv420, Plane, PlaneMut, Size, Yuv420Mut};
-use xmf_vp8::{EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Timebase};
+use xmf_color::{Plane, Size};
 use xmf_webm::Dimensions;
 
+use crate::codec::{create_encoder, Codec, EncodeError, EncoderSettings, FrameEncoder};
+use crate::picture::Picture;
 use crate::time_source::TimeSource;
 use crate::writer::{Destination, RecordingWriter};
 
@@ -16,12 +17,10 @@ const KEY_FRAME_INTERVAL: u64 = 15;
 /// Settings that stay the same for a whole recording.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RecordingConfig {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+    pub(crate) codec: Codec,
+    pub(crate) encoder: EncoderSettings,
     /// Highest number of frames per second. It is not zero.
     pub(crate) frame_rate: u32,
-    /// In kbit/s.
-    pub(crate) bitrate: u32,
 }
 
 /// A recording in progress.
@@ -32,7 +31,7 @@ pub(crate) struct Recording {
     /// Shortest duration of the frames, in milliseconds.
     frame_duration: u64,
     key_frame_interval: u64,
-    encoder: Encoder,
+    encoder: Box<dyn FrameEncoder>,
     writer: RecordingWriter,
     /// The last frame received.
     picture: Picture,
@@ -50,11 +49,11 @@ pub(crate) struct Recording {
 impl Recording {
     /// Starts a recording. Returns `None` if the file cannot be created, or if the size is not supported.
     pub(crate) fn new(config: RecordingConfig, destination: Destination) -> Option<Self> {
-        let encoder = create_encoder(config)?;
-        let picture = Picture::new(config.width, config.height)?;
+        let EncoderSettings { width, height, .. } = config.encoder;
+        let encoder = create_encoder(config.codec, config.encoder)?;
+        let picture = Picture::new(width, height)?;
         // This replaces the previous file, hence it comes last.
-        let size = Dimensions::new(config.width, config.height);
-        let writer = RecordingWriter::new(size, destination).ok()?;
+        let writer = RecordingWriter::new(config.codec, Dimensions::new(width, height), destination).ok()?;
 
         Some(Self {
             frame_duration: u64::from(1000 / config.frame_rate),
@@ -144,11 +143,11 @@ impl Recording {
 
     /// Encodes the picture, and writes the result. `duration` is in milliseconds.
     fn encode(&mut self, duration: u64) -> Result<(), EncodeError> {
-        let mut flags = FrameFlags::default();
-        flags.force_key_frame = self.frame_count % self.key_frame_interval == 0;
-
-        let image = self.picture.image()?;
-        if let Some(packet) = self.encoder.encode(&image, self.timestamp, duration, flags)? {
+        let force_key_frame = self.frame_count % self.key_frame_interval == 0;
+        let packet = self
+            .encoder
+            .encode(&self.picture, self.timestamp, duration, force_key_frame)?;
+        if let Some(packet) = packet {
             // The timestamps of the output start at 1 ms, and always increase.
             let timestamp_ns = u64::try_from(packet.timestamp)
                 .unwrap_or(0)
@@ -162,80 +161,4 @@ impl Recording {
         self.frame_count += 1;
         Ok(())
     }
-}
-
-fn create_encoder(config: RecordingConfig) -> Option<Encoder> {
-    let mut encoder_config = EncoderConfig::new(config.width, config.height);
-    encoder_config.timebase = Timebase {
-        numerator: 1,
-        denominator: 1000,
-    };
-    encoder_config.bitrate = config.bitrate;
-    Encoder::new(encoder_config).ok()
-}
-
-/// Frame to encode, in YCbCr 4:2:0. There are no bytes between the rows.
-struct Picture {
-    width: u32,
-    height: u32,
-    size: Size,
-    chroma_width: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
-}
-
-impl Picture {
-    /// Returns `None` if there is not enough memory.
-    fn new(width: u32, height: u32) -> Option<Self> {
-        let size = Size {
-            width: usize::try_from(width).ok()?,
-            height: usize::try_from(height).ok()?,
-        };
-        let (chroma_width, chroma_height) = (size.width.div_ceil(2), size.height.div_ceil(2));
-        Some(Self {
-            width,
-            height,
-            size,
-            chroma_width,
-            y: zeros(size.width, size.height)?,
-            u: zeros(chroma_width, chroma_height)?,
-            v: zeros(chroma_width, chroma_height)?,
-        })
-    }
-
-    /// Replaces the top left corner of the picture. Returns `false` if the frame is too large or invalid.
-    fn update(&mut self, frame: Plane<'_>, size: Size) -> bool {
-        if size.width > self.size.width || size.height > self.size.height {
-            return false;
-        }
-        let plane = |data, stride| PlaneMut { data, stride };
-        let mut target = Yuv420Mut {
-            y: plane(&mut self.y, self.size.width),
-            u: plane(&mut self.u, self.chroma_width),
-            v: plane(&mut self.v, self.chroma_width),
-        };
-        bgra_to_yuv420(frame, &mut target, size).is_ok()
-    }
-
-    fn image(&self) -> Result<Image<'_>, EncodeError> {
-        let planes = [
-            (&self.y, self.size.width),
-            (&self.u, self.chroma_width),
-            (&self.v, self.chroma_width),
-        ];
-        Image::new(
-            self.width,
-            self.height,
-            planes.map(|(data, stride)| ImagePlane { data, stride }),
-        )
-    }
-}
-
-fn zeros(width: usize, height: usize) -> Option<Vec<u8>> {
-    let len = width.checked_mul(height)?;
-    let mut plane = Vec::new();
-    plane.try_reserve_exact(len).ok()?;
-    plane.resize(len, 0);
-    Some(plane)
 }

@@ -26,6 +26,26 @@ namespace Devolutions.Cadeau
         }
     }
 
+    /// <summary>Codec of a recording. It also chooses the format of the file.</summary>
+    public enum XmfRecorderCodec : uint
+    {
+        /// <summary>VP8 in WebM. This is the default.</summary>
+        Vp8 = 0,
+
+        /// <summary>
+        /// VP9 in WebM. For the same quality setting, the picture is better than with VP8, and text stays readable when the
+        /// whole screen changes. For this, the recorder can exceed the bitrate for a while. The file is smaller or larger
+        /// than with VP8, depending on what the screen shows. VP9 takes more processor time and memory.
+        /// </summary>
+        Vp9 = 1,
+
+        /// <summary>AV1 in WebM. Not available yet.</summary>
+        Av1 = 2,
+
+        /// <summary>H.264 in MP4. Not available yet.</summary>
+        H264 = 3,
+    }
+
     public class XmfRecorder : IDisposable
     {
         private readonly XmfRecorderHandle h;
@@ -53,6 +73,10 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetFrameSize")]
             public static extern void SetFrameSize(XmfRecorderHandle ffh, uint frameWidth, uint frameHeight);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetCodec")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool SetCodec(XmfRecorderHandle ffh, uint codec);
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_GetFrameRate")]
             public static extern uint GetFrameRate(XmfRecorderHandle ffh);
@@ -165,6 +189,13 @@ namespace Devolutions.Cadeau
         public void SetBipBuffer(XmfBipBuffer bb) => Call(h => Ffi.SetBipBuffer(h, bb.Handle.DangerousGetHandle()));
 
         public void SetFrameSize(uint frameWidth, uint frameHeight) => Call(h => Ffi.SetFrameSize(h, frameWidth, frameHeight));
+
+        /// <summary>
+        /// Changes the codec of the next recording. A recording in progress keeps its own. With VP9, prefer an even width and
+        /// height: some hardware decoders refuse odd sizes, and players then use more processor time, or cannot play the file.
+        /// </summary>
+        /// <returns>False if the native library cannot record with this codec. The current one then stays.</returns>
+        public bool SetCodec(XmfRecorderCodec codec) => Call(h => Ffi.SetCodec(h, (uint)codec));
 
         public uint GetFrameRate() => Call(Ffi.GetFrameRate);
 

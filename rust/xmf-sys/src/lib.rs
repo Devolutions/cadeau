@@ -16,6 +16,15 @@ pub type XmfRecorder = c_void;
 
 pub type XmfWebMMuxer = c_void;
 
+/// VP8 in WebM, the default codec of the recorder.
+pub const XMF_RECORDER_CODEC_VP8: u32 = 0;
+/// VP9 in WebM.
+pub const XMF_RECORDER_CODEC_VP9: u32 = 1;
+/// AV1 in WebM. Not available yet.
+pub const XMF_RECORDER_CODEC_AV1: u32 = 2;
+/// H.264 in MP4. Not available yet.
+pub const XMF_RECORDER_CODEC_H264: u32 = 3;
+
 /// Puts the index of the key frames before the frames.
 pub const XMF_WEBM_REMUX_CUES_FIRST: u32 = 1;
 /// Copies all the video and audio tracks, and all their settings.
@@ -48,6 +57,7 @@ pub mod raw {
             fn XmfRecorder_UpdateFrame(ctx: *mut XmfRecorder, buffer: *const u8, updateX: u32, updateY: u32, updateWidth: u32, updateHeight: u32, surfaceStep: u32) -> (),
             fn XmfRecorder_GetTimeout(ctx: *mut XmfRecorder) -> u32,
             fn XmfRecorder_Timeout(ctx: *mut XmfRecorder) -> (),
+            fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32) -> bool,
             fn XmfRecorder_SetMinimumFrameRate(ctx: *mut XmfRecorder, frameRate: u32) -> (),
             fn XmfRecorder_GetFrameRate(ctx: *mut XmfRecorder) -> u32,
             fn XmfRecorder_SetFrameRate(ctx: *mut XmfRecorder, frameRate: u32) -> (),

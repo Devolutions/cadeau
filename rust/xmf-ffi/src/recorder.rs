@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use xmf_color::{Plane, Size};
 use xmf_stream::BipBuffer;
 
+use crate::codec::{Codec, EncoderSettings};
 use crate::recording::{Recording, RecordingConfig};
 use crate::time_source::TimeSource;
 use crate::writer::Destination;
@@ -20,7 +21,7 @@ const MAX_FRAME_RATE: u32 = 30;
 const MIN_BITRATE: f64 = 32.0;
 const MAX_BITRATE: f64 = 2048.0;
 
-/// Records a screen to a WebM file, or to a buffer.
+/// Records a screen to a file, or to a buffer.
 ///
 /// The settings can change at any time. The next recording uses them, except the frame size and the minimum frame rate,
 /// which have an immediate effect.
@@ -29,6 +30,7 @@ pub struct XmfRecorder {
     filename: Option<PathBuf>,
     buffer: Option<BipBuffer>,
     time_source: TimeSource,
+    codec: Codec,
     min_frame_rate: u32,
     frame_rate: u32,
     frame_width: u32,
@@ -51,6 +53,7 @@ impl XmfRecorder {
             filename: None,
             buffer: None,
             time_source: TimeSource::System,
+            codec: Codec::default(),
             min_frame_rate: 5,
             frame_rate: 24,
             frame_width: 0,
@@ -64,10 +67,14 @@ impl XmfRecorder {
     fn start(&mut self) -> Option<&mut Recording> {
         if self.recording.is_none() {
             let config = RecordingConfig {
-                width: self.frame_width,
-                height: self.frame_height,
+                codec: self.codec,
+                encoder: EncoderSettings {
+                    width: self.frame_width,
+                    height: self.frame_height,
+                    bitrate: bitrate(self.frame_width, self.frame_height, self.frame_rate, self.video_quality),
+                    quality: self.video_quality,
+                },
                 frame_rate: self.frame_rate,
-                bitrate: bitrate(self.frame_width, self.frame_height, self.frame_rate, self.video_quality),
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -263,6 +270,24 @@ pub unsafe extern "C" fn XmfRecorder_Timeout(ctx: *mut XmfRecorder) {
 pub unsafe extern "C" fn XmfRecorder_GetTimeout(ctx: *mut XmfRecorder) -> u32 {
     // SAFETY: Same contract.
     unsafe { with(ctx, 0, |ctx| ctx.timeout()) }
+}
+
+/// Changes the codec, which is a value of `XmfRecorderCodec`. A recording in progress keeps its own.
+///
+/// Returns false if this library cannot record with it. The codec then stays the same.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        let codec = Codec::from_c(codec);
+        ctx.codec = codec.unwrap_or(ctx.codec);
+        codec.is_some()
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
 }
 
 /// Changes the lowest number of frames per second, from 1 to 30.

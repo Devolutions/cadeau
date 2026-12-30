@@ -1,12 +1,15 @@
 //! Writes the encoded frames of a recording, as WebM.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xmf_stream::{BipBuffer, BufferWriter};
-use xmf_webm::{CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber};
+use xmf_webm::{CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber, Vp9Config};
+
+use crate::codec::Codec;
 
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
 const FILE_BLOCK: usize = 4096;
@@ -18,61 +21,45 @@ pub(crate) enum Destination {
     Buffer(BipBuffer),
 }
 
-/// Writes a VP8 recording to a file or to a buffer.
-pub(crate) struct RecordingWriter {
-    output: Output,
-    track: TrackNumber,
-}
+/// Writes a recording to a file or to a buffer.
+pub(crate) struct RecordingWriter(Output);
 
 enum Output {
-    File(Muxer<BufWriter<File>>, PathBuf),
-    Buffer(Muxer<BufferWriter>),
+    File(WebmWriter<BufWriter<File>>, PathBuf),
+    Buffer(WebmWriter<BufferWriter>),
 }
 
 impl RecordingWriter {
     /// Creates the file, if any. Nothing is written before the first frame.
-    pub(crate) fn new(size: Dimensions, destination: Destination) -> Result<Self, MuxError> {
-        let mut header = SegmentHeader::new("xmf");
-        header.date_utc_ns = date_utc_ns();
-        let mut track = Track::video(CodecId::Vp8, size);
-        if let Some(video) = track.video_settings_mut() {
-            video.colour = Some(Colour::full_range_bt709());
-        }
-        let track = header.add_track(track)?;
-
-        let output = match destination {
+    pub(crate) fn new(codec: Codec, size: Dimensions, destination: Destination) -> io::Result<Self> {
+        Ok(Self(match destination {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
-                Output::File(Muxer::new_seekable(file, header)?, path)
+                Output::File(WebmWriter::new(codec, size, file, Muxer::new_seekable), path)
             }
-            Destination::Buffer(buffer) => Output::Buffer(Muxer::new_live(BufferWriter::new(buffer), header)?),
-        };
-        Ok(Self { output, track })
+            Destination::Buffer(buffer) => {
+                let buffer = BufferWriter::new(buffer);
+                Output::Buffer(WebmWriter::new(codec, size, buffer, Muxer::new_live))
+            }
+        }))
     }
 
     /// Writes a frame. After an error in the output, all the next frames fail too.
     pub(crate) fn write(&mut self, data: &[u8], timestamp_ns: u64, is_keyframe: bool) -> Result<(), MuxError> {
-        let frame = Frame {
-            track: self.track,
-            timestamp_ns,
-            is_keyframe,
-            discard_padding_ns: None,
-            data,
-        };
-        match &mut self.output {
-            Output::File(muxer, _) => muxer.write_frame(frame),
-            Output::Buffer(muxer) => muxer.write_frame(frame),
+        match &mut self.0 {
+            Output::File(writer, _) => writer.write(data, timestamp_ns, is_keyframe),
+            Output::Buffer(writer) => writer.write(data, timestamp_ns, is_keyframe),
         }
     }
 
     /// Completes the recording.
     pub(crate) fn finish(self) -> Result<(), MuxError> {
-        match self.output {
-            Output::File(muxer, _) => {
-                muxer.finalize()?.into_inner().map_err(io::IntoInnerError::into_error)?;
+        match self.0 {
+            Output::File(writer, _) => {
+                writer.finish()?.into_inner().map_err(io::IntoInnerError::into_error)?;
             }
-            Output::Buffer(muxer) => {
-                muxer.finalize()?;
+            Output::Buffer(writer) => {
+                writer.finish()?;
             }
         }
         Ok(())
@@ -80,13 +67,92 @@ impl RecordingWriter {
 
     /// Deletes the file, if any.
     pub(crate) fn discard(self) -> io::Result<()> {
-        match self.output {
-            Output::File(muxer, path) => {
+        match self.0 {
+            Output::File(writer, path) => {
                 // Windows cannot delete an open file.
-                drop(muxer);
+                drop(writer);
                 fs::remove_file(path)
             }
             Output::Buffer(_) => Ok(()),
+        }
+    }
+}
+
+/// Writes WebM. The header is only made with the first frame, because some codecs need it for this.
+struct WebmWriter<W> {
+    codec: Codec,
+    size: Dimensions,
+    date_utc_ns: Option<i64>,
+    create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
+    state: State<W>,
+}
+
+enum State<W> {
+    /// No frame was written.
+    Empty(W),
+    Started(Box<Muxer<W>>, TrackNumber),
+    /// The first frame failed.
+    Failed,
+}
+
+impl<W: Write> WebmWriter<W> {
+    fn new(
+        codec: Codec,
+        size: Dimensions,
+        output: W,
+        create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
+    ) -> Self {
+        Self {
+            codec,
+            size,
+            date_utc_ns: date_utc_ns(),
+            create,
+            state: State::Empty(output),
+        }
+    }
+
+    fn write(&mut self, data: &[u8], timestamp_ns: u64, is_keyframe: bool) -> Result<(), MuxError> {
+        self.state = match mem::replace(&mut self.state, State::Failed) {
+            State::Empty(output) => {
+                let mut header = SegmentHeader::new("xmf");
+                header.date_utc_ns = self.date_utc_ns;
+                let track = header.add_track(self.track(data))?;
+                State::Started(Box::new((self.create)(output, header)?), track)
+            }
+            state => state,
+        };
+        let State::Started(muxer, track) = &mut self.state else {
+            return Err(MuxError::AlreadyFailed);
+        };
+        muxer.write_frame(Frame {
+            track: *track,
+            timestamp_ns,
+            is_keyframe,
+            discard_padding_ns: None,
+            data,
+        })
+    }
+
+    fn track(&self, first_packet: &[u8]) -> Track {
+        let mut track = match self.codec {
+            Codec::Vp8 => Track::video(CodecId::Vp8, self.size),
+            Codec::Vp9 => match Vp9Config::from_packet(first_packet) {
+                Some(config) => Track::vp9(&config),
+                None => Track::video(CodecId::Vp9, self.size),
+            },
+        };
+        if let Some(video) = track.video_settings_mut() {
+            video.colour = Some(Colour::full_range_bt709());
+        }
+        track
+    }
+
+    /// Returns the output, which is complete.
+    fn finish(self) -> Result<W, MuxError> {
+        match self.state {
+            State::Empty(_) => Err(MuxError::NoFrames),
+            State::Started(muxer, _) => muxer.finalize(),
+            State::Failed => Err(MuxError::AlreadyFailed),
         }
     }
 }

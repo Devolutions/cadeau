@@ -4,9 +4,10 @@ use std::path::Path;
 
 use xmf_sys::{
     XmfRecorder, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout,
-    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCurrentTime, XmfRecorder_SetFileName,
-    XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetVideoQuality,
-    XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateFrame,
+    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCurrentTime,
+    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetMinimumFrameRate,
+    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateFrame,
+    XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -28,9 +29,40 @@ impl fmt::Display for RecorderError {
     }
 }
 
+/// Codec of a recording. It also chooses the format of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RecorderCodec {
+    /// VP8 in WebM.
+    #[default]
+    Vp8,
+    /// VP9 in WebM.
+    ///
+    /// For the same quality setting, the picture is better than with VP8, and text stays readable when the whole screen
+    /// changes. For this, the recorder can exceed the bitrate for a while. The file is smaller or larger than with VP8,
+    /// depending on what the screen shows. VP9 takes more processor time and memory.
+    Vp9,
+    /// AV1 in WebM. Not available yet.
+    Av1,
+    /// H.264 in MP4. Not available yet.
+    H264,
+}
+
+impl RecorderCodec {
+    fn to_raw(self) -> u32 {
+        match self {
+            Self::Vp8 => XMF_RECORDER_CODEC_VP8,
+            Self::Vp9 => XMF_RECORDER_CODEC_VP9,
+            Self::Av1 => XMF_RECORDER_CODEC_AV1,
+            Self::H264 => XMF_RECORDER_CODEC_H264,
+        }
+    }
+}
+
 pub struct RecorderBuilder {
     frame_width: usize,
     frame_height: usize,
+    codec: RecorderCodec,
     frame_rate: u32,
     video_quality: Option<u32>,
     minimum_frame_rate: Option<u32>,
@@ -47,12 +79,23 @@ impl RecorderBuilder {
         Self {
             frame_width,
             frame_height,
+            codec: RecorderCodec::default(),
             frame_rate: 10,
             video_quality: None,
             minimum_frame_rate: None,
             current_time: None,
             bip_buffer: None,
         }
+    }
+
+    /// Chooses the codec. [`init`](Self::init) fails with [`RecorderError::BadArgument`] if the library does not have it.
+    ///
+    /// With VP9, prefer an even width and height: some hardware decoders refuse odd sizes, and players then use more
+    /// processor time, or cannot play the file.
+    #[must_use]
+    pub fn codec(mut self, codec: RecorderCodec) -> Self {
+        self.codec = codec;
+        self
     }
 
     #[must_use]
@@ -94,6 +137,7 @@ impl RecorderBuilder {
 
         recorder.set_filename(filename)?;
         recorder.set_frame_size(self.frame_width, self.frame_height)?;
+        recorder.set_codec(self.codec)?;
         recorder.set_frame_rate(self.frame_rate);
 
         if let Some(video_quality) = self.video_quality {
@@ -232,6 +276,17 @@ impl Recorder {
         unsafe { XmfRecorder_SetFrameSize(self.ptr, frame_width, frame_height) };
 
         Ok(())
+    }
+
+    fn set_codec(&mut self, codec: RecorderCodec) -> Result<(), RecorderError> {
+        // SAFETY: FFI call with no outstanding precondition.
+        let is_available = unsafe { XmfRecorder_SetCodec(self.ptr, codec.to_raw()) };
+
+        if is_available {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "codec" })
+        }
     }
 
     fn set_frame_rate(&mut self, frame_rate: u32) {

@@ -13,8 +13,10 @@
 //! rather than undefined behavior. Panics stop at this interface, and become errors.
 
 mod buffer;
+mod codec;
 mod image;
 mod path;
+mod picture;
 mod recorder;
 mod recording;
 mod time_source;
