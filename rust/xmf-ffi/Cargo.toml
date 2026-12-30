@@ -5,7 +5,7 @@ description = "C interface of the pure Rust parts of XMF, linked into the native
 publish = false # Only built by CMake, as part of the native library.
 edition.workspace = true
 rust-version = "1.80" # For `xmf-vp9`.
-license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx, `xmf-opus` from libopus.
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 xmf-color = { path = "../xmf-color" }
 xmf-image = { path = "../xmf-image" }
+xmf-opus = { path = "../xmf-opus" }
 xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }

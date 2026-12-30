@@ -28,6 +28,8 @@ XmfRecorder_GetFrameRate
 XmfRecorder_GetTimeout
 XmfRecorder_Init
 XmfRecorder_New
+XmfRecorder_SetAudioBitRate
+XmfRecorder_SetAudioFormat
 XmfRecorder_SetBipBuffer
 XmfRecorder_SetCodec
 XmfRecorder_SetCuesFirst
@@ -41,6 +43,7 @@ XmfRecorder_SetResizeMode
 XmfRecorder_SetVideoQuality
 XmfRecorder_Timeout
 XmfRecorder_Uninit
+XmfRecorder_UpdateAudio
 XmfRecorder_UpdateFrame
 XmfVpxDecoder_Create
 XmfVpxDecoder_Decode

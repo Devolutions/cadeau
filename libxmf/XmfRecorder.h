@@ -52,6 +52,19 @@ typedef enum
 	XMF_RECORDER_RESIZE_FOLLOW = 1,
 } XmfRecorderResizeMode;
 
+/** Format of the samples of sound. The channels are interleaved, and the samples have the byte order of the processor. */
+typedef enum
+{
+	/** No sound. This is the default. */
+	XMF_RECORDER_AUDIO_NONE = 0,
+
+	/** Signed integers of 16 bits. */
+	XMF_RECORDER_AUDIO_S16 = 1,
+
+	/** Floating point numbers of 32 bits, from -1 to 1. */
+	XMF_RECORDER_AUDIO_F32 = 2,
+} XmfRecorderAudioFormat;
+
 #include "XmfBipBuffer.h"
 
 #ifdef __cplusplus
@@ -128,6 +141,48 @@ XMF_EXPORT void XmfRecorder_SetKeyFrameInterval(XmfRecorder* ctx, uint32_t inter
  * @param enabled  The default is false. This has no effect with a buffer.
  */
 XMF_EXPORT void XmfRecorder_SetCuesFirst(XmfRecorder* ctx, bool enabled);
+
+/**
+ * Gives a track of sound to the next recording, which is encoded with Opus. A recording in progress keeps its own format.
+ *
+ * With sound, each picture has the time when the recorder received it. Without sound, pictures can be recorded a little
+ * earlier, or much earlier after a still screen.
+ *
+ * @param format      A value of XmfRecorderAudioFormat. The other values are ignored with XMF_RECORDER_AUDIO_NONE.
+ * @param sampleRate  From 8000 to 192000 Hz.
+ * @param channels    1 or 2.
+ * @return            False if this is not supported. The format then stays the same.
+ */
+XMF_EXPORT bool XmfRecorder_SetAudioFormat(XmfRecorder* ctx, uint32_t format, uint32_t sampleRate, uint32_t channels);
+
+/**
+ * Changes the bitrate of the sound for the next recording.
+ *
+ * @param bitRate  In bits per second. 0 is the default: 32000 for each channel.
+ */
+XMF_EXPORT void XmfRecorder_SetAudioBitRate(XmfRecorder* ctx, uint32_t bitRate);
+
+/**
+ * Records sound, in the format given to XmfRecorder_SetAudioFormat. Any number of samples is possible, for instance the
+ * content of each buffer of the device.
+ *
+ * Call it within a second: pictures wait for the sound before them, but not longer. Without sound for one second, there is
+ * silence instead, and sound that comes later for this time is lost. So nothing more is needed when the device stops or has
+ * nothing to play, but call XmfRecorder_Timeout regularly, as XmfRecorder_GetTimeout tells.
+ *
+ * Small differences between the clock of the device and the time are corrected without cutting the sound.
+ *
+ * Like the other functions, this one must not run at the same time as another one for the same recorder. An application
+ * that captures sound in its own thread needs a lock, and can wait there for as long as the encoding of a picture.
+ *
+ * @param samples     Can be unaligned.
+ * @param frameCount  Number of samples of each channel.
+ * @param time        Time of the first sample, in milliseconds, on the clock of XmfRecorder_GetCurrentTime.
+ * @return            False if this sound is not recorded: there is no recording in progress, it has another format than the
+ *                    last one given to XmfRecorder_SetAudioFormat, samples is null, or the sound ends more than one second
+ *                    after the current time. Sound from before the first picture is ignored, and the result is true.
+ */
+XMF_EXPORT bool XmfRecorder_UpdateAudio(XmfRecorder* ctx, const void* samples, uint32_t frameCount, uint64_t time);
 
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);

@@ -682,6 +682,7 @@ dependencies = [
  "windows-sys",
  "xmf-color",
  "xmf-image",
+ "xmf-opus",
  "xmf-stream",
  "xmf-vp8",
  "xmf-vp9",

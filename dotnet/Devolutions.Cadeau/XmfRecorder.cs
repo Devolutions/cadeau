@@ -62,6 +62,19 @@ namespace Devolutions.Cadeau
         Follow = 1,
     }
 
+    /// <summary>Format of the samples of sound. The channels are interleaved.</summary>
+    public enum XmfRecorderAudioFormat : uint
+    {
+        /// <summary>No sound. This is the default.</summary>
+        None = 0,
+
+        /// <summary>Signed integers of 16 bits.</summary>
+        S16 = 1,
+
+        /// <summary>Floating point numbers of 32 bits, from -1 to 1.</summary>
+        F32 = 2,
+    }
+
     public class XmfRecorder : IDisposable
     {
         private readonly XmfRecorderHandle h;
@@ -113,6 +126,17 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCuesFirst")]
             public static extern void SetCuesFirst(XmfRecorderHandle ffh, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetAudioFormat")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool SetAudioFormat(XmfRecorderHandle ffh, uint format, uint sampleRate, uint channels);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetAudioBitRate")]
+            public static extern void SetAudioBitRate(XmfRecorderHandle ffh, uint bitRate);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_UpdateAudio")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool UpdateAudio(XmfRecorderHandle ffh, IntPtr samples, uint frameCount, ulong time);
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
@@ -258,6 +282,41 @@ namespace Devolutions.Cadeau
         /// <param name="enabled">The default is false. This has no effect with a buffer.</param>
         /// <remarks>Use it with <see cref="SetKeyFrameInterval"/>, since a player can only seek to key frames.</remarks>
         public void SetCuesFirst(bool enabled) => Call(h => Ffi.SetCuesFirst(h, enabled));
+
+        /// <summary>
+        /// Gives a track of sound to the next recording, which is encoded with Opus. A recording in progress keeps its own
+        /// format. With sound, each picture has the time when the recorder received it. Without sound, pictures can be
+        /// recorded a little earlier, or much earlier after a still screen.
+        /// </summary>
+        /// <param name="format">The other values are ignored with <see cref="XmfRecorderAudioFormat.None"/>.</param>
+        /// <param name="sampleRate">From 8000 to 192000 Hz.</param>
+        /// <param name="channels">1 or 2.</param>
+        /// <returns>False if this is not supported. The format then stays the same.</returns>
+        public bool SetAudioFormat(XmfRecorderAudioFormat format, uint sampleRate, uint channels) =>
+            Call(h => Ffi.SetAudioFormat(h, (uint)format, sampleRate, channels));
+
+        /// <summary>Changes the bitrate of the sound for the next recording.</summary>
+        /// <param name="bitRate">In bits per second. 0 is the default: 32000 for each channel.</param>
+        public void SetAudioBitRate(uint bitRate) => Call(h => Ffi.SetAudioBitRate(h, bitRate));
+
+        /// <summary>
+        /// Records sound, in the format given to <see cref="SetAudioFormat"/>. Call it within a second: pictures wait for the
+        /// sound before them, but not longer. Without sound for one second, there is silence instead, and sound that comes later
+        /// for this time is lost. So nothing more is needed when the device stops or has nothing to play, but call
+        /// <see cref="Timeout"/> regularly, as <see cref="GetTimeout"/> tells.
+        /// </summary>
+        /// <param name="samples">Must contain <paramref name="frameCount"/> samples of each channel.</param>
+        /// <param name="frameCount">Number of samples of each channel.</param>
+        /// <param name="time">Time of the first sample, in milliseconds, on the clock of <see cref="GetCurrentTime"/>.</param>
+        /// <returns>
+        /// False if this sound is not recorded: there is no recording in progress, it has another format, or the sound ends more
+        /// than one second after the current time.
+        /// </returns>
+        /// <remarks>
+        /// Another thread can call this, but it can wait for as long as the encoding of a picture.
+        /// </remarks>
+        public bool UpdateAudio(IntPtr samples, uint frameCount, ulong time) =>
+            Call(h => Ffi.UpdateAudio(h, samples, frameCount, time));
 
         public void SetCurrentTime(ulong currentTime) => Call(h => Ffi.SetCurrentTime(h, currentTime));
 

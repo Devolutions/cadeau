@@ -6,7 +6,7 @@
 #![allow(unused_crate_dependencies)]
 #![allow(clippy::unwrap_used)]
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use std::ffi::{CStr, CString, OsString};
 use std::ops::RangeInclusive;
@@ -15,6 +15,8 @@ use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use xmf_ffi::*;
+
+mod sound;
 
 /// Declares the functions to call, from this crate or from a native library.
 macro_rules! functions {
@@ -75,6 +77,9 @@ functions! {
     set_key_frame_interval: XmfRecorder_SetKeyFrameInterval(*mut XmfRecorder, u32);
     set_cues_first: XmfRecorder_SetCuesFirst(*mut XmfRecorder, bool);
     set_resize_mode: XmfRecorder_SetResizeMode(*mut XmfRecorder, u32) -> bool;
+    set_audio_format: XmfRecorder_SetAudioFormat(*mut XmfRecorder, u32, u32, u32) -> bool;
+    set_audio_bit_rate: XmfRecorder_SetAudioBitRate(*mut XmfRecorder, u32);
+    update_audio: XmfRecorder_UpdateAudio(*mut XmfRecorder, *const c_void, u32, u64) -> bool;
 }
 
 fn tested_new() -> NewFunctions {
@@ -1166,6 +1171,12 @@ fn null_pointers_are_ignored() {
     unsafe { XmfRecorder_SetKeyFrameInterval(ptr::null_mut(), 1) };
     // SAFETY: Same reason.
     unsafe { XmfRecorder_SetCuesFirst(ptr::null_mut(), true) };
+    // SAFETY: Same reason.
+    assert!(!unsafe { XmfRecorder_SetAudioFormat(ptr::null_mut(), 1, 48_000, 2) });
+    // SAFETY: Same reason.
+    unsafe { XmfRecorder_SetAudioBitRate(ptr::null_mut(), 1) };
+    // SAFETY: Same reason.
+    assert!(!unsafe { XmfRecorder_UpdateAudio(ptr::null_mut(), ptr::null(), 0, 0) });
 
     let functions = Functions::LINKED;
     let recorder = Recorder {

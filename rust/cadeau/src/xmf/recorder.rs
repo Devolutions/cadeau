@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use xmf_sys::{
     XmfRecorder, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout,
-    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst,
-    XmfRecorder_SetCurrentTime, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize,
-    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode,
-    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateFrame,
-    XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9,
-    XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
+    XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime,
+    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
+    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
+    XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
+    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
+    XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -86,6 +87,43 @@ impl RecorderResizeMode {
     }
 }
 
+/// Format of the sound of a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecorderAudio {
+    pub format: RecorderAudioFormat,
+    /// From 8000 to 192000 Hz.
+    pub sample_rate: u32,
+    /// 1 or 2.
+    pub channels: u32,
+}
+
+/// Format of the samples of sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecorderAudioFormat {
+    /// Signed integers of 16 bits.
+    S16,
+    /// Floating point numbers of 32 bits, from -1 to 1.
+    F32,
+}
+
+impl RecorderAudioFormat {
+    fn to_raw(self) -> u32 {
+        match self {
+            Self::S16 => XMF_RECORDER_AUDIO_S16,
+            Self::F32 => XMF_RECORDER_AUDIO_F32,
+        }
+    }
+}
+
+/// Samples of sound. The channels are interleaved.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum AudioSamples<'a> {
+    S16(&'a [i16]),
+    F32(&'a [f32]),
+}
+
 pub struct RecorderBuilder {
     frame_width: usize,
     frame_height: usize,
@@ -96,6 +134,8 @@ pub struct RecorderBuilder {
     minimum_frame_rate: Option<u32>,
     key_frame_interval: Option<Duration>,
     cues_first: bool,
+    audio: Option<RecorderAudio>,
+    audio_bit_rate: Option<u32>,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -104,6 +144,7 @@ pub struct Recorder {
     ptr: *mut XmfRecorder,
     /// Size of the frames, in pixels.
     frame_size: (usize, usize),
+    audio: Option<RecorderAudio>,
 }
 
 impl RecorderBuilder {
@@ -118,6 +159,8 @@ impl RecorderBuilder {
             minimum_frame_rate: None,
             key_frame_interval: None,
             cues_first: false,
+            audio: None,
+            audio_bit_rate: None,
             current_time: None,
             bip_buffer: None,
         }
@@ -182,6 +225,24 @@ impl RecorderBuilder {
         self
     }
 
+    /// Adds a track of sound, which [`Recorder::update_audio`] fills. It is encoded with Opus.
+    ///
+    /// With sound, each picture has the time when the recorder received it. Without sound, pictures can be recorded a little
+    /// earlier, or much earlier after a still screen. [`init`](Self::init) fails with [`RecorderError::BadArgument`] if the
+    /// format is not supported.
+    #[must_use]
+    pub fn audio(mut self, audio: RecorderAudio) -> Self {
+        self.audio = Some(audio);
+        self
+    }
+
+    /// Changes the bitrate of the sound, in bits per second. The default is 32000 for each channel.
+    #[must_use]
+    pub fn audio_bit_rate(mut self, bit_rate: u32) -> Self {
+        self.audio_bit_rate = Some(bit_rate);
+        self
+    }
+
     #[must_use]
     pub fn current_time(mut self, current_time: u64) -> Self {
         self.current_time = Some(current_time);
@@ -220,6 +281,14 @@ impl RecorderBuilder {
         }
 
         recorder.set_cues_first(self.cues_first);
+
+        if let Some(audio) = self.audio {
+            recorder.set_audio(audio)?;
+        }
+
+        if let Some(bit_rate) = self.audio_bit_rate {
+            recorder.set_audio_bit_rate(bit_rate);
+        }
 
         if let Some(current_time) = self.current_time {
             recorder.set_current_time(current_time);
@@ -306,6 +375,45 @@ impl Recorder {
         Ok(())
     }
 
+    /// Records sound, in the format given to [`RecorderBuilder::audio`]. `time` is the time of the first sample, in
+    /// milliseconds, on the clock of [`get_current_time`](Self::get_current_time).
+    ///
+    /// Call it within a second: pictures wait for the sound before them, but not longer. Without sound for one second, there
+    /// is silence instead, and sound that comes later for this time is lost. So nothing more is needed when the device stops
+    /// or has nothing to play, but call [`timeout`](Self::timeout) regularly, as [`get_timeout`](Self::get_timeout) tells.
+    ///
+    /// Sound from before the first picture is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the samples have another format or an incomplete last frame, or when they end more than one second after
+    /// the current time.
+    pub fn update_audio(&mut self, samples: AudioSamples<'_>, time: u64) -> Result<(), RecorderError> {
+        const BAD_SAMPLES: RecorderError = RecorderError::BadArgument { name: "samples" };
+
+        let (format, ptr, len) = match samples {
+            AudioSamples::S16(samples) => (RecorderAudioFormat::S16, samples.as_ptr().cast(), samples.len()),
+            AudioSamples::F32(samples) => (RecorderAudioFormat::F32, samples.as_ptr().cast(), samples.len()),
+        };
+        let audio = self.audio.filter(|audio| audio.format == format).ok_or(BAD_SAMPLES)?;
+        let len = u32::try_from(len).map_err(|_| BAD_SAMPLES)?;
+        // INVARIANT: frame_count * audio.channels == len, and the library uses the format of `audio`.
+        // The library accepted the number of channels, thus it is not zero.
+        let frame_count = len / audio.channels;
+        if len % audio.channels != 0 {
+            return Err(BAD_SAMPLES);
+        }
+
+        // SAFETY: Per the invariant, `ptr` is readable for `frame_count` samples of each channel.
+        let is_recorded = unsafe { XmfRecorder_UpdateAudio(self.ptr, ptr, frame_count, time) };
+
+        if is_recorded {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "time" })
+        }
+    }
+
     #[inline]
     pub fn get_timeout(&mut self) -> u32 {
         // SAFETY: FFI call with no outstanding precondition.
@@ -357,6 +465,7 @@ impl Recorder {
         Self {
             ptr,
             frame_size: (0, 0),
+            audio: None,
         }
     }
 
@@ -414,6 +523,24 @@ impl Recorder {
     fn set_cues_first(&mut self, enabled: bool) {
         // SAFETY: FFI call with no outstanding precondition.
         unsafe { XmfRecorder_SetCuesFirst(self.ptr, enabled) }
+    }
+
+    fn set_audio(&mut self, audio: RecorderAudio) -> Result<(), RecorderError> {
+        // SAFETY: FFI call with no outstanding precondition.
+        let is_available =
+            unsafe { XmfRecorder_SetAudioFormat(self.ptr, audio.format.to_raw(), audio.sample_rate, audio.channels) };
+
+        if is_available {
+            self.audio = Some(audio);
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "audio" })
+        }
+    }
+
+    fn set_audio_bit_rate(&mut self, bit_rate: u32) {
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { XmfRecorder_SetAudioBitRate(self.ptr, bit_rate) }
     }
 
     fn set_bip_buffer(&mut self, bip_buffer: BipBuffer) {

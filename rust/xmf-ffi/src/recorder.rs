@@ -1,4 +1,4 @@
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 use core::num::NonZeroU32;
 use core::{ptr, slice};
 use std::path::PathBuf;
@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use xmf_color::{Plane, Size};
 use xmf_stream::BipBuffer;
 
+use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
 use crate::codec::Codec;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::time_source::TimeSource;
@@ -41,6 +42,9 @@ pub struct XmfRecorder {
     /// In milliseconds. `None` is a number of frames.
     key_frame_interval: Option<NonZeroU32>,
     has_cues_first: bool,
+    audio_format: Option<AudioFormat>,
+    /// In bits per second. Zero is the default.
+    audio_bit_rate: u32,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
 }
@@ -67,6 +71,8 @@ impl XmfRecorder {
             video_quality: 5,
             key_frame_interval: None,
             has_cues_first: false,
+            audio_format: None,
+            audio_bit_rate: 0,
             last_update_time: 0,
         }
     }
@@ -85,6 +91,10 @@ impl XmfRecorder {
                 frame_rate: self.frame_rate,
                 key_frame_interval: self.key_frame_interval,
                 has_cues_first: self.has_cues_first,
+                audio: self.audio_format.map(|format| AudioConfig {
+                    format,
+                    bit_rate: self.audio_bit_rate,
+                }),
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -407,6 +417,89 @@ pub unsafe extern "C" fn XmfRecorder_SetKeyFrameInterval(ctx: *mut XmfRecorder, 
 pub unsafe extern "C" fn XmfRecorder_SetCuesFirst(ctx: *mut XmfRecorder, enabled: bool) {
     // SAFETY: Same contract.
     unsafe { with(ctx, (), |ctx| ctx.has_cues_first = enabled) }
+}
+
+/// Changes the format of the sound for the next recording. `format` is a value of `XmfRecorderAudioFormat`.
+///
+/// Returns false if it is not supported. The format then stays the same.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetAudioFormat(
+    ctx: *mut XmfRecorder,
+    format: u32,
+    sample_rate: u32,
+    channels: u32,
+) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        let sample = match format {
+            0 => {
+                ctx.audio_format = None;
+                return true;
+            }
+            1 => SampleFormat::S16,
+            2 => SampleFormat::F32,
+            _ => return false,
+        };
+        let format = AudioFormat::new(sample, sample_rate, channels);
+        ctx.audio_format = format.or(ctx.audio_format);
+        format.is_some()
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
+}
+
+/// Changes the bitrate of the sound for the next recording, in bits per second. Zero is the default.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetAudioBitRate(ctx: *mut XmfRecorder, bit_rate: u32) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.audio_bit_rate = bit_rate) }
+}
+
+/// Records sound, in the format given to [`XmfRecorder_SetAudioFormat`]. `time` is the time of the first sample, in
+/// milliseconds, on the clock of [`XmfRecorder_GetCurrentTime`].
+///
+/// Returns false, and ignores the sound, if there is no recording, if it has another format, if `samples` is null, or if
+/// the sound ends more than one second after the current time. What is before the first frame is ignored.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile. `samples` must be null or readable for
+/// `frame_count` samples of each channel. It does not need to be aligned.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_UpdateAudio(
+    ctx: *mut XmfRecorder,
+    samples: *const c_void,
+    frame_count: u32,
+    time: u64,
+) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        // The application knows the last format that it gave, so this one tells how much can be read.
+        let (Some(recording), Some(format)) = (&mut ctx.recording, ctx.audio_format) else {
+            return false;
+        };
+        if recording.audio_format() != Some(format) || samples.is_null() {
+            return false;
+        }
+        let len = usize::try_from(frame_count).ok();
+        let Some(len) = len
+            .and_then(|len| len.checked_mul(format.frame_len()))
+            .filter(|len| isize::try_from(*len).is_ok())
+        else {
+            return false;
+        };
+        // SAFETY: The caller guarantees that it is readable. The length fits in `isize`.
+        let samples = unsafe { slice::from_raw_parts(samples.cast::<u8>(), len) };
+        recording.update_sound(samples, time, ctx.time_source)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
 }
 
 /// Changes the time, in milliseconds. The recorder then no longer uses the clock of the system.

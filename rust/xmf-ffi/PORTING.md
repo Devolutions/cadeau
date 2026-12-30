@@ -151,6 +151,40 @@ ffmpeg -i in.webm -vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=
 One size for the whole file, with a scaled picture, would work everywhere, but text stays blurred when a session starts with a small
 window: 28 to 32 dB for a screen of 1920x1200 scaled to 800x500 or 1280x800 and back, while the recorder itself gives about 44 dB.
 
+### Sound
+
+`XmfRecorder_SetAudioFormat`, `SetAudioBitRate` and `UpdateAudio` are new. The sound is encoded with `xmf-opus`, at 48 kHz, in packets of
+20 ms. Without a call to `SetAudioFormat`, nothing changes.
+
+**Times of the pictures.** Only with sound, a picture has the time when it came. Without sound, it starts at the end of the previous one, like
+with the C recorder. The first picture is at 0 ms instead of 1 ms.
+
+**Times of the sound** (`audio/sound`). The number of samples is the clock, and the times that come with them correct it:
+
+| Difference | Correction |
+| --- | --- |
+| 5 ms or less | none |
+| up to 40 ms on average, or 200 ms once | the speed changes by at most 0.05 % |
+| more, sound late | silence |
+| more, sound early | the samples that overlap are dropped |
+
+In a simulation of 8 hours with a device that is wrong by 50 millionths, at 44.1 and 48 kHz, the sound was never more than 7.2 ms away. It
+would be 1.4 seconds without the correction.
+
+**Resampler** (`audio/resampler.rs`). It is here and not in `xmf-opus`, because it follows this clock. At 48 kHz, samples do not change until
+the speed does. Tests ask for an error under -75 dB up to 75 % of the bandwidth.
+
+**Gaps** are never holes in the file, up to one hour. With a hole of 3 seconds, Chromium 159 and FFmpeg play all the sound after it 3 seconds
+too early (tested on 2026-12-30). After one second of silence, the packets are not encoded but always the same, and the encoder starts
+again after them. In a test, its final state was the one of the decoder for each packet. A gap of more than one hour, such as a computer that
+slept, is a hole: one call must not write hours of silence.
+
+**Order** (`interleave.rs`). A picture waits for the sound before it, for one second at most. Then silence takes its place. A picture that stays
+for one second is encoded again, because players of live streams stop at the last picture. The last picture is there again at the end.
+
+**MP4.** `RecordingWriter` gets the header of the stream, then packets in order, with a time and the padding at the end. A writer for MP4
+needs nothing else.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,

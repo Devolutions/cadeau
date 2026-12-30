@@ -6,9 +6,11 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
 use xmf_webm::{CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber, Vp9Config};
 
+use crate::audio::SoundPacket;
 use crate::codec::Codec;
 
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
@@ -33,6 +35,16 @@ pub(crate) struct EncodedFrame<'a> {
     pub(crate) is_key_frame: bool,
 }
 
+/// What a recording has, besides its frames.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriterConfig {
+    pub(crate) codec: Codec,
+    /// The header of the packets of sound, if there is a track for them.
+    pub(crate) sound: Option<StreamHeader>,
+    /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
+    pub(crate) has_cues_first: bool,
+}
+
 /// Writes a recording to a file or to a buffer.
 pub(crate) struct RecordingWriter(Output);
 
@@ -43,17 +55,19 @@ enum Output {
 
 impl RecordingWriter {
     /// Creates the file, if any. Nothing is written before the first frame.
-    ///
-    /// `has_cues_first` puts the cues before the frames, except in a buffer, whose start cannot be changed later.
-    pub(crate) fn new(codec: Codec, destination: Destination, has_cues_first: bool) -> io::Result<Self> {
+    pub(crate) fn new(config: WriterConfig, destination: Destination) -> io::Result<Self> {
         Ok(Self(match destination {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
-                Output::File(WebmWriter::new(codec, has_cues_first, file, Muxer::new_seekable), path)
+                Output::File(WebmWriter::new(config, file, Muxer::new_seekable), path)
             }
             Destination::Buffer(buffer) => {
                 let buffer = BufferWriter::new(buffer);
-                Output::Buffer(WebmWriter::new(codec, false, buffer, Muxer::new_live))
+                let config = WriterConfig {
+                    has_cues_first: false,
+                    ..config
+                };
+                Output::Buffer(WebmWriter::new(config, buffer, Muxer::new_live))
             }
         }))
     }
@@ -65,6 +79,14 @@ impl RecordingWriter {
         match &mut self.0 {
             Output::File(writer, _) => writer.write(frame),
             Output::Buffer(writer) => writer.write(frame),
+        }
+    }
+
+    /// Writes a packet of sound. This is only possible after the first frame.
+    pub(crate) fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), MuxError> {
+        match &mut self.0 {
+            Output::File(writer, _) => writer.write_sound(packet),
+            Output::Buffer(writer) => writer.write_sound(packet),
         }
     }
 
@@ -96,8 +118,7 @@ impl RecordingWriter {
 
 /// Writes WebM. The header is only made with the first frame, because some codecs need it for this.
 struct WebmWriter<W> {
-    codec: Codec,
-    has_cues_first: bool,
+    config: WriterConfig,
     date_utc_ns: Option<i64>,
     create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
     state: State<W>,
@@ -106,21 +127,21 @@ struct WebmWriter<W> {
 enum State<W> {
     /// No frame was written.
     Empty(W),
-    Started(Box<Muxer<W>>, TrackNumber),
+    Started(Box<Muxer<W>>, Tracks),
     /// The first frame failed.
     Failed,
 }
 
+#[derive(Clone, Copy)]
+struct Tracks {
+    video: TrackNumber,
+    sound: Option<TrackNumber>,
+}
+
 impl<W: Write> WebmWriter<W> {
-    fn new(
-        codec: Codec,
-        has_cues_first: bool,
-        output: W,
-        create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
-    ) -> Self {
+    fn new(config: WriterConfig, output: W, create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>) -> Self {
         Self {
-            codec,
-            has_cues_first,
+            config,
             date_utc_ns: date_utc_ns(),
             create,
             state: State::Empty(output),
@@ -132,20 +153,26 @@ impl<W: Write> WebmWriter<W> {
             State::Empty(output) => {
                 let mut header = SegmentHeader::new("xmf");
                 header.date_utc_ns = self.date_utc_ns;
-                if self.has_cues_first {
+                if self.config.has_cues_first {
                     header.cues_room = Some(CUES_ROOM);
                     header.has_only_keyframe_cues = true;
                 }
-                let track = header.add_track(self.track(frame))?;
-                State::Started(Box::new((self.create)(output, header)?), track)
+                let tracks = Tracks {
+                    video: header.add_track(self.track(frame))?,
+                    sound: match &self.config.sound {
+                        Some(sound) => Some(header.add_track(sound_track(sound))?),
+                        None => None,
+                    },
+                };
+                State::Started(Box::new((self.create)(output, header)?), tracks)
             }
             state => state,
         };
-        let State::Started(muxer, track) = &mut self.state else {
+        let State::Started(muxer, tracks) = &mut self.state else {
             return Err(MuxError::AlreadyFailed);
         };
         muxer.write_frame(Frame {
-            track: *track,
+            track: tracks.video,
             timestamp_ns: frame.timestamp_ns,
             is_keyframe: frame.is_key_frame,
             discard_padding_ns: None,
@@ -153,8 +180,21 @@ impl<W: Write> WebmWriter<W> {
         })
     }
 
+    fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), MuxError> {
+        let State::Started(muxer, Tracks { sound: Some(track), .. }) = &mut self.state else {
+            return Err(MuxError::NoFrames);
+        };
+        muxer.write_frame(Frame {
+            track: *track,
+            timestamp_ns: packet.timestamp_ns,
+            is_keyframe: true,
+            discard_padding_ns: packet.discard_padding_ns,
+            data: &packet.data,
+        })
+    }
+
     fn track(&self, first: &EncodedFrame<'_>) -> Track {
-        let mut track = match self.codec {
+        let mut track = match self.config.codec {
             Codec::Vp8 => Track::video(CodecId::Vp8, first.size),
             Codec::Vp9 => match Vp9Config::from_packet(first.data) {
                 Some(config) => Track::vp9(&config),
@@ -175,6 +215,18 @@ impl<W: Write> WebmWriter<W> {
             State::Failed => Err(MuxError::AlreadyFailed),
         }
     }
+}
+
+fn sound_track(sound: &StreamHeader) -> Track {
+    let channels = match sound.channels {
+        xmf_opus::Channels::Mono => 1,
+        xmf_opus::Channels::Stereo => 2,
+    };
+    let mut track = Track::audio(CodecId::Opus, 48_000.0, channels);
+    track.codec_private = Some(sound.to_bytes().to_vec());
+    track.codec_delay_ns = sound.codec_delay_ns();
+    track.seek_pre_roll_ns = StreamHeader::SEEK_PRE_ROLL_NS;
+    track
 }
 
 /// Creates a file that other programs can read, but not change, while it is open.

@@ -12,9 +12,11 @@
 //! Every pointer must be null or valid for the documented use, as for any C function. A null pointer gives an error
 //! rather than undefined behavior. Panics stop at this interface, and become errors.
 
+mod audio;
 mod buffer;
 mod codec;
 mod image;
+mod interleave;
 mod path;
 mod picture;
 mod recorder;
