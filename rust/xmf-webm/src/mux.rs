@@ -4,10 +4,13 @@ use std::collections::VecDeque;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::{error, fmt, mem};
 
+use crate::av1;
 use crate::ebml::{
     fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
-use crate::header::{encode_seek_head, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track, TrackNumber};
+use crate::header::{
+    encode_seek_head, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track, TrackNumber,
+};
 
 /// Block timecodes are signed 16-bit offsets from their cluster, and only positive ones are written.
 const MAX_BLOCK_TIMECODE: u64 = 0x7FFF;
@@ -270,6 +273,9 @@ impl<W: Write> Muxer<W> {
     ///
     /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted.
     ///
+    /// AV1 frames are temporal units. What a file should not have is removed: temporal delimiters, padding and repeated
+    /// frame headers. They are only marked as keyframes if they are, since the format forbids it otherwise.
+    ///
     /// # Errors
     ///
     /// - [`MuxError::UnknownTrack`], [`MuxError::InvalidFrame`], [`MuxError::NonMonotonicTimestamp`] and
@@ -286,6 +292,16 @@ impl<W: Write> Muxer<W> {
             .track(frame.track)
             .ok_or(MuxError::UnknownTrack(frame.track))?;
         let is_video = Track::is_video(track);
+        let is_av1 = track.codec_id == CodecId::Av1;
+        let block = Some(frame.data).filter(|_| is_av1).and_then(av1::block_data);
+        let frame = match &block {
+            Some(block) => Frame {
+                data: &block.data,
+                is_keyframe: frame.is_keyframe && block.is_keyframe,
+                ..frame
+            },
+            None => frame,
+        };
 
         if frame.data.is_empty() {
             return Err(MuxError::InvalidFrame("the frame is empty"));

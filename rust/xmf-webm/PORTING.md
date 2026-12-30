@@ -43,6 +43,22 @@ field, and because the parser has to tolerate the same damage. The existing crat
 - libwebm features that libxmf does not use are not ported: chapters, chunking, accurate cluster durations, block
   additions, metadata tracks, and moving the cues to the front.
 
+## AV1
+
+libwebm copies AV1 packets as they are, and leaves the codec private data to its caller. libxmf never recorded AV1, so
+this part is new. It follows the AV1 specification, and "AOM AV1 codec mapping in Matroska/WebM".
+
+- `Av1Config::from_packet` makes the codec private data (`av1C`) and the size from the first packet of the encoder, and
+  `Track::av1` makes the track from them. The header can therefore be written only once the first frame is encoded.
+- Temporal delimiters, padding and repeated frame headers are removed from the frames.
+- A frame is marked as a keyframe only if the caller says so, and if it has a sequence header followed by a key frame
+  that is shown. The format forbids the mark otherwise.
+- A packet that is damaged is stored unchanged, with the mark that the caller gives.
+- Remuxing does the same, so AV1 frames can differ from the ones of the input. As with libwebm, a recording without codec
+  private data is an error.
+
+The tests compare the private data with the one that FFmpeg writes, for streams from libaom, SVT-AV1 and rav1e.
+
 ## Preserved quirks
 
 - The duration of a recording is the timestamp of its last frame, and ignores how long it is shown. A recording with a

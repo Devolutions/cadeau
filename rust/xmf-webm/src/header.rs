@@ -3,6 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
+use crate::av1::Av1Config;
 use crate::ebml::{id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE};
 use crate::MuxError;
 
@@ -130,7 +131,7 @@ pub enum CodecId {
     Vp8,
     /// `V_VP9`
     Vp9,
-    /// `V_AV1`, which requires codec private data.
+    /// `V_AV1`, which requires codec private data. [`Track::av1`] sets it.
     Av1,
     /// `A_OPUS`
     Opus,
@@ -203,6 +204,14 @@ impl Track {
                 projection: None,
             }),
         )
+    }
+
+    /// Creates a video track for an AV1 stream.
+    #[must_use]
+    pub fn av1(config: &Av1Config) -> Self {
+        let mut track = Self::video(CodecId::Av1, config.size());
+        track.codec_private = Some(config.codec_private().to_vec());
+        track
     }
 
     /// Creates an audio track.
