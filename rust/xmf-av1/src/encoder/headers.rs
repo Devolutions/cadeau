@@ -96,9 +96,24 @@ pub fn sequence_header(config: &EncoderConfig) -> SequenceHeader {
     }
 }
 
+/// Cuts a picture in tiles that are about squares.
+fn tiles(size: FrameSize, cuts: u32) -> TileInfo {
+    let sides = (size.width, size.height);
+    let (columns, rows) = (0..cuts).fold((0, 0), |(columns, rows), _| {
+        if sides.0 >> columns > sides.1 >> rows {
+            (columns + 1, rows)
+        } else {
+            (columns, rows + 1)
+        }
+    });
+    TileInfo::uniform(size, false, columns, rows)
+}
+
 /// A frame that is shown, and that replaces all the frames of the decoder. An inter frame uses the previous one, and
 /// goes on with its probabilities.
-pub fn frame_header(config: &EncoderConfig, frame_type: FrameType, quantizer: u8) -> FrameHeader {
+///
+/// `cuts` is how many times the picture is cut in two, for tiles. Large pictures always have several ones.
+pub fn frame_header(config: &EncoderConfig, frame_type: FrameType, quantizer: u8, cuts: u32) -> FrameHeader {
     let size = FrameSize {
         width: config.width,
         height: config.height,
@@ -129,7 +144,7 @@ pub fn frame_header(config: &EncoderConfig, frame_type: FrameType, quantizer: u8
         has_switchable_motion_modes: false,
         uses_ref_frame_mvs: false,
         saves_adapted_cdfs: true,
-        tiles: TileInfo::uniform(size, false, 0, 0),
+        tiles: tiles(size, cuts),
         quant: QuantParams {
             base_index: quantizer,
             ..QuantParams::default()
@@ -195,7 +210,7 @@ mod tests {
 
             let mut references: [Option<Arc<FrameHeader>>; REF_SLOTS] = Default::default();
             for (frame_type, quantizer) in [(FrameType::Key, 100), (FrameType::Inter, 1), (FrameType::Inter, 255)] {
-                let header = frame_header(&config, frame_type, quantizer);
+                let header = frame_header(&config, frame_type, quantizer, 0);
                 let mut w = BitWriter::new();
                 header.write(&mut w, &sequence, &references);
                 let data = w.finish();

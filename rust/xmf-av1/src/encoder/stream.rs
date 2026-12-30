@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::analysis::{Analysis, Pictures};
 use super::changes::Changes;
+use super::coding::WrittenTile;
 use super::config::EncoderConfig;
 use super::error::{ConfigError, EncodeError};
 use super::headers::{frame_header, sequence_header};
@@ -18,10 +19,11 @@ use super::units::{set_size_bytes, write_frame, write_unit, UnitKind};
 use crate::bits::BitWriter;
 use crate::block::FrameInfo;
 use crate::entropy::Cdfs;
-use crate::filter::filter_frame;
+use crate::filter::{filter_frame, BlockGrids};
 use crate::header::{FrameType, References, SequenceHeader, REFS_PER_FRAME};
 use crate::picture::Plane;
 use crate::recon::{Reference, ReferenceList};
+use crate::threads::run_jobs;
 
 /// A coded frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,8 @@ pub struct Encoder {
     last: Option<LastFrame>,
     /// Memory of an older frame.
     spare: [Plane<u8>; 3],
+    /// Memory for the tiles, when there are several ones.
+    tile_planes: Vec<[Plane<u8>; 3]>,
 }
 
 struct LastFrame {
@@ -76,6 +80,7 @@ impl Encoder {
             analysis: Analysis::default(),
             last: None,
             spare: Default::default(),
+            tile_planes: Vec::new(),
             config,
         })
     }
@@ -140,10 +145,10 @@ impl Encoder {
         self.rate.start(time);
         let mut residuals = self.analysis.run(&pictures);
         self.analysis.refine(&pictures, &qualities, &self.rate, &mut residuals);
-        let quantizer = self.rate.quantizer(is_key, &residuals);
+        let quantizer = self.rate.quantizer(&residuals);
 
         let frame_type = if is_key { FrameType::Key } else { FrameType::Inter };
-        let mut header = frame_header(&self.config, frame_type, quantizer);
+        let mut header = frame_header(&self.config, frame_type, quantizer, self.tile_cuts());
         let cdfs = cdfs.unwrap_or_else(|| Cdfs::new(quantizer));
         let reference = planes.as_ref().map(|planes| Reference {
             planes: planes.each_ref().map(Plane::as_reference),
@@ -157,24 +162,37 @@ impl Encoder {
             analysis: &self.analysis,
             qualities: &qualities,
         };
-        let area = (0..info.rows, 0..info.columns);
-        let tile = encode_tile(&info, &references, area, input, cdfs, std::mem::take(&mut self.spare));
-        let mut new_planes = tile.planes;
-        filter_frame(&info, &mut new_planes, &tile.grids, &[], 1);
+        let tiles = &header.tiles;
+        let areas = tiles.row_starts.windows(2).flat_map(|rows| {
+            let columns = tiles.column_starts.windows(2);
+            columns.map(|columns| (rows[0]..rows[1], columns[0]..columns[1]))
+        });
+        let mut memory = std::mem::take(&mut self.tile_planes);
+        memory.resize_with(tiles.count().max(memory.len()), Default::default);
+        let jobs: Vec<_> = areas.zip(memory).collect();
+        let mut tiles = run_jobs(self.config.threads, jobs, |(area, planes)| {
+            encode_tile(&info, &references, area, input, cdfs.clone(), planes)
+        });
+        let context_tile = (0..tiles.len())
+            .max_by_key(|index| tiles[*index].data.len())
+            .unwrap_or(0);
+        let mut new_cdfs = tiles[context_tile].cdfs.clone();
+        new_cdfs.reset_counts();
+        let data: Vec<_> = tiles.iter_mut().map(|tile| std::mem::take(&mut tile.data)).collect();
+        let (mut new_planes, grids, qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_planes);
+        filter_frame(&info, &mut new_planes, &grids, &[], self.config.threads);
 
         let mut packet = Vec::new();
         if is_key {
             self.write_sequence_header(&mut packet);
         }
-        let tiles = [tile.data];
-        set_size_bytes(&mut header.tiles, &tiles);
+        header.tiles.context_tile = context_tile;
+        set_size_bytes(&mut header.tiles, &data);
         let mut w = BitWriter::new();
         header.write(&mut w, &self.sequence, &headers);
-        write_frame(w, &header.tiles, &tiles, &mut packet);
-        self.rate.finish(is_key, packet.len());
+        write_frame(w, &header.tiles, &data, &mut packet);
+        self.rate.finish(packet.len());
 
-        let mut cdfs = tile.cdfs;
-        cdfs.reset_counts();
         if let Some(planes) = planes {
             self.spare = planes;
         }
@@ -182,10 +200,24 @@ impl Encoder {
         self.last = Some(LastFrame {
             headers: std::array::from_fn(|_| Some(Arc::clone(&header))),
             planes: new_planes,
-            cdfs,
-            qualities: tile.qualities,
+            cdfs: new_cdfs,
+            qualities,
         });
         Ok(Packet { data: packet, is_key })
+    }
+
+    /// How many times to cut the frame in two, for the threads.
+    fn tile_cuts(&self) -> u32 {
+        /// Frames with less changes, in squares of 8x8, are fast enough with one thread.
+        const MIN_CHANGES: usize = 2000;
+        /// The lowest levels do not allow more tiles.
+        const MAX_CUTS: u32 = 3;
+
+        if self.config.threads == 1 || self.changes.count() < MIN_CHANGES {
+            return 0;
+        }
+        // The tiles do not need the same time, so there are more of them than threads.
+        (self.config.threads.ilog2() + 1).min(MAX_CUTS)
     }
 
     /// The planes of the last frame, as a decoder shows it.
@@ -193,6 +225,43 @@ impl Encoder {
     fn last_planes(&self) -> &[Plane<u8>; 3] {
         &self.last.as_ref().expect("a frame is encoded").planes
     }
+}
+
+/// Puts the tiles together. The memory of the planes comes from `spare`, and the one of the tiles goes to `free`.
+fn join_tiles(
+    frame: &FrameInfo<'_>,
+    mut tiles: Vec<WrittenTile>,
+    spare: &mut [Plane<u8>; 3],
+    free: &mut Vec<[Plane<u8>; 3]>,
+) -> ([Plane<u8>; 3], BlockGrids, Vec<u8>) {
+    if tiles.len() == 1 {
+        let tile = tiles.remove(0);
+        free.push(std::mem::take(spare));
+        return (tile.planes, tile.grids, tile.qualities);
+    }
+    let mut planes = std::mem::take(spare);
+    for (index, plane) in planes.iter_mut().enumerate() {
+        let shift = usize::from(index > 0);
+        let size = ((frame.columns * 4) >> shift, (frame.rows * 4) >> shift);
+        plane.resize(size, size);
+    }
+    let mut grids = BlockGrids::new(frame, frame.rows, frame.columns);
+    let columns = frame.columns / 2;
+    let mut qualities = vec![0; columns * frame.rows / 2];
+    for tile in tiles {
+        let (row, column) = tile.origin;
+        for (index, plane) in planes.iter_mut().enumerate() {
+            let shift = usize::from(index > 0);
+            plane.paste((row * 4) >> shift, (column * 4) >> shift, &tile.planes[index]);
+        }
+        grids.paste((row, column), &tile.grids);
+        let lines = qualities.chunks_exact_mut(columns).skip(row / 2);
+        for (line, values) in lines.zip(tile.qualities.chunks_exact(tile.columns / 2)) {
+            line[column / 2..][..values.len()].copy_from_slice(values);
+        }
+        free.push(tile.planes);
+    }
+    (planes, grids, qualities)
 }
 
 impl fmt::Debug for Encoder {
@@ -212,7 +281,7 @@ mod tests {
     use super::super::image::ImagePlane;
     use super::screen::{Scene, Screen};
     use super::*;
-    use crate::Decoder;
+    use crate::{Decoder, DecoderConfig};
 
     const FRAME: Duration = Duration::from_millis(100);
 
@@ -228,7 +297,10 @@ mod tests {
     /// Encodes frames, and checks that the decoder gets the same samples as the encoder.
     fn check(name: &str, config: &EncoderConfig, frames: impl Iterator<Item = Vec<u8>>) {
         let mut encoder = Encoder::new(config.clone()).unwrap();
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new(DecoderConfig {
+            max_frame_pixels: 1 << 28,
+            ..DecoderConfig::default()
+        });
         for (index, data) in frames.enumerate() {
             let image = image(&data, config.width, config.height);
             let needs_key = index % 7 == 5;
@@ -274,6 +346,45 @@ mod tests {
         dragging_is_decoded: Scene::Dragging,
         switching_is_decoded: Scene::Switching,
         film_is_decoded: Scene::Film,
+    }
+
+    #[test]
+    fn tiles_are_decoded() {
+        // The second size needs several tiles, also with one thread.
+        for (width, height, threads) in [(700, 420, 3), (4200, 40, 1)] {
+            let mut config = EncoderConfig::new(width, height);
+            config.threads = threads;
+            let mut screen = Screen::new(Scene::Dragging, width as usize, height as usize);
+            let frames: Vec<_> = std::iter::repeat_with(|| screen.next_frame()).take(4).collect();
+            // Large changes, which use the tiles, then small ones.
+            let order = [0, 3, 3, 1, 2].map(|index: usize| frames[index].clone());
+            check(&format!("{width}x{height}"), &config, order.into_iter());
+        }
+    }
+
+    #[test]
+    #[ignore = "slow without optimizations, and needs 1 GB"]
+    fn huge_pictures_are_decoded() {
+        for (width, height, threads) in [(8192u32, 8192u32, 8), (8191, 8189, 1), (16384, 65, 1), (33, 16384, 4)] {
+            let mut config = EncoderConfig::new(width, height);
+            (config.threads, config.bitrate) = (threads, 20_000);
+            // A gradient with marks, then the same one that moves, then flat areas.
+            let picture = |motion: usize| -> Vec<u8> {
+                let plane = |width: u32, height: u32| {
+                    let samples = move |index: usize| {
+                        let (x, y) = (index % width as usize + motion, index / width as usize);
+                        (x / 64 + y / 32 + if x * y % 101 == 3 { 90 } else { 0 }) as u8
+                    };
+                    (0..(width * height) as usize).map(samples)
+                };
+                let chroma = (width.div_ceil(2), height.div_ceil(2));
+                let planes = plane(width, height).chain(plane(chroma.0, chroma.1));
+                planes.chain(plane(chroma.0, chroma.1)).collect()
+            };
+            let flat = vec![90; picture(0).len()];
+            let frames = [picture(0), picture(0), picture(24), flat];
+            check(&format!("{width}x{height}"), &config, frames.into_iter());
+        }
     }
 
     /// Encodes noise with these widths and many heights.

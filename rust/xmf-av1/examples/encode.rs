@@ -5,7 +5,7 @@
 //!
 //! A last argument is the file for the decoded pictures, as our decoder makes them.
 //!
-//! The names are `av1`, and `vp9-` with the speed from 4 to 9 for our VP9 encoder.
+//! The names are `av1`, and `av1-` with a number of threads.
 
 // A tool for developers: its input is trusted.
 #![allow(
@@ -26,12 +26,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [name, clip, width, height, rate, kbps, path, decoded_path @ ..] = args.as_slice() else {
         return Err("usage: encode av1 <clip> <width> <height> <rate> <kbit/s> <out.ivf> [<decoded.yuv>]".into());
     };
-    if name != "av1" {
-        return Err("unknown encoder".into());
-    }
+    let threads = name
+        .strip_prefix("av1")
+        .ok_or("unknown encoder")?
+        .trim_start_matches('-');
     let (width, height, rate): (u32, u32, u32) = (width.parse()?, height.parse()?, rate.parse()?);
     let mut config = EncoderConfig::new(width, height);
     config.bitrate = kbps.parse()?;
+    if !threads.is_empty() {
+        config.threads = threads.parse()?;
+    }
     let mut encoder = Encoder::new(config)?;
 
     let luma = (width * height) as usize;

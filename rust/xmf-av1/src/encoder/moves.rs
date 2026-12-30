@@ -157,6 +157,8 @@ fn square_key(samples: Samples<'_>) -> u64 {
 /// The last rows of the partial hashes: of 1, 2 and 4 rows of samples.
 #[derive(Debug, Clone, Default)]
 struct HashRows {
+    /// The hash of a part of a row, to make the one of twice as many samples.
+    parts: [Vec<i16>; 2],
     one: [Vec<i16>; 2],
     two: [Vec<i16>; 4],
     four: [Vec<i16>; 8],
@@ -181,37 +183,32 @@ impl HashRows {
         if rows.is_empty() || columns.is_empty() {
             return;
         }
-        let groups = columns.len().div_ceil(LANES);
+        let count = columns.len().next_multiple_of(LANES);
+        // The hashes of the parts need some columns more.
+        self.parts.iter_mut().for_each(|row| row.resize(count + LANES, 0));
         let all = self.one.iter_mut().chain(&mut self.two).chain(&mut self.four);
-        all.for_each(|row| row.resize(groups * LANES, 0));
+        all.for_each(|row| row.resize(count, 0));
 
+        /// Joins the hashes of the samples before with those of the next ones.
+        #[inline(always)]
+        fn join(before: &[i16], after: &[i16], factor: i16, out: &mut [i16]) {
+            for ((before, after), out) in before.iter().zip(after).zip(out) {
+                *out = before.wrapping_mul(factor).wrapping_add(*after);
+            }
+        }
         for y in rows.start..rows.end + SIDE - 1 {
-            let line = samples.at(columns.start, y);
             let height = y - rows.start;
-            let line = line.row(0, columns.len() + SIDE + LANES);
-            for (group, out) in self.one[height % 2].chunks_exact_mut(LANES).enumerate() {
-                let load = |offset: usize| -> i16x8 {
-                    let bytes = line[group * LANES + offset..].first_chunk::<LANES>();
-                    i16x8::new(bytes.expect("the row has these samples").map(i16::from))
-                };
-                // Differences between samples, so that flat rows give 0. Nine samples are enough for 8 of them.
-                let values: [i16x8; 9] = std::array::from_fn(load);
-                let one: [i16x8; 8] = std::array::from_fn(|index| values[index + 1] - values[index]);
-                let factor = i16x8::splat(ROW_FACTOR);
-                let two = [0, 2, 4, 6].map(|index| one[index] * factor + one[index + 1]);
-                let factor = i16x8::splat(squared(ROW_FACTOR));
-                let four = [0, 2].map(|index| two[index] * factor + two[index + 1]);
-                let factor = i16x8::splat(squared(squared(ROW_FACTOR)));
-                out.copy_from_slice((four[0] * factor + four[1]).as_array_ref());
+            let line = samples.at(columns.start, y).row(0, columns.len() + SIDE + LANES);
+            let [first, second] = &mut self.parts;
+            // Differences between samples, so that flat rows give 0.
+            for (out, values) in first.iter_mut().zip(line.windows(3)) {
+                let [a, b, c] = [0, 1, 2].map(|index| i16::from(values[index]));
+                *out = (b - a).wrapping_mul(ROW_FACTOR).wrapping_add(c - b);
             }
+            let factor = squared(ROW_FACTOR);
+            join(first, &first[2..], factor, second);
+            join(second, &second[4..], squared(factor), &mut self.one[height % 2]);
 
-            /// Joins the hashes of the rows above with those of the next rows.
-            #[inline(always)]
-            fn join(above: &[i16], below: &[i16], factor: i16, out: &mut [i16]) {
-                for ((above, below), out) in above.iter().zip(below).zip(out) {
-                    *out = above.wrapping_mul(factor).wrapping_add(*below);
-                }
-            }
             let factor = COLUMN_FACTOR;
             join(
                 &self.one[(height + 1) % 2],

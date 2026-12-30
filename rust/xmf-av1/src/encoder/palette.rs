@@ -36,62 +36,61 @@ impl Palette {
     }
 }
 
-/// How many times each value is in a block of the luma plane.
+/// The values of a block of the luma plane, and how many samples have each of them.
 #[derive(Debug, Clone)]
-pub struct Histogram([u16; 256]);
+pub struct Histogram {
+    /// From the darkest one.
+    values: [(u8, u16); 256],
+    count: usize,
+}
 
 impl Histogram {
-    /// `None` when the block has more than `max_colours` colours.
-    pub fn new(samples: Samples<'_>, (width, height): (usize, usize), max_colours: usize) -> Option<Self> {
+    pub fn new(samples: Samples<'_>, (width, height): (usize, usize)) -> Self {
         debug_assert!(width <= MAX_SIDE && height <= MAX_SIDE);
         let mut counts = [0u16; 256];
-        let mut colour_count = 0;
         for y in 0..height {
             for sample in samples.row(y, width) {
-                let count = &mut counts[usize::from(*sample)];
-                colour_count += usize::from(*count == 0);
-                *count += 1;
-            }
-            if colour_count > max_colours {
-                return None;
+                counts[usize::from(*sample)] += 1;
             }
         }
-        Some(Self(counts))
+        let mut values = [(0, 0); 256];
+        let mut count = 0;
+        for (value, samples) in (0..=u8::MAX).zip(counts) {
+            // The place is only kept when the value is used.
+            values[count % 256] = (value, samples);
+            count += usize::from(samples > 0);
+        }
+        Self { values, count }
     }
 
-    /// The colours that the block has.
-    fn used(&self) -> impl Iterator<Item = (i32, u32)> + Clone + '_ {
-        let counts = (0..).zip(&self.0);
-        counts
-            .filter(|(_, count)| **count > 0)
-            .map(|(value, count)| (value, u32::from(*count)))
+    fn used(&self) -> &[(u8, u16)] {
+        &self.values[..self.count]
     }
 
     /// Returns the palette that is the closest to the samples, with at most `max_count` colours. `None` when the block
     /// has only one colour: it does not need a palette.
     pub fn palette(&self, max_count: usize) -> Option<Palette> {
         let mut palette = Palette::default();
-        let used = self.used().count();
-        if used < 2 {
+        let used = self.used();
+        if used.len() < 2 {
             return None;
         }
-        if used <= max_count {
-            for (out, (value, _)) in palette.colours.iter_mut().zip(self.used()) {
-                *out = value as u8;
+        if used.len() <= max_count {
+            for (out, (value, _)) in palette.colours.iter_mut().zip(used) {
+                *out = *value;
             }
-            palette.count = used;
+            palette.count = used.len();
             return Some(palette);
         }
 
-        // Cuts the values in groups with about the same number of samples, then moves the boundaries between them to the
-        // middle of the colours, and the colours to the mean of their group.
+        // Gives each value to the closest colour, then moves the colours to the mean of their values.
         const ROUNDS: usize = 4;
         let mut colours = self.first_colours(max_count);
         for _ in 0..ROUNDS {
             let mut sums = [(0, 0); MAX_COLOURS];
             self.group(&colours[..max_count], |index, value, count| {
-                sums[index].0 += value * count as i32;
-                sums[index].1 += count as i32;
+                sums[index].0 += value * count;
+                sums[index].1 += count;
             });
             let old = colours;
             for (colour, (sum, count)) in colours.iter_mut().zip(sums) {
@@ -114,7 +113,7 @@ impl Histogram {
         let mut error = 0;
         let colours = palette.colours.map(i32::from);
         self.group(&colours[..palette.count], |index, value, count| {
-            error += (value - colours[index]).pow(2) as u32 * count;
+            error += ((value - colours[index]).pow(2) * count) as u32;
         });
         palette.error = error;
         (palette.count > 1).then_some(palette)
@@ -122,29 +121,39 @@ impl Histogram {
 
     /// Starts with the most frequent colours that are not too close to each other.
     fn first_colours(&self, count: usize) -> [i32; MAX_COLOURS] {
+        const FAR: u16 = 32;
+
+        let used = self.used();
+        // Distance from each value to the closest colour that is already there.
+        let mut distances = [1u16; 256];
         let mut colours = [0; MAX_COLOURS];
-        for index in 0..count {
-            let chosen = colours[..index].iter();
-            // Frequent, and far from the colours that are already there.
-            let score = |(value, samples): (i32, u32)| {
-                let distance = chosen.clone().map(|colour| (value - colour).unsigned_abs()).min();
-                samples * distance.unwrap_or(1).min(32)
-            };
-            let best = self.used().max_by_key(|used| score(*used));
-            colours[index] = best.map_or(0, |(value, _)| value);
+        for (index, colour) in colours[..count].iter_mut().enumerate() {
+            let mut best = (0, 0);
+            for ((value, samples), distance) in used.iter().zip(&distances) {
+                let score = u32::from(*samples) * u32::from(*distance);
+                if score >= best.0 {
+                    best = (score, *value);
+                }
+            }
+            *colour = i32::from(best.1);
+            for ((value, _), distance) in used.iter().zip(&mut distances) {
+                let limit = if index == 0 { FAR } else { *distance };
+                *distance = limit.min(u16::from(value.abs_diff(best.1)));
+            }
         }
         colours[..count].sort_unstable();
         colours
     }
 
     /// Calls a function with the index of the closest colour of each value. The colours are in increasing order.
-    fn group(&self, colours: &[i32], mut found: impl FnMut(usize, i32, u32)) {
+    fn group(&self, colours: &[i32], mut found: impl FnMut(usize, i32, i32)) {
         let mut index = 0;
         for (value, count) in self.used() {
-            while index + 1 < colours.len() && (colours[index + 1] - value).abs() < (colours[index] - value).abs() {
+            let value = i32::from(*value);
+            while index + 1 < colours.len() && 2 * value > colours[index] + colours[index + 1] {
                 index += 1;
             }
-            found(index, value, count);
+            found(index, value, i32::from(*count));
         }
     }
 }
@@ -180,7 +189,7 @@ mod tests {
     use super::*;
 
     fn palette(samples: &[u8], max_count: usize) -> Option<Palette> {
-        Histogram::new(Samples::new(samples, 8), (8, samples.len() / 8), 256)?.palette(max_count)
+        Histogram::new(Samples::new(samples, 8), (8, samples.len() / 8)).palette(max_count)
     }
 
     #[test]
@@ -193,8 +202,6 @@ mod tests {
             .iter()
             .all(|sample| found.colours()[usize::from(indices[usize::from(*sample)])] == *sample));
         assert_eq!(palette(&[7; 64], 8), None);
-        let many: Vec<u8> = (0..64).collect();
-        assert!(Histogram::new(Samples::new(&many, 8), (8, 8), 63).is_none());
     }
 
     #[test]

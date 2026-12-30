@@ -1,38 +1,37 @@
 //! Choice of the quantizer, to keep the bitrate.
 //!
-//! The screen often does not change for a while, and then changes a lot at once. So the encoder saves bits for some
-//! seconds, and a large change can use most of them. What each quantizer would cost is estimated before the frame is
-//! coded, from the residual of each square of 8x8: there is no second try.
+//! The screen often does not change for a while, and then changes a lot at once. The best quality for a size comes from a
+//! quantizer that stays about the same. So the encoder remembers what the last seconds needed, and takes the quantizer
+//! that would give them the wanted bitrate. What a frame needs is estimated from the residuals of its squares of 8x8,
+//! before it is coded: there is no second try.
 
 use std::time::Duration;
 
 use crate::tables::quantizer::ac_step;
 
-/// Seconds of bitrate that can be saved.
-const WINDOW: f64 = 2.0;
-/// Part of the saved bits that one frame can use. The rest is for the next ones.
-const KEY_SHARE: f64 = 0.8;
-const INTER_SHARE: f64 = 0.4;
-/// The worst quality when there are enough saved bits. Text is still easy to read.
-const WORST_WITH_CREDIT: f64 = 150.0;
-const WORST: f64 = 255.0;
+/// Seconds that the encoder remembers. What is older counts less and less.
+const MEMORY: f64 = 12.0;
+/// Seconds of bitrate that can be saved, or used too early.
+const WINDOW: f64 = 6.0;
+/// Part of the bits that can still be used that one frame can take.
+const FRAME_SHARE: f64 = 0.3;
 /// How fast the estimates follow the true sizes.
-const LEARNING_RATE: f64 = 0.3;
+const LEARNING_RATE: f64 = 0.2;
 
 /// How large the residuals of the squares of 8x8 are.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Residuals {
     /// Number of squares for each class of the sum of their transformed differences.
-    counts: [u32; Self::CLASSES],
+    counts: [f32; Self::CLASSES],
     /// Bits that do not depend on the quantizer.
-    fixed_bits: u32,
+    fixed_bits: f32,
 }
 
 impl Default for Residuals {
     fn default() -> Self {
         Self {
-            counts: [0; Self::CLASSES],
-            fixed_bits: 0,
+            counts: [0.0; Self::CLASSES],
+            fixed_bits: 0.0,
         }
     }
 }
@@ -49,23 +48,29 @@ impl Residuals {
         /// Residuals with the best quality take more than this for each unit of the sum.
         const MIN_BITS: f32 = 0.08;
         if let Some(bits) = palette_bits.filter(|bits| (*bits as f32) < sum as f32 * MIN_BITS) {
-            self.fixed_bits = self.fixed_bits.saturating_add(bits);
+            self.fixed_bits += bits as f32;
         } else {
-            self.counts[logarithmic_class(sum, Self::FINE_LOG2).min(Self::CLASSES - 1)] += 1;
+            self.counts[logarithmic_class(sum, Self::FINE_LOG2).min(Self::CLASSES - 1)] += 1.0;
         }
     }
 
     pub fn append(&mut self, other: &Self) {
-        self.fixed_bits = self.fixed_bits.saturating_add(other.fixed_bits);
+        self.fixed_bits += other.fixed_bits;
         for (count, other) in self.counts.iter_mut().zip(other.counts) {
             *count += other;
         }
     }
 
+    /// Makes them count less.
+    fn scale(&mut self, factor: f32) {
+        self.fixed_bits *= factor;
+        self.counts.iter_mut().for_each(|count| *count *= factor);
+    }
+
     /// Returns about how many bits they take with a quantizer.
     pub fn bits(&self, quantizer: u8) -> f64 {
         let step = f64::from(ac_step(quantizer.into(), 8));
-        let classes = self.counts.iter().enumerate().filter(|(_, count)| **count > 0);
+        let classes = self.counts.iter().enumerate().filter(|(_, count)| **count > 0.0);
         let bits: f64 = classes
             .map(|(class, count)| f64::from(*count) * square_cost(class_middle(class, Self::FINE_LOG2) / step).0)
             .sum();
@@ -117,30 +122,38 @@ pub fn square_cost(ratio: f64) -> (f64, f64) {
 #[derive(Debug, Clone)]
 pub struct RateControl {
     bits_per_second: f64,
-    /// Bits that were not used yet. Negative after frames that were too large.
+    /// Bits that were not used yet. Negative when too many were.
     credit: f64,
     last_time: Option<Duration>,
-    /// What the bits of key frames and of the others are, compared with the estimates.
-    corrections: [f64; 2],
+    /// Residuals of the last seconds.
+    memory: Residuals,
+    /// What the sizes are, compared with the estimates.
+    correction: f64,
+    /// Estimate for the frame.
     estimate: f64,
 }
 
 impl RateControl {
     /// The best quality: better ones only cost more bits, because nobody can see the difference.
-    pub const BEST: u8 = 40;
-    /// Areas with a larger quantizer are coded again when there are enough bits.
-    pub const GOOD: u8 = 70;
+    pub const BEST: u8 = 60;
+    /// Text is still easy to read. Worse ones are only for a large debt.
+    const WORST: u8 = 200;
 
     /// `bitrate` is in kbit/s.
     pub fn new(bitrate: u32) -> Self {
-        let bits_per_second = f64::from(bitrate) * 1000.0;
         Self {
-            bits_per_second,
-            credit: bits_per_second * WINDOW,
+            bits_per_second: f64::from(bitrate) * 1000.0,
+            credit: 0.0,
             last_time: None,
-            corrections: [1.0; 2],
+            memory: Residuals::default(),
+            correction: 1.0,
             estimate: 0.0,
         }
+    }
+
+    /// Most bits to save, or to use too early.
+    fn limit(&self) -> f64 {
+        self.bits_per_second * WINDOW
     }
 
     /// Starts a frame. `time` is when it is shown: what comes before the last frame counts as the same time.
@@ -149,55 +162,67 @@ impl RateControl {
             .last_time
             .map_or(0.0, |last| time.saturating_sub(last).as_secs_f64());
         self.last_time = Some(self.last_time.map_or(time, |last| last.max(time)));
-        let limit = self.bits_per_second * WINDOW;
-        self.credit = (self.credit + elapsed * self.bits_per_second).min(limit);
+        self.credit = (self.credit + elapsed * self.bits_per_second).min(self.limit());
+        self.memory.scale((-elapsed / MEMORY).exp() as f32);
     }
 
-    /// Chooses the quantizer of a frame.
-    pub fn quantizer(&mut self, is_key: bool, residuals: &Residuals) -> u8 {
-        let limit = self.bits_per_second * WINDOW;
-        let budget = self.credit.max(0.0) * if is_key { KEY_SHARE } else { INTER_SHARE };
-        // The quality only becomes bad when there are no bits left.
-        let debt = (1.0 - 2.0 * self.credit / limit).clamp(0.0, 1.0);
-        let worst = (WORST_WITH_CREDIT + debt * (WORST - WORST_WITH_CREDIT)) as u8;
+    /// Returns the quantizer that gives the wanted bitrate to the last seconds.
+    pub fn steady_quantizer(&self) -> u8 {
+        // The saved bits are used little by little, and the same for those that are missing.
+        let share = (1.0 + self.credit / self.limit()).max(0.25);
+        let bits = self.bits_per_second * MEMORY * share;
+        self.smallest_quantizer(&self.memory, bits, Self::BEST)
+    }
 
-        let correction = self.corrections[usize::from(is_key)];
-        let bits = |quantizer: u8| residuals.bits(quantizer) * correction;
+    /// Returns the best quality that takes at most these bits.
+    fn smallest_quantizer(&self, residuals: &Residuals, bits: f64, best: u8) -> u8 {
         // The bits only become less with larger quantizers.
-        let (mut low, mut high) = (Self::BEST, worst);
+        let worst = if self.credit > -0.9 * self.limit() {
+            Self::WORST
+        } else {
+            u8::MAX
+        };
+        let (mut low, mut high) = (best, worst.max(best));
         while low < high {
             let middle = low + (high - low) / 2;
-            if bits(middle) <= budget {
+            if residuals.bits(middle) * self.correction <= bits {
                 high = middle;
             } else {
                 low = middle + 1;
             }
         }
-        self.estimate = residuals.bits(low);
         low
+    }
+
+    /// Chooses the quantizer of a frame.
+    pub fn quantizer(&mut self, residuals: &Residuals) -> u8 {
+        self.memory.append(residuals);
+        let steady = self.steady_quantizer();
+        // The next frames need bits too. What is not good becomes better when nothing else changes.
+        let most = (self.credit + self.limit()) * FRAME_SHARE;
+        let quantizer = self.smallest_quantizer(residuals, most, steady);
+        self.estimate = residuals.bits(quantizer);
+        quantizer
     }
 
     /// Returns how many bits can be used to make unchanged areas better.
     pub fn refinement_bits(&self) -> f64 {
-        /// Part of the saved bits that is kept for changes.
-        const KEPT: f64 = 0.4;
-        /// Part of the others that a frame uses.
-        const SHARE: f64 = 0.2;
-        (self.credit - self.bits_per_second * WINDOW * KEPT) * SHARE
+        /// Part of the saved bits that a frame uses.
+        const SHARE: f64 = 0.1;
+        self.credit * SHARE
     }
 
     /// Learns from the size of the frame.
-    pub fn finish(&mut self, is_key: bool, bytes: usize) {
+    pub fn finish(&mut self, bytes: usize) {
         /// Smaller frames are only made of headers and modes.
         const MIN_BITS: f64 = 4000.0;
 
         let bits = bytes as f64 * 8.0;
         // A debt that is too large would keep the quality bad for a long time.
-        self.credit = (self.credit - bits).max(-self.bits_per_second * WINDOW);
+        self.credit = (self.credit - bits).max(-self.limit());
         if self.estimate > MIN_BITS && bits > MIN_BITS {
-            let correction = &mut self.corrections[usize::from(is_key)];
-            let ratio = (bits / self.estimate / *correction).clamp(0.25, 4.0);
-            *correction = (*correction * ratio.powf(LEARNING_RATE)).clamp(0.1, 10.0);
+            let ratio = (bits / self.estimate / self.correction).clamp(0.25, 4.0);
+            self.correction = (self.correction * ratio.powf(LEARNING_RATE)).clamp(0.1, 10.0);
         }
     }
 }
@@ -244,14 +269,14 @@ mod tests {
                 for frame in 0..600 {
                     let residuals = residuals(1500, 6000);
                     rate.start(FRAME * frame);
-                    let quantizer = rate.quantizer(frame == 0, &residuals);
+                    let quantizer = rate.quantizer(&residuals);
                     let size = (residuals.bits(quantizer) * error / 8.0) as usize;
-                    rate.finish(frame == 0, size);
-                    if frame >= 100 {
+                    rate.finish(size);
+                    if frame >= 200 {
                         bytes += size;
                     }
                 }
-                let kbps = bytes as f64 * 8.0 / 50.0 / 1000.0;
+                let kbps = bytes as f64 * 8.0 / 40.0 / 1000.0;
                 // The rates of the best and of the worst quality.
                 let limits = [255, BEST].map(|quantizer| residuals(1500, 6000).bits(quantizer) * error / 100.0);
                 let ratio = kbps / f64::from(bitrate).clamp(limits[0], limits[1]);
@@ -264,13 +289,13 @@ mod tests {
     fn small_changes_have_the_best_quality_and_time_can_go_back() {
         let mut rate = RateControl::new(1000);
         rate.start(FRAME * 5);
-        assert_eq!(rate.quantizer(false, &residuals(500, 100)), BEST);
-        rate.finish(false, 2000);
+        assert_eq!(rate.quantizer(&residuals(500, 100)), BEST);
+        rate.finish(2000);
         rate.start(FRAME * 2);
-        assert_eq!(rate.quantizer(false, &Residuals::default()), BEST);
-        rate.finish(false, usize::MAX);
+        assert_eq!(rate.quantizer(&Residuals::default()), BEST);
+        rate.finish(usize::MAX);
         rate.start(Duration::MAX);
-        let worst = rate.quantizer(false, &residuals(u32::MAX, 100_000));
+        let worst = rate.quantizer(&residuals(u32::MAX, 100_000));
         assert!(worst > BEST);
     }
 }

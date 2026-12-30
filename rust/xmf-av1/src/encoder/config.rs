@@ -17,13 +17,17 @@ pub struct EncoderConfig {
     pub matrix_coefficients: u8,
     /// Whether the samples go from 0 to 255, and not from 16 to 235.
     pub is_full_range: bool,
+    /// Number of threads that encode a frame, the calling thread included, from 1 to 64. They only live during
+    /// [`Encoder::encode`](crate::Encoder::encode). Frames with few changes use one.
+    pub threads: usize,
 }
 
 impl EncoderConfig {
     const MAX_SIDE: u32 = 16384;
+    const MAX_THREADS: usize = 64;
     const MAX_BITRATE: u32 = 1_000_000;
 
-    /// Settings for frames of this size: 1000 kbit/s, BT.601 and limited range.
+    /// Settings for frames of this size: 1000 kbit/s, BT.601, limited range and one thread.
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -31,6 +35,7 @@ impl EncoderConfig {
             bitrate: 1000,
             matrix_coefficients: 6,
             is_full_range: false,
+            threads: 1,
         }
     }
 
@@ -40,6 +45,7 @@ impl EncoderConfig {
             (is_side(self.width) && is_side(self.height), "size"),
             ((1..=Self::MAX_BITRATE).contains(&self.bitrate), "bitrate"),
             (self.matrix_coefficients != 0, "matrix coefficients"),
+            ((1..=Self::MAX_THREADS).contains(&self.threads), "threads"),
         ];
         match checks.into_iter().find(|&(is_valid, _)| !is_valid) {
             Some((_, setting)) => Err(ConfigError::OutOfRange(setting)),

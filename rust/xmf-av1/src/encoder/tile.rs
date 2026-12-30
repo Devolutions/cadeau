@@ -49,6 +49,8 @@ struct Node {
     residuals: [u32; 1 + MOTIONS],
     choice: Choice,
     cost: u32,
+    /// The palette, when it was already needed for the choice.
+    palette: Option<Palette>,
 }
 
 /// Choices for all the squares of a superblock.
@@ -218,6 +220,7 @@ impl TileEncoder<'_> {
             residuals,
             choice,
             cost,
+            palette: None,
         };
         match square.origin {
             Origin::New => {}
@@ -247,7 +250,10 @@ impl TileEncoder<'_> {
             if let Some(found) = self.find_palette(row, column, SQUARE << level) {
                 let palette = palette + self.costs.error(found.error);
                 if palette < residual {
-                    return node(Choice::Palette, palette);
+                    return Node {
+                        palette: Some(found),
+                        ..node(Choice::Palette, palette)
+                    };
                 }
             }
         }
@@ -257,7 +263,7 @@ impl TileEncoder<'_> {
     /// Finds the colours of a square.
     fn find_palette(&self, row: usize, column: usize, side: usize) -> Option<Palette> {
         let source = self.source.at(column * 4, row * 4);
-        Histogram::new(source, (side, side), 256)?.palette(MAX_COLOURS)
+        Histogram::new(source, (side, side)).palette(MAX_COLOURS)
     }
 
     /// Codes a square, whole or cut in four. `origin` is the place of the superblock, and the other position is in
@@ -299,7 +305,8 @@ impl TileEncoder<'_> {
                     .keep_quality(&block, self.input.qualities, self.frame.columns / 2);
             }
             Choice::Palette => {
-                if let Some(palette) = self.find_palette(row, column, size.width()) {
+                let palette = node.palette.or_else(|| self.find_palette(row, column, size.width()));
+                if let Some(palette) = palette {
                     self.encode_palette(row, column, size, &palette);
                 } else {
                     self.encode_residual(row, column, size, &node.square);

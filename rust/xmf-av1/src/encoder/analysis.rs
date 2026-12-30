@@ -199,6 +199,9 @@ impl Analysis {
         }
         let columns = self.columns.div_ceil(SUPERBLOCK);
         let count = columns * self.rows.div_ceil(SUPERBLOCK);
+        // Smaller differences are not worth the bits.
+        const MIN_GAIN: u8 = 25;
+        let quantizer = rate.steady_quantizer();
         let mut chosen = Residuals::default();
         let mut chosen_count = 0;
         for index in 0..count {
@@ -207,7 +210,7 @@ impl Analysis {
             for row in first_row..self.rows.min(first_row + SUPERBLOCK) {
                 for column in first_column..self.columns.min(first_column + SUPERBLOCK) {
                     let index = row * self.columns + column;
-                    let is_bad = qualities[index] > RateControl::GOOD;
+                    let is_bad = qualities[index] > quantizer.saturating_add(MIN_GAIN);
                     if is_bad && self.squares[index].origin == Origin::Unchanged {
                         let square = look(pictures, (row, column), false);
                         add_residual(&square, &mut chosen);
@@ -217,7 +220,7 @@ impl Analysis {
                     }
                 }
             }
-            if chosen_count > MAX_SQUARES || chosen_count > 0 && chosen.bits(RateControl::BEST) > bits {
+            if chosen_count > MAX_SQUARES || chosen_count > 0 && chosen.bits(quantizer) > bits {
                 self.next_refinement = superblock + 1;
                 break;
             }

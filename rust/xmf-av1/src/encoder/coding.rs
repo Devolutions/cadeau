@@ -81,6 +81,10 @@ pub struct BlockWriter<'a> {
 /// What a tile gives to the frame.
 #[derive(Debug)]
 pub struct WrittenTile {
+    /// First row and column, in units of 4 samples.
+    pub origin: (usize, usize),
+    /// Width, in units of 4 samples.
+    pub columns: usize,
     pub data: Vec<u8>,
     pub planes: [Plane<u8>; 3],
     pub cdfs: Cdfs,
@@ -134,6 +138,8 @@ impl<'a> BlockWriter<'a> {
 
     pub fn finish(self) -> WrittenTile {
         WrittenTile {
+            origin: self.origin,
+            columns: self.columns,
             data: self.coder.coder.finish(),
             planes: self.recon.planes,
             cdfs: self.coder.cdfs,
