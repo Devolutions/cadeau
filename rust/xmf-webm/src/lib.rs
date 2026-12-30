@@ -54,4 +54,4 @@ pub use header::{
 };
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;
-pub use remux::{remux_file, Recording, RemuxError};
+pub use remux::{remux_file, Frames, Recording, RemuxError};

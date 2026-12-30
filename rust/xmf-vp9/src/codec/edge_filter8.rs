@@ -5,6 +5,7 @@ use wide::{i16x8, i8x16, u16x8, u8x16};
 
 use super::edge_filter::Limits;
 use super::tables::{TX_16X16, TX_4X4};
+use crate::lanes::is_empty;
 use crate::view::{rows_mut, start_of, View};
 
 /// Samples across an edge. Each lane is a position along it. The edge is in the middle.
@@ -196,7 +197,7 @@ fn filter(v: &mut Lines, size: u8, limits: &[&Limits]) -> usize {
     let mask = is_used
         & is_within(near.max(far), lanes(|limits| limits.limit))
         & is_within(across, lanes(|limits| limits.edge_limit));
-    if mask.none() {
+    if is_empty(mask) {
         return 0;
     }
     let is_flat = if size == TX_4X4 {
@@ -220,7 +221,7 @@ fn filter(v: &mut Lines, size: u8, limits: &[&Limits]) -> usize {
 
     let original = *v;
     let others = mask ^ is_flat;
-    if others.any() {
+    if !is_empty(others) {
         let is_smooth = is_within(near, lanes(|limits| limits.threshold));
         let [a1, a0, b0, b1]: [i8x16; 4] = [p1, p0, q0, q1].map(|samples| cast(center(samples)));
         let difference = b0.saturating_sub(a0);
@@ -239,13 +240,13 @@ fn filter(v: &mut Lines, size: u8, limits: &[&Limits]) -> usize {
         v[9] = center(cast(b1.saturating_sub(outer)));
         v[6] = center(cast(a1.saturating_add(outer)));
     }
-    if is_flat.none() {
+    if is_empty(is_flat) {
         return 2;
     }
     if is_flat != is_very_flat {
         average::<3>(&original, is_flat, has_two, v);
     }
-    if is_very_flat.none() {
+    if is_empty(is_very_flat) {
         return 3;
     }
     average::<4>(&original, is_very_flat, has_two, v);

@@ -25,6 +25,8 @@ Media foundation library built on top of the core performance primitives that su
 
 libxmf is written in Rust too.
 
+The same codecs also run in a browser, as WebAssembly: [cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM there.
+
 libxmf is built as a shared library to faciliate importing all dependencies at once, but also to make it possible to load it as an optional runtime component. Advanced users may prefer to link everything statically into their application and that's fine too, it's just a bit more work.
 
 ## Building

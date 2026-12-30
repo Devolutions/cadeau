@@ -1,0 +1,194 @@
+copy 1x1: 1a7756698812754f
+move 1x1: 1a7756698812754f
+compare equal 1x1: 1a7756698812754f
+compare changed 1x1: c18c6165de650eaf
+bgra to ycbcr420 1x1: 2278c98f87e25e15
+ycbcr420 to bgra 1x1: a12eff29ece2d4c4
+bgra to ycocg420 1x1: 7a150b7210161cb4
+ycocg420 to bgra 1x1: 7a150b7210161cb4
+bgra to ycocg 1x1: 862f79f28c2d089a
+ycocg to bgra 1x1: 72c6817627e5abd3
+bgra to a710 1x1: d8e0abbca981236e
+a710 to bgra 1x1: d8e0abbca981236e
+multiply alpha 1x1: 026dcb5b07bbcc53
+unmultiply alpha 1x1: ea9d8fb648bc7813
+swap red and blue 1x1: e6ac355cf9540a03
+rgba to ycbcr420 1x1: 22c541c2e487f725
+copy 7x3: da2ae5e1fef57a47
+move 7x3: 4f930e45b34709d4
+compare equal 7x3: 4f930e45b34709d4
+compare changed 7x3: feb2aa017f15fd30
+bgra to ycbcr420 7x3: 103e1001d272b4d9
+ycbcr420 to bgra 7x3: 308c165fe76ac737
+bgra to ycocg420 7x3: 764cae89c738c67b
+ycocg420 to bgra 7x3: d95f2d5baf088e53
+bgra to ycocg 7x3: 705f9277b94719c8
+ycocg to bgra 7x3: 5d12b97847b3f272
+bgra to a710 7x3: 0253cd1e077d9283
+a710 to bgra 7x3: 0253cd1e077d9283
+multiply alpha 7x3: a66f1a714ee493a8
+unmultiply alpha 7x3: b28f99491560dbc1
+swap red and blue 7x3: fe5c13909a3054a1
+rgba to ycbcr420 7x3: 36433fced0a7df97
+copy 64x64: 69a2f8946a7d47c4
+move 64x64: 97ac1160aa4e1071
+compare equal 64x64: 97ac1160aa4e1071
+compare changed 64x64: ac36258c2e1680b1
+bgra to ycbcr420 64x64: e02f75762640abd5
+ycbcr420 to bgra 64x64: 9474a4cd00e5f294
+bgra to ycocg420 64x64: 66aa453084aabe27
+ycocg420 to bgra 64x64: bf933b67fbdfb640
+bgra to ycocg 64x64: e64b244b29cd6a37
+ycocg to bgra 64x64: 950752d6d885dbef
+bgra to a710 64x64: 26cb9acd6c49514f
+a710 to bgra 64x64: 26cb9acd6c49514f
+multiply alpha 64x64: ebf4d65eecc308bd
+unmultiply alpha 64x64: 7d57112b23c6edaa
+swap red and blue 64x64: 086489f70f4036ce
+rgba to ycbcr420 64x64: 1937c0f8f00a4321
+copy 333x201: f7c39f364d641c0a
+move 333x201: 222ad42ba2c87421
+compare equal 333x201: 222ad42ba2c87421
+compare changed 333x201: c9e6be965fab29ce
+bgra to ycbcr420 333x201: a602a6f4fd0b8a92
+ycbcr420 to bgra 333x201: ffb5ca758e50ab48
+bgra to ycocg420 333x201: 64f69bd9c8ea8f36
+ycocg420 to bgra 333x201: 56aa54531772de12
+bgra to ycocg 333x201: 5afb928c48530a70
+ycocg to bgra 333x201: dce0a4c8f2bfd6eb
+bgra to a710 333x201: 7e4392e5c6e78339
+a710 to bgra 333x201: 7e4392e5c6e78339
+multiply alpha 333x201: f55362865505c77a
+unmultiply alpha 333x201: 6a1fcb35d78c27cf
+swap red and blue 333x201: 2c54510c6dc3ca9f
+rgba to ycbcr420 333x201: 5b7f3a72ee2c530b
+copy 1280x720: a7fe47f05d8844c0
+move 1280x720: b9d719e823fc730b
+compare equal 1280x720: b9d719e823fc730b
+compare changed 1280x720: f489d6941a2d76ac
+bgra to ycbcr420 1280x720: d9231e2356361284
+ycbcr420 to bgra 1280x720: b959050fd0b5073f
+bgra to ycocg420 1280x720: f2e5bb71d774693c
+ycocg420 to bgra 1280x720: 27d76b15c77eb730
+bgra to ycocg 1280x720: 458bef9ba210dd5d
+ycocg to bgra 1280x720: 86ddf8db3bdd22ec
+bgra to a710 1280x720: 6b509474f0a9d181
+a710 to bgra 1280x720: 6b509474f0a9d181
+multiply alpha 1280x720: 3f7163029b92ad70
+unmultiply alpha 1280x720: 85011b9d535941e3
+swap red and blue 1280x720: 9aafb23ef1e4d6c7
+rgba to ycbcr420 1280x720: f98c5c6aa6a87a58
+png desktop file of 4409 bytes: 21ee96390fe4ee74
+bmp desktop file of 267786 bytes: 84cd665ecf7a989d
+png film file of 83977 bytes: e16ab5374e3e0a43
+bmp film file of 267786 bytes: a42f1e6a9f16b4c5
+png cuts file of 22087 bytes: 80ea26913ba6b73a
+bmp cuts file of 267786 bytes: e5ed354daa082013
+vp8 4 desktop 16x16 file of 1143 bytes: 973108f484329af8
+vp8 4 desktop 16x16 10 pictures: c168beb2320c604d
+vp8 4 desktop 333x201 file of 11924 bytes: d853fbd6e6bedc89
+vp8 4 desktop 333x201 10 pictures: 72f43399234a0726
+vp8 4 desktop 640x368 file of 88346 bytes: 60ddd0169c57c9d5
+vp8 4 desktop 640x368 10 pictures: 0581cb91e0a4764a
+vp8 4 film 16x16 file of 1537 bytes: f62544b182c20716
+vp8 4 film 16x16 10 pictures: ecadff323d88519f
+vp8 4 film 333x201 file of 3025 bytes: a46759530e33b98a
+vp8 4 film 333x201 10 pictures: 734db8cde267664c
+vp8 4 film 640x368 file of 165651 bytes: 6ff8904b105da7f1
+vp8 4 film 640x368 10 pictures: 76e144093b4b7db0
+vp8 4 cuts 16x16 file of 1372 bytes: ff44cc3f0cdef1bc
+vp8 4 cuts 16x16 10 pictures: 2083991210b2e0b5
+vp8 4 cuts 333x201 file of 6725 bytes: d171528e7ece23e5
+vp8 4 cuts 333x201 10 pictures: 6f01f5b957277b80
+vp8 4 cuts 640x368 file of 157029 bytes: 59ba230338cf581f
+vp8 4 cuts 640x368 10 pictures: 8e82ca31ced3ecbb
+vp8 8 desktop 16x16 file of 1143 bytes: 973108f484329af8
+vp8 8 desktop 16x16 10 pictures: c168beb2320c604d
+vp8 8 desktop 333x201 file of 13019 bytes: 8e760d5488894fb0
+vp8 8 desktop 333x201 10 pictures: fdd9e677c0eb7074
+vp8 8 desktop 640x368 file of 123923 bytes: 30a3efaf0561ee78
+vp8 8 desktop 640x368 10 pictures: c5576ffa65f9eeef
+vp8 8 film 16x16 file of 1548 bytes: 7663ee7a5c8af661
+vp8 8 film 16x16 10 pictures: d892b2f0f1d87915
+vp8 8 film 333x201 file of 3053 bytes: bcbe809b4e81a39f
+vp8 8 film 333x201 10 pictures: e48cd2235763636f
+vp8 8 film 640x368 file of 150017 bytes: aaaa15b6fe0432b7
+vp8 8 film 640x368 10 pictures: 9f5a04843b2903de
+vp8 8 cuts 16x16 file of 1507 bytes: cd06650395889752
+vp8 8 cuts 16x16 10 pictures: 467c0c3a6076b98c
+vp8 8 cuts 333x201 file of 6323 bytes: 6e5faaffb607f35f
+vp8 8 cuts 333x201 10 pictures: 6d920406fb6de9a9
+vp8 8 cuts 640x368 file of 158115 bytes: 5a349674ab1856af
+vp8 8 cuts 640x368 10 pictures: 322c522ddb720505
+vp8 16 desktop 16x16 file of 1146 bytes: 7cc73a5d7c709e21
+vp8 16 desktop 16x16 10 pictures: 93d20e7093de8573
+vp8 16 desktop 333x201 file of 12768 bytes: 7adb2b9e618a4dd3
+vp8 16 desktop 333x201 10 pictures: 0254978907bbba11
+vp8 16 desktop 640x368 file of 102372 bytes: 69e94a961cf5022b
+vp8 16 desktop 640x368 10 pictures: 442e385628742904
+vp8 16 film 16x16 file of 1585 bytes: f8a4413e8d8a3c74
+vp8 16 film 16x16 10 pictures: 9c120649ced6e478
+vp8 16 film 333x201 file of 3250 bytes: fa348b436d3f77c5
+vp8 16 film 333x201 10 pictures: dcfdcb642faadd01
+vp8 16 film 640x368 file of 151328 bytes: 1cd530d9611f04de
+vp8 16 film 640x368 10 pictures: a0aad8a6c7826003
+vp8 16 cuts 16x16 file of 1487 bytes: f2a733c1869760d5
+vp8 16 cuts 16x16 10 pictures: 7490cfd6bc95b19d
+vp8 16 cuts 333x201 file of 6084 bytes: a63cdca69771e324
+vp8 16 cuts 333x201 10 pictures: 8ebf6a0475414657
+vp8 16 cuts 640x368 file of 161169 bytes: 0b932c51e0b3836c
+vp8 16 cuts 640x368 10 pictures: 0123a2eac1565086
+vp9 4 desktop 16x16 file of 693 bytes: 8a8e61bd3b5e948c
+vp9 4 desktop 16x16 10 pictures: 29d17fe23c123972
+vp9 4 desktop 333x201 file of 13763 bytes: ff58d4713d48bf3c
+vp9 4 desktop 333x201 10 pictures: 6b121c638fd4e0ed
+vp9 4 desktop 640x368 file of 69358 bytes: 61a77b7112ccf0ab
+vp9 4 desktop 640x368 10 pictures: 7003ffc1165ab4b3
+vp9 4 film 16x16 file of 736 bytes: 3181fc505e86af7e
+vp9 4 film 16x16 10 pictures: ce6699cfb1a4630c
+vp9 4 film 333x201 file of 5445 bytes: 18987e14e458be82
+vp9 4 film 333x201 10 pictures: 58db4a0673095519
+vp9 4 film 640x368 file of 142536 bytes: c5f25e8e6e4685f8
+vp9 4 film 640x368 10 pictures: 26b7c3fa0ce0abf0
+vp9 4 cuts 16x16 file of 688 bytes: 66a9288eb9b554dd
+vp9 4 cuts 16x16 10 pictures: 515317ecb96be80d
+vp9 4 cuts 333x201 file of 7784 bytes: 13b3a1ae76ea3c24
+vp9 4 cuts 333x201 10 pictures: 97909e42df14fa7d
+vp9 4 cuts 640x368 file of 80471 bytes: 9bb58a9c4d9591e1
+vp9 4 cuts 640x368 10 pictures: 0a9bb14c92a42474
+vp9 6 desktop 16x16 file of 695 bytes: 62af997188f05357
+vp9 6 desktop 16x16 10 pictures: d394f7eba5df9372
+vp9 6 desktop 333x201 file of 11157 bytes: c29d8ff2377d164e
+vp9 6 desktop 333x201 10 pictures: da7e4622c9e88fcb
+vp9 6 desktop 640x368 file of 49970 bytes: af6677be873903d2
+vp9 6 desktop 640x368 10 pictures: 3ee60b4e74fac924
+vp9 6 film 16x16 file of 730 bytes: 4c01ec76886986da
+vp9 6 film 16x16 10 pictures: 6d952c74f2eee5e7
+vp9 6 film 333x201 file of 7387 bytes: 27dd5135138ed0f9
+vp9 6 film 333x201 10 pictures: 5622562218dd3865
+vp9 6 film 640x368 file of 145460 bytes: 5b71a7b5cd38e95e
+vp9 6 film 640x368 10 pictures: 9bfd049e156463f7
+vp9 6 cuts 16x16 file of 714 bytes: f330c25e1b26e319
+vp9 6 cuts 16x16 10 pictures: 7fad69884ac6dc90
+vp9 6 cuts 333x201 file of 8682 bytes: bde4dc9581ea2619
+vp9 6 cuts 333x201 10 pictures: 848ea802dc529159
+vp9 6 cuts 640x368 file of 100792 bytes: 53458ba0ebd1463d
+vp9 6 cuts 640x368 10 pictures: d983b377ca04fa23
+vp9 9 desktop 16x16 file of 751 bytes: 50c957af38f06782
+vp9 9 desktop 16x16 10 pictures: fe4967b4a317eb54
+vp9 9 desktop 333x201 file of 10724 bytes: 6703ce562cc40dbb
+vp9 9 desktop 333x201 10 pictures: ac0dcba58b4a260a
+vp9 9 desktop 640x368 file of 63001 bytes: 1075b5e8ccc3d445
+vp9 9 desktop 640x368 10 pictures: 82d9882ceea6a657
+vp9 9 film 16x16 file of 737 bytes: b3dd8034867d1fff
+vp9 9 film 16x16 10 pictures: a033f96c8418cafe
+vp9 9 film 333x201 file of 7084 bytes: 8d04c74f0d0ffa7b
+vp9 9 film 333x201 10 pictures: 0095672f9134359c
+vp9 9 film 640x368 file of 147278 bytes: 6f071844a6e249b0
+vp9 9 film 640x368 10 pictures: 990d86f6f0ca0be2
+vp9 9 cuts 16x16 file of 732 bytes: 63b1a1d3085f19ef
+vp9 9 cuts 16x16 10 pictures: a35ebb7718fed564
+vp9 9 cuts 333x201 file of 9576 bytes: b13995abaac3600f
+vp9 9 cuts 333x201 10 pictures: 90d8e90b434a12a1
+vp9 9 cuts 640x368 file of 116412 bytes: 546602c9dda3caf9
+vp9 9 cuts 640x368 10 pictures: adbbcd30f78981c2

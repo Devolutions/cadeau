@@ -134,6 +134,20 @@ pub fn swap4_pair(x: [i16x8; 4]) -> [i16x8; 4] {
     [y0, y1, y2, y3]
 }
 
+/// Sums of the pairs of lanes.
+#[inline(always)]
+pub fn add_pairs(values: i16x8) -> i32x4 {
+    #[cfg(not(target_feature = "simd128"))]
+    let sums = values.dot(i16x8::ONE);
+    // On WebAssembly, rustc 1.100.1 often crashes on the other version, when it optimizes `add_blended_rows`.
+    #[cfg(target_feature = "simd128")]
+    let sums = {
+        let pairs: i32x4 = cast(values);
+        ((pairs << 16) >> 16) + (pairs >> 16)
+    };
+    sums
+}
+
 /// Averages of two samples, rounded up.
 #[inline(always)]
 pub fn average_up(a: u8x16, b: u8x16) -> u8x16 {
@@ -168,6 +182,17 @@ pub fn absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
     sums
 }
 
+/// Whether no lane is set. The lanes must be 0 or 255.
+#[inline(always)]
+pub fn is_empty(mask: u8x16) -> bool {
+    #[cfg(any(target_feature = "sse2", target_feature = "simd128", target_feature = "neon"))]
+    let is_empty = mask.none();
+    // Without vector instructions, `wide` 0.7.33 ignores the last lane of each half.
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128", target_feature = "neon")))]
+    let is_empty = cast::<u8x16, u128>(mask) == 0;
+    is_empty
+}
+
 #[cfg(any(test, not(target_feature = "sse2")))]
 #[inline(always)]
 fn portable_absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
@@ -179,6 +204,16 @@ fn portable_absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_lane_can_be_set() {
+        assert!(is_empty(u8x16::ZERO));
+        for i in 0..16 {
+            let mut lanes = [0; 16];
+            lanes[i] = 255;
+            assert!(!is_empty(u8x16::new(lanes)));
+        }
+    }
 
     /// All the pairs of samples.
     #[test]

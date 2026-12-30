@@ -448,9 +448,20 @@ fn filter_closest(samples: &mut Samples, p0: i8x16, q0: i8x16, value: i8x16) -> 
     step
 }
 
+/// Whether no lane is set. The lanes must be 0 or 255.
+#[inline]
+fn is_empty(mask: u8x16) -> bool {
+    #[cfg(any(target_feature = "sse2", target_feature = "simd128", target_feature = "neon"))]
+    let is_empty = mask.none();
+    // Without vector instructions, `wide` 0.7.33 ignores the last lane of each half.
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128", target_feature = "neon")))]
+    let is_empty = cast::<u8x16, u128>(mask) == 0;
+    is_empty
+}
+
 fn filter_simple(samples: &mut Samples, limit: u8x16) -> bool {
     let mask = is_edge_flat(samples, limit);
-    if mask.none() {
+    if is_empty(mask) {
         return false;
     }
     let [p1, p0, q0, q1] = [2, 3, 4, 5].map(|i| to_signed(samples[i]));
@@ -463,7 +474,7 @@ fn filter_simple(samples: &mut Samples, limit: u8x16) -> bool {
 #[inline(always)]
 fn filter_block_edge(samples: &mut Samples, limits: &Limits) -> bool {
     let (mask, is_high) = masks(samples, limits.block_edge, limits);
-    if mask.none() {
+    if is_empty(cast(mask)) {
         return false;
     }
     let [p1, p0, q0, q1] = [2, 3, 4, 5].map(|i| to_signed(samples[i]));
@@ -480,7 +491,7 @@ fn filter_block_edge(samples: &mut Samples, limits: &Limits) -> bool {
 #[inline(always)]
 fn filter_mb_edge(samples: &mut Samples, limits: &Limits) -> bool {
     let (mask, is_high) = masks(samples, limits.mb_edge, limits);
-    if mask.none() {
+    if is_empty(cast(mask)) {
         return false;
     }
     let [p2, p1, p0, q0, q1, q2] = [1, 2, 3, 4, 5, 6].map(|i| to_signed(samples[i]));

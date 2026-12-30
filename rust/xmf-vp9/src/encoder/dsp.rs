@@ -4,7 +4,7 @@ use bytemuck::cast;
 use wide::{i16x8, i32x4, u64x2, u8x16};
 
 use super::picture::Plane;
-use crate::lanes::{absolute_differences, average_down, average_up, load, load_narrow, load_samples, store};
+use crate::lanes::{absolute_differences, add_pairs, average_down, average_up, load, load_narrow, load_samples, store};
 pub(super) use crate::view::by_width;
 use crate::view::start_of;
 pub use crate::view::View;
@@ -496,7 +496,7 @@ fn add_blended_rows<const EIGHTHS: usize, const W: usize>(
         }
     }
     differences.squares = squares;
-    differences.sum += sum.dot(i16x8::ONE);
+    differences.sum += add_pairs(sum);
 }
 
 /// Reads at most 16 samples. The others are zeros.

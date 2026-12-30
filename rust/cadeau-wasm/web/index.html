@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Cadeau in WebAssembly</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+  body { max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  h2 { margin-top: 2rem; font-size: 1.1rem; }
+  figure { display: inline-block; margin: 0 1rem 1rem 0; }
+  canvas, video { display: block; width: 18rem; background: #8882; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { padding: .1rem .8rem .1rem 0; text-align: right; }
+  :is(td, th):first-child { text-align: left; }
+  [role=status] { min-height: 1.5em; white-space: pre-wrap; }
+</style>
+<h1>Cadeau in WebAssembly</h1>
+<p>
+  <label>Build <select id="variant"><option>simd</option><option>scalar</option></select></label>
+  <label>Codec <select id="codec"><option>vp8</option><option>vp9</option></select></label>
+</p>
+
+<h2>Record and play</h2>
+<p><button id="record">Record 3 seconds of the canvas</button></p>
+<div>
+  <figure><canvas id="source" width="640" height="360"></canvas><figcaption>Source</figcaption></figure>
+  <figure><canvas id="decoded" width="640" height="360"></canvas><figcaption>Decoded by Cadeau</figcaption></figure>
+  <figure><video id="video" controls muted></video><figcaption>Played by the browser</figcaption></figure>
+</div>
+<p role="status" id="record-status"></p>
+
+<h2>Checks and measurements</h2>
+<p>These need packages built with <code>--measure</code>.</p>
+<p><button id="check">Compare checksums with the native build</button> <button id="measure">Measure</button></p>
+<p role="status" id="run-status"></p>
+<table id="results" hidden><thead><tr><th>ms<th>Best<th>Median<th>First</thead><tbody></tbody></table>
+
+<script type="module">
+  const element = (id) => document.getElementById(id);
+  const worker = new Worker("/web/worker.js", { type: "module" });
+  const waiting = new Map();
+  worker.addEventListener("message", ({ data: { id, result, error } }) => {
+    const { resolve, reject } = waiting.get(id);
+    waiting.delete(id);
+    error ? reject(new Error(error)) : resolve(result);
+  });
+  function call(variant, action, group) {
+    return new Promise((resolve, reject) => {
+      const id = crypto.randomUUID();
+      waiting.set(id, { resolve, reject });
+      worker.postMessage({ id, variant, action, group });
+    });
+  }
+
+  async function check(variant = element("variant").value) {
+    const text = await (await fetch("/tests/data/checksums.txt")).text();
+    const expected = text.split(/\r?\n/).filter(Boolean);
+    const lines = [];
+    for (const group of await call(variant, "checkGroups")) {
+      element("run-status").textContent = `Checking ${group}`;
+      lines.push(...(await call(variant, "runChecks", group)).split("\n").filter(Boolean));
+    }
+    const wrong = expected.filter((line, i) => line !== lines[i]);
+    const result = `${variant}: ${expected.length - wrong.length} of ${expected.length} checksums are the same`;
+    element("run-status").textContent = [result, ...wrong].join("\n");
+    return { result, wrong };
+  }
+
+  // `start` is the start of the names of the groups.
+  async function measure(start = "", variant = element("variant").value) {
+    element("results").hidden = false;
+    const body = element("results").tBodies[0];
+    body.replaceChildren();
+    let text = "";
+    for (const group of await call(variant, "speedGroups")) {
+      if (!group.startsWith(start)) continue;
+      element("run-status").textContent = `Measuring ${group}`;
+      const lines = await call(variant, "runSpeed", group);
+      text += lines;
+      for (const line of lines.split("\n").filter(Boolean)) {
+        const row = body.insertRow();
+        line.split("\t").forEach((cell, i) => (row.insertCell().textContent = i ? Number(cell).toFixed(4) : cell));
+      }
+    }
+    element("run-status").textContent = `${variant}: done. The page is ${document.visibilityState}.`;
+    return text;
+  }
+
+  function draw(context, time) {
+    const { width, height } = context.canvas;
+    context.fillStyle = "#24507a";
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = "#fff";
+    context.fillRect(width * 0.3, height * 0.15, width * 0.5, height * 0.6);
+    context.fillStyle = "#222";
+    context.font = "16px sans-serif";
+    for (let line = 0; line < 9; line++) {
+      const number = line + Math.floor(time / 500);
+      context.fillText(`Line ${number}: ${"lorem ipsum ".repeat(1 + (number % 3))}`, width * 0.32, height * 0.22 + 22 * line);
+    }
+    context.fillStyle = "#e0703a";
+    context.fillRect(20 + time / 6, height * 0.6 + 30 * Math.sin(time / 300), 90, 60);
+  }
+
+  async function record(codec = element("codec").value, variant = element("variant").value) {
+    const cadeau = await import(`/pkg/${variant}/cadeau_wasm.js`);
+    await cadeau.default();
+    const context = element("source").getContext("2d", { willReadFrequently: true });
+    const { width, height } = context.canvas;
+    const options = new cadeau.WebmEncoderOptions(codec, width, height);
+    if (codec === "vp9") options.speed = 9;
+    const encoder = new cadeau.WebmEncoder(options);
+    const [frames, interval] = [75, 40];
+    let encoding = 0;
+    for (let i = 0; i < frames; i++) {
+      draw(context, i * interval);
+      const { data } = context.getImageData(0, 0, width, height);
+      const start = performance.now();
+      encoder.addPicture(data, i * interval, interval);
+      encoding += performance.now() - start;
+      await new Promise((resolve) => setTimeout(resolve));
+    }
+    const file = encoder.finish();
+
+    const video = element("video");
+    URL.revokeObjectURL(video.src);
+    video.src = URL.createObjectURL(new Blob([file], { type: "video/webm" }));
+
+    const decoder = new cadeau.WebmDecoder(file);
+    const output = element("decoded").getContext("2d");
+    let [count, decoding, difference] = [0, 0, 0];
+    for (;;) {
+      const start = performance.now();
+      if (!decoder.next()) break;
+      const pixels = decoder.pixels();
+      decoding += performance.now() - start;
+      output.putImageData(new ImageData(pixels, decoder.width, decoder.height), 0, 0);
+      count++;
+      if (count === frames) {
+        const { data } = context.getImageData(0, 0, width, height);
+        difference = data.reduce((sum, value, i) => sum + Math.abs(value - pixels[i]), 0) / data.length;
+      }
+      await new Promise((resolve) => setTimeout(resolve));
+    }
+    decoder.free();
+    options.free();
+    const result =
+      `${codec}, ${width}x${height}: ${count} pictures in ${file.length} bytes. ` +
+      `Encoding ${(encoding / frames).toFixed(2)} ms, decoding ${(decoding / count).toFixed(2)} ms per picture. ` +
+      `Mean difference of the last picture: ${difference.toFixed(2)}.`;
+    element("record-status").textContent = result;
+    return result;
+  }
+
+  function onClick(id, action, status) {
+    element(id).addEventListener("click", async () => {
+      element(id).disabled = true;
+      try {
+        await action();
+      } catch (error) {
+        element(status).textContent = String(error);
+      }
+      element(id).disabled = false;
+    });
+  }
+  onClick("record", () => record(), "record-status");
+  onClick("check", () => check(), "run-status");
+  onClick("measure", () => measure(), "run-status");
+  // For scripts.
+  Object.assign(window, { cadeauPage: { check, measure, record } });
+</script>
+</html>

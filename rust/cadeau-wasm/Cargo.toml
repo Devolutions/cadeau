@@ -1,0 +1,34 @@
+[package]
+name = "cadeau-wasm"
+version = "0.0.0"
+description = "Records and plays WebM in a browser, with the pure Rust parts of Cadeau"
+publish = false # Built with `web/build.mjs`.
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx.
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["image"]
+image = ["dep:xmf-image"] # PNG and BMP.
+measure = [] # Exports the checksums and the measurements to JavaScript. They always exist in native builds.
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }
+xmf-image = { path = "../xmf-image", optional = true }
+xmf-vp8 = { path = "../xmf-vp8" }
+xmf-vp9 = { path = "../xmf-vp9" }
+xmf-webm = { path = "../xmf-webm" }
+xmf-xpp = { path = "../xmf-xpp" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same version as the `wasm-bindgen` program. It needs Rust 1.81, but only for this target.
+wasm-bindgen = "=0.2.130"

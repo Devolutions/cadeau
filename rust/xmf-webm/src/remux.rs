@@ -3,11 +3,11 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
-use std::{error, fmt};
+use std::{error, fmt, vec};
 
 use crate::header::{SegmentHeader, TrackNumber};
 use crate::mux::{ratio, Frame, MuxError, Muxer};
-use crate::parse::{read_header, Block, ClusterScanner, InputTrack, ParseError, Source};
+use crate::parse::{read_header, Block, Cluster, ClusterScanner, FrameRange, InputTrack, ParseError, Source};
 
 /// Error returned when a recording cannot be rewritten.
 #[derive(Debug)]
@@ -127,40 +127,34 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// Fails when a cluster starts with an invalid block, when the timestamps go backward, when there are no frames, or
     /// when the input or the output fails.
-    pub fn remux<W: Write + Seek>(mut self, output: W) -> Result<W, RemuxError> {
+    pub fn remux<W: Write + Seek>(self, output: W) -> Result<W, RemuxError> {
         let mut muxer = Muxer::new_seekable(output, self.header.clone())?;
         if let Some(duration) = self.duration {
             // The ratio is exactly 1 unless the scale was changed.
             muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
         }
-
-        let mut data = Vec::new();
-        // The clusters were checked, hence the only other error is where the file is cut short.
-        while let Some(mut cluster) = none_if_truncated(self.clusters.next_cluster(&mut self.source))? {
-            let mut is_first = true;
-            loop {
-                match cluster.next_block(&mut self.source) {
-                    Ok(Some(block)) => self.copy_block(&block, &mut muxer, &mut data)?,
-                    Ok(None) => break,
-                    Err(error @ ParseError::Io(_)) => return Err(error.into()),
-                    Err(error) if is_first => return Err(error.into()),
-                    // Damaged cluster: keep what was read, and continue with the next one if its position is known.
-                    Err(_) if cluster.has_unknown_size() => return Ok(muxer.finalize()?),
-                    Err(_) => break,
-                }
-                is_first = false;
-            }
-            self.clusters.resume_after(&cluster);
+        let mut frames = self.into_frames();
+        while let Some(frame) = frames.next_frame()? {
+            muxer.write_frame(frame)?;
         }
         Ok(muxer.finalize()?)
     }
 
-    fn copy_block<W: Write>(
-        &mut self,
-        block: &Block,
-        muxer: &mut Muxer<W>,
-        data: &mut Vec<u8>,
-    ) -> Result<(), RemuxError> {
+    /// Reads the frames, for instance to decode them.
+    ///
+    /// They are those that [`remux`](Self::remux) copies: the ones of the last video track and of the last audio track.
+    pub fn into_frames(self) -> Frames<R> {
+        Frames {
+            recording: self,
+            cluster: None,
+            block: None,
+            data: Vec::new(),
+            is_finished: false,
+        }
+    }
+
+    /// Returns `None` if the track of the block is not copied.
+    fn open_block(&self, block: Block) -> Result<Option<OpenBlock>, RemuxError> {
         let first_offset = block.frames.first().map_or(0, |frame| frame.offset);
         let mapping = self
             .input_tracks
@@ -171,28 +165,120 @@ impl<R: Read + Seek> Recording<R> {
                 reason: "a block refers to an unknown track",
             })?;
         let Some(track) = mapping.output else {
-            return Ok(());
+            return Ok(None);
         };
         let timestamp_ns = u64::try_from(block.timecode)
             .ok()
             .and_then(|timecode| timecode.checked_mul(self.timecode_scale_ns))
             .filter(|timestamp| i64::try_from(*timestamp).is_ok())
             .ok_or(MuxError::TimestampOutOfRange)?;
+        Ok(Some(OpenBlock {
+            track,
+            timestamp_ns,
+            is_keyframe: block.is_keyframe,
+            discard_padding_ns: block.discard_padding_ns,
+            frames: block.frames.into_iter(),
+        }))
+    }
+}
 
-        for frame in &block.frames {
-            data.try_reserve(frame.len.saturating_sub(data.len()))
-                .map_err(|_| ParseError::Io(io::ErrorKind::OutOfMemory.into()))?;
-            data.resize(frame.len, 0);
-            self.source.read_at(frame.offset, data)?;
-            muxer.write_frame(Frame {
-                track,
-                timestamp_ns,
-                is_keyframe: block.is_keyframe,
-                discard_padding_ns: block.discard_padding_ns,
-                data,
-            })?;
+/// The frames of a [`Recording`], in the order of the file.
+#[derive(Debug)]
+pub struct Frames<R> {
+    recording: Recording<R>,
+    cluster: Option<OpenCluster>,
+    block: Option<OpenBlock>,
+    /// The last frame.
+    data: Vec<u8>,
+    is_finished: bool,
+}
+
+#[derive(Debug)]
+struct OpenCluster {
+    cluster: Cluster,
+    /// Whether no block was read yet.
+    is_new: bool,
+}
+
+/// Block whose first frames may have been read.
+#[derive(Debug)]
+struct OpenBlock {
+    track: TrackNumber,
+    timestamp_ns: u64,
+    is_keyframe: bool,
+    discard_padding_ns: Option<i64>,
+    frames: vec::IntoIter<FrameRange>,
+}
+
+impl<R: Read + Seek> Frames<R> {
+    /// Returns the next frame, or `None` at the end. It is also the end where the file is cut short.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a cluster starts with an invalid block, when a timestamp is out of range, or when the input fails. There
+    /// are no more frames after an error.
+    pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RemuxError> {
+        if self.is_finished {
+            return Ok(None);
         }
-        Ok(())
+        // Unless there is a frame.
+        self.is_finished = true;
+        let (block, range) = loop {
+            if let Some(block) = &mut self.block {
+                if let Some(range) = block.frames.next() {
+                    break (block, range);
+                }
+            }
+            self.block = self.next_block()?;
+            if self.block.is_none() {
+                return Ok(None);
+            }
+        };
+        self.data
+            .try_reserve(range.len.saturating_sub(self.data.len()))
+            .map_err(|_| ParseError::Io(io::ErrorKind::OutOfMemory.into()))?;
+        self.data.resize(range.len, 0);
+        self.recording.source.read_at(range.offset, &mut self.data)?;
+        self.is_finished = false;
+        Ok(Some(Frame {
+            track: block.track,
+            timestamp_ns: block.timestamp_ns,
+            is_keyframe: block.is_keyframe,
+            discard_padding_ns: block.discard_padding_ns,
+            data: &self.data,
+        }))
+    }
+
+    /// Opens the next block to copy.
+    fn next_block(&mut self) -> Result<Option<OpenBlock>, RemuxError> {
+        loop {
+            let recording = &mut self.recording;
+            let Some(OpenCluster { cluster, is_new }) = &mut self.cluster else {
+                // The clusters were checked, hence the only other error is where the file is cut short.
+                let Some(cluster) = none_if_truncated(recording.clusters.next_cluster(&mut recording.source))? else {
+                    return Ok(None);
+                };
+                self.cluster = Some(OpenCluster { cluster, is_new: true });
+                continue;
+            };
+            match cluster.next_block(&mut recording.source) {
+                Ok(Some(block)) => {
+                    *is_new = false;
+                    if let Some(block) = recording.open_block(block)? {
+                        return Ok(Some(block));
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error @ ParseError::Io(_)) => return Err(error.into()),
+                Err(error) if *is_new => return Err(error.into()),
+                // Damaged cluster: keep what was read, and continue with the next one if its position is known.
+                Err(_) if cluster.has_unknown_size() => return Ok(None),
+                Err(_) => {}
+            }
+            recording.clusters.resume_after(cluster);
+            self.cluster = None;
+        }
     }
 }
 
