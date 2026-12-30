@@ -60,11 +60,9 @@ impl TransformDequantizer {
         }
         let value = ((level.wrapping_mul(step) & 0xFF_FFFF) >> self.shift) as i32;
         let limit = 1 << (7 + quantizer.bit_depth);
-        if is_negative {
-            -value.min(limit)
-        } else {
-            value.min(limit - 1)
-        }
+        // Without a branch, since signs are random.
+        let sign = -i32::from(is_negative);
+        (value.min(limit - 1 - sign) ^ sign) - sign
     }
 
     #[cold]

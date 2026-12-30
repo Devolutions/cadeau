@@ -10,6 +10,8 @@ const LARGEST_CODED_LEVEL: u32 = 14;
 /// The longest prefix of the rest of a level.
 const MAX_GOLOMB_LEN: u32 = 20;
 
+/// Coefficients of the largest transform.
+const MAX_COUNT: usize = 32 * 32;
 /// Zeros after each column and after the last one, so that the neighbours always exist.
 const PADDING: usize = 4;
 const STRIDE_COUNT: usize = 32 + PADDING;
@@ -19,11 +21,18 @@ const STRIDE_COUNT: usize = 32 + PADDING;
 /// Each cell has the level up to 15 in its low byte, and the level up to 3 in its high byte. The sum of some cells then
 /// has both sums.
 #[derive(Debug, Clone)]
-pub struct Levels([u16; STRIDE_COUNT * STRIDE_COUNT]);
+pub struct Levels {
+    cells: [u16; STRIDE_COUNT * STRIDE_COUNT],
+    /// Positions of the coefficients that are not 0. This is only here to use its memory again.
+    found: [u16; MAX_COUNT],
+}
 
 impl Default for Levels {
     fn default() -> Self {
-        Self([0; STRIDE_COUNT * STRIDE_COUNT])
+        Self {
+            cells: [0; STRIDE_COUNT * STRIDE_COUNT],
+            found: [0; MAX_COUNT],
+        }
     }
 }
 
@@ -121,7 +130,7 @@ impl Shape {
     #[inline(always)]
     fn contexts(self, class: TxClass, levels: &Levels, position: usize) -> (usize, usize) {
         let (column, row) = self.split(position);
-        let cells = &levels.0[column * self.stride + row..];
+        let cells = &levels.cells[column * self.stride + row..];
         let at = |column: usize, row: usize| usize::from(cells[column * self.stride + row]);
         // `Mag_Ref_Offset_With_Tx_Class`, then the rest of `Sig_Ref_Diff_Offset`.
         let mut close = at(0, 1) + at(1, 0);
@@ -160,7 +169,7 @@ impl Shape {
     #[inline(always)]
     fn set(self, levels: &mut Levels, position: usize, level: u32) {
         let (column, row) = self.split(position);
-        levels.0[column * self.stride + row] = Levels::cell(level);
+        levels.cells[column * self.stride + row] = Levels::cell(level);
     }
 }
 
@@ -218,8 +227,8 @@ fn code_class<C: Coder, const CLASS: u8>(
 
     let base_cdfs = &mut cdfs.base[context][plane_type];
     let range_cdfs = &mut cdfs.range[context.min(3)][plane_type];
-    let mut last_row = 0;
-    let mut last_column = 0;
+    // From the last coefficient that is not 0 to the first one.
+    let mut found_count = 0;
 
     let last = count - 1;
     for index in (0..count).rev() {
@@ -249,26 +258,24 @@ fn code_class<C: Coder, const CLASS: u8>(
                 }
             }
         }
-        if level > 0 {
-            shape.set(levels, position, level);
-            if C::IS_READER {
-                coefs[position] = level as i32;
-            }
-            let (column, row) = shape.split(position);
-            last_row = last_row.max(row);
-            last_column = last_column.max(column);
+        // Zeros are as usual as other levels in dense blocks, so there is no branch for them.
+        shape.set(levels, position, level);
+        if C::IS_READER {
+            coefs[position] = level as i32;
         }
+        levels.found[found_count % MAX_COUNT] = position as u16;
+        found_count += usize::from(level > 0);
     }
 
     let mut level_sum = 0u32;
     let mut dc_category = 0;
-    for (index, position) in scan[..count].iter().enumerate() {
+    let mut last_row = 0;
+    let mut last_column = 0;
+    for position in levels.found[..found_count].iter().rev() {
         let position = usize::from(*position);
         let given = coefs[position];
-        if given == 0 {
-            continue;
-        }
-        let is_negative = if index == 0 {
+        // All scans start with the first coefficient.
+        let is_negative = if position == 0 {
             let cdf = &mut cdfs.dc_sign[plane_type][block.dc_sign_context];
             let is_negative = coder.flag(cdf, given < 0);
             dc_category = if is_negative { 1 } else { 2 };
@@ -285,10 +292,13 @@ fn code_class<C: Coder, const CLASS: u8>(
         if C::IS_READER {
             coefs[position] = finish(position, level, is_negative);
         }
+        let (column, row) = shape.split(position);
+        last_row = last_row.max(row);
+        last_column = last_column.max(column);
     }
 
     // The next block starts with zeros.
-    for column in levels.0.chunks_exact_mut(shape.stride).take(last_column + 1) {
+    for column in levels.cells.chunks_exact_mut(shape.stride).take(last_column + 1) {
         column[..=last_row].fill(0);
     }
 

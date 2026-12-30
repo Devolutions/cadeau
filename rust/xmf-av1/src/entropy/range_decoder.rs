@@ -43,6 +43,9 @@ impl<'data> RangeDecoder<'data> {
     pub fn symbol<const LEN: usize>(&mut self, cdf: &mut Cdf<LEN>, symbol_count: usize) -> usize {
         debug_assert!(symbol_count <= LEN);
         let value = (self.window >> (Window::BITS - 16)) as u32;
+        if LEN == 4 {
+            return self.short_symbol(cdf, symbol_count);
+        }
         let mut previous = self.range;
         let mut symbol = 0;
         let mut current = split(self.range, cdf.0[0], symbol_count - 1);
@@ -54,6 +57,25 @@ impl<'data> RangeDecoder<'data> {
             current = split(self.range, probability, symbol_count - 1 - symbol);
         }
         self.consume(current, previous - current);
+        if self.is_adaptive {
+            cdf.adapt(symbol, symbol_count);
+        }
+        symbol
+    }
+
+    /// [`Self::symbol`] for up to 4 values. It compares with all of them, since a branch would often be wrong.
+    #[inline(always)]
+    fn short_symbol<const LEN: usize>(&mut self, cdf: &mut Cdf<LEN>, symbol_count: usize) -> usize {
+        let value = (self.window >> (Window::BITS - 16)) as u32;
+        // The probability of what does not exist is 0.
+        let start = |symbol: usize| split(self.range, cdf.0[symbol], (symbol_count - 1).saturating_sub(symbol));
+        let starts = [self.range, start(0), start(1), start(2), 0];
+        let symbol = starts[1..4]
+            .iter()
+            .map(|start| usize::from(value < *start))
+            .sum::<usize>();
+        let symbol = symbol & 3;
+        self.consume(starts[symbol + 1], starts[symbol] - starts[symbol + 1]);
         if self.is_adaptive {
             cdf.adapt(symbol, symbol_count);
         }
@@ -82,12 +104,11 @@ impl<'data> RangeDecoder<'data> {
     pub fn bit(&mut self) -> bool {
         let value = (self.window >> (Window::BITS - 16)) as u32;
         let current = split(self.range, 1 << 14, 1);
+        // No branch here, since it would be wrong half of the time.
         let is_set = value < current;
-        if is_set {
-            self.consume(0, current);
-        } else {
-            self.consume(current, self.range - current);
-        }
+        let mask = u32::from(is_set).wrapping_neg();
+        let above = self.range - current;
+        self.consume(current & !mask, above ^ ((above ^ current) & mask));
         is_set
     }
 

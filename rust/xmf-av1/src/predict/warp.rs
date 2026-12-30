@@ -1,10 +1,14 @@
 //! Prediction with a warped motion: sections 7.11.3.5 to 7.11.3.8 of the specification.
 
+use bytemuck::cast;
+use wide::{i16x8, i32x4};
+
 use super::inter::{Output, ReferencePlane, SourceBuffer};
 use super::round2;
 use crate::sample::Sample;
 use crate::tables::filters::WARP;
 use crate::types::MotionVector;
+use crate::vector::{load, pack, round};
 
 /// Fraction bits of the parameters.
 const PARAM_BITS: u32 = 16;
@@ -98,31 +102,36 @@ pub fn predict<S: Sample, O: Output<S>>(
     let (column, x_fraction) = project(params[0], params[2], params[3]);
     let (row, y_fraction) = project(params[1], params[4], params[5]);
     let source = reference.region(column - 7, row - 7, (15, 15), buffer);
-    let filter = |position: i32| &WARP[(round2(position, FILTER_SHIFT) + 64) as usize];
+    let filter = |position: i32| i16x8::new(WARP[(round2(position, FILTER_SHIFT) + 64) as usize]);
 
-    let mut lines = [[0i32; 8]; 15];
-    for ((i, line), samples) in (-7..).zip(&mut lines).zip(source.rows()) {
-        for ((j, value), samples) in (-4..).zip(line).zip(samples.windows(8)) {
-            let taps = filter(x_fraction + shear.alpha * j + shear.beta * i);
-            let sum: i32 = taps
-                .iter()
-                .zip(samples)
-                .map(|(tap, sample)| i32::from(*tap) * (*sample).into())
-                .sum();
-            *value = round2(sum, 3);
-        }
+    // The last line only completes the vectors.
+    let mut lines = [[i16x8::ZERO; 8]; 2];
+    for ((i, line), samples) in (-7..).zip(lines.iter_mut().flatten()).zip(source.rows().take(15)) {
+        let start = x_fraction + shear.beta * i;
+        let samples = &samples[..15];
+        let sums = std::array::from_fn(|j| S::load(&samples[j..]).dot(filter(start + shear.alpha * (j as i32 - 4))));
+        // Eight products of 10-bit samples need 15 bits after this.
+        *line = pack(add_each(sums).map(|sums| round(sums, 3)));
     }
-    for ((i, out), lines) in (-4..).zip(out.chunks_mut(out_stride)).zip(lines.windows(8)) {
-        for ((j, out), column) in (-4..).zip(&mut out[..8]).zip(0..) {
-            let taps = filter(y_fraction + shear.gamma * j + shear.delta * i);
-            let sum: i32 = taps
-                .iter()
-                .zip(lines)
-                .map(|(tap, line)| i32::from(*tap) * line[column])
-                .sum();
-            *out = O::new(round2(sum, O::SHIFT + 1), bit_depth);
-        }
+    // The values of a column come one after the other, for the vertical filters.
+    let [first, last] = lines.map(i16x8::transpose);
+    let columns: [[i16; 16]; 8] = std::array::from_fn(|column| cast([first[column], last[column]]));
+    for ((i, out), row) in (-4..).zip(out.chunks_mut(out_stride)).zip(0..8) {
+        let start = y_fraction + shear.delta * i;
+        let sums = std::array::from_fn(|j| load(&columns[j][row..]).dot(filter(start + shear.gamma * (j as i32 - 4))));
+        let values = add_each(sums).map(|sums| round(sums, O::SHIFT as i32 + 1) - i32x4::splat(O::OFFSET));
+        O::store::<8>(pack(values), bit_depth, out);
     }
+}
+
+/// Returns the sum of the lanes of each vector.
+#[inline(always)]
+fn add_each(sums: [i32x4; 8]) -> [i32x4; 2] {
+    let [a, b, c, d, e, f, g, h] = sums;
+    [[a, b, c, d], [e, f, g, h]].map(|sums| {
+        let [a, b, c, d] = i32x4::transpose(sums);
+        a + b + c + d
+    })
 }
 
 /// A position in this frame, and the matching one in the reference: `CandList`. They are in 1/8 of a sample.

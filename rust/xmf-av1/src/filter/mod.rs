@@ -7,10 +7,13 @@ pub mod grain;
 mod grids;
 pub mod restoration;
 mod rows;
+mod self_guided;
 pub mod superres;
+mod wiener;
+
+use wide::i16x8;
 
 use crate::block::{unit_counts, FrameInfo, RestorationFilter, RestorationUnit};
-
 use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
 pub use grids::{BlockGrids, EdgeCell};
@@ -69,6 +72,22 @@ pub fn finish_frame<S: Sample>(
             let unit_log2 = header.restoration.unit_log2[index];
             restoration::filter(plane, &edges, &filters, unit_log2, y, colour.bit_depth, threads);
         }
+    }
+}
+
+/// Writes a row of samples. `values` returns a group of eight, and limits do not matter.
+#[inline(always)]
+fn store_row<S: Sample>(out: &mut [S], bit_depth: u8, values: impl Fn(usize) -> i16x8) {
+    let whole_groups = out.len() / 8;
+    let mut groups = out.chunks_exact_mut(8);
+    for (group, out) in (&mut groups).enumerate() {
+        S::store_clipped::<8>(values(group), bit_depth, out);
+    }
+    let rest = groups.into_remainder();
+    if !rest.is_empty() {
+        let mut last = [S::default(); 8];
+        S::store_clipped::<8>(values(whole_groups), bit_depth, &mut last);
+        rest.copy_from_slice(&last[..rest.len()]);
     }
 }
 

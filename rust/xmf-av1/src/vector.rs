@@ -32,6 +32,18 @@ pub fn load(values: &[i16]) -> i16x8 {
     values.first_chunk().map_or(i16x8::ZERO, |values| i16x8::new(*values))
 }
 
+/// The first four values.
+#[inline(always)]
+pub fn load_wide(values: &[i32]) -> i32x4 {
+    values.first_chunk().map_or(i32x4::ZERO, |values| i32x4::new(*values))
+}
+
+/// Divides by a power of two, and rounds.
+#[inline(always)]
+pub fn round(values: i32x4, bits: i32) -> i32x4 {
+    (values + i32x4::splat((1 << bits) >> 1)) >> bits
+}
+
 /// `a` in the first four lanes, and `b` in the last ones.
 #[inline(always)]
 pub fn halves(a: i16, b: i16) -> i16x8 {
