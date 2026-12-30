@@ -686,6 +686,7 @@ dependencies = [
  "md-5",
  "safe_arch",
  "wide",
+ "xmf-webm",
 ]
 
 [[package]]

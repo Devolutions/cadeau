@@ -23,6 +23,7 @@ mod encoder;
 mod encoder_reference;
 mod media;
 mod reference;
+mod webm;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;

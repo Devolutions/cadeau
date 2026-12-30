@@ -10,7 +10,7 @@
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _; // Not used yet.
 #[cfg(test)]
-use {libloading as _, md5 as _}; // Used by the integration tests.
+use {libloading as _, md5 as _, xmf_webm as _}; // Used by the integration tests.
 
 #[allow(
     clippy::approx_constant, // The constants of libopus have fewer digits.
@@ -59,6 +59,7 @@ mod decoder;
     clippy::neg_cmp_op_on_partial_ord
 )]
 mod encoder;
+mod header;
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 mod math;
 #[allow(clippy::cast_possible_truncation)]
@@ -83,6 +84,7 @@ pub use encoder::{
     Application, Bitrate, EncodeError, Encoder, EncoderSettings, ErrorCorrection, InputSample, RateControl, Signal,
     MAX_PACKET_BYTES,
 };
+pub use header::StreamHeader;
 pub use packet::packet_len;
 
 /// The sample rates of the input of the encoder and of the output of the decoder.

@@ -24,3 +24,4 @@ safe_arch = { version = "0.7", features = ["bytemuck"] } # The version of `wide`
 [dev-dependencies]
 libloading = "0.8"
 md-5 = "0.10"
+xmf-webm = { path = "../xmf-webm" }

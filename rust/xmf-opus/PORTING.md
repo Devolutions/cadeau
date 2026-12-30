@@ -72,6 +72,16 @@ An error leaves the decoder usable. As in libopus, few damaged packets give an e
 | `celt/celt_encoder.c` | `celt::encoder`, `celt::decisions` |
 | `silk/enc_API.c`, `silk/float` | `silk::encoder` |
 
+## In a file
+
+`StreamHeader` is the header that WebM and MP4 need, from RFC 7845. In WebM:
+
+- the private data of the codec is `StreamHeader::to_bytes`, its delay is `codec_delay_ns`, and the pre-roll of seeks is `SEEK_PRE_ROLL_NS`;
+- the first packet has the timestamp 0. Players remove the delay of the codec, so that the first sample of the input is at 0 too;
+- at the end, the encoder needs `lookahead` more samples of silence, and enough to fill the packet. The discard padding of the last packet is what was added to fill it.
+
+`tests/codec/webm.rs` does this. Chrome 159 plays such files, with VP8 or VP9, with the sound at the time of the picture. Its `decodeAudioData` starts 0.5 ms too late, as it does for the files of FFmpeg.
+
 ## Left out
 
 - What needs neural networks: DRED, the deep concealment of losses, the enhancement of voices (OSCE). They are off by default in libopus.
