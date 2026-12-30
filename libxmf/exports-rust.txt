@@ -36,6 +36,7 @@ XmfRecorder_SetFrameRate
 XmfRecorder_SetFrameSize
 XmfRecorder_SetKeyFrameInterval
 XmfRecorder_SetMinimumFrameRate
+XmfRecorder_SetResizeMode
 XmfRecorder_SetVideoQuality
 XmfRecorder_Timeout
 XmfRecorder_Uninit

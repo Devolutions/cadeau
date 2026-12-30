@@ -25,6 +25,11 @@ pub const XMF_RECORDER_CODEC_AV1: u32 = 2;
 /// H.264 in MP4. Not available yet.
 pub const XMF_RECORDER_CODEC_H264: u32 = 3;
 
+/// The size of a recording stays the same. This is the default.
+pub const XMF_RECORDER_RESIZE_KEEP: u32 = 0;
+/// A recording takes the size of the frames.
+pub const XMF_RECORDER_RESIZE_FOLLOW: u32 = 1;
+
 /// Puts the index of the key frames before the frames.
 pub const XMF_WEBM_REMUX_CUES_FIRST: u32 = 1;
 /// Copies all the video and audio tracks, and all their settings.
@@ -58,6 +63,7 @@ pub mod raw {
             fn XmfRecorder_GetTimeout(ctx: *mut XmfRecorder) -> u32,
             fn XmfRecorder_Timeout(ctx: *mut XmfRecorder) -> (),
             fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32) -> bool,
+            fn XmfRecorder_SetResizeMode(ctx: *mut XmfRecorder, mode: u32) -> bool,
             fn XmfRecorder_SetMinimumFrameRate(ctx: *mut XmfRecorder, frameRate: u32) -> (),
             fn XmfRecorder_GetFrameRate(ctx: *mut XmfRecorder) -> u32,
             fn XmfRecorder_SetFrameRate(ctx: *mut XmfRecorder, frameRate: u32) -> (),

@@ -7,8 +7,9 @@ use xmf_webm::Dimensions;
 
 use crate::codec::{create_encoder, Codec, EncodeError, EncoderSettings, FrameEncoder};
 use crate::picture::Picture;
+use crate::recorder::bitrate;
 use crate::time_source::TimeSource;
-use crate::writer::{Destination, RecordingWriter};
+use crate::writer::{Destination, EncodedFrame, RecordingWriter};
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 
@@ -25,15 +26,55 @@ enum KeyFrames {
     ByTime(u32),
 }
 
+/// What to do with the frames that do not have the size of the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ResizeMode {
+    /// Ignore the larger ones. The smaller ones replace the top left corner of the picture.
+    #[default]
+    Keep,
+    /// Change the size of the recording, at a key frame.
+    Follow,
+}
+
+impl ResizeMode {
+    /// Returns the mode for a value of `XmfRecorderResizeMode`.
+    pub(crate) fn from_c(mode: u32) -> Option<Self> {
+        match mode {
+            0 => Some(Self::Keep),
+            1 => Some(Self::Follow),
+            _ => None,
+        }
+    }
+}
+
 /// Settings that stay the same for a whole recording.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RecordingConfig {
     pub(crate) codec: Codec,
-    pub(crate) encoder: EncoderSettings,
+    /// Size at the start.
+    pub(crate) size: Size,
+    pub(crate) resize_mode: ResizeMode,
+    /// From 1 to 10.
+    pub(crate) quality: u32,
     /// Highest number of frames per second. It is not zero.
     pub(crate) frame_rate: u32,
     /// Longest time between key frames, in milliseconds.
     pub(crate) key_frame_interval: Option<NonZeroU32>,
+}
+
+impl RecordingConfig {
+    /// Creates an encoder for the size of the picture, which also chooses the bitrate.
+    fn create_encoder(&self, picture: &Picture) -> Option<Box<dyn FrameEncoder>> {
+        let (width, height) = (picture.width(), picture.height());
+        let settings = EncoderSettings {
+            width,
+            height,
+            bitrate: bitrate(width, height, self.frame_rate, self.quality),
+            quality: self.quality,
+            has_timed_key_frames: self.key_frame_interval.is_some(),
+        };
+        create_encoder(self.codec, settings)
+    }
 }
 
 /// A recording in progress.
@@ -44,7 +85,10 @@ pub(crate) struct Recording {
     /// Shortest duration of the frames, in milliseconds.
     frame_duration: u64,
     key_frames: KeyFrames,
+    config: RecordingConfig,
     encoder: Box<dyn FrameEncoder>,
+    /// Width and height of the pictures that the encoder accepts.
+    encoder_size: (u32, u32),
     writer: RecordingWriter,
     /// The last frame received.
     picture: Picture,
@@ -64,11 +108,13 @@ pub(crate) struct Recording {
 impl Recording {
     /// Starts a recording. Returns `None` if the file cannot be created, or if the size is not supported.
     pub(crate) fn new(config: RecordingConfig, destination: Destination) -> Option<Self> {
-        let EncoderSettings { width, height, .. } = config.encoder;
-        let encoder = create_encoder(config.codec, config.encoder)?;
-        let picture = Picture::new(width, height)?;
+        let picture = match config.resize_mode {
+            ResizeMode::Keep => Picture::new(config.size)?,
+            ResizeMode::Follow => Picture::even(config.size)?,
+        };
+        let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
-        let writer = RecordingWriter::new(config.codec, Dimensions::new(width, height), destination).ok()?;
+        let writer = RecordingWriter::new(config.codec, destination).ok()?;
 
         Some(Self {
             frame_duration: u64::from(1000 / config.frame_rate),
@@ -76,7 +122,9 @@ impl Recording {
                 Some(interval) => KeyFrames::ByTime(interval.get()),
                 None => KeyFrames::ByCount(KEY_FRAME_INTERVAL * u64::from(config.frame_rate)),
             },
+            config,
             encoder,
+            encoder_size: (picture.width(), picture.height()),
             writer,
             picture,
             is_pending: false,
@@ -90,11 +138,11 @@ impl Recording {
 
     /// Receives a frame in BGRA.
     ///
-    /// The previous one is encoded, unless it is too recent: it is then replaced. An invalid frame is ignored, and so is
-    /// one that is larger than the recording. A smaller frame replaces the top left corner of the picture.
+    /// The previous one is encoded, unless it is too recent: it is then replaced. An invalid frame is ignored. The
+    /// [`ResizeMode`] tells what happens if the size is not the one of the recording.
     pub(crate) fn update(&mut self, frame: Plane<'_>, size: Size, clock: TimeSource) {
         self.encode_pending(clock, self.frame_duration);
-        if !self.picture.update(frame, size) {
+        if !self.update_picture(frame, size) {
             return;
         }
         if self.frame_count == 0 {
@@ -105,6 +153,24 @@ impl Recording {
             }
         } else {
             self.is_pending = true;
+        }
+    }
+
+    /// Changes the picture. Returns `false`, without any effect, if the frame must be ignored.
+    fn update_picture(&mut self, frame: Plane<'_>, size: Size) -> bool {
+        match self.config.resize_mode {
+            ResizeMode::Keep => self.picture.update(frame, size),
+            ResizeMode::Follow if self.picture.is_even_size_of(size) => self.picture.update_all(frame, size),
+            ResizeMode::Follow => {
+                let Some(mut picture) = Picture::even(size) else {
+                    return false;
+                };
+                let is_valid = picture.update_all(frame, size);
+                if is_valid {
+                    self.picture = picture;
+                }
+                is_valid
+            }
         }
     }
 
@@ -161,7 +227,15 @@ impl Recording {
     }
 
     /// Encodes the picture, and writes the result. `duration` is in milliseconds.
+    ///
+    /// The encoder changes here if the picture has another size, thus not for the sizes that no encoded frame has. If the
+    /// codec does not support the size, the last encoded frame stays until the next size.
     fn encode(&mut self, duration: u64) -> Result<(), EncodeError> {
+        let size = (self.picture.width(), self.picture.height());
+        if size != self.encoder_size {
+            self.encoder = self.config.create_encoder(&self.picture).ok_or(EncodeError::Failed)?;
+            self.encoder_size = size;
+        }
         let end = self.timestamp.saturating_add_unsigned(duration);
         let force_key_frame = self.needs_key_frame(end);
         let packet = self
@@ -178,7 +252,12 @@ impl Recording {
                 .max(self.last_timestamp_ns + NANOSECONDS_PER_MILLISECOND);
             self.last_timestamp_ns = timestamp_ns;
             // The C interface cannot report that the output failed, and the next frames will fail too.
-            let _ = self.writer.write(packet.data, timestamp_ns, packet.is_key_frame);
+            let _ = self.writer.write(&EncodedFrame {
+                data: packet.data,
+                size: Dimensions::new(size.0, size.1),
+                timestamp_ns,
+                is_key_frame: packet.is_key_frame,
+            });
         }
         self.timestamp = end;
         self.frame_count += 1;

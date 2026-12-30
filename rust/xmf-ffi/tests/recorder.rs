@@ -73,6 +73,7 @@ functions! {
     struct NewFunctions;
     set_codec: XmfRecorder_SetCodec(*mut XmfRecorder, u32) -> bool;
     set_key_frame_interval: XmfRecorder_SetKeyFrameInterval(*mut XmfRecorder, u32);
+    set_resize_mode: XmfRecorder_SetResizeMode(*mut XmfRecorder, u32) -> bool;
 }
 
 fn tested_new() -> NewFunctions {
@@ -359,18 +360,20 @@ impl Movie {
         keys.map(|frame| frame.time).collect()
     }
 
-    /// Decodes all the frames.
+    /// Decodes all the frames, which must have the size of the header.
     fn decode(&self) -> Vec<Picture> {
+        let pictures = self.decode_any_size();
+        assert!(pictures.iter().all(|picture| picture.size() == self.size));
+        pictures
+    }
+
+    fn decode_any_size(&self) -> Vec<Picture> {
         macro_rules! decode {
             ($codec:ident) => {{
                 let mut decoder = $codec::Decoder::new($codec::DecoderConfig::default());
                 let decode = |frame: &Frame| {
                     decoder.decode(&frame.data).unwrap();
                     let picture = decoder.next_frame().unwrap();
-                    assert_eq!(
-                        (u64::from(picture.width()), u64::from(picture.height())),
-                        self.size
-                    );
                     Picture(
                         picture
                             .planes()
@@ -397,6 +400,11 @@ impl Movie {
 struct Picture([Vec<Vec<u8>>; 3]);
 
 impl Picture {
+    fn size(&self) -> (u64, u64) {
+        let luma = &self.0[0];
+        (luma[0].len() as u64, luma.len() as u64)
+    }
+
     /// Returns the Y, U and V samples of a pixel.
     fn color(&self, x: usize, y: usize) -> [u8; 3] {
         let [luma, u, v] = &self.0;
@@ -767,6 +775,108 @@ fn frame_size_can_change_during_a_recording() {
 }
 
 #[test]
+fn recordings_can_follow_the_size_of_the_frames() {
+    const FOLLOW: u32 = 1;
+    let functions = tested();
+    let directory = TempDir::new("follow");
+    let buffer = Buffer::new(functions);
+    for codec in [0, 1] {
+        let path = directory.join(&format!("{codec}.webm"));
+        let recorder = recorder(functions, &path, 64, 48);
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
+        // SAFETY: Same reason.
+        let set_mode = |mode| unsafe { (tested_new().set_resize_mode)(recorder.ptr, mode) };
+        let record = || {
+            assert!(set_mode(FOLLOW));
+            assert!(recorder.init());
+            assert!(set_mode(0)); // Too late for this recording.
+            let update = |time, width, height, level| {
+                recorder.set_time(time);
+                recorder.set_size(width, height);
+                recorder.update(&Bgra::grey(width, height, level));
+            };
+            update(1000, 401, 301, 100);
+            update(1100, 401, 301, 60);
+            update(1200, 160, 120, 200);
+            update(1300, 160, 120, 180);
+            // These frames replace the last one, since they come too soon. The second one has the same even size as before.
+            update(1310, 100, 100, 10);
+            update(1320, 159, 119, 90);
+            update(1400, 642, 481, 140);
+            recorder.set_time(1500);
+            recorder.uninit();
+        };
+        record();
+        let movie = Movie::open(&path);
+        assert_eq!(movie.size, (402, 302)); // The one of the first frame.
+        assert_eq!(movie.times(), [1, 100, 300, 400, 500]);
+        assert_eq!(movie.key_times(), [1, 300, 500]);
+        let pictures = movie.decode_any_size();
+        let sizes: Vec<_> = pictures.iter().map(Picture::size).collect();
+        assert_eq!(sizes, [(402, 302), (402, 302), (160, 120), (160, 120), (642, 482)]);
+        for (picture, level) in pictures.iter().zip([100, 60, 200, 90, 140]) {
+            // The last column and row are complete, even if the frame does not have them.
+            let luma = &picture.0[0];
+            let (right, bottom) = (luma[0].len() - 1, luma.len() - 1);
+            let corners = [luma[0][right], luma[bottom][0], luma[bottom][right]];
+            assert_levels(&corners, &[level; 3]);
+        }
+
+        recorder.set(functions.set_bip_buffer, buffer.ptr);
+        record();
+        let live = Movie::parse(&buffer.read_all());
+        assert_eq!((live.size, live.frames), (movie.size, movie.frames));
+
+        // Modes that do not exist change nothing: the size stays the same again.
+        recorder.set(functions.set_bip_buffer, ptr::null_mut());
+        assert!(!set_mode(2) && !set_mode(u32::MAX));
+        recorder.set_size(65, 47);
+        recorder.update(&Bgra::grey(65, 47, 40));
+        recorder.set_time(1600);
+        recorder.set_size(32, 16);
+        recorder.update(&Bgra::grey(32, 16, 200));
+        drop(recorder);
+        let movie = Movie::open(&path);
+        assert_eq!((movie.size, movie.key_times()), ((65, 47), vec![1]));
+        assert_levels(&movie.levels(60, 40), &[40, 40]);
+    }
+}
+
+#[test]
+fn sizes_that_cannot_be_encoded_do_not_stop_a_recording() {
+    let functions = tested();
+    let directory = TempDir::new("unsupported");
+    for codec in [0, 1] {
+        let path = directory.join(&format!("{codec}.webm"));
+        let recorder = recorder(functions, &path, 32, 32);
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
+        // SAFETY: Same reason.
+        assert!(unsafe { (tested_new().set_resize_mode)(recorder.ptr, 1) });
+        recorder.update(&Bgra::grey(32, 32, 50));
+        for (time, width, height) in [(1100, 70_000, 2), (1200, 0, 0), (1300, 0, 32)] {
+            recorder.set_time(time);
+            recorder.set_size(width, height);
+            recorder.update(&Bgra::grey(width, height, 200));
+        }
+        // A frame that cannot be read does not change the size.
+        recorder.set_time(1400);
+        recorder.set_size(48, 48);
+        recorder.update(&Bgra::grey(48, 48, 120));
+        recorder.set_time(1500);
+        recorder.set_size(64, 64);
+        recorder.update_raw(Bgra::grey(64, 64, 200).data.as_ptr(), 10);
+        recorder.set_time(1600);
+        drop(recorder);
+        let pictures = Movie::open(&path).decode_any_size();
+        let sizes: Vec<_> = pictures.iter().map(Picture::size).collect();
+        assert_eq!(sizes, [(32, 32), (48, 48)]);
+        assert_levels(&[pictures[0].color(9, 9)[0], pictures[1].color(9, 9)[0]], &[50, 120]);
+    }
+}
+
+#[test]
 fn frames_that_cannot_be_read_are_not_recorded() {
     let functions = tested();
     let directory = TempDir::new("invalid");
@@ -986,6 +1096,13 @@ fn time_comes_from_the_system_by_default() {
 
 #[test]
 fn null_pointers_are_ignored() {
+    // SAFETY: Null is allowed.
+    assert!(!unsafe { XmfRecorder_SetCodec(ptr::null_mut(), 0) });
+    // SAFETY: Same reason.
+    assert!(!unsafe { XmfRecorder_SetResizeMode(ptr::null_mut(), 0) });
+    // SAFETY: Same reason.
+    unsafe { XmfRecorder_SetKeyFrameInterval(ptr::null_mut(), 1) };
+
     let functions = Functions::LINKED;
     let recorder = Recorder {
         functions,

@@ -21,6 +21,14 @@ pub(crate) enum Destination {
     Buffer(BipBuffer),
 }
 
+/// A frame to write.
+pub(crate) struct EncodedFrame<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) size: Dimensions,
+    pub(crate) timestamp_ns: u64,
+    pub(crate) is_key_frame: bool,
+}
+
 /// Writes a recording to a file or to a buffer.
 pub(crate) struct RecordingWriter(Output);
 
@@ -31,24 +39,26 @@ enum Output {
 
 impl RecordingWriter {
     /// Creates the file, if any. Nothing is written before the first frame.
-    pub(crate) fn new(codec: Codec, size: Dimensions, destination: Destination) -> io::Result<Self> {
+    pub(crate) fn new(codec: Codec, destination: Destination) -> io::Result<Self> {
         Ok(Self(match destination {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
-                Output::File(WebmWriter::new(codec, size, file, Muxer::new_seekable), path)
+                Output::File(WebmWriter::new(codec, file, Muxer::new_seekable), path)
             }
             Destination::Buffer(buffer) => {
                 let buffer = BufferWriter::new(buffer);
-                Output::Buffer(WebmWriter::new(codec, size, buffer, Muxer::new_live))
+                Output::Buffer(WebmWriter::new(codec, buffer, Muxer::new_live))
             }
         }))
     }
 
     /// Writes a frame. After an error in the output, all the next frames fail too.
-    pub(crate) fn write(&mut self, data: &[u8], timestamp_ns: u64, is_keyframe: bool) -> Result<(), MuxError> {
+    ///
+    /// The header of the file has the size of the first frame.
+    pub(crate) fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), MuxError> {
         match &mut self.0 {
-            Output::File(writer, _) => writer.write(data, timestamp_ns, is_keyframe),
-            Output::Buffer(writer) => writer.write(data, timestamp_ns, is_keyframe),
+            Output::File(writer, _) => writer.write(frame),
+            Output::Buffer(writer) => writer.write(frame),
         }
     }
 
@@ -81,7 +91,6 @@ impl RecordingWriter {
 /// Writes WebM. The header is only made with the first frame, because some codecs need it for this.
 struct WebmWriter<W> {
     codec: Codec,
-    size: Dimensions,
     date_utc_ns: Option<i64>,
     create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
     state: State<W>,
@@ -96,27 +105,21 @@ enum State<W> {
 }
 
 impl<W: Write> WebmWriter<W> {
-    fn new(
-        codec: Codec,
-        size: Dimensions,
-        output: W,
-        create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
-    ) -> Self {
+    fn new(codec: Codec, output: W, create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>) -> Self {
         Self {
             codec,
-            size,
             date_utc_ns: date_utc_ns(),
             create,
             state: State::Empty(output),
         }
     }
 
-    fn write(&mut self, data: &[u8], timestamp_ns: u64, is_keyframe: bool) -> Result<(), MuxError> {
+    fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), MuxError> {
         self.state = match mem::replace(&mut self.state, State::Failed) {
             State::Empty(output) => {
                 let mut header = SegmentHeader::new("xmf");
                 header.date_utc_ns = self.date_utc_ns;
-                let track = header.add_track(self.track(data))?;
+                let track = header.add_track(self.track(frame))?;
                 State::Started(Box::new((self.create)(output, header)?), track)
             }
             state => state,
@@ -126,19 +129,19 @@ impl<W: Write> WebmWriter<W> {
         };
         muxer.write_frame(Frame {
             track: *track,
-            timestamp_ns,
-            is_keyframe,
+            timestamp_ns: frame.timestamp_ns,
+            is_keyframe: frame.is_key_frame,
             discard_padding_ns: None,
-            data,
+            data: frame.data,
         })
     }
 
-    fn track(&self, first_packet: &[u8]) -> Track {
+    fn track(&self, first: &EncodedFrame<'_>) -> Track {
         let mut track = match self.codec {
-            Codec::Vp8 => Track::video(CodecId::Vp8, self.size),
-            Codec::Vp9 => match Vp9Config::from_packet(first_packet) {
+            Codec::Vp8 => Track::video(CodecId::Vp8, first.size),
+            Codec::Vp9 => match Vp9Config::from_packet(first.data) {
                 Some(config) => Track::vp9(&config),
-                None => Track::video(CodecId::Vp9, self.size),
+                None => Track::video(CodecId::Vp9, first.size),
             },
         };
         if let Some(video) = track.video_settings_mut() {

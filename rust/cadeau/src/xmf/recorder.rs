@@ -7,9 +7,9 @@ use xmf_sys::{
     XmfRecorder, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout,
     XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCurrentTime,
     XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
-    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit,
-    XmfRecorder_UpdateFrame, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
-    XMF_RECORDER_CODEC_VP9,
+    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
+    XmfRecorder_Uninit, XmfRecorder_UpdateFrame, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264,
+    XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -61,10 +61,35 @@ impl RecorderCodec {
     }
 }
 
+/// What a recording does when the size of the frames changes, with [`Recorder::set_frame_size`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RecorderResizeMode {
+    /// The size of the recording stays the same. Larger frames are ignored, and smaller ones replace the top left corner of
+    /// the picture.
+    #[default]
+    Keep,
+    /// The recording takes the size of the frames, rounded up to even numbers.
+    ///
+    /// Each change adds a key frame. Chromium and FFmpeg can play such files, but a conversion can scale the whole video to
+    /// the size of the first frame.
+    Follow,
+}
+
+impl RecorderResizeMode {
+    fn to_raw(self) -> u32 {
+        match self {
+            Self::Keep => XMF_RECORDER_RESIZE_KEEP,
+            Self::Follow => XMF_RECORDER_RESIZE_FOLLOW,
+        }
+    }
+}
+
 pub struct RecorderBuilder {
     frame_width: usize,
     frame_height: usize,
     codec: RecorderCodec,
+    resize_mode: RecorderResizeMode,
     frame_rate: u32,
     video_quality: Option<u32>,
     minimum_frame_rate: Option<u32>,
@@ -75,6 +100,8 @@ pub struct RecorderBuilder {
 
 pub struct Recorder {
     ptr: *mut XmfRecorder,
+    /// Size of the frames, in pixels.
+    frame_size: (usize, usize),
 }
 
 impl RecorderBuilder {
@@ -83,6 +110,7 @@ impl RecorderBuilder {
             frame_width,
             frame_height,
             codec: RecorderCodec::default(),
+            resize_mode: RecorderResizeMode::default(),
             frame_rate: 10,
             video_quality: None,
             minimum_frame_rate: None,
@@ -99,6 +127,13 @@ impl RecorderBuilder {
     #[must_use]
     pub fn codec(mut self, codec: RecorderCodec) -> Self {
         self.codec = codec;
+        self
+    }
+
+    /// Chooses what happens when the size of the frames changes.
+    #[must_use]
+    pub fn resize_mode(mut self, resize_mode: RecorderResizeMode) -> Self {
+        self.resize_mode = resize_mode;
         self
     }
 
@@ -154,6 +189,7 @@ impl RecorderBuilder {
         recorder.set_filename(filename)?;
         recorder.set_frame_size(self.frame_width, self.frame_height)?;
         recorder.set_codec(self.codec)?;
+        recorder.set_resize_mode(self.resize_mode)?;
         recorder.set_frame_rate(self.frame_rate);
 
         if let Some(video_quality) = self.video_quality {
@@ -187,7 +223,25 @@ impl Recorder {
         RecorderBuilder::new(frame_width, frame_height)
     }
 
+    /// Changes the size of the frames that [`update_frame`](Self::update_frame) receives.
+    ///
+    /// The effect on the recording depends on [`RecorderBuilder::resize_mode`]. With [`RecorderResizeMode::Follow`], each
+    /// new size costs a key frame, which takes more time and space than other frames. While the user drags the border of a
+    /// window, wait until its size is stable for a moment.
+    pub fn set_frame_size(&mut self, frame_width: usize, frame_height: usize) -> Result<(), RecorderError> {
+        let width = u32::try_from(frame_width).map_err(|_| RecorderError::BadArgument { name: "frame_width" })?;
+        let height = u32::try_from(frame_height).map_err(|_| RecorderError::BadArgument { name: "frame_height" })?;
+
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { XmfRecorder_SetFrameSize(self.ptr, width, height) };
+        self.frame_size = (frame_width, frame_height);
+
+        Ok(())
+    }
+
     /// Updates the frame at specified region with the image data found in the provided buffer
+    ///
+    /// The library reads the whole frame, not only this region: `buffer` starts with its first pixel, and must contain it.
     ///
     /// `buffer` must be a 24-bit colors array of `surface_step * height == width × height × 4` bytes.
     /// Since the provided image data must be encoded with a pixel depth of 4 (24-bit colors),
@@ -211,6 +265,17 @@ impl Recorder {
             return Err(RecorderError::BadArgument { name: "buffer" });
         }
 
+        // INVARIANT: the buffer contains all the rows of the frame
+        let (frame_width, frame_height) = self.frame_size;
+        let frame_len = match frame_height.checked_sub(1) {
+            Some(last) => surface_step.checked_mul(last).zip(frame_width.checked_mul(4)),
+            None => Some((0, 0)),
+        }
+        .and_then(|(start, row)| start.checked_add(row));
+        if !frame_len.is_some_and(|len| len <= buffer.len()) {
+            return Err(RecorderError::BadArgument { name: "buffer" });
+        }
+
         let x = u32::try_from(x).map_err(|_| RecorderError::BadArgument { name: "x" })?;
         let y = u32::try_from(y).map_err(|_| RecorderError::BadArgument { name: "y" })?;
         let width = u32::try_from(width).map_err(|_| RecorderError::BadArgument { name: "width" })?;
@@ -218,7 +283,7 @@ impl Recorder {
         let surface_step =
             u32::try_from(surface_step).map_err(|_| RecorderError::BadArgument { name: "surface_step" })?;
 
-        // SAFETY: Per invariants on buffer.len(), there are enough bytes to read for the specified surface.
+        // SAFETY: Per invariants on buffer.len(), there are enough bytes to read for the specified surface and for the frame.
         unsafe { XmfRecorder_UpdateFrame(self.ptr, buffer.as_ptr(), x, y, width, height, surface_step) };
 
         Ok(())
@@ -272,7 +337,10 @@ impl Recorder {
         // SAFETY: FFI call with no outstanding precondition.
         let ptr = unsafe { XmfRecorder_New() };
 
-        Self { ptr }
+        Self {
+            ptr,
+            frame_size: (0, 0),
+        }
     }
 
     fn set_filename(&mut self, filename: &Path) -> Result<(), RecorderError> {
@@ -287,17 +355,6 @@ impl Recorder {
         Ok(())
     }
 
-    fn set_frame_size(&mut self, frame_width: usize, frame_height: usize) -> Result<(), RecorderError> {
-        let frame_width = u32::try_from(frame_width).map_err(|_| RecorderError::BadArgument { name: "frame_width" })?;
-        let frame_height =
-            u32::try_from(frame_height).map_err(|_| RecorderError::BadArgument { name: "frame_height" })?;
-
-        // SAFETY: FFI call with no outstanding precondition.
-        unsafe { XmfRecorder_SetFrameSize(self.ptr, frame_width, frame_height) };
-
-        Ok(())
-    }
-
     fn set_codec(&mut self, codec: RecorderCodec) -> Result<(), RecorderError> {
         // SAFETY: FFI call with no outstanding precondition.
         let is_available = unsafe { XmfRecorder_SetCodec(self.ptr, codec.to_raw()) };
@@ -306,6 +363,17 @@ impl Recorder {
             Ok(())
         } else {
             Err(RecorderError::BadArgument { name: "codec" })
+        }
+    }
+
+    fn set_resize_mode(&mut self, mode: RecorderResizeMode) -> Result<(), RecorderError> {
+        // SAFETY: FFI call with no outstanding precondition.
+        let is_available = unsafe { XmfRecorder_SetResizeMode(self.ptr, mode.to_raw()) };
+
+        if is_available {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "resize_mode" })
         }
     }
 

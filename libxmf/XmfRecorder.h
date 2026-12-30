@@ -33,6 +33,25 @@ typedef enum
 	XMF_RECORDER_CODEC_H264 = 3,
 } XmfRecorderCodec;
 
+/** What a recording does when the size of the frames changes. */
+typedef enum
+{
+	/**
+	 * The size of the recording stays the same. Larger frames are ignored, and smaller ones replace the top left corner of
+	 * the picture. This is the default.
+	 */
+	XMF_RECORDER_RESIZE_KEEP = 0,
+
+	/**
+	 * The recording takes the size of the frames.
+	 *
+	 * Each change adds a key frame. Odd sizes are rounded up, and the last column or row is repeated, because some hardware
+	 * decoders refuse them. The file has the size of its first frame in its header. Chromium and FFmpeg can play such files,
+	 * but a conversion can scale the whole video to the size of the first frame.
+	 */
+	XMF_RECORDER_RESIZE_FOLLOW = 1,
+} XmfRecorderResizeMode;
+
 #include "XmfBipBuffer.h"
 
 #ifdef __cplusplus
@@ -60,7 +79,26 @@ XMF_EXPORT bool XmfRecorder_SetCodec(XmfRecorder* ctx, uint32_t codec);
 XMF_EXPORT void XmfRecorder_SetMinimumFrameRate(XmfRecorder* ctx, uint32_t frameRate);
 XMF_EXPORT uint32_t XmfRecorder_GetFrameRate(XmfRecorder* ctx);
 XMF_EXPORT void XmfRecorder_SetFrameRate(XmfRecorder* ctx, uint32_t frameRate);
+
+/**
+ * Changes the size of the frames that XmfRecorder_UpdateFrame receives.
+ *
+ * It can change during a recording. See XmfRecorder_SetResizeMode.
+ */
 XMF_EXPORT void XmfRecorder_SetFrameSize(XmfRecorder* ctx, uint32_t frameWidth, uint32_t frameHeight);
+
+/**
+ * Changes what the next recording does when the size of the frames changes. A recording in progress keeps its own mode.
+ *
+ * With XMF_RECORDER_RESIZE_FOLLOW, each new size costs a key frame, which takes more time and space than other frames.
+ * While the user drags the border of a window, wait until its size is stable for a moment before you call
+ * XmfRecorder_SetFrameSize and give frames of the new size.
+ *
+ * @param mode  A value of XmfRecorderResizeMode.
+ * @return false if this mode does not exist. The current one then stays.
+ */
+XMF_EXPORT bool XmfRecorder_SetResizeMode(XmfRecorder* ctx, uint32_t mode);
+
 XMF_EXPORT void XmfRecorder_SetVideoQuality(XmfRecorder* ctx, uint32_t videoQuality);
 
 /**

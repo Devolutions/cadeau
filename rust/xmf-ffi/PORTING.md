@@ -123,6 +123,28 @@ Size of the first recording above, in KB:
 
 10 seconds is a good choice for recordings where the user seeks.
 
+### Size changes
+
+`XmfRecorder_SetResizeMode` is new. By default, the size of a recording stays the same, like in the C recorder. The other mode follows
+the size of the frames: the next frame to encode gets a new encoder, thus a key frame, and the bitrate for its size. Frames that
+are replaced before they are encoded cost nothing, even if each one has another size. The muxer and the timestamps go on, so other
+tracks, such as sound, would not notice.
+
+The sizes are rounded up to even numbers, with a copy of the last column or row. The hardware VP9 decoder that Chromium 156 used on
+the test computer refuses odd sizes. Chromium only goes back to its software decoder at the start of a file, so an odd size after an even
+one stops the playback.
+
+The header has the size of the first frame. Tested on 2026-12-30 with VP8 and VP9, in files and through Media Source: Chromium shows
+each size, also after a seek, and FFmpeg decodes them all. Another size in the header, the largest one, made no difference. FFmpeg scales
+a converted video to the size of its first frame, without keeping the proportions, unless the command has its own filters:
+
+```
+ffmpeg -i in.webm -vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:-1:-1" out.mp4
+```
+
+One size for the whole file, with a scaled picture, would work everywhere, but text stays blurred when a session starts with a small
+window: 28 to 32 dB for a screen of 1920x1200 scaled to 800x500 or 1280x800 and back, while the recorder itself gives about 44 dB.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,

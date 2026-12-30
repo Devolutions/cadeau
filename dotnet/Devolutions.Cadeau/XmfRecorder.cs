@@ -46,6 +46,22 @@ namespace Devolutions.Cadeau
         H264 = 3,
     }
 
+    /// <summary>What a recording does when the size of the frames changes.</summary>
+    public enum XmfRecorderResizeMode : uint
+    {
+        /// <summary>
+        /// The size of the recording stays the same. Larger frames are ignored, and smaller ones replace the top left corner
+        /// of the picture. This is the default.
+        /// </summary>
+        Keep = 0,
+
+        /// <summary>
+        /// The recording takes the size of the frames, rounded up to even numbers. Each change adds a key frame. Chromium and
+        /// FFmpeg can play such files, but a conversion can scale the whole video to the size of the first frame.
+        /// </summary>
+        Follow = 1,
+    }
+
     public class XmfRecorder : IDisposable
     {
         private readonly XmfRecorderHandle h;
@@ -77,6 +93,10 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCodec")]
             [return: MarshalAs(UnmanagedType.U1)]
             public static extern bool SetCodec(XmfRecorderHandle ffh, uint codec);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetResizeMode")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool SetResizeMode(XmfRecorderHandle ffh, uint mode);
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_GetFrameRate")]
             public static extern uint GetFrameRate(XmfRecorderHandle ffh);
@@ -191,7 +211,21 @@ namespace Devolutions.Cadeau
 
         public void SetBipBuffer(XmfBipBuffer bb) => Call(h => Ffi.SetBipBuffer(h, bb.Handle.DangerousGetHandle()));
 
+        /// <summary>
+        /// Changes the size of the frames that <see cref="UpdateFrame"/> receives. It can change during a recording: see
+        /// <see cref="SetResizeMode"/>.
+        /// </summary>
         public void SetFrameSize(uint frameWidth, uint frameHeight) => Call(h => Ffi.SetFrameSize(h, frameWidth, frameHeight));
+
+        /// <summary>
+        /// Changes what the next recording does when the size of the frames changes. A recording in progress keeps its own mode.
+        /// </summary>
+        /// <remarks>
+        /// With <see cref="XmfRecorderResizeMode.Follow"/>, each new size costs a key frame, which takes more time and space than
+        /// other frames. While the user drags the border of a window, wait until its size is stable for a moment.
+        /// </remarks>
+        /// <returns>False if the native library does not have this mode. The current one then stays.</returns>
+        public bool SetResizeMode(XmfRecorderResizeMode mode) => Call(h => Ffi.SetResizeMode(h, (uint)mode));
 
         /// <summary>
         /// Changes the codec of the next recording. A recording in progress keeps its own. With VP9, prefer an even width and

@@ -15,11 +15,8 @@ pub(crate) struct Picture {
 
 impl Picture {
     /// Returns `None` if there is not enough memory.
-    pub(crate) fn new(width: u32, height: u32) -> Option<Self> {
-        let size = Size {
-            width: usize::try_from(width).ok()?,
-            height: usize::try_from(height).ok()?,
-        };
+    pub(crate) fn new(size: Size) -> Option<Self> {
+        let (width, height) = (u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?);
         let (chroma_width, chroma_height) = (size.width.div_ceil(2), size.height.div_ceil(2));
         Some(Self {
             width,
@@ -30,6 +27,43 @@ impl Picture {
             u: zeros(chroma_width, chroma_height)?,
             v: zeros(chroma_width, chroma_height)?,
         })
+    }
+
+    /// Creates a picture whose size is even, for a frame of this size.
+    pub(crate) fn even(size: Size) -> Option<Self> {
+        Self::new(Size {
+            width: size.width.checked_next_multiple_of(2)?,
+            height: size.height.checked_next_multiple_of(2)?,
+        })
+    }
+
+    /// Whether [`Self::even`] would give a picture of the same size.
+    pub(crate) fn is_even_size_of(&self, size: Size) -> bool {
+        size.width.checked_next_multiple_of(2) == Some(self.size.width)
+            && size.height.checked_next_multiple_of(2) == Some(self.size.height)
+    }
+
+    /// Replaces the whole picture, which has the size of [`Self::even`]. Returns `false` if the frame is invalid.
+    ///
+    /// A column and a row that the frame does not have are a copy of its last one. The chroma planes always have them.
+    pub(crate) fn update_all(&mut self, frame: Plane<'_>, size: Size) -> bool {
+        if !self.update(frame, size) {
+            return false;
+        }
+        let stride = self.size.width;
+        if size.width == 0 || size.height == 0 {
+            return true;
+        }
+        if size.width < stride {
+            for row in self.y.chunks_exact_mut(stride) {
+                row[size.width] = row[size.width - 1];
+            }
+        }
+        if size.height < self.size.height {
+            let last = (size.height - 1) * stride;
+            self.y.copy_within(last..last + stride, last + stride);
+        }
+        true
     }
 
     /// Replaces the top left corner of the picture. Returns `false` if the frame is too large or invalid.

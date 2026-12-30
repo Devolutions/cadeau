@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use xmf_color::{Plane, Size};
 use xmf_stream::BipBuffer;
 
-use crate::codec::{Codec, EncoderSettings};
-use crate::recording::{Recording, RecordingConfig};
+use crate::codec::Codec;
+use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::time_source::TimeSource;
 use crate::writer::Destination;
 use crate::{guard, path, XmfBipBuffer};
@@ -36,6 +36,7 @@ pub struct XmfRecorder {
     frame_rate: u32,
     frame_width: u32,
     frame_height: u32,
+    resize_mode: ResizeMode,
     video_quality: u32,
     /// In milliseconds. `None` is a number of frames.
     key_frame_interval: Option<NonZeroU32>,
@@ -61,6 +62,7 @@ impl XmfRecorder {
             frame_rate: 24,
             frame_width: 0,
             frame_height: 0,
+            resize_mode: ResizeMode::default(),
             video_quality: 5,
             key_frame_interval: None,
             last_update_time: 0,
@@ -72,13 +74,12 @@ impl XmfRecorder {
         if self.recording.is_none() {
             let config = RecordingConfig {
                 codec: self.codec,
-                encoder: EncoderSettings {
-                    width: self.frame_width,
-                    height: self.frame_height,
-                    bitrate: bitrate(self.frame_width, self.frame_height, self.frame_rate, self.video_quality),
-                    quality: self.video_quality,
-                    has_timed_key_frames: self.key_frame_interval.is_some(),
+                size: Size {
+                    width: usize::try_from(self.frame_width).ok()?,
+                    height: usize::try_from(self.frame_height).ok()?,
                 },
+                resize_mode: self.resize_mode,
+                quality: self.video_quality,
                 frame_rate: self.frame_rate,
                 key_frame_interval: self.key_frame_interval,
             };
@@ -143,7 +144,7 @@ fn frame_rate_in_range(frame_rate: u32) -> u32 {
 }
 
 /// Returns the bitrate for a quality, in kbit/s. It is proportional to the quality and to the number of pixels.
-fn bitrate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
+pub(crate) fn bitrate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
     const BITS_PER_KBIT: f64 = 1024.0;
     /// Pixels per bit at the best quality.
     const PIXELS_PER_BIT: f64 = 18.75;
@@ -331,8 +332,8 @@ pub unsafe extern "C" fn XmfRecorder_SetFrameRate(ctx: *mut XmfRecorder, frame_r
 
 /// Changes the size of the frames that the application gives.
 ///
-/// The size of a recording does not change: larger frames are then ignored, and smaller ones replace the top left corner
-/// of the picture.
+/// By default, the size of a recording does not change: larger frames are then ignored, and smaller ones replace the top
+/// left corner of the picture. [`XmfRecorder_SetResizeMode`] can change this.
 ///
 /// # Safety
 ///
@@ -341,6 +342,25 @@ pub unsafe extern "C" fn XmfRecorder_SetFrameRate(ctx: *mut XmfRecorder, frame_r
 pub unsafe extern "C" fn XmfRecorder_SetFrameSize(ctx: *mut XmfRecorder, width: u32, height: u32) {
     // SAFETY: Same contract.
     unsafe { with(ctx, (), |ctx| (ctx.frame_width, ctx.frame_height) = (width, height)) }
+}
+
+/// Changes what a recording does when the size of the frames changes. `mode` is a value of `XmfRecorderResizeMode`. A
+/// recording in progress keeps its own.
+///
+/// Returns false if the mode does not exist. It then stays the same.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetResizeMode(ctx: *mut XmfRecorder, mode: u32) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        let mode = ResizeMode::from_c(mode);
+        ctx.resize_mode = mode.unwrap_or(ctx.resize_mode);
+        mode.is_some()
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
 }
 
 /// Changes the quality, from 1 to 10. The bitrate is proportional to it.
