@@ -403,6 +403,7 @@ impl Movie {
         match self.codec.as_str() {
             "V_VP8" => decode!(xmf_vp8),
             "V_VP9" => decode!(xmf_vp9),
+            "V_AV1" => decode!(xmf_av1),
             codec => panic!("{codec}"),
         }
     }
@@ -602,8 +603,20 @@ fn clock_can_jump_very_far() {
     let functions = tested();
     let directory = TempDir::new("jump");
     let path = directory.join("a.webm");
-    for jump in [JUMP, u64::MAX - 10_000] {
+    let codecs: &[u32] = if env::var_os("XMF_LIBRARY").is_some() {
+        &[0]
+    } else {
+        &[0, 1, 2]
+    };
+    for (&codec, jump) in codecs
+        .iter()
+        .flat_map(|codec| [(codec, JUMP), (codec, u64::MAX - 10_000)])
+    {
         let recorder = recorder(functions, &path, 32, 32);
+        if codec != 0 {
+            // SAFETY: The recorder is valid, and only this thread uses it.
+            assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
+        }
         for (time, level) in [
             (1000, 20),
             (1100, 60),
@@ -618,7 +631,15 @@ fn clock_can_jump_very_far() {
         drop(recorder);
         let movie = Movie::open(&path);
         assert_levels(&movie.levels(10, 10), &[20, 60, 100, 140, 180]);
-        assert_eq!(movie.times(), [1, 100, 101, 301, 501]);
+        if codec == 1 && jump == JUMP {
+            // The limit of VP9 is further, so the times are the real ones.
+            assert_eq!(
+                movie.times()[2..],
+                [JUMP - 900, JUMP - 700, JUMP - 500].map(|time| i64::try_from(time).unwrap())
+            );
+        } else {
+            assert_eq!(movie.times(), [1, 100, 101, 301, 501], "codec {codec}");
+        }
 
         // The jump can also be at the end.
         let recorder = self::recorder(functions, &path, 32, 32);
@@ -657,32 +678,34 @@ fn codec_can_change() {
     let recorder = recorder(functions, &path, 322, 181);
     // SAFETY: The recorder is valid, and only this thread uses it.
     let set_codec = |codec| unsafe { set_codec(recorder.ptr, codec) };
-    let record = || {
+    let record = |next| {
         let frames: Vec<_> = (0..8).map(|i| Bgra::desktop(322, 181, i)).collect();
         for (time, frame) in (1000..).step_by(100).zip(&frames) {
             recorder.set_time(time);
             recorder.update(frame);
             // Too late for this recording.
-            assert!(set_codec(1));
+            assert!(set_codec(next));
         }
         recorder.set_time(1800);
         recorder.uninit();
     };
 
-    record();
-    let vp8 = Movie::open(&path);
-    record();
-    let vp9 = Movie::open(&path);
-    assert_eq!([&*vp8.codec, &*vp9.codec], ["V_VP8", "V_VP9"]);
-    assert_eq!(vp9.times(), vp8.times());
-    assert_eq!(vp9.key_times(), [1]);
-    assert_eq!((vp9.size, vp9.duration), (vp8.size, vp8.duration));
-    for (a, b) in vp9.decode().iter().zip(vp8.decode()) {
-        let differences = a.differences(&b);
-        assert!(
-            differences.iter().all(|&difference| difference < 8.0),
-            "{differences:?}"
-        );
+    let [vp8, vp9, av1] = [1, 2, 2].map(|next| {
+        record(next);
+        Movie::open(&path)
+    });
+    assert_eq!([&*vp8.codec, &*vp9.codec, &*av1.codec], ["V_VP8", "V_VP9", "V_AV1"]);
+    for movie in [&vp9, &av1] {
+        assert_eq!(movie.times(), vp8.times());
+        assert_eq!(movie.key_times(), [1]);
+        assert_eq!((movie.size, movie.duration), (vp8.size, vp8.duration));
+        for (a, b) in movie.decode().iter().zip(vp8.decode()) {
+            let differences = a.differences(&b);
+            assert!(
+                differences.iter().all(|&difference| difference < 8.0),
+                "{differences:?}"
+            );
+        }
     }
 
     // The stream itself has the colors, for the players that ignore those of the container.
@@ -691,15 +714,25 @@ fn codec_can_change() {
     let frame = decoder.next_frame().unwrap();
     assert_eq!(frame.color_space(), xmf_vp9::ColorSpace::Bt709);
     assert_eq!(frame.color_range(), xmf_vp9::ColorRange::Full);
+    let mut decoder = xmf_av1::Decoder::new(xmf_av1::DecoderConfig::default());
+    decoder.decode(&av1.frames[0].data).unwrap();
+    let frame = decoder.next_frame().unwrap();
+    assert_eq!(
+        (frame.matrix_coefficients(), frame.color_range()),
+        (1, xmf_av1::ColorRange::Full)
+    );
 
     // The codecs that are not available change nothing.
-    for codec in [2, 3, 4, u32::MAX] {
+    for codec in [3, 4, u32::MAX] {
         assert!(!set_codec(codec), "{codec}");
     }
     recorder.set(functions.set_bip_buffer, buffer.ptr);
-    record();
-    let live = Movie::parse(&buffer.read_all());
-    assert_eq!((live.codec, live.frames, live.duration), (vp9.codec, vp9.frames, None));
+    for (movie, next) in [(&av1, 1), (&vp9, 1)] {
+        record(next);
+        let live = Movie::parse(&buffer.read_all());
+        assert_eq!(live.codec, movie.codec);
+        assert_eq!((&live.frames, live.duration), (&movie.frames, None));
+    }
 
     recorder.set(functions.set_bip_buffer, ptr::null_mut());
     assert!(set_codec(0));
@@ -733,7 +766,7 @@ fn key_times_with_interval(
 
 #[test]
 fn key_frames_can_depend_on_the_time() {
-    for codec in [0, 1] {
+    for codec in [0, 1, 2] {
         let regular = |step: u64| (0..10_000 / step).map(move |i| i * step);
         assert_eq!(
             key_times_with_interval(codec, 2000, 10, regular(100)),
@@ -797,7 +830,7 @@ fn recordings_can_follow_the_size_of_the_frames() {
     let functions = tested();
     let directory = TempDir::new("follow");
     let buffer = Buffer::new(functions);
-    for codec in [0, 1] {
+    for codec in [0, 1, 2] {
         let path = directory.join(&format!("{codec}.webm"));
         let recorder = recorder(functions, &path, 64, 48);
         // SAFETY: The recorder is valid, and only this thread uses it.
@@ -864,7 +897,7 @@ fn recordings_can_follow_the_size_of_the_frames() {
 fn sizes_that_cannot_be_encoded_do_not_stop_a_recording() {
     let functions = tested();
     let directory = TempDir::new("unsupported");
-    for codec in [0, 1] {
+    for codec in [0, 1, 2] {
         let path = directory.join(&format!("{codec}.webm"));
         let recorder = recorder(functions, &path, 32, 32);
         // SAFETY: The recorder is valid, and only this thread uses it.

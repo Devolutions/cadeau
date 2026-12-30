@@ -1,5 +1,7 @@
 //! Codecs of the recorder.
 
+use core::time::Duration;
+
 use crate::picture::Picture;
 
 /// Codec of a recording. It also chooses the format of the file.
@@ -8,6 +10,7 @@ pub(crate) enum Codec {
     #[default]
     Vp8,
     Vp9,
+    Av1,
 }
 
 impl Codec {
@@ -16,6 +19,7 @@ impl Codec {
         match codec {
             0 => Some(Self::Vp8),
             1 => Some(Self::Vp9),
+            2 => Some(Self::Av1),
             _ => None,
         }
     }
@@ -66,6 +70,7 @@ pub(crate) fn create_encoder(codec: Codec, settings: EncoderSettings) -> Option<
     Some(match codec {
         Codec::Vp8 => Box::new(vp8(settings)?),
         Codec::Vp9 => Box::new(vp9(settings)?),
+        Codec::Av1 => Box::new(Av1Encoder::new(settings)?),
     })
 }
 
@@ -101,6 +106,60 @@ fn vp9(settings: EncoderSettings) -> Option<xmf_vp9::Encoder> {
     let quality = u8::try_from(settings.quality).unwrap_or(u8::MAX).min(10);
     config.max_quantizer = 50 - 2 * quality;
     xmf_vp9::Encoder::new(config).ok()
+}
+
+/// Returns the start of a frame, or an error if its end is too far for the output, which has nanoseconds.
+fn checked_time(timestamp: i64, duration: u64) -> Result<Duration, EncodeError> {
+    const MAX_TIME: u64 = i64::MAX as u64 / 1_000_000;
+    let start = u64::try_from(timestamp).map_err(|_| EncodeError::TimeOutOfRange)?;
+    match start.checked_add(duration) {
+        Some(end) if end <= MAX_TIME => Ok(Duration::from_millis(start)),
+        _ => Err(EncodeError::TimeOutOfRange),
+    }
+}
+
+struct Av1Encoder {
+    encoder: xmf_av1::Encoder,
+    /// The last frame.
+    data: Vec<u8>,
+}
+
+impl Av1Encoder {
+    fn new(settings: EncoderSettings) -> Option<Self> {
+        let mut config = xmf_av1::EncoderConfig::new(settings.width, settings.height);
+        config.bitrate = settings.bitrate;
+        // BT.709 and full range. The container also has them, but some players only use those of the stream.
+        config.matrix_coefficients = 1;
+        config.is_full_range = true;
+        Some(Self {
+            encoder: xmf_av1::Encoder::new(config).ok()?,
+            data: Vec::new(),
+        })
+    }
+}
+
+impl FrameEncoder for Av1Encoder {
+    fn encode(
+        &mut self,
+        picture: &Picture,
+        timestamp: i64,
+        duration: u64,
+        force_key_frame: bool,
+    ) -> Result<Option<Packet<'_>>, EncodeError> {
+        let time = checked_time(timestamp, duration)?;
+        let planes = picture
+            .planes()
+            .map(|(data, stride)| xmf_av1::ImagePlane { data, stride });
+        let packet = xmf_av1::Image::new(picture.width(), picture.height(), planes)
+            .and_then(|image| self.encoder.encode(&image, time, force_key_frame))
+            .map_err(|_| EncodeError::Failed)?;
+        self.data = packet.data;
+        Ok(Some(Packet {
+            data: &self.data,
+            timestamp,
+            is_key_frame: packet.is_key,
+        }))
+    }
 }
 
 /// Implements [`FrameEncoder`] for the encoder of a crate. Both crates have the same interface with other types.

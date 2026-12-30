@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
-use xmf_webm::{CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber, Vp9Config};
+use xmf_webm::{
+    Av1Config, CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber, Vp9Config,
+};
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
@@ -158,7 +160,7 @@ impl<W: Write> WebmWriter<W> {
                     header.has_only_keyframe_cues = true;
                 }
                 let tracks = Tracks {
-                    video: header.add_track(self.track(frame))?,
+                    video: header.add_track(self.track(frame)?)?,
                     sound: match &self.config.sound {
                         Some(sound) => Some(header.add_track(sound_track(sound))?),
                         None => None,
@@ -193,18 +195,22 @@ impl<W: Write> WebmWriter<W> {
         })
     }
 
-    fn track(&self, first: &EncodedFrame<'_>) -> Track {
+    fn track(&self, first: &EncodedFrame<'_>) -> Result<Track, MuxError> {
         let mut track = match self.config.codec {
             Codec::Vp8 => Track::video(CodecId::Vp8, first.size),
             Codec::Vp9 => match Vp9Config::from_packet(first.data) {
                 Some(config) => Track::vp9(&config),
                 None => Track::video(CodecId::Vp9, first.size),
             },
+            Codec::Av1 => {
+                let config = Av1Config::from_packet(first.data);
+                Track::av1(&config.ok_or(MuxError::InvalidFrame("no sequence header"))?)
+            }
         };
         if let Some(video) = track.video_settings_mut() {
             video.colour = Some(Colour::full_range_bt709());
         }
-        track
+        Ok(track)
     }
 
     /// Returns the output, which is complete.

@@ -680,6 +680,7 @@ dependencies = [
  "libloading",
  "rustix",
  "windows-sys",
+ "xmf-av1",
  "xmf-color",
  "xmf-image",
  "xmf-opus",

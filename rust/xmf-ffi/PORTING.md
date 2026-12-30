@@ -70,6 +70,9 @@ Nothing used these, and no header declared them outside of `libxmf`:
 To add a codec: a value of `Codec`, an implementation of `FrameEncoder` in `codec.rs`, and its track in `writer.rs`. The header is
 made from the first packet, since AV1 needs it for its codec private data. For MP4, `Output` gets other variants.
 
+AV1 has one thread, like VP9, and only the colors and the bitrate are set: `xmf-av1` is made for screens and has no speeds. A file has
+the sequence header of its first picture. After a change of size, the next key frame has another one, which players use.
+
 VP9 has speed 6, one thread, one tile column, and a highest quantizer of 50 - 2 x quality. The encoder of `xmf-vp9` always has a
 constant bitrate. Without this limit, it uses less than half of the bits of VP8 for a recording with quiet moments, and leaves
 the text blurred after a change of the whole screen. With it, such changes can exceed the bitrate, as they already do with VP8. When

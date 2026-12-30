@@ -46,7 +46,10 @@ pub enum RecorderCodec {
     /// changes. For this, the recorder can exceed the bitrate for a while. The file is smaller or larger than with VP8,
     /// depending on what the screen shows. VP9 takes more processor time and memory.
     Vp9,
-    /// AV1 in WebM. Not available yet.
+    /// AV1 in WebM.
+    ///
+    /// It is made for screens: text stays sharp at a low bitrate. It takes more processor time than VP8, mostly when the
+    /// whole screen changes, and old devices cannot play it.
     Av1,
     /// H.264 in MP4. Not available yet.
     H264,

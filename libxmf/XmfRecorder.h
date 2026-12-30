@@ -26,7 +26,12 @@ typedef enum
 	 */
 	XMF_RECORDER_CODEC_VP9 = 1,
 
-	/** AV1 in WebM. Not available yet. */
+	/**
+	 * AV1 in WebM.
+	 *
+	 * It is made for screens: text stays sharp at a low bitrate. It takes more processor time than VP8, mostly when the whole
+	 * screen changes, and old devices cannot play it.
+	 */
 	XMF_RECORDER_CODEC_AV1 = 2,
 
 	/** H.264 in MP4. Not available yet. */

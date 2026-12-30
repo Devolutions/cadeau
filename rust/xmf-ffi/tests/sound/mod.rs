@@ -14,6 +14,7 @@ const F32: u32 = 2;
 
 const VP8: u32 = 0;
 const VP9: u32 = 1;
+const AV1: u32 = 2;
 
 impl Recorder {
     fn set_audio(&self, format: u32, rate: u32, channels: u32) -> bool {
@@ -72,7 +73,8 @@ impl SoundMovie {
         assert_eq!(tracks.len(), 2);
         movie.pictures.codec = match tracks[0].codec_id {
             CodecId::Vp8 => "V_VP8".to_owned(),
-            _ => "V_VP9".to_owned(),
+            CodecId::Vp9 => "V_VP9".to_owned(),
+            _ => "V_AV1".to_owned(),
         };
         let opus = StreamHeader::parse(tracks[1].codec_private.as_deref().unwrap()).unwrap();
         assert_eq!(tracks[1].codec_delay_ns, opus.codec_delay_ns());
@@ -163,6 +165,8 @@ fn sound_and_pictures_have_the_same_times() {
         (VP9, F32, 48_000, 2, false),
         (VP8, F32, 44_100, 1, true),
         (VP9, S16, 16_000, 1, true),
+        (AV1, S16, 48_000, 1, false),
+        (AV1, F32, 48_000, 2, true),
     ] {
         let recorder = sound_recorder(&path, format, rate, channels);
         // SAFETY: The recorder is valid, and only this thread uses it.
@@ -177,7 +181,7 @@ fn sound_and_pictures_have_the_same_times() {
         } else {
             SoundMovie::open(&path)
         };
-        assert_eq!(movie.pictures.codec, if codec == VP8 { "V_VP8" } else { "V_VP9" });
+        assert_eq!(movie.pictures.codec, ["V_VP8", "V_VP9", "V_AV1"][codec as usize]);
         movie.assert_beeps(&[0, 1000, 2000]);
         assert_eq!(movie.sound_end, 2540 * 48);
         // The last picture is there again at the end.
@@ -391,7 +395,7 @@ fn the_clock_can_go_back_with_sound() {
 fn the_size_can_change_with_sound() {
     let directory = TempDir::new("sizes");
     let path = directory.join("a.webm");
-    for codec in [VP8, VP9] {
+    for codec in [VP8, VP9, AV1] {
         let recorder = sound_recorder(&path, S16, 48_000, 1);
         // SAFETY: The recorder is valid, and only this thread uses it.
         assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
@@ -465,7 +469,7 @@ fn random_calls_give_valid_recordings() {
             random.pick(0..=1) * random.pick(1..=900_000),
         );
         // SAFETY: The recorder is valid, and only this thread uses it.
-        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, random.pick(0..=1)) });
+        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, random.pick(VP8..=AV1)) });
         let mut time = 1_000_000u64;
         recorder.set_time(time);
         recorder.update(&Bgra::grey(32, 32, 100));

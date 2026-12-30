@@ -21,7 +21,7 @@ pub type XmfWebMMuxer = c_void;
 pub const XMF_RECORDER_CODEC_VP8: u32 = 0;
 /// VP9 in WebM.
 pub const XMF_RECORDER_CODEC_VP9: u32 = 1;
-/// AV1 in WebM. Not available yet.
+/// AV1 in WebM.
 pub const XMF_RECORDER_CODEC_AV1: u32 = 2;
 /// H.264 in MP4. Not available yet.
 pub const XMF_RECORDER_CODEC_H264: u32 = 3;

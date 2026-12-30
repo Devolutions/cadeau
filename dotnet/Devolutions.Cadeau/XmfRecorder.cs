@@ -39,7 +39,10 @@ namespace Devolutions.Cadeau
         /// </summary>
         Vp9 = 1,
 
-        /// <summary>AV1 in WebM. Not available yet.</summary>
+        /// <summary>
+        /// AV1 in WebM. It is made for screens: text stays sharp at a low bitrate. It takes more processor time than VP8, mostly
+        /// when the whole screen changes, and old devices cannot play it.
+        /// </summary>
         Av1 = 2,
 
         /// <summary>H.264 in MP4. Not available yet.</summary>
