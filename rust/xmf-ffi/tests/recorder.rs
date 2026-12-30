@@ -1058,8 +1058,11 @@ fn files_can_be_read_during_the_recording() {
         recorder.update(&Bgra::desktop(320, 200, i));
     }
     assert!(!fs::read(&path).unwrap().is_empty());
-    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
-    assert!(fs::remove_file(&path).is_err());
+    // Other systems let programs change the file meanwhile.
+    if cfg!(windows) {
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(fs::remove_file(&path).is_err());
+    }
     drop(recorder);
     assert_eq!(Movie::open(&path).frames.len(), 20);
 }
