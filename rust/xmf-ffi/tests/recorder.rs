@@ -1028,9 +1028,7 @@ fn recordings_can_follow_the_size_of_the_frames() {
             let luma = &picture.0[0];
             let (right, bottom) = (luma[0].len() - 1, luma.len() - 1);
             let corners = [luma[0][right], luma[bottom][0], luma[bottom][right]];
-            // The H.264 encoder completes its blocks with black, which changes the edges.
-            let tolerance = if codec == H264 { 32 } else { 6 };
-            let is_close = |corner: &u8| corner.abs_diff(level) <= tolerance;
+            let is_close = |corner: &u8| corner.abs_diff(level) <= 6;
             assert!(corners.iter().all(is_close), "{corners:?} instead of {level}");
         }
 

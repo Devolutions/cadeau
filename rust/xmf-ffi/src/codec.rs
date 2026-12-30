@@ -195,6 +195,7 @@ fn h264(settings: EncoderSettings) -> Option<xmf_h264::Encoder> {
         transfer: 13,
         matrix: 1,
     });
+    config.repeat_edges = true;
     xmf_h264::Encoder::new(config).ok()
 }
 

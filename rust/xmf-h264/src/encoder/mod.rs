@@ -175,7 +175,8 @@ impl Encoder {
         self.last_time = time;
 
         let current = self.store.current();
-        current.source.fill(image, params.actual_width, params.actual_height);
+        let size = [params.actual_width, params.actual_height];
+        current.source.fill(image, size, self.config.repeat_edges);
         let is_last = params.key_frame_interval != 0 && self.frame_index.saturating_add(1) >= params.key_frame_interval;
         let mut key = is_last || flags.force_key_frame || !self.store.has_reference();
         let scene = if key || !params.detect_scene_changes {

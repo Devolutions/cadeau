@@ -113,6 +113,9 @@ pub struct EncoderConfig {
     pub deblocking: bool,
     /// Colors of the samples, or `None` to not write them.
     pub color: Option<ColorDescription>,
+    /// Whether the last column and row are repeated to complete the last macroblocks, when a size is not a multiple of 16.
+    /// Decoders do not show these samples. Otherwise they are black, as in openh264, which can change the colors next to them.
+    pub repeat_edges: bool,
 }
 
 impl EncoderConfig {
@@ -139,6 +142,7 @@ impl EncoderConfig {
             threads: 1,
             deblocking: true,
             color: None,
+            repeat_edges: false,
         }
     }
 }

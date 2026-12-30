@@ -124,6 +124,40 @@ fn frames_are_skipped_only_if_it_is_allowed() {
     }
 }
 
+/// The samples that complete the macroblocks do not change the colors next to them.
+#[test]
+fn repeated_edges_keep_their_colors() {
+    const LEVEL: u8 = 140;
+    // The quantizer is high, since the bitrate is low.
+    let largest_difference = |[width, height]: [u32; 2], repeat_edges| {
+        let mut config = EncoderConfig::new(width, height);
+        config.repeat_edges = repeat_edges;
+        config.bitrate = 10_000;
+        let mut encoder = Encoder::new(config).expect("valid settings");
+        let mut decoder = Decoder::default();
+        let data = vec![LEVEL; (width * height) as usize];
+        let plane = |width: u32| ImagePlane {
+            data: &data,
+            stride: width as usize,
+        };
+        let image = Image::new(width, height, [plane(width), plane(width / 2), plane(width / 2)]);
+        let packet = encoder.encode(&image.expect("valid image"), 0, FrameFlags::default());
+        let packet = packet.expect("valid image").expect("no skipped frame");
+        decoder.decode(packet.data).expect("valid packet");
+        decoder.flush();
+        let frame = decoder.next_frame().expect("a frame");
+        assert_eq!((frame.width(), frame.height()), (width, height));
+        let samples = frame.planes().map(|plane| plane.rows().collect::<Vec<_>>().concat());
+        samples.concat().iter().map(|sample| sample.abs_diff(LEVEL)).max()
+    };
+    // Only this one has complete macroblocks.
+    let expected = largest_difference([144, 96], false);
+    for size in [[130, 98], [128, 98], [130, 96]] {
+        assert_eq!(largest_difference(size, true), expected, "{size:?}");
+        assert!(largest_difference(size, false) > expected, "{size:?}");
+    }
+}
+
 #[test]
 fn times_can_go_back() {
     let mut encoder = new_encoder(|config| config.rate_control = RateControl::Timestamp);

@@ -56,8 +56,8 @@ impl Picture {
         self.planes.iter_mut().for_each(Plane::extend_borders);
     }
 
-    /// Copies an image of this size. The rest of the macroblocks becomes black.
-    pub(super) fn fill(&mut self, image: &Image<'_>, width: usize, height: usize) {
+    /// Copies an image of this size. The rest of the macroblocks repeats its last column and row, or becomes black.
+    pub(super) fn fill(&mut self, image: &Image<'_>, [width, height]: [usize; 2], repeat_edges: bool) {
         for (p, plane) in self.planes.iter_mut().enumerate() {
             let (width, height) = if p == 0 {
                 (width, height)
@@ -70,9 +70,10 @@ impl Picture {
             let rows = plane.samples_mut()[padding * stride..].chunks_exact_mut(stride);
             for (y, row) in rows.take(full_height).enumerate() {
                 let row = &mut row[padding..][..full_width];
-                if y < height {
-                    row[..width].copy_from_slice(image.row(p, y, width));
-                    row[width..].fill(black);
+                if y < height || repeat_edges {
+                    row[..width].copy_from_slice(image.row(p, y.min(height - 1), width));
+                    let last = if repeat_edges { row[width - 1] } else { black };
+                    row[width..].fill(last);
                 } else {
                     row.fill(black);
                 }

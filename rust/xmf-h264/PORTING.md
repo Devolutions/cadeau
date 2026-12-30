@@ -37,6 +37,7 @@ This crate replaces openh264 v2.7.0 for XMF. No other H.264 implementation was u
 
 - There is no limit on the size of a packet, except for the few codes that a level does not allow (`EncodeError::TooLarge`). openh264 has a fixed buffer. So very large frames, such as noise with a low quantizer, are always coded with the quantizer that was chosen.
 - After an error, the next frame is a key frame.
+- `EncoderConfig::repeat_edges` completes the last macroblocks with the last column and row of the picture. openh264 always uses black, which changes the colors at the edges when a size is not a multiple of 16, as with 1080 rows. The packets are those of openh264 without this option, which is the default.
 
 ## Left out
 
