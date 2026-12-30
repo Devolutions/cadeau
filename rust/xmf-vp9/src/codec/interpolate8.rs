@@ -126,8 +126,16 @@ fn interpolate_between<'a>(
             out,
             stride,
         });
+        return;
+    }
+    let filters = fractions.map(|fraction| EightTaps::new(filter, fraction));
+    if size[0] == 4 && fractions[0] != 0 {
+        if fractions[1] == 0 {
+            filter_four_down::<false>(from(0, 3), &filters, size[1], rows(out));
+        } else {
+            filter_four_down::<true>(from(3, 3), &filters, size[1], rows(out));
+        }
     } else {
-        let filters = fractions.map(|fraction| EightTaps::new(filter, fraction));
         filter_block::<8>(from, fractions, &filters, size, rows(out));
     }
 }
@@ -353,15 +361,8 @@ fn filter_narrow_columns_of<const W: usize, const N: usize, const LINES: usize>(
     let row = |y: usize| &samples.samples[y * samples.stride..];
     let last = height + N - 2;
     let mut lines = [i16x8::ZERO; LINES];
-    if W == 8 {
-        for (y, line) in lines[..=last].iter_mut().enumerate() {
-            *line = load_samples::<8>(row(y));
-        }
-    } else {
-        for (y, line) in lines[..=last / 2].iter_mut().enumerate() {
-            let rows = [row(2 * y), row((2 * y + 1).min(last))].map(|row| *start_of::<4, _>(row));
-            *line = load_samples::<8>(&cast::<_, [u8; 8]>(rows));
-        }
+    for (y, line) in lines[..=last].iter_mut().enumerate() {
+        *line = load_samples::<W>(row(y));
     }
     filter_narrow_down::<W, N, LINES>(&lines, down, height, out);
 }
@@ -385,41 +386,80 @@ fn filter_narrow_both_of<const W: usize, const N: usize, const LINES: usize>(
     let last = height + N - 2;
     let mut lines = [i16x8::ZERO; LINES];
     let rows = 16 / W;
-    for (i, lines) in lines.chunks_exact_mut(2).take(last / rows + 1).enumerate() {
+    for (i, lines) in lines.chunks_exact_mut(rows).take(last / rows + 1).enumerate() {
         let filtered = filter_narrow_group::<W, N>(samples, across, rows * i, last);
         let filtered = Pairs::new(filtered[0], filtered[1]);
-        lines.copy_from_slice(&[filtered.first(), filtered.last()]);
+        let [a, b] = [filtered.first(), filtered.last()];
+        if W == 8 {
+            lines.copy_from_slice(&[a, b]);
+        } else {
+            // Two rows in each: the second one is the last half.
+            lines.copy_from_slice(&[a, between(a, a), b, between(b, b)]);
+        }
     }
     filter_narrow_down::<W, N, LINES>(&lines, down, height, out);
 }
 
-/// Filters down rows of samples. A vector has one row of 8 samples or two rows of 4 samples.
+/// Filters down rows of `W` samples, one in each vector.
 #[inline(always)]
 fn filter_narrow_down<const W: usize, const N: usize, const LINES: usize>(
     lines: &[i16x8; LINES],
     down: &impl Filter<N>,
     height: usize,
+    out: RowsMut<'_, u8>,
+) {
+    for (lines, out) in lines[..height + N - 1].windows(N).zip(out) {
+        let filtered = down.apply(start_of(lines));
+        out[..W].copy_from_slice(&u8x16::narrow_i16x8(filtered, filtered).as_array_ref()[..W]);
+    }
+}
+
+/// Filters down a block of 4 columns, and before this across if `ACROSS`.
+///
+/// Many blocks have this size, as those of 8 columns have it in the chroma. The rows stay in registers, because an array
+/// for all of them would take longer to write and to read than the filter.
+fn filter_four_down<const ACROSS: bool>(
+    samples: View<'_>,
+    [down, across]: &[EightTaps; 2],
+    height: usize,
     mut out: RowsMut<'_, u8>,
 ) {
-    if W == 8 {
-        for (lines, out) in lines[..height + N - 1].windows(N).zip(out) {
-            let filtered = down.apply(start_of(lines));
-            out[..W].copy_from_slice(&u8x16::narrow_i16x8(filtered, filtered).as_array_ref()[..W]);
+    let last = height + 6;
+    // Each vector has two rows. The second one of a pair starts one row after the first.
+    let [mut a, mut c] = four_rows::<ACROSS>(samples, across, 0, last);
+    let [mut e, mut g] = four_rows::<ACROSS>(samples, across, 4, last);
+    let [mut b, mut d, mut f] = [between(a, c), between(c, e), between(e, g)];
+    for y in (0..height).step_by(4) {
+        let [i, k] = four_rows::<ACROSS>(samples, across, y + 8, last);
+        let [h, j] = [between(g, i), between(i, k)];
+        let first = down.apply(&[a, b, c, d, e, f, g, h]);
+        let second = down.apply(&[c, d, e, f, g, h, i, j]);
+        let filtered: [[u8; 4]; 4] = cast(u8x16::narrow_i16x8(first, second));
+        for (row, out) in filtered.iter().zip(&mut out) {
+            out[..4].copy_from_slice(row);
         }
+        [a, b, c, d, e, f, g] = [e, f, g, h, i, j, k];
+    }
+}
+
+/// The last row of a vector with two rows of 4 samples, and the first one of the next vector.
+#[inline(always)]
+fn between(above: i16x8, below: i16x8) -> i16x8 {
+    let ([_, first], [second, _]): ([u64; 2], [u64; 2]) = (cast(above), cast(below));
+    cast([first, second])
+}
+
+/// Four rows of 4 samples from `y`, two in each vector. `last` is the last row that there is.
+#[inline(always)]
+fn four_rows<const ACROSS: bool>(samples: View<'_>, across: &EightTaps, y: usize, last: usize) -> [i16x8; 2] {
+    if ACROSS {
+        let [even, odd] = filter_narrow_group::<4, 8>(samples, across, y, last);
+        let filtered = Pairs::new(even, odd);
+        [filtered.first(), filtered.last()]
     } else {
-        for lines in lines[..(height + N) / 2].windows(N / 2 + 1) {
-            // Two rows from each one.
-            let mut rows = [i16x8::ZERO; 8];
-            for (rows, lines) in rows[..N].chunks_exact_mut(2).zip(lines.windows(2)) {
-                let ([_, first], [second, _]): ([u64; 2], [u64; 2]) = (cast(lines[0]), cast(lines[1]));
-                rows.copy_from_slice(&[lines[0], cast([first, second])]);
-            }
-            let filtered = down.apply(start_of(&rows));
-            let filtered = u8x16::narrow_i16x8(filtered, filtered);
-            for (row, out) in filtered.as_array_ref()[..8].chunks_exact(4).zip(&mut out) {
-                out[..4].copy_from_slice(row);
-            }
-        }
+        let row = |y: usize| *start_of::<4, _>(&samples.samples[y.min(last) * samples.stride..]);
+        let rows: u8x16 = cast([row(y), row(y + 1), row(y + 2), row(y + 3)]);
+        [i16x8::from_u8x16_low(rows), i16x8::from_u8x16_high(rows)]
     }
 }
 

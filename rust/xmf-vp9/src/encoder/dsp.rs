@@ -43,6 +43,7 @@ macro_rules! for_each_row {
         $action;
     }};
 }
+
 /// Sum of the squared differences, and sum of the differences.
 #[inline]
 pub fn differences(a: View<'_>, b: View<'_>, width: usize, height: usize) -> (u32, i32) {

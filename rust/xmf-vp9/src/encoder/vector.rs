@@ -20,7 +20,7 @@ const MAX: i32 = (1 << 14) - 1;
 #[inline]
 pub fn allows_high_precision(reference: Mv) -> bool {
     let is_small = |component: i16| i32::from(component).abs() >> 3 < COMPANDED_MVREF_THRESH;
-    is_small(reference.row) && is_small(reference.col)
+    is_small(reference.row()) && is_small(reference.col())
 }
 
 /// Which components are not zero.
@@ -31,8 +31,8 @@ fn joint(difference: [i32; 2]) -> usize {
 
 fn difference(vector: Mv, reference: Mv) -> [i32; 2] {
     [
-        i32::from(vector.row) - i32::from(reference.row),
-        i32::from(vector.col) - i32::from(reference.col),
+        i32::from(vector.row()) - i32::from(reference.row()),
+        i32::from(vector.col()) - i32::from(reference.col()),
     ]
 }
 

@@ -523,7 +523,7 @@ impl RateControl {
         let (mut still, mut blocks) = (0, 0);
         for modes in tiles.iter().map(|tile| &tile.modes.modes) {
             let is_still =
-                |mode: &&ModeInfo| mode.reference == LAST_FRAME && is_still(mode.mv.row) && is_still(mode.mv.col);
+                |mode: &&ModeInfo| mode.reference == LAST_FRAME && is_still(mode.mv.row()) && is_still(mode.mv.col());
             still += modes.iter().filter(is_still).count();
             blocks += modes.len();
         }

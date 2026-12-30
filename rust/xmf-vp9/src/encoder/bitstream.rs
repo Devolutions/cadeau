@@ -508,7 +508,7 @@ impl TileWriter<'_> {
                 context.nearest,
                 self.header.high_precision,
             );
-            let largest = mode.mv.row.unsigned_abs().max(mode.mv.col.unsigned_abs());
+            let largest = mode.mv.row().unsigned_abs().max(mode.mv.col().unsigned_abs());
             self.written.max_vector = self.written.max_vector.max(u32::from(largest >> 3));
         }
     }

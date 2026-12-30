@@ -519,7 +519,7 @@ impl TileCoder<'_> {
             && sad < 100_000
         {
             // Scrolling.
-            let (rows, columns) = (vector.row.unsigned_abs(), vector.col.unsigned_abs());
+            let (rows, columns) = (vector.row().unsigned_abs(), vector.col().unsigned_abs());
             if (rows >= 48 && columns <= 8) || (columns >= 48 && rows <= 8) {
                 thresholds.range = i32::MAX;
                 thresholds.variances[2] = i64::MAX;

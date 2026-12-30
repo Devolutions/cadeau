@@ -1,5 +1,6 @@
 //! Decoded frame storage and the per-8x8 mode info grid.
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,25 +12,48 @@ use super::tables::{INTRA_FRAME, NONE};
 use crate::error::{DecodeError, Result};
 
 /// A motion vector in 1/8 sample units.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Mv {
-    pub row: i16,
-    pub col: i16,
-}
+///
+/// The two components are in one value. As two fields, they would often be written one after the other and then read
+/// together, for which the processor has to wait until the writes are done.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mv(u32);
 
 impl Mv {
-    pub const ZERO: Mv = Mv { row: 0, col: 0 };
+    pub const ZERO: Mv = Mv(0);
+
+    /// The lowest 16 bits of each component.
+    #[inline]
     pub fn new(row: i32, col: i32) -> Mv {
-        Mv {
-            row: row as i16,
-            col: col as i16,
-        }
+        Mv(row as u32 & 0xFFFF | (col as u32) << 16)
+    }
+
+    #[inline]
+    pub fn row(self) -> i16 {
+        self.0 as i16
+    }
+
+    #[inline]
+    pub fn col(self) -> i16 {
+        (self.0 >> 16) as i16
+    }
+
+    /// Rounds towards zero to 1/4 samples.
+    #[inline]
+    pub fn toward_zero(self) -> Mv {
+        let round = |component: i16| i32::from(component - component % 2);
+        Mv::new(round(self.row()), round(self.col()))
     }
 
     /// Whether a stream can contain this vector (`is_mv_valid` of libvpx). The limits are not symmetric.
     pub fn is_valid(self) -> bool {
         let is_valid = |component| component > -(1 << 14) && component < (1 << 14) - 1;
-        is_valid(self.row) && is_valid(self.col)
+        is_valid(self.row()) && is_valid(self.col())
+    }
+}
+
+impl fmt::Debug for Mv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Mv({}, {})", self.row(), self.col())
     }
 }
 

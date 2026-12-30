@@ -130,48 +130,48 @@ These are the ones that pay on a performance core and do not cost anything on an
 
 The feature `avx2` is on by default. Without it, no processor uses these loops. The packets and the samples are the same.
 
-These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide: a real recording and a made-up desktop at 1000 kbit/s, and changes of the whole screen and a made-up video at 4000 kbit/s. They come from Rust 1.84 with `codegen-units = 1`, and are the lowest and highest of three runs. "Before" is the version before the last changes for speed.
+These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide: a real recording and a made-up desktop at 1000 kbit/s, and changes of the whole screen and a made-up video at 4000 kbit/s. They come from Rust 1.84 with `codegen-units = 1`, and are the lowest and highest of three runs. "Before" is the version without AVX2 and without the last changes to the decoder.
 
 The first table is for one thread on a performance core of a Core Ultra 9 285HX, where libvpx gains more from its AVX2 versions:
 
 | Content | | Median before | Median | All the frames before | All the frames | 95th percentile before | 95th percentile |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Recording and desktop | Encoder, speed 4 (default) | 0.76 to 0.80 | 0.69 to 0.71 | 0.82 to 0.85 | 0.74 to 0.78 | 0.82 to 0.97 | 0.78 to 0.92 |
-| | Encoder, speed 6 (sane) | 0.91 to 0.95 | 0.89 to 0.93 | 0.89 to 0.93 | 0.87 to 0.90 | 0.84 to 0.95 | 0.83 to 0.89 |
-| | Encoder, speed 9 (best performance) | 0.86 to 0.95 | 0.82 to 0.92 | 0.87 to 0.88 | 0.84 to 0.86 | 0.74 to 0.90 | 0.69 to 0.88 |
-| | Decoder | 0.90 to 1.01 | 0.82 to 0.94 | 0.90 to 1.00 | 0.87 to 0.96 | 0.91 to 1.16 | 0.91 to 1.15 |
-| Changes of the whole screen | Encoder, speed 4 | 1.02 to 1.04 | 0.90 to 0.91 | 0.99 to 1.00 | 0.95 to 0.96 | 1.02 to 1.03 | 0.97 to 1.01 |
-| | Encoder, speed 6 | 0.92 to 0.95 | 0.87 to 0.89 | 0.89 to 0.90 | 0.86 to 0.87 | 0.82 to 0.84 | 0.80 to 0.85 |
-| | Encoder, speed 9 | 0.85 to 0.91 | 0.82 to 0.88 | 0.93 to 0.95 | 0.91 to 0.94 | 0.99 to 1.02 | 0.97 to 1.02 |
-| | Decoder | 1.01 to 1.31 | 0.99 to 1.10 | 0.98 to 1.04 | 0.95 to 0.98 | 0.96 to 1.05 | 0.94 to 1.01 |
-| Made-up video | Encoder, speed 4 | 1.20 to 1.22 | 1.00 to 1.01 | 1.12 | 1.00 | 1.14 to 1.16 | 1.03 to 1.07 |
-| | Encoder, speed 6 | 0.95 to 0.96 | 0.83 to 0.85 | 0.92 | 0.84 | 0.93 | 0.83 to 0.85 |
-| | Encoder, speed 9 | 0.94 to 0.96 | 0.91 to 0.94 | 0.91 | 0.89 | 0.93 to 0.94 | 0.91 to 0.92 |
-| | Decoder | 0.95 to 1.32 | 0.90 to 1.00 | 0.94 to 1.10 | 0.91 to 0.94 | 0.94 to 1.06 | 0.92 to 0.98 |
+| Recording and desktop | Encoder, speed 4 (default) | 0.77 to 0.81 | 0.70 to 0.72 | 0.82 to 0.85 | 0.74 to 0.77 | 0.82 to 0.96 | 0.78 to 0.90 |
+| | Encoder, speed 6 (sane) | 0.92 to 0.96 | 0.88 to 0.94 | 0.90 to 0.94 | 0.88 to 0.89 | 0.85 to 0.95 | 0.82 to 0.89 |
+| | Encoder, speed 9 (best performance) | 0.83 to 0.96 | 0.81 to 0.91 | 0.87 to 0.89 | 0.84 to 0.85 | 0.74 to 0.91 | 0.69 to 0.87 |
+| | Decoder | 0.90 to 1.04 | 0.81 to 0.91 | 0.91 to 1.01 | 0.84 to 0.90 | 0.92 to 1.17 | 0.82 to 1.01 |
+| Changes of the whole screen | Encoder, speed 4 | 1.02 | 0.88 to 0.89 | 1.00 to 1.01 | 0.95 to 0.96 | 1.03 to 1.04 | 0.99 |
+| | Encoder, speed 6 | 0.94 to 0.95 | 0.87 to 0.88 | 0.90 | 0.85 to 0.87 | 0.82 to 0.86 | 0.81 to 0.85 |
+| | Encoder, speed 9 | 0.88 | 0.85 to 0.86 | 0.94 to 0.95 | 0.92 to 0.93 | 1.00 to 1.01 | 0.99 to 1.00 |
+| | Decoder | 1.04 to 1.36 | 0.92 to 1.02 | 0.99 to 1.05 | 0.93 to 0.94 | 0.97 to 1.08 | 0.92 to 0.96 |
+| Made-up video | Encoder, speed 4 | 1.21 to 1.23 | 0.99 to 1.02 | 1.12 | 1.00 | 1.15 to 1.16 | 1.05 to 1.06 |
+| | Encoder, speed 6 | 0.95 to 0.96 | 0.84 | 0.93 | 0.84 | 0.92 to 0.93 | 0.83 to 0.84 |
+| | Encoder, speed 9 | 0.96 to 0.97 | 0.91 to 0.93 | 0.91 to 0.92 | 0.88 to 0.89 | 0.95 to 0.96 | 0.91 to 0.93 |
+| | Decoder | 0.99 to 1.35 | 0.87 to 0.94 | 0.95 to 1.11 | 0.90 to 0.91 | 0.93 to 1.07 | 0.89 to 0.95 |
 
 This is the same on an efficiency core of this processor:
 
 | Content | | Median before | Median | All the frames before | All the frames | 95th percentile before | 95th percentile |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Recording and desktop | Encoder, speed 4 (default) | 0.70 to 0.76 | 0.68 to 0.73 | 0.77 to 0.80 | 0.74 to 0.78 | 0.76 to 0.89 | 0.76 to 0.89 |
-| | Encoder, speed 6 (sane) | 0.78 to 0.88 | 0.80 to 0.88 | 0.82 to 0.84 | 0.82 to 0.84 | 0.81 to 0.85 | 0.79 to 0.86 |
-| | Encoder, speed 9 (best performance) | 0.77 to 0.86 | 0.76 to 0.85 | 0.80 to 0.81 | 0.80 to 0.81 | 0.83 to 0.85 | 0.80 to 0.85 |
-| | Decoder | 0.78 to 0.87 | 0.76 to 0.86 | 0.82 to 0.91 | 0.82 to 0.90 | 0.80 to 1.09 | 0.83 to 1.08 |
-| Changes of the whole screen | Encoder, speed 4 | 0.91 to 0.92 | 0.87 to 0.88 | 0.95 to 0.98 | 0.94 | 0.99 to 1.15 | 0.98 to 1.00 |
-| | Encoder, speed 6 | 0.89 to 0.90 | 0.89 to 0.92 | 0.90 to 0.91 | 0.90 | 0.88 to 0.92 | 0.86 to 0.89 |
-| | Encoder, speed 9 | 0.84 to 0.85 | 0.84 to 0.85 | 0.94 to 0.95 | 0.95 to 0.96 | 1.03 to 1.06 | 1.06 to 1.07 |
-| | Decoder | 0.94 to 1.08 | 0.93 to 1.05 | 0.97 to 1.00 | 0.96 to 0.99 | 1.00 to 1.02 | 0.99 to 1.02 |
-| Made-up video | Encoder, speed 4 | 1.03 to 1.04 | 0.98 to 1.00 | 1.02 | 0.98 to 0.99 | 1.07 to 1.09 | 1.04 to 1.06 |
-| | Encoder, speed 6 | 0.84 to 0.86 | 0.83 to 0.87 | 0.87 | 0.85 to 0.86 | 0.90 to 0.92 | 0.87 to 0.89 |
-| | Encoder, speed 9 | 0.85 to 0.87 | 0.89 to 0.90 | 0.87 to 0.88 | 0.88 to 0.90 | 0.93 to 0.95 | 0.93 to 0.97 |
-| | Decoder | 0.95 to 1.05 | 0.94 to 1.00 | 0.94 to 1.00 | 0.93 to 0.97 | 0.96 to 1.00 | 0.95 to 1.00 |
+| Recording and desktop | Encoder, speed 4 (default) | 0.71 to 0.75 | 0.69 to 0.72 | 0.77 to 0.80 | 0.74 to 0.78 | 0.76 to 0.89 | 0.75 to 0.88 |
+| | Encoder, speed 6 (sane) | 0.83 to 0.87 | 0.81 to 0.87 | 0.83 to 0.84 | 0.82 to 0.84 | 0.79 to 0.86 | 0.79 to 0.85 |
+| | Encoder, speed 9 (best performance) | 0.77 to 0.86 | 0.77 to 0.85 | 0.80 to 0.81 | 0.80 | 0.81 to 0.86 | 0.81 to 0.84 |
+| | Decoder | 0.80 to 0.92 | 0.75 to 0.88 | 0.85 to 0.92 | 0.81 to 0.86 | 0.83 to 1.10 | 0.83 to 1.01 |
+| Changes of the whole screen | Encoder, speed 4 | 0.91 to 0.93 | 0.87 | 0.96 | 0.93 | 1.00 to 1.01 | 0.98 |
+| | Encoder, speed 6 | 0.90 to 0.91 | 0.89 to 0.90 | 0.91 | 0.90 to 0.91 | 0.89 to 0.92 | 0.87 to 0.91 |
+| | Encoder, speed 9 | 0.85 | 0.85 to 0.86 | 0.94 | 0.95 | 1.05 to 1.06 | 1.05 to 1.07 |
+| | Decoder | 0.93 to 1.09 | 0.91 to 1.00 | 0.97 to 1.01 | 0.93 to 0.97 | 0.99 to 1.03 | 0.97 to 0.99 |
+| Made-up video | Encoder, speed 4 | 1.03 to 1.05 | 0.98 to 0.99 | 1.02 to 1.03 | 0.98 to 0.99 | 1.07 to 1.08 | 1.04 to 1.05 |
+| | Encoder, speed 6 | 0.85 | 0.83 to 0.85 | 0.87 to 0.88 | 0.85 to 0.86 | 0.88 to 0.92 | 0.87 to 0.88 |
+| | Encoder, speed 9 | 0.87 to 0.90 | 0.88 to 0.91 | 0.89 | 0.89 | 0.94 to 0.97 | 0.92 to 0.95 |
+| | Decoder | 0.96 to 1.10 | 0.94 to 1.02 | 0.95 to 0.99 | 0.91 to 0.95 | 0.95 to 1.00 | 0.94 to 0.97 |
 
 The recording has 60 frames there. Over all its 579 frames, with more changes and in one run, these are the times of all the frames for speeds 4, 6 and 9 of the encoder:
 
 | | Encoder | Decoder |
 | --- | --- | --- |
-| Performance core | 0.76, 0.92, 0.88 | 0.95, 0.96, 0.95 |
-| Efficiency core | 0.76, 0.85, 0.83 | 0.90, 0.92, 0.91 |
+| Performance core | 0.75, 0.90, 0.87 | 0.90, 0.92, 0.91 |
+| Efficiency core | 0.75, 0.86, 0.83 | 0.87, 0.88, 0.89 |
 
 For these 579 frames on a performance core, the encoder takes about 23, 7 and 5 ms per frame, and the decoder about 2 ms.
 
@@ -179,12 +179,14 @@ The workers of `xmf.dll` run one after the other, so several threads do not make
 
 | Median frame | 2 threads before | 2 threads | 4 threads before | 4 threads | 8 threads before | 8 threads |
 | --- | --- | --- | --- | --- | --- | --- |
-| Encoder, recording and desktop | 0.42 to 0.82 | 0.40 to 0.76 | 0.28 to 0.65 | 0.26 to 0.63 | 0.29 to 0.67 | 0.27 to 0.65 |
-| Encoder, whole screen and video | 0.50 to 0.68 | 0.47 to 0.67 | 0.35 to 0.52 | 0.34 to 0.50 | 0.36 to 0.53 | 0.30 to 0.52 |
-| Decoder, recording and desktop | 0.78 to 0.88 | 0.76 to 0.85 | 0.56 to 0.70 | 0.54 to 0.68 | 0.57 to 0.69 | 0.56 to 0.66 |
-| Decoder, whole screen and video | 0.69 to 0.93 | 0.65 to 0.79 | 0.48 to 0.72 | 0.42 to 0.70 | 0.46 to 0.74 | 0.45 to 0.71 |
+| Encoder, recording and desktop | 0.43 to 0.84 | 0.39 to 0.82 | 0.30 to 0.73 | 0.28 to 0.69 | 0.31 to 0.72 | 0.28 to 0.69 |
+| Encoder, whole screen and video | 0.56 to 0.85 | 0.54 to 0.85 | 0.40 to 0.61 | 0.33 to 0.53 | 0.39 to 0.61 | 0.33 to 0.58 |
+| Decoder, recording and desktop | 0.77 to 0.98 | 0.71 to 0.93 | 0.56 to 0.66 | 0.52 to 0.62 | 0.52 to 0.64 | 0.49 to 0.61 |
+| Decoder, whole screen and video | 0.68 to 0.96 | 0.62 to 0.79 | 0.47 to 0.78 | 0.41 to 0.66 | 0.46 to 0.72 | 0.41 to 0.64 |
 
-What still takes longer than in libvpx is mostly the work of the decoder for small blocks: their modes, their motion vectors, and the interpolation of blocks of 4 columns. The slowest frames of the desktop, which scroll, have many of them. The encoder at speed 4 takes as long as libvpx for the video, where most of the time is in the exact comparison of blocks between samples.
+The encoder at speed 4 takes as long as libvpx for the video, where most of the time is in the exact comparison of blocks between samples. The decoder takes about as long as libvpx for the slowest frames of the desktop, which scroll and have many small blocks, and for the median frame when the whole screen changes. Without AVX2, it takes up to a tenth longer than libvpx, which uses it, for the video.
+
+The decoder looks for motion vectors only as far as the mode of a block needs, and keeps the two components of a vector in one value. Small values that are written one after the other and then read together make the processor wait.
 
 With one thread, the decoder filters a row of superblocks once the next one is decoded, while its samples are still in the caches of the processor. With several threads, it decodes the tile columns separately, then puts them together and filters them row by row.
 

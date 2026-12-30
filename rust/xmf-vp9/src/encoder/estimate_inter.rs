@@ -84,7 +84,7 @@ struct Progress {
 }
 
 fn has_fraction(vector: Mv) -> bool {
-    (vector.row | vector.col) & 7 != 0
+    (vector.row() | vector.col()) & 7 != 0
 }
 
 impl TileCoder<'_> {
@@ -94,9 +94,9 @@ impl TileCoder<'_> {
         let nearest = state.candidates.vectors[0];
         let mut search = self.search(LAST_FRAME, nearest);
         search.limit_distance();
-        let start = [i32::from(state.start.row) >> 3, i32::from(state.start.col) >> 3];
+        let start = [i32::from(state.start.row()) >> 3, i32::from(state.start.col()) >> 3];
         let found = if let Some(vector) = self.superblock.vector {
-            Found::from([i32::from(vector.row) >> 3, i32::from(vector.col) >> 3])
+            Found::from([i32::from(vector.row()) >> 3, i32::from(vector.col()) >> 3])
         } else if frame.has_motion {
             search.search_squares(start, 2)
         } else if frame.features.speed == Speed::Nine {
@@ -135,7 +135,7 @@ impl TileCoder<'_> {
         }
         // The rate is that of the vector before the last improvements.
         let rate = self.frame.motion.rate(vector, nearest);
-        let position = [i32::from(vector.row) >> 3, i32::from(vector.col) >> 3];
+        let position = [i32::from(vector.row()) >> 3, i32::from(vector.col()) >> 3];
         let vector = search.refine(position.into(), self.frame.features.precision.rounds());
         Some((vector, rate))
     }
@@ -351,7 +351,7 @@ impl TileCoder<'_> {
                 continue;
             }
             if mode == NEWMV && reference == LAST_FRAME && frame.uses[1] {
-                let position = [i32::from(vector.row) >> 3, i32::from(vector.col) >> 3];
+                let position = [i32::from(vector.row()) >> 3, i32::from(vector.col()) >> 3];
                 best_sad = self.search(reference, Mv::ZERO).sad(position) as i32;
                 known.state.sad = best_sad;
             }

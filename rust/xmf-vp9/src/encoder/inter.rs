@@ -46,7 +46,7 @@ impl Limits {
     }
 
     fn clamp_vector(&self, vector: Mv) -> Mv {
-        let [row, column] = self.clamp([i32::from(vector.row), i32::from(vector.col)]);
+        let [row, column] = self.clamp([i32::from(vector.row()), i32::from(vector.col())]);
         Mv::new(row, column)
     }
 }
@@ -88,11 +88,7 @@ fn lower_precision(vector: Mv, high_precision: bool) -> Mv {
     if high_precision && allows_high_precision(vector) {
         return vector;
     }
-    let round = |component: i16| component - component % 2;
-    Mv {
-        row: round(vector.row),
-        col: round(vector.col),
-    }
+    vector.toward_zero()
 }
 
 /// Position and size of the prediction of a plane of a block.
@@ -223,7 +219,10 @@ impl TileCoder<'_> {
             rows: limit(edges.rows, area.height),
             columns: limit(edges.columns, area.width),
         }
-        .clamp([i32::from(self.mode.mv.row) * scale, i32::from(self.mode.mv.col) * scale])
+        .clamp([
+            i32::from(self.mode.mv.row()) * scale,
+            i32::from(self.mode.mv.col()) * scale,
+        ])
     }
 
     fn motion(&self, distance: [i32; 2]) -> Motion {

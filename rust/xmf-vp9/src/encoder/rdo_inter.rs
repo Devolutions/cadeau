@@ -164,7 +164,7 @@ struct ModeCost {
 
 /// Whether the filter changes the prediction of the luma or of the chroma.
 fn has_fraction(vector: Mv) -> bool {
-    (vector.row | vector.col) & 15 != 0
+    (vector.row() | vector.col()) & 15 != 0
 }
 
 impl TileCoder<'_> {
@@ -220,7 +220,7 @@ impl TileCoder<'_> {
         let mut tried_zero = false;
         for vector in known.into_iter().flatten() {
             let whole = |component: i16| (i32::from(component) + 3 + i32::from(component >= 0)) >> 3;
-            let position = [whole(vector.row), whole(vector.col)];
+            let position = [whole(vector.row()), whole(vector.col())];
             if position == [0, 0] && std::mem::replace(&mut tried_zero, true) {
                 continue;
             }
@@ -244,7 +244,7 @@ impl TileCoder<'_> {
         let center = state.candidates.vectors[0];
         let mut search = self.search(reference, center);
         search.limit_distance();
-        let position = search.search_hexagons([i32::from(state.start.row) >> 3, i32::from(state.start.col) >> 3]);
+        let position = search.search_hexagons([i32::from(state.start.row()) >> 3, i32::from(state.start.col()) >> 3]);
         search.limits = self.search_limits();
         let vector = search.refine(position.into(), self.frame.features.precision.rounds());
         self.best_vectors[index] = Some(vector);
@@ -406,7 +406,7 @@ impl TileCoder<'_> {
         }
         if !self
             .search_limits()
-            .contains([i32::from(vector.row) >> 3, i32::from(vector.col) >> 3])
+            .contains([i32::from(vector.row()) >> 3, i32::from(vector.col()) >> 3])
         {
             return None;
         }

@@ -57,8 +57,8 @@ impl<S: Sample> TileDecoder<'_, S> {
                 }
             }
             if b.is_inter && b.skip {
-                fill_flags(&mut self.above_nonzero[plane][base_x >> 2..], n4w, false);
-                fill_flags(&mut self.left_nonzero[plane][base_y >> 2..], n4h, false);
+                fill_first(&mut self.above_nonzero[plane][base_x >> 2..], n4w, 0);
+                fill_first(&mut self.left_nonzero[plane][base_y >> 2..], n4h, 0);
                 continue;
             }
             let max_x = (self.mi_cols * 8) >> sx;
@@ -124,7 +124,7 @@ impl<S: Sample> TileDecoder<'_, S> {
                         (&mut self.above_nonzero[plane], start_x >> 2, max_x >> 2),
                         (&mut self.left_nonzero[plane], start_y >> 2, max_y >> 2),
                     ] {
-                        fill_flags(&mut flags[start..], step, nonzero);
+                        fill_first(&mut flags[start..], step, nonzero.into());
                         if nonzero && start + step > end {
                             // Outside the frame there are no coefficients.
                             flags[end..start + step].fill(0);
@@ -314,7 +314,7 @@ impl<S: Sample> TileDecoder<'_, S> {
         // The average of the vectors of the luma blocks at the same place.
         let sum = |blocks: &[usize]| {
             let sum = |component: fn(&Mv) -> i16| blocks.iter().map(|&i| i32::from(component(&mvs[i]))).sum::<i32>();
-            [sum(|mv| mv.row), sum(|mv| mv.col)]
+            [sum(|mv| mv.row()), sum(|mv| mv.col())]
         };
         let ([row, col], round): (_, fn(i32) -> i32) = match (self.ss_x, self.ss_y) {
             (0, 0) => return mvs[block_idx],
@@ -349,8 +349,8 @@ impl<S: Sample> TileDecoder<'_, S> {
             let start = to_start - border;
             ((2 * i32::from(mv)) >> shift).clamp(start, (to_end + border - 16).max(start))
         };
-        let row = clamped(mv.row, b.r, NUM_8X8_HIGH[usize::from(b.size)], self.mi_rows, sy);
-        let col = clamped(mv.col, b.c, NUM_8X8_WIDE[usize::from(b.size)], self.mi_cols, sx);
+        let row = clamped(mv.row(), b.r, NUM_8X8_HIGH[usize::from(b.size)], self.mi_rows, sy);
+        let col = clamped(mv.col(), b.c, NUM_8X8_WIDE[usize::from(b.size)], self.mi_cols, sx);
         let reference = (b.ref_frame[list] - 1).clamp(0, 2) as usize;
         let Some(rf) = &self.s.refs[reference] else {
             return Err(DecodeError::Unsupported("invalid reference frame size"));
@@ -407,16 +407,15 @@ fn average_blocks<S: Sample>(samples: &mut [S], stride: usize, second: &[S], [wi
     }
 }
 
-/// Sets the first flags. `len` is a power of two up to 16. As the compiler knows the lengths, there is no loop or call.
+/// Sets the first values. `len` is a power of two up to 16. As the compiler knows the lengths, there is no loop or call.
 #[inline(always)]
-fn fill_flags(flags: &mut [u8], len: usize, value: bool) {
-    let value = u8::from(value);
+pub(super) fn fill_first(values: &mut [u8], len: usize, value: u8) {
     match len {
-        1 => flags[0] = value,
-        2 => flags[..2].fill(value),
-        4 => flags[..4].fill(value),
-        8 => flags[..8].fill(value),
-        _ => flags[..16].fill(value),
+        1 => values[0] = value,
+        2 => values[..2].fill(value),
+        4 => values[..4].fill(value),
+        8 => values[..8].fill(value),
+        _ => values[..16].fill(value),
     }
 }
 

@@ -117,8 +117,8 @@ impl Search<'_> {
     #[inline]
     fn search_cost(&self, [row, column]: [i32; 2]) -> u32 {
         let cost = self.costs.search.cost(
-            row - (i32::from(self.center.row) >> 3),
-            column - (i32::from(self.center.col) >> 3),
+            row - (i32::from(self.center.row()) >> 3),
+            column - (i32::from(self.center.col()) >> 3),
         );
         (cost as u32).wrapping_mul(self.costs.sad_per_bit).wrapping_add(256) >> 9
     }
@@ -127,8 +127,8 @@ impl Search<'_> {
     #[inline(always)]
     fn square_costs(&self, [row, column]: [i32; 2], distance: i32) -> [i32x4; 2] {
         let costs = self.costs.search;
-        let [up, middle, down] = costs.around(0, row - (i32::from(self.center.row) >> 3), distance);
-        let [left, center, right] = costs.around(1, column - (i32::from(self.center.col) >> 3), distance);
+        let [up, middle, down] = costs.around(0, row - (i32::from(self.center.row()) >> 3), distance);
+        let [left, center, right] = costs.around(1, column - (i32::from(self.center.col()) >> 3), distance);
         let rows = [[up, down, middle, middle], [up, up, down, down]].map(i32x4::new);
         let columns = [[center, center, left, right], [left, right, left, right]].map(i32x4::new);
         // 16 bits are enough for the costs, so this multiplies them.
@@ -144,10 +144,10 @@ impl Search<'_> {
     /// Cost of a vector as a sum of squares. The vector is in eighths of a sample.
     #[inline]
     fn error_cost(&self, [row, column]: [i32; 2]) -> u32 {
-        let cost = self
-            .costs
-            .vectors
-            .cost(row - i32::from(self.center.row), column - i32::from(self.center.col));
+        let cost = self.costs.vectors.cost(
+            row - i32::from(self.center.row()),
+            column - i32::from(self.center.col()),
+        );
         ((i64::from(cost) * i64::from(self.costs.error_per_bit) + (1 << 13)) >> 14) as u32
     }
 
@@ -161,8 +161,8 @@ impl Search<'_> {
             [first.max(start.max(-LIMIT + 1)), last.min(end.min(LIMIT - 2))]
         };
         self.limits = Limits {
-            rows: limit(self.limits.rows, self.center.row),
-            columns: limit(self.limits.columns, self.center.col),
+            rows: limit(self.limits.rows, self.center.row()),
+            columns: limit(self.limits.columns, self.center.col()),
         };
     }
 
@@ -176,8 +176,8 @@ impl Search<'_> {
             ]
         };
         Limits {
-            rows: limit(self.limits.rows, self.center.row),
-            columns: limit(self.limits.columns, self.center.col),
+            rows: limit(self.limits.rows, self.center.row()),
+            columns: limit(self.limits.columns, self.center.col()),
         }
     }
 

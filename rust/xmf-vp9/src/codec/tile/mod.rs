@@ -62,6 +62,38 @@ pub struct Strip<S> {
     pub counts: Box<Counts>,
 }
 
+/// What the syntax elements of a block depend on, in the block on the left or in the one above.
+#[derive(Clone, Copy)]
+struct Neighbor {
+    skip: bool,
+    tx_size: u8,
+    ref_frame: [i8; 2],
+    interp_filter: u8,
+}
+
+impl Default for Neighbor {
+    /// Outside of the tile.
+    fn default() -> Self {
+        Neighbor {
+            skip: false,
+            tx_size: 0,
+            ref_frame: [INTRA_FRAME, NONE],
+            interp_filter: 0,
+        }
+    }
+}
+
+impl From<&MiInfo> for Neighbor {
+    fn from(block: &MiInfo) -> Self {
+        Neighbor {
+            skip: block.skip,
+            tx_size: block.tx_size,
+            ref_frame: block.ref_frame,
+            interp_filter: block.interp_filter,
+        }
+    }
+}
+
 /// Per-block state (the variables of 6.4.4 - 6.4.20).
 #[derive(Clone, Copy, Default)]
 struct Blk {
@@ -70,6 +102,8 @@ struct Blk {
     size: u8,
     avail_u: bool,
     avail_l: bool,
+    above: Neighbor,
+    left: Neighbor,
     seg_id: u8,
     skip: bool,
     tx_size: u8,
@@ -89,17 +123,18 @@ struct Blk {
     eob_total: u32,
 }
 
-/// The first two different candidates for a motion vector.
-#[derive(Default)]
+/// The first different candidates for a motion vector.
 struct MvList {
     mvs: [Mv; 2],
     count: usize,
+    /// How many to look for: 1 or 2.
+    wanted: usize,
 }
 
 impl MvList {
     #[inline]
     fn is_full(&self) -> bool {
-        self.count == 2
+        self.count >= self.wanted
     }
 
     #[inline]
@@ -123,7 +158,7 @@ impl MvList {
     fn add_other_references(&mut self, m: &MiInfo, ref_frame: i8, bias: &[bool; 4]) {
         let scale = |f: i8, mv: Mv| -> Mv {
             if bias[f as usize] != bias[ref_frame as usize] {
-                Mv::new(-(mv.row as i32), -(mv.col as i32))
+                Mv::new(-(mv.row() as i32), -(mv.col() as i32))
             } else {
                 mv
             }
@@ -157,11 +192,6 @@ pub struct TileDecoder<'a, S> {
     left_partition: Vec<u8>,
     above_seg_pred: Vec<u8>,
     left_seg_pred: Vec<u8>,
-    // MV prediction state.
-    mode_context: [u8; 4],
-    nearest_mv: [Mv; 2],
-    near_mv: [Mv; 2],
-    best_mv: [Mv; 2],
     // Scratch.
     coefs: Box<[i32; 1024]>,
     token_cache: Box<[u8; 1024]>,
@@ -218,10 +248,6 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             left_partition: vec![0; sb_rows * 8 + 8],
             above_seg_pred: vec![0; sb_cols * 8 + 8],
             left_seg_pred: vec![0; sb_rows * 8 + 8],
-            mode_context: [0; 4],
-            nearest_mv: [Mv::ZERO; 2],
-            near_mv: [Mv::ZERO; 2],
-            best_mv: [Mv::ZERO; 2],
             coefs: Box::new([0; 1024]),
             token_cache: Box::new([0; 1024]),
             pred: vec![S::default(); 64 * 64],
@@ -269,14 +295,9 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         let has_cols = (c + half) < self.mi_cols;
         let bsl = MI_WIDTH_LOG2[bsize as usize] as usize;
         let boffset = 3 - bsl;
-        let mut above = 0u8;
-        let mut left = 0u8;
-        for i in 0..num8x8 {
-            above |= self.above_partition[c + i];
-            left |= self.left_partition[r + i];
-        }
-        let above = (above >> boffset) & 1;
-        let left = (left >> boffset) & 1;
+        // The specification combines all the positions along the block, but the first one is enough.
+        let above = (self.above_partition[c] >> boffset) & 1;
+        let left = (self.left_partition[r] >> boffset) & 1;
         let ctx = bsl * 4 + left as usize * 2 + above as usize;
         let probs: &[u8] = if self.h.frame_is_intra {
             &KF_PARTITION_PROBS[ctx * 3..ctx * 3 + 3]
@@ -325,8 +346,8 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         if bsize == BLOCK_8X8 || partition != 3 {
             let a = 15 >> B_WIDTH_LOG2[subsize as usize];
             let l = 15 >> B_HEIGHT_LOG2[subsize as usize];
-            self.above_partition[c..c + num8x8].fill(a);
-            self.left_partition[r..r + num8x8].fill(l);
+            recon::fill_first(&mut self.above_partition[c..], num8x8, a);
+            recon::fill_first(&mut self.left_partition[r..], num8x8, l);
         }
         Ok(())
     }
@@ -340,6 +361,12 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             avail_l: c > self.tile_cols.start,
             ..Default::default()
         };
+        if b.avail_u {
+            b.above = self.mi_at(r - 1, c).into();
+        }
+        if b.avail_l {
+            b.left = self.mi_at(r, c - 1).into();
+        }
         // Chroma block size must be valid (7.4.3).
         if size >= BLOCK_8X8 && SS_SIZE_LOOKUP[size as usize][self.ss_x][self.ss_y] == BLOCK_INVALID {
             return Err(corrupt("invalid chroma block size"));
@@ -450,13 +477,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         if self.s.seg.feature_active(b.seg_id, SEG_LVL_SKIP) {
             b.skip = true;
         } else {
-            let mut ctx = 0;
-            if b.avail_u {
-                ctx += self.mi_at(b.r - 1, b.c).skip as usize;
-            }
-            if b.avail_l {
-                ctx += self.mi_at(b.r, b.c - 1).skip as usize;
-            }
+            let ctx = usize::from(b.above.skip) + usize::from(b.left.skip);
             b.skip = bd.read_bool(self.fc.skip[ctx]);
             if self.s.counting {
                 self.strip.counts.skip[ctx][b.skip as usize] += 1;
@@ -469,17 +490,11 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         if allow_select && self.h.tx_mode == TX_MODE_SELECT && b.size >= BLOCK_8X8 {
             let mut above = max_tx;
             let mut left = max_tx;
-            if b.avail_u {
-                let m = self.mi_at(b.r - 1, b.c);
-                if !m.skip {
-                    above = m.tx_size;
-                }
+            if b.avail_u && !b.above.skip {
+                above = b.above.tx_size;
             }
-            if b.avail_l {
-                let m = self.mi_at(b.r, b.c - 1);
-                if !m.skip {
-                    left = m.tx_size;
-                }
+            if b.avail_l && !b.left.skip {
+                left = b.left.tx_size;
             }
             if !b.avail_l {
                 left = above;
@@ -503,16 +518,8 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
     }
 
     fn inter_frame_mode_info(&mut self, bd: &mut BoolDecoder<'_>, b: &mut Blk) -> Result<()> {
-        b.left_ref = if b.avail_l {
-            self.mi_at(b.r, b.c - 1).ref_frame
-        } else {
-            [INTRA_FRAME, NONE]
-        };
-        b.above_ref = if b.avail_u {
-            self.mi_at(b.r - 1, b.c).ref_frame
-        } else {
-            [INTRA_FRAME, NONE]
-        };
+        b.left_ref = b.left.ref_frame;
+        b.above_ref = b.above.ref_frame;
         b.left_intra = b.left_ref[0] <= INTRA_FRAME;
         b.above_intra = b.above_ref[0] <= INTRA_FRAME;
         b.left_single = b.left_ref[1] <= NONE;
@@ -640,11 +647,8 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
     fn inter_block_mode_info(&mut self, bd: &mut BoolDecoder<'_>, b: &mut Blk) -> Result<()> {
         self.read_ref_frames(bd, b);
         let is_compound = b.ref_frame[1] > INTRA_FRAME;
-        for j in 0..=usize::from(is_compound) {
-            let rf = b.ref_frame[j];
-            let found = self.find_mv_refs(b, rf, -1);
-            self.find_best_ref_mvs(b, j, found);
-        }
+        let references = 1 + usize::from(is_compound);
+        let context = self.inter_mode_context(b);
         b.sub_modes = [DC_PRED; 4];
         if self.s.seg.feature_active(b.seg_id, SEG_LVL_SKIP) {
             if b.size < BLOCK_8X8 {
@@ -652,21 +656,16 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
             }
             b.y_mode = ZEROMV;
         } else if b.size >= BLOCK_8X8 {
-            let ctx = self.mode_context[b.ref_frame[0] as usize] as usize;
-            let inter_mode = bd.read_tree(&INTER_MODE_TREE, &self.fc.inter_mode[ctx.min(6)]);
-            if self.s.counting {
-                self.strip.counts.inter_mode[ctx.min(6)][inter_mode as usize] += 1;
-            }
-            b.y_mode = NEARESTMV + inter_mode;
+            b.y_mode = self.read_inter_mode(bd, context);
         }
         b.interp_filter = if self.h.interp_filter == SWITCHABLE {
-            let left = if b.avail_l && b.left_ref[0] > INTRA_FRAME {
-                self.mi_at(b.r, b.c - 1).interp_filter
+            let left = if b.left_ref[0] > INTRA_FRAME {
+                b.left.interp_filter
             } else {
                 3
             };
-            let above = if b.avail_u && b.above_ref[0] > INTRA_FRAME {
-                self.mi_at(b.r - 1, b.c).interp_filter
+            let above = if b.above_ref[0] > INTRA_FRAME {
+                b.above.interp_filter
             } else {
                 3
             };
@@ -687,42 +686,37 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         } else {
             self.h.interp_filter
         };
-        b.block_mvs = [[Mv::ZERO; 4]; 2];
-        if b.size < BLOCK_8X8 {
-            let n4w = NUM_4X4_WIDE[b.size as usize] as usize;
-            let n4h = NUM_4X4_HIGH[b.size as usize] as usize;
-            let mut idy = 0;
-            while idy < 2 {
-                let mut idx = 0;
-                while idx < 2 {
-                    let ctx = self.mode_context[b.ref_frame[0] as usize] as usize;
-                    let inter_mode = bd.read_tree(&INTER_MODE_TREE, &self.fc.inter_mode[ctx.min(6)]);
-                    if self.s.counting {
-                        self.strip.counts.inter_mode[ctx.min(6)][inter_mode as usize] += 1;
-                    }
-                    b.y_mode = NEARESTMV + inter_mode;
-                    if b.y_mode == NEARESTMV || b.y_mode == NEARMV {
-                        for j in 0..=usize::from(is_compound) {
-                            self.append_sub8x8_mvs(b, (idy * 2 + idx) as i32, j);
-                        }
-                    }
-                    let mv = self.assign_mv(bd, b, is_compound)?;
-                    for y2 in 0..n4h {
-                        for x2 in 0..n4w {
-                            let blk = (idy + y2) * 2 + idx + x2;
-                            for l in 0..=usize::from(is_compound) {
-                                b.block_mvs[l][blk] = mv[l];
-                            }
-                        }
-                    }
-                    idx += n4w;
-                }
-                idy += n4h;
+        if b.size >= BLOCK_8X8 {
+            let mut predicted = [Mv::ZERO; 2];
+            if b.y_mode != ZEROMV {
+                predicted = self.best_mvs(b, b.y_mode, references);
             }
-        } else {
-            let mv = self.assign_mv(bd, b, is_compound)?;
-            for l in 0..=usize::from(is_compound) {
-                b.block_mvs[l] = [mv[l]; 4];
+            b.block_mvs = self.assign_mv(bd, b.y_mode, predicted, references)?.map(|mv| [mv; 4]);
+            return Ok(());
+        }
+        b.block_mvs = [[Mv::ZERO; 4]; 2];
+        let n4w = NUM_4X4_WIDE[b.size as usize] as usize;
+        let n4h = NUM_4X4_HIGH[b.size as usize] as usize;
+        // The vectors that the new ones start from are the same for all the blocks.
+        let mut best = None;
+        for idy in (0..2).step_by(n4h) {
+            for idx in (0..2).step_by(n4w) {
+                let block = idy * 2 + idx;
+                b.y_mode = self.read_inter_mode(bd, context);
+                let mut predicted = [Mv::ZERO; 2];
+                if b.y_mode == NEWMV {
+                    predicted = *best.get_or_insert_with(|| self.best_mvs(b, NEWMV, references));
+                } else if b.y_mode != ZEROMV {
+                    for (list, mv) in predicted[..references].iter_mut().enumerate() {
+                        *mv = self.sub8x8_mv(b, block, list);
+                    }
+                }
+                let mvs = self.assign_mv(bd, b.y_mode, predicted, references)?;
+                for (mvs, mv) in b.block_mvs.iter_mut().zip(mvs) {
+                    for y in 0..n4h {
+                        mvs[block + 2 * y..][..n4w].fill(mv);
+                    }
+                }
             }
         }
         Ok(())
@@ -1018,30 +1012,36 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         }) as usize
     }
 
-    /// assign_mv (6.4.18): returns Mv[0..2].
-    ///
-    /// Like libvpx, checks the length of new vectors only, not of predicted ones.
-    fn assign_mv(&mut self, bd: &mut BoolDecoder<'_>, b: &Blk, is_compound: bool) -> Result<[Mv; 2]> {
-        let mut mv = [Mv::ZERO; 2];
-        for i in 0..=usize::from(is_compound) {
-            mv[i] = match b.y_mode {
-                NEWMV => {
-                    let new = self.read_mv(bd, i);
-                    if !new.is_valid() {
-                        return Err(corrupt("motion vector too long"));
-                    }
-                    new
-                }
-                NEARESTMV => self.nearest_mv[i],
-                NEARMV => self.near_mv[i],
-                _ => Mv::ZERO,
-            };
+    fn read_inter_mode(&mut self, bd: &mut BoolDecoder<'_>, context: usize) -> u8 {
+        let mode = bd.read_tree(&INTER_MODE_TREE, &self.fc.inter_mode[context]);
+        if self.s.counting {
+            self.strip.counts.inter_mode[context][usize::from(mode)] += 1;
         }
-        Ok(mv)
+        NEARESTMV + mode
     }
 
-    fn read_mv(&mut self, bd: &mut BoolDecoder<'_>, r: usize) -> Mv {
-        let use_hp = self.h.allow_high_precision_mv && use_mv_hp(self.best_mv[r]);
+    /// The motion vectors of a block, from those that were predicted for its mode (assign_mv, 6.4.18).
+    fn assign_mv(
+        &mut self,
+        bd: &mut BoolDecoder<'_>,
+        mode: u8,
+        mut mvs: [Mv; 2],
+        references: usize,
+    ) -> Result<[Mv; 2]> {
+        if mode == NEWMV {
+            for mv in &mut mvs[..references] {
+                *mv = self.read_mv(bd, *mv);
+                if !mv.is_valid() {
+                    return Err(corrupt("motion vector too long"));
+                }
+            }
+        }
+        Ok(mvs)
+    }
+
+    /// Reads the difference from another vector.
+    fn read_mv(&mut self, bd: &mut BoolDecoder<'_>, best: Mv) -> Mv {
+        let use_hp = self.h.allow_high_precision_mv && use_mv_hp(best);
         let joint = bd.read_tree(&MV_JOINT_TREE, &self.fc.mv_joint);
         if self.s.counting {
             self.strip.counts.mv_joint[joint as usize] += 1;
@@ -1053,10 +1053,7 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         if joint == 1 || joint == 3 {
             diff[1] = self.read_mv_component(bd, 1, use_hp);
         }
-        Mv::new(
-            self.best_mv[r].row as i32 + diff[0],
-            self.best_mv[r].col as i32 + diff[1],
-        )
+        Mv::new(best.row() as i32 + diff[0], best.col() as i32 + diff[1])
     }
 
     fn read_mv_component(&mut self, bd: &mut BoolDecoder<'_>, comp: usize, use_hp: bool) -> i32 {
@@ -1133,111 +1130,114 @@ impl<'a, S: Sample> TileDecoder<'a, S> {
         v.clamp(to_left - border, (to_right + border).max(to_left - border))
     }
 
-    /// find_mv_refs (6.5.1) for `ref_frame`; `block` is -1 or the sub-8x8 block index.
-    fn find_mv_refs(&mut self, b: &Blk, ref_frame: i8, block: i32) -> [Mv; 2] {
-        let mut list = MvList::default();
-        let search = &MV_REF_BLOCKS[b.size as usize * 16..b.size as usize * 16 + 16];
-        let candidate = |i: usize| {
-            let (r, c) = (
-                b.r as isize + search[i * 2] as isize,
-                b.c as isize + search[i * 2 + 1] as isize,
-            );
-            self.is_inside(r, c).then(|| self.mi_at(r as usize, c as usize))
+    /// The block at one of the positions of `MV_REF_BLOCKS`, if it is in the tile.
+    #[inline(always)]
+    fn neighbor(&self, b: &Blk, position: usize) -> Option<(&MiInfo, i8)> {
+        let start = 2 * (8 * usize::from(b.size) + position);
+        let [row, column] = [MV_REF_BLOCKS[start], MV_REF_BLOCKS[start + 1]];
+        let (r, c) = (b.r as isize + row as isize, b.c as isize + column as isize);
+        self.is_inside(r, c)
+            .then(|| (self.mi_at(r as usize, c as usize), column))
+    }
+
+    /// Context for the mode, from the first two neighbors (part of find_mv_refs, 6.5.1).
+    #[inline(always)]
+    fn inter_mode_context(&self, b: &Blk) -> usize {
+        let counter = |position| {
+            self.neighbor(b, position)
+                .map_or(0, |(m, _)| usize::from(MODE_2_COUNTER[usize::from(m.y_mode)]))
         };
-        let mut context_counter = 0usize;
-        for i in 0..2 {
-            if let Some(m) = candidate(i) {
-                context_counter += MODE_2_COUNTER[m.y_mode as usize] as usize;
-                let idx = if block >= 0 {
-                    IDX_N_COLUMN_TO_SUBBLOCK[block as usize][(search[i * 2 + 1] == 0) as usize] as usize
-                } else {
-                    3
-                };
-                list.add_same_reference(m, ref_frame, idx);
-            }
-        }
-        // The others can only fill the list.
-        if !list.is_full() {
-            for m in (2..8).filter_map(candidate) {
-                list.add_same_reference(m, ref_frame, 3);
-            }
-            let prev = self.s.prev_mi.map(|g| g.at(b.r, b.c));
-            if let Some(p) = prev {
-                list.add_same_reference(p, ref_frame, 3);
-            }
-            if !list.is_full() {
-                let bias = &self.h.ref_frame_sign_bias;
-                for m in (0..8).filter_map(candidate).chain(prev) {
-                    list.add_other_references(m, ref_frame, bias);
-                }
-            }
-        }
-        self.mode_context[ref_frame as usize] = COUNTER_TO_CONTEXT[context_counter.min(18)];
+        usize::from(COUNTER_TO_CONTEXT[(counter(0) + counter(1)).min(18)]).min(6)
+    }
+
+    /// find_mv_refs (6.5.1) for `ref_frame`, for the whole block or for one of its four parts. This stops at the first
+    /// `wanted` vectors.
+    #[inline(never)]
+    fn find_mv_refs(&self, b: &Blk, ref_frame: i8, part: Option<usize>, wanted: usize) -> [Mv; 2] {
+        let mut list = MvList {
+            mvs: [Mv::ZERO; 2],
+            count: 0,
+            wanted,
+        };
+        self.add_mv_refs(&mut list, b, ref_frame, part);
         list.mvs.map(|mv| {
             Mv::new(
-                self.clamp_mv_row(b, mv.row as i32, MV_BORDER),
-                self.clamp_mv_col(b, mv.col as i32, MV_BORDER),
+                self.clamp_mv_row(b, mv.row() as i32, MV_BORDER),
+                self.clamp_mv_col(b, mv.col() as i32, MV_BORDER),
             )
         })
     }
 
-    /// find_best_ref_mvs (6.5.12).
-    fn find_best_ref_mvs(&mut self, b: &Blk, ref_list: usize, found: [Mv; 2]) {
-        let [nearest, near] = found.map(|mv| {
-            let (mut dr, mut dc) = (mv.row as i32, mv.col as i32);
-            if !self.h.allow_high_precision_mv || !use_mv_hp(mv) {
-                if dr & 1 != 0 {
-                    dr += if dr > 0 { -1 } else { 1 };
-                }
-                if dc & 1 != 0 {
-                    dc += if dc > 0 { -1 } else { 1 };
+    #[inline(always)]
+    fn add_mv_refs(&self, list: &mut MvList, b: &Blk, ref_frame: i8, part: Option<usize>) {
+        for position in 0..8 {
+            if let Some((m, column)) = self.neighbor(b, position) {
+                let block = match part {
+                    Some(part) if position < 2 => usize::from(IDX_N_COLUMN_TO_SUBBLOCK[part][usize::from(column == 0)]),
+                    _ => 3,
+                };
+                list.add_same_reference(m, ref_frame, block);
+                if list.is_full() {
+                    return;
                 }
             }
-            let border = (BORDERINPIXELS - INTERP_EXTEND) << 3;
-            Mv::new(self.clamp_mv_row(b, dr, border), self.clamp_mv_col(b, dc, border))
-        });
-        self.nearest_mv[ref_list] = nearest;
-        self.near_mv[ref_list] = near;
-        self.best_mv[ref_list] = nearest;
+        }
+        let prev = self.s.prev_mi.map(|g| g.at(b.r, b.c));
+        if let Some(m) = prev {
+            list.add_same_reference(m, ref_frame, 3);
+        }
+        let neighbors = (0..8).filter_map(|position| self.neighbor(b, position));
+        for m in neighbors.map(|(m, _)| m).chain(prev) {
+            if list.is_full() {
+                return;
+            }
+            list.add_other_references(m, ref_frame, &self.h.ref_frame_sign_bias);
+        }
     }
 
-    /// append_sub8x8_mvs (6.5.14).
-    fn append_sub8x8_mvs(&mut self, b: &Blk, block: i32, ref_list: usize) {
-        let found = self.find_mv_refs(b, b.ref_frame[ref_list], block);
-        let mut sub = [Mv::ZERO; 2];
-        let mut dst;
-        let bm = &b.block_mvs[ref_list];
-        if block == 0 {
-            sub = found;
-            dst = 2;
-        } else if block <= 2 {
-            sub[0] = bm[0];
-            dst = 1;
-        } else {
-            sub[0] = bm[2];
-            dst = 1;
-            for idx in [1usize, 0] {
-                if dst < 2 && bm[idx] != sub[0] {
-                    sub[dst] = bm[idx];
-                    dst += 1;
-                }
+    /// The vectors for one of the modes, except [`ZEROMV`] (find_best_ref_mvs, 6.5.12).
+    ///
+    /// There is no need to limit them again: the first limits are closer.
+    fn best_mvs(&self, b: &Blk, mode: u8, references: usize) -> [Mv; 2] {
+        const _: () = assert!(MV_BORDER <= (BORDERINPIXELS - INTERP_EXTEND) << 3 && MV_BORDER % 2 == 0);
+        let index = usize::from(mode == NEARMV);
+        let best = |reference| {
+            let mv = self.find_mv_refs(b, reference, None, index + 1)[index];
+            if self.h.allow_high_precision_mv && use_mv_hp(mv) {
+                mv
+            } else {
+                mv.toward_zero()
             }
+        };
+        let first = best(b.ref_frame[0]);
+        [first, if references > 1 { best(b.ref_frame[1]) } else { Mv::ZERO }]
+    }
+
+    /// The vector of one of the parts of a block, for [`NEARESTMV`] or [`NEARMV`] (append_sub8x8_mvs, 6.5.14).
+    fn sub8x8_mv(&self, b: &Blk, part: usize, list: usize) -> Mv {
+        let is_near = b.y_mode == NEARMV;
+        let found = |wanted| self.find_mv_refs(b, b.ref_frame[list], Some(part), wanted);
+        // The parts before this one.
+        let mvs = &b.block_mvs[list];
+        let first_two = [mvs[1], mvs[0]];
+        let (nearest, others) = match part {
+            0 if is_near => return found(2)[1],
+            0 => return found(1)[0],
+            3 => (mvs[2], &first_two[..]),
+            _ => (mvs[0], &[][..]),
+        };
+        if !is_near {
+            return nearest;
         }
-        for mv in found {
-            if dst < 2 && mv != sub[0] {
-                sub[dst] = mv;
-                dst += 1;
-            }
-        }
-        if dst < 2 {
-            sub[dst] = Mv::ZERO;
-        }
-        self.nearest_mv[ref_list] = sub[0];
-        self.near_mv[ref_list] = sub[1];
+        let is_other = |mv: &Mv| *mv != nearest;
+        let other = others.iter().copied().find(is_other);
+        other
+            .or_else(|| found(2).into_iter().find(is_other))
+            .unwrap_or(Mv::ZERO)
     }
 }
 
 #[inline]
 pub fn use_mv_hp(mv: Mv) -> bool {
-    ((mv.row as i32).abs() >> 3) < COMPANDED_MVREF_THRESH && ((mv.col as i32).abs() >> 3) < COMPANDED_MVREF_THRESH
+    ((mv.row() as i32).abs() >> 3) < COMPANDED_MVREF_THRESH && ((mv.col() as i32).abs() >> 3) < COMPANDED_MVREF_THRESH
 }
