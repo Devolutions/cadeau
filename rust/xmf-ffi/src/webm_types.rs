@@ -14,6 +14,10 @@ pub(crate) const ERROR_ORDER: c_int = -1008;
 pub(crate) const ERROR_NO_FRAME: c_int = -1009;
 pub(crate) const ERROR_TOO_MUCH_WAITING: c_int = -1010;
 
+pub(crate) const VIDEO: u32 = 1;
+pub(crate) const AUDIO: u32 = 2;
+pub(crate) const TEXT: u32 = 3;
+
 pub(crate) const KEY_FRAME: u32 = 1;
 
 /// Settings of a track.
@@ -56,6 +60,29 @@ pub struct XmfWebMFrame {
     pub discard_padding: i64,
     pub data: *const u8,
     pub size: usize,
+}
+
+/// Chapter of a file.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMChapter {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub start: u64,
+    pub end: u64,
+    pub title: *const c_char,
+    pub language: *const c_char,
+}
+
+/// Name and value about a file or a track.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMTag {
+    pub struct_size: u32,
+    pub track: u32,
+    pub name: *const c_char,
+    pub value: *const c_char,
+    pub language: *const c_char,
 }
 
 /// Reads the size that the caller set at the start of a structure. Returns `None` if it has no room for `T`.

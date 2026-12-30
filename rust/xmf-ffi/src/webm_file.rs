@@ -9,7 +9,8 @@ use std::{fmt, mem};
 
 use xmf_stream::BufferWriter;
 use xmf_webm::{
-    Av1Config, CodecId, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber, TrackSettings, Vp9Config,
+    Av1Config, Chapter, CodecId, Frame, MuxError, Muxer, SegmentHeader, Tag, TagTarget, TextCue, Track, TrackNumber,
+    TrackSettings, Vp9Config,
 };
 
 use crate::writer::Destination;
@@ -82,8 +83,12 @@ pub(crate) struct WebmFile {
     state: State,
     /// Time of the last frame of each track. The muxer does not check the sound that it holds until the next picture.
     last_times_ns: Vec<u64>,
-    /// When the last frame ends.
+    /// When the last frame ends. Text does not count: it can say how long something lasts after the last picture.
     end_ns: u64,
+    /// Written at the end.
+    chapters: Vec<Chapter>,
+    /// Tags that came after the header, also written at the end.
+    later_tags: Vec<Tag>,
 }
 
 enum State {
@@ -126,6 +131,7 @@ struct WaitingFrame {
     timestamp_ns: u64,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
+    duration_ns: u64,
     data: Vec<u8>,
 }
 
@@ -142,10 +148,25 @@ impl OutputMuxer {
         })
     }
 
-    fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
+    /// Only text keeps its duration, where 0 means that it is unknown.
+    fn write(&mut self, frame: Frame<'_>, duration_ns: u64, is_text: bool) -> Result<(), MuxError> {
         match self {
-            Self::File(muxer) => muxer.write_frame(frame),
-            Self::Buffer(muxer) => muxer.write_frame(frame),
+            Self::File(muxer) => write_to(muxer, frame, duration_ns, is_text),
+            Self::Buffer(muxer) => write_to(muxer, frame, duration_ns, is_text),
+        }
+    }
+
+    fn add_chapter(&mut self, chapter: Chapter) -> Result<(), MuxError> {
+        match self {
+            Self::File(muxer) => muxer.add_chapter(chapter),
+            Self::Buffer(muxer) => muxer.add_chapter(chapter),
+        }
+    }
+
+    fn add_tag(&mut self, tag: Tag) -> Result<(), MuxError> {
+        match self {
+            Self::File(muxer) => muxer.add_tag(tag),
+            Self::Buffer(muxer) => muxer.add_tag(tag),
         }
     }
 
@@ -163,6 +184,20 @@ impl OutputMuxer {
     }
 }
 
+fn write_to<W: io::Write>(
+    muxer: &mut Muxer<W>,
+    frame: Frame<'_>,
+    duration_ns: u64,
+    is_text: bool,
+) -> Result<(), MuxError> {
+    if !is_text {
+        return muxer.write_frame(frame);
+    }
+    let cue = TextCue::parse(frame.data).ok_or(MuxError::InvalidFrame("the text is not a cue"))?;
+    let duration_ns = Some(duration_ns).filter(|duration| *duration > 0);
+    muxer.write_text(frame.track, frame.timestamp_ns, duration_ns, &cue)
+}
+
 impl WebmFile {
     pub(crate) fn new() -> Self {
         let mut header = SegmentHeader::new("xmf");
@@ -176,6 +211,8 @@ impl WebmFile {
             state: State::New,
             last_times_ns: Vec::new(),
             end_ns: 0,
+            chapters: Vec::new(),
+            later_tags: Vec::new(),
         }
     }
 
@@ -210,6 +247,7 @@ impl WebmFile {
             TrackSettings::Audio(audio) => {
                 audio.channels > 0 && audio.sampling_frequency.is_finite() && audio.sampling_frequency > 0.0
             }
+            TrackSettings::Text => true,
             _ => false,
         };
         let needs_private_data = matches!(track.codec_id, CodecId::Opus | CodecId::Vorbis);
@@ -228,19 +266,69 @@ impl WebmFile {
         Ok(number.get().into())
     }
 
+    /// Returns an error once the output is complete, or failed.
+    fn check_open(&self) -> Result<(), FileError> {
+        match self.state {
+            State::Finished => Err(FileError::Argument),
+            State::Failed => Err(FileError::Write),
+            State::New | State::Waiting(..) | State::Writing(_) => Ok(()),
+        }
+    }
+
+    /// Adds a chapter. All of them are written at the end.
+    pub(crate) fn add_chapter(&mut self, chapter: Chapter) -> Result<(), FileError> {
+        self.check_open()?;
+        let last_ns = chapter.end_ns.unwrap_or(chapter.start_ns);
+        if last_ns < chapter.start_ns || i64::try_from(last_ns).is_err() {
+            return Err(FileError::Argument);
+        }
+        self.chapters.push(chapter);
+        Ok(())
+    }
+
+    /// Adds a tag about a track, or about the whole file for 0. It is in the header if this is not written yet.
+    pub(crate) fn add_tag(&mut self, track: u32, mut tag: Tag) -> Result<(), FileError> {
+        self.check_open()?;
+        if track > 0 {
+            let index = usize::try_from(track - 1).map_err(|_| FileError::Argument)?;
+            let number = self.numbers.get(index).ok_or(FileError::Argument)?;
+            tag.targets = vec![TagTarget::Track(*number)];
+        }
+        if matches!(self.state, State::Writing(_)) {
+            self.later_tags.push(tag);
+        } else {
+            self.header.tags.push(tag);
+        }
+        Ok(())
+    }
+
+    /// Writes a text without identifier or settings.
+    pub(crate) fn write_text(
+        &mut self,
+        track: u32,
+        time_ns: u64,
+        duration_ns: u64,
+        text: &str,
+    ) -> Result<(), FileError> {
+        self.write(Packet {
+            track,
+            time_ns,
+            duration_ns,
+            is_key_frame: true,
+            discard_padding_ns: 0,
+            data: format!("\n\n{text}").as_bytes(),
+        })
+    }
+
     pub(crate) fn write(&mut self, packet: Packet<'_>) -> Result<(), FileError> {
         let index = usize::try_from(packet.track)
             .ok()
             .and_then(|track| track.checked_sub(1));
         let index = index.ok_or(FileError::Argument)?;
         let track = self.header.tracks.get(index).ok_or(FileError::Argument)?;
-        let is_video = track.is_video();
-        match self.state {
-            State::Finished => return Err(FileError::Argument),
-            State::Failed => return Err(FileError::Write),
-            State::New | State::Waiting(..) | State::Writing(_) => {}
-        }
-        if packet.data.is_empty() {
+        let (is_video, is_text) = (track.is_video(), track.is_text());
+        self.check_open()?;
+        if packet.data.is_empty() || (is_text && TextCue::parse(packet.data).is_none()) {
             return Err(FileError::Argument);
         }
         if packet.time_ns < self.min_time_ns(index) {
@@ -273,12 +361,14 @@ impl WebmFile {
             }
             self.incomplete.remove(&index);
         }
-        self.write_or_wait(frame)?;
+        self.write_or_wait(frame, packet.duration_ns, is_text)?;
 
         if let Some(last) = self.last_times_ns.get_mut(index) {
             *last = packet.time_ns;
         }
-        self.end_ns = self.end_ns.max(packet.time_ns.saturating_add(packet.duration_ns));
+        if !is_text {
+            self.end_ns = self.end_ns.max(packet.time_ns.saturating_add(packet.duration_ns));
+        }
         Ok(())
     }
 
@@ -293,18 +383,18 @@ impl WebmFile {
         times.map(|(_, (_, time_ns))| *time_ns).max().unwrap_or(0)
     }
 
-    fn write_or_wait(&mut self, frame: Frame<'_>) -> Result<(), FileError> {
+    fn write_or_wait(&mut self, frame: Frame<'_>, duration_ns: u64, is_text: bool) -> Result<(), FileError> {
         let must_wait = self.must_wait(frame.timestamp_ns);
         if let State::Waiting(_, waiting) = &mut self.state {
             if must_wait {
-                return waiting.push(frame);
+                return waiting.push(frame, duration_ns);
             }
             self.start()?;
         }
         let State::Writing(muxer) = &mut self.state else {
             return Err(FileError::Argument);
         };
-        let result = muxer.write_frame(frame).map_err(FileError::from);
+        let result = muxer.write(frame, duration_ns, is_text).map_err(FileError::from);
         if matches!(result, Err(FileError::Write)) {
             self.state = State::Failed;
         }
@@ -343,7 +433,8 @@ impl WebmFile {
         // The first picture may be older than much of the sound.
         waiting.frames.sort_by_key(|frame| frame.timestamp_ns);
         for frame in waiting.frames {
-            match muxer.write_frame(frame.as_frame()) {
+            let is_text = self.header.track(frame.track).is_some_and(Track::is_text);
+            match muxer.write(frame.as_frame(), frame.duration_ns, is_text) {
                 // There is nothing to store, such as an AV1 packet with only a delimiter.
                 Ok(()) | Err(MuxError::InvalidFrame(_)) => {}
                 Err(error) => return Err(error.into()),
@@ -359,7 +450,15 @@ impl WebmFile {
             self.start()?;
         }
         match mem::replace(&mut self.state, State::Finished) {
-            State::Writing(muxer) => Ok(muxer.finalize(self.end_ns)?),
+            State::Writing(mut muxer) => {
+                mem::take(&mut self.chapters)
+                    .into_iter()
+                    .try_for_each(|chapter| muxer.add_chapter(chapter))?;
+                mem::take(&mut self.later_tags)
+                    .into_iter()
+                    .try_for_each(|tag| muxer.add_tag(tag))?;
+                Ok(muxer.finalize(self.end_ns)?)
+            }
             State::New => Err(FileError::NoFrame),
             State::Failed => Err(FileError::Write),
             State::Waiting(..) | State::Finished => Err(FileError::Argument),
@@ -368,7 +467,7 @@ impl WebmFile {
 }
 
 impl WaitingFrames {
-    fn push(&mut self, frame: Frame<'_>) -> Result<(), FileError> {
+    fn push(&mut self, frame: Frame<'_>, duration_ns: u64) -> Result<(), FileError> {
         let bytes = self
             .bytes
             .saturating_add(frame.data.len())
@@ -382,6 +481,7 @@ impl WaitingFrames {
             timestamp_ns: frame.timestamp_ns,
             is_keyframe: frame.is_keyframe,
             discard_padding_ns: frame.discard_padding_ns,
+            duration_ns,
             data: frame.data.to_vec(),
         });
         Ok(())

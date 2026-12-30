@@ -44,8 +44,7 @@ field, and because the parser has to tolerate the same damage. The existing crat
 - A damaged timecode at the end of a live recording is an error only if it is entirely in the file. libwebm ignores more
   of these cases when the rest of the cluster ends after the file.
 - Limits protect from hostile input: 64 MiB for tags, names and codec data, 256 MiB for audio that waits for video.
-- libwebm features that libxmf does not use are not ported: chapters, chunking, accurate cluster durations, block
-  additions and metadata tracks.
+- libwebm features that libxmf does not use are not ported: chunking, accurate cluster durations and block additions.
 
 ## Options
 
@@ -58,16 +57,17 @@ The output is the one of libwebm unless one of these is used:
 - `SegmentHeader::has_sorted_blocks` puts held audio after the video frames that are older, where libwebm puts it before. Media
   Source in Chromium 156 refuses files with blocks that are not in order, such as those of FFmpeg with Opus.
 - `RemuxOptions::cues_first` calculates the room from the input. A little of it is left empty.
-- `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video and audio tracks are copied,
-  with their settings, the blocks are in order, and the cues index the keyframes of the video. These are still lost: subtitles, chapters, tags after
-  the clusters, transparency, and the flags of tracks other than default and forced. Invalid values are left out.
+- `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video, audio and WebVTT tracks are
+  copied with their settings, and so are the chapters and the tags, which go to the start of the file. The blocks are in order,
+  and the cues index the keyframes of the video. These are still lost: other tracks, all the lists of chapters but the first
+  one, transparency, and the flags of tracks other than default and forced. Invalid values are left out.
 
 In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter.
 
 ## Reader
 
-`Reader` is new: libxmf had no function to read a file. It gives the frames of the video and audio tracks in the order of
-the file, and moves to the keyframe before any time. It is based on the parser of the remuxer, with these differences:
+`Reader` is new: libxmf had no function to read a file. It gives the frames of the video, audio and WebVTT tracks in the
+order of the file, and moves to the keyframe before any time. It is based on the parser of the remuxer, with these differences:
 
 - The remuxer copies a file from start to end, and refuses most damage as libwebm does. The reader gives an error for a
   damaged cluster, then goes on with the next one if the size of the damaged one is known. Without a known size, it stops.
@@ -82,6 +82,36 @@ the file, and moves to the keyframe before any time. It is based on the parser o
 - Frames of other tracks are skipped.
 
 `ContentEncodings` is ignored: encrypted frames, or compressed ones in Matroska files, are given as they are in the file.
+
+## Text, chapters and tags
+
+These are not in libxmf, and nothing writes them by default. They follow the WebM container guidelines and RFC 9559.
+
+- `Track::text` makes a WebVTT track, and `Muxer::write_text` writes in it. A text is held until the next video frame, like
+  audio. It is in a `BlockGroup`, with its duration when this is known. The duration is at least one timecode unit unless it is 0.
+- Subtitles and captions have the track type 0x11, and descriptions and metadata 0x21, like in the files of FFmpeg.
+- `SegmentHeader::chapters` and `tags` go before the clusters. `Muxer::add_chapter` and `add_tag` write after them, and the
+  seek head tells where this is. A live output has no seek head: `Reader` then does not find them, but `keep_all` does, since it goes
+  through the whole file.
+- There is one list of chapters. When reading, chapters inside others are put in the same list, and hidden ones are left out.
+- Tags refer to the tracks by their unique ID in a file, and by `TrackNumber` here. A tag about something that is not copied is
+  left out, rather than being about the whole file.
+- Binary tags are left out, and so are tags inside tags below 8 levels.
+
+What other programs do with a file that has the four kinds of text, chapters and tags. All of them play it.
+
+| Program | Subtitles and captions | Descriptions and metadata | Chapters | Tags |
+|---|---|---|---|---|
+| Chromium 156, also with Media Source | No | No | No | No |
+| Firefox 161 on Linux | No | No | No | No |
+| Media Foundation of Windows 11 | No | No | Not tested | Not tested |
+| FFmpeg | Yes | Yes | Yes | Yes |
+| MKVToolNix | Listed, but not extracted | Listed by `mkvinfo` only | Yes | Yes |
+| GStreamer 1.24 | Yes, as raw data | No | Not tested | Yes |
+| libxmf, when remuxing | Dropped | Dropped | Dropped | Dropped after the frames |
+
+A web page can show the text with a `<track>` element and a WebVTT file, or read it from the file itself with `Reader`.
+- After a seek, a text that started before the keyframe is not returned, even if it still lasts.
 
 ## VP9
 

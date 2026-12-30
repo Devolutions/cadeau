@@ -15,11 +15,11 @@ typedef enum
 	XMF_WEBM_REMUX_CUES_FIRST = 1,
 
 	/**
-	 * Copies all the video and audio tracks, and all their settings.
+	 * Copies all the video, audio and WebVTT tracks with all their settings, the chapters and the tags.
 	 *
 	 * Otherwise, the frames of all the tracks of a type go to the last one, and these are lost: display size, cropping,
-	 * stereo mode, language, default duration, flags and IDs of the tracks, title and date of the file. Subtitles are not
-	 * copied in either case.
+	 * stereo mode, language, default duration, flags and IDs of the tracks, title and date of the file, text tracks,
+	 * chapters, and the tags that are after the frames.
 	 */
 	XMF_WEBM_REMUX_KEEP_ALL = 2,
 } XmfWebMRemuxFlags;

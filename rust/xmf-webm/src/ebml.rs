@@ -111,6 +111,17 @@ pub(crate) mod id {
     pub(crate) const BIT_DEPTH: u32 = 0x6264;
 
     pub(crate) const CHAPTERS: u32 = 0x1043_A770;
+    pub(crate) const EDITION_ENTRY: u32 = 0x45B9;
+    pub(crate) const CHAPTER_ATOM: u32 = 0xB6;
+    pub(crate) const CHAPTER_UID: u32 = 0x73C4;
+    pub(crate) const CHAPTER_TIME_START: u32 = 0x91;
+    pub(crate) const CHAPTER_TIME_END: u32 = 0x92;
+    pub(crate) const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
+    pub(crate) const CHAPTER_DISPLAY: u32 = 0x80;
+    pub(crate) const CHAP_STRING: u32 = 0x85;
+    pub(crate) const CHAP_LANGUAGE: u32 = 0x437C;
+    pub(crate) const CHAP_LANGUAGE_BCP47: u32 = 0x437D;
+
     pub(crate) const ATTACHMENTS: u32 = 0x1941_A469;
     pub(crate) const CUES: u32 = 0x1C53_BB6B;
     pub(crate) const CUE_POINT: u32 = 0xBB;
@@ -125,6 +136,14 @@ pub(crate) mod id {
     pub(crate) const SIMPLE_TAG: u32 = 0x67C8;
     pub(crate) const TAG_NAME: u32 = 0x45A3;
     pub(crate) const TAG_STRING: u32 = 0x4487;
+    pub(crate) const TAG_LANGUAGE: u32 = 0x447A;
+    pub(crate) const TAG_LANGUAGE_BCP47: u32 = 0x447B;
+    pub(crate) const TARGETS: u32 = 0x63C0;
+    pub(crate) const TARGET_TYPE_VALUE: u32 = 0x68CA;
+    pub(crate) const TAG_TRACK_UID: u32 = 0x63C5;
+    pub(crate) const TAG_EDITION_UID: u32 = 0x63C9;
+    pub(crate) const TAG_CHAPTER_UID: u32 = 0x63C4;
+    pub(crate) const TAG_ATTACHMENT_UID: u32 = 0x63C6;
 }
 
 /// Bytes needed for an unsigned integer. Zero takes one byte.

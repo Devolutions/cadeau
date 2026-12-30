@@ -3,15 +3,15 @@
 use core::ffi::{c_char, c_int, CStr};
 use core::{ptr, slice};
 
-use xmf_webm::{CodecId, Colour, Dimensions, Track};
+use xmf_webm::{Chapter, ChapterTitle, CodecId, Colour, Dimensions, SimpleTag, Tag, TextKind, Track};
 
 use crate::webm_file::{FileError, Packet, WebmFile};
 use crate::webm_types::{
-    checked_size, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_FRAME, ERROR_OPEN, ERROR_ORDER, ERROR_TOO_MUCH_WAITING,
-    ERROR_WRITE, KEY_FRAME,
+    checked_size, AUDIO, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_FRAME, ERROR_OPEN, ERROR_ORDER,
+    ERROR_TOO_MUCH_WAITING, ERROR_WRITE, KEY_FRAME, TEXT, VIDEO,
 };
 use crate::writer::Destination;
-use crate::{guard, path, XmfBipBuffer, XmfWebMFrame, XmfWebMTrackInfo};
+use crate::{guard, path, XmfBipBuffer, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
 /// Writes a WebM file or stream.
 #[derive(Debug)]
@@ -152,33 +152,37 @@ unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
         3 => CodecId::Av1,
         4 => CodecId::Opus,
         5 => CodecId::Vorbis,
+        6 => CodecId::WebVtt(TextKind::Subtitles),
+        7 => CodecId::WebVtt(TextKind::Captions),
+        8 => CodecId::WebVtt(TextKind::Descriptions),
+        9 => CodecId::WebVtt(TextKind::Metadata),
         _ => return None,
     };
-    let is_video_codec = match codec {
-        CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 => Some(true),
-        CodecId::Opus | CodecId::Vorbis => Some(false),
+    let expected_kind = match codec {
+        CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 => Some(VIDEO),
+        CodecId::Opus | CodecId::Vorbis => Some(AUDIO),
+        CodecId::WebVtt(_) => Some(TEXT),
         _ => None,
     };
-    let is_video = match info.kind {
-        1 => true,
-        2 => false,
-        _ => return None,
-    };
-    if is_video_codec.is_some_and(|expected| expected != is_video) {
+    if expected_kind.is_some_and(|expected| expected != info.kind) {
         return None;
     }
 
-    let mut track = if is_video {
-        let mut track = Track::video(codec, Dimensions::new(info.width, info.height));
-        if let Some(video) = track.video_settings_mut() {
-            let has_display_size = info.display_width > 0 && info.display_height > 0;
-            video.display_size = has_display_size.then_some(Dimensions::new(info.display_width, info.display_height));
-            video.colour = to_colour(info);
+    let mut track = match (info.kind, codec) {
+        (VIDEO, codec) => {
+            let mut track = Track::video(codec, Dimensions::new(info.width, info.height));
+            if let Some(video) = track.video_settings_mut() {
+                let has_display_size = info.display_width > 0 && info.display_height > 0;
+                video.display_size =
+                    has_display_size.then_some(Dimensions::new(info.display_width, info.display_height));
+                video.colour = to_colour(info);
+            }
+            track
         }
-        track
-    } else {
         #[allow(clippy::cast_possible_truncation)] // The files have 32-bit floats.
-        Track::audio(codec, info.sampling_frequency as f32, info.channels)
+        (AUDIO, codec) => Track::audio(codec, info.sampling_frequency as f32, info.channels),
+        (TEXT, CodecId::WebVtt(kind)) => Track::text(kind),
+        _ => return None,
     };
     track.codec_delay_ns = info.codec_delay;
     track.seek_pre_roll_ns = info.seek_pre_roll;
@@ -190,16 +194,18 @@ unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
     // SAFETY: Same contract.
     track.name = unsafe { text(info.name) }?;
     // SAFETY: Same contract.
-    if let Some(language) = unsafe { text(info.language) }? {
-        if language.len() == 3 && language.iter().all(u8::is_ascii_lowercase) {
-            track.language = Some(language);
-        } else {
-            // Old players only know the other field, and it means English when it is absent.
-            track.language = Some(b"und".to_vec());
-            track.language_bcp47 = Some(language);
-        }
-    }
+    (track.language, track.language_bcp47) = split_language(unsafe { text(info.language) }?);
     Some(track)
+}
+
+/// Chooses the field of a language: the one of ISO 639-2, then the one of BCP 47.
+fn split_language(language: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    match language {
+        Some(language) if language.len() == 3 && language.iter().all(u8::is_ascii_lowercase) => (Some(language), None),
+        // Old players only know the first field, and it means English when it is absent.
+        Some(language) => (Some(b"und".to_vec()), Some(language)),
+        None => (None, None),
+    }
 }
 
 fn to_colour(info: &XmfWebMTrackInfo) -> Option<Colour> {
@@ -271,6 +277,104 @@ pub unsafe extern "C" fn XmfWebMWriter_WriteFrame(writer: *mut XmfWebMWriter, fr
             // SAFETY: Same contract.
             data: unsafe { bytes(frame.data, frame.size) }.ok_or(FileError::Argument)?,
         })?;
+        Ok(0)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(writer, body) }
+}
+
+/// Writes a text of a text track. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `writer` must be null or valid, and not be in use elsewhere. `text` must be null or a null-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMWriter_WriteText(
+    writer: *mut XmfWebMWriter,
+    track: u32,
+    time: u64,
+    duration: u64,
+    text: *const c_char,
+) -> c_int {
+    let body = |writer: &mut WebmFile| {
+        if text.is_null() {
+            return Err(FileError::Argument);
+        }
+        // SAFETY: It is not null, and the caller guarantees the rest.
+        let text = unsafe { CStr::from_ptr(text) }.to_str();
+        writer.write_text(track, time, duration, text.map_err(|_| FileError::Argument)?)?;
+        Ok(0)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(writer, body) }
+}
+
+/// Adds a chapter. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `writer` must be null or valid, and not be in use elsewhere. `chapter` must be null or readable for the size at its
+/// start, and its texts must be null or null-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, chapter: *const XmfWebMChapter) -> c_int {
+    let body = |writer: &mut WebmFile| {
+        // SAFETY: Same contract.
+        unsafe { checked_size(chapter) }.ok_or(FileError::Argument)?;
+        // SAFETY: The structure has all the fields.
+        let info = unsafe { chapter.read() };
+        // SAFETY: Same contract.
+        let title = unsafe { text(info.title) }.ok_or(FileError::Argument)?;
+        // SAFETY: Same contract.
+        let language = unsafe { text(info.language) }.ok_or(FileError::Argument)?;
+        let mut chapter = Chapter::default();
+        chapter.start_ns = info.start;
+        chapter.end_ns = Some(info.end).filter(|end_ns| *end_ns > 0);
+        chapter.titles.extend(title.map(|text| {
+            let (language, language_bcp47) = split_language(language);
+            ChapterTitle {
+                text,
+                language,
+                language_bcp47,
+            }
+        }));
+        writer.add_chapter(chapter)?;
+        Ok(0)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(writer, body) }
+}
+
+/// Adds a tag. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `writer` must be null or valid, and not be in use elsewhere. `tag` must be null or readable for the size at its start,
+/// and its texts must be null or null-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMWriter_AddTag(writer: *mut XmfWebMWriter, tag: *const XmfWebMTag) -> c_int {
+    let body = |writer: &mut WebmFile| {
+        // SAFETY: Same contract.
+        unsafe { checked_size(tag) }.ok_or(FileError::Argument)?;
+        // SAFETY: The structure has all the fields.
+        let info = unsafe { tag.read() };
+        // SAFETY: Same contract.
+        let name = unsafe { text(info.name) }.flatten().ok_or(FileError::Argument)?;
+        // SAFETY: Same contract. libxmf cannot remux a file that has an empty value.
+        let value = unsafe { text(info.value) }.flatten().ok_or(FileError::Argument)?;
+        // SAFETY: Same contract.
+        let language = unsafe { text(info.language) }.ok_or(FileError::Argument)?;
+        let (language, language_bcp47) = split_language(language);
+        let tag = Tag {
+            simple_tags: vec![SimpleTag {
+                name,
+                value,
+                language,
+                language_bcp47,
+                ..SimpleTag::default()
+            }],
+            ..Tag::default()
+        };
+        writer.add_tag(info.track, tag)?;
         Ok(0)
     };
     // SAFETY: Same contract.

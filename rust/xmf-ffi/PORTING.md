@@ -270,3 +270,7 @@ Its test of the tile columns fails with a library that has the C code, for the r
 - The duration of a frame is not stored: the format only allows it in a `BlockGroup`, that players support less well than a
   `SimpleBlock`. It only counts for the duration of the file.
 - The index only has key frames.
+- Text has the same order as sound. It does not count for the duration of the file, since it can last longer than the picture.
+- Tags that come before the header is written are in it. The other ones, and all the chapters, are at the end of the file.
+- A tag with an empty value is refused, since `XmfWebMMuxer_Remux` fails on a file that has one, like in libxmf.
+- The reader gives the tags as one list, without those about chapters or about other tags. The Rust crate has everything.

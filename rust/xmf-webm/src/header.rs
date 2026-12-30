@@ -5,7 +5,11 @@ use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 
 use crate::av1::Av1Config;
-use crate::ebml::{id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE};
+use crate::ebml::{
+    encode_in_room, id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE,
+};
+use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
+use crate::text::TextKind;
 use crate::vp9::Vp9Config;
 use crate::MuxError;
 
@@ -13,10 +17,15 @@ use crate::MuxError;
 const MAX_TRACK_NUMBER: u8 = 126;
 
 /// Room kept at the start of a seekable segment for a seek head of five entries of the largest size.
+///
+/// Files below 2^48 bytes have shorter positions, which leaves enough room for two more entries.
 const SEEK_HEAD_SIZE: usize = 110;
 
 /// Limit on [`SegmentHeader::cues_room`], which is written from memory.
 pub(crate) const MAX_CUES_ROOM: usize = 16 * 1024 * 1024;
+
+pub(crate) const TRACK_TYPE_VIDEO: u64 = 1;
+pub(crate) const TRACK_TYPE_AUDIO: u64 = 2;
 
 const DEFAULT_TIMECODE_SCALE_NS: u64 = 1_000_000;
 
@@ -36,7 +45,7 @@ pub struct SegmentHeader {
     pub date_utc_ns: Option<i64>,
     /// Tracks, in order: the first one is track number 1.
     pub tracks: Vec<Track>,
-    /// Track whose blocks are indexed by the cues. Defaults to the first video track, or else to the first track.
+    /// Track whose blocks are indexed by the cues. Defaults to the first video track, or else to the first audio track.
     pub cues_track: Option<TrackNumber>,
     /// Whether the cues leave out the clusters where the indexed track does not start with a keyframe.
     ///
@@ -54,8 +63,12 @@ pub struct SegmentHeader {
     /// players then start to decode earlier, from another keyframe. The cues are at the end of the file when this is
     /// absent, or too small for a single cue point. Live outputs ignore it.
     pub cues_room: Option<usize>,
-    /// Tags that apply to the whole segment.
+    /// Tags, written before the first cluster. [`Muxer::add_tag`](crate::Muxer::add_tag) can add other ones later.
     pub tags: Vec<Tag>,
+    /// Chapters, in order, written before the first cluster.
+    ///
+    /// [`Muxer::add_chapter`](crate::Muxer::add_chapter) is for those that are not known yet.
+    pub chapters: Vec<Chapter>,
 }
 
 impl SegmentHeader {
@@ -74,6 +87,7 @@ impl SegmentHeader {
             has_sorted_blocks: false,
             cues_room: None,
             tags: Vec::new(),
+            chapters: Vec::new(),
         }
     }
 
@@ -91,8 +105,31 @@ impl SegmentHeader {
         Ok(TrackNumber(number))
     }
 
-    pub(crate) fn track(&self, number: TrackNumber) -> Option<&Track> {
+    /// Returns the track that has a number, if there is one.
+    #[must_use]
+    pub fn track(&self, number: TrackNumber) -> Option<&Track> {
         self.tracks.get(number.index())
+    }
+
+    /// Returns the number of the track at a position in [`tracks`](Self::tracks), if there is one.
+    #[must_use]
+    pub fn track_number(&self, index: usize) -> Option<TrackNumber> {
+        self.tracks.get(index)?;
+        u8::try_from(index + 1).ok().map(TrackNumber)
+    }
+
+    pub(crate) fn track_with_uid(&self, uid: u64) -> Option<TrackNumber> {
+        let index = self.tracks.iter().position(|track| track.uid == Some(uid))?;
+        u8::try_from(index + 1).ok().map(TrackNumber)
+    }
+
+    /// Chooses the IDs of the tracks and chapters that have none.
+    pub(crate) fn fill_uids(&mut self) {
+        let tracks = self.tracks.iter_mut().map(|track| &mut track.uid);
+        let chapters = self.chapters.iter_mut().map(|chapter| &mut chapter.uid);
+        for uid in tracks.chain(chapters) {
+            uid.get_or_insert_with(random_uid);
+        }
     }
 
     pub(crate) fn has_video(&self) -> bool {
@@ -102,7 +139,9 @@ impl SegmentHeader {
     /// The track to index, once defaults are applied.
     pub(crate) fn effective_cues_track(&self) -> TrackNumber {
         self.cues_track.unwrap_or_else(|| {
-            let index = self.tracks.iter().position(Track::is_video).unwrap_or(0);
+            let position = |is_kind: fn(&Track) -> bool| self.tracks.iter().position(is_kind);
+            let index = position(Track::is_video).or_else(|| position(|track| !track.is_text()));
+            let index = index.unwrap_or(0);
             TrackNumber(u8::try_from(index + 1).unwrap_or(MAX_TRACK_NUMBER))
         })
     }
@@ -127,6 +166,8 @@ impl SegmentHeader {
         if let Some(number) = self.cues_track {
             self.track(number).ok_or(MuxError::UnknownTrack(number))?;
         }
+        self.tags.iter().try_for_each(|tag| tag.validate(self))?;
+        self.chapters.iter().try_for_each(Chapter::validate)?;
         self.tracks.iter().try_for_each(Track::validate)
     }
 
@@ -167,6 +208,8 @@ pub enum CodecId {
     Opus,
     /// `A_VORBIS`
     Vorbis,
+    /// `D_WEBVTT/SUBTITLES` and so on. [`Track::text`] makes such a track.
+    WebVtt(TextKind),
     /// Any other codec ID. The file is then marked as Matroska rather than WebM.
     Other(Vec<u8>),
 }
@@ -181,6 +224,7 @@ impl CodecId {
             Self::Av1 => b"V_AV1",
             Self::Opus => b"A_OPUS",
             Self::Vorbis => b"A_VORBIS",
+            Self::WebVtt(kind) => kind.codec_id(),
             Self::Other(id) => id,
         }
     }
@@ -194,7 +238,7 @@ impl From<Vec<u8>> for CodecId {
             b"V_AV1" => Self::Av1,
             b"A_OPUS" => Self::Opus,
             b"A_VORBIS" => Self::Vorbis,
-            _ => Self::Other(id),
+            _ => TextKind::from_codec_id(&id).map_or(Self::Other(id), Self::WebVtt),
         }
     }
 }
@@ -225,7 +269,7 @@ pub struct Track {
     pub codec_delay_ns: u64,
     /// Duration to decode before the position of a seek, in nanoseconds.
     pub seek_pre_roll_ns: u64,
-    /// What is specific to video or audio.
+    /// What is specific to video, audio or text.
     pub settings: TrackSettings,
 }
 
@@ -280,6 +324,16 @@ impl Track {
         )
     }
 
+    /// Creates a text track, whose frames are written with [`Muxer::write_text`](crate::Muxer::write_text).
+    ///
+    /// Tracks of descriptions and metadata are not marked as default, so that no player shows them by itself.
+    #[must_use]
+    pub fn text(kind: TextKind) -> Self {
+        let mut track = Self::new(CodecId::WebVtt(kind), TrackSettings::Text);
+        track.is_default = kind.is_shown();
+        track
+    }
+
     fn new(codec_id: CodecId, settings: TrackSettings) -> Self {
         Self {
             codec_id,
@@ -303,11 +357,17 @@ impl Track {
         matches!(self.settings, TrackSettings::Video(_))
     }
 
+    /// Returns whether this is a text track.
+    #[must_use]
+    pub fn is_text(&self) -> bool {
+        matches!(self.settings, TrackSettings::Text)
+    }
+
     /// Returns the video settings, when this is a video track.
     pub fn video_settings_mut(&mut self) -> Option<&mut VideoSettings> {
         match &mut self.settings {
             TrackSettings::Video(video) => Some(video),
-            TrackSettings::Audio(_) => None,
+            TrackSettings::Audio(_) | TrackSettings::Text => None,
         }
     }
 
@@ -320,7 +380,19 @@ impl Track {
             TrackSettings::Video(VideoSettings {
                 colour: Some(colour), ..
             }) if !colour.is_valid() => Err(MuxError::InvalidHeader("the colour description is invalid")),
+            TrackSettings::Text if !matches!(self.codec_id, CodecId::WebVtt(_)) => {
+                Err(MuxError::InvalidHeader("a text track is not in WebVTT"))
+            }
             _ => Ok(()),
+        }
+    }
+
+    fn track_type(&self) -> u64 {
+        match (&self.settings, &self.codec_id) {
+            (TrackSettings::Video(_), _) => TRACK_TYPE_VIDEO,
+            (TrackSettings::Audio(_), _) => TRACK_TYPE_AUDIO,
+            (TrackSettings::Text, CodecId::WebVtt(kind)) => kind.track_type(),
+            (TrackSettings::Text, _) => TextKind::SUBTITLE_TYPE,
         }
     }
 
@@ -328,7 +400,7 @@ impl Track {
         put_master(out, id::TRACK_ENTRY, |out| {
             put_uint(out, id::TRACK_NUMBER, number);
             put_uint(out, id::TRACK_UID, self.uid.unwrap_or_else(random_uid));
-            put_uint(out, id::TRACK_TYPE, if self.is_video() { 1 } else { 2 });
+            put_uint(out, id::TRACK_TYPE, self.track_type());
             if !self.is_default {
                 put_uint(out, id::FLAG_DEFAULT, 0);
             }
@@ -360,6 +432,7 @@ impl Track {
             match &self.settings {
                 TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out)),
                 TrackSettings::Audio(audio) => put_master(out, id::AUDIO, |out| audio.write(out)),
+                TrackSettings::Text => {}
             }
         });
     }
@@ -374,6 +447,8 @@ pub enum TrackSettings {
     Video(VideoSettings),
     /// The track is audio.
     Audio(AudioSettings),
+    /// The track is text. The codec tells of which kind.
+    Text,
 }
 
 /// Width and height of a picture.
@@ -784,35 +859,6 @@ impl Projection {
     }
 }
 
-/// Group of related tags.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Tag {
-    /// Names and values of the group.
-    pub simple_tags: Vec<SimpleTag>,
-}
-
-/// Name and value, as UTF-8.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SimpleTag {
-    /// What the tag describes, such as `TITLE`.
-    pub name: Vec<u8>,
-    /// Text of the tag.
-    pub value: Vec<u8>,
-}
-
-impl Tag {
-    fn write(&self, out: &mut Vec<u8>) {
-        put_master(out, id::TAG, |out| {
-            for tag in &self.simple_tags {
-                put_master(out, id::SIMPLE_TAG, |out| {
-                    put_bytes(out, id::TAG_NAME, &tag.name);
-                    put_bytes(out, id::TAG_STRING, &tag.value);
-                });
-            }
-        });
-    }
-}
-
 /// Whether the output can be patched once the final sizes are known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputKind {
@@ -902,11 +948,11 @@ impl EncodedHeader {
 
         if !header.tags.is_empty() {
             begin(id::TAGS, &bytes);
-            put_master(&mut bytes, id::TAGS, |out| {
-                for tag in &header.tags {
-                    tag.write(out);
-                }
-            });
+            put_tags(&mut bytes, &header.tags, header);
+        }
+        if !header.chapters.is_empty() {
+            begin(id::CHAPTERS, &bytes);
+            put_chapters(&mut bytes, &header.chapters);
         }
 
         let cues_room = header
@@ -931,26 +977,27 @@ impl EncodedHeader {
     }
 }
 
-/// Encodes a seek head that takes exactly the room reserved for it.
-pub(crate) fn encode_seek_head(entries: &[SeekEntry]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SEEK_HEAD_SIZE);
-    put_master(&mut out, id::SEEK_HEAD, |out| {
+/// Encodes a seek head that takes exactly the room reserved for it. Leaves out the first entries if there are too many.
+pub(crate) fn encode_seek_head(mut entries: &[SeekEntry]) -> Vec<u8> {
+    loop {
+        let mut payload = Vec::with_capacity(SEEK_HEAD_SIZE);
         for entry in entries {
-            put_master(out, id::SEEK, |out| {
+            put_master(&mut payload, id::SEEK, |out| {
                 put_uint(out, id::SEEK_ID, entry.id.into());
                 put_uint(out, id::SEEK_POSITION, entry.position);
             });
         }
-    });
-    let left = SEEK_HEAD_SIZE.saturating_sub(out.len());
-    put_void(&mut out, left);
-    out
+        if let Some(bytes) = encode_in_room(id::SEEK_HEAD, &payload, SEEK_HEAD_SIZE) {
+            return bytes;
+        }
+        entries = entries.get(1..).unwrap_or_default();
+    }
 }
 
 /// Returns a non-zero ID of at most 56 bits, like libwebm.
 ///
 /// Track IDs only have to be distinct, so the random keys that std generates for its hash maps are good enough.
-fn random_uid() -> u64 {
+pub(crate) fn random_uid() -> u64 {
     let random = RandomState::new().build_hasher().finish();
     (random >> 8).max(1)
 }

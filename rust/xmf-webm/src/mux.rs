@@ -9,8 +9,12 @@ use crate::ebml::{
     encode_in_room, fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
 use crate::header::{
-    encode_seek_head, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track, TrackNumber,
+    encode_seek_head, random_uid, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track, TrackNumber,
 };
+
+use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
+use crate::reader::Packet;
+use crate::text::TextCue;
 
 /// Block timecodes are signed 16-bit offsets from their cluster, and only positive ones are written.
 pub(crate) const MAX_BLOCK_TIMECODE: u64 = 0x7FFF;
@@ -124,7 +128,7 @@ impl Frame<'_> {
 /// Nothing is written before the first frame. Each video keyframe starts a new cluster, and so does a frame that is 30
 /// seconds after the start of its cluster.
 ///
-/// When there is a video track, audio frames are held until the next video frame, so that the audio of a keyframe goes
+/// When there is a video track, audio and text frames are held until the next video frame, so that the audio of a keyframe goes
 /// in the same cluster. When that video frame is too far for this, the audio is written before its cluster.
 #[derive(Debug)]
 pub struct Muxer<W> {
@@ -150,6 +154,9 @@ pub struct Muxer<W> {
     /// In timecode units. Defaults to the timestamp of the last frame.
     duration: Option<f64>,
     end_ns: u64,
+    /// Written after the last cluster.
+    later_chapters: Vec<Chapter>,
+    later_tags: Vec<Tag>,
     /// Whether a call failed after it changed the output or the state, which cannot be trusted anymore.
     has_failed: bool,
 }
@@ -179,6 +186,8 @@ struct QueuedFrame {
     timestamp_ns: u64,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
+    /// Only for text.
+    duration_ns: Option<u64>,
     data: Vec<u8>,
 }
 
@@ -231,12 +240,13 @@ impl<W: Write> Muxer<W> {
         Self::new(writer, header, None, 0)
     }
 
-    fn new(writer: W, header: SegmentHeader, patch: Option<PatchFn<W>>, origin: u64) -> Result<Self, MuxError> {
+    fn new(writer: W, mut header: SegmentHeader, patch: Option<PatchFn<W>>, origin: u64) -> Result<Self, MuxError> {
         let kind = if patch.is_some() {
             OutputKind::Seekable
         } else {
             OutputKind::Live
         };
+        header.fill_uids();
         let encoded_header = EncodedHeader::new(&header, kind)?;
         Ok(Self {
             writer,
@@ -257,6 +267,8 @@ impl<W: Write> Muxer<W> {
             last_timestamp_ns: 0,
             duration: None,
             end_ns: 0,
+            later_chapters: Vec::new(),
+            later_tags: Vec::new(),
             has_failed: false,
         })
     }
@@ -277,6 +289,78 @@ impl<W: Write> Muxer<W> {
         self.end_ns = end_ns;
     }
 
+    /// Adds a chapter after the last frame, for instance when an event happens during a recording.
+    ///
+    /// They are written in the order of their times by [`finalize`](Self::finalize), hence are lost without it. A live output
+    /// has nothing that tells where they are.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the times are invalid, or when there are [chapters](SegmentHeader::chapters) at the start of the file: it can
+    /// only have one list.
+    pub fn add_chapter(&mut self, mut chapter: Chapter) -> Result<(), MuxError> {
+        if !self.header.chapters.is_empty() {
+            return Err(MuxError::InvalidHeader("there are chapters at the start of the file"));
+        }
+        chapter.validate()?;
+        chapter.uid.get_or_insert_with(random_uid);
+        self.later_chapters.push(chapter);
+        Ok(())
+    }
+
+    /// Adds a tag after the last frame, for what is not known at the start.
+    ///
+    /// As with [`add_chapter`](Self::add_chapter), it is written by [`finalize`](Self::finalize).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the tag is about a track that does not exist.
+    pub fn add_tag(&mut self, tag: Tag) -> Result<(), MuxError> {
+        tag.validate(&self.header)?;
+        self.later_tags.push(tag);
+        Ok(())
+    }
+
+    /// Writes a text of a [text track](Track::text).
+    ///
+    /// The order is the same as for [frames](Self::write_frame). Without a duration, players may not show the text. A duration
+    /// that is not zero is stored as at least one timecode unit.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`write_frame`](Self::write_frame), and when the identifier or the settings of the cue have
+    /// several lines.
+    pub fn write_text(
+        &mut self,
+        track: TrackNumber,
+        timestamp_ns: u64,
+        duration_ns: Option<u64>,
+        cue: &TextCue<'_>,
+    ) -> Result<(), MuxError> {
+        if !self.header.track(track).ok_or(MuxError::UnknownTrack(track))?.is_text() {
+            return Err(MuxError::InvalidFrame("the track is not text"));
+        }
+        let frame = Frame {
+            track,
+            timestamp_ns,
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: &cue.encode()?,
+        };
+        self.write_unless_empty(frame, duration_ns).map(|_| ())
+    }
+
+    /// Writes what a [`Reader`](crate::Reader) returned, to copy a file. The header must have the same tracks.
+    ///
+    /// The duration is only stored for text, like in most files. A frame with nothing to store is left out.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`write_frame`](Self::write_frame).
+    pub fn write_packet(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
+        self.write_unless_empty(packet.frame, packet.duration_ns).map(|_| ())
+    }
+
     /// Writes a frame.
     ///
     /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted. A video frame
@@ -292,15 +376,18 @@ impl<W: Write> Muxer<W> {
     /// - [`MuxError::Io`] when the output fails: the output is incomplete, and every later call returns
     ///   [`MuxError::AlreadyFailed`].
     pub fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
-        if self.write_frame_unless_empty(frame)? {
+        if self.header.track(frame.track).is_some_and(Track::is_text) {
+            return Err(MuxError::InvalidFrame("text is written with another function"));
+        }
+        if self.write_unless_empty(frame, None)? {
             Ok(())
         } else {
             Err(MuxError::InvalidFrame("the frame is empty"))
         }
     }
 
-    /// Does the same as [`write_frame`](Self::write_frame), but returns `false` if there is nothing to store.
-    pub(crate) fn write_frame_unless_empty(&mut self, frame: Frame<'_>) -> Result<bool, MuxError> {
+    /// Writes a frame of any track. Returns `false` if there is nothing to store. The duration is only for text.
+    pub(crate) fn write_unless_empty(&mut self, frame: Frame<'_>, duration_ns: Option<u64>) -> Result<bool, MuxError> {
         if self.has_failed {
             return Err(MuxError::AlreadyFailed);
         }
@@ -352,9 +439,9 @@ impl<W: Write> Muxer<W> {
             self.is_header_written = true;
         }
         if is_held {
-            self.queue_frame(frame);
+            self.queue_frame(frame, duration_ns);
         } else {
-            self.write_now(frame, age, is_video)?;
+            self.write_now(frame, duration_ns, age, is_video)?;
         }
         self.has_failed = false;
         Ok(true)
@@ -363,7 +450,13 @@ impl<W: Write> Muxer<W> {
     /// Writes a frame, after the ones that were held.
     ///
     /// `age` is the difference between the timecodes of the frame and of the current cluster.
-    fn write_now(&mut self, frame: Frame<'_>, age: Option<u64>, is_video: bool) -> Result<(), MuxError> {
+    fn write_now(
+        &mut self,
+        frame: Frame<'_>,
+        duration_ns: Option<u64>,
+        age: Option<u64>,
+        is_video: bool,
+    ) -> Result<(), MuxError> {
         let needs_cluster = match age {
             None => true,
             Some(age) => {
@@ -383,16 +476,16 @@ impl<W: Write> Muxer<W> {
         self.write_queued_until(limit_ns)?;
 
         let reference_ns = self.last_track_timestamps_ns.get(frame.track.index()).copied();
-        self.write_block(frame, reference_ns.unwrap_or_default())?;
+        self.write_block(frame, duration_ns, reference_ns.unwrap_or_default())?;
         self.set_last_timestamp(frame.track, frame.timestamp_ns);
         Ok(())
     }
 
     /// Writes the remaining frames, the cues and, for a seekable output, the final sizes. Then flushes the output.
     ///
-    /// The duration is the timestamp of the last frame, or the [end](Self::set_end) that was given. The cues go in the [room](SegmentHeader::cues_room) that was kept
-    /// for them, if any. A segment that is dropped without being finalized is still
-    /// readable, up to its last frame.
+    /// The duration is the timestamp of the last frame, or the [end](Self::set_end) that was given. The cues go in the
+    /// [room](SegmentHeader::cues_room) that was kept for them, if any. A segment that is dropped without being finalized is
+    /// still readable, up to its last frame.
     ///
     /// # Errors
     ///
@@ -419,9 +512,9 @@ impl<W: Write> Muxer<W> {
             self.patch(self.encoded_header.duration_offset as u64, &bytes)?;
         }
 
-        let cues_position = self.write_cues()?;
-
         let mut seek_entries = mem::take(&mut self.encoded_header.seek_entries);
+        self.write_later_metadata(&mut seek_entries)?;
+        let cues_position = self.write_cues()?;
         seek_entries.push(SeekEntry {
             id: id::CUES,
             position: cues_position,
@@ -439,6 +532,32 @@ impl<W: Write> Muxer<W> {
         Ok(self.writer)
     }
 
+    /// Writes the tags and chapters that were added, and adds their positions to `seek_entries`.
+    fn write_later_metadata(&mut self, seek_entries: &mut Vec<SeekEntry>) -> Result<(), MuxError> {
+        let mut chapters = mem::take(&mut self.later_chapters);
+        if !chapters.is_empty() {
+            chapters.sort_by_key(|chapter| chapter.start_ns);
+            seek_entries.push(SeekEntry {
+                id: id::CHAPTERS,
+                position: self.segment_position(),
+            });
+            let mut bytes = Vec::new();
+            put_chapters(&mut bytes, &chapters);
+            self.write(&bytes)?;
+        }
+        let tags = mem::take(&mut self.later_tags);
+        if !tags.is_empty() {
+            seek_entries.push(SeekEntry {
+                id: id::TAGS,
+                position: self.segment_position(),
+            });
+            let mut bytes = Vec::new();
+            put_tags(&mut bytes, &tags, &self.header);
+            self.write(&bytes)?;
+        }
+        Ok(())
+    }
+
     fn check_queueable(&self, frame: Frame<'_>) -> Result<(), MuxError> {
         if self.queued_bytes + QueuedFrame::memory_size(frame.data) > MAX_QUEUED_BYTES {
             return Err(MuxError::TooMuchQueuedAudio);
@@ -450,7 +569,7 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    fn queue_frame(&mut self, frame: Frame<'_>) {
+    fn queue_frame(&mut self, frame: Frame<'_>, duration_ns: Option<u64>) {
         self.queued_bytes += QueuedFrame::memory_size(frame.data);
         let is_sorted = self.header.has_sorted_blocks;
         let is_before = |queued: &QueuedFrame| !is_sorted || queued.timestamp_ns <= frame.timestamp_ns;
@@ -462,6 +581,7 @@ impl<W: Write> Muxer<W> {
                 timestamp_ns: frame.timestamp_ns,
                 is_keyframe: frame.is_keyframe,
                 discard_padding_ns: frame.discard_padding_ns,
+                duration_ns,
                 data: frame.data.to_vec(),
             },
         );
@@ -518,7 +638,7 @@ impl<W: Write> Muxer<W> {
     fn write_queued(&mut self, frame: &QueuedFrame) -> Result<(), MuxError> {
         self.queued_bytes -= QueuedFrame::memory_size(&frame.data);
         // The reference is only for frames that are not keyframes, and `check_queueable` rejects the ones that need it.
-        self.write_block(frame.as_frame(), 0)?;
+        self.write_block(frame.as_frame(), frame.duration_ns, 0)?;
         if frame.timestamp_ns > self.last_timestamp_ns {
             self.set_last_timestamp(frame.track, frame.timestamp_ns);
         }
@@ -619,9 +739,11 @@ impl<W: Write> Muxer<W> {
 
     /// Writes a frame in the current cluster, and its cue point when it is the first one of the indexed track.
     ///
-    /// `reference_ns` is the timestamp of the frame that this one depends on, unless it is a keyframe.
-    fn write_block(&mut self, frame: Frame<'_>, reference_ns: u64) -> Result<(), MuxError> {
+    /// The duration is only for text. `reference_ns` is the timestamp of the frame that this one depends on, unless it is a
+    /// keyframe.
+    fn write_block(&mut self, frame: Frame<'_>, duration_ns: Option<u64>, reference_ns: u64) -> Result<(), MuxError> {
         let timecode = self.timecode(frame.timestamp_ns);
+        let is_text = self.header.track(frame.track).is_some_and(Track::is_text);
         let relative_timecode = self
             .cluster
             .as_ref()
@@ -643,6 +765,14 @@ impl<W: Write> Muxer<W> {
         let mut before = Vec::with_capacity(32);
         let mut after = Vec::new();
         match frame.discard_padding_ns.filter(|padding| *padding != 0) {
+            None if is_text => {
+                if let Some(duration_ns) = duration_ns {
+                    let end = self.timecode(frame.timestamp_ns.saturating_add(duration_ns));
+                    let duration = (end - timecode).max(duration_ns.min(1));
+                    put_uint(&mut after, id::BLOCK_DURATION, duration);
+                }
+                put_block_group(&mut before, &block_header(0), frame.data.len(), after.len());
+            }
             None => {
                 put_id(&mut before, id::SIMPLE_BLOCK);
                 put_size(&mut before, block_len);
@@ -654,15 +784,7 @@ impl<W: Write> Muxer<W> {
                     // Readers only look at whether the element is there. libwebm writes an absolute time.
                     put_uint(&mut after, id::REFERENCE_BLOCK, self.timecode(reference_ns));
                 }
-
-                let mut block_start = Vec::new();
-                put_id(&mut block_start, id::BLOCK);
-                put_size(&mut block_start, block_len);
-                block_start.extend_from_slice(&block_header(0));
-
-                put_id(&mut before, id::BLOCK_GROUP);
-                put_size(&mut before, block_start.len() + frame.data.len() + after.len());
-                before.extend_from_slice(&block_start);
+                put_block_group(&mut before, &block_header(0), frame.data.len(), after.len());
             }
         }
 
@@ -760,6 +882,18 @@ impl<W: Write> Muxer<W> {
     fn segment_position(&self) -> u64 {
         self.position - self.encoded_header.payload_offset as u64
     }
+}
+
+/// Writes the start of a block group, up to the data of the block. The elements after the block take `after_len` bytes.
+fn put_block_group(out: &mut Vec<u8>, block_header: &[u8; BLOCK_HEADER_LEN], data_len: usize, after_len: usize) {
+    let mut block_start = Vec::new();
+    put_id(&mut block_start, id::BLOCK);
+    put_size(&mut block_start, BLOCK_HEADER_LEN + data_len);
+    block_start.extend_from_slice(block_header);
+
+    put_id(out, id::BLOCK_GROUP);
+    put_size(out, block_start.len() + data_len + after_len);
+    out.extend_from_slice(&block_start);
 }
 
 #[allow(clippy::cast_precision_loss)] // The result is stored as a 32-bit float anyway.

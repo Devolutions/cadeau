@@ -3,8 +3,8 @@
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
 use xmf_webm::{
-    CodecId, Colour, Dimensions, Frame, MuxError, Muxer, Projection, Reader, SegmentHeader, SimpleTag, StereoMode, Tag,
-    Track, TrackNumber,
+    CodecId, Colour, Dimensions, Frame, MuxError, Muxer, Projection, Reader, SegmentHeader, StereoMode, Tag, Track,
+    TrackNumber,
 };
 
 use crate::ebml::{
@@ -179,12 +179,7 @@ fn the_header_describes_the_segment_and_its_tracks() {
         pose_yaw: 90.0,
         ..Projection::default()
     });
-    header.tags = vec![Tag {
-        simple_tags: vec![SimpleTag {
-            name: b"TITLE".to_vec(),
-            value: b"session".to_vec(),
-        }],
-    }];
+    header.tags = vec![Tag::new("TITLE", "session")];
 
     let video = header.add_track(video_track()).expect("add track");
     let file = mux(header, &[frame(video, 0, true, b"a")]);

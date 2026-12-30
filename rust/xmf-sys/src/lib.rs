@@ -104,6 +104,11 @@ pub mod raw {
             fn XmfWebMReader_GetTrackCount(reader: *const XmfWebMReader) -> u32,
             fn XmfWebMReader_GetTrack(reader: *const XmfWebMReader, track: u32, info: *mut XmfWebMTrackInfo) -> c_int,
             fn XmfWebMReader_GetDuration(reader: *const XmfWebMReader) -> u64,
+            fn XmfWebMReader_GetChapterCount(reader: *const XmfWebMReader) -> u32,
+            fn XmfWebMReader_GetChapter(reader: *const XmfWebMReader, index: u32, chapter: *mut XmfWebMChapter) -> c_int,
+            fn XmfWebMReader_GetTagCount(reader: *const XmfWebMReader) -> u32,
+            fn XmfWebMReader_GetTag(reader: *const XmfWebMReader, index: u32, tag: *mut XmfWebMTag) -> c_int,
+            fn XmfWebMReader_SetTrackEnabled(reader: *mut XmfWebMReader, track: u32, enabled: bool) -> c_int,
             fn XmfWebMReader_NextFrame(reader: *mut XmfWebMReader, frame: *mut XmfWebMFrame) -> c_int,
             fn XmfWebMReader_Seek(reader: *mut XmfWebMReader, time: u64, keyTime: *mut u64) -> c_int,
             fn XmfWebMReader_Refresh(reader: *mut XmfWebMReader) -> c_int,
@@ -116,6 +121,9 @@ pub mod raw {
             fn XmfWebMWriter_SetCuesRoom(writer: *mut XmfWebMWriter, size: u32) -> c_int,
             fn XmfWebMWriter_AddTrack(writer: *mut XmfWebMWriter, info: *const XmfWebMTrackInfo) -> c_int,
             fn XmfWebMWriter_WriteFrame(writer: *mut XmfWebMWriter, frame: *const XmfWebMFrame) -> c_int,
+            fn XmfWebMWriter_WriteText(writer: *mut XmfWebMWriter, track: u32, time: u64, duration: u64, text: *const c_char) -> c_int,
+            fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, chapter: *const XmfWebMChapter) -> c_int,
+            fn XmfWebMWriter_AddTag(writer: *mut XmfWebMWriter, tag: *const XmfWebMTag) -> c_int,
             fn XmfWebMWriter_Finish(writer: *mut XmfWebMWriter) -> c_int,
 
             // Image

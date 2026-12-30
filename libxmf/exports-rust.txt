@@ -87,13 +87,20 @@ XmfWebMMuxer_New
 XmfWebMMuxer_Remux
 XmfWebMMuxer_RemuxEx
 XmfWebMReader_Close
+XmfWebMReader_GetChapter
+XmfWebMReader_GetChapterCount
 XmfWebMReader_GetDuration
+XmfWebMReader_GetTag
+XmfWebMReader_GetTagCount
 XmfWebMReader_GetTrack
 XmfWebMReader_GetTrackCount
 XmfWebMReader_NextFrame
 XmfWebMReader_Open
 XmfWebMReader_Refresh
 XmfWebMReader_Seek
+XmfWebMReader_SetTrackEnabled
+XmfWebMWriter_AddChapter
+XmfWebMWriter_AddTag
 XmfWebMWriter_AddTrack
 XmfWebMWriter_Finish
 XmfWebMWriter_Free
@@ -102,5 +109,6 @@ XmfWebMWriter_SetBipBuffer
 XmfWebMWriter_SetCuesRoom
 XmfWebMWriter_SetFileName
 XmfWebMWriter_WriteFrame
+XmfWebMWriter_WriteText
 Xpp_RGBToYCbCr420_8u_P3AC4R
 Xpp_YCbCr420ToRGB_8u_P3AC4R

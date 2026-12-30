@@ -21,6 +21,7 @@ pub const XMF_WEBM_ERROR_TOO_MUCH_WAITING: c_int = -1010;
 
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;
+pub const XMF_WEBM_TEXT: u32 = 3;
 
 pub const XMF_WEBM_CODEC_OTHER: u32 = 0;
 pub const XMF_WEBM_CODEC_VP8: u32 = 1;
@@ -28,6 +29,10 @@ pub const XMF_WEBM_CODEC_VP9: u32 = 2;
 pub const XMF_WEBM_CODEC_AV1: u32 = 3;
 pub const XMF_WEBM_CODEC_OPUS: u32 = 4;
 pub const XMF_WEBM_CODEC_VORBIS: u32 = 5;
+pub const XMF_WEBM_CODEC_SUBTITLES: u32 = 6;
+pub const XMF_WEBM_CODEC_CAPTIONS: u32 = 7;
+pub const XMF_WEBM_CODEC_DESCRIPTIONS: u32 = 8;
+pub const XMF_WEBM_CODEC_METADATA: u32 = 9;
 
 /// Flag of [`XmfWebMFrame`]: decoding can start there.
 pub const XMF_WEBM_KEY_FRAME: u32 = 1;
@@ -44,7 +49,7 @@ const fn struct_size<T>() -> u32 {
 #[derive(Debug, Clone, Copy)]
 pub struct XmfWebMTrackInfo {
     pub struct_size: u32,
-    /// `XMF_WEBM_VIDEO` or `XMF_WEBM_AUDIO`; `type` in C.
+    /// `XMF_WEBM_VIDEO`, `XMF_WEBM_AUDIO` or `XMF_WEBM_TEXT`; `type` in C.
     pub kind: u32,
     pub codec: u32,
     pub width: u32,
@@ -126,6 +131,60 @@ impl Default for XmfWebMFrame {
             discard_padding: 0,
             data: ptr::null(),
             size: 0,
+        }
+    }
+}
+
+/// Named moment of a file. Times are in nanoseconds.
+///
+/// The default value has the right `struct_size`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMChapter {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub start: u64,
+    /// 0 if the chapter ends where the next one starts.
+    pub end: u64,
+    pub title: *const c_char,
+    pub language: *const c_char,
+}
+
+impl Default for XmfWebMChapter {
+    fn default() -> Self {
+        Self {
+            struct_size: struct_size::<Self>(),
+            reserved: 0,
+            start: 0,
+            end: 0,
+            title: ptr::null(),
+            language: ptr::null(),
+        }
+    }
+}
+
+/// Name and value about a file or a track.
+///
+/// The default value has the right `struct_size`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMTag {
+    pub struct_size: u32,
+    /// 0 for the whole file, 1 for the first track.
+    pub track: u32,
+    pub name: *const c_char,
+    pub value: *const c_char,
+    pub language: *const c_char,
+}
+
+impl Default for XmfWebMTag {
+    fn default() -> Self {
+        Self {
+            struct_size: struct_size::<Self>(),
+            track: 0,
+            name: ptr::null(),
+            value: ptr::null(),
+            language: ptr::null(),
         }
     }
 }

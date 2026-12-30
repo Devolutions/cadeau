@@ -7,15 +7,18 @@ use std::time::Duration;
 use std::{ptr, slice};
 
 use xmf_sys::{
-    XmfWebMFrame, XmfWebMReader, XmfWebMReader_Close, XmfWebMReader_GetDuration, XmfWebMReader_GetTrack,
-    XmfWebMReader_GetTrackCount, XmfWebMReader_NextFrame, XmfWebMReader_Open, XmfWebMReader_Refresh,
-    XmfWebMReader_Seek, XmfWebMTrackInfo, XmfWebMWriter, XmfWebMWriter_AddTrack, XmfWebMWriter_Finish,
+    XmfWebMChapter, XmfWebMFrame, XmfWebMReader, XmfWebMReader_Close, XmfWebMReader_GetChapter,
+    XmfWebMReader_GetChapterCount, XmfWebMReader_GetDuration, XmfWebMReader_GetTag, XmfWebMReader_GetTagCount,
+    XmfWebMReader_GetTrack, XmfWebMReader_GetTrackCount, XmfWebMReader_NextFrame, XmfWebMReader_Open,
+    XmfWebMReader_Refresh, XmfWebMReader_Seek, XmfWebMReader_SetTrackEnabled, XmfWebMTag, XmfWebMTrackInfo,
+    XmfWebMWriter, XmfWebMWriter_AddChapter, XmfWebMWriter_AddTag, XmfWebMWriter_AddTrack, XmfWebMWriter_Finish,
     XmfWebMWriter_Free, XmfWebMWriter_New, XmfWebMWriter_SetBipBuffer, XmfWebMWriter_SetCuesRoom,
-    XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1, XMF_WEBM_CODEC_OPUS,
-    XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9, XMF_WEBM_ERROR_ARGUMENT,
-    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_OPEN,
-    XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE,
-    XMF_WEBM_KEY_FRAME, XMF_WEBM_VIDEO,
+    XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1,
+    XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_METADATA, XMF_WEBM_CODEC_OPUS,
+    XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9,
+    XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NO_FRAME,
+    XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING,
+    XMF_WEBM_ERROR_WRITE, XMF_WEBM_KEY_FRAME, XMF_WEBM_TEXT, XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -88,6 +91,14 @@ pub enum WebmCodec {
     Av1,
     Opus,
     Vorbis,
+    /// WebVTT text to show on the picture, for people who do not know the language.
+    Subtitles,
+    /// WebVTT text to show on the picture, for people who cannot hear the sound.
+    Captions,
+    /// WebVTT text that describes the picture, to be read aloud.
+    Descriptions,
+    /// WebVTT text for programs, such as the events of a recording. Players do not show it.
+    Metadata,
     /// Another codec, with its name in the file.
     Other(String),
 }
@@ -130,6 +141,11 @@ impl WebmTrack {
             seek_pre_roll: Duration::ZERO,
         };
         Self::new(codec, kind)
+    }
+
+    /// Creates a text track, such as [`WebmCodec::Metadata`] for events. See [`WebmCue`].
+    pub fn text(codec: WebmCodec) -> Self {
+        Self::new(codec, WebmTrackKind::Text)
     }
 
     fn new(codec: WebmCodec, kind: WebmTrackKind) -> Self {
@@ -194,6 +210,86 @@ pub enum WebmTrackKind {
         /// Sound to decode before it is right, after a seek.
         seek_pre_roll: Duration,
     },
+    Text,
+}
+
+/// Content of a frame of a text track.
+///
+/// In subtitles and captions, players take `&` and `<` as the start of WebVTT markup: write `&amp;` and `&lt;`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebmCue<'a> {
+    /// Name of the cue, usually empty.
+    pub identifier: &'a str,
+    /// WebVTT settings that place the text on the picture, such as `line:0`, usually empty.
+    pub settings: &'a str,
+    pub text: &'a str,
+}
+
+impl<'a> WebmCue<'a> {
+    /// Reads the data of a frame. Returns `None` if it is not a cue in UTF-8.
+    pub fn parse(data: &'a [u8]) -> Option<Self> {
+        fn split_line(text: &str) -> Option<(&str, &str)> {
+            let (line, rest) = text.split_at(text.find(['\r', '\n'])?);
+            Some((line, rest.strip_prefix("\r\n").or_else(|| rest.get(1..))?))
+        }
+        let (identifier, rest) = split_line(std::str::from_utf8(data).ok()?)?;
+        let (settings, text) = split_line(rest)?;
+        Some(Self {
+            identifier,
+            settings,
+            text,
+        })
+    }
+}
+
+/// Named moment of a file, that players show as a mark to seek to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebmChapter {
+    pub start: Duration,
+    /// End, or `None` if this is where the next chapter starts.
+    pub end: Option<Duration>,
+    pub title: Option<String>,
+    /// Language of the title, such as `fr-CA` or `fre`. It is English when it is absent.
+    pub language: Option<String>,
+}
+
+impl WebmChapter {
+    pub fn new(start: Duration, title: &str) -> Self {
+        Self {
+            start,
+            end: None,
+            title: Some(title.to_owned()),
+            language: None,
+        }
+    }
+}
+
+/// Name and value about a file or a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebmTag {
+    /// Position of the track in [`WebmReader::tracks`], or `None` for the whole file.
+    pub track: Option<usize>,
+    /// Name, usually in capitals. Matroska defines some of them, such as `TITLE` and `COMMENT`.
+    pub name: String,
+    /// Value, which cannot be empty.
+    pub value: String,
+    /// Language of the value, such as `fr-CA` or `fre`, when it is known.
+    pub language: Option<String>,
+}
+
+impl WebmTag {
+    /// Creates a tag about the whole file.
+    pub fn new(name: &str, value: &str) -> Self {
+        Self {
+            track: None,
+            name: name.to_owned(),
+            value: value.to_owned(),
+            language: None,
+        }
+    }
 }
 
 /// Encoded frame.
@@ -203,7 +299,7 @@ pub struct WebmFrame<'a> {
     /// Position of its track in [`WebmReader::tracks`].
     pub track: usize,
     pub time: Duration,
-    /// How long it lasts, when it is known.
+    /// How long it lasts, when it is known. Most files only tell it for text.
     pub duration: Option<Duration>,
     /// Whether decoding can start there.
     pub is_keyframe: bool,
@@ -301,31 +397,35 @@ impl WebmReader {
                 XMF_WEBM_CODEC_AV1 => WebmCodec::Av1,
                 XMF_WEBM_CODEC_OPUS => WebmCodec::Opus,
                 XMF_WEBM_CODEC_VORBIS => WebmCodec::Vorbis,
+                XMF_WEBM_CODEC_SUBTITLES => WebmCodec::Subtitles,
+                XMF_WEBM_CODEC_CAPTIONS => WebmCodec::Captions,
+                XMF_WEBM_CODEC_DESCRIPTIONS => WebmCodec::Descriptions,
+                XMF_WEBM_CODEC_METADATA => WebmCodec::Metadata,
                 _ => WebmCodec::Other(codec_id.unwrap_or_default()),
             },
             codec_private,
             name,
             language,
             default_duration: known_duration(info.default_duration),
-            kind: if info.kind == XMF_WEBM_VIDEO {
-                WebmTrackKind::Video {
+            kind: match info.kind {
+                XMF_WEBM_VIDEO => WebmTrackKind::Video {
                     width: info.width,
                     height: info.height,
                     display_size: (info.display_width > 0).then_some((info.display_width, info.display_height)),
                     colors: colors(&info),
-                }
-            } else {
-                WebmTrackKind::Audio {
+                },
+                XMF_WEBM_TEXT => WebmTrackKind::Text,
+                _ => WebmTrackKind::Audio {
                     sampling_frequency: info.sampling_frequency,
                     channels: info.channels,
                     codec_delay: Duration::from_nanos(info.codec_delay),
                     seek_pre_roll: Duration::from_nanos(info.seek_pre_roll),
-                }
+                },
             },
         })
     }
 
-    /// Returns the video and audio tracks. Others are ignored.
+    /// Returns the video, audio and WebVTT tracks. Others are ignored.
     pub fn tracks(&self) -> &[WebmTrack] {
         &self.tracks
     }
@@ -334,6 +434,56 @@ impl WebmReader {
     pub fn duration(&self) -> Option<Duration> {
         // SAFETY: The reader is valid.
         known_duration(unsafe { XmfWebMReader_GetDuration(self.ptr) })
+    }
+
+    /// Returns the chapters.
+    pub fn chapters(&self) -> Result<Vec<WebmChapter>, WebmError> {
+        // SAFETY: The reader is valid.
+        let count = unsafe { XmfWebMReader_GetChapterCount(self.ptr) };
+        let get = |index| {
+            let mut chapter = XmfWebMChapter::default();
+            // SAFETY: The reader is valid, and the structure has its size.
+            WebmError::check(unsafe { XmfWebMReader_GetChapter(self.ptr, index, &mut chapter) })?;
+            Ok(WebmChapter {
+                start: Duration::from_nanos(chapter.start),
+                end: known_duration(chapter.end),
+                // SAFETY: It is null, or a null-terminated string that lives until the reader changes.
+                title: unsafe { text(chapter.title) },
+                // SAFETY: Same as above.
+                language: unsafe { text(chapter.language) },
+            })
+        };
+        (0..count).map(get).collect()
+    }
+
+    /// Returns the tags of the file and of its tracks. Those about a chapter, or about another tag, are left out.
+    pub fn tags(&self) -> Result<Vec<WebmTag>, WebmError> {
+        // SAFETY: The reader is valid.
+        let count = unsafe { XmfWebMReader_GetTagCount(self.ptr) };
+        let get = |index| {
+            let mut tag = XmfWebMTag::default();
+            // SAFETY: The reader is valid, and the structure has its size.
+            WebmError::check(unsafe { XmfWebMReader_GetTag(self.ptr, index, &mut tag) })?;
+            Ok(WebmTag {
+                track: (tag.track as usize).checked_sub(1),
+                // SAFETY: It is null, or a null-terminated string that lives until the reader changes.
+                name: unsafe { text(tag.name) }.unwrap_or_default(),
+                // SAFETY: Same as above.
+                value: unsafe { text(tag.value) }.unwrap_or_default(),
+                // SAFETY: Same as above.
+                language: unsafe { text(tag.language) },
+            })
+        };
+        (0..count).map(get).collect()
+    }
+
+    /// Skips the frames of the track at a position in [`tracks`](Self::tracks), or returns them again.
+    ///
+    /// The data of the skipped frames is not read. To look for a text in a file, disable the other tracks.
+    pub fn set_track_enabled(&mut self, track: usize, is_enabled: bool) -> Result<(), WebmError> {
+        // SAFETY: The reader is valid.
+        WebmError::check(unsafe { XmfWebMReader_SetTrackEnabled(self.ptr, track_number(track)?, is_enabled) })?;
+        Ok(())
     }
 
     /// Reads the next frame, or returns `None` at the end of the file. The frames are in the order of the file.
@@ -361,7 +511,7 @@ impl WebmReader {
     /// Moves to the last keyframe at or before `time`, or to the first one if they are all later, and returns its time.
     ///
     /// It is a keyframe of the first video track, or of the first audio track when there is no video. Without keyframes, this
-    /// moves to the start and returns `None`.
+    /// moves to the start and returns `None`. A text that started before the keyframe is not returned after this.
     pub fn seek(&mut self, time: Duration) -> Result<Option<Duration>, WebmError> {
         let mut key_time = 0;
         // SAFETY: The reader is valid, and the time is writable.
@@ -370,7 +520,7 @@ impl WebmReader {
     }
 
     /// Looks for what was added to a file that is still being written, so that [`next_frame`](Self::next_frame) can return
-    /// it. The position does not change.
+    /// it. The position does not change. The duration, the chapters and the tags can also change.
     pub fn refresh(&mut self) -> Result<(), WebmError> {
         // SAFETY: The reader is valid.
         WebmError::check(unsafe { XmfWebMReader_Refresh(self.ptr) })?;
@@ -440,14 +590,12 @@ impl WebmWriter {
     /// When `codec_private` is empty, the frames of other tracks wait in memory for the first one of this track: for a second at
     /// most with VP9, and without limit with AV1.
     pub fn add_track(&mut self, track: &WebmTrack) -> Result<usize, WebmError> {
-        let to_text = |text: &str| CString::new(text).map_err(|_| WebmError::BadArgument);
         let name = track.name.as_deref().map(to_text).transpose()?;
         let language = track.language.as_deref().map(to_text).transpose()?;
         let codec_id = match &track.codec {
             WebmCodec::Other(id) => Some(to_text(id)?),
             _ => None,
         };
-        let text = |text: &Option<CString>| text.as_ref().map_or(ptr::null(), |text| text.as_ptr());
 
         let mut info = XmfWebMTrackInfo {
             codec: match track.codec {
@@ -456,14 +604,18 @@ impl WebmWriter {
                 WebmCodec::Av1 => XMF_WEBM_CODEC_AV1,
                 WebmCodec::Opus => XMF_WEBM_CODEC_OPUS,
                 WebmCodec::Vorbis => XMF_WEBM_CODEC_VORBIS,
+                WebmCodec::Subtitles => XMF_WEBM_CODEC_SUBTITLES,
+                WebmCodec::Captions => XMF_WEBM_CODEC_CAPTIONS,
+                WebmCodec::Descriptions => XMF_WEBM_CODEC_DESCRIPTIONS,
+                WebmCodec::Metadata => XMF_WEBM_CODEC_METADATA,
                 WebmCodec::Other(_) => XMF_WEBM_CODEC_OTHER,
             },
             default_duration: track.default_duration.map_or(0, nanoseconds),
             codec_private: track.codec_private.as_ptr(),
             codec_private_size: track.codec_private.len(),
-            codec_id: text(&codec_id),
-            name: text(&name),
-            language: text(&language),
+            codec_id: or_null(&codec_id),
+            name: or_null(&name),
+            language: or_null(&language),
             ..XmfWebMTrackInfo::default()
         };
         match &track.kind {
@@ -493,6 +645,7 @@ impl WebmWriter {
                 (info.sampling_frequency, info.channels) = (*sampling_frequency, *channels);
                 (info.codec_delay, info.seek_pre_roll) = (nanoseconds(*codec_delay), nanoseconds(*seek_pre_roll));
             }
+            WebmTrackKind::Text => info.kind = XMF_WEBM_TEXT,
         }
         // SAFETY: The writer is valid. The structure has its size, and what it points to lives until the end of the call.
         let number = WebmError::check(unsafe { XmfWebMWriter_AddTrack(self.ptr, &info) })?;
@@ -504,11 +657,11 @@ impl WebmWriter {
     /// The frames of a track must come in the order of their times, or with the same time. A frame must not be older than
     /// the last picture either, or than the last frame when there is no video. Such a frame gives [`WebmError::Order`].
     ///
-    /// The duration is only used for the duration of the file. Without it, the file ends when its last frame starts.
+    /// The duration is stored for text. For the other frames, it is only used for the duration of the file: without it, the
+    /// file ends when its last frame starts.
     pub fn write_frame(&mut self, frame: &WebmFrame<'_>) -> Result<(), WebmError> {
-        let track = u32::try_from(frame.track).ok().and_then(|track| track.checked_add(1));
         let raw = XmfWebMFrame {
-            track: track.ok_or(WebmError::BadArgument)?,
+            track: track_number(frame.track)?,
             flags: if frame.is_keyframe { XMF_WEBM_KEY_FRAME } else { 0 },
             time: nanoseconds(frame.time),
             duration: frame.duration.map_or(0, nanoseconds),
@@ -519,6 +672,58 @@ impl WebmWriter {
         };
         // SAFETY: The writer is valid. The structure has its size, and the data lives until the end of the call.
         WebmError::check(unsafe { XmfWebMWriter_WriteFrame(self.ptr, &raw) })?;
+        Ok(())
+    }
+
+    /// Writes a text of the text track at a position in the file, with the same order as [`write_frame`](Self::write_frame).
+    ///
+    /// Without a duration, players may not show it. See [`WebmCue`] for the characters that need care.
+    pub fn write_text(
+        &mut self,
+        track: usize,
+        time: Duration,
+        duration: Option<Duration>,
+        text: &str,
+    ) -> Result<(), WebmError> {
+        let (track, text) = (track_number(track)?, to_text(text)?);
+        let (time, duration) = (nanoseconds(time), duration.map_or(0, nanoseconds));
+        // SAFETY: The writer is valid, and the text is a null-terminated string.
+        WebmError::check(unsafe { XmfWebMWriter_WriteText(self.ptr, track, time, duration, text.as_ptr()) })?;
+        Ok(())
+    }
+
+    /// Adds a chapter, at any time and in any order.
+    ///
+    /// They are written by [`finish`](Self::finish), hence are lost without it, and nothing tells where they are in a live
+    /// stream. For events, a text track is safer.
+    pub fn add_chapter(&mut self, chapter: &WebmChapter) -> Result<(), WebmError> {
+        let title = chapter.title.as_deref().map(to_text).transpose()?;
+        let language = chapter.language.as_deref().map(to_text).transpose()?;
+        let raw = XmfWebMChapter {
+            start: nanoseconds(chapter.start),
+            end: chapter.end.map_or(0, nanoseconds),
+            title: or_null(&title),
+            language: or_null(&language),
+            ..XmfWebMChapter::default()
+        };
+        // SAFETY: The writer is valid. The structure has its size, and its texts live until the end of the call.
+        WebmError::check(unsafe { XmfWebMWriter_AddChapter(self.ptr, &raw) })?;
+        Ok(())
+    }
+
+    /// Adds a tag. Those that come after the first frame are written by [`finish`](Self::finish), like the chapters.
+    pub fn add_tag(&mut self, tag: &WebmTag) -> Result<(), WebmError> {
+        let (name, value) = (to_text(&tag.name)?, to_text(&tag.value)?);
+        let language = tag.language.as_deref().map(to_text).transpose()?;
+        let raw = XmfWebMTag {
+            track: tag.track.map_or(Ok(0), track_number)?,
+            name: name.as_ptr(),
+            value: value.as_ptr(),
+            language: or_null(&language),
+            ..XmfWebMTag::default()
+        };
+        // SAFETY: The writer is valid. The structure has its size, and its texts live until the end of the call.
+        WebmError::check(unsafe { XmfWebMWriter_AddTag(self.ptr, &raw) })?;
         Ok(())
     }
 
@@ -535,6 +740,20 @@ impl Drop for WebmWriter {
         // SAFETY: The writer is owned, and not used again.
         unsafe { XmfWebMWriter_Free(self.ptr) };
     }
+}
+
+/// Returns the number of the track at a position.
+fn track_number(track: usize) -> Result<u32, WebmError> {
+    let number = u32::try_from(track).ok().and_then(|track| track.checked_add(1));
+    number.ok_or(WebmError::BadArgument)
+}
+
+fn to_text(text: &str) -> Result<CString, WebmError> {
+    CString::new(text).map_err(|_| WebmError::BadArgument)
+}
+
+fn or_null(text: &Option<CString>) -> *const c_char {
+    text.as_ref().map_or(ptr::null(), |text| text.as_ptr())
 }
 
 fn colors(info: &XmfWebMTrackInfo) -> Option<WebmColors> {

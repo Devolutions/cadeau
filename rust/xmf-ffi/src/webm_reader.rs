@@ -5,13 +5,13 @@ use core::ptr;
 use std::ffi::CString;
 use std::fs::File;
 
-use xmf_webm::{CodecId, ParseError, Reader, Track, TrackSettings};
+use xmf_webm::{Chapter, CodecId, ParseError, Reader, SegmentHeader, TagTarget, TextKind, Track, TrackSettings};
 
 use crate::webm_types::{
-    checked_size, ERROR_ARGUMENT, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_OPEN, ERROR_READ,
-    KEY_FRAME,
+    checked_size, AUDIO, ERROR_ARGUMENT, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_OPEN,
+    ERROR_READ, KEY_FRAME, TEXT, VIDEO,
 };
-use crate::{guard, path, XmfWebMFrame, XmfWebMTrackInfo};
+use crate::{guard, path, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
 /// Reads a WebM file.
 #[derive(Debug)]
@@ -19,6 +19,9 @@ pub struct XmfWebMReader {
     reader: Reader<File>,
     /// Texts of each track, which the caller may read until the reader is closed.
     texts: Vec<TrackTexts>,
+    /// Same for these, but until the reader is refreshed.
+    chapters: Vec<ChapterTexts>,
+    tags: Vec<FlatTag>,
 }
 
 #[derive(Debug)]
@@ -28,10 +31,94 @@ struct TrackTexts {
     language: Option<CString>,
 }
 
+#[derive(Debug)]
+struct ChapterTexts {
+    start_ns: u64,
+    end_ns: Option<u64>,
+    title: Option<CString>,
+    language: Option<CString>,
+}
+
+/// Tag of the file, or of one track.
+#[derive(Debug)]
+struct FlatTag {
+    /// 0 for the whole file.
+    track: u32,
+    name: CString,
+    value: CString,
+    language: Option<CString>,
+}
+
+/// The parser of the files stops the texts at their first null byte.
+fn to_text(text: &Vec<u8>) -> Option<CString> {
+    CString::new(text.as_slice()).ok()
+}
+
+fn or_null(text: Option<&CString>) -> *const c_char {
+    text.map_or(ptr::null(), |text| text.as_ptr())
+}
+
+impl ChapterTexts {
+    fn new(chapter: &Chapter) -> Self {
+        let title = chapter.titles.first();
+        let language = title.and_then(|title| title.language_bcp47.as_ref().or(title.language.as_ref()));
+        Self {
+            start_ns: chapter.start_ns,
+            end_ns: chapter.end_ns,
+            title: title.and_then(|title| to_text(&title.text)),
+            language: language.and_then(to_text),
+        }
+    }
+}
+
+/// Lists the tags of the file and of its tracks. Those about chapters, or about other tags, are left out.
+fn flatten_tags(header: &SegmentHeader) -> Vec<FlatTag> {
+    let mut flat = Vec::new();
+    for tag in &header.tags {
+        let tracks: Vec<u32> = if tag.targets.is_empty() {
+            vec![0]
+        } else {
+            let to_track = |target: &TagTarget| match target {
+                TagTarget::Track(number) => Some(number.get().into()),
+                _ => None,
+            };
+            tag.targets.iter().filter_map(to_track).collect()
+        };
+        for track in tracks {
+            flat.extend(tag.simple_tags.iter().filter_map(|tag| {
+                Some(FlatTag {
+                    track,
+                    name: to_text(&tag.name)?,
+                    value: to_text(&tag.value)?,
+                    language: tag.language_bcp47.as_ref().or(tag.language.as_ref()).and_then(to_text),
+                })
+            }));
+        }
+    }
+    flat
+}
+
+impl XmfWebMReader {
+    fn new(reader: Reader<File>) -> Self {
+        let mut reader = Self {
+            texts: reader.header().tracks.iter().map(TrackTexts::new).collect(),
+            reader,
+            chapters: Vec::new(),
+            tags: Vec::new(),
+        };
+        reader.update_metadata();
+        reader
+    }
+
+    fn update_metadata(&mut self) {
+        let header = self.reader.header();
+        self.chapters = header.chapters.iter().map(ChapterTexts::new).collect();
+        self.tags = flatten_tags(header);
+    }
+}
+
 impl TrackTexts {
     fn new(track: &Track) -> Self {
-        // The reader stops at the first null byte.
-        let to_text = |text: &Vec<u8>| CString::new(text.as_slice()).ok();
         let language = track.language_bcp47.as_ref().or(track.language.as_ref());
         Self {
             codec_id: CString::new(track.codec_id.as_bytes()).unwrap_or_default(),
@@ -61,8 +148,7 @@ pub unsafe extern "C" fn XmfWebMReader_Open(path: *const c_char, error: *mut c_i
         let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
         let file = File::open(path).map_err(|_| ERROR_OPEN)?;
         let reader = Reader::new(file).map_err(|error| to_code(&error))?;
-        let texts = reader.header().tracks.iter().map(TrackTexts::new).collect();
-        Ok(Box::into_raw(Box::new(XmfWebMReader { reader, texts })))
+        Ok(Box::into_raw(Box::new(XmfWebMReader::new(reader))))
     });
     let (reader, code) = match result {
         Ok(reader) => (reader, 0),
@@ -139,17 +225,24 @@ pub unsafe extern "C" fn XmfWebMReader_GetTrack(
 }
 
 fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
-    let text = |text: &Option<CString>| text.as_ref().map_or(ptr::null(), |text| text.as_ptr());
     let codec_private = track.codec_private.as_deref().filter(|data| !data.is_empty());
     let mut info = XmfWebMTrackInfo {
         struct_size: 0,
-        kind: if track.is_video() { 1 } else { 2 },
+        kind: match &track.settings {
+            TrackSettings::Video(_) => VIDEO,
+            TrackSettings::Text => TEXT,
+            _ => AUDIO,
+        },
         codec: match track.codec_id {
             CodecId::Vp8 => 1,
             CodecId::Vp9 => 2,
             CodecId::Av1 => 3,
             CodecId::Opus => 4,
             CodecId::Vorbis => 5,
+            CodecId::WebVtt(TextKind::Subtitles) => 6,
+            CodecId::WebVtt(TextKind::Captions) => 7,
+            CodecId::WebVtt(TextKind::Descriptions) => 8,
+            CodecId::WebVtt(TextKind::Metadata) => 9,
             _ => 0,
         },
         width: 0,
@@ -168,8 +261,8 @@ fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
         codec_private: codec_private.map_or(ptr::null(), <[u8]>::as_ptr),
         codec_private_size: codec_private.map_or(0, <[u8]>::len),
         codec_id: texts.codec_id.as_ptr(),
-        name: text(&texts.name),
-        language: text(&texts.language),
+        name: or_null(texts.name.as_ref()),
+        language: or_null(texts.language.as_ref()),
     };
     match &track.settings {
         TrackSettings::Video(video) => {
@@ -204,6 +297,114 @@ pub unsafe extern "C" fn XmfWebMReader_GetDuration(reader: *const XmfWebMReader)
     // SAFETY: Same contract.
     let reader = unsafe { reader.as_ref() };
     reader.and_then(|reader| reader.reader.duration_ns()).unwrap_or(0)
+}
+
+/// Returns the number of chapters.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetChapterCount(reader: *const XmfWebMReader) -> u32 {
+    // SAFETY: Same contract.
+    let reader = unsafe { reader.as_ref() };
+    reader.map_or(0, |reader| u32::try_from(reader.chapters.len()).unwrap_or(0))
+}
+
+/// Gets a chapter, whose index starts at 0. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere. `chapter` must be null or writable for the size at its start.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetChapter(
+    reader: *const XmfWebMReader,
+    index: u32,
+    chapter: *mut XmfWebMChapter,
+) -> c_int {
+    // SAFETY: Same contract.
+    let Some(struct_size) = (unsafe { checked_size(chapter) }) else {
+        return ERROR_ARGUMENT;
+    };
+    // SAFETY: Same contract.
+    let chapters = unsafe { reader.as_ref() }.map_or(&[][..], |reader| &reader.chapters);
+    let Some(found) = usize::try_from(index).ok().and_then(|index| chapters.get(index)) else {
+        return ERROR_ARGUMENT;
+    };
+    // SAFETY: It has room for the structure.
+    unsafe {
+        chapter.write(XmfWebMChapter {
+            struct_size,
+            reserved: 0,
+            start: found.start_ns,
+            end: found.end_ns.unwrap_or(0),
+            title: or_null(found.title.as_ref()),
+            language: or_null(found.language.as_ref()),
+        });
+    }
+    0
+}
+
+/// Returns the number of tags.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetTagCount(reader: *const XmfWebMReader) -> u32 {
+    // SAFETY: Same contract.
+    let reader = unsafe { reader.as_ref() };
+    reader.map_or(0, |reader| u32::try_from(reader.tags.len()).unwrap_or(0))
+}
+
+/// Gets a tag, whose index starts at 0. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere. `tag` must be null or writable for the size at its start.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetTag(reader: *const XmfWebMReader, index: u32, tag: *mut XmfWebMTag) -> c_int {
+    // SAFETY: Same contract.
+    let Some(struct_size) = (unsafe { checked_size(tag) }) else {
+        return ERROR_ARGUMENT;
+    };
+    // SAFETY: Same contract.
+    let tags = unsafe { reader.as_ref() }.map_or(&[][..], |reader| &reader.tags);
+    let Some(found) = usize::try_from(index).ok().and_then(|index| tags.get(index)) else {
+        return ERROR_ARGUMENT;
+    };
+    // SAFETY: It has room for the structure.
+    unsafe {
+        tag.write(XmfWebMTag {
+            struct_size,
+            track: found.track,
+            name: found.name.as_ptr(),
+            value: found.value.as_ptr(),
+            language: or_null(found.language.as_ref()),
+        });
+    }
+    0
+}
+
+/// Skips the frames of a track, or returns them again. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_SetTrackEnabled(reader: *mut XmfWebMReader, track: u32, enabled: bool) -> c_int {
+    guard(ERROR_INTERNAL, || {
+        // SAFETY: Same contract.
+        let Some(reader) = (unsafe { reader.as_mut() }) else {
+            return ERROR_ARGUMENT;
+        };
+        let index = usize::try_from(track).ok().and_then(|track| track.checked_sub(1));
+        let Some(number) = index.and_then(|index| reader.reader.header().track_number(index)) else {
+            return ERROR_ARGUMENT;
+        };
+        reader.reader.set_track_enabled(number, enabled);
+        0
+    })
 }
 
 /// Reads the next frame. Returns 1, 0 at the end of the file, or an error.
@@ -281,6 +482,8 @@ pub unsafe extern "C" fn XmfWebMReader_Refresh(reader: *mut XmfWebMReader) -> c_
         let Some(reader) = (unsafe { reader.as_mut() }) else {
             return ERROR_ARGUMENT;
         };
-        reader.reader.refresh().map_or_else(|error| to_code(&error), |()| 0)
+        let result = reader.reader.refresh();
+        reader.update_metadata();
+        result.map_or_else(|error| to_code(&error), |()| 0)
     })
 }

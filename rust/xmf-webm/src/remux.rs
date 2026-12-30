@@ -7,8 +7,10 @@ use std::{error, fmt, vec};
 
 use crate::ebml::{uint_len, SMALLEST_VOID};
 use crate::header::{SegmentHeader, TrackNumber, MAX_CUES_ROOM};
+use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
 use crate::parse::{read_header, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack, ParseError, Source};
+use crate::reader::find_later_metadata;
 
 /// Error returned when a recording cannot be rewritten.
 #[derive(Debug)]
@@ -62,9 +64,9 @@ pub struct RemuxOptions {
     ///
     /// The input is then read twice, but without its frames the first time.
     pub cues_first: bool,
-    /// Copies all the video and audio tracks, and settings that are lost otherwise.
+    /// Copies all the video, audio and WebVTT tracks, the chapters and tags, and settings that are lost otherwise.
     ///
-    /// Each track then keeps its own frames. The settings are the ID, language, default duration, flags and delays of the
+    /// Each track then keeps its own frames. Chapters and tags go before the clusters. The settings are the ID, language, default duration, flags and delays of the
     /// tracks, the size, unit and cropping of the display, the stereo mode, the exact sampling frequency, and the title and
     /// the date of the file. The blocks are in the order of their timestamps. The cues only have keyframes, of the first video
     /// track when there is one.
@@ -117,14 +119,19 @@ impl<R: Read + Seek> Recording<R> {
     pub fn parse_with(reader: R, options: RemuxOptions) -> Result<Self, ParseError> {
         let mut source = Source::new(reader)?;
         let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
-        let input = read_header(&mut source, detail)?;
+        let mut input = read_header(&mut source, detail)?;
         check_clusters(&mut source, input.clusters.clone())?;
+        if options.keep_all {
+            for position in find_later_metadata(&mut source, &input)? {
+                input.read_later(&mut source, position)?;
+            }
+        }
 
         let mut header = SegmentHeader::new("Devolutions Cadeau");
         header.timecode_scale_ns = input.info.timecode_scale_ns;
         header.title = input.info.title;
         header.date_utc_ns = input.info.date_utc_ns;
-        header.tags = input.tags;
+        header.chapters = input.chapters;
         header.has_only_keyframe_cues = options.keep_all;
         header.has_sorted_blocks = options.keep_all;
         let input_tracks = if options.keep_all {
@@ -132,6 +139,7 @@ impl<R: Read + Seek> Recording<R> {
         } else {
             map_tracks(input.tracks, &mut header)
         };
+        header.tags = resolve_tags(input.tags, &header);
         Ok(Self {
             source,
             header,
@@ -158,7 +166,7 @@ impl<R: Read + Seek> Recording<R> {
 
     /// Writes a seekable copy of the recording to `output`, which is returned.
     ///
-    /// Only video and audio tracks are copied. When there are several of the same type, all their frames go to the last
+    /// Only video and audio tracks are copied, unless [`RemuxOptions::keep_all`] is set. When there are several of the same type, all their frames go to the last
     /// one, unless [`RemuxOptions::keep_all`] is set. A frame that has nothing to store is left out, such as an AV1 packet
     /// with only a delimiter.
     ///
@@ -176,8 +184,8 @@ impl<R: Read + Seek> Recording<R> {
             muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
         }
         let mut frames = self.into_frames();
-        while let Some(frame) = frames.next_frame()? {
-            muxer.write_frame_unless_empty(frame)?;
+        while let Some((frame, duration_ns)) = frames.next_timed_frame()? {
+            muxer.write_unless_empty(frame, duration_ns)?;
         }
         Ok(muxer.finalize()?)
     }
@@ -185,7 +193,7 @@ impl<R: Read + Seek> Recording<R> {
     /// Reads the frames, for instance to decode them.
     ///
     /// They are those that [`remux`](Self::remux) copies: the ones of the last video track and of the last audio track, or
-    /// of all of them with [`RemuxOptions::keep_all`].
+    /// of all of them, with the text, with [`RemuxOptions::keep_all`].
     pub fn into_frames(self) -> Frames<R> {
         Frames {
             blocks: Blocks::new(self.clusters.clone()),
@@ -248,9 +256,13 @@ impl<R: Read + Seek> Recording<R> {
             .and_then(|timecode| timecode.checked_mul(self.timecode_scale_ns))
             .filter(|timestamp| i64::try_from(*timestamp).is_ok())
             .ok_or(MuxError::TimestampOutOfRange)?;
+        let duration_ns = block
+            .duration
+            .and_then(|duration| duration.checked_mul(self.timecode_scale_ns));
         Ok(Some(OpenBlock {
             track,
             timestamp_ns,
+            duration_ns,
             is_keyframe: block.is_keyframe,
             discard_padding_ns: block.discard_padding_ns,
             frames: block.frames.into_iter(),
@@ -288,6 +300,8 @@ struct OpenCluster {
 struct OpenBlock {
     track: TrackNumber,
     timestamp_ns: u64,
+    /// Duration of all the frames together.
+    duration_ns: Option<u64>,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
     frames: vec::IntoIter<FrameRange>,
@@ -301,6 +315,11 @@ impl<R: Read + Seek> Frames<R> {
     /// Fails when a cluster starts with an invalid block, when a timestamp is out of range, or when the input fails. There
     /// are no more frames after an error.
     pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RemuxError> {
+        Ok(self.next_timed_frame()?.map(|(frame, _)| frame))
+    }
+
+    /// Returns the next frame with the duration of its block, which only matters for text.
+    fn next_timed_frame(&mut self) -> Result<Option<(Frame<'_>, Option<u64>)>, RemuxError> {
         if self.is_finished {
             return Ok(None);
         }
@@ -319,13 +338,14 @@ impl<R: Read + Seek> Frames<R> {
         };
         self.recording.source.read_frame(range, &mut self.data)?;
         self.is_finished = false;
-        Ok(Some(Frame {
+        let frame = Frame {
             track: block.track,
             timestamp_ns: block.timestamp_ns,
             is_keyframe: block.is_keyframe,
             discard_padding_ns: block.discard_padding_ns,
             data: &self.data,
-        }))
+        };
+        Ok(Some((frame, block.duration_ns)))
     }
 }
 
@@ -428,7 +448,7 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
     mappings
 }
 
-/// Adds the video and audio tracks to `header`, each with its own frames.
+/// Adds the tracks that are described to `header`, each with its own frames.
 pub(crate) fn map_all_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMapping> {
     let to_mapping = |track: InputTrack| TrackMapping {
         input_number: track.number,

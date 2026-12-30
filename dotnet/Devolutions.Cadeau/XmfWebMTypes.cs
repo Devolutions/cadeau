@@ -60,6 +60,9 @@ namespace Devolutions.Cadeau
     {
         Video = 1,
         Audio = 2,
+
+        /// <summary>Text with times. See <see cref="XmfWebMCue"/>.</summary>
+        Text = 3,
     }
 
     public enum XmfWebMCodec : uint
@@ -71,6 +74,18 @@ namespace Devolutions.Cadeau
         AV1 = 3,
         Opus = 4,
         Vorbis = 5,
+
+        /// <summary>WebVTT text to show on the picture, for people who do not know the language.</summary>
+        Subtitles = 6,
+
+        /// <summary>WebVTT text to show on the picture, for people who cannot hear the sound.</summary>
+        Captions = 7,
+
+        /// <summary>WebVTT text that describes the picture, to be read aloud.</summary>
+        Descriptions = 8,
+
+        /// <summary>WebVTT text for programs, such as the events of a recording. Players do not show it.</summary>
+        Metadata = 9,
     }
 
     /// <summary>Colors of a video track, as codes of ITU-T H.273 where 2 means unknown.</summary>
@@ -144,10 +159,10 @@ namespace Devolutions.Cadeau
             {
                 Type = (XmfWebMTrackType)info.Type,
                 Codec = (XmfWebMCodec)info.Codec,
-                CodecId = ReadText(info.CodecId),
-                CodecPrivate = info.CodecPrivate == IntPtr.Zero ? null : ReadBytes(info.CodecPrivate, checked((int)info.CodecPrivateSize)),
-                Name = ReadText(info.Name),
-                Language = ReadText(info.Language),
+                CodecId = XmfWebMText.Read(info.CodecId),
+                CodecPrivate = info.CodecPrivate == IntPtr.Zero ? null : XmfWebMText.ReadBytes(info.CodecPrivate, checked((int)info.CodecPrivateSize)),
+                Name = XmfWebMText.Read(info.Name),
+                Language = XmfWebMText.Read(info.Language),
                 Width = info.Width,
                 Height = info.Height,
                 DisplayWidth = info.DisplayWidth,
@@ -166,8 +181,81 @@ namespace Devolutions.Cadeau
                 DefaultDuration = info.DefaultDuration,
             };
         }
+    }
 
-        private static byte[] ReadBytes(IntPtr data, int size)
+    /// <summary>Content of a frame of a text track.</summary>
+    /// <remarks>
+    /// In subtitles and captions, players take "&amp;" and "&lt;" as the start of WebVTT markup: write "&amp;amp;" and "&amp;lt;".
+    /// </remarks>
+    public sealed class XmfWebMCue
+    {
+        /// <summary>Name of the cue, usually empty.</summary>
+        public string Identifier { get; private set; }
+
+        /// <summary>WebVTT settings that place the text on the picture, such as "line:0", usually empty.</summary>
+        public string Settings { get; private set; }
+
+        public string Text { get; private set; }
+
+        /// <summary>Reads the data of a frame. Returns null if it is not a cue.</summary>
+        public static XmfWebMCue Parse(byte[] data)
+        {
+            string text = Encoding.UTF8.GetString(data ?? throw new ArgumentNullException(nameof(data)));
+            string identifier = TakeLine(ref text);
+            string settings = TakeLine(ref text);
+            return settings == null ? null : new XmfWebMCue { Identifier = identifier, Settings = settings, Text = text };
+        }
+
+        private static string TakeLine(ref string text)
+        {
+            int end = text.IndexOfAny(new[] { '\r', '\n' });
+            if (end < 0)
+            {
+                return null;
+            }
+
+            string line = text.Substring(0, end);
+            bool hasTwoCharacters = text[end] == '\r' && end + 1 < text.Length && text[end + 1] == '\n';
+            text = text.Substring(end + (hasTwoCharacters ? 2 : 1));
+            return line;
+        }
+    }
+
+    /// <summary>Named moment of a file, that players show as a mark to seek to. Times are in nanoseconds.</summary>
+    public sealed class XmfWebMChapter
+    {
+        public ulong Start { get; set; }
+
+        /// <summary>0 if the chapter ends where the next one starts.</summary>
+        public ulong End { get; set; }
+
+        public string Title { get; set; }
+
+        /// <summary>Language of the title, such as "fr-CA" or "fre". Null means English.</summary>
+        public string Language { get; set; }
+    }
+
+    /// <summary>Name and value about a file or a track.</summary>
+    public sealed class XmfWebMTag
+    {
+        /// <summary>Number of the track, or 0 for the whole file.</summary>
+        public uint Track { get; set; }
+
+        /// <summary>
+        /// Name, usually in capitals. Matroska defines some of them, such as "TITLE", "COMMENT" and "DATE_RECORDED".
+        /// </summary>
+        public string Name { get; set; }
+
+        /// <summary>Value, which cannot be empty.</summary>
+        public string Value { get; set; }
+
+        /// <summary>Language of the value, such as "fr-CA" or "fre", or null if it is unknown.</summary>
+        public string Language { get; set; }
+    }
+
+    internal static class XmfWebMText
+    {
+        public static byte[] ReadBytes(IntPtr data, int size)
         {
             byte[] bytes = new byte[size];
             Marshal.Copy(data, bytes, 0, size);
@@ -175,7 +263,7 @@ namespace Devolutions.Cadeau
         }
 
         // Marshal.PtrToStringUTF8 is not in .NET Standard 2.0.
-        private static string ReadText(IntPtr text)
+        public static string Read(IntPtr text)
         {
             if (text == IntPtr.Zero)
             {
@@ -190,6 +278,27 @@ namespace Devolutions.Cadeau
 
             return Encoding.UTF8.GetString(ReadBytes(text, length));
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct XmfWebMChapterInfo
+    {
+        public uint StructSize;
+        public uint Reserved;
+        public ulong Start;
+        public ulong End;
+        public IntPtr Title;
+        public IntPtr Language;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct XmfWebMTagInfo
+    {
+        public uint StructSize;
+        public uint Track;
+        public IntPtr Name;
+        public IntPtr Value;
+        public IntPtr Language;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -235,7 +344,7 @@ namespace Devolutions.Cadeau
 
         public ulong Time;
 
-        /// <summary>0 if it is unknown.</summary>
+        /// <summary>0 if it is unknown. Most files only have it for text.</summary>
         public ulong Duration;
 
         /// <summary>Nanoseconds to remove from the end of the decoded sound, or from its start if negative.</summary>

@@ -32,6 +32,8 @@ typedef enum
 {
 	XMF_WEBM_VIDEO = 1,
 	XMF_WEBM_AUDIO = 2,
+	/** Text with times. See XmfWebMFrame::data. */
+	XMF_WEBM_TEXT = 3,
 } XmfWebMTrackType;
 
 typedef enum
@@ -43,6 +45,14 @@ typedef enum
 	XMF_WEBM_CODEC_AV1 = 3,
 	XMF_WEBM_CODEC_OPUS = 4,
 	XMF_WEBM_CODEC_VORBIS = 5,
+	/** WebVTT text to show on the picture, for people who do not know the language. */
+	XMF_WEBM_CODEC_SUBTITLES = 6,
+	/** WebVTT text to show on the picture, for people who cannot hear the sound. */
+	XMF_WEBM_CODEC_CAPTIONS = 7,
+	/** WebVTT text that describes the picture, to be read aloud. */
+	XMF_WEBM_CODEC_DESCRIPTIONS = 8,
+	/** WebVTT text for programs, such as the events of a recording. Players do not show it. */
+	XMF_WEBM_CODEC_METADATA = 9,
 } XmfWebMCodec;
 
 /** Settings of a track. Those that do not apply to it are 0 or NULL. */
@@ -109,12 +119,50 @@ typedef struct
 	uint32_t reserved;
 	/** In nanoseconds. */
 	uint64_t time;
-	/** In nanoseconds, or 0 if it is unknown. */
+	/** In nanoseconds, or 0 if it is unknown. Most files only have it for text. */
 	uint64_t duration;
 	/** Nanoseconds to remove from the end of the decoded sound, or from its start if negative. */
 	int64_t discard_padding;
+	/**
+	 * Encoded data. For text, this is UTF-8 without a null character at the end, made of these parts:
+	 * - an identifier, usually empty, and a line feed;
+	 * - WebVTT settings such as "line:0", usually empty, and a line feed;
+	 * - the text, which can have several lines.
+	 */
 	const uint8_t* data;
 	size_t size;
 } XmfWebMFrame;
+
+/** Named moment, that players show as a mark to seek to. */
+typedef struct
+{
+	/** sizeof(XmfWebMChapter), so that fields can be added later. */
+	uint32_t struct_size;
+	/** Always 0. */
+	uint32_t reserved;
+	/** In nanoseconds. */
+	uint64_t start;
+	/** In nanoseconds, or 0 if the chapter ends where the next one starts. */
+	uint64_t end;
+	/** Title in UTF-8, or NULL. */
+	const char* title;
+	/** Language of the title, such as "fr-CA" or "fre". NULL means English. */
+	const char* language;
+} XmfWebMChapter;
+
+/** Name and value about a file or a track. */
+typedef struct
+{
+	/** sizeof(XmfWebMTag), so that fields can be added later. */
+	uint32_t struct_size;
+	/** Number of the track, or 0 for the whole file. */
+	uint32_t track;
+	/** Name in UTF-8, usually in capitals. Matroska defines some of them, such as "TITLE", "COMMENT" and "DATE_RECORDED". */
+	const char* name;
+	/** Value in UTF-8, which cannot be empty. */
+	const char* value;
+	/** Language of the value, such as "fr-CA" or "fre", or NULL if it is unknown. */
+	const char* language;
+} XmfWebMTag;
 
 #endif /* XMF_WEBM_TYPES_H */

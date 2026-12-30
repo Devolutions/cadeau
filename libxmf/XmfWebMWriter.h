@@ -65,7 +65,7 @@ extern "C"
 	 * frames of other tracks that come before it wait in memory, for a second at most with VP9, and without limit with AV1.
 	 *
 	 * @param info  Settings, such as those from XmfWebMReader_GetTrack. Set the whole structure to 0 first, then struct_size,
-	 *              type, codec, and width and height, or sampling_frequency and channels.
+	 *              type, codec, and width and height, or sampling_frequency and channels. Text needs nothing else.
 	 * @return The number of the track, from 1, or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfWebMWriter_AddTrack(XmfWebMWriter* writer, const XmfWebMTrackInfo* info);
@@ -81,17 +81,55 @@ extern "C"
 	 * After XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_ORDER and XMF_WEBM_ERROR_TOO_MUCH_WAITING, only this
 	 * frame is lost, and the next ones can be written. After XMF_WEBM_ERROR_WRITE, all the next calls fail too.
 	 *
-	 * In a file with video, sound waits in memory for the next picture. It is not in the file before that.
+	 * In a file with video, sound and text wait in memory for the next picture. They are not in the file before that.
 	 *
 	 * @param frame  Frame to write. Set the whole structure to 0 first, then the fields:
 	 *               - time: it is rounded down to the millisecond;
-	 *               - duration: optional, and only used for the duration of the file. Without it, the file ends when its last
-	 *                 frame starts;
+	 *               - duration: optional. It is stored for text. For the other frames, it is only used for the duration of the
+	 *                 file. Without it, the file ends when its last frame starts;
 	 *               - flags: XMF_WEBM_KEY_FRAME for the key frames of video. It is not needed for sound. The first frame of
 	 *                 a VP9 or AV1 track without codec_private must be a key frame.
 	 * @return 0, or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfWebMWriter_WriteFrame(XmfWebMWriter* writer, const XmfWebMFrame* frame);
+
+	/**
+	 * Writes a text of a text track. This is simpler than XmfWebMWriter_WriteFrame, and has the same rules for the order.
+	 *
+	 * In subtitles and captions, write "&amp;" for "&" and "&lt;" for "<": players take these characters as WebVTT markup.
+	 * Programs that convert the track to a WebVTT file cut the text at an empty line, and at "-->".
+	 *
+	 * For the events of a recording, use a track with XMF_WEBM_CODEC_METADATA. They are in the file soon after they are
+	 * written, unlike chapters.
+	 *
+	 * @param time      In nanoseconds. It is rounded down to the millisecond.
+	 * @param duration  In nanoseconds, or 0 if it is unknown. Players may not show a text without a duration.
+	 * @param text      Text in UTF-8.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMWriter_WriteText(XmfWebMWriter* writer, uint32_t track, uint64_t time, uint64_t duration, const char* text);
+
+	/**
+	 * Adds a chapter. This is possible at any time before XmfWebMWriter_Finish, in any order.
+	 *
+	 * The chapters are written by XmfWebMWriter_Finish: they are lost without it. Do not use them for a live stream, where
+	 * nothing tells where they are.
+	 *
+	 * @param chapter  Chapter to add. Its texts are copied.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMWriter_AddChapter(XmfWebMWriter* writer, const XmfWebMChapter* chapter);
+
+	/**
+	 * Adds a tag. This is possible at any time before XmfWebMWriter_Finish.
+	 *
+	 * Those that come before the first frame are at the start of the file. The other ones are written by XmfWebMWriter_Finish,
+	 * like the chapters.
+	 *
+	 * @param tag  Tag to add. Its texts are copied. The track must exist.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMWriter_AddTag(XmfWebMWriter* writer, const XmfWebMTag* tag);
 
 	/**
 	 * Completes and closes the output. The writer can only be freed after this, even if it fails.

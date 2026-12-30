@@ -54,6 +54,15 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfWebMWriter_WriteFrame")]
             public static extern int WriteFrame(WriterHandle writer, ref XmfWebMFrame frame);
 
+            [DllImport(Lib, EntryPoint = "XmfWebMWriter_WriteText")]
+            public static extern int WriteText(WriterHandle writer, uint track, ulong time, ulong duration, byte[] text);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMWriter_AddChapter")]
+            public static extern int AddChapter(WriterHandle writer, ref XmfWebMChapterInfo chapter);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMWriter_AddTag")]
+            public static extern int AddTag(WriterHandle writer, ref XmfWebMTagInfo tag);
+
             [DllImport(Lib, EntryPoint = "XmfWebMWriter_Finish")]
             public static extern int Finish(WriterHandle writer);
         }
@@ -166,7 +175,8 @@ namespace Devolutions.Cadeau
         /// </param>
         /// <param name="isKeyFrame">Whether decoding can start at this frame. It does not matter for sound.</param>
         /// <param name="duration">
-        /// In nanoseconds, or 0. It is only used for the duration of the file. Without it, the file ends when its last frame starts.
+        /// In nanoseconds, or 0. It is stored for text. For the other frames, it is only used for the duration of the file: without
+        /// it, the file ends when its last frame starts.
         /// </param>
         /// <exception cref="XmfWebMException">
         /// The frame cannot be written. After <see cref="XmfWebMError.Write"/>, all the next calls fail too.
@@ -204,6 +214,85 @@ namespace Devolutions.Cadeau
         {
             frame.StructSize = (uint)Marshal.SizeOf<XmfWebMFrame>();
             XmfWebMException.Check(Ffi.WriteFrame(this.handle, ref frame));
+        }
+
+        /// <summary>Writes a text of a text track. The order is the same as for the frames.</summary>
+        /// <param name="track">Number of the track.</param>
+        /// <param name="text">Text. See <see cref="XmfWebMCue"/> for the characters that need care.</param>
+        /// <param name="time">In nanoseconds.</param>
+        /// <param name="duration">In nanoseconds, or 0 if it is unknown: players may then not show the text.</param>
+        /// <exception cref="XmfWebMException">The text cannot be written.</exception>
+        public void WriteText(uint track, string text, ulong time, ulong duration)
+        {
+            byte[] bytes = ToText(text ?? throw new ArgumentNullException(nameof(text)));
+            XmfWebMException.Check(Ffi.WriteText(this.handle, track, time, duration, bytes));
+        }
+
+        /// <summary>
+        /// Adds a chapter, at any time and in any order. They are written by <see cref="Finish"/>, hence are lost without it, and
+        /// nothing tells where they are in a live stream. For events, a text track is safer.
+        /// </summary>
+        /// <exception cref="XmfWebMException">The times are not valid, or the output is complete.</exception>
+        public void AddChapter(XmfWebMChapter chapter)
+        {
+            if (chapter == null)
+            {
+                throw new ArgumentNullException(nameof(chapter));
+            }
+
+            XmfWebMChapterInfo info = new XmfWebMChapterInfo
+            {
+                StructSize = (uint)Marshal.SizeOf<XmfWebMChapterInfo>(),
+                Start = chapter.Start,
+                End = chapter.End,
+            };
+            GCHandle title = GCHandle.Alloc(ToText(chapter.Title), GCHandleType.Pinned);
+            GCHandle language = GCHandle.Alloc(ToText(chapter.Language), GCHandleType.Pinned);
+            try
+            {
+                info.Title = title.AddrOfPinnedObject();
+                info.Language = language.AddrOfPinnedObject();
+                XmfWebMException.Check(Ffi.AddChapter(this.handle, ref info));
+            }
+            finally
+            {
+                title.Free();
+                language.Free();
+            }
+        }
+
+        /// <summary>
+        /// Adds a tag. Those that come after the first frame are written by <see cref="Finish"/>, like the chapters.
+        /// </summary>
+        /// <exception cref="XmfWebMException">There is no name, no value or no such track, or the output is complete.</exception>
+        public void AddTag(XmfWebMTag tag)
+        {
+            if (tag == null)
+            {
+                throw new ArgumentNullException(nameof(tag));
+            }
+
+            XmfWebMTagInfo info = new XmfWebMTagInfo
+            {
+                StructSize = (uint)Marshal.SizeOf<XmfWebMTagInfo>(),
+                Track = tag.Track,
+            };
+            GCHandle name = GCHandle.Alloc(ToText(tag.Name), GCHandleType.Pinned);
+            GCHandle value = GCHandle.Alloc(ToText(tag.Value), GCHandleType.Pinned);
+            GCHandle language = GCHandle.Alloc(ToText(tag.Language), GCHandleType.Pinned);
+            try
+            {
+                info.Name = name.AddrOfPinnedObject();
+                info.Value = value.AddrOfPinnedObject();
+                info.Language = language.AddrOfPinnedObject();
+                XmfWebMException.Check(Ffi.AddTag(this.handle, ref info));
+            }
+            finally
+            {
+                name.Free();
+                value.Free();
+                language.Free();
+            }
         }
 
         /// <summary>Completes and closes the output. The writer can only be disposed after this, even if it fails.</summary>

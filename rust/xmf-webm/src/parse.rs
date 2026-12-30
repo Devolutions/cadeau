@@ -8,10 +8,12 @@ use std::{error, fmt};
 
 use crate::ebml::id;
 use crate::header::{
-    Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, SimpleTag,
-    StereoMode, Tag, Track, TrackSettings, VideoSettings,
+    Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, StereoMode, Track,
+    TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
+use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
 use crate::mux::to_f32;
+use crate::text::TextKind;
 
 /// The EBML header may be preceded by garbage, up to this many bytes.
 const MAX_LEADING_BYTES: u64 = 1024;
@@ -19,8 +21,8 @@ const MAX_LEADING_BYTES: u64 = 1024;
 /// Limit on the memory used by names, tags and codec private data, all together.
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
-/// What an empty tag costs in memory, to count it against [`MAX_METADATA_BYTES`].
-const TAG_OVERHEAD: u64 = 64;
+/// What an entry of a seek head costs in memory, to count it against [`MAX_METADATA_BYTES`].
+const SEEK_ENTRY_LEN: u64 = 16;
 
 /// Track numbers are read on one byte.
 const MAX_TRACK_NUMBER: u64 = 127;
@@ -30,9 +32,6 @@ const MAX_FRAME_LEN: u64 = i32::MAX as u64;
 
 /// Sizes are below 2^56, so that no sum of an offset and a size can overflow.
 const MAX_FILE_LEN: u64 = i64::MAX as u64 / 2;
-
-const TRACK_TYPE_VIDEO: u64 = 1;
-const TRACK_TYPE_AUDIO: u64 = 2;
 
 /// Error returned when a file cannot be read.
 #[derive(Debug)]
@@ -123,7 +122,7 @@ pub(crate) struct Element {
 }
 
 impl Element {
-    fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.end - self.start
     }
 }
@@ -227,7 +226,7 @@ impl<R: Read + Seek> Source<R> {
     }
 
     /// Reads the header of a child that must end before `stop`.
-    fn child(&mut self, offset: u64, stop: u64) -> Result<Element> {
+    pub(crate) fn child(&mut self, offset: u64, stop: u64) -> Result<Element> {
         let (id, size_offset) = self.read_id(offset, Some(stop))?;
         let size = self.read_size(size_offset, Some(stop))?;
         if size.value > stop - size.payload {
@@ -274,7 +273,7 @@ impl<R: Read + Seek> Source<R> {
         Ok((i64::from_be_bytes(bytes) << unused_bits) >> unused_bits)
     }
 
-    fn integer_bytes(&mut self, element: Element) -> Result<[u8; 8]> {
+    pub(crate) fn integer_bytes(&mut self, element: Element) -> Result<[u8; 8]> {
         let mut bytes = [0; 8];
         match usize::try_from(element.len()) {
             Ok(len @ 1..=8) => self.read_at(element.start, &mut bytes[8 - len..])?,
@@ -314,7 +313,7 @@ impl<R: Read + Seek> Source<R> {
         Ok(to_f32(value))
     }
 
-    fn charge_metadata(&mut self, offset: u64, bytes: u64) -> Result<()> {
+    pub(crate) fn charge_metadata(&mut self, offset: u64, bytes: u64) -> Result<()> {
         self.metadata_left = self
             .metadata_left
             .checked_sub(bytes)
@@ -332,7 +331,7 @@ impl<R: Read + Seek> Source<R> {
     }
 
     /// Reads text, which may be padded with null bytes.
-    fn text(&mut self, element: Element) -> Result<Vec<u8>> {
+    pub(crate) fn text(&mut self, element: Element) -> Result<Vec<u8>> {
         let mut text = self.bytes(element)?;
         if let Some(end) = text.iter().position(|byte| *byte == 0) {
             text.truncate(end);
@@ -346,7 +345,9 @@ impl<R: Read + Seek> Source<R> {
 pub(crate) struct InputHeader {
     pub(crate) info: InputInfo,
     pub(crate) tracks: Vec<InputTrack>,
-    pub(crate) tags: Vec<Tag>,
+    pub(crate) tags: Vec<InputTag>,
+    /// Only with [`Detail::All`].
+    pub(crate) chapters: Vec<Chapter>,
     pub(crate) clusters: ClusterScanner,
     /// Positions in the cues are relative to this one.
     pub(crate) segment_start: u64,
@@ -354,6 +355,8 @@ pub(crate) struct InputHeader {
     pub(crate) is_unfinished: bool,
     /// Where the cues are said to be. Only with [`Detail::All`].
     pub(crate) cues_position: Option<u64>,
+    /// Where there may be tags and chapters after the first cluster. Only with [`Detail::All`].
+    pub(crate) later_positions: Vec<u64>,
 }
 
 impl InputHeader {
@@ -386,7 +389,7 @@ pub(crate) struct InputInfo {
     pub(crate) date_utc_ns: Option<i64>,
 }
 
-/// Track of the input. Only video and audio tracks are described.
+/// Track of the input. Only video, audio and WebVTT tracks are described, and the last ones only with [`Detail::All`].
 #[derive(Debug)]
 pub(crate) struct InputTrack {
     pub(crate) number: u64,
@@ -440,6 +443,8 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
     let mut info = None;
     let mut tracks = None;
     let mut tags = None;
+    let mut chapters = Vec::new();
+    let mut seek_entries = Vec::new();
     while position < segment_stop.unwrap_or(source.len) {
         let (id, size_offset) = source.read_id(position, segment_stop)?;
         if id == id::CLUSTER {
@@ -461,16 +466,22 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
             return Err(ParseError::Truncated { offset: position });
         }
         match id {
-            id::SEEK_HEAD if detail == Detail::All && cues_position.is_none() => {
-                let cues = valid(read_seek_head(source, element))?.flatten();
-                cues_position = cues.map(|cues| segment_start + cues);
+            id::SEEK_HEAD if detail == Detail::All => {
+                seek_entries.extend(valid(read_seek_head(source, element))?.unwrap_or_default());
             }
             id::CUES if detail == Detail::All => cues_position = Some(position),
             id::INFO if info.is_some() => return Err(ParseError::invalid(position, "duplicate segment information")),
             id::INFO => info = Some(read_info(source, element, detail)?),
             id::TRACKS if tracks.is_some() => return Err(ParseError::invalid(position, "duplicate tracks")),
             id::TRACKS => tracks = Some(read_tracks(source, element, detail)?),
-            id::TAGS if tags.is_none() => tags = Some(read_tags(source, element)?),
+            id::TAGS if detail == Detail::All => {
+                let more = valid(read_tags(source, element, detail))?;
+                tags.get_or_insert_with(Vec::new).extend(more.unwrap_or_default());
+            }
+            id::TAGS if tags.is_none() => tags = Some(read_tags(source, element, detail)?),
+            id::CHAPTERS if detail == Detail::All && chapters.is_empty() => {
+                chapters = valid(read_chapters(source, element))?.unwrap_or_default();
+            }
             _ => {}
         }
         position = element.end;
@@ -483,43 +494,77 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
             ParseError::invalid(position, reason)
         }
     };
+    let positions_of = |id: u32| {
+        let entries = seek_entries.iter().filter(move |(target, _)| *target == u64::from(id));
+        entries.map(|(_, offset)| segment_start.saturating_add(*offset))
+    };
+    let mut later_positions: Vec<_> = positions_of(id::TAGS).chain(positions_of(id::CHAPTERS)).collect();
+    later_positions.retain(|target| *target >= position);
+    later_positions.sort_unstable();
+    later_positions.dedup();
     Ok(InputHeader {
         info: info.ok_or_else(|| missing("the segment information is missing"))?,
         tracks: tracks.ok_or_else(|| missing("the tracks are missing"))?,
         tags: tags.unwrap_or_default(),
+        chapters,
         clusters: ClusterScanner { position, segment_stop },
         segment_start,
         is_unfinished,
-        cues_position,
+        cues_position: cues_position.or_else(|| positions_of(id::CUES).next()),
+        later_positions,
     })
 }
 
-/// Returns the position of the cues in the segment, if there is one.
-fn read_seek_head<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<u64>> {
+impl InputHeader {
+    /// Adds the tags and chapters at `position`, if there are some there.
+    pub(crate) fn read_later<R: Read + Seek>(&mut self, source: &mut Source<R>, position: u64) -> Result<()> {
+        let Some(element) = valid(source.child(position, source.len))? else {
+            return Ok(());
+        };
+        match element.id {
+            id::TAGS => self
+                .tags
+                .extend(valid(read_tags(source, element, Detail::All))?.unwrap_or_default()),
+            id::CHAPTERS if self.chapters.is_empty() => {
+                self.chapters = valid(read_chapters(source, element))?.unwrap_or_default();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Reads the IDs of the elements in the segment, and their positions from its start, up to where this is damaged.
+fn read_seek_head<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<(u64, u64)>> {
+    let mut entries = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
-        let seek = source.child(position, parent.end)?;
-        position = seek.end;
-        if seek.id != id::SEEK {
-            continue;
+        let Some(element) = valid(source.child(position, parent.end))? else {
+            break;
+        };
+        if element.id == id::SEEK {
+            source.charge_metadata(position, SEEK_ENTRY_LEN)?;
+            entries.extend(valid(read_seek_entry(source, element))?.flatten());
         }
-        let mut target_id = None;
-        let mut target_position = None;
-        let mut position = seek.start;
-        while position < seek.end {
-            let element = source.child(position, seek.end)?;
-            match element.id {
-                id::SEEK_ID => target_id = Some(source.uint(element)?),
-                id::SEEK_POSITION => target_position = Some(source.uint(element)?),
-                _ => {}
-            }
-            position = element.end;
-        }
-        if target_id == Some(id::CUES.into()) {
-            return Ok(target_position);
-        }
+        position = element.end;
     }
-    Ok(None)
+    Ok(entries)
+}
+
+fn read_seek_entry<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<(u64, u64)>> {
+    let mut target_id = None;
+    let mut target_position = None;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::SEEK_ID => target_id = Some(source.uint(element)?),
+            id::SEEK_POSITION => target_position = Some(source.uint(element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+    Ok(target_id.zip(target_position))
 }
 
 /// Reads the cues at `position`, up to where they are damaged. Fails if there are no cues there.
@@ -755,6 +800,12 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
                 "the settings of a track do not match its type",
             ));
         }
+        (Some(TextKind::SUBTITLE_TYPE | TextKind::METADATA_TYPE), None, None) if detail == Detail::All => {
+            match codec_id.map(CodecId::from) {
+                Some(CodecId::WebVtt(kind)) => Some(Track::text(kind)),
+                _ => None,
+            }
+        }
         (Some(_), None, None) => None,
     };
     let description = description.map(|mut track| {
@@ -780,6 +831,7 @@ fn read_other_track_settings<R: Read + Seek>(
     parent: Element,
     mut track: Track,
 ) -> Result<Track> {
+    let mut is_default = true;
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
@@ -791,13 +843,14 @@ fn read_other_track_settings<R: Read + Seek>(
             }
             id::LANGUAGE => track.language = Some(source.text(element)?),
             id::LANGUAGE_BCP47 => track.language_bcp47 = Some(source.text(element)?),
-            id::FLAG_DEFAULT => track.is_default = valid(source.uint(element))? != Some(0),
+            id::FLAG_DEFAULT => is_default = valid(source.uint(element))? != Some(0),
             id::FLAG_FORCED => track.is_forced = valid(source.uint(element))?.unwrap_or(0) != 0,
             id::DEFAULT_DURATION => track.default_duration_ns = valid(source.positive_uint(element))?,
             _ => {}
         }
         position = element.end;
     }
+    track.is_default = is_default;
     Ok(track)
 }
 
@@ -1041,54 +1094,6 @@ fn read_audio<R: Read + Seek>(
         settings.output_sampling_frequency = output_sampling_frequency.map(to_f32);
     }
     Ok(track)
-}
-
-fn read_tags<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<Tag>> {
-    let mut tags = Vec::new();
-    let mut position = parent.start;
-    while position < parent.end {
-        let element = source.child(position, parent.end)?;
-        if element.id == id::TAG && element.len() > 0 {
-            source.charge_metadata(position, TAG_OVERHEAD)?;
-            tags.push(read_tag(source, element)?);
-        }
-        position = element.end;
-    }
-    Ok(tags)
-}
-
-fn read_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Tag> {
-    let mut tag = Tag::default();
-    let mut position = parent.start;
-    while position < parent.end {
-        let element = source.child(position, parent.end)?;
-        if element.id == id::SIMPLE_TAG && element.len() > 0 {
-            source.charge_metadata(position, TAG_OVERHEAD)?;
-            tag.simple_tags.push(read_simple_tag(source, element)?);
-        }
-        position = element.end;
-    }
-    Ok(tag)
-}
-
-fn read_simple_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<SimpleTag> {
-    let mut name = None;
-    let mut value = None;
-    let mut position = parent.start;
-    while position < parent.end {
-        let element = source.child(position, parent.end)?;
-        match element.id {
-            id::TAG_NAME if element.len() > 0 => name = Some(source.text(element)?),
-            id::TAG_STRING if element.len() > 0 => value = Some(source.text(element)?),
-            _ => {}
-        }
-        position = element.end;
-    }
-    match (name, value) {
-        (Some(name), Some(value)) => Ok(SimpleTag { name, value }),
-        // libxmf fails too, rather than dropping the tag.
-        _ => Err(ParseError::invalid(parent.start, "a tag has no name or no text")),
-    }
 }
 
 impl ClusterScanner {

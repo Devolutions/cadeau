@@ -1,4 +1,4 @@
-//! Encodes the video of a WebM file again, and copies its other tracks.
+//! Encodes the video of a WebM file again, and copies the rest: other tracks, chapters and tags.
 
 #![allow(unused_crate_dependencies)]
 #![allow(clippy::print_stdout)]
@@ -60,6 +60,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             track.codec_private.clear();
         }
         writer.add_track(&track)?;
+    }
+    for tag in reader.tags()? {
+        writer.add_tag(&tag)?;
+    }
+    for chapter in reader.chapters()? {
+        writer.add_chapter(&chapter)?;
     }
     let (video, mut decoder, mut encoder) = video.ok_or("no video track")?;
 

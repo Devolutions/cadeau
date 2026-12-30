@@ -4,6 +4,7 @@
 //! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a seekable file.
 //!   [`remux_file`] does the same from one path to another.
 //! - [`Reader`] returns the frames of a file, from the start or from any time, even while the file is being written.
+//! - [`Track::text`], [`Chapter`] and [`Tag`] add subtitles or events, marks and information.
 //! - [`Av1Config`] reads the settings that the track of an AV1 stream needs, and [`Vp9Config`] those of a VP9 stream.
 //!
 //! The output matches what libwebm produces for the same input. This crate is derived from libwebm, which is distributed
@@ -48,19 +49,23 @@ mod av1;
 mod bits;
 mod ebml;
 mod header;
+mod metadata;
 mod mux;
 mod parse;
 mod reader;
 mod remux;
+mod text;
 mod vp9;
 
 pub use av1::Av1Config;
 pub use header::{
     AudioSettings, Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection,
-    SegmentHeader, SimpleTag, StereoMode, Tag, Track, TrackNumber, TrackSettings, VideoSettings,
+    SegmentHeader, StereoMode, Track, TrackNumber, TrackSettings, VideoSettings,
 };
+pub use metadata::{Chapter, ChapterTitle, SimpleTag, Tag, TagTarget};
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;
 pub use reader::{Packet, Reader};
 pub use remux::{remux_file, remux_file_with, Frames, Recording, RemuxError, RemuxOptions};
+pub use text::{TextCue, TextKind};
 pub use vp9::Vp9Config;

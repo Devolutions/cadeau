@@ -31,7 +31,7 @@ extern "C"
 	/** Closes the file and frees the reader, which can be NULL. */
 	XMF_EXPORT void XmfWebMReader_Close(XmfWebMReader* reader);
 
-	/** @return The number of video and audio tracks. Other tracks are ignored, and their frames too. */
+	/** @return The number of video, audio and WebVTT tracks. Other tracks are ignored, and their frames too. */
 	XMF_EXPORT uint32_t XmfWebMReader_GetTrackCount(const XmfWebMReader* reader);
 
 	/**
@@ -49,6 +49,42 @@ extern "C"
 	 */
 	XMF_EXPORT uint64_t XmfWebMReader_GetDuration(const XmfWebMReader* reader);
 
+	/** @return The number of chapters. */
+	XMF_EXPORT uint32_t XmfWebMReader_GetChapterCount(const XmfWebMReader* reader);
+
+	/**
+	 * Gets a chapter. When a file has several lists of chapters, this only gives those of the first one.
+	 *
+	 * @param index    From 0 to XmfWebMReader_GetChapterCount, excluded.
+	 * @param chapter  Receives the chapter. Set its struct_size first. Its texts are valid until XmfWebMReader_Refresh, or
+	 *                 until the reader is closed.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_GetChapter(const XmfWebMReader* reader, uint32_t index, XmfWebMChapter* chapter);
+
+	/** @return The number of tags. One that is about several tracks counts for each of them. */
+	XMF_EXPORT uint32_t XmfWebMReader_GetTagCount(const XmfWebMReader* reader);
+
+	/**
+	 * Gets a tag. Those about a chapter or about another tag are left out, and so are those without a text.
+	 *
+	 * @param index  From 0 to XmfWebMReader_GetTagCount, excluded.
+	 * @param tag    Receives the tag. Set its struct_size first. Its texts are valid until XmfWebMReader_Refresh, or until the
+	 *               reader is closed.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_GetTag(const XmfWebMReader* reader, uint32_t index, XmfWebMTag* tag);
+
+	/**
+	 * Skips the frames of a track, or returns them again. All the tracks are enabled at first.
+	 *
+	 * The data of the skipped frames is not read. To look for a text in a file, disable the other tracks. XmfWebMReader_Seek
+	 * still uses the key frames of a video track that is disabled.
+	 *
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_SetTrackEnabled(XmfWebMReader* reader, uint32_t track, bool enabled);
+
 	/**
 	 * Reads the next frame. The frames of all the tracks are in the order of the file.
 	 *
@@ -64,7 +100,8 @@ extern "C"
 	 * Moves to the last key frame at or before a time, or to the first one if they are all later.
 	 *
 	 * It is a key frame of the first video track, or of the first audio track when there is no video. The next frames are
-	 * this one and those that follow it in the file, of all the tracks.
+	 * this one and those that follow it in the file, of all the tracks. A text that started before the key frame is not among
+	 * them, even if it still lasts: to know it, read the text track from the start.
 	 *
 	 * @param time     In nanoseconds.
 	 * @param keyTime  Receives the time of the key frame, in nanoseconds. It can be NULL.
@@ -75,7 +112,8 @@ extern "C"
 	/**
 	 * Looks for what was added to a file that is still being written. The position does not change.
 	 *
-	 * When XmfWebMReader_NextFrame returned 0, this allows it to return the frames written since then.
+	 * When XmfWebMReader_NextFrame returned 0, this allows it to return the frames written since then. The duration, the
+	 * chapters and the tags can also change.
 	 *
 	 * @return 0, or an XmfWebMError.
 	 */

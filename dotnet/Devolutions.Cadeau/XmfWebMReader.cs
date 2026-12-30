@@ -45,6 +45,21 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfWebMReader_GetDuration")]
             public static extern ulong GetDuration(ReaderHandle reader);
 
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetChapterCount")]
+            public static extern uint GetChapterCount(ReaderHandle reader);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetChapter")]
+            public static extern int GetChapter(ReaderHandle reader, uint index, ref XmfWebMChapterInfo chapter);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetTagCount")]
+            public static extern uint GetTagCount(ReaderHandle reader);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetTag")]
+            public static extern int GetTag(ReaderHandle reader, uint index, ref XmfWebMTagInfo tag);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_SetTrackEnabled")]
+            public static extern int SetTrackEnabled(ReaderHandle reader, uint track, [MarshalAs(UnmanagedType.U1)] bool enabled);
+
             [DllImport(Lib, EntryPoint = "XmfWebMReader_NextFrame")]
             public static extern int NextFrame(ReaderHandle reader, ref XmfWebMFrame frame);
 
@@ -85,13 +100,67 @@ namespace Devolutions.Cadeau
             }
         }
 
-        /// <summary>The video and audio tracks. Others are ignored.</summary>
+        /// <summary>The video, audio and WebVTT tracks. Others are ignored.</summary>
         public XmfWebMTrack[] Tracks => (XmfWebMTrack[])this.tracks.Clone();
 
         /// <summary>
         /// Duration in nanoseconds, or 0 if the file does not tell it, like a recording that is not finished.
         /// </summary>
         public ulong Duration => Ffi.GetDuration(this.handle);
+
+        /// <summary>Returns the chapters.</summary>
+        public XmfWebMChapter[] GetChapters()
+        {
+            XmfWebMChapter[] chapters = new XmfWebMChapter[Ffi.GetChapterCount(this.handle)];
+            for (int index = 0; index < chapters.Length; index++)
+            {
+                XmfWebMChapterInfo info = new XmfWebMChapterInfo { StructSize = (uint)Marshal.SizeOf<XmfWebMChapterInfo>() };
+                XmfWebMException.Check(Ffi.GetChapter(this.handle, (uint)index, ref info));
+                chapters[index] = new XmfWebMChapter
+                {
+                    Start = info.Start,
+                    End = info.End,
+                    Title = XmfWebMText.Read(info.Title),
+                    Language = XmfWebMText.Read(info.Language),
+                };
+            }
+
+            return chapters;
+        }
+
+        /// <summary>
+        /// Returns the tags of the file and of its tracks. Those about a chapter, or about another tag, are left out.
+        /// </summary>
+        public XmfWebMTag[] GetTags()
+        {
+            XmfWebMTag[] tags = new XmfWebMTag[Ffi.GetTagCount(this.handle)];
+            for (int index = 0; index < tags.Length; index++)
+            {
+                XmfWebMTagInfo info = new XmfWebMTagInfo { StructSize = (uint)Marshal.SizeOf<XmfWebMTagInfo>() };
+                XmfWebMException.Check(Ffi.GetTag(this.handle, (uint)index, ref info));
+                tags[index] = new XmfWebMTag
+                {
+                    Track = info.Track,
+                    Name = XmfWebMText.Read(info.Name),
+                    Value = XmfWebMText.Read(info.Value),
+                    Language = XmfWebMText.Read(info.Language),
+                };
+            }
+
+            return tags;
+        }
+
+        /// <summary>
+        /// Skips the frames of a track, or returns them again. The data of the skipped frames is not read: to look for a text in a
+        /// file, disable the other tracks.
+        /// </summary>
+        /// <param name="track">Number of the track: 1 for the first one of <see cref="Tracks"/>.</param>
+        /// <param name="isEnabled">Whether <see cref="TryReadFrame"/> returns its frames.</param>
+        /// <exception cref="XmfWebMException">There is no such track.</exception>
+        public void SetTrackEnabled(uint track, bool isEnabled)
+        {
+            XmfWebMException.Check(Ffi.SetTrackEnabled(this.handle, track, isEnabled));
+        }
 
         public void Dispose()
         {
@@ -115,7 +184,8 @@ namespace Devolutions.Cadeau
         /// Moves to the last key frame at or before a time in nanoseconds, or to the first one if they are all later. Returns
         /// its time, or null if there is none and the position is the start of the file.
         ///
-        /// It is a key frame of the first video track, or of the first audio track when there is no video.
+        /// It is a key frame of the first video track, or of the first audio track when there is no video. A text that started
+        /// before it is not returned after this.
         /// </summary>
         /// <exception cref="XmfWebMException">The file cannot be read.</exception>
         public ulong? Seek(ulong time)
@@ -125,7 +195,7 @@ namespace Devolutions.Cadeau
 
         /// <summary>
         /// Looks for what was added to a file that is still being written, so that <see cref="TryReadFrame"/> can return it.
-        /// The position does not change.
+        /// The position does not change. The duration, the chapters and the tags can also change.
         /// </summary>
         /// <exception cref="XmfWebMException">The file cannot be read.</exception>
         public void Refresh()

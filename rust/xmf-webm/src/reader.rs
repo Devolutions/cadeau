@@ -3,12 +3,13 @@
 //! The cues only tell where to start looking: what [`Reader::seek`] returns always comes from the blocks. It thus finds the
 //! same frames in files that have no cues, or wrong ones.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
-use std::vec;
+use std::{mem, vec};
 
 use crate::ebml::id;
-use crate::header::{SegmentHeader, Track, TrackNumber};
+use crate::header::{SegmentHeader, TrackNumber};
+use crate::metadata::resolve_tags;
 use crate::mux::Frame;
 use crate::parse::{
     read_block, read_block_group, read_cues, read_header, valid, Block, Cue, Detail, Element, FrameRange, InputHeader,
@@ -53,6 +54,8 @@ pub struct Reader<R> {
     block: Option<OpenBlock>,
     /// The last frame.
     data: Vec<u8>,
+    /// Tracks whose frames are skipped.
+    disabled: BTreeSet<TrackNumber>,
     /// Whether an error prevents from going further.
     is_stopped: bool,
 }
@@ -150,7 +153,7 @@ enum Step {
     /// The header of a cluster. The cursor is now inside.
     Cluster,
     Block(Block),
-    Other,
+    Other(Element),
     /// Nothing: the next element is absent or incomplete.
     End,
 }
@@ -164,7 +167,7 @@ impl<R: Read + Seek> Reader<R> {
     /// complete: if the file is still being written, this can be tried again later.
     pub fn new(input: R) -> Result<Self> {
         let mut source = Source::new(input)?;
-        let input = read_header(&mut source, Detail::All)?;
+        let input = read_whole_header(&mut source)?;
         let segment = Segment::new(&input);
         let start = input.clusters_position();
 
@@ -172,8 +175,9 @@ impl<R: Read + Seek> Reader<R> {
         header.timecode_scale_ns = input.info.timecode_scale_ns;
         header.title = input.info.title;
         header.date_utc_ns = input.info.date_utc_ns;
-        header.tags = input.tags;
+        header.chapters = input.chapters;
         let tracks = map_all_tracks(input.tracks, &mut header);
+        header.tags = resolve_tags(input.tags, &header);
         Ok(Self {
             source,
             header,
@@ -186,14 +190,18 @@ impl<R: Read + Seek> Reader<R> {
             cursor: Cursor::at(start),
             block: None,
             data: Vec::new(),
+            disabled: BTreeSet::new(),
             is_stopped: false,
         })
     }
 
     /// Returns the tracks and the general information of the file.
     ///
-    /// This has only video and audio tracks. The frames refer to them by their position here, which is not always their
-    /// number in the file. The name of the application that wrote the file is not kept.
+    /// This has only video, audio and WebVTT tracks. The frames refer to them by their position here, which is not always
+    /// their number in the file. The name of the application that wrote the file is not kept.
+    ///
+    /// Chapters and tags can be after the frames. This has them if the start of the file tells where they are, which is not
+    /// the case for a live recording.
     pub fn header(&self) -> &SegmentHeader {
         &self.header
     }
@@ -249,6 +257,18 @@ impl<R: Read + Seek> Reader<R> {
         }))
     }
 
+    /// Skips the frames of a track, or returns them again.
+    ///
+    /// This is a fast way to read only the text of a file: the reader does not read the data of the frames that it skips.
+    /// [Seeking](Self::seek) uses the same track in both cases.
+    pub fn set_track_enabled(&mut self, track: TrackNumber, is_enabled: bool) {
+        if is_enabled {
+            self.disabled.remove(&track);
+        } else {
+            self.disabled.insert(track);
+        }
+    }
+
     /// Moves over the next element, and opens it if it is a block. Returns `false` at the end.
     fn advance(&mut self) -> Result<bool> {
         let mut cursor = self.cursor;
@@ -274,7 +294,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Moves to the last keyframe at or before `time_ns`, and returns its timestamp.
     ///
     /// It is a keyframe of the first video track, or of the first audio track when there is no video. The next frames are
-    /// this one and those that follow it in the file, of all the tracks. If all keyframes are later, this moves to the first
+    /// this one and those that follow it in the file, of all the tracks. A text that started before is not among them. If all keyframes are later, this moves to the first
     /// one. Without any keyframe, this moves to the start and returns `None`.
     ///
     /// The first time, this can take as long as reading the headers of all the blocks, when the file has no cues.
@@ -298,8 +318,8 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Looks for what was added to a file that is still being written. The position does not change.
     ///
-    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration can also
-    /// become known.
+    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration, chapters and
+    /// tags can also become known.
     ///
     /// # Errors
     ///
@@ -307,8 +327,10 @@ impl<R: Read + Seek> Reader<R> {
     pub fn refresh(&mut self) -> Result<()> {
         self.source.refresh()?;
         // The header may be read while it is changed. Its tracks never change.
-        if let Some(input) = valid(read_header(&mut self.source, Detail::All))? {
+        if let Some(input) = valid(read_whole_header(&mut self.source))? {
             let segment = Segment::new(&input);
+            self.header.chapters = input.chapters;
+            self.header.tags = resolve_tags(input.tags, &self.header);
             if segment.cues_position != self.segment.cues_position {
                 self.index.cues = None;
             }
@@ -318,10 +340,11 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Returns `None` if the track is not in the header.
+    /// Returns `None` if the track is not in the header, or is disabled.
     fn open_block(&self, block: Block, offset: u64) -> Result<Option<OpenBlock>> {
         let mapping = self.tracks.iter().find(|track| track.input_number == block.track);
-        let Some(track) = mapping.and_then(|mapping| mapping.output) else {
+        let track = mapping.and_then(|mapping| mapping.output);
+        let Some(track) = track.filter(|track| !self.disabled.contains(track)) else {
             return Ok(None);
         };
         let too_large = || ParseError::invalid(offset, "a timestamp is too large");
@@ -370,14 +393,8 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Number in the file of the track whose keyframes are sought.
     fn main_track(&self) -> Option<u64> {
-        let position_of = |is_video| {
-            self.header
-                .tracks
-                .iter()
-                .position(|track| Track::is_video(track) == is_video)
-        };
-        let index = position_of(true).or_else(|| position_of(false))?;
-        let is_main = |track: &&TrackMapping| track.output.is_some_and(|number| number.index() == index);
+        let main = self.header.effective_cues_track();
+        let is_main = |track: &&TrackMapping| track.output == Some(main);
         self.tracks.iter().find(is_main).map(|track| track.input_number)
     }
 
@@ -547,6 +564,32 @@ impl<R: Read + Seek> Reader<R> {
     }
 }
 
+/// Reads the header, and the tags and chapters that it places after the first cluster.
+fn read_whole_header<R: Read + Seek>(source: &mut Source<R>) -> Result<InputHeader> {
+    let mut input = read_header(source, Detail::All)?;
+    for position in mem::take(&mut input.later_positions) {
+        input.read_later(source, position)?;
+    }
+    Ok(input)
+}
+
+/// Returns the positions of the tags and chapters after the first cluster, by going through the whole file.
+pub(crate) fn find_later_metadata<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) -> Result<Vec<u64>> {
+    let mut positions = Vec::new();
+    let mut cursor = Cursor::at(input.clusters_position());
+    loop {
+        let start = cursor.position;
+        match valid(cursor.step(source, input.segment_stop()))? {
+            Some(Step::Other(element)) if matches!(element.id, id::TAGS | id::CHAPTERS) => positions.push(start),
+            Some(Step::End) | None => return Ok(positions),
+            Some(_) => {}
+        }
+        if let Some(stop) = cursor.cluster_stop() {
+            cursor = Cursor::at(stop);
+        }
+    }
+}
+
 impl Cursor {
     fn at(position: u64) -> Self {
         Self {
@@ -615,7 +658,7 @@ impl Cursor {
             end,
         };
         let Some(cluster) = self.cluster.as_mut().filter(|_| size.value > 0) else {
-            return Ok(Step::Other);
+            return Ok(Step::Other(element));
         };
         let timecode = cluster
             .timecode
@@ -623,11 +666,11 @@ impl Cursor {
         match id {
             id::TIMECODE => {
                 cluster.timecode = Some(source.uint(element)?);
-                Ok(Step::Other)
+                Ok(Step::Other(element))
             }
             id::SIMPLE_BLOCK => read_block(source, element, timecode?).map(Step::Block),
             id::BLOCK_GROUP => read_block_group(source, element, timecode?).map(Step::Block),
-            _ => Ok(Step::Other),
+            _ => Ok(Step::Other(element)),
         }
     }
 

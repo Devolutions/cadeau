@@ -8,14 +8,14 @@
 
 use core::mem::{self, size_of_val};
 use core::ptr;
-use std::ffi::{c_int, CString};
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::{env, process};
 
 use xmf_ffi::*;
-use xmf_webm::{Reader, TrackSettings};
+use xmf_webm::{Reader, RemuxOptions, TextCue, TrackSettings};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1000 * MS;
@@ -24,6 +24,8 @@ const VP8: u32 = 1;
 const VP9: u32 = 2;
 const AV1: u32 = 3;
 const OPUS: u32 = 4;
+const SUBTITLES: u32 = 6;
+const METADATA: u32 = 9;
 
 const ERROR_ARGUMENT: c_int = -1006;
 const ERROR_ORDER: c_int = -1008;
@@ -83,6 +85,28 @@ impl Writer {
         unsafe { XmfWebMWriter_WriteFrame(self.0, &frame) }
     }
 
+    fn write_text(&self, track: u32, time: u64, duration: u64, text: &str) -> c_int {
+        let text = CString::new(text).unwrap();
+        unsafe { XmfWebMWriter_WriteText(self.0, track, time, duration, text.as_ptr()) }
+    }
+
+    fn add_chapter(&self, start: u64, end: u64, title: Option<&str>) -> c_int {
+        let title = title.map(|title| CString::new(title).unwrap());
+        let mut chapter: XmfWebMChapter = unsafe { mem::zeroed() };
+        chapter.struct_size = u32::try_from(size_of_val(&chapter)).unwrap();
+        (chapter.start, chapter.end) = (start, end);
+        chapter.title = title.as_ref().map_or(ptr::null(), |title| title.as_ptr());
+        unsafe { XmfWebMWriter_AddChapter(self.0, &chapter) }
+    }
+
+    fn add_tag(&self, track: u32, name: &str, value: &str, language: &str) -> c_int {
+        let [name, value, language] = [name, value, language].map(|text| CString::new(text).unwrap());
+        let mut tag: XmfWebMTag = unsafe { mem::zeroed() };
+        tag.struct_size = u32::try_from(size_of_val(&tag)).unwrap();
+        (tag.track, tag.name, tag.value, tag.language) = (track, name.as_ptr(), value.as_ptr(), language.as_ptr());
+        unsafe { XmfWebMWriter_AddTag(self.0, &tag) }
+    }
+
     fn finish(&self) -> c_int {
         unsafe { XmfWebMWriter_Finish(self.0) }
     }
@@ -103,6 +127,12 @@ fn new_info() -> XmfWebMTrackInfo {
 fn video(codec: u32) -> XmfWebMTrackInfo {
     let mut info = new_info();
     (info.kind, info.codec, info.width, info.height) = (1, codec, 640, 360);
+    info
+}
+
+fn text(codec: u32) -> XmfWebMTrackInfo {
+    let mut info = new_info();
+    (info.kind, info.codec) = (3, codec);
     info
 }
 
@@ -329,6 +359,156 @@ fn late_tracks_do_not_break_the_file() {
             .collect();
         assert!(sounds.windows(2).all(|pair| pair[0] <= pair[1]), "{sounds:?}");
     }
+}
+
+fn to_string(text: *const c_char) -> Option<String> {
+    (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned())
+}
+
+type Chapter = (u64, u64, Option<String>, Option<String>);
+
+/// Start and end in milliseconds, title and language.
+fn chapters(reader: *mut XmfWebMReader) -> Vec<Chapter> {
+    let get = |index| unsafe {
+        let mut chapter: XmfWebMChapter = mem::zeroed();
+        chapter.struct_size = u32::try_from(size_of_val(&chapter)).unwrap();
+        assert_eq!(XmfWebMReader_GetChapter(reader, index, &mut chapter), 0);
+        let texts = (to_string(chapter.title), to_string(chapter.language));
+        (chapter.start / MS, chapter.end / MS, texts.0, texts.1)
+    };
+    (0..unsafe { XmfWebMReader_GetChapterCount(reader) }).map(get).collect()
+}
+
+/// Track, name, value and language.
+fn tags(reader: *mut XmfWebMReader) -> Vec<(u32, String, String, Option<String>)> {
+    let get = |index| unsafe {
+        let mut tag: XmfWebMTag = mem::zeroed();
+        tag.struct_size = u32::try_from(size_of_val(&tag)).unwrap();
+        assert_eq!(XmfWebMReader_GetTag(reader, index, &mut tag), 0);
+        let (name, value) = (to_string(tag.name).unwrap(), to_string(tag.value).unwrap());
+        (tag.track, name, value, to_string(tag.language))
+    };
+    (0..unsafe { XmfWebMReader_GetTagCount(reader) }).map(get).collect()
+}
+
+#[test]
+fn texts_chapters_and_tags_are_in_the_file() {
+    let (file, copy) = (TempFile::new("events.webm"), TempFile::new("events-copy.webm"));
+    // The header of VP9 waits for the first picture, with the text and the tags.
+    for codec in [VP8, VP9] {
+        let writer = Writer::to_file(&file);
+        assert_eq!(writer.add(&text(METADATA)), 1);
+        assert_eq!((writer.add(&video(codec)), writer.add(&text(SUBTITLES))), (2, 3));
+        assert_eq!(writer.add_tag(0, "USER", "someone é", ""), 0);
+        assert_eq!(writer.write_text(1, 0, 3 * SECOND, "window: Éditeur"), 0);
+        assert_eq!(writer.add_tag(2, "TITLE", "Screen", "fr-CA"), 0);
+        for second in 0..10 {
+            assert_eq!(writer.write_frame(2, second * SECOND, 1, VP9_KEY_FRAME), 0);
+        }
+        // A frame can have settings, and come from the reader.
+        let cue = b"id\nline:0\ntwo\nlines";
+        assert_eq!(writer.write_frame(3, 9 * SECOND, 0, cue), 0);
+        assert_eq!(writer.write_text(1, 9500 * MS, 60 * SECOND, "alert: disk"), 0);
+        assert_eq!(writer.add_chapter(9 * SECOND, 0, Some("Alert")), 0);
+        assert_eq!(writer.add_chapter(0, 2 * SECOND, None), 0);
+        assert_eq!(writer.add_tag(0, "ALERTS", "1", "eng"), 0);
+        assert_eq!(writer.finish(), 0);
+
+        // All of it can go to the start of the file.
+        let mut options = RemuxOptions::default();
+        options.keep_all = true;
+        xmf_webm::remux_file_with(&file.0, &copy.0, options).unwrap();
+
+        for file in [&file, &copy] {
+            let mut error = 0;
+            let reader = unsafe { XmfWebMReader_Open(file.text().as_ptr(), &mut error) };
+            assert_eq!((error, unsafe { XmfWebMReader_GetTrackCount(reader) }), (0, 3));
+            let kinds = [1, 2, 3].map(|track| {
+                let mut info = new_info();
+                assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, track, &mut info) }, 0);
+                (info.kind, info.codec)
+            });
+            assert_eq!(kinds, [(3, METADATA), (1, codec), (3, SUBTITLES)]);
+            let (title, language) = (Some("Alert".to_owned()), Some("eng".to_owned()));
+            assert_eq!(chapters(reader), [(0, 2000, None, None), (9000, 0, title, language)]);
+            let mut found = tags(reader);
+            found.sort();
+            let expected = [
+                (0, "ALERTS", "1", Some("eng")),
+                (0, "USER", "someone é", None),
+                (2, "TITLE", "Screen", Some("fr-CA")),
+            ]
+            .map(|(track, name, value, language)| (track, name.into(), value.into(), language.map(str::to_owned)));
+            assert_eq!(found, expected);
+
+            // Only the text.
+            let mut texts = Vec::new();
+            unsafe {
+                assert_eq!(XmfWebMReader_SetTrackEnabled(reader, 2, false), 0);
+                assert_eq!(XmfWebMReader_SetTrackEnabled(reader, 4, false), ERROR_ARGUMENT);
+                let mut frame: XmfWebMFrame = mem::zeroed();
+                frame.struct_size = u32::try_from(size_of_val(&frame)).unwrap();
+                while XmfWebMReader_NextFrame(reader, &mut frame) == 1 {
+                    let data = core::slice::from_raw_parts(frame.data, frame.size);
+                    let cue = TextCue::parse(data).unwrap();
+                    texts.push((
+                        frame.track,
+                        frame.time / MS,
+                        frame.duration / MS,
+                        cue.settings.to_owned(),
+                        cue.text.to_owned(),
+                    ));
+                }
+                XmfWebMReader_Close(reader);
+            }
+            let expected = [
+                (1, 0, 3000, "", "window: Éditeur"),
+                (3, 9000, 0, "line:0", "two\nlines"),
+                (1, 9500, 60_000, "", "alert: disk"),
+            ];
+            let expected = expected.map(|text| (text.0, text.1, text.2, text.3.to_owned(), text.4.to_owned()));
+            assert_eq!(texts, expected);
+        }
+    }
+}
+
+#[test]
+fn wrong_texts_chapters_and_tags_are_refused() {
+    let file = TempFile::new("wrong-events.webm");
+    let writer = Writer::to_file(&file);
+    let mut wrong = text(VP8);
+    assert_eq!(writer.add(&wrong), ERROR_ARGUMENT);
+    (wrong.kind, wrong.codec) = (2, METADATA);
+    assert_eq!(writer.add(&wrong), ERROR_ARGUMENT);
+    assert_eq!((writer.add(&video(VP8)), writer.add(&text(METADATA))), (1, 2));
+
+    assert_eq!(writer.add_tag(3, "A", "B", ""), ERROR_ARGUMENT);
+    assert_eq!(writer.add_tag(0, "", "B", ""), ERROR_ARGUMENT);
+    assert_eq!(writer.add_tag(0, "A", "", ""), ERROR_ARGUMENT);
+    assert_eq!(writer.add_chapter(SECOND, 1, None), ERROR_ARGUMENT);
+    assert_eq!(writer.add_chapter(u64::MAX, 0, None), ERROR_ARGUMENT);
+    unsafe {
+        assert_eq!(XmfWebMWriter_AddTag(writer.0, ptr::null()), ERROR_ARGUMENT);
+        assert_eq!(XmfWebMWriter_AddChapter(writer.0, ptr::null()), ERROR_ARGUMENT);
+        assert_eq!(XmfWebMWriter_WriteText(writer.0, 2, 0, 0, ptr::null()), ERROR_ARGUMENT);
+        assert_eq!(XmfWebMReader_GetChapterCount(ptr::null()), 0);
+        assert_eq!(XmfWebMReader_GetTagCount(ptr::null()), 0);
+        let mut chapter: XmfWebMChapter = mem::zeroed();
+        chapter.struct_size = u32::try_from(size_of_val(&chapter)).unwrap();
+        assert_eq!(XmfWebMReader_GetChapter(ptr::null(), 0, &mut chapter), ERROR_ARGUMENT);
+        chapter.struct_size -= 1;
+        assert_eq!(XmfWebMWriter_AddChapter(writer.0, &chapter), ERROR_ARGUMENT);
+    }
+
+    assert_eq!(writer.write_frame(1, SECOND, 1, b"picture"), 0);
+    // This is not a cue.
+    assert_eq!(writer.write_frame(2, SECOND, 0, b"text"), ERROR_ARGUMENT);
+    assert_eq!(writer.write_text(2, 0, 0, "late"), ERROR_ORDER);
+    assert_eq!(writer.write_text(2, SECOND, 0, ""), 0);
+    assert_eq!(writer.finish(), 0);
+    assert_eq!(writer.add_tag(0, "A", "B", ""), ERROR_ARGUMENT);
+    assert_eq!(writer.add_chapter(0, 0, None), ERROR_ARGUMENT);
+    assert_eq!(read(&fs::read(&file.0).unwrap()).len(), 2);
 }
 
 #[test]
