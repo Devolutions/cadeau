@@ -1,0 +1,79 @@
+//! Writes frames that are not exactly in order.
+
+use std::collections::BTreeMap;
+use std::io::{Seek, Write};
+
+use crate::header::{SegmentHeader, TrackNumber};
+use crate::mux::{ratio, Frame, MuxError, Muxer};
+
+/// How late a frame can be compared with those of the other tracks.
+///
+/// Files are often not sorted, and cutting also moves sound by about 100 ms.
+pub(super) const WINDOW_NS: u64 = 1_000_000_000;
+
+#[derive(Debug)]
+pub(super) struct OwnedFrame {
+    pub(super) track: TrackNumber,
+    pub(super) timestamp_ns: u64,
+    /// Only for text.
+    pub(super) duration_ns: Option<u64>,
+    pub(super) is_keyframe: bool,
+    pub(super) discard_padding_ns: Option<i64>,
+    pub(super) data: Vec<u8>,
+}
+
+/// Muxer that sorts the frames.
+pub(super) struct Output<W> {
+    muxer: Muxer<W>,
+    timecode_scale_ns: u64,
+    /// By time, then in the order in which they came.
+    waiting: BTreeMap<(u64, u64), OwnedFrame>,
+    count: u64,
+    latest_ns: u64,
+}
+
+impl<W: Write + Seek> Output<W> {
+    pub(super) fn new(writer: W, header: SegmentHeader) -> Result<Self, MuxError> {
+        Ok(Self {
+            timecode_scale_ns: header.timecode_scale_ns,
+            muxer: Muxer::new_seekable(writer, header)?,
+            waiting: BTreeMap::new(),
+            count: 0,
+            latest_ns: 0,
+        })
+    }
+
+    pub(super) fn push(&mut self, frame: OwnedFrame) -> Result<(), MuxError> {
+        self.latest_ns = self.latest_ns.max(frame.timestamp_ns);
+        self.waiting.insert((frame.timestamp_ns, self.count), frame);
+        self.count += 1;
+        self.write_until(self.latest_ns.saturating_sub(WINDOW_NS))
+    }
+
+    fn write_until(&mut self, limit_ns: u64) -> Result<(), MuxError> {
+        while let Some(entry) = self.waiting.first_entry() {
+            if entry.key().0 > limit_ns {
+                break;
+            }
+            let frame = entry.remove();
+            let duration_ns = frame.duration_ns;
+            let frame = Frame {
+                track: frame.track,
+                timestamp_ns: frame.timestamp_ns,
+                is_keyframe: frame.is_keyframe,
+                discard_padding_ns: frame.discard_padding_ns,
+                data: &frame.data,
+            };
+            self.muxer.write_unless_empty(frame, duration_ns)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rest of the file, whose duration is `duration_ns`.
+    pub(super) fn finish(mut self, duration_ns: u64) -> Result<W, MuxError> {
+        self.write_until(u64::MAX)?;
+        // The timestamps of sound can be later than this, since they include its delay.
+        self.muxer.set_duration(ratio(duration_ns, self.timecode_scale_ns));
+        self.muxer.finalize()
+    }
+}

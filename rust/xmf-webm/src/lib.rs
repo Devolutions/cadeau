@@ -48,10 +48,12 @@ use libloading as _; // Only used by the integration tests.
 mod av1;
 mod bits;
 mod ebml;
+mod edit;
 mod encoding;
 mod header;
 mod metadata;
 mod mux;
+mod opus;
 mod parse;
 mod reader;
 mod remux;
@@ -59,6 +61,7 @@ mod text;
 mod vp9;
 
 pub use av1::Av1Config;
+pub use edit::{cut, cut_file, join, join_files, split, split_file, JoinError, Part, SplitLimits};
 pub use encoding::TrackEncoding;
 pub use header::{
     AudioSettings, Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection,
@@ -68,6 +71,6 @@ pub use metadata::{Chapter, ChapterTitle, SimpleTag, Tag, TagTarget};
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;
 pub use reader::{Packet, Reader};
-pub use remux::{remux_file, remux_file_with, Frames, Recording, RemuxError, RemuxOptions};
+pub use remux::{remux_file, remux_file_with, Frames, Mismatch, Recording, RemuxError, RemuxOptions};
 pub use text::{TextCue, TextKind};
 pub use vp9::Vp9Config;

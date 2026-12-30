@@ -1,0 +1,657 @@
+//! Writes recordings one after the other.
+
+use std::io::{Read, Seek, Write};
+
+use super::sorter::{Output, OwnedFrame};
+use super::{check_tracks, enable_tracks, ignore_damage, prepare_header, retarget, signed, unsigned, JoinError};
+use crate::av1::Av1Features;
+use crate::header::{random_uid, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings, VideoSettings};
+use crate::metadata::{Tag, TagTarget};
+use crate::mux::MuxError;
+use crate::opus::{self, Head};
+use crate::reader::{BlockInfo, Packet, Reader};
+use crate::remux::{Mismatch, RemuxError};
+use crate::vp9::Vp9Config;
+
+/// Duration of the last frame of a video when nothing tells it.
+const DEFAULT_FRAME_NS: u64 = 40_000_000;
+
+/// The last frame of a video is taken as long as the one before, up to this.
+const MAX_FRAME_NS: u64 = 1_000_000_000;
+
+/// Shorter gaps in the sound are left as they are, since a packet of silence would disturb the decoder. They are added up, so that
+/// joining many recordings does not make the sound early.
+const MIN_GAP_NS: i64 = 5_000_000;
+
+/// Most silence to add in a track: two days, which take 30 MB. A damaged file can ask for centuries.
+const MAX_SILENCE_NS: i64 = 48 * 3_600 * 1_000_000_000;
+
+/// Differences of time that come from the rounding of the timestamps.
+const ROUNDING_NS: i64 = 1_000_000;
+
+/// Writes recordings one after the other to `output`, which is returned with the time at which each of them starts there, in
+/// nanoseconds.
+///
+/// A recording starts when the picture and the sound of the previous one are finished. This is what must be the same, and what
+/// can differ:
+///
+/// - Video: the number of tracks, their codec, and the format and colors of the samples must be the same. The size can change, as it can
+///   in the middle of a recording, unless a track has a display size or cropping.
+/// - Opus: mono and stereo can be mixed. Silence is added when a recording has no sound, or less than its video, since many
+///   players do not support gaps. The sound can start up to one packet later than the end of the previous one.
+/// - Other audio codecs: the tracks must have the same codec private data, and all the recordings must have them.
+/// - Text: tracks that have the same kind, language and name become one. Others are added.
+///
+/// All the chapters are kept, and move with the frames. The title, the date and the tags are those of the first recording,
+/// followed by the tags of the others that have other names.
+///
+/// This changes the positions of the readers, and which of their tracks are enabled: all of them are copied.
+///
+/// # Errors
+///
+/// Fails with [`RemuxError::Mismatch`] when a recording cannot follow the previous ones, with [`RemuxError::NothingToCopy`]
+/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed or encrypted, and when an input or
+/// the output fails.
+pub fn join<R: Read + Seek, W: Write + Seek>(inputs: &mut [Reader<R>], output: W) -> Result<(W, Vec<u64>), JoinError> {
+    Plan::new(inputs)?.write(inputs, output)
+}
+
+/// What to copy, once the headers of all the blocks are known.
+#[derive(Debug)]
+pub(super) struct Plan {
+    header: SegmentHeader,
+    inputs: Vec<InputPlan>,
+    /// Opus tracks of the output.
+    sounds: Vec<Sound>,
+}
+
+#[derive(Debug, Default)]
+struct InputPlan {
+    /// Time in the output.
+    start_ns: u64,
+    end_ns: u64,
+    /// Tracks of the output, by position in the input.
+    outputs: Vec<TrackNumber>,
+    /// Delay of each track of the input, by position. Only for Opus.
+    delays_ns: Vec<u64>,
+    /// Sound of the input, by position in [`Plan::sounds`].
+    sounds: Vec<Option<SoundRange>>,
+}
+
+/// When the sound of an input is played, from the start of this input.
+#[derive(Debug, Clone, Copy)]
+struct SoundRange {
+    /// Start of the first packet that is played, at least in part. This can be negative.
+    start_ns: i64,
+    end_ns: i64,
+}
+
+/// Opus track of the output.
+#[derive(Debug, Clone)]
+struct Sound {
+    track: TrackNumber,
+    is_stereo: bool,
+    delay_ns: u64,
+    /// Whether all the inputs can have any of the usual channels.
+    has_simple_channels: bool,
+    /// Time in the output at which the sound written so far ends. Absent when there is none.
+    position_ns: Option<i64>,
+    /// Gaps so far that were too short for silence.
+    small_gaps_ns: i64,
+    /// Silence that was added.
+    silence_ns: i64,
+}
+
+impl Plan {
+    pub(super) fn new<R: Read + Seek>(inputs: &mut [Reader<R>]) -> Result<Self, JoinError> {
+        let first = inputs.first().ok_or(JoinError {
+            input: None,
+            error: RemuxError::NothingToCopy,
+        })?;
+        let mut header = first.header().clone();
+        header.tracks.clear();
+        header.tags.clear();
+        header.chapters.clear();
+
+        let mut plans = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs.iter_mut().enumerate() {
+            let plan = add_input(&mut header, input, index).map_err(|error| JoinError {
+                input: Some(index),
+                error,
+            })?;
+            plans.push(plan);
+        }
+        check_all_have_audio(&header, &plans)?;
+
+        let to_sound = |(index, track): (usize, &Track)| {
+            let head = track.codec_private.as_deref().and_then(Head::parse);
+            let head = head.filter(|_| track.codec_id == CodecId::Opus)?;
+            Some(Sound {
+                track: header.track_number(index)?,
+                is_stereo: head.is_stereo(),
+                delay_ns: track.codec_delay_ns,
+                has_simple_channels: head.has_simple_channels(),
+                position_ns: None,
+                small_gaps_ns: 0,
+                silence_ns: 0,
+            })
+        };
+        let sounds: Vec<_> = header.tracks.iter().enumerate().filter_map(to_sound).collect();
+        let mut plan = Self {
+            header,
+            inputs: plans,
+            sounds,
+        };
+        plan.place(inputs)?;
+        plan.add_metadata(inputs);
+        prepare_header(&mut plan.header);
+        Ok(plan)
+    }
+
+    /// Finds when each input starts.
+    fn place<R: Read + Seek>(&mut self, inputs: &mut [Reader<R>]) -> Result<(), JoinError> {
+        let scale = self.header.timecode_scale_ns;
+        let mut start_ns = 0;
+        let mut sound_ends_ns: Vec<Option<i64>> = vec![None; self.sounds.len()];
+        for (index, (plan, input)) in self.inputs.iter_mut().zip(inputs).enumerate() {
+            let duration_ns = plan.measure(input, &self.sounds).map_err(|error| JoinError {
+                input: Some(index),
+                error,
+            })?;
+            for (end_ns, sound) in sound_ends_ns.iter().zip(&plan.sounds) {
+                if let (Some(end_ns), Some(sound)) = (end_ns, sound) {
+                    start_ns = start_ns.max(unsigned(end_ns.saturating_sub(sound.start_ns)));
+                }
+            }
+            // The end of the previous input can also be before a multiple of the scale.
+            start_ns = start_ns.div_ceil(scale).saturating_mul(scale);
+            plan.start_ns = start_ns;
+            plan.end_ns = start_ns.saturating_add(duration_ns);
+            for (end_ns, sound) in sound_ends_ns.iter_mut().zip(&plan.sounds) {
+                *end_ns = sound
+                    .map(|sound| signed(start_ns).saturating_add(sound.end_ns))
+                    .or(*end_ns);
+            }
+            start_ns = plan.end_ns;
+        }
+        Ok(())
+    }
+
+    /// Adds the chapters and tags of all the inputs.
+    fn add_metadata<R: Read + Seek>(&mut self, inputs: &[Reader<R>]) {
+        let last = self.inputs.len() - 1;
+        for (index, (plan, input)) in self.inputs.iter().zip(inputs).enumerate() {
+            let mut chapters = input.header().chapters.clone();
+            chapters.sort_by_key(|chapter| chapter.start_ns);
+            // Without an end, the last chapter would go on in the next input.
+            if let Some(chapter) = chapters.last_mut().filter(|_| index < last) {
+                chapter.end_ns.get_or_insert(u64::MAX);
+            }
+            let mut new_uids = Vec::new();
+            let move_time = |time: u64| time.saturating_add(plan.start_ns).min(plan.end_ns);
+            for chapter in &mut chapters {
+                chapter.start_ns = move_time(chapter.start_ns);
+                chapter.end_ns = chapter.end_ns.map(move_time);
+                // Files that were cut from the same one have the same IDs.
+                let is_used = |uid: &u64| self.header.chapters.iter().any(|other| other.uid == Some(*uid));
+                let uid = chapter.uid.filter(|uid| !is_used(uid)).unwrap_or_else(random_uid);
+                new_uids.extend(chapter.uid.map(|old| (old, uid)));
+                chapter.uid = Some(uid);
+            }
+            self.header.chapters.extend(chapters);
+
+            let tags = retarget(input.header().tags.iter().cloned(), |target| match target {
+                TagTarget::Track(track) => plan.outputs.get(track.index()).copied().map(TagTarget::Track),
+                TagTarget::Chapter(uid) => {
+                    let new = new_uids.iter().find(|(old, _)| *old == uid);
+                    new.map(|(_, uid)| TagTarget::Chapter(*uid))
+                }
+            });
+            let known = self.header.tags.len();
+            for mut tag in tags {
+                let is_same = |other: &&Tag| other.targets == tag.targets && other.level == tag.level;
+                let others = self.header.tags[..known].iter().filter(is_same);
+                let names: Vec<_> = others
+                    .flat_map(|other| &other.simple_tags)
+                    .map(|other| &other.name)
+                    .collect();
+                tag.simple_tags.retain(|simple| !names.contains(&&simple.name));
+                if !tag.simple_tags.is_empty() {
+                    self.header.tags.push(tag);
+                }
+            }
+        }
+    }
+
+    pub(super) fn write<R: Read + Seek, W: Write + Seek>(
+        self,
+        inputs: &mut [Reader<R>],
+        output: W,
+    ) -> Result<(W, Vec<u64>), JoinError> {
+        let to_error = |input: Option<usize>| move |error| JoinError { input, error };
+        let output = Output::new(output, self.header.clone());
+        let mut writer = Writer {
+            output: output.map_err(|error| to_error(None)(error.into()))?,
+            tracks: &self.header.tracks,
+            sounds: self.sounds.clone(),
+        };
+        for (index, (plan, input)) in self.inputs.iter().zip(inputs).enumerate() {
+            writer.copy(plan, input, index == 0).map_err(|error| match error {
+                RemuxError::Mux(MuxError::Io(_)) => to_error(None)(error),
+                error => to_error(Some(index))(error),
+            })?;
+        }
+        let duration_ns = self.inputs.last().map_or(0, |input| input.end_ns);
+        let output = writer.output.finish(duration_ns);
+        let output = output.map_err(|error| to_error(None)(error.into()))?;
+        Ok((output, self.inputs.iter().map(|input| input.start_ns).collect()))
+    }
+}
+
+struct Writer<'plan, W> {
+    output: Output<W>,
+    tracks: &'plan [Track],
+    sounds: Vec<Sound>,
+}
+
+impl<W: Write + Seek> Writer<'_, W> {
+    fn copy<R: Read + Seek>(
+        &mut self,
+        plan: &InputPlan,
+        input: &mut Reader<R>,
+        is_first: bool,
+    ) -> Result<(), RemuxError> {
+        let mut has_started = vec![false; self.sounds.len()];
+        for (sound, range) in self.sounds.iter_mut().zip(&plan.sounds) {
+            // The first recording can also start without sound, as it does alone.
+            if !(is_first && range.is_some()) {
+                sound.position_ns.get_or_insert(-signed(sound.delay_ns));
+            }
+        }
+        enable_tracks(input, |_, _| true);
+        input.rewind();
+        loop {
+            let packet = match input.next_frame() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    ignore_damage(error)?;
+                    continue;
+                }
+            };
+            let index = packet.frame.track.index();
+            let Some(track) = plan.outputs.get(index).copied() else {
+                continue;
+            };
+            let sound_index = self.sounds.iter().position(|sound| sound.track == track);
+            let delay_ns = sound_index.and_then(|_| plan.delays_ns.get(index)).copied();
+            let played_ns = signed(packet.frame.timestamp_ns) - signed(delay_ns.unwrap_or(0));
+            let time_ns = signed(plan.start_ns).saturating_add(played_ns);
+            let duration_ns = signed(opus::packet_duration_ns(packet.frame.data).unwrap_or(0));
+            if sound_index.is_some() && !is_first && played_ns.saturating_add(duration_ns) <= 0 {
+                // Only the decoder needed it, and it now has the end of the previous recording.
+                continue;
+            }
+
+            for (index, range) in plan.sounds.iter().enumerate() {
+                self.fill(index, *range, plan.start_ns, has_started[index], time_ns)?;
+            }
+            let mut frame = to_owned(&packet, track, unsigned(time_ns));
+            if let Some(index) = sound_index {
+                let sound = &mut self.sounds[index];
+                let is_late = sound.position_ns.is_some_and(|position| position < time_ns);
+                if !has_started[index] && is_late {
+                    self.add_silence(index, time_ns, true)?;
+                }
+                has_started[index] = true;
+                let sound = &mut self.sounds[index];
+                let padding_ns = packet.frame.discard_padding_ns.unwrap_or(0).max(0);
+                sound.position_ns = Some(time_ns.saturating_add(duration_ns).saturating_sub(padding_ns));
+                frame.timestamp_ns = unsigned(time_ns.saturating_add(signed(sound.delay_ns)));
+                frame.is_keyframe = true;
+            } else if self.tracks.get(track.index()).is_some_and(Track::is_text) {
+                // It must not go over the next recording.
+                let left_ns = plan.end_ns.saturating_sub(frame.timestamp_ns);
+                frame.duration_ns = packet.duration_ns.map(|duration| duration.min(left_ns));
+            }
+            self.output.push(frame)?;
+        }
+    }
+
+    /// Adds silence up to `time_ns` in a track that has no sound there.
+    fn fill(
+        &mut self,
+        index: usize,
+        range: Option<SoundRange>,
+        start_ns: u64,
+        has_started: bool,
+        time_ns: i64,
+    ) -> Result<(), MuxError> {
+        let Some(position_ns) = self.sounds[index].position_ns else {
+            return Ok(());
+        };
+        let in_output = |time: i64| signed(start_ns).saturating_add(time);
+        let limit_ns = match range {
+            None => time_ns,
+            Some(range) if !has_started => time_ns.min(in_output(range.start_ns)),
+            Some(range) if position_ns >= in_output(range.end_ns) - ROUNDING_NS => time_ns,
+            Some(_) => return Ok(()),
+        };
+        self.add_silence(index, limit_ns, false)
+    }
+
+    /// Adds packets of silence that end at `limit_ns` or before. With `is_exact`, the last one is made shorter to end there.
+    fn add_silence(&mut self, index: usize, limit_ns: i64, is_exact: bool) -> Result<(), MuxError> {
+        const LONGEST_NS: i64 = opus::MAX_SILENT_FRAMES as i64 * opus::SILENT_FRAME_NS;
+
+        let sound = &mut self.sounds[index];
+        let Some(mut position_ns) = sound.position_ns.filter(|_| sound.has_simple_channels) else {
+            return Ok(());
+        };
+        let is_too_much = sound.silence_ns.saturating_add(limit_ns.saturating_sub(position_ns)) > MAX_SILENCE_NS;
+        if is_too_much {
+            sound.position_ns = Some(position_ns.max(limit_ns));
+            return Ok(());
+        }
+        loop {
+            let left_ns = limit_ns.saturating_sub(position_ns);
+            let gap_ns = left_ns.saturating_add(sound.small_gaps_ns);
+            let (frame_count, padding_ns) = match left_ns {
+                LONGEST_NS.. => (opus::MAX_SILENT_FRAMES, 0),
+                opus::SILENT_FRAME_NS.. => (1, 0),
+                1.. if is_exact && gap_ns >= MIN_GAP_NS => {
+                    sound.small_gaps_ns = 0;
+                    (1, (opus::SILENT_FRAME_NS - gap_ns).max(0))
+                }
+                1.. if is_exact => {
+                    sound.small_gaps_ns = gap_ns;
+                    break;
+                }
+                _ => break,
+            };
+            self.output.push(OwnedFrame {
+                track: sound.track,
+                timestamp_ns: unsigned(position_ns.saturating_add(signed(sound.delay_ns))),
+                duration_ns: None,
+                is_keyframe: true,
+                discard_padding_ns: Some(padding_ns).filter(|padding| *padding > 0),
+                data: opus::silence(sound.is_stereo, frame_count),
+            })?;
+            let duration_ns = i64::from(frame_count) * opus::SILENT_FRAME_NS - padding_ns;
+            position_ns += duration_ns;
+            sound.silence_ns += duration_ns;
+        }
+        sound.position_ns = Some(position_ns.min(limit_ns));
+        Ok(())
+    }
+}
+
+fn to_owned(packet: &Packet<'_>, track: TrackNumber, timestamp_ns: u64) -> OwnedFrame {
+    OwnedFrame {
+        track,
+        timestamp_ns,
+        duration_ns: None,
+        is_keyframe: packet.frame.is_keyframe,
+        discard_padding_ns: packet.frame.discard_padding_ns,
+        data: packet.frame.data.to_vec(),
+    }
+}
+
+impl InputPlan {
+    /// Returns the duration of the input, and finds when it has sound.
+    fn measure<R: Read + Seek>(&mut self, input: &mut Reader<R>, sounds: &[Sound]) -> Result<u64, RemuxError> {
+        #[derive(Default, Clone, Copy)]
+        struct TrackEnd {
+            last_ns: Option<u64>,
+            /// Duration of the last frame.
+            step_ns: Option<u64>,
+        }
+
+        self.sounds = vec![None; sounds.len()];
+        let mut ends = vec![TrackEnd::default(); self.outputs.len()];
+        let mut text_end_ns = 0;
+        enable_tracks(input, |_, _| true);
+        input.rewind();
+        loop {
+            let block = match input.next_block() {
+                Ok(Some(block)) => block,
+                Ok(None) => break,
+                Err(error) => {
+                    ignore_damage(error)?;
+                    continue;
+                }
+            };
+            let index = block.track.index();
+            let time_ns = block.timestamp_ns;
+            let sound = sounds
+                .iter()
+                .position(|sound| self.outputs.get(index) == Some(&sound.track));
+            if let Some(sound) = sound {
+                let played_ns = signed(time_ns) - signed(self.delays_ns[index]);
+                let duration_ns = sound_duration_ns(input, &block)?;
+                let packets_end_ns = played_ns.saturating_add(duration_ns);
+                let end_ns = packets_end_ns.saturating_sub(block.discard_padding_ns.unwrap_or(0).max(0));
+                if packets_end_ns > 0 {
+                    let range = self.sounds[sound].get_or_insert(SoundRange {
+                        start_ns: played_ns,
+                        end_ns,
+                    });
+                    range.end_ns = range.end_ns.max(end_ns);
+                }
+                continue;
+            }
+            if input.header().tracks[index].is_text() {
+                text_end_ns = text_end_ns.max(time_ns.saturating_add(block.duration_ns.unwrap_or(0)));
+                continue;
+            }
+            let end = &mut ends[index];
+            let last_step_ns = end.last_ns.map(|last_ns| time_ns.saturating_sub(last_ns));
+            end.step_ns = block
+                .duration_ns
+                .or_else(|| last_step_ns.filter(|step| *step > 0))
+                .or(end.step_ns);
+            end.last_ns = end.last_ns.max(Some(time_ns));
+        }
+
+        let frames_end_ns = ends.iter().filter_map(|end| Some((end.last_ns?, end.step_ns)));
+        let frames_end_ns = frames_end_ns.map(|(last_ns, step_ns)| {
+            match input.duration_ns() {
+                // Many files have the time of the last frame instead of the duration.
+                Some(duration_ns) if signed(duration_ns) > signed(last_ns).saturating_add(ROUNDING_NS) => duration_ns,
+                _ => last_ns.saturating_add(step_ns.unwrap_or(DEFAULT_FRAME_NS).min(MAX_FRAME_NS)),
+            }
+        });
+        let sounds_end_ns = self.sounds.iter().flatten().map(|sound| unsigned(sound.end_ns));
+        Ok(frames_end_ns.chain(sounds_end_ns).max().unwrap_or(text_end_ns))
+    }
+}
+
+/// Returns the duration of the packets of a block.
+fn sound_duration_ns<R: Read + Seek>(input: &mut Reader<R>, block: &BlockInfo) -> Result<i64, RemuxError> {
+    let mut duration_ns = 0;
+    for frame in &block.frames {
+        let start = input.read_start(block.track, *frame, opus::START_LEN)?;
+        duration_ns += opus::packet_duration_ns(start).unwrap_or(0);
+    }
+    Ok(signed(duration_ns))
+}
+
+/// Finds the tracks of the output for those of an input, and adds those that are missing.
+fn add_input<R: Read + Seek>(
+    header: &mut SegmentHeader,
+    input: &mut Reader<R>,
+    input_index: usize,
+) -> Result<InputPlan, RemuxError> {
+    check_tracks(input)?;
+    header.timecode_scale_ns = header.timecode_scale_ns.min(input.header().timecode_scale_ns);
+    let video_count = |header: &SegmentHeader| header.tracks.iter().filter(|track| track.is_video()).count();
+    if input_index > 0 && video_count(input.header()) != video_count(header) {
+        return Err(video_error("the number of video tracks is not the same"));
+    }
+
+    let mut plan = InputPlan::default();
+    let tracks = input.header().tracks.clone();
+    for (index, mut track) in tracks.into_iter().enumerate() {
+        if track.codec_id == CodecId::Vp9 && track.codec_private.is_none() && input_index > 0 {
+            track.codec_private = read_vp9_format(input, index)?;
+        }
+        plan.delays_ns.push(track.codec_delay_ns);
+        let is_free = |number: &TrackNumber| !plan.outputs.contains(number);
+        let is_same = |other: &Track| match (&track.settings, &other.settings) {
+            (TrackSettings::Video(_), TrackSettings::Video(_)) | (TrackSettings::Audio(_), TrackSettings::Audio(_)) => {
+                true
+            }
+            (TrackSettings::Text, TrackSettings::Text) => {
+                let key = |track: &Track| {
+                    let language = track.language_bcp47.clone().or_else(|| track.language.clone());
+                    (track.codec_id.clone(), language, track.name.clone())
+                };
+                key(&track) == key(other)
+            }
+            _ => false,
+        };
+        let numbers = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
+        let output = numbers
+            .filter(is_free)
+            .find(|number| header.track(*number).is_some_and(is_same));
+        let output = match output {
+            Some(output) => {
+                merge_track(&mut header.tracks[output.index()], &track)?;
+                output
+            }
+            None => {
+                // An ID must not be used twice.
+                track.uid = track.uid.filter(|uid| header.track_with_uid(*uid).is_none());
+                header.add_track(track)?
+            }
+        };
+        plan.outputs.push(output);
+    }
+    Ok(plan)
+}
+
+/// Changes the settings of a track of the output so that they are also right for a track of another input.
+fn merge_track(output: &mut Track, input: &Track) -> Result<(), RemuxError> {
+    let has_same_codec = output.codec_id == input.codec_id;
+    if let TrackSettings::Video(_) = output.settings {
+        if !has_same_codec {
+            return Err(video_error("the video codec is not the same"));
+        }
+        output.codec_private = merge_video_formats(output, input)?;
+    }
+    match (&mut output.settings, &input.settings) {
+        (TrackSettings::Video(output), TrackSettings::Video(input)) => merge_video(output, input)?,
+        (TrackSettings::Audio(output_audio), TrackSettings::Audio(input_audio)) => {
+            if !has_same_codec {
+                return Err(audio_error("the audio codec is not the same"));
+            }
+            let head = |data: &Option<Vec<u8>>| data.as_deref().and_then(Head::parse);
+            let is_opus = output.codec_id == CodecId::Opus;
+            let heads = head(&output.codec_private).zip(head(&input.codec_private));
+            if let Some((first, second)) = heads.filter(|_| is_opus) {
+                let head = first.join(&second);
+                let head =
+                    head.ok_or_else(|| audio_error("the channels or the volume of the sound are not the same"))?;
+                output.codec_private = Some(head.into_bytes());
+            } else if output.codec_private != input.codec_private {
+                return Err(audio_error("the settings of the audio codec are not the same"));
+            }
+            output_audio.channels = output_audio.channels.max(input_audio.channels);
+        }
+        _ => {}
+    }
+    if output.default_duration_ns != input.default_duration_ns {
+        output.default_duration_ns = None;
+    }
+    Ok(())
+}
+
+fn merge_video(output: &mut VideoSettings, input: &VideoSettings) -> Result<(), RemuxError> {
+    if output.colour != input.colour {
+        return Err(video_error("the colors of the video are not the same"));
+    }
+    if output.stereo_mode != input.stereo_mode || output.projection != input.projection {
+        return Err(video_error("the layout of the video is not the same"));
+    }
+    let shape = |video: &VideoSettings| (video.display_size, video.display_unit, video.cropping);
+    if shape(output) != shape(input) {
+        return Err(video_error("the display size of the video is not the same"));
+    }
+    let has_shape = output.display_size.is_some() || output.cropping != crate::Cropping::default();
+    if has_shape && output.size != input.size {
+        return Err(video_error(
+            "the size of the video is not the same, and it has a display size or cropping",
+        ));
+    }
+    if output.frame_rate != input.frame_rate {
+        output.frame_rate = None;
+    }
+    Ok(())
+}
+
+/// Returns the codec private data for the video of both tracks.
+fn merge_video_formats(output: &Track, input: &Track) -> Result<Option<Vec<u8>>, RemuxError> {
+    let error = || video_error("the format of the video is not the same");
+    let (Some(first), Some(second)) = (&output.codec_private, &input.codec_private) else {
+        return Ok(output.codec_private.clone());
+    };
+    let is_same = match output.codec_id {
+        CodecId::Vp9 => {
+            let size = crate::Dimensions::new(0, 0);
+            let configs = Vp9Config::from_codec_private(first, size).zip(Vp9Config::from_codec_private(second, size));
+            if let Some((mut config, other)) = configs {
+                config.include_level_of(&other);
+                return if config.has_same_format(&other) {
+                    Ok(Some(config.codec_private()))
+                } else {
+                    Err(error())
+                };
+            }
+            true
+        }
+        CodecId::Av1 => Av1Features::from_codec_private(first) == Av1Features::from_codec_private(second),
+        CodecId::Vp8 => true,
+        _ => first == second,
+    };
+    is_same.then(|| Some(first.clone())).ok_or_else(error)
+}
+
+/// Reads the codec private data that a VP9 track should have from its first frame.
+fn read_vp9_format<R: Read + Seek>(input: &mut Reader<R>, index: usize) -> Result<Option<Vec<u8>>, RemuxError> {
+    /// The settings are in the first bytes.
+    const LEN: usize = 32;
+
+    enable_tracks(input, |_, other| other == index);
+    input.rewind();
+    let Some(block) = input.next_block()? else {
+        return Ok(None);
+    };
+    let Some(frame) = block.frames.first() else {
+        return Ok(None);
+    };
+    let config = Vp9Config::from_packet(input.read_start(block.track, *frame, LEN)?);
+    Ok(config.map(|config| config.codec_private()))
+}
+
+/// Fails when an input has no sound for a track that is not in Opus, since there is no silence for it.
+fn check_all_have_audio(header: &SegmentHeader, inputs: &[InputPlan]) -> Result<(), JoinError> {
+    for (index, track) in header.tracks.iter().enumerate() {
+        let is_checked = matches!(track.settings, TrackSettings::Audio(_)) && track.codec_id != CodecId::Opus;
+        let is_missing = |input: &InputPlan| !input.outputs.iter().any(|output| output.index() == index);
+        if let Some(input) = inputs.iter().position(is_missing).filter(|_| is_checked) {
+            return Err(JoinError {
+                input: Some(input),
+                error: audio_error("a recording has no sound, and silence can only be added in Opus"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn video_error(reason: &'static str) -> RemuxError {
+    RemuxError::Mismatch(Mismatch::Video(reason))
+}
+
+fn audio_error(reason: &'static str) -> RemuxError {
+    RemuxError::Mismatch(Mismatch::Audio(reason))
+}

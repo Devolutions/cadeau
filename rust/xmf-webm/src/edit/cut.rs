@@ -1,0 +1,432 @@
+//! Copies what is between two times.
+
+use std::io::{Read, Seek, Write};
+
+use super::sorter::{Output, OwnedFrame, WINDOW_NS};
+use super::{check_tracks, enable_tracks, ignore_damage, prepare_header, retarget, signed, unsigned, Part};
+use crate::header::{CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
+use crate::metadata::{Chapter, TagTarget};
+use crate::opus::{self, Head};
+use crate::reader::{Cursor, Packet, Reader};
+use crate::remux::RemuxError;
+
+/// Longest sound to keep before the start. Files can ask for more than the 80 ms of Opus.
+const MAX_PRE_ROLL_NS: u64 = 500_000_000;
+
+/// Copies what is between two times to `output`, which is returned. Without an end, this goes to the end of the recording.
+///
+/// Decoding can only start at a keyframe: the copy starts at the last one at or before `start_ns`, or at the start of the
+/// recording if there is none. [`Part::start_ns`] tells its time, which becomes 0 in the copy. `end_ns` is exact.
+///
+/// - The keyframes are those of the first video track, or else those of the first audio track.
+/// - Opus is cut within its packets, at both ends. The copy has a little sound from before the start, since the decoder needs it,
+///   but players do not play it. Other audio codecs are cut between two packets.
+/// - A text that is shown when the copy starts or ends is kept, for a shorter time.
+/// - Chapters and the date of the file move with the frames. Tags are kept, except those that count what is in the file.
+///
+/// The copy still has a little of what is outside of the two times. It must thus not be used to hide something.
+///
+/// This changes the position of the reader, and which of its tracks are enabled: all of them are copied.
+///
+/// # Errors
+///
+/// Fails with [`RemuxError::NothingToCopy`] when there is no frame between the times, with
+/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed or encrypted, and when the input or the output fails.
+pub fn cut<R: Read + Seek, W: Write + Seek>(
+    reader: &mut Reader<R>,
+    start_ns: u64,
+    end_ns: Option<u64>,
+    output: W,
+) -> Result<(W, Part), RemuxError> {
+    Plan::new(reader, start_ns, end_ns)?.write(reader, output)
+}
+
+/// What to copy, once the headers of the blocks are known.
+#[derive(Debug)]
+pub(super) struct Plan {
+    /// Time of the first frame.
+    start_ns: u64,
+    end_ns: Option<u64>,
+    /// Where to start to read, before the first frame.
+    lead: Cursor,
+    /// Header of the copy.
+    header: SegmentHeader,
+    tracks: Vec<TrackPlan>,
+    /// Texts from before [`lead`](Self::lead) that are still shown at the start.
+    texts: Vec<OwnedFrame>,
+}
+
+#[derive(Debug)]
+enum TrackPlan {
+    Video {
+        /// Whether to wait for a keyframe.
+        is_waiting: bool,
+    },
+    Opus {
+        delay_ns: u64,
+        /// Timestamp of the first packet to copy.
+        first_ns: u64,
+    },
+    OtherAudio,
+    Text,
+}
+
+/// Text of the recording, with its times there.
+#[derive(Debug, Clone)]
+pub(super) struct LongText {
+    track: TrackNumber,
+    start_ns: u64,
+    end_ns: u64,
+    /// Position in the file after the text.
+    position: u64,
+    data: Vec<u8>,
+}
+
+impl Plan {
+    pub(super) fn new<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        start_ns: u64,
+        end_ns: Option<u64>,
+    ) -> Result<Self, RemuxError> {
+        // The duration in the file has 24 significant bits.
+        let is_after = |duration: u64| start_ns > duration.saturating_add(duration >> 23).saturating_add(1_000_000);
+        if reader.duration_ns().is_some_and(is_after) {
+            return Err(RemuxError::NothingToCopy);
+        }
+        let mut plan = Self::without_texts(reader, start_ns, end_ns)?;
+        let texts = long_texts(reader, &[plan.start_ns], plan.lead.position())?;
+        plan.add_texts(&texts);
+        Ok(plan)
+    }
+
+    /// Does the same as [`new`](Self::new), without the texts from before the start. See [`long_texts`].
+    pub(super) fn without_texts<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        start_ns: u64,
+        end_ns: Option<u64>,
+    ) -> Result<Self, RemuxError> {
+        check_tracks(reader)?;
+        if end_ns.is_some_and(|end_ns| end_ns <= start_ns) {
+            return Err(RemuxError::NothingToCopy);
+        }
+        // Without a keyframe before the start, everything is kept from the start of the file.
+        let keyframe_ns = reader.seek(start_ns)?.filter(|time| *time <= start_ns);
+        let start_ns = keyframe_ns.unwrap_or(0);
+
+        // Files are not always sorted, and the sound starts earlier than the video.
+        let lead_ns = start_ns.checked_sub(WINDOW_NS);
+        let is_found = match lead_ns {
+            Some(lead_ns) => reader.seek(lead_ns)?.is_some_and(|time| time <= lead_ns),
+            None => false,
+        };
+        if !is_found {
+            reader.rewind();
+        }
+        let lead = reader.cursor();
+
+        let mut header = reader.header().clone();
+        prepare_header(&mut header);
+        move_chapters(&mut header, start_ns, end_ns);
+        header.date_utc_ns = header.date_utc_ns.map(|date| date.saturating_add(signed(start_ns)));
+        let to_plan = |track: &Track| match (&track.settings, &track.codec_id) {
+            (TrackSettings::Video(_), _) => TrackPlan::Video {
+                is_waiting: keyframe_ns.is_some(),
+            },
+            (TrackSettings::Audio(_), CodecId::Opus) if has_opus_header(track) => TrackPlan::Opus {
+                delay_ns: track.codec_delay_ns,
+                first_ns: start_ns,
+            },
+            (TrackSettings::Audio(_), _) => TrackPlan::OtherAudio,
+            (TrackSettings::Text, _) => TrackPlan::Text,
+        };
+        let mut plan = Self {
+            start_ns,
+            end_ns,
+            lead,
+            tracks: header.tracks.iter().map(to_plan).collect(),
+            header,
+            texts: Vec::new(),
+        };
+        plan.find_first_sounds(reader)?;
+        Ok(plan)
+    }
+
+    /// Chooses the first packet of the Opus tracks, and changes their delay accordingly.
+    fn find_first_sounds<R: Read + Seek>(&mut self, reader: &mut Reader<R>) -> Result<(), RemuxError> {
+        /// Search in one track.
+        struct Search {
+            /// Latest timestamp for the first packet.
+            target_ns: u64,
+            found_ns: Option<u64>,
+            is_done: bool,
+        }
+
+        // At the start of the recording, everything is kept.
+        if self.start_ns == 0 {
+            return Ok(());
+        }
+        let to_search = |(plan, track): (&TrackPlan, &Track)| match plan {
+            TrackPlan::Opus { delay_ns, .. } => {
+                let pre_roll_ns = match track.seek_pre_roll_ns {
+                    0 => opus::DEFAULT_PRE_ROLL_NS,
+                    pre_roll_ns => pre_roll_ns.min(MAX_PRE_ROLL_NS),
+                };
+                Some(Search {
+                    target_ns: self.start_ns.saturating_add(*delay_ns).saturating_sub(pre_roll_ns),
+                    found_ns: None,
+                    is_done: false,
+                })
+            }
+            _ => None,
+        };
+        let mut searches: Vec<_> = self.tracks.iter().zip(&self.header.tracks).map(to_search).collect();
+        enable_tracks(reader, |_, index| searches[index].is_some());
+        reader.set_cursor(self.lead);
+        while searches.iter().flatten().any(|search| !search.is_done) {
+            let block = match reader.next_block() {
+                Ok(Some(block)) => block,
+                Ok(None) => break,
+                Err(error) => {
+                    ignore_damage(error)?;
+                    continue;
+                }
+            };
+            if let Some(search) = searches.get_mut(block.track.index()).and_then(Option::as_mut) {
+                if search.is_done {
+                } else if block.timestamp_ns <= search.target_ns {
+                    search.found_ns = Some(block.timestamp_ns);
+                } else {
+                    // There is no earlier packet if none was found yet: the decoder needs nothing before this one.
+                    search.found_ns.get_or_insert(block.timestamp_ns);
+                    search.is_done = true;
+                }
+            }
+        }
+
+        for (index, search) in searches.iter().enumerate() {
+            let Some(found_ns) = search.as_ref().and_then(|search| search.found_ns) else {
+                continue;
+            };
+            // The sound can also start later than the copy.
+            let found_ns = found_ns.min(self.start_ns);
+            let more_ns = self.start_ns - found_ns;
+            let (Some(TrackPlan::Opus { first_ns, .. }), Some(track)) =
+                (self.tracks.get_mut(index), self.header.tracks.get_mut(index))
+            else {
+                continue;
+            };
+            let head = track.codec_private.as_deref().and_then(Head::parse);
+            if let Some(head) = head.and_then(|head| head.with_more_pre_skip(more_ns)) {
+                *first_ns = found_ns;
+                track.codec_private = Some(head.into_bytes());
+                track.codec_delay_ns = track.codec_delay_ns.saturating_add(more_ns);
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the texts that are still shown at the start, among those of the recording.
+    pub(super) fn add_texts(&mut self, texts: &[LongText]) {
+        let is_shown = |text: &&LongText| {
+            // The others are read again.
+            let is_before = text.position <= self.lead.position();
+            is_before && text.start_ns < self.start_ns && text.end_ns > self.start_ns
+        };
+        let to_frame = |text: &LongText| OwnedFrame {
+            track: text.track,
+            timestamp_ns: 0,
+            duration_ns: Some(text.end_ns.min(self.end_ns.unwrap_or(u64::MAX)) - self.start_ns),
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: text.data.clone(),
+        };
+        self.texts = texts.iter().filter(is_shown).map(to_frame).collect();
+    }
+
+    pub(super) fn write<R: Read + Seek, W: Write + Seek>(
+        mut self,
+        reader: &mut Reader<R>,
+        output: W,
+    ) -> Result<(W, Part), RemuxError> {
+        let main = self.header.effective_cues_track();
+        let limit_ns = self.end_ns.map_or(u64::MAX, |end_ns| end_ns.saturating_add(WINDOW_NS));
+        let mut output = Output::new(output, self.header.clone())?;
+        for text in self.texts.drain(..) {
+            output.push(text)?;
+        }
+        // Where the recording ends, as far as it was read.
+        let mut end_ns = reader.duration_ns().unwrap_or(0).max(self.start_ns);
+        enable_tracks(reader, |_, _| true);
+        reader.set_cursor(self.lead);
+        loop {
+            let packet = match reader.next_frame() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(error) => {
+                    ignore_damage(error)?;
+                    continue;
+                }
+            };
+            end_ns = end_ns.max(self.end_of(&packet));
+            if packet.frame.track == main && packet.frame.timestamp_ns >= limit_ns {
+                break;
+            }
+            if let Some(frame) = self.take(&packet) {
+                output.push(frame)?;
+            }
+        }
+        let part = Part {
+            start_ns: self.start_ns,
+            end_ns: self.end_ns.map_or(end_ns, |limit_ns| limit_ns.min(end_ns)),
+        };
+        let output = output.finish(part.end_ns - part.start_ns)?;
+        Ok((output, part))
+    }
+
+    /// Returns the time at which a packet ends, or starts if its duration is not known.
+    fn end_of(&self, packet: &Packet<'_>) -> u64 {
+        let start_ns = packet.frame.timestamp_ns;
+        match self.tracks.get(packet.frame.track.index()) {
+            Some(TrackPlan::Opus { delay_ns, .. }) => {
+                let padding_ns = unsigned(packet.frame.discard_padding_ns.unwrap_or(0));
+                let duration_ns = opus::packet_duration_ns(packet.frame.data).unwrap_or(0);
+                start_ns
+                    .saturating_add(duration_ns)
+                    .saturating_sub(delay_ns.saturating_add(padding_ns))
+            }
+            // A text can last for longer than the picture.
+            Some(TrackPlan::Text) => 0,
+            _ => start_ns,
+        }
+    }
+
+    /// Returns a packet as the copy has it, or `None` if it is not between the times.
+    fn take(&mut self, packet: &Packet<'_>) -> Option<OwnedFrame> {
+        let start_ns = self.start_ns;
+        let limit_ns = self.end_ns.unwrap_or(u64::MAX);
+        let frame = packet.frame;
+        let time_ns = frame.timestamp_ns;
+        let mut discard_padding_ns = frame.discard_padding_ns;
+        let mut duration_ns = None;
+        let time_ns = match self.tracks.get_mut(frame.track.index())? {
+            TrackPlan::Video { is_waiting } => {
+                *is_waiting &= !frame.is_keyframe || time_ns < start_ns;
+                if *is_waiting || time_ns < start_ns || time_ns >= limit_ns {
+                    return None;
+                }
+                time_ns - start_ns
+            }
+            TrackPlan::Opus { delay_ns, first_ns } => {
+                let played_ns = time_ns.saturating_sub(*delay_ns);
+                if time_ns < *first_ns || played_ns >= limit_ns {
+                    return None;
+                }
+                // The other packets keep their padding: there can be some in the middle of a joined file.
+                if let Some(end_ns) = self.end_ns {
+                    let packet_end_ns = time_ns.saturating_add(opus::packet_duration_ns(frame.data).unwrap_or(0));
+                    let after_ns = signed(packet_end_ns) - signed(end_ns.saturating_add(*delay_ns));
+                    if after_ns > discard_padding_ns.unwrap_or(0).max(0) {
+                        discard_padding_ns = Some(after_ns);
+                    }
+                }
+                time_ns - *first_ns
+            }
+            TrackPlan::OtherAudio => {
+                if time_ns < start_ns || time_ns >= limit_ns {
+                    return None;
+                }
+                time_ns - start_ns
+            }
+            TrackPlan::Text => {
+                let end_ns = packet.duration_ns.map(|duration| time_ns.saturating_add(duration));
+                if time_ns >= limit_ns || (time_ns < start_ns && end_ns.map_or(true, |end_ns| end_ns <= start_ns)) {
+                    return None;
+                }
+                let time_ns = time_ns.max(start_ns);
+                duration_ns = end_ns.map(|end_ns| end_ns.min(limit_ns).saturating_sub(time_ns));
+                time_ns - start_ns
+            }
+        };
+        Some(OwnedFrame {
+            track: frame.track,
+            timestamp_ns: time_ns,
+            duration_ns,
+            // Every packet of Opus is one, but a file that says otherwise is not refused.
+            is_keyframe: frame.is_keyframe || discard_padding_ns.is_some(),
+            discard_padding_ns,
+            data: frame.data.to_vec(),
+        })
+    }
+}
+
+fn has_opus_header(track: &Track) -> bool {
+    track.codec_private.as_deref().and_then(Head::parse).is_some()
+}
+
+/// Reads the texts that are shown at one of `times_ns`, from the start of the file to a position in it.
+pub(super) fn long_texts<R: Read + Seek>(
+    reader: &mut Reader<R>,
+    times_ns: &[u64],
+    stop: u64,
+) -> Result<Vec<LongText>, RemuxError> {
+    let mut texts = Vec::new();
+    if !reader.header().tracks.iter().any(Track::is_text) {
+        return Ok(texts);
+    }
+    enable_tracks(reader, |header, index| header.tracks[index].is_text());
+    reader.rewind();
+    while reader.cursor().position() < stop {
+        let (track, start_ns, end_ns, data) = match reader.next_frame() {
+            Ok(Some(Packet { frame, duration_ns, .. })) => {
+                let end_ns = frame.timestamp_ns.saturating_add(duration_ns.unwrap_or(0));
+                let is_shown = |time: &u64| *time > frame.timestamp_ns && *time < end_ns;
+                if !times_ns.iter().any(is_shown) {
+                    continue;
+                }
+                (frame.track, frame.timestamp_ns, end_ns, frame.data.to_vec())
+            }
+            Ok(None) => break,
+            Err(error) => {
+                ignore_damage(error)?;
+                continue;
+            }
+        };
+        texts.push(LongText {
+            track,
+            start_ns,
+            end_ns,
+            position: reader.cursor().position(),
+            data,
+        });
+    }
+    Ok(texts)
+}
+
+/// Keeps the chapters between two times, and moves them.
+fn move_chapters(header: &mut SegmentHeader, start_ns: u64, end_ns: Option<u64>) {
+    let limit_ns = end_ns.unwrap_or(u64::MAX);
+    header.chapters.sort_by_key(|chapter| chapter.start_ns);
+    // Without an end, a chapter ends where the next one starts.
+    let starts: Vec<_> = header.chapters.iter().map(|chapter| chapter.start_ns).collect();
+    let next_starts = starts.iter().skip(1).copied().chain([u64::MAX]);
+    let chapters = header.chapters.drain(..).zip(next_starts);
+    let move_chapter = |(chapter, next_ns): (Chapter, u64)| {
+        let real_end_ns = chapter.end_ns.unwrap_or(next_ns);
+        let is_kept = chapter.start_ns < limit_ns && (chapter.start_ns >= start_ns || real_end_ns > start_ns);
+        is_kept.then(|| Chapter {
+            start_ns: chapter.start_ns.saturating_sub(start_ns),
+            end_ns: chapter
+                .end_ns
+                .map(|end_ns| end_ns.min(limit_ns).saturating_sub(start_ns)),
+            ..chapter
+        })
+    };
+    let chapters: Vec<_> = chapters.filter_map(move_chapter).collect();
+
+    let is_kept = |target: &TagTarget| match target {
+        TagTarget::Chapter(uid) => chapters.iter().any(|chapter| chapter.uid == Some(*uid)),
+        TagTarget::Track(_) => true,
+    };
+    header.tags = retarget(header.tags.drain(..), |target| Some(target).filter(is_kept));
+    header.chapters = chapters;
+}

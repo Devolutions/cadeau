@@ -132,6 +132,49 @@ impl Vp9Config {
         self
     }
 
+    /// Reads the codec private data of a track. The size is not in it.
+    pub(crate) fn from_codec_private(mut data: &[u8], size: Dimensions) -> Option<Self> {
+        let mut config = Self {
+            size,
+            profile: 0,
+            bit_depth: 8,
+            chroma_subsampling: None,
+            level: None,
+        };
+        let mut has_profile = false;
+        while let [id, len, rest @ ..] = data {
+            let value = rest.get(..usize::from(*len))?;
+            data = &rest[value.len()..];
+            match (*id, value) {
+                (feature::PROFILE, [profile]) => {
+                    config.profile = *profile;
+                    has_profile = true;
+                }
+                (feature::LEVEL, [level]) => config.level = Some(*level),
+                (feature::BIT_DEPTH, [depth]) => config.bit_depth = *depth,
+                (feature::CHROMA_SUBSAMPLING, [subsampling]) => config.chroma_subsampling = Some(*subsampling),
+                _ => {}
+            }
+        }
+        has_profile.then_some(config)
+    }
+
+    /// Returns whether the samples of two streams have the same format, as far as this is known.
+    pub(crate) fn has_same_format(&self, other: &Self) -> bool {
+        // Both positions of the samples of 4:2:0 are the same for a decoder.
+        let subsampling = |config: &Self| config.chroma_subsampling.map(|value| value.max(1));
+        let is_subsampling_same = match (subsampling(self), subsampling(other)) {
+            (Some(first), Some(second)) => first == second,
+            _ => true,
+        };
+        self.profile == other.profile && self.bit_depth == other.bit_depth && is_subsampling_same
+    }
+
+    /// Changes the level so that a decoder of this level can also decode `other`. It is unknown if one of them is.
+    pub(crate) fn include_level_of(&mut self, other: &Self) {
+        self.level = self.level.zip(other.level).map(|(first, second)| first.max(second));
+    }
+
     /// Returns the size of the first frame.
     #[must_use]
     pub fn size(&self) -> Dimensions {

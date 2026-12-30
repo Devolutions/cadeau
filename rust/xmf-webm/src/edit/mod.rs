@@ -1,0 +1,252 @@
+//! Cuts, joins and splits recordings without encoding them again.
+//!
+//! The times of Opus need care. The first samples of a track are not played: its delay tells how many, and a block is thus
+//! played earlier than its timestamp by that much. "Played" times are those without the delay, and can be negative.
+
+mod cut;
+mod join;
+mod sorter;
+mod split;
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::{error, fmt};
+
+pub use cut::cut;
+pub use join::join;
+pub use split::{split, SplitLimits};
+
+use crate::header::SegmentHeader;
+use crate::metadata::{SimpleTag, Tag};
+use crate::reader::Reader;
+use crate::remux::{open_input, RemuxError};
+use crate::ParseError;
+
+/// Part of a recording that was copied. The times are those of the recording, in nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Part {
+    /// Time of the first frame, which is the origin of the times of the copy.
+    pub start_ns: u64,
+    /// Time at which the copy stops.
+    pub end_ns: u64,
+}
+
+/// Error returned when recordings cannot be joined.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct JoinError {
+    /// Position of the recording that caused it, or `None` if it is the output.
+    pub input: Option<usize>,
+    /// What happened.
+    pub error: RemuxError,
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.input {
+            Some(input) => write!(f, "cannot join recording number {}", input + 1),
+            None => write!(f, "cannot write the joined recording"),
+        }
+    }
+}
+
+impl error::Error for JoinError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Copies what is between two times of the recording at `input` to a file at `output`, which is created or replaced.
+///
+/// This is [`cut`] for files. The input is never modified. The output is not touched when the input is invalid, when there is
+/// nothing to copy, or when it is the same file. When the copy fails later, the output is left incomplete.
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when a file cannot be opened, or when both paths lead to the same file. On Windows, this
+///   includes an input that is open for writing elsewhere.
+/// - The cases listed by [`cut`] and [`Reader::new`].
+pub fn cut_file(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    start_ns: u64,
+    end_ns: Option<u64>,
+) -> Result<Part, RemuxError> {
+    let input = InputFile::open(input.as_ref())?;
+    let mut reader = Reader::new(input.file)?;
+    let plan = cut::Plan::new(&mut reader, start_ns, end_ns)?;
+    let output = input.id.create_other(output.as_ref())?;
+    plan.write(&mut reader, output).map(|(_, part)| part)
+}
+
+/// Writes recordings one after the other in a file at `output`, which is created or replaced.
+///
+/// This is [`join`] for files. Returns the time at which each of them starts in the output, in nanoseconds. The inputs are never
+/// modified. The output is not touched when they cannot be joined, or when it is one of them. When the copy fails later, the
+/// output is left incomplete.
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when a file cannot be opened, or when the output is also an input. On Windows, this includes an
+///   input that is open for writing elsewhere.
+/// - The cases listed by [`join`] and [`Reader::new`].
+pub fn join_files<P: AsRef<Path>>(inputs: &[P], output: impl AsRef<Path>) -> Result<Vec<u64>, JoinError> {
+    let mut readers = Vec::with_capacity(inputs.len());
+    let mut ids = Vec::with_capacity(inputs.len());
+    for (index, path) in inputs.iter().enumerate() {
+        let open = || {
+            let input = InputFile::open(path.as_ref())?;
+            Ok((Reader::new(input.file)?, input.id))
+        };
+        let (reader, id) = open().map_err(|error| JoinError {
+            input: Some(index),
+            error,
+        })?;
+        readers.push(reader);
+        ids.push(id);
+    }
+    let plan = join::Plan::new(&mut readers)?;
+    let to_error = |error| JoinError { input: None, error };
+    for id in &ids {
+        id.check_is_other(output.as_ref()).map_err(to_error)?;
+    }
+    let output = create(output.as_ref()).map_err(to_error)?;
+    plan.write(&mut readers, output).map(|(_, starts)| starts)
+}
+
+/// Splits the recording at `input` in several files, which are created or replaced.
+///
+/// This is [`split`] for files. `path` returns the path of each file from its number, which starts at 1. The input is never
+/// modified.
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when a file cannot be opened, or when a path leads to the input. On Windows, this includes an
+///   input that is open for writing elsewhere.
+/// - The cases listed by [`split`] and [`Reader::new`]. The files that were made before the error stay.
+pub fn split_file(
+    input: impl AsRef<Path>,
+    limits: SplitLimits,
+    mut path: impl FnMut(usize) -> PathBuf,
+) -> Result<Vec<Part>, RemuxError> {
+    let input = InputFile::open(input.as_ref())?;
+    let mut reader = Reader::new(input.file)?;
+    split(&mut reader, limits, |number| input.id.create_other(&path(number)))
+}
+
+struct InputFile {
+    file: File,
+    id: FileId,
+}
+
+/// What tells whether another path leads to the same file. On Windows, creating that file fails anyway while it is open.
+struct FileId {
+    #[cfg(unix)]
+    metadata: std::fs::Metadata,
+}
+
+impl InputFile {
+    fn open(path: &Path) -> Result<Self, RemuxError> {
+        let file = open_input(path).map_err(RemuxError::Open)?;
+        let id = FileId {
+            #[cfg(unix)]
+            metadata: file.metadata().map_err(RemuxError::Open)?,
+        };
+        Ok(Self { file, id })
+    }
+}
+
+impl FileId {
+    #[cfg_attr(not(unix), allow(clippy::unused_self, clippy::unnecessary_wraps))]
+    fn check_is_other(&self, path: &Path) -> Result<(), RemuxError> {
+        #[cfg(unix)]
+        crate::remux::check_is_another_file(&self.metadata, path).map_err(RemuxError::Open)?;
+        let _ = path;
+        Ok(())
+    }
+
+    fn create_other(&self, path: &Path) -> Result<BufWriter<File>, RemuxError> {
+        self.check_is_other(path)?;
+        create(path)
+    }
+}
+
+/// The muxer flushes the output when it finalizes the file.
+fn create(path: &Path) -> Result<BufWriter<File>, RemuxError> {
+    File::create(path).map(BufWriter::new).map_err(RemuxError::Open)
+}
+
+/// Fails if a track cannot be read.
+fn check_tracks<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
+    let header = reader.header();
+    let tracks = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
+    for track in tracks {
+        if let Some(encoding) = reader.track_encoding(track) {
+            return Err(ParseError::Encoded { track, encoding });
+        }
+    }
+    Ok(())
+}
+
+/// Enables the tracks at the positions for which `is_enabled` returns `true`, and disables the others.
+fn enable_tracks<R: Read + Seek>(reader: &mut Reader<R>, is_enabled: impl Fn(&SegmentHeader, usize) -> bool) {
+    for index in 0..reader.header().tracks.len() {
+        if let Some(track) = reader.header().track_number(index) {
+            let is_enabled = is_enabled(reader.header(), index);
+            reader.set_track_enabled(track, is_enabled);
+        }
+    }
+}
+
+/// Goes over a damaged part of the file, like when remuxing. The reader continues after it, or stops.
+fn ignore_damage(error: ParseError) -> Result<(), ParseError> {
+    match error {
+        ParseError::Invalid { .. } => Ok(()),
+        error => Err(error),
+    }
+}
+
+/// Sets what is the same for all the copies.
+fn prepare_header(header: &mut SegmentHeader) {
+    header.has_only_keyframe_cues = true;
+    header.has_sorted_blocks = true;
+    for tag in &mut header.tags {
+        remove_statistics(&mut tag.simple_tags);
+    }
+    header.tags.retain(|tag| !tag.simple_tags.is_empty());
+}
+
+/// Removes the tags of FFmpeg and mkvmerge that would be wrong for a file with other frames.
+fn remove_statistics(tags: &mut Vec<SimpleTag>) {
+    let is_statistic = |tag: &SimpleTag| {
+        let name = tag.name.as_slice();
+        name.starts_with(b"_STATISTICS_")
+            || [&b"BPS"[..], b"DURATION", b"NUMBER_OF_FRAMES", b"NUMBER_OF_BYTES"].contains(&name)
+    };
+    tags.retain(|tag| !is_statistic(tag));
+}
+
+/// Changes what tags are about. Those that are not about anything anymore are removed.
+fn retarget(
+    tags: impl IntoIterator<Item = Tag>,
+    target: impl Fn(crate::TagTarget) -> Option<crate::TagTarget>,
+) -> Vec<Tag> {
+    let retarget = |mut tag: Tag| {
+        let has_target = !tag.targets.is_empty();
+        tag.targets = tag.targets.into_iter().filter_map(&target).collect();
+        (!has_target || !tag.targets.is_empty()).then_some(tag)
+    };
+    tags.into_iter().filter_map(retarget).collect()
+}
+
+/// Converts a time so that it can be compared with those that may be negative. The reader has no larger time.
+fn signed(time_ns: u64) -> i64 {
+    i64::try_from(time_ns).unwrap_or(i64::MAX)
+}
+
+/// Converts a time that is not negative, unless it was rounded.
+fn unsigned(time_ns: i64) -> u64 {
+    u64::try_from(time_ns).unwrap_or(0)
+}

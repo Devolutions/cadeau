@@ -116,6 +116,28 @@ What other programs do with a file that has the four kinds of text, chapters and
 
 A web page can show the text with a `<track>` element and a WebVTT file, or read it from the file itself with `Reader`.
 
+## Cutting, joining and splitting
+
+`cut`, `join` and `split` are not in libxmf. They copy the frames without decoding them, and write the header, the cues and the
+times again.
+
+- A cut starts at the keyframe at or before the time that was asked, and tells which one. Without such a keyframe, it starts
+  at the start of the recording.
+- Opus is exact to a millisecond at both ends. The decoder needs 80 ms of sound to be right: the copy has them, and its codec delay and
+  pre-skip are longer by as much, so that they are not played (RFC 7845, 4.2). The last packet has a `DiscardPadding`.
+  **What is not played is still in the file: a cut must not be used to hide something.** Other codecs are cut at whole packets.
+- Text that is shown at the start stays, for what remains of it. Chapters and the date move too. Tags that count the frames
+  or the bytes are removed.
+- Recordings can be joined when they have the same video codec, format and colours. The size can change, unless there is a
+  display size. Opus can be mono or stereo, and packets of silence fill what is missing: without them, players
+  lose the synchronization. Gaps below 5 ms are left, but are added up.
+- A recording starts when the picture and the sound of the previous one are finished. The sound that its delay hides is dropped, so
+  the first 100 ms of sound are not exactly the original ones.
+- Text tracks with the same kind, language and name become one. Tags that the first recording does not have are added.
+- A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
+- Frames are sorted by time if they are less than a second away from their place.
+- Encrypted or compressed tracks are refused, and damaged parts are left out.
+
 ## VP9
 
 libwebm leaves the codec private data to its caller, and libxmf never wrote any for VP9. It is optional, so nothing changes

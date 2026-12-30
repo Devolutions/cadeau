@@ -23,6 +23,27 @@ pub enum RemuxError {
     Parse(ParseError),
     /// The output cannot be written.
     Mux(MuxError),
+    /// There is no frame between the times.
+    NothingToCopy,
+    /// A recording cannot follow the previous ones in the same file.
+    Mismatch(Mismatch),
+}
+
+/// What prevents recordings from being joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mismatch {
+    /// The video tracks are too different.
+    Video(&'static str),
+    /// The audio tracks are too different.
+    Audio(&'static str),
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::Video(reason) | Self::Audio(reason)) = self;
+        f.write_str(reason)
+    }
 }
 
 impl fmt::Display for RemuxError {
@@ -31,6 +52,8 @@ impl fmt::Display for RemuxError {
             Self::Open(_) => write!(f, "failed to open a file"),
             Self::Parse(_) => write!(f, "failed to read the recording"),
             Self::Mux(_) => write!(f, "failed to write the recording"),
+            Self::NothingToCopy => write!(f, "there is no frame between these times"),
+            Self::Mismatch(mismatch) => write!(f, "the recordings cannot be joined: {mismatch}"),
         }
     }
 }
@@ -41,6 +64,7 @@ impl error::Error for RemuxError {
             Self::Open(error) => Some(error),
             Self::Parse(error) => Some(error),
             Self::Mux(error) => Some(error),
+            Self::NothingToCopy | Self::Mismatch(_) => None,
         }
     }
 }
@@ -512,7 +536,7 @@ pub fn remux_file_with(
 
 /// Opens a file so that it cannot be opened for writing until it is closed, whatever path is used.
 #[cfg(windows)]
-fn open_input(path: &Path) -> io::Result<File> {
+pub(crate) fn open_input(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_SHARE_READ: u32 = 1;
@@ -521,13 +545,13 @@ fn open_input(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(windows))]
-fn open_input(path: &Path) -> io::Result<File> {
+pub(crate) fn open_input(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
 /// Fails when `path` leads to the file that has the given metadata, since creating it again would erase it.
 #[cfg(unix)]
-fn check_is_another_file(metadata: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+pub(crate) fn check_is_another_file(metadata: &std::fs::Metadata, path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     match std::fs::metadata(path) {

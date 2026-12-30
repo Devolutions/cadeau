@@ -133,9 +133,22 @@ struct OpenBlock {
     frames: vec::IntoIter<FrameRange>,
 }
 
+/// What a file tells about a block, without the data of its frames.
+#[derive(Debug)]
+pub(crate) struct BlockInfo {
+    pub(crate) track: TrackNumber,
+    /// Timestamp of the first frame.
+    pub(crate) timestamp_ns: u64,
+    /// Duration of each frame.
+    pub(crate) duration_ns: Option<u64>,
+    pub(crate) is_keyframe: bool,
+    pub(crate) discard_padding_ns: Option<i64>,
+    pub(crate) frames: Vec<FrameRange>,
+}
+
 /// Position in the elements of the segment and of its clusters.
 #[derive(Debug, Clone, Copy, Default)]
-struct Cursor {
+pub(crate) struct Cursor {
     position: u64,
     cluster: Option<OpenCluster>,
 }
@@ -359,6 +372,61 @@ impl<R: Read + Seek> Reader<R> {
         }
         self.is_stopped = false;
         Ok(())
+    }
+
+    /// Returns the next block without reading its frames, or `None` at the end. Errors are those of `next_frame`.
+    pub(crate) fn next_block(&mut self) -> Result<Option<BlockInfo>> {
+        self.block = None;
+        while !self.is_stopped {
+            // Unless there is a block, the end, or an error that `advance` can go over.
+            self.is_stopped = true;
+            let has_more = self.advance()?;
+            self.is_stopped = false;
+            if let Some(block) = self.block.take() {
+                return Ok(Some(BlockInfo {
+                    track: block.track,
+                    timestamp_ns: block.timestamp_ns,
+                    duration_ns: block.duration_ns,
+                    is_keyframe: block.is_keyframe,
+                    discard_padding_ns: block.discard_padding_ns,
+                    frames: block.frames.collect(),
+                }));
+            }
+            if !has_more {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads the first bytes of a frame, at most `len`.
+    pub(crate) fn read_start(&mut self, track: TrackNumber, frame: FrameRange, len: usize) -> Result<&[u8]> {
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
+        let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
+        let start = FrameRange {
+            len: frame.len.min(len),
+            ..frame
+        };
+        self.source
+            .read_frame(start, prefix.unwrap_or_default(), &mut self.data)?;
+        Ok(&self.data)
+    }
+
+    /// Returns where the next frame is looked for.
+    pub(crate) fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// Goes back to a position returned by [`cursor`](Self::cursor).
+    pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
+        self.cursor = cursor;
+        self.block = None;
+        self.is_stopped = false;
+    }
+
+    /// Goes back to the start of the file.
+    pub(crate) fn rewind(&mut self) {
+        self.set_cursor(Cursor::at(self.index.start));
     }
 
     /// Returns `None` if the track is not in the header, or is disabled.
@@ -702,6 +770,10 @@ impl Cursor {
             id::BLOCK_GROUP => read_block_group(source, element, timecode?).map(Step::Block),
             _ => Ok(Step::Other(element)),
         }
+    }
+
+    pub(crate) fn position(&self) -> u64 {
+        self.position
     }
 
     fn cluster_stop(&self) -> Option<u64> {

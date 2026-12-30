@@ -84,6 +84,29 @@ impl Av1Config {
     }
 }
 
+/// What cannot change in the middle of a track, unlike the size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Av1Features {
+    profile: u8,
+    /// Format of the samples.
+    format_flags: u8,
+}
+
+impl Av1Features {
+    /// Reads the codec private data of a track.
+    pub(crate) fn from_codec_private(data: &[u8]) -> Option<Self> {
+        const TIER: u8 = 0x80;
+
+        match data {
+            [MARKER_AND_VERSION, profile_and_level, flags, ..] => Some(Self {
+                profile: profile_and_level >> 5,
+                format_flags: flags & !TIER,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Packet as a block stores it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BlockData<'packet> {
