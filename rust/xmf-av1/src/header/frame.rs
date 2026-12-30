@@ -585,7 +585,7 @@ impl Parser<'_, '_> {
         if !is_intra {
             header.has_compound_references = self.r.flag()?;
             if header.has_compound_references {
-                if let Some(refs) = self.skip_mode_refs(order_hint, &ref_order_hints) {
+                if let Some(refs) = self.sequence.skip_mode_refs(order_hint, &ref_order_hints) {
                     let is_present = self.r.flag()?;
                     header.skip_mode_refs = is_present.then_some(refs);
                 }
@@ -1031,26 +1031,6 @@ impl Parser<'_, '_> {
             params.unit_log2 = [luma_log2, chroma_log2, chroma_log2];
         }
         Ok(params)
-    }
-
-    /// `skip_mode_params()`: the closest frames before and after this one, or the two closest ones before.
-    fn skip_mode_refs(&self, order_hint: u32, ref_order_hints: &[u32; REFS_PER_FRAME]) -> Option<[usize; 2]> {
-        if self.sequence.order_hint_bits == 0 {
-            return None;
-        }
-        let distances = ref_order_hints.map(|hint| self.sequence.distance(hint, order_hint));
-        // The first one, when there are several.
-        let closest_before = |limit: i32| {
-            let before = (0..REFS_PER_FRAME).rev().filter(|index| distances[*index] < limit);
-            before.max_by_key(|index| distances[*index])
-        };
-        let forward = closest_before(0)?;
-        let after = (0..REFS_PER_FRAME).filter(|index| distances[*index] > 0);
-        let second = match after.min_by_key(|index| distances[*index]) {
-            Some(backward) => backward,
-            None => closest_before(distances[forward])?,
-        };
-        Some([forward.min(second), forward.max(second)])
     }
 
     /// `global_motion_params()`, for one reference

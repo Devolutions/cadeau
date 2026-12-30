@@ -131,8 +131,9 @@ impl MotionField {
         let mut field = Self {
             columns,
             blocks: vec![Trajectory::default(); rows * columns],
-            // From a reference to the frame.
-            distances: std::array::from_fn(|index| -frame.distance(index as RefFrame + LAST_FRAME)),
+            // From a reference to the frame. This is not always the opposite of the other way, since distances wrap.
+            distances: (frame.header.ref_order_hints)
+                .map(|hint| frame.sequence.distance(frame.header.order_hint, hint)),
         };
         let index = |reference: RefFrame| (reference - LAST_FRAME) as usize;
         let hints = &frame.header.ref_order_hints;

@@ -1,3 +1,4 @@
+use super::frame::REFS_PER_FRAME;
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 
@@ -236,6 +237,8 @@ impl SequenceHeader {
     }
 
     /// `get_relative_dist()`: the distance between two frames in the order of output. Negative when `a` comes first.
+    ///
+    /// It wraps: when the frames are half of the range apart, it is negative in both orders.
     pub fn distance(&self, a: u32, b: u32) -> i32 {
         if self.order_hint_bits == 0 {
             return 0;
@@ -243,6 +246,41 @@ impl SequenceHeader {
         let sign = 1 << (self.order_hint_bits - 1);
         let difference = a as i32 - b as i32;
         (difference & (sign - 1)) - (difference & sign)
+    }
+
+    /// `skip_mode_params()`: the closest frames before and after this one, or the two closest ones before.
+    pub fn skip_mode_refs(&self, order_hint: u32, ref_order_hints: &[u32; REFS_PER_FRAME]) -> Option<[usize; 2]> {
+        if self.order_hint_bits == 0 {
+            return None;
+        }
+        // The distances wrap when there are few bits, so each search compares with the closest frame that it has.
+        let distance = |index: usize, hint: u32| self.distance(ref_order_hints[index], hint);
+        let closest_before = |limit: u32| {
+            (0..REFS_PER_FRAME)
+                .filter(|index| distance(*index, limit) < 0)
+                .reduce(|best, index| {
+                    if distance(index, ref_order_hints[best]) > 0 {
+                        index
+                    } else {
+                        best
+                    }
+                })
+        };
+        let closest_after = (0..REFS_PER_FRAME)
+            .filter(|index| distance(*index, order_hint) > 0)
+            .reduce(|best, index| {
+                if distance(index, ref_order_hints[best]) < 0 {
+                    index
+                } else {
+                    best
+                }
+            });
+        let forward = closest_before(order_hint)?;
+        let second = match closest_after {
+            Some(backward) => backward,
+            None => closest_before(ref_order_hints[forward])?,
+        };
+        Some([forward.min(second), forward.max(second)])
     }
 }
 
@@ -342,5 +380,44 @@ impl Colour {
         }
         colour.has_separate_uv_delta_q = r.flag()?;
         Ok(colour)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sequence(order_hint_bits: u32) -> SequenceHeader {
+        // A still picture of one pixel.
+        let mut sequence = SequenceHeader::parse(&[0x18, 0, 0, 0, 0]).unwrap();
+        sequence.order_hint_bits = order_hint_bits;
+        sequence
+    }
+
+    #[test]
+    fn distances_wrap() {
+        let sequence = sequence(5);
+        assert_eq!(sequence.distance(3, 5), -2);
+        assert_eq!(sequence.distance(1, 31), 2);
+        assert_eq!(sequence.distance(5, 21), -16);
+        assert_eq!(sequence.distance(21, 5), -16);
+    }
+
+    #[test]
+    fn skip_mode_takes_the_closest_references() {
+        let sequence = sequence(5);
+        // Before and after.
+        assert_eq!(sequence.skip_mode_refs(10, &[8, 9, 9, 2, 14, 12, 12]), Some([1, 5]));
+        // Only before.
+        assert_eq!(sequence.skip_mode_refs(10, &[7, 9, 9, 8, 8, 2, 7]), Some([1, 3]));
+        assert_eq!(sequence.skip_mode_refs(10, &[9; 7]), None);
+        assert_eq!(sequence.skip_mode_refs(10, &[12; 7]), None);
+    }
+
+    #[test]
+    fn skip_mode_with_references_half_of_the_range_apart() {
+        // With 3 bits, 4 comes before 0, and 0 comes before 4.
+        assert_eq!(sequence(3).skip_mode_refs(4, &[4, 4, 4, 4, 0, 4, 4]), Some([0, 4]));
+        assert_eq!(sequence(1).skip_mode_refs(0, &[1, 1, 1, 1, 1, 0, 1]), Some([0, 5]));
     }
 }
