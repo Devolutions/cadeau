@@ -17,6 +17,7 @@ use std::{env, fs, process, thread};
 
 use xmf_ffi::*;
 
+mod events;
 mod sound;
 
 /// Declares the functions to call, from this crate or from a native library.
@@ -81,6 +82,8 @@ functions! {
     set_audio_format: XmfRecorder_SetAudioFormat(*mut XmfRecorder, u32, u32, u32) -> bool;
     set_audio_bit_rate: XmfRecorder_SetAudioBitRate(*mut XmfRecorder, u32);
     update_audio: XmfRecorder_UpdateAudio(*mut XmfRecorder, *const c_void, u32, u64) -> bool;
+    set_events_enabled: XmfRecorder_SetEventsEnabled(*mut XmfRecorder, bool);
+    add_event: XmfRecorder_AddEvent(*mut XmfRecorder, *const c_char, *const c_char, u64) -> bool;
 }
 
 fn tested_new() -> NewFunctions {

@@ -83,6 +83,8 @@ pub mod raw {
             fn XmfRecorder_SetAudioFormat(ctx: *mut XmfRecorder, format: u32, sampleRate: u32, channels: u32) -> bool,
             fn XmfRecorder_SetAudioBitRate(ctx: *mut XmfRecorder, bitRate: u32) -> (),
             fn XmfRecorder_UpdateAudio(ctx: *mut XmfRecorder, samples: *const c_void, frameCount: u32, time: u64) -> bool,
+            fn XmfRecorder_SetEventsEnabled(ctx: *mut XmfRecorder, enabled: bool) -> (),
+            fn XmfRecorder_AddEvent(ctx: *mut XmfRecorder, kind: *const c_char, text: *const c_char, time: u64) -> bool,
             fn XmfRecorder_SetCurrentTime(ctx: *mut XmfRecorder, currentTime: u64) -> (),
             fn XmfRecorder_GetCurrentTime(ctx: *mut XmfRecorder) -> u64,
             fn XmfRecorder_SetFileName(ctx: *mut XmfRecorder, filename: *const c_char) -> (),

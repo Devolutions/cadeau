@@ -26,8 +26,8 @@ impl Codec {
         }
     }
 
-    /// Whether the file can also have sound.
-    pub(crate) fn has_sound(self) -> bool {
+    /// Whether the file can also have sound and events.
+    pub(crate) fn has_other_tracks(self) -> bool {
         self != Self::H264
     }
 

@@ -4,14 +4,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfRecorder, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout,
-    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
+    XmfRecorder, XmfRecorder_AddEvent, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate,
+    XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
     XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime,
-    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
-    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
-    XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
-    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
-    XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize,
+    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode,
+    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio,
+    XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32, XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1,
+    XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW,
+    XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -145,6 +146,7 @@ pub struct RecorderBuilder {
     cues_first: bool,
     audio: Option<RecorderAudio>,
     audio_bit_rate: Option<u32>,
+    events: bool,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -170,6 +172,7 @@ impl RecorderBuilder {
             cues_first: false,
             audio: None,
             audio_bit_rate: None,
+            events: false,
             current_time: None,
             bip_buffer: None,
         }
@@ -252,6 +255,16 @@ impl RecorderBuilder {
         self
     }
 
+    /// Chooses whether there is a track of events, which [`Recorder::add_event`] fills.
+    ///
+    /// With events, each picture has the time when the recorder received it, as with [`audio`](Self::audio).
+    /// [`init`](Self::init) fails with [`RecorderCodec::H264`], since MP4 files cannot have events yet.
+    #[must_use]
+    pub fn events(mut self, enabled: bool) -> Self {
+        self.events = enabled;
+        self
+    }
+
     #[must_use]
     pub fn current_time(mut self, current_time: u64) -> Self {
         self.current_time = Some(current_time);
@@ -298,6 +311,8 @@ impl RecorderBuilder {
         if let Some(bit_rate) = self.audio_bit_rate {
             recorder.set_audio_bit_rate(bit_rate);
         }
+
+        recorder.set_events_enabled(self.events);
 
         if let Some(current_time) = self.current_time {
             recorder.set_current_time(current_time);
@@ -420,6 +435,38 @@ impl Recorder {
             Ok(())
         } else {
             Err(RecorderError::BadArgument { name: "time" })
+        }
+    }
+
+    /// Records something that happens, such as a change of window, so that it can be found later with a reader of WebM.
+    ///
+    /// The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords,
+    /// and note that the text of a command can contain one. Browsers play the file, but ignore the events.
+    ///
+    /// `kind` is one line. The list is free: prefer `window`, `login`, `command` and `alert` for what they mean. If `text` has
+    /// several values, prefer JSON on one line. `time` is in milliseconds, on the clock of
+    /// [`get_current_time`](Self::get_current_time). An event that is older than what is already in the file is right after
+    /// it.
+    ///
+    /// Call [`timeout`](Self::timeout) regularly, as [`get_timeout`](Self::get_timeout) tells, so that the events are soon in
+    /// the file, even if the screen does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails without [`RecorderBuilder::events`], when `kind` is empty or has several lines, when a text contains a null
+    /// character or has more than 65536 bytes, or when the time is more than one second after the current one. Also when more
+    /// than 1 MB of events wait for a frame, such as the first one.
+    pub fn add_event(&mut self, kind: &str, text: &str, time: u64) -> Result<(), RecorderError> {
+        let kind = CString::new(kind).map_err(|_| RecorderError::BadArgument { name: "kind" })?;
+        let text = CString::new(text).map_err(|_| RecorderError::BadArgument { name: "text" })?;
+
+        // SAFETY: Both texts are null-terminated strings.
+        let is_recorded = unsafe { XmfRecorder_AddEvent(self.ptr, kind.as_ptr(), text.as_ptr(), time) };
+
+        if is_recorded {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "event" })
         }
     }
 
@@ -550,6 +597,11 @@ impl Recorder {
     fn set_audio_bit_rate(&mut self, bit_rate: u32) {
         // SAFETY: FFI call with no outstanding precondition.
         unsafe { XmfRecorder_SetAudioBitRate(self.ptr, bit_rate) }
+    }
+
+    fn set_events_enabled(&mut self, enabled: bool) {
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { XmfRecorder_SetEventsEnabled(self.ptr, enabled) }
     }
 
     fn set_bip_buffer(&mut self, bip_buffer: BipBuffer) {

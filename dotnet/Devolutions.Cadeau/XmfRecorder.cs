@@ -1,6 +1,7 @@
 using Microsoft.Win32.SafeHandles;
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Devolutions.Cadeau
 {
@@ -146,6 +147,13 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfRecorder_UpdateAudio")]
             [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool UpdateAudio(XmfRecorderHandle ffh, IntPtr samples, uint frameCount, ulong time);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetEventsEnabled")]
+            public static extern void SetEventsEnabled(XmfRecorderHandle ffh, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_AddEvent")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool AddEvent(XmfRecorderHandle ffh, byte[] kind, byte[] text, ulong time);
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
@@ -326,6 +334,48 @@ namespace Devolutions.Cadeau
         /// </remarks>
         public bool UpdateAudio(IntPtr samples, uint frameCount, ulong time) =>
             Call(h => Ffi.UpdateAudio(h, samples, frameCount, time));
+
+        /// <summary>
+        /// Gives a track of events to the next recording, for <see cref="AddEvent"/>. A recording in progress does not change.
+        /// With events, each picture has the time when the recorder received it, as with sound. <see cref="Init"/> returns false
+        /// with events and <see cref="XmfRecorderCodec.H264"/>, since MP4 files cannot have events yet.
+        /// </summary>
+        public void SetEventsEnabled(bool enabled) => Call(h => Ffi.SetEventsEnabled(h, enabled));
+
+        /// <summary>
+        /// Records something that happens, such as a change of window, so that it can be found later with
+        /// <see cref="XmfWebMReader"/>. Call <see cref="Timeout"/> regularly, as <see cref="GetTimeout"/> tells, so that the
+        /// events are soon in the file, even if the screen does not change.
+        /// </summary>
+        /// <param name="kind">
+        /// One line, not empty. The list is free: prefer "window", "login", "command" and "alert" for what they mean.
+        /// </param>
+        /// <param name="text">For several values, prefer JSON on one line.</param>
+        /// <param name="time">
+        /// In milliseconds, on the clock of <see cref="GetCurrentTime"/>. An event that is older than what is already in the file
+        /// is right after it.
+        /// </param>
+        /// <returns>
+        /// False if this event is not recorded: there is no recording in progress, or it has no events, a text is null, contains a
+        /// null character or has more than 65536 bytes in UTF-8, <paramref name="kind"/> is empty or has several lines, or the
+        /// time is more than one second after the current one. Also if more than 1 MB of events wait for a frame.
+        /// </returns>
+        /// <remarks>
+        /// The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords, and
+        /// note that the text of a command can contain one. Browsers play the file, but ignore the events.
+        /// </remarks>
+        public bool AddEvent(string kind, string text, ulong time)
+        {
+            byte[] kindBytes = ToText(kind);
+            byte[] textBytes = ToText(text);
+            return kindBytes != null && textBytes != null && Call(h => Ffi.AddEvent(h, kindBytes, textBytes, time));
+        }
+
+        /// <summary>Returns a null-terminated text, or null if this is not possible.</summary>
+        private static byte[] ToText(string text)
+        {
+            return text == null || text.IndexOf('\0') >= 0 ? null : Encoding.UTF8.GetBytes(text + "\0");
+        }
 
         public void SetCurrentTime(ulong currentTime) => Call(h => Ffi.SetCurrentTime(h, currentTime));
 

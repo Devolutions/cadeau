@@ -193,6 +193,25 @@ for one second is encoded again, because players of live streams stop at the las
 **MP4.** `RecordingWriter` gets the header of the stream, then packets in order, with a time and the padding at the end. A writer for MP4
 needs nothing else.
 
+### Events
+
+`XmfRecorder_SetEventsEnabled` and `AddEvent` are new. The events are the cues of a text track, `D_WEBVTT/METADATA`, with the name "Events".
+The kind is the identifier of the cue. An event lasts one second in the file, since some programs ignore a text without a duration.
+
+**Times.** Pictures have their real times, as with sound. An event never makes a picture late: if its time is before what is already
+written, it gets the time of the last packet. With events or sound, the blocks of a file are in the order of their times
+(`has_sorted_blocks`).
+
+**A still screen.** The muxer only writes a text with the next picture, so that key frames start clusters. The last picture is encoded again
+500 ms after an event that no picture follows, then the output is flushed. The program can then stop without losing the event. With sound
+whose device gives nothing, the picture also waits for the silence, and this takes up to 2 seconds. Without events, nothing is encoded
+or flushed.
+
+**Memory.** At most 1 MB of events wait for a picture. When there are more, the last picture is encoded again at once. This is not possible
+before the first picture, or if the codec refuses the size of the frames: `AddEvent` then returns false.
+
+MP4 has no events: `XmfRecorder_Init` returns false instead of losing them.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,

@@ -7,6 +7,7 @@ use xmf_webm::Dimensions;
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
 use crate::codec::{create_encoder, Codec, EncodeError, EncoderSettings, FrameEncoder};
+use crate::events::Event;
 use crate::interleave::Interleaver;
 use crate::picture::Picture;
 use crate::recorder::bitrate;
@@ -26,6 +27,13 @@ const MAX_REPEATS: u64 = 200;
 /// With sound, how long a picture can stay before it is encoded again, in milliseconds. Players of live streams stop at
 /// the last picture, even if there is sound after it.
 const REPEAT_INTERVAL: i64 = 1000;
+
+/// How long an event waits for a picture, in milliseconds. Then, the last picture is encoded again, because the muxer only
+/// writes the event with the next one.
+const MAX_EVENT_DELAY: i64 = 500;
+
+/// How far in the future an event can be, in milliseconds.
+const MAX_EVENT_ADVANCE: u64 = 1000;
 
 /// How long pictures wait for the sound, in milliseconds. After that, there is silence.
 const MAX_SOUND_DELAY: i64 = 1000;
@@ -75,6 +83,7 @@ pub(crate) struct RecordingConfig {
     pub(crate) key_frame_interval: Option<NonZeroU32>,
     pub(crate) has_cues_first: bool,
     pub(crate) audio: Option<AudioConfig>,
+    pub(crate) has_events: bool,
 }
 
 impl RecordingConfig {
@@ -119,12 +128,20 @@ pub(crate) struct Recording {
     last_encode_time: u64,
     /// Timestamp in the output, once something was written.
     last_timestamp_ns: Option<u64>,
-    sound: Option<Box<Sound>>,
+    /// If there is sound or events.
+    timeline: Option<Box<Timeline>>,
 }
 
-/// The sound of a recording, and the real times of the pictures. All times are in milliseconds since the first picture.
-struct Sound {
-    encoder: SoundEncoder,
+/// The sound and the events of a recording, and the real times of the pictures.
+///
+/// All times are in milliseconds since the first picture.
+struct Timeline {
+    sound: Option<SoundEncoder>,
+    has_events: bool,
+    /// When the oldest event came that is not followed by a picture.
+    waiting_event: Option<i64>,
+    /// Time of the last event.
+    last_event_time: i64,
     order: Interleaver,
     /// Time of the clock when the first picture came.
     origin: Option<u64>,
@@ -136,10 +153,13 @@ struct Sound {
     last_picture_time: i64,
 }
 
-impl Sound {
-    fn new(config: AudioConfig) -> Self {
+impl Timeline {
+    fn new(audio: Option<AudioConfig>, has_events: bool) -> Self {
         Self {
-            encoder: SoundEncoder::new(config),
+            sound: audio.map(SoundEncoder::new),
+            has_events,
+            waiting_event: None,
+            last_event_time: 0,
             order: Interleaver::default(),
             origin: None,
             picture_time: 0,
@@ -161,9 +181,11 @@ impl Sound {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, or if the size or the sound is not supported.
+    /// Starts a recording. Returns `None` if the file cannot be created, or if the size, the sound or the
+    /// events are not supported.
     pub(crate) fn new(config: RecordingConfig, destination: Destination) -> Option<Self> {
-        if config.audio.is_some() && !config.codec.has_sound() {
+        let has_timeline = config.audio.is_some() || config.has_events;
+        if has_timeline && !config.codec.has_other_tracks() {
             return None;
         }
         let picture = match config.resize_mode {
@@ -172,10 +194,12 @@ impl Recording {
         };
         let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
-        let sound = config.audio.map(|audio| Box::new(Sound::new(audio)));
+        let timeline = has_timeline.then(|| Box::new(Timeline::new(config.audio, config.has_events)));
+        let sound = timeline.as_ref().and_then(|timeline| timeline.sound.as_ref());
         let writer = WriterConfig {
             codec: config.codec,
-            sound: sound.as_ref().map(|sound| sound.encoder.header()),
+            sound: sound.map(SoundEncoder::header),
+            has_events: config.has_events,
             has_cues_first: config.has_cues_first,
         };
         let writer = RecordingWriter::new(writer, destination).ok()?;
@@ -197,7 +221,7 @@ impl Recording {
             last_key_frame: None,
             last_encode_time: 0,
             last_timestamp_ns: None,
-            sound,
+            timeline,
         })
     }
 
@@ -206,8 +230,8 @@ impl Recording {
     /// The previous one is encoded, unless it is too recent: it is then replaced. An invalid frame is ignored. The
     /// [`ResizeMode`] tells what happens if the size is not the one of the recording.
     pub(crate) fn update(&mut self, frame: Plane<'_>, size: Size, clock: TimeSource) {
-        if self.sound.is_some() {
-            self.update_with_sound(frame, size, clock.now());
+        if self.timeline.is_some() {
+            self.update_at(frame, size, clock.now());
             return;
         }
         self.encode_pending(clock, self.frame_duration);
@@ -245,7 +269,7 @@ impl Recording {
 
     /// Encodes the last frame now, unless this was done.
     pub(crate) fn flush(&mut self, clock: TimeSource) {
-        if self.sound.is_some() {
+        if self.timeline.is_some() {
             let now = clock.now();
             self.encode_waiting(now, 1);
             self.keep_up(now);
@@ -260,8 +284,8 @@ impl Recording {
     ///
     /// The file is deleted if it has no frame. Otherwise, it stays even if it could not be completed.
     pub(crate) fn finish(mut self, clock: TimeSource) {
-        if self.sound.is_some() {
-            self.finish_sound(clock.now());
+        if self.timeline.is_some() {
+            self.finish_timeline(clock.now());
         } else if self.is_pending {
             // The frame is kept even if no time has passed. Nothing more can be done if it cannot be encoded.
             let duration = self.elapsed(clock.now()).max(1);
@@ -334,10 +358,10 @@ impl Recording {
             if packet.is_key_frame {
                 self.last_key_frame = Some(self.timestamp);
             }
-            // The timestamps of the output always increase. They start at 1 ms, or at 0 with sound.
+            // The timestamps of the output always increase. They start at 1 ms, or at 0 with sound or events.
             let min_timestamp_ns = match self.last_timestamp_ns {
                 Some(last) => last.saturating_add(NANOSECONDS_PER_MILLISECOND),
-                None if self.sound.is_some() => 0,
+                None if self.timeline.is_some() => 0,
                 None => NANOSECONDS_PER_MILLISECOND,
             };
             let timestamp_ns = to_ns(packet.timestamp).max(min_timestamp_ns);
@@ -349,8 +373,8 @@ impl Recording {
                 end_ns: to_ns(end),
                 is_key_frame: packet.is_key_frame,
             };
-            if let Some(sound) = &mut self.sound {
-                sound.order.push_picture(&frame);
+            if let Some(timeline) = &mut self.timeline {
+                timeline.order.push_picture(&frame);
             } else {
                 // The C interface cannot report that the output failed, and the next frames will fail too.
                 let _ = self.writer.write(&frame);
@@ -372,11 +396,22 @@ impl Recording {
     }
 }
 
-/// With sound, each picture has the time when it came, instead of the end of the previous one.
+/// With sound or events, each picture has the time when it came, instead of the end of the previous one.
 impl Recording {
     /// Returns the format of the sound that this recording accepts.
     pub(crate) fn audio_format(&self) -> Option<AudioFormat> {
-        self.sound.as_ref().map(|sound| sound.encoder.format())
+        self.sound().map(SoundEncoder::format)
+    }
+
+    fn sound(&self) -> Option<&SoundEncoder> {
+        self.timeline.as_ref()?.sound.as_ref()
+    }
+
+    /// Returns the timeline once there was a picture.
+    fn started(&mut self) -> Option<&mut Timeline> {
+        self.timeline
+            .as_deref_mut()
+            .filter(|timeline| timeline.origin.is_some())
     }
 
     /// Receives sound, whose first sample is at `time` on the clock. Returns `false` if it comes from the future.
@@ -387,35 +422,96 @@ impl Recording {
         self.encode_waiting(now, self.frame_duration);
         self.repeat_picture(now);
         let next_picture_ns = self.next_picture_ns(now);
-        let Some(sound) = &mut self.sound else {
+        let Some(timeline) = &mut self.timeline else {
             return false;
         };
-        let format = sound.encoder.format();
+        let time_since_start = timeline.relative(time);
+        let Some(sound) = &mut timeline.sound else {
+            return false;
+        };
+        let format = sound.format();
         let duration = (samples.len() / format.frame_len()) as u64 * 1000 / u64::from(format.rate());
         if time.saturating_add(duration) > now.saturating_add(MAX_AHEAD_MS) {
             return false;
         }
-        if sound.origin.is_some() {
-            let time = sound.relative(time);
-            sound.encoder.push(samples, time, |encoder| {
-                sound.order.write(encoder, &mut self.writer, next_picture_ns);
+        if timeline.origin.is_some() {
+            sound.push(samples, time_since_start, |sound| {
+                timeline.order.write(Some(sound), &mut self.writer, next_picture_ns);
             });
         }
         self.keep_up(now);
         true
     }
 
-    fn update_with_sound(&mut self, frame: Plane<'_>, size: Size, now: u64) {
+    /// Records an event, at `time` on the clock. Returns `false` if it cannot be in the file.
+    ///
+    /// An event that comes before the first picture has its time. One that comes from the near future has the current time.
+    pub(crate) fn add_event(&mut self, event: Event, time: u64, clock: TimeSource) -> bool {
+        let now = clock.now();
+        if !self.timeline.as_ref().is_some_and(|timeline| timeline.has_events)
+            || time > now.saturating_add(MAX_EVENT_ADVANCE)
+        {
+            return false;
+        }
+        self.encode_waiting(now, self.frame_duration);
+        self.make_room_for(&event, now);
+        let Some(timeline) = self
+            .timeline
+            .as_mut()
+            .filter(|timeline| timeline.order.has_room_for(&event))
+        else {
+            return false;
+        };
+        if timeline.origin.is_some() {
+            let now = timeline.relative(now);
+            let time = timeline.relative(time).min(now).max(0);
+            timeline.order.push_event(to_ns(time), event);
+            timeline.waiting_event.get_or_insert(now);
+            timeline.last_event_time = timeline.last_event_time.max(time);
+        } else {
+            timeline.order.push_event(0, event);
+        }
+        self.keep_up(now);
+        true
+    }
+
+    /// Encodes a picture if there are too many events in memory, so that the file can have them.
+    fn make_room_for(&mut self, event: &Event, now: u64) {
+        let Some(timeline) = self.started().filter(|timeline| !timeline.order.has_room_for(event)) else {
+            return;
+        };
+        timeline.waiting_event = Some(timeline.relative(now).saturating_sub(MAX_EVENT_DELAY));
+        self.encode_waiting(now, 1);
+        self.keep_up(now);
+    }
+
+    /// Returns how long the application can wait before it calls [`Self::flush`], because of the events.
+    pub(crate) fn event_timeout(&self, clock: TimeSource) -> Option<u64> {
+        let timeline = self.timeline.as_ref()?;
+        let now = timeline.relative(clock.now());
+        let since = timeline.waiting_event?;
+        if now < since {
+            return Some(0);
+        }
+        let mut end = since.saturating_add(MAX_EVENT_DELAY);
+        if self.is_pending {
+            // This picture cannot be encoded before.
+            end = end.max(timeline.min_picture_time.saturating_add(1));
+        }
+        Some(u64::try_from(end.saturating_sub(now)).unwrap_or(0))
+    }
+
+    fn update_at(&mut self, frame: Plane<'_>, size: Size, now: u64) {
         // The picture that waits is lost if it is too recent.
         self.encode_waiting(now, 1);
         if self.update_picture(frame, size) {
-            let is_first = match &mut self.sound {
-                Some(sound) if sound.origin.is_none() => {
-                    sound.origin = Some(now);
+            let is_first = match &mut self.timeline {
+                Some(timeline) if timeline.origin.is_none() => {
+                    timeline.origin = Some(now);
                     true
                 }
-                Some(sound) => {
-                    sound.picture_time = sound.relative(now);
+                Some(timeline) => {
+                    timeline.picture_time = timeline.relative(now);
                     false
                 }
                 None => return,
@@ -424,8 +520,12 @@ impl Recording {
                 self.is_pending = true;
             } else if self.encode_at(0, self.frame_duration).is_ok() {
                 self.limit_frame_rate(0);
-            } else if let Some(sound) = &mut self.sound {
-                sound.origin = None;
+                if let Some(timeline) = &mut self.timeline {
+                    // A file starts with a picture, so these events are after it.
+                    timeline.waiting_event = timeline.order.has_events().then_some(0);
+                }
+            } else if let Some(timeline) = &mut self.timeline {
+                timeline.origin = None;
             }
         }
         self.keep_up(now);
@@ -433,13 +533,13 @@ impl Recording {
 
     /// Encodes the picture that waits, if it is on the screen for `min_duration`. Zero is for the end of the recording.
     fn encode_waiting(&mut self, now: u64, min_duration: u64) {
-        let Some(sound) = self.sound.as_ref().filter(|_| self.is_pending) else {
+        let Some(timeline) = self.timeline.as_ref().filter(|_| self.is_pending) else {
             return;
         };
         let is_last = min_duration == 0;
-        let min_start = if is_last { 0 } else { sound.min_picture_time };
-        let start = sound.picture_time.max(min_start).max(self.timestamp);
-        let duration = u64::try_from(sound.relative(now).saturating_sub(start)).unwrap_or(0);
+        let min_start = if is_last { 0 } else { timeline.min_picture_time };
+        let start = timeline.picture_time.max(min_start).max(self.timestamp);
+        let duration = u64::try_from(timeline.relative(now).saturating_sub(start)).unwrap_or(0);
         if duration >= min_duration {
             // If this fails, the codec does not support the size. The sound must go on.
             let _ = self.encode_at(start, duration.max(1));
@@ -448,38 +548,54 @@ impl Recording {
         }
     }
 
-    /// Encodes the last picture again if it was too long ago.
+    /// Encodes the last picture again, if it was too long ago for the sound, or if an event waits.
     fn repeat_picture(&mut self, now: u64) {
-        let Some(sound) = self.sound.as_mut().filter(|sound| sound.origin.is_some()) else {
+        let (is_pending, timestamp) = (self.is_pending, self.timestamp);
+        let Some(timeline) = self.started().filter(|_| !is_pending) else {
             return;
         };
-        let now = sound.relative(now);
-        if !self.is_pending && now >= self.timestamp && now - sound.last_picture_time >= REPEAT_INTERVAL {
-            sound.last_picture_time = now; // Not again too soon if this fails.
-            let _ = self.encode_at(now, 1);
-        }
+        let now = timeline.relative(now);
+        let is_late = |since: i64| now < since || now.saturating_sub(since) >= MAX_EVENT_DELAY;
+        let start = if timeline.waiting_event.is_some_and(is_late) {
+            timeline.waiting_event = Some(now); // Not again too soon if this fails.
+            now.max(timestamp).max(timeline.last_event_time)
+        } else if timeline.sound.is_some() && now >= timestamp && now - timeline.last_picture_time >= REPEAT_INTERVAL {
+            now
+        } else {
+            return;
+        };
+        timeline.last_picture_time = now; // Same reason.
+        let _ = self.encode_at(start, 1);
     }
 
     /// Writes what is complete, so that the output is never far behind the clock.
     fn keep_up(&mut self, now: u64) {
         self.repeat_picture(now);
         let next_picture_ns = self.next_picture_ns(now);
-        let Some(sound) = self.sound.as_mut().filter(|sound| sound.origin.is_some()) else {
+        let Some(timeline) = self
+            .timeline
+            .as_deref_mut()
+            .filter(|timeline| timeline.origin.is_some())
+        else {
             return;
         };
-        let now = sound.relative(now);
-        sound.encoder.fill_until(now.saturating_sub(MAX_SOUND_DELAY));
-        sound.order.write(&mut sound.encoder, &mut self.writer, next_picture_ns);
+        let now = timeline.relative(now);
+        if let Some(sound) = &mut timeline.sound {
+            sound.fill_until(now.saturating_sub(MAX_SOUND_DELAY));
+        }
+        timeline
+            .order
+            .write(timeline.sound.as_mut(), &mut self.writer, next_picture_ns);
         // The clock can go back, but not the output.
-        let last_sound = sound.order.last_sound_ns() / NANOSECONDS_PER_MILLISECOND;
-        self.timestamp = self.timestamp.max(i64::try_from(last_sound).unwrap_or(i64::MAX));
+        let last = timeline.order.last_ns() / NANOSECONDS_PER_MILLISECOND;
+        self.timestamp = self.timestamp.max(i64::try_from(last).unwrap_or(i64::MAX));
     }
 
     /// Returns a time that no picture to come can precede.
     fn next_picture_ns(&self, now: u64) -> u64 {
-        let time = match &self.sound {
-            Some(sound) if self.is_pending => sound.picture_time,
-            Some(sound) => sound.relative(now),
+        let time = match &self.timeline {
+            Some(timeline) if self.is_pending => timeline.picture_time,
+            Some(timeline) => timeline.relative(now),
             None => 0,
         };
         to_ns(time.max(self.timestamp))
@@ -487,8 +603,8 @@ impl Recording {
 
     /// Shows the next picture at least the shortest duration after this one, which is new.
     fn limit_frame_rate(&mut self, start: i64) {
-        if let Some(sound) = &mut self.sound {
-            sound.min_picture_time = start.saturating_add_unsigned(self.frame_duration);
+        if let Some(timeline) = &mut self.timeline {
+            timeline.min_picture_time = start.saturating_add_unsigned(self.frame_duration);
         }
     }
 
@@ -497,8 +613,11 @@ impl Recording {
         let previous = core::mem::replace(&mut self.timestamp, start);
         let result = self.encode_for(duration);
         if result.is_ok() {
-            if let Some(sound) = &mut self.sound {
-                sound.last_picture_time = start;
+            if let Some(timeline) = &mut self.timeline {
+                timeline.last_picture_time = start;
+                if start >= timeline.last_event_time {
+                    timeline.waiting_event = None;
+                }
             }
         } else {
             self.timestamp = previous;
@@ -506,21 +625,24 @@ impl Recording {
         result
     }
 
-    /// Completes the sound, and shows the last picture until its end.
-    fn finish_sound(&mut self, now: u64) {
+    /// Completes the sound and the events, and shows the last picture until its end.
+    fn finish_timeline(&mut self, now: u64) {
         self.encode_waiting(now, 0);
-        let Some(sound) = self.sound.as_mut().filter(|sound| sound.origin.is_some()) else {
+        let Some(timeline) = self.started() else {
             return;
         };
         // The clock may have gone back since the last picture.
-        let now = sound.relative(now).max(sound.last_picture_time);
-        let end = now.max(sound.encoder.end_ms());
-        sound.encoder.finish(now);
+        let now = timeline.relative(now).max(timeline.last_picture_time);
+        let mut end = now;
+        if let Some(sound) = &mut timeline.sound {
+            end = end.max(sound.end_ms());
+            sound.finish(now);
+        }
         if end >= self.timestamp {
             let _ = self.encode_at(end, 1);
         }
-        if let Some(sound) = &mut self.sound {
-            sound.order.finish(&mut sound.encoder, &mut self.writer);
+        if let Some(timeline) = &mut self.timeline {
+            timeline.order.finish(timeline.sound.as_mut(), &mut self.writer);
         }
     }
 }

@@ -1,6 +1,7 @@
 use core::ffi::{c_char, c_void};
 use core::num::NonZeroU32;
 use core::{ptr, slice};
+use std::ffi::CStr;
 use std::path::PathBuf;
 
 use xmf_color::{Plane, Size};
@@ -8,6 +9,7 @@ use xmf_stream::BipBuffer;
 
 use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
 use crate::codec::Codec;
+use crate::events::Event;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::time_source::TimeSource;
 use crate::writer::Destination;
@@ -45,6 +47,7 @@ pub struct XmfRecorder {
     audio_format: Option<AudioFormat>,
     /// In bits per second. Zero is the default.
     audio_bit_rate: u32,
+    has_events: bool,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
 }
@@ -73,6 +76,7 @@ impl XmfRecorder {
             has_cues_first: false,
             audio_format: None,
             audio_bit_rate: 0,
+            has_events: false,
             last_update_time: 0,
         }
     }
@@ -95,6 +99,7 @@ impl XmfRecorder {
                     format,
                     bit_rate: self.audio_bit_rate,
                 }),
+                has_events: self.has_events,
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -132,7 +137,7 @@ impl XmfRecorder {
         }
     }
 
-    /// Time left before the minimum frame rate requires another frame, in milliseconds.
+    /// Time left before the minimum frame rate, or an event, requires another frame, in milliseconds.
     fn timeout(&self) -> u32 {
         if self.last_update_time == 0 {
             return 0;
@@ -141,7 +146,10 @@ impl XmfRecorder {
         let now = self.time_source.now();
         // The time left is longer if the clock went backward.
         let deadline = self.last_update_time.saturating_add(interval);
-        u32::try_from(deadline.saturating_sub(now)).unwrap_or(u32::MAX)
+        let recording = self.recording.as_ref();
+        let events = recording.and_then(|recording| recording.event_timeout(self.time_source));
+        let timeout = deadline.saturating_sub(now).min(events.unwrap_or(u64::MAX));
+        u32::try_from(timeout).unwrap_or(u32::MAX)
     }
 
     /// Changes the time, and stops using the one of the system. A recording always keeps the clock it started with.
@@ -500,6 +508,61 @@ pub unsafe extern "C" fn XmfRecorder_UpdateAudio(
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, false, body) }
+}
+
+/// Gives a track of events to the next recording, for [`XmfRecorder_AddEvent`]. A recording in progress does not change.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetEventsEnabled(ctx: *mut XmfRecorder, enabled: bool) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.has_events = enabled) }
+}
+
+/// Records an event. `time` is in milliseconds, on the clock of [`XmfRecorder_GetCurrentTime`].
+///
+/// Returns false, and ignores the event, if there is no recording or if it has no track of events, if a text is null, is not
+/// UTF-8 or has more than 65536 bytes, if `kind` is empty or has several lines, if the time is more than one second after
+/// the current one, or if too many events wait for a frame: 1 MB.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile. The texts must be null or null-terminated
+/// strings.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_AddEvent(
+    ctx: *mut XmfRecorder,
+    kind: *const c_char,
+    text: *const c_char,
+    time: u64,
+) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        // SAFETY: Same contract.
+        let (Some(kind), Some(text)) = (unsafe { utf8(kind) }, unsafe { utf8(text) }) else {
+            return false;
+        };
+        let (Some(recording), Some(event)) = (&mut ctx.recording, Event::new(kind, text)) else {
+            return false;
+        };
+        recording.add_event(event, time, ctx.time_source)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
+}
+
+/// Returns a text, or `None` if it is null or not UTF-8.
+///
+/// # Safety
+///
+/// `text` must be null or a null-terminated string, which does not change during `'a`.
+unsafe fn utf8<'a>(text: *const c_char) -> Option<&'a str> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: Same contract.
+    unsafe { CStr::from_ptr(text) }.to_str().ok()
 }
 
 /// Changes the time, in milliseconds. The recorder then no longer uses the clock of the system.

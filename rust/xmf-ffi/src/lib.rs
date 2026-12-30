@@ -15,6 +15,7 @@
 mod audio;
 mod buffer;
 mod codec;
+mod events;
 mod image;
 mod interleave;
 mod mp4;

@@ -70,7 +70,8 @@ impl SoundMovie {
         let mut reader = Reader::new(Cursor::new(data)).unwrap();
         let mut movie = Self::default();
         let tracks = &reader.header().tracks;
-        assert_eq!(tracks.len(), 2);
+        // The third one is for the events.
+        assert!(matches!(tracks.len(), 2 | 3));
         movie.pictures.codec = match tracks[0].codec_id {
             CodecId::Vp8 => "V_VP8".to_owned(),
             CodecId::Vp9 => "V_VP9".to_owned(),
@@ -99,6 +100,9 @@ impl SoundMovie {
                     is_key: frame.is_keyframe,
                     data: frame.data.to_vec(),
                 });
+                continue;
+            }
+            if frame.track.get() == 3 {
                 continue;
             }
             movie.packet_count += 1;
@@ -470,6 +474,9 @@ fn random_calls_give_valid_recordings() {
         );
         // SAFETY: The recorder is valid, and only this thread uses it.
         assert!(unsafe { (tested_new().set_codec)(recorder.ptr, random.pick(VP8..=AV1)) });
+        let has_events = random.pick(0..=1) == 1;
+        recorder.set(tested_new().set_events_enabled, has_events);
+        let mut event_count = 0;
         let mut time = 1_000_000u64;
         recorder.set_time(time);
         recorder.update(&Bgra::grey(32, 32, 100));
@@ -481,6 +488,14 @@ fn random_calls_give_valid_recordings() {
                 _ => time + u64::from(random.pick(0..=60)),
             };
             recorder.set_time(time);
+            if random.pick(0..=2) == 0 {
+                let event_time = time + 1000 - u64::from(random.pick(0..=3000));
+                assert_eq!(
+                    recorder.add_event("window", &event_count.to_string(), event_time),
+                    has_events
+                );
+                event_count += 1;
+            }
             match random.pick(0..=5) {
                 0 => recorder.update(&Bgra::grey(32, 32, 50)),
                 1 => recorder.update(&Bgra::desktop(32, 32, random.pick(0..=9))),
@@ -495,6 +510,12 @@ fn random_calls_give_valid_recordings() {
             }
         }
         drop(recorder);
+        if has_events {
+            let (_, events) = events::read(&fs::read(&path).unwrap());
+            let mut texts: Vec<u32> = events.iter().map(|event| event.text.parse().unwrap()).collect();
+            texts.sort_unstable();
+            assert_eq!(texts, (0..event_count).collect::<Vec<_>>(), "seed {seed}");
+        }
         let movie = SoundMovie::open(&path);
         assert!(movie.sound_end >= 0 && !movie.pictures.frames.is_empty(), "seed {seed}");
         let last_picture = movie.pictures.frames.last().unwrap().time;

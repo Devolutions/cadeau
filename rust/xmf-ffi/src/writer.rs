@@ -9,11 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
 use xmf_webm::{
-    Av1Config, CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Track, TrackNumber, Vp9Config,
+    Av1Config, CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, TextCue, TextKind, Track,
+    TrackNumber, Vp9Config,
 };
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
+use crate::events::Event;
 use crate::mp4::Mp4Writer;
 
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
@@ -22,6 +24,9 @@ const FILE_BLOCK: usize = 4096;
 /// Room for the cues at the start of a file. A cue takes 22 to 26 bytes, so this is enough for about 1300 key frames: 3.5
 /// hours if there is one every 10 seconds. The muxer leaves some out if there are more.
 const CUES_ROOM: usize = 32 * 1024;
+
+/// How long an event lasts. It is only a moment, but programs can ignore a text without a duration.
+const EVENT_DURATION_NS: u64 = 1_000_000_000;
 
 /// Where to write a recording.
 #[derive(Debug, Clone)]
@@ -46,6 +51,8 @@ pub(crate) struct WriterConfig {
     pub(crate) codec: Codec,
     /// The header of the packets of sound, if there is a track for them.
     pub(crate) sound: Option<StreamHeader>,
+    /// Whether there is a track for the events.
+    pub(crate) has_events: bool,
     /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
     pub(crate) has_cues_first: bool,
 }
@@ -102,10 +109,25 @@ impl<W: Write> Container<W> {
         }
     }
 
+    fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
+        match self {
+            Self::Webm(writer) => Ok(writer.write_event(time_ns, event)?),
+            Self::Mp4(_) => Err(WriteError),
+        }
+    }
+
     fn flush(&mut self) -> Result<(), WriteError> {
         match self {
             Self::Webm(_) => {} // Each frame is written at once.
             Self::Mp4(writer) => writer.flush()?,
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), WriteError> {
+        match self {
+            Self::Webm(writer) => writer.sync()?,
+            Self::Mp4(_) => {} // This is only for the events.
         }
         Ok(())
     }
@@ -159,6 +181,22 @@ impl RecordingWriter {
         match &mut self.0 {
             Output::File(writer, _) => writer.write_sound(packet),
             Output::Buffer(writer) => writer.write_sound(packet),
+        }
+    }
+
+    /// Writes an event. This is only possible after the first frame. It is in the output after the next one.
+    pub(crate) fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
+        match &mut self.0 {
+            Output::File(writer, _) => writer.write_event(time_ns, event),
+            Output::Buffer(writer) => writer.write_event(time_ns, event),
+        }
+    }
+
+    /// Gives to the system what is still in the memory of the process, except what the muxer keeps.
+    pub(crate) fn sync(&mut self) -> Result<(), WriteError> {
+        match &mut self.0 {
+            Output::File(writer, _) => writer.sync(),
+            Output::Buffer(writer) => writer.sync(),
         }
     }
 
@@ -216,6 +254,7 @@ enum State<W> {
 struct Tracks {
     video: TrackNumber,
     sound: Option<TrackNumber>,
+    events: Option<TrackNumber>,
 }
 
 impl<W: Write> WebmWriter<W> {
@@ -237,11 +276,18 @@ impl<W: Write> WebmWriter<W> {
                     header.cues_room = Some(CUES_ROOM);
                     header.has_only_keyframe_cues = true;
                 }
+                // Media Source needs it.
+                header.has_sorted_blocks = self.config.sound.is_some() || self.config.has_events;
                 let tracks = Tracks {
                     video: header.add_track(self.track(frame)?)?,
                     sound: match &self.config.sound {
                         Some(sound) => Some(header.add_track(sound_track(sound))?),
                         None => None,
+                    },
+                    events: if self.config.has_events {
+                        Some(header.add_track(event_track())?)
+                    } else {
+                        None
                     },
                 };
                 State::Started(Box::new((self.create)(output, header)?), tracks)
@@ -271,6 +317,30 @@ impl<W: Write> WebmWriter<W> {
             discard_padding_ns: packet.discard_padding_ns,
             data: &packet.data,
         })
+    }
+
+    fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), MuxError> {
+        let State::Started(
+            muxer,
+            Tracks {
+                events: Some(track), ..
+            },
+        ) = &mut self.state
+        else {
+            return Err(MuxError::NoFrames);
+        };
+        let cue = TextCue {
+            identifier: event.kind(),
+            ..TextCue::new(event.text())
+        };
+        muxer.write_text(*track, time_ns, Some(EVENT_DURATION_NS), &cue)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        match &mut self.state {
+            State::Started(muxer, _) => muxer.get_mut().flush(),
+            State::Empty(_) | State::Failed => Ok(()),
+        }
     }
 
     fn track(&self, first: &EncodedFrame<'_>) -> Result<Track, MuxError> {
@@ -311,6 +381,12 @@ fn sound_track(sound: &StreamHeader) -> Track {
     track.codec_private = Some(sound.to_bytes().to_vec());
     track.codec_delay_ns = sound.codec_delay_ns();
     track.seek_pre_roll_ns = StreamHeader::SEEK_PRE_ROLL_NS;
+    track
+}
+
+fn event_track() -> Track {
+    let mut track = Track::text(TextKind::Metadata);
+    track.name = Some(b"Events".to_vec());
     track
 }
 

@@ -197,6 +197,39 @@ XMF_EXPORT void XmfRecorder_SetAudioBitRate(XmfRecorder* ctx, uint32_t bitRate);
  */
 XMF_EXPORT bool XmfRecorder_UpdateAudio(XmfRecorder* ctx, const void* samples, uint32_t frameCount, uint64_t time);
 
+/**
+ * Gives a track of events to the next recording, for XmfRecorder_AddEvent. The default is false. A recording in progress does
+ * not change.
+ *
+ * With events, as with sound, each picture has the time when the recorder received it. Call XmfRecorder_Timeout regularly, as
+ * XmfRecorder_GetTimeout tells, so that the events are soon in the file, even if the screen does not change.
+ *
+ * XmfRecorder_Init returns false with events and XMF_RECORDER_CODEC_H264: MP4 files cannot have events yet.
+ */
+XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
+
+/**
+ * Records something that happens, such as a change of window, so that it can be found later with XmfWebMReader. The track is
+ * WebVTT metadata, with the name "Events". Browsers play the file, but ignore this track: a page needs a reader of WebM, and
+ * can then give the events to a <track> element.
+ *
+ * The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords, and
+ * note that the text of a command can contain one.
+ *
+ * The same rule about threads as for XmfRecorder_UpdateAudio applies.
+ *
+ * @param kind  One line of UTF-8, not empty. The list is free. Prefer "window", "login", "command" and "alert" for what they
+ *              mean.
+ * @param text  UTF-8. For several values, prefer JSON on one line.
+ * @param time  In milliseconds, on the clock of XmfRecorder_GetCurrentTime. An event from before the first frame is at the
+ *              start. One that is older than what is already in the file is right after it. One from the next second has the
+ *              current time.
+ * @return      False if this event is not recorded: there is no recording in progress, or it has no events, a text is NULL,
+ *              is not UTF-8 or has more than 65536 bytes, kind is empty or has several lines, or the time is more than one
+ *              second after the current one. Also if more than 1 MB of events wait for a frame, such as the first one.
+ */
+XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const char* text, uint64_t time);
+
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);
 
