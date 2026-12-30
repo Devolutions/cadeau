@@ -13,7 +13,7 @@ use crate::picture::Plane;
 use crate::recon::{Reconstruction, ReferenceList, Surroundings};
 use crate::transform::forward::{forward_transform, MAX_COEFS};
 use crate::transform::InverseTransform;
-use crate::types::{TxSize, TxType, INTRA_FRAME};
+use crate::types::{TxSize, TxType, INTRA_FRAME, LAST_FRAME};
 
 /// The most samples in a transform.
 const MAX_SAMPLES: usize = 64 * 64;
@@ -105,7 +105,7 @@ impl<'a> BlockWriter<'a> {
         planes: [Plane<u8>; 3],
     ) -> Self {
         /// Rounds levels down a little more than up: zeros and small levels take less bits.
-        const ROUNDING: u32 = 24;
+        const ROUNDING: u32 = 28;
 
         let quantized = || Quantized {
             levels: [0; MAX_COEFS],
@@ -186,7 +186,8 @@ impl<'a> BlockWriter<'a> {
     /// Predicts an inter block by copying it, when it moves by whole samples in all planes. Returns whether it did.
     fn copy_block(&mut self, block: &Block) -> bool {
         let mv = block.info.mvs[0];
-        let Some(reference) = self.references[0].filter(|_| mv.row % 16 == 0 && mv.column % 16 == 0) else {
+        let index = usize::from(block.info.refs[0].abs_diff(LAST_FRAME));
+        let Some(reference) = self.references[index].filter(|_| mv.row % 16 == 0 && mv.column % 16 == 0) else {
             return false;
         };
         let size = block.info.size;

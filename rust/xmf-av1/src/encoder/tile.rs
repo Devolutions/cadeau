@@ -6,6 +6,7 @@ use super::analysis::{palette_bits, Analysis, Origin, Pictures, Square, MOTIONS,
 use super::coding::{BlockWriter, TypeSearch, WrittenTile};
 use super::costs::{Costs, BIT};
 use super::distortion::{subtract, transformed_sum};
+use super::history::MAX_OLDER;
 use super::motion::MotionSearch;
 use super::moves::Move;
 use super::palette::{Histogram, Palette};
@@ -14,7 +15,7 @@ use crate::block::{Block, ColourMap, FrameInfo, MAX_COLOURS};
 use crate::entropy::Cdfs;
 use crate::picture::Plane;
 use crate::recon::ReferenceList;
-use crate::types::{BlockSize, IntraMode, MotionVector, MvMode, Partition, INTRA_FRAME, LAST_FRAME, NO_REF};
+use crate::types::{BlockSize, IntraMode, MotionVector, MvMode, Partition, RefFrame, INTRA_FRAME, LAST_FRAME, NO_REF};
 
 /// Side of a superblock, in units of 4 samples.
 const SUPERBLOCK: usize = 16;
@@ -24,8 +25,8 @@ const SUPERBLOCK: usize = 16;
 pub struct FrameInput<'a> {
     pub pictures: Pictures<'a>,
     pub analysis: &'a Analysis,
-    /// The quantizer of each square of 8x8 of the reference.
-    pub qualities: &'a [u8],
+    /// The quantizer of each square of 8x8 of the previous picture, then of the older ones.
+    pub qualities: [&'a [u8]; 1 + MAX_OLDER],
 }
 
 /// Kinds of blocks.
@@ -84,7 +85,7 @@ pub fn encode_tile<'a>(
     frame: &'a FrameInfo<'a>,
     references: &'a ReferenceList<'a, u8>,
     (rows, columns): (Range<usize>, Range<usize>),
-    input: FrameInput<'a>,
+    input: &FrameInput<'a>,
     cdfs: Cdfs,
     planes: [Plane<u8>; 3],
 ) -> WrittenTile {
@@ -93,7 +94,7 @@ pub fn encode_tile<'a>(
     let mut tile = TileEncoder {
         writer,
         frame,
-        input,
+        input: *input,
         source: source[0],
         reference: input.pictures.previous.map(|(_, decoded)| decoded),
         costs: Costs::new(frame.header.quant.base_index),
@@ -163,11 +164,12 @@ impl TileEncoder<'_> {
                 }
                 Origin::Unchanged => residuals[1] = 0,
                 Origin::Moved(motion) => {
-                    if let Some(cost) = residuals.get_mut(2 + usize::from(motion)) {
+                    // The last cost is for the motion of the superblock.
+                    if let Some(cost) = residuals[2..MOTIONS].get_mut(usize::from(motion)) {
                         *cost = 0;
                     }
                 }
-                Origin::Outside => {}
+                Origin::Older(_) | Origin::Outside => {}
             }
             self.tree.levels[0][index] = self.whole(square, residuals, place, 0);
         }
@@ -294,15 +296,20 @@ impl TileEncoder<'_> {
     fn encode_block(&mut self, row: usize, column: usize, size: BlockSize, node: &Node) {
         match node.choice {
             Choice::Copy if node.square.origin != Origin::Outside => {
-                let motion = match node.square.origin {
-                    Origin::Moved(index) => self.input.pictures.moves[usize::from(index)],
-                    _ => Move::default(),
+                let (motion, reference) = match node.square.origin {
+                    Origin::Moved(index) => (self.input.pictures.moves[usize::from(index)], 0),
+                    Origin::Older(index) => (Move::default(), 1 + usize::from(index)),
+                    _ => (Move::default(), 0),
                 };
-                let mut block = inter_block(row, column, size, motion);
+                let qualities = self.input.qualities[reference];
+                let mut block = inter_block(row, column, size, whole_vector(motion));
+                block.info.refs[0] += reference as RefFrame;
                 self.choose_mv_mode(&mut block);
+                if motion == Move::default() && self.is_better_than_filter(&block, qualities) {
+                    block.info.mv_modes = [MvMode::Global; 2];
+                }
                 self.writer.write_block(&mut block, TypeSearch::Dct, motion.is_even());
-                self.writer
-                    .keep_quality(&block, self.input.qualities, self.frame.columns / 2);
+                self.writer.keep_quality(&block, qualities, self.frame.columns / 2);
             }
             Choice::Palette => {
                 let palette = node.palette.or_else(|| self.find_palette(row, column, size.width()));
@@ -314,6 +321,26 @@ impl TileEncoder<'_> {
             }
             _ => self.encode_residual(row, column, size, &node.square),
         }
+    }
+
+    /// Whether the loop filter would make a block that did not change worse: it was coded with a better quality.
+    fn is_better_than_filter(&self, block: &Block, qualities: &[u8]) -> bool {
+        /// With a smaller difference, the filter does about the same as before.
+        const MIN_DIFFERENCE: u8 = 25;
+
+        let header = &self.frame.header;
+        if header.loop_filter.levels[0] == 0 {
+            return false;
+        }
+        let limit = header.quant.base_index.saturating_sub(MIN_DIFFERENCE);
+        let (row, column, size) = (block.row, block.column, block.info.size);
+        let columns = self.frame.columns / 2;
+        let end = (row / 2 + size.height4() / 2).min(self.frame.rows / 2);
+        (row / 2..end).any(|row| {
+            let line = &qualities[row * columns..][..columns];
+            let end = (column / 2 + size.width4() / 2).min(columns);
+            line[column / 2..end].iter().any(|quality| *quality < limit)
+        })
     }
 
     fn encode_residual(&mut self, row: usize, column: usize, size: BlockSize, square: &Square) {
@@ -416,19 +443,22 @@ impl TileEncoder<'_> {
             MOTION_BIT_COST,
         );
         let mut found = search.compare(Move::default())?;
-        for motion in self.input.pictures.moves {
+        let local = self.input.analysis.motion(row / 2, column / 2);
+        for motion in self.input.pictures.moves.iter().chain(&local) {
             found = search.compare(*motion).map_or(found, |other| found.or(other));
         }
-        let around = [(row.wrapping_sub(1), column), (row, column.wrapping_sub(1))];
-        for (row, column) in around {
+        let around = [(row.wrapping_sub(1), column), (row, column.wrapping_sub(1))].map(|(row, column)| {
             let block = self.writer.coder.map.get(row, column);
-            if let Some(block) = block.filter(|block| block.refs[0] == LAST_FRAME) {
-                let motion = Move {
-                    x: i32::from(block.mvs[0].column) / 8,
-                    y: i32::from(block.mvs[0].row) / 8,
-                };
-                found = search.compare(motion).map_or(found, |other| found.or(other));
-            }
+            block
+                .filter(|block| block.refs[0] == LAST_FRAME)
+                .map(|block| block.mvs[0])
+        });
+        for mv in around.into_iter().flatten() {
+            let motion = Move {
+                x: (i32::from(mv.column) + 4) >> 3,
+                y: (i32::from(mv.row) + 4) >> 3,
+            };
+            found = search.compare(motion).map_or(found, |other| found.or(other));
         }
         if found.sad > (size.width() * size.height()) as u32 {
             found = search.refine(found, 8);
@@ -443,16 +473,45 @@ impl TileEncoder<'_> {
         let source = self.source.at(x, y);
         subtract(source, reference.at(from.0, from.1), samples, residual);
         let sum = transformed_sum(residual, samples);
-        let motion_cost = if found.motion == Move::default() {
-            2 * BIT
-        } else {
-            6 * BIT
+        let motion_cost = |mv: MotionVector| {
+            if mv == MotionVector::default() || around.contains(&Some(mv)) {
+                2 * BIT
+            } else {
+                8 * BIT
+            }
         };
-        let cost = self.costs.residual(sum, samples.0 * samples.1 / 64) + motion_cost;
-        Some(Plan {
-            block: inter_block(row, column, size, found.motion),
-            cost,
-        })
+        let whole = whole_vector(found.motion);
+        let mut plan = Plan {
+            block: inter_block(row, column, size, whole),
+            cost: self.costs.residual(sum, samples.0 * samples.1 / 64) + motion_cost(whole),
+        };
+        if self.frame.header.has_integer_mvs || sum < (samples.0 * samples.1) as u32 {
+            return Some(plan);
+        }
+
+        // The motions between samples: the one that the differences show, and those of the blocks around.
+        let fraction = search.fraction(found);
+        let estimate = MotionVector {
+            row: whole.row + 2 * fraction.y as i16,
+            column: whole.column + 2 * fraction.x as i16,
+        };
+        let is_close = |mv: &MotionVector| mv.row.abs_diff(whole.row) < 8 && mv.column.abs_diff(whole.column) < 8;
+        let [above, left] = around.map(|mv| mv.filter(is_close));
+        let candidates = [Some(estimate), above, left];
+        for (index, mv) in candidates.into_iter().enumerate() {
+            let Some(mv) = mv.filter(|mv| *mv != whole && !candidates[..index].contains(&Some(*mv))) else {
+                continue;
+            };
+            let block = inter_block(row, column, size, mv);
+            let around = self.writer.recon.surroundings(&self.writer.coder.map, &block);
+            // Only luma, because the block does not say that it has chroma.
+            self.writer.recon.predict_inter(&self.writer.coder.map, &block, &around);
+            let cost = self.residual_cost(&block) + motion_cost(mv);
+            if cost < plan.cost {
+                plan = Plan { block, cost };
+            }
+        }
+        Some(plan)
     }
 
     /// Finds the shortest way to code the motion vector of a block.
@@ -481,13 +540,17 @@ impl TileEncoder<'_> {
     }
 }
 
-fn inter_block(row: usize, column: usize, size: BlockSize, motion: Move) -> Block {
+fn inter_block(row: usize, column: usize, size: BlockSize, mv: MotionVector) -> Block {
     let mut block = Block::new(row, column, size);
     block.info.refs = [LAST_FRAME, NO_REF];
     block.info.is_inter = true;
-    block.info.mvs[0] = MotionVector {
+    block.info.mvs[0] = mv;
+    block
+}
+
+fn whole_vector(motion: Move) -> MotionVector {
+    MotionVector {
         row: (motion.y * 8) as i16,
         column: (motion.x * 8) as i16,
-    };
-    block
+    }
 }

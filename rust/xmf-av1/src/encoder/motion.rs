@@ -107,6 +107,32 @@ impl<'a> MotionSearch<'a> {
         best
     }
 
+    /// Estimates how far the true motion is from the best one, in quarters of a sample, from the motions around it.
+    pub fn fraction(&self, best: Match) -> Move {
+        let centre = best.motion;
+        let side = |x: i32, y: i32| {
+            let motion = Move {
+                x: centre.x + x,
+                y: centre.y + y,
+            };
+            self.compare(motion).map(|found| found.sad)
+        };
+        let offset = |before: Option<u32>, after: Option<u32>| {
+            let (Some(before), Some(after)) = (before, after) else {
+                return 0;
+            };
+            // The sum of the differences grows about as much as the distance from the true motion.
+            let slope = before.max(after).saturating_sub(best.sad).max(1);
+            let distance = (i64::from(before) - i64::from(after)) * 2;
+            let rounding = i64::from(slope) / 2 * distance.signum();
+            ((distance + rounding) / i64::from(slope)).clamp(-2, 2) as i32
+        };
+        Move {
+            x: offset(side(-1, 0), side(1, 0)),
+            y: offset(side(0, -1), side(0, 1)),
+        }
+    }
+
     fn is_inside(&self, motion: Move) -> bool {
         self.limits.0.contains(&motion.x) && self.limits.1.contains(&motion.y)
     }

@@ -8,6 +8,7 @@ mod costs;
 mod distortion;
 mod error;
 mod headers;
+mod history;
 mod image;
 mod motion;
 mod moves;

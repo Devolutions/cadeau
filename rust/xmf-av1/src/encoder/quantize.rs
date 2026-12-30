@@ -161,12 +161,49 @@ impl Quantizer {
             TxClass::Horizontal => (last_column + 1) << height_log2,
         };
         let scan = &scan(size, class)[..bound.min(count)];
-        let last = scan
-            .iter()
-            .rposition(|position| out.levels[usize::from(*position)] != 0);
         LevelRange {
-            count: last.map_or(0, |last| last + 1),
+            count: self.trim(scan, coefs, shift, out),
             rows: last_row + 1,
+        }
+    }
+}
+
+impl Quantizer {
+    /// Removes the last levels when they take more bits than what they are worth. Returns the number of coefficients up
+    /// to the last level that stays.
+    fn trim(&self, scan: &[u16], coefs: &[i16], shift: u32, out: &mut Quantized) -> usize {
+        /// Squared error that is worth one bit, in 1/64 of the squared step.
+        const BIT_WORTH: i32 = 4;
+        /// Bits of a level of 1 and of its sign, and 1/64 of those of each zero before it.
+        const LEVEL_BITS: i32 = 5;
+        const ZERO_BITS: i32 = 26;
+
+        let mut count = scan.len();
+        loop {
+            let before = |end: usize| {
+                let last = scan[..end]
+                    .iter()
+                    .rposition(|position| out.levels[usize::from(*position)] != 0);
+                last.map_or(0, |last| last + 1)
+            };
+            count = before(count);
+            if count == 0 {
+                return 0;
+            }
+            let position = usize::from(scan[count - 1]);
+            if out.levels[position].abs() > 1 {
+                return count;
+            }
+            let zeros = (count - 1 - before(count - 1)) as i32;
+            // How much the error grows without this level: `c² - (c - step)²`, in 1/64 of the squared step.
+            let step = i32::from(self.steps[usize::from(position > 0)]);
+            let ratio = ((i32::from(coefs[position]).abs() << shift) * 64) / step;
+            let worth = 2 * ratio - 64;
+            if worth * 64 >= BIT_WORTH * (LEVEL_BITS * 64 + ZERO_BITS * zeros) {
+                return count;
+            }
+            (out.levels[position], out.coefs[position]) = (0, 0);
+            count -= 1;
         }
     }
 }
@@ -228,6 +265,11 @@ mod tests {
                     .collect();
                 let range = quantizer.quantize(size, kind, &coefs, &mut out);
 
+                let scan = scan(size, kind.class());
+                let is_trimmed = |position: usize| {
+                    let mut after = scan[range.count..].iter();
+                    after.any(|other| usize::from(*other) == position)
+                };
                 let shift = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2][size.width_log2() + size.height_log2()];
                 for (position, coef) in coefs.iter().enumerate() {
                     let step = i32::from(quantizer.steps[usize::from(position > 0)]);
@@ -235,7 +277,11 @@ mod tests {
                     let expected = exact + f64::from(rounding) / 64.0;
                     let level = out.levels[position];
                     // Close to the boundary between two levels, any of them is right. The largest values are limited.
-                    let error = expected - f64::from(level.abs());
+                    let mut error = expected - f64::from(level.abs());
+                    // The last levels of 1 are removed when they are not worth their bits.
+                    if (1.0..2.1).contains(&error) && level == 0 && is_trimmed(position) {
+                        error -= 1.0;
+                    }
                     let slack = 0.02 + exact * 0.0005 + f64::from(1 << shift) / f64::from(step);
                     assert!(
                         (-slack..1.0 + slack).contains(&error),
@@ -246,7 +292,6 @@ mod tests {
                     let expected = if level < 0 { -value } else { value };
                     assert_eq!(out.coefs[position], expected.clamp(-0x8000, 0x7FFF));
                 }
-                let scan = scan(size, kind.class());
                 let last = scan
                     .iter()
                     .rposition(|position| out.levels[usize::from(*position)] != 0);

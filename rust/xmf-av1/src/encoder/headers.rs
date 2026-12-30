@@ -109,11 +109,25 @@ fn tiles(size: FrameSize, cuts: u32) -> TileInfo {
     TileInfo::uniform(size, false, columns, rows)
 }
 
-/// A frame that is shown, and that replaces all the frames of the decoder. An inter frame uses the previous one, and
+/// What the encoder chooses for each frame.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameSettings {
+    pub is_key: bool,
+    pub quantizer: u8,
+    /// Strength of the loop filter, up to 63.
+    pub filter_level: u8,
+    /// Where the decoder stores the frame. A key frame uses all slots.
+    pub slot: usize,
+    pub ref_slots: [usize; REFS_PER_FRAME],
+    /// Whether the motions are by whole samples, which is usual on a screen but not in films.
+    pub has_whole_motions: bool,
+    /// How many times the picture is cut in two, for tiles. Large pictures always have several ones.
+    pub cuts: u32,
+}
+
+/// A frame that is shown. A key frame replaces all the pictures of the decoder. An inter frame uses the previous one, and
 /// goes on with its probabilities.
-///
-/// `cuts` is how many times the picture is cut in two, for tiles. Large pictures always have several ones.
-pub fn frame_header(config: &EncoderConfig, frame_type: FrameType, quantizer: u8, cuts: u32) -> FrameHeader {
+pub fn frame_header(config: &EncoderConfig, settings: FrameSettings) -> FrameHeader {
     let size = FrameSize {
         width: config.width,
         height: config.height,
@@ -122,38 +136,42 @@ pub fn frame_header(config: &EncoderConfig, frame_type: FrameType, quantizer: u8
         render_width: config.width,
         render_height: config.height,
     };
-    let is_key = frame_type == FrameType::Key;
+    let is_key = settings.is_key;
     FrameHeader {
-        frame_type,
+        frame_type: if is_key { FrameType::Key } else { FrameType::Inter },
         is_shown: true,
         is_showable: !is_key,
         is_error_resilient: is_key,
         updates_cdfs: true,
         allows_screen_content_tools: true,
-        has_integer_mvs: true,
+        has_integer_mvs: is_key || settings.has_whole_motions,
         frame_id: 0,
         order_hint: 0,
         primary_ref: (!is_key).then_some(0),
-        refreshed_slots: u8::MAX,
+        refreshed_slots: if is_key { u8::MAX } else { 1 << settings.slot },
         size,
         allows_intra_block_copy: false,
-        ref_slots: [0; REFS_PER_FRAME],
+        ref_slots: settings.ref_slots,
         ref_order_hints: [0; REFS_PER_FRAME],
         has_high_precision_mvs: false,
         filter: (!is_key).then_some(InterpFilter::Regular),
         has_switchable_motion_modes: false,
         uses_ref_frame_mvs: false,
         saves_adapted_cdfs: true,
-        tiles: tiles(size, cuts),
+        tiles: tiles(size, settings.cuts),
         quant: QuantParams {
-            base_index: quantizer,
+            base_index: settings.quantizer,
             ..QuantParams::default()
         },
         segmentation: Segmentation::default(),
         deltas: DeltaParams::default(),
         is_lossless: [false; SEGMENTS],
         loop_filter: LoopFilterParams {
-            has_deltas: false,
+            has_deltas: true,
+            levels: [settings.filter_level; 4],
+            ref_deltas: [0; 8],
+            // The blocks that must not be filtered use the motion of the whole frame.
+            mode_deltas: [-63, 0],
             ..LoopFilterParams::without_past()
         },
         cdef: Some(CdefParams::OFF),
@@ -209,8 +227,21 @@ mod tests {
             );
 
             let mut references: [Option<Arc<FrameHeader>>; REF_SLOTS] = Default::default();
-            for (frame_type, quantizer) in [(FrameType::Key, 100), (FrameType::Inter, 1), (FrameType::Inter, 255)] {
-                let header = frame_header(&config, frame_type, quantizer, 0);
+            for (is_key, quantizer, filter_level) in [(true, 100, 0), (false, 1, 0), (false, 255, 40), (false, 90, 9)] {
+                let settings = FrameSettings {
+                    is_key,
+                    quantizer,
+                    filter_level,
+                    slot: usize::from(quantizer) % REF_SLOTS,
+                    ref_slots: if is_key {
+                        [0; REFS_PER_FRAME]
+                    } else {
+                        [3, 1, 7, 3, 3, 3, 3]
+                    },
+                    has_whole_motions: quantizer == 1,
+                    cuts: 0,
+                };
+                let header = frame_header(&config, settings);
                 let mut w = BitWriter::new();
                 header.write(&mut w, &sequence, &references);
                 let data = w.finish();

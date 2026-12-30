@@ -76,6 +76,17 @@ impl Changes {
         &self.masks[row * self.columns..][..self.columns]
     }
 
+    /// The rows and columns of the squares that changed.
+    pub fn squares(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (0..self.row_count()).flat_map(|row| {
+            let masks = self.row(row).iter().enumerate();
+            masks.flat_map(move |(column, mask)| {
+                let bits = (0..64).filter(move |bit| mask >> bit & 1 == 1);
+                bits.map(move |bit| (row * 8 + bit / 8, column * 8 + bit % 8))
+            })
+        })
+    }
+
     pub fn row_count(&self) -> usize {
         self.masks.len().checked_div(self.columns).unwrap_or(0)
     }

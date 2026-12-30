@@ -5,13 +5,17 @@
 
 use super::changes::{Changes, PictureView};
 use super::distortion::{is_equal, subtract, transformed_sum};
+use super::history::{FrameChanges, MAX_OLDER};
+use super::motion::MotionSearch;
 use super::moves::Move;
 use super::rate::{RateControl, Residuals};
 use super::samples::Samples;
 use crate::block::MAX_COLOURS;
 
-/// Motions that are compared for all squares.
-pub const MOTIONS: usize = 4;
+/// Motions that are compared for the squares.
+pub const MOTIONS: usize = 5;
+/// The last one is only for films. It is not the same for all superblocks.
+const LOCAL: usize = MOTIONS - 1;
 
 /// Side of the squares.
 pub const SQUARE: usize = 8;
@@ -49,6 +53,8 @@ pub enum Origin {
     Unchanged,
     /// They moved. This is the index of the motion.
     Moved(u8),
+    /// They are at the same place in an older picture. This is its index.
+    Older(u8),
     /// Outside of the picture, where all samples are good.
     Outside,
 }
@@ -64,7 +70,8 @@ pub struct Square {
     pub mean: i32,
     /// Sum of the transformed differences with the mean.
     pub detail: u32,
-    /// The same with the decoded previous picture: without motion, then with each of the first motions.
+    /// The same with the decoded previous picture: without motion, then with each of the first motions of the frame, and
+    /// last with the one of the superblock.
     pub differences: [u32; MOTIONS],
 }
 
@@ -84,6 +91,11 @@ impl Square {
         (2..=MAX_COLOURS)
             .contains(&count)
             .then(|| palette_bits(count, self.edges))
+    }
+
+    /// Whether it changed and looks more like a film than like text.
+    fn is_film(&self) -> bool {
+        self.origin == Origin::New && self.colours.count() > MAX_COLOURS
     }
 
     /// Smallest sum of transformed differences with a prediction.
@@ -138,6 +150,8 @@ pub struct Pictures<'a> {
     pub changes: &'a Changes,
     /// Motions of large parts of the screen.
     pub moves: &'a [Move],
+    /// The sources of older pictures.
+    pub older: &'a [PictureView<'a>],
 }
 
 /// The squares of a picture.
@@ -150,6 +164,12 @@ pub struct Analysis {
     next_refinement: usize,
     /// The superblocks that have squares to refine.
     refined: Vec<bool>,
+    moved_count: usize,
+    older_counts: [usize; MAX_OLDER],
+    new_count: usize,
+    film_count: usize,
+    /// Motion of each superblock that looks like a film.
+    motions: Vec<Option<Move>>,
 }
 
 impl Analysis {
@@ -168,23 +188,89 @@ impl Analysis {
             self.columns.div_ceil(SUPERBLOCK) * self.rows.div_ceil(SUPERBLOCK),
             false,
         );
+        (self.moved_count, self.film_count, self.new_count) = (0, 0, 0);
+        self.older_counts = [0; MAX_OLDER];
+        self.motions.resize(self.refined.len(), None);
         let mut residuals = Residuals::default();
         for superblock_row in 0..pictures.changes.row_count() {
-            for (column, mask) in pictures.changes.row(superblock_row).iter().enumerate() {
-                let mut mask = *mask;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let place = (superblock_row * SUPERBLOCK + bit / 8, column * SUPERBLOCK + bit % 8);
-                    if place.0 < self.rows && place.1 < self.columns {
-                        let square = look(pictures, place, true);
-                        add_residual(&square, &mut residuals);
-                        self.squares[place.0 * self.columns + place.1] = square;
+            for (superblock_column, mask) in pictures.changes.row(superblock_row).iter().enumerate() {
+                let superblock = (superblock_row, superblock_column);
+                let mut film_count = 0;
+                for (row, column) in self.squares_of(superblock, *mask) {
+                    let square = look(pictures, (row, column), true);
+                    match square.origin {
+                        Origin::Moved(_) => self.moved_count += 1,
+                        Origin::Older(index) => self.older_counts[usize::from(index)] += 1,
+                        _ => self.new_count += 1,
                     }
+                    film_count += usize::from(square.is_film());
+                    self.squares[row * self.columns + column] = square;
+                }
+                self.film_count += film_count;
+                self.find_motion(pictures, superblock, *mask, film_count);
+                for (row, column) in self.squares_of(superblock, *mask) {
+                    add_residual(&self.squares[row * self.columns + column], &mut residuals);
                 }
             }
         }
         residuals
+    }
+
+    /// The positions of the squares of a superblock that are in a mask, and in the picture.
+    fn squares_of(&self, (row, column): (usize, usize), mask: u64) -> impl Iterator<Item = (usize, usize)> {
+        let (rows, columns) = (self.rows, self.columns);
+        let bits = std::iter::successors(Some(mask), |mask| Some(mask & mask.wrapping_sub(1)));
+        bits.take_while(|mask| *mask != 0)
+            .map(move |mask| {
+                let bit = mask.trailing_zeros() as usize;
+                (row * SUPERBLOCK + bit / 8, column * SUPERBLOCK + bit % 8)
+            })
+            .filter(move |place| place.0 < rows && place.1 < columns)
+    }
+
+    /// Finds the motion of a superblock that looks like a film, and compares its squares with it.
+    fn find_motion(&mut self, pictures: &Pictures<'_>, (row, column): (usize, usize), mask: u64, film_count: usize) {
+        const MIN_SQUARES: usize = 8;
+        const FIRST_STEP: i32 = 16;
+
+        let superblock_columns = self.columns.div_ceil(SUPERBLOCK);
+        let index = row * superblock_columns + column;
+        let last = self.motions[index].take();
+        let Some((_, reference)) = pictures.previous.filter(|_| film_count >= MIN_SQUARES) else {
+            return;
+        };
+        let source = pictures.source.planes[0];
+        let end = (pictures.source.width, pictures.source.height);
+        let position = (column * SUPERBLOCK * SQUARE, row * SUPERBLOCK * SQUARE);
+        let side = |start: usize, end: usize| 1 << (end - start).min(SUPERBLOCK * SQUARE).ilog2();
+        let size = (side(position.0, end.0), side(position.1, end.1));
+        let search = MotionSearch::new(source, reference, size, position, end, Move::default(), 0);
+        let Some(mut found) = search.compare(Move::default()) else {
+            return;
+        };
+        let left = (column > 0).then(|| self.motions[index - 1]).flatten();
+        let above = (row > 0).then(|| self.motions[index - superblock_columns]).flatten();
+        for motion in [last, left, above]
+            .into_iter()
+            .flatten()
+            .chain(pictures.moves.iter().copied())
+        {
+            found = search.compare(motion).map_or(found, |other| found.or(other));
+        }
+        let motion = search.refine(found, FIRST_STEP).motion;
+        self.motions[index] = Some(motion);
+        for (row, column) in self.squares_of((row, column), mask) {
+            let square = &mut self.squares[row * self.columns + column];
+            if square.origin == Origin::New {
+                square.differences[LOCAL] =
+                    difference(pictures.source.planes[0], reference, (row, column), motion, end);
+            }
+        }
+    }
+
+    /// The motion of a superblock that looks like a film. The position is in squares.
+    pub fn motion(&self, row: usize, column: usize) -> Option<Move> {
+        self.motions[row / SUPERBLOCK * self.columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK]
     }
 
     /// Chooses squares that did not change, but whose quality is bad: they are coded again when there are enough saved
@@ -233,6 +319,29 @@ impl Analysis {
         self.refined[row / SUPERBLOCK * self.columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK]
     }
 
+    /// Whether a part of the picture looks like a film or a photo.
+    pub fn has_film(&self) -> bool {
+        self.film_count > self.squares.len() / 64
+    }
+
+    pub fn square_count(&self) -> usize {
+        self.squares.len()
+    }
+
+    /// Counts the squares, without those that are coded again.
+    pub fn frame_changes(&self) -> FrameChanges {
+        FrameChanges {
+            all: self.squares.len(),
+            new: self.new_count + self.older_counts.iter().sum::<usize>(),
+            older: self.older_counts,
+        }
+    }
+
+    /// Number of squares that are somewhere in another picture, but not at the same place in the previous one.
+    pub fn copied_count(&self) -> usize {
+        self.moved_count + self.older_counts.iter().sum::<usize>()
+    }
+
     /// The position is in squares.
     pub fn square(&self, row: usize, column: usize) -> &Square {
         if row < self.rows && column < self.columns {
@@ -249,6 +358,41 @@ fn add_residual(square: &Square, residuals: &mut Residuals) {
     }
 }
 
+/// Returns the first older picture that has the same samples at a position.
+fn older(pictures: &Pictures<'_>, (x, y): (usize, usize)) -> Option<u8> {
+    let is_same = |other: &PictureView<'_>| {
+        let planes = pictures.source.planes.iter().zip(&other.planes).enumerate();
+        planes.into_iter().all(|(plane, (source, other))| {
+            let shift = usize::from(plane > 0);
+            let side = SQUARE >> shift;
+            is_equal(
+                source.at(x >> shift, y >> shift),
+                other.at(x >> shift, y >> shift),
+                (side, side),
+            )
+        })
+    };
+    pictures.older.iter().position(is_same).map(|index| index as u8)
+}
+
+/// Sum of the transformed differences between a square and a place of the reference. The largest value when a part of the
+/// place is outside of the picture.
+fn difference(
+    source: Samples<'_>,
+    reference: Samples<'_>,
+    (row, column): (usize, usize),
+    motion: Move,
+    end: (usize, usize),
+) -> u32 {
+    const SIZE: (usize, usize) = (SQUARE, SQUARE);
+    let (x, y) = (column * SQUARE, row * SQUARE);
+    motion.apply((x, y), SIZE, end).map_or(u32::MAX, |from| {
+        let mut residual = [0; SQUARE * SQUARE];
+        subtract(source.at(x, y), reference.at(from.0, from.1), SIZE, &mut residual);
+        transformed_sum(&residual, SIZE)
+    })
+}
+
 /// Looks at a square, whose position is in squares.
 fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) -> Square {
     let (x, y) = (column * SQUARE, row * SQUARE);
@@ -259,6 +403,11 @@ fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) 
     if can_move {
         if let Some(index) = moved(pictures, (x, y)) {
             square.origin = Origin::Moved(index);
+            square.colours = Colours::ALL;
+            return square;
+        }
+        if let Some(index) = older(pictures, (x, y)) {
+            square.origin = Origin::Older(index);
             square.colours = Colours::ALL;
             return square;
         }
@@ -295,11 +444,8 @@ fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) 
     if let Some((_, reference)) = pictures.previous {
         let end = (pictures.source.width, pictures.source.height);
         let motions = std::iter::once(Move::default()).chain(pictures.moves.iter().copied());
-        for (difference, motion) in square.differences.iter_mut().zip(motions) {
-            if let Some((x, y)) = motion.apply((x, y), (SQUARE, SQUARE), end) {
-                subtract(source, reference.at(x, y), SIZE, &mut residual);
-                *difference = transformed_sum(&residual, SIZE);
-            }
+        for (sum, motion) in square.differences[..LOCAL].iter_mut().zip(motions) {
+            *sum = difference(pictures.source.planes[0], reference, (row, column), motion, end);
         }
     }
     square

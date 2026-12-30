@@ -9,10 +9,11 @@ use super::changes::Changes;
 use super::coding::WrittenTile;
 use super::config::EncoderConfig;
 use super::error::{ConfigError, EncodeError};
-use super::headers::{frame_header, sequence_header};
+use super::headers::{frame_header, sequence_header, FrameSettings};
+use super::history::{History, Placement, StoredPicture, MAX_OLDER};
 use super::image::{Image, Source};
 use super::moves::MoveFinder;
-use super::rate::RateControl;
+use super::rate::{RateControl, Residuals};
 use super::samples::Samples;
 use super::tile::{encode_tile, FrameInput};
 use super::units::{set_size_bytes, write_frame, write_unit, UnitKind};
@@ -20,9 +21,10 @@ use crate::bits::BitWriter;
 use crate::block::FrameInfo;
 use crate::entropy::Cdfs;
 use crate::filter::{filter_frame, BlockGrids};
-use crate::header::{FrameType, References, SequenceHeader, REFS_PER_FRAME};
+use crate::header::{SequenceHeader, REFS_PER_FRAME};
 use crate::picture::Plane;
 use crate::recon::{Reference, ReferenceList};
+use crate::tables::quantizer::ac_step;
 use crate::threads::run_jobs;
 
 /// A coded frame.
@@ -41,25 +43,18 @@ pub struct Encoder {
     config: EncoderConfig,
     sequence: SequenceHeader,
     rate: RateControl,
-    /// The image to code, and the previous one.
-    sources: [Source; 2],
+    /// The pictures of the decoder.
+    history: History,
+    /// The probabilities after the last frame.
+    cdfs: Option<Cdfs>,
     changes: Changes,
     move_finder: MoveFinder,
     analysis: Analysis,
-    /// The last frame, as the decoder has it. `None` before the first one.
-    last: Option<LastFrame>,
-    /// Memory of an older frame.
+    /// Memory for the next image and its picture.
+    source: Option<Source>,
     spare: [Plane<u8>; 3],
     /// Memory for the tiles, when there are several ones.
     tile_planes: Vec<[Plane<u8>; 3]>,
-}
-
-struct LastFrame {
-    headers: References,
-    planes: [Plane<u8>; 3],
-    cdfs: Cdfs,
-    /// The quantizer of each square of 8x8.
-    qualities: Vec<u8>,
 }
 
 impl Encoder {
@@ -70,15 +65,15 @@ impl Encoder {
     /// Returns an error if a setting is out of its range.
     pub fn new(config: EncoderConfig) -> Result<Self, ConfigError> {
         config.check()?;
-        let source = Source::new(config.width as usize, config.height as usize);
         Ok(Self {
             sequence: sequence_header(&config),
             rate: RateControl::new(config.bitrate),
-            sources: [source.clone(), source],
+            history: History::new(config.width, config.height),
+            cdfs: None,
             changes: Changes::default(),
             move_finder: MoveFinder::default(),
             analysis: Analysis::default(),
-            last: None,
+            source: None,
             spare: Default::default(),
             tile_planes: Vec::new(),
             config,
@@ -113,54 +108,84 @@ impl Encoder {
         if (image.width(), image.height()) != (self.config.width, self.config.height) {
             return Err(EncodeError::WrongSize);
         }
-        self.sources.swap(0, 1);
-        self.sources[0].copy_from(image);
-        let [source, previous] = self.sources.each_ref().map(Source::view);
-        let last = self.last.take().filter(|_| !needs_key);
+        let mut image_copy = self.source.take().unwrap_or_else(|| {
+            let (width, height) = (self.config.width, self.config.height);
+            Source::new(width as usize, height as usize)
+        });
+        image_copy.copy_from(image);
+        let source = image_copy.view();
+        let last = self.history.last().filter(|_| !needs_key);
         let is_key = last.is_none();
 
         let mut moves = Vec::new();
-        if is_key {
-            self.changes.set_all(source.width, source.height);
-        } else {
+        let mut older_slots = Vec::new();
+        if let Some(last) = last {
+            let previous = last.source.view();
             self.changes.compare(&previous, &source);
             let size = (source.width, source.height);
             moves = self
                 .move_finder
                 .find(previous.planes[0], source.planes[0], size, &self.changes);
+            older_slots = self.history.find_older(&source, &self.changes);
+        } else {
+            self.changes.set_all(source.width, source.height);
         }
-        let (headers, planes, cdfs, qualities) = match last {
-            Some(last) => (last.headers, Some(last.planes), Some(last.cdfs), last.qualities),
-            None => Default::default(),
-        };
-        let decoded = planes
-            .as_ref()
-            .map(|[luma, ..]| Samples::new(&luma.samples, luma.stride));
+        let older: Vec<_> = older_slots.iter().filter_map(|slot| self.history.get(*slot)).collect();
+        let older_sources: Vec<_> = older.iter().map(|picture| picture.source.view()).collect();
+        let mut qualities = [&[][..]; 1 + MAX_OLDER];
+        for (qualities, picture) in qualities.iter_mut().zip(last.into_iter().chain(older)) {
+            *qualities = &picture.qualities;
+        }
         let pictures = Pictures {
             source,
-            previous: decoded.map(|decoded| (previous, decoded)),
+            previous: last.map(|last| {
+                let luma = &last.planes[0];
+                (last.source.view(), Samples::new(&luma.samples, luma.stride))
+            }),
             changes: &self.changes,
             moves: &moves,
+            older: &older_sources,
         };
         self.rate.start(time);
         let mut residuals = self.analysis.run(&pictures);
-        self.analysis.refine(&pictures, &qualities, &self.rate, &mut residuals);
+        self.analysis
+            .refine(&pictures, qualities[0], &self.rate, &mut residuals);
         let quantizer = self.rate.quantizer(&residuals);
 
-        let frame_type = if is_key { FrameType::Key } else { FrameType::Inter };
-        let mut header = frame_header(&self.config, frame_type, quantizer, self.tile_cuts());
-        let cdfs = cdfs.unwrap_or_else(|| Cdfs::new(quantizer));
-        let reference = planes.as_ref().map(|planes| Reference {
-            planes: planes.each_ref().map(Plane::as_reference),
-            scale: None,
+        let placement = if is_key {
+            Placement::default()
+        } else {
+            self.history.choose_slot(&self.analysis.frame_changes(), &older_slots)
+        };
+        let mut ref_slots = [self.history.last_slot(); REFS_PER_FRAME];
+        for (ref_slot, slot) in ref_slots[1..].iter_mut().zip(&older_slots) {
+            *ref_slot = *slot;
+        }
+        let settings = FrameSettings {
+            is_key,
+            quantizer,
+            slot: placement.slot,
+            ref_slots: if is_key { [0; REFS_PER_FRAME] } else { ref_slots },
+            filter_level: self.filter_level(quantizer, &residuals),
+            has_whole_motions: !self.analysis.has_film(),
+            cuts: self.tile_cuts(),
+        };
+        let mut header = frame_header(&self.config, settings);
+        let last_cdfs = self.cdfs.take().filter(|_| !is_key);
+        let cdfs = last_cdfs.unwrap_or_else(|| Cdfs::new(quantizer));
+        let references: ReferenceList<'_, u8> = ref_slots.map(|slot| {
+            let picture = self.history.get(slot).filter(|_| !is_key)?;
+            Some(Reference {
+                planes: picture.planes.each_ref().map(Plane::as_reference),
+                scale: None,
+            })
         });
-        let references: ReferenceList<'_, u8> = [reference; REFS_PER_FRAME];
 
         let info = FrameInfo::new(&self.sequence, &header, None, None, [false; REFS_PER_FRAME]);
         let input = FrameInput {
             pictures,
             analysis: &self.analysis,
-            qualities: &qualities,
+            qualities,
         };
         let tiles = &header.tiles;
         let areas = tiles.row_starts.windows(2).flat_map(|rows| {
@@ -171,7 +196,7 @@ impl Encoder {
         memory.resize_with(tiles.count().max(memory.len()), Default::default);
         let jobs: Vec<_> = areas.zip(memory).collect();
         let mut tiles = run_jobs(self.config.threads, jobs, |(area, planes)| {
-            encode_tile(&info, &references, area, input, cdfs.clone(), planes)
+            encode_tile(&info, &references, area, &input, cdfs.clone(), planes)
         });
         let context_tile = (0..tiles.len())
             .max_by_key(|index| tiles[*index].data.len())
@@ -179,7 +204,7 @@ impl Encoder {
         let mut new_cdfs = tiles[context_tile].cdfs.clone();
         new_cdfs.reset_counts();
         let data: Vec<_> = tiles.iter_mut().map(|tile| std::mem::take(&mut tile.data)).collect();
-        let (mut new_planes, grids, qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_planes);
+        let (mut new_planes, grids, new_qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_planes);
         filter_frame(&info, &mut new_planes, &grids, &[], self.config.threads);
 
         let mut packet = Vec::new();
@@ -189,21 +214,32 @@ impl Encoder {
         header.tiles.context_tile = context_tile;
         set_size_bytes(&mut header.tiles, &data);
         let mut w = BitWriter::new();
-        header.write(&mut w, &self.sequence, &headers);
+        header.write(&mut w, &self.sequence, &self.history.headers());
         write_frame(w, &header.tiles, &data, &mut packet);
         self.rate.finish(packet.len());
 
-        if let Some(planes) = planes {
-            self.spare = planes;
-        }
-        let header = Arc::new(header);
-        self.last = Some(LastFrame {
-            headers: std::array::from_fn(|_| Some(Arc::clone(&header))),
+        self.cdfs = Some(new_cdfs);
+        let picture = StoredPicture {
+            source: image_copy,
             planes: new_planes,
-            cdfs: new_cdfs,
-            qualities,
-        });
+            qualities: new_qualities,
+            header: Arc::new(header),
+        };
+        if let Some(old) = self.history.store(placement, picture) {
+            (self.source, self.spare) = (Some(old.source), old.planes);
+        }
         Ok(Packet { data: packet, is_key })
+    }
+
+    /// Strength of the loop filter: the errors at the edges of the blocks are larger with a larger quantizer.
+    fn filter_level(&self, quantizer: u8, residuals: &Residuals) -> u8 {
+        // Not worth the time for a few squares. And what moves is already filtered.
+        let min = self.analysis.copied_count().max(self.analysis.square_count() / 64);
+        if residuals.count() < min as f32 {
+            return 0;
+        }
+        let step = u32::from(ac_step(quantizer.into(), 8));
+        (3 + step / 32).min(63) as u8
     }
 
     /// How many times to cut the frame in two, for the threads.
@@ -223,7 +259,7 @@ impl Encoder {
     /// The planes of the last frame, as a decoder shows it.
     #[cfg(test)]
     fn last_planes(&self) -> &[Plane<u8>; 3] {
-        &self.last.as_ref().expect("a frame is encoded").planes
+        &self.history.last().expect("a frame is encoded").planes
     }
 }
 

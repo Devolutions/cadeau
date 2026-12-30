@@ -61,6 +61,11 @@ impl Residuals {
         }
     }
 
+    /// Number of squares that need a residual.
+    pub fn count(&self) -> f32 {
+        self.counts.iter().sum()
+    }
+
     /// Makes them count less.
     fn scale(&mut self, factor: f32) {
         self.fixed_bits *= factor;
