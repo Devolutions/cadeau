@@ -19,6 +19,7 @@ mod events;
 mod image;
 mod interleave;
 mod mp4;
+mod mp4_remux;
 mod path;
 mod picture;
 mod recorder;
@@ -40,6 +41,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use buffer::*;
 pub use image::*;
+pub use mp4_remux::*;
 pub use recorder::*;
 pub use vpx::*;
 pub use webm::*;

@@ -1,9 +1,10 @@
+use core::ffi::c_int;
 use core::fmt;
 use std::ffi::CString;
 use std::path::Path;
 
 use xmf_sys::{
-    XmfWebMMuxer, XmfWebMMuxer_Free, XmfWebMMuxer_New, XmfWebMMuxer_RemuxEx, XMF_MUXER_FILE_OPEN_ERROR,
+    XmfMp4_Remux, XmfWebMMuxer, XmfWebMMuxer_Free, XmfWebMMuxer_New, XmfWebMMuxer_RemuxEx, XMF_MUXER_FILE_OPEN_ERROR,
     XMF_MUXER_MUXER_ERROR, XMF_MUXER_PARSER_ERROR, XMF_WEBM_REMUX_CUES_FIRST, XMF_WEBM_REMUX_KEEP_ALL,
 };
 
@@ -58,6 +59,35 @@ pub fn webm_remux_with(
     webm_muxer.remux(input_path.as_ref(), output_path.as_ref(), options)
 }
 
+/// Copies the MP4 file at `input_path`, which may not have been finished, to a new file at `output_path`, with its index at
+/// the start. Players can then seek as soon as they have the start of the file.
+///
+/// Only the first video track is copied.
+pub fn mp4_remux(input_path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> Result<(), MuxerError> {
+    let (input_path, output_path) = to_c_paths(input_path.as_ref(), output_path.as_ref())?;
+    // SAFETY: input_path and output_path are valid C strings (null-terminated char arrays).
+    check(unsafe { XmfMp4_Remux(input_path.as_ptr(), output_path.as_ptr()) })
+}
+
+fn to_c_paths(input_path: &Path, output_path: &Path) -> Result<(CString, CString), MuxerError> {
+    let convert = |path: &Path, name| {
+        path.to_str()
+            .and_then(|s| CString::new(s).ok())
+            .ok_or(MuxerError::BadArgument { name })
+    };
+    Ok((convert(input_path, "input_path")?, convert(output_path, "output_path")?))
+}
+
+fn check(ret: c_int) -> Result<(), MuxerError> {
+    match ret {
+        XMF_MUXER_FILE_OPEN_ERROR => Err(MuxerError::FileOpen),
+        XMF_MUXER_PARSER_ERROR => Err(MuxerError::Parser),
+        XMF_MUXER_MUXER_ERROR => Err(MuxerError::Muxer),
+        0 => Ok(()),
+        _ => Err(MuxerError::Unexpected),
+    }
+}
+
 struct WebMMuxer {
     ptr: *mut XmfWebMMuxer,
 }
@@ -71,15 +101,7 @@ impl WebMMuxer {
     }
 
     fn remux(&mut self, input_path: &Path, output_path: &Path, options: WebmRemuxOptions) -> Result<(), MuxerError> {
-        let input_path = input_path
-            .to_str()
-            .and_then(|s| CString::new(s).ok())
-            .ok_or(MuxerError::BadArgument { name: "input_path" })?;
-
-        let output_path = output_path
-            .to_str()
-            .and_then(|s| CString::new(s).ok())
-            .ok_or(MuxerError::BadArgument { name: "output_path" })?;
+        let (input_path, output_path) = to_c_paths(input_path, output_path)?;
 
         let mut flags = 0;
         if options.cues_first {
@@ -90,15 +112,7 @@ impl WebMMuxer {
         }
 
         // SAFETY: input_path and output_path are valid C strings (null-terminated char arrays).
-        let ret = unsafe { XmfWebMMuxer_RemuxEx(self.ptr, input_path.as_ptr(), output_path.as_ptr(), flags) };
-
-        match ret {
-            XMF_MUXER_FILE_OPEN_ERROR => Err(MuxerError::FileOpen),
-            XMF_MUXER_PARSER_ERROR => Err(MuxerError::Parser),
-            XMF_MUXER_MUXER_ERROR => Err(MuxerError::Muxer),
-            0 => Ok(()),
-            _ => Err(MuxerError::Unexpected),
-        }
+        check(unsafe { XmfWebMMuxer_RemuxEx(self.ptr, input_path.as_ptr(), output_path.as_ptr(), flags) })
     }
 }
 

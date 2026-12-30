@@ -19,6 +19,7 @@ XmfBmp_SaveFile
 XmfImage_FreeData
 XmfImage_LoadFile
 XmfImage_SaveFile
+XmfMp4_Remux
 XmfPng_LoadFile
 XmfPng_SaveFile
 XmfRecorder_CalculateBitRate

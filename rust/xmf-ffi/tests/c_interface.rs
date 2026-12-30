@@ -126,6 +126,7 @@ fn exports_are_listed() {
     let sources = [
         include_str!("../src/buffer.rs"),
         include_str!("../src/image.rs"),
+        include_str!("../src/mp4_remux.rs"),
         include_str!("../src/recorder.rs"),
         include_str!("../src/vpx/decoder.rs"),
         include_str!("../src/vpx/encoder.rs"),
@@ -195,6 +196,8 @@ fn null_pointers_are_errors() {
         assert!(XmfBipBuffer_WriteReserve(null, 1).is_null());
 
         assert_eq!(XmfWebMMuxer_Remux(XmfWebMMuxer_New(), ptr::null(), path), -1001);
+        assert_eq!(XmfMp4_Remux(ptr::null(), path), -1001);
+        assert_eq!(XmfMp4_Remux(path, ptr::null()), -1001);
 
         assert_eq!(
             Xpp_RGBToYCbCr420_8u_P3AC4R(ptr::null(), 4, ptr::null(), ptr::null(), 1, 1),

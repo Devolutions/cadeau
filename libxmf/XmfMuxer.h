@@ -46,6 +46,18 @@ extern "C" {
 
 	XMF_EXPORT void XmfWebMMuxer_Free(XmfWebMMuxer *muxer);
 
+	/**
+	 * Copies an MP4 recording, which may not have been finished, to a new file with its index at the start. Players can then
+	 * seek as soon as they have the start of the file, for instance over HTTP.
+	 *
+	 * This repairs a recording of XMF_RECORDER_CODEC_H264 that was interrupted, and gives a stream of a buffer an index. Only
+	 * the first video track is copied.
+	 *
+	 * @return 0, or -1001 if a file cannot be opened, -1002 if the input is invalid or has no frame, -1003 if the output
+	 *         cannot be written, or 1 for another error.
+	 */
+	XMF_EXPORT int XmfMp4_Remux(const char* inputPath, const char* outputPath);
+
 #ifdef __cplusplus
 }
 #endif

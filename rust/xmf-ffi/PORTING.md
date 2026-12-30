@@ -76,7 +76,8 @@ the sequence header of its first picture. After a change of size, the next key f
 H.264 is in MP4, with CABAC, the settings for screens and the rate control that keeps the quality. The muxer keeps a frame until the next
 one, but the recorder already knows its duration: a frame is written at once in a buffer, and after a second at most in a file, or when
 the application calls `XmfRecorder_Timeout`. Players do not support frames of more than 6 hours, so a picture that stays is encoded
-again every 5 hours. After 41 days, this is taken as an error of the clock.
+again every 5 hours. After 41 days, this is taken as an error of the clock. `XmfMp4_Remux` repairs a file that was interrupted, and gives a
+stream an index. It returns the values of `XmfWebMMuxer_Remux`.
 
 VP9 has speed 6, one thread, one tile column, and a highest quantizer of 50 - 2 x quality. The encoder of `xmf-vp9` always has a
 constant bitrate. Without this limit, it uses less than half of the bits of VP8 for a recording with quiet moments, and leaves

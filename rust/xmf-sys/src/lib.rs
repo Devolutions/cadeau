@@ -100,6 +100,7 @@ pub mod raw {
             fn XmfWebMMuxer_RemuxEx(ctx: *mut XmfWebMMuxer, inputPath: *const c_char, outputPath: *const c_char, flags: u32) -> c_int,
             fn XmfWebMMuxer_New() -> *mut XmfWebMMuxer,
             fn XmfWebMMuxer_Free(ctx: *mut XmfWebMMuxer) -> (),
+            fn XmfMp4_Remux(inputPath: *const c_char, outputPath: *const c_char) -> c_int,
 
             // Reader
             fn XmfWebMReader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfWebMReader,

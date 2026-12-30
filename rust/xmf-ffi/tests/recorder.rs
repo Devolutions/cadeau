@@ -897,6 +897,53 @@ fn h264_files_can_be_read_during_the_recording() {
 }
 
 #[test]
+fn interrupted_h264_recordings_can_be_repaired() {
+    let directory = TempDir::new("repair");
+    let path = directory.join("a.mp4");
+    let copy_path = directory.join("copy.mp4");
+    let remux = || {
+        let c_path = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
+        let (input, output) = (c_path(&path), c_path(&copy_path));
+        // SAFETY: Both are null-terminated strings.
+        unsafe { XmfMp4_Remux(input.as_ptr(), output.as_ptr()) }
+    };
+    let recorder = h264_recorder(&path, 34, 34);
+    let buffer = Buffer::new(tested());
+    recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
+    recorder.set_time(1000);
+    for (time, level) in [(1000, 20), (1100, 60), (1200, 100), (1300, 140)] {
+        recorder.set_time(time);
+        recorder.update(&Bgra::grey(34, 34, level));
+    }
+    recorder.set_time(1400);
+    drop(recorder);
+    let stream = buffer.read_all();
+    let expected = Movie::parse(&stream);
+
+    // A whole stream, and one whose last frame is not complete.
+    for (len, count) in [(stream.len(), 4), (stream.len() - 1, 3)] {
+        fs::write(&path, &stream[..len]).unwrap();
+        assert_eq!(remux(), 0);
+        let copy = Movie::open(&copy_path);
+        assert_eq!(copy.size, expected.size);
+        assert_levels(&copy.levels(33, 33), &[20, 60, 100, 140][..count]);
+        // The index comes before the frames.
+        let file = fs::read(&copy_path).unwrap();
+        let position = |name: &[u8]| file.windows(4).position(|window| window == name).unwrap();
+        assert!(position(b"moov") < position(b"mdat"));
+    }
+
+    let copy = fs::read(&copy_path).unwrap();
+    for invalid in [&b"not a recording"[..], &[], &stream[..stream.len() / 20]] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(remux(), -1002);
+        assert!(fs::read(&copy_path).unwrap() == copy, "the output changed");
+    }
+    fs::remove_file(&path).unwrap();
+    assert_eq!(remux(), -1001);
+}
+
+#[test]
 fn h264_has_no_sound_yet() {
     let directory = TempDir::new("no-sound");
     let path = directory.join("a.mp4");
