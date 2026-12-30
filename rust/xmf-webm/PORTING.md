@@ -55,9 +55,11 @@ The output is the one of libwebm unless one of these is used:
   When the cues are too large, every second one is left out until they fit. They are at the end when none fits.
 - `Muxer::set_end` tells when the last frame ends, for the duration.
 - `SegmentHeader::has_only_keyframe_cues` leaves out the cues that do not lead to a keyframe.
+- `SegmentHeader::has_sorted_blocks` puts held audio after the video frames that are older, where libwebm puts it before. Media
+  Source in Chromium 156 refuses files with blocks that are not in order, such as those of FFmpeg with Opus.
 - `RemuxOptions::cues_first` calculates the room from the input. A little of it is left empty.
 - `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video and audio tracks are copied,
-  with their settings, and the cues index the keyframes of the video. These are still lost: subtitles, chapters, tags after
+  with their settings, the blocks are in order, and the cues index the keyframes of the video. These are still lost: subtitles, chapters, tags after
   the clusters, transparency, and the flags of tracks other than default and forced. Invalid values are left out.
 
 In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter.

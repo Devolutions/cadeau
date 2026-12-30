@@ -290,7 +290,7 @@ fn frames_must_be_in_order() {
         .into_iter()
         .map(|frame| frame.3)
         .collect();
-    assert_eq!(data, [b"0", b"1", b"2", b"x", b"3", b"4"]);
+    assert_eq!(data, [b"0", b"2", b"1", b"x", b"3", b"4"]);
 
     // Without video, a frame is not older than the last one of any track.
     let writer = Writer::to_file(&file);

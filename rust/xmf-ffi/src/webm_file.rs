@@ -167,6 +167,7 @@ impl WebmFile {
     pub(crate) fn new() -> Self {
         let mut header = SegmentHeader::new("xmf");
         header.has_only_keyframe_cues = true;
+        header.has_sorted_blocks = true;
         Self {
             destination: None,
             header,

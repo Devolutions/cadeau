@@ -75,7 +75,8 @@ extern "C"
 	 *
 	 * The frames of a track must come in the order of their times, or with the same time. A frame must not be older than the
 	 * last picture either, whatever its track, or than the last frame when there is no video. Such a frame gives
-	 * XMF_WEBM_ERROR_ORDER. A picture can thus come after sound that is up to 30 seconds later, but not the reverse.
+	 * XMF_WEBM_ERROR_ORDER. A picture can thus come after sound that is up to 30 seconds later, but not the reverse. The
+	 * writer puts them in order.
 	 *
 	 * After XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_ORDER and XMF_WEBM_ERROR_TOO_MUCH_WAITING, only this
 	 * frame is lost, and the next ones can be written. After XMF_WEBM_ERROR_WRITE, all the next calls fail too.

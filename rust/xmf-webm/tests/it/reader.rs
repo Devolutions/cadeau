@@ -466,6 +466,7 @@ fn the_reader_agrees_with_the_remuxer() {
         let mut reader = open(&input);
         let mut header = recording.header().clone();
         header.has_only_keyframe_cues = false;
+        header.has_sorted_blocks = false;
         assert_eq!(*reader.header(), header, "{name}");
         // The remuxer goes to the next cluster without an error.
         let mut packets = Vec::new();

@@ -262,7 +262,7 @@ Its test of the tile columns fails with a library that has the C code, for the r
 
 - It refuses a frame that is older than the previous one of its track, or than the last picture. The muxer does not compare the
   sound that it holds. A picture can be older than this sound: files made by FFmpeg need it, since their Opus frames come a few
-  milliseconds early.
+  milliseconds early. The muxer puts them in order, since Media Source in Chromium refuses files that are not.
 - The private data of VP9 and AV1 comes from the first frame of the track, so the header waits for it, and the frames of other tracks
   with it. With VP9, where this data is optional, this stops after one second. An AV1 track that never gets a frame does not stop the
   other ones: it gets private data without a sequence header.

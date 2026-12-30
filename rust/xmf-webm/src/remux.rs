@@ -66,7 +66,8 @@ pub struct RemuxOptions {
     ///
     /// Each track then keeps its own frames. The settings are the ID, language, default duration, flags and delays of the
     /// tracks, the size, unit and cropping of the display, the stereo mode, the exact sampling frequency, and the title and
-    /// the date of the file. The cues only have keyframes, of the first video track when there is one.
+    /// the date of the file. The blocks are in the order of their timestamps. The cues only have keyframes, of the first video
+    /// track when there is one.
     pub keep_all: bool,
 }
 
@@ -125,6 +126,7 @@ impl<R: Read + Seek> Recording<R> {
         header.date_utc_ns = input.info.date_utc_ns;
         header.tags = input.tags;
         header.has_only_keyframe_cues = options.keep_all;
+        header.has_sorted_blocks = options.keep_all;
         let input_tracks = if options.keep_all {
             map_all_tracks(input.tracks, &mut header)
         } else {

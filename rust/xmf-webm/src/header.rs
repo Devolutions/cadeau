@@ -42,6 +42,11 @@ pub struct SegmentHeader {
     ///
     /// Such clusters exist when keyframes are more than 30 seconds apart. By default the cues have them, like with libwebm.
     pub has_only_keyframe_cues: bool,
+    /// Whether held audio that is later than a video frame goes after it in the file.
+    ///
+    /// All the blocks are then in the order of their timestamps, even when a video frame comes after later audio. Media Source
+    /// in Chromium refuses other files. By default the held audio goes first, like with libwebm.
+    pub has_sorted_blocks: bool,
     /// Bytes to keep for the cues before the first cluster of a seekable file, up to 16 MiB.
     ///
     /// Players can then seek as soon as they have the start of the file, for instance over HTTP. A cue point takes about 20
@@ -66,6 +71,7 @@ impl SegmentHeader {
             tracks: Vec::new(),
             cues_track: None,
             has_only_keyframe_cues: false,
+            has_sorted_blocks: false,
             cues_room: None,
             tags: Vec::new(),
         }

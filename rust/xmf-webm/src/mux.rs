@@ -375,7 +375,12 @@ impl<W: Write> Muxer<W> {
         if needs_cluster {
             self.start_cluster(frame.timestamp_ns)?;
         }
-        self.write_queued_in_reach()?;
+        let limit_ns = if self.header.has_sorted_blocks {
+            frame.timestamp_ns
+        } else {
+            u64::MAX
+        };
+        self.write_queued_until(limit_ns)?;
 
         let reference_ns = self.last_track_timestamps_ns.get(frame.track.index()).copied();
         self.write_block(frame, reference_ns.unwrap_or_default())?;
@@ -447,18 +452,26 @@ impl<W: Write> Muxer<W> {
 
     fn queue_frame(&mut self, frame: Frame<'_>) {
         self.queued_bytes += QueuedFrame::memory_size(frame.data);
-        self.queue.push_back(QueuedFrame {
-            track: frame.track,
-            timestamp_ns: frame.timestamp_ns,
-            is_keyframe: frame.is_keyframe,
-            discard_padding_ns: frame.discard_padding_ns,
-            data: frame.data.to_vec(),
-        });
+        let is_sorted = self.header.has_sorted_blocks;
+        let is_before = |queued: &QueuedFrame| !is_sorted || queued.timestamp_ns <= frame.timestamp_ns;
+        let index = self.queue.iter().rposition(is_before).map_or(0, |last| last + 1);
+        self.queue.insert(
+            index,
+            QueuedFrame {
+                track: frame.track,
+                timestamp_ns: frame.timestamp_ns,
+                is_keyframe: frame.is_keyframe,
+                discard_padding_ns: frame.discard_padding_ns,
+                data: frame.data.to_vec(),
+            },
+        );
     }
 
-    /// Writes the queued frames that the current cluster can hold. The next ones are later than the last video frame.
-    fn write_queued_in_reach(&mut self) -> Result<(), MuxError> {
-        while self.queue.front().is_some_and(|frame| self.is_in_reach(frame)) {
+    /// Writes the queued frames up to `limit_ns` that the current cluster can hold. The next ones are later than the last video
+    /// frame.
+    fn write_queued_until(&mut self, limit_ns: u64) -> Result<(), MuxError> {
+        let is_next = |muxer: &Self, frame: &QueuedFrame| frame.timestamp_ns <= limit_ns && muxer.is_in_reach(frame);
+        while self.queue.front().is_some_and(|frame| is_next(self, frame)) {
             if let Some(frame) = self.queue.pop_front() {
                 self.write_queued(&frame)?;
             }
@@ -468,7 +481,7 @@ impl<W: Write> Muxer<W> {
 
     /// Writes all the queued frames, in new clusters where needed.
     fn write_all_queued(&mut self) -> Result<(), MuxError> {
-        self.write_queued_in_reach()?;
+        self.write_queued_until(u64::MAX)?;
         self.queue.make_contiguous().sort_by_key(|frame| frame.timestamp_ns);
         while let Some(frame) = self.queue.pop_front() {
             if !self.is_in_reach(&frame) {

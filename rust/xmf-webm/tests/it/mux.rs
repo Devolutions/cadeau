@@ -567,8 +567,10 @@ fn late_tracks_never_break_the_output() {
         random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         (random >> 33) % limit
     };
-    for round in 0..300 {
+    for round in 0..600 {
         let mut header = SegmentHeader::new("test");
+        header.has_sorted_blocks = round % 2 == 0;
+        let has_sorted_blocks = header.has_sorted_blocks;
         let video = header
             .add_track(Track::video(CodecId::Vp8, Dimensions::new(2, 2)))
             .expect("there is room for the track");
@@ -607,6 +609,9 @@ fn late_tracks_never_break_the_output() {
         let mut found = Vec::new();
         while let Some(packet) = reader.next_frame().expect("the file is valid") {
             found.push((packet.frame.track.get(), packet.frame.timestamp_ns / 1_000_000));
+        }
+        if has_sorted_blocks {
+            assert!(found.windows(2).all(|pair| pair[0].1 <= pair[1].1), "round {round}");
         }
         for track in 1..=3 {
             let of_track = |frames: &[(u8, u64)]| -> Vec<u64> {
