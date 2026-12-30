@@ -105,7 +105,7 @@ XMF_EXPORT void XmfRecorder_SetVideoQuality(XmfRecorder* ctx, uint32_t videoQual
  * Changes the longest time between key frames, for the next recording.
  *
  * Players can only seek to a key frame, and decode all the frames from there. A shorter time makes seeking faster, and the
- * file larger.
+ * file larger. See also XmfRecorder_SetCuesFirst.
  *
  * A frame that stays on the screen longer than this is a key frame itself, and so is the next one.
  *
@@ -113,6 +113,21 @@ XMF_EXPORT void XmfRecorder_SetVideoQuality(XmfRecorder* ctx, uint32_t videoQual
  *                  be much longer than 15 seconds when the screen does not change often.
  */
 XMF_EXPORT void XmfRecorder_SetKeyFrameInterval(XmfRecorder* ctx, uint32_t interval);
+
+/**
+ * Chooses whether the next file has the index of its key frames at the start, instead of the end.
+ *
+ * Players can then seek as soon as they have the start of the file, for instance over HTTP. The file has 32 KB more. This is
+ * enough for 3.5 hours with a key frame every 10 seconds, for example. After this, the index leaves out some key frames:
+ * seeking still works, but starts to decode earlier. Use it with XmfRecorder_SetKeyFrameInterval, since a player can only
+ * seek to key frames.
+ *
+ * XmfWebMMuxer_RemuxEx with XMF_WEBM_REMUX_CUES_FIRST does the same after the recording, with exactly the necessary room,
+ * but it writes the whole file again.
+ *
+ * @param enabled  The default is false. This has no effect with a buffer.
+ */
+XMF_EXPORT void XmfRecorder_SetCuesFirst(XmfRecorder* ctx, bool enabled);
 
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);

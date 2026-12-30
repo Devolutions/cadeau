@@ -40,6 +40,7 @@ pub struct XmfRecorder {
     video_quality: u32,
     /// In milliseconds. `None` is a number of frames.
     key_frame_interval: Option<NonZeroU32>,
+    has_cues_first: bool,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
 }
@@ -65,6 +66,7 @@ impl XmfRecorder {
             resize_mode: ResizeMode::default(),
             video_quality: 5,
             key_frame_interval: None,
+            has_cues_first: false,
             last_update_time: 0,
         }
     }
@@ -82,6 +84,7 @@ impl XmfRecorder {
                 quality: self.video_quality,
                 frame_rate: self.frame_rate,
                 key_frame_interval: self.key_frame_interval,
+                has_cues_first: self.has_cues_first,
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -390,6 +393,20 @@ pub unsafe extern "C" fn XmfRecorder_SetVideoQuality(ctx: *mut XmfRecorder, qual
 pub unsafe extern "C" fn XmfRecorder_SetKeyFrameInterval(ctx: *mut XmfRecorder, interval: u32) {
     // SAFETY: Same contract.
     unsafe { with(ctx, (), |ctx| ctx.key_frame_interval = NonZeroU32::new(interval)) }
+}
+
+/// Chooses whether the index of the key frames is at the start of the file, instead of the end. A recording in progress
+/// keeps its own choice.
+///
+/// The default is false. This has no effect with a buffer.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetCuesFirst(ctx: *mut XmfRecorder, enabled: bool) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.has_cues_first = enabled) }
 }
 
 /// Changes the time, in milliseconds. The recorder then no longer uses the clock of the system.

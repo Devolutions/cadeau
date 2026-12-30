@@ -73,6 +73,7 @@ functions! {
     struct NewFunctions;
     set_codec: XmfRecorder_SetCodec(*mut XmfRecorder, u32) -> bool;
     set_key_frame_interval: XmfRecorder_SetKeyFrameInterval(*mut XmfRecorder, u32);
+    set_cues_first: XmfRecorder_SetCuesFirst(*mut XmfRecorder, bool);
     set_resize_mode: XmfRecorder_SetResizeMode(*mut XmfRecorder, u32) -> bool;
 }
 
@@ -282,6 +283,10 @@ struct Movie {
     /// In milliseconds. Live recordings have none.
     duration: Option<f64>,
     frames: Vec<Frame>,
+    /// Times in the cues.
+    cue_times: Vec<i64>,
+    /// How many frames are before the cues.
+    frames_before_cues: usize,
 }
 
 impl Movie {
@@ -302,6 +307,9 @@ impl Movie {
         const CLUSTER: u64 = 0x1F43_B675;
         const TIMECODE: u64 = 0xE7;
         const SIMPLE_BLOCK: u64 = 0xA3;
+        const CUES: u64 = 0x1C53_BB6B;
+        const CUE_POINT: u64 = 0xBB;
+        const CUE_TIME: u64 = 0xB3;
 
         /// Reads an ID with its marker, or a size without it.
         fn number(data: &mut &[u8], keeps_marker: bool) -> u64 {
@@ -323,7 +331,7 @@ impl Movie {
         while !data.is_empty() {
             let id = number(&mut data, true);
             let size = number(&mut data, false);
-            if [SEGMENT, INFO, TRACKS, TRACK_ENTRY, VIDEO, CLUSTER].contains(&id) {
+            if [SEGMENT, INFO, TRACKS, TRACK_ENTRY, VIDEO, CLUSTER, CUES, CUE_POINT].contains(&id) {
                 continue; // Read its content. The size can be unknown.
             }
             let (content, rest) = data.split_at(usize::try_from(size).unwrap());
@@ -339,6 +347,10 @@ impl Movie {
                 CODEC_ID => movie.codec = String::from_utf8(content.to_vec()).unwrap(),
                 PIXEL_WIDTH => movie.size.0 = integer(),
                 PIXEL_HEIGHT => movie.size.1 = integer(),
+                CUE_TIME => {
+                    movie.cue_times.push(i64::try_from(integer()).unwrap());
+                    movie.frames_before_cues = movie.frames.len();
+                }
                 TIMECODE => cluster_time = i64::try_from(integer()).unwrap(),
                 SIMPLE_BLOCK => movie.frames.push(Frame {
                     time: cluster_time + i64::from(i16::from_be_bytes([content[1], content[2]])),
@@ -989,6 +1001,53 @@ fn files_without_frames_are_deleted() {
 /// Other programs can follow a recording, but not change it.
 #[cfg(windows)]
 #[test]
+fn cues_can_be_at_the_start() {
+    let functions = tested();
+    let directory = TempDir::new("cues");
+    let path = directory.join("a.webm");
+    let buffer = Buffer::new(functions);
+    let recorder = recorder(functions, &path, 32, 32);
+    let record = |has_cues_first, count: u64, step: u64| {
+        recorder.set(tested_new().set_cues_first, has_cues_first);
+        for (i, level) in (0..count).zip([100, 101].into_iter().cycle()) {
+            recorder.set_time(1000 + i * step);
+            recorder.update(&Bgra::grey(32, 32, level));
+            recorder.set(tested_new().set_cues_first, !has_cues_first); // Too late for this recording.
+        }
+        recorder.uninit();
+    };
+    let record_file = |has_cues_first, count, step| {
+        record(has_cues_first, count, step);
+        (Movie::open(&path), fs::metadata(&path).unwrap().len())
+    };
+
+    // By default, the cues also have the clusters without a key frame, which exist after 30 seconds.
+    let (default, default_len) = record_file(false, 50, 1000);
+    assert_eq!((default.key_times(), default.frames_before_cues), (vec![1], 50));
+    assert_eq!(default.cue_times.len(), 2);
+    let (movie, len) = record_file(true, 50, 1000);
+    assert_eq!((&movie.frames, movie.duration), (&default.frames, default.duration));
+    assert_eq!((movie.frames_before_cues, &*movie.cue_times), (0, &[1][..]));
+    assert!((32_700..32_800).contains(&(len - default_len)), "{len} {default_len}");
+
+    // Without enough room, some key frames are missing, but always the same number between two cues.
+    recorder.set(tested_new().set_key_frame_interval, 1);
+    let (movie, _) = record_file(true, 4000, 1000);
+    let key_times = movie.key_times();
+    assert_eq!((key_times.len(), movie.frames_before_cues), (4000, 0));
+    let expected: Vec<_> = key_times.iter().copied().step_by(4).collect();
+    assert_eq!(movie.cue_times, expected);
+
+    // A live output does not change.
+    recorder.set(functions.set_bip_buffer, buffer.ptr);
+    record(false, 5, 100);
+    let default = buffer.read_all();
+    record(true, 5, 100);
+    let live = buffer.read_all();
+    assert_eq!((live.len(), Movie::parse(&live).frames_before_cues), (default.len(), 5));
+}
+
+#[test]
 fn files_can_be_read_during_the_recording() {
     let functions = tested();
     let directory = TempDir::new("share");
@@ -1102,6 +1161,8 @@ fn null_pointers_are_ignored() {
     assert!(!unsafe { XmfRecorder_SetResizeMode(ptr::null_mut(), 0) });
     // SAFETY: Same reason.
     unsafe { XmfRecorder_SetKeyFrameInterval(ptr::null_mut(), 1) };
+    // SAFETY: Same reason.
+    unsafe { XmfRecorder_SetCuesFirst(ptr::null_mut(), true) };
 
     let functions = Functions::LINKED;
     let recorder = Recorder {

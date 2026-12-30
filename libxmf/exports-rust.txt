@@ -30,6 +30,7 @@ XmfRecorder_Init
 XmfRecorder_New
 XmfRecorder_SetBipBuffer
 XmfRecorder_SetCodec
+XmfRecorder_SetCuesFirst
 XmfRecorder_SetCurrentTime
 XmfRecorder_SetFileName
 XmfRecorder_SetFrameRate

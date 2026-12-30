@@ -123,6 +123,12 @@ Size of the first recording above, in KB:
 
 10 seconds is a good choice for recordings where the user seeks.
 
+### Cues at the start
+
+`XmfRecorder_SetCuesFirst` is new. It keeps 32 KB before the frames for the cues, which only have key frames. Without it, the cues are
+at the end, and also have the clusters that do not start with a key frame, like with the C recorder. The room is only filled at
+the end of the recording. If the application stops before, the file has no cues, as without this option, and a repair adds them.
+
 ### Size changes
 
 `XmfRecorder_SetResizeMode` is new. By default, the size of a recording stays the same, like in the C recorder. The other mode follows

@@ -111,6 +111,9 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetKeyFrameInterval")]
             public static extern void SetKeyFrameInterval(XmfRecorderHandle ffh, uint interval);
 
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetCuesFirst")]
+            public static extern void SetCuesFirst(XmfRecorderHandle ffh, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
                 ulong currentTime);
@@ -247,6 +250,14 @@ namespace Devolutions.Cadeau
         /// </summary>
         /// <param name="interval">Time in milliseconds. 0 is the default, which depends on the number of frames.</param>
         public void SetKeyFrameInterval(uint interval) => Call(h => Ffi.SetKeyFrameInterval(h, interval));
+
+        /// <summary>
+        /// Chooses whether the next file has the index of its key frames at the start, instead of the end. Players can then seek
+        /// as soon as they have the start of the file, for instance over HTTP. The file has 32 KB more.
+        /// </summary>
+        /// <param name="enabled">The default is false. This has no effect with a buffer.</param>
+        /// <remarks>Use it with <see cref="SetKeyFrameInterval"/>, since a player can only seek to key frames.</remarks>
+        public void SetCuesFirst(bool enabled) => Call(h => Ffi.SetCuesFirst(h, enabled));
 
         public void SetCurrentTime(ulong currentTime) => Call(h => Ffi.SetCurrentTime(h, currentTime));
 

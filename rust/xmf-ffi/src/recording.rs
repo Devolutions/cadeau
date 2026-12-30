@@ -60,6 +60,7 @@ pub(crate) struct RecordingConfig {
     pub(crate) frame_rate: u32,
     /// Longest time between key frames, in milliseconds.
     pub(crate) key_frame_interval: Option<NonZeroU32>,
+    pub(crate) has_cues_first: bool,
 }
 
 impl RecordingConfig {
@@ -114,7 +115,7 @@ impl Recording {
         };
         let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
-        let writer = RecordingWriter::new(config.codec, destination).ok()?;
+        let writer = RecordingWriter::new(config.codec, destination, config.has_cues_first).ok()?;
 
         Some(Self {
             frame_duration: u64::from(1000 / config.frame_rate),

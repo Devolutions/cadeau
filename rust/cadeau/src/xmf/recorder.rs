@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use xmf_sys::{
     XmfRecorder, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout,
-    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCurrentTime,
-    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
-    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
-    XmfRecorder_Uninit, XmfRecorder_UpdateFrame, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264,
-    XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst,
+    XmfRecorder_SetCurrentTime, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize,
+    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode,
+    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateFrame,
+    XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9,
+    XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -94,6 +95,7 @@ pub struct RecorderBuilder {
     video_quality: Option<u32>,
     minimum_frame_rate: Option<u32>,
     key_frame_interval: Option<Duration>,
+    cues_first: bool,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -115,6 +117,7 @@ impl RecorderBuilder {
             video_quality: None,
             minimum_frame_rate: None,
             key_frame_interval: None,
+            cues_first: false,
             current_time: None,
             bip_buffer: None,
         }
@@ -167,6 +170,18 @@ impl RecorderBuilder {
         self
     }
 
+    /// Chooses whether the file has the index of its key frames at the start, instead of the end.
+    ///
+    /// Players can then seek as soon as they have the start of the file, for instance over HTTP. The file has 32 KB more. This
+    /// is enough for 3.5 hours with a key frame every 10 seconds, for example. After this, the index leaves out some key
+    /// frames. Use it with [`key_frame_interval`](Self::key_frame_interval), since a player can only seek to key frames.
+    /// This has no effect with [`bip_buffer`](Self::bip_buffer).
+    #[must_use]
+    pub fn cues_first(mut self, enabled: bool) -> Self {
+        self.cues_first = enabled;
+        self
+    }
+
     #[must_use]
     pub fn current_time(mut self, current_time: u64) -> Self {
         self.current_time = Some(current_time);
@@ -203,6 +218,8 @@ impl RecorderBuilder {
         if let Some(interval) = self.key_frame_interval {
             recorder.set_key_frame_interval(interval);
         }
+
+        recorder.set_cues_first(self.cues_first);
 
         if let Some(current_time) = self.current_time {
             recorder.set_current_time(current_time);
@@ -392,6 +409,11 @@ impl Recorder {
         let interval = u32::try_from(interval.as_millis()).unwrap_or(u32::MAX).max(1);
         // SAFETY: FFI call with no outstanding precondition.
         unsafe { XmfRecorder_SetKeyFrameInterval(self.ptr, interval) }
+    }
+
+    fn set_cues_first(&mut self, enabled: bool) {
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { XmfRecorder_SetCuesFirst(self.ptr, enabled) }
     }
 
     fn set_bip_buffer(&mut self, bip_buffer: BipBuffer) {

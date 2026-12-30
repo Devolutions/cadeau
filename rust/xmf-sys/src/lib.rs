@@ -72,6 +72,7 @@ pub mod raw {
             fn XmfRecorder_SetFrameSize(ctx: *mut XmfRecorder, frameWidth: u32, frameHeight: u32) -> (),
             fn XmfRecorder_SetVideoQuality(ctx: *mut XmfRecorder, videoQuality: u32) -> (),
             fn XmfRecorder_SetKeyFrameInterval(ctx: *mut XmfRecorder, interval: u32) -> (),
+            fn XmfRecorder_SetCuesFirst(ctx: *mut XmfRecorder, enabled: bool) -> (),
             fn XmfRecorder_SetCurrentTime(ctx: *mut XmfRecorder, currentTime: u64) -> (),
             fn XmfRecorder_GetCurrentTime(ctx: *mut XmfRecorder) -> u64,
             fn XmfRecorder_SetFileName(ctx: *mut XmfRecorder, filename: *const c_char) -> (),

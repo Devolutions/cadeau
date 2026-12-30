@@ -14,6 +14,10 @@ use crate::codec::Codec;
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
 const FILE_BLOCK: usize = 4096;
 
+/// Room for the cues at the start of a file. A cue takes 22 to 26 bytes, so this is enough for about 1300 key frames: 3.5
+/// hours if there is one every 10 seconds. The muxer leaves some out if there are more.
+const CUES_ROOM: usize = 32 * 1024;
+
 /// Where to write a recording.
 #[derive(Debug, Clone)]
 pub(crate) enum Destination {
@@ -39,15 +43,17 @@ enum Output {
 
 impl RecordingWriter {
     /// Creates the file, if any. Nothing is written before the first frame.
-    pub(crate) fn new(codec: Codec, destination: Destination) -> io::Result<Self> {
+    ///
+    /// `has_cues_first` puts the cues before the frames, except in a buffer, whose start cannot be changed later.
+    pub(crate) fn new(codec: Codec, destination: Destination, has_cues_first: bool) -> io::Result<Self> {
         Ok(Self(match destination {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
-                Output::File(WebmWriter::new(codec, file, Muxer::new_seekable), path)
+                Output::File(WebmWriter::new(codec, has_cues_first, file, Muxer::new_seekable), path)
             }
             Destination::Buffer(buffer) => {
                 let buffer = BufferWriter::new(buffer);
-                Output::Buffer(WebmWriter::new(codec, buffer, Muxer::new_live))
+                Output::Buffer(WebmWriter::new(codec, false, buffer, Muxer::new_live))
             }
         }))
     }
@@ -91,6 +97,7 @@ impl RecordingWriter {
 /// Writes WebM. The header is only made with the first frame, because some codecs need it for this.
 struct WebmWriter<W> {
     codec: Codec,
+    has_cues_first: bool,
     date_utc_ns: Option<i64>,
     create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
     state: State<W>,
@@ -105,9 +112,15 @@ enum State<W> {
 }
 
 impl<W: Write> WebmWriter<W> {
-    fn new(codec: Codec, output: W, create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>) -> Self {
+    fn new(
+        codec: Codec,
+        has_cues_first: bool,
+        output: W,
+        create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
+    ) -> Self {
         Self {
             codec,
+            has_cues_first,
             date_utc_ns: date_utc_ns(),
             create,
             state: State::Empty(output),
@@ -119,6 +132,10 @@ impl<W: Write> WebmWriter<W> {
             State::Empty(output) => {
                 let mut header = SegmentHeader::new("xmf");
                 header.date_utc_ns = self.date_utc_ns;
+                if self.has_cues_first {
+                    header.cues_room = Some(CUES_ROOM);
+                    header.has_only_keyframe_cues = true;
+                }
                 let track = header.add_track(self.track(frame))?;
                 State::Started(Box::new((self.create)(output, header)?), track)
             }
