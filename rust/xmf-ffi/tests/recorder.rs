@@ -1269,28 +1269,44 @@ fn play_scenario(functions: Functions, seed: u32, directory: &TempDir) -> (Vec<u
     (results, movie)
 }
 
-/// The packets differ, since the speed of the encoder depends on the time it takes. For the same reason, the pictures can
-/// be too different when the computer is busy, even between two runs of the reference.
+/// Compares the packets, byte for byte.
+///
+/// The VP8 encoder chooses its speed from the time that frames take. With the same speeds, both libraries give the same
+/// packets. For a few seeds, this time is close to a limit between two speeds: a library then has several outputs, even the
+/// reference. So a seed runs again until both libraries have given a same output, which took up to 33 attempts. All the rest
+/// must be the same at each attempt.
 #[test]
-#[ignore = "needs XMF_REFERENCE_LIBRARY, the path of an XMF library with the C recorder"]
+#[ignore = "needs XMF_REFERENCE_LIBRARY, the path of an XMF library with the C recorder, and --release"]
 fn recordings_are_like_those_of_the_reference() {
+    const ATTEMPTS: usize = 1000;
+
+    // The encoder is about 25 times slower without optimizations, and chooses other speeds than the reference.
+    assert!(
+        !cfg!(debug_assertions) || env::var_os("XMF_LIBRARY").is_some(),
+        "this test needs --release"
+    );
     let (functions, reference) = (tested(), reference());
     let directory = TempDir::new("reference");
     for seed in 1..=150 {
-        let (actual_results, actual) = play_scenario(functions, seed, &directory);
-        let (expected_results, expected) = play_scenario(reference, seed, &directory);
-        assert_eq!(actual_results, expected_results, "seed {seed}");
-        assert_eq!(actual.size, expected.size, "seed {seed}");
-        assert_eq!(actual.duration, expected.duration, "seed {seed}");
-        assert_eq!(actual.times(), expected.times(), "seed {seed}");
-        assert_eq!(actual.key_times(), expected.key_times(), "seed {seed}");
-        for (actual, expected) in actual.decode().iter().zip(&expected.decode()) {
-            let differences = actual.differences(expected);
-            assert!(
-                differences.iter().all(|difference| *difference < 2.0),
-                "seed {seed}: {differences:?}"
-            );
-        }
+        let mut outputs: [Vec<Movie>; 2] = [Vec::new(), Vec::new()];
+        let has_same_packets = (0..ATTEMPTS).any(|_| {
+            let (actual_results, actual) = play_scenario(functions, seed, &directory);
+            let (expected_results, expected) = play_scenario(reference, seed, &directory);
+            assert_eq!(actual_results, expected_results, "seed {seed}");
+            assert_eq!(actual.codec, expected.codec, "seed {seed}");
+            assert_eq!(actual.size, expected.size, "seed {seed}");
+            assert_eq!(actual.duration, expected.duration, "seed {seed}");
+            assert_eq!(actual.times(), expected.times(), "seed {seed}");
+            assert_eq!(actual.key_times(), expected.key_times(), "seed {seed}");
+            for (outputs, movie) in outputs.iter_mut().zip([actual, expected]) {
+                if !outputs.iter().any(|output| output.frames == movie.frames) {
+                    outputs.push(movie);
+                }
+            }
+            let [actual, expected] = &outputs;
+            actual.iter().any(|a| expected.iter().any(|b| a.frames == b.frames))
+        });
+        assert!(has_same_packets, "seed {seed}: the packets are never the same");
     }
 }
 
