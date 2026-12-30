@@ -441,11 +441,16 @@ impl<R: Read + Seek> Reader<R> {
             let mut positions = vec![start];
             let mut last = start;
             while let Some((position, cluster)) = self.cluster_after(last)? {
-                if position >= limit || cluster.timecode > timecode {
+                if position >= limit {
                     break;
                 }
                 positions.push(position);
                 last = position;
+                // This one can still have a keyframe that is older than itself: FFmpeg starts clusters with sound that is a
+                // little later than the keyframe.
+                if cluster.timecode > timecode {
+                    break;
+                }
             }
             let mut step = 1;
             while !positions.is_empty() {

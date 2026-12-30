@@ -66,31 +66,39 @@ fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
     let mut time = random.below(3) as u64 * 50;
     for index in 0..random.below(12) {
         let start = time;
-        let mut blocks = Vec::new();
+        let first = packets.len();
         for _ in 0..=random.below(12) {
             let is_video = has_video && random.below(3) > 0;
             let number = if is_video { 2 } else { 1 };
             let is_keyframe = !is_video || random.below(keyframe_interval) == 0;
             let data = vec![random.byte(); 1 + random.below(300)];
-            let relative = i16::try_from(time - start).expect("short cluster");
             if is_keyframe && number == main_track {
                 keyframes.push((index, time));
             }
-            blocks.push(match random.below(3) {
-                0 if is_keyframe => block_group(number, relative, &data, &[]),
-                0 => block_group(number, relative, &data, &[uint(REFERENCE_BLOCK, 1)]),
-                1 => [
-                    element(VOID, &[0xA3; 5]),
-                    block(number, relative, if is_keyframe { KEYFRAME } else { DELTA }, &data),
-                ]
-                .concat(),
-                _ => block(number, relative, if is_keyframe { KEYFRAME } else { DELTA }, &data),
-            });
             packets.push((number, time, is_keyframe, data));
             time += random.below(40) as u64;
         }
         time += 1;
-        clusters.push(cluster(start, &blocks));
+
+        // The timecode of a cluster can be the one of any of its blocks.
+        let blocks = &packets[first..];
+        let timecode = if random.below(3) > 0 {
+            start
+        } else {
+            blocks[random.below(blocks.len())].1
+        };
+        let encode = |(number, time, is_keyframe, data): &Packet| {
+            let relative = i64::try_from(*time).expect("short file") - i64::try_from(timecode).expect("short file");
+            let relative = i16::try_from(relative).expect("short cluster");
+            let flags = if *is_keyframe { KEYFRAME } else { DELTA };
+            match random.below(3) {
+                0 if *is_keyframe => block_group(*number, relative, data, &[]),
+                0 => block_group(*number, relative, data, &[uint(REFERENCE_BLOCK, 1)]),
+                1 => [element(VOID, &[0xA3; 5]), block(*number, relative, flags, data)].concat(),
+                _ => block(*number, relative, flags, data),
+            }
+        };
+        clusters.push(cluster(timecode, &blocks.iter().map(encode).collect::<Vec<_>>()));
     }
 
     let tracks = if has_video {
