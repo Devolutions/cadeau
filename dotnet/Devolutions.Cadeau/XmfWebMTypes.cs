@@ -38,6 +38,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>Too many frames wait for one of another track. The next ones can still be written.</summary>
         TooMuchWaiting = -1010,
+
+        /// <summary>The frame is compressed or encrypted. See <see cref="XmfWebMTrack.Encoding"/>.</summary>
+        Encoded = -1011,
     }
 
     public class XmfWebMException : IOException
@@ -86,6 +89,17 @@ namespace Devolutions.Cadeau
 
         /// <summary>WebVTT text for programs, such as the events of a recording. Players do not show it.</summary>
         Metadata = 9,
+    }
+
+    /// <summary>Why the frames of a track cannot be read.</summary>
+    public enum XmfWebMEncoding : uint
+    {
+        /// <summary>They can be read.</summary>
+        None = 0,
+
+        /// <summary>They are compressed, or stored in an unknown way. This is only possible in Matroska files.</summary>
+        Compressed = 1,
+        Encrypted = 2,
     }
 
     /// <summary>Colors of a video track, as codes of ITU-T H.273 where 2 means unknown.</summary>
@@ -152,6 +166,9 @@ namespace Devolutions.Cadeau
         /// <summary>Nanoseconds between two frames, or 0 if this is not constant or unknown.</summary>
         public ulong DefaultDuration { get; set; }
 
+        /// <summary>When this is not None, the frames of the track cannot be read, nor such a track written.</summary>
+        public XmfWebMEncoding Encoding { get; set; }
+
         internal static XmfWebMTrack From(in XmfWebMTrackInfo info)
         {
             bool hasColors = (info.ColorPrimaries | info.ColorTransfer | info.ColorMatrix | info.ColorRange) != 0;
@@ -179,6 +196,7 @@ namespace Devolutions.Cadeau
                 CodecDelay = info.CodecDelay,
                 SeekPreRoll = info.SeekPreRoll,
                 DefaultDuration = info.DefaultDuration,
+                Encoding = (XmfWebMEncoding)info.Encoding,
             };
         }
     }
@@ -325,6 +343,7 @@ namespace Devolutions.Cadeau
         public IntPtr CodecId;
         public IntPtr Name;
         public IntPtr Language;
+        public uint Encoding;
     }
 
     /// <summary>

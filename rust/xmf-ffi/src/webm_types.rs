@@ -13,6 +13,7 @@ pub(crate) const ERROR_INTERNAL: c_int = -1007;
 pub(crate) const ERROR_ORDER: c_int = -1008;
 pub(crate) const ERROR_NO_FRAME: c_int = -1009;
 pub(crate) const ERROR_TOO_MUCH_WAITING: c_int = -1010;
+pub(crate) const ERROR_ENCODED: c_int = -1011;
 
 pub(crate) const VIDEO: u32 = 1;
 pub(crate) const AUDIO: u32 = 2;
@@ -45,6 +46,7 @@ pub struct XmfWebMTrackInfo {
     pub codec_id: *const c_char,
     pub name: *const c_char,
     pub language: *const c_char,
+    pub encoding: u32,
 }
 
 /// Encoded frame.

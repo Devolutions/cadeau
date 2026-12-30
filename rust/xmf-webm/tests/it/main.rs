@@ -3,6 +3,7 @@
 mod av1;
 mod corrupted;
 mod ebml;
+mod encoding;
 mod files;
 mod mux;
 mod options;

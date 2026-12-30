@@ -5,11 +5,13 @@ use core::ptr;
 use std::ffi::CString;
 use std::fs::File;
 
-use xmf_webm::{Chapter, CodecId, ParseError, Reader, SegmentHeader, TagTarget, TextKind, Track, TrackSettings};
+use xmf_webm::{
+    Chapter, CodecId, ParseError, Reader, SegmentHeader, TagTarget, TextKind, Track, TrackEncoding, TrackSettings,
+};
 
 use crate::webm_types::{
-    checked_size, AUDIO, ERROR_ARGUMENT, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_OPEN,
-    ERROR_READ, KEY_FRAME, TEXT, VIDEO,
+    checked_size, AUDIO, ERROR_ARGUMENT, ERROR_ENCODED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE,
+    ERROR_OPEN, ERROR_READ, KEY_FRAME, TEXT, VIDEO,
 };
 use crate::{guard, path, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
@@ -132,6 +134,7 @@ fn to_code(error: &ParseError) -> c_int {
     match error {
         ParseError::Io(_) => ERROR_READ,
         ParseError::Truncated { .. } => ERROR_INCOMPLETE_FILE,
+        ParseError::Encoded { .. } => ERROR_ENCODED,
         _ => ERROR_INVALID_FILE,
     }
 }
@@ -209,14 +212,23 @@ pub unsafe extern "C" fn XmfWebMReader_GetTrack(
             return ERROR_ARGUMENT;
         };
         let index = usize::try_from(track).ok().and_then(|track| track.checked_sub(1));
-        let track = index.and_then(|index| Some((reader.reader.header().tracks.get(index)?, reader.texts.get(index)?)));
-        let Some((track, texts)) = track else {
+        let header = reader.reader.header();
+        let track = index.and_then(|index| {
+            let encoding = reader.reader.track_encoding(header.track_number(index)?);
+            Some((header.tracks.get(index)?, reader.texts.get(index)?, encoding))
+        });
+        let Some((track, texts, encoding)) = track else {
             return ERROR_ARGUMENT;
         };
         // SAFETY: It has room for the structure.
         unsafe {
             info.write(XmfWebMTrackInfo {
                 struct_size,
+                encoding: match encoding {
+                    None => 0,
+                    Some(TrackEncoding::Encrypted) => 2,
+                    Some(_) => 1,
+                },
                 ..to_info(track, texts)
             });
         }
@@ -263,6 +275,7 @@ fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
         codec_id: texts.codec_id.as_ptr(),
         name: or_null(texts.name.as_ref()),
         language: or_null(texts.language.as_ref()),
+        encoding: 0,
     };
     match &track.settings {
         TrackSettings::Video(video) => {

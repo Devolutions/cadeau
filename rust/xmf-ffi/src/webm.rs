@@ -1,8 +1,9 @@
 use core::ffi::{c_char, c_int};
 use core::ptr;
 
-use xmf_webm::{remux_file_with, RemuxError, RemuxOptions};
+use xmf_webm::{remux_file_with, ParseError, RemuxError, RemuxOptions};
 
+use crate::webm_types::ERROR_ENCODED;
 use crate::{guard, path};
 
 /// Puts the cues before the clusters.
@@ -46,7 +47,7 @@ pub unsafe extern "C" fn XmfWebMMuxer_Remux(
 /// Does the same as [`XmfWebMMuxer_Remux`], with options: 1 to put the index before the frames, so that players can seek as
 /// soon as they have the start of the file, and 2 to copy all the video and audio tracks with all their settings.
 ///
-/// Also returns 1 if `flags` has other bits.
+/// Also returns 1 if `flags` has other bits, and -1011 if frames are compressed or encrypted and `flags` has 2.
 ///
 /// # Safety
 ///
@@ -81,6 +82,7 @@ pub unsafe extern "C" fn XmfWebMMuxer_RemuxEx(
         match remux_file_with(input, output, options) {
             Ok(()) => 0,
             Err(RemuxError::Open(_)) => OPEN_ERROR,
+            Err(RemuxError::Parse(ParseError::Encoded { .. })) => ERROR_ENCODED,
             Err(RemuxError::Parse(_)) => PARSE_ERROR,
             Err(RemuxError::Mux(_)) => MUX_ERROR,
             Err(_) => OTHER_ERROR,

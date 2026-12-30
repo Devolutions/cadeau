@@ -66,6 +66,7 @@ extern "C"
 	 *
 	 * @param info  Settings, such as those from XmfWebMReader_GetTrack. Set the whole structure to 0 first, then struct_size,
 	 *              type, codec, and width and height, or sampling_frequency and channels. Text needs nothing else.
+	 *              A track whose encoding is not 0 is refused.
 	 * @return The number of the track, from 1, or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfWebMWriter_AddTrack(XmfWebMWriter* writer, const XmfWebMTrackInfo* info);

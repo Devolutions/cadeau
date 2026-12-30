@@ -26,6 +26,8 @@ typedef enum
 	XMF_WEBM_ERROR_NO_FRAME = -1009,
 	/** Too many frames wait for one of another track. */
 	XMF_WEBM_ERROR_TOO_MUCH_WAITING = -1010,
+	/** The frame is compressed or encrypted. See XmfWebMTrackInfo::encoding. */
+	XMF_WEBM_ERROR_ENCODED = -1011,
 } XmfWebMError;
 
 typedef enum
@@ -54,6 +56,16 @@ typedef enum
 	/** WebVTT text for programs, such as the events of a recording. Players do not show it. */
 	XMF_WEBM_CODEC_METADATA = 9,
 } XmfWebMCodec;
+
+/** Why the frames of a track cannot be read. */
+typedef enum
+{
+	/** They can be read. */
+	XMF_WEBM_ENCODING_NONE = 0,
+	/** They are compressed, or stored in an unknown way. This is only possible in Matroska files. */
+	XMF_WEBM_ENCODING_COMPRESSED = 1,
+	XMF_WEBM_ENCODING_ENCRYPTED = 2,
+} XmfWebMEncoding;
 
 /** Settings of a track. Those that do not apply to it are 0 or NULL. */
 typedef struct
@@ -98,6 +110,8 @@ typedef struct
 	const char* name;
 	/** Language, such as "fr-CA" or "fre". NULL usually means English. */
 	const char* language;
+	/** XmfWebMEncoding. When it is not 0, reading a frame of this track gives XMF_WEBM_ERROR_ENCODED. */
+	uint32_t encoding;
 } XmfWebMTrackInfo;
 
 /** Flags of XmfWebMFrame. */

@@ -8,6 +8,7 @@ use std::io::{Read, Seek};
 use std::{mem, vec};
 
 use crate::ebml::id;
+use crate::encoding::TrackEncoding;
 use crate::header::{SegmentHeader, TrackNumber};
 use crate::metadata::resolve_tags;
 use crate::mux::Frame;
@@ -223,6 +224,9 @@ impl<R: Read + Seek> Reader<R> {
     /// Fails when the file is damaged, or when the input fails. After a damaged cluster whose size is known, this continues
     /// with the next cluster. Otherwise, there are no more frames until the next [`seek`](Self::seek) or
     /// [`refresh`](Self::refresh).
+    ///
+    /// Also fails with [`ParseError::Encoded`] at each block whose frames are [compressed or encrypted](Self::track_encoding),
+    /// then continues with the next one. To ignore them, [disable](Self::set_track_enabled) their track.
     pub fn next_frame(&mut self) -> Result<Option<Packet<'_>>> {
         if self.is_stopped {
             return Ok(None);
@@ -241,7 +245,10 @@ impl<R: Read + Seek> Reader<R> {
                 return Ok(None);
             }
         };
-        self.source.read_frame(range, &mut self.data)?;
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(block.track));
+        let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
+        self.source
+            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
         let timestamp_ns = block.timestamp_ns;
         block.timestamp_ns = timestamp_ns.saturating_add(block.duration_ns.unwrap_or(0));
         self.is_stopped = false;
@@ -255,6 +262,15 @@ impl<R: Read + Seek> Reader<R> {
             },
             duration_ns: block.duration_ns,
         }))
+    }
+
+    /// Tells whether the frames of a track are compressed or encrypted. They cannot be read then.
+    ///
+    /// Frames that only lost their first bytes ("header stripping") are complete when this returns `None`: the reader puts
+    /// these bytes back.
+    pub fn track_encoding(&self, track: TrackNumber) -> Option<TrackEncoding> {
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
+        mapping.and_then(|mapping| mapping.storage.prefix().err())
     }
 
     /// Skips the frames of a track, or returns them again.
@@ -285,6 +301,11 @@ impl<R: Read + Seek> Reader<R> {
                 self.cursor = Cursor::at(stop);
                 self.is_stopped = false;
             }
+            // The block is valid, and the next ones can be of other tracks.
+            (Err(ParseError::Encoded { .. }), _) => {
+                self.cursor = cursor;
+                self.is_stopped = false;
+            }
             // Stays at the element, to read it again.
             (Err(_), _) => {}
         }
@@ -294,8 +315,8 @@ impl<R: Read + Seek> Reader<R> {
     /// Moves to the last keyframe at or before `time_ns`, and returns its timestamp.
     ///
     /// It is a keyframe of the first video track, or of the first audio track when there is no video. The next frames are
-    /// this one and those that follow it in the file, of all the tracks. A text that started before is not among them. If all keyframes are later, this moves to the first
-    /// one. Without any keyframe, this moves to the start and returns `None`.
+    /// this one and those that follow it in the file, of all the tracks. A text that started before is not among them. If all
+    /// keyframes are later, this moves to the first one. Without any keyframe, this moves to the start and returns `None`.
     ///
     /// The first time, this can take as long as reading the headers of all the blocks, when the file has no cues.
     ///
@@ -342,11 +363,15 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Returns `None` if the track is not in the header, or is disabled.
     fn open_block(&self, block: Block, offset: u64) -> Result<Option<OpenBlock>> {
-        let mapping = self.tracks.iter().find(|track| track.input_number == block.track);
-        let track = mapping.and_then(|mapping| mapping.output);
-        let Some(track) = track.filter(|track| !self.disabled.contains(track)) else {
+        let Some(mapping) = self.tracks.iter().find(|track| track.input_number == block.track) else {
             return Ok(None);
         };
+        let Some(track) = mapping.output.filter(|track| !self.disabled.contains(track)) else {
+            return Ok(None);
+        };
+        if let Err(encoding) = mapping.storage.prefix() {
+            return Err(ParseError::Encoded { track, encoding });
+        }
         let too_large = || ParseError::invalid(offset, "a timestamp is too large");
         let timestamp_ns = self.to_ns(block.timecode).ok_or_else(too_large)?;
         let block_duration_ns = match block.duration {

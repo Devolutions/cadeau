@@ -48,6 +48,7 @@ use libloading as _; // Only used by the integration tests.
 mod av1;
 mod bits;
 mod ebml;
+mod encoding;
 mod header;
 mod metadata;
 mod mux;
@@ -58,6 +59,7 @@ mod text;
 mod vp9;
 
 pub use av1::Av1Config;
+pub use encoding::TrackEncoding;
 pub use header::{
     AudioSettings, Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection,
     SegmentHeader, StereoMode, Track, TrackNumber, TrackSettings, VideoSettings,

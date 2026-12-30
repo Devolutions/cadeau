@@ -583,7 +583,7 @@ fn wrong_calls_give_errors() {
     }
 
     type Change = fn(&mut XmfWebMTrackInfo);
-    let video_changes: [Change; 10] = [
+    let video_changes: [Change; 11] = [
         |info| info.struct_size -= 1,
         |info| info.kind = 0,
         |info| info.kind = 2,
@@ -593,6 +593,7 @@ fn wrong_calls_give_errors() {
         |info| info.width = 0,
         |info| info.color_range = 9,
         |info| info.codec_private_size = 5,
+        |info| info.encoding = 1,
         |info| {
             const LATIN1: &[u8] = b"\xC9cran\0";
             info.name = LATIN1.as_ptr().cast();

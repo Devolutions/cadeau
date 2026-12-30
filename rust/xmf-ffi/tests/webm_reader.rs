@@ -268,16 +268,55 @@ fn wrong_arguments_give_errors() {
     }
 }
 
+#[test]
+fn encrypted_tracks_are_reported() {
+    // An encrypted video track, then sound.
+    const FILE: &[u8] = b"\x1A\x45\xDF\xA3\x87\x42\x82\x84\x77\x65\x62\x6D\
+        \x18\x53\x80\x67\xD1\
+        \x15\x49\xA9\x66\x82\xEC\x80\
+        \x16\x54\xAE\x6B\xAD\
+        \xAE\x98\xD7\x81\x01\x83\x81\x01\xE0\x86\xB0\x81\x40\xBA\x81\x30\x6D\x80\x87\x62\x40\x84\x50\x33\x81\x01\
+        \xAE\x91\xD7\x81\x02\x83\x81\x02\xE1\x89\xB5\x84\x47\x3B\x80\x00\x9F\x81\x01\
+        \x1F\x43\xB6\x75\x93\xE7\x81\x00\xA3\x86\x81\x00\x00\x80\x3F\x3F\xA3\x86\x82\x00\x00\x80\x6F\x6B";
+    let path = TempFile::new("encrypted.webm");
+    fs::write(&path.0, FILE).unwrap();
+    let (reader, error) = open(&path.text());
+    assert_eq!(error, 0);
+    let mut frame = new_frame();
+    unsafe {
+        for (track, encoding) in [(1, 2), (2, 0)] {
+            let mut info = new_info();
+            assert_eq!(XmfWebMReader_GetTrack(reader, track, &mut info), 0);
+            assert_eq!(info.encoding, encoding);
+        }
+        assert_eq!(XmfWebMReader_NextFrame(reader, &mut frame), -1011);
+        assert_eq!(next(reader), Some((2, 0, "ok".to_owned())));
+        assert_eq!(next(reader), None);
+
+        assert_eq!(XmfWebMReader_Seek(reader, 0, ptr::null_mut()), 1);
+        assert_eq!(XmfWebMReader_SetTrackEnabled(reader, 1, false), 0);
+        assert_eq!(next(reader), Some((2, 0, "ok".to_owned())));
+        XmfWebMReader_Close(reader);
+
+        let copy = TempFile::new("encrypted-copy.webm");
+        let remux = |flags| XmfWebMMuxer_RemuxEx(ptr::null_mut(), path.text().as_ptr(), copy.text().as_ptr(), flags);
+        assert_eq!(remux(2), -1011);
+        assert!(!copy.0.exists());
+        assert_eq!(remux(0), 0);
+    }
+}
+
 /// The bindings and the headers count on it.
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn layout_of_the_structures() {
     let (info, frame) = (new_info(), new_frame());
-    assert_eq!((info.struct_size, frame.struct_size), (120, 56));
+    assert_eq!((info.struct_size, frame.struct_size), (128, 56));
     let offset = |field: *const u8, start: *const u8| field as usize - start as usize;
     let start = ptr::addr_of!(info).cast();
     assert_eq!(offset(ptr::addr_of!(info.sampling_frequency).cast(), start), 48);
     assert_eq!(offset(ptr::addr_of!(info.language).cast(), start), 112);
+    assert_eq!(offset(ptr::addr_of!(info.encoding).cast(), start), 120);
     assert_eq!(
         offset(ptr::addr_of!(frame.data).cast(), ptr::addr_of!(frame).cast()),
         40

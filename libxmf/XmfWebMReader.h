@@ -89,7 +89,8 @@ extern "C"
 	 * Reads the next frame. The frames of all the tracks are in the order of the file.
 	 *
 	 * After XMF_WEBM_ERROR_INVALID_FILE, the next call continues after the damaged part if it can be found, and otherwise
-	 * returns 0.
+	 * returns 0. After XMF_WEBM_ERROR_ENCODED, it continues after the frame that is compressed or encrypted. To ignore
+	 * such frames, disable the tracks whose encoding is not 0.
 	 *
 	 * @param frame  Receives the frame. Set its struct_size first. Its data is valid until the next call with this reader.
 	 * @return 1 if there is a frame, 0 at the end of the file, or an XmfWebMError.

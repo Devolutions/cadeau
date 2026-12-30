@@ -57,6 +57,15 @@ pub(crate) mod id {
     pub(crate) const CODEC_DELAY: u32 = 0x56AA;
     pub(crate) const SEEK_PRE_ROLL: u32 = 0x56BB;
 
+    pub(crate) const CONTENT_ENCODINGS: u32 = 0x6D80;
+    pub(crate) const CONTENT_ENCODING: u32 = 0x6240;
+    pub(crate) const CONTENT_ENCODING_ORDER: u32 = 0x5031;
+    pub(crate) const CONTENT_ENCODING_SCOPE: u32 = 0x5032;
+    pub(crate) const CONTENT_ENCODING_TYPE: u32 = 0x5033;
+    pub(crate) const CONTENT_COMPRESSION: u32 = 0x5034;
+    pub(crate) const CONTENT_COMP_ALGO: u32 = 0x4254;
+    pub(crate) const CONTENT_COMP_SETTINGS: u32 = 0x4255;
+
     pub(crate) const VIDEO: u32 = 0xE0;
     pub(crate) const PIXEL_WIDTH: u32 = 0xB0;
     pub(crate) const PIXEL_HEIGHT: u32 = 0xBA;

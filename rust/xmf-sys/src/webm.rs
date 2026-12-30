@@ -18,6 +18,8 @@ pub const XMF_WEBM_ERROR_ORDER: c_int = -1008;
 pub const XMF_WEBM_ERROR_NO_FRAME: c_int = -1009;
 /// Too many frames wait for one of another track.
 pub const XMF_WEBM_ERROR_TOO_MUCH_WAITING: c_int = -1010;
+/// The frame is compressed or encrypted.
+pub const XMF_WEBM_ERROR_ENCODED: c_int = -1011;
 
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;
@@ -33,6 +35,10 @@ pub const XMF_WEBM_CODEC_SUBTITLES: u32 = 6;
 pub const XMF_WEBM_CODEC_CAPTIONS: u32 = 7;
 pub const XMF_WEBM_CODEC_DESCRIPTIONS: u32 = 8;
 pub const XMF_WEBM_CODEC_METADATA: u32 = 9;
+
+pub const XMF_WEBM_ENCODING_NONE: u32 = 0;
+pub const XMF_WEBM_ENCODING_COMPRESSED: u32 = 1;
+pub const XMF_WEBM_ENCODING_ENCRYPTED: u32 = 2;
 
 /// Flag of [`XmfWebMFrame`]: decoding can start there.
 pub const XMF_WEBM_KEY_FRAME: u32 = 1;
@@ -70,6 +76,8 @@ pub struct XmfWebMTrackInfo {
     pub codec_id: *const c_char,
     pub name: *const c_char,
     pub language: *const c_char,
+    /// `XMF_WEBM_ENCODING_NONE`, unless the frames of this track cannot be read.
+    pub encoding: u32,
 }
 
 impl Default for XmfWebMTrackInfo {
@@ -96,6 +104,7 @@ impl Default for XmfWebMTrackInfo {
             codec_id: ptr::null(),
             name: ptr::null(),
             language: ptr::null(),
+            encoding: 0,
         }
     }
 }

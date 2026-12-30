@@ -7,9 +7,10 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::{error, fmt};
 
 use crate::ebml::id;
+use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
 use crate::header::{
     Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, StereoMode, Track,
-    TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
+    TrackNumber, TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
 use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
 use crate::mux::to_f32;
@@ -51,6 +52,13 @@ pub enum ParseError {
         /// What is wrong.
         reason: &'static str,
     },
+    /// The frames of a track are compressed or encrypted, and this crate cannot undo it.
+    Encoded {
+        /// The track, by its position in the header.
+        track: TrackNumber,
+        /// How they are stored.
+        encoding: TrackEncoding,
+    },
 }
 
 impl ParseError {
@@ -65,6 +73,13 @@ impl fmt::Display for ParseError {
             Self::Io(_) => write!(f, "failed to read the input"),
             Self::Truncated { offset } => write!(f, "the file is truncated at offset {offset}"),
             Self::Invalid { offset, reason } => write!(f, "invalid file at offset {offset}: {reason}"),
+            Self::Encoded { track, encoding } => {
+                let state = match encoding {
+                    TrackEncoding::Compressed => "compressed",
+                    TrackEncoding::Encrypted => "encrypted",
+                };
+                write!(f, "the frames of track {} are {state}", track.get())
+            }
         }
     }
 }
@@ -184,12 +199,15 @@ impl<R: Read + Seek> Source<R> {
         Ok(())
     }
 
-    /// Reads a frame in `data`, which is replaced.
-    pub(crate) fn read_frame(&mut self, range: FrameRange, data: &mut Vec<u8>) -> Result<()> {
-        data.try_reserve(range.len.saturating_sub(data.len()))
+    /// Reads a frame in `data`, which is replaced, and puts `prefix` before it.
+    pub(crate) fn read_frame(&mut self, range: FrameRange, prefix: &[u8], data: &mut Vec<u8>) -> Result<()> {
+        let len = prefix.len() + range.len;
+        data.try_reserve(len.saturating_sub(data.len()))
             .map_err(|_| ParseError::Io(io::ErrorKind::OutOfMemory.into()))?;
-        data.resize(range.len, 0);
-        self.read_at(range.offset, data)
+        data.resize(len, 0);
+        let (start, rest) = data.split_at_mut(prefix.len());
+        start.copy_from_slice(prefix);
+        self.read_at(range.offset, rest)
     }
 
     /// Reads a variable-length integer that ends before `stop`, keeping its length marker.
@@ -321,7 +339,7 @@ impl<R: Read + Seek> Source<R> {
         Ok(())
     }
 
-    fn bytes(&mut self, element: Element) -> Result<Vec<u8>> {
+    pub(crate) fn bytes(&mut self, element: Element) -> Result<Vec<u8>> {
         self.charge_metadata(element.start, element.len())?;
         let len = usize::try_from(element.len())
             .map_err(|_| ParseError::invalid(element.start, "an element is too large"))?;
@@ -394,6 +412,8 @@ pub(crate) struct InputInfo {
 pub(crate) struct InputTrack {
     pub(crate) number: u64,
     pub(crate) description: Option<Track>,
+    /// Only with [`Detail::All`].
+    pub(crate) storage: Storage,
 }
 
 /// Position in the sequence of clusters.
@@ -768,6 +788,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
     let mut seek_pre_roll_ns = 0;
     let mut video = None;
     let mut audio = None;
+    let mut storage = TrackStorage::default();
 
     let mut position = parent.start;
     while position < parent.end {
@@ -784,12 +805,26 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
             id::SEEK_PRE_ROLL => seek_pre_roll_ns = source.uint(element)?,
             id::VIDEO => video = Some(element),
             id::AUDIO => audio = Some(element),
+            id::CONTENT_ENCODINGS if detail == Detail::All => storage = read_storage(source, element)?,
             _ => {}
         }
         position = element.end;
     }
 
     let number = number.ok_or_else(|| ParseError::invalid(parent.start, "a track has no valid number"))?;
+    match storage.codec_private {
+        Storage::WithoutPrefix(prefix) => {
+            if let Some(data) = codec_private.as_mut() {
+                data.splice(..0, prefix);
+            }
+        }
+        // The frames cannot be decoded without it.
+        Storage::Unreadable(encoding) if codec_private.is_some() => {
+            codec_private = None;
+            storage.frames = Storage::Unreadable(encoding);
+        }
+        Storage::Unreadable(_) => {}
+    }
     let description = match (track_type, video, audio) {
         (None, _, _) => return Err(ParseError::invalid(parent.start, "a track has no type")),
         (Some(TRACK_TYPE_VIDEO), Some(video), None) => Some(read_video(source, video, codec_id, detail)?),
@@ -822,7 +857,11 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
         Some(track) if detail == Detail::All => Some(read_other_track_settings(source, parent, track)?),
         description => description,
     };
-    Ok(InputTrack { number, description })
+    Ok(InputTrack {
+        number,
+        description,
+        storage: storage.frames,
+    })
 }
 
 /// Reads the settings of a track that libxmf does not copy.

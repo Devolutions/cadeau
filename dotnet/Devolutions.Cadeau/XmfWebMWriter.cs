@@ -141,6 +141,7 @@ namespace Devolutions.Cadeau
                 CodecDelay = track.CodecDelay,
                 SeekPreRoll = track.SeekPreRoll,
                 DefaultDuration = track.DefaultDuration,
+                Encoding = (uint)track.Encoding,
                 CodecPrivateSize = (UIntPtr)(track.CodecPrivate?.Length ?? 0),
             };
 

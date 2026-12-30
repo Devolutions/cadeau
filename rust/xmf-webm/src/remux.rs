@@ -6,6 +6,7 @@ use std::path::Path;
 use std::{error, fmt, vec};
 
 use crate::ebml::{uint_len, SMALLEST_VOID};
+use crate::encoding::Storage;
 use crate::header::{SegmentHeader, TrackNumber, MAX_CUES_ROOM};
 use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
@@ -96,6 +97,7 @@ pub struct Recording<R> {
 pub(crate) struct TrackMapping {
     pub(crate) input_number: u64,
     pub(crate) output: Option<TrackNumber>,
+    pub(crate) storage: Storage,
 }
 
 impl<R: Read + Seek> Recording<R> {
@@ -115,7 +117,8 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// # Errors
     ///
-    /// Fails in the same cases as [`parse`](Self::parse).
+    /// Fails in the same cases as [`parse`](Self::parse). With [`RemuxOptions::keep_all`], this also fails when the frames of
+    /// a track are compressed or encrypted, with [`ParseError::Encoded`]. By default, they are copied as they are.
     pub fn parse_with(reader: R, options: RemuxOptions) -> Result<Self, ParseError> {
         let mut source = Source::new(reader)?;
         let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
@@ -139,6 +142,11 @@ impl<R: Read + Seek> Recording<R> {
         } else {
             map_tracks(input.tracks, &mut header)
         };
+        for mapping in &input_tracks {
+            if let (Some(track), Err(encoding)) = (mapping.output, mapping.storage.prefix()) {
+                return Err(ParseError::Encoded { track, encoding });
+            }
+        }
         header.tags = resolve_tags(input.tags, &header);
         Ok(Self {
             source,
@@ -336,7 +344,12 @@ impl<R: Read + Seek> Frames<R> {
                 return Ok(None);
             }
         };
-        self.recording.source.read_frame(range, &mut self.data)?;
+        let mut mappings = self.recording.input_tracks.iter();
+        let mapping = mappings.find(|mapping| mapping.output == Some(block.track));
+        let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
+        self.recording
+            .source
+            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
         self.is_finished = false;
         let frame = Frame {
             track: block.track,
@@ -434,6 +447,7 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
         mappings.push(TrackMapping {
             input_number: track.number,
             output: None,
+            storage: track.storage,
         });
     }
     for (mapping, is_video) in mappings.iter_mut().zip(are_video) {
@@ -454,6 +468,7 @@ pub(crate) fn map_all_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader)
         input_number: track.number,
         // At most one track is lost, since track numbers are unique and go up to 127.
         output: track.description.and_then(|track| header.add_track(track).ok()),
+        storage: track.storage,
     };
     // The cues index the first video track by default.
     input.into_iter().map(to_mapping).collect()

@@ -16,9 +16,10 @@ use xmf_sys::{
     XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1,
     XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_METADATA, XMF_WEBM_CODEC_OPUS,
     XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9,
-    XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NO_FRAME,
-    XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING,
-    XMF_WEBM_ERROR_WRITE, XMF_WEBM_KEY_FRAME, XMF_WEBM_TEXT, XMF_WEBM_VIDEO,
+    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_ENCODED,
+    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_OPEN,
+    XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE,
+    XMF_WEBM_KEY_FRAME, XMF_WEBM_TEXT, XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -42,6 +43,8 @@ pub enum WebmError {
     NoFrame,
     /// Too many frames wait for one of another track. The next frames can still be written.
     TooMuchWaiting,
+    /// The frame is compressed or encrypted. See [`WebmTrack::encoding`].
+    Encoded,
     Unexpected,
 }
 
@@ -59,6 +62,7 @@ impl fmt::Display for WebmError {
             WebmError::Order => "the frame is older than the previous one, or than the last picture",
             WebmError::NoFrame => "there is no frame to write",
             WebmError::TooMuchWaiting => "too many frames wait for another track",
+            WebmError::Encoded => "the frame is compressed or encrypted",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -78,6 +82,7 @@ impl WebmError {
             XMF_WEBM_ERROR_ORDER => Err(Self::Order),
             XMF_WEBM_ERROR_NO_FRAME => Err(Self::NoFrame),
             XMF_WEBM_ERROR_TOO_MUCH_WAITING => Err(Self::TooMuchWaiting),
+            XMF_WEBM_ERROR_ENCODED => Err(Self::Encoded),
             _ => Err(Self::Unexpected),
         }
     }
@@ -103,6 +108,15 @@ pub enum WebmCodec {
     Other(String),
 }
 
+/// Why the frames of a track cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebmEncoding {
+    /// They are compressed, or stored in an unknown way. This is only possible in Matroska files.
+    Compressed,
+    Encrypted,
+}
+
 /// Settings of a track.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -118,6 +132,8 @@ pub struct WebmTrack {
     /// Time between two frames, when it is constant and known.
     pub default_duration: Option<Duration>,
     pub kind: WebmTrackKind,
+    /// When this is set, the frames of the track cannot be read, nor such a track written.
+    pub encoding: Option<WebmEncoding>,
 }
 
 impl WebmTrack {
@@ -156,6 +172,7 @@ impl WebmTrack {
             language: None,
             default_duration: None,
             kind,
+            encoding: None,
         }
     }
 
@@ -422,6 +439,11 @@ impl WebmReader {
                     seek_pre_roll: Duration::from_nanos(info.seek_pre_roll),
                 },
             },
+            encoding: match info.encoding {
+                XMF_WEBM_ENCODING_NONE => None,
+                XMF_WEBM_ENCODING_ENCRYPTED => Some(WebmEncoding::Encrypted),
+                _ => Some(WebmEncoding::Compressed),
+            },
         })
     }
 
@@ -487,6 +509,9 @@ impl WebmReader {
     }
 
     /// Reads the next frame, or returns `None` at the end of the file. The frames are in the order of the file.
+    ///
+    /// After [`WebmError::Encoded`], the next call continues after the frame that is compressed or encrypted. To ignore such
+    /// frames, [disable](Self::set_track_enabled) their track.
     ///
     /// After [`WebmError::InvalidFile`], the next call continues after the damaged part if it can be found, and otherwise
     /// returns `None`.
@@ -590,6 +615,9 @@ impl WebmWriter {
     /// When `codec_private` is empty, the frames of other tracks wait in memory for the first one of this track: for a second at
     /// most with VP9, and without limit with AV1.
     pub fn add_track(&mut self, track: &WebmTrack) -> Result<usize, WebmError> {
+        if track.encoding.is_some() {
+            return Err(WebmError::BadArgument);
+        }
         let name = track.name.as_deref().map(to_text).transpose()?;
         let language = track.language.as_deref().map(to_text).transpose()?;
         let codec_id = match &track.codec {

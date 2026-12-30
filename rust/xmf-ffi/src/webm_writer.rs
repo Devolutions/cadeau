@@ -144,6 +144,10 @@ pub unsafe extern "C" fn XmfWebMWriter_AddTrack(writer: *mut XmfWebMWriter, info
 ///
 /// What the structure points to must be readable.
 unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
+    // The file would not tell that its frames are encoded.
+    if info.encoding != 0 {
+        return None;
+    }
     let codec = match info.codec {
         // SAFETY: Same contract.
         0 => CodecId::from(unsafe { text(info.codec_id) }??),

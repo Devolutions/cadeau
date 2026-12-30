@@ -81,7 +81,10 @@ order of the file, and moves to the keyframe before any time. It is based on the
 - The duration is unknown when it is the placeholder of a recording that is not finished.
 - Frames of other tracks are skipped.
 
-`ContentEncodings` is ignored: encrypted frames, or compressed ones in Matroska files, are given as they are in the file.
+Frames that are encrypted, or compressed as Matroska files allow, give an error, and `Reader::track_encoding` tells which tracks
+have them. Only the removal of the same first bytes from each frame ("header stripping") is undone. `RemuxOptions::keep_all` does
+the same, and refuses the other files. By default, remuxing copies such frames as they are, like libxmf, and players then
+cannot read them.
 
 ## Text, chapters and tags
 
@@ -97,6 +100,7 @@ These are not in libxmf, and nothing writes them by default. They follow the Web
 - Tags refer to the tracks by their unique ID in a file, and by `TrackNumber` here. A tag about something that is not copied is
   left out, rather than being about the whole file.
 - Binary tags are left out, and so are tags inside tags below 8 levels.
+- After a seek, a text that started before the keyframe is not returned, even if it still lasts.
 
 What other programs do with a file that has the four kinds of text, chapters and tags. All of them play it.
 
@@ -111,7 +115,6 @@ What other programs do with a file that has the four kinds of text, chapters and
 | libxmf, when remuxing | Dropped | Dropped | Dropped | Dropped after the frames |
 
 A web page can show the text with a `<track>` element and a WebVTT file, or read it from the file itself with `Reader`.
-- After a seek, a text that started before the keyframe is not returned, even if it still lasts.
 
 ## VP9
 
