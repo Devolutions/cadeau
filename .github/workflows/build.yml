@@ -87,6 +87,8 @@ jobs:
           # The version comes from rust-toolchain.toml
           $Channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
           rustup toolchain install $Channel --profile minimal --target "$RustArch-$RustOs"
+          # Otherwise, both libraries install the components of rust-toolchain.toml at the same time, which fails
+          echo "RUSTUP_TOOLCHAIN=$Channel" >> $Env:GITHUB_ENV
 
       - name: Setup LLVM
         uses: Devolutions/actions-public/setup-llvm@v1
