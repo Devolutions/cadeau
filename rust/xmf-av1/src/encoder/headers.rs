@@ -6,6 +6,7 @@ use crate::header::{
     OperatingPoint, QuantParams, RestorationParams, Segmentation, SequenceHeader, TileInfo, Toggle, TxMode,
     REFS_PER_FRAME, REF_SLOTS, SEGMENTS,
 };
+use crate::tables::quantizer::ac_step;
 
 /// Levels of annex A.3: index, then limits of the samples in a picture, of its width, of its height, of the samples per
 /// second, and of the bitrate in kbit/s.
@@ -125,6 +126,33 @@ pub struct FrameSettings {
     pub cuts: u32,
 }
 
+/// Strengths of the second filter, which removes the errors around the edges of the objects. It is used with the first one.
+fn cdef(settings: FrameSettings) -> CdefParams {
+    /// Quantizer step for each strength.
+    const PRIMARY_STEP: u32 = 35;
+    const SECONDARY_STEP: u32 = 70;
+
+    if settings.filter_level == 0 {
+        return CdefParams::OFF;
+    }
+    let step = u32::from(ac_step(settings.quantizer.into(), 8));
+    let primary = (step / PRIMARY_STEP).clamp(1, 9) as u8;
+    let secondary = match step / SECONDARY_STEP {
+        0 => 1,
+        1 => 2,
+        _ => 4,
+    };
+    let mut params = CdefParams::OFF;
+    params.damping = match step / SECONDARY_STEP {
+        0 => 3,
+        1 => 4,
+        _ => 5,
+    };
+    params.luma[0] = (primary, secondary);
+    params.chroma[0] = (primary.div_ceil(2), secondary / 2);
+    params
+}
+
 /// A frame that is shown. A key frame replaces all the pictures of the decoder. An inter frame uses the previous one, and
 /// goes on with its probabilities.
 pub fn frame_header(config: &EncoderConfig, settings: FrameSettings) -> FrameHeader {
@@ -174,7 +202,7 @@ pub fn frame_header(config: &EncoderConfig, settings: FrameSettings) -> FrameHea
             mode_deltas: [-63, 0],
             ..LoopFilterParams::without_past()
         },
-        cdef: Some(CdefParams::OFF),
+        cdef: Some(cdef(settings)),
         restoration: RestorationParams::default(),
         tx_mode: TxMode::Largest,
         has_compound_references: false,

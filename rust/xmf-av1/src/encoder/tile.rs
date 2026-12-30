@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::analysis::{palette_bits, Analysis, Origin, Pictures, Square, MOTIONS, SQUARE};
-use super::coding::{BlockWriter, TypeSearch, WrittenTile};
+use super::coding::{BlockWriter, Residual, WrittenTile};
 use super::costs::{Costs, BIT};
 use super::distortion::{subtract, transformed_sum};
 use super::history::MAX_OLDER;
@@ -214,8 +214,9 @@ impl TileEncoder<'_> {
         const MODE_COST: u32 = 4 * BIT;
         /// Most bits for each square of 8x8 with a transform of 64x64, which only has a quarter of the coefficients.
         const MAX_LARGE_COST: u32 = BIT;
-        /// Larger transforms are worse for text, in 1/16.
+        /// Larger transforms are worse for text than what the costs say, in 1/16.
         const SIZE_FACTORS: [u32; 4] = [16, 18, 20, 20];
+        const FILM_FACTORS: [u32; 4] = [16, 17, 17, 17];
 
         let node = |choice: Choice, cost: u32| Node {
             square,
@@ -234,7 +235,9 @@ impl TileEncoder<'_> {
         let residual = if level == 3 && best > 64 * MAX_LARGE_COST {
             u32::MAX
         } else {
-            MODE_COST + best / 16 * SIZE_FACTORS[level]
+            let is_film = square.is_film(1 << (2 * level)) && self.input.analysis.has_film_at(row / 2, column / 2);
+            let factors = if is_film { FILM_FACTORS } else { SIZE_FACTORS };
+            MODE_COST + best / 16 * factors[level]
         };
         let colours = square.colours.count();
         if colours < 2 {
@@ -308,7 +311,12 @@ impl TileEncoder<'_> {
                 if motion == Move::default() && self.is_better_than_filter(&block, qualities) {
                     block.info.mv_modes = [MvMode::Global; 2];
                 }
-                self.writer.write_block(&mut block, TypeSearch::Dct, motion.is_even());
+                let residual = if motion.is_even() {
+                    Residual::None
+                } else {
+                    Residual::VisibleChroma
+                };
+                self.writer.write_block(&mut block, residual);
                 self.writer.keep_quality(&block, qualities, self.frame.columns / 2);
             }
             Choice::Palette => {
@@ -358,8 +366,7 @@ impl TileEncoder<'_> {
         if plan.block.info.is_inter {
             self.choose_mv_mode(&mut plan.block);
         }
-        self.writer
-            .write_block(&mut plan.block, TypeSearch::DctOrIdentity, false);
+        self.writer.write_block(&mut plan.block, Residual::All);
     }
 
     fn encode_palette(&mut self, row: usize, column: usize, size: BlockSize, palette: &Palette) {
@@ -377,7 +384,7 @@ impl TileEncoder<'_> {
                 *out = indices[usize::from(*sample)];
             }
         }
-        self.writer.write_block(&mut block, TypeSearch::DctOrIdentity, false);
+        self.writer.write_block(&mut block, Residual::All);
     }
 
     fn write_partition(&mut self, row: usize, column: usize, square: BlockSize, partition: Partition) {

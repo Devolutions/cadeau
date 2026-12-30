@@ -150,7 +150,7 @@ impl Encoder {
         let mut residuals = self.analysis.run(&pictures);
         self.analysis
             .refine(&pictures, qualities[0], &self.rate, &mut residuals);
-        let quantizer = self.rate.quantizer(&residuals);
+        let quantizer = self.rate.quantizer(&residuals, self.analysis.has_new_film());
 
         let placement = if is_key {
             Placement::default()

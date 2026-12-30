@@ -5,7 +5,8 @@
 //!
 //! A last argument is the file for the decoded pictures, as our decoder makes them.
 //!
-//! The names are `av1`, and `av1-` with a number of threads.
+//! The names are `av1`, `av1-` with a number of threads, and `vp9-4`, `vp9-6` and `vp9-9` for our VP9 encoder at each
+//! of its speeds.
 
 // A tool for developers: its input is trusted.
 #![allow(
@@ -26,17 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [name, clip, width, height, rate, kbps, path, decoded_path @ ..] = args.as_slice() else {
         return Err("usage: encode av1 <clip> <width> <height> <rate> <kbit/s> <out.ivf> [<decoded.yuv>]".into());
     };
-    let threads = name
-        .strip_prefix("av1")
-        .ok_or("unknown encoder")?
-        .trim_start_matches('-');
     let (width, height, rate): (u32, u32, u32) = (width.parse()?, height.parse()?, rate.parse()?);
-    let mut config = EncoderConfig::new(width, height);
-    config.bitrate = kbps.parse()?;
-    if !threads.is_empty() {
-        config.threads = threads.parse()?;
-    }
-    let mut encoder = Encoder::new(config)?;
+    let mut encoder = AnyEncoder::new(name, (width, height), rate, kbps.parse()?)?;
 
     let luma = (width * height) as usize;
     let stride = width.div_ceil(2) as usize;
@@ -47,24 +39,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while clip.read_exact(&mut data).is_ok() {
         let (y, uv) = data.split_at(luma);
         let (u, v) = uv.split_at(chroma);
-        let planes = [(y, width as usize), (u, stride), (v, stride)].map(|(data, stride)| ImagePlane { data, stride });
-        let image = Image::new(width, height, planes)?;
-        let time = Duration::from_secs(1) * packets.len() as u32 / rate;
+        let planes = [(y, width as usize), (u, stride), (v, stride)];
         let start = Instant::now();
-        let packet = encoder.encode(&image, time, false)?;
+        let packet = encoder.encode((width, height), planes, packets.len() as u32)?;
         println!(
             "frame {:.3} ms {} bytes",
             start.elapsed().as_secs_f64() * 1000.0,
-            packet.data.len()
+            packet.len()
         );
-        packets.push(packet.data);
+        packets.push(packet);
     }
 
     if let [path] = decoded_path {
         write_decoded(path, &packets)?;
     }
 
-    let mut out = Vec::from(*b"DKIF\0\0\x20\0AV01");
+    let is_av1 = matches!(encoder, AnyEncoder::Av1(..));
+    let mut out = Vec::from(*b"DKIF\0\0\x20\0");
+    out.extend(if is_av1 { b"AV01" } else { b"VP90" });
     out.extend((width as u16).to_le_bytes());
     out.extend((height as u16).to_le_bytes());
     out.extend(rate.to_le_bytes());
@@ -72,15 +64,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     out.extend((packets.len() as u32).to_le_bytes());
     out.extend([0; 4]);
     for (time, packet) in (0u64..).zip(packets) {
-        // Some readers of IVF files need the temporal delimiter.
-        const DELIMITER: [u8; 2] = [0x12, 0];
-        out.extend((packet.len() as u32 + 2).to_le_bytes());
+        // Some readers of IVF files need the temporal delimiter of AV1.
+        let delimiter: &[u8] = if is_av1 { &[0x12, 0] } else { &[] };
+        out.extend(((packet.len() + delimiter.len()) as u32).to_le_bytes());
         out.extend(time.to_le_bytes());
-        out.extend(DELIMITER);
+        out.extend(delimiter);
         out.extend(packet);
     }
     File::create(path)?.write_all(&out)?;
     Ok(())
+}
+
+/// One of our encoders, with the number of frames in a second.
+enum AnyEncoder {
+    Av1(Box<Encoder>, u32),
+    Vp9(xmf_vp9::Encoder),
+}
+
+impl AnyEncoder {
+    fn new(name: &str, (width, height): (u32, u32), rate: u32, kbps: u32) -> Result<Self, Box<dyn std::error::Error>> {
+        if let Some(speed) = name.strip_prefix("vp9-") {
+            let mut config = xmf_vp9::EncoderConfig::new(width, height);
+            config.speed = match speed {
+                "4" => xmf_vp9::Speed::Four,
+                "6" => xmf_vp9::Speed::Six,
+                "9" => xmf_vp9::Speed::Nine,
+                _ => return Err("unknown speed".into()),
+            };
+            config.timebase.denominator = rate;
+            config.bitrate = kbps;
+            return Ok(Self::Vp9(xmf_vp9::Encoder::new(config)?));
+        }
+        let threads = name.strip_prefix("av1").ok_or("unknown encoder")?;
+        let mut config = EncoderConfig::new(width, height);
+        config.bitrate = kbps;
+        if let Some(threads) = threads.strip_prefix('-') {
+            config.threads = threads.parse()?;
+        }
+        Ok(Self::Av1(Box::new(Encoder::new(config)?), rate))
+    }
+
+    /// Encodes the next picture, from the data and the strides of its planes.
+    fn encode(
+        &mut self,
+        (width, height): (u32, u32),
+        planes: [(&[u8], usize); 3],
+        index: u32,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        match self {
+            Self::Av1(encoder, rate) => {
+                let planes = planes.map(|(data, stride)| ImagePlane { data, stride });
+                let time = Duration::from_secs(1) * index / *rate;
+                let packet = encoder.encode(&Image::new(width, height, planes)?, time, false)?;
+                Ok(packet.data)
+            }
+            Self::Vp9(encoder) => {
+                let planes = planes.map(|(data, stride)| xmf_vp9::ImagePlane { data, stride });
+                let image = xmf_vp9::Image::new(width, height, planes)?;
+                let packet = encoder.encode(&image, index.into(), 1, xmf_vp9::FrameFlags::default())?;
+                Ok(packet.ok_or("a frame was dropped")?.data.to_vec())
+            }
+        }
+    }
 }
 
 fn write_decoded(path: &str, packets: &[Vec<u8>]) -> Result<(), Box<dyn std::error::Error>> {

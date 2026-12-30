@@ -15,6 +15,8 @@ use crate::transform::forward::{forward_transform, MAX_COEFS};
 use crate::transform::InverseTransform;
 use crate::types::{TxSize, TxType, INTRA_FRAME, LAST_FRAME};
 
+/// Quantizer that has about the same error as chroma samples that were not corrected.
+const BAD_QUALITY: u8 = 180;
 /// The most samples in a transform.
 const MAX_SAMPLES: usize = 64 * 64;
 /// Side of a block of 64x64, in units of 4 samples.
@@ -43,13 +45,15 @@ struct Scratch {
     quantized: [Quantized; 2],
 }
 
-/// Which types of transforms to try.
+/// Which part of the residual to code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypeSearch {
-    /// Only the usual one.
-    Dct,
-    /// Also none, which is better for text.
-    DctOrIdentity,
+pub enum Residual {
+    /// The prediction is already as good as it can be.
+    None,
+    /// Only chroma, when its error is easy to see. It is for blocks that moved by an odd number of samples: their chroma
+    /// samples are between those of the reference.
+    VisibleChroma,
+    All,
 }
 
 /// Writes the blocks of a tile, and makes the same samples as a decoder.
@@ -69,6 +73,8 @@ pub struct BlockWriter<'a> {
     rows: usize,
     columns: usize,
     origin: (usize, usize),
+    /// Whether the chroma of the block is worse than what its quality says.
+    has_chroma_error: bool,
     /// Transforms of the block.
     transforms: Vec<CodedTransform>,
     /// Levels of these transforms that have some.
@@ -124,6 +130,7 @@ impl<'a> BlockWriter<'a> {
             rows: rows.len(),
             columns: columns.len(),
             origin: (rows.start, columns.start),
+            has_chroma_error: false,
             transforms: Vec::new(),
             levels: Vec::new(),
             scratch: Box::new(Scratch {
@@ -149,9 +156,7 @@ impl<'a> BlockWriter<'a> {
     }
 
     /// Writes a block whose modes are chosen. Whether it has a residual is only known here.
-    ///
-    /// `is_exact` says that the prediction is already as good as it can be.
-    pub fn write_block(&mut self, block: &mut Block, search: TypeSearch, is_exact: bool) {
+    pub fn write_block(&mut self, block: &mut Block, residual: Residual) {
         let around = self.recon.surroundings(&self.coder.map, block);
         let size = block.info.size;
         block.has_chroma = has_chroma(block);
@@ -166,7 +171,11 @@ impl<'a> BlockWriter<'a> {
 
         self.transforms.clear();
         self.levels.clear();
-        self.add_transforms(block, &around, search, is_exact && block.info.is_inter);
+        self.has_chroma_error = false;
+        let is_copy = residual == Residual::None && size.width() <= 64 && size.height() <= 64;
+        if !is_copy {
+            self.add_transforms(block, &around, residual);
+        }
         block.info.skip = self.levels.is_empty();
         let result = self.coder.code_block(block);
         debug_assert_eq!(result, Ok(()));
@@ -178,8 +187,27 @@ impl<'a> BlockWriter<'a> {
         };
         let place = (block.row - self.origin.0, block.column - self.origin.1);
         self.grids.set_block(place, &block.info, levels);
+        if is_copy {
+            self.finish_copy(block);
+        }
         for index in 0..self.transforms.len() {
             self.write_transform(block, index);
+        }
+    }
+
+    /// Finishes an inter block without a residual, which has one transform in each plane.
+    fn finish_copy(&mut self, block: &Block) {
+        let size = block.info.size;
+        for plane in 0..if block.has_chroma { 3 } else { 1 } {
+            let tx = if plane == 0 {
+                block.transforms.size
+            } else {
+                chroma_tx_size(size.halved(), false)
+            };
+            let place = self.recon.place(block, plane);
+            self.recon.finish_transform(plane, place, tx);
+            self.grids
+                .set_transform(plane, place, tx, EdgeCell::new(tx, true, true));
         }
     }
 
@@ -221,6 +249,7 @@ impl<'a> BlockWriter<'a> {
     /// Remembers that a block has the quality of other squares, whose position is in squares of 8x8.
     ///
     /// `old` has the qualities of the reference, in rows of `columns` squares.
+    /// Call it after [`write_block`](Self::write_block).
     pub fn keep_quality(&mut self, block: &Block, old: &[u8], columns: usize) {
         let mv = block.info.mvs[0];
         // The square that has the middle of the one that moves.
@@ -232,14 +261,16 @@ impl<'a> BlockWriter<'a> {
                 let (y, x) = (row - self.origin.0 / 2, column - self.origin.1 / 2);
                 if y < tile.1 && x < tile.0 {
                     let from = place(row, mv.row) * columns + place(column, mv.column).min(columns - 1);
-                    self.qualities[y * tile.0 + x] = old[from.min(old.len() - 1)];
+                    let quality = old[from.min(old.len() - 1)];
+                    // Then it is coded again when it does not move any more.
+                    self.qualities[y * tile.0 + x] = quality.max(if self.has_chroma_error { BAD_QUALITY } else { 0 });
                 }
             }
         }
     }
 
     /// Goes through the transforms in the order of the stream.
-    fn add_transforms(&mut self, block: &Block, around: &Surroundings, search: TypeSearch, is_exact: bool) {
+    fn add_transforms(&mut self, block: &Block, around: &Surroundings, residual: Residual) {
         let size = block.info.size;
         let chroma_size = size.halved();
         let chroma_tx = chroma_tx_size(chroma_size, false);
@@ -259,7 +290,7 @@ impl<'a> BlockWriter<'a> {
                         for x in (0..size.width4().min(CHUNK >> shift)).step_by(tx.width4()) {
                             let place = (start.0 + y, start.1 + x);
                             if place.0 < self.rows >> shift && place.1 < self.columns >> shift {
-                                self.add_transform(block, around, plane, place, tx, search, is_exact);
+                                self.add_transform(block, around, plane, place, tx, residual);
                             }
                         }
                     }
@@ -276,8 +307,7 @@ impl<'a> BlockWriter<'a> {
         plane: usize,
         place: (usize, usize),
         size: TxSize,
-        search: TypeSearch,
-        is_exact: bool,
+        residual: Residual,
     ) {
         if !block.info.is_inter {
             let colours = &self.coder.colour_maps;
@@ -292,8 +322,13 @@ impl<'a> BlockWriter<'a> {
             count: 0,
             start: self.levels.len(),
         };
-        if !is_exact {
-            self.add_levels(block, &mut transform, search);
+        let is_coded = match residual {
+            Residual::None => false,
+            Residual::VisibleChroma => plane > 0,
+            Residual::All => true,
+        };
+        if is_coded {
+            self.add_levels(block, &mut transform, residual);
         }
         if plane == 0 && block.info.is_inter {
             let (row, column) = (place.0 % CHUNK, place.1 % CHUNK);
@@ -304,7 +339,9 @@ impl<'a> BlockWriter<'a> {
         self.transforms.push(transform);
     }
 
-    fn add_levels(&mut self, block: &Block, transform: &mut CodedTransform, search: TypeSearch) {
+    fn add_levels(&mut self, block: &Block, transform: &mut CodedTransform, part: Residual) {
+        /// Mean error of the chroma samples that can be seen while they move, in 1/4.
+        const VISIBLE: u32 = 32;
         let CodedTransform {
             plane,
             row,
@@ -328,30 +365,40 @@ impl<'a> BlockWriter<'a> {
         } = &mut *self.scratch;
         let residual = &mut residual[..width * height];
         subtract(source, prediction, (width, height), residual);
+        let sum = absolute_sum(residual);
+        if part == Residual::VisibleChroma && sum * 4 < VISIBLE * (width * height) as u32 {
+            self.has_chroma_error |= sum * 4 > (width * height) as u32;
+            return;
+        }
         // The basis functions of a transform are at most `2 / sqrt(count)`.
-        let sum = absolute_sum(residual) >> ((size.width_log2() + size.height_log2()) / 2);
+        let sum = sum >> ((size.width_log2() + size.height_log2()) / 2);
         if sum <= self.zero_limit {
             return;
         }
 
         let count = 1 << (size.coded_width_log2() + size.coded_height_log2());
         let mut second_range = LevelRange::default();
-        let mut quantize = |kind: TxType, out: &mut Quantized| -> LevelRange {
+        let quantize = |kind: TxType, coefs: &mut _, out: &mut Quantized| -> LevelRange {
             forward_transform(residual, width, size, kind, coefs);
             self.quantizer.quantize(size, kind, coefs, out)
         };
         let (kind, range, chosen) = if plane > 0 {
             let luma = self.tx_types[(row << 1) % CHUNK][(column << 1) % CHUNK];
             let kind = self.coder.chroma_tx_type(block, size, luma);
-            (kind, quantize(kind, first), &*first)
+            (kind, quantize(kind, coefs, first), &*first)
         } else {
-            let range = quantize(TxType::DctDct, first);
+            /// Squared error that is worth one bit, in 1/256 of the squared step.
+            const BIT_WORTH: u32 = 12;
+
+            let range = quantize(TxType::DctDct, coefs, first);
             let has_identity = size.largest_side() < 3 || (block.info.is_inter && size.largest_side() == 3);
-            let is_usual = !has_identity || range.count < 2 || search == TypeSearch::Dct || {
-                let other = quantize(TxType::Identity, second);
-                let is_better = level_bits(&first.levels[..count], range) <= level_bits(&second.levels[..count], other);
-                second_range = other;
-                is_better
+            let is_usual = !has_identity || range.count < 2 || {
+                let cost = |bits: u32, error: u32| (bits * BIT_WORTH).saturating_add(error);
+                let first_error = self.quantizer.error(size, &coefs[..count], &first.coefs[..count]);
+                let first_cost = cost(level_bits(&first.levels[..count], range), first_error);
+                second_range = quantize(TxType::Identity, coefs, second);
+                let second_error = self.quantizer.error(size, &coefs[..count], &second.coefs[..count]);
+                first_cost <= cost(level_bits(&second.levels[..count], second_range), second_error)
             };
             if is_usual {
                 (TxType::DctDct, range, &*first)

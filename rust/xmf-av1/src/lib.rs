@@ -26,7 +26,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 #[cfg(test)]
-use md5 as _; // Used by the integration tests.
+use {md5 as _, xmf_vp9 as _}; // Used by the integration tests and by an example.
 
 mod bits;
 mod block;

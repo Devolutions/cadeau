@@ -1,7 +1,7 @@
 //! From the coefficients of the transforms to the levels of the stream, and back.
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, u16x8, CmpGt};
+use wide::{f32x8, i16x8, i32x4, i32x8, u16x8, CmpGt};
 
 use crate::tables::quantizer::{ac_step, dc_step};
 use crate::tables::scan::scan;
@@ -72,17 +72,25 @@ impl Quantizer {
         (step * (64 - self.rounding) / 64).saturating_sub(1) / 16
     }
 
+    /// Returns the squared error of some coefficients, in 1/256 of the squared step.
+    pub fn error(&self, size: TxSize, coefs: &[i16], quantized: &[i32]) -> u32 {
+        let step = f32::from(self.steps[1] >> coef_shift(size));
+        let mut sums = f32x8::ZERO;
+        for (coefs, quantized) in coefs.chunks_exact(LANES).zip(quantized.chunks_exact(LANES)) {
+            let coefs = i16x8::new(coefs.try_into().expect("the group has 8 coefficients"));
+            let quantized = i32x8::new(quantized.try_into().expect("the group has 8 coefficients"));
+            let error = (i32x8::from_i16x8(coefs) - quantized).round_float();
+            sums += error * error;
+        }
+        (sums.reduce_add() * (256.0 / (step * step))) as u32
+    }
+
     /// Quantizes the coefficients of a transform.
     pub fn quantize(&self, size: TxSize, kind: TxType, coefs: &[i16], out: &mut Quantized) -> LevelRange {
         let (width_log2, height_log2) = (size.coded_width_log2(), size.coded_height_log2());
         let height = 1 << height_log2;
         let count = 1 << (width_log2 + height_log2);
-        // `dqDenom`: large transforms have smaller coefficients.
-        let shift = match size.width_log2() + size.height_log2() {
-            0..=8 => 0,
-            9 | 10 => 1,
-            _ => 2,
-        };
+        let shift = coef_shift(size);
         let steps = self.steps.map(u32::from);
         // `1 / step` with as many bits as possible, and the rounding in the scale of the coefficients.
         let precision = steps[0].ilog2();
@@ -208,6 +216,15 @@ impl Quantizer {
     }
 }
 
+/// `dqDenom`: large transforms have smaller coefficients.
+fn coef_shift(size: TxSize) -> u32 {
+    match size.width_log2() + size.height_log2() {
+        0..=8 => 0,
+        9 | 10 => 1,
+        _ => 2,
+    }
+}
+
 /// The 16 high bits of the products of values without sign.
 #[inline(always)]
 fn high_product(a: i16x8, b: i16x8) -> i16x8 {
@@ -218,19 +235,35 @@ fn high_product(a: i16x8, b: i16x8) -> i16x8 {
 #[inline(always)]
 fn widen(low: i16x8, high: i16x8) -> [i32x4; 2] {
     // The compiler sees that this only interleaves.
-    let unsigned = |values: i16x8| -> [i32x4; 2] { cast(wide::i32x8::from_u16x8(cast(values))) };
+    let unsigned = |values: i16x8| -> [i32x4; 2] { cast(i32x8::from_u16x8(cast(values))) };
     let ([a0, a1], [b0, b1]) = (unsigned(low), unsigned(high));
     [a0 | b0 << 16, a1 | b1 << 16]
 }
 
 #[inline(always)]
 fn widen_signed(values: i16x8) -> [i32x4; 2] {
-    cast(wide::i32x8::from_i16x8(values))
+    cast(i32x8::from_i16x8(values))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_is_in_squared_steps() {
+        for (index, size) in [(1, TxSize::T4x4), (60, TxSize::T8x8), (255, TxSize::T32x32)] {
+            let quantizer = Quantizer::new(index, 32);
+            let step = i32::from(quantizer.steps[1] >> coef_shift(size));
+            let quantized = [0, step, -step, 0, 3 * step, 0, 0, 0].repeat(2);
+            let mut coefs: Vec<i16> = quantized.iter().map(|coef| *coef as i16).collect();
+            assert_eq!(quantizer.error(size, &coefs, &quantized), 0);
+            coefs[0] = (step / 2) as i16;
+            coefs[9] = 0;
+            // A quarter and a whole one. The half of an odd step is rounded.
+            let error = quantizer.error(size, &coefs, &quantized);
+            assert!((300..=320).contains(&error), "{index}: {error}");
+        }
+    }
 
     #[test]
     fn levels_are_those_of_a_division() {

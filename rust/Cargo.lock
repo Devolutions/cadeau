@@ -662,6 +662,7 @@ dependencies = [
  "md-5",
  "safe_arch",
  "wide",
+ "xmf-vp9",
 ]
 
 [[package]]

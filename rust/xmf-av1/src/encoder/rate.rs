@@ -12,11 +12,11 @@ use crate::tables::quantizer::ac_step;
 /// Seconds that the encoder remembers. What is older counts less and less.
 const MEMORY: f64 = 12.0;
 /// Seconds of bitrate that can be saved, or used too early.
-const WINDOW: f64 = 6.0;
+const WINDOW: f64 = 9.0;
 /// Part of the bits that can still be used that one frame can take.
-const FRAME_SHARE: f64 = 0.3;
+const FRAME_SHARE: f64 = 0.25;
 /// How fast the estimates follow the true sizes.
-const LEARNING_RATE: f64 = 0.2;
+const LEARNING_RATE: f64 = 0.1;
 
 /// How large the residuals of the squares of 8x8 are.
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +141,8 @@ pub struct RateControl {
 impl RateControl {
     /// The best quality: better ones only cost more bits, because nobody can see the difference.
     pub const BEST: u8 = 60;
+    /// The same for films: better ones mostly code their noise.
+    const BEST_FILM: u8 = 105;
     /// Text is still easy to read. Worse ones are only for a large debt.
     const WORST: u8 = 200;
 
@@ -200,9 +202,10 @@ impl RateControl {
     }
 
     /// Chooses the quantizer of a frame.
-    pub fn quantizer(&mut self, residuals: &Residuals) -> u8 {
+    pub fn quantizer(&mut self, residuals: &Residuals, is_film: bool) -> u8 {
         self.memory.append(residuals);
-        let steady = self.steady_quantizer();
+        let best = if is_film { Self::BEST_FILM } else { Self::BEST };
+        let steady = self.steady_quantizer().max(best);
         // The next frames need bits too. What is not good becomes better when nothing else changes.
         let most = (self.credit + self.limit()) * FRAME_SHARE;
         let quantizer = self.smallest_quantizer(residuals, most, steady);
@@ -264,28 +267,33 @@ mod tests {
         }
     }
 
-    /// Frames of the same kind for a long time, whose sizes are not what the encoder expects.
+    /// Frames of the same kind for a long time, whose sizes are not what the encoder expects. The first ones can use the
+    /// bits of a whole window too early, and the next ones give them back: this takes about a minute.
     #[test]
     fn bitrate_is_kept() {
         for bitrate in [300, 1000, 5000] {
             for error in [0.4, 1.0, 2.5] {
                 let mut rate = RateControl::new(bitrate);
-                let mut bytes = 0;
-                for frame in 0..600 {
+                let (mut all_bytes, mut bytes) = (0, 0);
+                for frame in 0..1200 {
                     let residuals = residuals(1500, 6000);
                     rate.start(FRAME * frame);
-                    let quantizer = rate.quantizer(&residuals);
+                    let quantizer = rate.quantizer(&residuals, false);
                     let size = (residuals.bits(quantizer) * error / 8.0) as usize;
                     rate.finish(size);
-                    if frame >= 200 {
+                    all_bytes += size;
+                    if frame >= 600 {
                         bytes += size;
                     }
                 }
-                let kbps = bytes as f64 * 8.0 / 40.0 / 1000.0;
+                let kbps = bytes as f64 * 8.0 / 60.0 / 1000.0;
                 // The rates of the best and of the worst quality.
                 let limits = [255, BEST].map(|quantizer| residuals(1500, 6000).bits(quantizer) * error / 100.0);
                 let ratio = kbps / f64::from(bitrate).clamp(limits[0], limits[1]);
                 assert!((0.9..1.1).contains(&ratio), "{bitrate} {error}: {kbps:.0}");
+                // Nothing is over the bitrate for more than the window and one frame.
+                let most = f64::from(bitrate) * (120.0 + WINDOW) + limits[1] / 10.0;
+                assert!(all_bytes as f64 * 0.008 < most, "{bitrate} {error}: {all_bytes}");
             }
         }
     }
@@ -294,13 +302,13 @@ mod tests {
     fn small_changes_have_the_best_quality_and_time_can_go_back() {
         let mut rate = RateControl::new(1000);
         rate.start(FRAME * 5);
-        assert_eq!(rate.quantizer(&residuals(500, 100)), BEST);
+        assert_eq!(rate.quantizer(&residuals(500, 100), false), BEST);
         rate.finish(2000);
         rate.start(FRAME * 2);
-        assert_eq!(rate.quantizer(&Residuals::default()), BEST);
+        assert_eq!(rate.quantizer(&Residuals::default(), false), BEST);
         rate.finish(usize::MAX);
         rate.start(Duration::MAX);
-        let worst = rate.quantizer(&residuals(u32::MAX, 100_000));
+        let worst = rate.quantizer(&residuals(u32::MAX, 100_000), false);
         assert!(worst > BEST);
     }
 }

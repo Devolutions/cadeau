@@ -17,6 +17,9 @@ pub const MOTIONS: usize = 5;
 /// The last one is only for films. It is not the same for all superblocks.
 const LOCAL: usize = MOTIONS - 1;
 
+/// Squares of 8x8 that a superblock with a film has. Dense text has a few.
+const MIN_FILM_SQUARES: usize = 12;
+
 /// Side of the squares.
 pub const SQUARE: usize = 8;
 /// Squares on a side of a superblock.
@@ -93,9 +96,14 @@ impl Square {
             .then(|| palette_bits(count, self.edges))
     }
 
-    /// Whether it changed and looks more like a film than like text.
-    fn is_film(&self) -> bool {
-        self.origin == Origin::New && self.colours.count() > MAX_COLOURS
+    /// Whether it changed and looks like a film or a photo. There, most samples are not like those around, but text has a
+    /// flat background. `count` is the number of squares of 8x8.
+    pub fn is_film(&self, count: usize) -> bool {
+        /// Edges in a square of 8x8, out of 128.
+        const MIN_EDGES: u32 = 80;
+
+        let is_natural = self.colours.count() > MAX_COLOURS && self.edges > MIN_EDGES * count as u32;
+        self.origin == Origin::New && is_natural
     }
 
     /// Smallest sum of transformed differences with a prediction.
@@ -168,7 +176,9 @@ pub struct Analysis {
     older_counts: [usize; MAX_OLDER],
     new_count: usize,
     film_count: usize,
-    /// Motion of each superblock that looks like a film.
+    /// The superblocks that look like a film.
+    films: Vec<bool>,
+    /// Motion of each of them.
     motions: Vec<Option<Move>>,
 }
 
@@ -191,6 +201,8 @@ impl Analysis {
         (self.moved_count, self.film_count, self.new_count) = (0, 0, 0);
         self.older_counts = [0; MAX_OLDER];
         self.motions.resize(self.refined.len(), None);
+        self.films.clear();
+        self.films.resize(self.refined.len(), false);
         let mut residuals = Residuals::default();
         for superblock_row in 0..pictures.changes.row_count() {
             for (superblock_column, mask) in pictures.changes.row(superblock_row).iter().enumerate() {
@@ -203,11 +215,13 @@ impl Analysis {
                         Origin::Older(index) => self.older_counts[usize::from(index)] += 1,
                         _ => self.new_count += 1,
                     }
-                    film_count += usize::from(square.is_film());
+                    film_count += usize::from(square.is_film(1));
                     self.squares[row * self.columns + column] = square;
                 }
                 self.film_count += film_count;
                 self.find_motion(pictures, superblock, *mask, film_count);
+                let index = superblock_row * self.columns.div_ceil(SUPERBLOCK) + superblock_column;
+                self.films[index] = film_count >= MIN_FILM_SQUARES;
                 for (row, column) in self.squares_of(superblock, *mask) {
                     add_residual(&self.squares[row * self.columns + column], &mut residuals);
                 }
@@ -268,6 +282,11 @@ impl Analysis {
         }
     }
 
+    /// Whether a superblock looks like a film. The position is in squares.
+    pub fn has_film_at(&self, row: usize, column: usize) -> bool {
+        self.films[row / SUPERBLOCK * self.columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK]
+    }
+
     /// The motion of a superblock that looks like a film. The position is in squares.
     pub fn motion(&self, row: usize, column: usize) -> Option<Move> {
         self.motions[row / SUPERBLOCK * self.columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK]
@@ -322,6 +341,11 @@ impl Analysis {
     /// Whether a part of the picture looks like a film or a photo.
     pub fn has_film(&self) -> bool {
         self.film_count > self.squares.len() / 64
+    }
+
+    /// Whether what is new is mostly a film: its flat parts do not look like one.
+    pub fn has_new_film(&self) -> bool {
+        self.has_film() && self.film_count * 8 > self.new_count
     }
 
     pub fn square_count(&self) -> usize {

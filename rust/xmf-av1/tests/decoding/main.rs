@@ -11,4 +11,5 @@ mod output;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;
+use xmf_vp9 as _; // Used by an example.
 use {bytemuck as _, wide as _}; // Used by the library.
