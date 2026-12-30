@@ -35,6 +35,8 @@ pub const XMF_WEBM_CODEC_SUBTITLES: u32 = 6;
 pub const XMF_WEBM_CODEC_CAPTIONS: u32 = 7;
 pub const XMF_WEBM_CODEC_DESCRIPTIONS: u32 = 8;
 pub const XMF_WEBM_CODEC_METADATA: u32 = 9;
+/// Reserved: the reader and the writer do not have it yet.
+pub const XMF_WEBM_CODEC_H264: u32 = 10;
 
 pub const XMF_WEBM_ENCODING_NONE: u32 = 0;
 pub const XMF_WEBM_ENCODING_COMPRESSED: u32 = 1;

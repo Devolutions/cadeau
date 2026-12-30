@@ -11,6 +11,7 @@ in `xpp-ffi-ycbcr`, for `xmf.dll` and the static library `xpp`.
 | `Xpp_RGBToYCbCr420_8u_P3AC4R` | `bgra_to_yuv420`, `bgra_to_yuv420_rect` |
 | `Xpp_YCbCr420ToRGB_8u_P3AC4R` | `yuv420_to_bgra`, `yuv420_to_bgra_rect` |
 | none | `scalar::bgra_to_yuv420`, `scalar::yuv420_to_bgra`: slow versions that define the results |
+| none | `yuv_to_bgra`: all the formats that the video decoders give |
 | `XppStatus`, always success | `Result<(), ConvertError>` |
 
 The C names say RGB, but the bytes are in B, G, R, A order.
@@ -29,6 +30,14 @@ The C names say RGB, but the bytes are in B, G, R, A order.
 - Strides shorter than a row, short buffers and sizes that overflow give an error.
 - The rectangle functions are new. A rectangle with odd edges is grown to whole 2x2 blocks, so
   the result is always the same as converting the whole frame.
+
+## Other formats
+
+`yuv_to_bgra` is new. Images in the format of the C functions go through `yuv420_to_bgra`, for the same bytes. The other ones have the
+formulas of ITU-T H.273, with factors of 16 bits. The result is at most 0.6 away from the exact color: 0.5 for the rounding, and a little
+for the factors. Each pixel has the U and V of its block, as in C.
+
+`tests/yuv.rs` compares all the formats with a version in floating point.
 
 ## How the recorder uses it
 

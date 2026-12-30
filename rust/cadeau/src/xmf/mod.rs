@@ -1,4 +1,5 @@
 pub mod bip_buffer;
+pub mod decoder;
 pub mod image;
 pub mod muxer;
 pub mod recorder;

@@ -1,6 +1,7 @@
 use core::fmt;
 
 use crate::plane::{Rect, Size};
+use crate::yuv::YuvFormat;
 
 /// Names the plane that a [`ConvertError`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +61,11 @@ pub enum ConvertError {
         /// The size of the frame.
         size: Size,
     },
+    /// No image can have this format, or it has too many bits.
+    UnsupportedFormat {
+        /// The format that was given.
+        format: YuvFormat,
+    },
 }
 
 impl fmt::Display for ConvertError {
@@ -79,6 +85,7 @@ impl fmt::Display for ConvertError {
                 rect.width, rect.height, rect.x, rect.y, size.width, size.height
             ),
             Self::SizeOverflow { size } => write!(f, "{}x{} frame is too large", size.width, size.height),
+            Self::UnsupportedFormat { format } => write!(f, "{format:?} is not supported"),
         }
     }
 }

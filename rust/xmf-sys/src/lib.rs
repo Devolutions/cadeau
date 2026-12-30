@@ -3,6 +3,7 @@
 #![allow(non_snake_case)]
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
 
+mod decoder;
 mod macros;
 mod vpx;
 mod webm;
@@ -47,6 +48,7 @@ pub const XMF_MUXER_FILE_OPEN_ERROR: c_int = -1001;
 pub const XMF_MUXER_PARSER_ERROR: c_int = -1002;
 pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
 
+pub use decoder::*;
 #[doc(inline)]
 pub use raw::global::*;
 pub use vpx::*;
@@ -129,6 +131,17 @@ pub mod raw {
             fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, chapter: *const XmfWebMChapter) -> c_int,
             fn XmfWebMWriter_AddTag(writer: *mut XmfWebMWriter, tag: *const XmfWebMTag) -> c_int,
             fn XmfWebMWriter_Finish(writer: *mut XmfWebMWriter) -> c_int,
+
+            // Video decoder
+            fn XmfVideoDecoder_New(codec: u32, threads: u32) -> *mut XmfVideoDecoder,
+            fn XmfVideoDecoder_Free(decoder: *mut XmfVideoDecoder) -> (),
+            fn XmfVideoDecoder_SetCodecPrivate(decoder: *mut XmfVideoDecoder, data: *const u8, size: usize) -> c_int,
+            fn XmfVideoDecoder_SetColors(decoder: *mut XmfVideoDecoder, matrix: u32, range: u32) -> c_int,
+            fn XmfVideoDecoder_Decode(decoder: *mut XmfVideoDecoder, data: *const u8, size: usize, time: u64) -> c_int,
+            fn XmfVideoDecoder_NextFrame(decoder: *mut XmfVideoDecoder, frame: *mut XmfVideoFrame) -> c_int,
+            fn XmfVideoDecoder_Flush(decoder: *mut XmfVideoDecoder) -> c_int,
+            fn XmfVideoDecoder_Reset(decoder: *mut XmfVideoDecoder) -> c_int,
+            fn XmfVideoDecoder_ToBgra(decoder: *mut XmfVideoDecoder, bgra: *mut u8, width: u32, height: u32, stride: u32) -> c_int,
 
             // Image
             fn XmfImage_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,

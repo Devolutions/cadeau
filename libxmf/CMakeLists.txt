@@ -6,8 +6,10 @@ set(${MODULE_PREFIX}_HEADERS
     XmfBmp.h
     XmfPng.h
     XmfBipBuffer.h
+    XmfDecodeError.h
     XmfRecorder.h
     XmfMuxer.h
+    XmfVideoDecoder.h
     XmfVpxDecoder.h
     XmfVpxEncoder.h
     XmfVpxImage.h

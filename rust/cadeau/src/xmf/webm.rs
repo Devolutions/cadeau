@@ -800,7 +800,7 @@ fn colors(info: &XmfWebMTrackInfo) -> Option<WebmColors> {
 }
 
 /// Returns the largest value for times of more than 584 years.
-fn nanoseconds(duration: Duration) -> u64 {
+pub(super) fn nanoseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 

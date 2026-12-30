@@ -49,6 +49,15 @@ XmfRecorder_SetEventsEnabled
 XmfRecorder_AddEvent
 XmfRecorder_SetTag
 XmfRecorder_UpdateFrame
+XmfVideoDecoder_Decode
+XmfVideoDecoder_Flush
+XmfVideoDecoder_Free
+XmfVideoDecoder_New
+XmfVideoDecoder_NextFrame
+XmfVideoDecoder_Reset
+XmfVideoDecoder_SetCodecPrivate
+XmfVideoDecoder_SetColors
+XmfVideoDecoder_ToBgra
 XmfVpxDecoder_Create
 XmfVpxDecoder_Decode
 XmfVpxDecoder_Destroy

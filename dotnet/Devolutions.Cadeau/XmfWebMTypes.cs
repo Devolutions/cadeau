@@ -89,6 +89,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>WebVTT text for programs, such as the events of a recording. Players do not show it.</summary>
         Metadata = 9,
+
+        /// <summary>Reserved: the reader and the writer do not have it yet. See <see cref="XmfVideoDecoder"/>.</summary>
+        H264 = 10,
     }
 
     /// <summary>Why the frames of a track cannot be read.</summary>

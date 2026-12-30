@@ -55,6 +55,8 @@ typedef enum
 	XMF_WEBM_CODEC_DESCRIPTIONS = 8,
 	/** WebVTT text for programs, such as the events of a recording. Players do not show it. */
 	XMF_WEBM_CODEC_METADATA = 9,
+	/** Reserved: the reader and the writer do not have it yet. See XmfVideoDecoder. */
+	XMF_WEBM_CODEC_H264 = 10,
 } XmfWebMCodec;
 
 /** Why the frames of a track cannot be read. */

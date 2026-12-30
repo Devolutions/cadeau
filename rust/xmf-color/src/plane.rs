@@ -127,33 +127,45 @@ pub(crate) fn check_planes(
         return Ok(());
     }
 
-    let overflow = ConvertError::SizeOverflow { size };
-    let bgra_row = size.width.checked_mul(BYTES_PER_PIXEL).ok_or(overflow)?;
+    let bgra_row = size.width.checked_mul(BYTES_PER_PIXEL);
+    let bgra_row = bgra_row.ok_or(ConvertError::SizeOverflow { size })?;
     let (chroma_row, chroma_rows) = (size.width.div_ceil(2), size.height.div_ceil(2));
 
-    for (plane, (len, stride), row, rows) in [
+    for (plane, buffer, row, rows) in [
         (PlaneName::Bgra, bgra, bgra_row, size.height),
         (PlaneName::Y, y, size.width, size.height),
         (PlaneName::U, u, chroma_row, chroma_rows),
         (PlaneName::V, v, chroma_row, chroma_rows),
     ] {
-        if stride < row {
-            return Err(ConvertError::StrideTooSmall {
-                plane,
-                stride,
-                required: row,
-            });
-        }
-
-        let required = (rows - 1)
-            .checked_mul(stride)
-            .and_then(|start| start.checked_add(row))
-            .ok_or(overflow)?;
-
-        if len < required {
-            return Err(ConvertError::BufferTooSmall { plane, len, required });
-        }
+        check_plane(plane, buffer, row, rows, size)?;
     }
 
+    Ok(())
+}
+
+/// Checks that a plane can hold some rows of `row` bytes. There is at least one. `size` is the one of the frame.
+pub(crate) fn check_plane(
+    plane: PlaneName,
+    (len, stride): (usize, usize),
+    row: usize,
+    rows: usize,
+    size: Size,
+) -> Result<(), ConvertError> {
+    if stride < row {
+        return Err(ConvertError::StrideTooSmall {
+            plane,
+            stride,
+            required: row,
+        });
+    }
+
+    let required = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|start| start.checked_add(row))
+        .ok_or(ConvertError::SizeOverflow { size })?;
+
+    if len < required {
+        return Err(ConvertError::BufferTooSmall { plane, len, required });
+    }
     Ok(())
 }

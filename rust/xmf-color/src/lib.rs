@@ -7,6 +7,8 @@
 //! 255 on output. The U and V planes hold one sample per 2x2 block of pixels, so their size is
 //! half the frame size, rounded up.
 //!
+//! [`yuv_to_bgra`] also accepts the other formats of video decoders, with the exact colors.
+//!
 //! # Examples
 //!
 //! ```
@@ -39,6 +41,7 @@ mod error;
 mod plane;
 pub mod scalar;
 mod simd;
+mod yuv;
 
 pub use convert::{
     bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, bgra_to_yuv420_rect, yuv420_row_to_bgra, yuv420_to_bgra,
@@ -46,6 +49,7 @@ pub use convert::{
 };
 pub use error::{ConvertError, PlaneName};
 pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut};
+pub use yuv::{yuv_to_bgra, ChromaFormat, Matrix, Range, YuvFormat, YuvImage};
 
 #[cfg(test)]
 use libloading as _; // Only used by the integration tests.

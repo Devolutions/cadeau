@@ -291,6 +291,26 @@ $env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-ffi 
 
 Its test of the tile columns fails with a library that has the C code, for the reason above.
 
+## Video decoder
+
+`XmfVideoDecoder_*` are new. They call the decoders of `xmf-vp8`, `xmf-vp9`, `xmf-av1` and `xmf-h264`, and `yuv_to_bgra` of `xmf-color`.
+`XmfVpxDecoder_*` did not change.
+
+- The planes stay in the memory of the crates, without a copy. The decoder forgets them before it does anything else.
+- All codecs have the limit of `XmfVpxDecoder`, 2^28 pixels. The defaults of the crates are lower.
+- H.264 pictures can come in another order than their packets. The next picture gets the smallest time that waits. After an error,
+  the pictures before the damaged one get their times, and the others are forgotten.
+- The colors of the file only count when the stream does not tell its matrix. The range of such a stream does not count either when
+  the file tells one: encoders write the studio range when nobody told them the colors.
+- After a panic, the decoder starts again with a new state, and the call gives `XMF_DECODE_ERROR_INTERNAL`.
+
+`tests/video_decoder.rs` uses the test files of the codec crates, and recordings of all codecs. One test damages packets in many ways. For
+a longer run:
+
+```powershell
+$env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-ffi --test video_decoder damaged
+```
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in
