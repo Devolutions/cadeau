@@ -130,6 +130,8 @@ These are the ones that pay on a performance core and do not cost anything on an
 
 The feature `avx2` is on by default. Without it, no processor uses these loops. The packets and the samples are the same.
 
+On WebAssembly, `simd128.rs` has the few instructions that `wide` 0.7.33 does lane by lane or does not have, and that the compiler does not find: from 8 to 16 bits, absolute differences, averages and interleaving. With them, the encoder takes 0.81 to 0.93 of the time in Chrome 159. The conversions of the loop filter (`bytes.rs`) stay as they are: these instructions change nothing there.
+
 These are the times relative to the libvpx of `xmf.dll` with the same settings, for videos of 1920 pixels wide: a real recording and a made-up desktop at 1000 kbit/s, and changes of the whole screen and a made-up video at 4000 kbit/s. They come from Rust 1.84 with `codegen-units = 1`, and are the lowest and highest of three runs. "Before" is the version without AVX2 and without the last changes to the decoder.
 
 The first table is for one thread on a performance core of a Core Ultra 9 285HX, where libvpx gains more from its AVX2 versions:

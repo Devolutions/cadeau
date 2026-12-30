@@ -6,7 +6,10 @@ use xmf_vp9_avx2::Avx2;
 
 use super::dsp_avx2;
 use super::picture::Plane;
-use crate::lanes::{absolute_differences, add_pairs, average_down, average_up, load, load_narrow, load_samples, store};
+use crate::lanes::{
+    absolute_differences, add_pairs, average_down, average_up, load, load_narrow, load_samples, store, total, totals,
+    widen_first, widen_last, AbsoluteSums,
+};
 pub(super) use crate::view::by_width;
 use crate::view::start_of;
 pub use crate::view::View;
@@ -77,8 +80,8 @@ fn square_differences_of<const W: usize>(a: View<'_>, b: View<'_>, out: &mut [(u
         for_each_row!(W, 8, (a, b) => {
             let (a, b) = (line_of(a), line_of(b));
             for (i, sums) in sums.chunks_exact_mut(2).take(vectors(W)).enumerate() {
-                let low = i16x8::from_u8x16_low(a[i]) - i16x8::from_u8x16_low(b[i]);
-                let high = i16x8::from_u8x16_high(a[i]) - i16x8::from_u8x16_high(b[i]);
+                let low = widen_first(a[i]) - widen_first(b[i]);
+                let high = widen_last(a[i]) - widen_last(b[i]);
                 for ((squares, sum), difference) in sums.iter_mut().zip([low, high]) {
                     *squares += difference.dot(difference);
                     *sum += difference;
@@ -143,9 +146,9 @@ impl Differences {
             self.sums += difference;
         };
         for i in 0..vectors(width) {
-            add(i16x8::from_u8x16_low(a[i]) - i16x8::from_u8x16_low(b[i]));
+            add(widen_first(a[i]) - widen_first(b[i]));
             if width > 8 {
-                add(i16x8::from_u8x16_high(a[i]) - i16x8::from_u8x16_high(b[i]));
+                add(widen_last(a[i]) - widen_last(b[i]));
             }
         }
     }
@@ -209,8 +212,8 @@ fn subtract_of<const W: usize>(out: &mut [i16], source: View<'_>, prediction: Vi
         } else {
             let (source, prediction) = (line_of(source), line_of(prediction));
             for (i, out) in out.chunks_exact_mut(16).enumerate() {
-                let low = i16x8::from_u8x16_low(source[i]) - i16x8::from_u8x16_low(prediction[i]);
-                let high = i16x8::from_u8x16_high(source[i]) - i16x8::from_u8x16_high(prediction[i]);
+                let low = widen_first(source[i]) - widen_first(prediction[i]);
+                let high = widen_last(source[i]) - widen_last(prediction[i]);
                 store(low, out);
                 store(high, &mut out[8..]);
             }
@@ -275,9 +278,9 @@ pub fn block_error(coefs: &[i16], dequantized: &[i32]) -> (i64, i64) {
 
 /// Absolute differences of two rows, whose sum is the sum of the lanes.
 #[inline(always)]
-fn row_sad<const W: usize>(a: &[u8; W], b: &[u8; W]) -> u64x2 {
+fn row_sad<const W: usize>(a: &[u8; W], b: &[u8; W]) -> AbsoluteSums {
     let (a, b) = (line_of(a), line_of(b));
-    let mut sums = u64x2::ZERO;
+    let mut sums = AbsoluteSums::ZERO;
     for i in 0..vectors(W) {
         sums += absolute_differences(a[i], b[i]);
     }
@@ -287,15 +290,15 @@ fn row_sad<const W: usize>(a: &[u8; W], b: &[u8; W]) -> u64x2 {
 /// Sum of a row.
 #[inline(always)]
 fn row_sum<const W: usize>(row: &[u8; W]) -> u32 {
-    sum_of(row_sad(row, &[0; W])) as u32
+    total(row_sad(row, &[0; W]))
 }
 
 /// Sum of the absolute differences.
 #[inline]
 pub fn sad<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> u32 {
-    let mut sums = u64x2::ZERO;
+    let mut sums = AbsoluteSums::ZERO;
     for_each_row!(W, height, (a, b) => sums += row_sad(a, b));
-    sum_of(sums) as u32
+    total(sums)
 }
 
 /// Sum of the absolute differences if it is below `limit`. This gives up as soon as it is not.
@@ -365,7 +368,7 @@ pub fn four_sads<const W: usize>(source: &Packed<'_>, plane: &Plane, starts: [us
     let [a, b, c, d] = starts;
     let block = |start: usize| &plane.data[start..][..len];
     let (a, b, c, d) = (block(a), block(b), block(c), block(d));
-    let (mut sum_a, mut sum_b, mut sum_c, mut sum_d) = (u64x2::ZERO, u64x2::ZERO, u64x2::ZERO, u64x2::ZERO);
+    let [mut sum_a, mut sum_b, mut sum_c, mut sum_d] = [AbsoluteSums::ZERO; 4];
     if W == 16 {
         for (y, &row) in source.vectors[..height].iter().enumerate() {
             let start = y * stride;
@@ -393,9 +396,7 @@ pub fn four_sads<const W: usize>(source: &Packed<'_>, plane: &Plane, starts: [us
             sum_d += row_sad(row, start_of(&d[start..]));
         }
     }
-    // Each sum fits in the first half of its lane.
-    let (ab, cd): ([u64; 2], [u64; 2]) = (cast(sum_a | sum_b << 32), cast(sum_c | sum_d << 32));
-    cast::<[u64; 2], i32x4>([ab[0], cd[0]]) + cast::<[u64; 2], i32x4>([ab[1], cd[1]])
+    totals([sum_a, sum_b, sum_c, sum_d])
 }
 
 /// Variance and sum of the squared errors of a source against samples between those of a reference. `offset` is the
@@ -524,9 +525,9 @@ fn add_blended_rows<const EIGHTHS: usize, const W: usize>(
             squares += difference.dot(difference);
             sum += difference;
         };
-        add(i16x8::from_u8x16_low(samples) - i16x8::from_u8x16_low(source_row));
+        add(widen_first(samples) - widen_first(source_row));
         if W > 8 {
-            add(i16x8::from_u8x16_high(samples) - i16x8::from_u8x16_high(source_row));
+            add(widen_last(samples) - widen_last(source_row));
         }
     }
     differences.squares = squares;
@@ -596,8 +597,8 @@ fn column_sums_of<const W: usize>(samples: View<'_>, height: usize, out: &mut [i
     let sums = &mut sums[..vectors(W)];
     for row in samples.rows::<W>(height) {
         for ([first, last], samples) in sums.iter_mut().zip(line_of(row)) {
-            *first += i16x8::from_u8x16_low(samples);
-            *last += i16x8::from_u8x16_high(samples);
+            *first += widen_first(samples);
+            *last += widen_last(samples);
         }
     }
     let shift = height.ilog2() - 1;

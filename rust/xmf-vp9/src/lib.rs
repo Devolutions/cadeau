@@ -51,6 +51,9 @@ mod frame;
 #[allow(unreachable_pub, clippy::cast_possible_truncation, clippy::inline_always)]
 // The values are in the range of the lanes.
 mod lanes;
+#[cfg(target_feature = "simd128")]
+#[allow(unreachable_pub, clippy::inline_always)]
+mod simd128;
 #[allow(unreachable_pub, clippy::inline_always)]
 mod view;
 

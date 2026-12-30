@@ -3,7 +3,12 @@
 use std::ops::{Add, Sub};
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
+#[cfg(any(test, not(target_feature = "simd128")))]
+use wide::u64x2;
+use wide::{i16x8, i32x4, i32x8, u8x16};
+
+#[cfg(target_feature = "simd128")]
+use crate::simd128;
 
 /// Eight values of 32 bits.
 #[derive(Clone, Copy)]
@@ -46,9 +51,15 @@ pub struct Pairs([i16x8; 2]);
 impl Pairs {
     #[inline(always)]
     pub fn new(a: i16x8, b: i16x8) -> Self {
-        // The compiler sees that this only interleaves.
-        let ([a0, a1], [b0, b1]) = (widen_unsigned(a), widen_unsigned(b));
-        Pairs([cast(a0 | b0 << 16), cast(a1 | b1 << 16)])
+        #[cfg(target_feature = "simd128")]
+        let pairs = simd128::interleave(a, b);
+        #[cfg(not(target_feature = "simd128"))]
+        let pairs = {
+            // The compiler sees that this only interleaves.
+            let ([a0, a1], [b0, b1]) = (widen_unsigned(a), widen_unsigned(b));
+            [cast(a0 | b0 << 16), cast(a1 | b1 << 16)]
+        };
+        Pairs(pairs)
     }
 
     /// The first four lanes of both vectors.
@@ -72,6 +83,7 @@ impl Pairs {
     }
 }
 
+#[cfg(not(target_feature = "simd128"))]
 #[inline(always)]
 fn widen_unsigned(values: i16x8) -> [i32x4; 2] {
     cast(i32x8::from_u16x8(cast(values)))
@@ -101,7 +113,7 @@ pub fn load_narrow(values: &[i32]) -> i16x8 {
 pub fn load_samples<const N: usize>(samples: &[u8]) -> i16x8 {
     let mut bytes = [0; 16];
     bytes[..N].copy_from_slice(&samples[..N]);
-    i16x8::from_u8x16_low(u8x16::new(bytes))
+    widen_first(u8x16::new(bytes))
 }
 
 /// Stores eight values.
@@ -154,7 +166,9 @@ pub fn average_up(a: u8x16, b: u8x16) -> u8x16 {
     // Not all the versions of the compiler find this instruction.
     #[cfg(target_feature = "sse2")]
     let average = cast(safe_arch::average_u8_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let average = simd128::average_up(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let average = portable_average_up(a, b);
     average
 }
@@ -165,19 +179,78 @@ pub fn average_down(a: u8x16, b: u8x16) -> u8x16 {
     average_up(a, b) - ((a ^ b) & u8x16::splat(1))
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_average_up(a: u8x16, b: u8x16) -> u8x16 {
     let halves: u64x2 = cast((a ^ b) & u8x16::splat(0xFE));
     (a | b) - cast::<u64x2, u8x16>(halves >> 1)
 }
 
+/// The first eight samples, with 16 bits.
+#[inline(always)]
+pub fn widen_first(samples: u8x16) -> i16x8 {
+    #[cfg(target_feature = "simd128")]
+    let widened = simd128::widen_first(samples);
+    #[cfg(not(target_feature = "simd128"))]
+    let widened = i16x8::from_u8x16_low(samples);
+    widened
+}
+
+/// The last eight samples, with 16 bits.
+#[inline(always)]
+pub fn widen_last(samples: u8x16) -> i16x8 {
+    #[cfg(target_feature = "simd128")]
+    let widened = simd128::widen_last(samples);
+    #[cfg(not(target_feature = "simd128"))]
+    let widened = i16x8::from_u8x16_high(samples);
+    widened
+}
+
+/// Sums of absolute differences. The instructions of the processors do not give the same lanes.
+#[cfg(not(target_feature = "simd128"))]
+pub type AbsoluteSums = u64x2;
+#[cfg(target_feature = "simd128")]
+pub type AbsoluteSums = i32x4;
+
+/// Sum of the lanes, which has 32 bits.
+#[inline(always)]
+pub fn total(sums: AbsoluteSums) -> u32 {
+    #[cfg(not(target_feature = "simd128"))]
+    let total = {
+        let [a, b] = sums.to_array();
+        (a + b) as u32
+    };
+    #[cfg(target_feature = "simd128")]
+    let total = {
+        let [a, b, c, d]: [u32; 4] = cast(sums);
+        a + b + c + d
+    };
+    total
+}
+
+/// The [`total`] of each of the sums.
+#[inline(always)]
+pub fn totals(sums: [AbsoluteSums; 4]) -> i32x4 {
+    #[cfg(not(target_feature = "simd128"))]
+    let totals = {
+        let [a, b, c, d] = sums;
+        // Each sum fits in the first half of its lane.
+        let (ab, cd): ([u64; 2], [u64; 2]) = (cast(a | b << 32), cast(c | d << 32));
+        cast::<[u64; 2], i32x4>([ab[0], cd[0]]) + cast::<[u64; 2], i32x4>([ab[1], cd[1]])
+    };
+    #[cfg(target_feature = "simd128")]
+    let totals = simd128::add_lanes(sums);
+    totals
+}
+
 /// Absolute differences, whose sum is the sum of the lanes.
 #[inline(always)]
-pub fn absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
+pub fn absolute_differences(a: u8x16, b: u8x16) -> AbsoluteSums {
     #[cfg(target_feature = "sse2")]
     let sums = cast(safe_arch::sum_of_u8_abs_diff_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let sums = simd128::absolute_differences(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let sums = portable_absolute_differences(a, b);
     sums
 }
@@ -193,7 +266,7 @@ pub fn is_empty(mask: u8x16) -> bool {
     is_empty
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
     let pairs = a.to_array().into_iter().zip(b.to_array());
@@ -226,11 +299,14 @@ mod tests {
             assert_eq!(average_down(a, b).to_array(), average(0));
             assert_eq!(portable_average_up(a, b).to_array(), average(1));
 
-            let sum = |sums: u64x2| sums.to_array().into_iter().sum::<u64>();
-            assert_eq!(
-                sum(absolute_differences(a, b)),
-                sum(portable_absolute_differences(a, b))
-            );
+            let [sum, _] = portable_absolute_differences(a, b).to_array();
+            let sums = absolute_differences(a, b);
+            assert_eq!(u64::from(total(sums)), sum);
+            let several = [sums, sums + sums, AbsoluteSums::ZERO, sums];
+            assert_eq!(cast::<i32x4, [u32; 4]>(totals(several)), several.map(total));
+
+            let samples = b.to_array().map(i16::from);
+            assert_eq!([widen_first(b), widen_last(b)].map(i16x8::to_array).concat(), samples);
         }
     }
 }
