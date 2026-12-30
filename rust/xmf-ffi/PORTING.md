@@ -212,6 +212,14 @@ before the first picture, or if the codec refuses the size of the frames: `AddEv
 
 MP4 has no events: `XmfRecorder_Init` returns false instead of losing them.
 
+### Tags
+
+`XmfRecorder_SetTag` is new. The tags are in the header of the segment, in one group about the whole file, because a program that stops
+does not write what is at the end. They change neither the pictures nor their times. An empty value is refused, since `XmfWebMMuxer_Remux`
+fails on a file that has one, like the original. Tags of the header stay in the files that it writes, with all the options.
+
+MP4 has no tags: `XmfRecorder_Init` returns false instead of losing them.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,

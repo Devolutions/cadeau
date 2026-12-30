@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
 use xmf_webm::{
-    Av1Config, CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, TextCue, TextKind, Track,
+    Av1Config, CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Tag, TextCue, TextKind, Track,
     TrackNumber, Vp9Config,
 };
 
@@ -46,13 +46,15 @@ pub(crate) struct EncodedFrame<'a> {
 }
 
 /// What a recording has, besides its frames.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct WriterConfig {
     pub(crate) codec: Codec,
     /// The header of the packets of sound, if there is a track for them.
     pub(crate) sound: Option<StreamHeader>,
     /// Whether there is a track for the events.
     pub(crate) has_events: bool,
+    /// Tags about the whole recording.
+    pub(crate) tags: Option<Tag>,
     /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
     pub(crate) has_cues_first: bool,
 }
@@ -276,6 +278,8 @@ impl<W: Write> WebmWriter<W> {
                     header.cues_room = Some(CUES_ROOM);
                     header.has_only_keyframe_cues = true;
                 }
+                // They are before the first frame, so that a recording that is cut short has them.
+                header.tags.extend(self.config.tags.take());
                 // Media Source needs it.
                 header.has_sorted_blocks = self.config.sound.is_some() || self.config.has_events;
                 let tracks = Tracks {

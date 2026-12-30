@@ -46,6 +46,7 @@ XmfRecorder_Uninit
 XmfRecorder_UpdateAudio
 XmfRecorder_SetEventsEnabled
 XmfRecorder_AddEvent
+XmfRecorder_SetTag
 XmfRecorder_UpdateFrame
 XmfVpxDecoder_Create
 XmfVpxDecoder_Decode

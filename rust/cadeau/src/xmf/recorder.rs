@@ -8,7 +8,7 @@ use xmf_sys::{
     XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
     XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime,
     XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize,
-    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode,
+    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag,
     XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio,
     XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32, XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1,
     XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW,
@@ -147,6 +147,7 @@ pub struct RecorderBuilder {
     audio: Option<RecorderAudio>,
     audio_bit_rate: Option<u32>,
     events: bool,
+    tags: Vec<(String, String)>,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -173,6 +174,7 @@ impl RecorderBuilder {
             audio: None,
             audio_bit_rate: None,
             events: false,
+            tags: Vec::new(),
             current_time: None,
             bip_buffer: None,
         }
@@ -265,6 +267,24 @@ impl RecorderBuilder {
         self
     }
 
+    /// Adds a tag, which tells what the recording is. The last value of each name is kept.
+    ///
+    /// The tags are plain text: anyone who has the file can read them. They are before the first frame, so that a recording
+    /// that is cut short has them.
+    ///
+    /// Prefer the names of the [list of Matroska](https://www.matroska.org/technical/tagging.html) where there is one, such as
+    /// `TITLE`, `COMMENT` and `DATE_RECORDED`. Otherwise, prefer simple names in capitals, such as `USER`, `COMPUTER` and
+    /// `SESSION_ID`.
+    ///
+    /// [`init`](Self::init) fails with [`RecorderError::BadArgument`] if a text is empty, contains a null character or has more
+    /// than 65536 bytes, or if all the tags have more than 1 MB. It also fails with [`RecorderCodec::H264`], since MP4 files
+    /// cannot have tags yet.
+    #[must_use]
+    pub fn tag(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.tags.push((name.into(), value.into()));
+        self
+    }
+
     #[must_use]
     pub fn current_time(mut self, current_time: u64) -> Self {
         self.current_time = Some(current_time);
@@ -313,6 +333,10 @@ impl RecorderBuilder {
         }
 
         recorder.set_events_enabled(self.events);
+
+        for (name, value) in self.tags {
+            recorder.set_tag(name, value)?;
+        }
 
         if let Some(current_time) = self.current_time {
             recorder.set_current_time(current_time);
@@ -444,9 +468,11 @@ impl Recorder {
     /// and note that the text of a command can contain one. Browsers play the file, but ignore the events.
     ///
     /// `kind` is one line. The list is free: prefer `window`, `login`, `command` and `alert` for what they mean. If `text` has
-    /// several values, prefer JSON on one line. `time` is in milliseconds, on the clock of
-    /// [`get_current_time`](Self::get_current_time). An event that is older than what is already in the file is right after
-    /// it.
+    /// several values, prefer JSON on one line. A text with blank lines or `-->` is stored exactly, but a program that exports
+    /// the track to a `.vtt` file may split it, or make a false entry of it.
+    ///
+    /// `time` is in milliseconds, on the clock of [`get_current_time`](Self::get_current_time). An event that is older than
+    /// what is already in the file is right after it.
     ///
     /// Call [`timeout`](Self::timeout) regularly, as [`get_timeout`](Self::get_timeout) tells, so that the events are soon in
     /// the file, even if the screen does not change.
@@ -602,6 +628,22 @@ impl Recorder {
     fn set_events_enabled(&mut self, enabled: bool) {
         // SAFETY: FFI call with no outstanding precondition.
         unsafe { XmfRecorder_SetEventsEnabled(self.ptr, enabled) }
+    }
+
+    fn set_tag(&mut self, name: String, value: String) -> Result<(), RecorderError> {
+        const BAD_TAG: RecorderError = RecorderError::BadArgument { name: "tag" };
+
+        let name = CString::new(name).map_err(|_| BAD_TAG)?;
+        let value = CString::new(value).map_err(|_| BAD_TAG)?;
+
+        // SAFETY: Both texts are null-terminated strings.
+        let is_valid = unsafe { XmfRecorder_SetTag(self.ptr, name.as_ptr(), value.as_ptr()) };
+
+        if is_valid {
+            Ok(())
+        } else {
+            Err(BAD_TAG)
+        }
     }
 
     fn set_bip_buffer(&mut self, bip_buffer: BipBuffer) {

@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use xmf_color::{Plane, Size};
-use xmf_webm::Dimensions;
+use xmf_webm::{Dimensions, Tag};
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
 use crate::codec::{create_encoder, Codec, EncodeError, EncoderSettings, FrameEncoder};
@@ -69,7 +69,7 @@ impl ResizeMode {
 }
 
 /// Settings that stay the same for a whole recording.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct RecordingConfig {
     pub(crate) codec: Codec,
     /// Size at the start.
@@ -84,6 +84,7 @@ pub(crate) struct RecordingConfig {
     pub(crate) has_cues_first: bool,
     pub(crate) audio: Option<AudioConfig>,
     pub(crate) has_events: bool,
+    pub(crate) tags: Option<Tag>,
 }
 
 impl RecordingConfig {
@@ -181,11 +182,11 @@ impl Timeline {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, or if the size, the sound or the
-    /// events are not supported.
-    pub(crate) fn new(config: RecordingConfig, destination: Destination) -> Option<Self> {
+    /// Starts a recording. Returns `None` if the file cannot be created, or if the size, the sound, the
+    /// events or the tags are not supported.
+    pub(crate) fn new(mut config: RecordingConfig, destination: Destination) -> Option<Self> {
         let has_timeline = config.audio.is_some() || config.has_events;
-        if has_timeline && !config.codec.has_other_tracks() {
+        if (has_timeline || config.tags.is_some()) && !config.codec.supports_extras() {
             return None;
         }
         let picture = match config.resize_mode {
@@ -200,6 +201,7 @@ impl Recording {
             codec: config.codec,
             sound: sound.map(SoundEncoder::header),
             has_events: config.has_events,
+            tags: config.tags.take(),
             has_cues_first: config.has_cues_first,
         };
         let writer = RecordingWriter::new(writer, destination).ok()?;

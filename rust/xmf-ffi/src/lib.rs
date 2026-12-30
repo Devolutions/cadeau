@@ -23,6 +23,7 @@ mod path;
 mod picture;
 mod recorder;
 mod recording;
+mod tags;
 mod time_source;
 mod vpx;
 mod webm;

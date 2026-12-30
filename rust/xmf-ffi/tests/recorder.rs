@@ -19,6 +19,7 @@ use xmf_ffi::*;
 
 mod events;
 mod sound;
+mod tags;
 
 /// Declares the functions to call, from this crate or from a native library.
 macro_rules! functions {
@@ -83,6 +84,8 @@ functions! {
     set_audio_bit_rate: XmfRecorder_SetAudioBitRate(*mut XmfRecorder, u32);
     update_audio: XmfRecorder_UpdateAudio(*mut XmfRecorder, *const c_void, u32, u64) -> bool;
     set_events_enabled: XmfRecorder_SetEventsEnabled(*mut XmfRecorder, bool);
+    set_tag: XmfRecorder_SetTag(*mut XmfRecorder, *const c_char, *const c_char) -> bool;
+    remux_ex: XmfWebMMuxer_RemuxEx(*mut XmfWebMMuxer, *const c_char, *const c_char, u32) -> c_int;
     add_event: XmfRecorder_AddEvent(*mut XmfRecorder, *const c_char, *const c_char, u64) -> bool;
 }
 

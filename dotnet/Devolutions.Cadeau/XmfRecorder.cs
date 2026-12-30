@@ -155,6 +155,10 @@ namespace Devolutions.Cadeau
             [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool AddEvent(XmfRecorderHandle ffh, byte[] kind, byte[] text, ulong time);
 
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetTag")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool SetTag(XmfRecorderHandle ffh, byte[] name, byte[] value);
+
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
                 ulong currentTime);
@@ -350,7 +354,10 @@ namespace Devolutions.Cadeau
         /// <param name="kind">
         /// One line, not empty. The list is free: prefer "window", "login", "command" and "alert" for what they mean.
         /// </param>
-        /// <param name="text">For several values, prefer JSON on one line.</param>
+        /// <param name="text">
+        /// For several values, prefer JSON on one line. A text with blank lines or "--&gt;" is stored exactly, but a program that
+        /// exports the track to a .vtt file may split it, or make a false entry of it.
+        /// </param>
         /// <param name="time">
         /// In milliseconds, on the clock of <see cref="GetCurrentTime"/>. An event that is older than what is already in the file
         /// is right after it.
@@ -369,6 +376,32 @@ namespace Devolutions.Cadeau
             byte[] kindBytes = ToText(kind);
             byte[] textBytes = ToText(text);
             return kindBytes != null && textBytes != null && Call(h => Ffi.AddEvent(h, kindBytes, textBytes, time));
+        }
+
+        /// <summary>
+        /// Changes a tag of the next recordings, which tells what they are. The tags stay for all the recordings that follow,
+        /// until they are changed. A recording in progress does not change. <see cref="Init"/> returns false with tags and
+        /// <see cref="XmfRecorderCodec.H264"/>, since MP4 files cannot have tags yet.
+        /// </summary>
+        /// <param name="name">
+        /// Prefer the names of the list of Matroska where there is one, such as "TITLE", "COMMENT" and "DATE_RECORDED".
+        /// Otherwise, prefer simple names in capitals, such as "USER", "COMPUTER" and "SESSION_ID".
+        /// </param>
+        /// <param name="value">Replaces the value of the tag with the same name. Null removes the tag.</param>
+        /// <returns>
+        /// False if nothing changes: the name is null, a text is empty, contains a null character or has more than 65536 bytes in
+        /// UTF-8, or all the tags would have more than 1 MB.
+        /// </returns>
+        /// <remarks>
+        /// The tags are plain text: anyone who has the file can read them. They are before the first frame, so that a recording
+        /// that is cut short has them. <see cref="XmfWebMReader.GetTags"/> reads them.
+        /// </remarks>
+        public bool SetTag(string name, string value)
+        {
+            byte[] nameBytes = ToText(name);
+            byte[] valueBytes = ToText(value);
+            bool isValid = nameBytes != null && (value == null || valueBytes != null);
+            return isValid && Call(h => Ffi.SetTag(h, nameBytes, valueBytes));
         }
 
         /// <summary>Returns a null-terminated text, or null if this is not possible.</summary>

@@ -220,7 +220,8 @@ XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
  *
  * @param kind  One line of UTF-8, not empty. The list is free. Prefer "window", "login", "command" and "alert" for what they
  *              mean.
- * @param text  UTF-8. For several values, prefer JSON on one line.
+ * @param text  UTF-8. For several values, prefer JSON on one line. A text with blank lines or "-->" is stored exactly, but a
+ *              program that exports the track to a .vtt file may split it, or make a false entry of it.
  * @param time  In milliseconds, on the clock of XmfRecorder_GetCurrentTime. An event from before the first frame is at the
  *              start. One that is older than what is already in the file is right after it. One from the next second has the
  *              current time.
@@ -229,6 +230,26 @@ XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
  *              second after the current one. Also if more than 1 MB of events wait for a frame, such as the first one.
  */
 XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const char* text, uint64_t time);
+
+/**
+ * Changes a tag of the next recordings, which tells what they are. The tags stay for all the recordings that follow, until they
+ * are changed. A recording in progress does not change.
+ *
+ * The tags are about the whole file. They are before the first frame, in a file or in a stream, so that a recording that is
+ * cut short has them. XmfWebMReader_GetTag reads them, and other programs such as FFmpeg show them.
+ *
+ * The tags are plain text: anyone who has the file can read them.
+ *
+ * XmfRecorder_Init returns false with tags and XMF_RECORDER_CODEC_H264: MP4 files cannot have tags yet.
+ *
+ * @param name   UTF-8, not empty. Prefer the names of the list of Matroska where there is one, such as "TITLE", "COMMENT" and
+ *               "DATE_RECORDED". Otherwise, prefer simple names in capitals, such as "USER", "COMPUTER" and "SESSION_ID".
+ *               See https://www.matroska.org/technical/tagging.html
+ * @param value  UTF-8, not empty. It replaces the value of the tag with the same name. NULL removes the tag.
+ * @return       False if nothing changes: name is NULL, a text is empty, is not UTF-8 or has more than 65536 bytes, or all the
+ *               tags would have more than 1 MB.
+ */
+XMF_EXPORT bool XmfRecorder_SetTag(XmfRecorder* ctx, const char* name, const char* value);
 
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);

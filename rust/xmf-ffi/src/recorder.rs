@@ -11,6 +11,7 @@ use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
 use crate::codec::Codec;
 use crate::events::Event;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
+use crate::tags::Tags;
 use crate::time_source::TimeSource;
 use crate::writer::Destination;
 use crate::{guard, path, XmfBipBuffer};
@@ -48,6 +49,7 @@ pub struct XmfRecorder {
     /// In bits per second. Zero is the default.
     audio_bit_rate: u32,
     has_events: bool,
+    tags: Tags,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
 }
@@ -77,6 +79,7 @@ impl XmfRecorder {
             audio_format: None,
             audio_bit_rate: 0,
             has_events: false,
+            tags: Tags::default(),
             last_update_time: 0,
         }
     }
@@ -100,6 +103,7 @@ impl XmfRecorder {
                     bit_rate: self.audio_bit_rate,
                 }),
                 has_events: self.has_events,
+                tags: self.tags.to_webm(),
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -547,6 +551,29 @@ pub unsafe extern "C" fn XmfRecorder_AddEvent(
             return false;
         };
         recording.add_event(event, time, ctx.time_source)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
+}
+
+/// Changes a tag of the next recordings, or removes it if `value` is null. A recording in progress does not change.
+///
+/// Returns false, and changes nothing, if `name` is null, if a text is empty, is not UTF-8 or has more than 65536 bytes, or if
+/// all the tags would have more than 1 MB.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile. The texts must be null or null-terminated
+/// strings.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetTag(ctx: *mut XmfRecorder, name: *const c_char, value: *const c_char) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        // SAFETY: Same contract.
+        match (unsafe { utf8(name) }, unsafe { utf8(value) }) {
+            (Some(name), None) if value.is_null() => ctx.tags.set(name, None),
+            (Some(name), Some(value)) => ctx.tags.set(name, Some(value)),
+            _ => false,
+        }
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, false, body) }
