@@ -1,17 +1,20 @@
 //! Choice of the prediction of the macroblocks.
 
+use wide::{i16x8, i32x4};
+
 use crate::common::frame::FrameBuffer;
 use crate::common::intra::Neighborhood;
 use crate::common::memory::filled;
 use crate::common::modes::{BlockMode, MbEdges, MbMode, ModeGrid, ModeInfo, Mv, NearMvs, RefFrame};
 use crate::common::predict::{self, MbPosition};
+use crate::common::rows::{load_row, widen};
 use crate::common::tables::{
     DC_QUANT, DEFAULT_BLOCK_MODE_PROBS, DEFAULT_Y_MODE_PROBS, KEY_FRAME_BLOCK_MODE_PROBS, KEY_FRAME_Y_MODE_PROBS,
 };
 use crate::encoder::bitstream::{mv_mode_probs, RefFrameProbs, Y_MODES};
 use crate::encoder::bool_encoder::{cost, symbol_cost};
 use crate::encoder::distortion::{
-    block_sse, distortion, flat_distortion, sad, sads, sse, Distortion, LazyWideMb, Reference,
+    block_sse, distortion, flat_distortion, sad, sads, Distortion, LazyWideMb, Reference,
 };
 use crate::encoder::macroblock::encode_block;
 use crate::encoder::motion_search::{FullMv, MotionSearch, MvBounds, SAD_PER_BIT};
@@ -134,6 +137,12 @@ impl RateDistortion {
 
     fn cost(&self, rate: i32, distortion: i32) -> i32 {
         ((128 + rate.wrapping_mul(self.rate_weight)) >> 8).wrapping_add(distortion.wrapping_mul(self.distortion_weight))
+    }
+
+    /// Cost without any distortion. If this is not better than another mode, the distortion does not matter.
+    #[inline]
+    fn min_cost(&self, rate: i32) -> i32 {
+        self.cost(rate, 0)
     }
 
     fn scale_threshold(&self, threshold: i32) -> i32 {
@@ -447,6 +456,10 @@ pub(crate) fn choose_inter_frame_mode(
                 continue;
             }
             rate += symbol_cost(trees::mv_mode(mode), &mv_mode_probs);
+            if mode != MbMode::ZeroMv && settings.static_threshold == 0 && weights.min_cost(rate) >= best_cost {
+                thresholds.raise(mode_index);
+                continue;
+            }
             result = match searched {
                 Some(distortion) => distortion,
                 // Often, no other vector is tried.
@@ -490,6 +503,11 @@ pub(crate) fn choose_inter_frame_mode(
             result = distortion(&src.y, &blocks.prediction, 16);
             total_cost = weights.cost(rate, result.variance as i32);
         } else {
+            rate += settings.mode_costs.y[0][mode as usize];
+            if weights.min_cost(rate) >= best_cost {
+                thresholds.raise(mode_index);
+                continue;
+            }
             let neighbors = intra_neighbors.get_or_insert_with(|| read_luma_neighbors(frame, input.position));
             result = if mode == MbMode::Dc {
                 // This is the only mode that is often tried.
@@ -499,7 +517,6 @@ pub(crate) fn choose_inter_frame_mode(
                 neighbors.predict(mode, &mut prediction, 16);
                 distortion(&src.y, &prediction, 16)
             };
-            rate += settings.mode_costs.y[0][mode as usize];
             total_cost = weights.cost(rate, result.variance as i32);
         }
 
@@ -769,10 +786,8 @@ fn choose_chroma_mode(src: &SourceMb, frame: &FrameBuffer, MbPosition { row, col
     for (plane, src) in frame.planes[1..].iter().zip(&src.uv) {
         let position = plane.at(col * 8, row * 8);
         let neighbors = Neighborhood::<8>::read(&plane.data, position, plane.stride, row > 0, col > 0);
-        for (&mode, error) in Y_MODES.iter().zip(&mut errors) {
-            let mut prediction = [0; 64];
-            neighbors.predict(mode, &mut prediction, 8);
-            *error += sse::<8>(src, 8, &prediction, 8);
+        for (error, sse) in errors.iter_mut().zip(chroma_mode_errors(src, &neighbors)) {
+            *error += sse;
         }
     }
     let mut best = 0;
@@ -782,6 +797,28 @@ fn choose_chroma_mode(src: &SourceMb, frame: &FrameBuffer, MbPosition { row, col
         }
     }
     Y_MODES[best]
+}
+
+/// Sum of the squared differences between a block and its prediction with each one of [`Y_MODES`].
+///
+/// The predictions stay in registers, which is much faster than [`Neighborhood::predict`].
+fn chroma_mode_errors(src: &[u8; 64], neighbors: &Neighborhood<8>) -> [u32; 4] {
+    let [above, _] = widen(load_row::<8>(&neighbors.above, 0));
+    let average = i16x8::splat(neighbors.average().into());
+    let mut errors = [i32x4::ZERO; 4];
+    for (y, &left) in neighbors.left.iter().enumerate() {
+        let [src, _] = widen(load_row::<8>(src, y * 8));
+        let step = i16x8::splat(i16::from(left) - i16::from(neighbors.above_left));
+        let true_motion = (above + step).max(i16x8::ZERO).min(i16x8::splat(255));
+        for (error, prediction) in errors
+            .iter_mut()
+            .zip([average, above, i16x8::splat(left.into()), true_motion])
+        {
+            let differences = src - prediction;
+            *error += differences.dot(differences);
+        }
+    }
+    errors.map(|error| error.reduce_add() as u32)
 }
 
 /// Modes of the 4x4 blocks of a macroblock.
@@ -909,4 +946,32 @@ pub(crate) fn choose_key_frame_mode(
         }
     }
     (info, best_rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::distortion::sse;
+
+    #[test]
+    fn chroma_modes_have_the_errors_of_their_predictions() {
+        let mut state = 11u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as u8
+        };
+        for i in 0..200 {
+            // Also with the largest differences.
+            let mut sample = || if i % 2 == 0 { random() } else { random() / 128 * 255 };
+            let src: [u8; 64] = core::array::from_fn(|_| sample());
+            let plane: [u8; 81] = core::array::from_fn(|_| sample());
+            let neighbors = Neighborhood::<8>::read(&plane, 10, 9, i % 3 > 0, i % 5 > 0);
+            let expected = [0, 1, 2, 3].map(|mode| {
+                let mut prediction = [0; 64];
+                neighbors.predict(Y_MODES[mode], &mut prediction, 8);
+                sse::<8>(&src, 8, &prediction, 8)
+            });
+            assert_eq!(chroma_mode_errors(&src, &neighbors), expected);
+        }
+    }
 }

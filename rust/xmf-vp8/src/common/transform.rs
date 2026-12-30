@@ -81,6 +81,48 @@ pub(crate) fn idct_add(coeffs: &[i16; 16], samples: &mut [u8], position: usize, 
     add_rows(residual.map(|row| row >> 3), samples, position, stride);
 }
 
+/// Same as [`idct_add`] for two blocks side by side.
+#[inline]
+pub(crate) fn idct_add_pair(coeffs: [&[i16; 16]; 2], samples: &mut [u8], position: usize, stride: usize) {
+    let [a, b]: [[u64; 4]; 2] = coeffs.map(|coeffs| cast(*coeffs));
+    let rows = [0, 1, 2, 3].map(|i| cast([a[i], b[i]]));
+    let [mut first, other @ ..] = transpose_pair(idct_1d(rows));
+    first += Lanes::splat(4);
+    let residual = transpose_pair(idct_1d([first, other[0], other[1], other[2]]));
+    add_wide_rows(residual.map(|row| row >> 3), samples, position, stride);
+}
+
+/// Same as [`transpose`] for two blocks: one in the first four lanes, and one in the last ones.
+#[inline]
+fn transpose_pair([r0, r1, r2, r3]: [Lanes; 4]) -> [Lanes; 4] {
+    let ([a_even, b_even], [a_odd, b_odd]) = (interleave(r0, r2), interleave(r1, r3));
+    let ([a01, a23], [b01, b23]) = (interleave(a_even, a_odd), interleave(b_even, b_odd));
+    let halves = |a: Lanes, b: Lanes| {
+        let ([a0, a1], [b0, b1]): ([u64; 2], [u64; 2]) = (cast(a), cast(b));
+        [cast([a0, b0]), cast([a1, b1])]
+    };
+    let ([c0, c1], [c2, c3]) = (halves(a01, b01), halves(a23, b23));
+    [c0, c1, c2, c3]
+}
+
+/// Same as [`idct_dc_add`] for two blocks side by side.
+#[inline]
+pub(crate) fn idct_dc_add_pair(dcs: [i16; 2], samples: &mut [u8], position: usize, stride: usize) {
+    let [a, b] = dcs.map(|dc| [dc.wrapping_add(4) >> 3; 4]);
+    add_wide_rows([cast([a, b]); 4], samples, position, stride);
+}
+
+#[inline]
+fn add_wide_rows(residual: [Lanes; 4], samples: &mut [u8], position: usize, stride: usize) {
+    for (y, residual) in residual.into_iter().enumerate() {
+        let position = position + y * stride;
+        let row = u64::from_ne_bytes(read_row(samples, position));
+        let sum = Lanes::from_u8x16_low(cast([row, 0])).saturating_add(residual);
+        let [row, _]: [[u8; 8]; 2] = cast(u8x16::narrow_i16x8(sum, sum));
+        write_row(samples, position, &row);
+    }
+}
+
 /// Same as [`idct_add`] when only the first coefficient is not zero.
 #[inline]
 pub(crate) fn idct_dc_add(dc: i16, samples: &mut [u8], position: usize, stride: usize) {
@@ -144,5 +186,34 @@ mod tests {
         let expected = [[0, 10, 1, 11, 2, 12, 3, 13], [4, 14, 5, 15, 6, 16, 7, 17]];
         assert_eq!(interleave(a, b).map(Lanes::to_array), expected);
         assert_eq!(portable_interleave(a, b).map(Lanes::to_array), expected);
+    }
+
+    #[test]
+    fn pairs_of_blocks_are_added_like_single_blocks() {
+        const STRIDE: usize = 9;
+        let mut state = 5u32;
+        let mut random = |end: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % end
+        };
+        for i in 0..2000 {
+            // The last ones overflow.
+            let range = [20, 600, 5000, 65536][i % 4];
+            let mut block = || core::array::from_fn(|_| (random(range) as i32 - range as i32 / 2) as i16);
+            let (a, b): ([i16; 16], [i16; 16]) = (block(), block());
+            let before: [u8; 4 * STRIDE] = core::array::from_fn(|_| random(256) as u8);
+
+            let (mut expected, mut samples) = (before, before);
+            idct_add(&a, &mut expected, 0, STRIDE);
+            idct_add(&b, &mut expected, 4, STRIDE);
+            idct_add_pair([&a, &b], &mut samples, 0, STRIDE);
+            assert_eq!(samples, expected, "{a:?} {b:?}");
+
+            let (mut expected, mut samples) = (before, before);
+            idct_dc_add(a[0], &mut expected, 0, STRIDE);
+            idct_dc_add(b[0], &mut expected, 4, STRIDE);
+            idct_dc_add_pair([a[0], b[0]], &mut samples, 0, STRIDE);
+            assert_eq!(samples, expected, "{} {}", a[0], b[0]);
+        }
     }
 }

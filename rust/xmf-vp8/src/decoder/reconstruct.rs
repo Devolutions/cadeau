@@ -4,7 +4,9 @@ use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{MbMode, ModeInfo};
 use crate::common::predict::{self, MbPosition};
 use crate::common::rows::write_row;
-use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh, inverse_walsh_dc};
+use crate::common::transform::{
+    idct_add, idct_add_pair, idct_dc_add, idct_dc_add_pair, inverse_walsh, inverse_walsh_dc,
+};
 use crate::decoder::tokens::{Block, BlockContent, Residual};
 
 /// Predicts an intra macroblock. Adds the luma residual of [`MbMode::Blocks`], because each block uses the ones before.
@@ -66,9 +68,17 @@ pub(crate) fn add_residual(
 /// Adds a square of blocks, `cols` per row.
 fn add_blocks(plane: &mut PlaneBuffer, position: usize, cols: usize, blocks: &[Block]) {
     let stride = plane.stride;
-    for (i, block) in blocks.iter().enumerate() {
-        let position = position + 4 * (i / cols * stride + i % cols);
-        add_block(block, &mut plane.data, position, stride);
+    // Two blocks at once take as long as one.
+    for (i, pair) in blocks.chunks_exact(2).enumerate() {
+        let position = position + 4 * (2 * i / cols * stride + 2 * i % cols);
+        let [a, b] = [&pair[0], &pair[1]];
+        match (a.content, b.content) {
+            (BlockContent::Empty, BlockContent::Empty) => {}
+            (BlockContent::Full, _) | (_, BlockContent::Full) => {
+                idct_add_pair([&a.coeffs, &b.coeffs], &mut plane.data, position, stride);
+            }
+            _ => idct_dc_add_pair([a.coeffs[0], b.coeffs[0]], &mut plane.data, position, stride),
+        }
     }
 }
 

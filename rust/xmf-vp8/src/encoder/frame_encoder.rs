@@ -14,7 +14,7 @@ use crate::encoder::bitstream::{
 use crate::encoder::config::{EncoderConfig, ScreenContent};
 use crate::encoder::distortion::LazyWideMb;
 use crate::encoder::error::EncodeError;
-use crate::encoder::filter_level::{FilterSearch, FilteredRow, MAX_LEVELS};
+use crate::encoder::filter_level::{FilterSearch, SearchBuffers};
 use crate::encoder::macroblock::{encode_chroma, encode_intra, encode_luma};
 use crate::encoder::mode_decision::{
     choose_inter_frame_mode, choose_key_frame_mode, ref_frame_costs, AllowedModes, FrameSettings, LastFrameMvs,
@@ -77,7 +77,7 @@ pub(crate) struct FrameEncoder {
     frames: [FrameBuffer; 4],
     references: ReferenceSlots,
     /// For the choice of the level of the loop filter.
-    filtered_rows: [FilteredRow; MAX_LEVELS],
+    filter_search: SearchBuffers,
 
     /// Number of frames, with the dropped ones.
     frame_count: u32,
@@ -231,14 +231,13 @@ impl FrameEncoder {
         let (mb_cols, mb_rows) = (mbs(config.width), mbs(config.height));
         let macroblocks = mb_cols * mb_rows;
         let new_frame = || FrameBuffer::new(mb_cols, mb_rows);
-        let filtered_row = || FilteredRow::new(mb_cols);
         let mut errors = Box::new([0; 1024]);
         errors[0] = macroblocks as u32;
         Some(Self {
             mb_rows,
             mb_cols,
             rate_control: RateControl::new(config, macroblocks),
-            filtered_rows: [filtered_row()?, filtered_row()?, filtered_row()?],
+            filter_search: SearchBuffers::new(mb_cols, mb_rows)?,
             frames: [new_frame()?, new_frame()?, new_frame()?, new_frame()?],
             references: ReferenceSlots {
                 slots: [1, 2, 3],
@@ -613,7 +612,7 @@ impl FrameEncoder {
         let mut search = FilterSearch {
             image,
             frame,
-            filtered: &mut self.filtered_rows,
+            buffers: &mut self.filter_search,
             modes: &self.modes,
             kind: plan.features.filter_kind,
             deltas: &FILTER_DELTAS,

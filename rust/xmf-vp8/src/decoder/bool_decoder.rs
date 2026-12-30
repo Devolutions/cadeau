@@ -81,10 +81,56 @@ impl<'a> BoolDecoder<'a> {
         bit
     }
 
+    /// Same as [`read`](Self::read), with a path for each result. This is faster when the result is easy to predict.
+    #[inline]
+    pub(crate) fn read_predictable(&mut self, probability: u8) -> bool {
+        let split = 1 + (((self.range - 1) * u32::from(probability)) >> 8);
+        if self.count < 0 {
+            self.fill();
+        }
+        let big_split = u64::from(split) << 56;
+        if self.value >= big_split {
+            self.value -= big_split;
+            self.normalize(self.range - split);
+            true
+        } else {
+            self.normalize(split);
+            false
+        }
+    }
+
+    /// Brings the range back between 128 and 255.
+    #[inline]
+    fn normalize(&mut self, range: u32) {
+        let shift = range.leading_zeros() - 24;
+        self.range = range << shift;
+        self.value <<= shift;
+        self.count -= shift as i32;
+    }
+
     /// Reads a boolean that is false half of the time.
     #[inline]
     pub(crate) fn read_flag(&mut self) -> bool {
         self.read(128)
+    }
+
+    /// Reads the sign of `magnitude`, and applies it. This must not be the first boolean of the data.
+    ///
+    /// Signs cannot be predicted, so there is no branch.
+    #[inline]
+    pub(crate) fn read_sign_of(&mut self, magnitude: i16) -> i16 {
+        if self.count < 0 {
+            self.fill();
+        }
+        // The range is at most 254 after the first boolean, so that both halves need a shift of one bit.
+        let split = (self.range + 1) >> 1;
+        let big_split = u64::from(split) << 56;
+        let is_negative = self.value >= big_split;
+        let mask = u64::from(is_negative).wrapping_neg();
+        self.value = (self.value - (big_split & mask)) << 1;
+        self.range = (split - ((2 * split - self.range) & mask as u32)) << 1;
+        self.count -= 1;
+        (magnitude ^ mask as i16).wrapping_sub(mask as i16)
     }
 
     /// Reads an unsigned number of at most 8 bits.
@@ -110,5 +156,42 @@ impl<'a> BoolDecoder<'a> {
     /// Whether what was read goes past the end of the data.
     pub(crate) fn is_past_end(&self) -> bool {
         self.count > u64::BITS as i32 && self.count < LOTS_OF_BITS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_ways_to_read_give_the_same_booleans() {
+        let mut state = 9u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as u8
+        };
+        let data: Vec<u8> = (0..500).map(|_| random()).collect();
+        let mut reader = BoolDecoder::new(&data);
+        let mut other = reader.clone();
+        assert_eq!(reader.read(128), other.read_predictable(128));
+        // This also reads after the end of the data.
+        for i in 0..10_000 {
+            if random() < 128 {
+                let probability = random().max(1);
+                assert_eq!(
+                    reader.read(probability),
+                    other.read_predictable(probability),
+                    "boolean {i}"
+                );
+            } else {
+                let magnitude = 1 + i16::from(random());
+                let expected = if reader.read_flag() { -magnitude } else { magnitude };
+                assert_eq!(other.read_sign_of(magnitude), expected, "boolean {i}");
+            }
+            assert_eq!(
+                (reader.value, reader.count, reader.range),
+                (other.value, other.count, other.range)
+            );
+        }
     }
 }

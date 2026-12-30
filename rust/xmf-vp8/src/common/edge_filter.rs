@@ -237,6 +237,50 @@ impl EdgeFilter {
     }
 }
 
+/// Below this level, [`EdgeFilter::Macroblock`] does not change the edge on the left of `position`. The sharpness is zero.
+#[inline]
+pub(crate) fn min_level_of_vertical_edge(plane: &PlaneBuffer, position: usize) -> u8 {
+    let (start, stride) = (position - 4, plane.stride);
+    let rows = core::array::from_fn(|i| read_two_rows(&plane.data, start + 2 * i * stride, stride));
+    min_level(&rows_to_samples(rows))
+}
+
+/// Same as [`min_level_of_vertical_edge`] for the edge above `position`.
+#[inline]
+pub(crate) fn min_level_of_horizontal_edge(plane: &PlaneBuffer, position: usize) -> u8 {
+    let (start, stride) = (position - 4 * plane.stride, plane.stride);
+    min_level(&core::array::from_fn(|i| {
+        load_row::<16>(&plane.data, start + i * stride)
+    }))
+}
+
+/// See [`min_level_of_vertical_edge`]. This can be less than the first level that changes samples.
+#[inline]
+fn min_level(&[p3, p2, p1, p0, q0, q1, q2, q3]: &Samples) -> u8 {
+    // The largest value of the filter that rounding changes to zero for all samples, whatever the variance.
+    const NEGLIGIBLE: i8 = 2;
+
+    let largest_step = [(p3, p2), (p2, p1), (p1, p0), (q0, q1), (q1, q2), (q2, q3)]
+        .into_iter()
+        .fold(u8x16::ZERO, |largest, (a, b)| largest.max(abs_diff(a, b)));
+    // See `is_edge_flat`. This is at most 3 times the level, plus 4.
+    let step = abs_diff(p0, q0);
+    let step = step
+        .saturating_add(step)
+        .saturating_add(shift_right(abs_diff(p1, q1), 1))
+        .saturating_sub(u8x16::splat(4));
+    let third = shift_right(step, 2) + shift_right(step, 4) + shift_right(step, 6);
+
+    let [p1, p0, q0, q1] = [p1, p0, q0, q1].map(to_signed);
+    let value = add_step(p1.saturating_sub(q1), p0, q0);
+    let is_unchanged = is_at_most(
+        cast(value + i8x16::splat(NEGLIGIBLE)),
+        u8x16::splat(2 * NEGLIGIBLE as u8),
+    );
+    let levels = largest_step.max(third) | is_unchanged;
+    levels.to_array().into_iter().fold(u8::MAX, u8::min)
+}
+
 /// Whether the two samples on each side of the edge are the same, at each position. If so, no filter changes them.
 ///
 /// This is common on screens, and faster than the filters.
@@ -563,6 +607,40 @@ mod tests {
             }
         }
         assert!(changes.iter().all(|&changes| changes > 1000), "{changes:?}");
+    }
+
+    #[test]
+    fn edges_do_not_change_below_the_lowest_level() {
+        let mut state = 3u32;
+        let mut random = |end: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % end
+        };
+        let mut useful = 0;
+        for _ in 0..20_000 {
+            // The same row everywhere, so that the level is not the lowest one of different rows.
+            let row = rows(&mut random)[0];
+            let min_level = min_level(&row.map(u8x16::splat));
+            for is_key_frame in [false, true] {
+                for level in 1..min_level.min(64) {
+                    let limits = Limits::new(level, 0, is_key_frame);
+                    let filtered = filter_one(EdgeFilter::Macroblock, row, &limits);
+                    assert_eq!(filtered, row, "level {level} of {min_level}");
+                }
+            }
+            useful += i32::from(min_level > 1);
+
+            let plane = |data: Vec<u8>, stride| PlaneBuffer {
+                data,
+                stride,
+                ..PlaneBuffer::default()
+            };
+            let vertical = plane(row.repeat(16), 8);
+            assert_eq!(min_level_of_vertical_edge(&vertical, 4), min_level);
+            let horizontal = plane(row.iter().flat_map(|&sample| [sample; 16]).collect(), 16);
+            assert_eq!(min_level_of_horizontal_edge(&horizontal, 4 * 16), min_level);
+        }
+        assert!(useful > 10_000, "{useful}");
     }
 
     #[test]

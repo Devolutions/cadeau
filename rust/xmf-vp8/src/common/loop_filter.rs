@@ -75,7 +75,9 @@ impl LoopFilter {
         }
     }
 
-    fn level(&self, info: &ModeInfo) -> u8 {
+    /// Level of a macroblock.
+    #[inline]
+    pub(crate) fn level(&self, info: &ModeInfo) -> u8 {
         let mode_class = match info.mode {
             MbMode::Blocks => 0,
             MbMode::Dc | MbMode::Vertical | MbMode::Horizontal | MbMode::TrueMotion | MbMode::ZeroMv => 1,
@@ -210,6 +212,6 @@ impl LoopFilter {
 
 /// Whether the edges between the blocks of a macroblock are filtered.
 #[inline]
-fn has_inner_edges(info: &ModeInfo) -> bool {
+pub(crate) fn has_inner_edges(info: &ModeInfo) -> bool {
     info.mode.is_4x4() || !info.skip_coeff
 }

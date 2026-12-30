@@ -228,6 +228,19 @@ pub(crate) fn row_sse(src: &[u8], row: &[u8]) -> u32 {
     differences.sse.reduce_add() as u32
 }
 
+/// Sum of the squared differences between two blocks of 16 columns, with at most 32 rows.
+#[inline]
+pub(crate) fn sse_of_rows(src: &[u8], src_stride: usize, other: &[u8], stride: usize, rows: usize) -> u32 {
+    let mut differences = Accumulator::new();
+    for y in 0..rows {
+        differences.add_row::<16>(
+            widen(load_row::<16>(src, y * src_stride)),
+            widen(load_row::<16>(other, y * stride)),
+        );
+    }
+    differences.sse.reduce_add() as u32
+}
+
 /// Sum of the squared differences between two square blocks of at most 16x16 samples.
 #[inline]
 pub(crate) fn sse<const SIZE: usize>(src: &[u8], src_stride: usize, other: &[u8], stride: usize) -> u32 {

@@ -50,14 +50,14 @@ impl<'a, 'data> ModeReader<'a, 'data> {
             for mb_col in 0..mb_cols {
                 let index = grid.index(mb_row, mb_col);
                 let segment_id = self.read_segment_id(grid.get(index).segment_id);
-                let skip_coeff = self.skip_prob.is_some_and(|prob| self.reader.read(prob));
+                let skip_coeff = self.skip_prob.is_some_and(|prob| self.reader.read_predictable(prob));
                 let info = match self.ref_frame_probs {
                     None => self.read_key_frame_mode(grid, index),
-                    Some(probs) if !self.reader.read(probs.intra) => self.read_intra_mode(),
+                    Some(probs) if !self.reader.read_predictable(probs.intra) => self.read_intra_mode(),
                     Some(probs) => {
-                        let ref_frame = if !self.reader.read(probs.last) {
+                        let ref_frame = if !self.reader.read_predictable(probs.last) {
                             RefFrame::Last
-                        } else if !self.reader.read(probs.golden) {
+                        } else if !self.reader.read_predictable(probs.golden) {
                             RefFrame::Golden
                         } else {
                             RefFrame::AltRef
@@ -79,10 +79,10 @@ impl<'a, 'data> ModeReader<'a, 'data> {
         let segmentation = &self.state.segmentation;
         if segmentation.must_update_map {
             let probs = segmentation.map_probs;
-            if self.reader.read(probs[0]) {
-                2 + u8::from(self.reader.read(probs[2]))
+            if self.reader.read_predictable(probs[0]) {
+                2 + u8::from(self.reader.read_predictable(probs[2]))
             } else {
-                u8::from(self.reader.read(probs[1]))
+                u8::from(self.reader.read_predictable(probs[1]))
             }
         } else if self.ref_frame_probs.is_none() {
             0
@@ -167,7 +167,10 @@ impl<'a, 'data> ModeReader<'a, 'data> {
     fn read_inter_mode(&mut self, grid: &ModeGrid, index: usize, ref_frame: RefFrame, edges: MbEdges) -> ModeInfo {
         let neighbors = grid.neighbors(index);
         let near_mvs = NearMvs::find(neighbors, ref_frame, &self.state.sign_bias);
-        let mut read = |i: usize| self.reader.read(tables::MODE_CONTEXTS[near_mvs.counts[i]][i]);
+        let mut read = |i: usize| {
+            self.reader
+                .read_predictable(tables::MODE_CONTEXTS[near_mvs.counts[i]][i])
+        };
         let mut info = ModeInfo {
             ref_frame,
             ..ModeInfo::default()

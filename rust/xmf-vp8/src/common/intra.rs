@@ -1,6 +1,7 @@
 //! Prediction from the neighbors in the same frame.
 
 use crate::common::modes::{BlockMode, MbMode};
+use crate::common::rows::read_row;
 
 /// Samples around a square block of `N` samples.
 #[derive(Debug, Clone, Copy)]
@@ -20,8 +21,12 @@ impl<const N: usize> Neighborhood<N> {
         let mut above = [0; N];
         above.copy_from_slice(&plane[position - stride..][..N]);
         let mut left = [0; N];
-        for (y, sample) in left.iter_mut().enumerate() {
-            *sample = plane[position + y * stride - 1];
+        for (i, samples) in left.chunks_exact_mut(8).enumerate() {
+            // Reading 8 samples just after they were written one by one makes the processor wait.
+            let first = position + 8 * i * stride - 1;
+            let sample = |y: usize| u64::from(plane[first + y * stride]);
+            let column = (0..8).fold(0, |column, y| column | sample(y) << (8 * y));
+            samples.copy_from_slice(&column.to_le_bytes());
         }
         Self {
             above,
@@ -55,7 +60,6 @@ impl<const N: usize> Neighborhood<N> {
 
     /// Average of the samples that are in the frame, which is the prediction for [`MbMode::Dc`].
     pub(crate) fn average(&self) -> u8 {
-        let sum = |samples: &[u8; N]| samples.iter().map(|&sample| u32::from(sample)).sum::<u32>();
         let n = N as u32;
         let average = match (self.has_above, self.has_left) {
             (true, true) => (sum(&self.above) + sum(&self.left) + n) / (2 * n),
@@ -65,6 +69,20 @@ impl<const N: usize> Neighborhood<N> {
         };
         average as u8
     }
+}
+
+/// Sum of samples, whose number is a multiple of 8.
+#[inline]
+fn sum<const N: usize>(samples: &[u8; N]) -> u32 {
+    const EVEN: u64 = 0x00ff_00ff_00ff_00ff;
+
+    let sum_of_8 = |samples: &[u8]| {
+        let samples = u64::from_ne_bytes(read_row(samples, 0));
+        let pairs = (samples & EVEN) + (samples >> 8 & EVEN);
+        // The highest 16 bits of the product are the sum of the four pairs.
+        (pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32
+    };
+    samples.chunks_exact(8).map(sum_of_8).sum()
 }
 
 /// Samples around a 4x4 block.
@@ -149,6 +167,21 @@ impl BlockNeighborhood {
                     [last; 4],
                 ]
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_are_added() {
+        assert_eq!(sum(&[255; 16]), 16 * 255);
+        for i in 0..8 {
+            let mut samples = [1; 8];
+            samples[i] = 200;
+            assert_eq!(sum(&samples), 207);
         }
     }
 }

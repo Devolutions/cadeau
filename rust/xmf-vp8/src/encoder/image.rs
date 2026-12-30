@@ -55,6 +55,17 @@ impl<'a> Image<'a> {
         (size(self.width), size(self.height))
     }
 
+    /// The samples of a plane from a position, if the image has `width` columns and `height` rows from there.
+    #[inline]
+    pub(crate) fn area(&self, p: usize, (x, y): (usize, usize), width: usize, height: usize) -> Option<ImagePlane<'a>> {
+        let (plane_width, plane_height) = self.plane_size(p);
+        let ImagePlane { data, stride } = self.planes[p];
+        (x + width <= plane_width && y + height <= plane_height).then(|| ImagePlane {
+            data: &data[y * stride + x..],
+            stride,
+        })
+    }
+
     /// Samples of a row of a plane. The last row is repeated below the image.
     #[inline]
     pub(crate) fn row(&self, p: usize, y: usize) -> &'a [u8] {

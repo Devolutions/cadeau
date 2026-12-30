@@ -7,7 +7,9 @@ use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{BlockMode, MbMode, ModeInfo};
 use crate::common::predict::{self, MbPosition};
 use crate::common::rows::{load_row, write_row};
-use crate::common::transform::{idct_add, idct_dc_add, inverse_walsh, inverse_walsh_dc};
+use crate::common::transform::{
+    idct_add, idct_add_pair, idct_dc_add, idct_dc_add_pair, inverse_walsh, inverse_walsh_dc,
+};
 use crate::encoder::distortion::{chroma_sad, half_block_sads};
 use crate::encoder::quantizer::{BlockQuantizer, QuantizedBlock, Quantizer};
 use crate::encoder::source::SourceMb;
@@ -31,6 +33,17 @@ fn add_block(block: &QuantizedBlock, samples: &mut [u8], position: usize, stride
     }
 }
 
+/// Same as [`add_block`] for two blocks side by side, which take as long as one.
+#[inline]
+fn add_pair([a, b]: [&QuantizedBlock; 2], samples: &mut [u8], position: usize, stride: usize) {
+    let first_coeffs = [a.first_coeff(), b.first_coeff()];
+    if a.len.max(b.len) > 1 {
+        idct_add_pair([cast_ref(&a.coeffs), cast_ref(&b.coeffs)], samples, position, stride);
+    } else if first_coeffs != [0; 2] {
+        idct_dc_add_pair(first_coeffs, samples, position, stride);
+    }
+}
+
 /// Encodes the luma of a macroblock whose prediction is in the frame, and adds the residual to the prediction.
 pub(crate) fn encode_luma(
     src: &SourceMb,
@@ -42,6 +55,12 @@ pub(crate) fn encode_luma(
     let (position, stride) = (luma.at(col * 16, row * 16), luma.stride);
     let dst = &mut luma.data[position..];
     let sads = half_block_sads(&src.y, dst, stride);
+    if sads == [[0; 2]; 4] {
+        // Common on screens.
+        output.y2 = Some(QuantizedBlock::default());
+        output.y = [QuantizedBlock::default(); 16];
+        return;
+    }
     let max_empty_sad = quantizer.y1.max_empty_sads[0];
     let mut first_coeffs = [0; 16];
     // Blocks with small differences only need their first coefficient. They are common, and this is faster.
@@ -68,6 +87,11 @@ pub(crate) fn encode_luma(
         }
     }
     let y2 = quantizer.y2.quantize(cast(walsh(&first_coeffs)));
+    if y2.len == 0 && is_empty == [true; 16] {
+        output.y2 = Some(y2);
+        output.y = [QuantizedBlock::default(); 16];
+        return;
+    }
     let first_coeffs = if y2.len > 1 {
         inverse_walsh(cast_ref(&y2.coeffs))
     } else {
@@ -79,7 +103,10 @@ pub(crate) fn encode_luma(
             *output = QuantizedBlock::default();
         }
         output.set_first_coeff(first_coeffs[block]);
-        add_block(output, dst, predict::block_offset(block, stride), stride);
+    }
+    for (pair, blocks) in output.y.chunks_exact(2).enumerate() {
+        let position = predict::block_offset(2 * pair, stride);
+        add_pair([&blocks[0], &blocks[1]], dst, position, stride);
     }
 }
 
@@ -100,10 +127,10 @@ pub(crate) fn encode_chroma(
             continue;
         }
         let coeffs = dct_8x8(residual_8x8(src, 8, dst, stride));
-        for (block, (output, coeffs)) in output.iter_mut().zip(coeffs).enumerate() {
-            *output = quantizer.uv.quantize(coeffs);
-            add_block(output, dst, 4 * (block / 2 * stride + block % 2), stride);
-        }
+        *output = coeffs.map(|coeffs| quantizer.uv.quantize(coeffs));
+        let [a, b, c, d] = &*output;
+        add_pair([a, b], dst, 0, stride);
+        add_pair([c, d], dst, 4 * stride, stride);
     }
 }
 

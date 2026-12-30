@@ -231,6 +231,15 @@ pub(crate) struct NearMvs {
 
 impl NearMvs {
     pub(crate) fn find(neighbors: Neighbors<'_>, ref_frame: RefFrame, sign_bias: &SignBias) -> Self {
+        if neighbors.above.is_copy() && neighbors.left.is_copy() && neighbors.above_left.is_copy() {
+            // By far the most common case when a part of the picture does not change.
+            return Self {
+                nearest: Mv::ZERO,
+                near: Mv::ZERO,
+                best: Mv::ZERO,
+                counts: [5, 0, 0, 0],
+            };
+        }
         // The first vector stays zero.
         let mut mvs = [Mv::ZERO; 4];
         let mut counts = [0; 4];

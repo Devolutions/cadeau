@@ -121,7 +121,7 @@ fn read_block(
             node_probs = &next_band[1];
             1
         };
-        let value = if reader.read_flag() { -magnitude } else { magnitude };
+        let value = reader.read_sign_of(magnitude);
         let step = if i == 0 { steps.dc } else { steps.ac };
         block.coeffs[ZIGZAG[i]] = value.wrapping_mul(step);
         block.content = if i == 0 {
