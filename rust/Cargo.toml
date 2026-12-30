@@ -7,6 +7,7 @@ members = [
   "xmf-vp8",
   "xmf-vp9",
   "xmf-vp9-avx2",
+  "xmf-av1",
   "xmf-color",
   "xmf-xpp",
   "xmf-stream",

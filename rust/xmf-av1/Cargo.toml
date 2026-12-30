@@ -1,0 +1,19 @@
+[package]
+name = "xmf-av1"
+version = "0.0.0"
+description = "Pure Rust AV1 encoding and decoding for XMF"
+publish = false # Not released until it is complete.
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND BSD-2-Clause" # The tables come from the AV1 specification, see `NOTICE.md`.
+rust-version = "1.84"
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { version = "1.14", features = ["extern_crate_alloc"] }
+wide = "0.7.33" # The version of the other codecs.
