@@ -678,6 +678,17 @@ name = "xmf-mp4"
 version = "0.0.0"
 
 [[package]]
+name = "xmf-opus"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "libloading",
+ "md-5",
+ "safe_arch",
+ "wide",
+]
+
+[[package]]
 name = "xmf-stream"
 version = "0.0.0"
 dependencies = [

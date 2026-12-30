@@ -10,6 +10,7 @@ members = [
   "xmf-h264",
   "xmf-mp4",
   "xmf-av1",
+  "xmf-opus",
   "xmf-color",
   "xmf-xpp",
   "xmf-stream",
