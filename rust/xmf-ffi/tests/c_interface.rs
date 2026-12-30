@@ -89,6 +89,36 @@ fn planes_can_be_interleaved() {
     assert_eq!(convert([ptr::null_mut(), u_start, v_start], [5, 7, 7]), -1);
 }
 
+#[test]
+fn recordings_are_remuxed_with_options() {
+    // A track of two pixels, and a frame.
+    const RECORDING: &[u8] = b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xB8\x15\x49\xA9\x66\x80\
+        \x16\x54\xAE\x6B\x9E\xAE\x9C\xD7\x81\x01\x83\x81\x01\x22\xB5\x9C\x83fre\x86\x85V_VP8\xE0\x86\xB0\x81\x02\xBA\x81\x02\
+        \x1F\x43\xB6\x75\x8B\xE7\x81\x00\xA3\x86\x81\x00\x00\x80\x01\x02";
+    const CUES: &[u8] = b"\x1C\x53\xBB\x6B";
+    const CLUSTER: &[u8] = b"\x1F\x43\xB6\x75";
+
+    let directory = TempDir::new("remux");
+    let (input_path, input) = directory.file("input.webm");
+    let (output_path, output) = directory.file("output.webm");
+    fs::write(input_path, RECORDING).unwrap();
+    let remux = |flags| {
+        let result = unsafe { XmfWebMMuxer_RemuxEx(XmfWebMMuxer_New(), input.as_ptr(), output.as_ptr(), flags) };
+        (result, fs::read(&output_path).unwrap_or_default())
+    };
+    // The first positions are in the seek head.
+    let last_position = |file: &[u8], bytes: &[u8]| file.windows(bytes.len()).rposition(|window| window == bytes);
+
+    assert_eq!(remux(4), (1, Vec::new()));
+    for flags in 0..4 {
+        let (result, file) = remux(flags);
+        assert_eq!(result, 0);
+        let is_cues_first = last_position(&file, CUES) < last_position(&file, CLUSTER);
+        assert_eq!(is_cues_first, flags & 1 != 0, "{flags}");
+        assert_eq!(last_position(&file, b"fre").is_some(), flags & 2 != 0, "{flags}");
+    }
+}
+
 /// Forgetting a function in the list would remove it from the native library.
 #[test]
 fn exports_are_listed() {

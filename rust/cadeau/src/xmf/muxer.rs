@@ -3,8 +3,8 @@ use std::ffi::CString;
 use std::path::Path;
 
 use xmf_sys::{
-    XmfWebMMuxer, XmfWebMMuxer_Free, XmfWebMMuxer_New, XmfWebMMuxer_Remux, XMF_MUXER_FILE_OPEN_ERROR,
-    XMF_MUXER_MUXER_ERROR, XMF_MUXER_PARSER_ERROR,
+    XmfWebMMuxer, XmfWebMMuxer_Free, XmfWebMMuxer_New, XmfWebMMuxer_RemuxEx, XMF_MUXER_FILE_OPEN_ERROR,
+    XMF_MUXER_MUXER_ERROR, XMF_MUXER_PARSER_ERROR, XMF_WEBM_REMUX_CUES_FIRST, XMF_WEBM_REMUX_KEEP_ALL,
 };
 
 #[derive(Debug, Clone)]
@@ -32,8 +32,30 @@ impl fmt::Display for MuxerError {
 
 /// Performs a remux operation on the WebM file found at `input_path` and writes the result into a new file at `output_path`
 pub fn webm_remux(input_path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> Result<(), MuxerError> {
+    webm_remux_with(input_path, output_path, WebmRemuxOptions::default())
+}
+
+/// Options of [`webm_remux_with`]. By default, the result is the same as with [`webm_remux`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebmRemuxOptions {
+    /// Puts the index of the key frames before the frames.
+    ///
+    /// Players can then seek as soon as they have the start of the file, for instance over HTTP.
+    pub cues_first: bool,
+    /// Copies all the video and audio tracks, and all their settings such as the display size and the language.
+    ///
+    /// Otherwise, the frames of all the tracks of a type go to the last one.
+    pub keep_all: bool,
+}
+
+/// Does the same as [`webm_remux`], with options.
+pub fn webm_remux_with(
+    input_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    options: WebmRemuxOptions,
+) -> Result<(), MuxerError> {
     let mut webm_muxer = WebMMuxer::new();
-    webm_muxer.remux(input_path.as_ref(), output_path.as_ref())
+    webm_muxer.remux(input_path.as_ref(), output_path.as_ref(), options)
 }
 
 struct WebMMuxer {
@@ -48,7 +70,7 @@ impl WebMMuxer {
         Self { ptr: inner }
     }
 
-    fn remux(&mut self, input_path: &Path, output_path: &Path) -> Result<(), MuxerError> {
+    fn remux(&mut self, input_path: &Path, output_path: &Path, options: WebmRemuxOptions) -> Result<(), MuxerError> {
         let input_path = input_path
             .to_str()
             .and_then(|s| CString::new(s).ok())
@@ -59,8 +81,16 @@ impl WebMMuxer {
             .and_then(|s| CString::new(s).ok())
             .ok_or(MuxerError::BadArgument { name: "output_path" })?;
 
+        let mut flags = 0;
+        if options.cues_first {
+            flags |= XMF_WEBM_REMUX_CUES_FIRST;
+        }
+        if options.keep_all {
+            flags |= XMF_WEBM_REMUX_KEEP_ALL;
+        }
+
         // SAFETY: input_path and output_path are valid C strings (null-terminated char arrays).
-        let ret = unsafe { XmfWebMMuxer_Remux(self.ptr, input_path.as_ptr(), output_path.as_ptr()) };
+        let ret = unsafe { XmfWebMMuxer_RemuxEx(self.ptr, input_path.as_ptr(), output_path.as_ptr(), flags) };
 
         match ret {
             XMF_MUXER_FILE_OPEN_ERROR => Err(MuxerError::FileOpen),

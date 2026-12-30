@@ -17,6 +17,7 @@ field, and because the parser has to tolerate the same damage. The existing crat
 | `Segment::AddFrame`, `AddGenericFrame` | `Muxer::write_frame` |
 | `Segment::Finalize` | `Muxer::finalize`, which returns the output |
 | `XmfWebMMuxer_Remux` | `remux_file`, or `Recording::parse` then `Recording::remux` |
+| `Segment::set_reserve_cues_space`, `OutputCues` | `SegmentHeader::cues_room` |
 | `-1001`, `-1002`, `-1003` | `RemuxError::Open`, `RemuxError::Parse`, `RemuxError::Mux` |
 
 ## Deliberate differences
@@ -41,7 +42,29 @@ field, and because the parser has to tolerate the same damage. The existing crat
   of these cases when the rest of the cluster ends after the file.
 - Limits protect from hostile input: 64 MiB for tags, names and codec data, 256 MiB for audio that waits for video.
 - libwebm features that libxmf does not use are not ported: chapters, chunking, accurate cluster durations, block
-  additions, metadata tracks, and moving the cues to the front.
+  additions and metadata tracks.
+
+## Options
+
+The output is the one of libwebm unless one of these is used:
+
+- `SegmentHeader::cues_room` keeps room for the cues before the clusters. libwebm rewrites the file instead, in two passes.
+  When the cues are too large, every second one is left out until they fit. They are at the end when none fits.
+- `SegmentHeader::has_only_keyframe_cues` leaves out the cues that do not lead to a keyframe.
+- `RemuxOptions::cues_first` calculates the room from the input. A little of it is left empty.
+- `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video and audio tracks are copied,
+  with their settings, and the cues index the keyframes of the video. These are still lost: subtitles, chapters, tags after
+  the clusters, transparency, and the flags of tracks other than default and forced. Invalid values are left out.
+
+In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter.
+
+## VP9
+
+libwebm leaves the codec private data to its caller, and libxmf never wrote any for VP9. It is optional, so nothing changes
+by default. `Vp9Config` makes it from the first packet, as the WebM container guidelines describe it. The level is the
+lowest one for the size and the frame rate. It does not take the bit rate into account.
+
+The tests compare it with what FFmpeg writes for MP4 files.
 
 ## AV1
 

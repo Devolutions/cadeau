@@ -5,9 +5,10 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::{error, fmt, vec};
 
-use crate::header::{SegmentHeader, TrackNumber};
-use crate::mux::{ratio, Frame, MuxError, Muxer};
-use crate::parse::{read_header, Block, Cluster, ClusterScanner, FrameRange, InputTrack, ParseError, Source};
+use crate::ebml::{uint_len, SMALLEST_VOID};
+use crate::header::{SegmentHeader, TrackNumber, MAX_CUES_ROOM};
+use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
+use crate::parse::{read_header, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack, ParseError, Source};
 
 /// Error returned when a recording cannot be rewritten.
 #[derive(Debug)]
@@ -53,6 +54,22 @@ impl From<MuxError> for RemuxError {
     }
 }
 
+/// Options to rewrite a recording. By default, the result is the same as with libxmf.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemuxOptions {
+    /// Puts the cues before the clusters, so that players can seek as soon as they have the start of the file.
+    ///
+    /// The input is then read twice, but without its frames the first time.
+    pub cues_first: bool,
+    /// Copies all the video and audio tracks, and settings that are lost otherwise.
+    ///
+    /// Each track then keeps its own frames. The settings are the ID, language, default duration, flags and delays of the
+    /// tracks, the size, unit and cropping of the display, the stereo mode, the exact sampling frequency, and the title and
+    /// the date of the file. The cues only have keyframes, of the first video track when there is one.
+    pub keep_all: bool,
+}
+
 /// Existing WebM file, whose end may be missing or damaged.
 ///
 /// Recordings made in a browser, or interrupted, have no duration, no cues and clusters of unknown size, which prevents
@@ -68,6 +85,7 @@ pub struct Recording<R> {
     duration: Option<f64>,
     input_tracks: Vec<TrackMapping>,
     clusters: ClusterScanner,
+    options: RemuxOptions,
 }
 
 /// Where the frames of an input track go.
@@ -87,21 +105,39 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// Fails when the input fails, or when it is not a valid WebM file up to the point where it is cut short.
     pub fn parse(reader: R) -> Result<Self, ParseError> {
+        Self::parse_with(reader, RemuxOptions::default())
+    }
+
+    /// Does the same as [`parse`](Self::parse), with options.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`parse`](Self::parse).
+    pub fn parse_with(reader: R, options: RemuxOptions) -> Result<Self, ParseError> {
         let mut source = Source::new(reader)?;
-        let input = read_header(&mut source)?;
+        let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
+        let input = read_header(&mut source, detail)?;
         check_clusters(&mut source, input.clusters.clone())?;
 
         let mut header = SegmentHeader::new("Devolutions Cadeau");
-        header.timecode_scale_ns = input.timecode_scale_ns;
+        header.timecode_scale_ns = input.info.timecode_scale_ns;
+        header.title = input.info.title;
+        header.date_utc_ns = input.info.date_utc_ns;
         header.tags = input.tags;
-        let input_tracks = map_tracks(input.tracks, &mut header);
+        header.has_only_keyframe_cues = options.keep_all;
+        let input_tracks = if options.keep_all {
+            map_all_tracks(input.tracks, &mut header)
+        } else {
+            map_tracks(input.tracks, &mut header)
+        };
         Ok(Self {
             source,
             header,
-            timecode_scale_ns: input.timecode_scale_ns,
-            duration: input.duration,
+            timecode_scale_ns: input.info.timecode_scale_ns,
+            duration: input.info.duration,
             input_tracks,
             clusters: input.clusters,
+            options,
         })
     }
 
@@ -121,13 +157,17 @@ impl<R: Read + Seek> Recording<R> {
     /// Writes a seekable copy of the recording to `output`, which is returned.
     ///
     /// Only video and audio tracks are copied. When there are several of the same type, all their frames go to the last
-    /// one.
+    /// one, unless [`RemuxOptions::keep_all`] is set. A frame that has nothing to store is left out, such as an AV1 packet
+    /// with only a delimiter.
     ///
     /// # Errors
     ///
     /// Fails when a cluster starts with an invalid block, when the timestamps go backward, when there are no frames, or
     /// when the input or the output fails.
-    pub fn remux<W: Write + Seek>(self, output: W) -> Result<W, RemuxError> {
+    pub fn remux<W: Write + Seek>(mut self, output: W) -> Result<W, RemuxError> {
+        if self.options.cues_first && self.header.cues_room.is_none() {
+            self.header.cues_room = Some(self.measure_cues()?);
+        }
         let mut muxer = Muxer::new_seekable(output, self.header.clone())?;
         if let Some(duration) = self.duration {
             // The ratio is exactly 1 unless the scale was changed.
@@ -135,22 +175,56 @@ impl<R: Read + Seek> Recording<R> {
         }
         let mut frames = self.into_frames();
         while let Some(frame) = frames.next_frame()? {
-            muxer.write_frame(frame)?;
+            muxer.write_frame_unless_empty(frame)?;
         }
         Ok(muxer.finalize()?)
     }
 
     /// Reads the frames, for instance to decode them.
     ///
-    /// They are those that [`remux`](Self::remux) copies: the ones of the last video track and of the last audio track.
+    /// They are those that [`remux`](Self::remux) copies: the ones of the last video track and of the last audio track, or
+    /// of all of them with [`RemuxOptions::keep_all`].
     pub fn into_frames(self) -> Frames<R> {
         Frames {
+            blocks: Blocks::new(self.clusters.clone()),
             recording: self,
-            cluster: None,
             block: None,
             data: Vec::new(),
             is_finished: false,
         }
+    }
+
+    /// Returns how many bytes to keep for the cues of the copy, from the headers of the blocks.
+    ///
+    /// This is a little more than needed: it uses the largest time and position for all the cues. The muxer leaves out some
+    /// cues in case this is not enough.
+    fn measure_cues(&mut self) -> Result<usize, RemuxError> {
+        // Without the time, the position and the header of the cues: `CueTime`, `CueTrack` and so on.
+        const POINT_LEN: usize = 16;
+        const HEADER_LEN: usize = 12;
+
+        let has_video = self.header.has_video();
+        let scale = self.header.timecode_scale_ns.max(1);
+        let max_age = MAX_CLUSTER_DURATION_NS.min(MAX_BLOCK_TIMECODE.saturating_mul(scale));
+        let mut last_start: Option<u64> = None;
+        let mut max_timestamp = 0;
+        let mut count = 0usize;
+
+        let mut blocks = Blocks::new(self.clusters.clone());
+        while let Some(block) = blocks.next_block(self)? {
+            let is_video = self.header.track(block.track).is_some_and(|track| track.is_video());
+            let is_old = last_start.map_or(true, |start| block.timestamp_ns.saturating_sub(start) >= max_age);
+            if is_old || (has_video && is_video && block.is_keyframe) {
+                last_start = Some(block.timestamp_ns);
+                count += 1;
+            }
+            max_timestamp = block.timestamp_ns.max(max_timestamp);
+        }
+        // The output has about the size of the input, and this leaves a margin of its size.
+        let max_position = self.source.len().saturating_mul(2);
+        let point_len = POINT_LEN + uint_len(max_timestamp / scale) + uint_len(max_position);
+        let room = HEADER_LEN + count.saturating_mul(point_len) + SMALLEST_VOID;
+        Ok(room.min(MAX_CUES_ROOM))
     }
 
     /// Returns `None` if the track of the block is not copied.
@@ -186,11 +260,18 @@ impl<R: Read + Seek> Recording<R> {
 #[derive(Debug)]
 pub struct Frames<R> {
     recording: Recording<R>,
-    cluster: Option<OpenCluster>,
+    blocks: Blocks,
     block: Option<OpenBlock>,
     /// The last frame.
     data: Vec<u8>,
     is_finished: bool,
+}
+
+/// Position in the blocks of a recording.
+#[derive(Debug)]
+struct Blocks {
+    clusters: ClusterScanner,
+    cluster: Option<OpenCluster>,
 }
 
 #[derive(Debug)]
@@ -229,7 +310,7 @@ impl<R: Read + Seek> Frames<R> {
                     break (block, range);
                 }
             }
-            self.block = self.next_block()?;
+            self.block = self.blocks.next_block(&mut self.recording)?;
             if self.block.is_none() {
                 return Ok(None);
             }
@@ -248,14 +329,22 @@ impl<R: Read + Seek> Frames<R> {
             data: &self.data,
         }))
     }
+}
+
+impl Blocks {
+    fn new(clusters: ClusterScanner) -> Self {
+        Self {
+            clusters,
+            cluster: None,
+        }
+    }
 
     /// Opens the next block to copy.
-    fn next_block(&mut self) -> Result<Option<OpenBlock>, RemuxError> {
+    fn next_block<R: Read + Seek>(&mut self, recording: &mut Recording<R>) -> Result<Option<OpenBlock>, RemuxError> {
         loop {
-            let recording = &mut self.recording;
             let Some(OpenCluster { cluster, is_new }) = &mut self.cluster else {
                 // The clusters were checked, hence the only other error is where the file is cut short.
-                let Some(cluster) = none_if_truncated(recording.clusters.next_cluster(&mut recording.source))? else {
+                let Some(cluster) = none_if_truncated(self.clusters.next_cluster(&mut recording.source))? else {
                     return Ok(None);
                 };
                 self.cluster = Some(OpenCluster { cluster, is_new: true });
@@ -276,7 +365,7 @@ impl<R: Read + Seek> Frames<R> {
                 Err(_) if cluster.has_unknown_size() => return Ok(None),
                 Err(_) => {}
             }
-            recording.clusters.resume_after(cluster);
+            self.clusters.resume_after(cluster);
             self.cluster = None;
         }
     }
@@ -341,6 +430,17 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
     mappings
 }
 
+/// Adds the video and audio tracks to `header`, each with its own frames.
+fn map_all_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMapping> {
+    let to_mapping = |track: InputTrack| TrackMapping {
+        input_number: track.number,
+        // At most one track is lost, since track numbers are unique and go up to 127.
+        output: track.description.and_then(|track| header.add_track(track).ok()),
+    };
+    // The cues index the first video track by default.
+    input.into_iter().map(to_mapping).collect()
+}
+
 /// Rewrites the recording at `input` as a seekable file at `output`, which is created or replaced.
 ///
 /// The input is never modified. The output is not touched when the input is invalid or when it is the same file. When
@@ -352,10 +452,23 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
 ///   includes an input that is open for writing elsewhere.
 /// - The cases listed by [`Recording::parse`] and [`Recording::remux`].
 pub fn remux_file(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), RemuxError> {
+    remux_file_with(input, output, RemuxOptions::default())
+}
+
+/// Does the same as [`remux_file`], with options.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`remux_file`].
+pub fn remux_file_with(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: RemuxOptions,
+) -> Result<(), RemuxError> {
     let input = open_input(input.as_ref()).map_err(RemuxError::Open)?;
     #[cfg(unix)]
     let input_metadata = input.metadata().map_err(RemuxError::Open)?;
-    let recording = Recording::parse(input)?;
+    let recording = Recording::parse_with(input, options)?;
     #[cfg(unix)]
     check_is_another_file(&input_metadata, output.as_ref()).map_err(RemuxError::Open)?;
     let output = File::create(output).map_err(RemuxError::Open)?;

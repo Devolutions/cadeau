@@ -16,6 +16,11 @@ pub type XmfRecorder = c_void;
 
 pub type XmfWebMMuxer = c_void;
 
+/// Puts the index of the key frames before the frames.
+pub const XMF_WEBM_REMUX_CUES_FIRST: u32 = 1;
+/// Copies all the video and audio tracks, and all their settings.
+pub const XMF_WEBM_REMUX_KEEP_ALL: u32 = 2;
+
 pub const XMF_MUXER_FILE_OPEN_ERROR: c_int = -1001;
 pub const XMF_MUXER_PARSER_ERROR: c_int = -1002;
 pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
@@ -59,6 +64,7 @@ pub mod raw {
 
             // Muxer
             fn XmfWebMMuxer_Remux(ctx: *mut XmfWebMMuxer, inputPath: *const c_char, outputPath: *const c_char) -> c_int,
+            fn XmfWebMMuxer_RemuxEx(ctx: *mut XmfWebMMuxer, inputPath: *const c_char, outputPath: *const c_char, flags: u32) -> c_int,
             fn XmfWebMMuxer_New() -> *mut XmfWebMMuxer,
             fn XmfWebMMuxer_Free(ctx: *mut XmfWebMMuxer) -> (),
 

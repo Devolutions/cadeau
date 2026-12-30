@@ -1,9 +1,15 @@
 use core::ffi::{c_char, c_int};
 use core::ptr;
 
-use xmf_webm::{remux_file, RemuxError};
+use xmf_webm::{remux_file_with, RemuxError, RemuxOptions};
 
 use crate::{guard, path};
+
+/// Puts the cues before the clusters.
+const CUES_FIRST: u32 = 1;
+
+/// Copies all the video and audio tracks, with all their settings.
+const KEEP_ALL: u32 = 2;
 
 /// Repairs recordings. It has no state, so the only instance is shared.
 pub struct XmfWebMMuxer(());
@@ -29,9 +35,28 @@ pub extern "C" fn XmfWebMMuxer_Free(_muxer: *mut XmfWebMMuxer) {}
 /// The paths must be null or null-terminated strings.
 #[no_mangle]
 pub unsafe extern "C" fn XmfWebMMuxer_Remux(
+    muxer: *mut XmfWebMMuxer,
+    input_path: *const c_char,
+    output_path: *const c_char,
+) -> c_int {
+    // SAFETY: Same contract.
+    unsafe { XmfWebMMuxer_RemuxEx(muxer, input_path, output_path, 0) }
+}
+
+/// Does the same as [`XmfWebMMuxer_Remux`], with options: 1 to put the index before the frames, so that players can seek as
+/// soon as they have the start of the file, and 2 to copy all the video and audio tracks with all their settings.
+///
+/// Also returns 1 if `flags` has other bits.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMMuxer_RemuxEx(
     _muxer: *mut XmfWebMMuxer,
     input_path: *const c_char,
     output_path: *const c_char,
+    flags: u32,
 ) -> c_int {
     const OPEN_ERROR: c_int = -1001;
     const PARSE_ERROR: c_int = -1002;
@@ -46,8 +71,14 @@ pub unsafe extern "C" fn XmfWebMMuxer_Remux(
         let (Some(input), Some(output)) = (input, output) else {
             return OPEN_ERROR;
         };
+        if flags & !(CUES_FIRST | KEEP_ALL) != 0 {
+            return OTHER_ERROR;
+        }
+        let mut options = RemuxOptions::default();
+        options.cues_first = flags & CUES_FIRST != 0;
+        options.keep_all = flags & KEEP_ALL != 0;
 
-        match remux_file(input, output) {
+        match remux_file_with(input, output, options) {
             Ok(()) => 0,
             Err(RemuxError::Open(_)) => OPEN_ERROR,
             Err(RemuxError::Parse(_)) => PARSE_ERROR,

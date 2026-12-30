@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use xmf_webm::Recording;
+use xmf_webm::{Recording, RemuxOptions};
 
 use crate::files::comparable_recordings;
 
@@ -29,13 +29,18 @@ impl Random {
 
 /// Remuxes a file that may be invalid, and checks the size of the result.
 fn check(input: &[u8]) {
-    let Ok(recording) = Recording::parse(Cursor::new(input)) else {
-        return;
-    };
-    if let Ok(output) = recording.remux(Cursor::new(Vec::new())) {
-        // Each frame can start a cluster and have a cue point.
-        let len = output.into_inner().len();
-        assert!(len <= 1024 + 64 * input.len(), "{len} bytes from {}", input.len());
+    let mut all_options = RemuxOptions::default();
+    all_options.cues_first = true;
+    all_options.keep_all = true;
+    for options in [RemuxOptions::default(), all_options] {
+        let Ok(recording) = Recording::parse_with(Cursor::new(input), options) else {
+            continue;
+        };
+        if let Ok(output) = recording.remux(Cursor::new(Vec::new())) {
+            // Each frame can start a cluster and have a cue point.
+            let len = output.into_inner().len();
+            assert!(len <= 1024 + 64 * input.len(), "{len} bytes from {}", input.len());
+        }
     }
 }
 

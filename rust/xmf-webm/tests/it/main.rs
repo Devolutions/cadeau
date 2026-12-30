@@ -5,5 +5,7 @@ mod corrupted;
 mod ebml;
 mod files;
 mod mux;
+mod options;
 mod reference;
 mod remux;
+mod vp9;

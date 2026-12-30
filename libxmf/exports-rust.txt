@@ -78,5 +78,6 @@ XmfVpxPacket_IsEmpty
 XmfWebMMuxer_Free
 XmfWebMMuxer_New
 XmfWebMMuxer_Remux
+XmfWebMMuxer_RemuxEx
 Xpp_RGBToYCbCr420_8u_P3AC4R
 Xpp_YCbCr420ToRGB_8u_P3AC4R

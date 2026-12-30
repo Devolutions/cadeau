@@ -8,8 +8,8 @@ use std::{error, fmt};
 
 use crate::ebml::id;
 use crate::header::{
-    AudioSettings, Chromaticity, CodecId, Colour, Dimensions, MasteringMetadata, Projection, SimpleTag, Tag, Track,
-    TrackSettings,
+    Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, SimpleTag,
+    StereoMode, Tag, Track, TrackSettings, VideoSettings,
 };
 use crate::mux::to_f32;
 
@@ -84,6 +84,24 @@ impl From<io::Error> for ParseError {
 
 type Result<T, E = ParseError> = std::result::Result<T, E>;
 
+/// Ignores a value that is not valid, for elements that libwebm does not check.
+fn valid<T>(value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ ParseError::Io(_)) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Which settings to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// Only what libxmf copies.
+    Libxmf,
+    /// Everything that this crate can write.
+    All,
+}
+
 /// Random access to the bytes of a file.
 #[derive(Debug)]
 pub(crate) struct Source<R> {
@@ -130,6 +148,11 @@ impl<R: Read + Seek> Source<R> {
             len,
             metadata_left: MAX_METADATA_BYTES,
         })
+    }
+
+    /// Length of the file.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
     }
 
     /// Fills `buffer` with the bytes at `offset`.
@@ -216,6 +239,11 @@ impl<R: Read + Seek> Source<R> {
             .map_err(|_| ParseError::invalid(element.start, "an integer does not fit in 32 bits"))
     }
 
+    fn u32(&mut self, element: Element) -> Result<u32> {
+        u32::try_from(self.uint(element)?)
+            .map_err(|_| ParseError::invalid(element.start, "an integer does not fit in 32 bits"))
+    }
+
     fn int(&mut self, element: Element) -> Result<i64> {
         let bytes = self.integer_bytes(element)?;
         // Moves the sign bit of the shortened integer in place, then extends it.
@@ -293,12 +321,20 @@ impl<R: Read + Seek> Source<R> {
 /// Everything read before the first cluster.
 #[derive(Debug)]
 pub(crate) struct InputHeader {
-    pub(crate) timecode_scale_ns: u64,
-    /// In timecode units.
-    pub(crate) duration: Option<f64>,
+    pub(crate) info: InputInfo,
     pub(crate) tracks: Vec<InputTrack>,
     pub(crate) tags: Vec<Tag>,
     pub(crate) clusters: ClusterScanner,
+}
+
+/// General information about the input.
+#[derive(Debug)]
+pub(crate) struct InputInfo {
+    pub(crate) timecode_scale_ns: u64,
+    /// In timecode units.
+    pub(crate) duration: Option<f64>,
+    pub(crate) title: Option<Vec<u8>>,
+    pub(crate) date_utc_ns: Option<i64>,
 }
 
 /// Track of the input. Only video and audio tracks are described.
@@ -341,7 +377,7 @@ pub(crate) struct FrameRange {
     pub(crate) len: usize,
 }
 
-pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>) -> Result<InputHeader> {
+pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail) -> Result<InputHeader> {
     let (mut position, segment_stop) = find_segment(source)?;
 
     let mut info = None;
@@ -369,20 +405,17 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>) -> Result<Inpu
         }
         match id {
             id::INFO if info.is_some() => return Err(ParseError::invalid(position, "duplicate segment information")),
-            id::INFO => info = Some(read_info(source, element)?),
+            id::INFO => info = Some(read_info(source, element, detail)?),
             id::TRACKS if tracks.is_some() => return Err(ParseError::invalid(position, "duplicate tracks")),
-            id::TRACKS => tracks = Some(read_tracks(source, element)?),
+            id::TRACKS => tracks = Some(read_tracks(source, element, detail)?),
             id::TAGS if tags.is_none() => tags = Some(read_tags(source, element)?),
             _ => {}
         }
         position = element.end;
     }
 
-    let (timecode_scale_ns, duration) =
-        info.ok_or_else(|| ParseError::invalid(position, "the segment information is missing"))?;
     Ok(InputHeader {
-        timecode_scale_ns,
-        duration,
+        info: info.ok_or_else(|| ParseError::invalid(position, "the segment information is missing"))?,
         tracks: tracks.ok_or_else(|| ParseError::invalid(position, "the tracks are missing"))?,
         tags: tags.unwrap_or_default(),
         clusters: ClusterScanner { position, segment_stop },
@@ -451,10 +484,11 @@ fn check_ebml_header<R: Read + Seek>(source: &mut Source<R>, parent: Element) ->
     }
 }
 
-/// Returns the timecode scale and the duration.
-fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<(u64, Option<f64>)> {
+fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<InputInfo> {
     let mut timecode_scale_ns = 1_000_000;
     let mut duration = None;
+    let mut title = None;
+    let mut date_utc_ns = None;
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
@@ -467,6 +501,8 @@ fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<
                 }
                 duration = Some(value);
             }
+            id::TITLE if detail == Detail::All => title = Some(source.text(element)?).filter(|title| !title.is_empty()),
+            id::DATE_UTC if detail == Detail::All => date_utc_ns = valid(source.int(element))?,
             _ => {}
         }
         position = element.end;
@@ -480,16 +516,21 @@ fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<
     if duration_ns.is_some_and(|duration| duration > i64::MAX as f64) {
         return Err(ParseError::invalid(parent.start, "the duration is too large"));
     }
-    Ok((timecode_scale_ns, duration_ns.map(|duration| duration.trunc() / scale)))
+    Ok(InputInfo {
+        timecode_scale_ns,
+        duration: duration_ns.map(|duration| duration.trunc() / scale),
+        title,
+        date_utc_ns,
+    })
 }
 
-fn read_tracks<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<InputTrack>> {
+fn read_tracks<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<Vec<InputTrack>> {
     let mut tracks: Vec<InputTrack> = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
         if element.id == id::TRACK_ENTRY && element.len() > 0 {
-            let track = read_track(source, element)?;
+            let track = read_track(source, element, detail)?;
             if tracks.iter().any(|other| other.number == track.number) {
                 return Err(ParseError::invalid(position, "two tracks have the same number"));
             }
@@ -500,7 +541,7 @@ fn read_tracks<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Resul
     Ok(tracks)
 }
 
-fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<InputTrack> {
+fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<InputTrack> {
     let mut number = None;
     let mut track_type = None;
     let mut codec_id = None;
@@ -534,8 +575,8 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result
     let number = number.ok_or_else(|| ParseError::invalid(parent.start, "a track has no valid number"))?;
     let description = match (track_type, video, audio) {
         (None, _, _) => return Err(ParseError::invalid(parent.start, "a track has no type")),
-        (Some(TRACK_TYPE_VIDEO), Some(video), None) => Some(read_video(source, video, codec_id)?),
-        (Some(TRACK_TYPE_AUDIO), None, Some(audio)) => Some(read_audio(source, audio, codec_id)?),
+        (Some(TRACK_TYPE_VIDEO), Some(video), None) => Some(read_video(source, video, codec_id, detail)?),
+        (Some(TRACK_TYPE_AUDIO), None, Some(audio)) => Some(read_audio(source, audio, codec_id, detail)?),
         (Some(TRACK_TYPE_VIDEO | TRACK_TYPE_AUDIO), _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
             return Err(ParseError::invalid(
                 parent.start,
@@ -544,23 +585,56 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result
         }
         (Some(_), None, None) => None,
     };
-    Ok(InputTrack {
-        number,
-        description: description.map(|mut track| {
-            track.name = name;
-            track.codec_private = codec_private;
-            // libxmf only copies the delays of audio tracks.
-            if !track.is_video() {
-                track.codec_delay_ns = codec_delay_ns;
-                track.seek_pre_roll_ns = seek_pre_roll_ns;
-            }
-            track
-        }),
-    })
+    let description = description.map(|mut track| {
+        track.name = name;
+        track.codec_private = codec_private;
+        // libxmf only copies the delays of audio tracks.
+        if !track.is_video() || detail == Detail::All {
+            track.codec_delay_ns = codec_delay_ns;
+            track.seek_pre_roll_ns = seek_pre_roll_ns;
+        }
+        track
+    });
+    let description = match description {
+        Some(track) if detail == Detail::All => Some(read_other_track_settings(source, parent, track)?),
+        description => description,
+    };
+    Ok(InputTrack { number, description })
 }
 
-/// Reads the settings of a video track that libxmf copies, which leaves out the display size and the stereo mode.
-fn read_video<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id: Option<Vec<u8>>) -> Result<Track> {
+/// Reads the settings of a track that libxmf does not copy.
+fn read_other_track_settings<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    mut track: Track,
+) -> Result<Track> {
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            // Unlike other integers, IDs often use all the 64 bits.
+            id::TRACK_UID => {
+                let uid = valid(source.integer_bytes(element))?.map(u64::from_be_bytes);
+                track.uid = uid.filter(|uid| *uid != 0);
+            }
+            id::LANGUAGE => track.language = Some(source.text(element)?),
+            id::LANGUAGE_BCP47 => track.language_bcp47 = Some(source.text(element)?),
+            id::FLAG_DEFAULT => track.is_default = valid(source.uint(element))? != Some(0),
+            id::FLAG_FORCED => track.is_forced = valid(source.uint(element))?.unwrap_or(0) != 0,
+            id::DEFAULT_DURATION => track.default_duration_ns = valid(source.positive_uint(element))?,
+            _ => {}
+        }
+        position = element.end;
+    }
+    Ok(track)
+}
+
+fn read_video<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    codec_id: Option<Vec<u8>>,
+    detail: Detail,
+) -> Result<Track> {
     let mut size = Dimensions::new(0, 0);
     let mut frame_rate = None;
     let mut colour = None;
@@ -591,8 +665,62 @@ fn read_video<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id:
         settings.frame_rate = frame_rate.map(to_f32);
         settings.colour = colour;
         settings.projection = projection;
+        if detail == Detail::All {
+            read_other_video_settings(source, parent, settings)?;
+        }
     }
     Ok(track)
+}
+
+/// Reads the settings of a video track that libxmf does not copy.
+fn read_other_video_settings<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    settings: &mut VideoSettings,
+) -> Result<()> {
+    let mut display_width = None;
+    let mut display_height = None;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        let cropping = &mut settings.cropping;
+        match element.id {
+            id::PIXEL_CROP_TOP => cropping.top = valid(source.u32(element))?.unwrap_or(0),
+            id::PIXEL_CROP_BOTTOM => cropping.bottom = valid(source.u32(element))?.unwrap_or(0),
+            id::PIXEL_CROP_LEFT => cropping.left = valid(source.u32(element))?.unwrap_or(0),
+            id::PIXEL_CROP_RIGHT => cropping.right = valid(source.u32(element))?.unwrap_or(0),
+            id::DISPLAY_WIDTH => display_width = valid(source.positive_u32(element))?,
+            id::DISPLAY_HEIGHT => display_height = valid(source.positive_u32(element))?,
+            id::DISPLAY_UNIT => {
+                let unit = valid(source.uint(element))?.and_then(DisplayUnit::from_code);
+                settings.display_unit = unit.unwrap_or_default();
+            }
+            id::STEREO_MODE => {
+                let mode = valid(source.uint(element))?.and_then(StereoMode::from_code);
+                settings.stereo_mode = mode.unwrap_or_default();
+            }
+            _ => {}
+        }
+        position = element.end;
+    }
+
+    // Without one of the two, the other one is the size of the picture.
+    let Cropping {
+        top,
+        bottom,
+        left,
+        right,
+    } = settings.cropping;
+    let width = settings.size.width.saturating_sub(left).saturating_sub(right);
+    let height = settings.size.height.saturating_sub(top).saturating_sub(bottom);
+    settings.display_size = match (display_width, display_height) {
+        (None, None) => None,
+        (display_width, display_height) => Some(Dimensions {
+            width: display_width.unwrap_or(width),
+            height: display_height.unwrap_or(height),
+        }),
+    };
+    Ok(())
 }
 
 fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Colour> {
@@ -694,8 +822,14 @@ fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> R
     Ok(projection)
 }
 
-fn read_audio<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id: Option<Vec<u8>>) -> Result<Track> {
+fn read_audio<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    codec_id: Option<Vec<u8>>,
+    detail: Detail,
+) -> Result<Track> {
     let mut sampling_frequency = 8000.0;
+    let mut output_sampling_frequency = None;
     let mut channels = 1;
     let mut bit_depth = None;
 
@@ -709,6 +843,11 @@ fn read_audio<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id:
                     return Err(ParseError::invalid(position, "the sampling frequency is out of range"));
                 }
             }
+            id::OUTPUT_SAMPLING_FREQUENCY if detail == Detail::All => {
+                let frequency = valid(source.float(element))?;
+                output_sampling_frequency =
+                    frequency.filter(|frequency| (1.0..=f64::from(i32::MAX)).contains(frequency));
+            }
             id::CHANNELS => channels = source.positive_u32(element)?,
             id::BIT_DEPTH => bit_depth = Some(source.positive_u32(element)?),
             _ => {}
@@ -716,14 +855,18 @@ fn read_audio<R: Read + Seek>(source: &mut Source<R>, parent: Element, codec_id:
         position = element.end;
     }
 
-    // libxmf copies the sampling frequency as an integer.
+    if detail == Detail::Libxmf {
+        // libxmf copies the sampling frequency as an integer.
+        sampling_frequency = sampling_frequency.trunc();
+    }
     let mut track = Track::audio(
         codec_id.map_or(CodecId::Vorbis, CodecId::from),
-        to_f32(sampling_frequency.trunc()),
+        to_f32(sampling_frequency),
         channels,
     );
-    if let TrackSettings::Audio(AudioSettings { bit_depth: depth, .. }) = &mut track.settings {
-        *depth = bit_depth;
+    if let TrackSettings::Audio(settings) = &mut track.settings {
+        settings.bit_depth = bit_depth;
+        settings.output_sampling_frequency = output_sampling_frequency.map(to_f32);
     }
     Ok(track)
 }

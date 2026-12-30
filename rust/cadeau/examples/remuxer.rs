@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::{env, io};
 
-const USAGE: &str = "--in <PATH> [--out <PATH>] [--lib-xmf <PATH>]";
+use cadeau::xmf::muxer::WebmRemuxOptions;
+
+const USAGE: &str = "--in <PATH> [--out <PATH>] [--cues-first] [--keep-all] [--lib-xmf <PATH>]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -54,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Remuxing {} into {}...", input_path.display(), output_path.display());
 
-    cadeau::xmf::muxer::webm_remux(input_path, output_path)?;
+    cadeau::xmf::muxer::webm_remux_with(input_path, output_path, args.options)?;
 
     println!("OK.");
 
@@ -65,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct Args<'a> {
     input_path: Option<&'a Path>,
     output_path: Option<&'a Path>,
+    options: WebmRemuxOptions,
     #[cfg_attr(not(feature = "dlopen"), allow(dead_code))]
     lib_xmf_path: &'a str,
     show_usage: bool,
@@ -75,6 +78,7 @@ fn parse_args<'a>(mut input: &[&'a str]) -> io::Result<Args<'a>> {
         lib_xmf_path: "./libxmf.so",
         input_path: None,
         output_path: None,
+        options: WebmRemuxOptions::default(),
         show_usage: false,
     };
 
@@ -90,6 +94,14 @@ fn parse_args<'a>(mut input: &[&'a str]) -> io::Result<Args<'a>> {
             }
             ["--output" | "--out" | "-o", value, rest @ ..] => {
                 args.output_path = Some(Path::new(*value));
+                input = rest;
+            }
+            ["--cues-first", rest @ ..] => {
+                args.options.cues_first = true;
+                input = rest;
+            }
+            ["--keep-all", rest @ ..] => {
+                args.options.keep_all = true;
                 input = rest;
             }
             ["--help" | "-h", rest @ ..] => {

@@ -2,9 +2,11 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::ops::Range;
 
 use crate::av1::Av1Config;
 use crate::ebml::{id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE};
+use crate::vp9::Vp9Config;
 use crate::MuxError;
 
 /// Number of the last track that can be encoded on one byte in a block header.
@@ -12,6 +14,9 @@ const MAX_TRACK_NUMBER: u8 = 126;
 
 /// Room kept at the start of a seekable segment for a seek head of five entries of the largest size.
 const SEEK_HEAD_SIZE: usize = 110;
+
+/// Limit on [`SegmentHeader::cues_room`], which is written from memory.
+pub(crate) const MAX_CUES_ROOM: usize = 16 * 1024 * 1024;
 
 const DEFAULT_TIMECODE_SCALE_NS: u64 = 1_000_000;
 
@@ -25,12 +30,25 @@ pub struct SegmentHeader {
     pub muxing_app: Vec<u8>,
     /// Name of the application, as UTF-8.
     pub writing_app: Vec<u8>,
+    /// Title of the file, as UTF-8.
+    pub title: Option<Vec<u8>>,
     /// Creation date, in nanoseconds since 2001-01-01T00:00:00 UTC.
     pub date_utc_ns: Option<i64>,
     /// Tracks, in order: the first one is track number 1.
     pub tracks: Vec<Track>,
     /// Track whose blocks are indexed by the cues. Defaults to the first video track, or else to the first track.
     pub cues_track: Option<TrackNumber>,
+    /// Whether the cues leave out the clusters where the indexed track does not start with a keyframe.
+    ///
+    /// Such clusters exist when keyframes are more than 30 seconds apart. By default the cues have them, like with libwebm.
+    pub has_only_keyframe_cues: bool,
+    /// Bytes to keep for the cues before the first cluster of a seekable file, up to 16 MiB.
+    ///
+    /// Players can then seek as soon as they have the start of the file, for instance over HTTP. A cue point takes about 20
+    /// bytes, and there is one per keyframe of the indexed track. When there are too many of them, some are left out:
+    /// players then start to decode earlier, from another keyframe. The cues are at the end of the file when this is
+    /// absent, or too small for a single cue point. Live outputs ignore it.
+    pub cues_room: Option<usize>,
     /// Tags that apply to the whole segment.
     pub tags: Vec<Tag>,
 }
@@ -43,9 +61,12 @@ impl SegmentHeader {
             timecode_scale_ns: DEFAULT_TIMECODE_SCALE_NS,
             muxing_app: b"xmf".to_vec(),
             writing_app: writing_app.as_bytes().to_vec(),
+            title: None,
             date_utc_ns: None,
             tracks: Vec::new(),
             cues_track: None,
+            has_only_keyframe_cues: false,
+            cues_room: None,
             tags: Vec::new(),
         }
     }
@@ -93,6 +114,9 @@ impl SegmentHeader {
         }
         if self.tracks.len() > usize::from(MAX_TRACK_NUMBER) {
             return Err(MuxError::InvalidHeader("too many tracks"));
+        }
+        if self.cues_room > Some(MAX_CUES_ROOM) {
+            return Err(MuxError::InvalidHeader("the room for the cues is too large"));
         }
         if let Some(number) = self.cues_track {
             self.track(number).ok_or(MuxError::UnknownTrack(number))?;
@@ -179,6 +203,16 @@ pub struct Track {
     pub uid: Option<u64>,
     /// Name shown to users, as UTF-8.
     pub name: Option<Vec<u8>>,
+    /// Language, as three letters of ISO 639-2 such as `fre`. Readers assume English when it is absent.
+    pub language: Option<Vec<u8>>,
+    /// Language, as a BCP 47 tag such as `fr-CA`. Recent readers prefer it to [`language`](Self::language).
+    pub language_bcp47: Option<Vec<u8>>,
+    /// Whether players can choose the track by themselves. This is the default.
+    pub is_default: bool,
+    /// Whether players must show the track, for instance subtitles for the parts in another language.
+    pub is_forced: bool,
+    /// Duration of each frame, in nanoseconds, when they all have the same.
+    pub default_duration_ns: Option<u64>,
     /// Initialization data of the codec.
     pub codec_private: Option<Vec<u8>>,
     /// Delay added by the codec, in nanoseconds.
@@ -197,7 +231,9 @@ impl Track {
             codec_id,
             TrackSettings::Video(VideoSettings {
                 size,
+                cropping: Cropping::default(),
                 display_size: None,
+                display_unit: DisplayUnit::Pixels,
                 stereo_mode: StereoMode::Mono,
                 frame_rate: None,
                 colour: None,
@@ -214,6 +250,16 @@ impl Track {
         track
     }
 
+    /// Creates a video track for a VP9 stream, with its codec private data.
+    ///
+    /// The data is optional: [`Track::video`] works too.
+    #[must_use]
+    pub fn vp9(config: &Vp9Config) -> Self {
+        let mut track = Self::video(CodecId::Vp9, config.size());
+        track.codec_private = Some(config.codec_private());
+        track
+    }
+
     /// Creates an audio track.
     #[must_use]
     pub fn audio(codec_id: CodecId, sampling_frequency: f32, channels: u32) -> Self {
@@ -221,6 +267,7 @@ impl Track {
             codec_id,
             TrackSettings::Audio(AudioSettings {
                 sampling_frequency,
+                output_sampling_frequency: None,
                 channels,
                 bit_depth: None,
             }),
@@ -232,6 +279,11 @@ impl Track {
             codec_id,
             uid: None,
             name: None,
+            language: None,
+            language_bcp47: None,
+            is_default: true,
+            is_forced: false,
+            default_duration_ns: None,
             codec_private: None,
             codec_delay_ns: 0,
             seek_pre_roll_ns: 0,
@@ -271,6 +323,15 @@ impl Track {
             put_uint(out, id::TRACK_NUMBER, number);
             put_uint(out, id::TRACK_UID, self.uid.unwrap_or_else(random_uid));
             put_uint(out, id::TRACK_TYPE, if self.is_video() { 1 } else { 2 });
+            if !self.is_default {
+                put_uint(out, id::FLAG_DEFAULT, 0);
+            }
+            if self.is_forced {
+                put_uint(out, id::FLAG_FORCED, 1);
+            }
+            if let Some(duration) = self.default_duration_ns.filter(|duration| *duration > 0) {
+                put_uint(out, id::DEFAULT_DURATION, duration);
+            }
             if self.codec_delay_ns > 0 {
                 put_uint(out, id::CODEC_DELAY, self.codec_delay_ns);
             }
@@ -283,6 +344,12 @@ impl Track {
             }
             if let Some(name) = &self.name {
                 put_bytes(out, id::NAME, name);
+            }
+            if let Some(language) = &self.language {
+                put_bytes(out, id::LANGUAGE, language);
+            }
+            if let Some(language) = &self.language_bcp47 {
+                put_bytes(out, id::LANGUAGE_BCP47, language);
             }
             match &self.settings {
                 TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out)),
@@ -320,14 +387,72 @@ impl Dimensions {
     }
 }
 
+/// Pixels to hide on each side of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Cropping {
+    /// Rows at the top.
+    pub top: u32,
+    /// Rows at the bottom.
+    pub bottom: u32,
+    /// Columns on the left.
+    pub left: u32,
+    /// Columns on the right.
+    pub right: u32,
+}
+
+/// Unit of a display size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum DisplayUnit {
+    /// Pixels.
+    #[default]
+    Pixels,
+    /// Centimeters.
+    Centimeters,
+    /// Inches.
+    Inches,
+    /// The width and the height only give the aspect ratio.
+    AspectRatio,
+    /// The unit is not known.
+    Unknown,
+}
+
+impl DisplayUnit {
+    fn code(self) -> u64 {
+        match self {
+            Self::Pixels => 0,
+            Self::Centimeters => 1,
+            Self::Inches => 2,
+            Self::AspectRatio => 3,
+            Self::Unknown => 4,
+        }
+    }
+
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        [
+            Self::Pixels,
+            Self::Centimeters,
+            Self::Inches,
+            Self::AspectRatio,
+            Self::Unknown,
+        ]
+        .into_iter()
+        .find(|unit| unit.code() == code)
+    }
+}
+
 /// Settings of a video track.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct VideoSettings {
     /// Size of the encoded frames, in pixels.
     pub size: Dimensions,
+    /// Parts of the frames to hide.
+    pub cropping: Cropping,
     /// Size at which to show the frames, when their pixels are not square.
     pub display_size: Option<Dimensions>,
+    /// Unit of the display size.
+    pub display_unit: DisplayUnit,
     /// Layout of the two views of a stereoscopic video.
     pub stereo_mode: StereoMode,
     /// Informational frame rate, in frames per second.
@@ -342,9 +467,22 @@ impl VideoSettings {
     fn write(&self, out: &mut Vec<u8>) {
         put_uint(out, id::PIXEL_WIDTH, self.size.width.into());
         put_uint(out, id::PIXEL_HEIGHT, self.size.height.into());
+        for (id, value) in [
+            (id::PIXEL_CROP_BOTTOM, self.cropping.bottom),
+            (id::PIXEL_CROP_TOP, self.cropping.top),
+            (id::PIXEL_CROP_LEFT, self.cropping.left),
+            (id::PIXEL_CROP_RIGHT, self.cropping.right),
+        ] {
+            if value > 0 {
+                put_uint(out, id, value.into());
+            }
+        }
         if let Some(display) = self.display_size {
             put_uint(out, id::DISPLAY_WIDTH, display.width.into());
             put_uint(out, id::DISPLAY_HEIGHT, display.height.into());
+        }
+        if self.display_unit != DisplayUnit::Pixels {
+            put_uint(out, id::DISPLAY_UNIT, self.display_unit.code());
         }
         if self.stereo_mode != StereoMode::Mono {
             put_uint(out, id::STEREO_MODE, self.stereo_mode.code());
@@ -367,6 +505,8 @@ impl VideoSettings {
 pub struct AudioSettings {
     /// Samples per second.
     pub sampling_frequency: f32,
+    /// Samples per second once decoded, when the codec changes it.
+    pub output_sampling_frequency: Option<f32>,
     /// Number of channels.
     pub channels: u32,
     /// Bits per sample.
@@ -376,6 +516,9 @@ pub struct AudioSettings {
 impl AudioSettings {
     fn write(&self, out: &mut Vec<u8>) {
         put_float(out, id::SAMPLING_FREQUENCY, self.sampling_frequency);
+        if let Some(frequency) = self.output_sampling_frequency {
+            put_float(out, id::OUTPUT_SAMPLING_FREQUENCY, frequency);
+        }
         put_uint(out, id::CHANNELS, self.channels.into());
         if let Some(bit_depth) = self.bit_depth {
             put_uint(out, id::BIT_DEPTH, bit_depth.into());
@@ -409,6 +552,18 @@ impl StereoMode {
             Self::TopBottomLeftFirst => 3,
             Self::SideBySideRightFirst => 11,
         }
+    }
+
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        [
+            Self::Mono,
+            Self::SideBySideLeftFirst,
+            Self::TopBottomRightFirst,
+            Self::TopBottomLeftFirst,
+            Self::SideBySideRightFirst,
+        ]
+        .into_iter()
+        .find(|mode| mode.code() == code)
     }
 }
 
@@ -671,6 +826,8 @@ pub(crate) struct EncodedHeader {
     pub(crate) duration_offset: usize,
     /// ID and position, relative to the segment payload, of what precedes the clusters.
     pub(crate) seek_entries: Vec<SeekEntry>,
+    /// Empty element to replace with the cues, in seekable files.
+    pub(crate) cues_room: Option<Range<usize>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -722,6 +879,9 @@ impl EncodedHeader {
         if let Some(date) = header.date_utc_ns {
             put_date(&mut info, id::DATE_UTC, date);
         }
+        if let Some(title) = &header.title {
+            put_bytes(&mut info, id::TITLE, title);
+        }
         put_bytes(&mut info, id::MUXING_APP, &header.muxing_app);
         put_bytes(&mut info, id::WRITING_APP, &header.writing_app);
         put_bytes(&mut bytes, id::INFO, &info);
@@ -743,6 +903,15 @@ impl EncodedHeader {
             });
         }
 
+        let cues_room = header
+            .cues_room
+            .filter(|room| kind == OutputKind::Seekable && *room >= 2);
+        let cues_room = cues_room.map(|room| {
+            let start = bytes.len();
+            put_void(&mut bytes, room);
+            start..bytes.len()
+        });
+
         begin(id::CLUSTER, &bytes);
 
         Ok(Self {
@@ -751,6 +920,7 @@ impl EncodedHeader {
             payload_offset,
             duration_offset,
             seek_entries,
+            cues_room,
         })
     }
 }

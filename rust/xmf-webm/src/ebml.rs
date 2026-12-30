@@ -3,6 +3,9 @@
 /// Size field of an element whose size is not known yet. Always 8 bytes, so that the size can be patched in place.
 pub(crate) const UNKNOWN_SIZE: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
+/// Size of the smallest Void element.
+pub(crate) const SMALLEST_VOID: usize = 2;
+
 /// Element IDs, including their length marker.
 pub(crate) mod id {
     pub(crate) const EBML: u32 = 0x1A45_DFA3;
@@ -25,6 +28,7 @@ pub(crate) mod id {
     pub(crate) const TIMECODE_SCALE: u32 = 0x002A_D7B1;
     pub(crate) const DURATION: u32 = 0x4489;
     pub(crate) const DATE_UTC: u32 = 0x4461;
+    pub(crate) const TITLE: u32 = 0x7BA9;
     pub(crate) const MUXING_APP: u32 = 0x4D80;
     pub(crate) const WRITING_APP: u32 = 0x5741;
 
@@ -42,7 +46,12 @@ pub(crate) mod id {
     pub(crate) const TRACK_NUMBER: u32 = 0xD7;
     pub(crate) const TRACK_UID: u32 = 0x73C5;
     pub(crate) const TRACK_TYPE: u32 = 0x83;
+    pub(crate) const FLAG_DEFAULT: u32 = 0x88;
+    pub(crate) const FLAG_FORCED: u32 = 0x55AA;
+    pub(crate) const DEFAULT_DURATION: u32 = 0x0023_E383;
     pub(crate) const NAME: u32 = 0x536E;
+    pub(crate) const LANGUAGE: u32 = 0x0022_B59C;
+    pub(crate) const LANGUAGE_BCP47: u32 = 0x0022_B59D;
     pub(crate) const CODEC_ID: u32 = 0x86;
     pub(crate) const CODEC_PRIVATE: u32 = 0x63A2;
     pub(crate) const CODEC_DELAY: u32 = 0x56AA;
@@ -51,8 +60,13 @@ pub(crate) mod id {
     pub(crate) const VIDEO: u32 = 0xE0;
     pub(crate) const PIXEL_WIDTH: u32 = 0xB0;
     pub(crate) const PIXEL_HEIGHT: u32 = 0xBA;
+    pub(crate) const PIXEL_CROP_BOTTOM: u32 = 0x54AA;
+    pub(crate) const PIXEL_CROP_TOP: u32 = 0x54BB;
+    pub(crate) const PIXEL_CROP_LEFT: u32 = 0x54CC;
+    pub(crate) const PIXEL_CROP_RIGHT: u32 = 0x54DD;
     pub(crate) const DISPLAY_WIDTH: u32 = 0x54B0;
     pub(crate) const DISPLAY_HEIGHT: u32 = 0x54BA;
+    pub(crate) const DISPLAY_UNIT: u32 = 0x54B2;
     pub(crate) const STEREO_MODE: u32 = 0x53B8;
     pub(crate) const FRAME_RATE: u32 = 0x0023_83E3;
 
@@ -92,6 +106,7 @@ pub(crate) mod id {
 
     pub(crate) const AUDIO: u32 = 0xE1;
     pub(crate) const SAMPLING_FREQUENCY: u32 = 0xB5;
+    pub(crate) const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
     pub(crate) const CHANNELS: u32 = 0x9F;
     pub(crate) const BIT_DEPTH: u32 = 0x6264;
 
@@ -111,7 +126,7 @@ pub(crate) mod id {
 }
 
 /// Bytes needed for an unsigned integer. Zero takes one byte.
-fn uint_len(value: u64) -> usize {
+pub(crate) fn uint_len(value: u64) -> usize {
     (1..8).find(|len| value < 1 << (8 * len)).unwrap_or(8)
 }
 
@@ -130,9 +145,12 @@ pub(crate) fn put_id(out: &mut Vec<u8>, id: u32) {
 }
 
 pub(crate) fn put_size(out: &mut Vec<u8>, size: usize) {
-    let size = size as u64;
-    let len = size_len(size);
-    put_be(out, size | 1 << (7 * len), len);
+    put_size_on(out, size, size_len(size as u64));
+}
+
+/// Writes a size on `len` bytes, which must be enough.
+fn put_size_on(out: &mut Vec<u8>, size: usize, len: usize) {
+    put_be(out, size as u64 | 1 << (7 * len), len);
 }
 
 /// Encodes a size on 8 bytes, to replace [`UNKNOWN_SIZE`].
@@ -178,15 +196,33 @@ pub(crate) fn put_master(out: &mut Vec<u8>, id: u32, children: impl FnOnce(&mut 
     put_bytes(out, id, &payload);
 }
 
-/// Writes a Void element that takes exactly `total` bytes, from 2 to 127.
-///
-/// Some larger totals cannot be reached with the shortest size field, and nothing here needs them.
+/// Writes a Void element that takes exactly `total` bytes, which must be at least 2.
 pub(crate) fn put_void(out: &mut Vec<u8>, total: usize) {
-    debug_assert!((2..=127).contains(&total), "unsupported Void size: {total}");
-    let payload = total - 2;
+    debug_assert!(total >= 2, "unsupported Void size: {total}");
+    // With the shortest size field, some totals above 127 cannot be reached.
+    let size_len = if total <= 127 { 1 } else { 8 };
+    let payload = total - 1 - size_len;
     put_id(out, id::VOID);
-    put_size(out, payload);
+    put_size_on(out, payload, size_len);
     out.resize(out.len() + payload, 0);
+}
+
+/// Encodes an element that takes exactly `total` bytes with the Void that follows it, or `None` if it is too large.
+pub(crate) fn encode_in_room(id: u32, payload: &[u8], total: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    put_bytes(&mut out, id, payload);
+    match total.checked_sub(out.len())? {
+        0 => {}
+        1 => {
+            // No element is that small, hence the size field takes the byte. It is never the largest one already.
+            out.clear();
+            put_id(&mut out, id);
+            put_size_on(&mut out, payload.len(), size_len(payload.len() as u64) + 1);
+            out.extend_from_slice(payload);
+        }
+        left => put_void(&mut out, left),
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -256,9 +292,23 @@ mod tests {
 
     #[test]
     fn void_elements_have_the_requested_total_size() {
-        for total in [2, 3, 110, 127] {
+        for total in [2, 3, 110, 127, 128, 129, 130, 20_000] {
             assert_eq!(encode(|out| put_void(out, total)).len(), total);
         }
+    }
+
+    #[test]
+    fn elements_fill_their_room() {
+        let payload = [7; 126];
+        assert_eq!(encode_in_room(id::CUES, &payload, 130), None);
+        for total in [131, 132, 133, 134, 300] {
+            let encoded = encode_in_room(id::CUES, &payload, total).expect("the element fits");
+            assert_eq!(encoded.len(), total);
+        }
+        let encoded = encode_in_room(id::CUES, &payload, 132).expect("the element fits");
+        assert_eq!(encoded[..6], [0x1C, 0x53, 0xBB, 0x6B, 0x40, 126]);
+        let encoded = encode_in_room(id::CUES, &payload, 133).expect("the element fits");
+        assert_eq!(encoded[131..], [0xEC, 0x80]);
     }
 
     #[test]

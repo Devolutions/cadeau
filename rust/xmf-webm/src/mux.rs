@@ -6,17 +6,17 @@ use std::{error, fmt, mem};
 
 use crate::av1;
 use crate::ebml::{
-    fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
+    encode_in_room, fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
 use crate::header::{
     encode_seek_head, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track, TrackNumber,
 };
 
 /// Block timecodes are signed 16-bit offsets from their cluster, and only positive ones are written.
-const MAX_BLOCK_TIMECODE: u64 = 0x7FFF;
+pub(crate) const MAX_BLOCK_TIMECODE: u64 = 0x7FFF;
 
 /// Duration after which a cluster is closed even without a keyframe.
-const MAX_CLUSTER_DURATION_NS: u64 = 30_000_000_000;
+pub(crate) const MAX_CLUSTER_DURATION_NS: u64 = 30_000_000_000;
 
 /// Block header: track number on one byte, timecode on two, flags on one.
 const BLOCK_HEADER_LEN: usize = 4;
@@ -284,6 +284,15 @@ impl<W: Write> Muxer<W> {
     ///   next video frame turn out not to be in order: the output is incomplete, and every later call returns
     ///   [`MuxError::AlreadyFailed`].
     pub fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
+        if self.write_frame_unless_empty(frame)? {
+            Ok(())
+        } else {
+            Err(MuxError::InvalidFrame("the frame is empty"))
+        }
+    }
+
+    /// Does the same as [`write_frame`](Self::write_frame), but returns `false` if there is nothing to store.
+    pub(crate) fn write_frame_unless_empty(&mut self, frame: Frame<'_>) -> Result<bool, MuxError> {
         if self.has_failed {
             return Err(MuxError::AlreadyFailed);
         }
@@ -304,7 +313,7 @@ impl<W: Write> Muxer<W> {
         };
 
         if frame.data.is_empty() {
-            return Err(MuxError::InvalidFrame("the frame is empty"));
+            return Ok(false);
         }
         if frame.data.len() > MAX_FRAME_LEN {
             return Err(MuxError::InvalidFrame("the frame is too large"));
@@ -340,7 +349,7 @@ impl<W: Write> Muxer<W> {
             self.write_now(frame, age, is_video)?;
         }
         self.has_failed = false;
-        Ok(())
+        Ok(true)
     }
 
     /// Writes a frame, after the ones that were held.
@@ -368,7 +377,8 @@ impl<W: Write> Muxer<W> {
 
     /// Writes the remaining frames, the cues and, for a seekable output, the final sizes. Then flushes the output.
     ///
-    /// The duration is the timestamp of the last frame. A segment that is dropped without being finalized is still
+    /// The duration is the timestamp of the last frame. The cues go in the [room](SegmentHeader::cues_room) that was kept
+    /// for them, if any. A segment that is dropped without being finalized is still
     /// readable, up to its last frame.
     ///
     /// # Errors
@@ -396,8 +406,7 @@ impl<W: Write> Muxer<W> {
             self.patch(self.encoded_header.duration_offset as u64, &bytes)?;
         }
 
-        let cues_position = self.segment_position();
-        self.write_cues()?;
+        let cues_position = self.write_cues()?;
 
         let mut seek_entries = mem::take(&mut self.encoded_header.seek_entries);
         seek_entries.push(SeekEntry {
@@ -601,6 +610,9 @@ impl<W: Write> Muxer<W> {
             cluster.block_count += 1;
             if self.is_cue_pending && frame.track == self.cues_track {
                 self.is_cue_pending = false;
+                if self.header.has_only_keyframe_cues && !frame.is_keyframe {
+                    return Ok(());
+                }
                 self.cues.push(CuePoint {
                     timecode,
                     cluster_position: cluster.position,
@@ -611,10 +623,38 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    fn write_cues(&mut self) -> Result<(), MuxError> {
-        let mut payload = Vec::new();
-        for cue in &self.cues {
-            put_master(&mut payload, id::CUE_POINT, |out| {
+    /// Writes the cues before the clusters if there is room, or else at the end. Returns their position in the segment.
+    fn write_cues(&mut self) -> Result<u64, MuxError> {
+        if let Some((offset, bytes)) = self.cues_for_room() {
+            self.patch(offset, &bytes)?;
+            return Ok(offset - self.encoded_header.payload_offset as u64);
+        }
+        let position = self.segment_position();
+        let payload = self.encode_cue_points(1);
+        let mut bytes = Vec::with_capacity(payload.len() + 12);
+        put_bytes(&mut bytes, id::CUES, &payload);
+        self.write(&bytes)?;
+        Ok(position)
+    }
+
+    /// Returns what to write in the room kept for the cues, and where. Leaves out cue points until the others fit.
+    fn cues_for_room(&self) -> Option<(u64, Vec<u8>)> {
+        let room = self.encoded_header.cues_room.clone()?;
+        let mut step = 1;
+        while step < 2 * self.cues.len() {
+            if let Some(bytes) = encode_in_room(id::CUES, &self.encode_cue_points(step), room.len()) {
+                return Some((room.start as u64, bytes));
+            }
+            step *= 2;
+        }
+        None
+    }
+
+    /// Encodes one cue point out of `step`, including the first one.
+    fn encode_cue_points(&self, step: usize) -> Vec<u8> {
+        let mut points = Vec::new();
+        for cue in self.cues.iter().step_by(step) {
+            put_master(&mut points, id::CUE_POINT, |out| {
                 put_uint(out, id::CUE_TIME, cue.timecode);
                 put_master(out, id::CUE_TRACK_POSITIONS, |out| {
                     put_uint(out, id::CUE_TRACK, self.cues_track.get().into());
@@ -625,9 +665,7 @@ impl<W: Write> Muxer<W> {
                 });
             });
         }
-        let mut bytes = Vec::with_capacity(payload.len() + 12);
-        put_bytes(&mut bytes, id::CUES, &payload);
-        self.write(&bytes)
+        points
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), MuxError> {

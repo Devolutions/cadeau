@@ -3,6 +3,27 @@
 #define XMF_MUXER_H
 
 typedef struct xmf_webm_muxer XmfWebMMuxer;
+
+/** Options of XmfWebMMuxer_RemuxEx, which can be combined. */
+typedef enum
+{
+	/**
+	 * Puts the index of the key frames before the frames.
+	 *
+	 * Players can then seek as soon as they have the start of the file, for instance over HTTP.
+	 */
+	XMF_WEBM_REMUX_CUES_FIRST = 1,
+
+	/**
+	 * Copies all the video and audio tracks, and all their settings.
+	 *
+	 * Otherwise, the frames of all the tracks of a type go to the last one, and these are lost: display size, cropping,
+	 * stereo mode, language, default duration, flags and IDs of the tracks, title and date of the file. Subtitles are not
+	 * copied in either case.
+	 */
+	XMF_WEBM_REMUX_KEEP_ALL = 2,
+} XmfWebMRemuxFlags;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -10,6 +31,15 @@ extern "C" {
 	XMF_EXPORT XmfWebMMuxer* XmfWebMMuxer_New();
 
 	XMF_EXPORT int XmfWebMMuxer_Remux(XmfWebMMuxer* muxer, const char* inputPath, const char* outputPath);
+
+	/**
+	 * Same as XmfWebMMuxer_Remux, with options.
+	 *
+	 * @param flags  Values of XmfWebMRemuxFlags, or 0 for the same file as XmfWebMMuxer_Remux.
+	 * @return 0, or -1001 if a file cannot be opened, -1002 if the input is invalid, -1003 if the output cannot be written,
+	 *         or 1 for another error, such as an unknown flag.
+	 */
+	XMF_EXPORT int XmfWebMMuxer_RemuxEx(XmfWebMMuxer* muxer, const char* inputPath, const char* outputPath, uint32_t flags);
 
 	XMF_EXPORT void XmfWebMMuxer_Free(XmfWebMMuxer *muxer);
 
