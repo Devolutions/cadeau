@@ -30,6 +30,8 @@ use crate::codec::tables::TX_MODE_SELECT;
 pub struct StreamConfig {
     pub rate: RateConfig,
     pub speed: Speed,
+    /// Color space and range, as in the stream.
+    pub color: u32,
     pub tile_columns_log2: u32,
     pub threads: usize,
 }
@@ -266,6 +268,7 @@ impl FrameEncoder {
 
         let mut header = FrameHeader {
             is_key,
+            color: self.config.color,
             width,
             height,
             refresh,

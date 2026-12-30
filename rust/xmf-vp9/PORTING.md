@@ -82,6 +82,8 @@ The output of libvpx does not depend on how long the encoding takes: its VP9 enc
 | `speed` | `Four` (default), `Six` (sane), `Nine` (best performance) |
 | `drop_frame_threshold` | 0 (default), 5 (sane), 10 (best performance) |
 
+The defaults of `color_space` and `color_range` are those of libvpx: unknown, and the limited range.
+
 `XmfVpxFrame_GetFlags` returns the sum of:
 
 | Flag | When |

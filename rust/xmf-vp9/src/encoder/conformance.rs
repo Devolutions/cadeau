@@ -43,6 +43,7 @@ fn encoder(case: &Case, speed: Speed) -> FrameEncoder {
             blocks: (case.width.div_ceil(16) * case.height.div_ceil(16)) as i32,
         },
         speed,
+        color: 0,
         tile_columns_log2: case.threads.ilog2(),
         threads: case.threads,
     })

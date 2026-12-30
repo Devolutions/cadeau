@@ -5,6 +5,7 @@ use super::frame::StreamConfig;
 use super::quantize::quantizer_to_qindex;
 use super::ratecontrol::RateConfig;
 use super::speed::Speed;
+use crate::frame::{ColorRange, ColorSpace};
 
 /// Unit of the timestamps, in seconds: `numerator / denominator`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,11 @@ pub struct EncoderConfig {
     pub drop_frame_threshold: u8,
     /// Trade-off between speed and quality.
     pub speed: Speed,
+    /// What the samples mean, from [`ColorSpace::Unknown`] to [`ColorSpace::Bt2020`]. The encoder only writes it in the
+    /// stream, for the players: it does not convert anything.
+    pub color_space: ColorSpace,
+    /// Range of the samples. The encoder only writes it in the stream, like the color space.
+    pub color_range: ColorRange,
     /// Base-2 logarithm of the number of tile columns, from 0 to 6. The width also limits this number: tiles have 256 to
     /// 4096 pixels.
     ///
@@ -67,6 +73,8 @@ impl EncoderConfig {
             max_quantizer: 63,
             drop_frame_threshold: 0,
             speed: Speed::Four,
+            color_space: ColorSpace::Unknown,
+            color_range: ColorRange::Studio,
             tile_columns_log2: 6,
             threads: 1,
         }
@@ -86,6 +94,10 @@ impl EncoderConfig {
                 "quantizer range",
             ),
             (self.drop_frame_threshold <= 100, "drop frame threshold"),
+            (
+                !matches!(self.color_space, ColorSpace::Reserved | ColorSpace::Srgb),
+                "color space",
+            ),
             (self.tile_columns_log2 <= 6, "tile columns"),
             ((1..=64).contains(&self.threads), "threads"),
         ];
@@ -118,6 +130,7 @@ impl EncoderConfig {
                 blocks: (width.div_ceil(16) * height.div_ceil(16)) as i32,
             },
             speed: self.speed,
+            color: (self.color_space as u32) << 1 | self.color_range as u32,
             tile_columns_log2: u32::from(self.tile_columns_log2),
             threads: self.threads as usize,
         })

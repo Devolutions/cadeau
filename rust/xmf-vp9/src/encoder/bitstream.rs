@@ -30,6 +30,8 @@ pub const LOOP_FILTER_REFERENCE_DELTAS: [i32; 4] = [1, 0, -1, -1];
 #[derive(Clone, Debug, Default)]
 pub struct FrameHeader {
     pub is_key: bool,
+    /// Color space and range, as in the stream.
+    pub color: u32,
     pub width: usize,
     pub height: usize,
     /// Which of the last, golden and alternate references the frame replaces.
@@ -206,8 +208,7 @@ fn uncompressed_header(header: &FrameHeader, mode_columns: usize) -> BitWriter {
     bits.write_literal(0b11, 2);
     if header.is_key {
         bits.write_literal(0x49_83_42, 24);
-        // Unknown color space, limited range.
-        bits.write_literal(0, 4);
+        bits.write_literal(header.color, 4);
         bits.write_literal(header.width as u32 - 1, 16);
         bits.write_literal(header.height as u32 - 1, 16);
         bits.write_bit(false);

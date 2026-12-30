@@ -1,8 +1,8 @@
 //! Behavior of the encoder that does not depend on libvpx.
 
 use xmf_vp9::{
-    ConfigError, Decoder, DecoderConfig, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane,
-    References, Speed, Timebase,
+    ColorRange, ColorSpace, ConfigError, Decoder, DecoderConfig, EncodeError, Encoder, EncoderConfig, FrameFlags,
+    Image, ImagePlane, References, Speed, Timebase,
 };
 
 use crate::picture::Picture;
@@ -50,6 +50,31 @@ fn decoded_frames_look_like_the_source() {
                 .sum();
             let error = f64::from(sum) / f64::from(WIDTH * HEIGHT * 3 / 2);
             assert!(error < 12.0, "{speed:?}, frame {time}: {error}");
+        }
+    }
+}
+
+/// The players need them, but the samples do not depend on them.
+#[test]
+fn colors_are_written_in_key_frames() {
+    let source = picture(0);
+    let encode = |color_space, color_range| {
+        let mut encoder = encoder(|config| (config.color_space, config.color_range) = (color_space, color_range));
+        let packet = encoder.encode(&source.as_image(), 0, 1, FrameFlags::default());
+        let packet = packet.expect("the image is valid").expect("frames are not dropped");
+        let mut decoder = Decoder::new(DecoderConfig::default());
+        decoder.decode(packet.data).expect("the packet is valid");
+        let frame = decoder.next_frame().expect("the frame is shown");
+        assert_eq!((frame.color_space(), frame.color_range()), (color_space, color_range));
+        packet.data.to_vec()
+    };
+    let default = encode(ColorSpace::Unknown, ColorRange::Studio);
+    for color_space in [ColorSpace::Bt601, ColorSpace::Bt709, ColorSpace::Bt2020] {
+        for color_range in [ColorRange::Studio, ColorRange::Full] {
+            let packet = encode(color_space, color_range);
+            assert_eq!(packet.len(), default.len());
+            let changed: Vec<_> = (0..packet.len()).filter(|&i| packet[i] != default[i]).collect();
+            assert_eq!(changed, [4]);
         }
     }
 }
@@ -134,7 +159,7 @@ fn settings_out_of_range_are_refused() {
         Encoder::new(config).map(drop)
     };
     assert_eq!(change(|_| {}), Ok(()));
-    let cases: [(Change, &str); 11] = [
+    let cases: [(Change, &str); 13] = [
         (|config| config.width = 0, "size"),
         (|config| config.height = 65536, "size"),
         (|config| config.timebase.numerator = 0, "timebase"),
@@ -146,6 +171,8 @@ fn settings_out_of_range_are_refused() {
             "quantizer range",
         ),
         (|config| config.drop_frame_threshold = 101, "drop frame threshold"),
+        (|config| config.color_space = ColorSpace::Srgb, "color space"),
+        (|config| config.color_space = ColorSpace::Reserved, "color space"),
         (|config| config.tile_columns_log2 = 7, "tile columns"),
         (|config| config.threads = 0, "threads"),
         (|config| config.threads = 65, "threads"),
