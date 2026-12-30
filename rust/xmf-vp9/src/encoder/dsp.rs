@@ -2,7 +2,9 @@
 
 use bytemuck::cast;
 use wide::{i16x8, i32x4, u64x2, u8x16};
+use xmf_vp9_avx2::Avx2;
 
+use super::dsp_avx2;
 use super::picture::Plane;
 use crate::lanes::{absolute_differences, add_pairs, average_down, average_up, load, load_narrow, load_samples, store};
 pub(super) use crate::view::by_width;
@@ -41,7 +43,6 @@ macro_rules! for_each_row {
         $action;
     }};
 }
-
 /// Sum of the squared differences, and sum of the differences.
 #[inline]
 pub fn differences(a: View<'_>, b: View<'_>, width: usize, height: usize) -> (u32, i32) {
@@ -49,6 +50,11 @@ pub fn differences(a: View<'_>, b: View<'_>, width: usize, height: usize) -> (u3
 }
 
 fn differences_of<const W: usize>(a: View<'_>, b: View<'_>, height: usize) -> (u32, i32) {
+    if W >= 32 {
+        if let Some(avx2) = Avx2::detect() {
+            return avx2.run(dsp_avx2::Differences::<W> { a, b, height });
+        }
+    }
     let mut differences = Differences::new();
     for y in (0..height).step_by(ROWS_OF_SUMS) {
         let (a, b) = (a.at(0, y), b.at(0, y));
@@ -343,6 +349,16 @@ fn two_rows(samples: &[u8], stride: usize, y: usize) -> u8x16 {
 /// for all of them, and the processor reads them at the same time.
 #[inline(always)]
 pub fn four_sads<const W: usize>(source: &Packed<'_>, plane: &Plane, starts: [usize; 4], height: usize) -> i32x4 {
+    if W >= 32 {
+        if let Some(avx2) = Avx2::detect() {
+            return i32x4::new(avx2.run(dsp_avx2::FourSads::<W> {
+                source: source.source,
+                plane: View::new(&plane.data, plane.stride),
+                starts,
+                height,
+            }));
+        }
+    }
     let stride = plane.stride;
     let len = (height - 1) * stride + W;
     let [a, b, c, d] = starts;
@@ -409,19 +425,20 @@ pub fn interpolated_variance(
 /// Calls a function whose first generic parameter is a distance in eighths. With a constant, the compiler makes a loop
 /// for each distance.
 macro_rules! by_eighths {
-    ($eighths:expr, $function:ident::<_, $width:literal>($($argument:expr),*)) => {
+    ($eighths:expr, $function:ident$(::<_, $width:literal>)?($($argument:expr),*)) => {
         match $eighths {
-            0 => $function::<0, $width>($($argument),*),
-            1 => $function::<1, $width>($($argument),*),
-            2 => $function::<2, $width>($($argument),*),
-            3 => $function::<3, $width>($($argument),*),
-            4 => $function::<4, $width>($($argument),*),
-            5 => $function::<5, $width>($($argument),*),
-            6 => $function::<6, $width>($($argument),*),
-            _ => $function::<7, $width>($($argument),*),
+            0 => $function::<0 $(, $width)?>($($argument),*),
+            1 => $function::<1 $(, $width)?>($($argument),*),
+            2 => $function::<2 $(, $width)?>($($argument),*),
+            3 => $function::<3 $(, $width)?>($($argument),*),
+            4 => $function::<4 $(, $width)?>($($argument),*),
+            5 => $function::<5 $(, $width)?>($($argument),*),
+            6 => $function::<6 $(, $width)?>($($argument),*),
+            _ => $function::<7 $(, $width)?>($($argument),*),
         }
     };
 }
+pub(super) use by_eighths;
 
 fn interpolated_differences<const W: usize, const ROWS: usize>(
     source: View<'_>,
@@ -429,6 +446,16 @@ fn interpolated_differences<const W: usize, const ROWS: usize>(
     [horizontal, vertical]: [usize; 2],
     height: usize,
 ) -> (u32, i32) {
+    if W >= 32 {
+        if let Some(avx2) = Avx2::detect() {
+            return avx2.run(dsp_avx2::InterpolatedDifferences::<W, ROWS> {
+                source,
+                reference,
+                offset: [horizontal, vertical],
+                height,
+            });
+        }
+    }
     let mut differences = Differences::new();
     let mut rows = [u8x16::ZERO; ROWS];
     let rows = &mut rows[..height + usize::from(vertical != 0)];
@@ -606,6 +633,7 @@ pub fn series_variance(a: &[i16], b: &[i16]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::picture::Picture;
 
     const STRIDE: usize = 80;
 
@@ -637,7 +665,7 @@ mod tests {
     fn blocks_are_compared_like_samples() {
         for [a, b] in &planes() {
             let (first, second) = (View::new(a, STRIDE), View::new(b, STRIDE));
-            for (width, height) in [(4, 8), (8, 4), (8, 8), (16, 32), (32, 16), (64, 64)] {
+            for (width, height) in [(4, 8), (8, 4), (8, 8), (16, 32), (32, 16), (32, 64), (64, 32), (64, 64)] {
                 let (squares, sum, absolute) = compare(|i| a[i], |i| b[i], width, height);
                 assert_eq!(differences(first, second, width, height), (squares, sum));
                 assert_eq!(by_width!(width, sad(first, second, height)), absolute);
@@ -648,12 +676,46 @@ mod tests {
     }
 
     #[test]
+    fn four_blocks_are_compared_like_one() {
+        let [mut plane, ..] = Picture::new(STRIDE, 65).expect("enough memory").planes;
+        for [a, b] in &planes() {
+            for (sample, &value) in plane.data.iter_mut().zip(b.iter().cycle()) {
+                *sample = value;
+            }
+            let source = View::new(a, STRIDE);
+            let starts = [0, 1, 90, plane.stride + 3];
+            for (width, height) in [
+                (8, 8),
+                (8, 16),
+                (16, 8),
+                (16, 32),
+                (32, 16),
+                (32, 64),
+                (64, 32),
+                (64, 64),
+            ] {
+                let expected = starts.map(|start| {
+                    let block = View::new(&plane.data[start..], plane.stride);
+                    by_width!(width, sad(source, block, height)) as i32
+                });
+                let sums = match width {
+                    8 => four_sads::<8>(&Packed::new::<8>(source, height), &plane, starts, height),
+                    16 => four_sads::<16>(&Packed::new::<16>(source, height), &plane, starts, height),
+                    32 => four_sads::<32>(&Packed::new::<32>(source, height), &plane, starts, height),
+                    _ => four_sads::<64>(&Packed::new::<64>(source, height), &plane, starts, height),
+                };
+                assert_eq!(sums.to_array(), expected, "{width}x{height}");
+            }
+        }
+    }
+
+    #[test]
     fn samples_between_others_are_weighted_averages() {
         for [a, b] in &planes() {
             let blend = |a: u8, b: u8, eighths: usize| {
                 ((usize::from(a) * (8 - eighths) + usize::from(b) * eighths + 4) / 8) as u8
             };
-            for (width, height) in [(4, 4), (8, 16), (64, 64)] {
+            for (width, height) in [(4, 4), (8, 16), (16, 8), (32, 16), (64, 64)] {
                 for (x, y) in (0..64).map(|i| (i / 8, i % 8)) {
                     // The samples on the right and below only matter when they have a weight.
                     let row = |i: usize| blend(b[i], if x == 0 { 0 } else { b[i + 1] }, x);

@@ -14,6 +14,7 @@ mod header;
 mod inter;
 pub(crate) mod interpolate;
 pub(crate) mod interpolate8;
+mod interpolate_avx2;
 pub(crate) mod intra;
 pub(crate) mod loopfilter;
 pub(crate) mod post;

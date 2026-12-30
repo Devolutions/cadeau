@@ -13,6 +13,8 @@
 #[cfg(test)]
 use {libloading as _, md5 as _}; // Used by the integration tests.
 
+#[allow(unreachable_pub, clippy::inline_always)]
+mod bytes;
 // The codec follows the names, integer types and structure of the specification.
 #[allow(
     unreachable_pub,

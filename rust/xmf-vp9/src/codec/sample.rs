@@ -5,6 +5,7 @@ use bytemuck::Zeroable;
 use super::edge_filter::{self, Limits};
 use super::edge_filter8;
 use super::frame::{Frame, Planes, Pool, Pools, Samples};
+use super::loopfilter::{PlaneView, Units};
 use super::transform::{self, Residual};
 use super::transform8;
 use super::{interpolate, interpolate8};
@@ -21,13 +22,8 @@ pub trait Sample: Copy + Default + Zeroable + PartialEq + Into<i32> + Send + Syn
     /// `(a + 2 * b + c) / 4`, rounded.
     fn average3(a: Self, b: Self, c: Self) -> Self;
 
-    /// Filters across the vertical edge on the left of the sample `at`. There are eight rows for each of the limits, of
-    /// which there are one or two. `size` is the transform size that sets how many samples can change.
-    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8);
-
-    /// Filters across the horizontal edge above the sample `at`, with eight columns for each of the limits. See
-    /// [`filter_vertical`](Self::filter_vertical).
-    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8);
+    /// Filters the edges of a superblock, whose first sample is at `origin`. The `limits` are those of each level.
+    fn filter_units(view: &mut PlaneView<'_, Self>, origin: usize, units: &Units, limits: &[Limits; 64], bit_depth: u8);
 
     /// Predicts a block, see [`interpolate`](interpolate::interpolate).
     fn interpolate<'a>(
@@ -67,12 +63,14 @@ impl Sample for u8 {
         ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
     }
 
-    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], _bit_depth: u8) {
-        edge_filter8::filter_vertical(data, at, stride, size, limits);
-    }
-
-    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], _bit_depth: u8) {
-        edge_filter8::filter_horizontal(data, at, stride, size, limits);
+    fn filter_units(
+        view: &mut PlaneView<'_, Self>,
+        origin: usize,
+        units: &Units,
+        limits: &[Limits; 64],
+        _bit_depth: u8,
+    ) {
+        edge_filter8::filter_units(view, origin, units, limits);
     }
 
     #[inline(always)]
@@ -126,16 +124,14 @@ impl Sample for u16 {
         (a + 2 * b + c + 2) >> 2
     }
 
-    fn filter_vertical(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8) {
-        for (i, &&limits) in limits.iter().enumerate() {
-            edge_filter::filter_vertical(data, at + 8 * i * stride, stride, size, limits, bit_depth);
-        }
-    }
-
-    fn filter_horizontal(data: &mut [Self], at: usize, stride: usize, size: u8, limits: &[&Limits], bit_depth: u8) {
-        for (i, &&limits) in limits.iter().enumerate() {
-            edge_filter::filter_horizontal(data, at + 8 * i, stride, size, limits, bit_depth);
-        }
+    fn filter_units(
+        view: &mut PlaneView<'_, Self>,
+        origin: usize,
+        units: &Units,
+        limits: &[Limits; 64],
+        bit_depth: u8,
+    ) {
+        edge_filter::filter_units(view, origin, units, limits, bit_depth);
     }
 
     #[inline(always)]

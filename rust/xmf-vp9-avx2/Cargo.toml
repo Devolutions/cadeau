@@ -1,0 +1,16 @@
+[package]
+name = "xmf-vp9-avx2"
+version = "0.0.0"
+description = "Vectors of 32 bytes for `xmf-vp9`, on processors with AVX2"
+publish = false
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["detect"]
+# Without it, the program behaves as if no processor had the instructions.
+detect = []

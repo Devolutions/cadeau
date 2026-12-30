@@ -5,7 +5,8 @@
 use bytemuck::cast;
 use wide::{i16x8, u16x8, CmpGt};
 
-use super::tables::{TX_16X16, TX_4X4};
+use super::loopfilter::{PlaneView, Units, COLUMNS, ROWS};
+use super::tables::{TX_16X16, TX_4X4, TX_8X8};
 use crate::view::{rows_mut, View};
 
 /// Samples along an edge that are filtered together.
@@ -38,6 +39,32 @@ impl Limits {
             limit,
             edge_limit: 2 * (level + 2) + limit,
             threshold: level >> 4,
+        }
+    }
+}
+
+/// Filters the edges of a superblock, whose first sample is at `origin`.
+pub fn filter_units(view: &mut PlaneView<'_, u16>, origin: usize, units: &Units, limits: &[Limits; 64], bit_depth: u8) {
+    let stride = view.stride;
+    for axis in [COLUMNS, ROWS] {
+        let edges = &units.edges[axis];
+        for unit in 0..64 {
+            let (row, column) = (unit / 8, unit % 8);
+            let limits = limits[(units.levels[row] >> (8 * column)) as usize & 63];
+            let at = origin + 8 * row * stride + 8 * column;
+            for (size, offset, units) in [
+                (TX_16X16, 0, edges.size_16),
+                (TX_8X8, 0, edges.size_8),
+                (TX_4X4, 0, edges.size_4),
+                (TX_4X4, 4, edges.middle),
+            ] {
+                if units >> unit & 1 == 0 {
+                } else if axis == COLUMNS {
+                    filter_vertical(view.data, at + offset, stride, size, limits, bit_depth);
+                } else {
+                    filter_horizontal(view.data, at + offset * stride, stride, size, limits, bit_depth);
+                }
+            }
         }
     }
 }

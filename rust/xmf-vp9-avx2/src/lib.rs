@@ -1,0 +1,513 @@
+//! Vectors of 32 bytes for `xmf-vp9`, on processors with AVX2.
+//!
+//! This crate has all the `unsafe` code of the codec, and nothing else of it. All its functions are safe:
+//!
+//! - A vector only comes from an [`Avx2`] or from other vectors, and an [`Avx2`] only exists on a processor with these
+//!   instructions.
+//! - Memory is only read and written through references to arrays of the right length.
+//!
+//! The compiler only uses the instructions inside of [`Avx2::run`]. All that runs there must have the attribute
+//! `#[inline(always)]`. Elsewhere, the operations give the same results, but each one is a call.
+
+#![allow(clippy::inline_always)]
+// Without the instructions, there is nothing to call the functions with.
+#![cfg_attr(
+    not(all(target_arch = "x86_64", feature = "detect")),
+    allow(unreachable_code, unused_variables)
+)]
+
+use std::ops::{Add, BitAnd, BitOr, BitXor, Sub};
+
+/// What is in a vector, or in the proof that there can be one. Without the instructions, there is neither.
+#[cfg(all(target_arch = "x86_64", feature = "detect"))]
+mod available {
+    pub(crate) use std::arch::x86_64::*;
+    pub(crate) use std::mem::transmute;
+
+    pub(crate) type Register = __m256i;
+    pub(crate) type Proof = ();
+}
+#[cfg(not(all(target_arch = "x86_64", feature = "detect")))]
+mod available {
+    pub(crate) type Register = std::convert::Infallible;
+    pub(crate) type Proof = std::convert::Infallible;
+}
+
+#[allow(clippy::wildcard_imports)]
+use available::*;
+
+/// Proof that the processor has the instructions.
+#[derive(Clone, Copy, Debug)]
+pub struct Avx2(Proof);
+
+/// 32 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct U8x32(Register);
+
+/// 16 signed values of 16 bits.
+#[derive(Clone, Copy, Debug)]
+pub struct I16x16(Register);
+
+/// Eight signed values of 32 bits.
+#[derive(Clone, Copy, Debug)]
+pub struct I32x8(Register);
+
+/// Work for [`Avx2::run`].
+pub trait Work {
+    type Output;
+
+    /// Does the work. This must have the attribute `#[inline(always)]`.
+    fn run(self, avx2: Avx2) -> Self::Output;
+}
+
+impl Avx2 {
+    /// Looks for the instructions. The standard library remembers the answer.
+    #[inline(always)]
+    pub fn detect() -> Option<Self> {
+        #[cfg(all(target_arch = "x86_64", feature = "detect"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Some(Avx2(()));
+        }
+        None
+    }
+}
+
+/// Defines functions that call instructions, for a type that only exists if the processor has them.
+macro_rules! instructions {
+    ($type:ident: $(
+        $(#[$attribute:meta])*
+        $name:ident $(<const $constant:ident>)? ($self:ident $(, $argument:ident: $argument_type:ty)*)
+            -> $output:ty { $body:expr }
+    )*) => {
+        impl $type {
+            $(
+                $(#[$attribute])*
+                #[inline(always)]
+                #[must_use]
+                #[cfg(all(target_arch = "x86_64", feature = "detect"))]
+                pub fn $name $(<const $constant: i32>)? ($self $(, $argument: $argument_type)*) -> $output {
+                    // SAFETY: the processor has the instructions, because `self` exists. This is all that they need: they
+                    // work on values, and not on memory. The arrays of `transmute` have the size of a vector, and any
+                    // bits are valid values for both.
+                    unsafe { $body }
+                }
+
+                $(#[$attribute])*
+                #[inline(always)]
+                #[must_use]
+                #[cfg(not(all(target_arch = "x86_64", feature = "detect")))]
+                pub fn $name $(<const $constant: i32>)? ($self $(, $argument: $argument_type)*) -> $output {
+                    match $self.0 {}
+                }
+            )*
+        }
+    };
+}
+
+instructions! { Avx2:
+    load(self, bytes: &[u8; 32]) -> U8x32 { U8x32(transmute::<[u8; 32], __m256i>(*bytes)) }
+
+    /// 16 bytes for each half.
+    load_halves(self, first: &[u8; 16], last: &[u8; 16]) -> U8x32 {
+        U8x32(transmute::<[[u8; 16]; 2], __m256i>([*first, *last]))
+    }
+
+    /// Values of eight bytes.
+    from_u64(self, values: [u64; 4]) -> U8x32 { U8x32(transmute::<[u64; 4], __m256i>(values)) }
+
+    /// The same byte in all the lanes.
+    splat(self, byte: u8) -> U8x32 { U8x32(_mm256_set1_epi8(i8::from_le_bytes([byte]))) }
+
+    /// The same four bytes in all the lanes.
+    splat_four(self, bytes: [u8; 4]) -> U8x32 { U8x32(_mm256_set1_epi32(i32::from_le_bytes(bytes))) }
+
+    /// The same value in all the lanes.
+    splat_i16(self, value: i16) -> I16x16 { I16x16(_mm256_set1_epi16(value)) }
+
+    zeros_i32(self) -> I32x8 { I32x8(_mm256_setzero_si256()) }
+}
+
+impl Avx2 {
+    /// Each byte in the eight lanes of a quarter.
+    #[inline(always)]
+    #[must_use]
+    pub fn spread(self, bytes: [u8; 4]) -> U8x32 {
+        let positions = [0, 1, 2, 3].map(|i| i * 0x0101_0101_0101_0101);
+        self.splat_four(bytes).shuffle(self.from_u64(positions))
+    }
+
+    /// Does work that is compiled for the instructions.
+    #[inline(always)]
+    pub fn run<W: Work>(self, work: W) -> W::Output {
+        #[cfg(all(target_arch = "x86_64", feature = "detect"))]
+        #[target_feature(enable = "avx2")]
+        unsafe fn run<W: Work>(avx2: Avx2, work: W) -> W::Output {
+            work.run(avx2)
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "detect"))]
+        // SAFETY: the processor has the instructions, because `self` exists.
+        unsafe {
+            run(self, work)
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "detect")))]
+        match self.0 {}
+    }
+}
+
+instructions! { U8x32:
+    to_array(self) -> [u8; 32] { transmute::<__m256i, [u8; 32]>(self.0) }
+
+    /// The smaller ones.
+    min(self, other: Self) -> Self { U8x32(_mm256_min_epu8(self.0, other.0)) }
+
+    /// The larger ones.
+    max(self, other: Self) -> Self { U8x32(_mm256_max_epu8(self.0, other.0)) }
+
+    saturating_add(self, other: Self) -> Self { U8x32(_mm256_adds_epu8(self.0, other.0)) }
+
+    saturating_sub(self, other: Self) -> Self { U8x32(_mm256_subs_epu8(self.0, other.0)) }
+
+    /// Adds the bytes as signed values.
+    saturating_add_signed(self, other: Self) -> Self { U8x32(_mm256_adds_epi8(self.0, other.0)) }
+
+    /// Subtracts the bytes as signed values.
+    saturating_sub_signed(self, other: Self) -> Self { U8x32(_mm256_subs_epi8(self.0, other.0)) }
+
+    /// 255 where the bytes are equal, and 0 elsewhere.
+    equals(self, other: Self) -> Self { U8x32(_mm256_cmpeq_epi8(self.0, other.0)) }
+
+    /// Another vector, with 0 in all the lanes.
+    zeros(self) -> Self { U8x32(_mm256_setzero_si256()) }
+
+    is_zero(self) -> bool { _mm256_testz_si256(self.0, self.0) == 1 }
+
+    /// Shifts pairs of bytes, as values of 16 bits.
+    shift_pairs_right<const SHIFT>(self) -> Self { U8x32(_mm256_srli_epi16::<SHIFT>(self.0)) }
+
+    /// Interleaves the first eight bytes of each half.
+    unpack_low(self, other: Self) -> Self { U8x32(_mm256_unpacklo_epi8(self.0, other.0)) }
+
+    /// Interleaves the last eight bytes of each half.
+    unpack_high(self, other: Self) -> Self { U8x32(_mm256_unpackhi_epi8(self.0, other.0)) }
+
+    /// The bytes at the given positions, separately for each half. The positions must be under 16.
+    shuffle(self, positions: Self) -> Self { U8x32(_mm256_shuffle_epi8(self.0, positions.0)) }
+
+    /// Swaps the second and the third quarters.
+    swap_middle(self) -> Self { U8x32(_mm256_permute4x64_epi64::<0b1101_1000>(self.0)) }
+
+    /// The last half, then the first half of the other vector.
+    last_and_first(self, other: Self) -> Self { U8x32(_mm256_permute2x128_si256::<0x21>(self.0, other.0)) }
+
+    /// Multiplies the bytes with signed ones, and adds the products of each pair of neighbors, limited to 16 bits.
+    dot(self, signed: Self) -> I16x16 { I16x16(_mm256_maddubs_epi16(self.0, signed.0)) }
+
+    /// The averages, rounded up.
+    average(self, other: Self) -> Self { U8x32(_mm256_avg_epu8(self.0, other.0)) }
+
+    /// The sums of eight absolute differences, in every second value.
+    absolute_differences(self, other: Self) -> I32x8 { I32x8(_mm256_sad_epu8(self.0, other.0)) }
+}
+
+impl U8x32 {
+    /// The bytes as unsigned values of 16 bits: the first eight of each half, then the others.
+    #[inline(always)]
+    #[must_use]
+    pub fn widen(self) -> [I16x16; 2] {
+        let zero = self.zeros();
+        [I16x16(self.unpack_low(zero).0), I16x16(self.unpack_high(zero).0)]
+    }
+}
+
+instructions! { I16x16:
+    shift_right<const SHIFT>(self) -> Self { I16x16(_mm256_srai_epi16::<SHIFT>(self.0)) }
+
+    saturating_add(self, other: Self) -> Self { I16x16(_mm256_adds_epi16(self.0, other.0)) }
+
+    /// The smaller ones.
+    min(self, other: Self) -> Self { I16x16(_mm256_min_epi16(self.0, other.0)) }
+
+    /// The larger ones.
+    max(self, other: Self) -> Self { I16x16(_mm256_max_epi16(self.0, other.0)) }
+
+    /// `self * other / (1 << 15)`, rounded.
+    multiply_high(self, other: Self) -> Self { I16x16(_mm256_mulhrs_epi16(self.0, other.0)) }
+
+    /// Limits the values to bytes. This is the reverse of [`U8x32::widen`].
+    narrow(self, last: Self) -> U8x32 { U8x32(_mm256_packus_epi16(self.0, last.0)) }
+
+    /// Adds the products of each pair of neighbors.
+    dot(self, other: Self) -> I32x8 { I32x8(_mm256_madd_epi16(self.0, other.0)) }
+
+    plus(self, other: Self) -> Self { I16x16(_mm256_add_epi16(self.0, other.0)) }
+
+    minus(self, other: Self) -> Self { I16x16(_mm256_sub_epi16(self.0, other.0)) }
+}
+
+instructions! { I32x8:
+    to_array(self) -> [i32; 8] { transmute::<__m256i, [i32; 8]>(self.0) }
+
+    plus(self, other: Self) -> Self { I32x8(_mm256_add_epi32(self.0, other.0)) }
+}
+
+impl I16x16 {
+    /// The bytes of the values, in little-endian order.
+    #[inline(always)]
+    #[must_use]
+    pub fn to_bytes(self) -> U8x32 {
+        U8x32(self.0)
+    }
+}
+
+instructions! { U8x32:
+    plus(self, other: Self) -> Self { U8x32(_mm256_add_epi8(self.0, other.0)) }
+
+    minus(self, other: Self) -> Self { U8x32(_mm256_sub_epi8(self.0, other.0)) }
+
+    both(self, other: Self) -> Self { U8x32(_mm256_and_si256(self.0, other.0)) }
+
+    either(self, other: Self) -> Self { U8x32(_mm256_or_si256(self.0, other.0)) }
+
+    differing(self, other: Self) -> Self { U8x32(_mm256_xor_si256(self.0, other.0)) }
+}
+
+/// Operators, which wrap around.
+macro_rules! operators {
+    ($($type:ident: $trait:ident::$operator:ident = $function:ident)*) => {
+        $(
+            impl $trait for $type {
+                type Output = Self;
+
+                #[inline(always)]
+                fn $operator(self, other: Self) -> Self {
+                    self.$function(other)
+                }
+            }
+        )*
+    };
+}
+
+operators! {
+    U8x32: Add::add = plus
+    U8x32: Sub::sub = minus
+    U8x32: BitAnd::bitand = both
+    U8x32: BitOr::bitor = either
+    U8x32: BitXor::bitxor = differing
+    I16x16: Add::add = plus
+    I16x16: Sub::sub = minus
+    I32x8: Add::add = plus
+}
+
+#[cfg(all(test, target_arch = "x86_64", feature = "detect"))]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+mod tests {
+    use std::ops::Range;
+
+    use super::*;
+
+    /// Values that reach the limits of the operations, and noise.
+    fn vectors() -> Vec<[u8; 32]> {
+        const SPECIAL: [u8; 8] = [0, 1, 2, 127, 128, 129, 254, 255];
+        let mut state = 1u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 24
+        };
+        let mut vectors = vec![[0; 32], [255; 32], [128; 32], [127; 32]];
+        for i in 0..60 {
+            vectors.push(std::array::from_fn(|_| match i % 2 {
+                0 => noise() as u8,
+                _ => SPECIAL[noise() as usize % SPECIAL.len()],
+            }));
+        }
+        vectors
+    }
+
+    fn part<const N: usize>(bytes: &[u8; 32], start: usize) -> &[u8; N] {
+        bytes[start..][..N].try_into().expect("the length is `N`")
+    }
+
+    fn words(bytes: [u8; 32]) -> [i16; 16] {
+        std::array::from_fn(|i| i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]))
+    }
+
+    fn bytes(words: [i16; 16]) -> [u8; 32] {
+        std::array::from_fn(|i| words[i / 2].to_le_bytes()[i % 2])
+    }
+
+    fn array(vector: I16x16) -> [i16; 16] {
+        words(vector.to_bytes().to_array())
+    }
+
+    fn signed(byte: u8) -> i8 {
+        i8::from_le_bytes([byte])
+    }
+
+    fn unsigned(byte: i8) -> u8 {
+        byte.to_le_bytes()[0]
+    }
+
+    /// Calls a function with the vectors of all the pairs, inside and outside of [`Avx2::run`].
+    fn for_each_pair(test: impl Fn(Avx2, [u8; 32], [u8; 32])) {
+        struct Inside<F>(F);
+        impl<F: Fn(Avx2)> Work for Inside<F> {
+            type Output = ();
+
+            #[inline(always)]
+            fn run(self, avx2: Avx2) {
+                (self.0)(avx2);
+            }
+        }
+        // There is nothing to test on other processors.
+        let Some(avx2) = Avx2::detect() else { return };
+        let vectors = vectors();
+        for &a in &vectors {
+            for &b in &vectors {
+                test(avx2, a, b);
+                avx2.run(Inside(|avx2| test(avx2, a, b)));
+            }
+        }
+    }
+
+    #[test]
+    fn vectors_are_made_of_their_lanes() {
+        for_each_pair(|avx2, a, b| {
+            let (first, last) = (part(&a, 0), part(&b, 16));
+            let halves: [u8; 32] = std::array::from_fn(|i| if i < 16 { a[i] } else { b[i] });
+            assert_eq!(avx2.load(&a).to_array(), a);
+            assert_eq!(avx2.load_halves(first, last).to_array(), halves);
+            let quarters = std::array::from_fn(|i| u64::from_le_bytes(*part(&a, 8 * i)));
+            assert_eq!(avx2.from_u64(quarters).to_array(), a);
+            assert_eq!(avx2.splat(a[0]).to_array(), [a[0]; 32]);
+            let spread = avx2.spread([a[0], a[1], a[2], a[3]]);
+            assert_eq!(spread.to_array(), std::array::from_fn(|i| a[i / 8]));
+            assert_eq!(array(avx2.splat_i16(words(a)[0])), [words(a)[0]; 16]);
+            assert_eq!(avx2.zeros_i32().to_array(), [0; 8]);
+            assert_eq!(avx2.load(&a).is_zero(), a == [0; 32]);
+        });
+    }
+
+    #[test]
+    fn bytes_are_like_scalars() {
+        for_each_pair(|avx2, a, b| {
+            let (x, y) = (avx2.load(&a), avx2.load(&b));
+            let check = |result: U8x32, lane: &dyn Fn(u8, u8) -> u8| {
+                assert_eq!(
+                    result.to_array(),
+                    std::array::from_fn(|i| lane(a[i], b[i])),
+                    "{a:?} {b:?}"
+                );
+            };
+            check(x.min(y), &|a, b| a.min(b));
+            check(x.max(y), &|a, b| a.max(b));
+            check(x.saturating_add(y), &u8::saturating_add);
+            check(x.saturating_sub(y), &u8::saturating_sub);
+            check(x.saturating_add_signed(y), &|a, b| {
+                unsigned(signed(a).saturating_add(signed(b)))
+            });
+            check(x.saturating_sub_signed(y), &|a, b| {
+                unsigned(signed(a).saturating_sub(signed(b)))
+            });
+            check(x.equals(y), &|a, b| if a == b { 255 } else { 0 });
+            check(x.average(y), &|a, b| ((u16::from(a) + u16::from(b) + 1) / 2) as u8);
+            check(x + y, &u8::wrapping_add);
+            check(x - y, &u8::wrapping_sub);
+            check(x & y, &|a, b| a & b);
+            check(x | y, &|a, b| a | b);
+            check(x ^ y, &|a, b| a ^ b);
+
+            let sums = x.absolute_differences(y).to_array();
+            let expected = std::array::from_fn(|i| {
+                let lanes = 4 * i..4 * i + 8;
+                let sum = |lanes: Range<usize>| lanes.map(|i| i32::from(a[i].abs_diff(b[i]))).sum();
+                if i % 2 == 0 {
+                    sum(lanes)
+                } else {
+                    0
+                }
+            });
+            assert_eq!(sums, expected);
+        });
+    }
+
+    #[test]
+    fn bytes_go_to_their_positions() {
+        for_each_pair(|avx2, a, b| {
+            let (x, y) = (avx2.load(&a), avx2.load(&b));
+            // The position of a lane in its half, and that of the half.
+            let check = |result: U8x32, lane: &dyn Fn(usize, usize) -> u8| {
+                assert_eq!(result.to_array(), std::array::from_fn(|i| lane(i % 16, i / 16 * 16)));
+            };
+            let either = |i: usize, position: usize| if i % 2 == 0 { a[position] } else { b[position] };
+            check(x.unpack_low(y), &|i, half| either(i, half + i / 2));
+            check(x.unpack_high(y), &|i, half| either(i, half + 8 + i / 2));
+            let positions = y & avx2.splat(15);
+            check(x.shuffle(positions), &|i, half| a[half + usize::from(b[half + i] % 16)]);
+            check(x.swap_middle(), &|i, half| a[[0, 16, 8, 24][(half + i) / 8] + i % 8]);
+            check(x.last_and_first(y), &|i, half| if half == 0 { a[16 + i] } else { b[i] });
+            let [first, last] = x.widen().map(array);
+            for i in 0..16 {
+                let start = i / 8 * 16 + i % 8;
+                assert_eq!([first[i], last[i]], [a[start], a[start + 8]].map(i16::from));
+            }
+        });
+    }
+
+    #[test]
+    fn words_are_like_scalars() {
+        for_each_pair(|avx2, a, b| {
+            let (x, y) = (avx2.load(&a), avx2.load(&b));
+            let shifted = x.shift_pairs_right::<3>().to_array();
+            assert_eq!(shifted, bytes(words(a).map(|word| ((word as u16) >> 3) as i16)));
+            let product = |i: usize| i32::from(a[i]) * i32::from(signed(b[i]));
+            let limited = |value: i32| value.clamp(-0x8000, 0x7FFF) as i16;
+            assert_eq!(
+                array(x.dot(y)),
+                std::array::from_fn(|i| limited(product(2 * i) + product(2 * i + 1)))
+            );
+
+            // Any bytes are values of 16 bits.
+            let [x, y] = [a, b].map(|bytes| words_of(avx2, bytes));
+            let (a, b) = (words(a), words(b));
+            let check = |result: I16x16, lane: &dyn Fn(i16, i16) -> i16| {
+                assert_eq!(array(result), std::array::from_fn(|i| lane(a[i], b[i])), "{a:?} {b:?}");
+            };
+            check(x, &|a, _| a);
+            check(x.shift_right::<7>(), &|a, _| a >> 7);
+            check(x.saturating_add(y), &i16::saturating_add);
+            check(x.min(y), &|a, b| a.min(b));
+            check(x.max(y), &|a, b| a.max(b));
+            check(x.multiply_high(y), &|a, b| {
+                (((i32::from(a) * i32::from(b)) + 0x4000) >> 15) as i16
+            });
+            check(x + y, &i16::wrapping_add);
+            check(x - y, &i16::wrapping_sub);
+            let narrow = std::array::from_fn(|i| {
+                let from = if i % 16 < 8 { a } else { b };
+                from[i / 16 * 8 + i % 8].clamp(0, 255) as u8
+            });
+            assert_eq!(x.narrow(y).to_array(), narrow);
+
+            let product = |i: usize| i32::from(a[i]) * i32::from(b[i]);
+            let sums: [i32; 8] = std::array::from_fn(|i| product(2 * i).wrapping_add(product(2 * i + 1)));
+            assert_eq!(x.dot(y).to_array(), sums);
+            let sum = x.dot(y) + x.dot(y);
+            assert_eq!(sum.to_array(), sums.map(|sum| sum.wrapping_mul(2)));
+        });
+    }
+
+    /// Any values of 16 bits, from the operations that give some.
+    fn words_of(avx2: Avx2, bytes: [u8; 32]) -> I16x16 {
+        let bytes = avx2.load(&bytes);
+        // The low and the high bytes, each in 16 bits.
+        let low = bytes & avx2.splat_i16(0xFF).to_bytes();
+        let high = bytes.shift_pairs_right::<8>();
+        let one = avx2.splat_i16(1).to_bytes();
+        let (low, high) = (low.dot(one), high.dot(one));
+        let mut high = high;
+        for _ in 0..8 {
+            high = high + high;
+        }
+        low + high
+    }
+}

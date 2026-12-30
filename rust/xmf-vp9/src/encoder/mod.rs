@@ -9,6 +9,7 @@ mod boolcoder;
 mod config;
 mod cost;
 mod dsp;
+mod dsp_avx2;
 mod error;
 mod estimate;
 mod estimate_inter;

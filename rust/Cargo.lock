@@ -688,7 +688,12 @@ dependencies = [
  "md-5",
  "safe_arch",
  "wide",
+ "xmf-vp9-avx2",
 ]
+
+[[package]]
+name = "xmf-vp9-avx2"
+version = "0.0.0"
 
 [[package]]
 name = "xmf-webm"

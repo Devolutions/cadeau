@@ -6,6 +6,7 @@ members = [
   "xmf-webm",
   "xmf-vp8",
   "xmf-vp9",
+  "xmf-vp9-avx2",
   "xmf-color",
   "xmf-xpp",
   "xmf-stream",

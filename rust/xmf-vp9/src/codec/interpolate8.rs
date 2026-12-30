@@ -2,8 +2,10 @@
 
 use bytemuck::cast;
 use wide::{i16x8, u16x8, u8x16};
+use xmf_vp9_avx2::Avx2;
 
 use super::interpolate::BILINEAR;
+use super::interpolate_avx2::Interpolation;
 use super::spec_tables::SUBPEL_FILTERS;
 use crate::lanes::{load_samples, Pairs};
 use crate::view::{by_width, rows_mut, start_of, RowsMut, View};
@@ -28,6 +30,18 @@ static TAPS: [[i16x8; 8]; 64] = {
     let mut i = 0;
     while i < 64 * 8 {
         taps[i / 8][i % 8] = i16x8::new([SUBPEL_FILTERS[i]; 8]);
+        i += 1;
+    }
+    taps
+};
+
+/// The taps in 8 bits. The ones without an offset do not fit, and are not used.
+static NARROW_TAPS: [[i8; 8]; 64] = {
+    let mut taps = [[0; 8]; 64];
+    let mut i = 0;
+    while i < 64 * 8 {
+        taps[i / 8][i % 8] = SUBPEL_FILTERS[i] as i8;
+        assert!(i / 8 % 16 == 0 || taps[i / 8][i % 8] as i16 == SUBPEL_FILTERS[i]);
         i += 1;
     }
     taps
@@ -77,11 +91,10 @@ pub fn interpolate<'a>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let out = rows_mut(out, stride, height);
     if fractions == [0, 0] {
-        by_width!(width, copy_rows(from(0, 0), height, out));
+        by_width!(width, copy_rows(from(0, 0), height, rows_mut(out, stride, height)));
     } else {
-        interpolate_between(from, fractions, filter, [width, height], out);
+        interpolate_between(from, fractions, filter, [width, height], out, stride);
     }
 }
 
@@ -92,13 +105,30 @@ fn interpolate_between<'a>(
     fractions: [i32; 2],
     filter: u8,
     size: [usize; 2],
-    out: RowsMut<'_, u8>,
+    out: &mut [u8],
+    stride: usize,
 ) {
+    let rows = |out| rows_mut(out, stride, size[1]);
     if filter == BILINEAR {
-        filter_block::<2>(from, fractions, &fractions.map(TwoTaps::new), size, out);
+        filter_block::<2>(from, fractions, &fractions.map(TwoTaps::new), size, rows(out));
+        return;
+    }
+    // Blocks of 4 columns take more time in longer vectors.
+    if let Some(avx2) = Avx2::detect().filter(|_| size[0] > 4) {
+        let [down, across] = fractions
+            .map(|fraction| (fraction != 0).then(|| &NARROW_TAPS[usize::from(filter) * 16 + fraction as usize]));
+        let before = |taps: Option<_>| if taps.is_some() { 3 } else { 0 };
+        avx2.run(Interpolation {
+            from: from(before(across), before(down)),
+            down,
+            across,
+            size,
+            out,
+            stride,
+        });
     } else {
         let filters = fractions.map(|fraction| EightTaps::new(filter, fraction));
-        filter_block::<8>(from, fractions, &filters, size, out);
+        filter_block::<8>(from, fractions, &filters, size, rows(out));
     }
 }
 
@@ -403,7 +433,19 @@ mod tests {
     #[test]
     fn matches_the_simple_version() {
         const STRIDE: usize = 80;
-        const SIZES: [[usize; 2]; 8] = [[4, 4], [4, 8], [8, 4], [8, 8], [16, 8], [16, 32], [32, 16], [64, 64]];
+        const SIZES: [[usize; 2]; 11] = [
+            [4, 4],
+            [4, 8],
+            [8, 4],
+            [8, 8],
+            [8, 16],
+            [16, 8],
+            [16, 32],
+            [32, 16],
+            [32, 64],
+            [64, 32],
+            [64, 64],
+        ];
         let mut state = 1u32;
         let mut noise = || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -418,7 +460,7 @@ mod tests {
                 for position in 0..256 {
                     let fractions = [position / 16, position % 16];
                     // Each filter, and each position in one direction, comes with all the sizes.
-                    let size = SIZES[(position + position / 16) as usize % SIZES.len()];
+                    let size = SIZES[position as usize % SIZES.len()];
                     let (mut out, mut expected) = (vec![0; 64 * 64], vec![0; 64 * 64]);
                     interpolate(
                         |x, y| View::new(&samples[start(x, y)..], STRIDE),
