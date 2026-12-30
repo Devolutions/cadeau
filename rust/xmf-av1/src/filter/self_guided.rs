@@ -140,7 +140,7 @@ fn box_filter<S: Sample, const SIDE: usize>(
             .zip(scratch.sums.chunks_exact_mut(8))
             .zip(squares)
         {
-            let samples = rows.map(|row| S::load(&row[start..]));
+            let samples: [i16x8; SIDE] = std::array::from_fn(|row| S::load(&rows[row][start..]));
             let total = samples.iter().fold(i16x8::ZERO, |total, samples| total + *samples);
             sums.copy_from_slice(&total.to_array());
             let mut total = [i32x4::ZERO; 2];

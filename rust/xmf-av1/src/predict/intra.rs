@@ -1,5 +1,7 @@
 //! Prediction from the samples around a block: sections 7.11.2, 7.11.4 and 7.11.5 of the specification.
 
+use wide::i16x8;
+
 use super::{round2, round2_signed};
 use crate::sample::Sample;
 use crate::types::{FilterIntraMode, IntraMode};
@@ -442,6 +444,35 @@ fn interpolate<S: Sample>(first: S, second: S, fraction: i32) -> S {
     S::clip(round2(first.into() * (32 - fraction) + second.into() * fraction, 5), 16)
 }
 
+/// [`interpolate`] for eight samples.
+#[inline(always)]
+fn interpolate_eight<S: Sample>(samples: &[S], fraction: i32) -> i16x8 {
+    // The sums are positive, and need 15 bits at most.
+    let first = S::load(samples) * i16x8::splat(32 - fraction as i16);
+    let second = S::load(&samples[1..]) * i16x8::splat(fraction as i16);
+    (first + second + i16x8::splat(16)) >> 5
+}
+
+/// Interpolates between each sample and the next one, or between each pair when the edge is upsampled.
+#[inline(always)]
+fn interpolate_line<S: Sample>(samples: &[S], shift: u32, fraction: i32, out: &mut [S]) {
+    if shift > 0 {
+        for (out, pair) in out.iter_mut().zip(samples.chunks_exact(2)) {
+            *out = interpolate(pair[0], pair[1], fraction);
+        }
+        return;
+    }
+    let count = out.len();
+    let mut groups = out.chunks_exact_mut(8);
+    for (out, start) in (&mut groups).zip((0..).step_by(8)) {
+        S::store::<8>(interpolate_eight(&samples[start..], fraction), out);
+    }
+    let rest = groups.into_remainder();
+    for (out, pair) in rest.iter_mut().zip(samples[count & !7..].windows(2)) {
+        *out = interpolate(pair[0], pair[1], fraction);
+    }
+}
+
 fn from_above<S: Sample>(above: &Edge<S>, step: i32, shift: u32, out: &mut Target<'_, S>) {
     let last = (out.width + out.height - 1) << shift;
     let last_sample = above.from(last as isize)[0];
@@ -452,31 +483,43 @@ fn from_above<S: Sample>(above: &Edge<S>, step: i32, shift: u32, out: &mut Targe
         position += step;
         let count = (last.saturating_sub(base)).div_ceil(1 << shift).min(row.len());
         let (inside, outside) = row.split_at_mut(count);
-        if shift == 0 {
-            let samples = &above.from(base.min(last) as isize)[..=count];
-            for (out, pair) in inside.iter_mut().zip(samples.windows(2)) {
-                *out = interpolate(pair[0], pair[1], fraction);
-            }
-        } else {
-            for (out, pair) in inside.iter_mut().zip(above.from(base as isize).chunks_exact(2)) {
-                *out = interpolate(pair[0], pair[1], fraction);
-            }
-        }
+        interpolate_line(above.from(base.min(last) as isize), shift, fraction, inside);
         outside.fill(last_sample);
     }
 }
 
 fn from_left<S: Sample>(left: &Edge<S>, step: i32, shift: u32, out: &mut Target<'_, S>) {
     let (width, height) = (out.width, out.height);
-    let mut position = step;
-    for column in 0..width {
-        let base = position >> (6 - shift);
-        let fraction = ((position << shift) >> 1) & 31;
-        position += step;
-        let samples = left.from(base as isize);
-        for row in 0..height {
-            let index = row << shift;
-            out.samples[row * out.stride + column] = interpolate(samples[index], samples[index + 1], fraction);
+    // Start in the edge, and fraction, for a column.
+    let start = |column: usize| {
+        let position = step * (column as i32 + 1);
+        ((position >> (6 - shift)) as isize, ((position << shift) >> 1) & 31)
+    };
+    if shift > 0 {
+        for column in 0..width {
+            let (base, fraction) = start(column);
+            let samples = left.from(base);
+            for row in 0..height {
+                out.samples[row * out.stride + column] = interpolate(samples[2 * row], samples[2 * row + 1], fraction);
+            }
+        }
+        return;
+    }
+    for column in (0..width).step_by(8) {
+        for row in (0..height).step_by(8) {
+            let mut lines = [i16x8::ZERO; 8];
+            for (line, column) in lines.iter_mut().zip(column..width) {
+                let (base, fraction) = start(column);
+                *line = interpolate_eight(left.from(base + row as isize), fraction);
+            }
+            let rows = out.samples[row * out.stride + column..].chunks_mut(out.stride);
+            for (line, out) in i16x8::transpose(lines).into_iter().zip(rows).take(height - row) {
+                if width < 8 {
+                    S::store::<4>(line, out);
+                } else {
+                    S::store::<8>(line, out);
+                }
+            }
         }
     }
 }
@@ -487,19 +530,21 @@ fn from_both<S: Sample>(
     (above_shift, left_shift): (u32, u32),
     out: &mut Target<'_, S>,
 ) {
-    let get = |edge: &Edge<S>, position: i32, shift: u32| {
-        let base = position >> (6 - shift);
-        let samples = edge.from(base as isize);
-        interpolate(samples[0], samples[1], ((position << shift) >> 1) & 31)
-    };
-    for (row, samples) in (0i32..).zip(out.rows()) {
-        for (column, out) in (0i32..).zip(samples) {
-            let position = 64 * column - (row + 1) * above_step;
-            *out = if position >> (6 - above_shift) >= -(1 << above_shift) {
-                get(&edges.above, position, above_shift)
-            } else {
-                get(&edges.left, 64 * row - (column + 1) * left_step, left_shift)
-            };
+    for (row, out) in (0i32..).zip(out.rows()) {
+        let position = -(row + 1) * above_step;
+        let base = position >> (6 - above_shift);
+        // The first columns come from the left: those before the corner of the edge above.
+        let count = (-base as usize).div_ceil(1 << above_shift) - 1;
+        let (from_left, from_above) = out.split_at_mut(count.min(out.len()));
+        for (column, out) in (0i32..).zip(from_left) {
+            let position = 64 * row - (column + 1) * left_step;
+            let samples = edges.left.from((position >> (6 - left_shift)) as isize);
+            *out = interpolate(samples[0], samples[1], ((position << left_shift) >> 1) & 31);
+        }
+        if !from_above.is_empty() {
+            let samples = edges.above.from((base + ((count as i32) << above_shift)) as isize);
+            let fraction = ((position << above_shift) >> 1) & 31;
+            interpolate_line(samples, above_shift, fraction, from_above);
         }
     }
 }
@@ -530,38 +575,41 @@ pub fn predict_filter<S: Sample>(mode: FilterIntraMode, edges: &Edges<S>, out: &
             [-10, 12, 0, 0, 0, 0, 14], [-9, 1, 12, 0, 0, 0, 12], [-8, 0, 0, 12, 0, 1, 11], [-7, 0, 0, 1, 12, 1, 9],
         ],
     ];
-    let taps = &TAPS[mode.index()];
+    /// The same, with the taps of a sample around for all outputs.
+    const COLUMNS: [[[i16; 8]; 7]; 5] = {
+        let mut columns = [[[0; 8]; 7]; 5];
+        let mut index = 0;
+        while index < 5 * 8 * 7 {
+            let (mode, out, around) = (index / 56, index / 7 % 8, index % 7);
+            columns[mode][around][out] = TAPS[mode][out][around] as i16;
+            index += 1;
+        }
+        columns
+    };
+    let taps = COLUMNS[mode.index()].map(i16x8::new);
     let bit_depth = out.bit_depth;
     for y in (0..out.height).step_by(2) {
+        // On the left of the block: the corner, then a sample for each row.
+        let mut left = [-1, 0, 1].map(|row| edges.left.at(y as isize + row) as i16);
         for x in (0..out.width).step_by(4) {
-            let mut around = [0; 7];
-            if y == 0 {
-                (0..5).for_each(|i| around[i] = edges.above.at((x + i) as isize - 1));
+            let above: [i16; 4] = if y == 0 {
+                std::array::from_fn(|i| edges.above.at((x + i) as isize) as i16)
             } else {
-                let row = (y - 1) * out.stride + x;
-                around[0] = if x == 0 {
-                    edges.left.at(y as isize - 1)
-                } else {
-                    out.samples[row - 1].into()
-                };
-                (1..5).for_each(|i| around[i] = out.samples[row + i - 1].into());
+                let samples = &out.samples[(y - 1) * out.stride + x..][..4];
+                std::array::from_fn(|i| samples[i].into() as i16)
+            };
+            let around = [left[0], above[0], above[1], above[2], above[3], left[1], left[2]];
+            // The taps of a sample have a sum of 16, so 16 bits are enough.
+            let mut sums = i16x8::splat(8);
+            for (sample, taps) in around.into_iter().zip(taps) {
+                sums += i16x8::splat(sample) * taps;
             }
-            for i in 0..2 {
-                around[5 + i] = if x == 0 {
-                    edges.left.at((y + i) as isize)
-                } else {
-                    out.samples[(y + i) * out.stride + x - 1].into()
-                };
-            }
-            for (index, taps) in taps.iter().enumerate() {
-                let sum: i32 = taps
-                    .iter()
-                    .zip(around)
-                    .map(|(tap, sample)| i32::from(*tap) * sample)
-                    .sum();
-                let position = (y + index / 4) * out.stride + x + index % 4;
-                out.samples[position] = S::clip(round2_signed(sum, 4), bit_depth);
-            }
+            let mut samples = [S::default(); 8];
+            S::store_clipped::<8>(sums >> 4, bit_depth, &mut samples);
+            let (first, second) = samples.split_at(4);
+            out.samples[y * out.stride + x..][..4].copy_from_slice(first);
+            out.samples[(y + 1) * out.stride + x..][..4].copy_from_slice(second);
+            left = [above[3], first[3].into() as i16, second[3].into() as i16];
         }
     }
 }

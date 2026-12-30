@@ -14,7 +14,7 @@ pub use inter::SCALE_BITS;
 use crate::block::{Block, BlockInfo, BlockMap, FrameInfo};
 use crate::header::{MotionType, REFS_PER_FRAME};
 use crate::picture::{resize_planes, Plane};
-use crate::predict::inter::{Half, ReferencePlane, SourceBuffer};
+use crate::predict::inter::{FilterMemory, Half, ReferencePlane, SourceBuffer};
 use crate::predict::intra::Edges;
 use crate::predict::warp::{Shear, WarpParams};
 use crate::predict::MAX_BLOCK;
@@ -66,6 +66,7 @@ pub struct Reconstruction<'a, S> {
 pub struct Scratch<S> {
     edges: Edges<S>,
     source: SourceBuffer<S>,
+    filter: FilterMemory,
     halves: [Vec<Half>; 2],
     other: Vec<S>,
     mask: Vec<u8>,
@@ -77,6 +78,7 @@ impl<S: Sample> Default for Scratch<S> {
         Self {
             edges: Edges::default(),
             source: SourceBuffer::default(),
+            filter: FilterMemory::default(),
             halves: [vec![Half::default(); LEN], vec![Half::default(); LEN]],
             other: vec![S::default(); LEN],
             mask: vec![0; LEN],

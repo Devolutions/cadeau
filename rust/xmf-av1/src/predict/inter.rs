@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use wide::i16x8;
+use wide::{i16x8, i32x4};
 
 use super::{round2, MAX_BLOCK};
 use crate::header::InterpFilter;
@@ -193,6 +193,24 @@ fn apply<T: Copy + Into<i32>>(taps: &[i8; TAPS], values: impl Iterator<Item = T>
         .sum()
 }
 
+/// Memory between the horizontal filter and the vertical one.
+#[derive(Debug, Clone)]
+pub struct FilterMemory {
+    lines: Vec<i16x8>,
+    /// Each line and the next one, interleaved.
+    pairs: Vec<[i16x8; 2]>,
+}
+
+impl Default for FilterMemory {
+    fn default() -> Self {
+        const LINES: usize = MAX_BLOCK + TAPS - 1;
+        Self {
+            lines: vec![i16x8::ZERO; LINES],
+            pairs: vec![[i16x8::ZERO; 2]; LINES - 1],
+        }
+    }
+}
+
 /// Predicts a block from a frame that has the same size. `source` comes from [`ReferencePlane::block`].
 ///
 /// When the position has no fraction, [`copy`] is faster.
@@ -201,13 +219,14 @@ pub fn predict<S: Sample, O: Output<S>>(
     how: Interpolation,
     size: (usize, usize),
     bit_depth: u8,
+    memory: &mut FilterMemory,
     out: &mut [O],
     out_stride: usize,
 ) {
     match size.0 {
-        2 => predict_strips::<S, O, 2>(source, how, size, bit_depth, out, out_stride),
-        4 => predict_strips::<S, O, 4>(source, how, size, bit_depth, out, out_stride),
-        _ => predict_strips::<S, O, 8>(source, how, size, bit_depth, out, out_stride),
+        2 => predict_strips::<S, O, 2>(source, how, size, bit_depth, memory, out, out_stride),
+        4 => predict_strips::<S, O, 4>(source, how, size, bit_depth, memory, out, out_stride),
+        _ => predict_strips::<S, O, 8>(source, how, size, bit_depth, memory, out, out_stride),
     }
 }
 
@@ -246,6 +265,7 @@ fn predict_strips<S: Sample, O: Output<S>, const W: usize>(
     how: Interpolation,
     (width, height): (usize, usize),
     bit_depth: u8,
+    FilterMemory { lines, pairs }: &mut FilterMemory,
     out: &mut [O],
     out_stride: usize,
 ) {
@@ -255,7 +275,6 @@ fn predict_strips<S: Sample, O: Output<S>, const W: usize>(
     let horizontal = &interpolation(how.horizontal, width)[how.x];
     let vertical = &interpolation(how.vertical, height)[how.y];
     let row_count = height + TAPS - 1;
-    let mut lines = [i16x8::ZERO; MAX_BLOCK + TAPS - 1];
     for column in (0..width).step_by(W) {
         let rows = source.rows().map(|samples| &samples[column..]);
         let out = out.chunks_mut(out_stride).map(|out| &mut out[column..]);
@@ -284,9 +303,13 @@ fn predict_strips<S: Sample, O: Output<S>, const W: usize>(
         let out = out.take(height);
         let lines = &lines[..row_count];
         if how.x == 0 && !S::HAS_WIDE_SUMS {
-            filter_columns::<false, O>(lines, vertical, (shift, O::OFFSET), out, store);
+            filter_columns(lines, vertical, (shift, O::OFFSET), out, store);
         } else {
-            filter_columns::<true, O>(lines, vertical, (shift, O::OFFSET), out, store);
+            let pairs = &mut pairs[..row_count - 1];
+            for (pair, lines) in pairs.iter_mut().zip(lines.windows(2)) {
+                *pair = interleave(lines[0], lines[1]);
+            }
+            filter_pairs(pairs, vertical, (shift, O::OFFSET), out, store);
         }
     }
 }
@@ -301,30 +324,32 @@ fn tap_count(taps: &[i8; TAPS]) -> usize {
     }
 }
 
-/// Sum of the products with the `N` taps in the middle, rounded. When it is not wide, the sum must have 16 bits.
+/// Sum of the products with the `N` taps in the middle, rounded. The sum must have 16 bits.
 #[inline(always)]
-fn convolve<const N: usize, const IS_WIDE: bool>(
-    values: impl Fn(usize) -> i16x8,
+fn convolve<const N: usize>(values: impl Fn(usize) -> i16x8, taps: &[i8; TAPS], (shift, offset): (u32, i32)) -> i16x8 {
+    let first = (TAPS - N) / 2;
+    let mut sums = i16x8::splat((((1 << shift) >> 1) - (offset << shift)) as i16);
+    for index in first..first + N {
+        sums += values(index) * i16x8::splat(taps[index].into());
+    }
+    sums >> shift as i32
+}
+
+/// [`convolve`] for larger sums. `pairs` returns the values of a tap, interleaved with those of the next one.
+#[inline(always)]
+fn convolve_pairs<const N: usize>(
+    pairs: impl Fn(usize) -> [i16x8; 2],
     taps: &[i8; TAPS],
     (shift, offset): (u32, i32),
 ) -> i16x8 {
     let first = (TAPS - N) / 2;
-    let round = ((1 << shift) >> 1) - (offset << shift);
-    if IS_WIDE {
-        let mut sums = [wide::i32x4::splat(round); 2];
-        for index in (first..first + N).step_by(2) {
-            let pairs = interleave(values(index), values(index + 1));
-            let products = dot(pairs, taps[index].into(), taps[index + 1].into());
-            sums = [sums[0] + products[0], sums[1] + products[1]];
-        }
-        pack(sums.map(|sums| sums >> shift as i32))
-    } else {
-        let mut sums = i16x8::splat(round as i16);
-        for index in first..first + N {
-            sums += values(index) * i16x8::splat(taps[index].into());
-        }
-        sums >> shift as i32
+    let [mut low, mut high] = [i32x4::splat(((1 << shift) >> 1) - (offset << shift)); 2];
+    for index in (first..first + N).step_by(2) {
+        let products = dot(pairs(index), taps[index].into(), taps[index + 1].into());
+        low += products[0];
+        high += products[1];
     }
+    pack([low >> shift as i32, high >> shift as i32])
 }
 
 /// The horizontal filter, for eight samples of each row.
@@ -340,9 +365,9 @@ fn filter_rows<'a, S: Sample>(rows: impl Iterator<Item = &'a [S]>, taps: &[i8; T
         for (line, samples) in lines.iter_mut().zip(rows) {
             let values = |index: usize| S::load(&samples[index..]);
             *line = if S::HAS_WIDE_SUMS {
-                convolve::<N, true>(values, taps, (shift, 0))
+                convolve_pairs::<N>(|index| interleave(values(index), values(index + 1)), taps, (shift, 0))
             } else {
-                convolve::<N, false>(values, taps, (shift, 0))
+                convolve::<N>(values, taps, (shift, 0))
             };
         }
     }
@@ -355,29 +380,35 @@ fn filter_rows<'a, S: Sample>(rows: impl Iterator<Item = &'a [S]>, taps: &[i8; T
 
 /// The vertical filter. It gives each row of eight values to `store`, with its output.
 #[inline(always)]
-fn filter_columns<'a, const IS_WIDE: bool, O: 'a>(
+fn filter_columns<'a, O: 'a>(
     lines: &[i16x8],
     taps: &[i8; TAPS],
     scale: (u32, i32),
     out: impl Iterator<Item = &'a mut [O]>,
     store: impl Fn(i16x8, &mut [O]),
 ) {
-    #[inline(always)]
-    fn filter<'a, const N: usize, const IS_WIDE: bool, O: 'a>(
-        lines: &[i16x8],
-        taps: &[i8; TAPS],
-        scale: (u32, i32),
-        out: impl Iterator<Item = &'a mut [O]>,
-        store: impl Fn(i16x8, &mut [O]),
-    ) {
-        for (out, lines) in out.zip(lines.windows(TAPS)) {
-            store(convolve::<N, IS_WIDE>(|index| lines[index], taps, scale), out);
-        }
-    }
+    let rows = out.zip(lines.windows(TAPS));
     match tap_count(taps) {
-        4 => filter::<4, IS_WIDE, O>(lines, taps, scale, out, store),
-        6 => filter::<6, IS_WIDE, O>(lines, taps, scale, out, store),
-        _ => filter::<8, IS_WIDE, O>(lines, taps, scale, out, store),
+        4 => rows.for_each(|(out, lines)| store(convolve::<4>(|index| lines[index], taps, scale), out)),
+        6 => rows.for_each(|(out, lines)| store(convolve::<6>(|index| lines[index], taps, scale), out)),
+        _ => rows.for_each(|(out, lines)| store(convolve::<8>(|index| lines[index], taps, scale), out)),
+    }
+}
+
+/// [`filter_columns`] for larger sums. `pairs` has each line and the next one.
+#[inline(always)]
+fn filter_pairs<'a, O: 'a>(
+    pairs: &[[i16x8; 2]],
+    taps: &[i8; TAPS],
+    scale: (u32, i32),
+    out: impl Iterator<Item = &'a mut [O]>,
+    store: impl Fn(i16x8, &mut [O]),
+) {
+    let rows = out.zip(pairs.windows(TAPS - 1));
+    match tap_count(taps) {
+        4 => rows.for_each(|(out, pairs)| store(convolve_pairs::<4>(|index| pairs[index], taps, scale), out)),
+        6 => rows.for_each(|(out, pairs)| store(convolve_pairs::<6>(|index| pairs[index], taps, scale), out)),
+        _ => rows.for_each(|(out, pairs)| store(convolve_pairs::<8>(|index| pairs[index], taps, scale), out)),
     }
 }
 
@@ -462,12 +493,13 @@ mod tests {
             height: SIDE,
         };
         let mut buffer = SourceBuffer::default();
+        let mut memory = FilterMemory::default();
         for (x, y) in [(4, 5), (-6, 3), (40, 44), (-300, 20), (12, 500), (60, -60)] {
             let source = plane.block(x, y, (16, 8), &mut buffer);
             let mut out = [0u16; 16 * 8];
-            predict(source, how(0, 0), (16, 8), 10, &mut out, 16);
+            predict(source, how(0, 0), (16, 8), 10, &mut memory, &mut out, 16);
             let mut halves = [Half(0); 16 * 8];
-            predict::<u16, _>(source, how(0, 0), (16, 8), 10, &mut halves, 16);
+            predict::<u16, _>(source, how(0, 0), (16, 8), 10, &mut memory, &mut halves, 16);
             for (index, (out, half)) in out.into_iter().zip(halves).enumerate() {
                 let limit = |position: i32| position.clamp(0, SIDE as i32 - 1) as usize;
                 let (row, column) = (limit(y + index as i32 / 16), limit(x + index as i32 % 16));
@@ -487,11 +519,12 @@ mod tests {
             height: SIDE,
         };
         let mut buffer = SourceBuffer::default();
+        let mut memory = FilterMemory::default();
         for (x, y) in (0..16).map(|i| (i, 15 - i)) {
             for size in [(4, 8), (16, 4), (32, 32)] {
                 let mut out = vec![0u16; size.0 * size.1];
                 let source = plane.block(-2, 30, size, &mut buffer);
-                predict(source, how(x, y), size, 10, &mut out, size.0);
+                predict(source, how(x, y), size, 10, &mut memory, &mut out, size.0);
                 let position = ScaledPosition {
                     x: -2 * 1024 + 64 * x as i32 + 32,
                     y: 30 * 1024 + 64 * y as i32 + 32,
@@ -511,6 +544,7 @@ mod tests {
     fn predictions_have_the_values_of_the_specification() {
         fn check<S: Sample>(plane: &ReferencePlane<'_, S>, bit_depth: u8) {
             let mut buffer = SourceBuffer::default();
+            let mut memory = FilterMemory::default();
             for filter in InterpFilter::ALL {
                 for (width, height) in [(2, 2), (4, 8), (8, 4), (16, 16), (32, 8)] {
                     for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
@@ -522,9 +556,9 @@ mod tests {
                         };
                         let source = plane.block(5, 6, (width, height), &mut buffer);
                         let mut out = vec![S::default(); width * height];
-                        predict(source, how, (width, height), bit_depth, &mut out, width);
+                        predict(source, how, (width, height), bit_depth, &mut memory, &mut out, width);
                         let mut halves = vec![Half(0); width * height];
-                        predict::<S, _>(source, how, (width, height), bit_depth, &mut halves, width);
+                        predict::<S, _>(source, how, (width, height), bit_depth, &mut memory, &mut halves, width);
 
                         let horizontal = &interpolation(filter, width)[x];
                         let vertical = &interpolation(filter, height)[y];

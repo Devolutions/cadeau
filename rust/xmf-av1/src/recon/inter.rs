@@ -7,7 +7,9 @@ use crate::picture::Plane;
 use crate::predict::blend::{
     difference_mask, distance_weight, fade_mask, overlap_above, overlap_left, wedge_mask, FadeMode, Halves, Mask,
 };
-use crate::predict::inter::{copy, predict, predict_scaled, Interpolation, Output, ScaledPosition, SourceBuffer};
+use crate::predict::inter::{
+    copy, predict, predict_scaled, FilterMemory, Interpolation, Output, ScaledPosition, SourceBuffer,
+};
 use crate::predict::round2_signed;
 use crate::predict::warp::{self, Shear, WarpParams};
 use crate::sample::Sample;
@@ -45,7 +47,7 @@ fn predict_area<S: Sample, O: Output<S>>(
     area: Area,
     mv: MotionVector,
     block: &BlockInfo,
-    buffer: &mut SourceBuffer<S>,
+    (buffer, memory): (&mut SourceBuffer<S>, &mut FilterMemory),
     out: &mut [O],
     out_stride: usize,
 ) {
@@ -67,7 +69,7 @@ fn predict_area<S: Sample, O: Output<S>>(
             return;
         }
         let source = plane.block(x >> 4, y >> 4, size, buffer);
-        predict(source, interpolation, size, setting.bit_depth, out, out_stride);
+        predict(source, interpolation, size, setting.bit_depth, memory, out, out_stride);
         return;
     };
     let start = |position: i32, scale: i32| {
@@ -237,7 +239,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             area,
             mv,
             &block.info,
-            &mut self.scratch.source,
+            (&mut self.scratch.source, &mut self.scratch.filter),
             out,
             area.width,
         );
@@ -264,7 +266,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             area,
             block.mvs[0],
             block,
-            &mut self.scratch.source,
+            (&mut self.scratch.source, &mut self.scratch.filter),
             out,
             plane.stride,
         );
@@ -326,7 +328,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
                         area,
                         mv,
                         info,
-                        &mut self.scratch.source,
+                        (&mut self.scratch.source, &mut self.scratch.filter),
                         out,
                         area.width,
                     );
@@ -414,7 +416,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
                     area,
                     mv,
                     &block.info,
-                    &mut self.scratch.source,
+                    (&mut self.scratch.source, &mut self.scratch.filter),
                     out,
                     area.width,
                 );
@@ -511,7 +513,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             area,
             other.mvs[0],
             other,
-            &mut self.scratch.source,
+            (&mut self.scratch.source, &mut self.scratch.filter),
             out,
             area.width,
         );
