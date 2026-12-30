@@ -7,7 +7,7 @@
 //!
 //! Everything else, in this module and in the others, is the same for all codecs.
 
-use crate::boxes::{boxes, kind, put_box, put_u16, put_u32, FourCc};
+use crate::boxes::{boxes, kind, put_box, put_u16, put_u32, FourCc, BOX_HEADER_LEN};
 use crate::h264;
 use crate::header::{Colour, Dimensions};
 
@@ -134,6 +134,27 @@ pub(crate) fn entry_size(entry: &[u8]) -> Option<Dimensions> {
         )),
         _ => None,
     }
+}
+
+/// Returns the colour description in a visual sample entry.
+pub(crate) fn entry_colour(entry: &[u8]) -> Option<Colour> {
+    let descriptions = entry_boxes(entry).filter(|(kind, _)| *kind == kind::COLR);
+    descriptions
+        .filter_map(|(_, description)| parse_colour(description))
+        .next()
+}
+
+/// Reads a `colr` box. Returns `None` when it is a colour profile.
+fn parse_colour(description: &[u8]) -> Option<Colour> {
+    let &[p1, p0, t1, t0, m1, m0, range, ..] = description.get(BOX_HEADER_LEN..)?.strip_prefix(b"nclx")? else {
+        return None;
+    };
+    Some(Colour {
+        primaries: u16::from_be_bytes([p1, p0]),
+        transfer_characteristics: u16::from_be_bytes([t1, t0]),
+        matrix_coefficients: u16::from_be_bytes([m1, m0]),
+        is_full_range: range & 0x80 != 0,
+    })
 }
 
 /// Iterates over the boxes in a visual sample entry.

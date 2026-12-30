@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::path::Path;
 
-use xmf_mp4::{remux_file, Codec, Dimensions, MuxError, ParseError, Recording, RemuxError};
+use xmf_mp4::{remux_file, Codec, Colour, Dimensions, MuxError, ParseError, Recording, RemuxError};
 
 use crate::boxes::{File, ReadSample, SampleEntry};
 use crate::outputs::TempDir;
@@ -32,6 +32,7 @@ fn a_copy_has_its_index_at_the_start() {
         let recording = Recording::parse(Cursor::new(&input)).expect("parse");
         assert_eq!(recording.codec(), Codec::H264);
         assert_eq!(recording.dimensions(), Dimensions::new(152, 100));
+        assert_eq!(recording.colour(), Some(Colour::full_range_bt709()));
         assert_eq!(recording.frame_count(), 40);
         assert_eq!(recording.duration_ns(), end_ms * MS);
 
@@ -50,6 +51,40 @@ fn a_copy_has_its_index_at_the_start() {
         copies.push(copy.bytes);
     }
     assert!(copies.iter().all(|copy| *copy == copies[0]));
+}
+
+/// The three kinds of files, and one that was cut short.
+#[test]
+fn reading_can_start_at_any_key_frame() {
+    let frames = small_frames(60, 20);
+    let mut files: Vec<_> = recordings(&frames, 2400).into_iter().map(|file| (file, 60)).collect();
+    let [_, unfinished, _] = recordings(&frames[..45], 1800);
+    files.push((unfinished[..unfinished.len() - 1].to_vec(), 44));
+    for (file, count) in files {
+        let mut reader = Recording::parse(Cursor::new(file)).expect("parse").into_frames();
+        assert_eq!(reader.recording().frame_count(), count);
+        let frames = &frames[..count as usize];
+        let is_start = |frame: &TestFrame, time: u64| frame.is_keyframe && frame.time_ms * MS <= time;
+        let times = frames.iter().map(|frame| frame.time_ms * MS);
+        let times: Vec<_> = times
+            .flat_map(|time| [time.saturating_sub(1), time, time + 1])
+            .collect();
+        for time in times.into_iter().rev().chain([u64::MAX]) {
+            let position = frames
+                .iter()
+                .rposition(|frame| is_start(frame, time))
+                .expect("a key frame");
+            assert_eq!(reader.seek(time), Some(frames[position].time_ms * MS), "{time}");
+            for expected in &frames[position..] {
+                let frame = reader.next_frame().expect("valid frame").expect("a frame");
+                assert_eq!(
+                    (frame.timestamp_ns, frame.is_keyframe),
+                    (expected.time_ms * MS, expected.is_keyframe)
+                );
+            }
+            assert!(reader.next_frame().expect("no error").is_none());
+        }
+    }
 }
 
 /// Checks the repair of the first bytes of a file, for every length.

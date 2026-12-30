@@ -6,9 +6,9 @@ use std::path::Path;
 use std::{error, fmt};
 
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
-use crate::codec::{entry_size, Codec};
+use crate::codec::{entry_colour, entry_size, Codec};
 use crate::h264::DecoderConfig;
-use crate::header::Dimensions;
+use crate::header::{Colour, Dimensions};
 use crate::index::{SampleCursor, SampleIndex};
 use crate::movie::{encode_file_type, encode_movie, TrackHeader};
 use crate::mux::{Frame, MuxError};
@@ -100,6 +100,11 @@ impl<R: Read + Seek> Recording<R> {
         entry
             .and_then(|entry| entry_size(entry))
             .unwrap_or(Dimensions::new(0, 0))
+    }
+
+    /// Returns the colour description of the first frames, if the file has one. The frames can have another one.
+    pub fn colour(&self) -> Option<Colour> {
+        entry_colour(self.track.descriptions.first()?)
     }
 
     /// Returns the number of frames that can be read.
@@ -199,6 +204,13 @@ fn to_ns(time: u64, timescale: u32) -> u64 {
     u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
+/// Returns the last time for which [`to_ns`] does not give more than `ns`.
+fn from_ns(ns: u64, timescale: u32) -> u64 {
+    let timescale = u128::from(timescale);
+    let time = ((u128::from(ns) + 1) * timescale - timescale / 2 - 1) / 1_000_000_000;
+    u64::try_from(time).unwrap_or(u64::MAX)
+}
+
 /// The frames of a [`Recording`].
 #[derive(Debug)]
 pub struct Frames<R> {
@@ -212,6 +224,25 @@ pub struct Frames<R> {
 }
 
 impl<R: Read + Seek> Frames<R> {
+    /// Returns the recording, for its description.
+    pub fn recording(&self) -> &Recording<R> {
+        &self.recording
+    }
+
+    /// Moves to the last key frame at `time_ns` or before, or to the first one if they all come later.
+    ///
+    /// Returns its time, and [`next_frame`](Self::next_frame) returns this frame. Without any key frame, this returns
+    /// `None` and moves nothing.
+    pub fn seek(&mut self, time_ns: u64) -> Option<u64> {
+        let index = &self.recording.index;
+        let timescale = self.recording.track.timescale;
+        let position = index.find_keyframe(from_ns(time_ns, timescale))?;
+        let cursor = SampleCursor::at(index, position);
+        let keyframe = cursor.clone().next(index)?;
+        self.cursor = cursor;
+        Some(to_ns(keyframe.time, timescale))
+    }
+
     /// Returns the next frame, or `None` at the end. It is also the end where the file is cut short.
     ///
     /// Frames are in the form that a [`Muxer`](crate::Muxer) takes: H.264 has start codes, and parameter sets in front of
@@ -340,6 +371,19 @@ mod tests {
             let data_len = u64::from(first_len) * u64::from(count);
             assert_eq!(offsets, [start.len() as u64, start.len() as u64 + data_len]);
         }
+    }
+
+    #[test]
+    fn times_are_converted_back() {
+        for timescale in [1, 7, 1000, 30_000, 90_000, 999_999_999, 1_000_000_000, u32::MAX] {
+            for time in (0..200).chain([12_345_678, 1 << 32]) {
+                let ns = to_ns(time, timescale);
+                let last = from_ns(ns, timescale);
+                assert!(last >= time && to_ns(last, timescale) == ns, "{time} / {timescale}");
+                assert!(to_ns(last + 1, timescale) > ns);
+            }
+        }
+        assert_eq!(from_ns(u64::MAX, 1_000_000_000), u64::MAX);
     }
 
     #[test]

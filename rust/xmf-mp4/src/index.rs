@@ -133,6 +133,29 @@ impl SampleIndex {
         }
     }
 
+    /// Returns the position of the last key frame that starts at `time` or before, or of the first one if they all come
+    /// later. Positions start at 0. Returns `None` when there is no key frame.
+    pub(crate) fn find_keyframe(&self, time: u64) -> Option<u32> {
+        // Number of samples that start at this time or before.
+        let mut started = 0;
+        let mut rest = time;
+        for run in &self.runs {
+            let count = match rest.checked_div(run.duration.into()) {
+                Some(steps) => u32::try_from(steps).map_or(run.count, |steps| run.count.min(steps.saturating_add(1))),
+                None => run.count,
+            };
+            started += count;
+            let duration = u64::from(run.count) * u64::from(run.duration);
+            // The next run starts when this one ends.
+            if count < run.count || duration > rest {
+                break;
+            }
+            rest -= duration;
+        }
+        let after = self.keyframes.partition_point(|number| *number <= started);
+        self.keyframes.get(after.saturating_sub(1)).map(|number| number - 1)
+    }
+
     /// Total duration.
     pub(crate) fn duration(&self) -> u64 {
         self.duration
@@ -166,6 +189,40 @@ pub(crate) struct SampleCursor {
 }
 
 impl SampleCursor {
+    /// Returns the cursor before the sample at `position`, which starts at 0.
+    pub(crate) fn at(index: &SampleIndex, position: u32) -> Self {
+        let mut cursor = Self {
+            keyframe: index.keyframes.partition_point(|number| *number <= position),
+            ..Self::default()
+        };
+        let mut rest = position;
+        for run in &index.runs {
+            cursor.samples_in_run = rest.min(run.count);
+            cursor.time += u64::from(cursor.samples_in_run) * u64::from(run.duration);
+            if rest <= run.count {
+                break;
+            }
+            rest -= run.count;
+            cursor.run += 1;
+        }
+        let mut rest = position;
+        for chunk in &index.chunks {
+            cursor.samples_in_chunk = rest.min(chunk.sample_count);
+            if rest <= chunk.sample_count {
+                break;
+            }
+            rest -= chunk.sample_count;
+            cursor.chunk += 1;
+        }
+        cursor.sample = usize::try_from(position).unwrap_or(usize::MAX);
+        let first = cursor
+            .sample
+            .saturating_sub(usize::try_from(cursor.samples_in_chunk).unwrap_or(usize::MAX));
+        let sizes = index.sizes.get(first..cursor.sample).unwrap_or_default();
+        cursor.bytes_in_chunk = sizes.iter().map(|size| u64::from(*size)).sum();
+        cursor
+    }
+
     /// Returns the next sample of `index`, which must always be the same one.
     pub(crate) fn next(&mut self, index: &SampleIndex) -> Option<Sample> {
         let len = *index.sizes.get(self.sample)?;
@@ -205,5 +262,68 @@ impl SampleCursor {
             is_keyframe,
             description: chunk.description,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lengths, durations and types of the samples, in chunks of different lengths.
+    fn index() -> (SampleIndex, Vec<Sample>) {
+        let mut index = SampleIndex::default();
+        let mut samples = Vec::new();
+        let mut time = 0;
+        let mut number = 0;
+        for (chunk, count) in (0u32..).zip([1, 3, 1, 5, 2, 4]) {
+            let mut offset = u64::from(chunk) * 1000;
+            index.push_chunk(offset, chunk % 2);
+            for _ in 0..count {
+                let duration = [10, 10, 10, 0, 0, 7, 7, 25][number % 8];
+                let is_keyframe = [2, 3, 4, 9, 15].contains(&number);
+                let len = 5 + u32::try_from(number).expect("small number");
+                assert!(index.push_sample(len, duration, is_keyframe));
+                samples.push(Sample {
+                    offset,
+                    len,
+                    time,
+                    is_keyframe,
+                    description: chunk % 2,
+                });
+                offset += u64::from(len);
+                time += u64::from(duration);
+                number += 1;
+            }
+        }
+        (index, samples)
+    }
+
+    #[test]
+    fn cursors_can_start_anywhere() {
+        let (index, samples) = index();
+        for position in 0..=index.len() {
+            let mut cursor = SampleCursor::at(&index, position);
+            let rest: Vec<_> = std::iter::from_fn(|| cursor.next(&index)).collect();
+            assert_eq!(rest, samples[position as usize..], "{position}");
+        }
+    }
+
+    #[test]
+    fn key_frames_are_found_by_time() {
+        let (index, samples) = index();
+        for time in (0..=index.duration() + 30).chain([u64::MAX]) {
+            let is_keyframe = |sample: &Sample| sample.is_keyframe;
+            let first = samples.iter().position(is_keyframe);
+            let expected = samples
+                .iter()
+                .rposition(|sample| is_keyframe(sample) && sample.time <= time);
+            let found = index.find_keyframe(time).map(|position| position as usize);
+            assert_eq!(found, expected.or(first), "{time}");
+        }
+        assert_eq!(SampleIndex::default().find_keyframe(5), None);
+        let mut without = SampleIndex::default();
+        without.push_chunk(0, 0);
+        assert!(without.push_sample(1, 1, false));
+        assert_eq!(without.find_keyframe(0), None);
     }
 }
