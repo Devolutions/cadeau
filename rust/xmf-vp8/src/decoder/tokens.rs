@@ -34,11 +34,9 @@ pub(crate) struct Residual {
 impl Residual {
     /// Makes all blocks empty.
     pub(crate) fn clear(&mut self) {
-        for block in self.y.iter_mut().chain(self.uv.iter_mut().flatten()) {
-            if block.content != BlockContent::Empty {
-                *block = Block::default();
-            }
-        }
+        // Without a check of each block, whose result the processor cannot predict.
+        self.y = [Block::default(); 16];
+        self.uv = [[Block::default(); 4]; 2];
     }
 }
 

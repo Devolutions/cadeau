@@ -2,6 +2,7 @@
 
 pub(crate) mod bool_decoder;
 mod header;
+mod key_frame;
 mod modes;
 mod reconstruct;
 mod tokens;
@@ -20,6 +21,8 @@ use crate::decoder::modes::ModeReader;
 use crate::decoder::tokens::Residual;
 use crate::error::{DecodeError, Result};
 use crate::frame::Frame;
+
+pub use key_frame::{decode_key_frame, PictureRows};
 
 /// Settings of a [`Decoder`].
 #[derive(Debug, Clone, PartialEq, Eq)]

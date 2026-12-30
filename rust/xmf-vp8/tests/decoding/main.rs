@@ -6,6 +6,7 @@
 mod conformance;
 mod craft;
 mod damaged;
+mod key_frame;
 mod media;
 mod reference;
 

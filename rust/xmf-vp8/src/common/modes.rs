@@ -182,6 +182,12 @@ impl ModeGrid {
         &mut self.infos[index]
     }
 
+    /// Copies rows to the start of the grid.
+    pub(crate) fn move_up(&mut self, mb_start: usize, mb_count: usize) {
+        let (from, to) = (self.index(mb_start, 0), self.index(0, 0));
+        self.infos.copy_within(from..from + mb_count * self.stride - 1, to);
+    }
+
     /// The macroblocks of a row.
     pub(crate) fn row(&self, mb_row: usize) -> &[ModeInfo] {
         &self.infos[self.index(mb_row, 0)..][..self.stride - 1]

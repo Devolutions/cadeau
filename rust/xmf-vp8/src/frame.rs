@@ -12,6 +12,16 @@ pub struct Plane<'a> {
 }
 
 impl<'a> Plane<'a> {
+    /// `data` ends with the last sample of the last row.
+    pub(crate) fn new(data: &'a [u8], stride: usize, width: u32, height: u32) -> Self {
+        Self {
+            data,
+            stride,
+            width,
+            height,
+        }
+    }
+
     /// Samples of the plane, one byte each, from the first one to the last one.
     ///
     /// There are bytes between the rows that are not part of the picture: see [`stride`](Self::stride).

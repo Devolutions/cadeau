@@ -45,6 +45,12 @@ impl PlaneBuffer {
         self.origin + y * self.stride + x
     }
 
+    /// Copies rows to the start of the plane, with their left and right borders.
+    fn move_up(&mut self, start: usize, count: usize) {
+        let (from, to) = (self.at(0, start) - self.border, self.at(0, 0) - self.border);
+        self.data.copy_within(from..from + count * self.stride, to);
+    }
+
     /// Repeats the samples at the edges of the given rows over the left and right borders.
     pub(crate) fn extend_rows(&mut self, rows: Range<usize>) {
         let (border, width) = (self.border, self.width);
@@ -78,13 +84,25 @@ pub(crate) struct FrameBuffer {
 impl FrameBuffer {
     /// Creates a black-green (all zeros) frame, or returns `None` if there is not enough memory.
     pub(crate) fn new(mb_cols: usize, mb_rows: usize) -> Option<Self> {
+        Self::with_border(mb_cols, mb_rows, BORDER)
+    }
+
+    /// `border` is the one of the luma plane. Intra prediction needs at least 8.
+    pub(crate) fn with_border(mb_cols: usize, mb_rows: usize, border: usize) -> Option<Self> {
         Some(Self {
             planes: [
-                PlaneBuffer::new_luma(mb_cols, mb_rows)?,
-                PlaneBuffer::new(mb_cols * 8, mb_rows * 8, BORDER / 2)?,
-                PlaneBuffer::new(mb_cols * 8, mb_rows * 8, BORDER / 2)?,
+                PlaneBuffer::new(mb_cols * 16, mb_rows * 16, border)?,
+                PlaneBuffer::new(mb_cols * 8, mb_rows * 8, border / 2)?,
+                PlaneBuffer::new(mb_cols * 8, mb_rows * 8, border / 2)?,
             ],
         })
+    }
+
+    /// Copies rows of macroblocks to the start of the frame.
+    pub(crate) fn move_up(&mut self, mb_start: usize, mb_count: usize) {
+        for (plane, size) in self.planes.iter_mut().zip([16, 8, 8]) {
+            plane.move_up(mb_start * size, mb_count * size);
+        }
     }
 
     /// Fills all borders.

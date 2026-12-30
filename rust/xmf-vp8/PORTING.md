@@ -50,6 +50,10 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 - Frames of more than `DecoderConfig::max_frame_pixels` pixels are refused, and the decoder then waits for a key frame. libvpx has no such limit.
 - So are key frames with a new size of more than 35,651,584 pixels in a packet that is too short to be complete.
 
+### Pictures
+
+`decode_key_frame` is for WebP pictures (`xmf-webp`). It decodes a key frame without a `Decoder`, and gives its rows before the next ones are decoded. It is as strict as libwebp 1.6.0, where libvpx reads on after the end of the data.
+
 ### Left out
 
 What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryption, input by fragments, access to the reference frames, several threads.

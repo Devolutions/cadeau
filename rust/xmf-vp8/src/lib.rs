@@ -3,6 +3,8 @@
 //! [`Decoder`] takes the packets of a stream and gives [`Frame`]s. It accepts and rejects the same streams as libvpx,
 //! and gives the same samples.
 //!
+//! [`decode_key_frame`] decodes a single picture, with less memory.
+//!
 //! [`Encoder`] takes [`Image`]s and gives [`Packet`]s, in real time. At a fixed speed, its packets are those of libvpx.
 //!
 //! This is a port of libvpx. See `PORTING.md` and `LICENSE-libvpx`.
@@ -35,7 +37,7 @@ mod encoder;
 mod error;
 mod frame;
 
-pub use decoder::{Decoder, DecoderConfig};
+pub use decoder::{decode_key_frame, Decoder, DecoderConfig, PictureRows};
 pub use encoder::{
     ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Packet, RateControlMode,
     References, ScreenContent, Speed, Timebase,

@@ -12,7 +12,11 @@ pub(crate) struct BoolDecoder<'a> {
     value: u64,
     /// Number of bits in `value`, minus the 8 that the next boolean needs.
     count: i32,
-    range: u32,
+    /// The size of the range, from 128 to 255, minus one.
+    last: u32,
+    /// Whether reads that need more than the data are noted in `is_starved`.
+    is_strict: bool,
+    is_starved: bool,
 }
 
 impl<'a> BoolDecoder<'a> {
@@ -21,10 +25,24 @@ impl<'a> BoolDecoder<'a> {
             data,
             value: 0,
             count: -8,
-            range: 255,
+            last: 254,
+            is_strict: false,
+            is_starved: false,
         };
         decoder.fill();
         decoder
+    }
+
+    /// Makes [`is_starved`](Self::is_starved) usable, instead of [`is_past_end`](Self::is_past_end).
+    ///
+    /// Nothing must have been read before.
+    pub(crate) fn make_strict(&mut self) {
+        self.is_strict = true;
+        if self.count > u64::BITS as i32 {
+            self.count -= LOTS_OF_BITS;
+        }
+        // Even if nothing is read.
+        self.is_starved = self.count < 0;
     }
 
     #[inline]
@@ -32,19 +50,23 @@ impl<'a> BoolDecoder<'a> {
         // Position in `value` of the next byte.
         let shift = u64::BITS as i32 - 16 - self.count;
         if let Some(&[a, b, c, d, e, f, g, h, _]) = self.data.get(..9) {
-            let len = shift / 8 + 1;
+            let len = (shift >> 3) + 1;
             // Bits that do not fill a byte are read again by the next refill.
             self.value |= u64::from_be_bytes([a, b, c, d, e, f, g, h]) >> (56 - shift);
             self.count += len * 8;
             self.data = &self.data[len as usize..];
         } else {
-            self.fill_from_last_bytes(shift);
+            // By value, so that the compiler can keep the fields in registers.
+            *self = self.clone().filled_from_last_bytes(shift);
         }
     }
 
     #[cold]
-    fn fill_from_last_bytes(&mut self, mut shift: i32) {
-        if (self.data.len() as i32) * 8 <= shift + 8 {
+    #[inline(never)]
+    fn filled_from_last_bytes(mut self, mut shift: i32) -> Self {
+        if self.is_strict {
+            self.is_starved |= self.data.is_empty();
+        } else if (self.data.len() as i32) * 8 <= shift + 8 {
             self.count += LOTS_OF_BITS;
         }
         while let Some((&byte, rest)) = self.data.split_first() {
@@ -56,45 +78,42 @@ impl<'a> BoolDecoder<'a> {
             self.data = rest;
             shift -= 8;
         }
+        self
     }
 
     /// Reads a boolean that is false with a probability of `probability / 256`.
     #[inline]
     pub(crate) fn read(&mut self, probability: u8) -> bool {
-        let split = 1 + (((self.range - 1) * u32::from(probability)) >> 8);
         if self.count < 0 {
             self.fill();
         }
-        let big_split = u64::from(split) << 56;
-        let bit = self.value >= big_split;
+        // The size of the first part, minus one.
+        let split = (self.last * u32::from(probability)) >> 8;
+        let bit = (self.value >> 56) as u32 > split;
         let range = if bit {
-            self.value -= big_split;
-            self.range - split
+            self.value -= u64::from(split + 1) << 56;
+            self.last - split
         } else {
-            split
+            split + 1
         };
-        // Bring the range back between 128 and 255.
-        let shift = range.leading_zeros() - 24;
-        self.range = range << shift;
-        self.value <<= shift;
-        self.count -= shift as i32;
+        self.normalize(range);
         bit
     }
 
     /// Same as [`read`](Self::read), with a path for each result. This is faster when the result is easy to predict.
-    #[inline]
+    #[allow(clippy::inline_always)] // Faster where most results are the same.
+    #[inline(always)]
     pub(crate) fn read_predictable(&mut self, probability: u8) -> bool {
-        let split = 1 + (((self.range - 1) * u32::from(probability)) >> 8);
         if self.count < 0 {
             self.fill();
         }
-        let big_split = u64::from(split) << 56;
-        if self.value >= big_split {
-            self.value -= big_split;
-            self.normalize(self.range - split);
+        let split = (self.last * u32::from(probability)) >> 8;
+        if (self.value >> 56) as u32 > split {
+            self.value -= u64::from(split + 1) << 56;
+            self.normalize(self.last - split);
             true
         } else {
-            self.normalize(split);
+            self.normalize(split + 1);
             false
         }
     }
@@ -102,8 +121,8 @@ impl<'a> BoolDecoder<'a> {
     /// Brings the range back between 128 and 255.
     #[inline]
     fn normalize(&mut self, range: u32) {
-        let shift = range.leading_zeros() - 24;
-        self.range = range << shift;
+        let shift = 7 ^ (31 ^ (range | 1).leading_zeros());
+        self.last = (range << shift) - 1;
         self.value <<= shift;
         self.count -= shift as i32;
     }
@@ -123,12 +142,11 @@ impl<'a> BoolDecoder<'a> {
             self.fill();
         }
         // The range is at most 254 after the first boolean, so that both halves need a shift of one bit.
-        let split = (self.range + 1) >> 1;
-        let big_split = u64::from(split) << 56;
-        let is_negative = self.value >= big_split;
+        let split = self.last >> 1;
+        let is_negative = (self.value >> 56) as u32 > split;
         let mask = u64::from(is_negative).wrapping_neg();
-        self.value = (self.value - (big_split & mask)) << 1;
-        self.range = (split - ((2 * split - self.range) & mask as u32)) << 1;
+        self.value = (self.value - (u64::from(split + 1) << 56 & mask)) << 1;
+        self.last = self.last.wrapping_add(mask as u32) | 1;
         self.count -= 1;
         (magnitude ^ mask as i16).wrapping_sub(mask as i16)
     }
@@ -156,6 +174,13 @@ impl<'a> BoolDecoder<'a> {
     /// Whether what was read goes past the end of the data.
     pub(crate) fn is_past_end(&self) -> bool {
         self.count > u64::BITS as i32 && self.count < LOTS_OF_BITS
+    }
+
+    /// Whether a boolean depends on what is after the end of the data. This is what libwebp checks.
+    ///
+    /// [`is_past_end`](Self::is_past_end) is also true if only the shift after the last boolean goes past the end.
+    pub(crate) fn is_starved(&self) -> bool {
+        self.is_starved
     }
 }
 
@@ -189,8 +214,8 @@ mod tests {
                 assert_eq!(other.read_sign_of(magnitude), expected, "boolean {i}");
             }
             assert_eq!(
-                (reader.value, reader.count, reader.range),
-                (other.value, other.count, other.range)
+                (reader.value, reader.count, reader.last),
+                (other.value, other.count, other.last)
             );
         }
     }

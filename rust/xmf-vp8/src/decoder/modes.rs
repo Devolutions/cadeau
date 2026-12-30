@@ -47,32 +47,46 @@ impl<'a, 'data> ModeReader<'a, 'data> {
 
     pub(crate) fn read_frame(&mut self, grid: &mut ModeGrid, mb_rows: usize, mb_cols: usize) {
         for mb_row in 0..mb_rows {
-            for mb_col in 0..mb_cols {
-                let index = grid.index(mb_row, mb_col);
-                let segment_id = self.read_segment_id(grid.get(index).segment_id);
-                let skip_coeff = self.skip_prob.is_some_and(|prob| self.reader.read_predictable(prob));
-                let info = match self.ref_frame_probs {
-                    None => self.read_key_frame_mode(grid, index),
-                    Some(probs) if !self.reader.read_predictable(probs.intra) => self.read_intra_mode(),
-                    Some(probs) => {
-                        let ref_frame = if !self.reader.read_predictable(probs.last) {
-                            RefFrame::Last
-                        } else if !self.reader.read_predictable(probs.golden) {
-                            RefFrame::Golden
-                        } else {
-                            RefFrame::AltRef
-                        };
-                        let edges = MbEdges::new(mb_row, mb_col, mb_rows, mb_cols);
-                        self.read_inter_mode(grid, index, ref_frame, edges)
-                    }
-                };
-                *grid.get_mut(index) = ModeInfo {
-                    segment_id,
-                    skip_coeff,
-                    ..info
-                };
-            }
+            self.read_row(grid, mb_row, mb_rows, mb_cols);
         }
+    }
+
+    pub(crate) fn read_row(&mut self, grid: &mut ModeGrid, mb_row: usize, mb_rows: usize, mb_cols: usize) {
+        for mb_col in 0..mb_cols {
+            let index = grid.index(mb_row, mb_col);
+            let segment_id = self.read_segment_id(grid.get(index).segment_id);
+            let skip_coeff = self.skip_prob.is_some_and(|prob| self.reader.read_predictable(prob));
+            let info = match self.ref_frame_probs {
+                None => self.read_key_frame_mode(grid, index),
+                Some(probs) if !self.reader.read_predictable(probs.intra) => self.read_intra_mode(),
+                Some(probs) => {
+                    let ref_frame = if !self.reader.read_predictable(probs.last) {
+                        RefFrame::Last
+                    } else if !self.reader.read_predictable(probs.golden) {
+                        RefFrame::Golden
+                    } else {
+                        RefFrame::AltRef
+                    };
+                    let edges = MbEdges::new(mb_row, mb_col, mb_rows, mb_cols);
+                    self.read_inter_mode(grid, index, ref_frame, edges)
+                }
+            };
+            *grid.get_mut(index) = ModeInfo {
+                segment_id,
+                skip_coeff,
+                ..info
+            };
+        }
+    }
+
+    /// Whether the modes depend on what is after the end of the data. The reader must be strict.
+    pub(crate) fn is_starved(&self) -> bool {
+        self.reader.is_starved()
+    }
+
+    /// Probabilities of the coefficients of the frame.
+    pub(crate) fn coef_probs(&self) -> &[[[[u8; 11]; 3]; 8]; 4] {
+        &self.state.probs.coefs
     }
 
     fn read_segment_id(&mut self, previous: u8) -> u8 {
