@@ -362,7 +362,7 @@ impl TileInfo {
             columns_log2,
             rows_log2,
             context_tile: 0,
-            size_bytes: 4,
+            size_bytes: if columns_log2 + rows_log2 > 0 { 4 } else { 0 },
         }
     }
 

@@ -65,6 +65,13 @@ impl Quantizer {
         self.steps[1]
     }
 
+    /// Residuals have no levels when the largest value that their coefficients can have, before the scale of 16, is not
+    /// larger than this.
+    pub fn zero_limit(&self) -> u32 {
+        let step = u32::from(self.steps[0].min(self.steps[1]));
+        (step * (64 - self.rounding) / 64).saturating_sub(1) / 16
+    }
+
     /// Quantizes the coefficients of a transform.
     pub fn quantize(&self, size: TxSize, kind: TxType, coefs: &[i16], out: &mut Quantized) -> LevelRange {
         let (width_log2, height_log2) = (size.coded_width_log2(), size.coded_height_log2());

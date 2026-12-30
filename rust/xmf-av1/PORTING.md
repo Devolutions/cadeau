@@ -37,8 +37,10 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 - Coefficients are stored one column after the other. The first pass of a transform works on rows, so a vector then has the same column of 8 rows, without swapping them first. The order of the scans takes this into account.
 - With 8-bit samples, all the values between the steps of the transforms have 16 bits, so they use vectors of 16 bits. With 10 bits, they use vectors of 32 bits.
 - The encoder looks at the whole picture before it codes anything: which squares of 8x8 changed, and which motions of whole parts of the screen explain it (`changes.rs`, `moves.rs`). Hashes of squares chosen by their content find scrolled text at any distance.
+- Then it looks once at each changed square of 8x8 (`analysis.rs`): its colours, its edges, and what stays after the likely predictions. This gives the quantizer of the frame (`rate.rs`), and the sizes and the kinds of the blocks (`tile.rs`). Modes are only tried for the blocks that are coded. The costs come from measurements on recorded screens and films.
+- Areas that were coded with a bad quality are coded again when nothing else needs the bits.
 - Predictions to blend (`Half`) are 16 times the samples. With 10 bits, an offset keeps them in 16 bits.
 
 # Tests of the decoder
 
-`tests/data` has small streams with the MD5 of their frames from dav1d. The libaom test vectors are not in the repository, see `tests/decoding/main.rs`. During the development, the decoder also gave the same frames as dav1d for about 200 streams of libaom, SVT-AV1 and rav1e. None of them had switch frames, which are not tested.
+`tests/data` has small streams with the MD5 of their frames from dav1d. The libaom test vectors are not in the repository, see `tests/decoding/main.rs`. During the development, the decoder also gave the same frames as dav1d for about 200 streams of libaom, SVT-AV1 and rav1e, which used all the tools that the options of these encoders can turn on.

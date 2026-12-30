@@ -1,0 +1,486 @@
+//! Chooses how to code each part of a tile.
+
+use std::ops::Range;
+
+use super::analysis::{palette_bits, Analysis, Origin, Pictures, Square, MOTIONS, SQUARE};
+use super::coding::{BlockWriter, TypeSearch, WrittenTile};
+use super::costs::{Costs, BIT};
+use super::distortion::{subtract, transformed_sum};
+use super::motion::MotionSearch;
+use super::moves::Move;
+use super::palette::{Histogram, Palette};
+use super::samples::Samples;
+use crate::block::{Block, ColourMap, FrameInfo, MAX_COLOURS};
+use crate::entropy::Cdfs;
+use crate::picture::Plane;
+use crate::recon::ReferenceList;
+use crate::types::{BlockSize, IntraMode, MotionVector, MvMode, Partition, INTRA_FRAME, LAST_FRAME, NO_REF};
+
+/// Side of a superblock, in units of 4 samples.
+const SUPERBLOCK: usize = 16;
+
+/// The pictures of a frame, and what is known about them.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameInput<'a> {
+    pub pictures: Pictures<'a>,
+    pub analysis: &'a Analysis,
+    /// The quantizer of each square of 8x8 of the reference.
+    pub qualities: &'a [u8],
+}
+
+/// Kinds of blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Choice {
+    /// Smaller blocks.
+    #[default]
+    Split,
+    /// The same samples as somewhere in the previous picture.
+    Copy,
+    Palette,
+    /// A prediction and a residual.
+    Residual,
+}
+
+/// The best way to code a square, before it is tried.
+#[derive(Debug, Clone, Copy, Default)]
+struct Node {
+    square: Square,
+    /// Costs of the residual: for intra prediction, then for each motion of [`Square::differences`].
+    residuals: [u32; 1 + MOTIONS],
+    choice: Choice,
+    cost: u32,
+}
+
+/// Choices for all the squares of a superblock.
+#[derive(Debug, Clone)]
+struct Tree {
+    /// Squares of 8x8, 16x16, 32x32 and 64x64.
+    levels: [[Node; 64]; 4],
+}
+
+/// How to code a block.
+#[derive(Debug, Clone)]
+struct Plan {
+    block: Block,
+    cost: u32,
+}
+
+struct TileEncoder<'a> {
+    writer: BlockWriter<'a>,
+    frame: &'a FrameInfo<'a>,
+    input: FrameInput<'a>,
+    source: Samples<'a>,
+    /// Luma samples of the reference.
+    reference: Option<Samples<'a>>,
+    costs: Costs,
+    tree: Box<Tree>,
+    residual: Box<[i16; 64 * 64]>,
+}
+
+/// Codes the tile that has these rows and columns, in units of 4 samples.
+pub fn encode_tile<'a>(
+    frame: &'a FrameInfo<'a>,
+    references: &'a ReferenceList<'a, u8>,
+    (rows, columns): (Range<usize>, Range<usize>),
+    input: FrameInput<'a>,
+    cdfs: Cdfs,
+    planes: [Plane<u8>; 3],
+) -> WrittenTile {
+    let source = input.pictures.source.planes;
+    let writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, planes);
+    let mut tile = TileEncoder {
+        writer,
+        frame,
+        input,
+        source: source[0],
+        reference: input.pictures.previous.map(|(_, decoded)| decoded),
+        costs: Costs::new(frame.header.quant.base_index),
+        tree: Box::new(Tree {
+            levels: [[Node::default(); 64]; 4],
+        }),
+        residual: Box::new([0; 64 * 64]),
+    };
+    for row in rows.clone().step_by(SUPERBLOCK) {
+        tile.writer.coder.start_row();
+        for column in columns.clone().step_by(SUPERBLOCK) {
+            tile.writer.coder.start_superblock();
+            tile.writer.recon.start_superblock(&tile.writer.coder.map, row, column);
+            tile.choose(row, column);
+            tile.encode_square((row, column), (0, 0), 3);
+            let place = (row - rows.start, column - columns.start);
+            let indices = tile.writer.coder.cdef_indices;
+            tile.writer.grids.set_cdef(place, BlockSize::B64x64, indices);
+        }
+    }
+    tile.writer.finish()
+}
+
+impl TileEncoder<'_> {
+    /// Chooses the blocks of a superblock, from the smallest ones.
+    fn choose(&mut self, row: usize, column: usize) {
+        /// Cost of cutting a square, without its parts.
+        const SPLIT_COST: u32 = 2 * BIT;
+
+        let is_unchanged = self.input.pictures.previous.is_some()
+            && self
+                .input
+                .pictures
+                .changes
+                .superblock(row / SUPERBLOCK, column / SUPERBLOCK)
+                == 0
+            && !self.input.analysis.is_refined(row / 2, column / 2);
+        if is_unchanged {
+            self.tree.levels[3][0] = Node {
+                square: Square {
+                    origin: Origin::Unchanged,
+                    ..Square::default()
+                },
+                choice: Choice::Copy,
+                ..Node::default()
+            };
+            // A block that crosses the end of the picture can still be cut: its parts are the same.
+            if row + SUPERBLOCK <= self.frame.rows && column + SUPERBLOCK <= self.frame.columns {
+                return;
+            }
+        }
+        for index in 0..64 {
+            let square = *self.input.analysis.square(row / 2 + index / 8, column / 2 + index % 8);
+            let place = (row + index / 8 * 2, column + index % 8 * 2);
+            // Costs of the copied squares with another prediction. They are not known, but a copy is better.
+            const NOT_COPIED: u32 = 200 * BIT;
+            let mut residuals = match square.origin {
+                Origin::Outside => [0; 1 + MOTIONS],
+                _ => [NOT_COPIED; 1 + MOTIONS],
+            };
+            match square.origin {
+                Origin::New => {
+                    let sums = std::iter::once(square.detail).chain(square.differences);
+                    for (cost, sum) in residuals.iter_mut().zip(sums) {
+                        *cost = self.costs.residual(sum, 1);
+                    }
+                }
+                Origin::Unchanged => residuals[1] = 0,
+                Origin::Moved(motion) => {
+                    if let Some(cost) = residuals.get_mut(2 + usize::from(motion)) {
+                        *cost = 0;
+                    }
+                }
+                Origin::Outside => {}
+            }
+            self.tree.levels[0][index] = self.whole(square, residuals, place, 0);
+        }
+        for level in 1..4 {
+            let side = 8 >> level;
+            for index in 0..side * side {
+                let (y, x) = (index / side, index % side);
+                let first = 4 * y * side + 2 * x;
+                let below = &self.tree.levels[level - 1];
+                let parts = [0, 1, 2 * side, 2 * side + 1].map(|offset| &below[first + offset]);
+                let cost = SPLIT_COST + parts.iter().map(|part| part.cost).sum::<u32>();
+                let square = Square::merge(parts.map(|part| &part.square));
+                let place = (row + (y << level) * 2, column + (x << level) * 2);
+                let mut residuals = [0; 1 + MOTIONS];
+                for part in parts {
+                    for (sum, cost) in residuals.iter_mut().zip(part.residuals) {
+                        *sum += cost;
+                    }
+                }
+                let mut node = self.whole(square, residuals, place, level);
+                let half = 1 << level;
+                let can_be_whole = place.0 + half < self.frame.rows && place.1 + half < self.frame.columns;
+                if !can_be_whole || cost < node.cost {
+                    (node.choice, node.cost) = (Choice::Split, cost);
+                }
+                self.tree.levels[level][index] = node;
+            }
+        }
+    }
+
+    /// Returns the best way to code a square as one block.
+    fn whole(
+        &self,
+        square: Square,
+        residuals: [u32; 1 + MOTIONS],
+        (row, column): (usize, usize),
+        level: usize,
+    ) -> Node {
+        /// Most colours of blocks that can be text.
+        const MAX_USED: usize = 40;
+        const COPY_COST: u32 = BIT;
+        const MODE_COST: u32 = 4 * BIT;
+        /// Most bits for each square of 8x8 with a transform of 64x64, which only has a quarter of the coefficients.
+        const MAX_LARGE_COST: u32 = BIT;
+        /// Larger transforms are worse for text, in 1/16.
+        const SIZE_FACTORS: [u32; 4] = [16, 18, 20, 20];
+
+        let node = |choice: Choice, cost: u32| Node {
+            square,
+            residuals,
+            choice,
+            cost,
+        };
+        match square.origin {
+            Origin::New => {}
+            // Any block is good there, because it is not seen.
+            Origin::Outside => return node(Choice::Copy, 0),
+            _ => return node(Choice::Copy, COPY_COST),
+        }
+        let best = residuals.into_iter().fold(u32::MAX, u32::min);
+        let residual = if level == 3 && best > 64 * MAX_LARGE_COST {
+            u32::MAX
+        } else {
+            MODE_COST + best / 16 * SIZE_FACTORS[level]
+        };
+        let colours = square.colours.count();
+        if colours < 2 {
+            return node(Choice::Residual, residual);
+        }
+        let palette = BIT * palette_bits(colours.min(MAX_COLOURS), square.edges);
+        if palette >= residual {
+            return node(Choice::Residual, residual);
+        }
+        if colours <= MAX_COLOURS {
+            return node(Choice::Palette, palette);
+        }
+        // The other palettes have errors.
+        if colours <= MAX_USED && level < 2 {
+            if let Some(found) = self.find_palette(row, column, SQUARE << level) {
+                let palette = palette + self.costs.error(found.error);
+                if palette < residual {
+                    return node(Choice::Palette, palette);
+                }
+            }
+        }
+        node(Choice::Residual, residual)
+    }
+
+    /// Finds the colours of a square.
+    fn find_palette(&self, row: usize, column: usize, side: usize) -> Option<Palette> {
+        let source = self.source.at(column * 4, row * 4);
+        Histogram::new(source, (side, side), 256)?.palette(MAX_COLOURS)
+    }
+
+    /// Codes a square, whole or cut in four. `origin` is the place of the superblock, and the other position is in
+    /// squares of the level.
+    fn encode_square(&mut self, origin: (usize, usize), (y, x): (usize, usize), level: usize) {
+        const SIZES: [BlockSize; 4] = [BlockSize::B8x8, BlockSize::B16x16, BlockSize::B32x32, BlockSize::B64x64];
+        let (row, column) = (origin.0 + (y << level) * 2, origin.1 + (x << level) * 2);
+        if row >= self.frame.rows || column >= self.frame.columns {
+            return;
+        }
+        let size = SIZES[level];
+        let node = self.tree.levels[level][y * (8 >> level) + x];
+        let partition = if node.choice == Choice::Split {
+            Partition::Split
+        } else {
+            Partition::None
+        };
+        self.write_partition(row, column, size, partition);
+        if node.choice != Choice::Split {
+            self.encode_block(row, column, size, &node);
+            return;
+        }
+        for (part_y, part_x) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            self.encode_square(origin, (2 * y + part_y, 2 * x + part_x), level - 1);
+        }
+    }
+
+    fn encode_block(&mut self, row: usize, column: usize, size: BlockSize, node: &Node) {
+        match node.choice {
+            Choice::Copy if node.square.origin != Origin::Outside => {
+                let motion = match node.square.origin {
+                    Origin::Moved(index) => self.input.pictures.moves[usize::from(index)],
+                    _ => Move::default(),
+                };
+                let mut block = inter_block(row, column, size, motion);
+                self.choose_mv_mode(&mut block);
+                self.writer.write_block(&mut block, TypeSearch::Dct, motion.is_even());
+                self.writer
+                    .keep_quality(&block, self.input.qualities, self.frame.columns / 2);
+            }
+            Choice::Palette => {
+                if let Some(palette) = self.find_palette(row, column, size.width()) {
+                    self.encode_palette(row, column, size, &palette);
+                } else {
+                    self.encode_residual(row, column, size, &node.square);
+                }
+            }
+            _ => self.encode_residual(row, column, size, &node.square),
+        }
+    }
+
+    fn encode_residual(&mut self, row: usize, column: usize, size: BlockSize, square: &Square) {
+        let inter = self.best_inter(row, column, size);
+        let good_cost = self
+            .costs
+            .residual(square.detail / 4, size.width() * size.height() / 64);
+        let mut plan = match inter {
+            Some(inter) if inter.cost <= good_cost => inter,
+            inter => {
+                let intra = self.best_intra(row, column, size);
+                inter.filter(|inter| inter.cost < intra.cost).unwrap_or(intra)
+            }
+        };
+        if plan.block.info.is_inter {
+            self.choose_mv_mode(&mut plan.block);
+        }
+        self.writer
+            .write_block(&mut plan.block, TypeSearch::DctOrIdentity, false);
+    }
+
+    fn encode_palette(&mut self, row: usize, column: usize, size: BlockSize, palette: &Palette) {
+        let mut block = Block::new(row, column, size);
+        block.info.refs = [INTRA_FRAME, NO_REF];
+        block.info.palette_sizes[0] = palette.colours().len() as u8;
+        for (out, colour) in block.palettes[0].iter_mut().zip(palette.colours()) {
+            *out = u16::from(*colour);
+        }
+        let indices = palette.indices();
+        let source = self.source.at(column * 4, row * 4);
+        let map = self.writer.coder.colour_maps[0].as_mut_slice();
+        for (y, line) in map.chunks_exact_mut(ColourMap::STRIDE).enumerate().take(size.height()) {
+            for (out, sample) in line.iter_mut().zip(source.row(y, size.width())) {
+                *out = indices[usize::from(*sample)];
+            }
+        }
+        self.writer.write_block(&mut block, TypeSearch::DctOrIdentity, false);
+    }
+
+    fn write_partition(&mut self, row: usize, column: usize, square: BlockSize, partition: Partition) {
+        let result = self.writer.coder.code_partition(row, column, square, partition);
+        debug_assert_eq!(result, Ok(partition));
+    }
+
+    /// Cost of the residual between the source and the samples that are in the reconstruction.
+    fn residual_cost(&mut self, block: &Block) -> u32 {
+        let size = (block.info.size.width(), block.info.size.height());
+        let place = self.writer.recon.place(block, 0);
+        let plane = &self.writer.recon.planes[0];
+        let prediction = Samples::new(&plane.samples, plane.stride).at(place.1 * 4, place.0 * 4);
+        let source = self.source.at(block.column * 4, block.row * 4);
+        let residual = &mut self.residual[..size.0 * size.1];
+        subtract(source, prediction, size, residual);
+        self.costs
+            .residual(transformed_sum(residual, size), size.0 * size.1 / 64)
+    }
+
+    fn best_intra(&mut self, row: usize, column: usize, size: BlockSize) -> Plan {
+        const MODES: [(IntraMode, u32); 5] = [
+            (IntraMode::Dc, 2 * BIT),
+            (IntraMode::Vertical, 3 * BIT),
+            (IntraMode::Horizontal, 3 * BIT),
+            (IntraMode::Smooth, 4 * BIT),
+            (IntraMode::Paeth, 4 * BIT),
+        ];
+        let mut block = Block::new(row, column, size);
+        block.info.refs = [INTRA_FRAME, NO_REF];
+        block.transforms.size = size.largest_tx();
+        let around = self.writer.recon.surroundings(&self.writer.coder.map, &block);
+        let place = self.writer.recon.place(&block, 0);
+        let mut best = (u32::MAX, IntraMode::Dc);
+        for (mode, mode_cost) in MODES {
+            block.info.y_mode = mode;
+            let maps = &self.writer.coder.colour_maps;
+            let tx_size = size.largest_tx();
+            self.writer
+                .recon
+                .predict_intra(&block, &around, maps, 0, place, tx_size);
+            let cost = self.residual_cost(&block) + mode_cost;
+            best = best.min((cost, mode));
+        }
+        block.info.y_mode = best.1;
+        block.info.uv_mode = best.1;
+        Plan { block, cost: best.0 }
+    }
+
+    fn best_inter(&mut self, row: usize, column: usize, size: BlockSize) -> Option<Plan> {
+        /// Cost of a bit of the motion vector, in sums of absolute differences.
+        const MOTION_BIT_COST: u32 = 8;
+
+        let reference = self.reference?;
+        let (x, y) = (column * 4, row * 4);
+        let search = MotionSearch::new(
+            self.source,
+            reference,
+            (size.width(), size.height()),
+            (x, y),
+            (self.frame.columns * 4, self.frame.rows * 4),
+            Move::default(),
+            MOTION_BIT_COST,
+        );
+        let mut found = search.compare(Move::default())?;
+        for motion in self.input.pictures.moves {
+            found = search.compare(*motion).map_or(found, |other| found.or(other));
+        }
+        let around = [(row.wrapping_sub(1), column), (row, column.wrapping_sub(1))];
+        for (row, column) in around {
+            let block = self.writer.coder.map.get(row, column);
+            if let Some(block) = block.filter(|block| block.refs[0] == LAST_FRAME) {
+                let motion = Move {
+                    x: i32::from(block.mvs[0].column) / 8,
+                    y: i32::from(block.mvs[0].row) / 8,
+                };
+                found = search.compare(motion).map_or(found, |other| found.or(other));
+            }
+        }
+        if found.sad > (size.width() * size.height()) as u32 {
+            found = search.refine(found, 8);
+        }
+
+        let samples = (size.width(), size.height());
+        let from = (
+            x.wrapping_add_signed(found.motion.x as isize),
+            y.wrapping_add_signed(found.motion.y as isize),
+        );
+        let residual = &mut self.residual[..samples.0 * samples.1];
+        let source = self.source.at(x, y);
+        subtract(source, reference.at(from.0, from.1), samples, residual);
+        let sum = transformed_sum(residual, samples);
+        let motion_cost = if found.motion == Move::default() {
+            2 * BIT
+        } else {
+            6 * BIT
+        };
+        let cost = self.costs.residual(sum, samples.0 * samples.1 / 64) + motion_cost;
+        Some(Plan {
+            block: inter_block(row, column, size, found.motion),
+            cost,
+        })
+    }
+
+    /// Finds the shortest way to code the motion vector of a block.
+    fn choose_mv_mode(&mut self, block: &mut Block) {
+        let coder = &mut self.writer.coder;
+        coder.find_mvs(block);
+        let stack = &coder.mv_stack;
+        let mv = block.info.mvs[0];
+        let candidate = |index: usize| stack.mvs(index)[0];
+        let (mode, index) = if candidate(0) == mv {
+            (MvMode::Nearest, 0)
+        } else if let Some(index) = (1..4).find(|&index| index < stack.count.max(2) && candidate(index) == mv) {
+            (MvMode::Near, index)
+        } else if stack.global[0] == mv {
+            (MvMode::Global, 0)
+        } else {
+            let distance = |index: &usize| {
+                let other = candidate(*index);
+                other.row.abs_diff(mv.row).leading_zeros() + other.column.abs_diff(mv.column).leading_zeros()
+            };
+            let closest = (0..stack.count.clamp(1, 3)).rev().max_by_key(distance);
+            (MvMode::New, closest.unwrap_or(0))
+        };
+        block.info.mv_modes = [mode; 2];
+        block.mv_index = index;
+    }
+}
+
+fn inter_block(row: usize, column: usize, size: BlockSize, motion: Move) -> Block {
+    let mut block = Block::new(row, column, size);
+    block.info.refs = [LAST_FRAME, NO_REF];
+    block.info.is_inter = true;
+    block.info.mvs[0] = MotionVector {
+        row: (motion.y * 8) as i16,
+        column: (motion.x * 8) as i16,
+    };
+    block
+}

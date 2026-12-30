@@ -116,6 +116,15 @@ pub fn subtract(source: Samples<'_>, prediction: Samples<'_>, (width, height): (
     with_width!(width, W => differences::<W>(source, prediction, height, out));
 }
 
+/// Sum of the absolute values of a residual. Its length is a multiple of 8.
+pub fn absolute_sum(residual: &[i16]) -> u32 {
+    let mut sum = i32x4::ZERO;
+    for values in residual.chunks_exact(8) {
+        sum += load(values).abs().dot(i16x8::ONE);
+    }
+    sum.reduce_add() as u32
+}
+
 /// Sum of the absolute values of a residual after Hadamard transforms of 8x8, or 4x4 when a side has 4 samples.
 ///
 /// It has the scale of [`sad`], and says better how many bits the residual takes.

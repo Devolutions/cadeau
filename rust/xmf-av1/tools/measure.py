@@ -84,9 +84,11 @@ def quality(args, stream):
     source = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", args.size, "-r", args.rate, "-i", args.clip]
     graph = "[0:v]settb=1/1000,setpts=N*100,split[a][b];[1:v]settb=1/1000,setpts=N*100,split[c][d];" \
             "[a][c]psnr=stats_file=-;[b][d]ssim"
-    output = run(["ffmpeg", "-hide_banner", "-i", stream, *source, "-lavfi", graph, "-f", "null", "-"], None)
-    frames = [min(float(value), 60.0) for value in re.findall(r"psnr_y:([\d.]+|inf)", output.replace("inf", "99"))]
-    ssim = float(re.search(r"SSIM Y:([\d.]+)", output)[1])
+    command = ["ffmpeg", "-hide_banner", "-i", str(stream), *source, "-lavfi", graph, "-f", "null", "-"]
+    # The two outputs must not be mixed: one has the PSNR of each frame, and the other the mean SSIM.
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    frames = [min(float(value), 60.0) for value in re.findall(r"psnr_y:([\d.]+|inf)", result.stdout)]
+    ssim = float(re.search(r"SSIM Y:([\d.]+)", result.stderr)[1])
     return statistics.mean(frames), min(frames), ssim
 
 

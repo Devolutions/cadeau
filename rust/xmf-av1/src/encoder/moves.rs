@@ -36,6 +36,22 @@ pub struct Move {
     pub y: i32,
 }
 
+impl Move {
+    /// Returns where a block comes from. `None` when a part of it is outside of the picture.
+    pub fn apply(self, (x, y): (usize, usize), size: (usize, usize), end: (usize, usize)) -> Option<(usize, usize)> {
+        let place = |position: usize, delta: i32, side: usize, end: usize| {
+            let position = position.checked_add_signed(delta as isize)?;
+            (position + side <= end).then_some(position)
+        };
+        Some((place(x, self.x, size.0, end.0)?, place(y, self.y, size.1, end.1)?))
+    }
+
+    /// Whether the chroma samples move by whole samples too.
+    pub fn is_even(self) -> bool {
+        (self.x | self.y) & 1 == 0
+    }
+}
+
 /// Memory of the search.
 #[derive(Debug, Clone, Default)]
 pub struct MoveFinder {

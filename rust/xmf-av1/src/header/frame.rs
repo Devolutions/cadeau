@@ -86,7 +86,8 @@ pub struct LoopFilterParams {
 impl LoopFilterParams {
     const REF_DELTAS: [i8; 8] = [1, 0, 0, 0, -1, 0, -1, -1];
 
-    pub(super) fn without_past() -> Self {
+    /// What a frame has before its header changes it, when it does not use another frame.
+    pub fn without_past() -> Self {
         Self {
             has_deltas: true,
             ref_deltas: Self::REF_DELTAS,

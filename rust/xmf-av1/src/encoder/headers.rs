@@ -1,0 +1,210 @@
+//! The headers that this encoder needs, with the tools that it uses.
+
+use super::config::EncoderConfig;
+use crate::header::{
+    CdefParams, Colour, DeltaParams, FrameHeader, FrameSize, FrameType, GlobalMotion, InterpFilter, LoopFilterParams,
+    OperatingPoint, QuantParams, RestorationParams, Segmentation, SequenceHeader, TileInfo, Toggle, TxMode,
+    REFS_PER_FRAME, REF_SLOTS, SEGMENTS,
+};
+
+/// Levels of annex A.3: index, then limits of the samples in a picture, of its width, of its height, of the samples per
+/// second, and of the bitrate in kbit/s.
+const LEVELS: [(u8, u32, u32, u32, u64, u32); 14] = [
+    (0, 147_456, 2048, 1152, 4_423_680, 1500),
+    (1, 278_784, 2816, 1584, 8_363_520, 3000),
+    (4, 665_856, 4352, 2448, 19_975_680, 6000),
+    (5, 1_065_024, 5504, 3096, 31_950_720, 10_000),
+    (8, 2_359_296, 6144, 3456, 70_778_880, 12_000),
+    (9, 2_359_296, 6144, 3456, 141_557_760, 20_000),
+    (12, 8_912_896, 8192, 4352, 267_386_880, 30_000),
+    (13, 8_912_896, 8192, 4352, 534_773_760, 40_000),
+    (14, 8_912_896, 8192, 4352, 1_069_547_520, 60_000),
+    (15, 8_912_896, 8192, 4352, 1_069_547_520, 60_000),
+    (16, 35_651_584, 16384, 8704, 1_069_547_520, 60_000),
+    (17, 35_651_584, 16384, 8704, 2_139_095_040, 100_000),
+    (18, 35_651_584, 16384, 8704, 4_278_190_080, 160_000),
+    (19, 35_651_584, 16384, 8704, 4_278_190_080, 160_000),
+];
+/// "Maximum parameters": no limit.
+const NO_LEVEL: u8 = 31;
+/// Frames per second that the level allows. The true rate is not known when the stream starts.
+const MAX_FRAME_RATE: u64 = 60;
+
+/// Returns the lowest level that allows the frames.
+fn level(config: &EncoderConfig) -> u8 {
+    let (width, height) = (config.width, config.height);
+    let samples = width * height;
+    LEVELS
+        .into_iter()
+        .find(|&(_, max_samples, max_width, max_height, max_rate, max_bitrate)| {
+            samples <= max_samples
+                && width <= max_width
+                && height <= max_height
+                && u64::from(samples) * MAX_FRAME_RATE <= max_rate
+                && config.bitrate <= max_bitrate
+        })
+        .map_or(NO_LEVEL, |(index, ..)| index)
+}
+
+pub fn sequence_header(config: &EncoderConfig) -> SequenceHeader {
+    let bits = |side: u32| (u32::BITS - (side - 1).leading_zeros()).max(1);
+    SequenceHeader {
+        profile: 0,
+        is_still_picture: false,
+        is_reduced: false,
+        has_equal_picture_interval: false,
+        decoder_model: None,
+        operating_points: vec![OperatingPoint {
+            layers: 0,
+            level: level(config),
+            tier: 0,
+            has_decoder_model: false,
+        }],
+        width_bits: bits(config.width),
+        height_bits: bits(config.height),
+        max_width: config.width,
+        max_height: config.height,
+        frame_id_lens: None,
+        has_128x128_superblocks: false,
+        enable_filter_intra: false,
+        enable_intra_edge_filter: false,
+        enable_inter_intra: false,
+        enable_masked_compound: false,
+        enable_warped_motion: false,
+        enable_dual_filter: false,
+        enable_distance_weights: false,
+        enable_ref_frame_mvs: false,
+        screen_content_tools: Toggle::PerFrame,
+        integer_mv: Toggle::PerFrame,
+        order_hint_bits: 0,
+        enable_superres: false,
+        enable_cdef: true,
+        enable_restoration: false,
+        colour: Colour {
+            bit_depth: 8,
+            is_monochrome: false,
+            subsampling_x: true,
+            subsampling_y: true,
+            primaries: 2,
+            transfer: 2,
+            matrix: config.matrix_coefficients,
+            is_full_range: config.is_full_range,
+            sample_position: 0,
+            has_separate_uv_delta_q: false,
+        },
+        has_film_grain: false,
+    }
+}
+
+/// A frame that is shown, and that replaces all the frames of the decoder. An inter frame uses the previous one, and
+/// goes on with its probabilities.
+pub fn frame_header(config: &EncoderConfig, frame_type: FrameType, quantizer: u8) -> FrameHeader {
+    let size = FrameSize {
+        width: config.width,
+        height: config.height,
+        upscaled_width: config.width,
+        superres_denominator: 8,
+        render_width: config.width,
+        render_height: config.height,
+    };
+    let is_key = frame_type == FrameType::Key;
+    FrameHeader {
+        frame_type,
+        is_shown: true,
+        is_showable: !is_key,
+        is_error_resilient: is_key,
+        updates_cdfs: true,
+        allows_screen_content_tools: true,
+        has_integer_mvs: true,
+        frame_id: 0,
+        order_hint: 0,
+        primary_ref: (!is_key).then_some(0),
+        refreshed_slots: u8::MAX,
+        size,
+        allows_intra_block_copy: false,
+        ref_slots: [0; REFS_PER_FRAME],
+        ref_order_hints: [0; REFS_PER_FRAME],
+        has_high_precision_mvs: false,
+        filter: (!is_key).then_some(InterpFilter::Regular),
+        has_switchable_motion_modes: false,
+        uses_ref_frame_mvs: false,
+        saves_adapted_cdfs: true,
+        tiles: TileInfo::uniform(size, false, 0, 0),
+        quant: QuantParams {
+            base_index: quantizer,
+            ..QuantParams::default()
+        },
+        segmentation: Segmentation::default(),
+        deltas: DeltaParams::default(),
+        is_lossless: [false; SEGMENTS],
+        loop_filter: LoopFilterParams {
+            has_deltas: false,
+            ..LoopFilterParams::without_past()
+        },
+        cdef: Some(CdefParams::OFF),
+        restoration: RestorationParams::default(),
+        tx_mode: TxMode::Largest,
+        has_compound_references: false,
+        skip_mode_refs: None,
+        allows_warped_motion: false,
+        has_reduced_tx_set: true,
+        global_motion: [GlobalMotion::default(); REFS_PER_FRAME],
+        film_grain: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bits::{BitReader, BitWriter};
+    use crate::header::UncompressedHeader;
+
+    #[test]
+    fn levels_allow_60_frames_per_second() {
+        for (width, height, bitrate, expected) in [
+            (1, 1, 1000, 0),
+            (1280, 720, 1000, 8),
+            (1920, 1200, 1000, 9),
+            (1920, 1200, 25_000, 12),
+            (3840, 2160, 1000, 13),
+            (8192, 8192, 1000, NO_LEVEL),
+            (5120, 1440, 1000, 13),
+            (16384, 100, 1000, 16),
+        ] {
+            let mut config = EncoderConfig::new(width, height);
+            config.bitrate = bitrate;
+            assert_eq!(level(&config), expected, "{width}x{height} {bitrate}");
+        }
+    }
+
+    #[test]
+    fn headers_can_be_read_for_all_sizes() {
+        const SIDES: [u32; 11] = [1, 2, 7, 8, 9, 63, 65, 1080, 4097, 8192, 16384];
+        for (width, height) in SIDES.into_iter().flat_map(|width| SIDES.map(|height| (width, height))) {
+            let config = EncoderConfig::new(width, height);
+            config.check().unwrap();
+            let sequence = sequence_header(&config);
+            let mut w = BitWriter::new();
+            sequence.write(&mut w);
+            assert_eq!(
+                SequenceHeader::parse(&w.finish_with_trailing_bits()).as_ref(),
+                Ok(&sequence)
+            );
+
+            let mut references: [Option<Arc<FrameHeader>>; REF_SLOTS] = Default::default();
+            for (frame_type, quantizer) in [(FrameType::Key, 100), (FrameType::Inter, 1), (FrameType::Inter, 255)] {
+                let header = frame_header(&config, frame_type, quantizer);
+                let mut w = BitWriter::new();
+                header.write(&mut w, &sequence, &references);
+                let data = w.finish();
+                match UncompressedHeader::parse(&mut BitReader::new(&data), &sequence, &references, (0, 0)) {
+                    Ok(UncompressedHeader::Frame(read)) => assert_eq!(*read, header, "{width}x{height}"),
+                    other => panic!("{width}x{height}: {other:?}"),
+                }
+                references.fill(Some(Arc::new(header)));
+            }
+        }
+    }
+}

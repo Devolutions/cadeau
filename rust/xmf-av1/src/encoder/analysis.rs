@@ -1,0 +1,327 @@
+//! Looks at the squares of 8x8 of a picture, before anything is coded.
+//!
+//! The quantizer, the sizes of the blocks and their kinds are chosen from this. So the modes are only tried for the
+//! blocks that are coded.
+
+use super::changes::{Changes, PictureView};
+use super::distortion::{is_equal, subtract, transformed_sum};
+use super::moves::Move;
+use super::rate::{RateControl, Residuals};
+use super::samples::Samples;
+use crate::block::MAX_COLOURS;
+
+/// Motions that are compared for all squares.
+pub const MOTIONS: usize = 4;
+
+/// Side of the squares.
+pub const SQUARE: usize = 8;
+/// Squares on a side of a superblock.
+const SUPERBLOCK: usize = 8;
+
+/// A set of luma values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Colours([u64; 4]);
+
+impl Colours {
+    #[inline(always)]
+    fn insert(&mut self, value: u8) {
+        self.0[usize::from(value >> 6)] |= 1 << (value & 63);
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(std::array::from_fn(|index| self.0[index] | other.0[index]))
+    }
+
+    /// All the values. No palette can have them.
+    const ALL: Self = Self([u64::MAX; 4]);
+
+    pub fn count(self) -> usize {
+        self.0.iter().map(|bits| bits.count_ones() as usize).sum()
+    }
+}
+
+/// How to get the samples of a square or a block from the previous picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Origin {
+    /// They are new.
+    #[default]
+    New,
+    Unchanged,
+    /// They moved. This is the index of the motion.
+    Moved(u8),
+    /// Outside of the picture, where all samples are good.
+    Outside,
+}
+
+/// What is known about a square of 8x8, or a larger one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Square {
+    pub origin: Origin,
+    pub colours: Colours,
+    /// How many samples are not like the one on the left, and not like the one above.
+    pub edges: u32,
+    /// Mean of the samples.
+    pub mean: i32,
+    /// Sum of the transformed differences with the mean.
+    pub detail: u32,
+    /// The same with the decoded previous picture: without motion, then with each of the first motions.
+    pub differences: [u32; MOTIONS],
+}
+
+impl Square {
+    const OUTSIDE: Self = Self {
+        origin: Origin::Outside,
+        colours: Colours([0; 4]),
+        edges: 0,
+        mean: 0,
+        detail: 0,
+        differences: [0; MOTIONS],
+    };
+
+    /// About how many bits a palette without errors takes. `None` when there are too many colours.
+    pub fn palette_bits(&self) -> Option<u32> {
+        let count = self.colours.count();
+        (2..=MAX_COLOURS)
+            .contains(&count)
+            .then(|| palette_bits(count, self.edges))
+    }
+
+    /// Smallest sum of transformed differences with a prediction.
+    pub fn residual(&self) -> u32 {
+        self.differences.into_iter().fold(self.detail, u32::min)
+    }
+
+    /// Puts four squares together.
+    pub fn merge(squares: [&Self; 4]) -> Self {
+        let mut all = Self {
+            origin: Origin::Outside,
+            ..Self::OUTSIDE
+        };
+        let mut count = 0;
+        for square in squares.into_iter().filter(|square| square.origin != Origin::Outside) {
+            all.origin = match all.origin {
+                Origin::Outside => square.origin,
+                origin if origin == square.origin => origin,
+                _ => Origin::New,
+            };
+            all.colours = all.colours.union(square.colours);
+            all.edges += square.edges;
+            all.mean += square.mean;
+            all.detail += square.detail;
+            for (sum, difference) in all.differences.iter_mut().zip(square.differences) {
+                *sum = sum.saturating_add(difference);
+            }
+            count += 1;
+        }
+        if count > 0 {
+            all.mean /= count;
+        }
+        for square in squares.into_iter().filter(|square| square.origin != Origin::Outside) {
+            // Scale of the transformed sum of a flat square.
+            all.detail += 16 * square.mean.abs_diff(all.mean);
+        }
+        all
+    }
+}
+
+/// About how many bits a palette and its indices take, from recorded screens.
+pub fn palette_bits(colours: usize, edges: u32) -> u32 {
+    10 * colours as u32 + edges * 3 / 4
+}
+
+/// The pictures of a frame, and what is known about them.
+#[derive(Debug, Clone, Copy)]
+pub struct Pictures<'a> {
+    pub source: PictureView<'a>,
+    /// The source of the previous picture, and its decoded luma plane.
+    pub previous: Option<(PictureView<'a>, Samples<'a>)>,
+    pub changes: &'a Changes,
+    /// Motions of large parts of the screen.
+    pub moves: &'a [Move],
+}
+
+/// The squares of a picture.
+#[derive(Debug, Clone, Default)]
+pub struct Analysis {
+    squares: Vec<Square>,
+    columns: usize,
+    rows: usize,
+    /// The superblock where the next refinement starts.
+    next_refinement: usize,
+    /// The superblocks that have squares to refine.
+    refined: Vec<bool>,
+}
+
+impl Analysis {
+    /// Looks at the squares that changed, and returns what they need.
+    pub fn run(&mut self, pictures: &Pictures<'_>) -> Residuals {
+        (self.columns, self.rows) = (pictures.source.width / SQUARE, pictures.source.height / SQUARE);
+        self.squares.clear();
+        let unchanged = Square {
+            origin: Origin::Unchanged,
+            colours: Colours::ALL,
+            ..Square::OUTSIDE
+        };
+        self.squares.resize(self.columns * self.rows, unchanged);
+        self.refined.clear();
+        self.refined.resize(
+            self.columns.div_ceil(SUPERBLOCK) * self.rows.div_ceil(SUPERBLOCK),
+            false,
+        );
+        let mut residuals = Residuals::default();
+        for superblock_row in 0..pictures.changes.row_count() {
+            for (column, mask) in pictures.changes.row(superblock_row).iter().enumerate() {
+                let mut mask = *mask;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let place = (superblock_row * SUPERBLOCK + bit / 8, column * SUPERBLOCK + bit % 8);
+                    if place.0 < self.rows && place.1 < self.columns {
+                        let square = look(pictures, place, true);
+                        add_residual(&square, &mut residuals);
+                        self.squares[place.0 * self.columns + place.1] = square;
+                    }
+                }
+            }
+        }
+        residuals
+    }
+
+    /// Chooses squares that did not change, but whose quality is bad: they are coded again when there are enough saved
+    /// bits. `qualities` has the quantizer of each square.
+    pub fn refine(&mut self, pictures: &Pictures<'_>, qualities: &[u8], rate: &RateControl, residuals: &mut Residuals) {
+        /// More would take too much time.
+        const MAX_SQUARES: usize = 2000;
+
+        let bits = rate.refinement_bits();
+        if bits <= 0.0 || pictures.previous.is_none() {
+            return;
+        }
+        let columns = self.columns.div_ceil(SUPERBLOCK);
+        let count = columns * self.rows.div_ceil(SUPERBLOCK);
+        let mut chosen = Residuals::default();
+        let mut chosen_count = 0;
+        for index in 0..count {
+            let superblock = (self.next_refinement + index) % count;
+            let (first_row, first_column) = (superblock / columns * SUPERBLOCK, superblock % columns * SUPERBLOCK);
+            for row in first_row..self.rows.min(first_row + SUPERBLOCK) {
+                for column in first_column..self.columns.min(first_column + SUPERBLOCK) {
+                    let index = row * self.columns + column;
+                    let is_bad = qualities[index] > RateControl::GOOD;
+                    if is_bad && self.squares[index].origin == Origin::Unchanged {
+                        let square = look(pictures, (row, column), false);
+                        add_residual(&square, &mut chosen);
+                        self.squares[index] = square;
+                        chosen_count += 1;
+                        self.refined[superblock] = true;
+                    }
+                }
+            }
+            if chosen_count > MAX_SQUARES || chosen_count > 0 && chosen.bits(RateControl::BEST) > bits {
+                self.next_refinement = superblock + 1;
+                break;
+            }
+        }
+        residuals.append(&chosen);
+    }
+
+    /// Whether a superblock has squares to refine. The position is in squares.
+    pub fn is_refined(&self, row: usize, column: usize) -> bool {
+        self.refined[row / SUPERBLOCK * self.columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK]
+    }
+
+    /// The position is in squares.
+    pub fn square(&self, row: usize, column: usize) -> &Square {
+        if row < self.rows && column < self.columns {
+            &self.squares[row * self.columns + column]
+        } else {
+            &Square::OUTSIDE
+        }
+    }
+}
+
+fn add_residual(square: &Square, residuals: &mut Residuals) {
+    if square.origin == Origin::New {
+        residuals.add(square.residual(), square.palette_bits());
+    }
+}
+
+/// Looks at a square, whose position is in squares.
+fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) -> Square {
+    let (x, y) = (column * SQUARE, row * SQUARE);
+    let mut square = Square {
+        differences: [u32::MAX; MOTIONS],
+        ..Square::default()
+    };
+    if can_move {
+        if let Some(index) = moved(pictures, (x, y)) {
+            square.origin = Origin::Moved(index);
+            square.colours = Colours::ALL;
+            return square;
+        }
+    }
+
+    let source = pictures.source.planes[0].at(x, y);
+    let mut sum = 0;
+    let left = pictures.source.planes[0].at(x.saturating_sub(1), y);
+    let above = pictures.source.planes[0].at(x, y.saturating_sub(1));
+    let mut rows = [[0; SQUARE]; SQUARE];
+    for (out, row) in rows.iter_mut().zip(source.rows::<SQUARE>()) {
+        *out = *row;
+    }
+    let mut above_row: [u8; SQUARE] = *above.rows().next().expect("the plane has this row");
+    for (row, left) in rows.iter().zip(left.rows::<SQUARE>()) {
+        let mut edges = 0;
+        for index in 0..SQUARE {
+            square.colours.insert(row[index]);
+            sum += i32::from(row[index]);
+            edges += u8::from(row[index] != left[index]) + u8::from(row[index] != above_row[index]);
+        }
+        square.edges += u32::from(edges);
+        above_row = *row;
+    }
+    square.mean = (sum + 32) >> 6;
+
+    const SIZE: (usize, usize) = (SQUARE, SQUARE);
+    let mut residual = [0; SQUARE * SQUARE];
+    if square.edges > 0 {
+        let mean = [square.mean as u8; SQUARE * SQUARE];
+        subtract(source, Samples::new(&mean, SQUARE), SIZE, &mut residual);
+        square.detail = transformed_sum(&residual, SIZE);
+    }
+    if let Some((_, reference)) = pictures.previous {
+        let end = (pictures.source.width, pictures.source.height);
+        let motions = std::iter::once(Move::default()).chain(pictures.moves.iter().copied());
+        for (difference, motion) in square.differences.iter_mut().zip(motions) {
+            if let Some((x, y)) = motion.apply((x, y), (SQUARE, SQUARE), end) {
+                subtract(source, reference.at(x, y), SIZE, &mut residual);
+                *difference = transformed_sum(&residual, SIZE);
+            }
+        }
+    }
+    square
+}
+
+/// Finds the motion of a square that moved without any change.
+fn moved(pictures: &Pictures<'_>, (x, y): (usize, usize)) -> Option<u8> {
+    let (previous, _) = pictures.previous?;
+    let source = &pictures.source;
+    let is_same = |motion: &Move| {
+        let end = (previous.width, previous.height);
+        let Some((from_x, from_y)) = motion.apply((x, y), (SQUARE, SQUARE), end) else {
+            return false;
+        };
+        let is_same = |plane: usize, shift: usize| {
+            let side = SQUARE >> shift;
+            is_equal(
+                source.planes[plane].at(x >> shift, y >> shift),
+                previous.planes[plane].at(from_x >> shift, from_y >> shift),
+                (side, side),
+            )
+        };
+        // The chroma samples of the other motions are between two samples of the previous picture.
+        let has_whole_chroma = motion.is_even();
+        is_same(0, 0) && (!has_whole_chroma || is_same(1, 1) && is_same(2, 1))
+    };
+    pictures.moves.iter().position(is_same).map(|index| index as u8)
+}

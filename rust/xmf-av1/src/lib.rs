@@ -47,5 +47,6 @@ mod transform;
 mod types;
 
 pub use decoder::{Decoder, DecoderConfig};
+pub use encoder::{ConfigError, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet};
 pub use error::DecodeError;
 pub use frame::{ChromaFormat, ColorRange, Frame, Plane};

@@ -1,0 +1,159 @@
+//! The pictures that the caller gives, and their copy in the encoder.
+
+use super::changes::PictureView;
+use super::error::EncodeError;
+use super::samples::Samples;
+
+/// Samples of a plane, one byte each.
+#[derive(Debug, Clone, Copy)]
+pub struct ImagePlane<'a> {
+    /// The rows, from top to bottom. The last one can end after its last sample.
+    pub data: &'a [u8],
+    /// Distance between the starts of two rows, in bytes.
+    pub stride: usize,
+}
+
+/// Picture in YCbCr 4:2:0.
+#[derive(Debug, Clone, Copy)]
+pub struct Image<'a> {
+    width: u32,
+    height: u32,
+    planes: [ImagePlane<'a>; 3],
+}
+
+impl<'a> Image<'a> {
+    /// Creates an image from its Y, U and V planes. The chroma planes have half of the size, rounded up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a plane is too small.
+    pub fn new(width: u32, height: u32, planes: [ImagePlane<'a>; 3]) -> Result<Self, EncodeError> {
+        for (p, plane) in planes.iter().enumerate() {
+            let (width, height) = plane_size((width as usize, height as usize), p);
+            let len = height
+                .checked_sub(1)
+                .and_then(|last_row| last_row.checked_mul(plane.stride)?.checked_add(width));
+            if width == 0 || plane.stride < width || len.is_none_or(|len| plane.data.len() < len) {
+                return Err(EncodeError::PlaneTooSmall);
+            }
+        }
+        Ok(Self { width, height, planes })
+    }
+
+    /// Width, in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height, in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+fn plane_size((width, height): (usize, usize), plane: usize) -> (usize, usize) {
+    if plane == 0 {
+        (width, height)
+    } else {
+        (width.div_ceil(2), height.div_ceil(2))
+    }
+}
+
+/// Copy of an image. Its last samples are repeated, up to whole superblocks.
+#[derive(Debug, Clone)]
+pub struct Source {
+    planes: [Vec<u8>; 3],
+    size: (usize, usize),
+}
+
+impl Source {
+    const SUPERBLOCK: usize = 64;
+
+    pub fn new(width: usize, height: usize) -> Self {
+        let mut source = Self {
+            planes: Default::default(),
+            size: (width, height),
+        };
+        source.planes = std::array::from_fn(|plane| vec![0; source.stride(plane) * source.allocated_rows(plane)]);
+        source
+    }
+
+    fn stride(&self, plane: usize) -> usize {
+        plane_size((self.size.0.next_multiple_of(Self::SUPERBLOCK), 0), plane).0
+    }
+
+    fn allocated_rows(&self, plane: usize) -> usize {
+        plane_size((0, self.size.1.next_multiple_of(Self::SUPERBLOCK)), plane).1
+    }
+
+    /// Copies an image of the same size.
+    pub fn copy_from(&mut self, image: &Image<'_>) {
+        debug_assert_eq!(self.size, (image.width as usize, image.height as usize));
+        for (p, plane) in image.planes.iter().enumerate() {
+            let (width, height) = plane_size(self.size, p);
+            let stride = self.stride(p);
+            let copy = &mut self.planes[p];
+            for (row, from) in copy
+                .chunks_exact_mut(stride)
+                .zip(plane.data.chunks(plane.stride))
+                .take(height)
+            {
+                row[..width].copy_from_slice(&from[..width]);
+                row[width..].fill(from[width - 1]);
+            }
+            let end = height * stride;
+            for start in (end..copy.len()).step_by(stride) {
+                copy.copy_within(end - stride..end, start);
+            }
+        }
+    }
+
+    pub fn plane(&self, plane: usize) -> Samples<'_> {
+        Samples::new(&self.planes[plane], self.stride(plane))
+    }
+
+    /// The planes, with sizes rounded up to whole blocks of 8x8.
+    pub fn view(&self) -> PictureView<'_> {
+        PictureView {
+            planes: std::array::from_fn(|plane| self.plane(plane)),
+            width: self.size.0.next_multiple_of(8),
+            height: self.size.1.next_multiple_of(8),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_samples_are_repeated() {
+        let luma: Vec<u8> = (0..7 * 3).collect();
+        let chroma = [50, 51, 52, 0, 53, 54, 55];
+        let planes = [(&luma[..], 7), (&chroma, 4), (&chroma, 4)].map(|(data, stride)| ImagePlane { data, stride });
+        let image = Image::new(5, 3, planes).expect("the planes are large enough");
+        let mut source = Source::new(5, 3);
+        source.copy_from(&image);
+
+        assert_eq!(source.plane(0).row(1, 8), [7, 8, 9, 10, 11, 11, 11, 11]);
+        assert_eq!(source.plane(0).row(63, 6), [14, 15, 16, 17, 18, 18]);
+        assert_eq!(source.plane(2).row(0, 4), [50, 51, 52, 52]);
+        assert_eq!(source.plane(1).row(31, 32)[..4], [53, 54, 55, 55]);
+    }
+
+    #[test]
+    fn planes_must_be_large_enough() {
+        let plane = |len: usize, stride| ImagePlane {
+            data: &[0; 100][..len],
+            stride,
+        };
+        let error = Some(EncodeError::PlaneTooSmall);
+        let create = |planes| Image::new(5, 3, planes).err();
+        assert_eq!(create([plane(19, 7), plane(7, 4), plane(6, 3)]), None);
+        assert_eq!(create([plane(18, 7), plane(7, 4), plane(6, 3)]), error);
+        assert_eq!(create([plane(19, 4), plane(7, 4), plane(6, 3)]), error);
+        assert_eq!(create([plane(19, 7), plane(7, 4), plane(5, 3)]), error);
+        assert_eq!(create([plane(19, usize::MAX), plane(7, 4), plane(6, 3)]), error);
+        assert_eq!(Image::new(0, 0, [plane(100, 10); 3]).err(), error);
+    }
+}
