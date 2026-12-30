@@ -662,6 +662,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-mp4"
+version = "0.0.0"
+
+[[package]]
 name = "xmf-stream"
 version = "0.0.0"
 dependencies = [

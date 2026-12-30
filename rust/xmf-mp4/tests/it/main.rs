@@ -1,0 +1,12 @@
+//! Tests of the public API, with files generated on the fly, checked by an independent reader.
+
+mod boxes;
+mod corrupted;
+mod finalize;
+mod foreign;
+mod large;
+mod mux;
+mod outputs;
+mod parameter_sets;
+mod remux;
+mod streams;

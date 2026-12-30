@@ -1,0 +1,17 @@
+[package]
+name = "xmf-mp4"
+version = "0.0.0"
+description = "Pure Rust MP4 muxing and repair for XMF"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

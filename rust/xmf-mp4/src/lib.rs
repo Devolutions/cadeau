@@ -1,0 +1,54 @@
+//! Writes and repairs MP4 files with one video track, without any dependency.
+//!
+//! - [`Muxer`] writes encoded frames to a seekable file, or to a live stream that cannot seek. An interrupted file can be
+//!   played up to its last fragment, and a finished one is a plain MP4 file.
+//! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a plain MP4 file with its
+//!   index at the start. [`remux_file`] does the same from one path to another.
+//!
+//! H.264 is the only codec for now. `DESIGN.md` describes the files and the reasons behind them.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::io::Cursor;
+//!
+//! use xmf_mp4::{Codec, Colour, Frame, MovieHeader, Muxer, Recording, VideoTrack};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut video = VideoTrack::new(Codec::H264);
+//! video.colour = Some(Colour::full_range_bt709());
+//!
+//! // As an encoder gives them, here for a picture of 16x16 pixels.
+//! let keyframe = b"\0\0\0\x01\x67\x42\xC0\x0A\xDA\x71\0\0\0\x01\x68\xCE\x3C\x80\0\0\0\x01\x65\x88\x84";
+//! let delta = b"\0\0\0\x01\x41\x9A\x02";
+//!
+//! let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), MovieHeader::new(video))?;
+//! muxer.write_frame(Frame::video(0, true, keyframe))?;
+//! muxer.write_frame(Frame::video(40_000_000, false, delta))?;
+//! let file = muxer.finalize_at(100_000_000)?;
+//!
+//! let recording = Recording::parse(file)?;
+//! assert_eq!(recording.frame_count(), 2);
+//! assert_eq!(recording.duration_ns(), 100_000_000);
+//! # Ok(())
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod boxes;
+mod codec;
+mod fragment;
+mod h264;
+mod header;
+mod index;
+mod movie;
+mod mux;
+mod parse;
+mod remux;
+
+pub use codec::Codec;
+pub use header::{Colour, Dimensions, MovieHeader, VideoTrack};
+pub use mux::{Frame, MuxError, Muxer};
+pub use parse::ParseError;
+pub use remux::{remux_file, Frames, Recording, RemuxError};
