@@ -3,7 +3,9 @@
 mod bands;
 mod coder;
 mod comb;
+mod decisions;
 pub(crate) mod decoder;
+pub(crate) mod encoder;
 mod energy;
 mod fft;
 mod lpc;
@@ -17,7 +19,10 @@ mod tables;
 mod vectors;
 mod vq;
 
+pub(crate) use encoder::SilkInfo;
+pub(crate) use fft::Complexes;
 pub(crate) use mode::Mode;
+pub(crate) use vectors::inner_product;
 
 /// The change of the time resolution of a band: positive for a better resolution in frequency.
 fn time_change(log_blocks: usize, transient: bool, select: bool, flag: bool) -> i32 {

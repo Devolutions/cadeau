@@ -10,3 +10,5 @@ Small Opus streams of synthetic sounds, made by libopus 1.6.1 for this crate. Th
 | `changes.bit` | Changes between SILK, hybrid and CELT every few frames |
 
 Each `.md5` file has the MD5 of the samples that libopus gives, as 16-bit integers, for each sample rate and number of channels. For `losses`, packets 4 and 5 of every 7 are lost. After a lost packet, the decoder gets the next one, to look for a correction in it.
+
+`encoder.md5` has the MD5 of the packets that libopus makes from the samples of these streams, for the settings of `tests/codec/encoder.rs`: for each packet its size with 4 bytes, the lowest first, then its bytes. The library must be the "exact" build of `PORTING.md`.

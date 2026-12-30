@@ -1,5 +1,6 @@
 //! Encodes and decodes Opus for XMF, without any C dependency.
 //!
+//! [`Encoder`] takes samples and makes packets of 2.5 to 120 ms.
 //! [`Decoder`] takes the packets of a stream and gives samples, the same as the floating point version of libopus.
 //!
 //! This is a port of libopus. See `PORTING.md` and `LICENSE-libopus`.
@@ -11,8 +12,24 @@ use safe_arch as _; // Not used yet.
 #[cfg(test)]
 use {libloading as _, md5 as _}; // Used by the integration tests.
 
-#[allow(dead_code)] // Until the encoder uses everything.
 #[allow(
+    clippy::approx_constant, // The constants of libopus have fewer digits.
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::excessive_precision,
+    clippy::float_cmp,
+    clippy::inline_always,
+    clippy::manual_clamp, // Not the same for numbers that are not finite.
+    clippy::needless_range_loop,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::similar_names,
+    clippy::too_many_arguments,
+    clippy::useless_let_if_seq
+)]
+mod analysis;
+#[allow(
+    clippy::approx_constant, // The constants of libopus have fewer digits.
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
@@ -34,14 +51,20 @@ mod celt;
     clippy::manual_clamp
 )]
 mod decoder;
-#[allow(dead_code)] // Until the encoder uses everything.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::manual_clamp,
+    clippy::neg_cmp_op_on_partial_ord
+)]
+mod encoder;
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 mod math;
+#[allow(clippy::cast_possible_truncation)]
 mod packet;
-#[allow(dead_code)] // Until the encoder uses everything.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 mod range;
-#[allow(dead_code)] // Until the encoder uses everything.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -56,6 +79,10 @@ mod silk;
 mod soft_clip;
 
 pub use decoder::{Decoder, Sample};
+pub use encoder::{
+    Application, Bitrate, EncodeError, Encoder, EncoderSettings, ErrorCorrection, InputSample, RateControl, Signal,
+    MAX_PACKET_BYTES,
+};
 pub use packet::packet_len;
 
 /// The sample rates of the input of the encoder and of the output of the decoder.
@@ -120,6 +147,18 @@ pub enum Bandwidth {
     SuperWide,
     /// 20 kHz
     Full,
+}
+
+impl Bandwidth {
+    fn lower(self) -> Option<Self> {
+        match self {
+            Self::Narrow => None,
+            Self::Medium => Some(Self::Narrow),
+            Self::Wide => Some(Self::Medium),
+            Self::SuperWide => Some(Self::Wide),
+            Self::Full => Some(Self::SuperWide),
+        }
+    }
 }
 
 /// Why a packet was not decoded.

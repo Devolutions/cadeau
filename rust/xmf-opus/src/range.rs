@@ -89,6 +89,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Whether the data was not valid.
+    #[cfg(test)]
     pub(crate) fn has_error(&self) -> bool {
         self.error
     }
@@ -340,6 +341,7 @@ impl RangeEncoder {
     }
 
     /// Whether the frame was too short.
+    #[cfg(test)]
     pub(crate) fn has_error(&self) -> bool {
         self.state.error
     }

@@ -16,7 +16,7 @@ pub(super) fn smulwb(a: i32, b: i32) -> i32 {
 
 /// `a + (b * c >> 16)`, with the low 16 bits of `c`.
 #[inline]
-pub(super) fn smlawb(a: i32, b: i32, c: i32) -> i32 {
+pub(crate) fn smlawb(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(smulwb(b, c))
 }
 
@@ -40,7 +40,7 @@ pub(super) fn smultt(a: i32, b: i32) -> i32 {
 
 /// `a * b >> 16`
 #[inline]
-pub(super) fn smulww(a: i32, b: i32) -> i32 {
+pub(crate) fn smulww(a: i32, b: i32) -> i32 {
     ((i64::from(a) * i64::from(b)) >> 16) as i32
 }
 
@@ -151,13 +151,13 @@ pub(super) fn inverse32_var_q(value: i32, q: i32) -> i32 {
 }
 
 /// Approximate `128 * log2(value)`.
-pub(super) fn lin2log(value: i32) -> i32 {
+pub(crate) fn lin2log(value: i32) -> i32 {
     let (zeros, frac_q7) = clz_frac(value);
     smlawb(frac_q7, frac_q7 * (128 - frac_q7), 179) + ((31 - zeros) << 7)
 }
 
 /// Approximate `2^(log_q7 / 128)`.
-pub(super) fn log2lin(log_q7: i32) -> i32 {
+pub(crate) fn log2lin(log_q7: i32) -> i32 {
     if log_q7 < 0 {
         return 0;
     }

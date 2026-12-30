@@ -201,7 +201,7 @@ impl Decoder {
         let [mid, side] = &mut buffers;
         let (mid, side) = (&mut mid[..frame_length + 2], &mut side[..frame_length + 2]);
         if control.channels_api == 2 && channels == 2 {
-            self.stereo.to_left_right(mid, side, predictors_q13, rate_khz);
+            self.stereo.restore_left_right(mid, side, predictors_q13, rate_khz);
         } else {
             self.stereo.delay_mono(mid);
         }
@@ -320,6 +320,7 @@ fn idle_resampler() -> Resampler {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

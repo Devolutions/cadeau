@@ -3,7 +3,7 @@
 use super::fixed::{rshift_round, sat16, smlabb, smlawb, smulwb, smulww};
 use super::tables::{
     RESAMPLER_1_2_COEFS, RESAMPLER_1_3_COEFS, RESAMPLER_1_4_COEFS, RESAMPLER_1_6_COEFS, RESAMPLER_2_3_COEFS,
-    RESAMPLER_3_4_COEFS, RESAMPLER_FRAC_FIR_12,
+    RESAMPLER_2_3_COEFS_LQ, RESAMPLER_3_4_COEFS, RESAMPLER_FRAC_FIR_12,
 };
 use super::SilkError;
 
@@ -259,6 +259,51 @@ fn low_pass(state: &mut [i32], out_q8: &mut [i32], input: &[i16], a_q14: &[i16])
     }
 }
 
+/// Halves the rate with two all-pass filters. The history before the input is silence.
+pub(super) fn half_rate(out: &mut [i16], input: &[i16]) {
+    const A0: i32 = 9872;
+    const A1: i32 = 39809 - 65536;
+    let mut state = [0i32; 2];
+    for (out, input) in out.iter_mut().zip(input.chunks_exact(2)) {
+        let x = i32::from(input[0]) << 10;
+        let y = x.wrapping_sub(state[0]);
+        let y = smlawb(y, y, A1);
+        let first = state[0].wrapping_add(y);
+        state[0] = x.wrapping_add(y);
+
+        let x = i32::from(input[1]) << 10;
+        let y = smulwb(x.wrapping_sub(state[1]), A0);
+        let second = state[1].wrapping_add(y);
+        state[1] = x.wrapping_add(y);
+        *out = sat16(rshift_round(first.wrapping_add(second), 11));
+    }
+}
+
+/// Converts from 12 to 8 kHz with a simple filter. The history before the input is silence.
+pub(super) fn two_thirds_rate(out: &mut [i16], input: &[i16]) {
+    const ORDER: usize = 4;
+    const BATCH: usize = 120;
+    let (ar, fir) = RESAMPLER_2_3_COEFS_LQ.split_at(2);
+    let mut state = [0; 2];
+    let mut buffer = [0; ORDER + BATCH];
+    let interpolate = |samples: &[i32], order: [usize; ORDER]| {
+        let mut sum_q6 = 0;
+        for (&s, k) in samples.iter().zip(order) {
+            sum_q6 = smlawb(sum_q6, s, i32::from(fir[k]));
+        }
+        sat16(rshift_round(sum_q6, 6))
+    };
+    for (out, input) in out.chunks_mut(BATCH / 3 * 2).zip(input.chunks(BATCH)) {
+        let length = input.len();
+        low_pass(&mut state, &mut buffer[ORDER..][..length], input, ar);
+        for (out, samples) in out.chunks_exact_mut(2).zip(buffer.windows(ORDER + 1).step_by(3)) {
+            out[0] = interpolate(samples, [0, 1, 3, 2]);
+            out[1] = interpolate(&samples[1..], [2, 3, 1, 0]);
+        }
+        buffer.copy_within(length.., 0);
+    }
+}
+
 /// Doubles the rate with two chains of all-pass filters.
 fn up2(state: &mut [i32; 6], out: &mut [i16], input: &[i16]) {
     /// The last coefficient of a chain stands for `1 + c`.
@@ -286,6 +331,7 @@ fn up2(state: &mut [i32; 6], out: &mut [i16], input: &[i16]) {
 const _: () = assert!(ENCODER_DELAYS.len() == 5);
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

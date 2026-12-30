@@ -65,6 +65,74 @@ impl Configuration {
             channels: if byte & 4 != 0 { 2 } else { 1 },
         }
     }
+
+    /// The first byte of a packet, without the number of frames.
+    pub(crate) fn to_byte(self) -> u8 {
+        let bandwidth = self.bandwidth as u8;
+        let duration = (self.frame_len / 120).ilog2() as u8;
+        let bits = match self.mode {
+            Mode::Silk => bandwidth << 5 | if self.frame_len == 2880 { 3 } else { duration - 2 } << 3,
+            Mode::Hybrid => 0x60 | (bandwidth - Bandwidth::SuperWide as u8) << 4 | (duration - 2) << 3,
+            Mode::Celt => 0x80 | bandwidth.saturating_sub(1) << 5 | duration << 3,
+        };
+        bits | u8::from(self.channels == 2) << 2
+    }
+}
+
+/// Writes a packet, and returns its length, or none if `out` is too short.
+///
+/// With `pad`, the packet fills `out`.
+pub(crate) fn write(toc: u8, frames: &[&[u8]], out: &mut [u8], pad: bool) -> Option<usize> {
+    let sizes_len = |frames: &[&[u8]]| {
+        frames
+            .iter()
+            .map(|frame| 1 + usize::from(frame.len() >= 252))
+            .sum::<usize>()
+    };
+    let data_len = frames.iter().map(|frame| frame.len()).sum::<usize>();
+    let same = frames.iter().all(|frame| frame.len() == frames[0].len());
+    let sized = if same { &[] } else { &frames[..frames.len() - 1] };
+    let mut len = 1 + sizes_len(sized) + data_len;
+    let mut header = [0; 2];
+    let mut header_len = 1;
+    let mut padding = 0;
+    header[0] = toc | if frames.len() == 1 { 0 } else { 1 + u8::from(!same) };
+    if frames.len() > 2 || (pad && len < out.len()) {
+        len += 1;
+        header = [toc | 3, frames.len() as u8 | if same { 0 } else { 0x80 }];
+        header_len = 2;
+        if pad {
+            padding = out.len().checked_sub(len)?;
+            header[1] |= if padding > 0 { 0x40 } else { 0 };
+        }
+    }
+    let out = out.get_mut(..len + padding)?;
+    let mut position = 0;
+    let mut put = |data: &[u8]| {
+        out[position..position + data.len()].copy_from_slice(data);
+        position += data.len();
+    };
+    put(&header[..header_len]);
+    if padding > 0 {
+        for _ in 0..(padding - 1) / 255 {
+            put(&[255]);
+        }
+        put(&[((padding - 1) % 255) as u8]);
+    }
+    for frame in sized {
+        let size = frame.len();
+        if size < 252 {
+            put(&[size as u8]);
+        } else {
+            let first = 252 + (size & 3);
+            put(&[first as u8, ((size - first) >> 2) as u8]);
+        }
+    }
+    for frame in frames {
+        put(frame);
+    }
+    out[position..].fill(0);
+    Some(len + padding)
 }
 
 /// The frames of a packet.

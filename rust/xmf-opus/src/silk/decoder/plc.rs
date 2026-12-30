@@ -216,8 +216,7 @@ impl Channel {
                 // Less noise if the filter has a high gain.
                 let inverse_gain_q30 = lpc::inverse_prediction_gain_q30(filter_q12);
                 let scale_q30 = inverse_gain_q30
-                    .min(1 << (30 - LOG2_INVERSE_GAIN_HIGH))
-                    .max(1 << (30 - LOG2_INVERSE_GAIN_LOW))
+                    .clamp(1 << (30 - LOG2_INVERSE_GAIN_LOW), 1 << (30 - LOG2_INVERSE_GAIN_HIGH))
                     << LOG2_INVERSE_GAIN_HIGH;
                 random_gain_q15 = smulwb(scale_q30, random_gain_q15) >> 14;
             }

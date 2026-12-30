@@ -19,7 +19,7 @@ Two builds of libopus 1.6.1 are used for the comparisons:
 
 A normal libopus is the "AVX2" build. Its encoder does not write the same packets as the "exact" one, so do not expect them from this crate.
 
-The decoder gives the same bits as both builds. Only the samples that replace lost packets change with the processor: with AVX2, libopus finds the pitch and filters with other orders, and the last bits are different.
+The encoder writes the same packets as the "exact" build, for all the settings below. The decoder gives the same bits as both builds. Only the samples that replace lost packets change with the processor: with AVX2, libopus finds the pitch and filters with other orders, and the last bits are different.
 
 ## Decoder
 
@@ -42,15 +42,46 @@ An error leaves the decoder usable. As in libopus, few damaged packets give an e
 - `decode` needs room for the packet only. In libopus, the length of the output of a lost packet is a parameter. Here it is the length of `out`.
 - Samples of a packet with several frames are not lost when `out` is too short: nothing is decoded.
 
-### Left out
+## Encoder
+
+| C | Rust |
+| --- | --- |
+| `opus_encoder_create` | `Encoder::new`. It cannot fail. |
+| `opus_encode_float`, `opus_encode` | `Encoder::encode`, with `f32` or `i16`. The duration comes from the number of samples. |
+| `OPUS_APPLICATION_VOIP`, `AUDIO`, `RESTRICTED_LOWDELAY` | `Application::Voice`, `Audio`, `LowDelay` |
+| `OPUS_SET_BITRATE` | `EncoderSettings::bitrate` |
+| `OPUS_SET_VBR`, `OPUS_SET_VBR_CONSTRAINT` | `rate_control` |
+| `OPUS_SET_COMPLEXITY` | `complexity` |
+| `OPUS_SET_SIGNAL` | `signal` |
+| `OPUS_SET_FORCE_CHANNELS` | `channels` |
+| `OPUS_SET_BANDWIDTH`, `OPUS_SET_MAX_BANDWIDTH` | `bandwidth`, `max_bandwidth` |
+| `OPUS_SET_DTX` | `dtx` |
+| `OPUS_SET_INBAND_FEC`, `OPUS_SET_PACKET_LOSS_PERC` | `error_correction`, `loss_percent` |
+| `OPUS_SET_LSB_DEPTH` | `depth` |
+| `OPUS_SET_PREDICTION_DISABLED` | `independent` |
+| `OPUS_SET_PHASE_INVERSION_DISABLED` | `no_phase_inversion` |
+| `OPUS_GET_LOOKAHEAD`, `OPUS_GET_FINAL_RANGE` | `Encoder::lookahead`, `final_range` |
+
+`Encoder::set_settings` changes all the settings at once. A value that is out of range becomes the nearest valid one, where libopus gives an error. There is no reset: make a new encoder.
+
+| File of libopus | Module |
+| --- | --- |
+| `src/opus_encoder.c` | `encoder` |
+| `src/analysis.c`, `src/mlp.c`, `src/mlp_data.c` | `analysis` |
+| `src/repacketizer.c` | `packet` |
+| `celt/celt_encoder.c` | `celt::encoder`, `celt::decisions` |
+| `silk/enc_API.c`, `silk/float` | `silk::encoder` |
+
+## Left out
 
 - What needs neural networks: DRED, the deep concealment of losses, the enhancement of voices (OSCE). They are off by default in libopus.
 - The extension for high bitrates (QEXT), custom modes, projections, several streams in a packet, 24-bit samples.
+- The encoders with only SILK or only CELT (`OPUS_APPLICATION_RESTRICTED_SILK`, `RESTRICTED_CELT`), and the choices for surround sound.
 - Extensions in the padding of the packets are ignored.
 
 ## Tests
 
-`cargo test` uses the streams of `tests/data`. Their MD5 comes from libopus.
+`cargo test` uses the streams of `tests/data`. The MD5 of their samples, and of the packets that the encoder makes from these samples, come from libopus.
 
 The tests that need the official test vectors or libopus are ignored by default. The vectors are those of <https://opus-codec.org/testvectors/>, for RFC 8251. The library must be the "exact" build, made with `-DBUILD_SHARED_LIBS=ON -DOPUS_X86_MAY_HAVE_SSE2=OFF -DOPUS_X86_MAY_HAVE_SSE4_1=OFF -DOPUS_X86_MAY_HAVE_AVX2=OFF` and a compiler for x86-64 that does not change the order of operations.
 
@@ -58,4 +89,4 @@ The tests that need the official test vectors or libopus are ignored by default.
 $env:XMF_OPUS_VECTORS = "folder of the vectors"; $env:XMF_OPUS_REFERENCE = "path of opus.dll"; cargo test --release -p xmf-opus -- --include-ignored
 ```
 
-They compare each sample, the final state of the entropy coder and the pitch, at the five sample rates, in mono and stereo, with lost packets, corrections, damaged packets and random bytes. The 12 vectors are at most one unit away from the official samples.
+For the encoder, they compare 220,000 packets of synthetic sounds, with settings that change at random during each stream, and also with samples that are too loud or not numbers. For the decoder, they compare each sample, the final state of the entropy coder and the pitch, at the five sample rates, in mono and stereo, with lost packets, corrections, damaged packets and random bytes. The 12 vectors are at most one unit away from the official samples.

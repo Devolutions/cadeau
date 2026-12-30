@@ -3,11 +3,11 @@
 use super::tables::{CB_LAGS_STAGE2, CB_LAGS_STAGE2_10_MS, CB_LAGS_STAGE3, CB_LAGS_STAGE3_10_MS};
 use super::MAX_SUBFRAMES;
 
-const MIN_LAG_MS: i32 = 2;
-const MAX_LAG_MS: i32 = 18;
+pub(super) const MIN_LAG_MS: i32 = 2;
+pub(super) const MAX_LAG_MS: i32 = 18;
 
 /// The differences between the lag of a frame and the ones of its subframes, for each contour.
-fn contours(rate_khz: usize, subframes: usize, subframe: usize) -> &'static [i8] {
+pub(super) fn contours(rate_khz: usize, subframes: usize, subframe: usize) -> &'static [i8] {
     match (rate_khz, subframes) {
         (8, MAX_SUBFRAMES) => &CB_LAGS_STAGE2[subframe],
         (8, _) => &CB_LAGS_STAGE2_10_MS[subframe],

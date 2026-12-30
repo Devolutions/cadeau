@@ -1,11 +1,11 @@
 //! Coding of the quantized excitation, in blocks of 16 samples.
 
 use super::tables::{
-    LSB_ICDF, PULSES_PER_BLOCK_ICDF, RATE_LEVELS_ICDF, SHELL_CODE_TABLE0, SHELL_CODE_TABLE1, SHELL_CODE_TABLE2,
-    SHELL_CODE_TABLE3, SHELL_CODE_TABLE_OFFSETS, SIGN_ICDF,
+    LSB_ICDF, MAX_PULSES_TABLE, PULSES_PER_BLOCK_BITS_Q5, PULSES_PER_BLOCK_ICDF, RATE_LEVELS_BITS_Q5, RATE_LEVELS_ICDF,
+    SHELL_CODE_TABLE0, SHELL_CODE_TABLE1, SHELL_CODE_TABLE2, SHELL_CODE_TABLE3, SHELL_CODE_TABLE_OFFSETS, SIGN_ICDF,
 };
 use super::{SignalType, MAX_FRAME_LENGTH};
-use crate::range::RangeDecoder;
+use crate::range::{RangeDecoder, RangeEncoder};
 
 const BLOCK_LENGTH: usize = 16;
 const MAX_BLOCKS: usize = MAX_FRAME_LENGTH / BLOCK_LENGTH;
@@ -96,4 +96,161 @@ pub(super) fn decode(
         }
     }
     pulses
+}
+
+/// The sums of the parts of a block: of 2, 4, 8 and 16 samples.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sums {
+    pairs: [usize; 8],
+    quarters: [usize; 4],
+    halves: [usize; 2],
+    all: usize,
+}
+
+impl Sums {
+    fn new(magnitudes: &[usize; BLOCK_LENGTH]) -> Self {
+        let pairs: [usize; 8] = std::array::from_fn(|k| magnitudes[2 * k] + magnitudes[2 * k + 1]);
+        let quarters: [usize; 4] = std::array::from_fn(|k| pairs[2 * k] + pairs[2 * k + 1]);
+        let halves = [quarters[0] + quarters[1], quarters[2] + quarters[3]];
+        Self {
+            pairs,
+            quarters,
+            halves,
+            all: halves[0] + halves[1],
+        }
+    }
+
+    /// Whether the tables have probabilities for these sums.
+    fn is_allowed(&self) -> bool {
+        let [pair, quarter, half, all] = MAX_PULSES_TABLE.map(usize::from);
+        self.pairs.iter().all(|&sum| sum <= pair)
+            && self.quarters.iter().all(|&sum| sum <= quarter)
+            && self.halves.iter().all(|&sum| sum <= half)
+            && self.all <= all
+    }
+}
+
+/// A block to write.
+#[derive(Clone, Copy, Debug, Default)]
+struct Block {
+    pulses: [i8; BLOCK_LENGTH],
+    /// The absolute values without the lowest bits.
+    magnitudes: [usize; BLOCK_LENGTH],
+    sums: Sums,
+    /// Number of bits that `magnitudes` does not have.
+    shift: usize,
+}
+
+impl Block {
+    fn new(pulses: &[i8]) -> Self {
+        let mut block = Self::default();
+        block.pulses[..pulses.len()].copy_from_slice(pulses);
+        block.magnitudes = block.pulses.map(|pulse| usize::from(pulse.unsigned_abs()));
+        block.sums = Sums::new(&block.magnitudes);
+        while !block.sums.is_allowed() {
+            block.shift += 1;
+            block.magnitudes = block.magnitudes.map(|magnitude| magnitude >> 1);
+            block.sums = Sums::new(&block.magnitudes);
+        }
+        block
+    }
+
+    fn encode_sum(&self, range: &mut RangeEncoder, rate_level: usize) {
+        let mut icdf = &PULSES_PER_BLOCK_ICDF[rate_level];
+        for _ in 0..self.shift {
+            range.icdf(MAX_PULSES + 1, icdf, 8);
+            icdf = &PULSES_PER_BLOCK_ICDF[RATE_LEVELS - 1];
+        }
+        range.icdf(self.sums.all, icdf, 8);
+    }
+
+    fn encode_magnitudes(&self, range: &mut RangeEncoder) {
+        let mut split = |first: usize, sum: usize, table: &[u8]| {
+            if sum > 0 {
+                range.icdf(first, &table[usize::from(SHELL_CODE_TABLE_OFFSETS[sum])..], 8);
+            }
+        };
+        let Sums {
+            pairs,
+            quarters,
+            halves,
+            all,
+        } = &self.sums;
+        split(halves[0], *all, &SHELL_CODE_TABLE3);
+        for (h, &half) in halves.iter().enumerate() {
+            split(quarters[2 * h], half, &SHELL_CODE_TABLE2);
+            for (q, &quarter) in quarters.iter().enumerate().skip(2 * h).take(2) {
+                split(pairs[2 * q], quarter, &SHELL_CODE_TABLE1);
+                for (p, &pair) in pairs.iter().enumerate().skip(2 * q).take(2) {
+                    split(self.magnitudes[2 * p], pair, &SHELL_CODE_TABLE0);
+                }
+            }
+        }
+    }
+
+    fn encode_low_bits(&self, range: &mut RangeEncoder) {
+        for pulse in self.pulses {
+            let magnitude = usize::from(pulse.unsigned_abs());
+            for bit in (0..self.shift).rev() {
+                range.icdf(magnitude >> bit & 1, &LSB_ICDF, 8);
+            }
+        }
+    }
+
+    fn encode_signs(&self, range: &mut RangeEncoder, sign_table: &[u8]) {
+        if self.sums.all > 0 {
+            let icdf = [sign_table[self.sums.all.min(6)], 0];
+            for pulse in self.pulses {
+                if pulse != 0 {
+                    range.icdf(usize::from(pulse > 0), &icdf, 8);
+                }
+            }
+        }
+    }
+}
+
+/// Finds the table that needs the fewest bits for the sums of the blocks.
+fn best_rate_level(blocks: &[Block], signal_type: SignalType) -> usize {
+    let mut best = (0, u32::MAX);
+    let start_bits = &RATE_LEVELS_BITS_Q5[signal_type as usize >> 1];
+    for (level, (&start, table)) in start_bits.iter().zip(&PULSES_PER_BLOCK_BITS_Q5).enumerate() {
+        let mut bits_q5 = u32::from(start);
+        for block in blocks {
+            let symbol = if block.shift > 0 {
+                MAX_PULSES + 1
+            } else {
+                block.sums.all
+            };
+            bits_q5 += u32::from(table[symbol]);
+        }
+        if bits_q5 < best.1 {
+            best = (level, bits_q5);
+        }
+    }
+    best.0
+}
+
+/// Writes the excitation of a frame.
+pub(super) fn encode(range: &mut RangeEncoder, signal_type: SignalType, high_offset: bool, pulses: &[i8]) {
+    let mut blocks = [Block::default(); MAX_BLOCKS];
+    let count = pulses.len().div_ceil(BLOCK_LENGTH);
+    let blocks = &mut blocks[..count];
+    for (block, pulses) in blocks.iter_mut().zip(pulses.chunks(BLOCK_LENGTH)) {
+        *block = Block::new(pulses);
+    }
+    let rate_level = best_rate_level(blocks, signal_type);
+    range.icdf(rate_level, &RATE_LEVELS_ICDF[signal_type as usize >> 1], 8);
+    for block in &*blocks {
+        block.encode_sum(range, rate_level);
+    }
+    for block in &*blocks {
+        block.encode_magnitudes(range);
+    }
+    for block in &*blocks {
+        block.encode_low_bits(range);
+    }
+    let sign_table = sign_table(signal_type, high_offset);
+    for block in &*blocks {
+        block.encode_signs(range, sign_table);
+    }
 }

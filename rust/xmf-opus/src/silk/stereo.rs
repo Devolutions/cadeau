@@ -4,15 +4,19 @@ use super::fixed::{fix, rshift_round, sat16, smlabb, smlawb, smulbb, smulwb};
 use super::tables::{
     STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
 };
-use crate::range::RangeDecoder;
+use crate::range::{RangeDecoder, RangeEncoder};
+
+/// The indices of a predictor: the coarse one, the fine one, and the part of the coarse one that is coded for both
+/// predictors together.
+pub(super) type PredictorIndices = [u8; 3];
 
 /// Steps between two values of [`STEREO_PRED_QUANT_Q13`].
-const SUB_STEPS: i32 = 5;
+pub(super) const SUB_STEPS: i32 = 5;
 /// Duration of the change from the predictors of a frame to the ones of the next frame.
-const INTERPOLATION_MS: usize = 8;
+pub(super) const INTERPOLATION_MS: usize = 8;
 
 /// The step of the smaller quantization levels, and the lowest one, for an index of the table.
-fn quantization_step(index: usize) -> (i32, i32) {
+pub(super) fn quantization_step(index: usize) -> (i32, i32) {
     let low_q13 = i32::from(STEREO_PRED_QUANT_Q13[index]);
     let step_q13 = smulwb(
         i32::from(STEREO_PRED_QUANT_Q13[index + 1]) - low_q13,
@@ -37,6 +41,19 @@ pub(super) fn decode_mid_only(range: &mut RangeDecoder<'_>) -> bool {
     range.icdf(&STEREO_ONLY_CODE_MID_ICDF, 8) != 0
 }
 
+pub(super) fn encode_predictors(range: &mut RangeEncoder, indices: &[PredictorIndices; 2]) {
+    let joint = 5 * indices[0][2] + indices[1][2];
+    range.icdf(usize::from(joint), &STEREO_PRED_JOINT_ICDF, 8);
+    for &[index, sub_index, _] in indices {
+        range.icdf(usize::from(index), &UNIFORM3_ICDF, 8);
+        range.icdf(usize::from(sub_index), &UNIFORM5_ICDF, 8);
+    }
+}
+
+pub(super) fn encode_mid_only(range: &mut RangeEncoder, mid_only: bool) {
+    range.icdf(usize::from(mid_only), &STEREO_ONLY_CODE_MID_ICDF, 8);
+}
+
 /// Converts mid and side to left and right.
 #[derive(Clone, Debug, Default)]
 pub(super) struct StereoDecoder {
@@ -51,7 +68,7 @@ impl StereoDecoder {
         self.side = [0; 2];
     }
 
-    /// Delays a mono signal as [`Self::to_left_right`] does. The first two samples of `mid` are free.
+    /// Delays a mono signal as [`Self::restore_left_right`] does. The first two samples of `mid` are free.
     pub(super) fn delay_mono(&mut self, mid: &mut [i16]) {
         let end = mid.len() - 2;
         mid[..2].copy_from_slice(&self.mid);
@@ -59,8 +76,7 @@ impl StereoDecoder {
     }
 
     /// The first two samples of `mid` and `side` are free. The output is after the first one.
-    #[allow(clippy::wrong_self_convention)]
-    pub(super) fn to_left_right(
+    pub(super) fn restore_left_right(
         &mut self,
         mid: &mut [i16],
         side: &mut [i16],

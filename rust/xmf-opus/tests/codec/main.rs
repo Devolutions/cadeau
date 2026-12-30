@@ -1,4 +1,4 @@
-//! Tests of the decoder on whole streams.
+//! Tests of the encoder and the decoder on whole streams.
 //!
 //! Some tests are ignored because they need files that are not in the repository. A variable gives their path:
 //!
@@ -12,13 +12,17 @@
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
-    clippy::print_stdout
+    clippy::print_stdout,
+    clippy::similar_names // encoder and decoder
 )]
 
-mod conformance;
+mod decoder;
+mod decoder_conformance;
+mod decoder_reference;
+mod encoder;
+mod encoder_reference;
 mod media;
 mod reference;
-mod streams;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;

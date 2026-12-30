@@ -1,6 +1,7 @@
 //! SILK, the part of Opus for speech.
 
 mod decoder;
+mod encoder;
 mod fixed;
 mod gains;
 mod lpc;
@@ -14,8 +15,9 @@ mod tables;
 
 use std::fmt;
 
-#[allow(unused_imports)] // Until the Opus layer uses them.
 pub(crate) use decoder::{Decoder, DecoderControl, LostFlag};
+pub(crate) use encoder::{Encoder, EncoderControl, Prefill};
+pub(crate) use fixed::{lin2log, log2lin, smlawb, smulww};
 
 /// Frames of 20 ms in a packet.
 const MAX_FRAMES: usize = 3;
@@ -42,6 +44,10 @@ pub(crate) enum SilkError {
     FrameSize,
     /// The number of channels is not 1 or 2.
     Channels,
+    /// The complexity is not between 0 and 10.
+    Complexity,
+    /// The packet loss is not between 0 and 100%.
+    PacketLoss,
     /// A buffer has not the right length.
     BufferLength,
 }
@@ -52,6 +58,8 @@ impl fmt::Display for SilkError {
             Self::SampleRate => "unsupported sampling rate",
             Self::FrameSize => "unsupported packet duration",
             Self::Channels => "unsupported number of channels",
+            Self::Complexity => "unsupported complexity",
+            Self::PacketLoss => "unsupported packet loss",
             Self::BufferLength => "wrong buffer length",
         })
     }
