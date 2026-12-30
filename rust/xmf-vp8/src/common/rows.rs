@@ -4,6 +4,9 @@
 
 use wide::{i16x8, u8x16};
 
+#[cfg(target_feature = "simd128")]
+use crate::common::simd128;
+
 /// Samples of a row with 16 bits. The second half is only used for more than 8 samples.
 pub(crate) type Row = [i16x8; 2];
 
@@ -26,7 +29,27 @@ pub(crate) fn load_row<const N: usize>(samples: &[u8], position: usize) -> u8x16
 /// Converts samples to 16 bits.
 #[inline]
 pub(crate) fn widen(samples: u8x16) -> Row {
-    [i16x8::from_u8x16_low(samples), i16x8::from_u8x16_high(samples)]
+    [widen_first(samples), widen_last(samples)]
+}
+
+/// Converts the first 8 samples to 16 bits.
+#[inline]
+pub(crate) fn widen_first(samples: u8x16) -> i16x8 {
+    #[cfg(target_feature = "simd128")]
+    let first = simd128::widen_first(samples);
+    #[cfg(not(target_feature = "simd128"))]
+    let first = i16x8::from_u8x16_low(samples);
+    first
+}
+
+/// Converts the last 8 samples to 16 bits.
+#[inline]
+fn widen_last(samples: u8x16) -> i16x8 {
+    #[cfg(target_feature = "simd128")]
+    let last = simd128::widen_last(samples);
+    #[cfg(not(target_feature = "simd128"))]
+    let last = i16x8::from_u8x16_high(samples);
+    last
 }
 
 /// Changes the `N` samples from a position.

@@ -165,7 +165,7 @@ came first. The program in `tests/installed` checks both orders.
 
 Measured through the C functions with `c_interface_speed`, on an Intel Core Ultra 9 285HX with 24 cores, Windows 11 and Rust 1.84.0.
 The numbers are the time of Rust divided by the time of C, so 1.00 is the same and less is faster. They come from one run of the program,
-except those of the moves from 3840x2160, measured again after their last change. The images start at a multiple of 64 bytes, without padding, and are
+except those of "YCbCr 4:2:0 to BGRA", of "Multiply alpha" and of the moves from 3840x2160, measured again after their last change. The images start at a multiple of 64 bytes, without padding, and are
 in the caches if they fit. The comparisons have one changed pixel, except "equal" and "all pixels". The math functions have as many values as
 the image has pixels, and `Xpp_Compare8` compares as many bytes as `Xpp_Compare32`.
 
@@ -183,8 +183,8 @@ Best times:
 | BGRA to YCbCr 4:2:0 | 1.78 | 1.74 | 1.70 | 1.21 | 0.74 | 0.45 | 0.34 | 0.32 | 0.34 | 0.32 | 0.32 | 0.33 | 0.33 | 0.33 | 0.34 | 0.43 | 0.49 |
 | A710 to BGRA | 1.71 | 1.71 | 1.59 | 1.54 | 0.90 | 0.34 | 0.45 | 0.28 | 0.33 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.13 | 0.14 | 0.16 |
 | YCoCg to BGRA | 0.10 | 0.09 | 0.10 | 0.12 | 0.11 | 0.16 | 0.10 | 0.17 | 0.12 | 0.17 | 0.20 | 0.26 | 0.25 | 0.27 | 0.29 | 0.29 | 0.32 |
-| YCbCr 4:2:0 to BGRA | 1.16 | 1.35 | 0.98 | 1.08 | 0.89 | 0.58 | 0.43 | 0.38 | 0.35 | 0.34 | 0.32 | 0.31 | 0.38 | 0.30 | 0.30 | 0.29 | 0.30 |
-| Multiply alpha | 1.66 | 1.37 | 1.28 | 0.57 | 0.59 | 0.59 | 0.58 | 0.58 | 0.59 | 0.61 | 0.61 | 0.61 | 0.61 | 0.61 | 0.63 | 0.63 | 0.64 |
+| YCbCr 4:2:0 to BGRA | 0.90 | 1.00 | 0.79 | 0.92 | 0.46 | 0.26 | 0.20 | 0.14 | 0.15 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.13 | 0.17 |
+| Multiply alpha | 1.86 | 1.42 | 1.26 | 0.41 | 0.25 | 0.23 | 0.21 | 0.21 | 0.21 | 0.23 | 0.22 | 0.21 | 0.22 | 0.22 | 0.30 | 0.40 | 0.44 |
 | Unmultiply alpha | 0.93 | 0.50 | 0.33 | 0.29 | 0.24 | 0.22 | 0.21 | 0.21 | 0.22 | 0.21 | 0.21 | 0.21 | 0.21 | 0.21 | 0.21 | 0.22 | 0.22 |
 | Copy | 0.12 | 0.09 | 0.09 | 0.09 | 0.09 | 0.16 | 0.15 | 0.16 | 0.15 | 0.66 | 0.76 | 1.01 | 0.99 | 0.99 | 1.00 | 0.51 | 0.62 |
 | Move up | 1.16 | 0.80 | 0.73 | 0.61 | 0.67 | 0.89 | 0.63 | 0.53 | 0.46 | 0.95 | 0.72 | 0.79 | 0.77 | 0.77 | 0.86 | 0.80 | 0.79 |
@@ -216,8 +216,8 @@ Median times:
 | BGRA to YCbCr 4:2:0 | 1.74 | 1.76 | 1.71 | 1.26 | 0.75 | 0.45 | 0.34 | 0.32 | 0.34 | 0.32 | 0.32 | 0.34 | 0.34 | 0.33 | 0.35 | 0.47 | 0.50 |
 | A710 to BGRA | 1.73 | 1.69 | 1.62 | 1.56 | 0.90 | 0.34 | 0.45 | 0.28 | 0.30 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.15 | 0.15 | 0.18 |
 | YCoCg to BGRA | 0.10 | 0.09 | 0.10 | 0.12 | 0.11 | 0.16 | 0.10 | 0.17 | 0.12 | 0.16 | 0.21 | 0.28 | 0.28 | 0.26 | 0.33 | 0.31 | 0.38 |
-| YCbCr 4:2:0 to BGRA | 1.08 | 1.29 | 0.97 | 1.06 | 0.89 | 0.59 | 0.43 | 0.38 | 0.35 | 0.34 | 0.31 | 0.30 | 0.30 | 0.29 | 0.29 | 0.29 | 0.29 |
-| Multiply alpha | 1.65 | 1.39 | 1.27 | 0.57 | 0.59 | 0.59 | 0.58 | 0.57 | 0.58 | 0.60 | 0.60 | 0.61 | 0.60 | 0.60 | 0.64 | 0.64 | 0.65 |
+| YCbCr 4:2:0 to BGRA | 0.93 | 0.98 | 0.78 | 0.87 | 0.46 | 0.26 | 0.20 | 0.14 | 0.15 | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.16 | 0.20 |
+| Multiply alpha | 1.82 | 1.41 | 1.25 | 0.42 | 0.25 | 0.23 | 0.21 | 0.21 | 0.21 | 0.23 | 0.22 | 0.22 | 0.26 | 0.23 | 0.33 | 0.42 | 0.45 |
 | Unmultiply alpha | 0.94 | 0.45 | 0.34 | 0.29 | 0.24 | 0.22 | 0.23 | 0.22 | 0.30 | 0.21 | 0.21 | 0.21 | 0.22 | 0.21 | 0.21 | 0.22 | 0.23 |
 | Copy | 0.12 | 0.09 | 0.10 | 0.09 | 0.09 | 0.16 | 0.15 | 0.16 | 0.17 | 0.65 | 0.77 | 0.99 | 1.00 | 0.97 | 0.93 | 0.56 | 0.64 |
 | Move up | 1.15 | 0.82 | 0.72 | 0.62 | 0.68 | 0.92 | 0.65 | 0.53 | 0.47 | 0.95 | 0.71 | 0.79 | 0.77 | 0.76 | 0.86 | 0.71 | 0.77 |
@@ -279,7 +279,7 @@ Median times:
 with one thread or several, a best and a median time that are both above those of C only remain here:
 
 - **Images of 4x4 pixels or less**, by up to 18 ns for each call. The functions check their arguments, which C does not, and the conversions
-  to and from A710 and YCbCr 4:2:0 compute a few pixels one by one. They take up to twice as long as C, for example 29 ns instead of 15 for BGRA to A710 at 4x4.
+  to and from A710 and to YCbCr 4:2:0 compute a few pixels one by one. They take up to twice as long as C, for example 29 ns instead of 15 for BGRA to A710 at 4x4.
 - **`Xpp_Compare32` when all pixels of an image of 33x20 differ**, by 10 ns.
 - **`Xpp_Move` at 16x16**, by about 1 ns with padding.
 - **`Xpp_Move` to the right at 64x64**, by 18 ns, when the image starts 16 bytes after a multiple of 64. The other places give 0.75 to 0.84.

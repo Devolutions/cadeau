@@ -5,6 +5,8 @@ use wide::{i16x8, i32x4, u8x16};
 
 use crate::common::modes::Mv;
 use crate::common::rows::{load_row, widen, Row};
+#[cfg(target_feature = "simd128")]
+use crate::common::simd128;
 
 /// Sum of the squared differences, and variance of the differences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -76,12 +78,14 @@ fn row_sad(a: u8x16, b: u8x16) -> i32x4 {
     // The compiler does not find this instruction in most loops.
     #[cfg(target_feature = "sse2")]
     let sad = cast(safe_arch::sum_of_u8_abs_diff_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let sad = simd128::absolute_differences(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let sad = portable_row_sad(a, b);
     sad
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline]
 fn portable_row_sad(a: u8x16, b: u8x16) -> i32x4 {
     let (a, b) = (a.to_array(), b.to_array());
@@ -407,12 +411,14 @@ fn blend<const FRACTION: u8>(a: u8x16, b: u8x16, fraction: i16x8) -> u8x16 {
 fn average(a: u8x16, b: u8x16) -> u8x16 {
     #[cfg(target_feature = "sse2")]
     let average = cast(safe_arch::average_u8_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let average = simd128::average(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let average = portable_average(a, b);
     average
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline]
 fn portable_average(a: u8x16, b: u8x16) -> u8x16 {
     let halves: wide::u16x8 = cast((a ^ b) & u8x16::splat(0xfe));

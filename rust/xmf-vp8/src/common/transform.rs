@@ -6,7 +6,9 @@
 use bytemuck::cast;
 use wide::{i16x8, u8x16};
 
-use crate::common::rows::{read_row, write_row};
+use crate::common::rows::{read_row, widen_first, write_row};
+#[cfg(target_feature = "simd128")]
+use crate::common::simd128;
 
 /// `sqrt(2) * cos(pi / 8) - 1` in 1/65536.
 const COS_MINUS_1: i32 = 20_091;
@@ -44,12 +46,14 @@ pub(crate) fn interleave(a: Lanes, b: Lanes) -> [Lanes; 2] {
         cast(safe_arch::unpack_low_i16_m128i(cast(a), cast(b))),
         cast(safe_arch::unpack_high_i16_m128i(cast(a), cast(b))),
     ];
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let lanes = simd128::interleave(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let lanes = portable_interleave(a, b);
     lanes
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline]
 fn portable_interleave(a: Lanes, b: Lanes) -> [Lanes; 2] {
     let (a, b) = (a.to_array(), b.to_array());
@@ -117,7 +121,7 @@ fn add_wide_rows(residual: [Lanes; 4], samples: &mut [u8], position: usize, stri
     for (y, residual) in residual.into_iter().enumerate() {
         let position = position + y * stride;
         let row = u64::from_ne_bytes(read_row(samples, position));
-        let sum = Lanes::from_u8x16_low(cast([row, 0])).saturating_add(residual);
+        let sum = widen_first(cast([row, 0])).saturating_add(residual);
         let [row, _]: [[u8; 8]; 2] = cast(u8x16::narrow_i16x8(sum, sum));
         write_row(samples, position, &row);
     }
@@ -134,7 +138,7 @@ fn add_rows(residual: [Lanes; 4], samples: &mut [u8], position: usize, stride: u
     for (y, residual) in residual.into_iter().enumerate() {
         let position = position + y * stride;
         let row = u32::from_ne_bytes(read_row(samples, position));
-        let sum = Lanes::from_u8x16_low(cast([row, 0, 0, 0])).saturating_add(residual);
+        let sum = widen_first(cast([row, 0, 0, 0])).saturating_add(residual);
         let [row, ..]: [[u8; 4]; 4] = cast(u8x16::narrow_i16x8(sum, sum));
         write_row(samples, position, &row);
     }

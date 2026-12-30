@@ -1,8 +1,8 @@
 //! Fast versions of the row functions in [`scalar`], with the same results.
 //!
-//! BGRA to YCbCr uses 128-bit vectors from the `wide` crate, which are SSE2 on x86-64 and NEON
-//! on arm64, because the compiler does not vectorise that direction well by itself. It does for
-//! YCbCr to BGRA. What is left at the end of a row goes through the scalar version, up to 3 pixels.
+//! They use 128-bit vectors from the `wide` crate, which are SSE2 on x86-64 and NEON on arm64. Some
+//! versions of the compiler can vectorise plain code for YCbCr to BGRA, but others cannot: it is then
+//! several times slower. What is left at the end of a row goes through the scalar version.
 
 use bytemuck::cast;
 use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
@@ -188,6 +188,95 @@ fn narrow(values: [i32x4; 4]) -> u8x16 {
 /// `Y + V + ((147 V) >> 8)`, and `(256 Y + 475 U) >> 8` to `Y + U + ((219 U) >> 8)`.
 #[inline]
 fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+    if y.len() < 4 {
+        bgra_short_row(y, u, v, bgra);
+    } else {
+        bgra_long_row(y, u, v, bgra);
+    }
+}
+
+/// Converts at least 4 pixels. This is not inlined, because the shortest rows would then take longer.
+#[inline(never)]
+fn bgra_long_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+    match y.len() {
+        0..=7 => bgra_blocks::<4>(y, u, v, bgra),
+        8..=15 => bgra_blocks::<8>(y, u, v, bgra),
+        _ => bgra_blocks::<PIXELS>(y, u, v, bgra),
+    }
+}
+
+/// Converts a row of at least `N` pixels.
+#[inline]
+fn bgra_blocks<const N: usize>(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+    let chroma = u.chunks_exact(N / 2).zip(v.chunks_exact(N / 2));
+    let planes = y.chunks_exact(N).zip(chroma);
+    for ((y, (u, v)), bgra) in planes.zip(bgra.chunks_exact_mut(N * BYTES_PER_PIXEL)) {
+        bgra_block::<N>(y, u, v, bgra);
+    }
+
+    let pairs = y.len() / 2;
+    if pairs % (N / 2) > 0 {
+        // The last block has some pixels that are already done.
+        let start = pairs - N / 2;
+        bgra_block::<N>(
+            &y[2 * start..],
+            &u[start..],
+            &v[start..],
+            &mut bgra[2 * start * BYTES_PER_PIXEL..],
+        );
+    }
+    if y.len() % 2 > 0 {
+        let done = 2 * pairs;
+        scalar::bgra_row(
+            &y[done..],
+            &u[pairs..],
+            &v[pairs..],
+            &mut bgra[done * BYTES_PER_PIXEL..],
+        );
+    }
+}
+
+/// Converts the first `N` pixels, up to 16.
+#[inline]
+fn bgra_block<const N: usize>(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+    let mut luma = [0; PIXELS];
+    luma[..N].copy_from_slice(&y[..N]);
+    let luma: i16x8 = cast(luma);
+    let [u, v] = [u, v].map(|plane| {
+        let mut samples = [0; PIXELS];
+        samples[..N / 2].copy_from_slice(&plane[..N / 2]);
+        let samples: i16x8 = cast(u8x16::unpack_low(cast(samples), u8x16::ZERO));
+        samples - i16x8::splat(128)
+    });
+
+    // Even and odd pixels, so that each lane matches one sample of U and V.
+    let shifted: i16x8 = luma >> 8;
+    let (even, odd) = (luma & LOW_BYTES, shifted & LOW_BYTES);
+    let color = |offset: i16x8| {
+        let (even, odd) = (even + offset, odd + offset);
+        u8x16::unpack_low(u8x16::narrow_i16x8(even, even), u8x16::narrow_i16x8(odd, odd))
+    };
+    let b = color(u + ((u * i16x8::splat(219)) >> 8));
+    let g = color((u * i16x8::splat(-48) - v * i16x8::splat(120)) >> 8);
+    let r = color(v + ((v * i16x8::splat(147)) >> 8));
+
+    let (br_low, br_high) = (u8x16::unpack_low(b, r), u8x16::unpack_high(b, r));
+    let (g_low, g_high) = (u8x16::unpack_low(g, u8x16::ZERO), u8x16::unpack_high(g, u8x16::ZERO));
+    // The alpha is set last, because the compiler makes slow code from an unpack with 255.
+    let opaque: u8x16 = cast([[0u8, 0, 0, 0xFF]; 4]);
+    let pixels: [u8; BYTES] = cast([
+        u8x16::unpack_low(br_low, g_low) | opaque,
+        u8x16::unpack_high(br_low, g_low) | opaque,
+        u8x16::unpack_low(br_high, g_high) | opaque,
+        u8x16::unpack_high(br_high, g_high) | opaque,
+    ]);
+    let len = N * BYTES_PER_PIXEL;
+    bgra[..len].copy_from_slice(&pixels[..len]);
+}
+
+/// Converts pixels two at a time.
+#[inline]
+fn bgra_short_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
     let mut y = y.chunks_exact(2);
     let mut bgra = bgra.chunks_exact_mut(2 * BYTES_PER_PIXEL);
 

@@ -11,5 +11,7 @@ pub(crate) mod modes;
 pub(crate) mod predict;
 pub(crate) mod quant;
 pub(crate) mod rows;
+#[cfg(target_feature = "simd128")]
+pub(crate) mod simd128;
 pub(crate) mod tables;
 pub(crate) mod transform;

@@ -39,9 +39,11 @@ left corner of the image. So `bgra_to_yuv420` is all that is needed for the same
 
 ## Speed
 
-BGRA to YCbCr uses the `wide` crate, whose 128-bit vectors are SSE2 on x86-64 and NEON on arm64.
-YCbCr to BGRA is plain code that the compiler vectorises. The alternatives that were timed for
-BGRA to YCbCr, on whole 1920x1200 frames:
+Both directions use the `wide` crate, whose 128-bit vectors are SSE2 on x86-64, NEON on arm64 and
+`simd128` on WebAssembly. YCbCr to BGRA was plain code before. Rust 1.84.0 vectorises it, but
+Rust 1.100.1 does not on x86-64, where it then takes 4 times as long at 1920x1080. With `wide`, both
+take 0.4 times as long as the plain code of Rust 1.84.0. The alternatives that were timed for BGRA to
+YCbCr, on whole 1920x1200 frames:
 
 - Plain code, in several forms: the compiler vectorised it badly or not at all. At best 1.7 times
   as fast as C, and sometimes slower than C after a small change.

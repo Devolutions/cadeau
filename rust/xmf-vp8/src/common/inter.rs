@@ -3,7 +3,7 @@
 use bytemuck::cast;
 use wide::{i16x8, u16x8, u8x16};
 
-use crate::common::rows::{load_row, read_row, widen, write_row, Row};
+use crate::common::rows::{load_row, read_row, widen, widen_first, write_row, Row};
 use crate::common::transform::interleave;
 
 /// Filters that libvpx calls "six-tap", by position in 1/8 of a pixel. The sum of each one is 128.
@@ -131,7 +131,7 @@ fn filter_columns<const W: usize>(src: &[u8], stride: usize, rows: &mut [Row], f
             let ([s0, s1], [s2, s3], [s4, s5], [_, s6]) = (split(0), split(2), split(4), split(5));
             interleave(filter([s0, s1, s2, s3, s4, s5]), filter([s1, s2, s3, s4, s5, s6]))
         } else {
-            let samples = core::array::from_fn(|tap| i16x8::from_u8x16_low(load_row::<W>(src, tap)));
+            let samples = core::array::from_fn(|tap| widen_first(load_row::<W>(src, tap)));
             [filter(samples), i16x8::ZERO]
         };
     }

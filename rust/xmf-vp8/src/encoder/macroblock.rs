@@ -6,7 +6,7 @@ use wide::{i16x8, u8x16};
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::modes::{BlockMode, MbMode, ModeInfo};
 use crate::common::predict::{self, MbPosition};
-use crate::common::rows::{load_row, write_row};
+use crate::common::rows::{load_row, widen, widen_first, write_row};
 use crate::common::transform::{
     idct_add, idct_add_pair, idct_dc_add, idct_dc_add_pair, inverse_walsh, inverse_walsh_dc,
 };
@@ -19,7 +19,7 @@ use crate::encoder::transform::{dct, dct_8x8, first_coeffs_8x8, walsh};
 /// Differences between an 8x8 block and its prediction, by row.
 #[inline]
 fn residual_8x8(src: &[u8], src_stride: usize, prediction: &[u8], stride: usize) -> [i16x8; 8] {
-    let load = |samples: &[u8], position: usize| i16x8::from_u8x16_low(load_row::<8>(samples, position));
+    let load = |samples: &[u8], position: usize| widen_first(load_row::<8>(samples, position));
     [0, 1, 2, 3, 4, 5, 6, 7].map(|y| load(src, y * src_stride) - load(prediction, y * stride))
 }
 
@@ -149,10 +149,8 @@ pub(crate) fn encode_block(
         write_row(&mut luma.data, position + y * stride, row);
     }
     let (src, prediction): (u8x16, u8x16) = (cast(src.block(block)), cast(*prediction));
-    let residual = [
-        i16x8::from_u8x16_low(src) - i16x8::from_u8x16_low(prediction),
-        i16x8::from_u8x16_high(src) - i16x8::from_u8x16_high(prediction),
-    ];
+    let ([src_first, src_last], [first, last]) = (widen(src), widen(prediction));
+    let residual = [src_first - first, src_last - last];
     let quantized = quantizer.quantize(dct(residual));
     add_block(&quantized, &mut luma.data, position, stride);
     quantized

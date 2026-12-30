@@ -219,7 +219,9 @@ fn convert_to_bgra(luma: &[u8], co: &[u8], cg: &[u8], bgra: &mut [u8]) {
 #[inline(always)]
 fn bgra_block(luma: &[u8], co: &[u8], cg: &[u8]) -> [u8; BYTES] {
     let luma: i16x8 = cast(pad::<_, PIXELS>(luma));
-    let [co, cg] = [co, cg].map(|plane| i16x8::from_u8x16_low(cast([pad(plane), [0; LANES]])));
+    // `i16x8::from_u8x16_low` does the same, but `wide` 0.7 has no vector version of it for WebAssembly.
+    let [co, cg]: [i16x8; 2] =
+        [co, cg].map(|plane| cast(u8x16::unpack_low(cast([pad(plane), [0; LANES]]), u8x16::ZERO)));
 
     // Even and odd pixels, so that each lane matches one sample of Co and Cg.
     let low_bytes = i16x8::splat(0xFF);

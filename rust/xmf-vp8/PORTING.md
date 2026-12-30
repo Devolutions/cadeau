@@ -131,7 +131,7 @@ What no caller can reach:
 
 ## Speed
 
-One thread, `wide` for the vector instructions, `safe_arch` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
+One thread, `wide` for the vector instructions, `safe_arch` or `core::arch::wasm32` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
 
 These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`: for the median frame, for the 95th percentile, and for all frames together. The encoder and libvpx encode the same frames in turn, and the shortest time of 3 or 4 rounds counts for each frame. The median and the percentile do not include the frames that the rate control drops, which take almost no time. Each number is the highest of 3 such runs. Two runs differ by up to 5%. The process only runs on one core of an Intel Core Ultra 9 285HX, with a high priority. This processor has two kinds of cores, and the performance ones are the reference. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
 
