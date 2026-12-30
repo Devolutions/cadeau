@@ -103,6 +103,26 @@ The VP9 encoder takes 34 MB for 1920x1200, and the VP8 encoder 20 MB. For the fi
 6%. With 2 threads, a frame takes 19 ms instead of 25 on average, and with 4 threads 16 ms, for files that are 2% larger. One thread is
 the setting, since it suits a server with many recordings, and VP9 is only slow when the whole screen moves.
 
+### Key frames
+
+By default, the recorder forces a key frame every 15 x frame rate frames, like the C recorder, and the VP8 encoder adds one after 128
+frames. A screen that changes little gets few frames, so key frames can be minutes apart.
+
+`XmfRecorder_SetKeyFrameInterval` is new, and limits the time instead. A frame is encoded when its duration is known: it becomes a key
+frame if the next one would come too late. Only a frame that stays longer than the interval exceeds it. The encoders no longer add key
+frames after a number of frames.
+
+Size of the first recording above, in KB:
+
+| Interval | VP8 | VP9 |
+| --- | --- | --- |
+| Default | 3744 | 3000 |
+| 10 s | 3853 | 3202 |
+| 5 s | 3975 | 3933 |
+| 2 s | 4048 | 4693 |
+
+10 seconds is a good choice for recordings where the user seeks.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,

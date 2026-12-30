@@ -1,4 +1,5 @@
 use core::ffi::c_char;
+use core::num::NonZeroU32;
 use core::{ptr, slice};
 use std::path::PathBuf;
 
@@ -36,6 +37,8 @@ pub struct XmfRecorder {
     frame_width: u32,
     frame_height: u32,
     video_quality: u32,
+    /// In milliseconds. `None` is a number of frames.
+    key_frame_interval: Option<NonZeroU32>,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
 }
@@ -59,6 +62,7 @@ impl XmfRecorder {
             frame_width: 0,
             frame_height: 0,
             video_quality: 5,
+            key_frame_interval: None,
             last_update_time: 0,
         }
     }
@@ -73,8 +77,10 @@ impl XmfRecorder {
                     height: self.frame_height,
                     bitrate: bitrate(self.frame_width, self.frame_height, self.frame_rate, self.video_quality),
                     quality: self.video_quality,
+                    has_timed_key_frames: self.key_frame_interval.is_some(),
                 },
                 frame_rate: self.frame_rate,
+                key_frame_interval: self.key_frame_interval,
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -350,6 +356,20 @@ pub unsafe extern "C" fn XmfRecorder_SetVideoQuality(ctx: *mut XmfRecorder, qual
             ctx.video_quality = quality.clamp(MIN_QUALITY, MAX_QUALITY)
         })
     }
+}
+
+/// Changes the longest time between key frames, in milliseconds. A recording in progress keeps its own.
+///
+/// 0 is the default: a number of frames, 15 times the frame rate or less. This can be much longer than 15 seconds when the
+/// screen does not change often.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetKeyFrameInterval(ctx: *mut XmfRecorder, interval: u32) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.key_frame_interval = NonZeroU32::new(interval)) }
 }
 
 /// Changes the time, in milliseconds. The recorder then no longer uses the clock of the system.

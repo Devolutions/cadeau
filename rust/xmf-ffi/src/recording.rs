@@ -1,5 +1,7 @@
 //! Encodes frames, and writes them.
 
+use core::num::NonZeroU32;
+
 use xmf_color::{Plane, Size};
 use xmf_webm::Dimensions;
 
@@ -14,6 +16,15 @@ const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 /// inserts them more often at a high frame rate.
 const KEY_FRAME_INTERVAL: u64 = 15;
 
+/// When the recorder asks for a key frame.
+#[derive(Debug, Clone, Copy)]
+enum KeyFrames {
+    /// Every so many frames.
+    ByCount(u64),
+    /// Before this time has passed since the last one, in milliseconds.
+    ByTime(u32),
+}
+
 /// Settings that stay the same for a whole recording.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RecordingConfig {
@@ -21,6 +32,8 @@ pub(crate) struct RecordingConfig {
     pub(crate) encoder: EncoderSettings,
     /// Highest number of frames per second. It is not zero.
     pub(crate) frame_rate: u32,
+    /// Longest time between key frames, in milliseconds.
+    pub(crate) key_frame_interval: Option<NonZeroU32>,
 }
 
 /// A recording in progress.
@@ -30,7 +43,7 @@ pub(crate) struct RecordingConfig {
 pub(crate) struct Recording {
     /// Shortest duration of the frames, in milliseconds.
     frame_duration: u64,
-    key_frame_interval: u64,
+    key_frames: KeyFrames,
     encoder: Box<dyn FrameEncoder>,
     writer: RecordingWriter,
     /// The last frame received.
@@ -40,6 +53,8 @@ pub(crate) struct Recording {
     frame_count: u64,
     /// Start of the next frame to encode, in milliseconds since the first one.
     timestamp: i64,
+    /// Start of the last key frame.
+    last_key_frame: Option<i64>,
     /// Time of the clock at the end of the last encoded frame.
     last_encode_time: u64,
     /// Timestamp in the output. Zero means that nothing was written.
@@ -57,13 +72,17 @@ impl Recording {
 
         Some(Self {
             frame_duration: u64::from(1000 / config.frame_rate),
-            key_frame_interval: KEY_FRAME_INTERVAL * u64::from(config.frame_rate),
+            key_frames: match config.key_frame_interval {
+                Some(interval) => KeyFrames::ByTime(interval.get()),
+                None => KeyFrames::ByCount(KEY_FRAME_INTERVAL * u64::from(config.frame_rate)),
+            },
             encoder,
             writer,
             picture,
             is_pending: false,
             frame_count: 0,
             timestamp: 0,
+            last_key_frame: None,
             last_encode_time: 0,
             last_timestamp_ns: 0,
         })
@@ -143,11 +162,15 @@ impl Recording {
 
     /// Encodes the picture, and writes the result. `duration` is in milliseconds.
     fn encode(&mut self, duration: u64) -> Result<(), EncodeError> {
-        let force_key_frame = self.frame_count % self.key_frame_interval == 0;
+        let end = self.timestamp.saturating_add_unsigned(duration);
+        let force_key_frame = self.needs_key_frame(end);
         let packet = self
             .encoder
             .encode(&self.picture, self.timestamp, duration, force_key_frame)?;
         if let Some(packet) = packet {
+            if packet.is_key_frame {
+                self.last_key_frame = Some(self.timestamp);
+            }
             // The timestamps of the output start at 1 ms, and always increase.
             let timestamp_ns = u64::try_from(packet.timestamp)
                 .unwrap_or(0)
@@ -157,8 +180,18 @@ impl Recording {
             // The C interface cannot report that the output failed, and the next frames will fail too.
             let _ = self.writer.write(packet.data, timestamp_ns, packet.is_key_frame);
         }
-        self.timestamp = self.timestamp.saturating_add_unsigned(duration);
+        self.timestamp = end;
         self.frame_count += 1;
         Ok(())
+    }
+
+    /// Whether the next frame, which stays until `end`, must be a key frame.
+    fn needs_key_frame(&self, end: i64) -> bool {
+        match (self.key_frames, self.last_key_frame) {
+            (KeyFrames::ByCount(interval), _) => self.frame_count % interval == 0,
+            // The frame after this one would be too late.
+            (KeyFrames::ByTime(interval), Some(last)) => end.saturating_sub(last) > i64::from(interval),
+            (KeyFrames::ByTime(_), None) => true,
+        }
     }
 }

@@ -72,6 +72,7 @@ functions! {
 functions! {
     struct NewFunctions;
     set_codec: XmfRecorder_SetCodec(*mut XmfRecorder, u32) -> bool;
+    set_key_frame_interval: XmfRecorder_SetKeyFrameInterval(*mut XmfRecorder, u32);
 }
 
 fn tested_new() -> NewFunctions {
@@ -680,6 +681,54 @@ fn codec_can_change() {
     recorder.update(&Bgra::grey(322, 181, 0));
     recorder.uninit();
     assert_eq!(Movie::open(&path).codec, "V_VP8");
+}
+
+/// Records with a time between key frames, and returns the times of the key frames in the file.
+fn key_times_with_interval(
+    codec: u32,
+    interval: u32,
+    frame_rate: u32,
+    times: impl IntoIterator<Item = u64>,
+) -> Vec<i64> {
+    let functions = tested();
+    let directory = TempDir::new(&format!("interval-{codec}-{interval}"));
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 32, 32);
+    recorder.set(functions.set_frame_rate, frame_rate);
+    recorder.set(tested_new().set_key_frame_interval, interval);
+    // SAFETY: The recorder is valid, and only this thread uses it.
+    assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
+    for (time, level) in times.into_iter().zip([100, 101].into_iter().cycle()) {
+        recorder.set_time(1000 + time);
+        recorder.update(&Bgra::grey(32, 32, level));
+    }
+    drop(recorder);
+    Movie::open(&path).key_times()
+}
+
+#[test]
+fn key_frames_can_depend_on_the_time() {
+    for codec in [0, 1] {
+        let regular = |step: u64| (0..10_000 / step).map(move |i| i * step);
+        assert_eq!(
+            key_times_with_interval(codec, 2000, 10, regular(100)),
+            [1, 2000, 4000, 6000, 8000, 10_000]
+        );
+        // With other frames, they come earlier rather than later.
+        assert_eq!(
+            key_times_with_interval(codec, 2000, 10, regular(300)),
+            [1, 1900, 3700, 5500, 7300, 9100]
+        );
+        // The limit of 128 frames of the VP8 encoder does not apply.
+        assert_eq!(key_times_with_interval(codec, 9000, 30, regular(40)), [1, 8993]);
+        // A frame that stays for a long time is a key frame, and so is the next one.
+        assert_eq!(
+            key_times_with_interval(codec, 2000, 10, [0, 500, 1000, 8000, 8500, 9000]),
+            [1, 1100, 8100]
+        );
+        assert_eq!(key_times_with_interval(codec, 1, 10, [0, 100, 200]), [1, 100, 300]);
+        assert_eq!(key_times_with_interval(codec, u32::MAX, 10, regular(300)), [1]);
+    }
 }
 
 #[test]

@@ -63,6 +63,19 @@ XMF_EXPORT void XmfRecorder_SetFrameRate(XmfRecorder* ctx, uint32_t frameRate);
 XMF_EXPORT void XmfRecorder_SetFrameSize(XmfRecorder* ctx, uint32_t frameWidth, uint32_t frameHeight);
 XMF_EXPORT void XmfRecorder_SetVideoQuality(XmfRecorder* ctx, uint32_t videoQuality);
 
+/**
+ * Changes the longest time between key frames, for the next recording.
+ *
+ * Players can only seek to a key frame, and decode all the frames from there. A shorter time makes seeking faster, and the
+ * file larger.
+ *
+ * A frame that stays on the screen longer than this is a key frame itself, and so is the next one.
+ *
+ * @param interval  Time in milliseconds. 0 is the default: a number of frames, 15 times the frame rate or less. This can
+ *                  be much longer than 15 seconds when the screen does not change often.
+ */
+XMF_EXPORT void XmfRecorder_SetKeyFrameInterval(XmfRecorder* ctx, uint32_t interval);
+
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);
 

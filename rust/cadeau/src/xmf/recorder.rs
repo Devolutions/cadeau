@@ -1,13 +1,15 @@
 use core::fmt;
 use std::ffi::CString;
 use std::path::Path;
+use std::time::Duration;
 
 use xmf_sys::{
     XmfRecorder, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout,
     XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCurrentTime,
-    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetMinimumFrameRate,
-    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateFrame,
-    XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9,
+    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
+    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit,
+    XmfRecorder_UpdateFrame, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
+    XMF_RECORDER_CODEC_VP9,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -66,6 +68,7 @@ pub struct RecorderBuilder {
     frame_rate: u32,
     video_quality: Option<u32>,
     minimum_frame_rate: Option<u32>,
+    key_frame_interval: Option<Duration>,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -83,6 +86,7 @@ impl RecorderBuilder {
             frame_rate: 10,
             video_quality: None,
             minimum_frame_rate: None,
+            key_frame_interval: None,
             current_time: None,
             bip_buffer: None,
         }
@@ -116,6 +120,18 @@ impl RecorderBuilder {
         self
     }
 
+    /// Changes the longest time between key frames.
+    ///
+    /// Players can only seek to a key frame, and decode all the frames from there. A shorter time makes seeking faster, and
+    /// the file larger. By default, there is only a highest number of frames, 15 times the frame rate or less: this can be
+    /// much longer than 15 seconds when the screen does not change often. The precision is one millisecond, which is also the
+    /// shortest time.
+    #[must_use]
+    pub fn key_frame_interval(mut self, interval: Duration) -> Self {
+        self.key_frame_interval = Some(interval);
+        self
+    }
+
     #[must_use]
     pub fn current_time(mut self, current_time: u64) -> Self {
         self.current_time = Some(current_time);
@@ -146,6 +162,10 @@ impl RecorderBuilder {
 
         if let Some(minimum_frame_rate) = self.minimum_frame_rate {
             recorder.set_minimum_frame_rate(minimum_frame_rate);
+        }
+
+        if let Some(interval) = self.key_frame_interval {
+            recorder.set_key_frame_interval(interval);
         }
 
         if let Some(current_time) = self.current_time {
@@ -297,6 +317,13 @@ impl Recorder {
     fn set_minimum_frame_rate(&mut self, frame_rate: u32) {
         // SAFETY: FFI call with no outstanding precondition.
         unsafe { XmfRecorder_SetMinimumFrameRate(self.ptr, frame_rate) }
+    }
+
+    fn set_key_frame_interval(&mut self, interval: Duration) {
+        // Zero would be the default.
+        let interval = u32::try_from(interval.as_millis()).unwrap_or(u32::MAX).max(1);
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { XmfRecorder_SetKeyFrameInterval(self.ptr, interval) }
     }
 
     fn set_bip_buffer(&mut self, bip_buffer: BipBuffer) {

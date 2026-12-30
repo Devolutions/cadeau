@@ -88,6 +88,9 @@ namespace Devolutions.Cadeau
             public static extern uint SetVideoQuality(XmfRecorderHandle ffh,
                 uint videoQuality);
 
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetKeyFrameInterval")]
+            public static extern void SetKeyFrameInterval(XmfRecorderHandle ffh, uint interval);
+
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
                 ulong currentTime);
@@ -203,6 +206,13 @@ namespace Devolutions.Cadeau
         public void SetFrameRate(uint frameRate) => Call(h => Ffi.SetFrameRate(h, frameRate));
 
         public void SetVideoQuality(uint videoQuality) => Call(h => Ffi.SetVideoQuality(h, videoQuality));
+
+        /// <summary>
+        /// Changes the longest time between key frames, for the next recording. A shorter time makes seeking faster, and the
+        /// file larger.
+        /// </summary>
+        /// <param name="interval">Time in milliseconds. 0 is the default, which depends on the number of frames.</param>
+        public void SetKeyFrameInterval(uint interval) => Call(h => Ffi.SetKeyFrameInterval(h, interval));
 
         public void SetCurrentTime(ulong currentTime) => Call(h => Ffi.SetCurrentTime(h, currentTime));
 

@@ -30,6 +30,8 @@ pub(crate) struct EncoderSettings {
     pub(crate) bitrate: u32,
     /// From 1 to 10.
     pub(crate) quality: u32,
+    /// Whether the recorder asks for all the key frames that seeking needs.
+    pub(crate) has_timed_key_frames: bool,
 }
 
 /// An encoded frame.
@@ -74,6 +76,10 @@ fn vp8(settings: EncoderSettings) -> Option<xmf_vp8::Encoder> {
         denominator: 1000,
     };
     config.bitrate = settings.bitrate;
+    if settings.has_timed_key_frames {
+        // The default is 128 frames, which is only 4 seconds at the highest frame rate. VP9 has this value too.
+        config.max_key_frame_interval = 9999;
+    }
     xmf_vp8::Encoder::new(config).ok()
 }
 
