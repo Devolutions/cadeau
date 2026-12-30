@@ -52,8 +52,8 @@ fn predict_area<S: Sample, O: Output<S>>(
     let plane = &reference.planes[area.plane];
     let [vertical, horizontal] = block.filters;
     // Position in 1/16 of a sample.
-    let x = (((area.x + setting.origin.0) << 4) as i32) + (2 * i32::from(mv.column) >> setting.shifts.0);
-    let y = (((area.y + setting.origin.1) << 4) as i32) + (2 * i32::from(mv.row) >> setting.shifts.1);
+    let x = (((area.x + setting.origin.0) << 4) as i32) + ((2 * i32::from(mv.column)) >> setting.shifts.0);
+    let y = (((area.y + setting.origin.1) << 4) as i32) + ((2 * i32::from(mv.row)) >> setting.shifts.1);
     let size = (area.width, area.height);
     let Some(scale) = reference.scale else {
         let interpolation = Interpolation {
@@ -121,11 +121,24 @@ fn predict_warped<S: Sample, O: Output<S>>(
     }
 }
 
+/// Finds the warp of the motion around the block, when it uses one.
+fn local_warp(block: &Block) -> Option<(WarpParams, Shear)> {
+    if block.motion_mode != MotionMode::LocalWarp {
+        return None;
+    }
+    let size = block.info.size;
+    let middle_x = (block.column * 4 + size.width() / 2) as i32 - 1;
+    let middle_y = (block.row * 4 + size.height() / 2) as i32 - 1;
+    let samples = block.warp_samples.as_slice();
+    let params = warp::estimate(samples, block.info.mvs[0], (middle_x, middle_y))?;
+    Some((params, Shear::new(&params)?))
+}
+
 impl<'a, S: Sample> Reconstruction<'a, S> {
     fn setting(&self, plane: usize) -> Setting {
         let shifts = self.shifts(plane);
         Setting {
-            origin: (self.origin.1 * 4 >> shifts.0, self.origin.0 * 4 >> shifts.1),
+            origin: ((self.origin.1 * 4) >> shifts.0, (self.origin.0 * 4) >> shifts.1),
             shifts,
             bit_depth: self.bit_depth(),
         }
@@ -138,7 +151,7 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
 
     /// Predicts all planes of an inter block that is already in the map.
     pub fn predict_inter(&mut self, map: &BlockMap, block: &Block, around: &Surroundings) {
-        let local_warp = self.local_warp(block);
+        let local_warp = local_warp(block);
         let size = block.info.size;
         for plane in 0..if block.has_chroma { 3 } else { 1 } {
             let (x, y) = self.shifts(plane);
@@ -192,19 +205,6 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
                 }
             }
         }
-    }
-
-    /// Finds the warp of the motion around the block, when it uses one.
-    fn local_warp(&self, block: &Block) -> Option<(WarpParams, Shear)> {
-        if block.motion_mode != MotionMode::LocalWarp {
-            return None;
-        }
-        let size = block.info.size;
-        let middle_x = (block.column * 4 + size.width() / 2) as i32 - 1;
-        let middle_y = (block.row * 4 + size.height() / 2) as i32 - 1;
-        let samples = block.warp_samples.as_slice();
-        let params = warp::estimate(samples, block.info.mvs[0], (middle_x, middle_y))?;
-        Some((params, Shear::new(&params)?))
     }
 
     /// The warp of the whole frame, when the block uses it.
@@ -424,8 +424,8 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
                 if other.refs[0] > INTRA_FRAME {
                     count += 1;
                     let part = Area {
-                        x: area.x + ((position - column) * 4 >> x),
-                        width: area.width.min(step * 4 >> x),
+                        x: area.x + (((position - column) * 4) >> x),
+                        width: area.width.min((step * 4) >> x),
                         height: (area.height / 2).min(32 >> y),
                         ..area
                     };
@@ -446,9 +446,9 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
             if other.refs[0] > INTRA_FRAME {
                 count += 1;
                 let part = Area {
-                    y: area.y + ((position - row) * 4 >> y),
+                    y: area.y + (((position - row) * 4) >> y),
                     width: (area.width / 2).min(32 >> x),
-                    height: area.height.min(step * 4 >> y),
+                    height: area.height.min((step * 4) >> y),
                     ..area
                 };
                 self.predict_overlap(other, part, false);

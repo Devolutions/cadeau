@@ -77,11 +77,12 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         let side = frame.superblock4();
         let size = (columns.len(), rows.len());
         let allocated = (columns.len().next_multiple_of(side), rows.len().next_multiple_of(side));
+        planes[colour.plane_count()..].fill(Plane::default());
         for (index, plane) in planes.iter_mut().enumerate().take(colour.plane_count()) {
             let (x, y) = if index == 0 { (0, 0) } else { shifts };
             plane.resize(
-                (size.0 * 4 >> x, size.1 * 4 >> y),
-                (allocated.0 * 4 >> x, allocated.1 * 4 >> y),
+                ((size.0 * 4) >> x, (size.1 * 4) >> y),
+                ((allocated.0 * 4) >> x, (allocated.1 * 4) >> y),
             );
         }
         let global_warps = frame.header.global_motion.map(|motion| {

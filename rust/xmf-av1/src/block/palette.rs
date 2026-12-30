@@ -104,10 +104,9 @@ fn code_sorted_colours<C: Coder>(
 
     // The other ones.
     let mut others = [0; MAX_COLOURS];
-    let mut other_count = 0;
-    for (&colour, _) in given.iter().zip(&is_cached).filter(|(_, is_cached)| !**is_cached) {
-        others[other_count] = u32::from(colour);
-        other_count += 1;
+    let new_colours = given.iter().zip(&is_cached).filter(|(_, is_cached)| !**is_cached);
+    for (other, (&colour, _)) in others.iter_mut().zip(new_colours) {
+        *other = u32::from(colour);
     }
     let first_new = index;
     let largest = (1 << bit_depth) - 1;

@@ -194,7 +194,7 @@ impl<C: Coder> TileCoder<'_, C> {
         } else {
             Precision::Quarter
         };
-        for list in 0..1 + usize::from(block.info.is_compound()) {
+        for list in 0..=usize::from(block.info.is_compound()) {
             let prediction = self.predicted_mv(block, list);
             block.info.mvs[list] = if block.info.mv_modes[list] == MvMode::New {
                 let cdfs = &mut self.cdfs.modes.mv[0];

@@ -3,9 +3,7 @@
 use std::ops::Range;
 
 use crate::block::coefficients::{code, code_all_zero, CoefBlock};
-use crate::block::{
-    Block, BlockInfo, BlockMap, CoefContexts, FrameInfo, RestorationFilter, RestorationUnit, TileCoder,
-};
+use crate::block::{Block, BlockMap, CoefContexts, FrameInfo, RestorationFilter, RestorationUnit, TileCoder};
 use crate::entropy::{Cdfs, RangeDecoder};
 use crate::error::{DecodeError, Result};
 use crate::filter::{BlockGrids, EdgeCell};

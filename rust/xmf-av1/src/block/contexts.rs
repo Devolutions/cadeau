@@ -1,6 +1,6 @@
 //! What the blocks leave along an edge for the contexts of the next ones.
 
-use super::{Block, MAX_COLOURS};
+use super::MAX_COLOURS;
 use crate::types::TxSize;
 
 /// State along the lower edge of the blocks above, or along the right edge of the blocks on the left.

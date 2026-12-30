@@ -1,5 +1,12 @@
-//! AV1 video decoder and encoder, written from the AV1 specification.
+//! Decodes and encodes AV1 for XMF, without any C dependency.
+//!
+//! [`Decoder`] takes the packets of a stream and gives [`Frame`]s: 8 and 10 bits, 4:2:0, 4:4:4 and monochrome.
+//!
+//! The code is our own, written from the AV1 specification. See `PORTING.md`.
+
 #![forbid(unsafe_code)]
+// Until the encoder uses everything.
+#![allow(dead_code, unused_imports)]
 // The items are public inside of the crate. Only what this file exports is public.
 #![allow(unreachable_pub)]
 // A codec converts integers all the time, and its inner functions have to be inlined to use vectors.
@@ -7,16 +14,18 @@
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
+    clippy::incompatible_msrv, // `clippy.toml` has the version of the other crates.
     clippy::inline_always,
+    clippy::needless_range_loop,
     clippy::similar_names,
     clippy::too_many_arguments,
     clippy::type_complexity,
     clippy::useless_let_if_seq
 )]
-// `clippy.toml` has the Rust version of the other crates: this one asks for a newer one.
-#![allow(clippy::incompatible_msrv)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
-#![allow(dead_code, unused_imports)] // Until the decoder uses everything.
+
+#[cfg(test)]
+use md5 as _; // Used by the integration tests.
 
 mod bits;
 mod block;
@@ -39,4 +48,4 @@ mod types;
 
 pub use decoder::{Decoder, DecoderConfig};
 pub use error::DecodeError;
-pub use frame::{ChromaFormat, Frame, PlaneView};
+pub use frame::{ChromaFormat, ColorRange, Frame, Plane};

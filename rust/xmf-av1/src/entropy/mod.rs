@@ -5,7 +5,7 @@ mod default_cdfs;
 mod range_decoder;
 mod range_encoder;
 
-pub use cdf::{Cdf, Cdfs, CoefCdfs, ModeCdfs, MvCdfs, MvComponentCdfs};
+pub use cdf::{Cdf, Cdfs, CoefCdfs, MvCdfs, MvComponentCdfs};
 pub use range_decoder::RangeDecoder;
 pub use range_encoder::RangeEncoder;
 

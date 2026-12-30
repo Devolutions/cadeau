@@ -286,7 +286,7 @@ impl Search<'_> {
             self.stack.zero_mv_context = 1;
         }
         let mut mvs = MvPair::default();
-        for list in 0..1 + usize::from(self.is_compound) {
+        for list in 0..=usize::from(self.is_compound) {
             let Some(mv) = field.mv(self.refs[list], row >> 1, column >> 1) else {
                 return;
             };
@@ -392,7 +392,7 @@ impl Search<'_> {
 
     /// Find MV stack process
     fn run(mut self) -> MvStack {
-        for list in 0..1 + usize::from(self.is_compound) {
+        for list in 0..=usize::from(self.is_compound) {
             self.stack.global[list] = global_mv(self.frame, self.refs[list], self.row, self.column, self.size);
         }
         let (row, column) = (self.row, self.column);
@@ -443,7 +443,7 @@ impl Search<'_> {
             i32::from(value).clamp(to_start - border, to_end + border) as i16
         };
         for mvs in &mut self.stack.mvs[..self.stack.count] {
-            for mv in &mut mvs[..1 + usize::from(self.is_compound)] {
+            for mv in &mut mvs[..=usize::from(self.is_compound)] {
                 mv.row = clamp(mv.row, row, height4, self.frame.rows);
                 mv.column = clamp(mv.column, column, width4, self.frame.columns);
             }

@@ -11,7 +11,7 @@ use crate::block::{FrameInfo, MotionField, RestorationUnit, SavedMvs};
 use crate::entropy::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::filter::{filter_frame, grain, BlockGrids};
-use crate::frame::{ChromaFormat, Frame, Samples};
+use crate::frame::{Format, Frame, Samples};
 use crate::header::{
     FrameHeader, FrameType, References, SequenceHeader, UncompressedHeader, REFS_PER_FRAME, REF_SLOTS,
 };
@@ -107,7 +107,7 @@ impl Decoder {
             return Err(DecodeError::EmptyPacket);
         }
         if let Some(output) = self.output.take() {
-            self.pool.recycle(output.samples);
+            self.pool.recycle(output.into_samples());
         }
         let result = self.decode_units(packet);
         if result.is_err() {
@@ -167,7 +167,10 @@ impl Decoder {
                     };
                     let size = header.size;
                     if u64::from(size.upscaled_width) * u64::from(size.height) > self.config.max_frame_pixels {
-                        return Err(DecodeError::FrameTooLarge);
+                        return Err(DecodeError::FrameTooLarge {
+                            width: size.upscaled_width,
+                            height: size.height,
+                        });
                     }
                     let mut frame = PendingFrame {
                         header,
@@ -215,7 +218,6 @@ impl Decoder {
     }
 
     fn show(&mut self, frame: &StoredFrame, sequence: &SequenceHeader) {
-        let size = &frame.header.size;
         let samples = match &frame.header.film_grain {
             None => Arc::clone(&frame.samples),
             Some(params) => {
@@ -227,11 +229,7 @@ impl Decoder {
                 Arc::new(samples)
             }
         };
-        self.output = Some(Frame {
-            samples,
-            format: frame.format,
-            render_size: (size.render_width, size.render_height),
-        });
+        self.output = Some(Frame::new(samples, frame.format, frame.header.size));
     }
 
     /// Reference frame update process
@@ -266,7 +264,7 @@ impl Decoder {
         PendingFrame { header, tiles }: PendingFrame<'_>,
     ) -> Result<StoredFrame> {
         let size = header.size;
-        let format = chroma_format(sequence);
+        let format = Format::new(&sequence.colour);
         let stored: [Option<Arc<StoredFrame>>; REFS_PER_FRAME] = if header.is_intra() {
             Default::default()
         } else {
@@ -304,7 +302,7 @@ impl Decoder {
             .filter(|previous| header.segmentation.is_enabled && has_same_blocks(previous))
             .and_then(|previous| previous.segments.clone());
         let cdfs = match previous {
-            Some(previous) => previous.cdfs.clone(),
+            Some(previous) => Arc::clone(&previous.cdfs),
             None => Arc::new(Cdfs::new(header.quant.base_index)),
         };
 
@@ -403,6 +401,7 @@ impl Decoder {
     ) -> ([Plane<S>; 3], BlockGrids, Vec<RestorationUnit>) {
         let colour = &frame.sequence.colour;
         let mut planes = S::take_planes(&mut self.pool);
+        planes[colour.plane_count()..].fill(Plane::default());
         for (index, plane) in planes.iter_mut().enumerate().take(colour.plane_count()) {
             let (x, y) = colour.shifts(index);
             let size = ((frame.columns * 4) >> x, (frame.rows * 4) >> y);
@@ -441,15 +440,6 @@ fn check_format(sequence: &SequenceHeader) -> Result<()> {
         return Err(DecodeError::Unsupported("4:2:2 subsampling"));
     }
     Ok(())
-}
-
-fn chroma_format(sequence: &SequenceHeader) -> ChromaFormat {
-    let colour = &sequence.colour;
-    match (colour.is_monochrome, colour.subsampling_x) {
-        (true, _) => ChromaFormat::Monochrome,
-        (false, true) => ChromaFormat::I420,
-        (false, false) => ChromaFormat::I444,
-    }
 }
 
 impl Default for Decoder {

@@ -13,7 +13,12 @@ pub enum DecodeError {
     /// The frame needs others that were not decoded. Decoding can start at the next key frame.
     MissingReference,
     /// The frame has more pixels than the limit of the decoder.
-    FrameTooLarge,
+    FrameTooLarge {
+        /// Width in samples.
+        width: u32,
+        /// Height in samples.
+        height: u32,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -23,7 +28,7 @@ impl fmt::Display for DecodeError {
             Self::Unsupported(feature) => write!(f, "the stream is not supported: {feature}"),
             Self::Corrupt(reason) => write!(f, "the packet is damaged: {reason}"),
             Self::MissingReference => f.write_str("a reference frame is missing"),
-            Self::FrameTooLarge => f.write_str("the frame is too large"),
+            Self::FrameTooLarge { width, height } => write!(f, "the frame is too large: {width}x{height}"),
         }
     }
 }

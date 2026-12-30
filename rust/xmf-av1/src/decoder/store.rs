@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::block::SavedMvs;
 use crate::entropy::Cdfs;
-use crate::frame::{ChromaFormat, Samples};
+use crate::frame::{Format, Samples};
 use crate::header::FrameHeader;
 use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
@@ -14,7 +14,7 @@ use crate::sample::Sample;
 pub struct StoredFrame {
     pub header: Arc<FrameHeader>,
     pub samples: Arc<Samples>,
-    pub format: ChromaFormat,
+    pub format: Format,
     pub cdfs: Arc<Cdfs>,
     /// `None` for intra frames.
     pub motion: Option<SavedMvs>,

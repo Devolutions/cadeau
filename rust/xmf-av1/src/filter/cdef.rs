@@ -136,7 +136,7 @@ fn filter_band<S: Sample>(
             continue;
         }
         for ((source, plane), (_, y)) in sources.iter_mut().zip(&*planes).zip(shifts) {
-            source.load(plane, row * 8 >> y, 8 >> y, has_previous);
+            source.load(plane, (row * 8) >> y, 8 >> y, has_previous);
         }
         has_previous = true;
 
@@ -173,7 +173,7 @@ fn filter_band<S: Sample>(
                     taps: if primary >> scale & 1 == 0 { [4, 2] } else { [3, 3] },
                 };
                 let source = &sources[plane_index];
-                let out = &mut plane.samples[(row * 8 >> y) * plane.stride + (column * 8 >> x)..];
+                let out = &mut plane.samples[((row * 8) >> y) * plane.stride + ((column * 8) >> x)..];
                 let height = 8 >> y;
                 if x == 0 {
                     filter_block::<S, 8>(source, column * 8, height, &strengths, bit_depth, out, plane.stride);

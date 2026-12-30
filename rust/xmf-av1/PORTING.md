@@ -14,6 +14,10 @@ The source is the text of the AV1 specification, version 1.0.0 with Errata 1. Co
 | `predict` | 7.11 | |
 | `transform/forward.rs` | 7.13 | The specification only describes the inverse. The steps are those of the inverse, run backwards. |
 | `encoder` | | Our own methods. The specification only says how to read a stream. |
+| `block` | 5.11, 7.9, 7.10, 8.3.2 | The same functions read and write the blocks. |
+| `recon` | 7.11, 7.12.3 | From the blocks to the samples, for the decoder and the encoder. |
+| `filter` | 7.14 to 7.18 | They change the frame in place. CDEF and the restoration first keep the rows around their bands. |
+| `obu.rs`, `decoder` | 5.3, 5.9 to 5.11, 7.4, 7.18, 7.20, 7.21 | |
 
 # Checking the tables again
 
@@ -27,9 +31,14 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 # Choices
 
 - `forbid(unsafe_code)`. Vectors come from the crate `wide`.
-- Main profile: 8 and 10 bits, 4:2:0 or luma only. Not 12 bits, nor 4:2:2, nor large scale tiles.
+- 8 and 10 bits, 4:2:0, 4:4:4 or luma only. Not 12 bits, nor 4:2:2, nor large scale tiles.
+- A packet gives at most one frame: the last one that it shows. With layers, this is the largest one.
 - Functions on samples are generic: bytes for 8 bits, and 16-bit words for 10 bits.
 - Coefficients are stored one column after the other. The first pass of a transform works on rows, so a vector then has the same column of 8 rows, without swapping them first. The order of the scans takes this into account.
 - With 8-bit samples, all the values between the steps of the transforms have 16 bits, so they use vectors of 16 bits. With 10 bits, they use vectors of 32 bits.
 - The encoder looks at the whole picture before it codes anything: which squares of 8x8 changed, and which motions of whole parts of the screen explain it (`changes.rs`, `moves.rs`). Hashes of squares chosen by their content find scrolled text at any distance.
 - Predictions to blend (`Half`) are 16 times the samples. With 10 bits, an offset keeps them in 16 bits.
+
+# Tests of the decoder
+
+`tests/data` has small streams with the MD5 of their frames from dav1d. The libaom test vectors are not in the repository, see `tests/decoding/main.rs`. During the development, the decoder also gave the same frames as dav1d for about 200 streams of libaom, SVT-AV1 and rav1e. None of them had switch frames, which are not tested.

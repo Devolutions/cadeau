@@ -21,7 +21,7 @@ pub use coder::Coder;
 pub use contexts::{CoefContexts, EdgeContexts};
 pub use filter_units::{unit_counts, RestorationFilter, RestorationUnit};
 pub use map::BlockMap;
-pub use motion_field::{MotionField, SavedMotion, SavedMvs};
+pub use motion_field::{MotionField, SavedMvs};
 pub use mv_stack::MvStack;
 pub use palette::{ColourMap, MAX_COLOURS};
 pub use tile::{FrameInfo, TileCoder};
@@ -30,9 +30,7 @@ pub use transform::{chroma_tx_size, TransformTree};
 use crate::header::InterpFilter;
 use crate::predict::blend::FadeMode;
 use crate::predict::warp::WarpSample;
-use crate::types::{
-    BlockSize, FilterIntraMode, IntraMode, MotionVector, MvMode, RefFrame, TxSize, INTRA_FRAME, NO_REF,
-};
+use crate::types::{BlockSize, FilterIntraMode, IntraMode, MotionVector, MvMode, RefFrame, INTRA_FRAME, NO_REF};
 
 /// What the next blocks, and the filters after the prediction, need to know about a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
