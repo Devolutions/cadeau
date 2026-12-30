@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Seek, Write as _};
 use std::path::Path;
 
-use crate::{bmp, png, ImageError, ImageFormat};
+use crate::{bmp, png, webp, ImageError, ImageFormat};
 
 pub(crate) const BYTES_PER_PIXEL: u32 = 4;
 
@@ -152,6 +152,7 @@ impl<B: PixelBuffer> Image<B> {
         match format {
             ImageFormat::Png => png::decode(reader, options),
             ImageFormat::Bmp => bmp::decode(reader, options),
+            ImageFormat::WebP => webp::decode(reader, options),
         }
     }
 }
@@ -314,6 +315,7 @@ impl<'a> ImageView<'a> {
         match format {
             ImageFormat::Png => png::encode(self, options),
             ImageFormat::Bmp => bmp::encode(self),
+            ImageFormat::WebP => webp::encode(self),
         }
     }
 
@@ -349,6 +351,10 @@ impl<'a> ImageView<'a> {
             ImageFormat::Bmp => {
                 let headers = bmp::headers(self)?;
                 create_with(path, |file| bmp::write(self, &headers, file))
+            }
+            ImageFormat::WebP => {
+                let encoded = webp::encode(self)?;
+                create_with(path, |file| file.write_all(&encoded))
             }
         };
         written.map_err(ImageError::Io)

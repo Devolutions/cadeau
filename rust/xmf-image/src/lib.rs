@@ -28,6 +28,7 @@ mod error;
 mod format;
 mod image;
 mod png;
+mod webp;
 
 #[cfg(test)]
 use libloading as _; // Only used by the integration tests.

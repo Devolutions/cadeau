@@ -9,3 +9,4 @@ mod malformed;
 mod png_decoding;
 mod reference;
 mod round_trip;
+mod webp;

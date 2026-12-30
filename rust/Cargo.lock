@@ -712,6 +712,7 @@ version = "0.0.0"
 dependencies = [
  "libloading",
  "png",
+ "xmf-webp",
 ]
 
 [[package]]
@@ -779,6 +780,18 @@ name = "xmf-webm"
 version = "0.0.0"
 dependencies = [
  "libloading",
+]
+
+[[package]]
+name = "xmf-webp"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "libloading",
+ "md-5",
+ "safe_arch",
+ "wide",
+ "xmf-vp8",
 ]
 
 [[package]]

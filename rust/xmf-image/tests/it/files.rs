@@ -39,6 +39,8 @@ fn extension_gives_the_format() {
         (".png", ImageFormat::Png),
         ("a.bmp", ImageFormat::Bmp),
         ("a.BMP", ImageFormat::Bmp),
+        ("a.webp", ImageFormat::WebP),
+        ("a.WebP", ImageFormat::WebP),
     ] {
         assert_eq!(ImageFormat::from_path(path).ok(), Some(expected), "{path}");
     }

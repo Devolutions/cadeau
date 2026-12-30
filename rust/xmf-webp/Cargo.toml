@@ -1,0 +1,27 @@
+[package]
+name = "xmf-webp"
+version = "0.0.0"
+description = "Pure Rust WebP images for XMF"
+publish = false # Not released yet.
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # Derived from libwebp, see `LICENSE-libwebp`.
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = "1.14"
+wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
+xmf-vp8 = { path = "../xmf-vp8" }
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+safe_arch = { version = "0.7", features = ["bytemuck"] } # The version of `wide`, for what it does not have.
+
+[dev-dependencies]
+libloading = "0.8"
+md-5 = "0.10"

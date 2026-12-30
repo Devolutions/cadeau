@@ -11,6 +11,8 @@ pub enum ImageFormat {
     Png,
     /// Uncompressed 32-bit Windows bitmap, stored from top to bottom.
     Bmp,
+    /// WebP, lossy or lossless. Only the first frame of an animation is loaded.
+    WebP,
 }
 
 impl ImageFormat {
@@ -18,7 +20,7 @@ impl ImageFormat {
     ///
     /// # Errors
     ///
-    /// Returns [`ImageError::UnknownExtension`] if the extension is missing or is neither `png` nor `bmp`.
+    /// Returns [`ImageError::UnknownExtension`] if the extension is missing or is not `png`, `bmp` or `webp`.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ImageError> {
         // `Path::extension` finds none in `.png`, which the native implementation accepts.
         let name = path.as_ref().file_name().unwrap_or_default().as_encoded_bytes();
@@ -31,6 +33,8 @@ impl ImageFormat {
             Ok(Self::Png)
         } else if extension.eq_ignore_ascii_case(b"bmp") {
             Ok(Self::Bmp)
+        } else if extension.eq_ignore_ascii_case(b"webp") {
+            Ok(Self::WebP)
         } else {
             Err(ImageError::UnknownExtension)
         }
@@ -42,6 +46,7 @@ impl fmt::Display for ImageFormat {
         f.write_str(match self {
             Self::Png => "PNG",
             Self::Bmp => "BMP",
+            Self::WebP => "WebP",
         })
     }
 }

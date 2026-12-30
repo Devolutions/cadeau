@@ -11,6 +11,7 @@ members = [
   "xmf-mp4",
   "xmf-av1",
   "xmf-opus",
+  "xmf-webp",
   "xmf-color",
   "xmf-xpp",
   "xmf-stream",

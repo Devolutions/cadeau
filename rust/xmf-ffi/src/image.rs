@@ -7,7 +7,7 @@ use xmf_image::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, Im
 
 use crate::{guard, path};
 
-/// Loads a PNG or BMP file, depending on its extension.
+/// Loads a PNG, BMP or WebP file, depending on its extension.
 ///
 /// On success, the pixels must be released with [`XmfImage_FreeData`]. `step` can be null, since it is `width * 4`.
 ///

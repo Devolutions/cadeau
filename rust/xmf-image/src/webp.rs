@@ -1,0 +1,56 @@
+use std::io::Read;
+
+use xmf_webp::{DecodeError, Decoder};
+
+use crate::image::{decoded_len, packed_row_len};
+use crate::{DecodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer};
+
+/// Largest size of a WebP file, which has 32 bits in its header.
+const MAX_FILE_LEN: u64 = u32::MAX as u64 + 8;
+
+fn decoding_error(error: DecodeError) -> ImageError {
+    match error {
+        DecodeError::Unsupported(feature) => ImageError::Unsupported {
+            format: ImageFormat::WebP,
+            feature,
+        },
+        DecodeError::OutOfMemory => ImageError::OutOfMemory,
+        error => ImageError::malformed(ImageFormat::WebP, error),
+    }
+}
+
+/// Gives the memory of the image to the decoder.
+struct Pixels<B>(B);
+
+impl<B: PixelBuffer> xmf_webp::PixelBuffer for Pixels<B> {
+    fn prefix_mut(&mut self, len: usize) -> &mut [u8] {
+        self.0.prefix_mut(len)
+    }
+}
+
+/// Decodes an image. If it is animated, this is its first frame.
+pub(crate) fn decode<B: PixelBuffer>(reader: impl Read, options: &DecodeOptions) -> Result<Image<B>, ImageError> {
+    let mut file = Vec::new();
+    reader
+        .take(MAX_FILE_LEN)
+        .read_to_end(&mut file)
+        .map_err(|error| ImageError::from_read(ImageFormat::WebP, error))?;
+
+    let decoder = Decoder::new(&file).map_err(decoding_error)?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let step = packed_row_len(width, height)?;
+    let len = decoded_len(height, step, options)?;
+
+    let mut pixels = Pixels(B::allocate(len).ok_or(ImageError::OutOfMemory)?);
+    decoder
+        .decode_into(&mut pixels, step as usize)
+        .map_err(decoding_error)?;
+    Ok(Image::from_parts(pixels.0, width, height, step))
+}
+
+pub(crate) fn encode(_view: &ImageView<'_>) -> Result<Vec<u8>, ImageError> {
+    Err(ImageError::Unsupported {
+        format: ImageFormat::WebP,
+        feature: "saving",
+    })
+}
