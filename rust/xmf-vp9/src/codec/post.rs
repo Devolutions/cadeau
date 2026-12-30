@@ -18,25 +18,11 @@ use super::frame::{lock, Buffers, Geometry, MiGrid, Pools};
 use super::loopfilter::{filter_superblock, Decoded, LfFrame, PlaneView};
 use super::sample::Sample;
 use super::tile::Strip;
+use super::workers::Workers;
 use crate::error::Result;
 
 /// Rows of the superblocks above that the loop filter of a row of superblocks reads. It changes at most 7 of them.
 const ROWS_ABOVE: usize = 8;
-
-/// Runs `work` on the calling thread and on up to `threads - 1` other threads.
-///
-/// `work` must split the work between its calls. It must not rely on the number of calls, since a thread may fail to
-/// start.
-pub fn run_on_threads(threads: usize, work: &(dyn Fn() + Sync)) {
-    thread::scope(|scope| {
-        for _ in 1..threads {
-            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
-    });
-}
 
 /// Loop filters a row of superblocks of whole planes in place. The rows above must be filtered.
 pub fn filter_row<S: Sample>(planes: &mut Buffers<S>, strides: [usize; 3], mi: &MiGrid, lf: &LfFrame, row: usize) {
@@ -59,7 +45,7 @@ pub fn assemble_planes<S: Sample>(
     mi: &MiGrid,
     lf: Option<&LfFrame>,
     pools: &Pools,
-    threads: usize,
+    workers: &Workers,
 ) -> Result<Buffers<S>> {
     let sb_rows = geo.heights[0] / 64;
     let sb_cols = geo.strides[0] / 64;
@@ -74,7 +60,7 @@ pub fn assemble_planes<S: Sample>(
         Some(_) => sb_rows.min(sb_cols.div_ceil(2)),
         None => sb_rows,
     };
-    let threads = threads.min(parallel_rows);
+    let threads = workers.threads().min(parallel_rows);
 
     let mut planes = take(geo.heights)?;
     let [y, u, v] = &mut planes;
@@ -119,7 +105,7 @@ pub fn assemble_planes<S: Sample>(
         buffers: Mutex::new(buffers),
         failed: AtomicBool::new(false),
     };
-    run_on_threads(threads, &|| wave.work());
+    workers.run(threads, &|| wave.work());
 
     let bottoms = wave.rows.into_iter().map(|row| row.bottom);
     let buffers = wave.buffers.into_inner().unwrap_or_else(PoisonError::into_inner);

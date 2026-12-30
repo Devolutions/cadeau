@@ -11,11 +11,12 @@ use super::header::{
     is_valid_ref_size, parse_compressed, parse_uncompressed, FrameHeader, HeaderState, Segmentation, Slots, KEY_FRAME,
 };
 use super::loopfilter::LfFrame;
-use super::post::{assemble_mi, assemble_planes, filter_row, recycle_strips, run_on_threads};
+use super::post::{assemble_mi, assemble_planes, filter_row, recycle_strips};
 use super::probs::{adapt_coef_probs, adapt_noncoef_probs, Counts, FrameContext};
 use super::sample::Sample;
 use super::tables::*;
 use super::tile::{FrameShared, RefUse, Strip, TileDecoder};
+use super::workers::Workers;
 use crate::error::{corrupt, DecodeError, Result};
 
 /// Frames narrower than this many superblocks are decoded on one thread.
@@ -40,7 +41,7 @@ pub struct FrameDecoder {
     /// Buffers for frames with the planes of `geometry`.
     pools: Arc<Pools>,
     geometry: Option<Geometry>,
-    threads: usize,
+    workers: Workers,
     max_pixels: u64,
 }
 
@@ -92,7 +93,7 @@ impl FrameDecoder {
             last_show_frame: false,
             pools: Arc::default(),
             geometry: None,
-            threads,
+            workers: Workers::new(threads),
             max_pixels,
         }
     }
@@ -213,7 +214,7 @@ impl FrameDecoder {
             pools: &self.pools,
         };
         let threads = if h.sb64_cols as usize > MIN_PARALLEL_SB_COLS {
-            self.threads
+            self.workers.threads()
         } else {
             1
         };
@@ -231,7 +232,7 @@ impl FrameDecoder {
         let (mut strips, tiles_len) = if threads == 1 {
             decode_and_filter(&shared, job.tiles, lf.as_ref())?
         } else {
-            decode_tiles(&shared, job.tiles, threads)?
+            decode_tiles(&shared, job.tiles, &self.workers)?
         };
         let mut counts = Box::<Counts>::default();
         if job.counting {
@@ -243,7 +244,7 @@ impl FrameDecoder {
         let (mi, seg_ids) = assemble_mi(&mut strips, mi_rows, mi_cols, &self.pools)?;
         let samples = match strips.as_mut_slice() {
             [strip] if threads == 1 => core::mem::take(&mut strip.planes),
-            _ => assemble_planes(geo, &strips, &mi, lf.as_ref(), &self.pools, threads)?,
+            _ => assemble_planes(geo, &strips, &mi, lf.as_ref(), &self.pools, &self.workers)?,
         };
         let planes = Planes::new(geo, samples);
         recycle_strips(strips, &self.pools);
@@ -398,7 +399,7 @@ fn decode_and_filter<S: Sample>(
 fn decode_tiles<S: Sample>(
     shared: &FrameShared<'_, S>,
     tiles: &[&[u8]],
-    threads: usize,
+    workers: &Workers,
 ) -> Result<(Vec<Strip<S>>, usize)> {
     let h = shared.h;
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
@@ -423,7 +424,7 @@ fn decode_tiles<S: Sample>(
     order.sort_by_key(|&col| core::cmp::Reverse(bytes(col)));
     let next = AtomicUsize::new(0);
     let results: Vec<_> = (0..tile_cols).map(|_| Mutex::new(None)).collect();
-    run_on_threads(threads.min(tile_cols), &|| loop {
+    workers.run(tile_cols, &|| loop {
         let next_col = order.get(next.fetch_add(1, Ordering::Relaxed));
         let Some(&col) = next_col else { return };
         let decoded = decode_column(col);

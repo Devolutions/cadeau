@@ -144,6 +144,9 @@ Some of them are only in the library for some systems.
 | [bytemuck](https://github.com/Lokathor/bytemuck) | [Zlib](#zlib-license) | 2019 Daniel "Lokathor" Gee |
 | [cfg-if](https://github.com/alexcrichton/cfg-if) | [MIT](#mit-license) | 2014 Alex Crichton |
 | [crc32fast](https://github.com/srijs/rust-crc32fast) | [MIT](#mit-license) | 2018 Sam Rijs, Alex Crichton and contributors |
+| [crossbeam-deque](https://github.com/crossbeam-rs/crossbeam/tree/master/crossbeam-deque) | [MIT](#mit-license) | 2019 The Crossbeam Project Developers |
+| [crossbeam-epoch](https://github.com/crossbeam-rs/crossbeam/tree/master/crossbeam-epoch) | [MIT](#mit-license) | 2019 The Crossbeam Project Developers |
+| [crossbeam-utils](https://github.com/crossbeam-rs/crossbeam/tree/master/crossbeam-utils) | [MIT](#mit-license) | 2019 The Crossbeam Project Developers |
 | [errno](https://github.com/lambda-fairy/rust-errno) | [MIT](#mit-license) | 2014 Chris Wong |
 | [fdeflate](https://github.com/image-rs/fdeflate) | [MIT](#mit-license) | Not specified |
 | [flate2](https://github.com/rust-lang/flate2-rs) | [MIT](#mit-license) | 2014-2026 Alex Crichton |
@@ -151,6 +154,7 @@ Some of them are only in the library for some systems.
 | [linux-raw-sys](https://github.com/sunfishcode/linux-raw-sys) | [MIT](#mit-license) | Not specified |
 | [miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) | [MIT](#mit-license) | 2013-2014 RAD Game Tools and Valve Software<br>2010-2014 Rich Geldreich and Tenacious Software LLC<br>2017 Frommi<br>2017-2024 oyvindln |
 | [png](https://github.com/image-rs/image-png) | [MIT](#mit-license) | 2015 nwin |
+| [rayon-core](https://github.com/rayon-rs/rayon) | [MIT](#mit-license) | 2010 The Rust Project Developers |
 | [rustix](https://github.com/bytecodealliance/rustix) | [MIT](#mit-license) | Not specified |
 | [safe_arch](https://github.com/Lokathor/safe_arch) | [Zlib](#zlib-license) | 2020 Daniel "Lokathor" Gee |
 | [simd-adler32](https://github.com/mcountryman/simd-adler32) | [MIT](#mit-license) | 2021 Marvin Countryman |

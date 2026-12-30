@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "C interface of the pure Rust parts of XMF, linked into the native library"
 publish = false # Only built by CMake, as part of the native library.
 edition.workspace = true
+rust-version = "1.80" # For `xmf-vp9`.
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx.
 homepage.workspace = true
 repository.workspace = true

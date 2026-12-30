@@ -116,6 +116,24 @@ Two passes, lookahead, alternate reference frames, compound prediction, variable
 - Images with 16-bit samples (`VPX_IMG_FMT_I42016`, `0x902`) are not supported. The decoder gives such images for 10 and 12-bit streams, so the C layer has to refuse them: `VPX_ERROR` with `VPX_CODEC_INVALID_PARAM` (8), as libvpx does for the other formats that it refuses.
 - Times that are centuries away from the first one give `TimeOutOfRange`.
 
+# Threads
+
+An encoder and a decoder each have their own threads (`codec/workers.rs`). They start with the first frame that has several tile columns, and sleep between the frames. To start new threads for each frame would take 0.1 to 0.2 ms.
+
+- `rayon-core` gives them their work. It needs Rust 1.80, while most of the other crates support 1.74.
+- When an encoder or a decoder is dropped, it waits until its threads end, so that the library can be unloaded after that. `rayon-core` alone would not wait. For this reason, one must not be dropped in `DllMain`: there, Windows does not let a thread end, and it would wait forever.
+- In a process that `fork` makes, there is only the thread that called it. The encoders and decoders of the first process then work on the calling thread.
+- When some of the threads cannot start, those that did share the work with the calling thread. Without any, as in a browser, the calling thread does all of it.
+
+These crates come with it, and all of them have `unsafe` code:
+
+| Crate | Use |
+| --- | --- |
+| `rayon-core` | Threads that sleep, and wake up when there is work |
+| `crossbeam-deque` | Queue of the work of each thread, from which the others take some |
+| `crossbeam-epoch` | Frees the memory of these queues once no thread uses it |
+| `crossbeam-utils` | Shared code of the two others |
+
 # Speed
 
 The vector instructions come from `wide`, and on x86 from `safe_arch` for the averages and the sums of absolute differences of bytes. This crate has no `unsafe`. The baseline is SSE2 on x86-64.
@@ -196,10 +214,10 @@ The workers of `xmf.dll` run one after the other, so several threads do not make
 
 | Median frame | 2 threads before | 2 threads | 4 threads before | 4 threads | 8 threads before | 8 threads |
 | --- | --- | --- | --- | --- | --- | --- |
-| Encoder, recording and desktop | 0.46 to 0.82 | 0.39 to 0.82 | 0.29 to 0.71 | 0.26 to 0.69 | 0.31 to 0.69 | 0.27 to 0.68 |
-| Encoder, whole screen and video | 0.56 to 0.82 | 0.47 to 0.81 | 0.35 to 0.58 | 0.28 to 0.56 | 0.34 to 0.62 | 0.29 to 0.57 |
-| Decoder, recording and desktop | 0.79 to 1.02 | 0.73 to 0.92 | 0.59 to 0.73 | 0.54 to 0.72 | 0.57 to 0.74 | 0.52 to 0.70 |
-| Decoder, whole screen and video | 0.71 to 0.98 | 0.58 to 0.79 | 0.47 to 0.74 | 0.40 to 0.62 | 0.47 to 0.74 | 0.41 to 0.61 |
+| Encoder, recording and desktop | 0.42 to 0.80 | 0.39 to 0.73 | 0.28 to 0.72 | 0.24 to 0.65 | 0.28 to 0.69 | 0.26 to 0.57 |
+| Encoder, whole screen and video | 0.50 to 1.06 | 0.47 to 0.85 | 0.30 to 0.57 | 0.26 to 0.47 | 0.32 to 0.49 | 0.27 to 0.49 |
+| Decoder, recording and desktop | 0.80 to 1.09 | 0.64 to 0.84 | 0.44 to 1.02 | 0.33 to 0.60 | 0.50 to 0.93 | 0.33 to 0.65 |
+| Decoder, whole screen and video | 0.63 to 1.11 | 0.54 to 0.84 | 0.40 to 0.78 | 0.31 to 0.61 | 0.42 to 0.72 | 0.31 to 0.51 |
 
 Without AVX2, this is the decoder with one thread, still relative to a libvpx that uses it. On the performance core, it is slower than libvpx for the film, the made-up video and the recording with more changes:
 

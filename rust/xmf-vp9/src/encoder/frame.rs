@@ -21,9 +21,9 @@ use super::tile::{Block, EntropyContext, FrameParams, Superblock, TileCoder, Til
 use super::variance_partition::{PartitionThresholds, SuperblockHistory, ThresholdConditions};
 use super::vector::VectorCosts;
 use crate::codec::frame::lock;
-use crate::codec::post::run_on_threads;
 use crate::codec::probs::FrameContext;
 use crate::codec::tables::TX_MODE_SELECT;
+use crate::codec::workers::Workers;
 
 /// The settings of a stream.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +90,7 @@ pub struct FrameEncoder {
     tiles: Vec<Tile>,
     /// One for each thread.
     workers: Vec<Worker>,
+    threads: Workers,
 }
 
 /// A column of a frame that does not depend on the others, with everything that its thread writes. Most of it stays for
@@ -149,6 +150,7 @@ impl FrameEncoder {
             uses: [false; 3],
             tiles: (0..tiles).map(tile).collect::<Result<_, _>>()?,
             workers: (0..config.threads.min(tiles)).map(|_| Worker::default()).collect(),
+            threads: Workers::new(config.threads.min(tiles)),
         })
     }
 
@@ -358,7 +360,7 @@ impl FrameEncoder {
         let jobs = Mutex::new(jobs);
         let next = || lock(&jobs).pop();
         let result = Mutex::new(Ok(()));
-        run_on_threads(threads, &|| {
+        self.threads.run(threads, &|| {
             while let Some((worker, tiles)) = next() {
                 for tile in tiles {
                     if let Err(error) = tile.code(&frame, worker) {
