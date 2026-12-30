@@ -63,6 +63,8 @@ fn a_write_can_stop_anywhere() {
     let (start, steps) = record(&frames);
     let fragments = File::read(Journal::replay(start.iter().chain(&steps[..2]))).fragments();
     let written = frames.len() - fragments.last().expect("a fragment").len();
+    // The last fragment starts with a key frame, and each of the others has 8 bytes.
+    let keyframe_len = frames[written].sample().len();
 
     for (number, (offset, bytes)) in steps.iter().enumerate() {
         for len in 0..bytes.len() {
@@ -70,7 +72,7 @@ fn a_write_can_stop_anywhere() {
             let file = Journal::replay(start.iter().chain(&steps[..number]).chain(&partial));
             let expected = match number {
                 0 => written,
-                1 => written + len / 8, // The size of each sample.
+                1 => written + (len + 8).saturating_sub(keyframe_len) / 8,
                 _ => frames.len(),
             };
             // The end of the last frame is not the same when others are lost.

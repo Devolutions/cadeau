@@ -41,10 +41,9 @@ impl TestFrame {
             .collect()
     }
 
-    /// As it is in a file, when its parameter sets are in the sample entry.
+    /// As it is in a file.
     pub(crate) fn sample(&self) -> Vec<u8> {
-        let units = self.units.iter().filter(|unit| !matches!(unit[0] & 31, 7 | 8));
-        length_prefixed(units.map(Vec::as_slice))
+        length_prefixed(self.units.iter().map(Vec::as_slice))
     }
 }
 

@@ -174,16 +174,16 @@ fn put_sets(out: &mut Vec<u8>, sets: &[Vec<u8>]) {
 pub(crate) struct Packager {
     /// The sets in use.
     current: ParameterSets,
-    /// Whether some sets are not in the description, which has the ones of the first frame. From then on, key frames keep
-    /// their sets.
+    /// Whether some sets are not in the description, which has the ones of the first frame.
     has_changed: bool,
 }
 
 impl Packager {
     /// See [`crate::codec::Packager::package`].
     ///
-    /// Access unit delimiters and filler data are dropped, since a file gives the limits of each frame. Parameter sets
-    /// are dropped when the description has them.
+    /// Access unit delimiters and filler data are dropped, since a file gives the limits of each frame. Each key frame
+    /// has all the parameter sets, once: when they change, a player that goes back to an earlier key frame needs the
+    /// ones of this frame again.
     pub(crate) fn package(
         &mut self,
         data: &[u8],
@@ -228,7 +228,7 @@ impl Packager {
         }
 
         sample.clear();
-        if is_keyframe && next.has_changed {
+        if is_keyframe {
             next.current.units().for_each(|unit| put_unit(sample, unit));
         }
         slices.iter().for_each(|unit| put_unit(sample, unit));

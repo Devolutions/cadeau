@@ -83,9 +83,9 @@ fn fragments_are_limited_in_duration_and_size() {
     assert_eq!(count_frames(short), [vec![3; 33], vec![1]].concat());
 
     let mut small = header();
-    // Each frame has 8 bytes. The parameter sets are not in the first one.
+    // Each frame has 8 bytes. The first one also has the parameter sets, which need the place of three frames.
     small.max_fragment_bytes = 80;
-    assert_eq!(count_frames(small), [10; 10]);
+    assert_eq!(count_frames(small), [&[7][..], &[10; 9], &[3]].concat());
 
     let mut smallest = header();
     smallest.max_fragment_bytes = 0;
@@ -294,7 +294,7 @@ fn delimiters_and_padding_are_dropped() {
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header()).expect("create muxer");
     muxer.write_frame(Frame::video(0, true, &data)).expect("write frame");
     let file = File::read(muxer.finalize().expect("finalize").into_inner());
-    let expected = TestFrame::new(0, true, &[sei, first, second]);
+    let expected = TestFrame::new(0, true, &[&sps, &pps, sei, first, second]);
     check_samples(&file, &file.indexed_samples(), &[expected], 100);
 }
 

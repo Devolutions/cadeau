@@ -108,7 +108,7 @@ fn the_size_is_read_from_the_sequence_parameter_set() {
 }
 
 #[test]
-fn repeated_parameter_sets_are_dropped() {
+fn key_frames_have_each_parameter_set_once() {
     let (sps, first, second) = (SpsSettings::new(640, 360).encode(), pps(0, 9), pps(3, 5));
     let file = File::read(mux(
         header(),
@@ -130,12 +130,12 @@ fn repeated_parameter_sets_are_dropped() {
         .ends_with(&[&[2, 0, 4], first.as_slice(), &[0, 4], &second].concat()));
     assert_eq!(
         unit_types(&file),
-        [vec![5], vec![5], vec![5], vec![5], vec![5], vec![1]]
+        [&[7, 8, 8, 5][..]; 5].into_iter().chain([&[1][..]]).collect::<Vec<_>>()
     );
 }
 
 #[test]
-fn key_frames_keep_parameter_sets_once_they_have_changed() {
+fn each_key_frame_has_its_parameter_sets_when_they_change() {
     let large = SpsSettings::new(1920, 1080).encode();
     let small = SpsSettings::new(640, 360).encode();
     let pps = pps(0, 9);
@@ -148,7 +148,14 @@ fn key_frames_keep_parameter_sets_once_they_have_changed() {
         // Back to the first ones.
         keyframe(200, &[&large, &pps, SLICE]),
     ];
-    let types = [vec![5], vec![1], vec![7, 8, 5], vec![1], vec![7, 8, 5], vec![7, 8, 5]];
+    let types = [
+        vec![7, 8, 5],
+        vec![1],
+        vec![7, 8, 5],
+        vec![1],
+        vec![7, 8, 5],
+        vec![7, 8, 5],
+    ];
 
     let bytes = mux(header(), &frames, Some(240));
     let file = File::read(bytes.clone());
@@ -231,7 +238,10 @@ fn a_picture_parameter_set_can_come_with_any_frame() {
         None,
     ));
     assert_eq!(file.sample_entry().format, "avc3");
-    assert_eq!(unit_types(&file), [vec![5], vec![8, 1], vec![1], vec![7, 8, 8, 5]]);
+    assert_eq!(
+        unit_types(&file),
+        [vec![7, 8, 5], vec![8, 1], vec![1], vec![7, 8, 8, 5]]
+    );
 }
 
 #[test]
@@ -250,5 +260,5 @@ fn sets_that_are_not_used_anymore_do_not_accumulate() {
             .expect("write frame");
     }
     let file = File::read(muxer.finalize().expect("finalize").into_inner());
-    assert!(unit_types(&file)[1..].iter().all(|types| *types == [7, 8, 5]));
+    assert!(unit_types(&file).iter().all(|types| *types == [7, 8, 5]));
 }

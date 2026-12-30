@@ -8,13 +8,16 @@ use crate::streams::{header, mux, small_frame, MS};
 
 const FRAME_COUNT: u64 = 70;
 const FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Size of the parameter sets, which are in front of the first frame.
+const SETS_LEN: u64 = 22;
 
 fn check(file: &File<Sparse>, samples: &[ReadSample], count: usize) {
     assert_eq!(samples.len(), count);
     for (number, sample) in (0u64..).zip(samples) {
         assert_eq!((sample.time, sample.is_keyframe), (number * 90_000, number == 0));
-        let start = file.bytes.read(sample.offset, 8);
-        let len = u32::try_from(sample.len - 4).expect("32 bits");
+        let sets_len = if number == 0 { SETS_LEN } else { 0 };
+        let start = file.bytes.read(sample.offset + sets_len, 8);
+        let len = u32::try_from(sample.len - sets_len - 4).expect("32 bits");
         let kind = if number == 0 { 0x65 } else { 0x41 };
         let [.., low] = number.to_be_bytes();
         assert_eq!(start, [&len.to_be_bytes()[..], &[kind, 2, low, 0x80]].concat());
@@ -29,6 +32,7 @@ fn files_can_be_larger_than_4_gib() {
     let mut muxer = Muxer::new_seekable(Sparse::default(), header()).expect("create muxer");
     let sets = small_frame(0, Some((640, 360))).encode();
     let sets = &sets[..sets.len() - 8];
+    assert_eq!(sets.len() as u64, SETS_LEN);
     for number in 0..FRAME_COUNT {
         let is_keyframe = number == 0;
         let [.., low] = number.to_be_bytes();

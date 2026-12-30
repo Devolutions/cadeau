@@ -60,8 +60,11 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
   should correct the time *before* it encodes: for instance, the previous timestamp plus one millisecond. Timestamps that
   increase by less than a unit are accepted, and moved by a few microseconds.
 - **More than 6 hours between two frames** is an error, because players read durations as signed 32-bit integers.
-- **`avc1`, and `avc3` when the parameter sets change** (a new size, for instance). They are normally only in the sample
-  entry. Once they have changed, each key frame keeps its own:
+- **Each key frame has its parameter sets**, even if they are also in the sample entry. They are about 40 bytes. When they
+  change later in the file, a player that goes back to an earlier key frame needs the previous ones again: without them,
+  Chrome stops with an error. The standard wants them only in the sample entry for `avc1`, but FFmpeg keeps them too when
+  it copies a stream, so players know such files.
+- **`avc1`, and `avc3` when the parameter sets change** (a new size, for instance):
   - a finished or repaired file then has a single `avc3` entry, which allows this;
   - fragments cannot know the future, so they are in an `avc1` track, which all the players that were tested accept;
   - a live stream also gets a new `moov` before the fragment, as Media Source Extensions want. Other players ignore it.
@@ -110,6 +113,8 @@ The frame rate was irregular.
 | Chrome 156, Media Source Extensions | Live streams and a cut file, added in pieces of 1000 bytes to 64 KiB; seeking | Correct, one buffered range, even with a gap of 1.4 s after `flush_until` |
 | GStreamer 1.24 (`qtdemux`) | Number of decoded frames | Correct for all |
 
+- Recordings by three encoders of `xmf-h264`, with three sizes and both entropy codings, were checked in FFmpeg and Chrome
+  again: finished and live, with seeking back and forth between the sizes, also with Media Source Extensions.
 - A real file of 4.5 GB, and its copy, were opened and seeked near their ends in FFmpeg, Chrome and Media Foundation.
 - `Windows.Media.Editing.MediaClip` opens finished and repaired files, but refuses fragments: it needs a duration in the
   header. This is a reason to repair a file before it is edited.
