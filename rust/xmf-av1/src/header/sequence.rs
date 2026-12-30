@@ -32,6 +32,16 @@ impl Colour {
             3
         }
     }
+
+    /// Subsampling of the columns and of the rows of a plane, as shifts.
+    #[inline(always)]
+    pub fn shifts(&self, plane: usize) -> (u32, u32) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            (u32::from(self.subsampling_x), u32::from(self.subsampling_y))
+        }
+    }
 }
 
 /// Lengths of the fields about timing, which the decoder only skips.

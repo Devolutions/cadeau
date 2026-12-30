@@ -319,7 +319,7 @@ fn code_count<C: Coder>(coder: &mut C, cdfs: &mut CoefCdfs, block: CoefBlock, co
 
     let extra_bits = point as u32 - 1;
     let start = 1 << extra_bits;
-    let given = (count - 1).wrapping_sub(start) as u32;
+    let given = count.wrapping_sub(1 + start) as u32;
     let cdf = &mut cdfs.eob_extra[size_context(size)][plane_type][point - 2];
     let high = coder.flag(cdf, given >> (extra_bits - 1) & 1 == 1);
     let low = coder.bits(extra_bits - 1, given & ((1 << (extra_bits - 1)) - 1));

@@ -18,14 +18,14 @@ mod tile;
 mod transform;
 
 pub use coder::Coder;
-pub use contexts::EdgeContexts;
-pub use filter_units::{RestorationFilter, RestorationUnit};
+pub use contexts::{CoefContexts, EdgeContexts};
+pub use filter_units::{unit_counts, RestorationFilter, RestorationUnit};
 pub use map::BlockMap;
 pub use motion_field::{MotionField, SavedMotion, SavedMvs};
 pub use mv_stack::MvStack;
 pub use palette::{ColourMap, MAX_COLOURS};
 pub use tile::{FrameInfo, TileCoder};
-pub use transform::TransformTree;
+pub use transform::{chroma_tx_size, TransformTree};
 
 use crate::header::InterpFilter;
 use crate::predict::blend::FadeMode;

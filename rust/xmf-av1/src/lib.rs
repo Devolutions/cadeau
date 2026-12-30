@@ -20,14 +20,23 @@
 
 mod bits;
 mod block;
+mod decoder;
 mod encoder;
 mod entropy;
 mod error;
+mod filter;
+mod frame;
 mod header;
+mod obu;
+mod picture;
 mod predict;
+mod recon;
 mod sample;
 mod tables;
+mod threads;
 mod transform;
 mod types;
 
+pub use decoder::{Decoder, DecoderConfig};
 pub use error::DecodeError;
+pub use frame::{ChromaFormat, Frame, PlaneView};

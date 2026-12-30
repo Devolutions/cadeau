@@ -202,6 +202,10 @@ impl RestorationParams {
     pub fn is_used(&self) -> bool {
         self.types.iter().any(|kind| *kind != RestorationType::None)
     }
+
+    pub fn is_plane_used(&self, plane: usize) -> bool {
+        self.types[plane] != RestorationType::None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

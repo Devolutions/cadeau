@@ -6,8 +6,8 @@ use super::coefficients::Levels;
 use super::filter_units::RestorationState;
 use super::{BlockInfo, BlockMap, ColourMap, EdgeContexts, MotionField, MvStack, RestorationUnit};
 use crate::entropy::Cdfs;
-use crate::header::{FrameHeader, SequenceHeader, REFS_PER_FRAME};
-use crate::types::{RefFrame, LAST_FRAME};
+use crate::header::{FrameHeader, Segmentation, SequenceHeader, REFS_PER_FRAME};
+use crate::types::{RefFrame, INTRA_FRAME, LAST_FRAME};
 
 /// What all the blocks of a frame share.
 #[derive(Debug, Clone)]
@@ -137,6 +137,31 @@ impl<'a, C> TileCoder<'a, C> {
     pub fn start_superblock(&mut self) {
         self.has_deltas = self.frame.header.deltas.quantizer.is_some();
         self.cdef_indices = [None; 4];
+    }
+
+    /// Levels of the loop filter for a block: section 7.14.5 of the specification.
+    pub fn filter_levels(&self, block: &BlockInfo) -> [u8; 4] {
+        let header = self.frame.header;
+        let params = &header.loop_filter;
+        let has_one_delta = !header.deltas.has_multiple_levels;
+        std::array::from_fn(|index| {
+            let limit = |level: i32| level.clamp(0, 63);
+            let delta = self.level_deltas[if has_one_delta { 0 } else { index }];
+            let mut level = limit(i32::from(params.levels[index]) + i32::from(delta));
+            let feature = Segmentation::LOOP_FILTER + index;
+            if let Some(change) = header.segmentation.feature(block.segment, feature) {
+                level = limit(level + i32::from(change));
+            }
+            if params.has_deltas {
+                let reference = block.refs[0].max(INTRA_FRAME);
+                let mut change = i32::from(params.ref_deltas[reference as usize]);
+                if reference > INTRA_FRAME {
+                    change += i32::from(params.mode_deltas[usize::from(!block.has_global_mv())]);
+                }
+                level = limit(level + (change << (level >> 5)));
+            }
+            level as u8
+        })
     }
 
     /// Row and column from the start of the tile.
