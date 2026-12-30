@@ -3,10 +3,15 @@
 //! The blocks are up to 16 samples wide. The filters of the encoder also work on one more column, for its planes of half
 //! samples.
 
-use wide::i16x8;
+use wide::{i16x8, u8x16};
 
-use super::lanes::{average_up, load, narrow, store, widen_first, widen_last};
-use wide::u8x16;
+use super::lanes::{
+    add_pairs, average_up, even_columns, join_even_and_odd, join_halves, load, load_rows, narrow, narrow_i32,
+    odd_columns, store, widen_first, MAX_STRIDE,
+};
+
+/// Strides are at least this: the widest rows are those of the filters, for 16 columns.
+const MIN_STRIDE: usize = 16 + 5;
 
 /// Calls a function whose generic parameter is the width of a block.
 macro_rules! by_width {
@@ -23,7 +28,7 @@ macro_rules! by_width {
 /// Predicts a luma block of 4, 8 or 16 columns.
 ///
 /// The block is at `at` in `src`, plus `fraction` (horizontal, then vertical) quarters of a sample. `src` must have two
-/// more samples before it and three after it, in both directions.
+/// more samples before it and three after it, in both directions, and a whole stride from the start of the last row.
 #[inline]
 pub fn predict_luma(
     src: &[u8],
@@ -39,13 +44,131 @@ pub fn predict_luma(
         return;
     }
     match width {
-        16 => predict_between::<16>(src, at, stride, dst, dst_stride, fraction, height),
-        8 => predict_between::<8>(src, at, stride, dst, dst_stride, fraction, height),
-        _ => predict_between::<4>(src, at, stride, dst, dst_stride, fraction, height),
+        16 => predict_between::<Two8>(src, at, stride, dst, dst_stride, fraction, height),
+        8 => predict_between::<UpTo8<8>>(src, at, stride, dst, dst_stride, fraction, height),
+        _ => predict_between::<UpTo8<4>>(src, at, stride, dst, dst_stride, fraction, height),
     }
 }
 
-fn predict_between<const W: usize>(
+/// A row of values with 16 bits: samples, or their sums.
+trait Row: Copy + 'static {
+    fn load(samples: &[u8]) -> u8x16;
+
+    fn store(samples: u8x16, out: &mut [u8]);
+
+    fn widen(samples: &[u8]) -> Self;
+
+    /// Filters a row, and keeps the scale of 32. The first column is the third one of `samples`.
+    fn sums_across(samples: &[u8]) -> Self;
+
+    /// Calls a function on each vector.
+    fn map(rows: [Self; 6], each: impl Fn([i16x8; 6]) -> i16x8) -> Self;
+
+    /// Removes the scale of 32 of a filter.
+    fn round(self) -> Self;
+
+    /// Limits the values to those of samples.
+    fn narrow(self) -> u8x16;
+}
+
+/// The first `W` lanes of a vector.
+#[derive(Clone, Copy)]
+struct UpTo8<const W: usize>(i16x8);
+
+impl<const W: usize> Row for UpTo8<W> {
+    #[inline(always)]
+    fn load(samples: &[u8]) -> u8x16 {
+        load::<W>(samples)
+    }
+
+    #[inline(always)]
+    fn store(samples: u8x16, out: &mut [u8]) {
+        store::<W>(samples, out);
+    }
+
+    #[inline(always)]
+    fn widen(samples: &[u8]) -> Self {
+        Self(widen_first(load::<W>(samples)))
+    }
+
+    #[inline(always)]
+    fn sums_across(samples: &[u8]) -> Self {
+        let samples = &samples[..W + 5];
+        let at = |i: usize| widen_first(load::<W>(&samples[i..]));
+        // The compiler does not inline `map` here.
+        Self(six_taps([at(0), at(1), at(2), at(3), at(4), at(5)]))
+    }
+
+    #[inline(always)]
+    fn map([a, b, c, d, e, f]: [Self; 6], each: impl Fn([i16x8; 6]) -> i16x8) -> Self {
+        Self(each([a.0, b.0, c.0, d.0, e.0, f.0]))
+    }
+
+    #[inline(always)]
+    fn round(self) -> Self {
+        Self(round(self.0))
+    }
+
+    #[inline(always)]
+    fn narrow(self) -> u8x16 {
+        narrow(self.0, self.0)
+    }
+}
+
+/// 16 columns: the even ones, then the odd ones. Separating them is faster than widening each half of the row.
+#[derive(Clone, Copy)]
+struct Two8(i16x8, i16x8);
+
+impl Row for Two8 {
+    #[inline(always)]
+    fn load(samples: &[u8]) -> u8x16 {
+        load::<16>(samples)
+    }
+
+    #[inline(always)]
+    fn store(samples: u8x16, out: &mut [u8]) {
+        store::<16>(samples, out);
+    }
+
+    #[inline(always)]
+    fn widen(samples: &[u8]) -> Self {
+        let samples = load::<16>(samples);
+        Self(even_columns(samples), odd_columns(samples))
+    }
+
+    #[inline(always)]
+    fn sums_across(samples: &[u8]) -> Self {
+        let samples = &samples[..16 + 5];
+        let at = |i: usize| load::<16>(&samples[i..]);
+        // Columns that are at the same distance from each other are in several of the sums.
+        let [start, middle, end] = [at(0), at(2), at(4)];
+        let [a, b, c] = [even_columns(start), odd_columns(start), even_columns(middle)];
+        let [d, e, f] = [odd_columns(middle), even_columns(end), odd_columns(end)];
+        let g = odd_columns(at(5));
+        Self(six_taps([a, b, c, d, e, f]), six_taps([b, c, d, e, f, g]))
+    }
+
+    #[inline(always)]
+    fn map([a, b, c, d, e, f]: [Self; 6], each: impl Fn([i16x8; 6]) -> i16x8) -> Self {
+        Self(
+            each([a.0, b.0, c.0, d.0, e.0, f.0]),
+            each([a.1, b.1, c.1, d.1, e.1, f.1]),
+        )
+    }
+
+    #[inline(always)]
+    fn round(self) -> Self {
+        Self(round(self.0), round(self.1))
+    }
+
+    #[inline(always)]
+    fn narrow(self) -> u8x16 {
+        join_even_and_odd(narrow(self.0, self.1))
+    }
+}
+
+#[inline(always)]
+fn predict_between<R: Row>(
     src: &[u8],
     at: usize,
     stride: usize,
@@ -57,26 +180,62 @@ fn predict_between<const W: usize>(
     // A position next to an even one is the average of two samples. The nearest one after 3/4 is the next sample.
     let next_column = at + usize::from(x / 2);
     let next_row = at + usize::from(y / 2) * stride;
-    let full = |row: usize, start: usize| load::<W>(&src[start + row * stride..]);
-    let across = |row: usize, start: usize| across_row::<W>(src, start + row * stride, stride);
-    let down = |row: usize, start: usize| down_row::<W>(src, start + row * stride, stride);
-    let center = |row: usize| center_row::<W>(src, at + row * stride, stride);
-    macro_rules! rows {
-        (|$row:ident| $samples:expr) => {
-            for ($row, out) in (0..height).zip(dst.chunks_mut(dst_stride)) {
-                store::<W>($samples, out);
-            }
-        };
-    }
+    let full = |start: usize| rows(src, start, stride, height).map(R::load);
+    let across = |start: usize| across_rows::<R>(src, start, stride, height);
+    let down = |start: usize| down_rows::<R>(src, start, stride, height);
+    let center = || center_rows::<R>(src, at, stride, height);
     match (x, y) {
-        (2, 0) => rows!(|row| across(row, at)),
-        (0, 2) => rows!(|row| down(row, at)),
-        (2, 2) => rows!(|row| center(row)),
-        (_, 0) => rows!(|row| average_up(full(row, next_column), across(row, at))),
-        (0, _) => rows!(|row| average_up(full(row, next_row), down(row, at))),
-        (2, _) => rows!(|row| average_up(across(row, next_row), center(row))),
-        (_, 2) => rows!(|row| average_up(down(row, next_column), center(row))),
-        _ => rows!(|row| average_up(across(row, next_row), down(row, next_column))),
+        (2, 0) => put::<R>(across(at), dst, dst_stride),
+        (_, 0) => put::<R>(averages(full(next_column), across(at)), dst, dst_stride),
+        (0, 2) => put::<R>(down(at), dst, dst_stride),
+        (0, _) => put::<R>(averages(full(next_row), down(at)), dst, dst_stride),
+        (2, 2) => put::<R>(center(), dst, dst_stride),
+        (2, _) => put::<R>(averages(across(next_row), center()), dst, dst_stride),
+        (_, 2) => {
+            // Both filters at once would need too many registers.
+            let mut half = [u8x16::ZERO; 16];
+            for (half, down) in half.iter_mut().zip(down(next_column)) {
+                *half = down;
+            }
+            put::<R>(averages(half.into_iter(), center()), dst, dst_stride);
+        }
+        _ => put::<R>(averages(across(next_row), down(next_column)), dst, dst_stride),
+    }
+}
+
+/// Rows of samples. This only checks the bounds once: `src` must have a whole stride from the start of the last row.
+#[inline(always)]
+fn rows(src: &[u8], start: usize, stride: usize, height: usize) -> impl Iterator<Item = &[u8]> {
+    // The compiler then sees that the size does not overflow, and that the rows are long enough.
+    assert!(height <= 32 && (MIN_STRIDE..=MAX_STRIDE).contains(&stride));
+    let mut rest = &src[start..][..height * stride];
+    // `chunks_exact` begins with a slow division.
+    std::iter::from_fn(
+        #[inline(always)]
+        move || {
+            if rest.len() < stride {
+                return None;
+            }
+            let (row, next) = rest.split_at(stride);
+            rest = next;
+            Some(row)
+        },
+    )
+}
+
+#[inline(always)]
+fn averages(a: impl Iterator<Item = u8x16>, b: impl Iterator<Item = u8x16>) -> impl Iterator<Item = u8x16> {
+    a.zip(b).map(
+        #[inline(always)]
+        |(a, b)| average_up(a, b),
+    )
+}
+
+/// Stores rows, up to the end of `out`.
+#[inline(always)]
+fn put<R: Row>(rows: impl Iterator<Item = u8x16>, out: &mut [u8], stride: usize) {
+    for (row, out) in rows.zip(out.chunks_mut(stride)) {
+        R::store(row, out);
     }
 }
 
@@ -87,106 +246,102 @@ fn six_taps([a, b, c, d, e, f]: [i16x8; 6]) -> i16x8 {
     a + f + five_times + (five_times << 2)
 }
 
-/// Filters two halves of vectors, then removes the scale of 32.
+/// Removes the scale of 32 of a filter.
 #[inline(always)]
-fn filter<const W: usize>(samples: [u8x16; 6]) -> u8x16 {
-    let round = i16x8::splat(16);
-    let first = (six_taps(samples.map(widen_first)) + round) >> 5;
-    let last = if W > 8 {
-        (six_taps(samples.map(widen_last)) + round) >> 5
-    } else {
-        first
-    };
-    narrow(first, last)
+fn round(sums: i16x8) -> i16x8 {
+    (sums + i16x8::splat(16)) >> 5
 }
 
-/// Half samples between those of a row.
+/// Half samples between those of each row.
 #[inline(always)]
-fn across_row<const W: usize>(src: &[u8], at: usize, _stride: usize) -> u8x16 {
-    let row = &src[at - 2..][..W + 5];
-    filter::<W>([
-        load::<W>(row),
-        load::<W>(&row[1..]),
-        load::<W>(&row[2..]),
-        load::<W>(&row[3..]),
-        load::<W>(&row[4..]),
-        load::<W>(&row[5..]),
-    ])
+fn across_rows<R: Row>(src: &[u8], at: usize, stride: usize, height: usize) -> impl Iterator<Item = u8x16> + '_ {
+    rows(src, at - 2, stride, height).map(
+        #[inline(always)]
+        |row| R::sums_across(row).round().narrow(),
+    )
 }
 
-/// The rows around those of half samples between two rows, each with `N` samples.
+/// Half samples between each row and the next one.
 #[inline(always)]
-fn rows_around<const N: usize>(src: &[u8], at: usize, stride: usize) -> [&[u8]; 6] {
-    let src = &src[at - 2 * stride..][..5 * stride + N];
-    [
-        &src[..N],
-        &src[stride..][..N],
-        &src[2 * stride..][..N],
-        &src[3 * stride..][..N],
-        &src[4 * stride..][..N],
-        &src[5 * stride..][..N],
-    ]
-}
-
-/// Half samples between a row and the next one.
-#[inline(always)]
-fn down_row<const W: usize>(src: &[u8], at: usize, stride: usize) -> u8x16 {
-    let [a, b, c, d, e, f] = if W == 16 {
-        rows_around::<16>(src, at, stride)
-    } else if W == 8 {
-        rows_around::<8>(src, at, stride)
-    } else {
-        rows_around::<4>(src, at, stride)
-    };
-    filter::<W>([
-        load::<W>(a),
-        load::<W>(b),
-        load::<W>(c),
-        load::<W>(d),
-        load::<W>(e),
-        load::<W>(f),
-    ])
+fn down_rows<R: Row>(src: &[u8], at: usize, stride: usize, height: usize) -> impl Iterator<Item = u8x16> + '_ {
+    let row = |i: usize| &src[at + i * stride - 2 * stride..];
+    let mut last = [
+        R::widen(row(0)),
+        R::widen(row(1)),
+        R::widen(row(2)),
+        R::widen(row(3)),
+        R::widen(row(4)),
+    ];
+    rows(src, at + 3 * stride, stride, height).map(
+        #[inline(always)]
+        move |row| {
+            let [a, b, c, d, e] = last;
+            let f = R::widen(row);
+            last = [b, c, d, e, f];
+            R::map([a, b, c, d, e, f], six_taps).round().narrow()
+        },
+    )
 }
 
 /// Half samples in both directions.
 #[inline(always)]
-fn center_row<const W: usize>(src: &[u8], at: usize, stride: usize) -> u8x16 {
-    let mut sums = [0; 24];
-    if W == 16 {
-        sum_down::<21>(src, at - 2, stride, &mut sums);
-    } else if W == 8 {
-        sum_down::<13>(src, at - 2, stride, &mut sums);
-    } else {
-        sum_down::<9>(src, at - 2, stride, &mut sums);
-    }
-    let first = filter_sums(&sums, 0);
-    let last = if W > 8 { filter_sums(&sums, 8) } else { first };
-    narrow(first, last)
+fn center_rows<R: Row>(src: &[u8], at: usize, stride: usize, height: usize) -> impl Iterator<Item = u8x16> + '_ {
+    let row = |i: usize| &src[at + i * stride - 2 * stride - 2..];
+    let mut last = [
+        R::sums_across(row(0)),
+        R::sums_across(row(1)),
+        R::sums_across(row(2)),
+        R::sums_across(row(3)),
+        R::sums_across(row(4)),
+    ];
+    rows(src, at + 3 * stride - 2, stride, height).map(
+        #[inline(always)]
+        move |row| {
+            let [a, b, c, d, e] = last;
+            let f = R::sums_across(row);
+            last = [b, c, d, e, f];
+            R::map([a, b, c, d, e, f], filter_sums).narrow()
+        },
+    )
 }
 
-/// Filters `N` columns down, and keeps the scale of 32.
+/// The sums of [`Row::sums_across`] for one column of eight rows.
 #[inline(always)]
-fn sum_down<const N: usize>(src: &[u8], at: usize, stride: usize, sums: &mut [i16; 24]) {
-    let rows = rows_around::<N>(src, at, stride);
-    let mut filter = |start: usize| {
-        let [a, b, c, d, e, f] = rows.map(|row| widen_first(load::<8>(&row[start..])));
-        sums[start..start + 8].copy_from_slice(six_taps([a, b, c, d, e, f]).as_array_ref());
+fn sums_of_column(src: &[u8], at: usize, stride: usize) -> i16x8 {
+    let samples = load_rows::<8, 8>(&src[at - 2..], stride);
+    let sums_of_two = |i: usize| {
+        let pair = join_halves(samples[i], samples[i + 1]);
+        let even = even_columns(pair).dot(i16x8::new([1, 20, -5, 0, 1, 20, -5, 0]));
+        even + odd_columns(pair).dot(i16x8::new([-5, 20, 1, 0, -5, 20, 1, 0]))
     };
-    filter(0);
-    if N > 16 {
-        filter(8);
-    }
-    filter(N - 8);
+    let sums_of_four = |i: usize| add_pairs(sums_of_two(i), sums_of_two(i + 2));
+    narrow_i32(sums_of_four(0), sums_of_four(4))
 }
 
-/// Filters across sums that have a scale of 32, and removes the total scale of 1024.
+/// [`across_rows`] for one column.
 #[inline(always)]
-fn filter_sums(sums: &[i16; 24], start: usize) -> i16x8 {
-    let at = |i: usize| -> i16x8 {
-        let lanes: [i16; 8] = sums[start + i..][..8].try_into().expect("the slice has this length");
-        i16x8::new(lanes)
-    };
-    let (a, b, c) = (at(0) + at(5), at(1) + at(4), at(2) + at(3));
+fn across_column(src: &[u8], at: usize, stride: usize) -> u8x16 {
+    let sums = round(sums_of_column(src, at, stride));
+    narrow(sums, sums)
+}
+
+/// [`center_rows`] for one column.
+#[inline(always)]
+fn center_column(src: &[u8], at: usize, stride: usize) -> u8x16 {
+    let first = sums_of_column(src, at - 2 * stride, stride);
+    let last = sums_of_column(src, at + 3 * stride, stride);
+    let mut sums = [0; 13];
+    sums[..8].copy_from_slice(first.as_array_ref());
+    sums[5..].copy_from_slice(last.as_array_ref());
+    let from = |start: usize| i16x8::from(<[i16; 8]>::try_from(&sums[start..start + 8]).expect("eight values"));
+    let sums = filter_sums([first, from(1), from(2), from(3), from(4), last]);
+    narrow(sums, sums)
+}
+
+/// Filters sums that have a scale of 32, and removes the total scale of 1024.
+#[inline(always)]
+fn filter_sums([a, b, c, d, e, f]: [i16x8; 6]) -> i16x8 {
+    let (a, b, c) = (a + f, b + e, c + d);
     // This is `(a - 5 b + 20 c + 512) >> 10`: each shift drops the bits that the next ones would drop. The addition only
     // saturates when the result is far below or above that of samples.
     let quarter: i16x8 = (a - b) >> 2;
@@ -194,12 +349,10 @@ fn filter_sums(sums: &[i16; 24], start: usize) -> i16x8 {
     (sum + c + i16x8::splat(32)) >> 6
 }
 
-/// Calls a function for blocks of vectors and for the columns that are left.
-macro_rules! filter_any_width {
-    ($name:ident, $documentation:literal, $row:ident, $sample:ident) => {
-        #[doc = $documentation]
-        ///
-        /// The block has 4, 8 or 16 columns, or one more. See [`predict_luma`] for the samples that must be around it.
+/// A filter that gives a block: the arguments are those of [`filter_across`].
+macro_rules! filter {
+    ($(#[$documentation:meta])* $name:ident, $rows:ident $(, $column:ident)?) => {
+        $(#[$documentation])*
         pub fn $name(
             src: &[u8],
             at: usize,
@@ -208,68 +361,52 @@ macro_rules! filter_any_width {
             dst_stride: usize,
             [width, height]: [usize; 2],
         ) {
-            for (row, out) in (0..height).zip(dst.chunks_mut(dst_stride)) {
-                let at = at + row * stride;
-                match width & !1 {
-                    16 => store::<16>($row::<16>(src, at, stride), out),
-                    8 => store::<8>($row::<8>(src, at, stride), out),
-                    _ => store::<4>($row::<4>(src, at, stride), out),
+            let mut start = 0;
+            while start + 16 <= width {
+                put::<Two8>($rows::<Two8>(src, at + start, stride, height), &mut dst[start..], dst_stride);
+                start += 16;
+            }
+            $(if width - start == 1 && height % 8 == 0 {
+                // A whole strip for the last column would be slow.
+                for y in (0..height).step_by(8) {
+                    let samples = $column(src, at + start + y * stride, stride).to_array();
+                    for (i, &sample) in samples[..8].iter().enumerate() {
+                        dst[start + (y + i) * dst_stride] = sample;
+                    }
                 }
-                if width % 2 != 0 {
-                    out[width - 1] = $sample(src, at + width - 1, stride);
-                }
+                return;
+            })?
+            while start < width {
+                // The last strip can overlap the previous one.
+                let first = start.min(width - 8);
+                put::<UpTo8<8>>($rows::<UpTo8<8>>(src, at + first, stride, height), &mut dst[first..], dst_stride);
+                start += 8;
             }
         }
     };
 }
 
-filter_any_width!(
-    filter_across,
-    "Half samples between the columns: each is at the right of the sample at the same place.",
-    across_row,
-    sample_across
-);
-filter_any_width!(
-    filter_down,
-    "Half samples between the rows: each is below the sample at the same place.",
-    down_row,
-    sample_down
-);
-filter_any_width!(
-    filter_center,
-    "Half samples between both the columns and the rows.",
-    center_row,
-    sample_center
-);
-
-fn six_taps_of(sample: impl Fn(usize) -> i32) -> i32 {
-    sample(0) - 5 * sample(1) + 20 * sample(2) + 20 * sample(3) - 5 * sample(4) + sample(5)
+filter! {
+    /// Half samples between the columns: each is at the right of the sample at the same place.
+    ///
+    /// The block has at least 8 columns. See [`predict_luma`] for the samples that must be around it.
+    filter_across, across_rows, across_column
 }
 
-fn round_sum(sum: i32, shift: u32) -> u8 {
-    ((sum + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8
+filter! {
+    /// Half samples between the rows: each is below the sample at the same place. See [`filter_across`].
+    filter_down, down_rows
 }
 
-fn sample_across(src: &[u8], at: usize, _stride: usize) -> u8 {
-    round_sum(six_taps_of(|i| src[at + i - 2].into()), 5)
-}
-
-fn sum_of_column(src: &[u8], at: usize, stride: usize) -> i32 {
-    six_taps_of(|i| src[at + i * stride - 2 * stride].into())
-}
-
-fn sample_down(src: &[u8], at: usize, stride: usize) -> u8 {
-    round_sum(sum_of_column(src, at, stride), 5)
-}
-
-fn sample_center(src: &[u8], at: usize, stride: usize) -> u8 {
-    round_sum(six_taps_of(|i| sum_of_column(src, at + i - 2, stride)), 10)
+filter! {
+    /// Half samples between both the columns and the rows. See [`filter_across`].
+    filter_center, center_rows, center_column
 }
 
 /// Predicts a chroma block of 2, 4 or 8 columns.
 ///
 /// The block is at `at` in `src`, plus `fraction` (horizontal, then vertical) eighths of a sample. `src` must have one
-/// more row and column after it.
+/// more row and column after it, and a whole stride from the start of the last row.
 #[inline]
 pub fn predict_chroma(
     src: &[u8],
@@ -302,13 +439,13 @@ fn predict_chroma_between<const W: usize>(
 ) {
     let weights = |fraction: u8| [i16x8::splat(8 - i16::from(fraction)), i16x8::splat(fraction.into())];
     let ([left, right], [above, below]) = (weights(x), weights(y));
-    let across = |row: usize| {
-        let row = &src[row * stride..][..=W];
+    let across = |row: &[u8]| {
+        let row = &row[..=W];
         widen_first(load::<W>(row)) * left + widen_first(load::<W>(&row[1..])) * right
     };
-    let mut last = across(0);
-    for (row, out) in (0..height).zip(dst.chunks_mut(dst_stride)) {
-        let next = across(row + 1);
+    let mut last = across(src);
+    for (row, out) in rows(src, stride, stride, height).zip(dst.chunks_mut(dst_stride)) {
+        let next = across(row);
         let samples = (last * above + next * below + i16x8::splat(32)) >> 6;
         store::<W>(narrow(samples, samples), out);
         last = next;
@@ -380,10 +517,34 @@ mod tests {
     const STRIDE: usize = 32;
     const AT: usize = 3 * STRIDE + 5;
 
+    fn six_taps_of(sample: impl Fn(usize) -> i32) -> i32 {
+        sample(0) - 5 * sample(1) + 20 * sample(2) + 20 * sample(3) - 5 * sample(4) + sample(5)
+    }
+
+    fn round_sum(sum: i32, shift: u32) -> u8 {
+        ((sum + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8
+    }
+
+    fn sample_across(src: &[u8], at: usize) -> u8 {
+        round_sum(six_taps_of(|i| src[at + i - 2].into()), 5)
+    }
+
+    fn sum_of_column(src: &[u8], at: usize, stride: usize) -> i32 {
+        six_taps_of(|i| src[at + i * stride - 2 * stride].into())
+    }
+
+    fn sample_down(src: &[u8], at: usize, stride: usize) -> u8 {
+        round_sum(sum_of_column(src, at, stride), 5)
+    }
+
+    fn sample_center(src: &[u8], at: usize, stride: usize) -> u8 {
+        round_sum(six_taps_of(|i| sum_of_column(src, at + i - 2, stride)), 10)
+    }
+
     /// The sample at a position in quarters, by the definition of clause 8.4.2.2.1.
     fn simple_luma(src: &[u8], at: usize, [x, y]: [u8; 2]) -> u8 {
         let average = |a: u8, b: u8| ((u16::from(a) + u16::from(b) + 1) / 2) as u8;
-        let across = |at| sample_across(src, at, STRIDE);
+        let across = |at| sample_across(src, at);
         let down = |at| sample_down(src, at, STRIDE);
         let center = sample_center(src, at, STRIDE);
         match (x, y) {
@@ -449,7 +610,7 @@ mod tests {
     fn half_samples_have_one_more_column() {
         type Filter = fn(&[u8], usize, usize, &mut [u8], usize, [usize; 2]);
         for samples in test_samples(STRIDE * 24) {
-            for (width, height) in [(17, 16), (16, 17), (9, 8), (8, 9), (5, 4), (4, 5), (17, 17)] {
+            for (width, height) in [(17, 16), (16, 17), (9, 8), (8, 9), (17, 17)] {
                 let filters = [
                     (filter_across as Filter, [2, 0]),
                     (filter_down, [0, 2]),

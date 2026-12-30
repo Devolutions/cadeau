@@ -2,6 +2,11 @@
 //!
 //! A block that moved far away has the same sum, which is a fast way to find it on a screen.
 
+use std::sync::OnceLock;
+
+use super::distortion::sad;
+use super::lines::sums_of_eight;
+use super::motion::sum_of_8x8;
 use super::picture::Picture;
 
 /// Side of the blocks.
@@ -18,97 +23,180 @@ static STEPS: [u16; 52] = [
     2560, 2816, 3328, 3584,
 ];
 
+/// Cost above which a longer search of a 16x16 block is worth it, in a picture encoded with this average quantizer.
+pub(super) fn threshold_16x16(average_quantizer: i32) -> u32 {
+    let step = u32::from(STEPS[average_quantizer.clamp(0, 51) as usize]);
+    (COST_BY_STEP * (step + ADDED_STEP)) >> 3
+}
+
+/// The same for an 8x8 block, from the one of a 16x16 block.
+pub(super) fn threshold_8x8(threshold_16x16: u32) -> u32 {
+    threshold_16x16 >> 2
+}
+
 /// The positions of the blocks of 8x8 of a picture, by sum of samples.
+pub(super) struct Features<'a> {
+    source: &'a Picture,
+    reference: &'a Picture,
+    /// The index for the blocks that are probably searched.
+    likely: &'a Index,
+    /// The one for the others, which is only made if it is needed.
+    others: OnceLock<Index>,
+    pub(super) threshold: u32,
+}
+
+impl<'a> Features<'a> {
+    /// Prepares the search of blocks of `source` in `reference`. `index` receives the result.
+    ///
+    /// `unknown` has the blocks of the source whose motion is not known. `threshold` is the cost above which a block is
+    /// searched, and `decoded` the picture for this cost.
+    pub(super) fn new(
+        source: &'a Picture,
+        reference: &'a Picture,
+        decoded: &Picture,
+        threshold: u32,
+        unknown: impl Iterator<Item = usize>,
+        index: &'a mut Index,
+    ) -> Self {
+        let is_likely = |samples: &[u8], at: usize, stride: usize| {
+            let decoded = &decoded.planes[0].samples()[at..];
+            sad::<8, 8>(samples, stride, decoded, stride) as u32 >= threshold / 2
+        };
+        index.clear();
+        for block in unknown {
+            let (samples, at, stride) = block_8x8(source, block);
+            if is_likely(samples, at, stride) {
+                index.is_searched[usize::from(sum_of_8x8(samples, stride))] = true;
+            }
+        }
+        index.read(reference);
+        Features {
+            source,
+            reference,
+            likely: index,
+            others: OnceLock::new(),
+            threshold,
+        }
+    }
+
+    /// The positions of the blocks with the same sum as a block of the source, in raster order.
+    pub(super) fn positions(&self, sum: u16) -> impl Iterator<Item = [u16; 2]> + '_ {
+        let index = if self.likely.is_searched[usize::from(sum)] {
+            self.likely
+        } else {
+            self.others.get_or_init(|| self.index_others())
+        };
+        index.positions(sum)
+    }
+
+    #[cold]
+    fn index_others(&self) -> Index {
+        let mut index = Index::default();
+        let plane = &self.source.planes[0];
+        for block in 0..plane.width() / 8 * (plane.height() / 8) {
+            let (samples, _, stride) = block_8x8(self.source, block);
+            let sum = usize::from(sum_of_8x8(samples, stride));
+            index.is_searched[sum] = !self.likely.is_searched[sum];
+        }
+        index.read(self.reference);
+        index
+    }
+}
+
+/// The samples from an 8x8 block, its position in the plane and the stride.
+fn block_8x8(picture: &Picture, block: usize) -> (&[u8], usize, usize) {
+    let plane = &picture.planes[0];
+    let columns = plane.width() / 8;
+    let at = plane.position(block % columns * 8, block / columns * 8);
+    (&plane.samples()[at..], at, plane.stride())
+}
+
+/// A position in the index, which is the end of the list of a sum.
+const END: u32 = u32::MAX;
+
+/// Lists of positions for some sums.
 #[derive(Debug, Clone)]
-pub(super) struct Features {
-    /// Where the positions with each sum start, and one more to end the last ones.
-    starts: Vec<u32>,
-    positions: Vec<[u16; 2]>,
-    /// Whether these are the positions of the picture.
-    pub(super) is_ready: bool,
-    /// Costs above which a longer search is worth it. They stay when the picture changes.
-    pub(super) threshold_16x16: u32,
-    pub(super) threshold_8x8: u32,
+pub(super) struct Index {
+    /// Whether each sum is searched. The others are not in the index, because finding their positions takes time.
+    is_searched: Box<[bool]>,
+    /// First and last entry with each sum.
+    ends: Box<[[u32; 2]]>,
+    entries: Vec<Entry>,
 }
 
-impl Features {
-    /// Prepares the index for pictures of this size. Returns `None` if there is not enough memory.
-    pub(super) fn new(width: usize, height: usize) -> Option<Self> {
-        let mut positions = Vec::new();
-        positions
-            .try_reserve_exact((width - SIDE).checked_mul(height - SIDE)?)
-            .ok()?;
-        Some(Features {
-            starts: vec![0; SUM_COUNT + 1],
-            positions,
-            is_ready: false,
-            threshold_16x16: u32::MAX,
-            threshold_8x8: u32::MAX,
-        })
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    position: [u16; 2],
+    /// The next entry with the same sum.
+    next: u32,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Index {
+            is_searched: vec![false; SUM_COUNT].into(),
+            ends: vec![[END; 2]; SUM_COUNT].into(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl Index {
+    fn clear(&mut self) {
+        self.is_searched.fill(false);
+        self.ends.fill([END; 2]);
+        self.entries.clear();
     }
 
-    /// Indexes a picture that was encoded with this average quantizer.
-    pub(super) fn index(&mut self, picture: &Picture, average_quantizer: i32) {
+    /// Adds the positions of the sums to search in a picture.
+    fn read(&mut self, picture: &Picture) {
+        if !self.is_searched.contains(&true) {
+            return;
+        }
         let plane = &picture.planes[0];
-        let (width, height) = (plane.width() - SIDE, plane.height() - SIDE);
         let row = |y: usize| &plane.samples()[plane.position(0, y)..][..plane.width()];
-
-        self.positions.resize(width * height, [0; 2]);
-        self.starts.fill(0);
-        // Counts the sums, then writes the positions where those with a smaller sum end.
-        for_each_sum(width, height, row, |sum, _| self.starts[sum + 1] += 1);
-        let mut total = 0;
-        for start in &mut self.starts {
-            total += *start;
-            *start = total;
+        // The last column and the last row of blocks are not used.
+        let (width, height) = (plane.width() - SIDE, plane.height() - SIDE);
+        // Sums of the columns of 8 samples, then of the blocks.
+        let mut columns = vec![0u16; plane.width()];
+        let mut values = columns.clone();
+        let mut sums = columns.clone();
+        for y in 0..SIDE - 1 {
+            for (column, &sample) in columns.iter_mut().zip(row(y)) {
+                *column += u16::from(sample);
+            }
         }
-        for_each_sum(width, height, row, |sum, position| {
-            let start = &mut self.starts[sum];
-            self.positions[*start as usize] = position;
-            *start += 1;
-        });
-        // Each start is now the next one.
-        self.starts.copy_within(..SUM_COUNT, 1);
-        self.starts[0] = 0;
-
-        let step = u32::from(STEPS[average_quantizer.clamp(0, 51) as usize]);
-        self.threshold_16x16 = (COST_BY_STEP * (step + ADDED_STEP)) >> 3;
-        self.threshold_8x8 = self.threshold_16x16 >> 2;
-        self.is_ready = true;
-    }
-
-    /// The positions of the blocks with this sum of samples, in raster order.
-    pub(super) fn positions(&self, sum: usize) -> &[[u16; 2]] {
-        &self.positions[self.starts[sum] as usize..self.starts[sum + 1] as usize]
-    }
-}
-
-/// Calls a function with the sums of the blocks, and their positions.
-fn for_each_sum<'a>(
-    width: usize,
-    height: usize,
-    row: impl Fn(usize) -> &'a [u8],
-    mut each: impl FnMut(usize, [u16; 2]),
-) {
-    // Sums of the columns of 8 samples.
-    let mut columns = vec![0u16; width + SIDE];
-    for y in 0..SIDE - 1 {
-        for (column, &sample) in columns.iter_mut().zip(row(y)) {
-            *column += u16::from(sample);
+        for y in 0..height {
+            for (column, &sample) in columns.iter_mut().zip(row(y + SIDE - 1)) {
+                *column += u16::from(sample);
+            }
+            values.copy_from_slice(&columns);
+            sums_of_eight(&mut values, &mut sums);
+            for (x, &sum) in sums[..width].iter().enumerate() {
+                if self.is_searched[usize::from(sum)] {
+                    self.add(sum, [x as u16, y as u16]);
+                }
+            }
+            for (column, &sample) in columns.iter_mut().zip(row(y)) {
+                *column -= u16::from(sample);
+            }
         }
     }
-    for y in 0..height {
-        for (column, &sample) in columns.iter_mut().zip(row(y + SIDE - 1)) {
-            *column += u16::from(sample);
+
+    fn add(&mut self, sum: u16, position: [u16; 2]) {
+        let index = self.entries.len() as u32;
+        let [first, last] = &mut self.ends[usize::from(sum)];
+        match self.entries.get_mut(*last as usize) {
+            Some(last) => last.next = index,
+            None => *first = index,
         }
-        let mut sum: u16 = columns[..SIDE - 1].iter().sum();
-        for x in 0..width {
-            sum += columns[x + SIDE - 1];
-            each(sum.into(), [x as u16, y as u16]);
-            sum -= columns[x];
-        }
-        for (column, &sample) in columns.iter_mut().zip(row(y)) {
-            *column -= u16::from(sample);
-        }
+        *last = index;
+        self.entries.push(Entry { position, next: END });
+    }
+
+    fn positions(&self, sum: u16) -> impl Iterator<Item = [u16; 2]> + '_ {
+        let entry = |index: u32| self.entries.get(index as usize);
+        std::iter::successors(entry(self.ends[usize::from(sum)][0]), move |last| entry(last.next))
+            .map(|entry| entry.position)
     }
 }

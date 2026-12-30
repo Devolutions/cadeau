@@ -5,7 +5,7 @@ use super::bits::{BitReader, Payload};
 use super::cabac::Cabac;
 use super::cavlc::Cavlc;
 use super::compensate::{ImplicitWeights, Weights};
-use super::deblock::{filter_picture, SliceFilter};
+use super::deblock::{PictureFilter, SliceFilter};
 use super::direct::Direct;
 use super::factors::Factors;
 use super::macroblock::MacroblockInfo;
@@ -75,12 +75,13 @@ fn decode_macroblocks(
     slice: &Slice<'_>,
     picture: &mut Picture,
     infos: &mut [MacroblockInfo],
+    filter: Option<&mut PictureFilter>,
 ) -> Result<usize> {
     if slice.set.uses_cabac {
         let syntax = Cabac::new(reader, slice.header.cabac_model, slice.header.qp);
-        SliceDecoder::new(syntax, slice, picture, infos).decode()
+        SliceDecoder::new(syntax, slice, picture, infos).decode(filter)
     } else {
-        SliceDecoder::new(Cavlc::new(reader), slice, picture, infos).decode()
+        SliceDecoder::new(Cavlc::new(reader), slice, picture, infos).decode(filter)
     }
 }
 
@@ -91,10 +92,12 @@ struct CurrentPicture {
     identity: PictureIdentity,
     sequence: Arc<SequenceSet>,
     marking: Marking,
-    /// One for each slice.
-    filters: Vec<SliceFilter>,
+    first_slice: u32,
+    filter: PictureFilter,
     /// Number of macroblocks.
     decoded: usize,
+    /// Whether they are the first ones of the picture.
+    is_in_order: bool,
 }
 
 /// Decodes the NAL units of a stream.
@@ -113,6 +116,8 @@ pub struct StreamDecoder {
     ready: VecDeque<Arc<Picture>>,
     current: Option<CurrentPicture>,
     infos: Vec<MacroblockInfo>,
+    /// Number of the next slice.
+    next_slice: u32,
     factors: Option<Factors>,
     /// The slice groups, with what they come from.
     order: Option<(Arc<SequenceSet>, Arc<PictureSet>, u32, MacroblockOrder)>,
@@ -133,6 +138,7 @@ impl StreamDecoder {
             ready: VecDeque::new(),
             current: None,
             infos: Vec::new(),
+            next_slice: 1,
             factors: None,
             order: None,
         }
@@ -206,7 +212,13 @@ impl StreamDecoder {
         &mut self,
         unit: &Unit<'_>,
         payload: &Payload,
-        decode: impl FnOnce(BitReader<'_>, &Slice<'_>, &mut Picture, &mut [MacroblockInfo]) -> Result<usize>,
+        decode: impl FnOnce(
+            BitReader<'_>,
+            &Slice<'_>,
+            &mut Picture,
+            &mut [MacroblockInfo],
+            Option<&mut PictureFilter>,
+        ) -> Result<usize>,
     ) -> Result<()> {
         let (sequence, set) = self.sets.of_slice(payload)?;
         let mut reader = payload.reader();
@@ -230,7 +242,7 @@ impl StreamDecoder {
             Arc::ptr_eq(old_sequence, &sequence) && Arc::ptr_eq(old_set, &set) && *cycle == header.group_change_cycle
         };
         if !self.order.as_ref().is_some_and(is_same_order) {
-            if !current.filters.is_empty() {
+            if !current.filter.slices.is_empty() {
                 return Err(corrupt("slice groups that change in a picture"));
             }
             let order = MacroblockOrder::new(&sequence, &set, header.group_change_cycle)?;
@@ -251,8 +263,12 @@ impl StreamDecoder {
 
         let lists = self.references.lists(&header, current.picture.order, &sequence)?;
         let is_b = header.kind == SliceKind::B;
+        if is_b {
+            current.picture.add_second_list()?;
+        }
         let slice = Slice {
-            number: current.filters.len() as u32,
+            number: self.next_slice,
+            first_number: current.first_slice,
             header: &header,
             sequence: &sequence,
             set: &set,
@@ -273,11 +289,14 @@ impl StreamDecoder {
             ),
             lists,
         };
-        current.filters.push(SliceFilter {
+        current.filter.slices.push(SliceFilter {
             parameters: header.filter,
             chroma_qp_offsets: set.chroma_qp_offsets,
         });
-        current.decoded += decode(reader, &slice, &mut current.picture, &mut self.infos)?;
+        self.next_slice += 1;
+        current.is_in_order &= order.is_simple() && header.first_macroblock as usize == current.decoded;
+        let filter = current.is_in_order.then_some(&mut current.filter);
+        current.decoded += decode(reader, &slice, &mut current.picture, &mut self.infos, filter)?;
         Ok(())
     }
 
@@ -298,8 +317,10 @@ impl StreamDecoder {
             self.references.follow(header.picture.frame_number, sequence)?;
         }
         let count = (sequence.mb_width * sequence.mb_height) as usize;
-        for info in &mut self.infos {
-            info.slice = MacroblockInfo::NO_SLICE;
+        // Far more than the slices that a picture can have.
+        if self.next_slice > u32::MAX / 2 {
+            self.infos.fill(MacroblockInfo::EMPTY);
+            self.next_slice = 1;
         }
         if count > self.infos.len() {
             self.infos
@@ -318,8 +339,10 @@ impl StreamDecoder {
             identity: header.picture,
             sequence: Arc::clone(sequence),
             marking: header.marking.clone(),
-            filters: Vec::new(),
+            first_slice: self.next_slice,
+            filter: PictureFilter::new(self.next_slice),
             decoded: 0,
+            is_in_order: true,
         })
     }
 
@@ -333,13 +356,15 @@ impl StreamDecoder {
             identity,
             sequence,
             marking,
-            filters,
+            mut filter,
             decoded,
+            ..
         } = current;
         if decoded != self.infos.len() {
             return Err(corrupt("missing macroblocks"));
         }
-        filter_picture(&mut picture, &self.infos, sequence.mb_width as usize, &filters);
+        let [width, height] = [sequence.mb_width as usize, sequence.mb_height as usize];
+        filter.filter_until(height, &mut picture, &self.infos, width);
         if identity.is_reference {
             for plane in &mut picture.planes {
                 plane.extend_borders();

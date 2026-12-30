@@ -1,7 +1,7 @@
 //! Choice of the intra predictions.
 
 use super::bits::ue_size;
-use super::distortion::{sad, satd};
+use super::distortion::{sad_of_4x4, satd_of_two_4x4, widen_4x4};
 use super::macroblock::{MbKind, ABOVE, ABOVE_RIGHT, CORNER, LEFT, POSITIONS};
 use super::residual::{self, Luma};
 use super::slice::SliceCoder;
@@ -166,27 +166,44 @@ fn number_chroma(mode: IntraChroma) -> u8 {
 
 /// Best mode of a 4x4 block.
 struct Best4x4<'a> {
-    source: &'a [u8],
+    source: [[u8; 4]; 4],
     around: &'a Around4x4,
     predicted_mode: u8,
     lambda: i32,
-    fast: bool,
     cost: i32,
     mode: Intra4x4,
     prediction: [[u8; 4]; 4],
 }
 
 impl Best4x4<'_> {
-    /// Tries a mode, and returns its cost.
+    /// Tries all these modes.
+    #[inline]
+    fn test_all(&mut self, modes: &[Intra4x4]) {
+        let source = widen_4x4(&self.source);
+        for modes in modes.chunks(2) {
+            if self.cost <= self.lambda {
+                break;
+            }
+            // The compiler does not inline `map` here.
+            let predict = |mode| predict_4x4(mode, self.around);
+            let predictions = [predict(modes[0]), predict(modes[modes.len() - 1])];
+            let differences = satd_of_two_4x4(&source, &predictions);
+            for ((&mode, prediction), difference) in modes.iter().zip(predictions).zip(differences) {
+                self.compare(mode, prediction, difference);
+            }
+        }
+    }
+
+    /// Tries a mode without the transform, and returns its cost.
     #[inline]
     fn test(&mut self, mode: Intra4x4) -> i32 {
         let prediction = predict_4x4(mode, self.around);
-        let samples = bytemuck::cast_slice(&prediction);
-        let difference = if self.fast {
-            sad::<4, 4>(samples, 4, self.source, 16)
-        } else {
-            satd::<4, 4>(samples, 4, self.source, 16)
-        };
+        self.compare(mode, prediction, sad_of_4x4(prediction, self.source))
+    }
+
+    /// Keeps a mode if it is better. Returns its cost.
+    #[inline(always)]
+    fn compare(&mut self, mode: Intra4x4, prediction: [[u8; 4]; 4], difference: i32) -> i32 {
         let is_predicted = number_4x4(mode) == self.predicted_mode;
         let cost = difference + if is_predicted { self.lambda } else { 4 * self.lambda };
         if cost < self.cost {
@@ -247,11 +264,14 @@ impl SliceCoder<'_> {
         let mut best_cost = i32::MAX;
         let mut best = 0;
         for &mode in MODES_16X16[usize::from(self.cache.neighbors & 7)] {
+            let number = number_16x16(mode);
+            let least_cost = self.lambda * ue_size(number.into()) as i32;
+            if least_cost >= best_cost {
+                continue;
+            }
             let prediction = &mut self.luma_predictions[1 - best];
             predict_16x16(mode, &around, prediction, 16);
-            let difference = self.frame.luma_cost::<16, 16>(prediction, &self.source_luma);
-            let number = number_16x16(mode);
-            let cost = difference + self.lambda * ue_size(number.into()) as i32;
+            let cost = least_cost + self.frame.luma_cost::<16, 16>(prediction, &self.source_luma);
             if cost < best_cost {
                 best_cost = cost;
                 best = 1 - best;
@@ -291,10 +311,16 @@ impl SliceCoder<'_> {
         best
     }
 
-    /// Chooses the modes of the 4x4 blocks and codes them, unless their cost reaches `limit`. Returns the cost.
+    /// Chooses the modes of the 4x4 blocks and codes them, unless their cost reaches `limit`. Returns the cost, or
+    /// `limit`.
     fn choose_and_code_4x4(&mut self, limit: i32) -> i32 {
         let (plane, stride) = (&mut *self.target.planes[0], self.target.strides[0]);
-        let mut total = 0;
+        // What the kind of macroblock costs, then each block at least.
+        let mut total = 24 * self.lambda;
+        let least_cost = self.lambda;
+        if total + 16 * least_cost >= limit {
+            return limit;
+        }
         for (index, chosen) in self.prediction.modes_4x4.iter_mut().enumerate() {
             let raster = usize::from(BLOCK_TO_RASTER[index]);
             let (x, y) = (raster % 4 * 4, raster / 4 * 4);
@@ -304,19 +330,20 @@ impl SliceCoder<'_> {
             let position = usize::from(POSITIONS[index]);
             let predicted_mode = self.cache.predicted_mode(position) as u8;
 
-            let source = &self.source_luma[16 * y + x..];
+            let source = &self.source_luma[16 * y + x..][..52];
             let modes = MODES_4X4[usize::from(neighbors)];
             let mut best = Best4x4 {
-                source,
+                source: std::array::from_fn(|y| std::array::from_fn(|x| source[16 * y + x])),
                 around: &around,
                 predicted_mode,
                 lambda: self.lambda,
-                fast: self.frame.fast_intra,
                 cost: i32::MAX,
                 mode: modes[0],
                 prediction: [[0; 4]; 4],
             };
-            if self.frame.fast_intra && modes.len() >= 7 {
+            if !self.frame.fast_intra {
+                best.test_all(modes);
+            } else if modes.len() >= 7 {
                 best.test_fast(modes);
             } else {
                 for &mode in modes {
@@ -325,8 +352,8 @@ impl SliceCoder<'_> {
             }
 
             total += best.cost;
-            if total >= limit {
-                break;
+            if total + (15 - index as i32) * least_cost >= limit {
+                return limit;
             }
             let mode = number_4x4(best.mode);
             *chosen = match mode {
@@ -350,7 +377,7 @@ impl SliceCoder<'_> {
         self.mb.modes = [
             modes[33], modes[34], modes[35], modes[36], modes[12], modes[20], modes[28],
         ];
-        total + 24 * self.lambda
+        total
     }
 
     fn code_intra_chroma(&mut self) {
@@ -366,9 +393,12 @@ impl SliceCoder<'_> {
         let mut best_cost = i32::MAX;
         let mut best = 0;
         for &mode in MODES_CHROMA[usize::from(self.cache.neighbors & 7)] {
-            let prediction = &mut self.chroma_predictions[1 - best];
             let number = number_chroma(mode);
             let mut cost = self.lambda * ue_size(number.into()) as i32;
+            if cost >= best_cost {
+                continue;
+            }
+            let prediction = &mut self.chroma_predictions[1 - best];
             for (plane, around) in around.iter().enumerate() {
                 let prediction = &mut prediction[64 * plane..];
                 predict_chroma(mode, around, prediction, 8);
@@ -397,16 +427,9 @@ fn around_4x4(plane: &[u8], at: usize, stride: usize, has_above: bool) -> Around
     let left = std::array::from_fn(|y| left[y * stride]);
     if has_above {
         let above = &plane[at - stride - 1..][..9];
-        Around4x4 {
-            above: std::array::from_fn(|x| above[x + 1]),
-            left,
-            corner: above[0],
-        }
+        Around4x4::new(above[1..].try_into().expect("eight samples"), left, above[0])
     } else {
-        Around4x4 {
-            left,
-            ..Around4x4::default()
-        }
+        Around4x4::new([0; 8], left, 0)
     }
 }
 

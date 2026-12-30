@@ -44,6 +44,17 @@ impl BitWriter {
         }
     }
 
+    /// The same for up to 64 bits.
+    #[inline]
+    pub(super) fn write_long(&mut self, len: u32, value: u64) {
+        if len > 32 {
+            self.write(len - 32, (value >> 32) as u32);
+            self.write(32, value as u32);
+        } else {
+            self.write(len, value as u32);
+        }
+    }
+
     #[inline]
     pub(super) fn flag(&mut self, value: bool) {
         self.write(1, u32::from(value));
@@ -141,11 +152,9 @@ pub(super) const fn ue_size(value: u32) -> u32 {
 /// Size in bits of a signed Exp-Golomb code.
 #[inline]
 pub(super) const fn se_size(value: i32) -> u32 {
-    if value > 0 {
-        ue_size(((value as u32) << 1) - 1)
-    } else {
-        ue_size(value.unsigned_abs() << 1)
-    }
+    // The code of a positive value is one below the one of the negative value, which has the same size.
+    let last = 2 * value.unsigned_abs() + 1;
+    2 * (31 - last.leading_zeros()) + 1
 }
 
 /// Types of NAL units that the encoder writes.

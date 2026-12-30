@@ -2,7 +2,7 @@
 
 use super::background::{find_background, Differences};
 use super::config::Params;
-use super::distortion::sad;
+use super::distortion::{sad, sad_of_two_8x8, sad_with_row, signed_differences};
 use super::picture::Picture;
 use super::scene::Motion;
 
@@ -42,7 +42,9 @@ impl Analysis {
         self.total = 0;
         for_each_macroblock(source, |_, at, a, stride| {
             let b = &reference.planes[0].samples()[at..];
-            let sads = [0, 8, 8 * stride, 8 * stride + 8].map(|at| sad::<8, 8>(&a[at..], stride, &b[at..], stride));
+            let [first, second] = sad_of_two_8x8(a, stride, b, stride);
+            let [third, fourth] = sad_of_two_8x8(&a[8 * stride..], stride, &b[8 * stride..], stride);
+            let sads = [first, second, third, fourth];
             self.total = self.total.wrapping_add(sads.iter().sum::<i32>());
             self.sads.push(sads);
         });
@@ -58,16 +60,12 @@ impl Analysis {
         self.differences.clear();
         for_each_macroblock(source, |_, at, a, stride| {
             let b = &reference.planes[0].samples()[at..];
-            let mut differences = Differences::default();
-            for (i, at) in [0, 8, 8 * stride, 8 * stride + 8].into_iter().enumerate() {
-                for (a, b) in a[at..].chunks(stride).zip(b[at..].chunks(stride)).take(8) {
-                    for (&a, &b) in a[..8].iter().zip(&b[..8]) {
-                        let difference = i32::from(a) - i32::from(b);
-                        differences.sums[i] += difference;
-                        differences.largest[i] = differences.largest[i].max(difference.abs());
-                    }
-                }
-            }
+            let above = signed_differences(a, stride, b, stride);
+            let below = signed_differences(&a[8 * stride..], stride, &b[8 * stride..], stride);
+            let differences = Differences {
+                sums: [above[0].0, above[1].0, below[0].0, below[1].0],
+                largest: [above[0].1, above[1].1, below[0].1, below[1].1],
+            };
             self.differences.push(differences);
         });
         let width = source.planes[0].width() / 16;
@@ -145,7 +143,7 @@ pub(super) fn screen_complexity(source: &Picture, reference: Option<&Picture>, g
             best = sad::<16, 16>(samples, stride, &reference.planes[0].samples()[at..], stride);
         }
         if best != 0 && y > 0 {
-            best = best.min(sad_with_row(samples, stride, &plane[at - stride..][..16]));
+            best = best.min(sad_with_row::<16, 16>(samples, stride, &plane[at - stride..][..16]));
         }
         if best != 0 && x > 0 {
             best = best.min(sad_with_column(samples, stride, &plane[at - 1..]));
@@ -159,12 +157,6 @@ pub(super) fn screen_complexity(source: &Picture, reference: Option<&Picture>, g
         total += i64::from(best);
     });
     total
-}
-
-/// Difference of a macroblock with the row above it.
-fn sad_with_row(samples: &[u8], stride: usize, above: &[u8]) -> i32 {
-    // A stride of 0 repeats the row.
-    sad::<16, 16>(samples, stride, above, 0)
 }
 
 /// Difference of a macroblock with the column at its left.

@@ -1,4 +1,4 @@
-//! Deblocking filter: smooths the edges of the blocks once the whole picture is decoded.
+//! Deblocking filter: smooths the edges of the blocks, after the macroblocks that need the samples without it.
 
 use super::macroblock::MacroblockInfo;
 use super::picture::{Motion, Picture, Vector};
@@ -19,6 +19,9 @@ pub struct SliceFilter {
 /// Boundary strength of each part of an edge.
 type Strengths = [u8; 4];
 
+/// The motion of a macroblock for each list, from [`Picture::motion_of`].
+type Motions<'a> = [Option<&'a Motion>; 2];
+
 /// The strongest filter, between macroblocks with an intra one.
 const STRONG: Strengths = [4; 4];
 
@@ -29,38 +32,65 @@ enum Edge {
     Horizontal,
 }
 
-/// Filters a picture. `slices` has the parameters by [`MacroblockInfo::slice`].
-pub fn filter_picture(picture: &mut Picture, infos: &[MacroblockInfo], width: usize, slices: &[SliceFilter]) {
-    if slices.iter().all(|slice| slice.parameters.is_disabled) {
-        return;
-    }
-    for address in 0..infos.len() {
-        let info = &infos[address];
-        let slice = &slices[info.slice as usize];
-        if slice.parameters.is_disabled {
-            continue;
+/// Filters a picture by rows of macroblocks.
+#[derive(Debug, Default)]
+pub struct PictureFilter {
+    /// The parameters of each slice.
+    pub slices: Vec<SliceFilter>,
+    /// [`MacroblockInfo::slice`] for the first one.
+    first_slice: u32,
+    /// Number of rows that are filtered.
+    rows: usize,
+}
+
+impl PictureFilter {
+    pub fn new(first_slice: u32) -> Self {
+        Self {
+            first_slice,
+            ..Self::default()
         }
-        let position = [address % width, address / width];
-        for (edge, distance, is_first) in [
-            (Edge::Vertical, 1, position[0] == 0),
-            (Edge::Horizontal, width, position[1] == 0),
-        ] {
-            let before = address
-                .checked_sub(distance)
-                .filter(|_| !is_first)
-                .filter(|&before| !slice.parameters.stops_at_slices || infos[before].slice == info.slice);
-            if let Some(before) = before {
-                let motions = [&picture.motion[before], &picture.motion[address]];
-                let strengths = outer_strengths(edge, [&infos[before], info], motions);
-                if strengths != [0; 4] {
-                    let qps = [infos[before].qp, info.qp];
-                    filter_edge(picture, position, edge, 0, strengths, qps, slice);
-                }
+    }
+
+    /// Filters the rows before `end`, except those that are already filtered.
+    ///
+    /// The intra predictions use samples that are not filtered, so the row `end` must be decoded, if there is one. Doing
+    /// this during the decoding is faster, since the samples are still in the cache.
+    pub fn filter_until(&mut self, end: usize, picture: &mut Picture, infos: &[MacroblockInfo], width: usize) {
+        for row in self.rows..end {
+            self.filter_row(row, picture, infos, width);
+        }
+        self.rows = self.rows.max(end);
+    }
+
+    fn filter_row(&self, row: usize, picture: &mut Picture, infos: &[MacroblockInfo], width: usize) {
+        for address in row * width..(row + 1) * width {
+            let info = &infos[address];
+            let slice = &self.slices[(info.slice - self.first_slice) as usize];
+            if slice.parameters.is_disabled {
+                continue;
             }
-            let strengths = inner_strengths(edge, info, &picture.motion[address]);
-            for (i, strengths) in (1..).zip(strengths) {
-                if strengths != [0; 4] {
-                    filter_edge(picture, position, edge, i, strengths, [info.qp; 2], slice);
+            let position = [address - row * width, row];
+            for (edge, distance, is_first) in [
+                (Edge::Vertical, 1, position[0] == 0),
+                (Edge::Horizontal, width, position[1] == 0),
+            ] {
+                let before = address
+                    .checked_sub(distance)
+                    .filter(|_| !is_first)
+                    .filter(|&before| !slice.parameters.stops_at_slices || infos[before].slice == info.slice);
+                if let Some(before) = before {
+                    let motions = [picture.motion_of(before), picture.motion_of(address)];
+                    let strengths = outer_strengths(edge, [&infos[before], info], motions);
+                    if strengths != [0; 4] {
+                        let qps = [infos[before].qp, info.qp];
+                        filter_edge(picture, position, edge, 0, strengths, qps, slice);
+                    }
+                }
+                let strengths = inner_strengths(edge, info, picture.motion_of(address));
+                for (i, strengths) in (1..).zip(strengths) {
+                    if strengths != [0; 4] {
+                        filter_edge(picture, position, edge, i, strengths, [info.qp; 2], slice);
+                    }
                 }
             }
         }
@@ -76,22 +106,33 @@ fn block(edge: Edge, across: usize, along: usize) -> usize {
     }
 }
 
-fn outer_strengths(edge: Edge, infos: [&MacroblockInfo; 2], motions: [&Motion; 2]) -> Strengths {
+fn outer_strengths(edge: Edge, infos: [&MacroblockInfo; 2], motions: [Motions<'_>; 2]) -> Strengths {
     if infos.iter().any(|info| info.kind.is_intra()) {
         return STRONG;
     }
-    std::array::from_fn(|along| {
-        let blocks = [block(edge, 3, along), block(edge, 0, along)];
-        if is_coded(infos[0], blocks[0]) || is_coded(infos[1], blocks[1]) {
+    if infos.iter().all(|info| info.coded_blocks == 0 && info.is_whole) {
+        return [is_different(motions, [0; 2]).into(); 4];
+    }
+    let coded = coded_lines(edge, infos[0]) >> 12 | coded_lines(edge, infos[1]);
+    strengths_of(coded, |along| {
+        is_different(motions, [block(edge, 3, along), block(edge, 0, along)])
+    })
+}
+
+/// The strengths of an edge: `coded` has a bit for each pair of blocks with coefficients.
+#[inline(always)]
+fn strengths_of(coded: u16, is_different: impl Fn(usize) -> bool) -> Strengths {
+    [0, 1, 2, 3].map(|along| {
+        if coded >> along & 1 != 0 {
             2
         } else {
-            is_different(motions, blocks).into()
+            is_different(along).into()
         }
     })
 }
 
 /// The strengths of the three edges inside the macroblock.
-fn inner_strengths(edge: Edge, info: &MacroblockInfo, motion: &Motion) -> [Strengths; 3] {
+fn inner_strengths(edge: Edge, info: &MacroblockInfo, motion: Motions<'_>) -> [Strengths; 3] {
     let is_edge = |i: usize| i % 2 == 0 || !info.has_transform_8x8;
     if info.kind.is_intra() {
         return [1, 2, 3].map(|i| [if is_edge(i) { 3 } else { 0 }; 4]);
@@ -99,34 +140,48 @@ fn inner_strengths(edge: Edge, info: &MacroblockInfo, motion: &Motion) -> [Stren
     if info.coded_blocks == 0 && info.is_whole {
         return [[0; 4]; 3];
     }
+    let lines = coded_lines(edge, info);
+    let coded = lines | lines << 4;
     [1, 2, 3].map(|i| {
         if !is_edge(i) {
             return [0; 4];
         }
-        std::array::from_fn(|along| {
-            let blocks = [block(edge, i - 1, along), block(edge, i, along)];
-            if is_coded(info, blocks[0]) || is_coded(info, blocks[1]) {
-                2
-            } else {
-                (!info.is_whole && is_different([motion; 2], blocks)).into()
-            }
+        let coded = coded >> (4 * i);
+        if info.is_whole {
+            return strengths_of(coded, |_| false);
+        }
+        strengths_of(coded, |along| {
+            is_different([motion; 2], [block(edge, i - 1, along), block(edge, i, along)])
         })
     })
 }
 
+/// The blocks with coefficients, by lines of 4 bits in the direction of the edge: the lowest bits are for the first line.
 #[inline(always)]
-fn is_coded(info: &MacroblockInfo, block: usize) -> bool {
-    info.coded_blocks >> block & 1 != 0
+fn coded_lines(edge: Edge, info: &MacroblockInfo) -> u16 {
+    let blocks = info.coded_blocks;
+    match edge {
+        Edge::Horizontal => blocks,
+        Edge::Vertical => {
+            // Swaps the rows and the columns.
+            let swap = |bits: u16, distance: u32, mask: u16| {
+                let different = (bits >> distance ^ bits) & mask;
+                bits ^ different ^ different << distance
+            };
+            swap(swap(blocks, 3, 0x0A0A), 6, 0x00CC)
+        }
+    }
 }
 
 /// Whether two blocks come from different places: other references, or vectors at least one sample away.
 #[inline]
-fn is_different(motions: [&Motion; 2], blocks: [usize; 2]) -> bool {
-    let slots = |i: usize| {
-        let quarter = blocks[i] / 8 * 2 + blocks[i] % 4 / 2;
-        [motions[i].slots[0][quarter], motions[i].slots[1][quarter]]
-    };
-    let vectors = |i: usize| [motions[i].vectors[0][blocks[i]], motions[i].vectors[1][blocks[i]]];
+fn is_different(motions: [Motions<'_>; 2], blocks: [usize; 2]) -> bool {
+    let quarters = blocks.map(|block| block / 8 * 2 + block % 4 / 2);
+    if let [[Some(a), None], [Some(b), None]] = motions {
+        return a.slots[quarters[0]] != b.slots[quarters[1]] || is_far(a.vectors[blocks[0]], b.vectors[blocks[1]]);
+    }
+    let slots = |i: usize| motions[i].map(|motion| motion.map_or(-1, |motion| motion.slots[quarters[i]]));
+    let vectors = |i: usize| motions[i].map(|motion| motion.map_or([0; 2], |motion| motion.vectors[blocks[i]]));
     let ([a, b], [c, d]) = (slots(0), slots(1));
     let ([va, vb], [vc, vd]) = (vectors(0), vectors(1));
     let same_order = || is_far(va, vc) || is_far(vb, vd);

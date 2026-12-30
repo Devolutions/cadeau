@@ -1,7 +1,6 @@
 //! The frames that the encoder keeps, and those that can be references.
 
 use super::config::Params;
-use super::features::Features;
 use super::param_sets::FRAME_NUMBER_BITS;
 use super::picture::Picture;
 
@@ -42,13 +41,9 @@ impl Store {
         let count = 1 + if has_long_term { MAX_REFERENCES } else { 1 };
         let mut frames = Vec::with_capacity(count);
         for _ in 0..count {
-            let mut decoded = picture()?;
-            if params.screen {
-                decoded.features = Some(Features::new(16 * params.mb_width, 16 * params.mb_height)?);
-            }
             frames.push(StoredFrame {
                 source: picture()?,
-                decoded,
+                decoded: picture()?,
                 starts_scene: false,
             });
         }

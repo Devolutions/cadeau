@@ -2,8 +2,9 @@
 
 use super::distortion::{sad, satd};
 use super::features::Features;
+use super::lines::LineSums;
 use super::macroblock::{MbKind, MbRecord, Mv, ABOVE, ABOVE_RIGHT, CORNER, LEFT};
-use super::motion::{offset, Block, Buffers, Effort, Found, Range};
+use super::motion::{offset, Block, Buffers, FarSearch, Found, Range};
 use super::picture::Picture;
 use super::residual::{self, Chroma, Luma, Residual};
 use super::scene::Motion;
@@ -40,7 +41,7 @@ pub(super) struct Reference<'a> {
     /// By how much a screen scrolled, in samples.
     pub(super) scroll: Option<[i32; 2]>,
     /// The search of the blocks with the same sum of samples, if it is worth it.
-    pub(super) features: Option<&'a Features>,
+    pub(super) features: Option<Features<'a>>,
     /// Cost above which a macroblock is searched in its column and in its row.
     pub(super) cross_threshold: u32,
 }
@@ -53,6 +54,8 @@ pub(super) struct InterState {
     residual: Residual,
     buffers: Buffers,
     range: Range,
+    /// Sums of the samples of the reference.
+    sums: LineSums,
     whole: Found,
     rows: [Found; 2],
     columns: [Found; 2],
@@ -76,6 +79,7 @@ impl Default for InterState {
             residual: Residual::default(),
             buffers: Buffers::default(),
             range: Range::default(),
+            sums: LineSums::default(),
             whole: Found::default(),
             rows: Default::default(),
             columns: Default::default(),
@@ -428,20 +432,18 @@ impl SliceCoder<'_> {
                 add(records[width].mv);
             }
         }
-        let effort = if params.screen {
-            Effort::Cross(reference.cross_threshold)
-        } else {
-            Effort::Low
-        };
+        let mut sums = std::mem::take(&mut self.inter.sums);
+        let mut unused = 0;
+        let far = params.screen.then_some(FarSearch {
+            threshold: reference.cross_threshold,
+            features: None,
+            plane: &reference.picture.planes[0],
+            sums: &mut sums,
+            cost_down: &mut unused,
+        });
         let block = self.block(reference, [0, 0], self.cache.predicted_mv([0, 0], 4));
-        let found = block.search::<16, 16>(
-            &candidates[..count],
-            None,
-            expected_sad,
-            effort,
-            self.frame.use_satd,
-            &mut 0,
-        );
+        let found = block.search::<16, 16>(&candidates[..count], None, expected_sad, far, self.frame.use_satd);
+        self.inter.sums = sums;
         self.inter.whole = found;
         self.mb.mv_16x16 = found.mv;
         found.cost
@@ -454,7 +456,7 @@ impl SliceCoder<'_> {
             let predicted = self.cache.predicted_mv_16x8(part);
             let block = self.block(reference, [0, 8 * part], predicted);
             let use_satd = self.frame.use_satd;
-            let found = block.search::<16, 8>(&[Mv::ZERO], None, expected_sad >> 1, Effort::Low, use_satd, &mut 0);
+            let found = block.search::<16, 8>(&[Mv::ZERO], None, expected_sad >> 1, None, use_satd);
             self.inter.rows[part] = found;
             self.cache.set_mv([0, 2 * part], [4, 2], found.mv);
             cost += found.cost;
@@ -469,7 +471,7 @@ impl SliceCoder<'_> {
             let predicted = self.cache.predicted_mv_8x16(part);
             let block = self.block(reference, [8 * part, 0], predicted);
             let use_satd = self.frame.use_satd;
-            let found = block.search::<8, 16>(&[Mv::ZERO], None, expected_sad >> 1, Effort::Low, use_satd, &mut 0);
+            let found = block.search::<8, 16>(&[Mv::ZERO], None, expected_sad >> 1, None, use_satd);
             self.inter.columns[part] = found;
             self.cache.set_mv([2 * part, 0], [2, 4], found.mv);
             cost += found.cost;
@@ -480,6 +482,7 @@ impl SliceCoder<'_> {
     /// Searches the vectors of four blocks of 8x8. Returns their cost.
     fn search_8x8(&mut self, reference: &Reference<'_>, expected_sad: i32, motion: [Motion; 4]) -> i32 {
         let mut cost = 0;
+        let mut sums = std::mem::take(&mut self.inter.sums);
         for (part, motion) in motion.into_iter().enumerate() {
             let [x, y] = [part % 2, part / 2];
             let predicted = self.cache.predicted_mv([2 * x, 2 * y], 2);
@@ -490,16 +493,21 @@ impl SliceCoder<'_> {
                 Motion::Still => block.stay::<8, 8>([0, 0], use_satd),
                 Motion::Scrolled => block.stay::<8, 8>(scroll, use_satd),
                 Motion::Unknown => {
-                    let effort = reference.features.map_or(Effort::Low, Effort::Features);
                     let mut cost_down = self.inter.cost_down;
+                    let far = reference.features.as_ref().map(|features| FarSearch {
+                        threshold: features.threshold,
+                        features: Some(features),
+                        plane: &reference.picture.planes[0],
+                        sums: &mut sums,
+                        cost_down: &mut cost_down,
+                    });
                     let found = block.search::<8, 8>(
                         &[Mv::ZERO],
                         // openh264 compares with the cost of the last search.
                         Some((scroll, self.inter.quarters[part].sad_cost)),
                         expected_sad >> 2,
-                        effort,
+                        far,
                         use_satd,
-                        &mut cost_down,
                     );
                     self.inter.cost_down = cost_down;
                     found
@@ -509,6 +517,7 @@ impl SliceCoder<'_> {
             self.cache.set_mv([2 * x, 2 * y], [2, 2], found.mv);
             cost += found.cost;
         }
+        self.inter.sums = sums;
         cost
     }
 

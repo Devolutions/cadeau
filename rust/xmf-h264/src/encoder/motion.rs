@@ -1,10 +1,12 @@
 //! Search of the motion vectors.
 
 use super::bits::se_size;
-use super::distortion::{sad, satd};
+use super::distortion::{sad, sad_with_row, satd, satd_of_average};
 use super::features::Features;
+use super::lines::{Candidates, LineSums};
 use super::macroblock::Mv;
 use crate::common::interpolate::{average, copy, filter_across, filter_center, filter_down};
+use crate::common::plane::Plane;
 
 /// Steps of the search around a position.
 const MAX_STEPS: usize = 16;
@@ -48,15 +50,17 @@ impl Range {
     }
 }
 
-/// How to search when the best position around the first one is not good enough.
-#[derive(Clone, Copy)]
-pub(super) enum Effort<'a> {
-    /// No other search.
-    Low,
-    /// Also searches in the column and the row of the block, above this cost.
-    Cross(u32),
-    /// Also searches the blocks with the same sum of samples.
-    Features(&'a Features),
+/// The search in the column and in the row of a block, when the best position around the first one is not good enough.
+pub(super) struct FarSearch<'a> {
+    /// Cost from which it is worth it.
+    pub(super) threshold: u32,
+    /// Then also searches the blocks with the same sum of samples.
+    pub(super) features: Option<&'a Features<'a>>,
+    /// The samples of the reference, and their sums.
+    pub(super) plane: &'a Plane,
+    pub(super) sums: &'a mut LineSums,
+    /// By how much the search with the features made the costs lower.
+    pub(super) cost_down: &'a mut u32,
 }
 
 /// A block of the source, and what is known about its motion.
@@ -134,15 +138,13 @@ impl<'a> Block<'a> {
     /// Searches the best whole position.
     ///
     /// `scroll` is a position to try, with the cost that it must not reach. The search stops below `good_cost`.
-    /// `cost_down` is by how much the search with the features made the costs lower.
     pub(super) fn search<const W: usize, const H: usize>(
         &self,
         candidates: &[Mv],
         scroll: Option<([i32; 2], u32)>,
         good_cost: i32,
-        effort: Effort<'_>,
+        far: Option<FarSearch<'_>>,
         need_satd: bool,
-        cost_down: &mut u32,
     ) -> Found {
         let mut best = self.range.nearest(self.predicted);
         let mut best_cost = self.cost::<W, H>(best);
@@ -170,22 +172,16 @@ impl<'a> Block<'a> {
         }
 
         self.search_around::<W, H>(&mut best, &mut best_cost);
-        let threshold = match effort {
-            Effort::Low => u32::MAX,
-            Effort::Cross(threshold) => threshold,
-            Effort::Features(features) => features.threshold_8x8,
-        };
-        if best_cost as u32 >= threshold {
-            self.search_line::<W, H>(1, &mut best, &mut best_cost);
-            if best_cost as u32 >= threshold {
-                self.search_line::<W, H>(0, &mut best, &mut best_cost);
+        if let Some(far) = far {
+            for axis in [1, 0] {
+                if best_cost as u32 >= far.threshold {
+                    self.search_line::<W, H>(axis, far.plane, far.sums, &mut best, &mut best_cost);
+                }
             }
-        }
-        if let Effort::Features(features) = effort {
-            if best_cost as u32 >= threshold {
-                *cost_down = cost_down.wrapping_add(best_cost as u32);
+            if let Some(features) = far.features.filter(|_| best_cost as u32 >= far.threshold) {
+                *far.cost_down = far.cost_down.wrapping_add(best_cost as u32);
                 self.search_features::<W, H>(features, &mut best, &mut best_cost);
-                *cost_down = cost_down.wrapping_sub(best_cost as u32);
+                *far.cost_down = far.cost_down.wrapping_sub(best_cost as u32);
             }
         }
         self.result::<W, H>(best, best_cost, need_satd)
@@ -213,35 +209,74 @@ impl<'a> Block<'a> {
     }
 
     /// Tries all the positions on a line: the row of the block (`axis` 0) or its column (`axis` 1).
-    fn search_line<const W: usize, const H: usize>(&self, axis: usize, best: &mut [i32; 2], best_cost: &mut i32) {
-        for value in self.range.min[axis]..self.range.max[axis] {
-            let mut position = [0; 2];
-            position[axis] = value;
-            let cost = self.cost::<W, H>(position);
-            if cost < *best_cost {
-                *best = position;
-                *best_cost = cost;
+    ///
+    /// The block is a square of 16x16 or 8x8.
+    fn search_line<const W: usize, const H: usize>(
+        &self,
+        axis: usize,
+        plane: &Plane,
+        sums: &mut LineSums,
+        best: &mut [i32; 2],
+        best_cost: &mut i32,
+    ) {
+        let mb = self.position.map(|position| position as usize / 16);
+        let half = self.position.map(|position| position as usize % 16 / 8);
+        let lines = if axis == 1 {
+            sums.column(plane, mb[0])
+        } else {
+            sums.row(plane, mb[1])
+        };
+        let sum = |along: usize, across: usize| {
+            let start = if axis == 1 {
+                STRIDE * along + across
+            } else {
+                STRIDE * across + along
+            };
+            sum_of_8x8(&self.source[start..], STRIDE)
+        };
+        let candidates = if W == 16 {
+            Candidates::large(lines, [[sum(0, 0), sum(0, 8)], [sum(8, 0), sum(8, 8)]])
+        } else {
+            Candidates::small(lines[half[1 - axis]], sum(0, 0))
+        };
+        let (min, max) = (self.range.min[axis], self.range.max[axis]);
+        // What all the vectors of the line cost.
+        let least_mv_cost = self.mv_cost_on_line(axis);
+        for start in (min..max).step_by(8) {
+            let mut mask = candidates.test(self.position[axis] + start, *best_cost - least_mv_cost);
+            while mask != 0 {
+                let value = start + mask.trailing_zeros() as i32;
+                mask &= mask - 1;
+                if value >= max {
+                    break;
+                }
+                let mut position = [0; 2];
+                position[axis] = value;
+                let cost = self.cost::<W, H>(position);
+                if cost < *best_cost {
+                    *best = position;
+                    *best_cost = cost;
+                }
             }
         }
+    }
+
+    /// The least that a vector of a line costs.
+    fn mv_cost_on_line(&self, axis: usize) -> i32 {
+        let across = [self.predicted.y, self.predicted.x][axis];
+        self.lambda * (1 + se_size(-i32::from(across)) as i32)
     }
 
     /// Tries the blocks of the reference with the same sum of samples, except in the column and the row of the block.
     fn search_features<const W: usize, const H: usize>(
         &self,
-        features: &Features,
+        features: &Features<'_>,
         best: &mut [i32; 2],
         best_cost: &mut i32,
     ) {
-        let sum = self
-            .source
-            .chunks(STRIDE)
-            .take(H)
-            .flat_map(|row| &row[..W])
-            .map(|&sample| usize::from(sample))
-            .sum();
         // openh264 also keeps only 16 bits.
-        let good_cost = i32::from(features.threshold_8x8 as u16);
-        for &[column, row] in features.positions(sum) {
+        let good_cost = i32::from(features.threshold as u16);
+        for [column, row] in features.positions(sum_of_8x8(self.source, STRIDE)) {
             let position = [i32::from(column) - self.position[0], i32::from(row) - self.position[1]];
             let [x, y] = position;
             let is_inside = |i: usize| (self.range.min[i]..=self.range.max[i]).contains(&position[i]);
@@ -296,12 +331,7 @@ impl<'a> Block<'a> {
             cost(&reference[at..], stride, x, y)
         };
 
-        let Buffers {
-            down,
-            across,
-            center,
-            quarters: [best_quarter, quarter],
-        } = buffers;
+        let Buffers { down, across, center } = buffers;
         filter_down(reference, at - stride, stride, down, HALF_STRIDE, [W, H + 1]);
         filter_across(reference, at - 1, stride, across, HALF_STRIDE, [W + 1, H]);
         let mut half = Half::None;
@@ -317,8 +347,17 @@ impl<'a> Block<'a> {
                 half = side;
             }
         }
-        if half != Half::None {
-            filter_center(reference, at - 1 - stride, stride, center, HALF_STRIDE, [W + 1, H + 1]);
+        // Only the blocks around the best position are needed.
+        let start = at - 1 - stride;
+        match half {
+            Half::None => {}
+            Half::Above => filter_center(reference, start, stride, center, HALF_STRIDE, [W + 1, H]),
+            Half::Below => {
+                let out = &mut center[HALF_STRIDE..];
+                filter_center(reference, start + stride, stride, out, HALF_STRIDE, [W + 1, H]);
+            }
+            Half::Left => filter_center(reference, start, stride, center, HALF_STRIDE, [W, H + 1]),
+            Half::Right => filter_center(reference, start + 1, stride, &mut center[1..], HALF_STRIDE, [W, H + 1]),
         }
 
         // The positions above, below, at the left and at the right are averages of two others.
@@ -372,7 +411,7 @@ impl<'a> Block<'a> {
             ),
         };
         let mut best = [half_x, half_y];
-        let mut is_quarter = false;
+        let mut best_quarter = None;
         let positions = [
             [half_x, half_y - 1],
             [half_x, half_y + 1],
@@ -380,33 +419,32 @@ impl<'a> Block<'a> {
             [half_x + 1, half_y],
         ];
         for ((first, (second, stride)), position) in first.into_iter().zip(second).zip(positions) {
-            average(
-                first,
-                HALF_STRIDE,
-                second,
-                stride,
-                &mut quarter[..],
-                HALF_STRIDE,
-                [W, H],
-            );
-            let cost = cost(&quarter[..], HALF_STRIDE, position[0], position[1]);
+            let cost = satd_of_average::<CW, CH>(self.source, STRIDE, (first, HALF_STRIDE), (second, stride))
+                + self.mv_cost(position[0], position[1]);
             if cost < best_cost {
                 best_cost = cost;
                 best = position;
-                is_quarter = true;
-                std::mem::swap(best_quarter, quarter);
+                best_quarter = Some((first, second, stride));
             }
         }
 
-        let (samples, stride) = match half {
-            _ if is_quarter => (&best_quarter[..], HALF_STRIDE),
-            Half::None => whole(at),
-            _ => (first[0], HALF_STRIDE),
-        };
-        copy(samples, stride, out, STRIDE, [W, H]);
+        if let Some((first, second, stride)) = best_quarter {
+            average(first, HALF_STRIDE, second, stride, out, STRIDE, [W, H]);
+        } else {
+            let (samples, stride) = match half {
+                Half::None => whole(at),
+                _ => (first[0], HALF_STRIDE),
+            };
+            copy(samples, stride, out, STRIDE, [W, H]);
+        }
         found.mv = Mv::new(best[0], best[1]);
         found.cost = best_cost;
     }
+}
+
+/// Sum of the samples of a block.
+pub(super) fn sum_of_8x8(samples: &[u8], stride: usize) -> u16 {
+    sad_with_row::<8, 8>(samples, stride, &[0; 8]) as u16
 }
 
 /// Blocks between the samples of the reference.
@@ -414,7 +452,6 @@ pub(super) struct Buffers {
     down: [u8; HALF_SIZE],
     across: [u8; HALF_SIZE],
     center: [u8; HALF_SIZE],
-    quarters: [Box<[u8; HALF_SIZE]>; 2],
 }
 
 impl Default for Buffers {
@@ -423,7 +460,6 @@ impl Default for Buffers {
             down: [0; HALF_SIZE],
             across: [0; HALF_SIZE],
             center: [0; HALF_SIZE],
-            quarters: [Box::new([0; HALF_SIZE]), Box::new([0; HALF_SIZE])],
         }
     }
 }

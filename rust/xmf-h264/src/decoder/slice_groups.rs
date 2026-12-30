@@ -26,6 +26,11 @@ impl MacroblockOrder {
         Ok(Self { next })
     }
 
+    /// Whether each macroblock is after the one on its left.
+    pub fn is_simple(&self) -> bool {
+        self.next.is_empty()
+    }
+
     /// The macroblock after this one. It can be after the end of the picture.
     #[inline]
     pub fn after(&self, address: usize) -> usize {

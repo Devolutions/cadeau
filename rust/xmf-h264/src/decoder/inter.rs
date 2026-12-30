@@ -19,29 +19,37 @@ fn quarter_position(quarter: usize) -> [usize; 2] {
 impl<S: Syntax> SliceDecoder<'_, S> {
     fn load_grids(&mut self) {
         let lists = if self.slice.header.kind == SliceKind::B { 2 } else { 1 };
-        let near = |address: Option<usize>| address.map(|address| &self.picture.motion[address]);
-        let around = Around {
-            left: near(self.near.left),
-            above: near(self.near.above),
-            above_right: near(self.near.above_right),
-            above_left: near(self.near.above_left),
-        };
-        for (list, grid) in self.grids[..lists].iter_mut().enumerate() {
-            grid.load(list, &around);
+        for (grid, motion) in self.grids[..lists].iter_mut().zip(&self.picture.motion) {
+            let near = |address: Option<usize>| address.map(|address| &motion[address]);
+            grid.load(&Around {
+                left: near(self.near.left),
+                above: near(self.near.above),
+                above_right: near(self.near.above_right),
+                above_left: near(self.near.above_left),
+            });
         }
     }
 
     pub fn skipped_macroblock(&mut self) -> Result<()> {
-        self.load_grids();
         self.info.kind = Kind::Skipped;
         self.has_qp_changed = false;
         if self.slice.header.kind == SliceKind::B {
+            self.load_grids();
             self.set_direct(15)?;
             return self.compensate_direct();
         }
-        let vector = self.grids[0].predict_skipped();
+        // Whether the first block on a side does not move, or is not there. The vector is then zero.
+        let is_still = |near: Option<usize>, block: usize, quarter: usize| {
+            near.map_or(true, |near| {
+                let motion = &self.picture.motion[0][near];
+                motion.references[quarter] == 0 && motion.vectors[block] == [0; 2]
+            })
+        };
+        if !is_still(self.near.left, 3, 1) && !is_still(self.near.above, 12, 2) {
+            self.load_grids();
+            self.motion[0].vectors = [self.grids[0].predict_skipped(); 16];
+        }
         self.set_references(0, [0; 4]);
-        self.motion.vectors[0] = [vector; 16];
         self.info.is_whole = true;
         self.compensate([0, 0], [4, 4])
     }
@@ -115,7 +123,7 @@ impl<S: Syntax> SliceDecoder<'_, S> {
         for list in 0..2 {
             for partition in 0..count {
                 let [x, y] = start(partition);
-                let reference = self.motion.references[list][quarters[partition][0]];
+                let reference = self.motion[list].references[quarters[partition][0]];
                 let vector = if reference >= 0 {
                     let grid = &self.grids[list];
                     let predicted = match shape {
@@ -148,7 +156,7 @@ impl<S: Syntax> SliceDecoder<'_, S> {
             self.set_direct(direct)?;
         }
         for list in 0..2 {
-            let mut references = self.motion.references[list];
+            let mut references = self.motion[list].references;
             for (quarter, sub_type) in types.iter().enumerate() {
                 if !sub_type.lists[list] {
                     continue;
@@ -166,11 +174,11 @@ impl<S: Syntax> SliceDecoder<'_, S> {
         for list in 0..2 {
             for (quarter, sub_type) in types.iter().enumerate() {
                 let [left, top] = quarter_position(quarter);
-                let reference = self.motion.references[list][quarter];
+                let reference = self.motion[list].references[quarter];
                 let [width, height] = sub_type.size;
                 for y in (top..top + 2).step_by(height) {
                     for x in (left..left + 2).step_by(width) {
-                        let mut vector = self.motion.vectors[list][y * 4 + x];
+                        let mut vector = self.motion[list].vectors[y * 4 + x];
                         if sub_type.lists[list] {
                             let predicted = self.grids[list].predict([x, y], width, reference);
                             vector = self.read_vector(list, [x, y], sub_type.size, predicted);
@@ -240,24 +248,28 @@ impl<S: Syntax> SliceDecoder<'_, S> {
         let mut sums = [0; 2];
         let block = y * 4 + x;
         if S::IS_CABAC {
-            let own = &self.info.differences[list];
-            let near = |near: Option<&MacroblockInfo>, block| near.map_or([0; 2], |near| near.differences[list][block]);
+            let own = &self.differences[list];
+            let column = self.position[0];
             let left = if x > 0 {
                 own[block - 1]
+            } else if self.near.left.is_some() {
+                self.column_differences[column - 1][list][block + 3]
             } else {
-                near(self.left(), block + 3)
+                [0; 2]
             };
             let above = if y > 0 {
                 own[block - 4]
+            } else if self.near.above.is_some() {
+                self.column_differences[column][list][block + 12]
             } else {
-                near(self.above(), block + 12)
+                [0; 2]
             };
             sums = std::array::from_fn(|i| u16::from(left[i]) + u16::from(above[i]));
         }
         let difference = self.syntax.vector_difference(sums);
         if S::IS_CABAC {
             let sizes = difference.map(|difference| difference.unsigned_abs().min(255) as u8);
-            let blocks = &mut self.info.differences[list];
+            let blocks = &mut self.differences[list];
             for row in blocks.chunks_exact_mut(4).skip(y).take(size[1]) {
                 row[x..x + size[0]].fill(sizes);
             }
@@ -266,15 +278,15 @@ impl<S: Syntax> SliceDecoder<'_, S> {
     }
 
     fn set_vector(&mut self, list: usize, [x, y]: [usize; 2], [width, height]: [usize; 2], vector: Vector) {
-        let blocks = &mut self.motion.vectors[list];
+        let blocks = &mut self.motion[list].vectors;
         for row in blocks.chunks_exact_mut(4).skip(y).take(height) {
             row[x..x + width].fill(vector);
         }
     }
 
     fn set_references(&mut self, list: usize, references: [i8; 4]) {
-        self.motion.references[list] = references;
-        self.motion.slots[list] = references.map(|reference| {
+        self.motion[list].references = references;
+        self.motion[list].slots = references.map(|reference| {
             // A missing reference is an error later.
             let entry = usize::try_from(reference)
                 .ok()
@@ -287,15 +299,15 @@ impl<S: Syntax> SliceDecoder<'_, S> {
     fn set_direct(&mut self, quarters: usize) -> Result<()> {
         const MISSING: crate::DecodeError = corrupt("missing reference picture");
         let direct = self.slice.direct.as_ref().ok_or(MISSING)?;
-        let predicted: Motion = direct.predict(self.address, &self.grids).ok_or(MISSING)?;
+        let predicted = direct.predict(self.address, &self.grids).ok_or(MISSING)?;
         for list in 0..2 {
-            let mut references = self.motion.references[list];
+            let mut references = self.motion[list].references;
             for quarter in (0..4).filter(|quarter| quarters >> quarter & 1 != 0) {
-                references[quarter] = predicted.references[list][quarter];
+                references[quarter] = predicted[list].references[quarter];
                 let [x, y] = quarter_position(quarter);
                 for y in y..y + 2 {
                     let row = y * 4 + x..y * 4 + x + 2;
-                    self.motion.vectors[list][row.clone()].copy_from_slice(&predicted.vectors[list][row]);
+                    self.motion[list].vectors[row.clone()].copy_from_slice(&predicted[list].vectors[row]);
                 }
             }
             self.set_references(list, references);
@@ -305,15 +317,11 @@ impl<S: Syntax> SliceDecoder<'_, S> {
 
     /// Predicts the samples of a macroblock with a direct prediction, in blocks as large as possible.
     fn compensate_direct(&mut self) -> Result<()> {
-        let Motion {
-            vectors, references, ..
-        } = &self.motion;
-        self.info.is_whole = (0..2).all(|list| {
-            vectors[list].iter().all(|vector| *vector == vectors[list][0])
-                && references[list]
-                    .iter()
-                    .all(|reference| *reference == references[list][0])
-        });
+        self.info.is_whole = self.motion.iter().all(
+            |Motion {
+                 vectors, references, ..
+             }| { *vectors == [vectors[0]; 16] && *references == [references[0]; 4] },
+        );
         if self.info.is_whole {
             return self.compensate([0, 0], [4, 4]);
         }
@@ -325,9 +333,8 @@ impl<S: Syntax> SliceDecoder<'_, S> {
         let first = top * 4 + left;
         let is_whole = self
             .motion
-            .vectors
             .iter()
-            .all(|vectors| [1, 4, 5].iter().all(|block| vectors[first + block] == vectors[first]));
+            .all(|Motion { vectors, .. }| [1, 4, 5].iter().all(|block| vectors[first + block] == vectors[first]));
         if is_whole {
             return self.compensate([left, top], [2, 2]);
         }

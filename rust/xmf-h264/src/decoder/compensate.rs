@@ -100,14 +100,14 @@ fn predict(reference: &Picture, area: Area, vector: Vector, target: &mut Target<
 pub fn compensate(
     planes: &mut [Plane; 3],
     area: Area,
-    motion: &Motion,
+    motion: &[Motion; 2],
     block: usize,
     lists: &[List; 2],
     weights: &Weights<'_>,
 ) -> Result<()> {
     let quarter = block / 8 * 2 + block % 4 / 2;
-    let references = [0, 1].map(|list| motion.references[list][quarter]);
-    let vectors = [0, 1].map(|list| motion.vectors[list][block]);
+    let references = [0, 1].map(|list| motion[list].references[quarter]);
+    let vectors = [0, 1].map(|list| motion[list].vectors[block]);
     let reference = |list: usize| {
         let index = usize::try_from(references[list]).ok()?;
         Some(lists[list].get(index)?.as_ref()?.picture.as_ref())

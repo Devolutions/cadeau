@@ -1,6 +1,5 @@
 //! Pictures: the frames to encode, and those that the decoder makes.
 
-use super::features::Features;
 use super::image::Image;
 use super::macroblock::{Macroblock, MbRecord};
 use super::slice::Target;
@@ -16,8 +15,8 @@ pub(super) struct Picture {
     /// Number of the frame.
     pub(super) number: u32,
     pub(super) average_quantizer: i32,
-    /// Index for the search of the motion of a screen.
-    pub(super) features: Option<Features>,
+    /// Cost above which a longer search of the motion of a screen is worth it. It stays when the picture changes.
+    pub(super) search_threshold: u32,
 }
 
 impl Picture {
@@ -38,7 +37,7 @@ impl Picture {
             key: false,
             number: 0,
             average_quantizer: 0,
-            features: None,
+            search_threshold: u32::MAX,
         })
     }
 

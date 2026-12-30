@@ -82,11 +82,8 @@ pub fn around_4x4(plane: &[u8], at: usize, stride: usize, has_right: bool) -> Ar
     if !has_right {
         above = std::array::from_fn(|x| above[x.min(3)]);
     }
-    Around4x4 {
-        above,
-        left: std::array::from_fn(|y| samples[(y + 1) * stride]),
-        corner: samples[0],
-    }
+    let left = std::array::from_fn(|y| samples[(y + 1) * stride]);
+    Around4x4::new(above, left, samples[0])
 }
 
 /// Samples around an 8x8 block, after their filter.

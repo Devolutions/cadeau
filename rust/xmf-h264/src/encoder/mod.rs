@@ -15,6 +15,7 @@ mod features;
 mod image;
 mod inter;
 mod intra;
+mod lines;
 mod macroblock;
 mod motion;
 mod param_sets;
@@ -34,10 +35,11 @@ use std::thread;
 use analysis::Analysis;
 use bits::{append_nal, BitWriter, NalType};
 use config::{Deblocking, Params};
+use features::{Features, Index};
 use inter::Reference;
 use macroblock::Macroblock;
 use rate::Rate;
-use scene::{Change, Judgement};
+use scene::{Change, Judgement, Motion};
 use slice::{CodedSlice, Frame, LongTerm, SliceCoder, Target};
 use store::Store;
 
@@ -95,6 +97,8 @@ pub struct Encoder {
     store: Store,
     mbs: Vec<Macroblock>,
     analysis: Analysis,
+    /// Index for the search of the motion of a screen.
+    index: Index,
     packet: Vec<u8>,
     /// Number of key frames.
     key_number: u16,
@@ -127,6 +131,7 @@ impl Encoder {
             store: Store::new(&params).ok_or(ConfigError::OutOfMemory)?,
             mbs,
             analysis: Analysis::new(&params),
+            index: Index::default(),
             packet: Vec::new(),
             key_number: 0,
             number: 0,
@@ -334,9 +339,6 @@ impl Encoder {
                 self.analysis.find_background(source, &reference.source);
             }
         }
-        if let Some(features) = &mut current.decoded.features {
-            features.is_ready = false;
-        }
 
         let reference = reference.map(|reference| &reference.decoded);
         let mbs_in_group = self.rate.mbs_in_group();
@@ -378,41 +380,37 @@ impl Encoder {
             && (self.analysis.scroll.is_some()
                 || (self.good_frames > 0 && self.analysis.total / mb_count > MIN_FEATURE_DIFFERENCE));
         if let Some(reference) = reference.as_mut().filter(|_| search_features) {
-            let average_quantizer = reference.decoded.average_quantizer;
             let decoded = &mut reference.decoded;
-            if let Some(mut features) = decoded.features.take() {
-                if !features.is_ready {
-                    let original = if long_term.is_some() {
-                        &reference.source
-                    } else {
-                        &*decoded
-                    };
-                    features.index(original, average_quantizer);
-                }
-                decoded.features = Some(features);
-            }
+            decoded.search_threshold = features::threshold_16x16(decoded.average_quantizer);
         }
         let fast = params.complexity == Complexity::Low;
         let mut distance = 0;
         let reference = reference.map(|reference| {
             let decoded = &reference.decoded;
-            let features = decoded.features.as_ref();
             distance = self.number.wrapping_sub(decoded.number + 1) % (1 << param_sets::FRAME_NUMBER_BITS);
+            let original = if long_term.is_some() {
+                &reference.source
+            } else {
+                decoded
+            };
+            let features = search_features.then(|| {
+                let motion = &self.analysis.motion;
+                let is_known = |block: usize| params.complexity != Complexity::High && motion[block] != Motion::Unknown;
+                let unknown = (0..motion.len()).filter(|&block| !is_known(block));
+                let threshold = features::threshold_8x8(decoded.search_threshold);
+                Features::new(&current.source, original, decoded, threshold, unknown, &mut self.index)
+            });
             Reference {
                 picture: decoded,
-                original: if long_term.is_some() {
-                    &reference.source
-                } else {
-                    decoded
-                },
+                original,
                 mv_limit: params.mv_limit,
                 sads: &self.analysis.sads,
                 background: params.detect_background.then_some(&self.analysis.background[..]),
                 motion: params.screen.then_some(&self.analysis.motion[..]),
                 skip_still: params.complexity != Complexity::High,
                 scroll: self.analysis.scroll,
-                features: features.filter(|_| search_features),
-                cross_threshold: features.map_or(u32::MAX, |features| features.threshold_16x16),
+                features,
+                cross_threshold: decoded.search_threshold,
             }
         });
         let frame = Frame {

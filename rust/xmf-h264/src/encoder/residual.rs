@@ -148,6 +148,10 @@ fn code_inter_luma(
     let mut weights = [0; 4];
     for (i, at) in QUARTERS.into_iter().enumerate() {
         residual.luma[i] = transform_8x8(&source[at..], 16, &prediction[at..], 16);
+        if quantizer.makes_zeros(&residual.luma[i]) {
+            levels.luma[4 * i..4 * i + 4].fill([0; 16]);
+            continue;
+        }
         for (block, levels) in residual.luma[i].iter_mut().zip(&mut levels.luma[4 * i..]) {
             let largest = quantizer.block(block);
             if largest == 0 {
@@ -192,7 +196,11 @@ fn code_chroma_plane(
     let mut dc = quantize_chroma_dc(&mut blocks, quantizer);
     levels.chroma_dc[plane] = dc;
     let mut total = 0;
-    for (block, levels) in blocks.iter_mut().zip(&mut levels.chroma[plane]) {
+    let is_zero = quantizer.makes_zeros(&blocks);
+    if is_zero {
+        levels.chroma[plane] = [[0; 16]; 4];
+    }
+    for (block, levels) in blocks.iter_mut().zip(&mut levels.chroma[plane]).filter(|_| !is_zero) {
         let largest = quantizer.block(block);
         if largest == 0 {
             *levels = [0; 16];
@@ -293,13 +301,14 @@ pub(super) fn reconstruct_inter(
 pub(super) fn can_skip(source: (&Luma, &Chroma), prediction: (&Luma, &Chroma), qp: u8) -> bool {
     // Whether the coefficients become zeros, or a few ones.
     let is_small = |mut blocks: FourBlocks, quantizer: Quantizer, total: &mut i32, limit: i32, chroma: bool| {
-        blocks.iter_mut().all(|block| {
-            let largest = quantizer.block(block);
-            if largest == 1 {
-                *total += weight(&if chroma { scan_ac(block) } else { scan(block) });
-            }
-            largest <= 1 && *total < limit
-        })
+        quantizer.makes_zeros(&blocks)
+            || blocks.iter_mut().all(|block| {
+                let largest = quantizer.block(block);
+                if largest == 1 {
+                    *total += weight(&if chroma { scan_ac(block) } else { scan(block) });
+                }
+                largest <= 1 && *total < limit
+            })
     };
     let quantizer = Quantizer::new(qp, false);
     let mut total = 0;

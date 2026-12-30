@@ -256,17 +256,25 @@ impl Region<'_> {
 
 /// Whether a row has enough colors to be recognized.
 fn has_details(row: &[u8]) -> bool {
-    let mut seen = [0u64; 4];
+    let mut colors = [row[0]; 3];
+    let mut count = 1;
     let mut changes = 0;
     let mut last = row[0];
-    for &sample in row {
-        seen[usize::from(sample >> 6)] |= 1 << (sample & 63);
-        changes += u32::from(sample != last);
-        last = sample;
+    for samples in row.chunks(16) {
+        if samples == &[last; 16][..samples.len()] {
+            continue;
+        }
+        for &sample in samples {
+            changes += u32::from(sample != last);
+            last = sample;
+            if !colors.contains(&sample) {
+                if count == colors.len() {
+                    return true;
+                }
+                colors[count] = sample;
+                count += 1;
+            }
+        }
     }
-    match seen.iter().map(|bits| bits.count_ones()).sum() {
-        1 => false,
-        2 | 3 => changes > 3,
-        _ => true,
-    }
+    count > 1 && changes > 3
 }

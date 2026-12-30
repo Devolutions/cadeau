@@ -3,33 +3,37 @@
 //! The coefficients are in raster order, and already multiplied by the factors of the quantizer. The sums wrap at 16
 //! bits, like those of openh264: this only happens in streams that break the limits of the specification.
 
+use bytemuck::cast;
 use wide::i16x8;
 
-use super::lanes::{load, narrow, store, swap_4x4_pair, widen_first};
+use super::lanes::{join_first, join_last, load_rows, narrow, store_rows, swap_4x4_pair, widen_first};
 
-/// Rows of up to eight samples from `out`, to which `residual` is added after removing its scale of 64.
+/// Adds `residual` to a prediction of up to eight columns, after removing its scale of 64.
 #[inline(always)]
-fn add_rows<const W: usize>(
-    residual: &[i16x8],
+fn add_rows<const W: usize, const H: usize>(
+    residual: [i16x8; H],
     prediction: &[u8],
     prediction_stride: usize,
     out: &mut [u8],
     stride: usize,
 ) {
-    for (i, (row, out)) in residual.iter().zip(out.chunks_mut(stride)).enumerate() {
-        let samples = widen_first(load::<W>(&prediction[i * prediction_stride..]));
-        let samples = samples + ((*row + i16x8::splat(32)) >> 6);
-        store::<W>(narrow(samples, samples), out);
+    let mut rows = load_rows::<W, H>(prediction, prediction_stride);
+    for (row, residual) in rows.iter_mut().zip(residual) {
+        let samples = widen_first(*row) + ((residual + i16x8::splat(32)) >> 6);
+        *row = narrow(samples, samples);
     }
+    store_rows::<W, H>(rows, out, stride);
 }
 
 /// The same when the prediction is already in the picture.
 #[inline(always)]
-fn add_rows_in_place<const W: usize>(residual: &[i16x8], out: &mut [u8], stride: usize) {
-    for (row, out) in residual.iter().zip(out.chunks_mut(stride)) {
-        let samples = widen_first(load::<W>(out)) + ((*row + i16x8::splat(32)) >> 6);
-        store::<W>(narrow(samples, samples), out);
+fn add_rows_in_place<const W: usize, const H: usize>(residual: [i16x8; H], out: &mut [u8], stride: usize) {
+    let mut rows = load_rows::<W, H>(out, stride);
+    for (row, residual) in rows.iter_mut().zip(residual) {
+        let samples = widen_first(*row) + ((residual + i16x8::splat(32)) >> 6);
+        *row = narrow(samples, samples);
     }
+    store_rows::<W, H>(rows, out, stride);
 }
 
 #[inline(always)]
@@ -39,7 +43,7 @@ fn inverse_4(x: [i16x8; 4]) -> [i16x8; 4] {
     [even[0] + odd[0], even[1] + odd[1], even[1] - odd[1], even[0] - odd[0]]
 }
 
-/// Inverse transform of two blocks next to each other, or of one with zeros after it. The scale is 64.
+/// Inverse transform of two blocks next to each other, or of one if the last lanes are not used. The scale is 64.
 #[inline(always)]
 fn inverse_4x4_pair(rows: [i16x8; 4]) -> [i16x8; 4] {
     inverse_4(swap_4x4_pair(inverse_4(swap_4x4_pair(rows))))
@@ -47,23 +51,14 @@ fn inverse_4x4_pair(rows: [i16x8; 4]) -> [i16x8; 4] {
 
 #[inline(always)]
 fn rows_of_block(coefficients: &[i16; 16]) -> [i16x8; 4] {
-    let row = |y: usize| {
-        let mut lanes = [0; 8];
-        lanes[..4].copy_from_slice(&coefficients[4 * y..][..4]);
-        i16x8::new(lanes)
-    };
-    [row(0), row(1), row(2), row(3)]
+    let [a, b]: [i16x8; 2] = cast(*coefficients);
+    [a, join_last(a, a), b, join_last(b, b)]
 }
 
 #[inline(always)]
 fn rows_of_pair(coefficients: &[i16; 32]) -> [i16x8; 4] {
-    let row = |y: usize| {
-        let mut lanes = [0; 8];
-        lanes[..4].copy_from_slice(&coefficients[4 * y..][..4]);
-        lanes[4..].copy_from_slice(&coefficients[16 + 4 * y..][..4]);
-        i16x8::new(lanes)
-    };
-    [row(0), row(1), row(2), row(3)]
+    let [a, b, c, d]: [i16x8; 4] = cast(*coefficients);
+    [join_first(a, c), join_last(a, c), join_first(b, d), join_last(b, d)]
 }
 
 fn pair_at(coefficients: &[i16; 64], start: usize) -> &[i16; 32] {
@@ -76,16 +71,16 @@ fn pair_at(coefficients: &[i16; 64], start: usize) -> &[i16; 32] {
 #[inline]
 pub fn add_4x4(coefficients: &[i16; 16], out: &mut [u8], stride: usize) {
     let residual = inverse_4x4_pair(rows_of_block(coefficients));
-    add_rows_in_place::<4>(&residual, out, stride);
+    add_rows_in_place::<4, 4>(residual, out, stride);
 }
 
 /// Adds the inverse transforms of four 4x4 blocks, in the order of the stream, to the 8x8 prediction at the start of
 /// `out`.
 #[inline]
 pub fn add_four_4x4(coefficients: &[i16; 64], out: &mut [u8], stride: usize) {
-    add_rows_in_place::<8>(&inverse_4x4_pair(rows_of_pair(pair_at(coefficients, 0))), out, stride);
+    add_rows_in_place::<8, 4>(inverse_4x4_pair(rows_of_pair(pair_at(coefficients, 0))), out, stride);
     let residual = inverse_4x4_pair(rows_of_pair(pair_at(coefficients, 32)));
-    add_rows_in_place::<8>(&residual, &mut out[4 * stride..], stride);
+    add_rows_in_place::<8, 4>(residual, &mut out[4 * stride..], stride);
 }
 
 /// Like [`add_4x4`], with the prediction somewhere else.
@@ -98,7 +93,7 @@ pub fn reconstruct_4x4(
     stride: usize,
 ) {
     let residual = inverse_4x4_pair(rows_of_block(coefficients));
-    add_rows::<4>(&residual, prediction, prediction_stride, out, stride);
+    add_rows::<4, 4>(residual, prediction, prediction_stride, out, stride);
 }
 
 /// Like [`add_four_4x4`], with the prediction somewhere else.
@@ -111,10 +106,10 @@ pub fn reconstruct_four_4x4(
     stride: usize,
 ) {
     let residual = inverse_4x4_pair(rows_of_pair(pair_at(coefficients, 0)));
-    add_rows::<8>(&residual, prediction, prediction_stride, out, stride);
+    add_rows::<8, 4>(residual, prediction, prediction_stride, out, stride);
     let residual = inverse_4x4_pair(rows_of_pair(pair_at(coefficients, 32)));
     let prediction = &prediction[4 * prediction_stride..];
-    add_rows::<8>(&residual, prediction, prediction_stride, &mut out[4 * stride..], stride);
+    add_rows::<8, 4>(residual, prediction, prediction_stride, &mut out[4 * stride..], stride);
 }
 
 /// Adds the inverse transforms of 4x4 blocks that only have a DC coefficient to a prediction. `dc` has those of the blocks
@@ -133,7 +128,7 @@ pub fn reconstruct_dc<const COLUMNS: usize>(
             let residual = [i16x8::new([a, a, a, a, b, b, b, b]); 4];
             let prediction = &prediction[4 * row * prediction_stride + 8 * i..];
             let out = &mut out[4 * row * stride + 8 * i..];
-            add_rows::<8>(&residual, prediction, prediction_stride, out, stride);
+            add_rows::<8, 4>(residual, prediction, prediction_stride, out, stride);
         }
     }
 }
@@ -173,7 +168,7 @@ pub fn add_8x8(coefficients: &[i16; 64], out: &mut [u8], stride: usize) {
         *row = i16x8::new(coefficients.try_into().expect("the slice has this length"));
     }
     let residual = inverse_8(i16x8::transpose(inverse_8(i16x8::transpose(rows))));
-    add_rows_in_place::<8>(&residual, out, stride);
+    add_rows_in_place::<8, 8>(residual, out, stride);
 }
 
 /// Inverse transform of the DC coefficients of the luma, in place. They are not multiplied by any factor.

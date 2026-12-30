@@ -58,7 +58,7 @@ fn write_macroblocks<S: Writer>(
         count += 1;
         address = slice.order.after(address);
         let is_last = match decoder.infos.get(address) {
-            Some(info) if info.slice == MacroblockInfo::NO_SLICE => {
+            Some(info) if info.slice < slice.first_number => {
                 has_slices && decoder.syntax.choices().random.below(mean_len) == 0
             }
             _ => true,
@@ -396,30 +396,32 @@ impl Maker {
                 emptiness: self.random.below(90),
             };
             self.random.below(2);
-            let result = self.decoder.decode_slice(&unit, &payload, |_, slice, picture, infos| {
-                let choices = Choices {
-                    qp: slice.header.qp,
-                    ..choices
-                };
-                let mut start = bits.clone();
-                Ok(if slice.set.uses_cabac {
-                    start.align(true);
-                    let writer = CabacWriter {
-                        bits: start,
-                        choices,
-                        states: initial_states(slice.header.cabac_model, slice.header.qp),
-                        engine: Engine::START,
+            let result = self
+                .decoder
+                .decode_slice(&unit, &payload, |_, slice, picture, infos, _| {
+                    let choices = Choices {
+                        qp: slice.header.qp,
+                        ..choices
                     };
-                    write_macroblocks(writer, slice, picture, infos, has_slices, &mut bits)
-                } else {
-                    let writer = CavlcWriter {
-                        bits: start,
-                        choices,
-                        skipped: 0,
-                    };
-                    write_macroblocks(writer, slice, picture, infos, has_slices, &mut bits)
-                })
-            });
+                    let mut start = bits.clone();
+                    Ok(if slice.set.uses_cabac {
+                        start.align(true);
+                        let writer = CabacWriter {
+                            bits: start,
+                            choices,
+                            states: initial_states(slice.header.cabac_model, slice.header.qp),
+                            engine: Engine::START,
+                        };
+                        write_macroblocks(writer, slice, picture, infos, has_slices, &mut bits)
+                    } else {
+                        let writer = CavlcWriter {
+                            bits: start,
+                            choices,
+                            skipped: 0,
+                        };
+                        write_macroblocks(writer, slice, picture, infos, has_slices, &mut bits)
+                    })
+                });
             match result {
                 Ok(()) => return bits.to_unit(unit_header),
                 // A list was reordered with a picture that does not exist.
@@ -434,11 +436,9 @@ impl Maker {
         let mut first = Some(0);
         while let Some(address) = first {
             packet.extend(self.slice(picture, address));
-            first = self
-                .decoder
-                .infos
-                .iter()
-                .position(|info| info.slice == MacroblockInfo::NO_SLICE);
+            let current = self.decoder.current.as_ref().expect("a picture was started");
+            let first_slice = current.first_slice;
+            first = self.decoder.infos.iter().position(|info| info.slice < first_slice);
         }
         packet
     }

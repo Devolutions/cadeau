@@ -102,3 +102,32 @@ The others, where what is said about openh264 comes from its source:
 ## Damaged streams
 
 Everything that a stream says is checked, and the loops end with the data. A packet can only have a few pictures, and sizes are limited by `max_frame_pixels`, so the memory is limited too. The tests decode packets cut at every length, damaged streams and random bytes.
+
+# Speed
+
+One thread, `wide` for the vector instructions, `safe_arch` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas openh264 selects AVX2 when it runs.
+
+These are the times relative to openh264 v2.7.0 with its assembly: for the median frame, for the 95th percentile, and for all frames together. openh264 is built with nasm 2.16.03 and clang-cl 23.1.7 (`-O2`, `HAVE_AVX2`), and this crate with Rust 1.84 and `codegen-units = 1`. Both work on the same frames in turn, and the shortest time of several rounds counts for each frame. Each number is the highest of 3 such runs. The first version of this crate was only measured once. The process only runs on one performance core of an Intel Core Ultra 9 285HX. The AVX2 code of openh264 can leave the processor in a state that slows down the SSE2 code that comes next, so this state is reset before each measure of this crate.
+
+The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, and the synthetic film 1280 × 720.
+
+| Encoder | First version | Now |
+| --- | --- | --- |
+| Recording, low complexity | 1.75, 2.66, 2.02 | 0.67, 0.61, 0.66 |
+| Recording, low complexity, CABAC | 1.76, 2.45, 2.00 | 0.73, 0.63, 0.66 |
+| Desktop, low complexity | 1.73, 1.73, 1.72 | 0.73, 0.98, 0.83 |
+| Desktop, high complexity, CABAC | 1.95, 1.62, 1.97 | 1.00, 1.02, 1.06 |
+| First key frame of the desktop, low complexity | 1.61 | 0.93 |
+| Film, low complexity | 2.24, 0.96, 2.05 | 1.22, 0.71, 1.16 |
+| Film, medium complexity | 2.25, 1.54, 2.19 | 1.33, 0.91, 1.27 |
+| Film, high complexity, CABAC, 8 Mbit/s | 1.97, 1.44, 1.93 | 1.30, 0.96, 1.28 |
+
+| Decoder | First version | Now |
+| --- | --- | --- |
+| Recording | 1.31, 1.03, 1.16 | 0.94, 0.88, 0.88 |
+| Recording, CABAC | 1.03, 0.74, 0.95 | 0.82, 0.71, 0.77 |
+| Desktop | 1.34, 1.07, 1.19 | 0.93, 1.03, 0.93 |
+| Film | 1.55, 0.74, 1.38 | 1.15, 0.67, 1.05 |
+| Film, CABAC, 8 Mbit/s | 0.93, 0.65, 0.90 | 0.77, 0.61, 0.75 |
+
+What remains for the film is mostly the interpolation and the Hadamard transforms, where AVX2 works on twice as many samples at a time.

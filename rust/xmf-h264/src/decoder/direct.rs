@@ -71,8 +71,11 @@ impl Direct {
     /// Predicts the motion of a macroblock. The slots are not set.
     ///
     /// Returns `None` if a reference is missing.
-    pub fn predict(&self, address: usize, grids: &[Grid; 2]) -> Option<Motion> {
-        let colocated = &self.colocated.motion[address];
+    pub fn predict(&self, address: usize, grids: &[Grid; 2]) -> Option<[Motion; 2]> {
+        let colocated = self
+            .colocated
+            .motion_of(address)
+            .map(|motion| motion.unwrap_or(&Motion::NONE));
         match &self.temporal {
             Some(temporal) => self.predict_temporal(colocated, temporal),
             None => Some(self.predict_spatial(colocated, grids)),
@@ -88,7 +91,7 @@ impl Direct {
         }
     }
 
-    fn predict_spatial(&self, colocated: &Motion, grids: &[Grid; 2]) -> Motion {
+    fn predict_spatial(&self, colocated: [&Motion; 2], grids: &[Grid; 2]) -> [Motion; 2] {
         let mut references = [0, 1].map(|list| grids[list].lowest_reference());
         let mut vectors: [Vector; 2] = [[0; 2]; 2];
         if references == [-1; 2] {
@@ -100,21 +103,21 @@ impl Direct {
                 }
             }
         }
-        let mut motion = Motion {
-            vectors: vectors.map(|vector| [vector; 16]),
-            references: references.map(|reference| [reference; 4]),
+        let mut motion = [0, 1].map(|list| Motion {
+            vectors: [vectors[list]; 16],
+            references: [references[list]; 4],
             ..Motion::NONE
-        };
+        });
         let can_be_still = !self.is_long_term && references.contains(&0) && vectors != [[0; 2]; 2];
         if can_be_still {
             self.for_each_block(|quarter, block, other| {
-                let list = usize::from(colocated.references[0][quarter] < 0);
-                let is_still = colocated.references[list][quarter] == 0
-                    && colocated.vectors[list][other].iter().all(|v| (-1..=1).contains(v));
+                let list = usize::from(colocated[0].references[quarter] < 0);
+                let is_still = colocated[list].references[quarter] == 0
+                    && colocated[list].vectors[other].iter().all(|v| (-1..=1).contains(v));
                 if is_still {
                     for list in 0..2 {
                         if references[list] == 0 {
-                            motion.vectors[list][block] = [0; 2];
+                            motion[list].vectors[block] = [0; 2];
                         }
                     }
                 }
@@ -123,15 +126,15 @@ impl Direct {
         motion
     }
 
-    fn predict_temporal(&self, colocated: &Motion, temporal: &[Option<Scaled>]) -> Option<Motion> {
-        let mut motion = Motion {
-            references: [[0; 4]; 2],
+    fn predict_temporal(&self, colocated: [&Motion; 2], temporal: &[Option<Scaled>]) -> Option<[Motion; 2]> {
+        let mut motion = [Motion {
+            references: [0; 4],
             ..Motion::NONE
-        };
+        }; 2];
         let mut is_missing = false;
         self.for_each_block(|quarter, block, other| {
-            let list = usize::from(colocated.slots[0][quarter] < 0);
-            let slot = colocated.slots[list][quarter];
+            let list = usize::from(colocated[0].slots[quarter] < 0);
+            let slot = colocated[list].slots[quarter];
             if slot < 0 {
                 return; // An intra macroblock: no motion, and the first references.
             }
@@ -139,14 +142,14 @@ impl Direct {
                 is_missing = true;
                 return;
             };
-            motion.references[0][quarter] = reference;
-            let vector = colocated.vectors[list][other];
+            motion[0].references[quarter] = reference;
+            let vector = colocated[list].vectors[other];
             let first = match factor {
                 Some(factor) => vector.map(|v| ((factor * i32::from(v) + 128) >> 8) as i16),
                 None => vector,
             };
-            motion.vectors[0][block] = first;
-            motion.vectors[1][block] = [0, 1].map(|i| first[i].wrapping_sub(vector[i]));
+            motion[0].vectors[block] = first;
+            motion[1].vectors[block] = [0, 1].map(|i| first[i].wrapping_sub(vector[i]));
         });
         (!is_missing).then_some(motion)
     }

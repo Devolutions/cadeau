@@ -50,13 +50,13 @@ impl Grid {
     }
 
     /// Reads the blocks around the macroblock and forgets those inside.
-    pub fn load(&mut self, list: usize, around: &Around<'_>) {
+    pub fn load(&mut self, around: &Around<'_>) {
         let mut set = |cell: usize, motion: Option<&Motion>, block: usize| {
             (self.vectors[cell], self.references[cell]) = match motion {
                 Some(motion) => (
-                    motion.vectors[list][block],
+                    motion.vectors[block],
                     // By 8x8 block.
-                    motion.references[list][block / 8 * 2 + block % 4 / 2],
+                    motion.references[block / 8 * 2 + block % 4 / 2],
                 ),
                 None => ([0; 2], NOT_THERE),
             };
@@ -129,14 +129,9 @@ impl Grid {
         median(around, reference)
     }
 
-    /// The vector of a skipped macroblock of a P slice.
+    /// The vector of a skipped macroblock of a P slice, if the blocks on its left and above it both move.
     pub fn predict_skipped(&self) -> Vector {
-        let around = self.around(0, 0, 4);
-        let is_still = |near: Near| near.reference == NOT_THERE || (near.reference == 0 && near.vector == [0; 2]);
-        if is_still(around[0]) || is_still(around[1]) {
-            return [0; 2];
-        }
-        median(around, 0)
+        median(self.around(0, 0, 4), 0)
     }
 
     /// The reference of a macroblock with a spatial direct prediction: the lowest one around, or a negative number.
@@ -179,24 +174,21 @@ mod tests {
 
     fn motion(reference: i8, vector: Vector) -> Motion {
         Motion {
-            vectors: [[vector; 16], [[0; 2]; 16]],
-            references: [[reference; 4], [-1; 4]],
-            slots: [[reference; 4], [-1; 4]],
+            vectors: [vector; 16],
+            references: [reference; 4],
+            slots: [reference; 4],
         }
     }
 
     fn grid(around: [Option<&Motion>; 4]) -> Grid {
         let mut grid = Grid::default();
         let [left, above, above_right, above_left] = around;
-        grid.load(
-            0,
-            &Around {
-                left,
-                above,
-                above_right,
-                above_left,
-            },
-        );
+        grid.load(&Around {
+            left,
+            above,
+            above_right,
+            above_left,
+        });
         grid
     }
 
@@ -220,7 +212,6 @@ mod tests {
         assert_eq!(without_right.predict([0, 0], 4, 2), [1, 1]);
         let only_left = grid([Some(&a), None, None, None]);
         assert_eq!(only_left.predict([0, 0], 4, 3), [4, -4]);
-        assert_eq!(only_left.predict_skipped(), [0, 0]);
         assert_eq!(grid([None; 4]).lowest_reference(), -1);
     }
 

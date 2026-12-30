@@ -1,10 +1,10 @@
 //! Transform and quantization of the residuals.
 
 use bytemuck::{cast, cast_ref};
-use wide::{i16x8, i8x16, CmpEq};
+use wide::{i16x8, i8x16, u16x8, CmpEq};
 
-use crate::common::lanes::{load, swap_4x4_pair, widen_first};
-use crate::common::tables::{DEQUANTIZATION_4X4, ZIGZAG_4X4};
+use crate::common::lanes::{join_first, join_last, load, load_rows, swap_4x4_pair, widen_first};
+use crate::common::tables::DEQUANTIZATION_4X4;
 
 /// Coefficients of a 4x4 block.
 pub(super) type Block = [i16; 16];
@@ -15,7 +15,7 @@ pub(super) type FourBlocks = [Block; 4];
 const INTRA: usize = 6;
 
 /// What is added to the coefficients before the division. The rows from [`INTRA`] are for intra macroblocks.
-static ROUNDING: [[i16; 3]; 58] = [
+const ROUNDING: [[i16; 3]; 58] = [
     [0, 1, 1],
     [0, 1, 1],
     [1, 1, 1],
@@ -76,7 +76,7 @@ static ROUNDING: [[i16; 3]; 58] = [
     [299, 480, 767],
 ];
 /// Inverses of the quantizer steps, with 16 bits after the point.
-static FACTORS: [[i16; 3]; 52] = [
+const FACTORS: [[i16; 3]; 52] = [
     [26214, 16132, 10486],
     [23832, 14980, 9320],
     [20164, 13108, 8388],
@@ -137,16 +137,55 @@ pub(super) struct Quantizer {
     /// Two rows of a block, whose other rows have the same values.
     rounding: i16x8,
     factors: i16x8,
+    /// The largest absolute values that become 0.
+    zero_limits: i16x8,
+}
+
+/// The fields of [`Quantizer`] by quantizer of the macroblock, for inter and then for intra macroblocks.
+static QUANTIZERS: [[[[i16; 8]; 3]; 52]; 2] = [quantizers(0), quantizers(INTRA)];
+
+const fn quantizers(first_rounding: usize) -> [[[i16; 8]; 3]; 52] {
+    let mut quantizers = [[[0; 8]; 3]; 52];
+    let mut qp = 0;
+    while qp < 52 {
+        let mut i = 0;
+        while i < 8 {
+            let column = [0, 1, 0, 1, 1, 2, 1, 2][i];
+            let (rounding, factor) = (ROUNDING[qp + first_rounding][column], FACTORS[qp][column]);
+            // The largest value with `(value + rounding) * factor < 1 << 16`.
+            let zero_limit = (0xFFFF / factor as i32) as i16 - rounding;
+            quantizers[qp][0][i] = rounding;
+            quantizers[qp][1][i] = factor;
+            quantizers[qp][2][i] = zero_limit;
+            i += 1;
+        }
+        qp += 1;
+    }
+    quantizers
 }
 
 impl Quantizer {
     #[inline]
     pub(super) fn new(qp: u8, intra: bool) -> Self {
-        let two_rows = |[a, b, c]: [i16; 3]| i16x8::new([a, b, a, b, b, c, b, c]);
+        let [rounding, factors, zero_limits] = &QUANTIZERS[usize::from(intra)][usize::from(qp)];
         Quantizer {
-            rounding: two_rows(ROUNDING[usize::from(qp) + if intra { INTRA } else { 0 }]),
-            factors: two_rows(FACTORS[usize::from(qp)]),
+            rounding: cast(*rounding),
+            factors: cast(*factors),
+            zero_limits: cast(*zero_limits),
         }
+    }
+
+    /// Whether [`block`](Self::block) would make only zeros of four blocks.
+    #[inline]
+    pub(super) fn makes_zeros(self, blocks: &FourBlocks) -> bool {
+        let limit: u16x8 = cast(self.zero_limits);
+        let rows: [u16x8; 8] = cast(*blocks);
+        let mut above = u16x8::ZERO;
+        for row in rows {
+            // The values from `-limit` to `limit` become the first ones.
+            above |= (row + limit).saturating_sub(limit + limit);
+        }
+        cast::<u16x8, u128>(above) == 0
     }
 
     /// The quantizer of the DC coefficients that had another transform.
@@ -184,34 +223,24 @@ fn quantize_dc(value: i16, (rounding, factor): (i16, i16)) -> i16 {
 /// Transform of the difference between two blocks of 8x8 samples.
 #[inline]
 pub(super) fn transform_8x8(source: &[u8], stride: usize, prediction: &[u8], prediction_stride: usize) -> FourBlocks {
-    let mut blocks = [[0; 16]; 4];
-    let source = &source[..7 * stride + 8];
-    let prediction = &prediction[..7 * prediction_stride + 8];
-    for (half, blocks) in blocks.chunks_exact_mut(2).enumerate() {
-        let rows = transform_pair(std::array::from_fn(|y| {
-            let y = 4 * half + y;
-            widen_first(load::<8>(&source[y * stride..])) - widen_first(load::<8>(&prediction[y * prediction_stride..]))
-        }));
-        for (y, row) in rows.into_iter().enumerate() {
-            let row = row.to_array();
-            blocks[0][4 * y..][..4].copy_from_slice(&row[..4]);
-            blocks[1][4 * y..][..4].copy_from_slice(&row[4..]);
-        }
-    }
-    blocks
+    let source = load_rows::<8, 8>(source, stride);
+    let prediction = load_rows::<8, 8>(prediction, prediction_stride);
+    let half = |start: usize| {
+        let row = |y: usize| widen_first(source[start + y]) - widen_first(prediction[start + y]);
+        let [a, b, c, d] = transform_pair([row(0), row(1), row(2), row(3)]);
+        [[join_first(a, b), join_first(c, d)], [join_last(a, b), join_last(c, d)]]
+    };
+    let ([a, b], [c, d]) = (half(0), half(4));
+    [cast(a), cast(b), cast(c), cast(d)]
 }
 
 /// Transform of the difference between two blocks of 4x4 samples.
 #[inline]
 pub(super) fn transform_4x4(source: &[u8], stride: usize, prediction: &[[u8; 4]; 4]) -> Block {
-    let rows = transform_pair(std::array::from_fn(|y| {
+    let [a, b, c, d] = transform_pair(std::array::from_fn(|y| {
         widen_first(load::<4>(&source[y * stride..])) - widen_first(load::<4>(&prediction[y]))
     }));
-    let mut block = [0; 16];
-    for (out, row) in block.chunks_exact_mut(4).zip(rows) {
-        out.copy_from_slice(&row.as_array_ref()[..4]);
-    }
-    block
+    cast([join_first(a, b), join_first(c, d)])
 }
 
 /// Transform of two 4x4 blocks next to each other.
@@ -226,17 +255,52 @@ fn transform_pair(rows: [i16x8; 4]) -> [i16x8; 4] {
 }
 
 /// The coefficients in the order of the stream.
-#[inline]
+#[inline(always)]
 pub(super) fn scan(block: &Block) -> Block {
-    ZIGZAG_4X4.map(|i| block[usize::from(i & 15)])
+    #[cfg(target_feature = "sse2")]
+    let levels = scan_vectors(*block);
+    #[cfg(not(target_feature = "sse2"))]
+    let levels = scan_values(block);
+    levels
+}
+
+#[cfg(any(test, not(target_feature = "sse2")))]
+#[inline(always)]
+fn scan_values(block: &Block) -> Block {
+    crate::common::tables::ZIGZAG_4X4.map(|i| block[usize::from(i & 15)])
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+fn scan_vectors(block: Block) -> Block {
+    use safe_arch::{
+        extract_i16_as_i32_m128i as extract, insert_i16_from_i32_m128i as insert, shuffle_ai_f32_all_m128i as dwords,
+        shuffle_ai_i16_h64all_m128i as last_words, shuffle_ai_i16_l64all_m128i as first_words,
+    };
+    // The order is 0 1 4 8 5 2 3 6, then 9 12 13 10 7 11 14 15. So only 7 and 8 change of half.
+    let [first, last]: [safe_arch::m128i; 2] = cast(block);
+    let (seven, eight) = (extract::<7>(first), extract::<0>(last));
+    // 0 1 2 3 4 8 5 6, then 0 1 4 8 2 3 5 6.
+    let first = last_words::<0b10_01_11_00>(insert::<7>(first, eight));
+    let first = last_words::<0b11_01_00_10>(dwords::<0b11_01_10_00>(first));
+    // 9 10 7 11 12 13 14 15, then 9 10 12 13 7 11 14 15.
+    let last = first_words::<0b11_00_10_01>(insert::<0>(last, seven));
+    let last = first_words::<0b01_11_10_00>(dwords::<0b11_01_10_00>(last));
+    cast([first, last])
 }
 
 /// The coefficients after the first one, in the order of the stream.
-#[inline]
+#[inline(always)]
 pub(super) fn scan_ac(block: &Block) -> Block {
-    let mut levels = scan(block);
-    levels.copy_within(1.., 0);
-    levels[15] = 0;
+    let levels = scan(block);
+    #[cfg(target_feature = "sse2")]
+    let levels = {
+        use safe_arch::{byte_shl_imm_u128_m128i as later, byte_shr_imm_u128_m128i as sooner};
+        let [first, last]: [safe_arch::m128i; 2] = cast(levels);
+        cast([sooner::<2>(first) | later::<14>(last), sooner::<2>(last)])
+    };
+    #[cfg(not(target_feature = "sse2"))]
+    let levels = std::array::from_fn(|i| if i < 15 { levels[i + 1] } else { 0 });
     levels
 }
 
@@ -344,6 +408,15 @@ pub(super) fn flat(blocks: &FourBlocks) -> &[i16; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_in_the_order_of_the_stream() {
+        let block = std::array::from_fn(|i| 1000 * i as i16 - 7000);
+        let levels = scan_values(&block);
+        assert_eq!(scan(&block), levels);
+        let ac = scan_ac(&block);
+        assert_eq!((&ac[..15], ac[15]), (&levels[1..], 0));
+    }
 
     #[test]
     fn weights_depend_on_the_runs() {

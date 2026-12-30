@@ -1,8 +1,9 @@
 use super::compensate::Weights;
+use super::deblock::PictureFilter;
 use super::direct::Direct;
 use super::factors::Factors;
 use super::intra::{mode_chroma, Available};
-use super::macroblock::{Kind, MacroblockInfo, Neighbors};
+use super::macroblock::{Kind, MacroblockInfo, Neighbors, VectorDifferences};
 use super::picture::{Motion, Picture};
 use super::references::List;
 use super::sets::{PictureSet, SequenceSet};
@@ -17,8 +18,10 @@ use crate::error::{corrupt, Result};
 /// What the macroblocks of a slice have in common.
 #[derive(Debug)]
 pub struct Slice<'a> {
-    /// Number of the slice in the picture.
+    /// Number of the slice. The numbers go on from a picture to the next one, and are never 0.
     pub number: u32,
+    /// Number of the first slice of the picture.
+    pub first_number: u32,
     pub header: &'a SliceHeader,
     pub sequence: &'a SequenceSet,
     pub set: &'a PictureSet,
@@ -36,13 +39,17 @@ pub struct SliceDecoder<'a, S> {
     pub slice: &'a Slice<'a>,
     pub picture: &'a mut Picture,
     pub infos: &'a mut [MacroblockInfo],
+    /// Those of the current macroblock, and of the last one of each column. Only for CABAC.
+    pub differences: VectorDifferences,
+    pub column_differences: Vec<VectorDifferences>,
     pub width: usize,
     /// The current macroblock: its address and its position in macroblocks.
     pub address: usize,
     pub position: [usize; 2],
     pub near: Neighbors,
     pub info: MacroblockInfo,
-    pub motion: Motion,
+    /// For each list.
+    pub motion: [Motion; 2],
     pub grids: [Grid; 2],
     /// Quantizer of the luma.
     pub qp: usize,
@@ -56,17 +63,20 @@ pub struct SliceDecoder<'a, S> {
 
 impl<'a, S: Syntax> SliceDecoder<'a, S> {
     pub fn new(syntax: S, slice: &'a Slice<'a>, picture: &'a mut Picture, infos: &'a mut [MacroblockInfo]) -> Self {
+        let width = slice.sequence.mb_width as usize;
         Self {
             syntax,
             slice,
             picture,
             infos,
-            width: slice.sequence.mb_width as usize,
+            differences: Default::default(),
+            column_differences: vec![Default::default(); if S::IS_CABAC { width } else { 0 }],
+            width,
             address: 0,
             position: [0; 2],
             near: Neighbors::default(),
             info: MacroblockInfo::EMPTY,
-            motion: Motion::NONE,
+            motion: [Motion::NONE; 2],
             grids: [Grid::default(), Grid::default()],
             qp: slice.header.qp as usize,
             has_qp_changed: false,
@@ -75,12 +85,19 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
     }
 
     /// Decodes the whole slice. Returns its number of macroblocks.
-    pub fn decode(&mut self) -> Result<usize> {
+    ///
+    /// `filter` is for slices whose macroblocks are just after all those already decoded.
+    pub fn decode(&mut self, mut filter: Option<&mut PictureFilter>) -> Result<usize> {
         let mut count = 0;
         let mut address = self.slice.header.first_macroblock as usize;
         loop {
             let is_skipped = self.decode_macroblock(address)?;
             count += 1;
+            if self.position[0] == self.width - 1 {
+                if let Some(filter) = &mut filter {
+                    filter.filter_until(self.position[1], self.picture, self.infos, self.width);
+                }
+            }
             if !self.syntax.has_more(is_skipped) {
                 return Ok(count);
             }
@@ -112,14 +129,21 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
             self.qp as u8
         };
         self.infos[address] = self.info;
-        self.picture.motion[address] = self.motion;
+        for (motions, motion) in self.picture.motion.iter_mut().zip(&self.motion) {
+            if let Some(place) = motions.get_mut(address) {
+                *place = *motion;
+            }
+        }
+        if S::IS_CABAC {
+            self.column_differences[self.position[0]] = self.differences;
+        }
         Ok(is_skipped)
     }
 
     /// Goes to a macroblock.
     fn start(&mut self, address: usize) -> Result<()> {
         match self.infos.get(address) {
-            Some(info) if info.slice == MacroblockInfo::NO_SLICE => {}
+            Some(info) if info.slice < self.slice.first_number => {}
             Some(_) => return Err(corrupt("macroblock that is in two slices")),
             None => return Err(corrupt("too many macroblocks")),
         }
@@ -130,7 +154,13 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
             slice: self.slice.number,
             ..MacroblockInfo::EMPTY
         };
-        self.motion = Motion::NONE;
+        self.motion[0] = Motion::NONE;
+        if self.slice.header.kind == SliceKind::B {
+            self.motion[1] = Motion::NONE;
+        }
+        if S::IS_CABAC {
+            self.differences = Default::default();
+        }
         Ok(())
     }
 

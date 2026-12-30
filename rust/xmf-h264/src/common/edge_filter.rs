@@ -10,7 +10,10 @@
 use bytemuck::cast;
 use wide::{i16x8, u8x16};
 
-use super::lanes::{average_down, average_up, interleave, is_empty, is_near, narrow, widen_first, widen_last};
+use super::lanes::{
+    average_down, average_up, copy_rows, interleave, is_empty, is_near, join_halves, last_half, load_rows, narrow,
+    store_rows, widen_first, widen_last,
+};
 
 /// The limits for the samples of an edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,12 +41,11 @@ pub fn filter_luma_rows(plane: &mut [u8], at: usize, stride: usize, limits: Limi
     if limits.is_zero() {
         return;
     }
-    let samples = &mut plane[at - 3 * stride..][..5 * stride + 16];
-    let mut lines = [0, 1, 2, 3, 4, 5].map(|i| row_at(samples, i * stride));
+    let samples = &mut plane[at - 3 * stride..];
+    let mut lines = load_rows::<16, 6>(samples, stride);
     if filter_luma(&mut lines, limits, tc0) {
-        for (i, line) in lines[1..5].iter().enumerate() {
-            samples[(i + 1) * stride..][..16].copy_from_slice(line.as_array_ref());
-        }
+        let [_, p1, p0, q0, q1, _] = lines;
+        store_rows::<16, 4>([p1, p0, q0, q1], &mut samples[stride..], stride);
     }
 }
 
@@ -52,15 +54,13 @@ pub fn filter_luma_columns(plane: &mut [u8], at: usize, stride: usize, limits: L
     if limits.is_zero() {
         return;
     }
-    let samples = &mut plane[at - 4..][..15 * stride + 8];
+    let samples = &mut plane[at - 4..];
     let [_, p2, p1, p0, q0, q1, q2, _] = columns(samples, stride);
     let mut lines = [p2, p1, p0, q0, q1, q2];
     if filter_luma(&mut lines, limits, tc0) {
         let [_, p1, p0, q0, q1, _] = lines;
         let rows: [[u8; 4]; 16] = cast(interleave(interleave([p1, p0, q0, q1])));
-        for (i, row) in rows.iter().enumerate() {
-            samples[i * stride + 2..][..4].copy_from_slice(row);
-        }
+        copy_rows(&rows, &mut samples[2..], stride);
     }
 }
 
@@ -69,12 +69,11 @@ pub fn filter_luma_rows_strong(plane: &mut [u8], at: usize, stride: usize, limit
     if limits.is_zero() {
         return;
     }
-    let samples = &mut plane[at - 4 * stride..][..7 * stride + 16];
-    let mut lines = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| row_at(samples, i * stride));
+    let samples = &mut plane[at - 4 * stride..];
+    let mut lines = load_rows::<16, 8>(samples, stride);
     if filter_luma_strong(&mut lines, limits) {
-        for (i, line) in lines[1..7].iter().enumerate() {
-            samples[(i + 1) * stride..][..16].copy_from_slice(line.as_array_ref());
-        }
+        let [_, p2, p1, p0, q0, q1, q2, _] = lines;
+        store_rows::<16, 6>([p2, p1, p0, q0, q1, q2], &mut samples[stride..], stride);
     }
 }
 
@@ -83,13 +82,11 @@ pub fn filter_luma_columns_strong(plane: &mut [u8], at: usize, stride: usize, li
     if limits.is_zero() {
         return;
     }
-    let samples = &mut plane[at - 4..][..15 * stride + 8];
+    let samples = &mut plane[at - 4..];
     let mut lines = columns(samples, stride);
     if filter_luma_strong(&mut lines, limits) {
         let rows: [[u8; 8]; 16] = cast(interleave(interleave(interleave(lines))));
-        for (i, row) in rows.iter().enumerate() {
-            samples[i * stride..][..8].copy_from_slice(row);
-        }
+        copy_rows(&rows, samples, stride);
     }
 }
 
@@ -124,15 +121,17 @@ fn filter_chroma_rows_with(
     if limits.is_zero() {
         return;
     }
-    let len = 3 * stride + 8;
-    let (cb, cr) = (&mut cb[at - 2 * stride..][..len], &mut cr[at - 2 * stride..][..len]);
-    let lines = [0, 1, 2, 3].map(|i| cast([eight_at(cb, i * stride), eight_at(cr, i * stride)]));
-    if let Some(filtered) = filter(lines) {
-        for (i, line) in filtered.into_iter().enumerate() {
-            let [first, last]: [[u8; 8]; 2] = cast(line);
-            cb[(i + 1) * stride..][..8].copy_from_slice(&first);
-            cr[(i + 1) * stride..][..8].copy_from_slice(&last);
-        }
+    let (cb, cr) = (&mut cb[at - 2 * stride..], &mut cr[at - 2 * stride..]);
+    let ([a, b, c, d], [e, f, g, h]) = (load_rows::<8, 4>(cb, stride), load_rows::<8, 4>(cr, stride));
+    let lines = [
+        join_halves(a, e),
+        join_halves(b, f),
+        join_halves(c, g),
+        join_halves(d, h),
+    ];
+    if let Some([p0, q0]) = filter(lines) {
+        store_rows::<8, 2>([p0, q0], &mut cb[stride..], stride);
+        store_rows::<8, 2>([last_half(p0), last_half(q0)], &mut cr[stride..], stride);
     }
 }
 
@@ -147,47 +146,33 @@ fn filter_chroma_columns_with(
     if limits.is_zero() {
         return;
     }
-    let len = 7 * stride + 4;
-    let (cb, cr) = (&mut cb[at - 2..][..len], &mut cr[at - 2..][..len]);
-    let four_rows = |plane: &[u8], start: usize| {
-        let row = |i: usize| -> [u8; 4] {
-            let row = &plane[(start + i) * stride..][..4];
-            row.try_into().expect("the slice has this length")
-        };
-        cast::<_, u8x16>([row(0), row(1), row(2), row(3)])
-    };
-    let rows = [four_rows(cb, 0), four_rows(cb, 4), four_rows(cr, 0), four_rows(cr, 4)];
-    let lines = interleave(interleave(interleave(interleave(rows))));
+    let (cb, cr) = (&mut cb[at - 2..], &mut cr[at - 2..]);
+    let pairs = join_rows(load_rows::<4, 8>(cb, stride), load_rows::<4, 8>(cr, stride));
+    // The first half of each vector has two rows.
+    let four = |i: usize| u8x16::unpack_low(pairs[i], pairs[i + 4]);
+    let lines = interleave(interleave([four(0), four(1), four(2), four(3)]));
     if let Some(filtered) = filter(lines) {
-        let rows: [[u8; 2]; 16] = cast(interleave(filtered));
-        for (i, row) in rows.iter().enumerate() {
-            let plane = if i < 8 { &mut *cb } else { &mut *cr };
-            plane[i % 8 * stride + 1..][..2].copy_from_slice(row);
-        }
+        let [cb_rows, cr_rows]: [[[u8; 2]; 8]; 2] = cast(interleave(filtered));
+        copy_rows(&cb_rows, &mut cb[1..], stride);
+        copy_rows(&cr_rows, &mut cr[1..], stride);
     }
-}
-
-#[inline(always)]
-fn row_at(samples: &[u8], start: usize) -> u8x16 {
-    u8x16::new(samples[start..][..16].try_into().expect("the slice has this length"))
-}
-
-#[inline(always)]
-fn eight_at(samples: &[u8], start: usize) -> [u8; 8] {
-    samples[start..][..8].try_into().expect("the slice has this length")
 }
 
 /// The 8 columns of 16 rows.
 #[inline(always)]
 fn columns(samples: &[u8], stride: usize) -> [u8x16; 8] {
-    let mut rows = [u8x16::ZERO; 8];
-    for (i, rows) in rows.iter_mut().enumerate() {
-        *rows = cast([
-            eight_at(samples, 2 * i * stride),
-            eight_at(samples, (2 * i + 1) * stride),
-        ]);
-    }
-    interleave(interleave(interleave(interleave(rows))))
+    let (first, last) = (
+        load_rows::<8, 8>(samples, stride),
+        load_rows::<8, 8>(&samples[8 * stride..], stride),
+    );
+    interleave(interleave(interleave(join_rows(first, last))))
+}
+
+/// Interleaves the first eight samples of rows. This is the first step to swap rows and columns: see [`interleave`].
+#[inline(always)]
+fn join_rows(first: [u8x16; 8], last: [u8x16; 8]) -> [u8x16; 8] {
+    let row = |i: usize| u8x16::unpack_low(first[i], last[i]);
+    [row(0), row(1), row(2), row(3), row(4), row(5), row(6), row(7)]
 }
 
 /// Filters the samples `p2, p1, p0, q0, q1, q2` across the edge. Returns whether some can have changed.

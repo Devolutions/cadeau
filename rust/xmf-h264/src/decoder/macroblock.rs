@@ -5,7 +5,7 @@ use super::syntax::NO_BLOCK;
 /// The next macroblocks use it as context, then the deblocking filter.
 #[derive(Debug, Clone, Copy)]
 pub struct MacroblockInfo {
-    /// Number of the slice in the picture, or [`NO_SLICE`](Self::NO_SLICE) if the macroblock is not decoded yet.
+    /// Number of the slice. If it is before those of the picture, the macroblock is not decoded yet.
     pub slice: u32,
     pub kind: Kind,
     pub has_transform_8x8: bool,
@@ -27,9 +27,10 @@ pub struct MacroblockInfo {
     pub modes: [u8; 16],
     /// Bit mask of the luma blocks with coefficients.
     pub coded_blocks: u16,
-    /// Absolute differences of the vectors, for each list and 4x4 block. At most 255. Only for CABAC.
-    pub differences: [[[u8; 2]; 16]; 2],
 }
+
+/// Absolute differences between the vectors and the predicted ones, for each list and 4x4 block. At most 255.
+pub type VectorDifferences = [[[u8; 2]; 16]; 2];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -56,10 +57,8 @@ impl Kind {
 pub const DC_MODE: u8 = 2;
 
 impl MacroblockInfo {
-    pub const NO_SLICE: u32 = u32::MAX;
-
     pub const EMPTY: Self = Self {
-        slice: Self::NO_SLICE,
+        slice: 0,
         kind: Kind::Skipped,
         has_transform_8x8: false,
         is_whole: false,
@@ -71,7 +70,6 @@ impl MacroblockInfo {
         counts: [0; 24],
         modes: [DC_MODE; 16],
         coded_blocks: 0,
-        differences: [[[0; 2]; 16]; 2],
     };
 }
 

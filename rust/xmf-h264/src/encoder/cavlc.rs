@@ -203,23 +203,29 @@ fn write_block<const LEN: usize>(
         }
     }
 
+    // The rest has at most 9 bits, then 11 for the first run of zeros and 3 for each other.
+    let mut codes = 0u64;
+    let mut codes_len = 0;
+    let mut add = |(code, len): (u8, u8)| {
+        codes = codes << len | u64::from(code);
+        codes_len += u32::from(len);
+    };
     let mut zeros = last as usize + 1 - total;
     if total < LEN {
-        let (code, len) = if LEN == 4 {
+        add(if LEN == 4 {
             CHROMA_DC_TOTAL_ZEROS[total][zeros]
         } else {
             TOTAL_ZEROS[total][zeros]
-        };
-        bits.write(len.into(), code.into());
+        });
     }
     for &run in &runs[..total - 1] {
         if zeros == 0 {
             break;
         }
-        let (code, len) = RUNS_BEFORE[zeros.min(7)][usize::from(run) & 15];
-        bits.write(len.into(), code.into());
+        add(RUNS_BEFORE[zeros.min(7)][usize::from(run) & 15]);
         zeros -= usize::from(run);
     }
+    bits.write_long(codes_len, codes);
     Ok(())
 }
 

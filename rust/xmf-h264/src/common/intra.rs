@@ -2,6 +2,11 @@
 //!
 //! The functions take copies of the samples around a block. So the output can be in the same plane.
 
+use bytemuck::cast;
+use wide::{i16x8, u8x16};
+
+use super::lanes::{average_down, average_up, for_each_row, narrow, store};
+
 /// Prediction of a 4x4 block. The first nine have the numbers of the stream.
 ///
 /// If the samples at the right of those above are not available, the caller repeats the last one that is.
@@ -26,12 +31,40 @@ pub enum Intra4x4 {
 }
 
 /// Samples around a 4x4 block. Those that a prediction does not use can have any value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Around4x4 {
-    /// The four samples above, then the four at their right.
-    pub above: [u8; 8],
-    pub left: [u8; 4],
-    pub corner: u8,
+    /// The samples in one line, from the lowest byte: those on the left from the bottom, the corner, then those above.
+    /// The first one is there twice, and the last one three times.
+    line: u128,
+    /// `middle` of each sample and the next one.
+    middles: u128,
+    /// `smooth` of each sample and the next two.
+    smooths: u128,
+}
+
+impl Around4x4 {
+    /// Positions of the lowest sample on the left, and of the first one above.
+    const LEFT: u32 = 1;
+    const ABOVE: u32 = 6;
+
+    /// Takes the four samples above and the four at their right, those on the left and the one in the corner.
+    #[inline(always)]
+    pub fn new(above: [u8; 8], left: [u8; 4], corner: u8) -> Self {
+        let last = u128::from(above[7]);
+        let below = u32::from_be_bytes(left);
+        let line = u128::from(left[3])
+            | u128::from(below) << 8
+            | u128::from(corner) << 40
+            | u128::from(u64::from_le_bytes(above)) << 48
+            | last << 112
+            | last << 120;
+        let [first, second, third]: [u8x16; 3] = [line, line >> 8, line >> 16].map(cast);
+        Around4x4 {
+            line,
+            middles: cast(average_up(first, second)),
+            smooths: cast(average_up(average_down(first, third), second)),
+        }
+    }
 }
 
 /// `(a + 2 b + c + 2) / 4`
@@ -53,70 +86,58 @@ fn average(samples: impl Iterator<Item = u8>, shift: u32) -> u8 {
     ((sum + (1 << shift >> 1)) >> shift) as u8
 }
 
+/// Sum of four samples.
+#[inline(always)]
+fn sum_of_four(samples: u32) -> u32 {
+    let pairs = (samples & 0x00FF_00FF) + (samples >> 8 & 0x00FF_00FF);
+    (pairs + (pairs >> 16)) & 0xFFFF
+}
+
 /// Rows of the prediction of a 4x4 block.
 #[inline]
 pub fn predict_4x4(mode: Intra4x4, around: &Around4x4) -> [[u8; 4]; 4] {
-    let Around4x4 { above, left, corner } = *around;
-    let [a, b, c, d, e, f, g, h] = above;
-    let [i, j, k, l] = left;
     // Each diagonal prediction has rows that start at different places of the same samples.
-    match mode {
-        Intra4x4::Vertical => [[a, b, c, d]; 4],
-        Intra4x4::Horizontal => left.map(|sample| [sample; 4]),
-        Intra4x4::Dc => [[average([a, b, c, d].into_iter().chain(left), 3); 4]; 4],
-        Intra4x4::DcLeft => [[average(left.into_iter(), 2); 4]; 4],
-        Intra4x4::DcAbove => [[average([a, b, c, d].into_iter(), 2); 4]; 4],
-        Intra4x4::DcMiddle => [[128; 4]; 4],
-        Intra4x4::DiagonalDownLeft => {
-            let [q, r, s] = [smooth(a, b, c), smooth(b, c, d), smooth(c, d, e)];
-            let [t, u, v, w] = [smooth(d, e, f), smooth(e, f, g), smooth(f, g, h), smooth(g, h, h)];
-            [[q, r, s, t], [r, s, t, u], [s, t, u, v], [t, u, v, w]]
-        }
-        Intra4x4::DiagonalDownRight => {
-            let [q, r, s] = [smooth(l, k, j), smooth(k, j, i), smooth(j, i, corner)];
-            let t = smooth(i, corner, a);
-            let [u, v, w] = [smooth(corner, a, b), smooth(a, b, c), smooth(b, c, d)];
-            [[t, u, v, w], [s, t, u, v], [r, s, t, u], [q, r, s, t]]
-        }
+    let middles = |start: u32| (around.middles >> (8 * start)) as u32;
+    let smooths = |start: u32| (around.smooths >> (8 * start)) as u32;
+    let above = (around.line >> (8 * Around4x4::ABOVE)) as u32;
+    let left = (around.line >> (8 * Around4x4::LEFT)) as u32;
+    let flat = |sum: u32, shift: u32| [((sum + (1 << shift >> 1)) >> shift) * 0x0101_0101; 4];
+    let rows = match mode {
+        Intra4x4::Vertical => [above; 4],
+        Intra4x4::Horizontal => left.to_be_bytes().map(|sample| u32::from(sample) * 0x0101_0101),
+        Intra4x4::Dc => flat(sum_of_four(above) + sum_of_four(left), 3),
+        Intra4x4::DcLeft => flat(sum_of_four(left), 2),
+        Intra4x4::DcAbove => flat(sum_of_four(above), 2),
+        Intra4x4::DcMiddle => flat(128, 0),
+        Intra4x4::DiagonalDownLeft => [smooths(6), smooths(7), smooths(8), smooths(9)],
+        Intra4x4::DiagonalDownRight => [smooths(4), smooths(3), smooths(2), smooths(1)],
         Intra4x4::VerticalRight => {
-            let [q, r, s, t] = [middle(corner, a), middle(a, b), middle(b, c), middle(c, d)];
-            let [u, v, w, x] = [
-                smooth(i, corner, a),
-                smooth(corner, a, b),
-                smooth(a, b, c),
-                smooth(b, c, d),
-            ];
-            let [y, z] = [smooth(corner, i, j), smooth(i, j, k)];
-            [[q, r, s, t], [u, v, w, x], [y, q, r, s], [z, u, v, w]]
+            let (first, second) = (middles(5), smooths(4));
+            [
+                first,
+                second,
+                first << 8 | smooths(3) & 0xFF,
+                second << 8 | smooths(2) & 0xFF,
+            ]
         }
+        Intra4x4::VerticalLeft => [middles(6), smooths(6), middles(7), smooths(7)],
         Intra4x4::HorizontalDown => {
-            let [q, r, s, t] = [middle(corner, i), middle(i, j), middle(j, k), middle(k, l)];
-            let [u, v, w, x] = [
-                smooth(i, corner, a),
-                smooth(corner, i, j),
-                smooth(i, j, k),
-                smooth(j, k, l),
-            ];
-            let [y, z] = [smooth(corner, a, b), smooth(a, b, c)];
-            [[q, u, y, z], [r, v, q, u], [s, w, r, v], [t, x, s, w]]
-        }
-        Intra4x4::VerticalLeft => {
-            let [q, r, s, t, u] = [middle(a, b), middle(b, c), middle(c, d), middle(d, e), middle(e, f)];
-            let [v, w, x, y, z] = [
-                smooth(a, b, c),
-                smooth(b, c, d),
-                smooth(c, d, e),
-                smooth(d, e, f),
-                smooth(e, f, g),
-            ];
-            [[q, r, s, t], [v, w, x, y], [r, s, t, u], [w, x, y, z]]
+            let pairs = u8x16::unpack_low(cast(around.middles >> 8), cast(around.smooths >> 8));
+            let pairs = cast::<u8x16, u128>(pairs);
+            [
+                (pairs >> 48) as u32 & 0xFFFF | smooths(5) << 16,
+                (pairs >> 32) as u32,
+                (pairs >> 16) as u32,
+                pairs as u32,
+            ]
         }
         Intra4x4::HorizontalUp => {
-            let [q, r, s] = [middle(i, j), middle(j, k), middle(k, l)];
-            let [u, v, w] = [smooth(i, j, k), smooth(j, k, l), smooth(k, l, l)];
-            [[q, u, r, v], [r, v, s, w], [s, w, l, l], [l, l, l, l]]
+            let ([_, c, b, a], [f, e, d, _]) = (middles(0).to_le_bytes(), smooths(0).to_le_bytes());
+            let last = left as u8;
+            return [[a, d, b, e], [b, e, c, f], [c, f, last, last], [last; 4]];
         }
-    }
+    };
+    rows.map(u32::to_le_bytes)
 }
 
 /// Prediction of a 16x16 block. The first four have the numbers of the stream.
@@ -185,9 +206,7 @@ impl<const N: usize> Around<N> {
 
 #[inline(always)]
 fn fill<const N: usize>(out: &mut [u8], stride: usize, row: impl Fn(usize) -> [u8; N]) {
-    for (y, out) in (0..N).zip(out.chunks_mut(stride)) {
-        out[..N].copy_from_slice(&row(y));
-    }
+    for_each_row::<N, N>(out, stride, |y, out| out[..N].copy_from_slice(&row(y)));
 }
 
 /// Predicts a luma block at the start of `out`.
@@ -257,9 +276,12 @@ fn predict_plane<const N: usize>(around: &Around<N>, out: &mut [u8], stride: usi
     let (across, down) = (slope(above) as i16, slope(left) as i16);
     let middle = 16 * (i16::from(above[N - 1]) + i16::from(left[N - 1])) + 16;
     let before = N as i16 / 2 - 1;
-    fill::<N>(out, stride, |y| {
-        let start = middle + (y as i16 - before) * down - before * across;
-        std::array::from_fn(|x| ((start + x as i16 * across) >> 5).clamp(0, 255) as u8)
+    let steps = i16x8::new([0, 1, 2, 3, 4, 5, 6, 7]) * i16x8::splat(across);
+    let mut first = i16x8::splat(middle - before * down - before * across) + steps;
+    for_each_row::<N, N>(out, stride, |_, out| {
+        let last = first + i16x8::splat(across << 3);
+        store::<N>(narrow(first >> 5, last >> 5), out);
+        first += i16x8::splat(down);
     });
 }
 
@@ -267,22 +289,20 @@ fn predict_plane<const N: usize>(around: &Around<N>, out: &mut [u8], stride: usi
 mod tests {
     use super::*;
 
-    const AROUND: Around4x4 = Around4x4 {
-        above: [10, 20, 40, 80, 160, 120, 60, 30],
-        left: [200, 100, 50, 25],
-        corner: 250,
-    };
+    const ABOVE: [u8; 8] = [10, 20, 40, 80, 160, 120, 60, 30];
+    const LEFT: [u8; 4] = [200, 100, 50, 25];
+    const CORNER: u8 = 250;
 
     /// A sample of a diagonal prediction, by the formulas of clause 8.3.1.2, with the samples around in one line: the
     /// left ones from the bottom, the corner, then those above.
     fn simple_diagonal(mode: Intra4x4, x: i32, y: i32) -> u8 {
         let above = |x: i32| match x {
-            -1 => AROUND.corner,
-            _ => AROUND.above[x.min(7) as usize],
+            -1 => CORNER,
+            _ => ABOVE[x.min(7) as usize],
         };
         let left = |y: i32| match y {
-            -1 => AROUND.corner,
-            _ => AROUND.left[y.min(3) as usize],
+            -1 => CORNER,
+            _ => LEFT[y.min(3) as usize],
         };
         let line = |i: i32| if i >= 0 { above(i - 1) } else { left(-i - 1) };
         let smooth_at = |i: i32| smooth(line(i - 1), line(i), line(i + 1));
@@ -329,13 +349,17 @@ mod tests {
             Intra4x4::HorizontalUp,
         ] {
             let expected = std::array::from_fn(|y| std::array::from_fn(|x| simple_diagonal(mode, x as i32, y as i32)));
-            assert_eq!(predict_4x4(mode, &AROUND), expected, "{mode:?}");
+            assert_eq!(
+                predict_4x4(mode, &Around4x4::new(ABOVE, LEFT, CORNER)),
+                expected,
+                "{mode:?}"
+            );
         }
     }
 
     #[test]
     fn simple_predictions_of_4x4() {
-        let rows = |mode| predict_4x4(mode, &AROUND);
+        let rows = |mode| predict_4x4(mode, &Around4x4::new(ABOVE, LEFT, CORNER));
         assert_eq!(rows(Intra4x4::Vertical), [[10, 20, 40, 80]; 4]);
         assert_eq!(rows(Intra4x4::Horizontal), [[200; 4], [100; 4], [50; 4], [25; 4]]);
         assert_eq!(rows(Intra4x4::Dc), [[66; 4]; 4]);
