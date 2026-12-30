@@ -230,7 +230,7 @@ fn sound_track(sound: &StreamHeader) -> Track {
 }
 
 /// Creates a file that other programs can read, but not change, while it is open.
-fn create(path: &Path) -> io::Result<File> {
+pub(crate) fn create(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(windows)]
@@ -242,7 +242,7 @@ fn create(path: &Path) -> io::Result<File> {
 }
 
 /// Returns the date, in nanoseconds since the start of 2001.
-fn date_utc_ns() -> Option<i64> {
+pub(crate) fn date_utc_ns() -> Option<i64> {
     const START_OF_2001: i64 = 978_307_200;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let seconds = i64::try_from(now.as_secs()).ok()?;

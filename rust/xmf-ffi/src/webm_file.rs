@@ -1,10 +1,8 @@
 //! Writes the frames that an application gives, as WebM.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, mem};
 
 use xmf_stream::BufferWriter;
@@ -13,7 +11,7 @@ use xmf_webm::{
     TrackSettings, Vp9Config,
 };
 
-use crate::writer::Destination;
+use crate::writer::{self, Destination};
 
 /// Size of the writes to the file. Other programs can read the file meanwhile.
 const FILE_BLOCK: usize = 4096;
@@ -421,7 +419,7 @@ impl WebmFile {
         let State::Waiting(output, mut waiting) = mem::replace(&mut self.state, State::Failed) else {
             return Err(FileError::Argument);
         };
-        self.header.date_utc_ns = date_utc_ns();
+        self.header.date_utc_ns = writer::date_utc_ns();
         for index in mem::take(&mut self.incomplete) {
             if let Some(track) = self.header.tracks.get_mut(index) {
                 if track.codec_id == CodecId::Av1 {
@@ -528,27 +526,7 @@ fn config_from(track: &Track, first: Frame<'_>) -> Option<Vec<u8>> {
 
 fn open(destination: &Destination) -> io::Result<Output> {
     Ok(match destination {
-        Destination::File(path) => Output::File(BufWriter::with_capacity(FILE_BLOCK, create(path)?)),
+        Destination::File(path) => Output::File(BufWriter::with_capacity(FILE_BLOCK, writer::create(path)?)),
         Destination::Buffer(buffer) => Output::Buffer(BufferWriter::new(buffer.clone())),
     })
-}
-
-/// Creates a file that other programs can read, but not change, while it is open.
-fn create(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(windows)]
-    {
-        const FILE_SHARE_READ: u32 = 1;
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
-    }
-    options.open(path)
-}
-
-/// Returns the date, in nanoseconds since the start of 2001.
-fn date_utc_ns() -> Option<i64> {
-    const START_OF_2001: i64 = 978_307_200;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let seconds = i64::try_from(now.as_secs()).ok()?;
-    (seconds - START_OF_2001).checked_mul(1_000_000_000)
 }
