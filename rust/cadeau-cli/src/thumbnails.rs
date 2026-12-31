@@ -3,12 +3,13 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use xmf_media::{MaxSize, Preview};
+use xmf_media::MaxSize;
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::json::{Json, Object};
+use crate::key::{Key, KEY};
 use crate::new_file::{finish_all, numbered, Existing, Output};
 use crate::picture::{Encoding, QUALITY};
 use crate::text::{clean, Time};
@@ -17,7 +18,7 @@ const COUNT: Opt = Opt::value("--count");
 const EVERY: Opt = Opt::value("--every");
 const MAX_SIDE: Opt = Opt::value("--max-side");
 
-pub(crate) const OPTIONS: &[Opt] = &[COUNT, EVERY, MAX_SIDE, QUALITY, OUTPUT, JSON, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[COUNT, EVERY, MAX_SIDE, QUALITY, KEY, OUTPUT, JSON, FORCE];
 
 /// With more pictures, the names would no longer have the same length.
 const MAX_COUNT: u64 = 999;
@@ -82,9 +83,12 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         height: Some(max_side),
     };
     let existing = Existing::from_force(args.has(FORCE.name));
+    let key = Key::take(&mut args, &KEY)?;
+    let key_path = key.as_ref().and_then(Key::path);
+    let inputs: Vec<_> = [path.as_path()].into_iter().chain(key_path).collect();
 
     input::open(&path)?;
-    let mut preview = Preview::open(&path).map_err(|error| Failure::read(&path, &error))?;
+    let mut preview = input::open_preview(&path, key.as_ref())?;
     let end_ns = preview.end_ns().map_err(|error| Failure::read(&path, &error))?;
     let times = places
         .times(end_ns)
@@ -97,7 +101,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     for (number, asked_ns) in (1..).zip(times) {
         let result = match preview.next_picture(asked_ns, limits) {
             Ok(picture) => {
-                let output = Output::create(numbered(&output, number), existing, &[&path])?;
+                let output = Output::create(numbered(&output, number), existing, &inputs)?;
                 encoding.save(&picture, &output)?;
                 let saved = Saved {
                     path: output.path().to_owned(),

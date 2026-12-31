@@ -33,8 +33,9 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
  * **Read** the packets of a file from any time, decode them to pictures, and make thumbnails and short clips.
  * **Edit** WebM files without encoding them again: cut, join, split, and remove the parts where nothing happens.
  * **Check and repair** files that were interrupted or damaged.
+ * **Encrypt** WebM files, while they are recorded or later. Browsers made from Chromium play them with the key.
 
-The crate [xmf-webm](rust/xmf-webm/PORTING.md) can also encrypt WebM files, which is not in the C interface. [cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM with VP8 and VP9 in a browser, as WebAssembly.
+[cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM with VP8 and VP9 in a browser, as WebAssembly.
 
 ### Which codec?
 
@@ -44,6 +45,29 @@ The crate [xmf-webm](rust/xmf-webm/PORTING.md) can also encrypt WebM files, whic
 | VP9 | A better picture, mostly after a change of the whole screen, for more processor time and memory. |
 | AV1 | Sharp text in small files, for more processor time. Old devices cannot play it. |
 | H.264 | MP4 files, which nearly all programs and devices play. They have no sound, events or tags yet. |
+
+## Command-line tool
+
+`cadeau` works with recordings without writing a program. It only needs its own file, not libxmf. It is not released yet: `cargo build --release -p cadeau-cli` in the `rust` directory makes `rust/target/release/cadeau`.
+
+| Command | What it does |
+| --- | --- |
+| `info` | Tells what a recording has, and what is wrong in it |
+| `events` | Gives the events and other texts, as text, JSON or CSV |
+| `picture`, `thumbnails` | Save what a recording shows at a time, or small pictures of all of it, as PNG, JPEG, WebP or BMP |
+| `cut`, `join`, `split`, `shorten` | Edit WebM files without encoding them again |
+| `remux` | Makes a copy where players can seek, from a recording that was interrupted or that a browser made |
+| `check`, `repair` | Tell what is damaged, and copy the rest |
+| `encrypt`, `decrypt` | Make a copy that needs a key, or that no longer needs it |
+
+```powershell
+cadeau info recording.webm
+cadeau cut recording.webm --start 1:30 --end 2:00 -o part.webm
+cadeau thumbnails recording.webm --count 10 -o small.jpg
+cadeau encrypt recording.webm --key key.txt -o encrypted.webm
+```
+
+The recording never changes, and a file is only replaced with `--force`. A key comes from a file or from the standard input, never from the command line, where others could see it. Many commands have `--json` for programs. `cadeau COMMAND --help` tells the rest, and `cadeau --help` tells the exit codes.
 
 ## Building
 

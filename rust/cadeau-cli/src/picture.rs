@@ -5,11 +5,12 @@ use std::io::Write;
 use std::path::Path;
 
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, JpegQuality, LossyQuality, WebPCompression};
-use xmf_media::{MaxSize, Preview, PreviewMode, PreviewPicture};
+use xmf_media::{MaxSize, PreviewMode, PreviewPicture};
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
+use crate::key::{Key, KEY};
 use crate::new_file::{Existing, Output};
 use crate::text::Time;
 
@@ -17,7 +18,7 @@ const AT: Opt = Opt::value("--at");
 const KEY_FRAME: Opt = Opt::flag("--key-frame");
 pub(crate) const QUALITY: Opt = Opt::value("--quality");
 
-pub(crate) const OPTIONS: &[Opt] = &[AT, KEY_FRAME, QUALITY, OUTPUT, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[AT, KEY_FRAME, QUALITY, KEY, OUTPUT, FORCE];
 
 pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
     let path = args.take_file()?;
@@ -30,11 +31,14 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     } else {
         PreviewMode::Exact
     };
+    let key = Key::take(&mut args, &KEY)?;
 
     // This tells sooner that the file is not a recording.
     input::open(&path)?;
-    let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
-    let mut preview = Preview::open(&path).map_err(|error| Failure::read(&path, &error))?;
+    let key_path = key.as_ref().and_then(Key::path);
+    let inputs: Vec<_> = [path.as_path()].into_iter().chain(key_path).collect();
+    let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &inputs)?;
+    let mut preview = input::open_preview(&path, key.as_ref())?;
     let picture = preview
         .picture(time_ns, mode, MaxSize::default())
         .map_err(|error| Failure::read(&path, &error))?;

@@ -9,6 +9,7 @@ use {xmf_av1 as _, xmf_h264 as _, xmf_vp8 as _, xmf_vp9 as _};
 mod args;
 mod check;
 mod cut;
+mod encrypt;
 mod events;
 mod failure;
 mod help;
@@ -16,6 +17,7 @@ mod info;
 mod input;
 mod join;
 mod json;
+mod key;
 mod new_file;
 mod pattern;
 mod picture;
@@ -76,6 +78,14 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
         Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),
         Some("split") => command_with(stdout, "split", help::SPLIT, split::OPTIONS, rest, split::run),
         Some("remux") => command_with(stdout, "remux", help::REMUX, remux::OPTIONS, rest, remux::run),
+        Some("encrypt") => {
+            let (help, options) = (help::ENCRYPT, encrypt::ENCRYPT_OPTIONS);
+            command_with(stdout, "encrypt", help, options, rest, encrypt::encrypt)
+        }
+        Some("decrypt") => {
+            let (help, options) = (help::DECRYPT, encrypt::DECRYPT_OPTIONS);
+            command_with(stdout, "decrypt", help, options, rest, encrypt::decrypt)
+        }
         _ => {
             let name = text::quoted(command.as_ref());
             Err(Failure::usage(None, &format!("unknown command {name}")))

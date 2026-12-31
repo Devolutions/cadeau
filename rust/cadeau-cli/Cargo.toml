@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "Command-line tool for recordings"
 publish = false # Not released yet.
 edition.workspace = true
-rust-version = "1.84" # For `xmf-media`.
+rust-version = "1.89" # For `xmf-aes`.
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -20,6 +20,7 @@ doc = false # The library `cadeau` has the same name.
 workspace = true
 
 [dependencies]
+xmf-aes = { path = "../xmf-aes" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }

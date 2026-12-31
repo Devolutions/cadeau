@@ -111,6 +111,13 @@ impl Args {
         self.options.iter().any(|(option, _)| *option == name)
     }
 
+    /// Returns the value of an option.
+    pub(crate) fn value(&self, name: &str) -> Option<&OsStr> {
+        let mut options = self.options.iter();
+        let option = options.find(|(option, _)| *option == name);
+        option.map(|(_, value)| value.as_os_str())
+    }
+
     /// Returns the value of an option and removes it.
     pub(crate) fn take(&mut self, name: &str) -> Option<OsString> {
         let index = self.options.iter().position(|(option, _)| *option == name)?;

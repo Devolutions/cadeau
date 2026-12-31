@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::{error, fmt, io};
 
-use xmf_webm::RemuxError;
+use xmf_webm::{ParseError, RemuxError, TrackEncoding};
 
 use crate::text::{clean, quoted};
 
@@ -35,6 +35,25 @@ impl Failure {
 
     pub(crate) fn read(path: &Path, error: &(dyn error::Error + 'static)) -> Self {
         Self::Work(format!("cannot read {}: {}", quoted(path), causes(error)))
+    }
+
+    /// Same as [`read`](Self::read), for the commands that can have a key.
+    pub(crate) fn read_with_key(path: &Path, error: &(dyn error::Error + 'static)) -> Self {
+        let mut errors = std::iter::successors(Some(error), |error| error.source());
+        let needs_key = errors.any(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(ParseError::Encoded {
+                    encoding: TrackEncoding::Encrypted,
+                    ..
+                })
+            )
+        });
+        if needs_key {
+            let path = quoted(path);
+            return Self::Work(format!("{path} is encrypted: its key is needed, with \"--key\""));
+        }
+        Self::read(path, error)
     }
 
     pub(crate) fn write(path: &Path, error: &(dyn error::Error + 'static)) -> Self {

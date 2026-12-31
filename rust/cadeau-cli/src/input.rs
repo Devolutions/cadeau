@@ -3,9 +3,10 @@
 use std::fs::File;
 use std::path::Path;
 
-use xmf_media::{Container, Error};
+use xmf_media::{Container, Error, Preview};
 
 use crate::failure::Failure;
+use crate::key::Key;
 use crate::text::quoted;
 
 /// Opens a file and tells its format, from its content.
@@ -17,6 +18,15 @@ pub(crate) fn open(path: &Path) -> Result<(File, Container), Failure> {
         error => Failure::read(path, &error),
     })?;
     Ok((file, container))
+}
+
+/// Opens a recording to make pictures. A wrong key gives an error with the first one.
+pub(crate) fn open_preview(path: &Path, key: Option<&Key>) -> Result<Preview, Failure> {
+    let preview = match key {
+        Some(key) => Preview::open_with_cipher(path, key.cipher()),
+        None => Preview::open(path),
+    };
+    preview.map_err(|error| Failure::read_with_key(path, &error))
 }
 
 /// Fails if the file is MP4. Others can be WebM with a damaged start.

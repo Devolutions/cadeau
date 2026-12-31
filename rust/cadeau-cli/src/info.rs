@@ -15,10 +15,11 @@ use crate::check::find_problems;
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::json::{Json, Object};
+use crate::key::{to_hex, Key, KEY};
 use crate::problem;
 use crate::text::{clean, quoted, Count, Time};
 
-pub(crate) const OPTIONS: &[Opt] = &[JSON];
+pub(crate) const OPTIONS: &[Opt] = &[KEY, JSON];
 
 /// What a recording has.
 #[derive(Debug)]
@@ -43,7 +44,9 @@ struct TrackInfo {
     kind: Kind,
     codec: String,
     name: Option<String>,
-    /// `None` when the frames are encrypted or compressed.
+    /// The ID of its key, if it is encrypted.
+    key_id: Option<String>,
+    /// Without the key, encrypted frames cannot be read. Compressed ones never can.
     frames: Result<Frames, TrackEncoding>,
 }
 
@@ -98,11 +101,12 @@ impl Frames {
 
 pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
     let path = args.take_file()?;
+    let key = Key::take(&mut args, &KEY)?;
     let (file, container) = input::open(&path)?;
     let info = if container == Container::Mp4 {
         read_mp4(&path, file)?
     } else {
-        read_webm(&path, file)?
+        read_webm(&path, file, key.as_ref())?
     };
     let result = if args.has(JSON.name) {
         write!(stdout, "{}", to_json(&info).lines())
@@ -149,6 +153,7 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
             },
             codec: codec.to_owned(),
             name: None,
+            key_id: None,
             frames: Ok(frames),
         }],
         tags: Vec::new(),
@@ -158,10 +163,13 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
     })
 }
 
-fn read_webm(path: &Path, file: File) -> Result<Info, Failure> {
+fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure> {
     let failure = |error: ParseError| Failure::read(path, &error);
     let size = size_of(path, &file)?;
     let mut reader = Reader::new(file).map_err(failure)?;
+    if let Some(key) = key {
+        key.unlock(path, &mut reader)?;
+    }
     let mut tracks = Vec::new();
     for index in 0..reader.header().tracks.len() {
         let Some(number) = reader.header().track_number(index) else {
@@ -243,6 +251,7 @@ fn describe_track(track: &Track) -> TrackInfo {
         kind,
         codec: codec.to_owned(),
         name: track.name.as_deref().map(to_text),
+        key_id: track.encryption.as_ref().map(|encryption| to_hex(&encryption.key_id)),
         frames: Ok(Frames::default()),
     }
 }
@@ -340,18 +349,20 @@ fn track_to_json(track: &TrackInfo) -> Object {
         Kind::Text => object.with("type", "text").with("codec", codec),
     };
     let object = object.with_some("name", track.name.as_deref());
-    let frames = match &track.frames {
-        Ok(frames) => frames,
-        Err(encoding) => return object.with("encoding", encoding_name(*encoding)),
+    let object = match &track.frames {
+        Err(encoding) => object.with("encoding", encoding_name(*encoding)),
+        Ok(frames) => {
+            let object = object.with("frames", frames.count).with("bytes", frames.bytes);
+            if matches!(track.kind, Kind::Video { .. }) {
+                object
+                    .with("keyFrames", frames.key_frames)
+                    .with("maxKeyFrameGapNs", frames.max_key_gap_ns)
+            } else {
+                object
+            }
+        }
     };
-    let object = object.with("frames", frames.count).with("bytes", frames.bytes);
-    if matches!(track.kind, Kind::Video { .. }) {
-        object
-            .with("keyFrames", frames.key_frames)
-            .with("maxKeyFrameGapNs", frames.max_key_gap_ns)
-    } else {
-        object
-    }
+    object.with_some("keyId", track.key_id.as_deref())
 }
 
 fn encoding_name(encoding: TrackEncoding) -> &'static str {
@@ -430,11 +441,17 @@ fn write_track(track: &TrackInfo, output: &mut dyn Write) -> io::Result<()> {
         write!(output, ", {}", quoted(name.as_ref()))?;
     }
     writeln!(output)?;
+    if let Some(id) = &track.key_id {
+        writeln!(output, "{:<13}encrypted, key ID {id}", "")?;
+    }
     let frames = match &track.frames {
         Ok(frames) => frames,
         Err(encoding) => {
-            let state = encoding_name(*encoding);
-            return writeln!(output, "{:<13}{state}: the frames cannot be read", "");
+            let reason = match encoding {
+                TrackEncoding::Encrypted => "without the key, its frames cannot be read",
+                _ => "compressed: its frames cannot be read",
+            };
+            return writeln!(output, "{:<13}{reason}", "");
         }
     };
     let unit = if matches!(track.kind, Kind::Text) {

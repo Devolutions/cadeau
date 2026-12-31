@@ -16,6 +16,8 @@ Commands:
   remux       Copies a recording to a file where players can seek
   check       Tells what is wrong in a recording
   repair      Copies what can be read of a damaged recording
+  encrypt     Copies a recording so that only those who have a key can read it
+  decrypt     Copies an encrypted recording so that anyone can read it
 
 "cadeau COMMAND --help" tells more about a command.
 
@@ -37,11 +39,13 @@ Exit codes:
 pub(crate) const INFO: &str = r#"Tells what a recording has: its tracks, tags, chapters and duration, and what
 is wrong in it. This reads the whole file, but does not decode the pictures.
 
-Usage: cadeau info FILE [--json]
+Usage: cadeau info FILE [--key KEYFILE] [--json]
 
 Options:
-      --json  Prints JSON, for programs
-  -h, --help  Prints this text
+      --key KEYFILE  File with the key of an encrypted recording, or - for the
+                     standard input. "cadeau encrypt --help" tells more
+      --json         Prints JSON, for programs
+  -h, --help         Prints this text
 
 A recording that is not finished is live, or was interrupted. This is not
 damage, even if its last frame is not complete.
@@ -56,9 +60,11 @@ and "version" changes if the others do.
 
 pub(crate) const EVENTS: &str = r#"Gives the texts of a recording, such as the events that were added to it.
 
-Usage: cadeau events FILE [--json | --csv] [-o OUTPUT]
+Usage: cadeau events FILE [--key KEYFILE] [--json | --csv] [-o OUTPUT]
 
 Options:
+      --key KEYFILE    File with the key of an encrypted recording, or - for
+                       the standard input. "cadeau encrypt --help" tells more
       --json           Gives JSON, for programs
       --csv            Gives CSV, for spreadsheets
   -o, --output OUTPUT  Writes a file, as UTF-8
@@ -90,7 +96,8 @@ it is only not finished, has no index, has a gap in its sound, or has something
 after its end.
 
 For encrypted tracks, only the number of frames, their times and their sizes
-are checked. Compressed tracks are not checked.
+are checked, even with --pictures. To check the pictures, use "cadeau decrypt"
+before. Compressed tracks are not checked.
 "#;
 
 pub(crate) const REPAIR: &str = r#"Copies what can be read of a WebM recording, and tells what is wrong in it.
@@ -120,12 +127,15 @@ then made too.
 pub(crate) const PICTURE: &str = r#"Saves the picture that a recording shows at a time.
 
 Usage: cadeau picture FILE --at TIME -o OUTPUT [--key-frame] [--quality NUMBER]
+                      [--key KEYFILE]
 
 Options:
       --at TIME         Time in the recording, such as 90, 1:30 or 1:02:03.5
       --key-frame       Takes the key frame before, which is faster
       --quality NUMBER  From 0 to 100, for JPEG and WebP. Without this option,
                         it is 90 for JPEG, and WebP is exact
+      --key KEYFILE     File with the key of an encrypted recording, or - for
+                        the standard input. "cadeau encrypt --help" tells more
   -o, --output OUTPUT   The picture: its name ends with .png, .jpg, .webp or
                         .bmp
       --force           Replaces this file if it exists
@@ -138,7 +148,8 @@ MP4 files: the picture comes from the first video track.
 pub(crate) const THUMBNAILS: &str = r#"Saves small pictures of a recording.
 
 Usage: cadeau thumbnails FILE -o OUTPUT (--count NUMBER | --every TIME)
-                         [--max-side PIXELS] [--quality NUMBER] [--json]
+                         [--max-side PIXELS] [--quality NUMBER]
+                         [--key KEYFILE] [--json]
 
 Options:
       --count NUMBER     How many pictures, at equal distances: 999 at most
@@ -146,6 +157,8 @@ Options:
       --max-side PIXELS  Largest width and height. The default is 320
       --quality NUMBER   From 0 to 100, for JPEG and WebP. Without this option,
                          it is 90 for JPEG, and WebP is exact
+      --key KEYFILE      File with the key of an encrypted recording, or - for
+                         the standard input. "cadeau encrypt --help" tells more
   -o, --output OUTPUT    With "a.jpg", the files are a-001.jpg, a-002.jpg...
                          The names end with .png, .jpg, .webp or .bmp
       --json             Prints JSON, for programs
@@ -178,7 +191,7 @@ happens. The frames are copied as they are, and the sound stays together with
 the picture.
 
 Damaged parts are left out: use "cadeau check" before. A recording that is
-encrypted cannot be shortened.
+encrypted cannot be shortened: use "cadeau decrypt" before.
 "#;
 
 pub(crate) const CUT: &str = r#"Copies a part of a WebM recording, without encoding it again.
@@ -257,4 +270,45 @@ has everything: sound, events, tags and chapters. MP4 files only keep their
 first video track.
 
 What is damaged is left out without telling it: use "cadeau check" before.
+"#;
+
+pub(crate) const ENCRYPT: &str = r#"Copies a WebM recording so that only those who have a key can read it.
+
+Usage: cadeau encrypt FILE --key KEYFILE -o OUTPUT [--key-id ID]
+                      [--old-key KEYFILE]
+
+Options:
+      --key KEYFILE      File with the key: 32 hexadecimal digits, or 16 bytes.
+                         With - this reads the standard input
+      --key-id ID        Name of the key, as 2 to 128 hexadecimal digits.
+                         Without this option, it is random
+      --old-key KEYFILE  Key of the recording, if it is encrypted already
+  -o, --output OUTPUT    The copy
+      --force            Replaces this file if it exists
+  -h, --help             Prints this text
+
+The key must be random. This makes one: openssl rand -hex 16 > key.txt
+Without the key, nobody can read the copy again. It is best to have another key
+for each recording: a stolen key then opens only one.
+
+This encrypts the pictures, the sound and the events. Anyone can still read the
+title, the tags, the chapters, the ID of the key, and the times and sizes of
+the frames. This prints the ID of the key.
+
+The recording does not change, so anyone can still read it.
+"#;
+
+pub(crate) const DECRYPT: &str = r#"Copies an encrypted WebM recording so that anyone can read it.
+
+Usage: cadeau decrypt FILE --key KEYFILE -o OUTPUT
+
+Options:
+      --key KEYFILE    File with the key: 32 hexadecimal digits, or 16 bytes.
+                       With - this reads the standard input
+  -o, --output OUTPUT  The copy
+      --force          Replaces this file if it exists
+  -h, --help           Prints this text
+
+A wrong key is an error, but only the pictures tell it: a recording without
+pictures gives noise.
 "#;

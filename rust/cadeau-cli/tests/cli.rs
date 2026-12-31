@@ -4,10 +4,11 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use xmf_aes::Aes128;
 use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
 use xmf_webm::{
@@ -291,10 +292,12 @@ fn encrypted_recordings_have_no_frames() {
     let path = folder.file("a.webm", &rich(Some(Encryption::new(b"key"))));
     let text = with_file("info", &path, &[]);
     text.check_success();
-    assert!(text.stdout.contains("encrypted: the frames cannot be read"), "{text:?}");
+    let expected = "encrypted, key ID 6b6579\n             without the key, its frames cannot be read\n";
+    assert!(text.stdout.contains(expected), "{text:?}");
     let json = with_file("info", &path, &["--json"]);
     assert!(
-        json.stdout.contains("\"height\": 480, \"encoding\": \"encrypted\"}"),
+        json.stdout
+            .contains("\"height\": 480, \"encoding\": \"encrypted\", \"keyId\": \"6b6579\"}"),
         "{json:?}"
     );
     // They are not encrypted.
@@ -493,7 +496,7 @@ fn encrypted_recordings_can_be_copied() {
         to_file(command, &path, &output, options).check_success();
         let info = with_file("info", &output, &[]).stdout;
         assert!(
-            info.contains("encrypted: the frames cannot be read"),
+            info.contains("without the key, its frames cannot be read"),
             "{command}: {info}"
         );
         assert!(with_file("events", &output, &[]).stdout.contains("dir\\nexit"));
@@ -520,6 +523,208 @@ fn encrypted_recordings_can_be_copied() {
     // This needs the key.
     let picture = folder.path("a.png");
     to_file("picture", &path, &picture, &["--at", "0"]).check_failure(1, "encrypted");
+}
+
+const KEY: &str = "2b7e151628aed2a6abf7158809cf4f3c";
+const OTHER_KEY: &str = "2b7e151628aed2a6abf7158809cf4f3d";
+
+/// Runs a command that reads a key from its standard input.
+fn with_input(args: &[&OsStr], input: &str) -> Result {
+    let mut command = cadeau();
+    command.args(args);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    // It can end without reading.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    Result {
+        code: output.status.code().unwrap(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+/// Returns the frames of a file, with their tracks and times.
+fn frames_of(path: &Path, cipher: Option<(&[u8], Aes128)>) -> Vec<(u8, u64, Vec<u8>)> {
+    let mut reader = Reader::new(File::open(path).unwrap()).unwrap();
+    if let Some((id, cipher)) = cipher {
+        reader.add_cipher(id, cipher);
+    }
+    let mut frames = Vec::new();
+    while let Some(packet) = reader.next_frame().unwrap() {
+        let frame = packet.frame;
+        frames.push((frame.track.get(), frame.timestamp_ns, frame.data.to_vec()));
+    }
+    frames
+}
+
+#[test]
+fn recordings_can_be_encrypted_and_decrypted() {
+    let folder = Folder::new("encrypt");
+    let path = folder.file("a.webm", &rich(None));
+    let key = folder.file("key.txt", format!("{KEY}\r\n").as_bytes());
+    let key = key.to_str().unwrap();
+    let encrypted = folder.path("b.webm");
+    let options = ["--key", key, "--key-id", "00fF"];
+    let result = to_file("encrypt", &path, &encrypted, &options);
+    result.check_success();
+    assert_eq!(result.stdout, "The ID of the key is 00ff\n");
+
+    // The library reads it, and nothing is in clear.
+    let bytes = u128::from_str_radix(KEY, 16).unwrap().to_be_bytes();
+    let cipher = Aes128::new(&bytes);
+    let frames = frames_of(&path, None);
+    assert_eq!(frames_of(&encrypted, Some((&[0, 0xFF], cipher))), frames);
+    let data = fs::read(&encrypted).unwrap();
+    assert!(!data.windows(7).any(|part| part == b"Notepad"));
+    with_file("check", &encrypted, &[]).check_success();
+    let info = with_file("info", &encrypted, &[]);
+    info.check_success();
+    assert_eq!(info.stdout.matches("encrypted, key ID 00ff").count(), 3, "{info:?}");
+
+    // With the key, everything is as before.
+    let info = with_file("info", &encrypted, &["--key", key]);
+    info.check_success();
+    assert!(info.stdout.contains("30 frames, 3 key frames"), "{info:?}");
+    let events = with_file("events", &encrypted, &["--key", key]);
+    events.check_success();
+    check_expected("events.txt", &events.stdout);
+    let result = with_file("events", &encrypted, &[]);
+    result.check_failure(1, "is encrypted: its key is needed, with \"--key\"");
+
+    let decrypted = folder.path("c.webm");
+    to_file("decrypt", &encrypted, &decrypted, &["--key", key]).check_success();
+    assert_eq!(frames_of(&decrypted, None), frames);
+    let info = |path: &Path| with_file("info", path, &[]).stdout;
+    let without_size = |info: String| info.lines().skip(1).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(without_size(info(&decrypted)), without_size(info(&path)));
+
+    // A key that is not needed changes nothing.
+    assert_eq!(with_file("info", &path, &["--key", key]).stdout, info(&path));
+
+    // Without an ID, it is random.
+    let ids: Vec<_> = (0..2)
+        .map(|_| to_file("encrypt", &path, &encrypted, &["--key", key, "--force"]).stdout)
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[0].trim_end().len(), "The ID of the key is ".len() + 32);
+}
+
+#[test]
+fn wrong_keys_are_errors() {
+    let folder = Folder::new("wrong-keys");
+    let clear = folder.file("clear.webm", &rich(None));
+    let key = folder.file("key", KEY.as_bytes());
+    let other = folder.file("other", OTHER_KEY.as_bytes());
+    let bad = folder.file("bad", b"password");
+    let [key, other, bad] = [&key, &other, &bad].map(|path| path.to_str().unwrap());
+    let path = folder.path("a.webm");
+    to_file("encrypt", &clear, &path, &["--key", key]).check_success();
+    let names = folder.names();
+
+    let output = folder.path("b.webm");
+    let wrong = "the key of track 1 is wrong";
+    // The events alone would not tell it.
+    for command in ["info", "events"] {
+        with_file(command, &path, &["--key", other]).check_failure(1, wrong);
+    }
+    for (command, input, options, message) in [
+        ("decrypt", &path, &["--key", other][..], wrong),
+        ("decrypt", &clear, &["--key", key], "is not encrypted"),
+        ("decrypt", &path, &["--key", bad], "does not have a key"),
+        ("encrypt", &path, &["--key", other], "with \"--old-key\""),
+        ("encrypt", &path, &["--key", other, "--old-key", other], wrong),
+        (
+            "encrypt",
+            &clear,
+            &["--key", key, "--old-key", other],
+            "is not encrypted",
+        ),
+        ("events", &path, &["--key", other], wrong),
+        ("shorten", &path, &[], "encrypted"),
+    ] {
+        to_file(command, input, &output, options).check_failure(1, message);
+    }
+    // The key itself must not be an argument, nor in the message.
+    let result = to_file("decrypt", &path, &output, &["--key", KEY]);
+    result.check_failure(1, "\"--key\" needs the name of a file that has the key, not the key");
+    assert!(!result.stderr.contains(KEY));
+    // No option can replace the file of a key.
+    for command in ["encrypt", "decrypt", "events"] {
+        let input = if command == "encrypt" { &clear } else { &path };
+        let result = to_file(command, input, Path::new(key), &["--key", key, "--force"]);
+        result.check_failure(1, "is also an input");
+    }
+    let mp4 = folder.file("c.mp4", &recordings::recording(VideoCodec::H264));
+    to_file("encrypt", &mp4, &output, &["--key", key]).check_failure(1, "it is not a WebM file");
+    fs::remove_file(&mp4).unwrap();
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn keys_can_come_from_the_standard_input() {
+    let folder = Folder::new("key-input");
+    let clear = folder.file("clear.webm", &rich(None));
+    let [path, changed] = ["a.webm", "b.webm"].map(|name| folder.path(name));
+    let other = folder.file("other", OTHER_KEY.as_bytes());
+    let args = |command: &'static str, input: &PathBuf, output: &PathBuf, others: &[&str]| {
+        let mut args = vec![
+            command.into(),
+            input.clone().into_os_string(),
+            "-o".into(),
+            output.into(),
+        ];
+        args.extend(others.iter().map(|other| std::ffi::OsString::from(*other)));
+        args
+    };
+    let run_with = |args: Vec<std::ffi::OsString>, input: &str| {
+        let args: Vec<_> = args.iter().map(|arg| arg.as_os_str()).collect();
+        with_input(&args, input)
+    };
+    run_with(args("encrypt", &clear, &path, &["--key", "-"]), &format!("{KEY}\n")).check_success();
+    // The new key is in a file, and the old one comes from another program.
+    let other = other.to_str().unwrap();
+    let options = ["--key", other, "--old-key", "-", "--key-id", "01"];
+    run_with(args("encrypt", &path, &changed, &options), KEY).check_success();
+    let events = with_file("events", &changed, &["--key", other]);
+    events.check_success();
+    check_expected("events.txt", &events.stdout);
+
+    let result = run_with(args("encrypt", &path, &changed, &["--key", "-", "--old-key", "-"]), KEY);
+    result.check_failure(2, "can only give one key");
+    let result = run_with(args("decrypt", &path, &folder.path("c"), &["--key", "-"]), "");
+    result.check_failure(1, "the standard input does not have a key");
+}
+
+#[test]
+fn pictures_of_encrypted_recordings_need_the_key() {
+    let folder = Folder::new("encrypted-pictures");
+    let key = folder.file("key", KEY.as_bytes());
+    let other = folder.file("other", OTHER_KEY.as_bytes());
+    let [key, other] = [&key, &other].map(|path| path.to_str().unwrap());
+    let (path, picture) = (folder.path("b.webm"), folder.path("c.png"));
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+        let clear = folder.file("a.webm", &recordings::recording(codec));
+        to_file("encrypt", &clear, &path, &["--key", key, "--force"]).check_success();
+        let options = ["--at", "1.4", "--force", "--key", key];
+        to_file("picture", &path, &picture, &options).check_success();
+        assert!(is_picture(&picture, 7), "{codec}");
+        for command in ["picture", "thumbnails"] {
+            let place = if command == "picture" { "--at" } else { "--count" };
+            let output = folder.path("d.png");
+            let result = to_file(command, &path, &output, &[place, "1"]);
+            result.check_failure(1, "is encrypted: its key is needed, with \"--key\"");
+            let result = to_file(command, &path, &output, &[place, "1", "--key", other]);
+            result.check_failure(1, "the key of track 1 is wrong");
+        }
+        let options = ["--count", "2", "--force", "--key", key];
+        to_file("thumbnails", &path, &picture, &options).check_success();
+        assert!(folder.names().contains(&"c-002.png".to_owned()));
+        assert!(!folder.names().iter().any(|name| name.starts_with('d')));
+    }
 }
 
 #[test]
@@ -899,8 +1104,8 @@ fn wrong_files_give_errors() {
 fn wrong_command_lines_give_errors() {
     run::<&str>([]).check_failure(2, "a command is needed (see \"cadeau --help\")");
     run(["inof"]).check_failure(2, "unknown command \"inof\"");
-    // They are planned.
-    run(["encrypt"]).check_failure(2, "unknown command \"encrypt\"");
+    // It is planned.
+    run(["convert"]).check_failure(2, "unknown command \"convert\"");
     for (args, message) in [
         (&["info"][..], "a file is needed (see \"cadeau info --help\")"),
         (&["info", "a", "b"], "one file too many: \"b\""),
@@ -956,6 +1161,10 @@ fn wrong_command_lines_give_errors() {
             "a size is a number and its unit",
         ),
         (&["split", "a", "-o", "b", "--max-time", "0"], "a limit cannot be 0"),
+        (&["encrypt", "a", "-o", "b"], "the key is needed, with \"--key\""),
+        (&["decrypt", "a", "-o", "b"], "the key is needed, with \"--key\""),
+        (&["encrypt", "a", "-o", "b", "--key-id", "123"], "two for each byte"),
+        (&["encrypt", "a", "-o", "b", "--key-id", ""], "two for each byte"),
     ] {
         run(args).check_failure(2, message);
     }
@@ -1032,10 +1241,20 @@ fn names_can_be_any_bytes() {
 fn damaged_files_are_harmless() {
     let folder = Folder::new("fuzz");
     let count: u32 = std::env::var("CADEAU_FUZZ_COUNT").map_or(10, |count| count.parse().unwrap());
+    let keys = Folder::new("fuzz-key");
+    let key = keys.file("key", KEY.as_bytes());
+    let key = key.to_str().unwrap();
+    let encrypt = |data: &[u8]| {
+        let (path, output) = (keys.file("clear", data), keys.path("encrypted"));
+        to_file("encrypt", &path, &output, &["--key", key, "--key-id", "01", "--force"]).check_success();
+        fs::read(output).unwrap()
+    };
     let files = [
         rich(None),
         recordings::recording(VideoCodec::Vp8),
         recordings::recording(VideoCodec::H264),
+        encrypt(&rich(None)),
+        encrypt(&recordings::recording(VideoCodec::Vp8)),
     ];
     let mut state = 1u64;
     let mut random = |end: usize| {
@@ -1059,13 +1278,13 @@ fn damaged_files_are_harmless() {
             }
         }
         let path = folder.file("a", &data);
-        for (command, option) in [
-            ("info", "--json"),
-            ("info", ""),
-            ("events", "--csv"),
-            ("check", "--pictures"),
+        for (command, options) in [
+            ("info", &["--json"][..]),
+            ("info", &["--key", key]),
+            ("events", &["--csv"]),
+            ("events", &["--csv", "--key", key]),
+            ("check", &["--pictures"]),
         ] {
-            let options: &[&str] = if option.is_empty() { &[] } else { &[option] };
             let result = with_file(command, &path, options);
             assert!(matches!(result.code, 0 | 1 | 3), "{round} {command}: {result:?}");
             assert_eq!(
@@ -1081,12 +1300,15 @@ fn damaged_files_are_harmless() {
         let output = folder.path("b.bmp");
         for (command, options) in [
             ("remux", &[][..]),
-            ("picture", &["--at", "1.5"]),
+            ("picture", &["--at", "1.5", "--key", key]),
             ("cut", &["--start", "1", "--end", "2"]),
             ("split", &["--max-time", "1"]),
             ("repair", &["--pictures"]),
             ("shorten", &[]),
-            ("thumbnails", &["--count", "3"]),
+            ("thumbnails", &["--count", "3", "--key", key]),
+            ("encrypt", &["--key", key]),
+            ("encrypt", &["--key", key, "--old-key", key]),
+            ("decrypt", &["--key", key]),
         ] {
             let result = to_file(command, &path, &output, options);
             let is_expected =
