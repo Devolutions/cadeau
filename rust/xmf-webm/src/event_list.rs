@@ -38,12 +38,8 @@ const PART_LEN: usize = 64 * 1024;
 const MAX_ENTRY_HEAD_LEN: usize = 3 * 10;
 
 impl SegmentHeader {
-    /// Returns the track whose events can be in a list. A signed file has none: the check of the signatures does not compare it with
-    /// the events yet, so someone could add a false one.
+    /// Returns the track whose events can be in a list.
     pub(crate) fn listed_track(&self) -> Option<TrackNumber> {
-        if self.tracks.iter().any(Track::is_signatures) {
-            return None;
-        }
         only_event_track(self.tracks.iter().map(has_events)).and_then(|index| self.track_number(index))
     }
 }
@@ -390,7 +386,8 @@ pub enum EventListCheck {
 /// Compares the [list of the events](SegmentHeader::has_event_list) of a file with its events.
 ///
 /// [`Reader::event_list`](crate::Reader::event_list) does not do this, since it does not read the whole file. This needs
-/// no key: an encrypted list has the same bytes as the events.
+/// no key: an encrypted list has the same bytes as the events. [`check_signatures`](crate::check_signatures) does the same for a
+/// signed file.
 ///
 /// # Errors
 ///
@@ -398,51 +395,95 @@ pub enum EventListCheck {
 pub fn check_event_list<R: Read + Seek>(input: R) -> Result<EventListCheck> {
     let mut source = Source::new(input)?;
     let input = read_header(&mut source, Detail::All)?;
-    let mut lists = lists_before_clusters(&mut source, &input)?;
-    let track = listed_track(&input);
-    // The one that the reader takes. It is never larger than what the muxer writes.
-    let found = find(
-        &mut source,
-        input.cues_position,
-        input.segment_stop(),
-        input.segment_start,
-    )?;
-    let mut comparison = match (&found, track) {
-        (Some(list), Some(track)) => Some(EventListComparison::new(list, input.segment_start, track)),
-        _ => None,
-    };
+    let mut checker = EventListChecker::new(&mut source, &input)?;
     let mut cursor = Cursor::at(input.clusters_position());
     let is_whole = loop {
         let position = cursor.position();
         match valid(cursor.step(&mut source, input.segment_stop()))? {
-            Some(Step::Block(block)) if Some(block.track) == track.map(u64::from) => {
-                if let Some(comparison) = &mut comparison {
-                    comparison.add(&mut source, &block)?;
-                }
-            }
-            Some(Step::Other(element)) if is_list(&mut source, element)? => lists.push(position..element.end),
+            Some(Step::Block(block)) => checker.add_block(&mut source, &block)?,
+            Some(Step::Other(element)) => checker.add_element(&mut source, position, element)?,
+            Some(Step::Cluster) => {}
             Some(Step::End) => break true,
-            Some(_) => {}
             None => break false,
         }
     };
-    let Some(found) = found else {
-        let has_list = !lists.is_empty() || has_mark_at_end(&mut source, &input)?;
-        return Ok(if has_list {
-            EventListCheck::Wrong
+    checker.finish(&mut source, &input, is_whole)
+}
+
+/// Compares the list of a file with its events, while something else goes through its clusters.
+#[derive(Debug)]
+pub(crate) struct EventListChecker {
+    /// The one that the reader takes. It is never larger than what the muxer writes.
+    found: Option<FoundList>,
+    /// Positions of all the elements that are lists.
+    lists: Vec<Range<u64>>,
+    track: Option<u8>,
+    comparison: Option<EventListComparison>,
+}
+
+impl EventListChecker {
+    pub(crate) fn new<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) -> Result<Self> {
+        let lists = lists_before_clusters(source, input)?;
+        let found = find(source, input.cues_position, input.segment_stop(), input.segment_start)?;
+        let track = listed_track(input);
+        let comparison = found
+            .as_ref()
+            .zip(track)
+            .map(|(list, track)| EventListComparison::new(list, input.segment_start, track));
+        Ok(Self {
+            found,
+            lists,
+            track,
+            comparison,
+        })
+    }
+
+    /// Takes the next block of the file, of any track.
+    pub(crate) fn add_block<R: Read + Seek>(&mut self, source: &mut Source<R>, block: &Block) -> Result<()> {
+        match &mut self.comparison {
+            Some(comparison) if Some(block.track) == self.track.map(u64::from) => comparison.add(source, block),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes the next element that is neither a cluster nor a block. It starts at `position`.
+    pub(crate) fn add_element<R: Read + Seek>(
+        &mut self,
+        source: &mut Source<R>,
+        position: u64,
+        element: Element,
+    ) -> Result<()> {
+        if is_list(source, element)? {
+            self.lists.push(position..element.end);
+        }
+        Ok(())
+    }
+
+    /// `is_whole` is whether everything up to the end of the file was given.
+    pub(crate) fn finish<R: Read + Seek>(
+        self,
+        source: &mut Source<R>,
+        input: &InputHeader,
+        is_whole: bool,
+    ) -> Result<EventListCheck> {
+        let Some(found) = self.found else {
+            let has_list = !self.lists.is_empty() || has_mark_at_end(source, input)?;
+            return Ok(if has_list {
+                EventListCheck::Wrong
+            } else {
+                EventListCheck::Missing
+            });
+        };
+        let is_same = match self.comparison {
+            Some(comparison) if is_whole && self.lists == [found.range.clone()] => comparison.finish(source, &found)?,
+            _ => false,
+        };
+        Ok(if is_same {
+            EventListCheck::Right
         } else {
-            EventListCheck::Missing
-        });
-    };
-    let is_same = match comparison.filter(|_| is_whole && lists == [found.range.clone()]) {
-        Some(comparison) => comparison.finish(&mut source, &found)?,
-        None => false,
-    };
-    Ok(if is_same {
-        EventListCheck::Right
-    } else {
-        EventListCheck::Wrong
-    })
+            EventListCheck::Wrong
+        })
+    }
 }
 
 /// Looks for the end of a damaged list, where the reader looks for one. This finds it even after damaged clusters.

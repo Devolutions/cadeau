@@ -30,6 +30,9 @@
  * - The duration in the header of the file, the name of the program that wrote it, and the index. The index is only checked so that
  *   it cannot lead to something that is not signed.
  *
+ * The list of the events at the end of a file is not signed either, but it is compared with the signed events. A file whose list has a
+ * changed, added or missing event is refused. A file without its list is right.
+ *
  * A file without any signature is refused, so an application that expects signed files must take this as a change: anyone can remove
  * them all. A recording that stops before 10 seconds without its end has none.
  *

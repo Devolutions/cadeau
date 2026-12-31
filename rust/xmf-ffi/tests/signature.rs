@@ -11,9 +11,10 @@ use core::mem::size_of;
 use core::ptr;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::{env, fs, process};
+use std::{env, fs, io, process};
 
 use xmf_ffi::*;
+use xmf_webm::{check_event_list, EventListCheck, Reader};
 
 const ERROR_OPEN: i32 = -1001;
 const ERROR_INVALID_FILE: i32 = -1002;
@@ -214,6 +215,17 @@ fn signed_recordings_are_proven() {
                 let changed = directory.write("changed.webm", &changed);
                 assert_eq!(check(&changed), (ERROR_SIGNATURE, 0, 0), "{context}");
             }
+            // The list at the end has the event again. Only the second one is changed here.
+            assert_eq!(check_event_list(io::Cursor::new(&file)).unwrap(), EventListCheck::Right);
+            let range = Reader::new(io::Cursor::new(&file)).unwrap().event_list_range().unwrap();
+            let end = usize::try_from(range.unwrap().end).unwrap();
+            let mut changed = file.clone();
+            // The last byte of the text: the size and the mark follow.
+            changed[end - 22] ^= 1;
+            let changed = directory.write("changed.webm", &changed);
+            let (result, _, changed_time) = check(&changed);
+            assert_eq!((result, changed_time), (ERROR_SIGNATURE, time), "{context}");
+
             // The last picture is after the last signature but one.
             let mut changed = file.clone();
             let position = file.windows(10).rposition(|bytes| bytes == b" signature").unwrap() - 400;

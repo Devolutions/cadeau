@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)] // A panic is how a test fails.
 
 use std::io::{Cursor, Write};
+use std::ops::Range;
 
 use xmf_webm::{
     check_signatures, convert_to_webm, copy_header, cut, join, shorten, split, Chapter, CodecId, CopyWriter,
@@ -63,6 +64,7 @@ fn header(is_encrypted: bool) -> SegmentHeader {
     header.title = Some(b"title".to_vec());
     header.date_utc_ns = Some(1_234_567_890);
     header.has_sorted_blocks = true;
+    header.has_event_list = true;
     // Copies leave the second one out, except a repaired one.
     header.tags.push(Tag::new("USER", "someone"));
     header.tags.push(Tag::new("DURATION", "long"));
@@ -182,6 +184,32 @@ fn read(file: &[u8]) -> Result<(SegmentHeader, Vec<Read>), ParseError> {
     Ok((header, frames))
 }
 
+/// Returns the events of the list at the end, as [`read`] does.
+fn read_list(file: &[u8]) -> Option<Vec<Read>> {
+    let mut reader = Reader::new(Cursor::new(file)).unwrap();
+    reader.add_cipher(KEY_ID, TestCipher(3));
+    let mut list = reader.event_list().unwrap()?;
+    let mut events = Vec::new();
+    while let Some(packet) = reader.next_event(&mut list).unwrap() {
+        let frame = packet.frame;
+        events.push((
+            frame.track.get(),
+            frame.timestamp_ns,
+            frame.is_keyframe,
+            packet.duration_ns,
+            frame.data.to_vec(),
+        ));
+    }
+    Some(events)
+}
+
+/// Checks that the list, if there is one, has the events that are in `frames`.
+fn assert_list_is_right(file: &[u8], frames: &[Read], context: &str) {
+    if let Some(list) = read_list(file) {
+        assert!(list.iter().eq(frames.iter().filter(|frame| frame.0 == 3)), "{context}");
+    }
+}
+
 fn signature_texts(file: &[u8]) -> Vec<(u64, String)> {
     let mut reader = Reader::new(Cursor::new(file)).unwrap();
     let last = reader.header().tracks.len() - 1;
@@ -296,6 +324,7 @@ fn every_changed_byte_is_found() {
                 header.writing_app.clear();
             }
             assert_eq!(header, right_header, "{context}");
+            assert_list_is_right(&changed, &frames, &context);
             harmless += 1;
         }
         // The names of the programs, the duration, and empty room, above all.
@@ -330,7 +359,8 @@ fn the_end_can_be_missing() {
                     }
                     // Only what is after the frames is missing.
                     SignatureResult::Complete => {
-                        assert!(len > file.len() - 150, "{context}");
+                        assert!(len > file.len() - 500, "{context}");
+                        assert_list_is_right(&file[..len], &right_frames, &context);
                         last_ns = check.proven_ns;
                     }
                     SignatureResult::Changed => panic!("{context}"),
@@ -356,7 +386,11 @@ fn a_repaired_file_is_still_proven() {
         ] {
             let expected = check(file);
             assert_eq!(expected.0, SignatureResult::EndMissing, "{kind:?}");
-            assert_eq!(check(&repair(file)), expected, "{kind:?}");
+            let repaired = repair(file);
+            assert_eq!(check(&repaired), expected, "{kind:?}");
+            // The repair makes the list, but no signature.
+            assert_list_is_right(&repaired, &read(&repaired).unwrap().1, "a repaired file");
+            assert!(read_list(&repaired).is_some(), "{kind:?}");
         }
     }
 }
@@ -534,6 +568,213 @@ fn hidden_parts_are_refused() {
     let position = cues + file[cues..].windows(2).position(|bytes| bytes == [0xF1, 0x82]).unwrap() + 3;
     file[position] ^= 1;
     assert_eq!(check(&file), (SignatureResult::Changed, 0));
+}
+
+fn position_of(file: &[u8], id: [u8; 4]) -> usize {
+    file.windows(4).position(|bytes| bytes == id).unwrap()
+}
+
+const SEGMENT: [u8; 4] = [0x18, 0x53, 0x80, 0x67];
+const CUES: [u8; 4] = [0x1C, 0x53, 0xBB, 0x6B];
+
+/// Sizes of what a list has before and after its events.
+const LIST_ENDS: (usize, usize) = (32, 21);
+
+/// Where the list of a file is.
+fn list_range(file: &[u8]) -> Range<usize> {
+    let range = Reader::new(Cursor::new(file)).unwrap().event_list_range().unwrap();
+    let range = range.expect("a list");
+    usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()
+}
+
+/// Puts other bytes instead of the list, and corrects the size of the segment and where the seek head says that the index is.
+fn replace_list(file: &[u8], list: &[u8]) -> Vec<u8> {
+    let range = list_range(file);
+    let mut changed = [&file[..range.start], list, &file[range.end..]].concat();
+    let start = position_of(file, SEGMENT) + 12;
+    let size = (changed.len() - start) as u64 | 1 << 56;
+    changed[start - 8..start].copy_from_slice(&size.to_be_bytes());
+    if range.end < file.len() {
+        move_index(&mut changed, range.start + list.len() - start);
+    }
+    changed
+}
+
+/// Changes where the seek head says that the index is.
+fn move_index(file: &mut [u8], position: usize) {
+    // The ID of the index, the one of the position, its size, and the position.
+    let entry = position_of(file, CUES) + 4;
+    assert_eq!(file[entry..entry + 2], [0x53, 0xAC]);
+    let len = usize::from(file[entry + 2] & 0x7F);
+    file[entry + 3..][..len].copy_from_slice(&(position as u64).to_be_bytes()[8 - len..]);
+}
+
+/// Returns the bytes of each event of a list. These ones have a time that takes up to two bytes.
+fn split_events(list: &[u8]) -> Vec<Vec<u8>> {
+    let mut rest = &list[LIST_ENDS.0..list.len() - LIST_ENDS.1];
+    let mut events = Vec::new();
+    while !rest.is_empty() {
+        let mut position = 0;
+        let mut len = 0;
+        // The time, the duration and the size.
+        for _ in 0..3 {
+            len = 0;
+            for shift in (0..).step_by(7) {
+                let byte = rest[position];
+                position += 1;
+                len |= usize::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+        let (event, others) = rest.split_at(position + (len >> 1));
+        events.push(event.to_vec());
+        rest = others;
+    }
+    events
+}
+
+/// Makes a list with other events, for the same place.
+fn join_events(list: &[u8], events: &[Vec<u8>]) -> Vec<u8> {
+    let events = events.concat();
+    let size = (LIST_ENDS.0 + events.len() + LIST_ENDS.1) as u64;
+    let mut head = list[..LIST_ENDS.0].to_vec();
+    head[1..9].copy_from_slice(&((size - 9) | 1 << 56).to_be_bytes());
+    let mut tail = list[list.len() - LIST_ENDS.1..].to_vec();
+    tail[..8].copy_from_slice(&size.to_be_bytes());
+    [head, events, tail].concat()
+}
+
+/// A player shows the events of the list, and does not see that they are not those of the file.
+#[test]
+fn false_lists_of_events_are_found() {
+    for kind in [Kind::Seekable, Kind::CuesFirst, Kind::Encrypted] {
+        let file = recording(kind, true);
+        let right = (SignatureResult::Complete, 23 * SECOND);
+        assert_eq!(check(&file), right);
+        let (_, frames) = read(&file).unwrap();
+        assert_eq!(read_list(&file).unwrap().len(), 10);
+        assert_list_is_right(&file, &frames, "a recording");
+
+        let list = &file[list_range(&file)];
+        let events = split_events(list);
+        assert_eq!(events.len(), 10);
+        assert_eq!(replace_list(&file, &join_events(list, &events)), file);
+        let change = |change: &dyn Fn(&mut Vec<Vec<u8>>)| {
+            let mut events = events.clone();
+            change(&mut events);
+            join_events(list, &events)
+        };
+        let false_lists = [
+            ("a changed text", change(&|events| *events[4].last_mut().unwrap() ^= 1)),
+            ("a changed time", change(&|events| events[0][0] ^= 2)),
+            ("a changed duration", change(&|events| events[9][2] ^= 1)),
+            ("an added event", change(&|events| events.push(events[3].clone()))),
+            (
+                "an added event at the start",
+                change(&|events| events.insert(0, events[3].clone())),
+            ),
+            ("a missing event", change(&|events| drop(events.remove(5)))),
+            ("the last event is missing", change(&|events| drop(events.pop()))),
+            ("the first event is missing", change(&|events| drop(events.remove(0)))),
+            ("another order", change(&|events| events.swap(1, 2))),
+            ("no event", change(&|events| events.clear())),
+        ];
+        for (name, false_list) in false_lists {
+            let context = format!("{kind:?}: {name}");
+            let changed = replace_list(&file, &false_list);
+            // The reader takes it, so only the check can tell.
+            let mut reader = Reader::new(Cursor::new(&changed)).unwrap();
+            assert!(reader.event_list().unwrap().is_some(), "{context}");
+            assert_eq!(read(&changed).unwrap().1, frames, "{context}");
+            assert_eq!(check(&changed), (SignatureResult::Changed, 23 * SECOND), "{context}");
+            // The repair makes a new list from the events.
+            let repaired = repair(&changed);
+            assert_eq!(check(&repaired), right, "{context}");
+            assert_list_is_right(&repaired, &frames, &context);
+        }
+
+        // Without a list, a player looks for the events in the whole file.
+        let mut zeros = list.to_vec();
+        zeros[9..].fill(0);
+        for list in [&[][..], &zeros] {
+            let changed = replace_list(&file, list);
+            assert_eq!(read_list(&changed), None, "{kind:?}");
+            assert_eq!(check(&changed), right, "{kind:?}");
+        }
+    }
+}
+
+/// The same when the end of the recording is missing: a repair makes a list, but no signature.
+#[test]
+fn false_lists_of_unfinished_files_are_found() {
+    for kind in [Kind::Seekable, Kind::CuesFirst, Kind::Encrypted] {
+        let file = repair(&recording(kind, false));
+        let (result, proven_ns) = check(&file);
+        assert_eq!(result, SignatureResult::EndMissing, "{kind:?}");
+        let list = &file[list_range(&file)];
+        let mut events = split_events(list);
+        events.pop();
+        let changed = replace_list(&file, &join_events(list, &events));
+        assert_eq!(read_list(&changed).unwrap().len(), events.len());
+        assert_eq!(check(&changed), (SignatureResult::Changed, proven_ns), "{kind:?}");
+    }
+}
+
+/// The check finds a list where the reader does, whatever else is changed.
+#[test]
+fn false_lists_are_found_in_other_places() {
+    let file = recording(Kind::Seekable, true);
+    let start = position_of(&file, SEGMENT) + 12;
+    let range = list_range(&file);
+    let list = &file[range.clone()];
+    let mut events = split_events(list);
+    events.pop();
+    let false_list = |place: usize| {
+        let mut list = join_events(list, &events);
+        list[23..31].copy_from_slice(&((place - start) as u64).to_be_bytes());
+        list
+    };
+    let resize = |mut file: Vec<u8>| {
+        let size = (file.len() - start) as u64 | 1 << 56;
+        file[start - 8..start].copy_from_slice(&size.to_be_bytes());
+        file
+    };
+    let changed = |file: &[u8], is_read: bool, name: &str| {
+        assert_eq!(
+            read_list(file).is_some_and(|read| read.len() == events.len()),
+            is_read,
+            "{name}"
+        );
+        assert_eq!(check(file).0, SignatureResult::Changed, "{name}");
+    };
+
+    let without = replace_list(&file, &[]);
+    let at_the_end = |file: &[u8]| resize([file, &false_list(file.len())].concat());
+    // The reader looks before the index first.
+    changed(&at_the_end(&file), false, "a second list after the index");
+    changed(&at_the_end(&without), true, "a list after the index");
+    let twice = [&false_list(range.start)[..], list].concat();
+    changed(
+        &replace_list(&file, &twice),
+        false,
+        "a second list before the right one",
+    );
+
+    // In an index that is cut short, where the seek head says that the index is after the list.
+    let index_start = [&CUES[..], &[0x10, 0xFF, 0xFF, 0xFF]].concat();
+    let cut_short = [&without[..range.start], &index_start].concat();
+    assert_eq!(check(&cut_short), (SignatureResult::Complete, 23 * SECOND));
+    let mut hidden = [&cut_short[..], &false_list(cut_short.len())].concat();
+    let end = hidden.len() - start;
+    move_index(&mut hidden, end);
+    changed(&hidden, true, "a list in the index");
+
+    // What is after the segment is for nobody.
+    let after = [&file[..], &false_list(file.len())].concat();
+    assert_eq!(read_list(&after), read_list(&file));
+    assert_eq!(check(&after), (SignatureResult::Complete, 23 * SECOND));
 }
 
 #[test]

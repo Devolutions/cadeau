@@ -81,7 +81,7 @@ pub struct SegmentHeader {
     /// list. Copies made with this crate have their own list, with what they have.
     ///
     /// There is no list when there are no events, when there are several such tracks, when one has more than a text and its duration,
-    /// when the list would take more than 32 MiB, and for now in a signed file. The list stays in memory until the end. A [`Reader`](crate::Reader) does not set this.
+    /// or when the list would take more than 32 MiB. The list stays in memory until the end. A [`Reader`](crate::Reader) does not set this.
     pub has_event_list: bool,
     /// Tags, written before the first cluster. [`Muxer::add_tag`](crate::Muxer::add_tag) can add other ones later.
     pub tags: Vec<Tag>,

@@ -7,6 +7,7 @@ use std::io::{Read, Seek};
 
 use super::{hash_start, parse_text, BlockContent, Claim, Hash, SignatureVerifier, DURATION_NS, MAX_ALGORITHM_LEN};
 use crate::ebml::{id, other_id};
+use crate::event_list::{EventListCheck, EventListChecker};
 use crate::parse::{read_header, valid, Block, Detail, Element, InputHeader, Result, Source};
 use crate::reader::{Cursor, Step};
 use crate::text::TextCue;
@@ -31,7 +32,7 @@ pub struct SignatureCheck {
 /// Whether a file is as it was signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureResult {
-    /// The whole recording is as it was signed. Only the index can be missing.
+    /// The whole recording is as it was signed. Only the index and the list of the events can be missing.
     Complete,
     /// The file is right up to the last signature, but the end of the recording is missing: it was interrupted, is not finished,
     /// or someone removed the end. What comes after the last signature is not proven.
@@ -48,7 +49,8 @@ pub enum SignatureResult {
 /// signer wrote. An encrypted file is checked without its key.
 ///
 /// The name of the program that wrote the file, its duration, the index and the sizes of the parts of the file are not signed, but
-/// the index must lead to the right places.
+/// the index must lead to the right places. The [list of the events](crate::SegmentHeader::has_event_list) must have the events of
+/// the file and nothing else, but it can be missing.
 ///
 /// # Errors
 ///
@@ -197,6 +199,7 @@ impl<R: Read + Seek> File<R> {
         // A signature has the time of the frame before it.
         let mut last_timecode = 0;
         let max_duration = DURATION_NS / self.scale_ns.max(1) + 1;
+        let mut event_list = EventListChecker::new(&mut self.source, &self.input)?;
         let (end, is_end) = self.walk(|source, position, item| {
             let block = match item {
                 Item::Block(block) => block,
@@ -213,7 +216,11 @@ impl<R: Read + Seek> File<R> {
                             has_timecode = true;
                             return Ok(true);
                         }
-                        id::PREV_SIZE | other_id::POSITION | other_id::CRC_32 | id::VOID => return Ok(true),
+                        id::PREV_SIZE | other_id::POSITION | other_id::CRC_32 => return Ok(true),
+                        id::VOID => {
+                            event_list.add_element(source, position, element)?;
+                            return Ok(true);
+                        }
                         id::CUES | id::SEEK_HEAD => {}
                         _ => return Ok(false),
                     }
@@ -229,6 +236,7 @@ impl<R: Read + Seek> File<R> {
             if let Some(count) = counts.get_mut(track) {
                 *count += 1;
                 last_timecode = block.timecode;
+                event_list.add_block(source, block)?;
                 return Ok(true);
             }
             let range = block.frames[0];
@@ -260,7 +268,9 @@ impl<R: Read + Seek> File<R> {
         };
         if is_end {
             let is_finished = content.claims.last().is_some_and(|last| last.claim.is_end);
-            content.is_right = self.is_end_right(end, is_finished)?;
+            // A player shows the events of the list before it has the signed ones.
+            let list = event_list.finish(&mut self.source, &self.input, true)?;
+            content.is_right = list != EventListCheck::Wrong && self.is_end_right(end, is_finished)?;
         }
         Ok(Some(content))
     }
@@ -400,7 +410,7 @@ impl<R: Read + Seek> File<R> {
 
     /// Returns whether nothing that players look for is after `position`, where the elements that can be read end.
     ///
-    /// An element can be cut short there. If the recording is finished, only its index can.
+    /// An element can be cut short there. If the recording is finished, only its index and the list of its events can.
     fn is_end_right(&mut self, mut position: u64, is_finished: bool) -> Result<bool> {
         const IDS: [u32; 10] = [
             id::EBML,
@@ -422,7 +432,7 @@ impl<R: Read + Seek> File<R> {
             // The ID can also be cut short.
             if let Some((id, _)) = valid(self.source.read_id(position, None))? {
                 let is_right = match id {
-                    id::CUES => true,
+                    id::CUES | id::VOID => true,
                     id::CLUSTER | id::TIMECODE | id::PREV_SIZE | id::SIMPLE_BLOCK | id::BLOCK_GROUP => !is_finished,
                     _ => false,
                 };

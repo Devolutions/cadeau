@@ -207,6 +207,9 @@ Notes:
 - There is a hash for each track because a repair can change the order of the frames that have the same time.
 - `check_signatures` refuses everything that this crate does not write, for instance laced blocks, or a cluster that seems to be in another
   one: a player could show it otherwise. The index is not signed, since a repair writes it again, but it must lead to clusters.
+- The [list of the events](#list-of-the-events) is not signed, for the same reason. It is compared with the signed blocks, with the code of
+  `check_event_list`: a changed, added or missing event, a second list, or a list elsewhere gives `Changed`. A file without its list is right, since a
+  player then reads the whole file. A repair makes the list also when the end is missing, so there can be a list without a last signature.
 - Without the end, the file can have more frames after the last signature. If one of them has an earlier time, the file is only proven up
   to this time, since a player would show it there.
 - Only the repair keeps the signatures, and the statistics tags of a signed file, which other copies lose. All the other copies leave out
@@ -283,8 +286,7 @@ Notes:
 - The events are the texts of the only track of metadata, which the headers tell. With several such tracks, or an event that has additional data or
   a padding, there is no list: it could not have everything. When one of the 41 bytes above is not the usual one, all of the data is in the list.
 - There is none either in a live stream, or in a file that is not finished.
-- There is none in a file with signatures, and `Reader` ignores one that is there. `check_signatures` accepts any `Void` and does not compare its content
-  yet, so someone could add a false list.
+- In a file with signatures, `check_signatures` compares the list with the events. `Reader` does not, so check such a file before trusting its list.
 - The muxer keeps the list in memory until the end, 32 MiB at most. When there is more, the file has no list. A recording with 10 events each second during 8 hours takes about
   6 MB.
 - It is made from the blocks that are written, and the functions that copy files never read the one of the original. A removed event is thus not in the copy.

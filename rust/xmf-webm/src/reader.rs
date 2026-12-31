@@ -536,7 +536,8 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// There can be events without a list: [`next_frame`](Self::next_frame) finds them. The position in the frames does not change.
     ///
-    /// The list is not compared with the events, which [`check_event_list`](crate::check_event_list) does. To copy a file, take
+    /// The list is not compared with the events, which [`check_event_list`](crate::check_event_list) does, and also
+    /// [`check_signatures`](crate::check_signatures) for a signed file. To copy a file, take
     /// its frames, and not what the list has.
     ///
     /// # Errors

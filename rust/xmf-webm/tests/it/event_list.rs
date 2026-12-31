@@ -204,9 +204,8 @@ fn insert_list(file: &[u8], list: &[u8], is_after_index: bool) -> Vec<u8> {
     changed
 }
 
-/// The check of the signatures does not look in a list, so the reader must not trust it.
 #[test]
-fn signed_files_have_no_list_for_the_reader() {
+fn false_lists_are_found_where_the_reader_looks() {
     for is_encrypted in [false, true] {
         let file = recording(is_encrypted);
         let range = open(&file).event_list_range().unwrap().unwrap();
@@ -220,21 +219,13 @@ fn signed_files_have_no_list_for_the_reader() {
         let clear = header(encryption.as_ref());
         let mut signed = clear.clone();
         signed.add_track(Track::signatures()).unwrap();
-        for is_after_index in [false, true] {
-            // The reader and the check find this one, so nothing else than the track hides it below.
-            let other = insert_list(&write(&clear), list, is_after_index);
-            assert_eq!(listed(&other), listed(&file));
-            assert_eq!(check(&other), EventListCheck::Right);
-            assert_eq!(
-                check(&insert_list(&write(&clear), &false_list, is_after_index)),
-                EventListCheck::Wrong
-            );
-
-            for list in [list, &false_list] {
-                let changed = insert_list(&write(&signed), list, is_after_index);
-                assert_eq!(open(&changed).event_list_range().unwrap(), None);
-                assert_eq!(listed(&changed), None);
-            }
+        for (header, is_after_index) in [(&clear, false), (&clear, true), (&signed, false), (&signed, true)] {
+            let right = insert_list(&write(header), list, is_after_index);
+            assert_eq!(listed(&right), listed(&file));
+            assert_eq!(check(&right), EventListCheck::Right);
+            let wrong = insert_list(&write(header), &false_list, is_after_index);
+            assert!(open(&wrong).event_list_range().unwrap().is_some());
+            assert_eq!(check(&wrong), EventListCheck::Wrong);
         }
     }
 }
@@ -320,7 +311,7 @@ fn files_that_cannot_have_a_list_stay_the_same() {
     same(&one, &[2], &[addition], "an event with more data");
     let mut signed = one;
     signed.add_track(Track::signatures()).unwrap();
-    same(&signed, &[2], &[], "a file for signatures");
+    assert_listed(&with_texts(signed, &[2], &[], text), 1, "a file for signatures");
 }
 
 #[test]
