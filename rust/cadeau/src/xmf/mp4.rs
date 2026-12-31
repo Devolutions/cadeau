@@ -5,16 +5,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfMp4Reader, XmfMp4Reader_Close, XmfMp4Reader_GetDuration, XmfMp4Reader_GetTrack, XmfMp4Reader_GetTrackCount,
-    XmfMp4Reader_NextFrame, XmfMp4Reader_Open, XmfMp4Reader_Seek, XmfWebMFrame, XmfWebMTrackInfo,
+    XmfMp4Reader, XmfMp4Reader_Close, XmfMp4Reader_GetDuration, XmfMp4Reader_GetTag, XmfMp4Reader_GetTagCount,
+    XmfMp4Reader_GetTrack, XmfMp4Reader_GetTrackCount, XmfMp4Reader_NextFrame, XmfMp4Reader_Open, XmfMp4Reader_Seek,
+    XmfMp4Reader_SetTrackEnabled, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo,
 };
 
-use crate::xmf::webm::{nanoseconds, WebmError, WebmFrame, WebmTrack};
+use crate::xmf::webm::{nanoseconds, track_number, WebmError, WebmFrame, WebmTag, WebmTrack};
 
 /// Reads the frames of an MP4 file, from the start or from any time.
 ///
-/// It is used like [`WebmReader`](crate::xmf::webm::WebmReader), with the same types. For now, it only has the first video
-/// track, which must be H.264: this is what the recorder writes. Later versions can have more tracks.
+/// It is used like [`WebmReader`](crate::xmf::webm::WebmReader), with the same types. The first track is the first video of
+/// the file, which must be H.264. If the file has them, these tracks follow: its first sound in Opus, and the events of the
+/// recorder. Sound in AAC and subtitles are not read.
 ///
 /// The file may be cut short, or be a recording that is still being written. The reader then has what was there when it was
 /// opened.
@@ -93,7 +95,34 @@ impl Mp4Reader {
         Duration::from_nanos(unsafe { XmfMp4Reader_GetDuration(self.ptr) })
     }
 
-    /// Reads the next frame, or returns `None` at the end of the file. For H.264, it has start codes.
+    /// Returns the tags, which are about the whole file.
+    pub fn tags(&self) -> Result<Vec<WebmTag>, WebmError> {
+        // SAFETY: The reader is valid.
+        let count = unsafe { XmfMp4Reader_GetTagCount(self.ptr) };
+        let get = |index| {
+            let mut tag = XmfWebMTag::default();
+            // SAFETY: The reader is valid, and the structure has its size.
+            WebmError::check(unsafe { XmfMp4Reader_GetTag(self.ptr, index, &mut tag) })?;
+            // SAFETY: What the structure points to lives as long as the reader.
+            Ok(unsafe { WebmTag::from_raw(&tag) })
+        };
+        (0..count).map(get).collect()
+    }
+
+    /// Skips the frames of a track, or returns them again. All the tracks are enabled at first.
+    ///
+    /// `track` is an index in [`tracks`](Self::tracks). [`seek`](Self::seek) still uses the keyframes of the video when it is
+    /// disabled.
+    pub fn set_track_enabled(&mut self, track: usize, is_enabled: bool) -> Result<(), WebmError> {
+        // SAFETY: The reader is valid.
+        WebmError::check(unsafe { XmfMp4Reader_SetTrackEnabled(self.ptr, track_number(track)?, is_enabled) })?;
+        Ok(())
+    }
+
+    /// Reads the next frame, or returns `None` at the end of the file. The frames are in the order of their times.
+    ///
+    /// For H.264, it has start codes. An event has the form that it has in WebM: its kind is the identifier of a WebVTT cue, and
+    /// it always lasts one second.
     ///
     /// After [`WebmError::InvalidFile`], the next call gives the frame after the damaged one.
     pub fn next_frame(&mut self) -> Result<Option<WebmFrame<'_>>, WebmError> {

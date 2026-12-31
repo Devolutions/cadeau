@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use xmf_media::Container;
+use xmf_mp4::{Frames, Recording};
 use xmf_webm::{ParseError, Reader, TextCue};
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
@@ -52,9 +53,9 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         (true, true) => return Err(args.usage("\"--json\" and \"--csv\" cannot be together")),
     };
     let key = Key::take(&mut args, &KEY)?;
-    let mut reader = open(&path, key.as_ref())?;
+    let mut source = Source::open(&path, key.as_ref())?;
     let Some(output) = output else {
-        return write(&path, &mut reader, format, stdout, &Failure::Stdout);
+        return write(&path, &mut source, format, stdout, &Failure::Stdout);
     };
     let key_path = key.as_ref().and_then(Key::path);
     let inputs: Vec<_> = [path.as_path()].into_iter().chain(key_path).collect();
@@ -64,22 +65,94 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     if format == Format::Csv {
         file.write_all(BYTE_ORDER_MARK.as_bytes()).map_err(failure)?;
     }
-    let outcome = write(&path, &mut reader, format, &mut file, &failure)?;
+    let outcome = write(&path, &mut source, format, &mut file, &failure)?;
     file.flush().map_err(failure)?;
     drop(file);
     output.finish()?;
     Ok(outcome)
 }
 
-/// Opens a recording to read only its texts.
-fn open(path: &Path, key: Option<&Key>) -> Result<Reader<File>, Failure> {
-    let (file, container) = input::open(path)?;
-    if container != Container::WebM {
-        return Err(Failure::Work(format!(
-            "cannot read the events of {}: only WebM files have them",
-            quoted(path)
-        )));
+/// Recording that only gives its texts.
+enum Source {
+    WebM(Box<Reader<File>>),
+    /// The number is the one of the events in `cadeau info`.
+    Mp4(Box<Frames<File>>, u8),
+}
+
+impl Source {
+    fn open(path: &Path, key: Option<&Key>) -> Result<Self, Failure> {
+        let (file, container) = input::open(path)?;
+        if container != Container::Mp4 {
+            return open_webm(path, file, key).map(|reader| Self::WebM(Box::new(reader)));
+        }
+        let recording = Recording::parse(file).map_err(|error| Failure::read(path, &error))?;
+        let number = if recording.audio().is_some() { 3 } else { 2 };
+        let mut frames = recording.into_frames();
+        frames.set_track_enabled(xmf_mp4::Track::Video, false);
+        frames.set_track_enabled(xmf_mp4::Track::Audio, false);
+        Ok(Self::Mp4(Box::new(frames), number))
     }
+
+    /// Returns the next text, `None` at the end, or what is damaged.
+    fn next_event(&mut self) -> Result<Option<Event<'_>>, Damage> {
+        match self {
+            Self::WebM(reader) => {
+                let Some(packet) = reader.next_frame()? else {
+                    return Ok(None);
+                };
+                let frame = packet.frame;
+                let cue = TextCue::parse(frame.data).ok_or(Damage::NotText(frame.timestamp_ns))?;
+                Ok(Some(Event {
+                    time_ns: frame.timestamp_ns,
+                    track: frame.track.get(),
+                    kind: cue.identifier,
+                    text: cue.text,
+                }))
+            }
+            Self::Mp4(frames, number) => {
+                let Some(frame) = frames.next_frame()? else {
+                    return Ok(None);
+                };
+                let (kind, text) = frame.event().ok_or(Damage::NotText(frame.timestamp_ns))?;
+                Ok(Some(Event {
+                    time_ns: frame.timestamp_ns,
+                    track: *number,
+                    kind,
+                    text,
+                }))
+            }
+        }
+    }
+}
+
+/// Why a text cannot be read.
+enum Damage {
+    Io(io::Error),
+    /// The next ones may still be read.
+    Invalid(String),
+    /// What is at this time is not a text.
+    NotText(u64),
+}
+
+impl From<ParseError> for Damage {
+    fn from(error: ParseError) -> Self {
+        match error {
+            ParseError::Io(error) => Self::Io(error),
+            error => Self::Invalid(error.to_string()),
+        }
+    }
+}
+
+impl From<xmf_mp4::ParseError> for Damage {
+    fn from(error: xmf_mp4::ParseError) -> Self {
+        match error {
+            xmf_mp4::ParseError::Io(error) => Self::Io(error),
+            error => Self::Invalid(error.to_string()),
+        }
+    }
+}
+
+fn open_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Reader<File>, Failure> {
     let mut reader = Reader::new(file).map_err(|error| Failure::read(path, &error))?;
     if let Some(key) = key {
         key.unlock(path, &mut reader)?;
@@ -101,7 +174,7 @@ fn open(path: &Path, key: Option<&Key>) -> Result<Reader<File>, Failure> {
 /// Writes the events. What is damaged goes to stderr, and the rest is still written.
 fn write(
     path: &Path,
-    reader: &mut Reader<File>,
+    source: &mut Source,
     format: Format,
     output: &mut dyn Write,
     failure: &dyn Fn(io::Error) -> Failure,
@@ -115,25 +188,16 @@ fn write(
     let mut outcome = Outcome::Done;
     let mut is_first = true;
     loop {
-        let warning = match reader.next_frame() {
+        let warning = match source.next_event() {
             Ok(None) => break,
-            Ok(Some(packet)) => {
-                let frame = packet.frame;
-                if let Some(cue) = TextCue::parse(frame.data) {
-                    let event = Event {
-                        time_ns: frame.timestamp_ns,
-                        track: frame.track.get(),
-                        kind: cue.identifier,
-                        text: cue.text,
-                    };
-                    write_event(output, format, &event, is_first).map_err(failure)?;
-                    is_first = false;
-                    continue;
-                }
-                format!("the event at {} is not a text", Time(frame.timestamp_ns))
+            Ok(Some(event)) => {
+                write_event(output, format, &event, is_first).map_err(failure)?;
+                is_first = false;
+                continue;
             }
-            Err(ParseError::Io(error)) => return Err(Failure::read(path, &error)),
-            Err(error) => error.to_string(),
+            Err(Damage::Io(error)) => return Err(Failure::read(path, &error)),
+            Err(Damage::Invalid(warning)) => warning,
+            Err(Damage::NotText(time_ns)) => format!("the event at {} is not a text", Time(time_ns)),
         };
         outcome = Outcome::Damaged;
         let _ = writeln!(io::stderr(), "cadeau: {} is damaged: {warning}", quoted(path));

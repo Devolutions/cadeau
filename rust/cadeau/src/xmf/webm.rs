@@ -442,6 +442,31 @@ pub struct WebmTag {
     pub is_default: bool,
 }
 
+impl WebmTag {
+    /// # Safety
+    ///
+    /// The structure must come from a reader that is still open and did not change.
+    pub(crate) unsafe fn from_raw(tag: &XmfWebMTag) -> Self {
+        let data = if tag.data.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: The caller guarantees that the data has this size.
+            unsafe { slice::from_raw_parts(tag.data, tag.data_size) }.to_vec()
+        };
+        Self {
+            track: (tag.track as usize).checked_sub(1),
+            // SAFETY: The caller guarantees that it is null, or a null-terminated string.
+            name: unsafe { text(tag.name) }.unwrap_or_default(),
+            // SAFETY: Same as above.
+            value: unsafe { text(tag.value) }.unwrap_or_default(),
+            data,
+            // SAFETY: Same as above.
+            language: unsafe { text(tag.language) },
+            is_default: tag.flags & XMF_WEBM_TAG_NOT_DEFAULT == 0,
+        }
+    }
+}
+
 /// File that is inside a Matroska file (`.mkv`), such as a cover or a font.
 ///
 /// Do not trust what is here, since it comes from the file. The name can be a path, such as `..\..\program.exe`: do not write to the
@@ -644,23 +669,8 @@ impl WebmReader {
             let mut tag = XmfWebMTag::default();
             // SAFETY: The reader is valid, and the structure has its size.
             WebmError::check(unsafe { XmfWebMReader_GetTag(self.ptr, index, &mut tag) })?;
-            let data = if tag.data.is_null() {
-                Vec::new()
-            } else {
-                // SAFETY: The data has this size, and lives until the reader changes.
-                unsafe { slice::from_raw_parts(tag.data, tag.data_size) }.to_vec()
-            };
-            Ok(WebmTag {
-                track: (tag.track as usize).checked_sub(1),
-                // SAFETY: It is null, or a null-terminated string that lives until the reader changes.
-                name: unsafe { text(tag.name) }.unwrap_or_default(),
-                // SAFETY: Same as above.
-                value: unsafe { text(tag.value) }.unwrap_or_default(),
-                data,
-                // SAFETY: Same as above.
-                language: unsafe { text(tag.language) },
-                is_default: tag.flags & XMF_WEBM_TAG_NOT_DEFAULT == 0,
-            })
+            // SAFETY: What the structure points to lives until the reader changes.
+            Ok(unsafe { WebmTag::from_raw(&tag) })
         };
         (0..count).map(get).collect()
     }
@@ -983,7 +993,7 @@ impl Drop for WebmWriter {
 }
 
 /// Returns the number of the track at a position.
-fn track_number(track: usize) -> Result<u32, WebmError> {
+pub(crate) fn track_number(track: usize) -> Result<u32, WebmError> {
     let number = u32::try_from(track).ok().and_then(|track| track.checked_add(1));
     number.ok_or(WebmError::BadArgument)
 }

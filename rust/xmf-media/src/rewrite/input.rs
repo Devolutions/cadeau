@@ -4,8 +4,9 @@ use std::io;
 use std::path::Path;
 
 use xmf_mp4::{Frames, MovieHeader, Recording};
-use xmf_webm::{BlockAddition, Packet, Reader, Track, TrackNumber, TrackSettings};
+use xmf_webm::{BlockAddition, CodecId, Dimensions, Packet, Reader, SegmentHeader, Track, TrackNumber, TrackSettings};
 
+use super::extras::{add_to_webm, event_to_cue, ExtraTracks, Mp4Extras, EVENT_DURATION_NS};
 use super::{FileHeader, Loss, Rewrite, RewriteError};
 use crate::file::check_is_other;
 use crate::{Colors, Container, Error, VideoCodec};
@@ -13,7 +14,7 @@ use crate::{Colors, Container, Error, VideoCodec};
 /// Packet of a recording.
 pub(crate) enum InputPacket<'a> {
     Video(VideoPacket<'a>),
-    /// Sound or text of a WebM file.
+    /// Sound or text, as in a WebM file.
     Other(Packet<'a>),
     /// Part that cannot be read. The packets of the video after it may need those that are lost.
     Damage {
@@ -45,7 +46,13 @@ enum Source {
         reader: Box<Reader<File>>,
         video: TrackNumber,
     },
-    Mp4(Box<Frames<File>>),
+    Mp4 {
+        frames: Box<Frames<File>>,
+        header: Box<MovieHeader>,
+        /// What the other tracks would be in a WebM file.
+        extras: Box<SegmentHeader>,
+        extra_tracks: ExtraTracks,
+    },
 }
 
 impl Input {
@@ -66,10 +73,18 @@ impl Input {
                     xmf_mp4::Codec::H264 => VideoCodec::H264,
                     _ => return Err(Error::UnsupportedCodec.into()),
                 };
-                let mut frames = recording.into_frames();
-                frames.set_track_enabled(xmf_mp4::Track::Audio, false);
-                frames.set_track_enabled(xmf_mp4::Track::Events, false);
-                (codec, Source::Mp4(Box::new(frames)))
+                let header = movie_header(&recording);
+                let mut extras = SegmentHeader::new("");
+                let size = Dimensions::new(1, 1);
+                extras.add_track(Track::video(CodecId::Vp8, size))?; // Only for its number.
+                let extra_tracks = add_to_webm(&header, &mut extras)?;
+                let source = Source::Mp4 {
+                    frames: Box::new(recording.into_frames()),
+                    header: Box::new(header),
+                    extras: Box::new(extras),
+                    extra_tracks,
+                };
+                (codec, source)
             }
         };
         Ok(Self {
@@ -98,7 +113,7 @@ impl Input {
                 Some(TrackSettings::Video(settings)) => (settings.size.width, settings.size.height),
                 _ => (0, 0),
             },
-            Source::Mp4(frames) => {
+            Source::Mp4 { frames, .. } => {
                 let size = frames.recording().dimensions();
                 (size.width, size.height)
             }
@@ -108,18 +123,26 @@ impl Input {
     pub(crate) fn duration_ns(&self) -> Option<u64> {
         match &self.source {
             Source::WebM { reader, .. } => reader.duration_ns(),
-            Source::Mp4(frames) => Some(frames.recording().duration_ns()),
+            Source::Mp4 { frames, .. } => Some(frames.recording().duration_ns()),
         }
     }
 
-    /// Returns the tracks of a WebM file.
+    /// Returns the tracks that an MP4 file can have.
+    pub(super) fn extra_tracks(&self) -> ExtraTracks {
+        match &self.source {
+            Source::WebM { reader, .. } => Mp4Extras::from_webm(reader.header()).tracks,
+            Source::Mp4 { extra_tracks, .. } => *extra_tracks,
+        }
+    }
+
+    /// Returns the tracks, as in a WebM file. Those of an MP4 file do not have the video.
     pub(crate) fn tracks(&self) -> BTreeMap<TrackNumber, Track> {
-        let Source::WebM { reader, .. } = &self.source else {
-            return BTreeMap::new();
+        let (header, skipped) = match &self.source {
+            Source::WebM { reader, .. } => (reader.header(), 0),
+            Source::Mp4 { extras, .. } => (&**extras, 1),
         };
-        let header = reader.header();
         let numbers = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
-        numbers.zip(header.tracks.iter().cloned()).collect()
+        numbers.zip(header.tracks.iter().cloned()).skip(skipped).collect()
     }
 
     /// Returns the header of a copy.
@@ -129,23 +152,7 @@ impl Input {
                 let header = xmf_webm::copy_header(reader).map_err(Error::Webm)?;
                 Ok(FileHeader::WebM(Box::new(header)))
             }
-            Source::Mp4(frames) => {
-                let recording = frames.recording();
-                let mut video = xmf_mp4::VideoTrack::new(recording.codec());
-                video.size = Some(recording.dimensions());
-                video.colour = recording.colour();
-                let mut header = MovieHeader::new(video);
-                header.tags = recording.tags().to_vec();
-                Ok(FileHeader::Mp4(header))
-            }
-        }
-    }
-
-    /// Returns whether the file has a track that copies do not have yet: the sound or the events of an MP4 file.
-    pub(crate) fn has_lost_tracks(&self) -> bool {
-        match &self.source {
-            Source::WebM { .. } => false,
-            Source::Mp4(frames) => frames.recording().audio().is_some() || frames.recording().has_events(),
+            Source::Mp4 { header, .. } => Ok(FileHeader::Mp4(MovieHeader::clone(header))),
         }
     }
 
@@ -156,7 +163,7 @@ impl Input {
                 Some(TrackSettings::Video(settings)) => Colors::from_webm(settings).unwrap_or(Colors::UNKNOWN),
                 _ => Colors::UNKNOWN,
             },
-            Source::Mp4(frames) => frames.recording().colour().map_or(Colors::UNKNOWN, |colour| {
+            Source::Mp4 { frames, .. } => frames.recording().colour().map_or(Colors::UNKNOWN, |colour| {
                 Colors::new(colour.matrix_coefficients.into(), colour.is_full_range)
             }),
         }
@@ -211,24 +218,65 @@ impl Input {
                     })?;
                 }
             }
-            Source::Mp4(frames) => {
+            Source::Mp4 {
+                frames, extra_tracks, ..
+            } => {
                 frames.rewind();
                 loop {
-                    take(match frames.next_frame() {
-                        Ok(Some(frame)) => InputPacket::Video(VideoPacket {
+                    let frame = match frames.next_frame() {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => return Ok(()),
+                        Err(xmf_mp4::ParseError::Invalid { .. }) => {
+                            if frames.last_track() == Some(xmf_mp4::Track::Video) {
+                                take(InputPacket::Damage { lost_pictures: 1 })?;
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(Error::Mp4(error).into()),
+                    };
+                    if frame.track == xmf_mp4::Track::Video {
+                        take(InputPacket::Video(VideoPacket {
                             data: frame.data,
                             time_ns: frame.timestamp_ns,
                             is_key_frame: frame.is_keyframe && codec.is_key_frame(frame.data),
                             additions: &[],
-                        }),
-                        Ok(None) => return Ok(()),
-                        Err(xmf_mp4::ParseError::Invalid { .. }) => InputPacket::Damage { lost_pictures: 1 },
-                        Err(error) => return Err(Error::Mp4(error).into()),
-                    })?;
+                        }))?;
+                        continue;
+                    }
+                    let cue = frame.event().map(|(kind, text)| event_to_cue(kind, text));
+                    let track = match cue {
+                        Some(_) => extra_tracks.events,
+                        None => extra_tracks.sound,
+                    };
+                    let Some(track) = track else {
+                        continue;
+                    };
+                    let padding_ns = i64::try_from(frame.discard_padding_ns).ok();
+                    let mut packet = Packet::new(xmf_webm::Frame {
+                        track,
+                        timestamp_ns: frame.timestamp_ns,
+                        is_keyframe: true,
+                        discard_padding_ns: padding_ns.filter(|padding_ns| *padding_ns > 0),
+                        data: cue.as_deref().unwrap_or(frame.data),
+                    });
+                    packet.duration_ns = cue.is_some().then_some(EVENT_DURATION_NS);
+                    take(InputPacket::Other(packet))?;
                 }
             }
         }
     }
+}
+
+/// Returns the header of a copy of an MP4 file.
+fn movie_header(recording: &Recording<File>) -> MovieHeader {
+    let mut video = xmf_mp4::VideoTrack::new(recording.codec());
+    video.size = Some(recording.dimensions());
+    video.colour = recording.colour();
+    let mut header = MovieHeader::new(video);
+    header.audio = recording.audio();
+    header.events = recording.has_events();
+    header.tags = recording.tags().to_vec();
+    header
 }
 
 /// Returns the first video track, and its codec.

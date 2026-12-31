@@ -3,7 +3,9 @@
 mod buffer;
 mod copy_encoder;
 mod error;
+mod extras;
 mod input;
+mod mp4_writer;
 mod plan;
 mod run;
 mod writer;
@@ -19,6 +21,7 @@ use std::time::Duration;
 pub use buffer::{PictureBuffer, PictureFormat};
 pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
+pub(crate) use extras::{add_to_webm, Mp4Extras};
 pub(crate) use input::{Input, InputPacket};
 pub(crate) use plan::Plan;
 use run::Run;
@@ -67,8 +70,8 @@ pub trait Rewrite {
     /// Changes the header of the copy, or replaces it for another codec or container.
     ///
     /// `header` is the one of the recording. `packet` is the first one of the video, for the settings that some codecs need. The
-    /// video goes to the first video track, and the other tracks must keep their numbers. An MP4 file only gets the video and
-    /// the tags.
+    /// video goes to the first video track, and the other tracks must keep their numbers. An MP4 file can have
+    /// a sound in Opus and the events, from the first tracks of these kinds, if its header says so.
     ///
     /// # Errors
     ///
@@ -78,6 +81,9 @@ pub trait Rewrite {
     }
 
     /// Changes a packet of sound or text, or leaves it out with `None`.
+    ///
+    /// The sound and the events of an MP4 file have the form that they have in WebM: an event is a [`TextCue`](xmf_webm::TextCue)
+    /// whose identifier is its kind.
     fn other_packet<'a>(&mut self, _track: &Track, packet: Packet<'a>) -> Option<Packet<'a>> {
         Some(packet)
     }
@@ -216,7 +222,7 @@ pub struct Summary {
 /// Each group is either copied without a change, or decoded, [changed](Rewrite::change) and encoded. The packets of a group that is
 /// encoded are never copied. After one that cannot be decoded, the others are left out up to the next key frame, since they would give
 /// wrong pictures. A picture that another one replaces at the same time is left out too. The times stay the same. Sound, texts, chapters and tags are copied,
-/// except the tags that count what is in the file. From an MP4 file, only the tags are.
+/// except the tags that count what is in the file.
 ///
 /// The copy is first written in a new file with `.part` after its name, or `.part2` and so on if there is one. It only gets its name once it is complete, and then replaces a
 /// file that has the same one. When this fails, that other file is still there, and the part is removed.
@@ -239,7 +245,14 @@ pub fn rewrite_file(
     // Until the end, the part is removed when this returns.
     let (file, mut part) = PartFile::create(output).map_err(RewriteError::Create)?;
     let header = input.header()?;
-    let summary = Run::new(rewrite, plan, &input, Output::new(BufWriter::new(file), header)).run(&mut input)?;
+    let extra_tracks = input.extra_tracks();
+    let summary = Run::new(
+        rewrite,
+        plan,
+        &input,
+        Output::new(BufWriter::new(file), header, extra_tracks),
+    )
+    .run(&mut input)?;
     rewrite.check(&part.path)?;
     replace(&part.path, output).map_err(RewriteError::Create)?;
     part.is_complete = true;

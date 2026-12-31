@@ -26,7 +26,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | Images | BMP, PNG, JPEG, WebP, AVIF |
 | Video, to record and to play | VP8, VP9, AV1, H.264 |
 | Sound | Opus, and Vorbis to play |
-| Files | WebM (VP8, VP9, AV1, Opus and Vorbis), MP4 (H.264, without sound) |
+| Files | WebM (VP8, VP9, AV1, Opus and Vorbis), MP4 (H.264 and Opus) |
 
  * **Record** a screen, with sound, events and tags. The size of the screen can change, a screen that does not change takes no space, and a recording can last for weeks.
  * **Record live**: the same stream goes to viewers while it is recorded. Those who come late start at the last key frame.

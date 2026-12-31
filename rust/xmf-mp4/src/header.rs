@@ -124,6 +124,27 @@ impl AudioTrack {
         }
     }
 
+    /// Returns the number of channels, or `None` if the header is not valid.
+    #[must_use]
+    pub fn channels(&self) -> Option<u8> {
+        self.opus_head().map(|head| head.channels)
+    }
+
+    /// Returns the duration of the sound to drop at the start, in nanoseconds. The times of the packets include it.
+    #[must_use]
+    pub fn codec_delay_ns(&self) -> u64 {
+        let samples = self.opus_head().map_or(0, |head| head.pre_skip);
+        u64::from(samples) * 1_000_000_000 / u64::from(opus::TIMESCALE)
+    }
+
+    /// Returns a packet with 20 ms of silence, or `None` if there are more than two channels.
+    ///
+    /// Such packets can fill the time before the sound.
+    #[must_use]
+    pub fn silence(&self) -> Option<Vec<u8>> {
+        opus::silence(&self.opus_head()?)
+    }
+
     pub(crate) fn opus_head(&self) -> Option<opus::Head<'_>> {
         let AudioCodec::Opus = self.codec;
         opus::Head::parse(&self.codec_private)

@@ -40,11 +40,14 @@ XmfLiveStream_New
 XmfLiveStream_Write
 XmfMp4Reader_Close
 XmfMp4Reader_GetDuration
+XmfMp4Reader_GetTag
+XmfMp4Reader_GetTagCount
 XmfMp4Reader_GetTrack
 XmfMp4Reader_GetTrackCount
 XmfMp4Reader_NextFrame
 XmfMp4Reader_Open
 XmfMp4Reader_Seek
+XmfMp4Reader_SetTrackEnabled
 XmfMp4_Remux
 XmfPng_LoadFile
 XmfPng_SaveFile

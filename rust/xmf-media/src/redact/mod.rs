@@ -130,7 +130,7 @@ impl Redactor {
     /// # Errors
     ///
     /// Fails when the file cannot be read, when it is encrypted, and when its first video cannot be encoded again: it is transparent, or
-    /// there are others. MP4 files with sound or events are not supported yet.
+    /// there are others.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RedactError> {
         // The current folder can change before the copy.
         let path = env::current_dir()
@@ -139,9 +139,6 @@ impl Redactor {
         let mut input = Input::open(&path)?;
         // This fails for the files that cannot be copied, such as encrypted ones.
         input.header()?;
-        if input.has_lost_tracks() {
-            return Err(RewriteError::Unsupported("the sound and the events of MP4 files cannot be copied yet").into());
-        }
         let redactor = Self {
             codec: input.codec(),
             size: input.size(),

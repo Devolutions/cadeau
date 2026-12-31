@@ -165,8 +165,9 @@ impl Converter {
 
     /// Tells what the new file cannot have, for the codec that is set.
     ///
-    /// MP4 files cannot have the sound, events, chapters and tags of a recording yet. This only looks at the headers and at the
-    /// first picture.
+    /// MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the
+    /// rest, such as chapters and subtitles. Old Apple devices do not play Opus in MP4 files: they show the video without sound,
+    /// and this is not a loss here. This only looks at the headers and at the first picture.
     pub fn losses(&self) -> ConverterLosses {
         // SAFETY: The converter is valid.
         let losses = unsafe { XmfConverter_GetLosses(self.ptr) };

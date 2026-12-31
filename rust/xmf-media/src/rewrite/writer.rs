@@ -5,6 +5,8 @@ use std::mem;
 use xmf_mp4::MovieHeader;
 use xmf_webm::{BlockAddition, CopyWriter, Frame, Packet, SegmentHeader, Track, TrackNumber};
 
+use super::extras::ExtraTracks;
+use super::mp4_writer::Mp4Writer;
 use super::{Rewrite, RewriteError};
 use crate::Error;
 
@@ -23,6 +25,8 @@ pub enum FileHeader {
 /// Writes the copy.
 pub(super) struct Output {
     state: State,
+    /// The tracks of the recording that an MP4 file can have.
+    extra_tracks: ExtraTracks,
 }
 
 enum State {
@@ -33,10 +37,10 @@ enum State {
         packets: Vec<OwnedPacket>,
     },
     WebM {
-        writer: CopyWriter<Writer>,
+        writer: Box<CopyWriter<Writer>>,
         video: TrackNumber,
     },
-    Mp4(xmf_mp4::Muxer<Writer>),
+    Mp4(Box<Mp4Writer<Writer>>),
     /// Creating the file failed.
     Failed,
 }
@@ -53,8 +57,9 @@ struct OwnedPacket {
 }
 
 impl Output {
-    pub(super) fn new(file: Writer, header: FileHeader) -> Self {
+    pub(super) fn new(file: Writer, header: FileHeader, extra_tracks: ExtraTracks) -> Self {
         Self {
+            extra_tracks,
             state: State::Waiting {
                 file,
                 header,
@@ -87,7 +92,7 @@ impl Output {
                 packet.additions = additions;
                 writer.write(packet)?;
             }
-            State::Mp4(muxer) => muxer.write_frame(xmf_mp4::Frame::video(time_ns, is_key_frame, data))?,
+            State::Mp4(writer) => writer.write_video(time_ns, is_key_frame, data)?,
             State::Waiting { .. } | State::Failed => {}
         }
         Ok(())
@@ -106,15 +111,18 @@ impl Output {
                 additions: packet.additions.to_vec(),
             }),
             State::WebM { writer, .. } => writer.write(packet)?,
-            State::Mp4(_) | State::Failed => {}
+            State::Mp4(writer) => writer.write_other(&packet)?,
+            State::Failed => {}
         }
         Ok(())
     }
 
     /// Tells that a picture of this time still has to come, so that the other tracks wait for it.
     pub(super) fn hold_from(&mut self, time_ns: Option<u64>) {
-        if let State::WebM { writer, .. } = &mut self.state {
-            writer.hold_from(time_ns);
+        match &mut self.state {
+            State::WebM { writer, .. } => writer.hold_from(time_ns),
+            State::Mp4(writer) => writer.hold_from(time_ns),
+            State::Waiting { .. } | State::Failed => {}
         }
     }
 
@@ -129,11 +137,11 @@ impl Output {
                     .and_then(|index| header.track_number(index))
                     .ok_or(Error::NoVideo)?;
                 State::WebM {
-                    writer: CopyWriter::new(file, *header)?,
+                    writer: Box::new(CopyWriter::new(file, *header)?),
                     video,
                 }
             }
-            FileHeader::Mp4(header) => State::Mp4(xmf_mp4::Muxer::new_seekable(file, header)?),
+            FileHeader::Mp4(header) => State::Mp4(Box::new(Mp4Writer::new(file, header, self.extra_tracks)?)),
         };
         for owned in &packets {
             let mut packet = Packet::new(Frame {
@@ -154,7 +162,7 @@ impl Output {
     pub(super) fn finish(self, end_ns: u64) -> Result<(), RewriteError> {
         let writer = match self.state {
             State::WebM { writer, .. } => writer.finish(end_ns)?,
-            State::Mp4(muxer) => muxer.finalize_at(end_ns)?,
+            State::Mp4(writer) => writer.finish(end_ns)?,
             // No picture could be decoded.
             State::Waiting { .. } | State::Failed => return Err(Error::NoVideo.into()),
         };

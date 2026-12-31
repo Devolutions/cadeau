@@ -335,11 +335,15 @@ fn nothing_of_an_mp4_file_is_lost_without_a_word() {
     assert!(!contains(&output.0, b"somebody"));
 
     let input = TempFile::with("redact-mp4-events", &mp4(|header| header.events = true));
-    let result = Redactor::open(&input.0);
-    assert!(matches!(
-        result,
-        Err(RedactError::Rewrite(RewriteError::Unsupported(_)))
-    ));
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.add_area(&area(time(2), time(3))).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    result.unwrap();
+    assert!(contains(&output.0, b"secret"));
+    redactor.remove_texts(time(2)..time(5)).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    result.unwrap();
+    assert!(!contains(&output.0, b"secret"));
 }
 
 #[test]

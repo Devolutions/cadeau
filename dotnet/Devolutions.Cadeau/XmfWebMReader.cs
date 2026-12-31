@@ -186,15 +186,7 @@ namespace Devolutions.Cadeau
             {
                 XmfWebMTagInfo info = new XmfWebMTagInfo { StructSize = (uint)Marshal.SizeOf<XmfWebMTagInfo>() };
                 XmfWebMException.Check(Ffi.GetTag(this.handle, (uint)index, ref info));
-                tags[index] = new XmfWebMTag
-                {
-                    Track = info.Track,
-                    Name = XmfWebMText.Read(info.Name),
-                    Value = XmfWebMText.Read(info.Value),
-                    Data = info.Data == IntPtr.Zero ? null : XmfWebMText.ReadBytes(info.Data, checked((int)info.DataSize)),
-                    Language = XmfWebMText.Read(info.Language),
-                    IsDefault = (info.Flags & 1) == 0,
-                };
+                tags[index] = XmfWebMTag.From(info);
             }
 
             return tags;

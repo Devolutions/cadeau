@@ -336,7 +336,46 @@ fn events_have_three_formats() {
         "{\"version\": 1, \"events\": []}\n"
     );
     let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
-    with_file("events", &path, &[]).check_failure(1, "only WebM files have them");
+    assert_eq!(with_file("events", &path, &[]).stdout, "");
+}
+
+#[test]
+fn mp4_files_have_sound_events_and_tags() {
+    let packets = recordings::encode(VideoCodec::H264);
+    let mut header = xmf_mp4::MovieHeader::new(xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264));
+    header.audio = Some(xmf_mp4::AudioTrack::opus(
+        *b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0",
+    ));
+    header.events = true;
+    header.tags = vec![("USER".to_owned(), "somebody".to_owned())];
+    let mut muxer = xmf_mp4::Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &packets {
+        let frame = xmf_mp4::Frame::video(packet.time_ns, packet.is_key_frame, &packet.data);
+        muxer.write_frame(frame).unwrap();
+        let sound = xmf_mp4::Frame::audio(packet.time_ns, &[0xFC, 1, 2]);
+        muxer.write_frame(sound).unwrap();
+    }
+    muxer.write_event(3_900_000_000, "window", "Notepad").unwrap();
+    let folder = Folder::new("mp4-extras");
+    let path = folder.file("a.mp4", &muxer.finalize_at(4_000_000_000).unwrap().into_inner());
+    let copy = folder.path("copy.mp4");
+    to_file("remux", &path, &copy, &[]).check_success();
+    for path in [&path, &copy] {
+        let info = with_file("info", path, &[]).stdout;
+        assert!(info.contains("Track 1      Video, H.264, 160x96"), "{info}");
+        assert!(
+            info.contains("Track 2      Audio, Opus, 48000 Hz, 2 channels\n             20 frames, 60 bytes\n"),
+            "{info}"
+        );
+        assert!(
+            info.contains("Track 3      Text, 3GPP, \"Events\"\n             1 text,"),
+            "{info}"
+        );
+        assert!(info.contains("Tags         USER = somebody\n"), "{info}");
+        let events = with_file("events", path, &["--json"]).stdout;
+        let event = "{\"timeNs\": 3900000000, \"track\": 3, \"kind\": \"window\", \"text\": \"Notepad\"}";
+        assert!(events.contains(event), "{events}");
+    }
 }
 
 #[test]
@@ -879,7 +918,9 @@ fn pictures_of_encrypted_recordings_need_the_key() {
 fn full(codec: VideoCodec) -> Vec<u8> {
     let packets = recordings::encode(codec);
     let (mut header, video) = recordings::webm_header(codec, &packets[0].data);
-    let sound = header.add_track(Track::audio(CodecId::Opus, 48_000.0, 2)).unwrap();
+    let mut sound = Track::audio(CodecId::Opus, 48_000.0, 2);
+    sound.codec_private = Some(b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0".to_vec());
+    let sound = header.add_track(sound).unwrap();
     let mut events = Track::text(TextKind::Metadata);
     events.name = Some(b"Events".to_vec());
     let events = header.add_track(events).unwrap();
@@ -941,10 +982,30 @@ fn recordings_can_have_another_codec() {
     let path = folder.file("full.webm", &full(VideoCodec::Vp8));
     let result = to_file("convert", &path, &folder.path("full.mp4"), &[]);
     result.check_success();
-    let lost = concat!(
-        "The copy will not have:\n  the sound\n  the events, subtitles and other texts\n",
-        "  the chapters\n  the tags\n"
+    assert_eq!(result.stdout, "The copy will not have:\n  the chapters\n");
+    let texts = |path: &Path| {
+        let events = with_file("events", path, &[]).stdout;
+        let texts = events.lines().filter_map(|line| line.rsplit_once("text "));
+        texts.map(|(_, text)| text.to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&folder.path("full.mp4")), texts(&path));
+    let info = with_file("info", &folder.path("full.mp4"), &[]).stdout;
+    assert!(
+        info.contains("Opus") && info.contains("alice") && info.contains("Title"),
+        "{info}"
     );
+    let mut header = recordings::webm_header(VideoCodec::Vp8, &[]).0;
+    header.add_track(Track::audio(CodecId::Vorbis, 48_000.0, 2)).unwrap();
+    header.add_track(Track::text(TextKind::Subtitles)).unwrap();
+    let track = header.track_number(0).unwrap();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &recordings::encode(VideoCodec::Vp8) {
+        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    }
+    let other = folder.file("other.webm", muxer.finalize().unwrap().get_ref());
+    let result = to_file("convert", &other, &folder.path("other.mp4"), &[]);
+    result.check_success();
+    let lost = "The copy will not have:\n  the sound\n  the events, subtitles and other texts\n";
     assert_eq!(result.stdout, lost);
     let output = folder.path("copy.webm");
     let result = to_file("convert", &path, &output, &["--codec", "VP9", "--quality", "10"]);
@@ -1032,6 +1093,32 @@ fn areas_texts_and_tags_can_be_hidden() {
     result.check_success();
     assert_eq!(result.stdout.lines().count(), 3, "{result:?}");
     check_picture(&folder, &output, "3", |_, _| recordings::level(15));
+
+    // An MP4 file with sound, events and tags.
+    let webm = folder.file("a.webm", &full(VideoCodec::Vp8));
+    to_file("convert", &webm, &path, &["--force"]).check_success();
+    let result = to_file("hide", &path, &output, &["--area", area, "--force"]);
+    result.check_success();
+    // Events last one second in MP4: those from 0 to 1.4 s are there during the area, or during the 100 ms before.
+    let expected = concat!(
+        "Hid 1 area, and checked the copy. Encoded again: 4 pictures.\n",
+        "The copy still has:\n",
+        "  its number of pictures, which can tell how many keys were typed\n",
+        "  20 texts (events, subtitles and chapters), 8 at the time of an area: \"--texts\" removes those of a time\n",
+        "  the title and the tags: \"--tags\" removes them\n",
+        "  the sound\n",
+    );
+    assert_eq!(result.stdout, expected);
+    let options = ["--area", area, "--texts", "all", "--tags", "--force"];
+    let result = to_file("hide", &path, &output, &options);
+    result.check_success();
+    let expected = concat!(
+        "Hid 1 area, and checked the copy. Encoded again: 4 pictures.\n",
+        "The copy still has:\n",
+        "  its number of pictures, which can tell how many keys were typed\n",
+        "  the sound\n",
+    );
+    assert_eq!(result.stdout, expected);
 
     let output = folder.path("c.mp4");
     for (option, value, message) in [

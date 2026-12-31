@@ -434,9 +434,9 @@ are saved with the quality 90. The limit of 1 GiB is for the pixels before the c
 
 ## MP4 reader
 
-`XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`, so that sound
-and events can come later without another interface. There is one track, and the frames have their parameter sets, so it has no private
-data. The index is only read when the file is opened, so there is no `Refresh`.
+`XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`. Sound
+and events are tracks, and an event is given as the WebVTT cue that it is in WebM. The frames of the video have their parameter sets, so
+it has no private data. The index is only read when the file is opened, so there is no `Refresh`.
 
 `tests/mp4_reader.rs` has a test with damaged files, with the same two variables.
 
@@ -493,7 +493,11 @@ Until 2026-12-31, encrypted files lost data when they were not played through Me
 - `XmfConverter_Run` has the first callback of the library. It is called on the same thread. `cadeau` and .NET keep a panic or an exception of the application, stop the
   conversion, and raise it again after it.
 - H.264 encoders add key frames when the whole screen changes, so there can be more than the interval asks for.
-- Encrypted recordings must be decrypted first. Copies of MP4 files only have the video for now, and `XmfConverter_GetLosses` tells it.
+- Encrypted recordings must be decrypted first.
+- `rewrite_file` changes the sound and the events of an MP4 file to the tracks and packets that they would be in WebM, and back
+  (`extras.rs`). An MP4 file gets the first sound in Opus, the first WebVTT track for programs, and the tags about the whole file whose
+  names are all different. `XmfConverter_GetLosses` tells the rest. The title of a WebM file becomes the tag `TITLE`.
+- When the sound of a WebM file starts after the first picture, the MP4 file has silence before it, since some players ignore a gap there.
 
 ## Redactor
 
@@ -506,8 +510,7 @@ pictures are encoded again.
   sample can be 16 levels from black. Encoders make up to 6. The average of a smaller area can be 32 from it, and they make up to 13.
 - An area that hides nothing is an error, since the application is wrong about the recording.
 - `style` has one value. Black is the only one that leaves nothing of the content.
-- Files that are encrypted, have transparency or several videos, and MP4 files with sound or events are refused: something would be lost,
-  or stay, without a warning. `rewrite_file` does not copy the other tracks of MP4 files yet.
+- Files that are encrypted, have transparency or several videos are refused: something would be lost, or stay, without a warning.
 
 ## WebM reader and writer
 

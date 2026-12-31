@@ -132,31 +132,56 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
         _ => "unknown",
     };
     let duration_ns = recording.duration_ns();
-    let mut frames = Frames::default();
-    let mut packets = recording.into_frames();
-    packets.set_track_enabled(xmf_mp4::Track::Audio, false);
-    packets.set_track_enabled(xmf_mp4::Track::Events, false);
-    while let Some(frame) = packets.next_frame().map_err(failure)? {
-        frames.add(frame.timestamp_ns, 0, frame.is_keyframe, frame.data);
+    let mut kinds = vec![(
+        xmf_mp4::Track::Video,
+        Kind::Video {
+            width: dimensions.width,
+            height: dimensions.height,
+        },
+        codec,
+        None,
+    )];
+    if let Some(audio) = recording.audio() {
+        let kind = Kind::Audio {
+            sample_rate: 48_000.0,
+            channels: audio.channels().unwrap_or(0).into(),
+        };
+        kinds.push((xmf_mp4::Track::Audio, kind, "opus", None));
     }
+    if recording.has_events() {
+        kinds.push((xmf_mp4::Track::Events, Kind::Text, "tx3g", Some("Events")));
+    }
+    let tags = recording.tags().iter().map(|(name, value)| TagInfo {
+        name: name.clone(),
+        value: value.clone(),
+        target: None,
+    });
+    let tags = tags.collect();
+    let mut frames: Vec<_> = kinds.iter().map(|_| Frames::default()).collect();
+    let mut packets = recording.into_frames();
+    while let Some(frame) = packets.next_frame().map_err(failure)? {
+        let index = kinds.iter().position(|(track, ..)| *track == frame.track);
+        if let Some(frames) = index.and_then(|index| frames.get_mut(index)) {
+            frames.add(frame.timestamp_ns, 0, frame.is_keyframe, frame.data);
+        }
+    }
+    let tracks = (1..).zip(kinds).zip(frames);
+    let tracks = tracks.map(|((number, (_, kind, codec, name)), frames)| TrackInfo {
+        number,
+        kind,
+        codec: codec.to_owned(),
+        name: name.map(str::to_owned),
+        key_id: None,
+        frames: Ok(frames),
+    });
     Ok(Info {
         container: Container::Mp4,
         size,
         duration_ns,
         is_finished: None,
         title: None,
-        tracks: vec![TrackInfo {
-            number: 1,
-            kind: Kind::Video {
-                width: dimensions.width,
-                height: dimensions.height,
-            },
-            codec: codec.to_owned(),
-            name: None,
-            key_id: None,
-            frames: Ok(frames),
-        }],
-        tags: Vec::new(),
+        tracks: tracks.collect(),
+        tags,
         chapters: Vec::new(),
         problems: Vec::new(),
         outcome: Outcome::Done,
@@ -423,6 +448,7 @@ fn write_track(track: &TrackInfo, output: &mut dyn Write) -> io::Result<()> {
         "opus" => "Opus".to_owned(),
         "vorbis" => "Vorbis".to_owned(),
         "webvtt" => "WebVTT".to_owned(),
+        "tx3g" => "3GPP".to_owned(),
         other => clean(other),
     };
     write!(output, "Track {:<7}", track.number)?;

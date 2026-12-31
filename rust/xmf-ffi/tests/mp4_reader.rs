@@ -22,6 +22,9 @@ const ERROR_INCOMPLETE_FILE: c_int = -1004;
 const ERROR_ARGUMENT: c_int = -1006;
 const ERROR_INTERNAL: c_int = -1007;
 
+/// `OpusHead` for two channels, with 312 samples to drop at the start.
+const HEAD: &[u8; 19] = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
+
 struct TempFile(PathBuf);
 
 impl TempFile {
@@ -75,7 +78,9 @@ impl Reader {
         match unsafe { XmfMp4Reader_NextFrame(self.0, &mut frame) } {
             0 => Ok(None),
             1 => {
-                assert_eq!((frame.track, frame.duration, frame.discard_padding), (1, 0, 0));
+                if frame.track == 1 {
+                    assert_eq!((frame.duration, frame.discard_padding), (0, 0));
+                }
                 let entry = Entry {
                     time: frame.time,
                     is_keyframe: frame.flags == 1,
@@ -205,6 +210,114 @@ fn recordings_are_read_and_decoded() {
     }
 }
 
+/// Makes a file with a picture every 100 ms, a packet of sound every 20 ms, two events and two tags.
+fn with_sound_and_events(path: &TempFile) {
+    let video = TempFile(path.0.with_extension("video.mp4"));
+    record(&video, &[(64, 48)], 12);
+    let recording = xmf_mp4::Recording::parse(fs::File::open(&video.0).unwrap()).unwrap();
+    let mut header = xmf_mp4::MovieHeader::new(xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264));
+    header.audio = Some(xmf_mp4::AudioTrack::opus(*HEAD));
+    header.events = true;
+    header.tags = vec![("USER".into(), "é".into()), ("TITLE".into(), "A title".into())];
+    let mut muxer = xmf_mp4::Muxer::new_seekable(fs::File::create(&path.0).unwrap(), header).unwrap();
+    let mut frames = recording.into_frames();
+    let mut sound = 0;
+    while let Some(frame) = frames.next_frame().unwrap() {
+        let time = frame.timestamp_ns;
+        muxer.write_frame(frame).unwrap();
+        for _ in 0..5 {
+            let data = [0xFC, sound];
+            let mut packet = xmf_mp4::Frame::audio(u64::from(sound) * 20 * MS, &data);
+            packet.discard_padding_ns = if sound == 59 { 5 * MS } else { 0 };
+            muxer.write_frame(packet).unwrap();
+            sound += 1;
+        }
+        if time < 200 * MS {
+            muxer
+                .write_event(time + 10 * MS, "window", "Notepad\nsecond line")
+                .unwrap();
+        }
+    }
+    muxer.finalize_at(1200 * MS).unwrap();
+}
+
+#[test]
+fn sound_events_and_tags_are_read() {
+    let path = TempFile::new("sound.mp4");
+    with_sound_and_events(&path);
+    let reader = Reader::open(&path).unwrap();
+    let track = |number| {
+        let mut info: XmfWebMTrackInfo = unsafe { mem::zeroed() };
+        info.struct_size = u32::try_from(size_of_val(&info)).unwrap();
+        (unsafe { XmfMp4Reader_GetTrack(reader.0, number, &mut info) } == 0).then_some(info)
+    };
+    assert_eq!(unsafe { XmfMp4Reader_GetTrackCount(reader.0) }, 3);
+    let kinds = [1, 2, 3].map(|number| track(number).map(|info| (info.kind, info.codec)));
+    assert_eq!(kinds, [Some((1, 10)), Some((2, 4)), Some((3, 9))]);
+    assert!(track(4).is_none());
+    let sound = track(2).unwrap();
+    assert_eq!((sound.channels, sound.sampling_frequency), (2, 48_000.0));
+    assert_eq!((sound.codec_delay, sound.seek_pre_roll), (6_500_000, 80 * MS));
+    let head = unsafe { slice::from_raw_parts(sound.codec_private, sound.codec_private_size) };
+    assert_eq!(head, HEAD);
+    assert_eq!((sound.width, sound.color_matrix, sound.name.is_null()), (0, 0, true));
+    assert_eq!(unsafe { CStr::from_ptr(track(3).unwrap().name) }, c"Events");
+
+    let frames = || {
+        let mut frames = Vec::new();
+        let mut frame: XmfWebMFrame = unsafe { mem::zeroed() };
+        frame.struct_size = u32::try_from(size_of_val(&frame)).unwrap();
+        while unsafe { XmfMp4Reader_NextFrame(reader.0, &mut frame) } == 1 {
+            let data = unsafe { slice::from_raw_parts(frame.data, frame.size) }.to_vec();
+            frames.push((frame.track, frame.time, frame.duration, frame.discard_padding, data));
+        }
+        frames
+    };
+    let all = frames();
+    assert!(all.is_sorted_by_key(|frame| frame.1));
+    let of = |number| all.iter().filter(move |frame| frame.0 == number);
+    assert_eq!((of(1).count(), of(2).count(), of(3).count()), (12, 60, 2));
+    assert!((0u8..).zip(of(2)).all(|(index, frame)| frame.4 == [0xFC, index]));
+    let last = of(2).next_back().unwrap();
+    assert_eq!((last.1.abs_diff(1180 * MS) < MS, last.3), (true, 5_000_000));
+    for event in of(3) {
+        assert_eq!((event.2, event.3), (1000 * MS, 0));
+        assert_eq!(event.4, b"window\n\nNotepad\nsecond line");
+    }
+
+    // The tracks can be skipped, and all of them are there after a seek.
+    let set = |number, enabled| unsafe { XmfMp4Reader_SetTrackEnabled(reader.0, number, enabled) };
+    assert_eq!((set(1, false), set(2, false)), (0, 0));
+    assert_eq!((set(0, false), set(4, false)), (ERROR_ARGUMENT, ERROR_ARGUMENT));
+    assert_eq!(reader.seek(0), Some(0));
+    assert!(frames().iter().all(|frame| frame.0 == 3));
+    assert_eq!((set(1, true), set(2, true)), (0, 0));
+    assert_eq!(reader.seek(0), Some(0));
+    assert!(frames() == all);
+
+    let mut tag: XmfWebMTag = unsafe { mem::zeroed() };
+    tag.struct_size = u32::try_from(size_of_val(&tag)).unwrap();
+    let mut tags = Vec::new();
+    unsafe {
+        for index in 0..XmfMp4Reader_GetTagCount(reader.0) {
+            assert_eq!(XmfMp4Reader_GetTag(reader.0, index, &mut tag), 0);
+            assert_eq!(
+                (tag.track, tag.flags, tag.data_size, tag.data.is_null()),
+                (0, 0, 0, true)
+            );
+            let text = |text| CStr::from_ptr(text).to_str().unwrap().to_owned();
+            tags.push((text(tag.name), text(tag.value)));
+        }
+        assert_eq!(XmfMp4Reader_GetTag(reader.0, 2, &mut tag), ERROR_ARGUMENT);
+        assert_eq!(XmfMp4Reader_GetTag(ptr::null(), 0, &mut tag), ERROR_ARGUMENT);
+        assert_eq!(XmfMp4Reader_GetTag(reader.0, 0, ptr::null_mut()), ERROR_ARGUMENT);
+        assert_eq!(XmfMp4Reader_GetTagCount(ptr::null()), 0);
+        assert_eq!(XmfMp4Reader_SetTrackEnabled(ptr::null_mut(), 1, true), ERROR_ARGUMENT);
+    }
+    let expected = [("USER", "é"), ("TITLE", "A title")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(tags, expected);
+}
+
 #[test]
 fn sizes_can_change() {
     let path = TempFile::new("sizes.mp4");
@@ -312,12 +425,14 @@ fn damaged_files_are_harmless() {
     // A plain file has its index at the start.
     assert_eq!(unsafe { XmfMp4_Remux(path.text().as_ptr(), copy.text().as_ptr()) }, 0);
     let plain = fs::read(&copy.0).unwrap();
+    with_sound_and_events(&path);
+    let with_sound = fs::read(&path.0).unwrap();
     let mut results = [0; 2];
     for round in 0..count {
-        let mut data = if round % 2 == 0 {
-            finished.clone()
-        } else {
-            plain.clone()
+        let mut data = match round % 3 {
+            0 => finished.clone(),
+            1 => plain.clone(),
+            _ => with_sound.clone(),
         };
         // Most changes are near a box, where they matter more.
         let boxes: Vec<_> = data

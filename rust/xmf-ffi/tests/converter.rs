@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::{env, fs, process};
 
 use xmf_ffi::*;
+use xmf_webm::{Chapter, CodecId, Muxer, Reader, Tag, TextKind, Track};
 
 const CODECS: [u32; 4] = [0, 1, 2, 3];
 const H264: u32 = 3;
@@ -24,7 +25,9 @@ const ERROR_ENCODED: c_int = -1011;
 const ERROR_CANCELLED: c_int = -1020;
 const ERROR_UNSUPPORTED: c_int = -1103;
 
+const LOSS_SOUND: u32 = 1;
 const LOSS_TEXT: u32 = 2;
+const LOSS_CHAPTERS: u32 = 4;
 const LOSS_TAGS: u32 = 8;
 
 struct TempFile(PathBuf);
@@ -133,12 +136,7 @@ fn recordings_are_converted() {
                 assert!(XmfConverter_SetQuality(converter.0, 10));
                 assert!(XmfConverter_SetFrameRate(converter.0, 10));
                 assert!(XmfConverter_SetKeyFrameInterval(converter.0, 1000));
-                let losses = if from != H264 && to == H264 {
-                    LOSS_TEXT | LOSS_TAGS
-                } else {
-                    0
-                };
-                assert_eq!(XmfConverter_GetLosses(converter.0), losses);
+                assert_eq!(XmfConverter_GetLosses(converter.0), 0);
             }
             let mut parts = Vec::new();
             let result = converter.run(&output, |part| {
@@ -155,6 +153,31 @@ fn recordings_are_converted() {
             let result = unsafe { XmfConverter_Run(converter.0, path.as_ptr(), None, ptr::null_mut()) };
             assert_eq!(result, 0);
             assert_eq!(count(&output, to), before);
+        }
+    }
+}
+
+#[test]
+fn losses_are_told() {
+    let input = record("losses", 0, (64, 48));
+    let mut reader = Reader::new(fs::File::open(&input.0).unwrap()).unwrap();
+    let mut header = xmf_webm::copy_header(&mut reader).unwrap();
+    header.add_track(Track::audio(CodecId::Vorbis, 44_100.0, 1)).unwrap();
+    header.add_track(Track::text(TextKind::Subtitles)).unwrap();
+    header.chapters = vec![Chapter::new(0, "start")];
+    header.tags.push(Tag::new("USER", "another name"));
+    let path = TempFile::new("losses-more");
+    let mut muxer = Muxer::new_seekable(fs::File::create(&path.0).unwrap(), header).unwrap();
+    while let Some(packet) = reader.next_frame().unwrap() {
+        muxer.write_packet(packet).unwrap();
+    }
+    muxer.finalize().unwrap();
+    let converter = Converter::open(&path).unwrap();
+    let all = LOSS_SOUND | LOSS_TEXT | LOSS_CHAPTERS | LOSS_TAGS;
+    for (codec, losses) in [(H264, all), (1, 0)] {
+        unsafe {
+            assert!(XmfConverter_SetCodec(converter.0, codec));
+            assert_eq!(XmfConverter_GetLosses(converter.0), losses);
         }
     }
 }

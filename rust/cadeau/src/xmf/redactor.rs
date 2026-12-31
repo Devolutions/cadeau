@@ -152,8 +152,8 @@ impl Redactor {
     ///
     /// # Errors
     ///
-    /// Fails if the file cannot be read, or if something of it would be lost: when it is encrypted, when it has several videos or
-    /// transparent pictures, and when it is an MP4 file with sound or events.
+    /// Fails if the file cannot be read, or if something of it would be lost: when it is encrypted, and when it has several
+    /// videos or transparent pictures.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RedactorError> {
         let path = c_path(path.as_ref())?;
         let mut error = 0;

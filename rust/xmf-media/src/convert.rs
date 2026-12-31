@@ -10,9 +10,9 @@ use xmf_webm::{Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
 use crate::file::Source;
 use crate::picture::to_size;
 use crate::{
-    rewrite_file, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncodedPicture, EncoderInput, EncoderSettings,
-    Error, FileHeader, Group, Loss, Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite,
-    RewriteError, VideoCodec, VideoDecoder, VideoFile,
+    add_to_webm, rewrite_file, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncodedPicture, EncoderInput,
+    EncoderSettings, Error, FileHeader, Group, Loss, Mp4Extras, Picture, PictureBuffer, PictureEncoder, PictureFormat,
+    Progress, Rewrite, RewriteError, VideoCodec, VideoDecoder, VideoFile,
 };
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -140,23 +140,22 @@ impl Converter {
                 losses.transparency = videos.next().is_some_and(|video| video.has_alpha);
                 losses.attachments = !reader.attachments().is_empty();
                 if codec == VideoCodec::H264 {
-                    let has = |is_lost: fn(&TrackSettings) -> bool| {
-                        header.tracks.iter().any(|track| is_lost(&track.settings))
-                    };
-                    losses.sound = has(|settings| matches!(settings, TrackSettings::Audio(_)));
-                    losses.text = has(|settings| matches!(settings, TrackSettings::Text));
+                    let extras = Mp4Extras::from_webm(header);
+                    for (index, track) in header.tracks.iter().enumerate() {
+                        let number = header.track_number(index);
+                        match track.settings {
+                            TrackSettings::Audio(_) => losses.sound |= number != extras.tracks.sound,
+                            TrackSettings::Text => losses.text |= number != extras.tracks.events,
+                            _ => {}
+                        }
+                    }
                     losses.other_video = videos.next().is_some();
                     losses.chapters = !header.chapters.is_empty();
-                    losses.tags = !header.tags.is_empty();
+                    losses.tags = extras.loses_tags;
                 }
             }
-            // Copies only have the video of an MP4 file, for now.
-            Source::Mp4(frames) => {
-                let recording = frames.recording();
-                losses.sound = recording.audio().is_some();
-                losses.text = recording.has_events();
-                losses.tags = !recording.tags().is_empty();
-            }
+            // Both containers can have all that an MP4 file has.
+            Source::Mp4(_) => {}
         }
         losses
     }
@@ -296,7 +295,17 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
                 keep_known(&mut colour.transfer_characteristics, transfer);
                 colour
             });
-            return Ok(FileHeader::Mp4(MovieHeader::new(video)));
+            return Ok(FileHeader::Mp4(match header {
+                FileHeader::WebM(header) => {
+                    let mut new = MovieHeader::new(video);
+                    Mp4Extras::from_webm(&header).add_to(&mut new);
+                    new
+                }
+                FileHeader::Mp4(mut header) => {
+                    header.video = video;
+                    header
+                }
+            }));
         }
         let mut new = webm_track(self.settings.codec, size, packet, colors).ok_or(EncodeError::Failed)?;
         if let Some(colour) = new.video_settings_mut().and_then(|video| video.colour.as_mut()) {
@@ -311,15 +320,19 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
                 transfer,
             );
         }
-        let mut header = if let FileHeader::WebM(mut header) = header {
-            let old = header.tracks.iter_mut().find(|track| track.is_video());
-            change_track(old.ok_or(Error::NoVideo)?, new);
-            header
-        } else {
-            let mut header = SegmentHeader::new("xmf");
-            header.date_utc_ns = date_utc_ns();
-            header.add_track(new)?;
-            Box::new(header)
+        let mut header = match header {
+            FileHeader::WebM(mut header) => {
+                let old = header.tracks.iter_mut().find(|track| track.is_video());
+                change_track(old.ok_or(Error::NoVideo)?, new);
+                header
+            }
+            FileHeader::Mp4(movie) => {
+                let mut header = SegmentHeader::new("xmf");
+                header.date_utc_ns = date_utc_ns();
+                header.add_track(new)?;
+                add_to_webm(&movie, &mut header)?;
+                Box::new(header)
+            }
         };
         header.has_only_keyframe_cues = true;
         header.has_detailed_cues = false;

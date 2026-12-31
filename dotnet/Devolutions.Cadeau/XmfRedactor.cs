@@ -122,8 +122,7 @@ namespace Devolutions.Cadeau
         /// The file cannot be read, has no video, or is encrypted: <see cref="XmfWebMEncryption.ChangeKey"/> makes a copy without encryption.
         /// </exception>
         /// <exception cref="XmfDecodeException">
-        /// There is no decoder for the video, it has transparency, or there are several ones. This is also for an MP4 file with sound or
-        /// events, which cannot be copied yet.
+        /// There is no decoder for the video, it has transparency, or there are several ones.
         /// </exception>
         public XmfRedactor(string inputPath)
         {

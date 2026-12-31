@@ -350,6 +350,19 @@ namespace Devolutions.Cadeau
 
         /// <summary>Whether this is the original one of the tags with this name, and not a translation for example.</summary>
         public bool IsDefault { get; set; } = true;
+
+        internal static XmfWebMTag From(in XmfWebMTagInfo info)
+        {
+            return new XmfWebMTag
+            {
+                Track = info.Track,
+                Name = XmfWebMText.Read(info.Name),
+                Value = XmfWebMText.Read(info.Value),
+                Data = info.Data == IntPtr.Zero ? null : XmfWebMText.ReadBytes(info.Data, checked((int)info.DataSize)),
+                Language = XmfWebMText.Read(info.Language),
+                IsDefault = (info.Flags & 1) == 0,
+            };
+        }
     }
 
     /// <summary>File that is inside a Matroska file (.mkv), such as a cover or a font.</summary>

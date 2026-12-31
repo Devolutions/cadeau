@@ -194,6 +194,7 @@ impl<R: Read + Seek> Recording<R> {
             recording: self,
             configs,
             positions: Default::default(),
+            last_track: None,
             sample: Vec::new(),
             data: Vec::new(),
         }
@@ -299,6 +300,7 @@ pub struct Frames<R> {
     configs: Vec<Option<DecoderConfig>>,
     /// For each of [`TRACKS`].
     positions: [Position; TRACKS.len()],
+    last_track: Option<Track>,
     sample: Vec<u8>,
     /// The last frame.
     data: Vec<u8>,
@@ -341,6 +343,11 @@ impl Position {
 }
 
 impl<R: Read + Seek> Frames<R> {
+    /// Returns the track of the last frame, also when [`next_frame`](Self::next_frame) failed because this frame is damaged.
+    pub fn last_track(&self) -> Option<Track> {
+        self.last_track
+    }
+
     /// Returns the recording, for its description.
     pub fn recording(&self) -> &Recording<R> {
         &self.recording
@@ -413,6 +420,7 @@ impl<R: Read + Seek> Frames<R> {
         let Some((sample, _)) = position.next.take() else {
             return Ok(None);
         };
+        self.last_track = Some(track);
         let invalid = |reason| ParseError::Invalid {
             offset: sample.offset,
             reason,

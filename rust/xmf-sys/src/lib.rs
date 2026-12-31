@@ -168,6 +168,9 @@ pub mod raw {
             fn XmfMp4Reader_GetTrackCount(reader: *const XmfMp4Reader) -> u32,
             fn XmfMp4Reader_GetTrack(reader: *const XmfMp4Reader, track: u32, info: *mut XmfWebMTrackInfo) -> c_int,
             fn XmfMp4Reader_GetDuration(reader: *const XmfMp4Reader) -> u64,
+            fn XmfMp4Reader_GetTagCount(reader: *const XmfMp4Reader) -> u32,
+            fn XmfMp4Reader_GetTag(reader: *const XmfMp4Reader, index: u32, tag: *mut XmfWebMTag) -> c_int,
+            fn XmfMp4Reader_SetTrackEnabled(reader: *mut XmfMp4Reader, track: u32, enabled: bool) -> c_int,
             fn XmfMp4Reader_NextFrame(reader: *mut XmfMp4Reader, frame: *mut XmfWebMFrame) -> c_int,
             fn XmfMp4Reader_Seek(reader: *mut XmfMp4Reader, time: u64, keyTime: *mut u64) -> c_int,
 

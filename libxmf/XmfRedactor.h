@@ -86,8 +86,7 @@ extern "C"
 	 *
 	 * @param inputPath  Path in UTF-8. On Windows, it can also be in the ANSI code page.
 	 * @param error      Receives 0 or an error. It can be NULL. XMF_DECODE_ERROR_UNSUPPORTED is for another codec, for pictures with
-	 *                   transparency, for a file with several videos, and for an MP4 file with sound or events, which cannot be
-	 *                   copied yet. XMF_WEBM_ERROR_NO_VIDEO is for a file with only sound, and
+	 *                   transparency, and for a file with several videos. XMF_WEBM_ERROR_NO_VIDEO is for a file with only sound, and
 	 *                   XMF_WEBM_ERROR_ENCODED for an encrypted one: XmfWebM_ChangeKey makes a copy without encryption.
 	 * @return The redactor, to give to XmfRedactor_Close, or NULL after an error.
 	 */
@@ -107,7 +106,7 @@ extern "C"
 	/**
 	 * Removes the events, subtitles and chapters of a time, also those that only have a part in it, and from 100 ms before.
 	 *
-	 * Without this, they stay: see XmfRedactor_GetRemainingTexts. XmfWebMReader reads them.
+	 * Without this, they stay: see XmfRedactor_GetRemainingTexts. XmfWebMReader and XmfMp4Reader read them.
 	 *
 	 * @param start  In nanoseconds.
 	 * @param end    In nanoseconds. It can be UINT64_MAX, for all the rest.

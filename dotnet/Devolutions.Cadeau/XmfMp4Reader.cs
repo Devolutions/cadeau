@@ -10,9 +10,9 @@ namespace Devolutions.Cadeau
     /// same types. A reader can be used from any thread, but only by one at a time.
     /// </summary>
     /// <remarks>
-    /// For now, it only has the first video track, which must be H.264: this is what <see cref="XmfRecorder"/> writes. Later
-    /// versions can have more tracks. The file may be cut short, or be a recording that is still being written. The reader then
-    /// has what was there when it was opened.
+    /// The first track is the first video of the file, which must be H.264. If the file has them, these tracks follow: its first
+    /// sound in Opus, and the events of <see cref="XmfRecorder"/>. Sound in AAC and subtitles are not read. The file may be cut
+    /// short, or be a recording that is still being written. The reader then has what was there when it was opened.
     /// </remarks>
     public sealed class XmfMp4Reader : IDisposable
     {
@@ -49,6 +49,15 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfMp4Reader_GetDuration")]
             public static extern ulong GetDuration(ReaderHandle reader);
+
+            [DllImport(Lib, EntryPoint = "XmfMp4Reader_GetTagCount")]
+            public static extern uint GetTagCount(ReaderHandle reader);
+
+            [DllImport(Lib, EntryPoint = "XmfMp4Reader_GetTag")]
+            public static extern int GetTag(ReaderHandle reader, uint index, ref XmfWebMTagInfo tag);
+
+            [DllImport(Lib, EntryPoint = "XmfMp4Reader_SetTrackEnabled")]
+            public static extern int SetTrackEnabled(ReaderHandle reader, uint track, [MarshalAs(UnmanagedType.U1)] bool enabled);
 
             [DllImport(Lib, EntryPoint = "XmfMp4Reader_NextFrame")]
             public static extern int NextFrame(ReaderHandle reader, ref XmfWebMFrame frame);
@@ -97,9 +106,35 @@ namespace Devolutions.Cadeau
         /// <summary>Time at which the last frame ends, in nanoseconds.</summary>
         public ulong Duration => Ffi.GetDuration(this.handle);
 
+        /// <summary>Returns the tags, which are about the whole file.</summary>
+        public XmfWebMTag[] GetTags()
+        {
+            XmfWebMTag[] tags = new XmfWebMTag[Ffi.GetTagCount(this.handle)];
+            for (int index = 0; index < tags.Length; index++)
+            {
+                XmfWebMTagInfo info = new XmfWebMTagInfo { StructSize = (uint)Marshal.SizeOf<XmfWebMTagInfo>() };
+                XmfWebMException.Check(Ffi.GetTag(this.handle, (uint)index, ref info));
+                tags[index] = XmfWebMTag.From(info);
+            }
+
+            return tags;
+        }
+
         /// <summary>
-        /// Reads the next frame, and returns false at the end of the file. For H.264, it has start codes, as
-        /// <see cref="XmfVideoDecoder"/> needs.
+        /// Skips the frames of a track, or returns them again. All the tracks are enabled at first. <see cref="Seek"/> still uses
+        /// the key frames of the video when it is disabled.
+        /// </summary>
+        /// <param name="track">Number of the track, from 1.</param>
+        /// <param name="isEnabled">Whether to return its frames.</param>
+        public void SetTrackEnabled(uint track, bool isEnabled)
+        {
+            XmfWebMException.Check(Ffi.SetTrackEnabled(this.handle, track, isEnabled));
+        }
+
+        /// <summary>
+        /// Reads the next frame, and returns false at the end of the file. The frames of all the tracks are in the order of their
+        /// times. For H.264, it has start codes, as <see cref="XmfVideoDecoder"/> needs. An event has the form that it has in
+        /// WebM: its kind is the identifier of a WebVTT cue, and it always lasts one second.
         /// </summary>
         /// <exception cref="XmfWebMException">
         /// The file is damaged, or cannot be read. In the first case, the next call gives the frame after the damaged one.

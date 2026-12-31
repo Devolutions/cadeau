@@ -157,11 +157,7 @@ impl Rest {
     fn read(copy: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let mut file = File::open(copy)?;
         if Container::detect(&mut file)? == Container::Mp4 {
-            let recording = xmf_mp4::Recording::parse(file)?;
-            return Ok(Self {
-                has_tags: !recording.tags().is_empty(),
-                ..Self::default()
-            });
+            return Self::read_mp4(file);
         }
         let mut reader = Reader::new(file)?;
         let header = reader.header().clone();
@@ -185,6 +181,27 @@ impl Rest {
                 Ok(None) => return Ok(rest),
                 // The copy has what was already damaged.
                 Err(ParseError::Io(error)) => return Err(error.into()),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn read_mp4(file: File) -> Result<Self, Box<dyn std::error::Error>> {
+        let recording = xmf_mp4::Recording::parse(file)?;
+        let mut rest = Self {
+            texts: 0,
+            has_tags: !recording.tags().is_empty(),
+            has_sound: recording.audio().is_some(),
+            has_track_names: false,
+        };
+        let mut frames = recording.into_frames();
+        frames.set_track_enabled(xmf_mp4::Track::Video, false);
+        frames.set_track_enabled(xmf_mp4::Track::Audio, false);
+        loop {
+            match frames.next_frame() {
+                Ok(Some(_)) => rest.texts += 1,
+                Ok(None) => return Ok(rest),
+                Err(xmf_mp4::ParseError::Io(error)) => return Err(error.into()),
                 Err(_) => {}
             }
         }

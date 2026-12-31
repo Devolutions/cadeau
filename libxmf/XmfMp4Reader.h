@@ -7,9 +7,9 @@
 /**
  * Reads the frames of an MP4 file, from the start or from any time.
  *
- * It is used like XmfWebMReader, with the same structures and errors. For now, it only has the first video track, which must
- * be H.264: this is what XmfRecorder writes. Later versions can have more tracks, so look at XmfWebMTrackInfo::type and at
- * XmfWebMFrame::track.
+ * It is used like XmfWebMReader, with the same structures and errors. The first track is the first video of the file, which must
+ * be H.264. If the file has them, these tracks follow: its first sound in Opus, and the events of XmfRecorder. Sound in AAC and
+ * subtitles are not read. Look at XmfWebMTrackInfo::type and at XmfWebMFrame::track, since files differ.
  *
  * The file may be cut short, or be a recording that is still being written. The reader then has what was there when it was
  * opened: open the file again to have more.
@@ -41,8 +41,9 @@ extern "C"
 	/**
 	 * Gets the settings of a track.
 	 *
-	 * The codec is XMF_WEBM_CODEC_H264, which has the value of XMF_VIDEO_CODEC_H264. There is no private data, since the key
-	 * frames have what the decoder needs.
+	 * The codec of the video is XMF_WEBM_CODEC_H264, which has the value of XMF_VIDEO_CODEC_H264. It has no private data, since
+	 * the key frames have what the decoder needs. The one of the sound is XMF_WEBM_CODEC_OPUS, with the private data that
+	 * XmfAudioDecoder needs. The one of the events is XMF_WEBM_CODEC_METADATA.
 	 *
 	 * @param track  Number of the track, from 1 to XmfMp4Reader_GetTrackCount.
 	 * @param info   Receives the settings. Set its struct_size first. What it points to is valid until the reader is closed.
@@ -53,8 +54,32 @@ extern "C"
 	/** @return The time at which the last frame ends, in nanoseconds. */
 	XMF_EXPORT uint64_t XmfMp4Reader_GetDuration(const XmfMp4Reader* reader);
 
+	/** @return The number of tags. */
+	XMF_EXPORT uint32_t XmfMp4Reader_GetTagCount(const XmfMp4Reader* reader);
+
 	/**
-	 * Reads the next frame. For H.264, it has start codes, as XmfVideoDecoder needs.
+	 * Gets a tag, which is about the whole file.
+	 *
+	 * @param index  From 0 to XmfMp4Reader_GetTagCount, excluded.
+	 * @param tag    Receives the tag. Set its struct_size first. Its texts are valid until the reader is closed.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfMp4Reader_GetTag(const XmfMp4Reader* reader, uint32_t index, XmfWebMTag* tag);
+
+	/**
+	 * Skips the frames of a track, or returns them again. All the tracks are enabled at first.
+	 *
+	 * XmfMp4Reader_Seek still uses the key frames of the video when it is disabled.
+	 *
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfMp4Reader_SetTrackEnabled(XmfMp4Reader* reader, uint32_t track, bool enabled);
+
+	/**
+	 * Reads the next frame. The frames of all the tracks are in the order of their times.
+	 *
+	 * For H.264, it has start codes, as XmfVideoDecoder needs. An event has the form of a WebVTT cue, as in WebM: see
+	 * XmfWebMFrame::data. Its kind is the identifier, and it always lasts one second.
 	 *
 	 * After XMF_WEBM_ERROR_INVALID_FILE, the next call gives the frame after the damaged one.
 	 *
@@ -65,7 +90,7 @@ extern "C"
 
 	/**
 	 * Moves to the last key frame at or before a time, or to the first one if they are all later. The next frames are this one
-	 * and those that follow it.
+	 * and those that follow it, of all the tracks.
 	 *
 	 * @param time     In nanoseconds.
 	 * @param keyTime  Receives the time of the key frame, in nanoseconds. It can be NULL.

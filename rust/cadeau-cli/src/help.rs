@@ -53,8 +53,8 @@ A recording that is not finished is live, or was interrupted. This is not
 damage, even if its last frame is not complete.
 The exit code is 3 when a part of the recording is lost or wrong.
 
-MP4 files: only the first video track is read, and what is missing at the end
-is not found.
+MP4 files: only the first video track, the first sound in Opus, the events and
+the tags are read, and what is missing at the end is not found.
 
 JSON: times are in nanoseconds and sizes in bytes. New versions can add fields,
 and "version" changes if the others do.
@@ -272,7 +272,7 @@ Options:
 
 This is for recordings that were interrupted, or that a browser made. The copy
 has everything: sound, events, tags and chapters. MP4 files only keep their
-first video track.
+first video track, their first sound in Opus, their events and their tags.
 
 A Matroska file (.mkv) becomes a WebM file if the name of the output ends with
 .webm. This works for VP8, VP9, AV1, Opus and Vorbis. SRT subtitles become
@@ -298,9 +298,11 @@ Options:
   -h, --help             Prints this text
 
 This encodes all the pictures again, which takes time and loses some quality.
-Before it starts, this tells what the copy will not have. MP4 files have no
-texts, chapters or sound here. From MP4 files, only the video is copied, and
-sound that is not Opus is not even told. The recording does not change.
+Before it starts, this tells what the copy will not have. MP4 files can only
+have one sound, in Opus, the events and the tags: no subtitles or chapters. Old
+Apple devices play them without the sound. From MP4 files that other programs
+made, sound in AAC and subtitles are not copied, and this does not tell it.
+The recording does not change.
 
 The exit code is 3 when damaged pictures were left out.
 Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
@@ -343,7 +345,7 @@ copy to someone. In particular:
 
 The exit code is 3 when damaged pictures were left out.
 Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
-need "cadeau remux". MP4 files with sound or events are not supported yet.
+need "cadeau remux".
 "#;
 
 pub(crate) const ENCRYPT: &str = r#"Copies a WebM recording so that only those who have a key can read it.
