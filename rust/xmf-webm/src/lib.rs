@@ -64,6 +64,7 @@ mod reader;
 mod remux;
 mod srt;
 mod text;
+mod vorbis;
 mod vp9;
 
 pub use attachment::Attachment;

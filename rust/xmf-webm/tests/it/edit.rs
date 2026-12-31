@@ -1179,9 +1179,25 @@ fn encrypted_recordings_with_other_keys_are_not_joined() {
     }
 }
 
+/// Headers of a stream at 51.2 kHz that only has blocks of 2048 samples, or 40 ms. Each packet gives half of that.
+fn vorbis_headers() -> Vec<u8> {
+    let mut identification = b"\x01vorbis\0\0\0\0\x01".to_vec();
+    identification.extend_from_slice(&51_200u32.to_le_bytes());
+    identification.extend_from_slice(&[0; 12]);
+    identification.extend_from_slice(&[0xBB, 1]);
+    // One mode after its count on 6 bits, which is 0, then the last bit.
+    let setup = b"\x05vorbis\0\0\0\0\0\x80";
+    [&[2, 30, 0], &identification[..], setup].concat()
+}
+
 /// Two blocks of three packets that each last 20 ms, as `mkvmerge` makes them.
 #[test]
 fn packets_of_a_block_have_their_own_times() {
+    check_packets_of_a_block(b"A_OPUS", &opus(1).codec_private.unwrap());
+    check_packets_of_a_block(b"A_VORBIS", &vorbis_headers());
+}
+
+fn check_packets_of_a_block(codec_id: &[u8], codec_private: &[u8]) {
     let packets = |text: &str| -> Vec<u8> {
         // Two packets of 4 bytes, then the last one. The first byte tells how long they last.
         let mut data = vec![2, 4, 4];
@@ -1193,12 +1209,12 @@ fn packets_of_a_block_have_their_own_times() {
     let xiph_lacing = 2;
     let laced = |timecode, text| block(1, timecode, KEYFRAME | xiph_lacing, &packets(text));
     let sound = [
-        element(CODEC_PRIVATE, &opus(1).codec_private.unwrap()),
+        element(CODEC_PRIVATE, codec_private),
         element(AUDIO, &uint(CHANNELS, 1)),
     ]
     .concat();
     let file = files::Recording::new(
-        &[track(1, 2, b"A_OPUS", &sound)],
+        &[track(1, 2, codec_id, &sound)],
         vec![cluster(0, &[laced(0, "a"), laced(60, "b")])],
     )
     .encode();

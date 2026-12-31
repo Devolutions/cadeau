@@ -511,8 +511,8 @@ impl<R: Read + Seek> Content<R> {
                     .frames
                     .first()
                     .is_some_and(|frame| wrong_times.contains(&frame.offset));
-                let mut time_ns = block.timestamp_ns;
-                for (index, frame) in block.frames.iter().enumerate() {
+                let times = reader.frame_times(&block)?;
+                for (index, (frame, time_ns)) in block.frames.iter().zip(times).enumerate() {
                     let step = Step {
                         block: &block,
                         frame: *frame,
@@ -521,7 +521,6 @@ impl<R: Read + Seek> Content<R> {
                         is_first: index == 0,
                         is_wrong,
                     };
-                    time_ns = time_ns.saturating_add(reader.step_ns(&block, *frame)?);
                     if !walk.take(reader, state, step, &mut judge, &mut sink)? {
                         return Ok(walk);
                     }

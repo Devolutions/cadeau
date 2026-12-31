@@ -466,10 +466,9 @@ fn for_each_frame<R: Read + Seek>(
                 continue;
             }
         };
-        let mut time_ns = block.timestamp_ns;
-        for frame in &block.frames {
+        let times = reader.frame_times(&block)?;
+        for (frame, time_ns) in block.frames.iter().zip(times) {
             take(reader, &block, *frame, time_ns)?;
-            time_ns = time_ns.saturating_add(reader.step_ns(&block, *frame)?);
         }
     }
 }

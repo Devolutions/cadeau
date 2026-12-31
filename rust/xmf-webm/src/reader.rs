@@ -20,6 +20,7 @@ use crate::parse::{
     FrameRange, InputHeader, ParseError, Result, Source,
 };
 use crate::remux::{map_all_tracks, LeftOutTrack, TrackMapping};
+use crate::vorbis;
 
 /// Reads the frames of a WebM file in order, from the start or from any time.
 ///
@@ -61,6 +62,7 @@ pub struct Reader<R> {
     data: Vec<u8>,
     /// What goes with the last frame.
     additions: Vec<BlockAddition>,
+    clock: PacketClock,
     /// Tracks whose frames are skipped.
     disabled: BTreeSet<TrackNumber>,
     keys: Keys,
@@ -156,11 +158,75 @@ struct OpenBlock {
     timestamp_ns: u64,
     /// Duration of each frame.
     duration_ns: Option<u64>,
+    /// Whether the duration of each frame comes from its data.
+    are_packets_timed: bool,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
     /// Given with the first frame.
     additions: Vec<AdditionRange>,
     frames: vec::IntoIter<FrameRange>,
+}
+
+/// Tells the duration of the packets of the blocks that do not have one.
+#[derive(Debug, Default)]
+struct PacketClock {
+    /// Tracks of Vorbis with valid headers.
+    vorbis: BTreeMap<TrackNumber, VorbisClock>,
+}
+
+#[derive(Debug)]
+struct VorbisClock {
+    modes: vorbis::Modes,
+    /// The first byte of the previous packet, when it is known.
+    previous: Option<u8>,
+}
+
+impl PacketClock {
+    /// How many bytes at the start of a packet are enough. Vorbis only needs one.
+    const START_LEN: usize = opus::START_LEN;
+
+    fn new(header: &SegmentHeader) -> Self {
+        let to_clock = |(index, track): (usize, &Track)| {
+            let private_data = track
+                .codec_private
+                .as_deref()
+                .filter(|_| track.codec_id == CodecId::Vorbis)?;
+            let clock = VorbisClock {
+                modes: vorbis::Modes::parse(private_data)?,
+                previous: None,
+            };
+            Some((header.track_number(index)?, clock))
+        };
+        Self {
+            vorbis: header.tracks.iter().enumerate().filter_map(to_clock).collect(),
+        }
+    }
+
+    /// Forgets the previous packets, since the next ones do not follow them.
+    fn reset(&mut self) {
+        self.vorbis.values_mut().for_each(|clock| clock.previous = None);
+    }
+
+    /// Forgets the previous packet of a track.
+    fn reset_track(&mut self, track: TrackNumber) {
+        if let Some(clock) = self.vorbis.get_mut(&track) {
+            clock.previous = None;
+        }
+    }
+
+    /// Returns the duration of the next packet of a track, or 0 if it does not tell it.
+    fn next_ns(&mut self, track: TrackNumber, codec_id: Option<&CodecId>, packet: &[u8]) -> u64 {
+        let duration_ns = match (codec_id, self.vorbis.get_mut(&track)) {
+            (Some(CodecId::Opus), _) => opus::packet_duration_ns(packet),
+            (_, Some(VorbisClock { modes, previous })) => {
+                let duration_ns = modes.packet_duration_ns(previous.as_ref().map(std::slice::from_ref), packet);
+                *previous = packet.first().copied();
+                duration_ns
+            }
+            _ => None,
+        };
+        duration_ns.unwrap_or(0)
+    }
 }
 
 /// What a file tells about a block, without the data of its frames.
@@ -248,6 +314,7 @@ impl<R: Read + Seek> Reader<R> {
         header.tags = resolve_tags(input.tags, &header);
         Self {
             source,
+            clock: PacketClock::new(&header),
             header,
             attachments: input.attachments,
             tracks,
@@ -393,12 +460,12 @@ impl<R: Read + Seek> Reader<R> {
         self.source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
-        let track = self.header.track(block.track);
-        let is_opus =
-            track.is_some_and(|track| track.codec_id == CodecId::Opus && (track.encryption.is_none() || !self.is_raw));
-        // A block with several packets often has no duration, but each packet tells its own.
-        let packet_ns = || opus::packet_duration_ns(&self.data).filter(|_| is_opus);
-        let duration_ns = block.duration_ns.or_else(packet_ns).unwrap_or(0);
+        let duration_ns = if block.are_packets_timed {
+            let codec_id = self.header.track(block.track).map(|track| &track.codec_id);
+            self.clock.next_ns(block.track, codec_id, &self.data)
+        } else {
+            block.duration_ns.unwrap_or(0)
+        };
         block.timestamp_ns = timestamp_ns.saturating_add(duration_ns);
         self.is_stopped = false;
         Ok(Some(Packet {
@@ -442,6 +509,8 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         self.zlib = Some(decoder);
+        // The headers of Vorbis are now known.
+        self.clock = PacketClock::new(&self.header);
     }
 
     /// Tells whether the frames of a track are compressed or encrypted. They cannot be read then.
@@ -492,6 +561,7 @@ impl<R: Read + Seek> Reader<R> {
     /// This is a fast way to read only the text of a file: the reader does not read the data of the frames that it skips.
     /// [Seeking](Self::seek) uses the same track in both cases.
     pub fn set_track_enabled(&mut self, track: TrackNumber, is_enabled: bool) {
+        self.clock.reset_track(track);
         if is_enabled {
             self.disabled.remove(&track);
         } else {
@@ -505,6 +575,9 @@ impl<R: Read + Seek> Reader<R> {
         let result = cursor.step(&mut self.source, self.segment.stop).and_then(|step| {
             if let Step::Block(block) = step {
                 self.block = self.open_block(block, cursor.position)?;
+                if let Some(block) = self.block.as_ref().filter(|block| !block.are_packets_timed) {
+                    self.clock.reset_track(block.track);
+                }
                 return Ok(true);
             }
             Ok(!matches!(step, Step::End))
@@ -513,6 +586,7 @@ impl<R: Read + Seek> Reader<R> {
             (Ok(_), _) => self.cursor = cursor,
             (Err(ParseError::Invalid { .. }), Some(stop)) => {
                 self.cursor = Cursor::at(stop);
+                self.clock.reset();
                 self.is_stopped = false;
             }
             // The block is valid, and the next ones can be of other tracks.
@@ -547,6 +621,7 @@ impl<R: Read + Seek> Reader<R> {
         };
         self.cursor = keyframe.map_or_else(|| Cursor::at(self.index.start), |(cursor, _)| cursor);
         self.block = None;
+        self.clock.reset();
         self.is_stopped = false;
         Ok(keyframe.map(|(_, timecode)| self.to_ns(timecode).unwrap_or(u64::MAX)))
     }
@@ -602,16 +677,26 @@ impl<R: Read + Seek> Reader<R> {
         Ok(None)
     }
 
-    /// Returns the time from a frame to the next one of the same block.
-    pub(crate) fn step_ns(&mut self, block: &BlockInfo, frame: FrameRange) -> Result<u64> {
-        let is_clear_opus = |track: &Track| track.codec_id == CodecId::Opus && track.encryption.is_none();
-        let duration_ns = match block.duration_ns {
-            None if block.frames.len() > 1 && self.header.track(block.track).is_some_and(is_clear_opus) => {
-                opus::packet_duration_ns(self.read_start(block.track, frame, opus::START_LEN)?)
-            }
-            duration_ns => duration_ns,
-        };
-        Ok(duration_ns.unwrap_or(0))
+    /// Returns the time of each frame of a block.
+    pub(crate) fn frame_times(&mut self, block: &BlockInfo) -> Result<Vec<u64>> {
+        let track = self.header.track(block.track);
+        let codec_id = track
+            .filter(|track| track.encryption.is_none())
+            .map(|track| track.codec_id.clone())
+            .filter(|_| block.duration_ns.is_none() && block.frames.len() > 1);
+        let mut time_ns = block.timestamp_ns;
+        let mut times = Vec::with_capacity(block.frames.len());
+        for frame in &block.frames {
+            times.push(time_ns);
+            let step_ns = if codec_id.is_some() {
+                self.read_start(block.track, *frame, PacketClock::START_LEN)?;
+                self.clock.next_ns(block.track, codec_id.as_ref(), &self.data)
+            } else {
+                block.duration_ns.unwrap_or(0)
+            };
+            time_ns = time_ns.saturating_add(step_ns);
+        }
+        Ok(times)
     }
 
     /// Reads the first bytes of a frame, at most `len`.
@@ -645,6 +730,7 @@ impl<R: Read + Seek> Reader<R> {
     pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
         self.cursor = cursor;
         self.block = None;
+        self.clock.reset();
         self.is_stopped = false;
     }
 
@@ -674,11 +760,17 @@ impl<R: Read + Seek> Reader<R> {
             }
             None => None,
         };
-        let default_duration_ns = self.header.track(track).and_then(|track| track.default_duration_ns);
+        let settings = self.header.track(track);
+        let default_duration_ns = settings.and_then(|track| track.default_duration_ns);
+        let duration_ns = block_duration_ns.or(default_duration_ns);
+        // A block with several packets often has no duration, but each packet tells its own, if it is not encrypted.
+        let is_clear = |track: &Track| track.encryption.is_none() || !self.is_raw;
+        let are_packets_timed = duration_ns.is_none() && block.frames.len() > 1 && settings.is_some_and(is_clear);
         Ok(Some(OpenBlock {
             track,
             timestamp_ns,
-            duration_ns: block_duration_ns.or(default_duration_ns),
+            duration_ns,
+            are_packets_timed,
             is_keyframe: block.is_keyframe,
             discard_padding_ns: block.discard_padding_ns,
             additions: block.additions,
