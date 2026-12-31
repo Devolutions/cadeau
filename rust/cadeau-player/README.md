@@ -25,9 +25,9 @@ the computer.
 - **Files**: WebM with VP8, VP9 or AV1, and MP4 with H.264, if the browser plays them.
 - **Events**: they come from the file, or from the option `events`, with what `cadeau events FILE --json` writes. A WebM recording that was
   finished has a list of them at its end, and the player only downloads this. Other files have their events between the pictures: MP4,
-  signed recordings, those that were interrupted, and those of older versions. The player then downloads the whole file. It does this by
-  itself up to 100 MB, which takes about 1.3 seconds without counting the network. Above, it shows a button. `cadeau remux` makes a copy
-  with a list, and the option `events` avoids the download too.
+  recordings that were interrupted, and those of older versions. The player then downloads the whole file. It does this by itself
+  up to 100 MB, which takes about 1.3 seconds without counting the network. Above, it shows a button. `cadeau remux` makes a copy with a
+  list, and the option `events` avoids the download too.
 - **Still parts**: the option `stillParts` takes what `cadeau still FILE --json` writes. The timeline shows them in gray, and a button skips
   them while playing. It is off at first. The first second of each part stays, since it shows what just changed.
 - **Keyboard**, when the player has the focus: Space, the arrows (5 seconds), Page Up and Page Down (1 minute), Home, End, `<` and `>` (speed),
