@@ -4,6 +4,7 @@
 //! played earlier than its timestamp by that much. "Played" times are those without the delay, and can be negative.
 
 mod clock;
+mod copy;
 mod cut;
 mod join;
 mod repair;
@@ -17,6 +18,7 @@ use std::io::{BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
+pub use copy::{copy_header, CopyWriter};
 pub use cut::cut;
 pub use join::join;
 pub use repair::{Problem, ProblemKind, Recovery};

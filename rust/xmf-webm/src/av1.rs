@@ -71,6 +71,14 @@ impl Av1Config {
         })
     }
 
+    /// Tells whether decoding can start at a packet: it has a sequence header, then a key frame that is shown.
+    ///
+    /// The packet is in the same format as for [`from_packet`](Self::from_packet).
+    #[must_use]
+    pub fn is_key_frame(packet: &[u8]) -> bool {
+        block_data(packet).is_some_and(|block| block.is_keyframe)
+    }
+
     /// Returns the size of the largest frame, which is the one that the track must have.
     #[must_use]
     pub fn size(&self) -> Dimensions {

@@ -65,9 +65,9 @@ mod vp9;
 
 pub use av1::Av1Config;
 pub use edit::{
-    check_file, cut, cut_file, join, join_files, repair_file, repair_file_and_check_pictures,
-    repair_file_without_invalid_pictures, shorten, shorten_file, split, split_file, JoinError, Part, Problem,
-    ProblemKind, Recovery, SplitLimits,
+    check_file, copy_header, cut, cut_file, join, join_files, repair_file, repair_file_and_check_pictures,
+    repair_file_without_invalid_pictures, shorten, shorten_file, split, split_file, CopyWriter, JoinError, Part,
+    Problem, ProblemKind, Recovery, SplitLimits,
 };
 pub use encoding::TrackEncoding;
 pub use encryption::{Encryption, FrameCipher};

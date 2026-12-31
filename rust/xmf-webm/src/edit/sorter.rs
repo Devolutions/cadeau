@@ -25,11 +25,14 @@ pub(super) struct OwnedFrame {
 }
 
 /// Muxer that sorts the frames. Those of the encrypted tracks must already be encrypted.
+#[derive(Debug)]
 pub(super) struct Output<W> {
     muxer: Muxer<W>,
     timecode_scale_ns: u64,
     /// How late a frame can be.
     window_ns: u64,
+    /// Time from which the frames wait, whatever the window is.
+    held_from_ns: Option<u64>,
     /// By time, then in the order in which they came.
     waiting: BTreeMap<(u64, u64), OwnedFrame>,
     count: u64,
@@ -50,6 +53,7 @@ impl<W: Write + Seek> Output<W> {
         }
         Ok(Self {
             window_ns,
+            held_from_ns: None,
             timecode_scale_ns,
             muxer,
             waiting: BTreeMap::new(),
@@ -62,7 +66,17 @@ impl<W: Write + Seek> Output<W> {
         self.latest_ns = self.latest_ns.max(frame.timestamp_ns);
         self.waiting.insert((frame.timestamp_ns, self.count), frame);
         self.count += 1;
-        self.write_until(self.latest_ns.saturating_sub(self.window_ns))
+        let limit_ns = self.latest_ns.saturating_sub(self.window_ns);
+        match self.held_from_ns {
+            Some(0) => Ok(()),
+            Some(held_ns) => self.write_until(limit_ns.min(held_ns - 1)),
+            None => self.write_until(limit_ns),
+        }
+    }
+
+    /// Keeps the frames from this time on, until the next call.
+    pub(super) fn hold_from(&mut self, time_ns: Option<u64>) {
+        self.held_from_ns = time_ns;
     }
 
     fn write_until(&mut self, limit_ns: u64) -> Result<(), MuxError> {

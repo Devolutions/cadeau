@@ -75,6 +75,8 @@ pub struct VideoPacket<'a> {
     pub data: &'a [u8],
     /// Time from the start of the file, in nanoseconds.
     pub time_ns: u64,
+    /// Whether decoding can start here, according to the file.
+    pub is_key_frame: bool,
 }
 
 /// Gives the packets of the first video track of a WebM or MP4 file.
@@ -215,17 +217,19 @@ impl VideoFile {
             Source::WebM(reader) => reader.next_frame()?.map(|packet| VideoPacket {
                 data: packet.frame.data,
                 time_ns: packet.frame.timestamp_ns,
+                is_key_frame: packet.frame.is_keyframe,
             }),
             Source::Mp4(frames) => frames.next_frame()?.map(|frame| VideoPacket {
                 data: frame.data,
                 time_ns: frame.timestamp_ns,
+                is_key_frame: frame.is_keyframe,
             }),
         })
     }
 }
 
 #[cfg(windows)]
-fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
     // Without sharing, this fails for a file that is open somewhere for reading, as this one is. It changes nothing.
     let mut options = File::options();
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
@@ -233,7 +237,7 @@ fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let (this, other) = (file.metadata()?, std::fs::metadata(path)?);

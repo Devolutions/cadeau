@@ -220,6 +220,14 @@ times again.
   with others, Media Source in Chromium has a hole before the next keyframe. They are at least 5 ms apart.
 - Without sound, Media Source has small holes before some keyframes, as with the original files.
 
+## Copies with other pictures
+
+`CopyWriter` and `copy_header` are not in libxmf. `rewrite_file` of `xmf-media` uses them to encode a part of a recording again.
+
+- The frames of all the tracks are sorted, as with the other copies. A picture is only encoded when the next one is known, which can be
+  long after: `hold_from` keeps the other tracks in memory until then. Such a picture comes after the sound of the same time.
+- Encrypted recordings are refused, even with the key: new frames need other initialization vectors than the old ones.
+
 ## Joining a live stream late
 
 `LiveStream` is not in libxmf. It receives a live stream in pieces of any size, and gives the header and what comes since the last

@@ -243,6 +243,11 @@ impl<R: Read + Seek> Frames<R> {
         Some(to_ns(keyframe.time, timescale))
     }
 
+    /// Moves back to the first frame.
+    pub fn rewind(&mut self) {
+        self.cursor = SampleCursor::default();
+    }
+
     /// Returns the next frame, or `None` at the end. It is also the end where the file is cut short.
     ///
     /// Frames are in the form that a [`Muxer`](crate::Muxer) takes: H.264 has start codes, and parameter sets in front of

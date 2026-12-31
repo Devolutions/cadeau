@@ -1,0 +1,166 @@
+use std::fs::File;
+use std::io::BufWriter;
+use std::mem;
+
+use xmf_mp4::MovieHeader;
+use xmf_webm::{BlockAddition, CopyWriter, Frame, Packet, SegmentHeader, Track, TrackNumber};
+
+use super::{Rewrite, RewriteError};
+use crate::Error;
+
+type Writer = BufWriter<File>;
+
+/// Header of a copy, which also tells its container.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum FileHeader {
+    /// WebM.
+    WebM(Box<SegmentHeader>),
+    /// MP4.
+    Mp4(MovieHeader),
+}
+
+/// Writes the copy.
+pub(super) struct Output {
+    state: State,
+}
+
+enum State {
+    /// The header needs the first packet of the video. The others wait.
+    Waiting {
+        file: Writer,
+        header: FileHeader,
+        packets: Vec<OwnedPacket>,
+    },
+    WebM {
+        writer: CopyWriter<Writer>,
+        video: TrackNumber,
+    },
+    Mp4(xmf_mp4::Muxer<Writer>),
+    /// Creating the file failed.
+    Failed,
+}
+
+/// Copy of a [`Packet`].
+struct OwnedPacket {
+    track: TrackNumber,
+    timestamp_ns: u64,
+    is_keyframe: bool,
+    discard_padding_ns: Option<i64>,
+    duration_ns: Option<u64>,
+    data: Vec<u8>,
+    additions: Vec<BlockAddition>,
+}
+
+impl Output {
+    pub(super) fn new(file: Writer, header: FileHeader) -> Self {
+        Self {
+            state: State::Waiting {
+                file,
+                header,
+                packets: Vec::new(),
+            },
+        }
+    }
+
+    /// Writes a packet of the video.
+    pub(super) fn write_video(
+        &mut self,
+        rewrite: &mut impl Rewrite,
+        time_ns: u64,
+        is_key_frame: bool,
+        data: &[u8],
+        additions: &[BlockAddition],
+    ) -> Result<(), RewriteError> {
+        if let State::Waiting { .. } = self.state {
+            self.open(rewrite, data)?;
+        }
+        match &mut self.state {
+            State::WebM { writer, video } => {
+                let mut packet = Packet::new(Frame {
+                    track: *video,
+                    timestamp_ns: time_ns,
+                    is_keyframe: is_key_frame,
+                    discard_padding_ns: None,
+                    data,
+                });
+                packet.additions = additions;
+                writer.write(packet)?;
+            }
+            State::Mp4(muxer) => muxer.write_frame(xmf_mp4::Frame::video(time_ns, is_key_frame, data))?,
+            State::Waiting { .. } | State::Failed => {}
+        }
+        Ok(())
+    }
+
+    /// Writes a packet of another track.
+    pub(super) fn write_other(&mut self, packet: Packet<'_>) -> Result<(), RewriteError> {
+        match &mut self.state {
+            State::Waiting { packets, .. } => packets.push(OwnedPacket {
+                track: packet.frame.track,
+                timestamp_ns: packet.frame.timestamp_ns,
+                is_keyframe: packet.frame.is_keyframe,
+                discard_padding_ns: packet.frame.discard_padding_ns,
+                duration_ns: packet.duration_ns,
+                data: packet.frame.data.to_vec(),
+                additions: packet.additions.to_vec(),
+            }),
+            State::WebM { writer, .. } => writer.write(packet)?,
+            State::Mp4(_) | State::Failed => {}
+        }
+        Ok(())
+    }
+
+    /// Tells that a picture of this time still has to come, so that the other tracks wait for it.
+    pub(super) fn hold_from(&mut self, time_ns: Option<u64>) {
+        if let State::WebM { writer, .. } = &mut self.state {
+            writer.hold_from(time_ns);
+        }
+    }
+
+    fn open(&mut self, rewrite: &mut impl Rewrite, first_packet: &[u8]) -> Result<(), RewriteError> {
+        let State::Waiting { file, header, packets } = mem::replace(&mut self.state, State::Failed) else {
+            return Ok(());
+        };
+        self.state = match rewrite.header(header, first_packet)? {
+            FileHeader::WebM(header) => {
+                let index = header.tracks.iter().position(Track::is_video);
+                let video = index
+                    .and_then(|index| header.track_number(index))
+                    .ok_or(Error::NoVideo)?;
+                State::WebM {
+                    writer: CopyWriter::new(file, *header)?,
+                    video,
+                }
+            }
+            FileHeader::Mp4(header) => State::Mp4(xmf_mp4::Muxer::new_seekable(file, header)?),
+        };
+        for owned in &packets {
+            let mut packet = Packet::new(Frame {
+                track: owned.track,
+                timestamp_ns: owned.timestamp_ns,
+                is_keyframe: owned.is_keyframe,
+                discard_padding_ns: owned.discard_padding_ns,
+                data: &owned.data,
+            });
+            packet.duration_ns = owned.duration_ns;
+            packet.additions = &owned.additions;
+            self.write_other(packet)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rest of the file, and closes it.
+    pub(super) fn finish(self, end_ns: u64) -> Result<(), RewriteError> {
+        let writer = match self.state {
+            State::WebM { writer, .. } => writer.finish(end_ns)?,
+            State::Mp4(muxer) => muxer.finalize_at(end_ns)?,
+            // No picture could be decoded.
+            State::Waiting { .. } | State::Failed => return Err(Error::NoVideo.into()),
+        };
+        writer
+            .into_inner()
+            .map(drop)
+            .map_err(|error| RewriteError::Create(error.into_error()))
+    }
+}

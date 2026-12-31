@@ -513,7 +513,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Goes back to the start of the file.
-    pub(crate) fn rewind(&mut self) {
+    pub fn rewind(&mut self) {
         self.set_cursor(Cursor::at(self.index.start));
     }
 

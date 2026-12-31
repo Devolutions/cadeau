@@ -1,6 +1,7 @@
 //! Tests of the public API, with files generated on the fly.
 
 mod av1;
+mod copy;
 mod corrupted;
 mod details;
 mod ebml;

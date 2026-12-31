@@ -117,7 +117,7 @@ pub(crate) fn frame(track: TrackNumber, packet: &Packet) -> Frame<'_> {
     }
 }
 
-enum Encoder {
+pub(crate) enum Encoder {
     Vp8(Box<xmf_vp8::Encoder>),
     Vp9(Box<xmf_vp9::Encoder>),
     Av1(Box<xmf_av1::Encoder>),
@@ -125,7 +125,7 @@ enum Encoder {
 }
 
 impl Encoder {
-    fn new(codec: VideoCodec) -> Self {
+    pub(crate) fn new(codec: VideoCodec) -> Self {
         match codec {
             VideoCodec::Vp8 => {
                 let mut config = xmf_vp8::EncoderConfig::new(WIDTH, HEIGHT);
@@ -151,7 +151,7 @@ impl Encoder {
         }
     }
 
-    fn encode(&mut self, planes: [&[u8]; 3], index: u8, is_key_frame: bool) -> Vec<u8> {
+    pub(crate) fn encode(&mut self, planes: [&[u8]; 3], index: u8, is_key_frame: bool) -> Vec<u8> {
         let strides = [WIDTH, WIDTH / 2, WIDTH / 2];
         macro_rules! image {
             ($name:ident) => {{

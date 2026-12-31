@@ -1,0 +1,221 @@
+use std::collections::BTreeMap;
+
+use xmf_webm::{Track, TrackNumber};
+
+use super::input::{Input, InputPacket, VideoPacket};
+use super::plan::{Plan, PlannedGroup, READING_PART};
+use super::writer::Output;
+use super::{
+    report, EncodeError, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary,
+};
+use crate::checker::checking_threads;
+use crate::{Colors, DecodeError, Error, VideoCodec, VideoDecoder};
+
+/// Second reading of the recording, which writes the copy.
+pub(super) struct Run<'a, R> {
+    rewrite: &'a mut R,
+    plan: Plan,
+    tracks: BTreeMap<TrackNumber, Track>,
+    output: Output,
+    /// Number of groups that were started.
+    started: usize,
+    codec: VideoCodec,
+    file_colors: Colors,
+    /// Without the colors of the file, since the format must have those of the stream.
+    decoder: VideoDecoder,
+    /// Whether something is missing since the last key frame, so that the next packets would give wrong pictures.
+    needs_key_frame: bool,
+    encoder: Option<CurrentEncoder>,
+    /// The last picture, with its time. The next one tells how long it is shown.
+    pending: Option<(PictureBuffer, u64)>,
+    done_work: u64,
+    summary: Summary,
+}
+
+struct CurrentEncoder {
+    encoder: Box<dyn PictureEncoder>,
+    format: PictureFormat,
+    /// Time of its first picture.
+    start_ns: u64,
+}
+
+impl<'a, R: Rewrite> Run<'a, R> {
+    pub(super) fn new(rewrite: &'a mut R, plan: Plan, input: &Input, output: Output) -> Self {
+        Self {
+            rewrite,
+            plan,
+            tracks: input.tracks(),
+            output,
+            started: 0,
+            codec: input.codec(),
+            file_colors: input.colors(),
+            decoder: VideoDecoder::new(input.codec(), checking_threads()),
+            needs_key_frame: false,
+            encoder: None,
+            pending: None,
+            done_work: 0,
+            summary: Summary::default(),
+        }
+    }
+
+    pub(super) fn run(mut self, input: &mut Input) -> Result<Summary, RewriteError> {
+        input.read(|packet| match packet {
+            InputPacket::Video(packet) => self.take_video(&packet),
+            InputPacket::Other(packet) => {
+                let track = self.tracks.get(&packet.frame.track);
+                match track.and_then(|track| self.rewrite.other_packet(track, packet)) {
+                    Some(packet) => self.output.write_other(packet),
+                    None => Ok(()),
+                }
+            }
+            InputPacket::Damage { lost_pictures } => {
+                self.summary.lost_pictures += lost_pictures;
+                self.needs_key_frame = true;
+                Ok(())
+            }
+        })?;
+        if self.started != self.plan.groups.len() {
+            return Err(RewriteError::InputChanged);
+        }
+        self.finish_group(None)?;
+        self.output.finish(self.plan.end_ns)?;
+        Ok(self.summary)
+    }
+
+    /// Returns the group of the last packet, or `None` before the first key frame.
+    fn group(&self) -> Option<PlannedGroup> {
+        self.plan.groups.get(self.started.checked_sub(1)?).copied()
+    }
+
+    fn take_video(&mut self, packet: &VideoPacket<'_>) -> Result<(), RewriteError> {
+        if packet.is_key_frame {
+            self.finish_group(Some(packet.time_ns))?;
+            let next = self.plan.groups.get(self.started);
+            let next = next.filter(|group| group.key_frame_ns == packet.time_ns);
+            let is_encoded = next.ok_or(RewriteError::InputChanged)?.is_encoded;
+            self.started += 1;
+            if !is_encoded {
+                // After a copied group, only a key frame can follow.
+                self.encoder = None;
+            }
+        }
+        let Some(group) = self.group() else {
+            self.summary.lost_pictures += 1;
+            return Ok(());
+        };
+        if group.is_encoded {
+            self.decode(packet)?;
+        } else {
+            self.output.write_video(
+                self.rewrite,
+                packet.time_ns,
+                packet.is_key_frame,
+                packet.data,
+                packet.additions,
+            )?;
+        }
+
+        self.done_work += group.packet_work();
+        #[allow(clippy::cast_precision_loss)] // It is only for the progress.
+        let part = self.done_work as f64 / self.plan.total_work.max(1) as f64;
+        report(self.rewrite, Progress::new(READING_PART + part * (1.0 - READING_PART)))
+    }
+
+    /// Decodes a packet, unless it needs one that is missing.
+    fn decode(&mut self, packet: &VideoPacket<'_>) -> Result<(), RewriteError> {
+        if self.needs_key_frame {
+            // The file may not mark all the key frames.
+            if !self.codec.is_key_frame(packet.data) {
+                self.summary.lost_pictures += 1;
+                return Ok(());
+            }
+            self.restart_decoder()?;
+        }
+        if let Err(error) = self.decoder.decode(packet.data, packet.time_ns) {
+            self.summary.lost_pictures += 1;
+            // An empty packet is how some encoders leave out a picture. The next ones do not need it.
+            self.needs_key_frame = error != DecodeError::EmptyPacket;
+        }
+        self.take_pictures()
+    }
+
+    /// Takes the last pictures of the decoder, which then forgets everything.
+    fn restart_decoder(&mut self) -> Result<(), RewriteError> {
+        self.decoder.flush();
+        self.take_pictures()?;
+        self.decoder.reset().map_err(Error::Decode)?;
+        self.needs_key_frame = false;
+        Ok(())
+    }
+
+    /// Encodes what remains of the current group. `next_ns` is the time of the next one, if there is one.
+    fn finish_group(&mut self, next_ns: Option<u64>) -> Result<(), RewriteError> {
+        if self.group().is_some_and(|group| group.is_encoded) {
+            self.restart_decoder()?;
+            match next_ns {
+                Some(next_ns) => self.replace_pending(next_ns)?,
+                None => self.encode_pending(self.plan.end_ns)?,
+            }
+            self.output.hold_from(None);
+            if !self.rewrite.keeps_encoder() {
+                self.encoder = None;
+            }
+        }
+        self.needs_key_frame = false;
+        Ok(())
+    }
+
+    /// Takes the pictures that the decoder has. The last one waits.
+    fn take_pictures(&mut self) -> Result<(), RewriteError> {
+        while let Some(picture) = self.decoder.next_picture() {
+            let time_ns = picture.time_ns;
+            let picture = PictureBuffer::new(&picture, self.file_colors);
+            self.replace_pending(time_ns)?;
+            self.pending = Some((picture, time_ns));
+            self.output.hold_from(Some(time_ns));
+        }
+        Ok(())
+    }
+
+    /// Encodes the picture that waits, unless another one has the same time: it is then never shown, and MP4 cannot have both.
+    fn replace_pending(&mut self, next_ns: u64) -> Result<(), RewriteError> {
+        self.pending = self.pending.take().filter(|(_, time_ns)| *time_ns != next_ns);
+        self.encode_pending(next_ns)
+    }
+
+    /// Encodes the picture that waits. It is shown until `end_ns`.
+    fn encode_pending(&mut self, end_ns: u64) -> Result<(), RewriteError> {
+        let Some((mut picture, time_ns)) = self.pending.take() else {
+            return Ok(());
+        };
+        let Some(PlannedGroup { group, .. }) = self.group() else {
+            return Ok(());
+        };
+        // Times can go back in a damaged file.
+        let shown = time_ns..end_ns.max(time_ns.saturating_add(1));
+        self.rewrite.change(&mut picture, shown.clone());
+
+        let format = *picture.format();
+        let current = self.encoder.take().filter(|current| current.format == format);
+        let is_first = current.is_none();
+        let current = self.encoder.insert(match current {
+            Some(current) => current,
+            None => CurrentEncoder {
+                encoder: self.rewrite.create_encoder(&group, &format)?,
+                format,
+                start_ns: time_ns,
+            },
+        });
+        let start_ns = shown.start.saturating_sub(current.start_ns);
+        let end_ns = start_ns.saturating_add(shown.end - shown.start);
+        let packet = current.encoder.encode(&picture, start_ns..end_ns)?;
+        if is_first && !packet.is_key_frame {
+            // Players would need pictures from before.
+            return Err(EncodeError::Failed.into());
+        }
+        self.output
+            .write_video(self.rewrite, time_ns, packet.is_key_frame, packet.data, &[])?;
+        self.summary.encoded_pictures += 1;
+        Ok(())
+    }
+}

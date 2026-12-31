@@ -7,6 +7,7 @@
 //! - [`VideoDecoder`] decodes them, and [`Picture::to_bgra`] converts the result.
 //! - [`PictureChecker`] tells whether the pictures of a WebM file can be decoded.
 //! - [`ChangeDetector`] tells which pictures are not like the ones before.
+//! - [`rewrite_file`] copies a file with other pictures, and encodes only the parts that change.
 //!
 //! # Examples
 //!
@@ -34,6 +35,7 @@ mod file;
 mod h264;
 mod picture;
 mod preview;
+mod rewrite;
 
 pub use changes::ChangeDetector;
 pub use checker::PictureChecker;
@@ -44,3 +46,7 @@ pub use error::{DecodeError, Error};
 pub use file::{Container, VideoFile, VideoPacket, VideoTrack};
 pub use picture::Picture;
 pub use preview::{MaxSize, Preview, PreviewMode, PreviewPicture};
+pub use rewrite::{
+    rewrite_file, EncodeError, EncodedPicture, FileHeader, Group, Loss, PictureBuffer, PictureEncoder, PictureFormat,
+    Progress, Rewrite, RewriteError, Summary,
+};

@@ -1,0 +1,266 @@
+//! Copies of recordings with other pictures.
+
+mod buffer;
+mod error;
+mod input;
+mod plan;
+mod run;
+mod writer;
+
+use core::ops::{ControlFlow, Range};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufWriter};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+pub use buffer::{PictureBuffer, PictureFormat};
+pub use error::{EncodeError, RewriteError};
+use input::Input;
+use plan::Plan;
+use run::Run;
+pub use writer::FileHeader;
+use writer::Output;
+use xmf_webm::{Packet, Track};
+
+/// What to do with a recording. See [`rewrite_file`].
+pub trait Rewrite {
+    /// Tells whether to encode the pictures of a group again. Otherwise, their packets are copied without a change.
+    ///
+    /// This is called once for each group, in order, before anything is written.
+    fn needs_encoding(&mut self, group: &Group) -> bool;
+
+    /// Tells whether pictures can be encoded again although the copy loses something. Otherwise, this is an error.
+    fn accepts(&mut self, _loss: Loss) -> bool {
+        false
+    }
+
+    /// Tells whether groups that follow each other have the same encoder, as when everything is encoded. The encoder then chooses
+    /// where the next key frames are. Otherwise, each group has its own encoder, and starts with a key frame.
+    fn keeps_encoder(&self) -> bool {
+        false
+    }
+
+    /// Creates an encoder. Its first packet must be a key frame.
+    ///
+    /// `group` is the one of its first picture. This is also called when the format changes in the middle of a group. When other
+    /// groups are copied, the encoder must write the [colors of the stream](PictureFormat::colors): with others, players can show
+    /// the parts that are copied differently.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no encoder for this format. The copy then stops.
+    fn create_encoder(&mut self, group: &Group, format: &PictureFormat)
+        -> Result<Box<dyn PictureEncoder>, EncodeError>;
+
+    /// Changes a picture before it is encoded. The encoder never sees the original.
+    ///
+    /// `shown` is when the picture is on the screen, in nanoseconds: until the next picture that can be decoded.
+    fn change(&mut self, _picture: &mut PictureBuffer, _shown: Range<u64>) {}
+
+    /// Changes the header of the copy, or replaces it for another codec or container.
+    ///
+    /// `header` is the one of the recording. `packet` is the first one of the video, for the settings that some codecs need. The
+    /// video goes to the first video track, and the other tracks must keep their numbers. An MP4 file only gets the video.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no header for this packet. The copy then stops.
+    fn header(&mut self, header: FileHeader, _packet: &[u8]) -> Result<FileHeader, RewriteError> {
+        Ok(header)
+    }
+
+    /// Changes a packet of sound or text, or leaves it out with `None`.
+    fn other_packet<'a>(&mut self, _track: &Track, packet: Packet<'a>) -> Option<Packet<'a>> {
+        Some(packet)
+    }
+
+    /// Receives the progress, first with 0, and then often. [`ControlFlow::Break`] stops the copy, and nothing stays of it.
+    fn progress(&mut self, _progress: Progress) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+}
+
+/// Encodes the pictures of a group.
+pub trait PictureEncoder {
+    /// Encodes a picture. The packet has the form that the container takes, such as H.264 with start codes.
+    ///
+    /// `shown` is when the picture is on the screen, in nanoseconds from the first picture of this encoder. It is never empty. The
+    /// first picture of an encoder must become a key frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the picture cannot be encoded, or if the encoder leaves it out. The copy then stops.
+    fn encode(&mut self, picture: &PictureBuffer, shown: Range<u64>) -> Result<EncodedPicture<'_>, EncodeError>;
+}
+
+/// Packet of an encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedPicture<'a> {
+    /// Data for the decoder.
+    pub data: &'a [u8],
+    /// Whether decoding can start here.
+    pub is_key_frame: bool,
+}
+
+/// A key frame and the pictures up to the next one, which can be decoded without the rest of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Group {
+    /// Time of the first picture, in nanoseconds.
+    pub start_ns: u64,
+    /// When the next group starts, or the end of the file. The last picture stays on the screen until then.
+    pub end_ns: u64,
+    /// Number of packets.
+    pub packets: u64,
+    /// Size of the packets.
+    pub bytes: u64,
+}
+
+/// What a copy can lose when pictures are encoded again. See [`Rewrite::accepts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Loss {
+    /// The first video is transparent. Its new pictures are not. The [header](Rewrite::header) must then not tell that it is.
+    Transparency,
+    /// There are several videos. Only the first one is encoded again. The others are like
+    /// [sound and text](Rewrite::other_packet), so WebM keeps them, and they still show what is changed in the first one.
+    OtherVideos,
+}
+
+/// How much of the work is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Progress {
+    /// From 0 to `total`. It never goes back.
+    pub done: u64,
+    /// The whole work, which does not change. The unit has no meaning.
+    pub total: u64,
+}
+
+impl Progress {
+    /// Precise enough for a recording of a day.
+    const TOTAL: u64 = 1_000_000_000;
+
+    /// Creates the progress for a part of the work, from 0 to 1.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )] // It is only a display.
+    fn new(part: f64) -> Self {
+        Self {
+            done: (part.clamp(0.0, 1.0) * Self::TOTAL as f64) as u64,
+            total: Self::TOTAL,
+        }
+    }
+}
+
+/// Tells the progress, and stops the copy if asked.
+fn report(rewrite: &mut impl Rewrite, progress: Progress) -> Result<(), RewriteError> {
+    match rewrite.progress(progress) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(RewriteError::Cancelled),
+    }
+}
+
+/// What [`rewrite_file`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Summary {
+    /// Pictures that were encoded again.
+    pub encoded_pictures: u64,
+    /// Packets of the video that are not in the copy, because they cannot be decoded: they are damaged, or need another one that
+    /// is, or come before the first key frame. In the groups that are copied, only those that the container cannot read are counted.
+    /// The number of packets in a damaged part of a WebM file is not known, so they are not counted.
+    pub lost_pictures: u64,
+}
+
+/// Copies a recording to another file, with some of its pictures, or all of them, encoded again.
+///
+/// Each group is either copied without a change, or decoded, [changed](Rewrite::change) and encoded. The packets of a group that is
+/// encoded are never copied. After one that cannot be decoded, the others are left out up to the next key frame, since they would give
+/// wrong pictures. A picture that another one replaces at the same time is left out too. The times stay the same. Sound, texts, chapters and tags are copied,
+/// except the tags that count what is in the file.
+///
+/// The copy is first written in a new file with `.part` after its name, or `.part2` and so on if there is one. It only gets its name once it is complete, and then replaces a
+/// file that has the same one. When this fails, that other file is still there, and the part is removed.
+///
+/// # Errors
+///
+/// Fails when a file cannot be read or written, when both are the same, when the recording has no picture that can be decoded, when
+/// a track is encrypted, when [`Rewrite`] stops the copy, and when it does not [accept](Rewrite::accepts) a loss.
+pub fn rewrite_file(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    rewrite: &mut impl Rewrite,
+) -> Result<Summary, RewriteError> {
+    let output = output.as_ref();
+    let mut input = Input::open(input.as_ref())?;
+    let plan = Plan::new(&mut input, rewrite)?;
+    input.check_is_other(output)?;
+
+    // Until the end, the part is removed when this returns.
+    let (file, mut part) = PartFile::create(output).map_err(RewriteError::Create)?;
+    let header = input.header()?;
+    let summary = Run::new(rewrite, plan, &input, Output::new(BufWriter::new(file), header)).run(&mut input)?;
+    replace(&part.path, output).map_err(RewriteError::Create)?;
+    part.is_complete = true;
+    Ok(summary)
+}
+
+/// Renames a file. On Windows, another program that has just opened the old one, such as a virus scanner, can prevent this for a
+/// moment. It would be a pity to lose a long work.
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    const MAX_RETRIES: u32 = 10;
+    const DELAY: Duration = Duration::from_millis(100);
+
+    for _ in 0..MAX_RETRIES {
+        match fs::rename(from, to) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => thread::sleep(DELAY),
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
+}
+
+/// File that is removed unless it is complete.
+#[derive(Debug)]
+struct PartFile {
+    path: PathBuf,
+    is_complete: bool,
+}
+
+impl PartFile {
+    /// Creates a file next to `output`. Those that exist can be of another program, or of a copy that is not finished.
+    fn create(output: &Path) -> io::Result<(File, Self)> {
+        const MAX_COUNT: u32 = 1000;
+
+        let mut number = 1;
+        loop {
+            let mut path = OsString::from(output);
+            path.push(".part");
+            if number > 1 {
+                path.push(number.to_string());
+            }
+            match File::options().write(true).create_new(true).open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && number < MAX_COUNT => number += 1,
+                result => {
+                    let path = path.into();
+                    let is_complete = false;
+                    return result.map(|file| (file, Self { path, is_complete }));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.is_complete {
+            // Nothing more can be done if this fails.
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
