@@ -54,8 +54,14 @@ namespace Devolutions.Cadeau
         /// <summary>The file has no video.</summary>
         NoVideo = -1015,
 
+        /// <summary>The key is not the one of the file.</summary>
+        WrongKey = -1016,
+
         /// <summary>The files do not have the same key, or only one of them is encrypted.</summary>
         DifferentKey = -1017,
+
+        /// <summary>The native library was built without this function.</summary>
+        Unsupported = -1018,
     }
 
     public class XmfWebMException : IOException
@@ -117,6 +123,8 @@ namespace Devolutions.Cadeau
 
         /// <summary>They are compressed, or stored in an unknown way. This is only possible in Matroska files.</summary>
         Compressed = 1,
+
+        /// <summary>They are encrypted. <see cref="XmfWebMReader.AddKey"/> can give their key.</summary>
         Encrypted = 2,
     }
 

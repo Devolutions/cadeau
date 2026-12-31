@@ -7,8 +7,8 @@ use xmf_sys::{
     XmfRecorder, XmfRecorder_AddEvent, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetError,
     XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate,
     XmfRecorder_SetAudioFormat, XmfRecorder_SetBipBuffer, XmfRecorder_SetChromaFormat, XmfRecorder_SetCodec,
-    XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime, XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName,
-    XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
+    XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime, XmfRecorder_SetEncryptionKey, XmfRecorder_SetEventsEnabled,
+    XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
     XmfRecorder_SetMaxFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag,
     XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio,
     XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32, XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CHROMA_420,
@@ -18,6 +18,7 @@ use xmf_sys::{
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
+use crate::xmf::encryption::EncryptionKey;
 
 #[derive(Debug, Clone)]
 pub enum RecorderError {
@@ -201,6 +202,7 @@ pub struct RecorderBuilder {
     audio_bit_rate: Option<u32>,
     events: bool,
     tags: Vec<(String, String)>,
+    encryption: Option<EncryptionKey>,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -230,6 +232,7 @@ impl RecorderBuilder {
             audio_bit_rate: None,
             events: false,
             tags: Vec::new(),
+            encryption: None,
             current_time: None,
             bip_buffer: None,
         }
@@ -345,8 +348,8 @@ impl RecorderBuilder {
 
     /// Adds a tag, which tells what the recording is. The last value of each name is kept.
     ///
-    /// The tags are plain text: anyone who has the file can read them. They are before the first frame, so that a recording
-    /// that is cut short has them.
+    /// The tags are plain text: anyone who has the file can read them, even when it is encrypted. They are before the first
+    /// frame, so that a recording that is cut short has them.
     ///
     /// Prefer the names of the [list of Matroska](https://www.matroska.org/technical/tagging.html) where there is one, such as
     /// `TITLE`, `COMMENT` and `DATE_RECORDED`. Otherwise, prefer simple names in capitals, such as `USER`, `COMPUTER` and
@@ -358,6 +361,20 @@ impl RecorderBuilder {
     #[must_use]
     pub fn tag(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.tags.push((name.into(), value.into()));
+        self
+    }
+
+    /// Encrypts the video, the sound and the events. See [`encryption`](crate::xmf::encryption).
+    ///
+    /// The tags, and the times and sizes of the frames, are not encrypted. Put what must stay secret in events, not in tags. The
+    /// size of the frames of video tells how much the screen changes. The sound has a constant bitrate, so that it does not
+    /// tell when somebody speaks.
+    ///
+    /// [`init`](Self::init) fails with [`RecorderError::BadArgument`] if the ID of the key does not have 1 to 64 bytes, or if the
+    /// library was built without encryption. It also fails with [`RecorderCodec::H264`], since MP4 files cannot be encrypted yet.
+    #[must_use]
+    pub fn encryption(mut self, key: EncryptionKey) -> Self {
+        self.encryption = Some(key);
         self
     }
 
@@ -417,6 +434,10 @@ impl RecorderBuilder {
 
         for (name, value) in self.tags {
             recorder.set_tag(name, value)?;
+        }
+
+        if let Some(key) = &self.encryption {
+            recorder.set_encryption_key(key)?;
         }
 
         if let Some(current_time) = self.current_time {
@@ -545,8 +566,9 @@ impl Recorder {
 
     /// Records something that happens, such as a change of window, so that it can be found later with a reader of WebM.
     ///
-    /// The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords,
-    /// and note that the text of a command can contain one. Browsers play the file, but ignore the events.
+    /// Without [`RecorderBuilder::encryption`], the events are plain text in the file: anyone who has it can read them and search
+    /// in them. Never record passwords, and note that the text of a command can contain one. Browsers play the file, but ignore
+    /// the events.
     ///
     /// `kind` is one line. The list is free: prefer `window`, `login`, `command` and `alert` for what they mean. If `text` has
     /// several values, prefer JSON on one line. A text with blank lines or `-->` is stored exactly, but a program that exports
@@ -771,6 +793,17 @@ impl Recorder {
             Ok(())
         } else {
             Err(BAD_TAG)
+        }
+    }
+
+    fn set_encryption_key(&mut self, key: &EncryptionKey) -> Result<(), RecorderError> {
+        let (key, id, id_size) = key.as_raw();
+
+        // SAFETY: The key has 16 bytes, and the ID has this size.
+        if unsafe { XmfRecorder_SetEncryptionKey(self.ptr, key, id, id_size) } {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "encryption" })
         }
     }
 

@@ -53,7 +53,8 @@ extern "C"
 	 *
 	 * @param path   Path in UTF-8. On Windows, it can also be in the ANSI code page.
 	 * @param error  Receives 0 or an error. It can be NULL. XMF_DECODE_ERROR_UNSUPPORTED is for another codec, and
-	 *               XMF_WEBM_ERROR_NO_VIDEO for a file with only sound.
+	 *               XMF_WEBM_ERROR_NO_VIDEO for a file with only sound, and XMF_WEBM_ERROR_ENCODED for an encrypted file, whose
+	 *               key this cannot use yet.
 	 * @return The preview, to give to XmfPreview_Close, or NULL after an error.
 	 */
 	XMF_EXPORT XmfPreview* XmfPreview_Open(const char* path, int* error);

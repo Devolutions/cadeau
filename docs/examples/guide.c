@@ -9,6 +9,7 @@
 #include "XmfRecorder.h"
 #include "XmfVideoDecoder.h"
 #include "XmfWebMEdit.h"
+#include "XmfWebMEncryption.h"
 #include "XmfWebMReader.h"
 
 #define WIDTH 640
@@ -174,12 +175,20 @@ static bool cut(const char* path, const char* output_path)
 	return XmfWebM_CutFile(path, output_path, 5 * second, 8 * second, &real_start) == 0;
 }
 
+static bool encrypt(const char* path, const char* output_path, const uint8_t* key)
+{
+	const char* key_id = "recording 1"; // Anyone can read it in the file.
+	return XmfWebM_ChangeKey(path, output_path, NULL, key, (const uint8_t*) key_id, (uint32_t) strlen(key_id)) == 0;
+}
+
 int main(void)
 {
+	const uint8_t key[XMF_WEBM_KEY_SIZE] = { 1, 2, 3 }; // A real key is random.
 	static uint8_t pixels[STEP * HEIGHT];
 
 	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
-	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm");
+	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm") &&
+	               encrypt("guide.webm", "guide-encrypted.webm", key);
 
 	puts(success ? "success" : "failure");
 	return success ? 0 : 1;

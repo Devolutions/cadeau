@@ -126,6 +126,7 @@ fn exports_are_listed() {
     let sources = [
         include_str!("../src/audio_decoder.rs"),
         include_str!("../src/buffer.rs"),
+        include_str!("../src/encryption/mod.rs"),
         include_str!("../src/image.rs"),
         include_str!("../src/live_stream.rs"),
         include_str!("../src/mp4_reader.rs"),

@@ -281,8 +281,8 @@ XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
  * WebVTT metadata, with the name "Events". Browsers play the file, but ignore this track: a page needs a reader of WebM, and
  * can then give the events to a <track> element.
  *
- * The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords, and
- * note that the text of a command can contain one.
+ * Without XmfRecorder_SetEncryptionKey, the events are plain text in the file: anyone who has it can read them and search in
+ * them. Never record passwords, and note that the text of a command can contain one.
  *
  * The same rule about threads as for XmfRecorder_UpdateAudio applies.
  *
@@ -306,7 +306,7 @@ XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const c
  * The tags are about the whole file. They are before the first frame, in a file or in a stream, so that a recording that is
  * cut short has them. XmfWebMReader_GetTag reads them, and other programs such as FFmpeg show them.
  *
- * The tags are plain text: anyone who has the file can read them.
+ * The tags are plain text: anyone who has the file can read them, even when it is encrypted.
  *
  * XmfRecorder_Init returns false with tags and XMF_RECORDER_CODEC_H264: MP4 files cannot have tags yet.
  *
@@ -318,6 +318,29 @@ XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const c
  *               tags would have more than 1 MB.
  */
 XMF_EXPORT bool XmfRecorder_SetTag(XmfRecorder* ctx, const char* name, const char* value);
+
+/**
+ * Encrypts the video, the sound and the events of the next recordings with AES-128, in files and in live streams. A recording
+ * in progress does not change. See XmfWebMEncryption.h.
+ *
+ * - Prefer a new random key for each recording, and a random GUID as its ID. The ID is in the file, and tells the application
+ *   which key it needs. Keep the keys: nothing can read a recording without its key.
+ * - The tags, and the times and sizes of the frames, are not encrypted. Put what must stay secret in events, not in tags.
+ * - The size of the frames of video tells how much the screen changes. The sound has a constant bitrate, so that it does not
+ *   tell when somebody speaks. This takes more room in silence.
+ *
+ * After an error, no recording can start until this function succeeds: XmfRecorder_Init returns false, and frames are ignored.
+ * So nothing is written in clear if the application does not look at the result.
+ *
+ * XmfRecorder_Init also returns false with a key and XMF_RECORDER_CODEC_H264, since MP4 files cannot be encrypted yet, and if
+ * the system has no random number.
+ *
+ * @param key        16 bytes, which are copied. NULL stops the encryption, which is the default, and the result is true.
+ * @param keyId      From 1 to 64 bytes.
+ * @param keyIdSize  Size of keyId in bytes.
+ * @return           False if keyId is NULL, empty or too long, or if this library was built without encryption.
+ */
+XMF_EXPORT bool XmfRecorder_SetEncryptionKey(XmfRecorder* ctx, const uint8_t* key, const uint8_t* keyId, uint32_t keyIdSize);
 
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);

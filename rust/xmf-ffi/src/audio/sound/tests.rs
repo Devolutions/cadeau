@@ -11,6 +11,7 @@ fn encoder(rate: u32, channels: u32) -> SoundEncoder {
     SoundEncoder::new(AudioConfig {
         format: AudioFormat::new(SampleFormat::S16, rate, channels).unwrap(),
         bit_rate: 0,
+        has_constant_size: false,
     })
 }
 
@@ -272,4 +273,24 @@ fn a_wrong_clock_is_corrected_for_hours() {
             });
         }
     });
+}
+
+#[test]
+fn silence_can_have_the_size_of_other_packets() {
+    for channels in [1, 2] {
+        let format = AudioFormat::new(SampleFormat::S16, 48_000, channels).unwrap();
+        let decode = |packet: &[u8]| {
+            let mut samples = vec![1.0; 960 * format.channels() as usize];
+            let mut decoder = Decoder::new(SampleRate::Hz48000, super::channels(format));
+            assert_eq!(decoder.decode(packet, &mut samples).unwrap(), 960);
+            samples
+        };
+        let expected = decode(&silent_packet(format, 1));
+        assert!(expected.iter().all(|sample: &f32| sample.abs() < 1e-6));
+        for size in (5..1300).chain([5000]) {
+            let packet = pad(silent_packet(format, 1), size);
+            assert_eq!(packet.len(), size);
+            assert_eq!(decode(&packet), expected, "{size}");
+        }
+    }
 }

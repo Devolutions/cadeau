@@ -44,6 +44,31 @@ extern "C"
 	XMF_EXPORT int XmfWebMReader_GetTrack(const XmfWebMReader* reader, uint32_t track, XmfWebMTrackInfo* info);
 
 	/**
+	 * Gets the ID of the key of a track, so that the application can find the key.
+	 *
+	 * @param keyId      Receives the ID, or nothing if it is NULL.
+	 * @param keyIdSize  Room at keyId, in bytes. Receives the size of the ID, which is 0 if the track is not encrypted. IDs of the
+	 *                   recorder have at most 64 bytes, and those of other programs can be longer.
+	 * @return 0, or XMF_WEBM_ERROR_ARGUMENT, for instance if there is not enough room. keyIdSize then has the size, if the
+	 *         track exists.
+	 */
+	XMF_EXPORT int XmfWebMReader_GetKeyId(const XmfWebMReader* reader, uint32_t track, uint8_t* keyId, uint32_t* keyIdSize);
+
+	/**
+	 * Gives a key, so that XmfWebMReader_NextFrame decrypts the frames of the tracks that have it. Call it once for each key, and
+	 * before the first frame. A second key with the same ID replaces the first one.
+	 *
+	 * This does not tell whether the key is right. XmfWebMReader_NextFrame does, with XMF_WEBM_ERROR_WRONG_KEY. In a file without
+	 * video, a wrong key gives noise instead.
+	 *
+	 * @param key        16 bytes, which are copied.
+	 * @param keyId      From 1 to 64 bytes. See XmfWebMReader_GetKeyId.
+	 * @param keyIdSize  Size of keyId in bytes.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_AddKey(XmfWebMReader* reader, const uint8_t* key, const uint8_t* keyId, uint32_t keyIdSize);
+
+	/**
 	 * @return The duration in nanoseconds, or 0 if the file does not tell it, like a recording that is not finished.
 	 *         XmfWebMReader_Seek to UINT64_MAX then gives the time of the last key frame.
 	 */

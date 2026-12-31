@@ -18,6 +18,7 @@ mod buffer;
 mod clip;
 mod codec;
 mod decode_error;
+mod encryption;
 mod events;
 mod image;
 mod interleave;
@@ -53,6 +54,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use audio_decoder::*;
 pub use buffer::*;
+pub use encryption::XmfWebM_ChangeKey;
 pub use image::*;
 pub use live_stream::*;
 pub use mp4_reader::*;

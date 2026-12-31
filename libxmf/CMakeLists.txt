@@ -23,6 +23,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfVpxFrame.h
     XmfVpxTypes.h
     XmfWebMEdit.h
+    XmfWebMEncryption.h
     XmfWebMRepair.h
     XmfWebMReader.h
     XmfWebMShorten.h

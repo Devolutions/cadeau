@@ -24,6 +24,9 @@ typedef enum
  *
  * The sound keeps its rate and its channels. XmfOpusDecoder can convert Opus to other ones.
  *
+ * The packets must not be encrypted. The decoder cannot recognize those that are: it returns an error, or gives noise.
+ * XmfWebMReader never gives them: it returns XMF_WEBM_ERROR_ENCODED, or decrypts them after XmfWebMReader_AddKey.
+ *
  * After an error, the decoder can still be used for the next packets.
  *
  * A decoder can be used from any thread, but only by one at a time.

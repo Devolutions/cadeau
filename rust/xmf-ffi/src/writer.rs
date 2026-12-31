@@ -15,6 +15,7 @@ use xmf_webm::{
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
+use crate::encryption::FileKey;
 use crate::events::Event;
 use crate::mp4::Mp4Writer;
 
@@ -46,7 +47,7 @@ pub(crate) struct EncodedFrame<'a> {
 }
 
 /// What a recording has, besides its frames.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct WriterConfig {
     pub(crate) codec: Codec,
     /// The header of the packets of sound, if there is a track for them.
@@ -55,6 +56,8 @@ pub(crate) struct WriterConfig {
     pub(crate) has_events: bool,
     /// Tags about the whole recording.
     pub(crate) tags: Option<Tag>,
+    /// Encrypts the picture, the sound and the events.
+    pub(crate) encryption: Option<FileKey>,
     /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
     pub(crate) has_cues_first: bool,
 }
@@ -119,7 +122,8 @@ impl From<MuxError> for WriteError {
     fn from(error: MuxError) -> Self {
         match error {
             MuxError::Io(error) => error.into(),
-            MuxError::AlreadyFailed => Self::Failed(RecordingError::Write),
+            // A header does not change later. This is also the error of a file that has a key, but nothing to encrypt with.
+            MuxError::AlreadyFailed | MuxError::InvalidHeader(_) => Self::Failed(RecordingError::Write),
             _ => Self::Refused,
         }
     }
@@ -359,7 +363,15 @@ impl<W: Write> WebmWriter<W> {
                         None
                     },
                 };
-                State::Started(Box::new((self.create)(output, header)?), tracks)
+                let encryption = self.config.encryption.take();
+                for track in &mut header.tracks {
+                    track.encryption = encryption.as_ref().map(|key| key.encryption.clone());
+                }
+                let mut muxer = (self.create)(output, header)?;
+                if let Some(key) = encryption {
+                    muxer.set_cipher(key.cipher, key.first_iv)?;
+                }
+                State::Started(Box::new(muxer), tracks)
             }
             state => state,
         };
@@ -498,6 +510,8 @@ mod tests {
             assert_eq!(WriteError::from(error), failed(RecordingError::DiskFull));
         }
         assert_eq!(WriteError::from(MuxError::AlreadyFailed), failed(RecordingError::Write));
+        let no_cipher = MuxError::InvalidHeader("a track is encrypted, but there is no cipher");
+        assert_eq!(WriteError::from(no_cipher), failed(RecordingError::Write));
         assert_eq!(WriteError::from(MuxError::InvalidFrame("empty")), WriteError::Refused);
         let late = xmf_mp4::MuxError::TimestampOutOfRange;
         assert_eq!(WriteError::from(late), WriteError::Refused);

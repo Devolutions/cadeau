@@ -9,6 +9,7 @@ use xmf_stream::BipBuffer;
 
 use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
 use crate::codec::Codec;
+use crate::encryption::Key;
 use crate::events::Event;
 use crate::picture::Chroma;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
@@ -26,6 +27,16 @@ const MAX_FRAME_RATE: u32 = 30;
 /// Limits of the bitrate, in kbit/s.
 const MIN_BITRATE: f64 = 32.0;
 const MAX_BITRATE: f64 = 2048.0;
+
+/// Whether the next recordings are encrypted.
+#[derive(Debug, Default)]
+enum EncryptionSetting {
+    #[default]
+    Off,
+    On(Key),
+    /// The application gave a key that cannot be used. It may not look at the result, so nothing is recorded.
+    Refused,
+}
 
 /// Records a screen to a file, or to a buffer.
 ///
@@ -54,6 +65,7 @@ pub struct XmfRecorder {
     audio_bit_rate: u32,
     has_events: bool,
     tags: Tags,
+    encryption: EncryptionSetting,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
     /// Error of the last recording, once it is over.
@@ -88,6 +100,7 @@ impl XmfRecorder {
             audio_bit_rate: 0,
             has_events: false,
             tags: Tags::default(),
+            encryption: EncryptionSetting::default(),
             last_update_time: 0,
             last_error: None,
         }
@@ -112,9 +125,15 @@ impl XmfRecorder {
                 audio: self.audio_format.map(|format| AudioConfig {
                     format,
                     bit_rate: self.audio_bit_rate,
+                    has_constant_size: false, // The recording knows it.
                 }),
                 has_events: self.has_events,
                 tags: self.tags.to_webm(),
+                encryption: match &self.encryption {
+                    EncryptionSetting::Off => None,
+                    EncryptionSetting::On(key) => Some(key.clone()),
+                    EncryptionSetting::Refused => return None,
+                },
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
@@ -644,6 +663,40 @@ pub unsafe extern "C" fn XmfRecorder_SetTag(ctx: *mut XmfRecorder, name: *const 
             (Some(name), Some(value)) => ctx.tags.set(name, Some(value)),
             _ => false,
         }
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
+}
+
+/// Encrypts the next recordings with AES-128, or stops this if `key` is null. A recording in progress does not change.
+///
+/// Returns false if `key_id` is null, empty or longer than 64 bytes, or if this library was built without encryption. No
+/// recording can start then, until this function succeeds.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile. `key` must be null or readable for 16 bytes, and
+/// `key_id` for `key_id_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetEncryptionKey(
+    ctx: *mut XmfRecorder,
+    key: *const u8,
+    key_id: *const u8,
+    key_id_size: u32,
+) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        if key.is_null() {
+            ctx.encryption = EncryptionSetting::Off;
+            return true;
+        }
+        // It stays so after any error, even a panic.
+        ctx.encryption = EncryptionSetting::Refused;
+        // SAFETY: Same contract.
+        let Ok(key) = (unsafe { Key::from_c(key, key_id, key_id_size) }) else {
+            return false;
+        };
+        ctx.encryption = EncryptionSetting::On(key);
+        true
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, false, body) }

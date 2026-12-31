@@ -13,7 +13,7 @@ namespace Devolutions.Cadeau
     {
         private readonly ReaderHandle handle;
 
-        private readonly XmfWebMTrack[] tracks;
+        private XmfWebMTrack[] tracks;
 
         private sealed class ReaderHandle : SafeHandleZeroOrMinusOneIsInvalid
         {
@@ -41,6 +41,12 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfWebMReader_GetTrack")]
             public static extern int GetTrack(ReaderHandle reader, uint track, ref XmfWebMTrackInfo info);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetKeyId")]
+            public static extern int GetKeyId(ReaderHandle reader, uint track, byte[] keyId, ref uint keyIdSize);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_AddKey")]
+            public static extern int AddKey(ReaderHandle reader, byte[] key, byte[] keyId, uint keyIdSize);
 
             [DllImport(Lib, EntryPoint = "XmfWebMReader_GetDuration")]
             public static extern ulong GetDuration(ReaderHandle reader);
@@ -87,11 +93,7 @@ namespace Devolutions.Cadeau
 
             try
             {
-                this.tracks = new XmfWebMTrack[Ffi.GetTrackCount(this.handle)];
-                for (int index = 0; index < this.tracks.Length; index++)
-                {
-                    this.tracks[index] = this.ReadTrack((uint)index + 1);
-                }
+                this.tracks = this.ReadTracks();
             }
             catch
             {
@@ -102,6 +104,42 @@ namespace Devolutions.Cadeau
 
         /// <summary>The video, audio and WebVTT tracks. Others are ignored.</summary>
         public XmfWebMTrack[] Tracks => (XmfWebMTrack[])this.tracks.Clone();
+
+        /// <summary>Returns the ID of the key of a track, or null if it is not encrypted.</summary>
+        /// <param name="track">Number of the track: 1 for the first one of <see cref="Tracks"/>.</param>
+        /// <exception cref="XmfWebMException">There is no such track.</exception>
+        public byte[] GetKeyId(uint track)
+        {
+            uint size = 0;
+            XmfWebMException.Check(Ffi.GetKeyId(this.handle, track, null, ref size));
+            if (size == 0)
+            {
+                return null;
+            }
+
+            byte[] keyId = new byte[size];
+            XmfWebMException.Check(Ffi.GetKeyId(this.handle, track, keyId, ref size));
+            return keyId;
+        }
+
+        /// <summary>
+        /// Gives a key, so that <see cref="TryReadFrame"/> decrypts the frames of the tracks that have it. Call it once for each
+        /// key, and before the first frame. A second key with the same ID replaces the first one.
+        ///
+        /// This does not tell whether the key is right. <see cref="TryReadFrame"/> does, with
+        /// <see cref="XmfWebMError.WrongKey"/>. In a file without video, a wrong key gives noise instead.
+        /// </summary>
+        /// <param name="key">16 bytes.</param>
+        /// <param name="keyId">From 1 to 64 bytes. See <see cref="GetKeyId"/>.</param>
+        /// <exception cref="XmfWebMException">
+        /// An argument does not have the right size, or the native library has no encryption.
+        /// </exception>
+        public void AddKey(byte[] key, byte[] keyId)
+        {
+            XmfWebMEncryption.CheckKey(key, nameof(key));
+            XmfWebMException.Check(Ffi.AddKey(this.handle, key, keyId, (uint)(keyId?.Length ?? 0)));
+            this.tracks = this.ReadTracks();
+        }
 
         /// <summary>
         /// Duration in nanoseconds, or 0 if the file does not tell it, like a recording that is not finished.
@@ -204,6 +242,17 @@ namespace Devolutions.Cadeau
         public void Refresh()
         {
             XmfWebMException.Check(Ffi.Refresh(this.handle));
+        }
+
+        private XmfWebMTrack[] ReadTracks()
+        {
+            XmfWebMTrack[] tracks = new XmfWebMTrack[Ffi.GetTrackCount(this.handle)];
+            for (int index = 0; index < tracks.Length; index++)
+            {
+                tracks[index] = this.ReadTrack((uint)index + 1);
+            }
+
+            return tracks;
         }
 
         private XmfWebMTrack ReadTrack(uint number)

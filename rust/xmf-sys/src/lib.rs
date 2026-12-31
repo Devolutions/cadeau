@@ -110,6 +110,7 @@ pub mod raw {
             fn XmfRecorder_SetEventsEnabled(ctx: *mut XmfRecorder, enabled: bool) -> (),
             fn XmfRecorder_AddEvent(ctx: *mut XmfRecorder, kind: *const c_char, text: *const c_char, time: u64) -> bool,
             fn XmfRecorder_SetTag(ctx: *mut XmfRecorder, name: *const c_char, value: *const c_char) -> bool,
+            fn XmfRecorder_SetEncryptionKey(ctx: *mut XmfRecorder, key: *const u8, keyId: *const u8, keyIdSize: u32) -> bool,
             fn XmfRecorder_SetCurrentTime(ctx: *mut XmfRecorder, currentTime: u64) -> (),
             fn XmfRecorder_GetCurrentTime(ctx: *mut XmfRecorder) -> u64,
             fn XmfRecorder_SetFileName(ctx: *mut XmfRecorder, filename: *const c_char) -> (),
@@ -149,6 +150,8 @@ pub mod raw {
             fn XmfWebMReader_Close(reader: *mut XmfWebMReader) -> (),
             fn XmfWebMReader_GetTrackCount(reader: *const XmfWebMReader) -> u32,
             fn XmfWebMReader_GetTrack(reader: *const XmfWebMReader, track: u32, info: *mut XmfWebMTrackInfo) -> c_int,
+            fn XmfWebMReader_GetKeyId(reader: *const XmfWebMReader, track: u32, keyId: *mut u8, keyIdSize: *mut u32) -> c_int,
+            fn XmfWebMReader_AddKey(reader: *mut XmfWebMReader, key: *const u8, keyId: *const u8, keyIdSize: u32) -> c_int,
             fn XmfWebMReader_GetDuration(reader: *const XmfWebMReader) -> u64,
             fn XmfWebMReader_GetChapterCount(reader: *const XmfWebMReader) -> u32,
             fn XmfWebMReader_GetChapter(reader: *const XmfWebMReader, index: u32, chapter: *mut XmfWebMChapter) -> c_int,
@@ -188,6 +191,9 @@ pub mod raw {
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
             fn XmfWebM_ShortenFile(inputPath: *const c_char, outputPath: *const c_char, maxPause: u64, flags: u32, removed: *mut XmfWebMPart, capacity: u32) -> c_int,
+
+            // Encryption
+            fn XmfWebM_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKey: *const u8, newKey: *const u8, newKeyId: *const u8, newKeyIdSize: u32) -> c_int,
 
             // Repair
             fn XmfWebM_CheckFile(path: *const c_char, flags: u32, problems: *mut XmfWebMProblem, capacity: u32) -> c_int,

@@ -255,6 +255,21 @@ fails on a file that has one, like the original. Tags of the header stay in the 
 
 MP4 has no tags: `XmfRecorder_Init` returns false instead of losing them.
 
+### Encryption
+
+`XmfRecorder_SetEncryptionKey` is new. See the notes of `xmf-webm` for the format, and the section about encryption below.
+
+**Nothing in clear.** After an error, the recorder refuses to start until it gets a key that is valid, or a null one. Without a random number,
+the recording does not start. The muxer refuses frames of a track that has no key although its header says that there is one, and
+`XmfRecorder_GetError` then returns `XMF_RECORDER_ERROR_WRITE`. AES cannot fail once the recording has started.
+
+**IVs.** Each recording starts at a random one of 64 bits, because the application can give the same key to several recordings.
+
+**Sound.** With a key, all the packets have the same size, or the file would say when somebody speaks, or even what. The packets of silence get
+padding for this. A gap of more than one hour is still a hole. The size of the pictures is not hidden.
+
+MP4 has no encryption: `XmfRecorder_Init` returns false.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,
@@ -423,6 +438,22 @@ the same quality, VP8 was faster, but made files that are 12 to 25 % larger. Whe
 try to open it without sharing tells this, and elsewhere its device and inode.
 
 `tests/preview.rs` has a test with damaged files, with the same two variables.
+
+## Encryption
+
+`encryption/` has the keys, and `XmfWebM_ChangeKey`. AES-128 in counter mode comes from `picky`, and `cipher` is only there to call it.
+This is all behind the feature `encryption`, which is on by default: without it, all the functions exist, but they fail.
+
+- The feature `zeroize` of `aes` erases the key when it is not needed any more. The key is in a box, since moving it would leave copies.
+  The functions read the key of the caller where it is. The compiler can still leave parts of it on the stack.
+- `Key` and `FileKey` show nothing with `Debug`, and no error has the key.
+- `XmfWebM_ChangeKey` refuses an old key for a file that is not encrypted: the caller is wrong about this file. It also refuses a file
+  whose tracks have several keys.
+
+`tests/encryption.rs` makes recordings with all the codecs, and reads them. The tests of AES have the results of NIST (SP 800-38A).
+
+Chromium plays the files with Clear Key. OpenSSL decrypts the packets that FFmpeg takes out of them to the same bytes as this library.
+FFmpeg 9.1 cannot decrypt WebM itself. It also reads WebVTT in its demuxer: after an encrypted event, it skips the rest of the cluster.
 
 ## WebM reader and writer
 

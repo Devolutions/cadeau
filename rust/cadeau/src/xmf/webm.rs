@@ -7,12 +7,12 @@ use std::time::Duration;
 use std::{ptr, slice};
 
 use xmf_sys::{
-    XmfWebMChapter, XmfWebMFrame, XmfWebMReader, XmfWebMReader_Close, XmfWebMReader_GetChapter,
-    XmfWebMReader_GetChapterCount, XmfWebMReader_GetDuration, XmfWebMReader_GetTag, XmfWebMReader_GetTagCount,
-    XmfWebMReader_GetTrack, XmfWebMReader_GetTrackCount, XmfWebMReader_NextFrame, XmfWebMReader_Open,
-    XmfWebMReader_Refresh, XmfWebMReader_Seek, XmfWebMReader_SetTrackEnabled, XmfWebMTag, XmfWebMTrackInfo,
-    XmfWebMWriter, XmfWebMWriter_AddChapter, XmfWebMWriter_AddTag, XmfWebMWriter_AddTrack, XmfWebMWriter_Finish,
-    XmfWebMWriter_Free, XmfWebMWriter_New, XmfWebMWriter_SetBipBuffer, XmfWebMWriter_SetCuesRoom,
+    XmfWebMChapter, XmfWebMFrame, XmfWebMReader, XmfWebMReader_AddKey, XmfWebMReader_Close, XmfWebMReader_GetChapter,
+    XmfWebMReader_GetChapterCount, XmfWebMReader_GetDuration, XmfWebMReader_GetKeyId, XmfWebMReader_GetTag,
+    XmfWebMReader_GetTagCount, XmfWebMReader_GetTrack, XmfWebMReader_GetTrackCount, XmfWebMReader_NextFrame,
+    XmfWebMReader_Open, XmfWebMReader_Refresh, XmfWebMReader_Seek, XmfWebMReader_SetTrackEnabled, XmfWebMTag,
+    XmfWebMTrackInfo, XmfWebMWriter, XmfWebMWriter_AddChapter, XmfWebMWriter_AddTag, XmfWebMWriter_AddTrack,
+    XmfWebMWriter_Finish, XmfWebMWriter_Free, XmfWebMWriter_New, XmfWebMWriter_SetBipBuffer, XmfWebMWriter_SetCuesRoom,
     XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1,
     XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_H264, XMF_WEBM_CODEC_METADATA,
     XMF_WEBM_CODEC_OPUS, XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8,
@@ -20,12 +20,13 @@ use xmf_sys::{
     XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO,
     XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING,
     XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
-    XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE, XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT,
-    XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT,
-    XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
+    XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE, XMF_WEBM_ERROR_WRONG_KEY,
+    XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
+    XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
+use crate::xmf::encryption::EncryptionKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -56,8 +57,12 @@ pub enum WebmError {
     DifferentAudio,
     /// The file has no video.
     NoVideo,
+    /// The key is not the one of the file.
+    WrongKey,
     /// The files do not have the same key, or only one of them is encrypted.
     DifferentKey,
+    /// The library was built without this function.
+    Unsupported,
     Unexpected,
 }
 
@@ -80,7 +85,9 @@ impl fmt::Display for WebmError {
             WebmError::DifferentVideo => "the video tracks are too different",
             WebmError::DifferentAudio => "the audio tracks are too different",
             WebmError::NoVideo => "the file has no video",
+            WebmError::WrongKey => "the key is not the one of the file",
             WebmError::DifferentKey => "the files are not encrypted with the same key",
+            WebmError::Unsupported => "the library was built without this function",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -105,7 +112,9 @@ impl WebmError {
             XMF_WEBM_ERROR_DIFFERENT_VIDEO => Err(Self::DifferentVideo),
             XMF_WEBM_ERROR_DIFFERENT_AUDIO => Err(Self::DifferentAudio),
             XMF_WEBM_ERROR_NO_VIDEO => Err(Self::NoVideo),
+            XMF_WEBM_ERROR_WRONG_KEY => Err(Self::WrongKey),
             XMF_WEBM_ERROR_DIFFERENT_KEY => Err(Self::DifferentKey),
+            XMF_WEBM_ERROR_UNSUPPORTED => Err(Self::Unsupported),
             _ => Err(Self::Unexpected),
         }
     }
@@ -139,6 +148,7 @@ pub enum WebmCodec {
 pub enum WebmEncoding {
     /// They are compressed, or stored in an unknown way. This is only possible in Matroska files.
     Compressed,
+    /// They are encrypted. [`WebmReader::add_key`] can give their key.
     Encrypted,
 }
 
@@ -510,12 +520,14 @@ impl WebmReader {
             ptr,
             tracks: Vec::new(),
         };
-        // SAFETY: The reader is valid.
-        let count = unsafe { XmfWebMReader_GetTrackCount(reader.ptr) };
-        reader.tracks = (1..=count)
-            .map(|number| reader.track(number))
-            .collect::<Result<_, _>>()?;
+        reader.tracks = reader.read_tracks()?;
         Ok(reader)
+    }
+
+    fn read_tracks(&self) -> Result<Vec<WebmTrack>, WebmError> {
+        // SAFETY: The reader is valid.
+        let count = unsafe { XmfWebMReader_GetTrackCount(self.ptr) };
+        (1..=count).map(|number| self.track(number)).collect()
     }
 
     fn track(&self, number: u32) -> Result<WebmTrack, WebmError> {
@@ -530,6 +542,31 @@ impl WebmReader {
     /// Returns the video, audio and WebVTT tracks. Others are ignored.
     pub fn tracks(&self) -> &[WebmTrack] {
         &self.tracks
+    }
+
+    /// Returns the ID of the key of a track, or `None` if it is not encrypted. `track` is 1 for the first one of
+    /// [`tracks`](Self::tracks).
+    pub fn key_id(&self, track: u32) -> Result<Option<Vec<u8>>, WebmError> {
+        let mut size = 0;
+        // SAFETY: The reader is valid. A null pointer only asks for the size.
+        WebmError::check(unsafe { XmfWebMReader_GetKeyId(self.ptr, track, ptr::null_mut(), &mut size) })?;
+        let mut id = vec![0; usize::try_from(size).map_err(|_| WebmError::Unexpected)?];
+        // SAFETY: The reader is valid, and there is room for this size.
+        WebmError::check(unsafe { XmfWebMReader_GetKeyId(self.ptr, track, id.as_mut_ptr(), &mut size) })?;
+        Ok(Some(id).filter(|id| !id.is_empty()))
+    }
+
+    /// Gives a key, so that [`next_frame`](Self::next_frame) decrypts the frames of the tracks that have it. Call it once for each key,
+    /// and before the first frame. A second key with the same ID replaces the first one.
+    ///
+    /// This does not tell whether the key is right. [`next_frame`](Self::next_frame) does, with [`WebmError::WrongKey`]. In a file
+    /// without video, a wrong key gives noise instead.
+    pub fn add_key(&mut self, key: &EncryptionKey) -> Result<(), WebmError> {
+        let (key, id, id_size) = key.as_raw();
+        // SAFETY: The reader is valid, the key has 16 bytes, and the ID has this size.
+        WebmError::check(unsafe { XmfWebMReader_AddKey(self.ptr, key, id, id_size) })?;
+        self.tracks = self.read_tracks()?;
+        Ok(())
     }
 
     /// Returns the duration, or `None` if the file does not tell it, like a recording that is not finished.

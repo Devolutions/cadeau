@@ -11,11 +11,12 @@ use xmf_webm::{
     TrackEncoding, TrackSettings, VideoSettings,
 };
 
+use crate::encryption::Key;
 use crate::video_decoder::range_to_c;
 use crate::webm_types::{
     checked_size, AUDIO, ERROR_ARGUMENT, ERROR_ENCODED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE,
-    ERROR_OPEN, ERROR_READ, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED, TRACK_INTERLACED,
-    TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
+    ERROR_OPEN, ERROR_READ, ERROR_WRONG_KEY, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED,
+    TRACK_INTERLACED, TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
 };
 use crate::{guard, path, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
@@ -159,6 +160,7 @@ pub(crate) fn to_code(error: &ParseError) -> c_int {
         ParseError::Io(_) => ERROR_READ,
         ParseError::Truncated { .. } => ERROR_INCOMPLETE_FILE,
         ParseError::Encoded { .. } => ERROR_ENCODED,
+        ParseError::WrongKey { .. } => ERROR_WRONG_KEY,
         _ => ERROR_INVALID_FILE,
     }
 }
@@ -257,6 +259,77 @@ pub unsafe extern "C" fn XmfWebMReader_GetTrack(
             });
         }
         0
+    })
+}
+
+/// Gets the ID of the key of a track, which has no bytes if the track is not encrypted. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or a valid reader. `key_id_size` must be null, or have the room at `key_id` in bytes, and be writable.
+/// `key_id` must be null or writable for this size.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetKeyId(
+    reader: *const XmfWebMReader,
+    track: u32,
+    key_id: *mut u8,
+    key_id_size: *mut u32,
+) -> c_int {
+    guard(ERROR_INTERNAL, || {
+        // SAFETY: Same contract.
+        let (Some(reader), Some(size)) = (unsafe { reader.as_ref() }, unsafe { key_id_size.as_mut() }) else {
+            return ERROR_ARGUMENT;
+        };
+        let index = usize::try_from(track).ok().and_then(|track| track.checked_sub(1));
+        let Some(track) = index.and_then(|index| reader.reader.header().tracks.get(index)) else {
+            return ERROR_ARGUMENT;
+        };
+        let id = track
+            .encryption
+            .as_ref()
+            .map_or(&[][..], |encryption| &encryption.key_id);
+        let Ok(len) = u32::try_from(id.len()) else {
+            return ERROR_INVALID_FILE;
+        };
+        let room = core::mem::replace(size, len);
+        if key_id.is_null() {
+            return 0;
+        }
+        if room < len {
+            return ERROR_ARGUMENT;
+        }
+        // SAFETY: There is enough room, and the caller guarantees the rest.
+        unsafe { key_id.copy_from_nonoverlapping(id.as_ptr(), id.len()) };
+        0
+    })
+}
+
+/// Gives a key to the reader. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or a valid reader. `key` must be null or readable for 16 bytes, and `key_id` for `key_id_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_AddKey(
+    reader: *mut XmfWebMReader,
+    key: *const u8,
+    key_id: *const u8,
+    key_id_size: u32,
+) -> c_int {
+    guard(ERROR_INTERNAL, || {
+        // SAFETY: Same contract.
+        let Some(reader) = (unsafe { reader.as_mut() }) else {
+            return ERROR_ARGUMENT;
+        };
+        // SAFETY: Same contract.
+        match unsafe { Key::from_c(key, key_id, key_id_size) } {
+            Ok(key) => {
+                let id = key.id().to_vec();
+                reader.reader.add_cipher(&id, key.into_cipher());
+                0
+            }
+            Err(code) => code,
+        }
     })
 }
 

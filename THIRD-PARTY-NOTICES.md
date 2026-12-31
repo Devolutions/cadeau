@@ -531,6 +531,92 @@ Some of them are only in the library for some systems.
 | [windows-link](https://github.com/microsoft/windows-rs) | [MIT](#mit-license) | Microsoft Corporation |
 | [windows-sys](https://github.com/microsoft/windows-rs) | [MIT](#mit-license) | Microsoft Corporation |
 
+### Encryption
+
+AES comes from [picky](https://github.com/Devolutions/picky-rs), which uses many crates. Only a small part of their code is in the library. A library that is built without the feature `encryption` has none of them.
+
+| Crate | License | Copyright |
+| --- | --- | --- |
+| [aes](https://github.com/RustCrypto/block-ciphers) | [MIT](#mit-license) | 2018-2024 The RustCrypto Project Developers<br>2018 Artyom Pavlov |
+| [any_ascii](https://github.com/anyascii/anyascii) | [ISC](#isc-license) | 2020 Hunter WB |
+| [base16ct](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2014 Steve "Sc00bz" Thomas<br>2022-2025 The RustCrypto Project Developers |
+| [base64](https://github.com/marshallpierce/rust-base64) | [MIT](#mit-license) | 2025 Alice Maz, Marshall Pierce |
+| [base64ct](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2014 Steve "Sc00bz" Thomas<br>2021-2025 The RustCrypto Project Developers |
+| [bcrypt-pbkdf](https://github.com/RustCrypto/password-hashes) | [MIT](#mit-license) | 2019 Jack Grigg<br>2019-2026 The RustCrypto Project Developers |
+| [block-buffer](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2018-2025 The RustCrypto Project Developers |
+| [block-padding](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2018-2025 The RustCrypto Project Developers |
+| [blowfish](https://github.com/RustCrypto/block-ciphers) | [MIT](#mit-license) | 2016-2024 The RustCrypto Project Developers |
+| [byteorder](https://github.com/BurntSushi/byteorder) | [MIT](#mit-license) | 2015 Andrew Gallant |
+| [cbc](https://github.com/RustCrypto/block-modes) | [MIT](#mit-license) | 2018-2022 RustCrypto Developers<br>2018 Artyom Pavlov |
+| [chacha20](https://github.com/RustCrypto/stream-ciphers) | [MIT](#mit-license) | 2019-2026 The RustCrypto Project Developers |
+| [cipher](https://github.com/RustCrypto/traits) | [MIT](#mit-license) | 2016-2025 RustCrypto Developers |
+| [cmov](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2022-2026 The RustCrypto Project Developers |
+| [const-oid](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2020-2026 The RustCrypto Project Developers |
+| [cpubits](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2023-2026 The RustCrypto Project Developers |
+| [cpufeatures](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2020-2026 The RustCrypto Project Developers |
+| [crypto-bigint](https://github.com/RustCrypto/crypto-bigint) | [MIT](#mit-license) | 2021-2026 The RustCrypto Project Developers |
+| [crypto-common](https://github.com/RustCrypto/traits) | [MIT](#mit-license) | 2021-2026 RustCrypto Developers |
+| [crypto-primes](https://github.com/entropyxyz/crypto-primes) | [MIT](#mit-license) | 2022-* Bogdan Opanchuk |
+| [ctr](https://github.com/RustCrypto/block-modes) | [MIT](#mit-license) | 2018-2022 RustCrypto Developers<br>2018 Artyom Pavlov |
+| [ctutils](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2025-2026 The RustCrypto Project Developers |
+| [curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) | [BSD 3-Clause](#bsd-3-clause-license) | 2016-2021 isis agora lovecruft<br>2016-2021 Henry de Valence<br>2022-2026 Tony Arcieri<br>2022-2026 Michael Rosenberg<br>2025-2026 The Beneficial AI Foundation |
+| [der](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2020-2026 The RustCrypto Project Developers |
+| [digest](https://github.com/RustCrypto/traits) | [MIT](#mit-license) | 2017-2025 RustCrypto Developers<br>2017 Artyom Pavlov |
+| [ecdsa](https://github.com/RustCrypto/signatures) | [MIT](#mit-license) | 2018-2026 RustCrypto Developers |
+| [ed25519](https://github.com/RustCrypto/signatures) | [MIT](#mit-license) | 2018-2026 RustCrypto Developers |
+| [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) | [BSD 3-Clause](#bsd-3-clause-license) | 2017-2019 isis agora lovecruft |
+| [elliptic-curve](https://github.com/RustCrypto/traits) | [MIT](#mit-license) | 2020-2026 RustCrypto Developers |
+| [ff](https://github.com/zkcrypto/ff) | [MIT](#mit-license) | 2017 Sean Bowe |
+| [fiat-crypto](https://github.com/mit-plv/fiat-crypto) | [MIT](#mit-license) | 2015-2020 the fiat-crypto authors (see the AUTHORS file) |
+| [getrandom](https://github.com/rust-random/getrandom) | [MIT](#mit-license) | 2018-2026 The rust-random Project Developers<br>2014 The Rust Project Developers |
+| [group](https://github.com/zkcrypto/group) | [MIT](#mit-license) | Not specified |
+| [hex](https://github.com/KokaKiwi/rust-hex) | [MIT](#mit-license) | 2013-2014 The Rust Project Developers<br>2015-2020 The rust-hex Developers |
+| [hkdf](https://github.com/RustCrypto/KDFs) | [MIT](#mit-license) | 2015-2018 Vlad Filippov<br>2018-2021 RustCrypto Developers |
+| [hmac](https://github.com/RustCrypto/MACs) | [MIT](#mit-license) | 2017 Artyom Pavlov |
+| [hybrid-array](https://github.com/RustCrypto/hybrid-array) | [MIT](#mit-license) | 2022-2026 The RustCrypto Project Developers |
+| [inout](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2022-2025 The RustCrypto Project Developers<br>2022 Artyom Pavlov |
+| [keccak](https://github.com/RustCrypto/sponges) | [MIT](#mit-license) | 2018-2026 The RustCrypto Project Developers |
+| [lexical-sort](https://github.com/Aloso/lexical-sort) | [MIT](#mit-license) | 2020 Ludwig Stecher and contributors |
+| [md-5](https://github.com/RustCrypto/hashes) | [MIT](#mit-license) | 2016-2026 The RustCrypto Project Developers<br>2016 Artyom Pavlov<br>2009-2013 Mozilla Foundation<br>2006-2009 Graydon Hoare |
+| [ml-dsa](https://github.com/RustCrypto/signatures) | [MIT](#mit-license) | 2024-2026 RustCrypto Developers |
+| [module-lattice](https://github.com/RustCrypto/KEMs) | [MIT](#mit-license) | 2024-2026 RustCrypto Developers |
+| [num-traits](https://github.com/rust-num/num-traits) | [MIT](#mit-license) | 2014 The Rust Project Developers |
+| [oid](https://github.com/UnnecessaryEngineering/oid) | [MIT](#mit-license) | 2019 Sean Bruton |
+| [p256](https://github.com/RustCrypto/elliptic-curves) | [MIT](#mit-license) | 2020-2026 RustCrypto Developers |
+| [p384](https://github.com/RustCrypto/elliptic-curves) | [MIT](#mit-license) | 2020-2021 RustCrypto Developers |
+| [p521](https://github.com/RustCrypto/elliptic-curves) | [MIT](#mit-license) | 2020-2026 RustCrypto Developers |
+| [pbkdf2](https://github.com/RustCrypto/password-hashes) | [MIT](#mit-license) | 2017 Artyom Pavlov<br>2018-2023 The RustCrypto Project Developers |
+| [pem-rfc7468](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2021-2025 The RustCrypto Project Developers |
+| [picky](https://github.com/Devolutions/picky-rs) | [MIT](#mit-license) | Not specified |
+| [picky-asn1](https://github.com/Devolutions/picky-rs) | [MIT](#mit-license) | Not specified |
+| [picky-asn1-der](https://github.com/Devolutions/picky-rs) | [MIT](#mit-license) | Not specified |
+| [picky-asn1-x509](https://github.com/Devolutions/picky-rs) | [MIT](#mit-license) | Not specified |
+| [pkcs1](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2021-2026 The RustCrypto Project Developers |
+| [pkcs8](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2020-2026 The RustCrypto Project Developers |
+| [primefield](https://github.com/RustCrypto/elliptic-curves) | [MIT](#mit-license) | 2024-2026 RustCrypto Developers |
+| [primeorder](https://github.com/RustCrypto/elliptic-curves) | [MIT](#mit-license) | 2020-2023 RustCrypto Developers |
+| [rand](https://github.com/rust-random/rand) | [MIT](#mit-license) | 2018 Developers of the Rand project<br>2014 The Rust Project Developers |
+| [rand_core](https://github.com/rust-random/rand_core) | [MIT](#mit-license) | 2018-2026 The Rand Project Developers |
+| [rfc6979](https://github.com/RustCrypto/signatures) | [MIT](#mit-license) | 2018-2026 RustCrypto Developers |
+| [rsa](https://github.com/RustCrypto/RSA) | [MIT](#mit-license) | Not specified |
+| [sec1](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2021-2026 The RustCrypto Project Developers |
+| [serde](https://github.com/serde-rs/serde) | [MIT](#mit-license) | Not specified |
+| [serde_bytes](https://github.com/serde-rs/bytes) | [MIT](#mit-license) | Not specified |
+| [serde_core](https://github.com/serde-rs/serde) | [MIT](#mit-license) | Not specified |
+| [sha1](https://github.com/RustCrypto/hashes) | [MIT](#mit-license) | 2016-2026 The RustCrypto Project Developers<br>2016 Artyom Pavlov<br>2009-2013 Mozilla Foundation<br>2006-2009 Graydon Hoare |
+| [sha2](https://github.com/RustCrypto/hashes) | [MIT](#mit-license) | 2016-2026 The RustCrypto Project Developers<br>2016 Artyom Pavlov<br>2009-2013 Mozilla Foundation<br>2006-2009 Graydon Hoare |
+| [sha3](https://github.com/RustCrypto/hashes) | [MIT](#mit-license) | 2020-2026 The RustCrypto Project Developers<br>2016-2023 Artyom Pavlov, Marek Kotewicz<br>2014 Sébastien Martini<br>2009-2013 Mozilla Foundation<br>2006-2009 Graydon Hoare |
+| [shake](https://github.com/RustCrypto/XOFs) | [MIT](#mit-license) | 2026 The RustCrypto Project Developers |
+| [signature](https://github.com/RustCrypto/traits) | [MIT](#mit-license) | 2018-2026 RustCrypto Developers |
+| [spki](https://github.com/RustCrypto/formats) | [MIT](#mit-license) | 2021-2026 The RustCrypto Project Developers |
+| [sponge-cursor](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2026 The RustCrypto Project Developers |
+| [subtle](https://github.com/dalek-cryptography/subtle) | [BSD 3-Clause](#bsd-3-clause-license) | 2016-2017 Isis Agora Lovecruft, Henry de Valence<br>2016-2024 Isis Agora Lovecruft |
+| [thiserror](https://github.com/dtolnay/thiserror) | [MIT](#mit-license) | Not specified |
+| [typenum](https://github.com/paholg/typenum) | [MIT](#mit-license) | 2014 Paho Lurie-Gregg |
+| [wnaf](https://github.com/RustCrypto/elliptic-curves) | [MIT](#mit-license) | 2026 RustCrypto Developers<br>2018-2025 `group` crate developers |
+| [x25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek) | [BSD 3-Clause](#bsd-3-clause-license) | 2017-2021 isis agora lovecruft<br>2019-2021 DebugSteven |
+| [zeroize](https://github.com/RustCrypto/utils) | [MIT](#mit-license) | 2018-2026 The RustCrypto Project Developers |
+
 ## Rust standard library
 
 The library contains the [Rust](https://www.rust-lang.org) standard library and the crates that it uses, under the [MIT license](#mit-license):
@@ -590,6 +676,53 @@ Permission is granted to anyone to use this software for any purpose, including 
 2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
 
 3. This notice may not be removed or altered from any source distribution.
+```
+
+### BSD 3-Clause license
+
+```text
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### ISC license
+
+```text
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
 ### Unicode license

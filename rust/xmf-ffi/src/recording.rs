@@ -7,6 +7,7 @@ use xmf_webm::{Dimensions, Tag};
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
 use crate::codec::{create_encoder_with_chroma, Codec, EncodeError, EncoderSettings, FrameEncoder};
+use crate::encryption::Key;
 use crate::events::Event;
 use crate::interleave::Interleaver;
 use crate::picture::{Chroma, Picture};
@@ -98,6 +99,7 @@ pub(crate) struct RecordingConfig {
     pub(crate) audio: Option<AudioConfig>,
     pub(crate) has_events: bool,
     pub(crate) tags: Option<Tag>,
+    pub(crate) encryption: Option<Key>,
 }
 
 impl RecordingConfig {
@@ -197,12 +199,20 @@ impl Timeline {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, or if the size, the colors, the
-    /// sound, the events or the tags are not supported.
+    /// Starts a recording. Returns `None` if the file cannot be created, if the size, the colors, the sound, the events, the tags or
+    /// the encryption are not supported, or if there is a key but no random number.
     pub(crate) fn new(mut config: RecordingConfig, destination: Destination) -> Option<Self> {
         let has_timeline = config.audio.is_some() || config.has_events;
-        if (has_timeline || config.tags.is_some()) && !config.codec.supports_extras() {
+        let has_extras = has_timeline || config.tags.is_some() || config.encryption.is_some();
+        if has_extras && !config.codec.supports_extras() {
             return None;
+        }
+        let encryption = match config.encryption.take() {
+            Some(key) => Some(key.for_new_file()?),
+            None => None,
+        };
+        if let Some(audio) = &mut config.audio {
+            audio.has_constant_size = encryption.is_some();
         }
         let picture = match config.resize_mode {
             ResizeMode::Keep if !config.codec.needs_even_size() => Picture::with_chroma(config.size, config.chroma)?,
@@ -217,6 +227,7 @@ impl Recording {
             sound: sound.map(SoundEncoder::header),
             has_events: config.has_events,
             tags: config.tags.take(),
+            encryption,
             has_cues_first: config.has_cues_first,
         };
         let writer = RecordingWriter::new(writer, destination).ok()?;

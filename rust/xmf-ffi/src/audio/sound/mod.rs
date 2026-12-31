@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use xmf_opus::{Application, Bitrate, Channels, Encoder, SampleRate, StreamHeader, MAX_PACKET_BYTES};
+use xmf_opus::{Application, Bitrate, Channels, Encoder, RateControl, SampleRate, StreamHeader, MAX_PACKET_BYTES};
 
 use super::resampler::{Resampler, OUTPUT_RATE};
 use super::{AudioConfig, AudioFormat};
@@ -240,6 +240,14 @@ impl SoundEncoder {
         /// Packets of 20 ms in the longest packet of Opus.
         const GROUP: u8 = 6;
 
+        if self.config.has_constant_size {
+            // The encoder has just finished the sound.
+            let size = self.packets.back().map_or(0, |packet| packet.data.len());
+            for _ in 0..count {
+                self.add_packet(pad(silent_packet(self.config.format, 1), size), 1);
+            }
+            return;
+        }
         let group = u64::from(GROUP);
         for _ in 0..count / group {
             self.add_packet(silent_packet(self.config.format, GROUP), group);
@@ -293,6 +301,9 @@ fn new_encoder(config: AudioConfig) -> Encoder {
     let mut encoder = Encoder::new(SampleRate::Hz48000, channels(config.format), Application::Audio);
     let mut settings = encoder.settings().clone();
     settings.bitrate = Bitrate::BitsPerSecond(bit_rate);
+    if config.has_constant_size {
+        settings.rate_control = RateControl::Constant;
+    }
     encoder.set_settings(settings);
     encoder
 }
@@ -315,6 +326,30 @@ fn silent_packet(format: AudioFormat, count: u8) -> Vec<u8> {
         packet.extend(FRAME);
     }
     packet
+}
+
+/// Makes a packet of one frame longer, without changing its sound.
+fn pad(packet: Vec<u8>, size: usize) -> Vec<u8> {
+    /// Any number of frames, and padding after them.
+    const SEVERAL_FRAMES: u8 = 3;
+    const HAS_PADDING: u8 = 1 << 6;
+    /// In the length of the padding, this byte is for 254 bytes, and another byte follows.
+    const MORE: usize = 255;
+
+    let Some((configuration, frame)) = packet.split_first() else {
+        return packet;
+    };
+    // Two bytes come before the length.
+    let Some(rest) = size.checked_sub(frame.len() + 3) else {
+        return packet;
+    };
+    let mut padded = vec![configuration | SEVERAL_FRAMES, HAS_PADDING | 1];
+    padded.resize(padded.len() + rest / MORE, u8::MAX);
+    #[allow(clippy::cast_possible_truncation)] // It is less than 255.
+    padded.push((rest % MORE) as u8);
+    padded.extend(frame);
+    padded.resize(size, 0);
+    padded
 }
 
 #[cfg(test)]

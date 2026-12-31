@@ -1,5 +1,6 @@
 pub mod bip_buffer;
 pub mod decoder;
+pub mod encryption;
 pub mod image;
 pub mod live_stream;
 pub mod mp4;

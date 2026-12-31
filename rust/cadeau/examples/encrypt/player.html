@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<!--
+Plays an encrypted recording in a browser, without a server that gives licenses: this is "Clear Key", which is part of
+Encrypted Media Extensions.
+
+The page must come from HTTPS or from localhost, or be a file of the computer. Whoever has the page has the key: Clear Key
+protects the file, not the key.
+-->
+<html lang="en">
+<meta charset="utf-8">
+<title>Encrypted recording</title>
+<style>
+  body { font: 1rem system-ui; margin: 2rem auto; max-width: 60rem; padding: 0 1rem; }
+  label { display: block; margin: 0.5rem 0; }
+  input:not([type=file]) { font-family: monospace; width: 24rem; }
+  video { background: black; display: block; margin: 1rem 0; width: 100%; }
+</style>
+<h1>Encrypted recording</h1>
+<label>File <input type="file" id="file" accept="video/webm"></label>
+<label>Key, 32 hexadecimal digits <input id="key" autocomplete="off" spellcheck="false"></label>
+<p id="status" role="status">Give the key, then choose a file.</p>
+<video id="video" controls></video>
+<script>
+const video = document.getElementById("video");
+const show = text => { document.getElementById("status").textContent = text; };
+
+// The codecs that the recorder has.
+const configuration = [{
+  initDataTypes: ["webm"],
+  videoCapabilities: ["vp8", "vp09.00.10.08", "av01.0.01M.08"].map(codec => ({ contentType: `video/webm; codecs="${codec}"` })),
+  audioCapabilities: [{ contentType: 'audio/webm; codecs="opus"' }],
+}];
+
+function toBase64Url(bytes) {
+  const text = btoa(String.fromCharCode(...bytes));
+  return text.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+/// The application finds the key of this ID here, for instance with a request to its server.
+function findKey(keyId) {
+  const digits = document.getElementById("key").value.trim();
+  if (!/^[0-9a-f]{32}$/i.test(digits)) {
+    throw new Error(`the key of "${new TextDecoder().decode(keyId)}" is absent`);
+  }
+  return Uint8Array.from(digits.match(/../g), pair => parseInt(pair, 16));
+}
+
+function closeFile() {
+  URL.revokeObjectURL(video.src);
+  video.removeAttribute("src");
+  video.load();
+}
+
+/// Each file gets new keys, or the browser would still have those of the last one.
+async function openFile(file) {
+  closeFile();
+  show("Loading.");
+  const access = await navigator.requestMediaKeySystemAccess("org.w3.clearkey", configuration);
+  await video.setMediaKeys(await access.createMediaKeys());
+  video.src = URL.createObjectURL(file);
+}
+
+/// The browser found an encrypted track. Each track gives this event, often with the same key.
+async function onEncrypted(event) {
+  const keyId = new Uint8Array(event.initData);
+  const key = findKey(keyId);
+  const session = video.mediaKeys.createSession();
+  session.addEventListener("message", async () => {
+    // This is the answer that a server of licenses would give.
+    const answer = { keys: [{ kty: "oct", kid: toBase64Url(keyId), k: toBase64Url(key) }], type: "temporary" };
+    await session.update(new TextEncoder().encode(JSON.stringify(answer)));
+  });
+  await session.generateRequest(event.initDataType, event.initData);
+}
+
+video.addEventListener("encrypted", event => onEncrypted(event).catch(error => {
+  closeFile();
+  show(`Error: ${error.message}`);
+}));
+video.addEventListener("error", () => show(`The file cannot be played, or the key is wrong: ${video.error.message}`));
+video.addEventListener("loadeddata", () => show("Ready."));
+
+document.getElementById("file").addEventListener("change", event => {
+  const [file] = event.target.files;
+  if (file) {
+    openFile(file).catch(error => show(`This browser cannot play encrypted recordings: ${error.message}`));
+  }
+});
+</script>
+</html>

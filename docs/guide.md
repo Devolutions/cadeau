@@ -337,6 +337,37 @@ fn cut(path: &str, output_path: &str) -> Result<Duration, WebmError> {
 ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
 ```
 
+## Encrypt
+
+A WebM file can be encrypted with AES-128. This makes an encrypted copy of a file, and deletes nothing:
+
+```c
+const char* key_id = "recording 1"; // Anyone can read it in the file.
+return XmfWebM_ChangeKey(path, output_path, NULL, key, (const uint8_t*) key_id, (uint32_t) strlen(key_id)) == 0;
+```
+
+```rust,no_run
+use cadeau::xmf::{encryption::{webm_change_key, EncryptionKey}, webm::WebmError};
+
+fn encrypt(path: &str, output_path: &str, key: [u8; 16]) -> Result<(), WebmError> {
+    let key = EncryptionKey::new(key, "recording 1"); // Anyone can read this ID in the file.
+    webm_change_key(path, output_path, None, Some(&key))
+}
+```
+
+```csharp
+byte[] keyId = Encoding.UTF8.GetBytes("recording 1"); // Anyone can read it in the file.
+XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
+```
+
+- **Key.** It has 16 random bytes. Use a new one for each recording, and keep it: nothing can read the file without it.
+- **Record.** Call `XmfRecorder_SetEncryptionKey` before `XmfRecorder_Init`, and nothing is written in clear.
+- **Read.** Call `XmfWebMReader_AddKey` before the first frame. `XmfWebMReader_GetKeyId` tells which key the file needs.
+- **Play in a web page.** See [player.html](../rust/cadeau/examples/encrypt/player.html).
+
+`XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted, and `XmfPreview` cannot open
+encrypted files.
+
 ## Repair
 
 A recording that was cut short, for example by a crash, still plays, but has no index and no duration. `XmfWebM_RepairFile` and

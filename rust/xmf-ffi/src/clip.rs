@@ -128,6 +128,7 @@ impl ClipWriter {
             sound: None,
             has_events: false,
             tags: None,
+            encryption: None, // `VideoFile` refuses encrypted files.
             has_cues_first: false,
         };
         let writer = RecordingWriter::new(config, Destination::File(path.to_owned())).map_err(|_| ERROR_WRITE)?;

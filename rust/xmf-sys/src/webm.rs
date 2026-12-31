@@ -27,7 +27,10 @@ pub const XMF_WEBM_ERROR_DIFFERENT_VIDEO: c_int = -1013;
 /// The audio tracks are too different to be joined.
 pub const XMF_WEBM_ERROR_DIFFERENT_AUDIO: c_int = -1014;
 pub const XMF_WEBM_ERROR_NO_VIDEO: c_int = -1015;
+pub const XMF_WEBM_ERROR_WRONG_KEY: c_int = -1016;
 pub const XMF_WEBM_ERROR_DIFFERENT_KEY: c_int = -1017;
+/// The library was built without this function.
+pub const XMF_WEBM_ERROR_UNSUPPORTED: c_int = -1018;
 
 pub const XMF_WEBM_PROBLEM_UNFINISHED: u32 = 1;
 pub const XMF_WEBM_PROBLEM_TRUNCATED: u32 = 2;

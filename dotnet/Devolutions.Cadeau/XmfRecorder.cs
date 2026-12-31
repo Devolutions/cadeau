@@ -204,6 +204,10 @@ namespace Devolutions.Cadeau
             [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool SetTag(XmfRecorderHandle ffh, byte[] name, byte[] value);
 
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetEncryptionKey")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool SetEncryptionKey(XmfRecorderHandle ffh, byte[] key, byte[] keyId, uint keyIdSize);
+
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
                 ulong currentTime);
@@ -457,8 +461,8 @@ namespace Devolutions.Cadeau
         /// lines, or the time is more than one second after the current one. Also if more than 1 MB of events wait for a frame.
         /// </returns>
         /// <remarks>
-        /// The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords, and
-        /// note that the text of a command can contain one. Browsers play the file, but ignore the events.
+        /// Without <see cref="SetEncryptionKey"/>, the events are plain text in the file: anyone who has it can read them and search
+        /// in them. Never record passwords, and note that the text of a command can contain one. Browsers play the file, but ignore the events.
         /// </remarks>
         public bool AddEvent(string kind, string text, ulong time)
         {
@@ -482,8 +486,8 @@ namespace Devolutions.Cadeau
         /// UTF-8, or all the tags would have more than 1 MB.
         /// </returns>
         /// <remarks>
-        /// The tags are plain text: anyone who has the file can read them. They are before the first frame, so that a recording
-        /// that is cut short has them. <see cref="XmfWebMReader.GetTags"/> reads them.
+        /// The tags are plain text: anyone who has the file can read them, even when it is encrypted. They are before the first
+        /// frame, so that a recording that is cut short has them. <see cref="XmfWebMReader.GetTags"/> reads them.
         /// </remarks>
         public bool SetTag(string name, string value)
         {
@@ -491,6 +495,32 @@ namespace Devolutions.Cadeau
             byte[] valueBytes = ToText(value);
             bool isValid = nameBytes != null && (value == null || valueBytes != null);
             return isValid && Call(h => Ffi.SetTag(h, nameBytes, valueBytes));
+        }
+
+        /// <summary>
+        /// Encrypts the video, the sound and the events of the next recordings with AES-128, in files and in live streams. A
+        /// recording in progress does not change. Browsers can play such files with Clear Key, when the page gives them the key.
+        ///
+        /// After an error, no recording can start until this method returns true, so that nothing is written in clear.
+        /// <see cref="Init"/> also returns false with a key and <see cref="XmfRecorderCodec.H264"/>, since MP4 files cannot be
+        /// encrypted yet.
+        /// </summary>
+        /// <param name="key">16 bytes, or null to stop the encryption. Prefer a new random key for each recording, and keep it.</param>
+        /// <param name="keyId">
+        /// Tells which key it is, from 1 to 64 bytes. Anyone can read it in the file. Prefer a random GUID for each recording.
+        /// </param>
+        /// <returns>False if an argument does not have the right size, or if the native library has no encryption.</returns>
+        /// <remarks>
+        /// The tags, and the times and sizes of the frames, are not encrypted. Put what must stay secret in events, not in tags.
+        /// The size of the frames of video tells how much the screen changes. The sound has a constant bitrate, so that it does
+        /// not tell when somebody speaks. The native library erases its copy of the key from the memory, but not this one.
+        /// </remarks>
+        public bool SetEncryptionKey(byte[] key, byte[] keyId)
+        {
+            // Without an ID, the native function fails, and refuses the next recordings.
+            byte[] id = key == null || key.Length == XmfWebMEncryption.KeySize ? keyId : null;
+            byte[] anyKey = key == null || key.Length == XmfWebMEncryption.KeySize ? key : new byte[XmfWebMEncryption.KeySize];
+            return Call(h => Ffi.SetEncryptionKey(h, anyKey, id, (uint)(id?.Length ?? 0)));
         }
 
         /// <summary>Returns a null-terminated text, or null if this is not possible.</summary>

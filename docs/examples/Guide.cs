@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 using Devolutions.Cadeau;
 
 // The examples of docs/guide.md in C#. The program makes a recording in the current folder, then uses it.
@@ -17,6 +18,7 @@ RecordLive();
 int count = Decode("guide.webm");
 SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
+Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
 
 pin.Free();
 Console.WriteLine(count == 100 ? "success" : "failure");
@@ -141,4 +143,10 @@ void Cut(string path, string outputPath)
 
     // From 5 to 8 seconds.
     ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
+}
+
+void Encrypt(string path, string outputPath, byte[] key)
+{
+    byte[] keyId = Encoding.UTF8.GetBytes("recording 1"); // Anyone can read it in the file.
+    XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
 }

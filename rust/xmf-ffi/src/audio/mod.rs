@@ -78,6 +78,8 @@ pub(crate) struct AudioConfig {
     pub(crate) format: AudioFormat,
     /// In bits per second. Zero is the default.
     pub(crate) bit_rate: u32,
+    /// Whether all the packets have the same size, so that it says nothing about the sound.
+    pub(crate) has_constant_size: bool,
 }
 
 #[cfg(test)]

@@ -36,8 +36,12 @@ typedef enum
 	XMF_WEBM_ERROR_DIFFERENT_AUDIO = -1014,
 	/** The file has no video. */
 	XMF_WEBM_ERROR_NO_VIDEO = -1015,
+	/** The key is not the one of the file. */
+	XMF_WEBM_ERROR_WRONG_KEY = -1016,
 	/** The files do not have the same key, or only one of them is encrypted. */
 	XMF_WEBM_ERROR_DIFFERENT_KEY = -1017,
+	/** This library was built without this function. */
+	XMF_WEBM_ERROR_UNSUPPORTED = -1018,
 } XmfWebMError;
 
 typedef enum
@@ -76,6 +80,7 @@ typedef enum
 	XMF_WEBM_ENCODING_NONE = 0,
 	/** They are compressed, or stored in an unknown way. This is only possible in Matroska files. */
 	XMF_WEBM_ENCODING_COMPRESSED = 1,
+	/** They are encrypted. XmfWebMReader_AddKey can give their key, and the encoding is then XMF_WEBM_ENCODING_NONE. */
 	XMF_WEBM_ENCODING_ENCRYPTED = 2,
 } XmfWebMEncoding;
 

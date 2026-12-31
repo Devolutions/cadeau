@@ -18,8 +18,9 @@ pub(crate) const ERROR_NOTHING: c_int = -1012;
 pub(crate) const ERROR_DIFFERENT_VIDEO: c_int = -1013;
 pub(crate) const ERROR_DIFFERENT_AUDIO: c_int = -1014;
 pub(crate) const ERROR_NO_VIDEO: c_int = -1015;
-// -1016 is kept for a wrong key.
+pub(crate) const ERROR_WRONG_KEY: c_int = -1016;
 pub(crate) const ERROR_DIFFERENT_KEY: c_int = -1017;
+pub(crate) const ERROR_UNSUPPORTED: c_int = -1018;
 
 pub(crate) const VIDEO: u32 = 1;
 pub(crate) const AUDIO: u32 = 2;
