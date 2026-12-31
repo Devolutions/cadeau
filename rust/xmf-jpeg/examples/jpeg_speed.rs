@@ -3,7 +3,7 @@
 //! ```powershell
 //! $env:JPEG_REFERENCE_LIBRARY = 'C:\path\to\turbojpeg.dll'
 //! $env:JSIMD_FORCESSE2 = '1' # Without it, libjpeg-turbo uses AVX2.
-//! cargo run --release -p xmf-jpeg --example compare_speed -- picture.jpg
+//! cargo run --release -p xmf-jpeg --example jpeg_speed -- picture.jpg
 //! ```
 //!
 //! The versions take turns, so that other work on the computer slows them all equally.

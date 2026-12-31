@@ -71,7 +71,7 @@ whole planes when the image is small, because they check less.
 ## Speed
 
 The notes of [`xpp-ffi`](../xpp-ffi/PORTING.md) compare each function with C for 12 sizes, from one pixel to 7680x4320, and tell where C is
-faster. `cargo run --release -p xmf-xpp --example compare_speed` does the same for the functions of this crate, which always use one
+faster. `cargo run --release -p xmf-xpp --example xpp_speed` does the same for the functions of this crate, which always use one
 thread.
 
 The comparisons read each byte at most about once, wherever the differences are.
@@ -101,7 +101,7 @@ with a single loop, the compiler goes through memory for each block, and the con
   which has its own tests in `xmf-color`. These tests are ignored by default. Run them with
   `cargo test --release -p xmf-xpp -- --include-ignored`, and `XPP_REFERENCE_LIBRARY` set to the path of a DLL. They fail
   without it.
-- `cargo run --release -p xmf-xpp --example compare_speed`: the measurements above.
+- `cargo run --release -p xmf-xpp --example xpp_speed`: the measurements above.
 
 The C code is no longer in the repository. For the DLL with its functions, build commit `c1a2a62`, whose README tells how, with
 Halide:

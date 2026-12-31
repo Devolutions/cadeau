@@ -73,7 +73,7 @@ YCbCr, on whole 1920x1200 frames:
 - `fearless_simd`, `archmage` and `wide` 0.8 or later were not tried, as they need Rust 1.89 or
   later. The workspace supports 1.74.
 
-Run `cargo run --release -p xmf-color --example compare_speed` to time it again.
+Run `cargo run --release -p xmf-color --example color_speed` to time it again.
 
 ## Tests
 

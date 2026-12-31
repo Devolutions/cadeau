@@ -98,9 +98,9 @@ The other methods, a target size or error, less precise transparency, sharp chro
 ```powershell
 $env:WEBP_REFERENCE_LIBRARY = "path of libwebp.dll"; $env:WEBP_TEST_FILES = "directory of WebP files"
 cargo test --release -p xmf-webp -- --include-ignored
-cargo run --release -p xmf-webp --example compare_speed -- picture.webp
-cargo run --release -p xmf-webp --example compare_speed -- --lossless=06 picture.webp
-cargo run --release -p xmf-webp --example compare_speed -- --lossy=50,75 picture.webp
+cargo run --release -p xmf-webp --example webp_speed -- picture.webp
+cargo run --release -p xmf-webp --example webp_speed -- --lossless=06 picture.webp
+cargo run --release -p xmf-webp --example webp_speed -- --lossy=50,75 picture.webp
 ```
 
 The files of [libwebp-test-data](https://chromium.googlesource.com/webm/libwebp-test-data) all have the same pixels. The pictures of all of them give the same files at the ten levels. With loss, at the quality 75, they take 1.6% more space than those of libwebp in total, with an error that is 0.65 dB higher.

@@ -2,7 +2,7 @@
 //!
 //! ```powershell
 //! $env:XPP_REFERENCE_LIBRARY = 'C:\path\to\xppref.dll'
-//! cargo run --release -p xmf-xpp --example compare_speed
+//! cargo run --release -p xmf-xpp --example xpp_speed
 //! ```
 //!
 //! With an argument, only the functions whose title contains it are timed. The versions take turns, so that other work on the computer slows them all equally.

@@ -69,4 +69,4 @@ Progressive files, gray and CMYK files, restart markers, arithmetic coding, 12 b
 
 ## Tests
 
-The tests `reference` compare the crate with libjpeg-turbo. [`tests/decoding/main.rs`](tests/decoding/main.rs) and [`tests/encoding/main.rs`](tests/encoding/main.rs) tell how to run them. `examples/compare_speed.rs` compares the speeds.
+The tests `reference` compare the crate with libjpeg-turbo. [`tests/decoding/main.rs`](tests/decoding/main.rs) and [`tests/encoding/main.rs`](tests/encoding/main.rs) tell how to run them. `examples/jpeg_speed.rs` compares the speeds.

@@ -2,7 +2,7 @@
 //!
 //! ```powershell
 //! $env:XMF_REFERENCE_LIBRARY = 'C:\path\to\xmf.dll'
-//! cargo run --release -p xmf-color --example compare_speed
+//! cargo run --release -p xmf-color --example color_speed
 //! ```
 //!
 //! The versions take turns, so that other work on the computer slows them all equally.

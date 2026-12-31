@@ -2,9 +2,9 @@
 //!
 //! ```powershell
 //! $env:WEBP_REFERENCE_LIBRARY = 'C:\path\to\libwebp.dll'
-//! cargo run --release -p xmf-webp --example compare_speed -- picture.webp
-//! cargo run --release -p xmf-webp --example compare_speed -- --lossless=06 picture.webp
-//! cargo run --release -p xmf-webp --example compare_speed -- --lossy=50,75 picture.webp
+//! cargo run --release -p xmf-webp --example webp_speed -- picture.webp
+//! cargo run --release -p xmf-webp --example webp_speed -- --lossless=06 picture.webp
+//! cargo run --release -p xmf-webp --example webp_speed -- --lossy=50,75 picture.webp
 //! ```
 //!
 //! Lossy files are compared with the default method of libwebp and with its fastest one.
