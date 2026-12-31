@@ -1722,12 +1722,23 @@ enum Ending {
 
 /// Signed recording of 20 pictures, one each second, with events. There is a signature at 10 s, and one at the end.
 fn signed(codec: VideoCodec, ending: Ending) -> Vec<u8> {
+    signed_with(codec, ending, None)
+}
+
+/// Same as [`signed`], encrypted if there is a key.
+fn signed_with(codec: VideoCodec, ending: Ending, cipher: Option<Aes128>) -> Vec<u8> {
     let packets = recordings::encode(codec);
     let (mut header, video) = recordings::webm_header(codec, &packets[0].data);
     let events = header.add_track(Track::text(TextKind::Metadata)).unwrap();
+    for track in &mut header.tracks {
+        track.encryption = cipher.is_some().then(|| Encryption::new([1]));
+    }
     header.tags = vec![Tag::new("USER", "alice")];
     header.add_track(Track::signatures()).unwrap();
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    if let Some(cipher) = cipher {
+        muxer.set_cipher(cipher, 5).unwrap();
+    }
     muxer.set_signer(signing_key()).unwrap();
     for packet in &packets {
         let mut frame = recordings::frame(video, packet);
@@ -1799,6 +1810,63 @@ fn signatures_are_checked() {
     verify(&path, digits.as_ref()).check_failure(1, "\"--public-key\" needs the name of a file that has the key");
     let args = ["verify", path.to_str().unwrap(), "--public-key", "-"].map(OsStr::new);
     with_input(&args, &digits).check_success();
+}
+
+#[test]
+fn encrypted_recordings_can_be_signed() {
+    let folder = Folder::new("verify-encrypted");
+    let public_key = folder.file("public", signing_key().public_key());
+    let public_key = ["--public-key", public_key.to_str().unwrap()];
+    let key = folder.file("key", KEY.as_bytes());
+    let key = key.to_str().unwrap();
+    let cipher = Aes128::new(&u128::from_str_radix(KEY, 16).unwrap().to_be_bytes());
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+        // The key of the encryption is not needed.
+        let live = signed_with(codec, Ending::Interrupted, Some(cipher.clone()));
+        let result = with_file("verify", &folder.file("live.webm", &live), &public_key);
+        assert_eq!((result.code, result.stderr.as_str()), (4, ""), "{codec}: {result:?}");
+        let mut data = signed_with(codec, Ending::Finished, Some(cipher.clone()));
+        let path = folder.file("a.webm", &data);
+        with_file("verify", &path, &public_key).check_success();
+        let middle = data.len() / 2;
+        data[middle] ^= 1;
+        let result = with_file("verify", &folder.file("changed.webm", &data), &public_key);
+        assert_eq!((result.code, result.stderr.as_str()), (6, ""), "{codec}: {result:?}");
+        for options in [&[][..], &["--key", key]] {
+            let info = with_file("info", &path, options);
+            info.check_success();
+            assert!(
+                info.stdout.contains("\nSignatures   2, not checked"),
+                "{codec}: {info:?}"
+            );
+            assert_eq!(
+                info.stdout.matches("encrypted, key ID 01").count(),
+                2,
+                "{codec}: {info:?}"
+            );
+        }
+
+        let note = format!(
+            "cadeau: note: the copy will not have the signatures of \"{}\", so keep this file to prove what it shows\n",
+            path.display()
+        );
+        let output = folder.path("b.webm");
+        for (command, options) in [
+            ("decrypt", &["--key", key, "--force"][..]),
+            ("encrypt", &["--key", key, "--old-key", key, "--force"]),
+        ] {
+            let result = to_file(command, &path, &output, options);
+            assert_eq!(
+                (result.code, result.stderr.as_str()),
+                (0, note.as_str()),
+                "{command}: {result:?}"
+            );
+            assert_eq!(with_file("verify", &output, &public_key).code, 5, "{codec} {command}");
+            let picture = folder.path("c.bmp");
+            to_file("picture", &output, &picture, &["--at", "7", "--key", key, "--force"]).check_success();
+            assert!(is_picture(&picture, 7), "{codec} {command}");
+        }
+    }
 }
 
 /// Nobody reads what the command prints, but its exit code must still tell that the recording is wrong.
