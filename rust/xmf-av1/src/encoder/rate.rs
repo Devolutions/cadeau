@@ -139,8 +139,8 @@ pub struct RateControl {
 }
 
 impl RateControl {
-    /// The best quality: better ones only cost more bits, because nobody can see the difference.
-    pub const BEST: u8 = 60;
+    /// The best quality, with a PSNR of about 49 dB on screens. Better ones only make the recordings larger.
+    pub const BEST: u8 = 90;
     /// The same for films: better ones mostly code their noise.
     const BEST_FILM: u8 = 105;
     /// Text is still easy to read. Worse ones are only for a large debt.

@@ -382,6 +382,7 @@ mod tests {
         dragging_is_decoded: Scene::Dragging,
         switching_is_decoded: Scene::Switching,
         film_is_decoded: Scene::Film,
+        terminal_is_decoded: Scene::Terminal,
     }
 
     #[test]
@@ -401,7 +402,10 @@ mod tests {
     #[test]
     #[ignore = "slow without optimizations, and needs 1 GB"]
     fn huge_pictures_are_decoded() {
-        for (width, height, threads) in [(8192u32, 8192u32, 8), (8191, 8189, 1), (16384, 65, 1), (33, 16384, 4)] {
+        let sizes = [(8192u32, 8192u32, 8), (8191, 8189, 1), (16384, 65, 1), (33, 16384, 4)];
+        // Real screens, with one thread: some need several tiles because of their width, or of their area.
+        let screens = [(4098, 1200, 1), (5120, 1440, 1), (3840, 4320, 1), (7680, 2160, 1)];
+        for (width, height, threads) in sizes.into_iter().chain(screens) {
             let mut config = EncoderConfig::new(width, height);
             (config.threads, config.bitrate) = (threads, 20_000);
             // A gradient with marks, then the same one that moves, then flat areas.

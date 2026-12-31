@@ -15,15 +15,18 @@ pub enum Scene {
     Switching,
     /// A film plays in a part of the screen.
     Film,
+    /// The output of commands moves up. The same few lines come again and again.
+    Terminal,
 }
 
 impl Scene {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Typing,
         Self::Scrolling,
         Self::Dragging,
         Self::Switching,
         Self::Film,
+        Self::Terminal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -33,6 +36,7 @@ impl Scene {
             Self::Dragging => "dragging",
             Self::Switching => "switching",
             Self::Film => "film",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -110,6 +114,11 @@ impl Screen {
             Scene::Film => {
                 self.desktop();
                 self.film(width / 4..width * 3 / 4, height / 4..height * 3 / 4);
+            }
+            // Moves by 1 to 3 lines, and stops for one second of three.
+            Scene::Terminal => {
+                let lines = (0..frame).filter(|frame| frame % 30 < 20).map(|frame| 1 + frame % 3);
+                self.terminal(lines.sum());
             }
         }
         self.frame += 1;
@@ -217,6 +226,21 @@ impl Screen {
         }
         self.rectangle(0..width, 0..TITLE_HEIGHT, [0, 90, 158]);
         self.text(12, 10, page + 9000, 0..30, PAPER);
+    }
+
+    /// A terminal whose lines have the same start and one of a few ends.
+    fn terminal(&mut self, first_line: i32) {
+        const PROMPT_LENGTH: i32 = 18;
+
+        let (width, height) = (self.width as i32, self.height as i32);
+        self.rectangle(0..width, 0..height, [12, 12, 12]);
+        for line in 0..=height / LINE_HEIGHT {
+            let command = mix((first_line + line) as u32) % 5;
+            let top = line * LINE_HEIGHT;
+            self.text(4, top, 700, 0..PROMPT_LENGTH, [20, 200, 90]);
+            let left = 4 + (PROMPT_LENGTH + 1) * GLYPH_WIDTH;
+            self.text(left, top, 701 + command, 0..10 + 9 * command as i32, [204, 204, 204]);
+        }
     }
 
     /// A background with a soft gradient, and two windows.

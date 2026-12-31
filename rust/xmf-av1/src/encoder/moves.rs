@@ -4,6 +4,9 @@
 //! that moves has the same ones. Each square of the new picture that also exists in the previous one, once, votes for a
 //! motion. The motions with the most votes are then tried for all blocks. The cost only depends on the size of the parts
 //! that changed.
+//!
+//! In a terminal or a table, most squares exist at several places. Then longer rows of samples vote for a vertical motion:
+//! each one votes for all its places, and only the true motion gets votes from all of them.
 
 use std::ops::Range;
 
@@ -58,6 +61,7 @@ pub struct MoveFinder {
     squares: Table<Position>,
     votes: Table<u32>,
     rows: HashRows,
+    lines: LineMatcher,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,12 +100,14 @@ impl MoveFinder {
                 }
             });
         }
+        let mut repeated_count = 0;
         for (rows, columns) in changed_areas(changes, width, height) {
             let (squares, votes) = (&self.squares, &mut self.votes);
             self.rows.choose(current, rows, columns, |x, y| {
                 let Some(place) = squares.get(square_key(current.at(x, y))) else {
                     return;
                 };
+                repeated_count += u32::from(place.is_repeated);
                 let (dx, dy) = (i32::from(place.x) - x as i32, i32::from(place.y) - y as i32);
                 if place.is_repeated || (dx, dy) == (0, 0) || dx.abs() > LIMIT || dy.abs() > LIMIT {
                     return;
@@ -116,13 +122,100 @@ impl MoveFinder {
         let mut moves: Vec<_> = self.votes.iter().filter(|(_, count)| *count >= MIN_VOTES).collect();
         // The key makes the order the same each time.
         moves.sort_unstable_by_key(|(key, count)| (std::cmp::Reverse(*count), *key));
-        moves.truncate(MAX_MOVES);
+        let most_votes = moves.first().map_or(0, |(_, count)| *count);
         let moves = moves.iter().map(|(key, _)| Move {
             x: (key >> 16) as i32 - LIMIT,
             y: (key & 0xFFFF) as i32 - LIMIT,
         });
-        moves.collect()
+        let mut moves: Vec<_> = moves.take(MAX_MOVES).collect();
+        if repeated_count >= MIN_VOTES && repeated_count > most_votes {
+            if let Some(found) = self.lines.find(previous, current, (width, height), changes) {
+                moves.retain(|other| *other != found);
+                moves.insert(0, found);
+                moves.truncate(MAX_MOVES);
+            }
+        }
+        moves
     }
+}
+
+/// Finds a vertical motion from rows of samples as wide as a superblock.
+#[derive(Debug, Clone, Default)]
+struct LineMatcher {
+    /// The keys of the rows of the previous picture, with their positions, in order.
+    keys: Vec<(u64, u16)>,
+    /// Votes for each motion, from `-LIMIT`.
+    votes: Vec<u32>,
+}
+
+impl LineMatcher {
+    fn find(
+        &mut self,
+        previous: Samples<'_>,
+        current: Samples<'_>,
+        (width, height): (usize, usize),
+        changes: &Changes,
+    ) -> Option<Move> {
+        /// Columns of superblocks to look at: those that changed the most.
+        const COLUMNS: usize = 8;
+        /// Rows that are at more places say nothing.
+        const MAX_PLACES: usize = 64;
+        /// Rows that the motion explains at least: about two lines of text.
+        const MIN_ROWS: u32 = 16;
+
+        let mut columns: Vec<_> = (0..width / SUPERBLOCK)
+            .map(|column| {
+                let changed = (0..changes.row_count()).filter(|row| changes.superblock(*row, column) != 0);
+                (std::cmp::Reverse(changed.count()), column)
+            })
+            .collect();
+        columns.sort_unstable();
+        self.votes.clear();
+        self.votes.resize(2 * LIMIT as usize + 1, 0);
+        for (count, column) in columns.into_iter().take(COLUMNS) {
+            if count.0 == 0 {
+                break;
+            }
+            let has_changed = |y: &usize| changes.superblock(y / SUPERBLOCK, column) != 0;
+            let keys = |samples: Samples<'_>| {
+                let samples = samples.at(column * SUPERBLOCK, 0);
+                let rows = (0..height).filter(has_changed);
+                rows.filter_map(move |y| Some((line_key(samples.row(y, SUPERBLOCK))?, y as u16)))
+                    .collect::<Vec<_>>()
+            };
+            self.keys = keys(previous);
+            self.keys.sort_unstable();
+            for (key, y) in keys(current) {
+                let start = self.keys.partition_point(|other| other.0 < key);
+                let places = self.keys[start..].iter().take_while(|other| other.0 == key);
+                if places.clone().take(MAX_PLACES + 1).count() > MAX_PLACES {
+                    continue;
+                }
+                for (_, place) in places {
+                    let index = i32::from(*place) - i32::from(y) + LIMIT;
+                    if let Some(votes) = usize::try_from(index).ok().and_then(|index| self.votes.get_mut(index)) {
+                        *votes += 1;
+                    }
+                }
+            }
+        }
+        // The shortest one when several motions explain as much.
+        let motions = (-LIMIT..=LIMIT).zip(&self.votes);
+        let (y, votes) = motions.max_by_key(|(y, votes)| (**votes, std::cmp::Reverse(y.abs()), *y))?;
+        (y != 0 && *votes >= MIN_ROWS).then_some(Move { x: 0, y })
+    }
+}
+
+/// Number for a row of samples. `None` when they are all the same.
+fn line_key(samples: &[u8]) -> Option<u64> {
+    let first = u64::from_ne_bytes([*samples.first()?; 8]);
+    let (mut key, mut is_flat) = (0u64, true);
+    for values in samples.chunks_exact(8) {
+        let value = u64::from_le_bytes(values.try_into().expect("there are 8 samples"));
+        is_flat &= value == first;
+        key = (key.rotate_left(29) ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    (!is_flat).then_some(key ^ key >> 32)
 }
 
 /// Returns the rows and columns of each group of superblocks that changed. Squares can start there.
@@ -383,6 +476,26 @@ mod tests {
             moves.contains(&Move { x: 0, y: 16 }) && moves.contains(&Move { x: 0, y: -11 }),
             "{moves:?}"
         );
+    }
+
+    /// A page made of the same few lines, in another order: no small square says how far it moved.
+    #[test]
+    fn repeated_lines_are_found() {
+        const LINE: usize = 20;
+        let page = page();
+        let line = |number: usize| {
+            let start = (number * number * 7 + number / 3) % 4 * LINE * WIDTH;
+            &page[start..start + LINE * WIDTH]
+        };
+        let screen = |first: usize| -> Vec<u8> { (first..first + HEIGHT / LINE).flat_map(line).copied().collect() };
+        for count in [1, 2, 3] {
+            let y = (count * LINE) as i32;
+            assert_eq!(find(&screen(5), &screen(5 + count)).first(), Some(&Move { x: 0, y }));
+            assert_eq!(
+                find(&screen(5 + count), &screen(5)).first(),
+                Some(&Move { x: 0, y: -y })
+            );
+        }
     }
 
     #[test]
