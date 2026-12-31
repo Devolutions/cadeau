@@ -42,6 +42,21 @@ impl Content {
     }
 }
 
+/// Makes everything outside of a disc transparent. The disc moves and has a soft edge. The colors do not change.
+pub fn hide_outside_of_disc(picture: &mut [u8], width: usize, height: usize, time: usize) {
+    /// Width of the edge, in pixels.
+    const EDGE: usize = 8;
+
+    let radius = width.min(height) / 3;
+    let center = [width / 3 + 4 * time, height / 2];
+    for (i, pixel) in picture.chunks_exact_mut(4).enumerate() {
+        let (x, y) = ((i % width).abs_diff(center[0]), (i / width).abs_diff(center[1]));
+        let distance = x * x + y * y; // Squared.
+        let steps = (radius..radius + EDGE).filter(|radius| distance < radius * radius);
+        pixel[3] = u8::try_from(steps.count() * 255 / EDGE).unwrap_or(u8::MAX);
+    }
+}
+
 /// Repeatable noise, from 0 to 255.
 fn noise(x: usize, y: usize, seed: usize) -> usize {
     // 32 bits on all platforms.

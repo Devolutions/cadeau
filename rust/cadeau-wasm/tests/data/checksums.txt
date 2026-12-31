@@ -192,3 +192,11 @@ vp9 9 cuts 333x201 file of 9576 bytes: b13995abaac3600f
 vp9 9 cuts 333x201 10 pictures: 90d8e90b434a12a1
 vp9 9 cuts 640x368 file of 116412 bytes: 546602c9dda3caf9
 vp9 9 cuts 640x368 10 pictures: adbbcd30f78981c2
+transparent vp8 keep 333x201 file of 14884 bytes: 1e6e975ab7564699
+transparent vp8 keep 333x201 10 pictures: 9ef2b39afe382b5e
+transparent vp8 flat 333x201 file of 11460 bytes: 7664dd7770bfbd1d
+transparent vp8 flat 333x201 10 pictures: cc8c9592389c1717
+transparent vp9 keep 333x201 file of 16292 bytes: d4da12ff05c96681
+transparent vp9 keep 333x201 10 pictures: 928d1a5de6ef39c0
+transparent vp9 flat 333x201 file of 10674 bytes: ac90eb9b5d81e3ac
+transparent vp9 flat 333x201 10 pictures: 443503b3be851972

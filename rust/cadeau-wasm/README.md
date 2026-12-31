@@ -27,6 +27,7 @@ const options = new WebmEncoderOptions("vp8", canvas.width, canvas.height); // o
 options.bitrate = 1500; // kbit/s
 options.speed = 8;      // by default, VP8 adapts to the computer
 options.live = true;    // takeOutput() then gives the stream while recording
+options.transparency = "keep"; // or "flat": see below. By default, the alpha is ignored
 const encoder = new WebmEncoder(options);
 encoder.addPicture(context.getImageData(0, 0, canvas.width, canvas.height).data, timestamp, duration); // ms
 send(encoder.takeOutput());
@@ -36,7 +37,7 @@ const decoder = new WebmDecoder(file);
 while (decoder.next()) {
   context.putImageData(new ImageData(decoder.pixels(), decoder.width, decoder.height), 0, 0);
 }
-decoder.free();
+decoder.free(); // decoder.isTransparent tells whether the alpha can be other than 255
 
 changedArea(before, after, width, height); // { x, y, width, height }, or undefined
 ```
@@ -51,6 +52,18 @@ use a worker.
 
 The decoder expects the colors of recordings of Cadeau, which are full range BT.709. It shows the ones of other files a little
 wrong.
+
+### Transparency
+
+With `transparency`, the alpha of the pictures is recorded as WebM defines it for VP8 and VP9: a second video, which has one frame for
+each picture. Players that do not know it show the colors only, also those of the hidden pixels.
+
+- `"keep"` keeps the colors of the hidden pixels. The colors are then encoded as in an opaque video.
+- `"flat"` makes the blocks of 8x8 pixels where nothing is visible black, which can be smaller. A canvas already gives black for the pixels that
+  are fully transparent, so this is for pixels from elsewhere, such as `decodeImage`.
+- `alphaQuantizer` is the quality of the alpha, from 0 (the best one) to 63. It is constant: 12 by default. The bitrate does not include the alpha.
+
+Colors are not multiplied by alpha, as in `ImageData`. Both videos are encoded one after the other, which takes longer.
 
 ## Differences with the native libraries
 

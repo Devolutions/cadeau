@@ -9,6 +9,7 @@
   h2 { margin-top: 2rem; font-size: 1.1rem; }
   figure { display: inline-block; margin: 0 1rem 1rem 0; }
   canvas, video { display: block; width: 18rem; background: #8882; }
+  .transparent :is(canvas, video) { background: repeating-conic-gradient(#8886 0 25%, #8882 0 50%) 0 0 / 1.5rem 1.5rem; }
   table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
   td, th { padding: .1rem .8rem .1rem 0; text-align: right; }
   :is(td, th):first-child { text-align: left; }
@@ -18,6 +19,7 @@
 <p>
   <label>Build <select id="variant"><option>simd</option><option>scalar</option></select></label>
   <label>Codec <select id="codec"><option>vp8</option><option>vp9</option></select></label>
+  <label><input type="checkbox" id="transparent"> Transparent</label>
 </p>
 
 <h2>Record and play</h2>
@@ -86,10 +88,11 @@
     return text;
   }
 
-  function draw(context, time) {
+  function draw(context, time, isTransparent) {
     const { width, height } = context.canvas;
+    context.clearRect(0, 0, width, height);
     context.fillStyle = "#24507a";
-    context.fillRect(0, 0, width, height);
+    if (!isTransparent) context.fillRect(0, 0, width, height);
     context.fillStyle = "#fff";
     context.fillRect(width * 0.3, height * 0.15, width * 0.5, height * 0.6);
     context.fillStyle = "#222";
@@ -102,18 +105,24 @@
     context.fillRect(20 + time / 6, height * 0.6 + 30 * Math.sin(time / 300), 90, 60);
   }
 
-  async function record(codec = element("codec").value, variant = element("variant").value) {
+  async function record(
+    codec = element("codec").value,
+    variant = element("variant").value,
+    isTransparent = element("transparent").checked,
+  ) {
+    document.body.classList.toggle("transparent", isTransparent);
     const cadeau = await import(`/pkg/${variant}/cadeau_wasm.js`);
     await cadeau.default();
     const context = element("source").getContext("2d", { willReadFrequently: true });
     const { width, height } = context.canvas;
     const options = new cadeau.WebmEncoderOptions(codec, width, height);
     if (codec === "vp9") options.speed = 9;
+    if (isTransparent) options.transparency = "keep";
     const encoder = new cadeau.WebmEncoder(options);
     const [frames, interval] = [75, 40];
     let encoding = 0;
     for (let i = 0; i < frames; i++) {
-      draw(context, i * interval);
+      draw(context, i * interval, isTransparent);
       const { data } = context.getImageData(0, 0, width, height);
       const start = performance.now();
       encoder.addPicture(data, i * interval, interval);
@@ -145,7 +154,7 @@
     decoder.free();
     options.free();
     const result =
-      `${codec}, ${width}x${height}: ${count} pictures in ${file.length} bytes. ` +
+      `${codec}${isTransparent ? ", transparent" : ""}, ${width}x${height}: ${count} pictures in ${file.length} bytes. ` +
       `Encoding ${(encoding / frames).toFixed(2)} ms, decoding ${(decoding / count).toFixed(2)} ms per picture. ` +
       `Mean difference of the last picture: ${difference.toFixed(2)}.`;
     element("record-status").textContent = result;

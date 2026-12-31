@@ -5,9 +5,9 @@ use core::time::Duration;
 
 use xmf_xpp::{Plane, PlaneMut, Size};
 
-use crate::pictures::Content;
+use crate::pictures::{hide_outside_of_disc, Content};
 use crate::pixels::{PixelFormat, YuvPicture};
-use crate::{Codec, EncoderOptions, Picture, WebmDecoder, WebmEncoder};
+use crate::{Codec, EncoderOptions, Picture, Transparency, WebmDecoder, WebmEncoder};
 
 const PICTURES: usize = 10;
 
@@ -42,6 +42,8 @@ pub fn groups() -> Vec<String> {
             groups.push(format!("{codec} {speed}"));
         }
     }
+    // The last ones, so that the others keep their lines.
+    groups.extend(["vp8", "vp9"].map(|codec| format!("transparent {codec}")));
     groups
 }
 
@@ -55,13 +57,16 @@ pub fn run(group: &str) -> String {
         None if group == "pixels" => check_pixels(&mut add),
         #[cfg(feature = "image")]
         None if group == "files" => check_files(&mut add),
-        Some((codec, speed)) => {
-            let codec = match codec {
+        Some((first, second)) => {
+            let is_transparent = first == "transparent";
+            let codec = match if is_transparent { second } else { first } {
                 "vp8" => Codec::Vp8,
                 "vp9" => Codec::Vp9,
                 _ => return lines,
             };
-            if let Ok(speed) = speed.parse() {
+            if is_transparent {
+                check_transparency(group, codec, &mut add);
+            } else if let Ok(speed) = second.parse() {
                 check_codec(group, codec, speed, &mut add);
             }
         }
@@ -84,25 +89,47 @@ fn check_codec(group: &str, codec: Codec, speed: u8, add: &mut dyn FnMut(&str, &
                     .expect("the picture is valid");
             }
             let file = encoder.finish().expect("there are pictures");
-            let name = format!("{group} {} {width}x{height}", content.name());
-            let mut checksum = Checksum::new();
-            checksum.add(&file);
-            add(&format!("{name} file of {} bytes", file.len()), &checksum);
-
-            let mut decoder = WebmDecoder::new(file).expect("the file is valid");
-            let (mut checksum, mut count) = (Checksum::new(), 0);
-            let mut picture = Picture::default();
-            while decoder
-                .next_picture(PixelFormat::Rgba, &mut picture)
-                .expect("the file is valid")
-            {
-                checksum.add(&picture.pixels);
-                checksum.add(&picture.timestamp.to_le_bytes());
-                count += 1;
-            }
-            add(&format!("{name} {count} pictures"), &checksum);
+            add_recording(&format!("{group} {} {width}x{height}", content.name()), file, add);
         }
     }
+}
+
+fn check_transparency(group: &str, codec: Codec, add: &mut dyn FnMut(&str, &Checksum)) {
+    let (width, height) = (333, 201);
+    for (transparency, name) in [(Transparency::KeepColors, "keep"), (Transparency::FlatColors, "flat")] {
+        let mut options = EncoderOptions::new(codec, width, height);
+        (options.speed, options.transparency) = (Some(4), Some(transparency));
+        let mut encoder = WebmEncoder::new(&options, || Duration::ZERO).expect("the options are valid");
+        for time in 0..PICTURES {
+            let mut pixels = Content::Desktop.picture(width as usize, height as usize, time);
+            hide_outside_of_disc(&mut pixels, width as usize, height as usize, time);
+            encoder
+                .add_picture(&pixels, PixelFormat::Bgra, 40 * time as u64, 40)
+                .expect("the picture is valid");
+        }
+        let file = encoder.finish().expect("there are pictures");
+        add_recording(&format!("{group} {name} {width}x{height}"), file, add);
+    }
+}
+
+/// Adds the checksums of a file and of its pictures.
+fn add_recording(name: &str, file: Vec<u8>, add: &mut dyn FnMut(&str, &Checksum)) {
+    let mut checksum = Checksum::new();
+    checksum.add(&file);
+    add(&format!("{name} file of {} bytes", file.len()), &checksum);
+
+    let mut decoder = WebmDecoder::new(file).expect("the file is valid");
+    let (mut checksum, mut count) = (Checksum::new(), 0);
+    let mut picture = Picture::default();
+    while decoder
+        .next_picture(PixelFormat::Rgba, &mut picture)
+        .expect("the file is valid")
+    {
+        checksum.add(&picture.pixels);
+        checksum.add(&picture.timestamp.to_le_bytes());
+        count += 1;
+    }
+    add(&format!("{name} {count} pictures"), &checksum);
 }
 
 /// Noise with all values of alpha, so that the vectors and the ends of the rows are checked with all colors.

@@ -22,5 +22,5 @@ pub mod pixels;
 pub mod speed;
 
 pub use decoder::{Picture, WebmDecoder};
-pub use encoder::{default_bitrate, Codec, EncoderOptions, WebmEncoder};
+pub use encoder::{default_bitrate, Codec, EncoderOptions, Transparency, WebmEncoder};
 pub use error::Error;

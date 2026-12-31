@@ -85,11 +85,46 @@ fn check_size(pixels: &[u8], width: u32, height: u32) -> Result<Size, Error> {
     }
 }
 
+/// Makes the blocks of 8x8 pixels that are fully transparent black.
+///
+/// The hidden pixels of the other blocks keep their colors. Otherwise, the edges of what is visible would be larger to encode, and get
+/// a dark border.
+pub(crate) fn flatten_hidden(pixels: &mut [u8], width: usize) {
+    /// Width and height of a block, in pixels.
+    const BLOCK: usize = 8;
+
+    let stride = width * BYTES_PER_PIXEL;
+    for rows in pixels.chunks_mut(stride * BLOCK) {
+        for start in (0..stride).step_by(BLOCK * BYTES_PER_PIXEL) {
+            let block = start..stride.min(start + BLOCK * BYTES_PER_PIXEL);
+            let is_hidden = rows.chunks_exact(stride).all(|row| {
+                let mut pixels = row[block.clone()].chunks_exact(BYTES_PER_PIXEL);
+                pixels.all(|pixel| pixel[3] == 0)
+            });
+            if is_hidden {
+                for row in rows.chunks_exact_mut(stride) {
+                    row[block.clone()].fill(0);
+                }
+            }
+        }
+    }
+}
+
+/// Copies the samples of a plane to the alpha of pixels that have the same size.
+pub(crate) fn set_alpha(pixels: &mut [u8], width: usize, (alpha, stride): (&[u8], usize)) {
+    let rows = pixels.chunks_exact_mut((width * BYTES_PER_PIXEL).max(1));
+    for (pixels, alpha) in rows.zip(alpha.chunks(stride.max(1))) {
+        for (pixel, alpha) in pixels.chunks_exact_mut(BYTES_PER_PIXEL).zip(alpha) {
+            pixel[3] = *alpha;
+        }
+    }
+}
+
 /// Picture in full range BT.709 YCbCr 4:2:0, which the encoders take.
 pub struct YuvPicture {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    size: Size,
+    pub(crate) size: Size,
     /// Y, U and V.
     planes: [Vec<u8>; 3],
     /// Two rows of pixels in BGRA.
@@ -158,6 +193,20 @@ impl YuvPicture {
                 bgra_row_to_luma(pixels, luma).map_err(Error::failed("convert the picture"))?;
             }
             bgra_rows_to_chroma(top, bottom, u, v).map_err(Error::failed("convert the picture"))?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the luma by the alpha of the pixels, whose format does not matter. The chroma does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the pixels do not have the size of the picture.
+    pub(crate) fn set_to_alpha(&mut self, pixels: &[u8]) -> Result<(), Error> {
+        check_size(pixels, self.width, self.height)?;
+        let [luma, _, _] = &mut self.planes;
+        for (pixel, luma) in pixels.chunks_exact(BYTES_PER_PIXEL).zip(luma) {
+            *luma = pixel[3];
         }
         Ok(())
     }
@@ -280,6 +329,20 @@ mod tests {
         assert!(changed_area(&[0; 32], &[0; 31], 4, 2).is_err());
         assert!(changed_area(&[], &[], 0, 2).is_err());
         assert!(premultiply_alpha(&mut [0; 32], u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn only_blocks_that_are_fully_hidden_are_flattened() {
+        // Blocks of 8, 8 and 4 pixels per row, and of 8 and 2 rows. One pixel is visible, in the second one.
+        let (width, height) = (20, 10);
+        let mut picture: Vec<u8> = [10, 20, 30, 0].repeat(width * height);
+        picture[4 * (7 * width + 8) + 3] = 1;
+        flatten_hidden(&mut picture, width);
+        for (i, pixel) in picture.chunks_exact(4).enumerate() {
+            let is_kept = (8..16).contains(&(i % width)) && i / width < 8;
+            let expected = if is_kept { [10, 20, 30] } else { [0; 3] };
+            assert_eq!(pixel[..3], expected, "pixel {i}");
+        }
     }
 
     #[test]

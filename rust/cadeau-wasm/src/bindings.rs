@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{Clamped, JsError};
 
 use crate::pixels::{self, PixelFormat};
-use crate::{Codec, EncoderOptions, Error};
+use crate::{Codec, EncoderOptions, Error, Transparency};
 
 #[wasm_bindgen]
 extern "C" {
@@ -72,6 +72,25 @@ impl JsEncoderOptions {
     pub fn set_live(&mut self, is_live: bool) {
         self.0.is_live = is_live;
     }
+
+    /// Records the alpha of the pictures, which is ignored by default. "keep" keeps the colors of the hidden pixels, and "flat"
+    /// makes the areas where nothing is visible black, which can be smaller.
+    #[wasm_bindgen(setter)]
+    pub fn set_transparency(&mut self, transparency: Option<String>) -> Result<(), JsError> {
+        self.0.transparency = match transparency.as_deref() {
+            None => None,
+            Some("keep") => Some(Transparency::KeepColors),
+            Some("flat") => Some(Transparency::FlatColors),
+            Some(_) => return Err(Error::InvalidArgument("the transparency must be \"keep\" or \"flat\"").into()),
+        };
+        Ok(())
+    }
+
+    /// Quality of the alpha, from 0, which is the best one, to 63. The default is 12. The bitrate does not include the alpha.
+    #[wasm_bindgen(setter, js_name = alphaQuantizer)]
+    pub fn set_alpha_quantizer(&mut self, quantizer: Option<u8>) {
+        self.0.alpha_quantizer = quantizer;
+    }
 }
 
 /// Records pictures to a WebM.
@@ -132,6 +151,12 @@ impl JsDecoder {
             Codec::Vp9 => "vp9",
         }
         .to_owned()
+    }
+
+    /// Whether pictures can be transparent. The alpha is 255 otherwise.
+    #[wasm_bindgen(getter, js_name = isTransparent)]
+    pub fn is_transparent(&self) -> bool {
+        self.decoder.is_transparent()
     }
 
     /// Decodes the next picture. Returns false at the end. The properties are then those of this picture.
