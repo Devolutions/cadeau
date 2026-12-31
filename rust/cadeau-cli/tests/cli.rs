@@ -1013,6 +1013,10 @@ fn recordings_can_have_another_codec() {
     let output = folder.path("copy.webm");
     let result = to_file("convert", &path, &output, &["--codec", "VP9", "--quality", "10"]);
     result.check_success();
+    let one = folder.path("one-thread.webm");
+    let options = ["--codec", "vp9", "--quality", "10", "--threads", "1"];
+    to_file("convert", &path, &one, &options).check_success();
+    assert!(fs::read(&one).unwrap() == fs::read(&output).unwrap());
     assert_eq!(result.stdout, "");
     assert_eq!(
         with_file("events", &output, &["--csv"]),
@@ -1655,6 +1659,8 @@ fn wrong_command_lines_give_errors() {
         ),
         (&["convert", "a", "-o", "b.mp4", "--quality", "0"], "from 1 to 10"),
         (&["convert", "a", "-o", "b.mp4", "--quality", "11"], "from 1 to 10"),
+        (&["convert", "a", "-o", "b.mp4", "--threads", "9"], "from 1 to 8"),
+        (&["convert", "a", "-o", "b.mp4", "--threads", "-1"], "from 1 to 8"),
         (
             &["hide", "a", "-o", "b"],
             "\"--area\", \"--texts\", \"--silence\" or \"--tags\" is needed",

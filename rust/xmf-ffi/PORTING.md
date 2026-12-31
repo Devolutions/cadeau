@@ -511,7 +511,7 @@ RFC 8032 and FIPS 180-4.
 
 ## Converter
 
-`XmfConverter_*` are new. They are the C interface of `Converter` in `xmf-media`, which is a `Rewrite` that encodes every group with one encoder.
+`XmfConverter_*` are new. They are the C interface of `Converter` in `xmf-media`, which is a `Rewrite` that encodes every group. Each part of the recording has its own encoder.
 
 - The settings of the encoders are those of the recorder, but VP8 has a fixed speed, so that the same recording always gives the same file.
 - The samples go from the decoder to the encoder without a conversion, and the new file tells the same colors. When a recording tells
@@ -530,6 +530,45 @@ RFC 8032 and FIPS 180-4.
   (`extras.rs`). An MP4 file gets the first sound in Opus, the first WebVTT track for programs, and the tags about the whole file whose
   names are all different. `XmfConverter_GetLosses` tells the rest. The title of a WebM file becomes the tag `TITLE`.
 - When the sound of a WebM file starts after the first picture, the MP4 file has silence before it, since some players ignore a gap there.
+
+### Threads
+
+Several threads convert parts of the recording at the same time (`rewrite/parts`), each with its own decoder and encoder. The calling thread
+reads the recording, writes the new file and tells the progress.
+
+- A part starts at the first key frame that is at least 60 seconds after the start of the last one. This only depends on the recording, so
+  the new file is the same with any number of threads. Only the IDs of tracks and the date can change, as between two runs with one
+  thread: when the recording has none, for example in MP4, the new file gets random IDs and the time of now. Shorter parts would start
+  more encoders: with 30 seconds, AV1 files were 22% larger.
+- By default, there are half as many threads as processors, 8 at most, and fewer when the decoders and encoders would need more than 2 GB,
+  or 500 MB in a 32-bit process.
+- The packets that wait to be decoded or written have a limit too: 256 MB each, or 64 MB in a 32-bit process. At the limit, the reading
+  waits, or only the first part goes on.
+- When the recording is only one part, VP8 uses up to 4 threads inside its encoder, with the same packets. AV1 always has 4 then, even if the
+  application asks for fewer, since its packets depend on the number. VP9 and H.264 use one.
+- A size of the pictures is odd or even as with one encoder: the first reading finds the sizes in the key frames.
+
+Measured on 2026-12-31 on a computer with 24 processors that other programs also used, so the times are not exact:
+
+| Recording in VP8 | New codec | 1 thread | 8 threads | Memory with 8 |
+| --- | --- | --- | --- | --- |
+| Screen of 1920 × 1200, 5 pictures per second, 10 minutes | VP8 | 75 s | 15 s | 383 MB |
+| | VP9 | 117 s | 23 s | 510 MB |
+| | AV1 | 119 s | 26 s | 525 MB |
+| | H.264 | 89 s | 21 s | 457 MB |
+| The same six times, one hour | VP8 | 430 s | 65 s | 389 MB |
+| | VP9 | | 101 s | 529 MB |
+| | AV1 | | 107 s | 568 MB |
+| | H.264 | | 86 s | 468 MB |
+| Moving test image of 1280 × 720, 30 pictures per second, 5 minutes | VP8 | 105 s | 21 s | 207 MB |
+| | VP9 | 139 s | 28 s | 261 MB |
+| | AV1 | 150 s | 37 s | 243 MB |
+| | H.264 | 62 s | 19 s | 222 MB |
+
+With one thread, the encoder takes 69 to 88% of the time, and the decoder 9 to 27%. Ten minutes have about 10 parts and 5 minutes only 5, so 8
+threads cannot all work until the end.
+
+In a 32-bit process, a recording in 4K used 374 MB for VP8 and 466 MB for AV1 with the automatic number of threads, and up to 1,054 MB with 8.
 
 ## Redactor
 

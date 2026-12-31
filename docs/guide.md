@@ -345,7 +345,7 @@ ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
 ## Convert
 
 `XmfConverter` encodes the video again with another codec: for example VP8 in WebM to H.264 in MP4, which more devices can play. The pictures
-lose some quality, and a long recording takes minutes. MP4 files cannot have chapters, subtitles or a second sound, so ask before it is
+lose some quality, and a long recording takes minutes, although several threads share it: `SetThreads` limits their number. MP4 files cannot have chapters, subtitles or a second sound, so ask before it is
 too late. Their sound is in Opus, which old Apple devices do not play in MP4 files. An encrypted recording must be decrypted first.
 
 ```c

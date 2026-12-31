@@ -1,6 +1,7 @@
 //! `cadeau convert`
 
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use xmf_media::{Converter, ConverterSettings, Losses, VideoCodec};
@@ -14,8 +15,9 @@ use crate::progress::Meter;
 use crate::text::{quoted, Count};
 
 const CODEC: Opt = Opt::value("--codec");
+const THREADS: Opt = Opt::value("--threads");
 
-pub(crate) const OPTIONS: &[Opt] = &[CODEC, QUALITY, OUTPUT, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[CODEC, QUALITY, THREADS, OUTPUT, FORCE];
 
 pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
     let path = args.take_file()?;
@@ -26,6 +28,13 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         let quality = quality.to_str().and_then(|quality| quality.parse().ok());
         let quality = quality.filter(|quality| (1..=10).contains(quality));
         settings.quality = quality.ok_or_else(|| args.usage("the quality is a number from 1 to 10"))?;
+    }
+    if let Some(threads) = args.take(THREADS.name) {
+        let threads = threads.to_str().and_then(|threads| threads.parse().ok());
+        let threads = threads.filter(|threads| *threads <= 8);
+        let threads =
+            threads.ok_or_else(|| args.usage("the number of threads goes from 1 to 8, or is 0 to choose it"))?;
+        settings.threads = NonZeroUsize::new(threads);
     }
 
     input::check_not_matroska(&path, "converted")?;

@@ -132,6 +132,7 @@ fn recordings_are_converted() {
                 assert!(XmfConverter_SetQuality(converter.0, 10));
                 assert!(XmfConverter_SetFrameRate(converter.0, 10));
                 assert!(XmfConverter_SetKeyFrameInterval(converter.0, 1000));
+                assert!(XmfConverter_SetThreads(converter.0, to * 2));
                 assert_eq!(XmfConverter_GetLosses(converter.0), 0);
             }
             let mut parts = Vec::new();
@@ -206,6 +207,7 @@ fn wrong_arguments_are_refused() {
         assert!(!XmfConverter_SetQuality(null, 5));
         assert!(!XmfConverter_SetFrameRate(null, 5));
         assert!(!XmfConverter_SetKeyFrameInterval(null, 5));
+        assert!(!XmfConverter_SetThreads(null, 1));
         assert_eq!(XmfConverter_GetLosses(null), 0);
         assert_eq!(XmfConverter_GetLostPictures(null), 0);
         let path = output.text();
@@ -217,6 +219,9 @@ fn wrong_arguments_are_refused() {
         assert!(!XmfConverter_SetQuality(converter.0, 11));
         assert!(!XmfConverter_SetFrameRate(converter.0, 0));
         assert!(!XmfConverter_SetKeyFrameInterval(converter.0, 0));
+        assert!(!XmfConverter_SetThreads(converter.0, 9));
+        assert!(XmfConverter_SetThreads(converter.0, 8));
+        assert!(XmfConverter_SetThreads(converter.0, 0));
         assert_eq!(
             XmfConverter_Run(converter.0, ptr::null(), None, ptr::null_mut()),
             ERROR_ARGUMENT

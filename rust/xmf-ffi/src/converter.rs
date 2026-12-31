@@ -1,6 +1,7 @@
 //! See `XmfConverter.h`.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::num::NonZeroUsize;
 use core::ops::ControlFlow;
 use core::ptr;
 
@@ -165,6 +166,18 @@ pub unsafe extern "C" fn XmfConverter_SetKeyFrameInterval(converter: *mut XmfCon
             settings.key_frame_interval = interval
         })
     }
+}
+
+/// Sets the largest number of threads, from 1 to 8, or 0 to choose it. Returns `false` for another value.
+///
+/// # Safety
+///
+/// `converter` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfConverter_SetThreads(converter: *mut XmfConverter, threads: u32) -> bool {
+    let number = usize::try_from(threads).ok().and_then(NonZeroUsize::new);
+    // SAFETY: Same contract.
+    unsafe { set(converter, threads <= 8, |settings| settings.threads = number) }
 }
 
 /// Returns what the new file cannot have, as values of `XmfConverterLoss`.

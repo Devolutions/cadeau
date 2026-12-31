@@ -149,6 +149,7 @@ pub mod raw {
             fn XmfConverter_SetQuality(converter: *mut XmfConverter, quality: u32) -> bool,
             fn XmfConverter_SetFrameRate(converter: *mut XmfConverter, frameRate: u32) -> bool,
             fn XmfConverter_SetKeyFrameInterval(converter: *mut XmfConverter, interval: u32) -> bool,
+            fn XmfConverter_SetThreads(converter: *mut XmfConverter, threads: u32) -> bool,
             fn XmfConverter_GetLosses(converter: *const XmfConverter) -> u32,
             fn XmfConverter_Run(converter: *mut XmfConverter, outputPath: *const c_char, progress: XmfConverterProgress, context: *mut c_void) -> c_int,
             fn XmfConverter_GetLostPictures(converter: *const XmfConverter) -> u64,

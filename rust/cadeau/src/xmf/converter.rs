@@ -9,9 +9,9 @@ use std::time::Duration;
 use xmf_sys::{
     XmfConverter, XmfConverter_Close, XmfConverter_GetLosses, XmfConverter_GetLostPictures, XmfConverter_Open,
     XmfConverter_Run, XmfConverter_SetCodec, XmfConverter_SetFrameRate, XmfConverter_SetKeyFrameInterval,
-    XmfConverter_SetQuality, XMF_CONVERTER_LOSS_ATTACHMENTS, XMF_CONVERTER_LOSS_CHAPTERS, XMF_CONVERTER_LOSS_COLORS,
-    XMF_CONVERTER_LOSS_OTHER_VIDEO, XMF_CONVERTER_LOSS_SOUND, XMF_CONVERTER_LOSS_TAGS, XMF_CONVERTER_LOSS_TEXT,
-    XMF_CONVERTER_LOSS_TRANSPARENCY,
+    XmfConverter_SetQuality, XmfConverter_SetThreads, XMF_CONVERTER_LOSS_ATTACHMENTS, XMF_CONVERTER_LOSS_CHAPTERS,
+    XMF_CONVERTER_LOSS_COLORS, XMF_CONVERTER_LOSS_OTHER_VIDEO, XMF_CONVERTER_LOSS_SOUND, XMF_CONVERTER_LOSS_TAGS,
+    XMF_CONVERTER_LOSS_TEXT, XMF_CONVERTER_LOSS_TRANSPARENCY,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -163,11 +163,26 @@ impl Converter {
         accepted(unsafe { XmfConverter_SetKeyFrameInterval(self.ptr, interval) })
     }
 
+    /// Sets the largest number of threads, from 1 to 8, or 0 to choose it, which is the default: half of the processors, and fewer for
+    /// very large pictures. The new file is the same with any number.
+    ///
+    /// Each thread converts a part of the recording, of at least one minute, which starts at a keyframe. So a short recording, or one
+    /// with few keyframes, uses fewer threads. Each one needs memory: about 60 MB for pictures of 1920x1200, and 220 MB in 4K.
+    ///
+    /// When the whole recording is one part, the encoder of AV1 uses up to 4 threads, whatever this number is.
+    pub fn set_threads(&mut self, threads: u32) -> Result<(), ConverterError> {
+        // SAFETY: The converter is valid.
+        accepted(unsafe { XmfConverter_SetThreads(self.ptr, threads) })
+    }
+
     /// Tells what the new file cannot have, for the codec that is set.
     ///
     /// MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the
     /// rest, such as chapters and subtitles. Old Apple devices do not play Opus in MP4 files: they show the video without sound,
-    /// and this is not a loss here. This only looks at the headers and at the first picture.
+    /// and this is not a loss here.
+    ///
+    /// This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events of more than
+    /// 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
     pub fn losses(&self) -> ConverterLosses {
         // SAFETY: The converter is valid.
         let losses = unsafe { XmfConverter_GetLosses(self.ptr) };

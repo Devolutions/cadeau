@@ -294,6 +294,7 @@ pub(crate) const CONVERT: &str = r#"Copies a recording with another video codec.
 new file can have it.
 
 Usage: cadeau convert FILE -o OUTPUT [--codec CODEC] [--quality QUALITY]
+                      [--threads THREADS]
 
 Options:
       --codec CODEC      vp8, vp9 or av1 to make a WebM file, or h264 to make
@@ -301,6 +302,9 @@ Options:
                          output does not end with .mp4
       --quality QUALITY  From 1 to 10. The size of the video is proportional to
                          it. The default is 5
+      --threads THREADS  Largest number of threads, from 1 to 8. With 0, the
+                         default, it is half of the processors, and fewer if
+                         memory could be short. The copy is always the same
   -o, --output OUTPUT    The copy
       --force            Replaces this file if it exists
   -h, --help             Prints this text

@@ -96,11 +96,26 @@ extern "C"
 	XMF_EXPORT bool XmfConverter_SetKeyFrameInterval(XmfConverter* converter, uint32_t interval);
 
 	/**
+	 * Sets the largest number of threads. The new file is the same with any number.
+	 *
+	 * Each thread converts a part of the recording, of at least one minute, which starts at a key frame. So a short recording, or one
+	 * with few key frames, uses fewer threads. Each one needs memory: about 60 MB for pictures of 1920x1200, and 220 MB in 4K. The
+	 * function that receives the progress is always called on the thread of the application.
+	 *
+	 * When the whole recording is one part, the encoder of AV1 uses up to 4 threads, whatever this number is.
+	 *
+	 * @param threads  From 1 to 8, or 0 to choose it: half of the processors, and fewer for very large pictures. This is the default.
+	 * @return False for another value.
+	 */
+	XMF_EXPORT bool XmfConverter_SetThreads(XmfConverter* converter, uint32_t threads);
+
+	/**
 	 * Tells what the new file cannot have, for the codec that is set.
 	 *
 	 * MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the rest,
 	 * such as chapters and subtitles. Old Apple devices do not play Opus in MP4 files: they show the video without sound, and this
-	 * is not a loss here. This only looks at the headers and at the first picture.
+	 * is not a loss here. This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events
+	 * of more than 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
 	 *
 	 * @return A combination of XmfConverterLoss, or 0 if nothing is lost.
 	 */

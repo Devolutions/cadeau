@@ -84,6 +84,10 @@ namespace Devolutions.Cadeau
             [return: MarshalAs(UnmanagedType.U1)]
             public static extern bool SetKeyFrameInterval(ConverterHandle converter, uint interval);
 
+            [DllImport(Lib, EntryPoint = "XmfConverter_SetThreads")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool SetThreads(ConverterHandle converter, uint threads);
+
             [DllImport(Lib, EntryPoint = "XmfConverter_GetLosses")]
             public static extern uint GetLosses(ConverterHandle converter);
 
@@ -136,10 +140,26 @@ namespace Devolutions.Cadeau
         public bool SetKeyFrameInterval(uint interval) => Ffi.SetKeyFrameInterval(this.handle, interval);
 
         /// <summary>
+        /// Sets the largest number of threads, from 1 to 8, or 0 to choose it, which is the default: half of the processors, and fewer
+        /// for very large pictures. The new file is the same with any number.
+        /// </summary>
+        /// <remarks>
+        /// Each thread converts a part of the recording, of at least one minute, which starts at a key frame. So a short recording, or
+        /// one with few key frames, uses fewer threads. Each one needs memory: about 60 MB for pictures of 1920x1200, and 220 MB in 4K.
+        /// When the whole recording is one part, the encoder of AV1 uses up to 4 threads, whatever this number is.
+        /// </remarks>
+        /// <returns>False for another value.</returns>
+        public bool SetThreads(uint threads) => Ffi.SetThreads(this.handle, threads);
+
+        /// <summary>
         /// What the new file cannot have, for the codec that is set. MP4 files can have one sound, which must be in Opus, the events,
         /// and the tags about the whole file. They cannot have the rest, such as chapters and subtitles. Old Apple devices do not play
         /// Opus in MP4 files: they show the video without sound, and this is not a loss here.
         /// </summary>
+        /// <remarks>
+        /// This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events of more than
+        /// 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
+        /// </remarks>
         public XmfConverterLosses Losses => (XmfConverterLosses)Ffi.GetLosses(this.handle);
 
         /// <summary>
