@@ -1,4 +1,4 @@
-//! Reads the keys of encrypted recordings.
+//! Reads the keys of encrypted and signed recordings.
 //!
 //! A key is never an argument, since other users of the computer can see the arguments, and the shell keeps them. No message
 //! has a key either.
@@ -9,7 +9,8 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use xmf_aes::{Aes128, KEY_LEN};
+use xmf_aes::Aes128;
+use xmf_sign::VerifyingKey;
 use xmf_webm::{ParseError, Reader, SegmentHeader, Track};
 
 use crate::args::{Args, Opt};
@@ -17,6 +18,7 @@ use crate::failure::Failure;
 use crate::text::quoted;
 
 pub(crate) const KEY: Opt = Opt::value("--key");
+pub(crate) const PUBLIC_KEY: Opt = Opt::value("--public-key");
 
 /// Name that stands for the standard input.
 pub(crate) const STDIN: &str = "-";
@@ -46,40 +48,7 @@ impl Key {
     }
 
     fn read(value: OsString, option: &Opt) -> Result<Self, Failure> {
-        let mut data = Vec::new();
-        let (name, path) = if value == STDIN {
-            let stdin = io::stdin();
-            if stdin.is_terminal() {
-                return Err(Failure::Work(
-                    "the key must come from a file or another program: the terminal would show it".to_owned(),
-                ));
-            }
-            let result = stdin.lock().take(MAX_FILE_LEN).read_to_end(&mut data);
-            result.map_err(|error| Failure::read(Path::new("the standard input"), &error))?;
-            ("the standard input".to_owned(), None)
-        } else {
-            let path = PathBuf::from(value);
-            let result = File::open(&path).and_then(|file| file.take(MAX_FILE_LEN).read_to_end(&mut data));
-            result.map_err(|error| {
-                // The message must not show it once more.
-                if path
-                    .to_str()
-                    .is_some_and(|path| parse_hex(path).is_some_and(|key| key.len() == KEY_LEN))
-                {
-                    let name = option.name;
-                    return Failure::Work(format!(
-                        "\"{name}\" needs the name of a file that has the key, not the key"
-                    ));
-                }
-                Failure::read(&path, &error)
-            })?;
-            (quoted(&path), Some(path))
-        };
-        let key = parse(&data).ok_or_else(|| {
-            Failure::Work(format!(
-                "{name} does not have a key, which is 32 hexadecimal digits or 16 bytes"
-            ))
-        })?;
+        let (key, path) = read_bytes(value, option)?;
         Ok(Self {
             cipher: Aes128::new(&key),
             path,
@@ -139,6 +108,54 @@ impl Key {
     }
 }
 
+/// Reads the public key of signatures. It is not a secret, but comes from a file like the others.
+pub(crate) fn take_public_key(args: &mut Args) -> Result<VerifyingKey, Failure> {
+    let value = args.take(PUBLIC_KEY.name);
+    let value = value.ok_or_else(|| args.usage("the public key is needed, with \"--public-key\""))?;
+    let (key, _) = read_bytes(value, &PUBLIC_KEY)?;
+    Ok(VerifyingKey::new(&key))
+}
+
+/// Reads the bytes of a key, and returns its file. This is `None` for the standard input.
+fn read_bytes<const LEN: usize>(value: OsString, option: &Opt) -> Result<([u8; LEN], Option<PathBuf>), Failure> {
+    let mut data = Vec::new();
+    let (name, path) = if value == STDIN {
+        let stdin = io::stdin();
+        if stdin.is_terminal() {
+            return Err(Failure::Work(
+                "the key must come from a file or another program, not from the terminal".to_owned(),
+            ));
+        }
+        let result = stdin.lock().take(MAX_FILE_LEN).read_to_end(&mut data);
+        result.map_err(|error| Failure::read(Path::new("the standard input"), &error))?;
+        ("the standard input".to_owned(), None)
+    } else {
+        let path = PathBuf::from(value);
+        let result = File::open(&path).and_then(|file| file.take(MAX_FILE_LEN).read_to_end(&mut data));
+        result.map_err(|error| {
+            // The message must not show it once more.
+            if path
+                .to_str()
+                .is_some_and(|path| parse_hex(path).is_some_and(|key| key.len() == LEN))
+            {
+                let name = option.name;
+                return Failure::Work(format!(
+                    "\"{name}\" needs the name of a file that has the key, not the key"
+                ));
+            }
+            Failure::read(&path, &error)
+        })?;
+        (quoted(&path), Some(path))
+    };
+    let key = parse(&data).ok_or_else(|| {
+        Failure::Work(format!(
+            "{name} does not have a key, which is {} hexadecimal digits or {LEN} bytes",
+            2 * LEN
+        ))
+    })?;
+    Ok((key, path))
+}
+
 /// Returns the ID of the key of a recording, or `None` if it is not encrypted. Recordings with several keys are not supported.
 pub(crate) fn key_id(path: &Path, header: &SegmentHeader) -> Result<Option<Vec<u8>>, Failure> {
     let encryptions = header.tracks.iter().filter_map(|track| track.encryption.as_ref());
@@ -153,8 +170,8 @@ pub(crate) fn key_id(path: &Path, header: &SegmentHeader) -> Result<Option<Vec<u
     Ok(first.cloned())
 }
 
-/// Reads a key that is 16 bytes or 32 hexadecimal digits, with spaces or an end of line around them.
-fn parse(data: &[u8]) -> Option<[u8; KEY_LEN]> {
+/// Reads a key that is bytes, or two hexadecimal digits for each of them, with spaces or an end of line around them.
+fn parse<const LEN: usize>(data: &[u8]) -> Option<[u8; LEN]> {
     if let Ok(key) = data.try_into() {
         return Some(key);
     }
@@ -206,9 +223,11 @@ mod tests {
             "00010203 0405060708090a0b0c0d0eff",
             "+0102030405060708090a0b0c0d0e0f00",
         ] {
-            assert_eq!(parse(text.as_bytes()), None, "{text:?}");
+            assert_eq!(parse::<16>(text.as_bytes()), None, "{text:?}");
         }
-        assert_eq!(parse(&[0xFF; 32]), None);
+        assert_eq!(parse::<16>(&[0xFF; 32]), None);
+        assert_eq!(parse(&[0xFF; 32]), Some([0xFF; 32]));
+        assert_eq!(parse("0f".repeat(32).as_bytes()), Some([0x0F; 32]));
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let mut converter = Converter::open(&path).map_err(|error| Failure::read_decrypted(&path, &error))?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     // This can take a long time, so people must have it before.
-    write_losses(&converter.losses(codec), stdout)
+    write_losses(&converter.losses(codec), input::has_signatures(&path), stdout)
         .and_then(|()| stdout.flush())
         .map_err(Failure::Stdout)?;
     let mut meter = Meter::new();
@@ -76,7 +76,7 @@ fn take_codec(args: &mut Args, output: &Path) -> Result<VideoCodec, Failure> {
     Ok(codec)
 }
 
-fn write_losses(losses: &Losses, stdout: &mut dyn Write) -> io::Result<()> {
+fn write_losses(losses: &Losses, signatures: bool, stdout: &mut dyn Write) -> io::Result<()> {
     let losses = [
         (losses.sound, "the sound"),
         (losses.text, "the events, subtitles and other texts"),
@@ -89,6 +89,7 @@ fn write_losses(losses: &Losses, stdout: &mut dyn Write) -> io::Result<()> {
             "a part of the colors, which have more details in the recording",
         ),
         (losses.attachments, "the attached files"),
+        (signatures, "the signatures"),
     ];
     let mut losses = losses.iter().filter(|(is_lost, _)| *is_lost).peekable();
     if losses.peek().is_some() {

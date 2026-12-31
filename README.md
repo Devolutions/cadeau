@@ -60,6 +60,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | `convert` | Makes a copy with another video codec: VP8, VP9 or AV1 in WebM, or H.264 in MP4 |
 | `hide` | Makes a copy where areas of the pictures are black, a time is silent, or some texts are removed, for instance when a password was recorded. It tells what the copy still has |
 | `check`, `repair` | Tell what is damaged, and copy the rest |
+| `verify` | Tells whether a signed recording is complete and unchanged. Only the recording itself proves it: copies have no signatures |
 | `encrypt`, `decrypt` | Make a copy that needs a key, or that no longer needs it |
 
 ```powershell
@@ -68,6 +69,7 @@ cadeau cut recording.webm --start 1:30 --end 2:00 -o part.webm
 cadeau thumbnails recording.webm --count 10 -o small.jpg
 cadeau hide recording.webm --area 300x40+100+200@1:30-2:00 --texts 1:30-2:00 -o hidden.webm
 cadeau encrypt recording.webm --key key.txt -o encrypted.webm
+cadeau verify recording.webm --public-key public.txt
 ```
 
 The recording never changes, and a file is only replaced with `--force`. A key comes from a file or from the standard input, never from the command line, where others could see it. Many commands have `--json` for programs. `cadeau COMMAND --help` tells the rest, and `cadeau --help` tells the exit codes.

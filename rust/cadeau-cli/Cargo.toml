@@ -25,6 +25,7 @@ xmf-aes = { path = "../xmf-aes" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
+xmf-sign = { path = "../xmf-sign" }
 xmf-webm = { path = "../xmf-webm" }
 
 [dev-dependencies]

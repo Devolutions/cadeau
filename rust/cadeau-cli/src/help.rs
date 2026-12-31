@@ -18,6 +18,7 @@ Commands:
   repair      Copies what can be read of a damaged recording
   convert     Copies a recording with another codec
   hide        Copies a recording with black areas, or without texts or tags
+  verify      Tells whether a signed recording is complete and unchanged
   encrypt     Copies a recording so that only those who have a key can read it
   decrypt     Copies an encrypted recording so that anyone can read it
 
@@ -36,6 +37,7 @@ Exit codes:
   1  Not done: a file cannot be read or written, or exists already
   2  Wrong command line
   3  Done, but a part of the recording is damaged
+  4, 5 and 6 are only for "cadeau verify", whose help tells them
 "#;
 
 pub(crate) const INFO: &str = r#"Tells what a recording has: its tracks, tags, chapters and duration, and what
@@ -55,6 +57,9 @@ The exit code is 3 when a part of the recording is lost or wrong.
 
 MP4 files: only the first video track, the first sound in Opus, the events and
 the tags are read, and what is missing at the end is not found.
+
+If the recording is signed, this tells it, but does not check the signatures:
+anyone can write wrong ones. "cadeau verify" checks them.
 
 JSON: times are in nanoseconds and sizes in bytes. New versions can add fields,
 and "version" changes if the others do.
@@ -121,6 +126,9 @@ Options:
 
 The recording does not change. Where something is lost or left out, the picture
 stays the same until the next key frame.
+
+This is the only command that copies signatures. "cadeau verify" tells what the
+copy still proves.
 
 The exit code is 3 when a part of the recording is lost or wrong: the copy is
 then made too.
@@ -359,6 +367,39 @@ copy to someone. In particular:
 The exit code is 3 when damaged pictures were left out.
 Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
 need "cadeau remux".
+"#;
+
+pub(crate) const VERIFY: &str = r#"Checks the signatures of a WebM recording: tells whether it is complete, and
+was not changed since the program that recorded it signed it.
+
+Usage: cadeau verify FILE --public-key KEYFILE
+
+Options:
+      --public-key KEYFILE  File with the public key: 64 hexadecimal digits, or
+                            32 bytes. With - this reads the standard input
+  -h, --help                Prints this text
+
+Exit codes, where only 0 means that everything is right:
+  0  Complete and unchanged
+  1  Not checked: the file cannot be read, or is not a WebM file
+  2  Wrong command line
+  4  The end is missing, and the rest is unchanged up to the time that this
+     tells. The recording was interrupted, is not finished, or someone removed
+     its end
+  5  Not signed. It never was, someone removed the signatures, or it was
+     interrupted before the first one, which comes after 10 seconds
+  6  Changed, damaged, or signed with another key
+
+Get the public key from someone you trust, not with the recording: anyone can
+sign another recording with their own key.
+
+A signature tells that someone had the private key, not when: the date in the
+file is only what this person wrote. The name of the program, the duration that
+"cadeau info" tells and the index are not signed.
+
+An encrypted recording is checked without its key. Copies have no signatures,
+except those of "cadeau repair", so keep the recording itself. MP4 files cannot
+be signed.
 "#;
 
 pub(crate) const ENCRYPT: &str = r#"Copies a WebM recording so that only those who have a key can read it.

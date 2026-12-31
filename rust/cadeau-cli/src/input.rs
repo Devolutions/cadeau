@@ -1,10 +1,11 @@
 //! Opens recordings.
 
 use std::fs::File;
+use std::io::{self, Write};
 use std::path::Path;
 
 use xmf_media::{Container, Error, Preview};
-use xmf_webm::Reader;
+use xmf_webm::{Reader, Track};
 
 use crate::failure::Failure;
 use crate::key::Key;
@@ -62,6 +63,27 @@ pub(crate) fn check_not_matroska(path: &Path, action: &str) -> Result<(), Failur
         )));
     }
     Ok(())
+}
+
+/// Tells whether a file has a track of signatures. If it cannot be read, the command itself says it.
+pub(crate) fn has_signatures(path: &Path) -> bool {
+    let reader = File::open(path).ok().and_then(|file| Reader::new(file).ok());
+    let last = reader.as_ref().and_then(|reader| reader.header().tracks.last());
+    last.is_some_and(Track::is_signatures)
+}
+
+/// Says that a copy of a file will not have its signatures. This is for commands that are about to start.
+///
+/// It is not one of their results, which programs can read, so it goes to the standard error.
+pub(crate) fn tell_lost_signatures(path: &Path) {
+    if has_signatures(path) {
+        // If this fails, there is nobody to tell it to.
+        let _ = writeln!(
+            io::stderr(),
+            "cadeau: note: the copy will not have the signatures of {}, so keep this file to prove what it shows",
+            quoted(path)
+        );
+    }
 }
 
 fn not_webm(path: &Path, action: &str) -> Failure {

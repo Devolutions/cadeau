@@ -14,6 +14,24 @@ pub(crate) enum Outcome {
     Done,
     /// It is done, but a part of the input is damaged.
     Damaged,
+    /// The signatures are right, but the last one is missing.
+    EndMissing,
+    NotSigned,
+    /// The signatures are wrong.
+    Changed,
+}
+
+impl Outcome {
+    /// Programs rely on these numbers, which the help has.
+    pub(crate) fn exit_code(self) -> u8 {
+        match self {
+            Self::Done => 0,
+            Self::Damaged => 3,
+            Self::EndMissing => 4,
+            Self::NotSigned => 5,
+            Self::Changed => 6,
+        }
+    }
 }
 
 /// Why a command did not do its work. The message has one line.

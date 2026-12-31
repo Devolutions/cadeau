@@ -13,6 +13,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use xmf_aes::Aes128;
 use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
+use xmf_sign::SigningKey;
 use xmf_webm::{
     BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader, SegmentHeader,
     Tag, TagTarget, TextCue, TextKind, Track,
@@ -1583,6 +1584,7 @@ fn wrong_command_lines_give_errors() {
         (&["events", "a", "--csv", "--json"], "cannot be together"),
         (&["events", "a", "-o"], "option \"-o\" needs a value"),
         (&["remux", "a"], "the output is needed, with \"-o\""),
+        (&["verify", "a"], "the public key is needed, with \"--public-key\""),
         (&["remux", "a", "b"], "one file too many"),
         (&["picture", "a", "-o", "b.png"], "the time is needed"),
         (
@@ -1693,6 +1695,7 @@ fn help_is_for_each_command() {
         "hide",
         "encrypt",
         "decrypt",
+        "verify",
     ] {
         let help = run([command, "--help"]);
         help.check_success();
@@ -1705,6 +1708,186 @@ fn help_is_for_each_command() {
     run(["--help"]).check_success();
     assert!(run(["--help"]).stdout.lines().all(|line| line.len() < 80));
     assert!(run(["--version"]).stdout.starts_with("cadeau "));
+}
+
+fn signing_key() -> SigningKey {
+    SigningKey::new(&[7; 32]).unwrap()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Finished,
+    Interrupted,
+}
+
+/// Signed recording of 20 pictures, one each second, with events. There is a signature at 10 s, and one at the end.
+fn signed(codec: VideoCodec, ending: Ending) -> Vec<u8> {
+    let packets = recordings::encode(codec);
+    let (mut header, video) = recordings::webm_header(codec, &packets[0].data);
+    let events = header.add_track(Track::text(TextKind::Metadata)).unwrap();
+    header.tags = vec![Tag::new("USER", "alice")];
+    header.add_track(Track::signatures()).unwrap();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    muxer.set_signer(signing_key()).unwrap();
+    for packet in &packets {
+        let mut frame = recordings::frame(video, packet);
+        frame.timestamp_ns *= 5;
+        let time_ns = frame.timestamp_ns;
+        muxer.write_frame(frame).unwrap();
+        muxer.write_text(events, time_ns, None, &TextCue::new("a")).unwrap();
+    }
+    match ending {
+        Ending::Finished => muxer.finalize().unwrap().into_inner(),
+        Ending::Interrupted => muxer.get_mut().get_ref().clone(),
+    }
+}
+
+#[test]
+fn signatures_are_checked() {
+    let folder = Folder::new("verify");
+    let key = folder.file("key", signing_key().public_key());
+    let digits = signing_key().public_key().map(|byte| format!("{byte:02X}")).concat();
+    let hex = folder.file("hex", format!("{digits}\r\n").as_bytes());
+    let other = SigningKey::new(&[8; 32]).unwrap();
+    let other = folder.file("other", other.public_key());
+    let never_set = folder.file("zeros", &[0; 32]);
+    let verify = |path: &Path, key: &Path| with_file("verify", path, &["--public-key", key.to_str().unwrap()]);
+    let check = |path: &Path, key: &Path, code: i32, message: &str| {
+        let result = verify(path, key);
+        assert_eq!((result.code, result.stderr.as_str()), (code, ""), "{result:?}");
+        assert!(result.stdout.starts_with(message), "{result:?}");
+        assert_eq!(result.stdout.lines().count(), 1, "{result:?}");
+    };
+
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+        let data = signed(codec, Ending::Finished);
+        let path = folder.file("a.webm", &data);
+        let complete = "Complete and unchanged: all of it is signed with this key, up to its end at 0:00:19";
+        check(&path, &key, 0, complete);
+        check(&path, &hex, 0, complete);
+        check(&path, &other, 6, "Wrong: ");
+        check(&path, &never_set, 6, "Wrong: ");
+
+        // The name of the user is signed too.
+        let mut changed = data.clone();
+        let at = data.windows(5).position(|bytes| bytes == b"alice").unwrap();
+        changed[at] = b'A';
+        check(&folder.file("changed.webm", &changed), &key, 6, "Wrong: ");
+        let mut changed = data.clone();
+        changed[data.len() / 2] ^= 1;
+        check(&folder.file("changed.webm", &changed), &key, 6, "Wrong: ");
+
+        let path = folder.file("live.webm", &signed(codec, Ending::Interrupted));
+        let missing = "The end is missing. It is unchanged up to 0:00:10";
+        check(&path, &key, 4, missing);
+        check(&path, &other, 6, "Wrong: ");
+        // The repaired copy proves the same.
+        let repaired = folder.path("repaired.webm");
+        let result = to_file("repair", &path, &repaired, &["--force"]);
+        assert_eq!((result.code, result.stderr.as_str()), (0, ""), "{result:?}");
+        check(&repaired, &key, 4, missing);
+    }
+
+    let path = folder.file("unsigned.webm", &recordings::recording(VideoCodec::Vp8));
+    check(&path, &key, 5, "Not signed: nothing is proven.");
+    let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
+    verify(&path, &key).check_failure(1, "cannot be verified: it is not a WebM file");
+    verify(&folder.path("b.webm"), &key).check_failure(1, "cannot read");
+    let path = folder.path("a.webm");
+    let short = folder.file("short", KEY.as_bytes().split_at(30).0);
+    verify(&path, &short).check_failure(1, "does not have a key, which is 64 hexadecimal digits or 32 bytes");
+    verify(&path, digits.as_ref()).check_failure(1, "\"--public-key\" needs the name of a file that has the key");
+    let args = ["verify", path.to_str().unwrap(), "--public-key", "-"].map(OsStr::new);
+    with_input(&args, &digits).check_success();
+}
+
+/// Nobody reads what the command prints, but its exit code must still tell that the recording is wrong.
+#[test]
+fn a_closed_pipe_does_not_make_a_recording_right() {
+    let folder = Folder::new("verify-pipe");
+    let key = folder.file("key", signing_key().public_key());
+    let complete = folder.file("a.webm", &signed(VideoCodec::Vp8, Ending::Finished));
+    let missing = folder.file("b.webm", &signed(VideoCodec::Vp8, Ending::Interrupted));
+    let not_signed = folder.file("c.webm", &recordings::recording(VideoCodec::Vp8));
+    let mut data = fs::read(&complete).unwrap();
+    let middle = data.len() / 2;
+    data[middle] ^= 1;
+    let changed = folder.file("d.webm", &data);
+    for (path, code) in [(complete, 0), (missing, 4), (not_signed, 5), (changed, 6)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = cadeau();
+        command.arg("verify").arg(&path).arg("--public-key").arg(&key);
+        let output = command.stdout(writer).stderr(Stdio::piped()).output().unwrap();
+        assert_eq!((output.status.code(), output.stderr.as_slice()), (Some(code), &b""[..]));
+    }
+}
+
+#[test]
+fn copies_tell_that_they_lose_the_signatures() {
+    let folder = Folder::new("signed-copies");
+    let encryption_key = folder.file("key", KEY.as_bytes());
+    let encryption_key = encryption_key.to_str().unwrap();
+    let path = folder.file("a.webm", &signed(VideoCodec::Vp8, Ending::Finished));
+    let not_signed = folder.file("b.webm", &recordings::recording(VideoCodec::Vp8));
+    let output = folder.path("c.webm");
+    let note = format!(
+        "cadeau: note: the copy will not have the signatures of \"{}\", so keep this file to prove what it shows\n",
+        path.display()
+    );
+
+    let info = with_file("info", &path, &[]).stdout;
+    assert!(
+        info.contains("\nSignatures   2, not checked: \"cadeau verify\" does it\n"),
+        "{info}"
+    );
+    assert!(with_file("info", &path, &["--json"])
+        .stdout
+        .contains("\"uncheckedSignatures\": 2"));
+    assert!(!with_file("info", &not_signed, &[]).stdout.contains("Signatures"));
+
+    for (command, options) in [
+        ("cut", &["--start", "2"][..]),
+        ("cut", &["--start", "2", "--json"]),
+        ("shorten", &[]),
+        ("split", &["--max-time", "10"]),
+        ("remux", &[]),
+        ("hide", &["--tags"]),
+        ("encrypt", &["--key", encryption_key]),
+    ] {
+        for (path, note) in [(&path, note.as_str()), (&not_signed, "")] {
+            let result = to_file(command, path, &output, &[options, &["--force"]].concat());
+            assert_eq!(
+                (result.code, result.stderr.as_str()),
+                (0, note),
+                "{command}: {result:?}"
+            );
+        }
+        // An error for the name of the copy comes before. A split recording has other names.
+        if command != "split" {
+            let result = to_file(command, &path, &path, &[options, &["--force"]].concat());
+            assert_eq!(
+                (result.code, result.stderr.lines().count()),
+                (1, 1),
+                "{command}: {result:?}"
+            );
+            assert!(!result.stderr.contains("signatures"), "{command}: {result:?}");
+        }
+    }
+    let join = |first: &Path, second: &Path| {
+        let args = [OsStr::new("join"), first.as_ref(), second.as_ref()];
+        run(args
+            .into_iter()
+            .chain(["-o".as_ref(), output.as_ref(), "--force".as_ref()]))
+    };
+    assert_eq!(join(&path, &path).stderr, note.repeat(2));
+    assert_eq!(join(&not_signed, &not_signed).stderr, "");
+
+    let result = to_file("convert", &path, &output, &["--codec", "vp9", "--force"]);
+    result.check_success();
+    assert_eq!(result.stdout, "The copy will not have:\n  the signatures\n");
+    let info = with_file("info", &output, &["--json"]).stdout;
+    assert!(info.contains("\"uncheckedSignatures\": 0"), "{info}");
 }
 
 #[test]
@@ -1766,7 +1949,11 @@ fn damaged_files_are_harmless() {
         encrypt(&recordings::recording(VideoCodec::Vp8)),
         matroska(&["V_VP8", "S_TEXT/UTF8", "A_AAC"]),
         matroska(&["V_VP8+zlib", "S_TEXT/UTF8+zlib"]),
+        signed(VideoCodec::Vp8, Ending::Finished),
+        signed(VideoCodec::Vp8, Ending::Interrupted),
     ];
+    let public_key = keys.file("public", signing_key().public_key());
+    let public_key = public_key.to_str().unwrap();
     let mut state = 1u64;
     let mut random = |end: usize| {
         state = state
@@ -1789,6 +1976,9 @@ fn damaged_files_are_harmless() {
             }
         }
         let path = folder.file("a", &data);
+        let result = with_file("verify", &path, &["--public-key", public_key]);
+        assert!(matches!(result.code, 0 | 1 | 4 | 5 | 6), "{round}: {result:?}");
+        assert_eq!(result.code == 1, result.stdout.is_empty(), "{round}: {result:?}");
         for (command, options) in [
             ("info", &["--json"][..]),
             ("info", &["--key", key]),
@@ -1841,9 +2031,11 @@ fn damaged_files_are_harmless() {
             let is_expected = matches!(result.code, 0 | 1)
                 || (matches!(command, "repair" | "thumbnails" | "convert" | "hide") && result.code == 3);
             assert!(is_expected, "{round} {command}: {result:?}");
+            // The note about signatures is not an error.
+            let is_error = |line: &str| line.starts_with("cadeau: ") && !line.starts_with("cadeau: note: ");
             assert_eq!(
                 result.code == 1,
-                result.stderr.starts_with("cadeau: "),
+                result.stderr.lines().any(is_error),
                 "{round} {command}: {result:?}"
             );
             let made: Vec<_> = folder.names().into_iter().filter(|name| name != "a").collect();

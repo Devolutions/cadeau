@@ -42,6 +42,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     // On Windows, the copy needs a file that nothing else has open for writing.
     drop(file);
     let output = Output::create(output, existing, &[&path])?;
+    input::tell_lost_signatures(&path);
     let mut left_out = Vec::new();
     if container == Container::Mp4 {
         xmf_mp4::remux_file(&path, output.part()).map_err(|error| match error {

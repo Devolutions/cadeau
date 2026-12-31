@@ -32,6 +32,7 @@ mod split;
 mod text;
 mod thumbnails;
 mod units;
+mod verify;
 
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
@@ -42,13 +43,13 @@ use crate::failure::{Failure, Outcome};
 
 fn main() -> ExitCode {
     let mut stdout = BufWriter::new(io::stdout().lock());
-    let result = run(std::env::args_os().skip(1), &mut stdout).and_then(|outcome| {
-        stdout.flush().map_err(Failure::Stdout)?;
-        Ok(outcome)
+    let result = run(std::env::args_os().skip(1), &mut stdout).and_then(|outcome| match stdout.flush() {
+        // The outcome stays, since a recording that is not signed must never look right.
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(Failure::Stdout(error)),
+        _ => Ok(outcome),
     });
     let code = match result {
-        Ok(Outcome::Done) => 0,
-        Ok(Outcome::Damaged) => 3,
+        Ok(outcome) => outcome.exit_code(),
         // Whoever reads the results has enough of them.
         Err(Failure::Stdout(error)) if error.kind() == io::ErrorKind::BrokenPipe => 0,
         Err(failure) => {
@@ -91,6 +92,7 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
             let (help, options) = (help::DECRYPT, encrypt::DECRYPT_OPTIONS);
             command_with(stdout, "decrypt", help, options, rest, encrypt::decrypt)
         }
+        Some("verify") => command_with(stdout, "verify", help::VERIFY, verify::OPTIONS, rest, verify::run),
         _ => {
             let name = text::quoted(command.as_ref());
             Err(Failure::usage(None, &format!("unknown command {name}")))

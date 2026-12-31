@@ -29,6 +29,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
 
     input::check_webm(&path, "cut")?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
+    input::tell_lost_signatures(&path);
     let part = xmf_webm::cut_file(&path, output.part(), start_ns, end_ns)
         .map_err(|error| Failure::copy(&path, output.path(), &error))?;
     output.finish()?;

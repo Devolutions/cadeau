@@ -35,6 +35,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let existing = Existing::from_force(args.has(FORCE.name));
     input::check_webm(&path, "split")?;
 
+    input::tell_lost_signatures(&path);
     // They all get their names at the end, so that an error leaves nothing.
     let mut outputs = Vec::new();
     let mut failure = None;

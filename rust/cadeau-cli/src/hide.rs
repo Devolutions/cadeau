@@ -75,6 +75,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     }
 
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
+    input::tell_lost_signatures(&path);
     let mut meter = Meter::new();
     let result = redactor.run(output.part(), |progress| meter.show(progress));
     drop(meter);

@@ -149,6 +149,7 @@ dependencies = [
  "xmf-image",
  "xmf-media",
  "xmf-mp4",
+ "xmf-sign",
  "xmf-vp8",
  "xmf-vp9",
  "xmf-webm",

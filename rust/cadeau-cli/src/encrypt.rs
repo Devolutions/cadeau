@@ -101,6 +101,7 @@ fn change_key(
         .chain(keys.into_iter().flatten().filter_map(Key::path))
         .collect();
     let output = Output::create(output, existing, &inputs)?;
+    input::tell_lost_signatures(path);
     let mut options = RemuxOptions::default();
     options.keep_all = true;
     options.cues_first = true;

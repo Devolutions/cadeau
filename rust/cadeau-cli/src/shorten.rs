@@ -34,6 +34,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
 
     input::check_webm(&path, "shortened")?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
+    input::tell_lost_signatures(&path);
     let mut detector = ActivityDetector::new(silence);
     let is_active = |track: &Track, packet: Packet<'_>| detector.is_active(track, &packet);
     let removed = xmf_webm::shorten_file(&path, output.part(), max_pause_ns, is_active)

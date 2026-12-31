@@ -34,6 +34,8 @@ struct Info {
     tags: Vec<TagInfo>,
     /// Start and title of each one.
     chapters: Vec<(u64, String)>,
+    /// How many there are. This does not check them.
+    signatures: u64,
     problems: Vec<Problem>,
     outcome: Outcome,
 }
@@ -183,6 +185,7 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
         tracks: tracks.collect(),
         tags,
         chapters: Vec::new(),
+        signatures: 0,
         problems: Vec::new(),
         outcome: Outcome::Done,
     })
@@ -235,6 +238,9 @@ fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure
     let end_ns = ends.map(|frames| frames.end_ns).max().unwrap_or(0);
 
     let header = reader.header();
+    // They are always in the last track.
+    let signatures = header.tracks.last().filter(|track| track.is_signatures());
+    let signatures = signatures.and_then(|_| tracks.last()?.frames.as_ref().ok());
     Ok(Info {
         container: Container::WebM,
         size,
@@ -243,6 +249,7 @@ fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure
         title: header.title.as_deref().map(to_text),
         tags: read_tags(header),
         chapters: read_chapters(header),
+        signatures: signatures.map_or(0, |frames| frames.count),
         tracks,
         problems,
         outcome,
@@ -354,6 +361,7 @@ fn to_json(info: &Info) -> Object {
         .with("tracks", info.tracks.iter().map(track_to_json).collect::<Json>())
         .with("tags", tags.collect::<Json>())
         .with("chapters", chapters.collect::<Json>())
+        .with("uncheckedSignatures", info.signatures)
         .with("problems", info.problems.iter().map(problem::to_json).collect::<Json>())
 }
 
@@ -411,6 +419,10 @@ fn write_text(info: &Info, output: &mut dyn Write) -> io::Result<()> {
     writeln!(output, "Duration     {}{state}", Time(info.duration_ns))?;
     if let Some(title) = &info.title {
         writeln!(output, "Title        {}", clean(title))?;
+    }
+    if info.signatures > 0 {
+        let count = info.signatures;
+        writeln!(output, "Signatures   {count}, not checked: \"cadeau verify\" does it")?;
     }
     writeln!(output)?;
     for track in &info.tracks {
