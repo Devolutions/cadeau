@@ -1,0 +1,19 @@
+[package]
+name = "xmf-rdp"
+version = "0.0.0"
+description = "Pure Rust H.264 graphics of the Remote Desktop Protocol for XMF"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }
+xmf-h264 = { path = "../xmf-h264" }

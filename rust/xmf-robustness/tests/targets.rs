@@ -9,6 +9,7 @@ use xmf_image as _;
 use xmf_media as _;
 use xmf_mp4 as _;
 use xmf_opus as _;
+use xmf_rdp as _;
 use xmf_robustness::{Target, TARGETS};
 use xmf_vorbis as _;
 use xmf_vp8 as _;
