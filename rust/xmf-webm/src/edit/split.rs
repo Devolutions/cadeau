@@ -86,6 +86,8 @@ fn find_starts<R: Read + Seek>(reader: &mut Reader<R>, limits: SplitLimits) -> R
 fn find_points<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(Vec<Point>, Point), RemuxError> {
     /// More than what a block takes besides its data: IDs, sizes, times, and some padding for sound.
     const BLOCK_OVERHEAD: u64 = 16;
+    /// The same for additional data.
+    const ADDITION_OVERHEAD: u64 = 32;
     /// The same for the duration of a text.
     const TEXT_OVERHEAD: u64 = 32;
     /// Header of a cluster, and its cue point.
@@ -117,6 +119,10 @@ fn find_points<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(Vec<Point>, Po
         }
         let is_text = reader.header().track(block.track).is_some_and(Track::is_text);
         size += block.frames.iter().map(|frame| frame.len as u64).sum::<u64>();
+        let additions = block.additions.iter();
+        size += additions
+            .map(|addition| addition.range.len as u64 + ADDITION_OVERHEAD)
+            .sum::<u64>();
         size += if is_text { TEXT_OVERHEAD } else { BLOCK_OVERHEAD };
         end_ns = end_ns.max(block.timestamp_ns);
     }

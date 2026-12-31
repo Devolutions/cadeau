@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
-use crate::header::{SegmentHeader, TrackNumber};
+use crate::header::{BlockAddition, SegmentHeader, TrackNumber};
 use crate::mux::{ratio, Frame, MuxError, Muxer};
+use crate::reader::Packet;
 
 /// How late a frame can be compared with those of the other tracks.
 ///
@@ -20,6 +21,7 @@ pub(super) struct OwnedFrame {
     pub(super) is_keyframe: bool,
     pub(super) discard_padding_ns: Option<i64>,
     pub(super) data: Vec<u8>,
+    pub(super) additions: Vec<BlockAddition>,
 }
 
 /// Muxer that sorts the frames.
@@ -56,15 +58,17 @@ impl<W: Write + Seek> Output<W> {
                 break;
             }
             let frame = entry.remove();
-            let duration_ns = frame.duration_ns;
-            let frame = Frame {
-                track: frame.track,
-                timestamp_ns: frame.timestamp_ns,
-                is_keyframe: frame.is_keyframe,
-                discard_padding_ns: frame.discard_padding_ns,
-                data: &frame.data,
-            };
-            self.muxer.write_unless_empty(frame, duration_ns)?;
+            self.muxer.write_unless_empty(Packet {
+                duration_ns: frame.duration_ns,
+                additions: &frame.additions,
+                ..Packet::new(Frame {
+                    track: frame.track,
+                    timestamp_ns: frame.timestamp_ns,
+                    is_keyframe: frame.is_keyframe,
+                    discard_padding_ns: frame.discard_padding_ns,
+                    data: &frame.data,
+                })
+            })?;
         }
         Ok(())
     }

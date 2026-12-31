@@ -8,9 +8,9 @@ use xmf_webm::{CodecId, Dimensions, Frame, Muxer, ParseError, Reader, Recording,
 
 use crate::corrupted::Random;
 use crate::ebml::{
-    element, uint, File, BLOCK_DURATION, CUES, CUE_CLUSTER_POSITION, CUE_POINT, CUE_TIME, CUE_TRACK,
-    CUE_TRACK_POSITIONS, DEFAULT_DURATION, DURATION, INFO, PIXEL_HEIGHT, PIXEL_WIDTH, REFERENCE_BLOCK, SEEK, SEEK_HEAD,
-    SEEK_ID, SEEK_POSITION, TIMECODE, TIMECODE_SCALE, TRACKS, VIDEO, VOID,
+    element, uint, File, BLOCK_DURATION, CUES, CUE_CLUSTER_POSITION, CUE_POINT, CUE_RELATIVE_POSITION, CUE_TIME,
+    CUE_TRACK, CUE_TRACK_POSITIONS, DEFAULT_DURATION, DURATION, INFO, PIXEL_HEIGHT, PIXEL_WIDTH, REFERENCE_BLOCK, SEEK,
+    SEEK_HEAD, SEEK_ID, SEEK_POSITION, TIMECODE, TIMECODE_SCALE, TRACKS, VIDEO, VOID,
 };
 use crate::files::{
     self, audio_track, audio_video_recording, block, block_group, cluster, comparable_recordings, track,
@@ -63,6 +63,9 @@ fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
     let mut packets = Vec::new();
     let mut clusters = Vec::new();
     let mut keyframes = Vec::new();
+    // Position of each keyframe in its cluster.
+    let mut block_positions = Vec::new();
+    let has_block_positions = random.below(3) > 0;
     let mut time = random.below(3) as u64 * 50;
     for index in 0..random.below(12) {
         let start = time;
@@ -87,7 +90,7 @@ fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
         } else {
             blocks[random.below(blocks.len())].1
         };
-        let encode = |(number, time, is_keyframe, data): &Packet| {
+        let encode = |(number, time, is_keyframe, data): &Packet, random: &mut Random| {
             let relative = i64::try_from(*time).expect("short file") - i64::try_from(timecode).expect("short file");
             let relative = i16::try_from(relative).expect("short cluster");
             let flags = if *is_keyframe { KEYFRAME } else { DELTA };
@@ -98,7 +101,24 @@ fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
                 _ => block(*number, relative, flags, data),
             }
         };
-        clusters.push(cluster(timecode, &blocks.iter().map(encode).collect::<Vec<_>>()));
+        let mut encoded = Vec::new();
+        for packet in blocks {
+            encoded.push(encode(packet, random));
+            if packet.2 && packet.0 == main_track {
+                let void_len = |bytes: &[u8]| if bytes[0] == 0xEC { 9 + 5 } else { 0 };
+                let last = encoded.last().expect("block");
+                let start = cluster(timecode, &encoded).len() - last.len();
+                let position = (start + void_len(last)) as u64;
+                // Some are wrong.
+                let error = if random.below(8) == 0 {
+                    random.next() >> random.below(64)
+                } else {
+                    0
+                };
+                block_positions.push(position.wrapping_add(error));
+            }
+        }
+        clusters.push(cluster(timecode, &encoded));
     }
 
     let tracks = if has_video {
@@ -111,9 +131,13 @@ fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
     let without_cues = File::read(recording.encode());
     let info = recording.info.clone();
     let encode_cues = |positions: &[u64], step: usize| {
-        let points = keyframes.iter().step_by(step).map(|(cluster, time)| {
+        let points = keyframes.iter().zip(&block_positions).step_by(step);
+        let points = points.map(|((cluster, time), block_position)| {
             let position = positions.get(*cluster).copied().unwrap_or(0);
-            let position = [uint(CUE_TRACK, main_track.into()), uint(CUE_CLUSTER_POSITION, position)].concat();
+            let mut position = [uint(CUE_TRACK, main_track.into()), uint(CUE_CLUSTER_POSITION, position)].concat();
+            if has_block_positions {
+                position.extend(uint(CUE_RELATIVE_POSITION, *block_position));
+            }
             element(
                 CUE_POINT,
                 &[uint(CUE_TIME, *time), element(CUE_TRACK_POSITIONS, &position)].concat(),
@@ -418,6 +442,47 @@ fn seeking_does_not_read_everything() {
     }
 }
 
+/// A cue that tells where its block is avoids reading the start of the cluster.
+#[test]
+fn blocks_are_found_from_the_cues() {
+    let data = vec![0x55; 100_000];
+    let blocks: Vec<_> = (0..300).map(|index| block(1, index * 100, KEYFRAME, &data)).collect();
+    let position = cluster(0, &blocks[..200]).len() as u64;
+    let mut recording = files::Recording::new(&[video_track(1, &[])], vec![cluster(0, &blocks)]);
+    let mut seek = |block_position: Option<u64>| {
+        let cues = |cluster: u64| {
+            let mut position = [uint(CUE_TRACK, 1), uint(CUE_CLUSTER_POSITION, cluster)].concat();
+            position.extend(
+                block_position
+                    .map(|block| uint(CUE_RELATIVE_POSITION, block))
+                    .unwrap_or_default(),
+            );
+            let point = [uint(CUE_TIME, 20_000), element(CUE_TRACK_POSITIONS, &position)].concat();
+            element(CUES, &element(CUE_POINT, &point))
+        };
+        recording.tags = cues(0);
+        recording.tags = cues(File::read(recording.encode()).cluster_positions()[0]);
+        let bytes = recording.encode();
+        let count = Rc::new(RefCell::new(0));
+        let input = Counter {
+            input: Cursor::new(&bytes),
+            count: Rc::clone(&count),
+        };
+        let mut reader = Reader::new(input).expect("open the file");
+        assert_eq!(reader.seek(20_050 * MS).expect("seek"), Some(20_000 * MS));
+        let count = *count.borrow();
+        count
+    };
+    let without_position = seek(None);
+    let with_position = seek(Some(position));
+    assert!(
+        with_position * 20 < without_position,
+        "{with_position} bytes instead of {without_position}"
+    );
+    // A wrong position is ignored.
+    assert!(seek(Some(position + 1)) >= without_position);
+}
+
 /// Neither the cues nor the clusters found before may be searched one by one from the end.
 #[test]
 fn seeking_back_through_many_clusters_is_fast() {
@@ -475,6 +540,13 @@ fn the_reader_agrees_with_the_remuxer() {
         let mut header = recording.header().clone();
         header.has_only_keyframe_cues = false;
         header.has_sorted_blocks = false;
+        header.has_detailed_cues = false;
+        header.has_previous_sizes = false;
+        if reader.header().tags.is_empty() {
+            // Nothing tells that there are some after the clusters.
+            header.tags.clear();
+            header.chapters.clear();
+        }
         assert_eq!(*reader.header(), header, "{name}");
         // The remuxer goes to the next cluster without an error.
         let mut packets = Vec::new();

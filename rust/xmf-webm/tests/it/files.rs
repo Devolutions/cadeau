@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::{fs, process};
 
 use crate::ebml::{
-    element, float, live_element, raw_element, uint, AUDIO, BLOCK, BLOCK_GROUP, CHANNELS, CLUSTER, CODEC_DELAY,
+    self, element, float, live_element, raw_element, uint, AUDIO, BLOCK, BLOCK_GROUP, CHANNELS, CLUSTER, CODEC_DELAY,
     CODEC_ID, CODEC_PRIVATE, COLOUR, DISCARD_PADDING, DISPLAY_HEIGHT, DISPLAY_WIDTH, DOC_TYPE, DURATION, EBML, INFO,
     MATRIX_COEFFICIENTS, NAME, PIXEL_HEIGHT, PIXEL_WIDTH, PRIMARIES, PROJECTION, PROJECTION_POSE_YAW,
     PROJECTION_PRIVATE, PROJECTION_TYPE, RANGE, REFERENCE_BLOCK, SAMPLING_FREQUENCY, SEEK_PRE_ROLL, SEGMENT,
@@ -177,6 +177,107 @@ pub(crate) fn audio_video_recording() -> Recording {
             ),
         ],
     )
+}
+
+/// Recording that has the elements of WebM that libxmf ignores.
+pub(crate) fn detailed_recording() -> Recording {
+    let master = |id: u32, children: &[Vec<u8>]| element(id, &children.concat());
+    let settings = [
+        uint(ebml::FLAG_INTERLACED, 2),
+        uint(ebml::ASPECT_RATIO_TYPE, 1),
+        uint(ebml::ALPHA_MODE, 1),
+    ];
+    let size = [uint(PIXEL_WIDTH, 640), uint(PIXEL_HEIGHT, 480)];
+    let video = [
+        uint(ebml::FLAG_ENABLED, 0),
+        uint(ebml::FLAG_LACING, 0),
+        element(ebml::CODEC_NAME, b"VP8 of a test"),
+        uint(ebml::MAX_BLOCK_ADDITION_ID, 4),
+        master(
+            ebml::BLOCK_ADDITION_MAPPING,
+            &[
+                uint(ebml::BLOCK_ADD_ID_VALUE, 4),
+                element(ebml::BLOCK_ADD_ID_NAME, b"HDR10+"),
+                uint(ebml::BLOCK_ADD_ID_TYPE, 4),
+                element(ebml::BLOCK_ADD_ID_EXTRA_DATA, &[1, 2, 3]),
+            ],
+        ),
+        master(VIDEO, &[size.concat(), settings.concat()]),
+    ];
+    let addition = |id: Option<u64>, data: &[u8]| {
+        let id = id.map(|id| uint(ebml::BLOCK_ADD_ID, id)).unwrap_or_default();
+        master(ebml::BLOCK_MORE, &[id, element(ebml::BLOCK_ADDITIONAL, data)])
+    };
+    let additions = |children: &[Vec<u8>]| master(ebml::BLOCK_ADDITIONS, children);
+    let clusters = vec![
+        cluster(
+            0,
+            &[
+                // Without an ID, this is the first kind of data.
+                block_group(1, 0, b"first", &[additions(&[addition(None, b"alpha 0")])]),
+                block_group(
+                    1,
+                    40,
+                    b"second",
+                    &[
+                        additions(&[addition(Some(1), b"alpha 40"), addition(Some(4), b"light")]),
+                        element(REFERENCE_BLOCK, &(-40i64).to_be_bytes()),
+                    ],
+                ),
+            ],
+        ),
+        [
+            uint(TIMECODE, 100),
+            uint(ebml::PREV_SIZE, 1),
+            block(1, 0, KEYFRAME, b"third"),
+            block(1, 40, KEYFRAME, b"fourth"),
+        ]
+        .concat(),
+    ];
+    let mut recording = Recording::new(&[track(1, 1, b"V_VP8", &video.concat())], clusters);
+    let chapter = [
+        uint(ebml::CHAPTER_TIME_START, 0),
+        element(ebml::CHAPTER_STRING_UID, b"intro"),
+        master(
+            ebml::CHAPTER_DISPLAY,
+            &[
+                element(ebml::CHAP_STRING, b"Start"),
+                element(ebml::CHAP_COUNTRY, b"ca"),
+                element(ebml::CHAP_COUNTRY, b"us"),
+            ],
+        ),
+    ];
+    let chapters = master(
+        ebml::CHAPTERS,
+        &[master(ebml::EDITION_ENTRY, &[master(ebml::CHAPTER_ATOM, &chapter)])],
+    );
+    let binary = [element(TAG_NAME, b"PICTURE"), element(ebml::TAG_BINARY, &[0, 255, 0])];
+    let translated = [
+        element(TAG_NAME, b"TITLE"),
+        uint(ebml::TAG_DEFAULT, 0),
+        element(TAG_STRING, b"Titre"),
+    ];
+    let targets = master(ebml::TARGETS, &[element(ebml::TARGET_TYPE, b"MOVIE")]);
+    let tag = [targets, master(SIMPLE_TAG, &binary), master(SIMPLE_TAG, &translated)];
+    recording.trailer = [chapters, master(TAGS, &[master(TAG, &tag)])].concat();
+
+    // The cue is for the second block of the second cluster.
+    let cues = |cluster: u64, block: u64| {
+        let position = [
+            uint(ebml::CUE_TRACK, 1),
+            uint(ebml::CUE_CLUSTER_POSITION, cluster),
+            uint(ebml::CUE_RELATIVE_POSITION, block),
+            uint(ebml::CUE_DURATION, 40),
+        ];
+        let point = [uint(ebml::CUE_TIME, 140), master(ebml::CUE_TRACK_POSITIONS, &position)];
+        master(ebml::CUES, &[master(ebml::CUE_POINT, &point)])
+    };
+    recording.tags = cues(0, 0);
+    let file = ebml::File::read(recording.encode());
+    let last = &file.all(&[CLUSTER])[1];
+    let position = (last.children[3].offset - last.payload.start) as u64;
+    recording.tags = cues(file.cluster_positions()[1], position);
+    recording
 }
 
 /// Recordings that libwebm and this crate must both accept, or both reject.
@@ -429,6 +530,7 @@ pub(crate) fn comparable_recordings() -> Vec<(&'static str, Vec<u8>)> {
             with_info(&[uint(TIMECODE_SCALE, 333_333), float(DURATION, 501.123_456)]),
         ),
         ("default timecode scale", with_info(&[])),
+        ("elements that are ignored", detailed_recording()),
     ];
     recordings
         .into_iter()

@@ -3,15 +3,18 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
-use std::{error, fmt, vec};
+use std::{error, fmt, mem, vec};
 
 use crate::ebml::{uint_len, SMALLEST_VOID};
 use crate::encoding::Storage;
-use crate::header::{SegmentHeader, TrackNumber, MAX_CUES_ROOM};
+use crate::header::{BlockAddition, SegmentHeader, TrackNumber, MAX_CUES_ROOM};
 use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
-use crate::parse::{read_header, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack, ParseError, Source};
-use crate::reader::find_later_metadata;
+use crate::parse::{
+    read_cues, read_header, valid, AdditionRange, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack,
+    ParseError, Source,
+};
+use crate::reader::{find_later_metadata, Packet};
 
 /// Error returned when a recording cannot be rewritten.
 #[derive(Debug)]
@@ -93,8 +96,9 @@ pub struct RemuxOptions {
     ///
     /// Each track then keeps its own frames. Chapters and tags go before the clusters. The settings are the ID, language, default duration, flags and delays of the
     /// tracks, the size, unit and cropping of the display, the stereo mode, the exact sampling frequency, and the title and
-    /// the date of the file. The blocks are in the order of their timestamps. The cues only have keyframes, of the first video
-    /// track when there is one.
+    /// the date of the file. The data that goes with the frames, such as their transparency, is also copied. The blocks are in
+    /// the order of their timestamps. The cues only have keyframes, of the first video track when there is one, and have the
+    /// same details as those of the recording.
     pub keep_all: bool,
 }
 
@@ -147,7 +151,7 @@ impl<R: Read + Seek> Recording<R> {
         let mut source = Source::new(reader)?;
         let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
         let mut input = read_header(&mut source, detail)?;
-        check_clusters(&mut source, input.clusters.clone())?;
+        let has_previous_sizes = check_clusters(&mut source, input.clusters.clone())?;
         if options.keep_all {
             for position in find_later_metadata(&mut source, &input)? {
                 input.read_later(&mut source, position)?;
@@ -161,6 +165,13 @@ impl<R: Read + Seek> Recording<R> {
         header.chapters = input.chapters;
         header.has_only_keyframe_cues = options.keep_all;
         header.has_sorted_blocks = options.keep_all;
+        if options.keep_all {
+            header.has_previous_sizes = has_previous_sizes;
+            if let Some(position) = input.cues_position {
+                let cues = valid(read_cues(&mut source, position, input.segment_start, None))?;
+                header.has_detailed_cues = cues.is_some_and(|cues| cues.are_detailed);
+            }
+        }
         let input_tracks = if options.keep_all {
             map_all_tracks(input.tracks, &mut header)
         } else {
@@ -216,8 +227,8 @@ impl<R: Read + Seek> Recording<R> {
             muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
         }
         let mut frames = self.into_frames();
-        while let Some((frame, duration_ns)) = frames.next_timed_frame()? {
-            muxer.write_unless_empty(frame, duration_ns)?;
+        while let Some(packet) = frames.next_packet()? {
+            muxer.write_unless_empty(packet)?;
         }
         Ok(muxer.finalize()?)
     }
@@ -232,6 +243,7 @@ impl<R: Read + Seek> Recording<R> {
             recording: self,
             block: None,
             data: Vec::new(),
+            additions: Vec::new(),
             is_finished: false,
         }
     }
@@ -244,6 +256,8 @@ impl<R: Read + Seek> Recording<R> {
         // Without the time, the position and the header of the cues: `CueTime`, `CueTrack` and so on.
         const POINT_LEN: usize = 16;
         const HEADER_LEN: usize = 12;
+        // `CueRelativePosition` and `CueDuration`, without the position.
+        const DETAILS_LEN: usize = 2 + 2 + 8;
 
         let has_video = self.header.has_video();
         let scale = self.header.timecode_scale_ns.max(1);
@@ -264,7 +278,10 @@ impl<R: Read + Seek> Recording<R> {
         }
         // The output has about the size of the input, and this leaves a margin of its size.
         let max_position = self.source.len().saturating_mul(2);
-        let point_len = POINT_LEN + uint_len(max_timestamp / scale) + uint_len(max_position);
+        let mut point_len = POINT_LEN + uint_len(max_timestamp / scale) + uint_len(max_position);
+        if self.header.has_detailed_cues {
+            point_len += DETAILS_LEN + uint_len(max_position);
+        }
         let room = HEADER_LEN + count.saturating_mul(point_len) + SMALLEST_VOID;
         Ok(room.min(MAX_CUES_ROOM))
     }
@@ -297,6 +314,11 @@ impl<R: Read + Seek> Recording<R> {
             duration_ns,
             is_keyframe: block.is_keyframe,
             discard_padding_ns: block.discard_padding_ns,
+            additions: if self.options.keep_all {
+                block.additions
+            } else {
+                Vec::new()
+            },
             frames: block.frames.into_iter(),
         }))
     }
@@ -310,6 +332,7 @@ pub struct Frames<R> {
     block: Option<OpenBlock>,
     /// The last frame.
     data: Vec<u8>,
+    additions: Vec<BlockAddition>,
     is_finished: bool,
 }
 
@@ -336,6 +359,8 @@ struct OpenBlock {
     duration_ns: Option<u64>,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
+    /// Given with the first frame.
+    additions: Vec<AdditionRange>,
     frames: vec::IntoIter<FrameRange>,
 }
 
@@ -347,11 +372,11 @@ impl<R: Read + Seek> Frames<R> {
     /// Fails when a cluster starts with an invalid block, when a timestamp is out of range, or when the input fails. There
     /// are no more frames after an error.
     pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RemuxError> {
-        Ok(self.next_timed_frame()?.map(|(frame, _)| frame))
+        Ok(self.next_packet()?.map(|packet| packet.frame))
     }
 
     /// Returns the next frame with the duration of its block, which only matters for text.
-    fn next_timed_frame(&mut self) -> Result<Option<(Frame<'_>, Option<u64>)>, RemuxError> {
+    fn next_packet(&mut self) -> Result<Option<Packet<'_>>, RemuxError> {
         if self.is_finished {
             return Ok(None);
         }
@@ -374,6 +399,9 @@ impl<R: Read + Seek> Frames<R> {
         self.recording
             .source
             .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
+        self.recording
+            .source
+            .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         self.is_finished = false;
         let frame = Frame {
             track: block.track,
@@ -382,7 +410,11 @@ impl<R: Read + Seek> Frames<R> {
             discard_padding_ns: block.discard_padding_ns,
             data: &self.data,
         };
-        Ok(Some((frame, block.duration_ns)))
+        Ok(Some(Packet {
+            duration_ns: block.duration_ns,
+            additions: &self.additions,
+            ..Packet::new(frame)
+        }))
     }
 }
 
@@ -427,22 +459,26 @@ impl Blocks {
 }
 
 /// Reads all the clusters once, so that an invalid recording is rejected before anything is written.
-fn check_clusters<R: Read + Seek>(source: &mut Source<R>, mut clusters: ClusterScanner) -> Result<(), ParseError> {
+///
+/// Returns whether some tell the size of the previous one.
+fn check_clusters<R: Read + Seek>(source: &mut Source<R>, mut clusters: ClusterScanner) -> Result<bool, ParseError> {
+    let mut have_previous_size = false;
     while let Some(mut cluster) = none_if_truncated(clusters.next_cluster(source))? {
+        have_previous_size |= cluster.has_previous_size;
         // Blocks have to be read to find the end of the cluster only when its size is unknown.
         if cluster.has_unknown_size() {
             loop {
                 match cluster.next_block(source) {
                     Ok(Some(_)) => {}
                     Ok(None) => break,
-                    Err(ParseError::Truncated { .. }) => return Ok(()),
+                    Err(ParseError::Truncated { .. }) => return Ok(have_previous_size),
                     Err(error) => return Err(error),
                 }
             }
         }
         clusters.resume_after(&cluster);
     }
-    Ok(())
+    Ok(have_previous_size)
 }
 
 fn none_if_truncated<T>(result: Result<Option<T>, ParseError>) -> Result<Option<T>, ParseError> {

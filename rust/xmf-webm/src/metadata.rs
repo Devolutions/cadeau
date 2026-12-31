@@ -19,6 +19,8 @@ const MAX_TAG_DEPTH: usize = 8;
 pub struct Chapter {
     /// Unique ID, for the tags about this chapter. A random one is used when it is absent.
     pub uid: Option<u64>,
+    /// ID as text, such as the identifier of a cue in a WebVTT file.
+    pub string_uid: Option<Vec<u8>>,
     /// Start, in nanoseconds.
     pub start_ns: u64,
     /// End, in nanoseconds. Without it, the chapter ends where the next one starts.
@@ -36,6 +38,8 @@ pub struct ChapterTitle {
     pub language: Option<Vec<u8>>,
     /// Language, as a BCP 47 tag such as `fr-CA`. Recent readers prefer it to [`language`](Self::language).
     pub language_bcp47: Option<Vec<u8>>,
+    /// Countries where the title is used, as domains of the Internet such as `ca`. A BCP 47 tag is better.
+    pub countries: Vec<Vec<u8>>,
 }
 
 impl Chapter {
@@ -66,6 +70,9 @@ impl Chapter {
     fn write(&self, out: &mut Vec<u8>) {
         put_master(out, id::CHAPTER_ATOM, |out| {
             put_uint(out, id::CHAPTER_UID, self.uid.unwrap_or_else(random_uid));
+            if let Some(uid) = &self.string_uid {
+                put_bytes(out, id::CHAPTER_STRING_UID, uid);
+            }
             put_uint(out, id::CHAPTER_TIME_START, self.start_ns);
             if let Some(end_ns) = self.end_ns {
                 put_uint(out, id::CHAPTER_TIME_END, end_ns);
@@ -78,6 +85,9 @@ impl Chapter {
                     put_bytes(out, id::CHAP_LANGUAGE, title.language.as_deref().unwrap_or(default));
                     if let Some(language) = &title.language_bcp47 {
                         put_bytes(out, id::CHAP_LANGUAGE_BCP47, language);
+                    }
+                    for country in &title.countries {
+                        put_bytes(out, id::CHAP_COUNTRY, country);
                     }
                 });
             }
@@ -103,6 +113,8 @@ pub struct Tag {
     pub targets: Vec<TagTarget>,
     /// Level of what the tags are about, such as 50 for a movie or an album and 30 for a part of it. The default is 50.
     pub level: Option<u64>,
+    /// Name of the level, such as `MOVIE` or `CHAPTER`.
+    pub level_name: Option<Vec<u8>>,
     /// Names and values of the group.
     pub simple_tags: Vec<SimpleTag>,
 }
@@ -118,18 +130,36 @@ pub enum TagTarget {
 }
 
 /// Name and value, as UTF-8.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleTag {
     /// What the tag describes, such as `TITLE`.
     pub name: Vec<u8>,
-    /// Text of the tag.
+    /// Text of the tag. It is not used when there is [binary data](Self::binary).
     pub value: Vec<u8>,
+    /// Data of a tag that is not text.
+    pub binary: Option<Vec<u8>>,
     /// Language, as three letters of ISO 639-2 such as `fre`. It is unknown when it is absent.
     pub language: Option<Vec<u8>>,
     /// Language, as a BCP 47 tag such as `fr-CA`. Recent readers prefer it to [`language`](Self::language).
     pub language_bcp47: Option<Vec<u8>>,
+    /// Whether this is the language to prefer, among the tags with the same name. This is the default.
+    pub is_default: bool,
     /// Tags about this one.
     pub simple_tags: Vec<SimpleTag>,
+}
+
+impl Default for SimpleTag {
+    fn default() -> Self {
+        Self {
+            name: Vec::new(),
+            value: Vec::new(),
+            binary: None,
+            language: None,
+            language_bcp47: None,
+            is_default: true,
+            simple_tags: Vec::new(),
+        }
+    }
 }
 
 impl Tag {
@@ -150,10 +180,13 @@ impl Tag {
     fn write(&self, out: &mut Vec<u8>, header: &SegmentHeader) {
         put_master(out, id::TAG, |out| {
             // libwebm never writes this element.
-            if !self.targets.is_empty() || self.level.is_some() {
+            if !self.targets.is_empty() || self.level.is_some() || self.level_name.is_some() {
                 put_master(out, id::TARGETS, |out| {
                     if let Some(level) = self.level {
                         put_uint(out, id::TARGET_TYPE_VALUE, level);
+                    }
+                    if let Some(name) = &self.level_name {
+                        put_bytes(out, id::TARGET_TYPE, name);
                     }
                     for target in &self.targets {
                         match target {
@@ -191,7 +224,13 @@ impl SimpleTag {
             if let Some(language) = &self.language_bcp47 {
                 put_bytes(out, id::TAG_LANGUAGE_BCP47, language);
             }
-            put_bytes(out, id::TAG_STRING, &self.value);
+            if !self.is_default {
+                put_uint(out, id::TAG_DEFAULT, 0);
+            }
+            match &self.binary {
+                Some(data) => put_bytes(out, id::TAG_BINARY, data),
+                None => put_bytes(out, id::TAG_STRING, &self.value),
+            }
             for tag in &self.simple_tags {
                 tag.write(out);
             }
@@ -285,6 +324,7 @@ fn read_targets<R: Read + Seek>(source: &mut Source<R>, parent: Element, tag: &m
         // An ID of 0 means all of them, thus the whole file.
         match element.id {
             id::TARGET_TYPE_VALUE => tag.tag.level = valid(source.uint(element))?,
+            id::TARGET_TYPE => tag.tag.level_name = Some(source.text(element)?).filter(|name| !name.is_empty()),
             id::TAG_TRACK_UID => {
                 source.charge_metadata(position, ITEM_OVERHEAD)?;
                 tag.track_uids.extend(read_uid(source, element)?);
@@ -327,6 +367,8 @@ fn read_simple_tag<R: Read + Seek>(
         match element.id {
             id::TAG_NAME if element.len() > 0 => name = Some(source.text(element)?),
             id::TAG_STRING if element.len() > 0 => value = Some(source.text(element)?),
+            id::TAG_BINARY if detail == Detail::All => tag.binary = Some(source.bytes(element)?),
+            id::TAG_DEFAULT if detail == Detail::All => tag.is_default = valid(source.uint(element))? != Some(0),
             id::TAG_LANGUAGE if detail == Detail::All => tag.language = read_language(source, element)?,
             id::TAG_LANGUAGE_BCP47 if detail == Detail::All => tag.language_bcp47 = read_language(source, element)?,
             id::SIMPLE_TAG if detail == Detail::All && depth < MAX_TAG_DEPTH && element.len() > 0 => {
@@ -338,7 +380,14 @@ fn read_simple_tag<R: Read + Seek>(
         position = element.end;
     }
     match (name, value) {
-        (Some(name), Some(value)) => Ok(SimpleTag { name, value, ..tag }),
+        // A tag has a text or data, but not both.
+        (Some(name), Some(value)) => Ok(SimpleTag {
+            name,
+            value,
+            binary: None,
+            ..tag
+        }),
+        (Some(name), None) if tag.binary.is_some() => Ok(SimpleTag { name, ..tag }),
         // libxmf fails too, rather than dropping the tag.
         _ => Err(ParseError::invalid(parent.start, "a tag has no name or no text")),
     }
@@ -399,6 +448,7 @@ fn read_chapter<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Resu
         let element = source.child(position, parent.end)?;
         match element.id {
             id::CHAPTER_UID => chapter.uid = valid(read_uid(source, element))?.flatten(),
+            id::CHAPTER_STRING_UID => chapter.string_uid = Some(source.text(element)?).filter(|uid| !uid.is_empty()),
             id::CHAPTER_TIME_START => start_ns = Some(source.uint(element)?),
             id::CHAPTER_TIME_END => chapter.end_ns = valid(source.uint(element))?,
             id::CHAPTER_FLAG_HIDDEN => is_hidden = valid(source.uint(element))?.unwrap_or(0) != 0,
@@ -427,6 +477,10 @@ fn read_chapter_title<R: Read + Seek>(source: &mut Source<R>, parent: Element) -
             id::CHAP_LANGUAGE if title.language.is_none() => title.language = Some(source.text(element)?),
             id::CHAP_LANGUAGE_BCP47 if title.language_bcp47.is_none() => {
                 title.language_bcp47 = Some(source.text(element)?);
+            }
+            id::CHAP_COUNTRY if element.len() > 0 => {
+                source.charge_metadata(position, ITEM_OVERHEAD)?;
+                title.countries.push(source.text(element)?);
             }
             _ => {}
         }

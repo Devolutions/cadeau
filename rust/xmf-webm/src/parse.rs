@@ -9,8 +9,9 @@ use std::{error, fmt};
 use crate::ebml::id;
 use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
 use crate::header::{
-    Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, StereoMode, Track,
-    TrackNumber, TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
+    AspectRatioType, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping, Dimensions,
+    DisplayUnit, Interlacing, MasteringMetadata, Projection, StereoMode, Track, TrackNumber, TrackSettings,
+    VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
 use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
 use crate::mux::to_f32;
@@ -24,6 +25,12 @@ const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What an entry of a seek head costs in memory, to count it against [`MAX_METADATA_BYTES`].
 const SEEK_ENTRY_LEN: u64 = 16;
+
+/// What the description of additional data costs in memory, in the same way.
+const MAPPING_LEN: u64 = 80;
+
+/// Additional data of a block after this many are ignored. Real files have one or two.
+const MAX_ADDITIONS: usize = 16;
 
 /// Track numbers are read on one byte.
 const MAX_TRACK_NUMBER: u64 = 127;
@@ -208,6 +215,21 @@ impl<R: Read + Seek> Source<R> {
         let (start, rest) = data.split_at_mut(prefix.len());
         start.copy_from_slice(prefix);
         self.read_at(range.offset, rest)
+    }
+
+    /// Reads the additional data of a block in `additions`, which is replaced.
+    pub(crate) fn read_additions(
+        &mut self,
+        ranges: &[AdditionRange],
+        additions: &mut Vec<BlockAddition>,
+    ) -> Result<()> {
+        additions.clear();
+        for AdditionRange { id, range } in ranges {
+            let mut data = Vec::new();
+            self.read_frame(*range, &[], &mut data)?;
+            additions.push(BlockAddition { id: *id, data });
+        }
+        Ok(())
     }
 
     /// Reads a variable-length integer that ends before `stop`, keeping its length marker.
@@ -395,6 +417,16 @@ pub(crate) struct Cue {
     pub(crate) timecode: i64,
     /// From the start of the file.
     pub(crate) cluster_position: u64,
+    /// Position of the block, from the start of the payload of the cluster.
+    pub(crate) block_position: Option<u64>,
+}
+
+/// Index of a file.
+#[derive(Debug, Default)]
+pub(crate) struct Cues {
+    pub(crate) points: Vec<Cue>,
+    /// Whether some tell where their block is in its cluster, or how long it lasts.
+    pub(crate) are_detailed: bool,
 }
 
 /// General information about the input.
@@ -427,6 +459,8 @@ pub(crate) struct ClusterScanner {
 #[derive(Debug)]
 pub(crate) struct Cluster {
     timecode: u64,
+    /// Whether it tells the size of the previous one.
+    pub(crate) has_previous_size: bool,
     position: u64,
     /// Absent when the size of the cluster is unknown, as in live recordings.
     stop: Option<u64>,
@@ -442,7 +476,15 @@ pub(crate) struct Block {
     /// Duration of all the frames together, in timecode units.
     pub(crate) duration: Option<u64>,
     pub(crate) discard_padding_ns: Option<i64>,
+    pub(crate) additions: Vec<AdditionRange>,
     pub(crate) frames: Vec<FrameRange>,
+}
+
+/// Where additional data of a block is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdditionRange {
+    pub(crate) id: u64,
+    pub(crate) range: FrameRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,22 +630,31 @@ fn read_seek_entry<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> R
 }
 
 /// Reads the cues at `position`, up to where they are damaged. Fails if there are no cues there.
-pub(crate) fn read_cues<R: Read + Seek>(source: &mut Source<R>, position: u64, segment_start: u64) -> Result<Vec<Cue>> {
+///
+/// The number of the main track tells which position to use when a cue point has several.
+pub(crate) fn read_cues<R: Read + Seek>(
+    source: &mut Source<R>,
+    position: u64,
+    segment_start: u64,
+    main_track: Option<u64>,
+) -> Result<Cues> {
     let parent = source.child(position, source.len)?;
     if parent.id != id::CUES {
         return Err(ParseError::invalid(position, "the cues are not at their position"));
     }
-    let mut cues = Vec::new();
+    let mut cues = Cues::default();
     let mut position = parent.start;
     while position < parent.end {
         let Some(element) = valid(source.child(position, parent.end))? else {
             break;
         };
         if element.id == id::CUE_POINT {
-            if let Some((timecode, position)) = valid(read_cue_point(source, element))?.flatten() {
-                cues.push(Cue {
+            if let Some((timecode, position)) = valid(read_cue_point(source, element, main_track))?.flatten() {
+                cues.are_detailed |= position.block.is_some() || position.has_duration;
+                cues.points.push(Cue {
                     timecode,
-                    cluster_position: segment_start + position,
+                    cluster_position: segment_start + position.cluster,
+                    block_position: position.block,
                 });
             }
         }
@@ -612,30 +663,63 @@ pub(crate) fn read_cues<R: Read + Seek>(source: &mut Source<R>, position: u64, s
     Ok(cues)
 }
 
-/// Returns the time of a cue point, and the first position of a cluster that it gives, whatever its track.
-fn read_cue_point<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<(i64, u64)>> {
+/// Position in a cue point.
+#[derive(Debug, Clone, Copy)]
+struct CuePosition {
+    track: Option<u64>,
+    cluster: u64,
+    block: Option<u64>,
+    has_duration: bool,
+}
+
+/// Returns the time of a cue point, and the position that it gives for the main track, or else the first one.
+fn read_cue_point<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    main_track: Option<u64>,
+) -> Result<Option<(i64, CuePosition)>> {
     let mut timecode = None;
-    let mut cluster_position = None;
+    let mut chosen: Option<CuePosition> = None;
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
         match element.id {
             id::CUE_TIME => timecode = i64::try_from(source.uint(element)?).ok(),
-            id::CUE_TRACK_POSITIONS if cluster_position.is_none() => {
-                let mut position = element.start;
-                while position < element.end {
-                    let child = source.child(position, element.end)?;
-                    if child.id == id::CUE_CLUSTER_POSITION {
-                        cluster_position = Some(source.uint(child)?);
-                    }
-                    position = child.end;
-                }
+            id::CUE_TRACK_POSITIONS => {
+                let found = read_cue_position(source, element)?;
+                let is_better = |found: &CuePosition| chosen.is_none() || found.track == main_track;
+                chosen = found.filter(is_better).or(chosen);
             }
             _ => {}
         }
         position = element.end;
     }
-    Ok(timecode.zip(cluster_position))
+    Ok(timecode.zip(chosen))
+}
+
+fn read_cue_position<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<CuePosition>> {
+    let mut track = None;
+    let mut cluster = None;
+    let mut block = None;
+    let mut has_duration = false;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::CUE_TRACK => track = valid(source.uint(element))?,
+            id::CUE_CLUSTER_POSITION => cluster = Some(source.uint(element)?),
+            id::CUE_RELATIVE_POSITION => block = valid(source.uint(element))?,
+            id::CUE_DURATION => has_duration = true,
+            _ => {}
+        }
+        position = element.end;
+    }
+    Ok(cluster.map(|cluster| CuePosition {
+        track,
+        cluster,
+        block,
+        has_duration,
+    }))
 }
 
 struct InputSegment {
@@ -882,6 +966,16 @@ fn read_other_track_settings<R: Read + Seek>(
             }
             id::LANGUAGE => track.language = Some(source.text(element)?),
             id::LANGUAGE_BCP47 => track.language_bcp47 = Some(source.text(element)?),
+            id::FLAG_ENABLED => track.is_enabled = valid(source.uint(element))? != Some(0),
+            id::FLAG_LACING => track.may_have_lacing = valid(source.uint(element))? != Some(0),
+            id::CODEC_NAME => track.codec_name = Some(source.text(element)?).filter(|name| !name.is_empty()),
+            id::MAX_BLOCK_ADDITION_ID => track.max_block_addition_id = valid(source.uint(element))?.unwrap_or(0),
+            id::BLOCK_ADDITION_MAPPING => {
+                source.charge_metadata(position, MAPPING_LEN)?;
+                track
+                    .block_addition_mappings
+                    .extend(valid(read_mapping(source, element))?);
+            }
             id::FLAG_DEFAULT => is_default = valid(source.uint(element))? != Some(0),
             id::FLAG_FORCED => track.is_forced = valid(source.uint(element))?.unwrap_or(0) != 0,
             id::DEFAULT_DURATION => track.default_duration_ns = valid(source.positive_uint(element))?,
@@ -891,6 +985,23 @@ fn read_other_track_settings<R: Read + Seek>(
     }
     track.is_default = is_default;
     Ok(track)
+}
+
+fn read_mapping<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<BlockAdditionMapping> {
+    let mut mapping = BlockAdditionMapping::default();
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::BLOCK_ADD_ID_VALUE => mapping.id = Some(source.uint(element)?),
+            id::BLOCK_ADD_ID_NAME => mapping.name = Some(source.text(element)?),
+            id::BLOCK_ADD_ID_TYPE if element.len() > 0 => mapping.kind = source.uint(element)?,
+            id::BLOCK_ADD_ID_EXTRA_DATA => mapping.extra_data = Some(source.bytes(element)?),
+            _ => {}
+        }
+        position = element.end;
+    }
+    Ok(mapping)
 }
 
 fn read_video<R: Read + Seek>(
@@ -908,6 +1019,9 @@ fn read_video<R: Read + Seek>(
     while position < parent.end {
         let element = source.child(position, parent.end)?;
         match element.id {
+            // A size that is missing is 0, and is written like this in copies.
+            id::PIXEL_WIDTH if detail == Detail::All => size.width = source.u32(element)?,
+            id::PIXEL_HEIGHT if detail == Detail::All => size.height = source.u32(element)?,
             id::PIXEL_WIDTH => size.width = source.positive_u32(element)?,
             id::PIXEL_HEIGHT => size.height = source.positive_u32(element)?,
             id::FRAME_RATE => {
@@ -959,6 +1073,15 @@ fn read_other_video_settings<R: Read + Seek>(
                 let unit = valid(source.uint(element))?.and_then(DisplayUnit::from_code);
                 settings.display_unit = unit.unwrap_or_default();
             }
+            id::ASPECT_RATIO_TYPE => {
+                let kind = valid(source.uint(element))?.and_then(AspectRatioType::from_code);
+                settings.aspect_ratio_type = kind.unwrap_or_default();
+            }
+            id::FLAG_INTERLACED => {
+                let interlacing = valid(source.uint(element))?.and_then(Interlacing::from_code);
+                settings.interlacing = interlacing.unwrap_or_default();
+            }
+            id::ALPHA_MODE => settings.has_alpha = valid(source.uint(element))? == Some(1),
             id::STEREO_MODE => {
                 let mode = valid(source.uint(element))?.and_then(StereoMode::from_code);
                 settings.stereo_mode = mode.unwrap_or_default();
@@ -1192,6 +1315,7 @@ impl Cluster {
     /// Reads until the first block. Returns `None` when there are no blocks.
     fn open<R: Read + Seek>(source: &mut Source<R>, payload: u64, stop: Option<u64>) -> Result<Option<Self>> {
         let mut timecode = None;
+        let mut has_previous_size = false;
         let mut position = payload;
         while stop.map_or(true, |stop| position < stop) {
             let (id, size_offset) = source.read_id(position, stop)?;
@@ -1211,10 +1335,12 @@ impl Cluster {
             }
             match id {
                 id::TIMECODE if element.len() > 0 => timecode = Some(source.uint(element)?),
+                id::PREV_SIZE => has_previous_size = true,
                 _ if is_block => {
                     let timecode = timecode.ok_or_else(|| ParseError::invalid(payload, "a cluster has no timecode"))?;
                     return Ok(Some(Self {
                         timecode,
+                        has_previous_size,
                         position,
                         stop,
                     }));
@@ -1290,6 +1416,7 @@ pub(crate) fn read_block_group<R: Read + Seek>(
     let mut has_reference = false;
     let mut duration = None;
     let mut discard_padding_ns = None;
+    let mut additions = Vec::new();
 
     let mut position = parent.start;
     while position < parent.end {
@@ -1302,6 +1429,9 @@ pub(crate) fn read_block_group<R: Read + Seek>(
                 has_reference = true;
             }
             id::DISCARD_PADDING if element.len() > 0 => discard_padding_ns = Some(source.int(element)?),
+            id::BLOCK_ADDITIONS if additions.is_empty() => {
+                additions = valid(read_addition_ranges(source, element))?.unwrap_or_default();
+            }
             _ => {}
         }
         position = element.end;
@@ -1312,8 +1442,44 @@ pub(crate) fn read_block_group<R: Read + Seek>(
         is_keyframe: !has_reference,
         duration,
         discard_padding_ns,
+        additions,
         ..block
     })
+}
+
+fn read_addition_ranges<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<AdditionRange>> {
+    let mut additions = Vec::new();
+    let mut position = parent.start;
+    while position < parent.end && additions.len() < MAX_ADDITIONS {
+        let element = source.child(position, parent.end)?;
+        if element.id == id::BLOCK_MORE {
+            additions.extend(valid(read_addition_range(source, element))?.flatten());
+        }
+        position = element.end;
+    }
+    Ok(additions)
+}
+
+fn read_addition_range<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<AdditionRange>> {
+    let mut id = 1;
+    let mut range = None;
+    let mut position = parent.start;
+    while position < parent.end {
+        let element = source.child(position, parent.end)?;
+        match element.id {
+            id::BLOCK_ADD_ID => id = source.positive_uint(element)?,
+            id::BLOCK_ADDITIONAL if element.len() <= MAX_FRAME_LEN => {
+                let len = usize::try_from(element.len()).ok();
+                range = len.map(|len| FrameRange {
+                    offset: element.start,
+                    len,
+                });
+            }
+            _ => {}
+        }
+        position = element.end;
+    }
+    Ok(range.map(|range| AdditionRange { id, range }))
 }
 
 pub(crate) fn read_block<R: Read + Seek>(
@@ -1358,6 +1524,7 @@ pub(crate) fn read_block<R: Read + Seek>(
         is_keyframe: flags & KEYFRAME_FLAG != 0,
         duration: None,
         discard_padding_ns: None,
+        additions: Vec::new(),
         frames,
     })
 }

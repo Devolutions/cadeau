@@ -9,12 +9,12 @@ use std::{mem, vec};
 
 use crate::ebml::id;
 use crate::encoding::TrackEncoding;
-use crate::header::{SegmentHeader, TrackNumber};
+use crate::header::{BlockAddition, SegmentHeader, TrackNumber};
 use crate::metadata::resolve_tags;
 use crate::mux::Frame;
 use crate::parse::{
-    read_block, read_block_group, read_cues, read_header, valid, Block, Cue, Detail, Element, FrameRange, InputHeader,
-    ParseError, Result, Source,
+    read_block, read_block_group, read_cues, read_header, valid, AdditionRange, Block, Cue, Detail, Element,
+    FrameRange, InputHeader, ParseError, Result, Source,
 };
 use crate::remux::{map_all_tracks, TrackMapping};
 
@@ -55,13 +55,15 @@ pub struct Reader<R> {
     block: Option<OpenBlock>,
     /// The last frame.
     data: Vec<u8>,
+    /// What goes with the last frame.
+    additions: Vec<BlockAddition>,
     /// Tracks whose frames are skipped.
     disabled: BTreeSet<TrackNumber>,
     /// Whether an error prevents from going further.
     is_stopped: bool,
 }
 
-/// Frame returned by [`Reader::next_frame`].
+/// Frame with what goes with it, returned by [`Reader::next_frame`] or for [`Muxer::write_packet`](crate::Muxer::write_packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Packet<'a> {
@@ -69,6 +71,20 @@ pub struct Packet<'a> {
     pub frame: Frame<'a>,
     /// How long the frame lasts, when the file tells it.
     pub duration_ns: Option<u64>,
+    /// Additional data, such as the transparency of the picture.
+    pub additions: &'a [BlockAddition],
+}
+
+impl<'a> Packet<'a> {
+    /// Creates a packet that has only a frame.
+    #[must_use]
+    pub const fn new(frame: Frame<'a>) -> Self {
+        Self {
+            frame,
+            duration_ns: None,
+            additions: &[],
+        }
+    }
 }
 
 /// What may change in the header of a file that is still being written.
@@ -109,8 +125,13 @@ struct Index {
     start: u64,
     /// Clusters found so far, by position.
     clusters: BTreeMap<u64, KnownCluster>,
-    /// Sorted by position, without duplicates. Absent when they were not read yet.
+    /// Sorted by position, with one per cluster. Absent when they were not read yet.
     cues: Option<Vec<Cue>>,
+    /// Positions of blocks from the cues, from the start of the payload of their cluster. The key is the position of the
+    /// cluster and the timecode of the block.
+    blocks: BTreeMap<(u64, i64), u64>,
+    /// Whether the cues have such positions, or durations.
+    are_cues_detailed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -130,6 +151,8 @@ struct OpenBlock {
     duration_ns: Option<u64>,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
+    /// Given with the first frame.
+    additions: Vec<AdditionRange>,
     frames: vec::IntoIter<FrameRange>,
 }
 
@@ -143,6 +166,7 @@ pub(crate) struct BlockInfo {
     pub(crate) duration_ns: Option<u64>,
     pub(crate) is_keyframe: bool,
     pub(crate) discard_padding_ns: Option<i64>,
+    pub(crate) additions: Vec<AdditionRange>,
     pub(crate) frames: Vec<FrameRange>,
 }
 
@@ -204,6 +228,7 @@ impl<R: Read + Seek> Reader<R> {
             cursor: Cursor::at(start),
             block: None,
             data: Vec::new(),
+            additions: Vec::new(),
             disabled: BTreeSet::new(),
             is_stopped: false,
         })
@@ -262,6 +287,8 @@ impl<R: Read + Seek> Reader<R> {
         let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
         self.source
             .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
+        self.source
+            .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
         block.timestamp_ns = timestamp_ns.saturating_add(block.duration_ns.unwrap_or(0));
         self.is_stopped = false;
@@ -274,6 +301,7 @@ impl<R: Read + Seek> Reader<R> {
                 data: &self.data,
             },
             duration_ns: block.duration_ns,
+            additions: &self.additions,
         }))
     }
 
@@ -389,6 +417,7 @@ impl<R: Read + Seek> Reader<R> {
                     duration_ns: block.duration_ns,
                     is_keyframe: block.is_keyframe,
                     discard_padding_ns: block.discard_padding_ns,
+                    additions: block.additions,
                     frames: block.frames.collect(),
                 }));
             }
@@ -457,6 +486,7 @@ impl<R: Read + Seek> Reader<R> {
             duration_ns: block_duration_ns.or(default_duration_ns),
             is_keyframe: block.is_keyframe,
             discard_padding_ns: block.discard_padding_ns,
+            additions: block.additions,
             frames: block.frames.into_iter(),
         }))
     }
@@ -471,12 +501,18 @@ impl<R: Read + Seek> Reader<R> {
 
     fn load_cues(&mut self) -> Result<()> {
         if self.index.cues.is_none() {
+            let main_track = self.main_track();
             let cues = match self.segment.cues_position {
-                Some(position) => valid(read_cues(&mut self.source, position, self.segment.start))?.unwrap_or_default(),
-                None => Vec::new(),
+                Some(position) => valid(read_cues(&mut self.source, position, self.segment.start, main_track))?,
+                None => None,
             };
+            let cues = cues.unwrap_or_default();
+            self.index.are_cues_detailed = cues.are_detailed;
             let start = self.index.start;
-            let mut cues: Vec<_> = cues.into_iter().filter(|cue| cue.cluster_position >= start).collect();
+            let mut cues = cues.points;
+            cues.retain(|cue| cue.cluster_position >= start);
+            let to_block = |cue: &Cue| Some(((cue.cluster_position, cue.timecode), cue.block_position?));
+            self.index.blocks = cues.iter().filter_map(to_block).collect();
             cues.sort_unstable_by_key(|cue| (cue.cluster_position, cue.timecode));
             cues.dedup_by_key(|cue| cue.cluster_position);
             self.index.cues = Some(cues);
@@ -583,6 +619,7 @@ impl<R: Read + Seek> Reader<R> {
                     // The cues belong to another file, or to a file that was changed.
                     _ => {
                         self.index.cues = Some(Vec::new());
+                        self.index.blocks.clear();
                         break;
                     }
                 }
@@ -637,7 +674,11 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         };
         let mut keyframe = None;
-        let mut next = Cursor::at(position);
+        let from_cue = match timecode {
+            Some(timecode) => self.keyframe_from_cue(position, timecode)?,
+            None => None,
+        };
+        let mut next = from_cue.unwrap_or_else(|| Cursor::at(position));
         loop {
             let cursor = next;
             match valid(next.step(&mut self.source, self.segment.stop))? {
@@ -660,6 +701,67 @@ impl<R: Read + Seek> Reader<R> {
         }
         Ok(keyframe)
     }
+
+    /// Returns the cursor to read the last keyframe of a cluster at or before `timecode` that has a cue, if the cue is right.
+    fn keyframe_from_cue(&mut self, position: u64, timecode: i64) -> Result<Option<Cursor>> {
+        let mut blocks = self.index.blocks.range((position, i64::MIN)..=(position, timecode));
+        let Some((&(_, timecode), &block_position)) = blocks.next_back() else {
+            return Ok(None);
+        };
+        let mut cursor = Cursor::at(position);
+        let mut payload = None;
+        while cursor.cluster.map_or(true, |cluster| cluster.timecode.is_none()) {
+            match valid(cursor.step(&mut self.source, self.segment.stop))? {
+                Some(Step::Cluster) if payload.is_none() => payload = Some(cursor.position),
+                Some(Step::Other(_)) if payload.is_some() => {}
+                _ => return Ok(None),
+            }
+        }
+        cursor.position = payload.unwrap_or(position).saturating_add(block_position);
+        let mut next = cursor;
+        let is_right = match valid(next.step(&mut self.source, self.segment.stop))? {
+            Some(Step::Block(block)) => {
+                Some(block.track) == self.main_track() && block.is_keyframe && block.timecode == timecode
+            }
+            _ => false,
+        };
+        Ok(is_right.then_some(cursor))
+    }
+
+    /// Tells what a copy needs to have the same index.
+    pub(crate) fn index_style(&mut self) -> Result<IndexStyle> {
+        self.load_cues()?;
+        Ok(IndexStyle {
+            has_detailed_cues: self.index.are_cues_detailed,
+            has_previous_sizes: self.has_previous_size()?,
+        })
+    }
+
+    /// Returns whether the second cluster tells the size of the first one.
+    fn has_previous_size(&mut self) -> Result<bool> {
+        let Some((first, _)) = self.next_cluster(Cursor::at(self.index.start), None)? else {
+            return Ok(false);
+        };
+        let Some((second, _)) = self.cluster_after(first)? else {
+            return Ok(false);
+        };
+        let mut cursor = Cursor::at(second);
+        loop {
+            match valid(cursor.step(&mut self.source, self.segment.stop))? {
+                Some(Step::Other(element)) if element.id == id::PREV_SIZE => return Ok(true),
+                Some(Step::Cluster) if cursor.cluster.is_some_and(|cluster| cluster.start == second) => {}
+                Some(Step::Other(_)) if cursor.cluster.is_some() => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+}
+
+/// What the index of a file has besides the positions of the clusters.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IndexStyle {
+    pub(crate) has_detailed_cues: bool,
+    pub(crate) has_previous_sizes: bool,
 }
 
 /// Reads the header, and the tags and chapters that it places after the first cluster.

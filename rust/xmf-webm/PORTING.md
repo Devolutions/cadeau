@@ -44,7 +44,7 @@ field, and because the parser has to tolerate the same damage. The existing crat
 - A damaged timecode at the end of a live recording is an error only if it is entirely in the file. libwebm ignores more
   of these cases when the rest of the cluster ends after the file.
 - Limits protect from hostile input: 64 MiB for tags, names and codec data, 256 MiB for audio that waits for video.
-- libwebm features that libxmf does not use are not ported: chunking, accurate cluster durations and block additions.
+- libwebm features that libxmf does not use are not ported: chunking and accurate cluster durations.
 
 ## Options
 
@@ -56,13 +56,35 @@ The output is the one of libwebm unless one of these is used:
 - `SegmentHeader::has_only_keyframe_cues` leaves out the cues that do not lead to a keyframe.
 - `SegmentHeader::has_sorted_blocks` puts held audio after the video frames that are older, where libwebm puts it before. Media
   Source in Chromium 156 refuses files with blocks that are not in order, such as those of FFmpeg with Opus.
+- `SegmentHeader::has_detailed_cues` adds the position of the block in its cluster to each cue, and its duration when it is known.
+  `Reader` then goes straight to the keyframe, without the rest of the cluster. The duration is not needed for this.
+- `SegmentHeader::has_previous_sizes` adds the size of the previous cluster to each cluster (`PrevSize`).
 - `RemuxOptions::cues_first` calculates the room from the input. A little of it is left empty.
 - `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video, audio and WebVTT tracks are
   copied with their settings, and so are the chapters and the tags, which go to the start of the file. The blocks are in order,
-  and the cues index the keyframes of the video. These are still lost: other tracks, all the lists of chapters but the first
-  one, transparency, and the flags of tracks other than default and forced. Invalid values are left out.
+  and the cues index the keyframes of the video. The two details above are written when the input has them. These are still
+  lost: other tracks, and all the lists of chapters but the first one. Invalid values are left out.
 
 In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter.
+
+## Other elements of WebM
+
+These are not in libxmf, and are written only when they are not the default value. `Reader`, `keep_all`, `cut`, `join` and `split`
+keep them.
+
+- `Track`: `FlagEnabled`, `FlagLacing`, `CodecName`, `MaxBlockAdditionID`, `BlockAdditionMapping`. `VideoSettings`:
+  `FlagInterlaced`, `AspectRatioType`, `AlphaMode`.
+- `Packet::additions`: data that goes with a frame (`BlockAdditions`), such as its transparency, whose ID is 1. The frame is
+  then in a `BlockGroup`, and `ReferenceBlock` tells that it is not a keyframe. The reference is relative, as the format wants. It
+  is always the previous frame of the track, although the crate does not know which one the decoder uses.
+- `Chapter::string_uid`, `ChapterTitle::countries`, `Tag::level_name` (`TargetType`), `SimpleTag::is_default`, `SimpleTag::binary`.
+- Media Source in Chromium 156 refuses a file that has a `BlockAdditionMapping`, but plays it from a URL. It accepts the other ones.
+- A cluster can have a wrong `PrevSize`: it is written again, and never used to read. `cut` and `join` only look at the second
+  cluster to know if there are some.
+- With `keep_all`, `cut`, `join` and `split`, a video whose size is missing is copied with a size of 0, that `Reader` accepts. The
+  default remux does the same as libxmf, which refuses its own copy.
+
+The elements of the WebM container guidelines that are still ignored are the ones for encryption.
 
 ## Reader
 
@@ -99,7 +121,7 @@ These are not in libxmf, and nothing writes them by default. They follow the Web
 - There is one list of chapters. When reading, chapters inside others are put in the same list, and hidden ones are left out.
 - Tags refer to the tracks by their unique ID in a file, and by `TrackNumber` here. A tag about something that is not copied is
   left out, rather than being about the whole file.
-- Binary tags are left out, and so are tags inside tags below 8 levels.
+- Tags inside tags are left out below 8 levels.
 - After a seek, a text that started before the keyframe is not returned, even if it still lasts.
 
 What other programs do with a file that has the four kinds of text, chapters and tags. All of them play it.
@@ -133,6 +155,8 @@ times again.
   lose the synchronization. Gaps below 5 ms are left, but are added up.
 - A recording starts when the picture and the sound of the previous one are finished. The sound that its delay hides is dropped, so
   the first 100 ms of sound are not exactly the original ones.
+- All the videos must be transparent, or none, with the same kinds of additional data. Other settings that differ go back to their
+  default value.
 - Text tracks with the same kind, language and name become one. Tags that the first recording does not have are added.
 - A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
 - Frames are sorted by time if they are less than a second away from their place.

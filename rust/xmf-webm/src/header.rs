@@ -63,6 +63,12 @@ pub struct SegmentHeader {
     /// players then start to decode earlier, from another keyframe. The cues are at the end of the file when this is
     /// absent, or too small for a single cue point. Live outputs ignore it.
     pub cues_room: Option<usize>,
+    /// Whether the cues also tell where each block is in its cluster, and how long it lasts when this is known.
+    ///
+    /// Players then reach the block faster when it is not at the start of its cluster. A cue point takes about 4 more bytes.
+    pub has_detailed_cues: bool,
+    /// Whether each cluster has the size of the previous one, which lets players read the file backward.
+    pub has_previous_sizes: bool,
     /// Tags, written before the first cluster. [`Muxer::add_tag`](crate::Muxer::add_tag) can add other ones later.
     pub tags: Vec<Tag>,
     /// Chapters, in order, written before the first cluster.
@@ -86,6 +92,8 @@ impl SegmentHeader {
             has_only_keyframe_cues: false,
             has_sorted_blocks: false,
             cues_room: None,
+            has_detailed_cues: false,
+            has_previous_sizes: false,
             tags: Vec::new(),
             chapters: Vec::new(),
         }
@@ -257,18 +265,28 @@ pub struct Track {
     pub language: Option<Vec<u8>>,
     /// Language, as a BCP 47 tag such as `fr-CA`. Recent readers prefer it to [`language`](Self::language).
     pub language_bcp47: Option<Vec<u8>>,
+    /// Whether the track can be used. This is the default. Players must ignore the other ones.
+    pub is_enabled: bool,
     /// Whether players can choose the track by themselves. This is the default.
     pub is_default: bool,
     /// Whether players must show the track, for instance subtitles for the parts in another language.
     pub is_forced: bool,
+    /// Whether a block may have several frames. This is the default, although this crate only writes one.
+    pub may_have_lacing: bool,
     /// Duration of each frame, in nanoseconds, when they all have the same.
     pub default_duration_ns: Option<u64>,
     /// Initialization data of the codec.
     pub codec_private: Option<Vec<u8>>,
+    /// Name of the codec to show to users, as UTF-8.
+    pub codec_name: Option<Vec<u8>>,
     /// Delay added by the codec, in nanoseconds.
     pub codec_delay_ns: u64,
     /// Duration to decode before the position of a seek, in nanoseconds.
     pub seek_pre_roll_ns: u64,
+    /// Highest [ID](BlockAddition::id) of the data that goes with the frames, or 0 if there is none.
+    pub max_block_addition_id: u64,
+    /// What the data that goes with the frames is.
+    pub block_addition_mappings: Vec<BlockAdditionMapping>,
     /// What is specific to video, audio or text.
     pub settings: TrackSettings,
 }
@@ -284,7 +302,10 @@ impl Track {
                 cropping: Cropping::default(),
                 display_size: None,
                 display_unit: DisplayUnit::Pixels,
+                aspect_ratio_type: AspectRatioType::Free,
+                interlacing: Interlacing::Unknown,
                 stereo_mode: StereoMode::Mono,
+                has_alpha: false,
                 frame_rate: None,
                 colour: None,
                 projection: None,
@@ -341,12 +362,17 @@ impl Track {
             name: None,
             language: None,
             language_bcp47: None,
+            is_enabled: true,
             is_default: true,
             is_forced: false,
+            may_have_lacing: true,
             default_duration_ns: None,
             codec_private: None,
+            codec_name: None,
             codec_delay_ns: 0,
             seek_pre_roll_ns: 0,
+            max_block_addition_id: 0,
+            block_addition_mappings: Vec::new(),
             settings,
         }
     }
@@ -401,11 +427,17 @@ impl Track {
             put_uint(out, id::TRACK_NUMBER, number);
             put_uint(out, id::TRACK_UID, self.uid.unwrap_or_else(random_uid));
             put_uint(out, id::TRACK_TYPE, self.track_type());
+            if !self.is_enabled {
+                put_uint(out, id::FLAG_ENABLED, 0);
+            }
             if !self.is_default {
                 put_uint(out, id::FLAG_DEFAULT, 0);
             }
             if self.is_forced {
                 put_uint(out, id::FLAG_FORCED, 1);
+            }
+            if !self.may_have_lacing {
+                put_uint(out, id::FLAG_LACING, 0);
             }
             if let Some(duration) = self.default_duration_ns.filter(|duration| *duration > 0) {
                 put_uint(out, id::DEFAULT_DURATION, duration);
@@ -416,9 +448,18 @@ impl Track {
             if self.seek_pre_roll_ns > 0 {
                 put_uint(out, id::SEEK_PRE_ROLL, self.seek_pre_roll_ns);
             }
+            if self.max_block_addition_id > 0 {
+                put_uint(out, id::MAX_BLOCK_ADDITION_ID, self.max_block_addition_id);
+            }
+            for mapping in &self.block_addition_mappings {
+                mapping.write(out);
+            }
             put_bytes(out, id::CODEC_ID, self.codec_id.as_bytes());
             if let Some(data) = self.codec_private.as_ref().filter(|data| !data.is_empty()) {
                 put_bytes(out, id::CODEC_PRIVATE, data);
+            }
+            if let Some(name) = &self.codec_name {
+                put_bytes(out, id::CODEC_NAME, name);
             }
             if let Some(name) = &self.name {
                 put_bytes(out, id::NAME, name);
@@ -433,6 +474,47 @@ impl Track {
                 TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out)),
                 TrackSettings::Audio(audio) => put_master(out, id::AUDIO, |out| audio.write(out)),
                 TrackSettings::Text => {}
+            }
+        });
+    }
+}
+
+/// Data that goes with a frame, for players that know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockAddition {
+    /// What the data is. 1 depends on the codec: it is the transparency of a video track that [has some](VideoSettings::has_alpha).
+    /// The [mappings](Track::block_addition_mappings) describe the other values.
+    pub id: u64,
+    /// The data.
+    pub data: Vec<u8>,
+}
+
+/// Description of the data that goes with the frames of a track.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlockAdditionMapping {
+    /// [ID](BlockAddition::id) of the data that this describes. When it is absent, this is about the whole track.
+    pub id: Option<u64>,
+    /// Name to show to users, as UTF-8.
+    pub name: Option<Vec<u8>>,
+    /// Registered type of the data, such as 4 for what ITU-T T.35 defines, like HDR10+. With 0, it depends on the codec.
+    pub kind: u64,
+    /// Settings that the type of data needs.
+    pub extra_data: Option<Vec<u8>>,
+}
+
+impl BlockAdditionMapping {
+    fn write(&self, out: &mut Vec<u8>) {
+        put_master(out, id::BLOCK_ADDITION_MAPPING, |out| {
+            if let Some(id) = self.id {
+                put_uint(out, id::BLOCK_ADD_ID_VALUE, id);
+            }
+            if let Some(name) = &self.name {
+                put_bytes(out, id::BLOCK_ADD_ID_NAME, name);
+            }
+            // This element is mandatory.
+            put_uint(out, id::BLOCK_ADD_ID_TYPE, self.kind);
+            if let Some(data) = &self.extra_data {
+                put_bytes(out, id::BLOCK_ADD_ID_EXTRA_DATA, data);
             }
         });
     }
@@ -522,6 +604,64 @@ impl DisplayUnit {
     }
 }
 
+/// How the shape of a picture may change when it is resized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum AspectRatioType {
+    /// The picture can have any shape.
+    #[default]
+    Free,
+    /// The width and the height keep their ratio.
+    Keep,
+    /// The size does not change.
+    Fixed,
+}
+
+impl AspectRatioType {
+    fn code(self) -> u64 {
+        match self {
+            Self::Free => 0,
+            Self::Keep => 1,
+            Self::Fixed => 2,
+        }
+    }
+
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        [Self::Free, Self::Keep, Self::Fixed]
+            .into_iter()
+            .find(|kind| kind.code() == code)
+    }
+}
+
+/// Whether the frames of a video have two fields, taken at different times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Interlacing {
+    /// The file does not tell.
+    #[default]
+    Unknown,
+    /// There are two fields.
+    Interlaced,
+    /// Each frame is a whole picture.
+    Progressive,
+}
+
+impl Interlacing {
+    fn code(self) -> u64 {
+        match self {
+            Self::Unknown => 0,
+            Self::Interlaced => 1,
+            Self::Progressive => 2,
+        }
+    }
+
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        [Self::Unknown, Self::Interlaced, Self::Progressive]
+            .into_iter()
+            .find(|interlacing| interlacing.code() == code)
+    }
+}
+
 /// Settings of a video track.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -534,8 +674,16 @@ pub struct VideoSettings {
     pub display_size: Option<Dimensions>,
     /// Unit of the display size.
     pub display_unit: DisplayUnit,
+    /// How the shape of the picture may change when it is resized.
+    pub aspect_ratio_type: AspectRatioType,
+    /// Whether the frames have two fields.
+    pub interlacing: Interlacing,
     /// Layout of the two views of a stereoscopic video.
     pub stereo_mode: StereoMode,
+    /// Whether the frames come with their transparency, as the [data](BlockAddition) that has the ID 1.
+    ///
+    /// [`Track::max_block_addition_id`] must then be at least 1.
+    pub has_alpha: bool,
     /// Informational frame rate, in frames per second.
     pub frame_rate: Option<f32>,
     /// Colour description. Players guess when it is absent.
@@ -565,8 +713,17 @@ impl VideoSettings {
         if self.display_unit != DisplayUnit::Pixels {
             put_uint(out, id::DISPLAY_UNIT, self.display_unit.code());
         }
+        if self.aspect_ratio_type != AspectRatioType::Free {
+            put_uint(out, id::ASPECT_RATIO_TYPE, self.aspect_ratio_type.code());
+        }
+        if self.interlacing != Interlacing::Unknown {
+            put_uint(out, id::FLAG_INTERLACED, self.interlacing.code());
+        }
         if self.stereo_mode != StereoMode::Mono {
             put_uint(out, id::STEREO_MODE, self.stereo_mode.code());
+        }
+        if self.has_alpha {
+            put_uint(out, id::ALPHA_MODE, 1);
         }
         if let Some(frame_rate) = self.frame_rate.filter(|rate| *rate > 0.0) {
             put_float(out, id::FRAME_RATE, frame_rate);

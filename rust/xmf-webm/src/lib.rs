@@ -64,8 +64,9 @@ pub use av1::Av1Config;
 pub use edit::{cut, cut_file, join, join_files, split, split_file, JoinError, Part, SplitLimits};
 pub use encoding::TrackEncoding;
 pub use header::{
-    AudioSettings, Chromaticity, CodecId, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection,
-    SegmentHeader, StereoMode, Track, TrackNumber, TrackSettings, VideoSettings,
+    AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
+    Dimensions, DisplayUnit, Interlacing, MasteringMetadata, Projection, SegmentHeader, StereoMode, Track, TrackNumber,
+    TrackSettings, VideoSettings,
 };
 pub use metadata::{Chapter, ChapterTitle, SimpleTag, Tag, TagTarget};
 pub use mux::{Frame, MuxError, Muxer};

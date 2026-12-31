@@ -208,6 +208,14 @@ fn ignore_damage(error: ParseError) -> Result<(), ParseError> {
     }
 }
 
+/// Gives a copy the same details in its index as the recording.
+fn keep_index_style<R: Read + Seek>(header: &mut SegmentHeader, reader: &mut Reader<R>) -> Result<(), ParseError> {
+    let style = reader.index_style()?;
+    header.has_detailed_cues |= style.has_detailed_cues;
+    header.has_previous_sizes |= style.has_previous_sizes;
+    Ok(())
+}
+
 /// Sets what is the same for all the copies.
 fn prepare_header(header: &mut SegmentHeader) {
     header.has_only_keyframe_cues = true;

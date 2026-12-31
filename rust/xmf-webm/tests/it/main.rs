@@ -2,6 +2,7 @@
 
 mod av1;
 mod corrupted;
+mod details;
 mod ebml;
 mod edit;
 mod encoding;

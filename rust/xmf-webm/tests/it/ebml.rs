@@ -82,8 +82,39 @@ pub(crate) const TAG: u32 = 0x7373;
 pub(crate) const SIMPLE_TAG: u32 = 0x67C8;
 pub(crate) const TAG_NAME: u32 = 0x45A3;
 pub(crate) const TAG_STRING: u32 = 0x4487;
+pub(crate) const TAG_DEFAULT: u32 = 0x4484;
+pub(crate) const TAG_BINARY: u32 = 0x4485;
+pub(crate) const TARGETS: u32 = 0x63C0;
+pub(crate) const TARGET_TYPE: u32 = 0x63CA;
+pub(crate) const PREV_SIZE: u32 = 0xAB;
+pub(crate) const BLOCK_ADDITIONS: u32 = 0x75A1;
+pub(crate) const BLOCK_MORE: u32 = 0xA6;
+pub(crate) const BLOCK_ADD_ID: u32 = 0xEE;
+pub(crate) const BLOCK_ADDITIONAL: u32 = 0xA5;
+pub(crate) const FLAG_ENABLED: u32 = 0xB9;
+pub(crate) const FLAG_LACING: u32 = 0x9C;
+pub(crate) const CODEC_NAME: u32 = 0x25_8688;
+pub(crate) const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
+pub(crate) const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+pub(crate) const BLOCK_ADD_ID_VALUE: u32 = 0x41F0;
+pub(crate) const BLOCK_ADD_ID_NAME: u32 = 0x41A4;
+pub(crate) const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+pub(crate) const BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
+pub(crate) const FLAG_INTERLACED: u32 = 0x9A;
+pub(crate) const ASPECT_RATIO_TYPE: u32 = 0x54B3;
+pub(crate) const ALPHA_MODE: u32 = 0x53C0;
+pub(crate) const CHAPTERS: u32 = 0x1043_A770;
+pub(crate) const EDITION_ENTRY: u32 = 0x45B9;
+pub(crate) const CHAPTER_ATOM: u32 = 0xB6;
+pub(crate) const CHAPTER_STRING_UID: u32 = 0x5654;
+pub(crate) const CHAPTER_TIME_START: u32 = 0x91;
+pub(crate) const CHAPTER_DISPLAY: u32 = 0x80;
+pub(crate) const CHAP_STRING: u32 = 0x85;
+pub(crate) const CHAP_COUNTRY: u32 = 0x437E;
+pub(crate) const CUE_RELATIVE_POSITION: u32 = 0xF0;
+pub(crate) const CUE_DURATION: u32 = 0xB2;
 
-const MASTERS: [u32; 19] = [
+const MASTERS: [u32; 27] = [
     EBML,
     SEGMENT,
     SEEK_HEAD,
@@ -103,6 +134,14 @@ const MASTERS: [u32; 19] = [
     TAGS,
     TAG,
     SIMPLE_TAG,
+    TARGETS,
+    BLOCK_ADDITIONS,
+    BLOCK_MORE,
+    BLOCK_ADDITION_MAPPING,
+    CHAPTERS,
+    EDITION_ENTRY,
+    CHAPTER_ATOM,
+    CHAPTER_DISPLAY,
 ];
 
 /// Element with offsets from the start of the file.

@@ -87,7 +87,8 @@ fn flatten_tags(header: &SegmentHeader) -> Vec<FlatTag> {
             tag.targets.iter().filter_map(to_track).collect()
         };
         for track in tracks {
-            flat.extend(tag.simple_tags.iter().filter_map(|tag| {
+            let with_text = tag.simple_tags.iter().filter(|tag| tag.binary.is_none());
+            flat.extend(with_text.filter_map(|tag| {
                 Some(FlatTag {
                     track,
                     name: to_text(&tag.name)?,

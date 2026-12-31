@@ -339,6 +339,7 @@ pub unsafe extern "C" fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, ch
                 text,
                 language,
                 language_bcp47,
+                ..ChapterTitle::default()
             }
         }));
         writer.add_chapter(chapter)?;

@@ -193,7 +193,9 @@ fn chapters() -> [Chapter; 3] {
         text: "Début".into(),
         language: Some(b"fre".to_vec()),
         language_bcp47: Some(b"fr-CA".to_vec()),
+        countries: vec![b"ca".to_vec(), b"fr".to_vec()],
     });
+    first.string_uid = Some(b"start".to_vec());
     let mut second = Chapter::new(SECOND, "Alert");
     second.uid = Some(2);
     let mut third = Chapter::new(SECOND + 1, "");

@@ -3,8 +3,10 @@
 use std::io::{Read, Seek, Write};
 
 use super::sorter::{Output, OwnedFrame, WINDOW_NS};
-use super::{check_tracks, enable_tracks, ignore_damage, prepare_header, retarget, signed, unsigned, Part};
-use crate::header::{CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
+use super::{
+    check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed, unsigned, Part,
+};
+use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
 use crate::metadata::{Chapter, TagTarget};
 use crate::opus::{self, Head};
 use crate::reader::{Cursor, Packet, Reader};
@@ -80,6 +82,7 @@ pub(super) struct LongText {
     /// Position in the file after the text.
     position: u64,
     data: Vec<u8>,
+    additions: Vec<BlockAddition>,
 }
 
 impl Plan {
@@ -126,6 +129,7 @@ impl Plan {
 
         let mut header = reader.header().clone();
         prepare_header(&mut header);
+        keep_index_style(&mut header, reader)?;
         move_chapters(&mut header, start_ns, end_ns);
         header.date_utc_ns = header.date_utc_ns.map(|date| date.saturating_add(signed(start_ns)));
         let to_plan = |track: &Track| match (&track.settings, &track.codec_id) {
@@ -239,6 +243,7 @@ impl Plan {
             is_keyframe: true,
             discard_padding_ns: None,
             data: text.data.clone(),
+            additions: text.additions.clone(),
         };
         self.texts = texts.iter().filter(is_shown).map(to_frame).collect();
     }
@@ -355,6 +360,7 @@ impl Plan {
             is_keyframe: frame.is_keyframe || discard_padding_ns.is_some(),
             discard_padding_ns,
             data: frame.data.to_vec(),
+            additions: packet.additions.to_vec(),
         })
     }
 }
@@ -376,14 +382,22 @@ pub(super) fn long_texts<R: Read + Seek>(
     enable_tracks(reader, |header, index| header.tracks[index].is_text());
     reader.rewind();
     while reader.cursor().position() < stop {
-        let (track, start_ns, end_ns, data) = match reader.next_frame() {
-            Ok(Some(Packet { frame, duration_ns, .. })) => {
-                let end_ns = frame.timestamp_ns.saturating_add(duration_ns.unwrap_or(0));
+        let mut text = match reader.next_frame() {
+            Ok(Some(packet)) => {
+                let frame = packet.frame;
+                let end_ns = frame.timestamp_ns.saturating_add(packet.duration_ns.unwrap_or(0));
                 let is_shown = |time: &u64| *time > frame.timestamp_ns && *time < end_ns;
                 if !times_ns.iter().any(is_shown) {
                     continue;
                 }
-                (frame.track, frame.timestamp_ns, end_ns, frame.data.to_vec())
+                LongText {
+                    track: frame.track,
+                    start_ns: frame.timestamp_ns,
+                    end_ns,
+                    position: 0,
+                    data: frame.data.to_vec(),
+                    additions: packet.additions.to_vec(),
+                }
             }
             Ok(None) => break,
             Err(error) => {
@@ -391,13 +405,8 @@ pub(super) fn long_texts<R: Read + Seek>(
                 continue;
             }
         };
-        texts.push(LongText {
-            track,
-            start_ns,
-            end_ns,
-            position: reader.cursor().position(),
-            data,
-        });
+        text.position = reader.cursor().position();
+        texts.push(text);
     }
     Ok(texts)
 }

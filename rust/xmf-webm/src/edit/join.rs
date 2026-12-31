@@ -3,9 +3,13 @@
 use std::io::{Read, Seek, Write};
 
 use super::sorter::{Output, OwnedFrame};
-use super::{check_tracks, enable_tracks, ignore_damage, prepare_header, retarget, signed, unsigned, JoinError};
+use super::{
+    check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed, unsigned, JoinError,
+};
 use crate::av1::Av1Features;
-use crate::header::{random_uid, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings, VideoSettings};
+use crate::header::{
+    random_uid, AspectRatioType, CodecId, Interlacing, SegmentHeader, Track, TrackNumber, TrackSettings, VideoSettings,
+};
 use crate::metadata::{Tag, TagTarget};
 use crate::mux::MuxError;
 use crate::opus::{self, Head};
@@ -194,6 +198,11 @@ impl Plan {
                 chapter.end_ns = chapter.end_ns.map(move_time);
                 // Files that were cut from the same one have the same IDs.
                 let is_used = |uid: &u64| self.header.chapters.iter().any(|other| other.uid == Some(*uid));
+                let is_text_used = |uid: &Vec<u8>| {
+                    let mut others = self.header.chapters.iter();
+                    others.any(|other| other.string_uid.as_ref() == Some(uid))
+                };
+                chapter.string_uid = chapter.string_uid.take().filter(|uid| !is_text_used(uid));
                 let uid = chapter.uid.filter(|uid| !is_used(uid)).unwrap_or_else(random_uid);
                 new_uids.extend(chapter.uid.map(|old| (old, uid)));
                 chapter.uid = Some(uid);
@@ -209,7 +218,8 @@ impl Plan {
             });
             let known = self.header.tags.len();
             for mut tag in tags {
-                let is_same = |other: &&Tag| other.targets == tag.targets && other.level == tag.level;
+                let subject = |tag: &Tag| (tag.targets.clone(), tag.level, tag.level_name.clone());
+                let is_same = |other: &&Tag| subject(other) == subject(&tag);
                 let others = self.header.tags[..known].iter().filter(is_same);
                 let names: Vec<_> = others
                     .flat_map(|other| &other.simple_tags)
@@ -376,6 +386,7 @@ impl<W: Write + Seek> Writer<'_, W> {
                 is_keyframe: true,
                 discard_padding_ns: Some(padding_ns).filter(|padding| *padding > 0),
                 data: opus::silence(sound.is_stereo, frame_count),
+                additions: Vec::new(),
             })?;
             let duration_ns = i64::from(frame_count) * opus::SILENT_FRAME_NS - padding_ns;
             position_ns += duration_ns;
@@ -394,6 +405,7 @@ fn to_owned(packet: &Packet<'_>, track: TrackNumber, timestamp_ns: u64) -> Owned
         is_keyframe: packet.frame.is_keyframe,
         discard_padding_ns: packet.frame.discard_padding_ns,
         data: packet.frame.data.to_vec(),
+        additions: packet.additions.to_vec(),
     }
 }
 
@@ -483,6 +495,7 @@ fn add_input<R: Read + Seek>(
     input_index: usize,
 ) -> Result<InputPlan, RemuxError> {
     check_tracks(input)?;
+    keep_index_style(header, input)?;
     header.timecode_scale_ns = header.timecode_scale_ns.min(input.header().timecode_scale_ns);
     let video_count = |header: &SegmentHeader| header.tracks.iter().filter(|track| track.is_video()).count();
     if input_index > 0 && video_count(input.header()) != video_count(header) {
@@ -504,7 +517,8 @@ fn add_input<R: Read + Seek>(
             (TrackSettings::Text, TrackSettings::Text) => {
                 let key = |track: &Track| {
                     let language = track.language_bcp47.clone().or_else(|| track.language.clone());
-                    (track.codec_id.clone(), language, track.name.clone())
+                    let mappings = track.block_addition_mappings.clone();
+                    (track.codec_id.clone(), language, track.name.clone(), mappings)
                 };
                 key(&track) == key(other)
             }
@@ -539,6 +553,11 @@ fn merge_track(output: &mut Track, input: &Track) -> Result<(), RemuxError> {
         }
         output.codec_private = merge_video_formats(output, input)?;
     }
+    if output.block_addition_mappings != input.block_addition_mappings {
+        let reason = "the kinds of data that go with the frames are not the same";
+        let error = if output.is_video() { video_error } else { audio_error };
+        return Err(error(reason));
+    }
     match (&mut output.settings, &input.settings) {
         (TrackSettings::Video(output), TrackSettings::Video(input)) => merge_video(output, input)?,
         (TrackSettings::Audio(output_audio), TrackSettings::Audio(input_audio)) => {
@@ -563,6 +582,12 @@ fn merge_track(output: &mut Track, input: &Track) -> Result<(), RemuxError> {
     if output.default_duration_ns != input.default_duration_ns {
         output.default_duration_ns = None;
     }
+    if output.codec_name != input.codec_name {
+        output.codec_name = None;
+    }
+    output.is_enabled |= input.is_enabled;
+    output.may_have_lacing |= input.may_have_lacing;
+    output.max_block_addition_id = output.max_block_addition_id.max(input.max_block_addition_id);
     Ok(())
 }
 
@@ -572,6 +597,9 @@ fn merge_video(output: &mut VideoSettings, input: &VideoSettings) -> Result<(), 
     }
     if output.stereo_mode != input.stereo_mode || output.projection != input.projection {
         return Err(video_error("the layout of the video is not the same"));
+    }
+    if output.has_alpha != input.has_alpha {
+        return Err(video_error("only some of the videos are transparent"));
     }
     let shape = |video: &VideoSettings| (video.display_size, video.display_unit, video.cropping);
     if shape(output) != shape(input) {
@@ -585,6 +613,12 @@ fn merge_video(output: &mut VideoSettings, input: &VideoSettings) -> Result<(), 
     }
     if output.frame_rate != input.frame_rate {
         output.frame_rate = None;
+    }
+    if output.interlacing != input.interlacing {
+        output.interlacing = Interlacing::Unknown;
+    }
+    if output.aspect_ratio_type != input.aspect_ratio_type {
+        output.aspect_ratio_type = AspectRatioType::Free;
     }
     Ok(())
 }

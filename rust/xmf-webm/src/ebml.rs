@@ -34,9 +34,14 @@ pub(crate) mod id {
 
     pub(crate) const CLUSTER: u32 = 0x1F43_B675;
     pub(crate) const TIMECODE: u32 = 0xE7;
+    pub(crate) const PREV_SIZE: u32 = 0xAB;
     pub(crate) const SIMPLE_BLOCK: u32 = 0xA3;
     pub(crate) const BLOCK_GROUP: u32 = 0xA0;
     pub(crate) const BLOCK: u32 = 0xA1;
+    pub(crate) const BLOCK_ADDITIONS: u32 = 0x75A1;
+    pub(crate) const BLOCK_MORE: u32 = 0xA6;
+    pub(crate) const BLOCK_ADD_ID: u32 = 0xEE;
+    pub(crate) const BLOCK_ADDITIONAL: u32 = 0xA5;
     pub(crate) const BLOCK_DURATION: u32 = 0x9B;
     pub(crate) const REFERENCE_BLOCK: u32 = 0xFB;
     pub(crate) const DISCARD_PADDING: u32 = 0x75A2;
@@ -46,16 +51,25 @@ pub(crate) mod id {
     pub(crate) const TRACK_NUMBER: u32 = 0xD7;
     pub(crate) const TRACK_UID: u32 = 0x73C5;
     pub(crate) const TRACK_TYPE: u32 = 0x83;
+    pub(crate) const FLAG_ENABLED: u32 = 0xB9;
     pub(crate) const FLAG_DEFAULT: u32 = 0x88;
     pub(crate) const FLAG_FORCED: u32 = 0x55AA;
+    pub(crate) const FLAG_LACING: u32 = 0x9C;
     pub(crate) const DEFAULT_DURATION: u32 = 0x0023_E383;
     pub(crate) const NAME: u32 = 0x536E;
     pub(crate) const LANGUAGE: u32 = 0x0022_B59C;
     pub(crate) const LANGUAGE_BCP47: u32 = 0x0022_B59D;
     pub(crate) const CODEC_ID: u32 = 0x86;
     pub(crate) const CODEC_PRIVATE: u32 = 0x63A2;
+    pub(crate) const CODEC_NAME: u32 = 0x0025_8688;
     pub(crate) const CODEC_DELAY: u32 = 0x56AA;
     pub(crate) const SEEK_PRE_ROLL: u32 = 0x56BB;
+    pub(crate) const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
+    pub(crate) const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+    pub(crate) const BLOCK_ADD_ID_VALUE: u32 = 0x41F0;
+    pub(crate) const BLOCK_ADD_ID_NAME: u32 = 0x41A4;
+    pub(crate) const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+    pub(crate) const BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
 
     pub(crate) const CONTENT_ENCODINGS: u32 = 0x6D80;
     pub(crate) const CONTENT_ENCODING: u32 = 0x6240;
@@ -67,6 +81,7 @@ pub(crate) mod id {
     pub(crate) const CONTENT_COMP_SETTINGS: u32 = 0x4255;
 
     pub(crate) const VIDEO: u32 = 0xE0;
+    pub(crate) const FLAG_INTERLACED: u32 = 0x9A;
     pub(crate) const PIXEL_WIDTH: u32 = 0xB0;
     pub(crate) const PIXEL_HEIGHT: u32 = 0xBA;
     pub(crate) const PIXEL_CROP_BOTTOM: u32 = 0x54AA;
@@ -76,7 +91,9 @@ pub(crate) mod id {
     pub(crate) const DISPLAY_WIDTH: u32 = 0x54B0;
     pub(crate) const DISPLAY_HEIGHT: u32 = 0x54BA;
     pub(crate) const DISPLAY_UNIT: u32 = 0x54B2;
+    pub(crate) const ASPECT_RATIO_TYPE: u32 = 0x54B3;
     pub(crate) const STEREO_MODE: u32 = 0x53B8;
+    pub(crate) const ALPHA_MODE: u32 = 0x53C0;
     pub(crate) const FRAME_RATE: u32 = 0x0023_83E3;
 
     pub(crate) const COLOUR: u32 = 0x55B0;
@@ -123,6 +140,7 @@ pub(crate) mod id {
     pub(crate) const EDITION_ENTRY: u32 = 0x45B9;
     pub(crate) const CHAPTER_ATOM: u32 = 0xB6;
     pub(crate) const CHAPTER_UID: u32 = 0x73C4;
+    pub(crate) const CHAPTER_STRING_UID: u32 = 0x5654;
     pub(crate) const CHAPTER_TIME_START: u32 = 0x91;
     pub(crate) const CHAPTER_TIME_END: u32 = 0x92;
     pub(crate) const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
@@ -130,6 +148,7 @@ pub(crate) mod id {
     pub(crate) const CHAP_STRING: u32 = 0x85;
     pub(crate) const CHAP_LANGUAGE: u32 = 0x437C;
     pub(crate) const CHAP_LANGUAGE_BCP47: u32 = 0x437D;
+    pub(crate) const CHAP_COUNTRY: u32 = 0x437E;
 
     pub(crate) const ATTACHMENTS: u32 = 0x1941_A469;
     pub(crate) const CUES: u32 = 0x1C53_BB6B;
@@ -138,17 +157,22 @@ pub(crate) mod id {
     pub(crate) const CUE_TRACK_POSITIONS: u32 = 0xB7;
     pub(crate) const CUE_TRACK: u32 = 0xF7;
     pub(crate) const CUE_CLUSTER_POSITION: u32 = 0xF1;
+    pub(crate) const CUE_RELATIVE_POSITION: u32 = 0xF0;
+    pub(crate) const CUE_DURATION: u32 = 0xB2;
     pub(crate) const CUE_BLOCK_NUMBER: u32 = 0x5378;
 
     pub(crate) const TAGS: u32 = 0x1254_C367;
     pub(crate) const TAG: u32 = 0x7373;
     pub(crate) const SIMPLE_TAG: u32 = 0x67C8;
     pub(crate) const TAG_NAME: u32 = 0x45A3;
+    pub(crate) const TAG_DEFAULT: u32 = 0x4484;
     pub(crate) const TAG_STRING: u32 = 0x4487;
+    pub(crate) const TAG_BINARY: u32 = 0x4485;
     pub(crate) const TAG_LANGUAGE: u32 = 0x447A;
     pub(crate) const TAG_LANGUAGE_BCP47: u32 = 0x447B;
     pub(crate) const TARGETS: u32 = 0x63C0;
     pub(crate) const TARGET_TYPE_VALUE: u32 = 0x68CA;
+    pub(crate) const TARGET_TYPE: u32 = 0x63CA;
     pub(crate) const TAG_TRACK_UID: u32 = 0x63C5;
     pub(crate) const TAG_EDITION_UID: u32 = 0x63C9;
     pub(crate) const TAG_CHAPTER_UID: u32 = 0x63C4;
