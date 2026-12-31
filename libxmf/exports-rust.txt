@@ -159,3 +159,6 @@ XmfWebP_LoadFile
 XmfWebP_SaveFile
 XmfWebP_SaveLosslessFile
 XmfWebP_SaveMemory
+XmfJpeg_LoadFile
+XmfJpeg_SaveFile
+XmfJpeg_SaveMemory

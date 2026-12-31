@@ -5,6 +5,7 @@ use png as _; // Dependency of the library, not used here so that the expected v
 mod bmp;
 mod files;
 mod generator;
+mod jpeg;
 mod malformed;
 mod png_decoding;
 mod reference;

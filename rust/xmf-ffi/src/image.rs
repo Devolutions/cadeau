@@ -4,8 +4,8 @@ use core::{mem, slice};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 use xmf_image::{
-    DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, LosslessLevel, LossyQuality, PixelBuffer,
-    WebPCompression,
+    DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, JpegQuality, LosslessLevel, LossyQuality,
+    PixelBuffer, WebPCompression,
 };
 
 use crate::{guard, path};
@@ -124,7 +124,37 @@ pub unsafe extern "C" fn XmfWebP_LoadFile(
     }
 }
 
-/// Saves BGRA pixels to a PNG, BMP or WebP file, depending on its extension. No pixel changes in any of them.
+/// Loads a JPEG file. See [`XmfImage_LoadFile`].
+///
+/// # Safety
+///
+/// Same as [`XmfImage_LoadFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfJpeg_LoadFile(
+    filename: *const c_char,
+    data: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    step: *mut u32,
+) -> bool {
+    // SAFETY: Same contract.
+    unsafe {
+        load(
+            filename,
+            Some(ImageFormat::Jpeg),
+            Output {
+                data,
+                width,
+                height,
+                step,
+            },
+        )
+    }
+}
+
+/// Saves BGRA pixels to a PNG, BMP, WebP or JPEG file, depending on its extension.
+///
+/// No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
 ///
 /// # Safety
 ///
@@ -258,18 +288,95 @@ pub unsafe extern "C" fn XmfWebP_SaveMemory(
     file: *mut *mut u8,
     file_size: *mut usize,
 ) -> bool {
+    let Some(options) = lossy(quality) else {
+        return false;
+    };
+    // SAFETY: Same contract.
+    unsafe {
+        save_memory(
+            ImageFormat::WebP,
+            data,
+            (width, height, step),
+            &options,
+            (file, file_size),
+        )
+    }
+}
+
+/// Saves BGRA pixels to a JPEG file, with small differences and without the transparency.
+///
+/// `quality` is from 0 to 100.
+///
+/// # Safety
+///
+/// Same as [`XmfImage_SaveFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfJpeg_SaveFile(
+    filename: *const c_char,
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    quality: u32,
+) -> bool {
+    let Some(options) = jpeg(quality) else {
+        return false;
+    };
+    // SAFETY: Same contract.
+    unsafe { save(filename, Some(ImageFormat::Jpeg), data, (width, height, step), &options) }
+}
+
+/// Same as [`XmfJpeg_SaveFile`], with the file in memory. See [`XmfWebP_SaveMemory`].
+///
+/// # Safety
+///
+/// Same as [`XmfWebP_SaveMemory`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfJpeg_SaveMemory(
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    quality: u32,
+    file: *mut *mut u8,
+    file_size: *mut usize,
+) -> bool {
+    let Some(options) = jpeg(quality) else {
+        return false;
+    };
+    // SAFETY: Same contract.
+    unsafe {
+        save_memory(
+            ImageFormat::Jpeg,
+            data,
+            (width, height, step),
+            &options,
+            (file, file_size),
+        )
+    }
+}
+
+/// Compresses an image in memory that the caller releases with [`XmfImage_FreeData`].
+///
+/// # Safety
+///
+/// Same as [`XmfWebP_SaveMemory`].
+unsafe fn save_memory(
+    format: ImageFormat,
+    data: *const u8,
+    (width, height, step): (u32, u32, u32),
+    options: &EncodeOptions,
+    (file, file_size): (*mut *mut u8, *mut usize),
+) -> bool {
     guard(false, || {
-        let Some(options) = lossy(quality) else {
-            return false;
-        };
         // As for files, a negative step is not a very large one.
         if data.is_null() || file.is_null() || file_size.is_null() || i32::try_from(step).is_err() {
             return false;
         }
-        // SAFETY: Same contract.
+        // SAFETY: `data` is not null, and the caller guarantees that all the rows are readable.
         let encoded = unsafe { borrow(data, (width, height, step)) }
             .and_then(|pixels| ImageView::new(pixels, width, height, step))
-            .and_then(|view| view.encode_with(ImageFormat::WebP, &options));
+            .and_then(|view| view.encode_with(format, options));
         let Ok(encoded) = encoded else {
             return false;
         };
@@ -291,6 +398,12 @@ fn lossy(quality: u32) -> Option<EncodeOptions> {
     Some(webp(WebPCompression::Lossy(quality)))
 }
 
+fn jpeg(quality: u32) -> Option<EncodeOptions> {
+    let mut options = EncodeOptions::default();
+    options.jpeg_quality = u8::try_from(quality).ok().and_then(JpegQuality::new)?;
+    Some(options)
+}
+
 fn webp(compression: WebPCompression) -> EncodeOptions {
     let mut options = EncodeOptions::default();
     options.webp_compression = compression;
@@ -301,8 +414,8 @@ fn webp(compression: WebPCompression) -> EncodeOptions {
 ///
 /// # Safety
 ///
-/// `data` must be null or come from one of the functions that load an image or from [`XmfWebP_SaveMemory`], and must not be
-/// used again.
+/// `data` must be null or come from one of the functions that load an image, from [`XmfWebP_SaveMemory`] or from
+/// [`XmfJpeg_SaveMemory`], and must not be used again.
 #[no_mangle]
 pub unsafe extern "C" fn XmfImage_FreeData(data: *mut u8) {
     guard((), || {

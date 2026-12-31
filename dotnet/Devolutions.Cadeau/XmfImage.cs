@@ -52,6 +52,18 @@ namespace Devolutions.Cadeau
                 IntPtr data, uint width, uint height, uint step, uint quality,
                 out IntPtr file, out UIntPtr fileSize);
 
+            [DllImport("xmf", EntryPoint="XmfJpeg_SaveFile")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool SaveJpeg(
+                byte[] filename,
+                IntPtr data, uint width, uint height, uint step, uint quality);
+
+            [DllImport("xmf", EntryPoint="XmfJpeg_SaveMemory")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool EncodeJpeg(
+                IntPtr data, uint width, uint height, uint step, uint quality,
+                out IntPtr file, out UIntPtr fileSize);
+
             [DllImport("xmf", EntryPoint="XmfImage_FreeData")]
             public static extern void FreeData(IntPtr data);
         }
@@ -98,6 +110,35 @@ namespace Devolutions.Cadeau
                 return null;
             }
 
+            return TakeFile(file, fileSize);
+        }
+
+        /// <summary>
+        /// Saves BGRA pixels to a JPEG file, with small differences and without the transparency.
+        /// </summary>
+        /// <param name="quality">
+        /// From 0, for the smallest file, to 100, for the best image. 75 is usual for photos. From 90, small colored text
+        /// stays sharp. SaveFile uses 90.
+        /// </param>
+        /// <returns>False if an argument is not valid, or if the file cannot be written.</returns>
+        public static bool SaveJpeg(string filename, IntPtr data, uint width, uint height, uint step, uint quality)
+        {
+            return ffi.SaveJpeg(ToUtf8(filename), data, width, height, step, quality);
+        }
+
+        /// <summary>Same as SaveJpeg, but returns the file instead of saving it, or null after an error.</summary>
+        public static byte[] EncodeJpeg(IntPtr data, uint width, uint height, uint step, uint quality)
+        {
+            if (!ffi.EncodeJpeg(data, width, height, step, quality, out IntPtr file, out UIntPtr fileSize))
+            {
+                return null;
+            }
+
+            return TakeFile(file, fileSize);
+        }
+
+        private static byte[] TakeFile(IntPtr file, UIntPtr fileSize)
+        {
             try
             {
                 byte[] copy = new byte[checked((int)fileSize)];

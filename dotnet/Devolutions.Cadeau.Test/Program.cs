@@ -583,6 +583,12 @@ namespace Devolutions.Cadeau.Test
                 return;
             }
 
+            if (args.Length > 0 && args[0] == "jpeg")
+            {
+                JpegTests.Run();
+                return;
+            }
+
             if (args.Length > 0 && args[0] == "webp")
             {
                 WebPTests.Run();

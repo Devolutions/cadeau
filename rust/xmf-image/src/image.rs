@@ -3,9 +3,10 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Seek, Write as _};
 use std::path::Path;
 
+use xmf_jpeg::Quality as JpegQuality;
 use xmf_webp::{LosslessLevel, LossyQuality};
 
-use crate::{bmp, png, webp, ImageError, ImageFormat};
+use crate::{bmp, jpeg, png, webp, ImageError, ImageFormat};
 
 pub(crate) const BYTES_PER_PIXEL: u32 = 4;
 
@@ -39,6 +40,8 @@ pub struct EncodeOptions {
     pub png_compression: PngCompression,
     /// How to compress WebP. Ignored for the other formats.
     pub webp_compression: WebPCompression,
+    /// Quality of JPEG. Ignored for the other formats. The default is 90.
+    pub jpeg_quality: JpegQuality,
 }
 
 /// How to compress a WebP image.
@@ -52,7 +55,7 @@ pub enum WebPCompression {
 }
 
 impl Default for WebPCompression {
-    /// Lossless, as for the other formats.
+    /// Lossless, as for PNG and BMP.
     fn default() -> Self {
         Self::Lossless(LosslessLevel::default())
     }
@@ -174,6 +177,7 @@ impl<B: PixelBuffer> Image<B> {
             ImageFormat::Png => png::decode(reader, options),
             ImageFormat::Bmp => bmp::decode(reader, options),
             ImageFormat::WebP => webp::decode(reader, options),
+            ImageFormat::Jpeg => jpeg::decode(reader, options),
         }
     }
 }
@@ -337,6 +341,7 @@ impl<'a> ImageView<'a> {
             ImageFormat::Png => png::encode(self, options),
             ImageFormat::Bmp => bmp::encode(self),
             ImageFormat::WebP => webp::encode(self, options),
+            ImageFormat::Jpeg => jpeg::encode(self, options),
         }
     }
 
@@ -375,6 +380,10 @@ impl<'a> ImageView<'a> {
             }
             ImageFormat::WebP => {
                 let encoded = webp::encode(self, options)?;
+                create_with(path, |file| file.write_all(&encoded))
+            }
+            ImageFormat::Jpeg => {
+                let encoded = jpeg::encode(self, options)?;
                 create_with(path, |file| file.write_all(&encoded))
             }
         };

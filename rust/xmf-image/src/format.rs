@@ -13,6 +13,8 @@ pub enum ImageFormat {
     Bmp,
     /// WebP, lossy or lossless. Only the first frame of an animation is loaded.
     WebP,
+    /// JPEG, which always loses something when it is saved, and has no transparency.
+    Jpeg,
 }
 
 impl ImageFormat {
@@ -20,7 +22,7 @@ impl ImageFormat {
     ///
     /// # Errors
     ///
-    /// Returns [`ImageError::UnknownExtension`] if the extension is missing or is not `png`, `bmp` or `webp`.
+    /// Returns [`ImageError::UnknownExtension`] if the extension is missing or is not `png`, `bmp`, `webp`, `jpg` or `jpeg`.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ImageError> {
         // `Path::extension` finds none in `.png`, which the native implementation accepts.
         let name = path.as_ref().file_name().unwrap_or_default().as_encoded_bytes();
@@ -35,6 +37,8 @@ impl ImageFormat {
             Ok(Self::Bmp)
         } else if extension.eq_ignore_ascii_case(b"webp") {
             Ok(Self::WebP)
+        } else if extension.eq_ignore_ascii_case(b"jpg") || extension.eq_ignore_ascii_case(b"jpeg") {
+            Ok(Self::Jpeg)
         } else {
             Err(ImageError::UnknownExtension)
         }
@@ -47,6 +51,7 @@ impl fmt::Display for ImageFormat {
             Self::Png => "PNG",
             Self::Bmp => "BMP",
             Self::WebP => "WebP",
+            Self::Jpeg => "JPEG",
         })
     }
 }

@@ -41,11 +41,13 @@ fn extension_gives_the_format() {
         ("a.BMP", ImageFormat::Bmp),
         ("a.webp", ImageFormat::WebP),
         ("a.WebP", ImageFormat::WebP),
+        ("a.jpg", ImageFormat::Jpeg),
+        ("a.JPEG", ImageFormat::Jpeg),
     ] {
         assert_eq!(ImageFormat::from_path(path).ok(), Some(expected), "{path}");
     }
 
-    for path in ["", "png", "a.", "a.jpg", "a.png.txt", "a.png/b", "..", "a.pngx"] {
+    for path in ["", "png", "a.", "a.gif", "a.png.txt", "a.png/b", "..", "a.pngx"] {
         let error = ImageFormat::from_path(path).expect_err("unknown");
         assert!(matches!(error, ImageError::UnknownExtension), "{path}: {error:?}");
     }
@@ -146,7 +148,7 @@ fn file_errors_are_reported() {
         .expect_err("missing directory");
     assert!(matches!(error, ImageError::Io(_)), "{error:?}");
 
-    let unknown = dir.path().join("a.jpg");
+    let unknown = dir.path().join("a.gif");
     let error = sample().save_file(&unknown).expect_err("unknown extension");
     assert!(matches!(error, ImageError::UnknownExtension), "{error:?}");
     assert!(!unknown.exists());

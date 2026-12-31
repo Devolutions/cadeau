@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 # Uses `fdeflate`, and `flate2` with its default `miniz_oxide` backend: no C zlib.
 png = "0.18.1"
+xmf-jpeg = { path = "../xmf-jpeg" }
 xmf-webp = { path = "../xmf-webp" }
 
 [dev-dependencies]

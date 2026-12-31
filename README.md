@@ -23,7 +23,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 
 | | Formats |
 | --- | --- |
-| Images | BMP, PNG, WebP |
+| Images | BMP, PNG, JPEG, WebP |
 | Video, to record and to play | VP8, VP9, AV1, H.264 |
 | Sound | Opus |
 | Files | WebM (VP8, VP9, AV1 and Opus), MP4 (H.264, without sound) |
@@ -72,7 +72,7 @@ Most crates have a `PORTING.md` with their design, their limits and their measur
 The functions that existed have the same names and parameters, and a recording is still VP8 in WebM unless the application asks for something else. What changes:
 
  * CMake and Rust are all it takes to build. Conan, Halide, libvpx, libwebm, libpng and zlib are gone.
- * AV1, H.264, Opus, WebP, MP4, live streams, thumbnails, editing and repairing are new.
+ * AV1, H.264, Opus, JPEG, WebP, MP4, live streams, thumbnails, editing and repairing are new.
  * On Linux and macOS, libxmf only exports the functions of its headers, as on Windows.
  * A few details at the limits, such as sizes that are not supported, are in the notes of [libxmf](rust/xmf-ffi/PORTING.md) and [libxpp](rust/xpp-ffi/PORTING.md).
 

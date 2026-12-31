@@ -174,7 +174,7 @@ fn images_are_saved_and_loaded() {
     assert!(load(&png).unwrap().data == pixels);
     assert!(!unsafe { XmfBmp_SaveFile(bmp.as_ptr(), pixels.as_ptr(), 5, 3, 0) });
 
-    let (_, unknown) = directory.file("a.jpg");
+    let (_, unknown) = directory.file("a.gif");
     assert!(!unsafe { XmfImage_SaveFile(unknown.as_ptr(), pixels.as_ptr(), 5, 3, 20) });
     assert!(!unsafe { XmfImage_SaveFile(png.as_ptr(), pixels.as_ptr(), 5, 3, 19) });
     assert!(!unsafe { XmfImage_SaveFile(png.as_ptr(), pixels.as_ptr(), u32::MAX, u32::MAX, u32::MAX) });
@@ -259,6 +259,85 @@ fn bad_arguments_of_webp_are_errors() {
         assert!(!XmfWebP_SaveFile(ptr::null(), data, 2, 2, 8, 75));
         // The largest width.
         assert!(XmfWebP_SaveMemory(data, 16383, 1, 65536, 75, &mut file, &mut size));
+        XmfImage_FreeData(file);
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn jpeg_images_are_saved_and_loaded() {
+    let directory = TempDir::new("jpeg");
+    // 3 rows of 5 pixels, with 4 bytes of padding, and any transparency, which is lost.
+    let pixels: Vec<u8> = (0..68).map(|value| value * 3).collect();
+    let packed = [&pixels[..20], &pixels[24..44], &pixels[48..68]].concat();
+    let (width, height, step) = (5, 3, 24);
+    let (path, text) = directory.file("a.jpg");
+    let mut last_size = 0;
+    for quality in [0, 75, 90, 100] {
+        assert!(unsafe { XmfJpeg_SaveFile(text.as_ptr(), pixels.as_ptr(), width, height, step, quality) });
+        let image = load(&text).unwrap();
+        assert_eq!(image.size, (width, height));
+        assert!(image.data.chunks(4).all(|pixel| pixel[3] == 255));
+
+        let (mut file, mut size) = (ptr::null_mut(), 0);
+        assert!(unsafe { XmfJpeg_SaveMemory(pixels.as_ptr(), width, height, step, quality, &mut file, &mut size) });
+        let encoded = unsafe { slice::from_raw_parts(file, size) }.to_vec();
+        unsafe { XmfImage_FreeData(file) };
+        assert!(encoded == fs::read(&path).unwrap());
+        assert!(size > last_size, "{quality}");
+        last_size = size;
+
+        assert!(unsafe { XmfImage_SaveFile(text.as_ptr(), pixels.as_ptr(), width, height, step) });
+        assert_eq!(encoded == fs::read(&path).unwrap(), quality == 90);
+    }
+
+    // The extension does not matter.
+    let (_, text) = directory.file("a.bin");
+    assert!(unsafe { XmfJpeg_SaveFile(text.as_ptr(), pixels.as_ptr(), width, height, step, 100) });
+    let mut data = ptr::null_mut();
+    let mut size = (0, 0);
+    assert!(unsafe { XmfJpeg_LoadFile(text.as_ptr(), &mut data, &mut size.0, &mut size.1, ptr::null_mut()) });
+    assert_eq!(size, (width, height));
+    let image = unsafe { slice::from_raw_parts(data, 60) };
+    for (pixel, original) in image.chunks(4).zip(packed.chunks(4)) {
+        assert!(pixel[..3].iter().zip(original).all(|(a, b)| a.abs_diff(*b) < 8));
+    }
+    unsafe { XmfImage_FreeData(data) };
+}
+
+#[test]
+fn bad_arguments_of_jpeg_are_errors() {
+    let directory = TempDir::new("jpeg-errors");
+    let (path, text) = directory.file("a.jpg");
+    let row = vec![255; 65501 * 4];
+    let (name, data) = (text.as_ptr(), row.as_ptr());
+    let (mut file, mut size) = (ptr::null_mut(), 1);
+    unsafe {
+        assert!(!XmfJpeg_SaveFile(name, data, 2, 2, 8, 101));
+        assert!(!XmfJpeg_SaveFile(name, data, 2, 2, 8, 256 + 75));
+        for (width, height, step) in [
+            (0, 2, 8),
+            (2, 0, 8),
+            (2, 2, 0),
+            (2, 2, 7),
+            (2, 2, 8u32.wrapping_neg()),
+            (65501, 1, 65501 * 4),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert!(
+                !XmfJpeg_SaveFile(name, data, width, height, step, 75),
+                "{width}x{height}, {step}"
+            );
+            assert!(!XmfJpeg_SaveMemory(data, width, height, step, 75, &mut file, &mut size));
+        }
+        assert!(!XmfJpeg_SaveMemory(data, 2, 2, 8, 101, &mut file, &mut size));
+        assert!(!XmfJpeg_SaveMemory(ptr::null(), 2, 2, 8, 75, &mut file, &mut size));
+        assert!(!XmfJpeg_SaveMemory(data, 2, 2, 8, 75, ptr::null_mut(), &mut size));
+        assert!(!XmfJpeg_SaveMemory(data, 2, 2, 8, 75, &mut file, ptr::null_mut()));
+        assert!(!XmfJpeg_SaveFile(name, ptr::null(), 2, 2, 8, 75));
+        assert!(!XmfJpeg_SaveFile(ptr::null(), data, 2, 2, 8, 75));
+        // The largest width.
+        assert!(XmfJpeg_SaveMemory(data, 65500, 1, 65500 * 4, 75, &mut file, &mut size));
         XmfImage_FreeData(file);
     }
     assert!(!path.exists());

@@ -364,6 +364,11 @@ the recorder makes with H.264, can be added without new functions: the first byt
 `XmfWebP_*` are new. They call `xmf-image`, like the functions for PNG. The special cases of the step of PNG do not exist: 0 and negative
 steps are errors. `XmfWebP_SaveMemory` allocates the file like the pixels of a loaded image, so that `XmfImage_FreeData` can release both.
 
+## JPEG
+
+`XmfJpeg_*` are new, and are like those of WebP. `XmfImage_SaveFile` returned false for a `.jpg` name: now it saves a file with the quality
+90.
+
 ## MP4 reader
 
 `XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`, so that sound
