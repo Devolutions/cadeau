@@ -10,7 +10,7 @@
 //! - [`PictureChecker`] tells whether the pictures of a WebM file can be decoded.
 //! - [`ChangeDetector`] tells which pictures are not like the ones before.
 //! - [`rewrite_file`] copies a file with other pictures, and encodes only the parts that change.
-//! - [`Redactor`] hides areas of the pictures, texts and tags in a copy.
+//! - [`Redactor`] hides areas of the pictures, sound, texts and tags in a copy.
 //! - [`AudioDecoder`] decodes sound, and removes what the encoder added. [`OpusDecoder`] also converts it.
 //! - [`ActivityDetector`] also tells which sounds can be heard, to shorten a WebM file.
 //!
@@ -66,7 +66,7 @@ pub use file::{Container, VideoFile, VideoPacket, VideoTrack};
 pub use opus_decoder::OpusDecoder;
 pub use picture::Picture;
 pub use preview::{MaxSize, Preview, PreviewMode, PreviewPicture};
-pub use redact::{RedactArea, RedactError, RedactSummary, Redactor};
+pub use redact::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor};
 pub(crate) use rewrite::{add_to_webm, Mp4Extras};
 pub use rewrite::{
     rewrite_file, CopyEncoder, FileHeader, Group, Loss, PictureBuffer, PictureEncoder, PictureFormat, Progress,

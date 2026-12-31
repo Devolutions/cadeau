@@ -199,6 +199,55 @@ fn areas_and_texts_are_hidden() {
 }
 
 #[test]
+fn other_styles_and_silence() {
+    let input = record("styles", 1);
+    // The screen has one level, so blurred areas and squares have it too.
+    for style in [1, 2] {
+        let output = TempFile::new(&format!("styles-out-{style}"));
+        let redactor = Redactor::open(&input).unwrap();
+        assert_eq!(redactor.add(&XmfRedactArea { style, ..area() }), 0);
+        assert_eq!(redactor.run(&output, |_| true), 0);
+        assert!(blue_at(&output, 1200 * MS, (64, 40)) > 180);
+    }
+
+    let input = TempFile::new("sound");
+    unsafe {
+        let recorder = XmfRecorder_New();
+        assert!(XmfRecorder_SetCodec(recorder, 0));
+        assert!(XmfRecorder_SetAudioFormat(recorder, 1, 48_000, 1));
+        XmfRecorder_SetFrameSize(recorder, SIZE.0, SIZE.1);
+        XmfRecorder_SetFrameRate(recorder, 10);
+        XmfRecorder_SetFileName(recorder, input.text().as_ptr());
+        XmfRecorder_SetCurrentTime(recorder, 1000);
+        assert!(XmfRecorder_Init(recorder));
+        let pixels = vec![200u8; (SIZE.0 * SIZE.1 * 4) as usize];
+        // Noise, which needs many bytes.
+        let samples: Vec<i16> = (0..4800i32)
+            .map(|index| i16::try_from(index * index * 31 % 20_011 - 10_000).unwrap())
+            .collect();
+        for index in 0..20 {
+            let time = 1000 + index * 100;
+            XmfRecorder_SetCurrentTime(recorder, time);
+            XmfRecorder_UpdateFrame(recorder, pixels.as_ptr(), 0, 0, SIZE.0, SIZE.1, SIZE.0 * 4);
+            assert!(XmfRecorder_UpdateAudio(recorder, samples.as_ptr().cast(), 4800, time));
+        }
+        XmfRecorder_Uninit(recorder);
+        XmfRecorder_Free(recorder);
+    }
+    let output = TempFile::new("sound-out");
+    let redactor = Redactor::open(&input).unwrap();
+    assert_eq!(unsafe { XmfRedactor_SilenceSound(redactor.0, 0, u64::MAX) }, 0);
+    assert_eq!(redactor.run(&output, |_| true), 0);
+    let size = |path: &TempFile| fs::metadata(&path.0).unwrap().len();
+    assert!(
+        size(&output) < size(&input) / 2,
+        "{} of {}",
+        size(&output),
+        size(&input)
+    );
+}
+
+#[test]
 fn cancelling_is_an_error() {
     let input = record("cancel", 0);
     let output = TempFile::new("cancel-out");
@@ -224,6 +273,7 @@ fn wrong_arguments_are_refused() {
         XmfRedactor_Close(null);
         assert_eq!(XmfRedactor_AddArea(null, &area()), ERROR_ARGUMENT);
         assert_eq!(XmfRedactor_RemoveTexts(null, 0, 1), ERROR_ARGUMENT);
+        assert_eq!(XmfRedactor_SilenceSound(null, 0, 1), ERROR_ARGUMENT);
         XmfRedactor_RemoveTags(null);
         assert_eq!(XmfRedactor_GetRemainingTexts(null), 0);
         assert_eq!(XmfRedactor_GetLostPictures(null), 0);
@@ -243,7 +293,7 @@ fn wrong_arguments_are_refused() {
             struct_size: right.struct_size - 1,
             ..right
         },
-        XmfRedactArea { style: 1, ..right },
+        XmfRedactArea { style: 3, ..right },
         XmfRedactArea { width: 0, ..right },
         XmfRedactArea { x: 65, ..right },
         XmfRedactArea { y: u32::MAX, ..right },
@@ -276,6 +326,11 @@ fn wrong_arguments_are_refused() {
     unsafe {
         assert_eq!(XmfRedactor_AddArea(redactor.0, ptr::null()), ERROR_ARGUMENT);
         assert_eq!(XmfRedactor_RemoveTexts(redactor.0, 5, 5), ERROR_ARGUMENT);
+        assert_eq!(XmfRedactor_SilenceSound(redactor.0, 5, 5), ERROR_ARGUMENT);
+        assert_eq!(
+            XmfRedactor_SilenceSound(redactor.0, 60_000 * MS, u64::MAX),
+            ERROR_ARGUMENT
+        );
     }
     // None of them was added.
     assert_eq!(redactor.run(&output, |_| true), ERROR_NOTHING);

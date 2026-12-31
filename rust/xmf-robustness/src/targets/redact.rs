@@ -191,7 +191,7 @@ pub(crate) fn redact(data: &[u8]) {
             height: part(size.1 - y, height) + 1,
             start_ns: time(times[0].min(254)),
             end_ns: time(times[1]),
-            picture_size: None,
+            ..RedactArea::default()
         };
         let is_added = redactor.add_area(&area).is_ok();
         if options & 1 != 0 {

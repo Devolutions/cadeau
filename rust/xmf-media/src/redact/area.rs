@@ -2,7 +2,8 @@ use core::ops::Range;
 
 use xmf_color::{ChromaFormat, Plane, PlaneMut, Range as ColorRange};
 
-use crate::{Colors, PictureFormat};
+use super::style::{Part, BLUR_RADIUS, SQUARE};
+use crate::{Colors, PictureFormat, RedactStyle};
 
 /// How long before a time the pictures are already hidden.
 ///
@@ -13,7 +14,7 @@ const MARGIN_NS: u64 = 100_000_000;
 /// Largest error of the times of a copy, whose unit can be another one.
 pub(super) const MAX_TIME_ERROR_NS: u64 = 1_000_000;
 
-/// Part of the pictures to make black during a time. See [`Redactor::add_area`](crate::Redactor::add_area).
+/// Part of the pictures to hide during a time. See [`Redactor::add_area`](crate::Redactor::add_area).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RedactArea {
     /// First column, from the left.
@@ -31,12 +32,15 @@ pub struct RedactArea {
     /// Width and height of the pictures that the area is for, when it is not the [size](crate::Redactor::size) that the file tells.
     /// Pictures of another size become entirely black during this time.
     pub picture_size: Option<(u32, u32)>,
+    /// What replaces the content. Only black is safe.
+    pub style: RedactStyle,
 }
 
 /// Area that is right for a file.
 #[derive(Debug, Clone)]
 pub(super) struct HiddenArea {
     region: Region,
+    style: RedactStyle,
     /// Width and height of its pictures.
     size: (u32, u32),
     /// The time, with its margin.
@@ -60,6 +64,7 @@ impl HiddenArea {
                 right: even(right, size.0),
                 bottom: even(bottom, size.1),
             },
+            style: area.style,
             size,
             time: with_margin(area.start_ns..area.end_ns)?,
         })
@@ -88,24 +93,25 @@ pub(super) fn is_during(shown: &Range<u64>, time: &Range<u64>) -> bool {
     shown.start < time.end && shown_end > time.start
 }
 
-/// Returns what to hide in a picture of this size.
+/// Returns what to hide in a picture of this size, and how.
 pub(super) fn regions<'a>(
     areas: &'a [HiddenArea],
     shown: &'a Range<u64>,
     size: (u32, u32),
-) -> impl Iterator<Item = Region> + 'a {
+) -> impl Iterator<Item = (Region, RedactStyle)> + 'a {
     let areas = areas.iter().filter(|area| is_during(shown, &area.time));
     areas.map(move |area| {
         if area.size == size {
-            area.region
+            (area.region, area.style)
         } else {
             // It is not known where the content is.
-            Region {
+            let whole = Region {
                 left: 0,
                 top: 0,
                 right: size.0,
                 bottom: size.1,
-            }
+            };
+            (whole, RedactStyle::Black)
         }
     })
 }
@@ -131,6 +137,33 @@ impl Region {
 
     /// Largest average of a region that is too small to have an inside. Encoders make up to 13.
     const MAX_AVERAGE_DIFFERENCE: u64 = 32;
+
+    /// Hides the region.
+    pub(super) fn hide(&self, style: RedactStyle, format: &PictureFormat, planes: [PlaneMut<'_>; 3]) {
+        // No encoder takes more than 8 bits.
+        if style == RedactStyle::Black || format.bit_depth > 8 {
+            return self.fill(format, planes);
+        }
+        for (index, plane) in planes.into_iter().enumerate() {
+            let PlanePart { rows, bytes: columns } = self.in_plane(index, format);
+            let mut part = Part {
+                data: plane.data,
+                stride: plane.stride,
+                rows,
+                columns,
+            };
+            let (half_width, half_height) = halves(index, format.chroma);
+            let scaled = |len: usize, is_half: bool| if is_half { len / 2 } else { len };
+            let of = |len: usize| (scaled(len, half_width), scaled(len, half_height));
+            if style == RedactStyle::SquaresNotSafe {
+                let (width, height) = of(SQUARE);
+                part.make_squares(width, height);
+            } else {
+                let (radius_x, radius_y) = of(BLUR_RADIUS);
+                part.blur(radius_x, radius_y);
+            }
+        }
+    }
 
     /// Makes the region black.
     pub(super) fn fill(&self, format: &PictureFormat, planes: [PlaneMut<'_>; 3]) {
@@ -186,18 +219,13 @@ impl Region {
     }
 
     fn in_plane(&self, index: usize, format: &PictureFormat) -> PlanePart {
-        let (half_width, half_height) = match (index, format.chroma) {
-            (0, _) | (_, ChromaFormat::I444) => (false, false),
-            (_, ChromaFormat::Monochrome) => {
-                return PlanePart {
-                    rows: 0..0,
-                    bytes: 0..0,
-                }
-            }
-            (_, ChromaFormat::I420) => (true, true),
-            (_, ChromaFormat::I422) => (true, false),
-            (_, ChromaFormat::I440) => (false, true),
-        };
+        if index > 0 && format.chroma == ChromaFormat::Monochrome {
+            return PlanePart {
+                rows: 0..0,
+                bytes: 0..0,
+            };
+        }
+        let (half_width, half_height) = halves(index, format.chroma);
         // The picture is in memory, so these positions fit.
         let samples = |start: u32, end: u32, is_half: bool| {
             if is_half {
@@ -212,6 +240,16 @@ impl Region {
             rows: samples(self.top, self.bottom, half_height),
             bytes: columns.start * sample_len..columns.end * sample_len,
         }
+    }
+}
+
+/// Tells whether a plane has half the width and half the height of the picture.
+fn halves(index: usize, chroma: ChromaFormat) -> (bool, bool) {
+    match (index, chroma) {
+        (0, _) | (_, ChromaFormat::I444 | ChromaFormat::Monochrome) => (false, false),
+        (_, ChromaFormat::I420) => (true, true),
+        (_, ChromaFormat::I422) => (true, false),
+        (_, ChromaFormat::I440) => (false, true),
     }
 }
 

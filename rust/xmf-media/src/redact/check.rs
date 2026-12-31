@@ -9,8 +9,8 @@ use super::RedactError;
 use crate::checker::checking_threads;
 use crate::rewrite::{report, Input, InputPacket, Plan};
 use crate::{
-    Colors, EncodeError, Error, Group, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError,
-    VideoDecoder,
+    Colors, EncodeError, Error, Group, PictureBuffer, PictureEncoder, PictureFormat, Progress, RedactStyle, Rewrite,
+    RewriteError, VideoDecoder,
 };
 
 /// Reads a copy and decodes the groups that the areas touch. Returns why it is not right.
@@ -121,8 +121,10 @@ impl Check<'_> {
         };
         let shown = time_ns..end_ns;
         let format = *picture.format();
-        let mut regions = regions(self.areas, &shown, (format.width, format.height));
-        self.is_hidden &= regions.all(|region| region.is_black(&format, picture.planes()));
+        for (region, style) in regions(self.areas, &shown, (format.width, format.height)) {
+            // The other styles are not safe, and cannot be recognized.
+            self.is_hidden &= style != RedactStyle::Black || region.is_black(&format, picture.planes());
+        }
         for (area, was_applied) in self.areas.iter().zip(&mut self.was_applied) {
             *was_applied |= is_during(&shown, &area.time);
         }

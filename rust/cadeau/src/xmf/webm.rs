@@ -70,7 +70,7 @@ pub enum WebmError {
     Track,
     /// The application cancelled the work.
     Cancelled,
-    /// An area is not black in the copy, which was removed.
+    /// An area is not black in the copy, or some sound is not silent. The copy was removed.
     NotHidden,
     Unexpected,
 }
@@ -99,7 +99,7 @@ impl fmt::Display for WebmError {
             WebmError::Unsupported => "the library was built without this function",
             WebmError::Track => "the output cannot have one of the tracks",
             WebmError::Cancelled => "the work was cancelled",
-            WebmError::NotHidden => "an area is not hidden in the copy",
+            WebmError::NotHidden => "an area or some sound is not hidden in the copy",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }

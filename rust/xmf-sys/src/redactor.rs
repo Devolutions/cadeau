@@ -6,8 +6,12 @@ pub type XmfRedactor = c_void;
 /// Receives the progress, and returns `false` to cancel. It must not unwind.
 pub type XmfRedactorProgress = Option<unsafe extern "C" fn(context: *mut c_void, done: u64, total: u64) -> bool>;
 
-/// Nothing of the content stays.
+/// Nothing of the content stays. This is the only one for a secret.
 pub const XMF_REDACT_BLACK: u32 = 0;
+/// The content is blurred, and a program can read text again.
+pub const XMF_REDACT_BLUR_NOT_SAFE: u32 = 1;
+/// The content becomes squares, and a program can read text again.
+pub const XMF_REDACT_SQUARES_NOT_SAFE: u32 = 2;
 
 /// Area to hide during a time.
 ///
@@ -16,7 +20,7 @@ pub const XMF_REDACT_BLACK: u32 = 0;
 #[derive(Debug, Clone, Copy)]
 pub struct XmfRedactArea {
     pub struct_size: u32,
-    /// Only [`XMF_REDACT_BLACK`].
+    /// [`XMF_REDACT_BLACK`], or one of the others.
     pub style: u32,
     pub x: u32,
     pub y: u32,

@@ -14,8 +14,8 @@ use recordings::{
     KEY_FRAMES, PICTURES, STEP_NS, WIDTH,
 };
 use xmf_media::{
-    AudioCodec, AudioDecoder, EncodeError, Error, RedactArea, RedactError, RedactSummary, Redactor, RewriteError,
-    VideoCodec, VideoDecoder, VideoFile,
+    AudioCodec, AudioDecoder, EncodeError, Error, RedactArea, RedactError, RedactStyle, RedactSummary, Redactor,
+    RewriteError, VideoCodec, VideoDecoder, VideoFile,
 };
 use xmf_opus::{Application, Bitrate, Channels, SampleRate, StreamHeader};
 use xmf_webm::{Chapter, ChapterTitle, CodecId, Frame, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track};
@@ -40,6 +40,7 @@ fn area(start_ns: u64, end_ns: u64) -> RedactArea {
         start_ns,
         end_ns,
         picture_size: None,
+        style: RedactStyle::Black,
     }
 }
 
@@ -369,6 +370,56 @@ fn texts_are_counted_or_removed() {
             .collect::<Vec<_>>()
     };
     assert_eq!(titles(&reader.header().chapters[0]), [b"chapter0".to_vec()]);
+}
+
+#[test]
+fn other_styles_keep_the_average() {
+    for codec in CODECS {
+        // Narrow lines, black and white, that become grey.
+        let lines = encode_with(
+            codec,
+            |index, x, _| if (x + u32::from(index)) % 2 == 0 { 40 } else { 200 },
+        );
+        let input = TempFile::with(&format!("redact-style-{codec}"), &recording_of(codec, &lines));
+        for style in [RedactStyle::BlurNotSafe, RedactStyle::SquaresNotSafe] {
+            let mut redactor = Redactor::open(&input.0).unwrap();
+            redactor
+                .add_area(&RedactArea {
+                    style,
+                    ..area(time(2), time(9))
+                })
+                .unwrap();
+            // Black wins where two areas are at the same place.
+            let black = RedactArea {
+                x: LEFT + 20,
+                y: TOP + 20,
+                width: 60,
+                height: 20,
+                ..area(time(2), time(9))
+            };
+            redactor.add_area(&black).unwrap();
+            let (output, result) = run(&redactor, &input.0);
+            // Nothing is left out, since the changes can be seen.
+            assert_eq!(result.unwrap().left_out_pictures, 0);
+            let mut file = VideoFile::open(&output.0).unwrap();
+            let mut decoder = VideoDecoder::new(codec, 1);
+            for _ in 0..4 {
+                let packet = file.next_packet().unwrap().unwrap();
+                decoder.decode(packet.data, packet.time_ns).unwrap();
+            }
+            let mut last = None;
+            while let Some(picture) = decoder.next_picture() {
+                let plane = picture.planes[0];
+                last = Some(
+                    [(LEFT + 9, TOP + 9), (LEFT + 40, TOP + 30)]
+                        .map(|(x, y)| plane.data[y as usize * plane.stride + x as usize]),
+                );
+            }
+            let [other, black] = last.unwrap();
+            assert!((100..=140).contains(&other), "{codec}, {style:?}: {other}");
+            assert!(black <= 16, "{codec}, {style:?}: {black}");
+        }
+    }
 }
 
 /// Samples of a packet of 20 ms.

@@ -9,6 +9,7 @@ use std::time::Duration;
 use xmf_sys::{
     XmfRedactArea, XmfRedactor, XmfRedactor_AddArea, XmfRedactor_Close, XmfRedactor_GetLostPictures,
     XmfRedactor_GetRemainingTexts, XmfRedactor_Open, XmfRedactor_RemoveTags, XmfRedactor_RemoveTexts, XmfRedactor_Run,
+    XmfRedactor_SilenceSound, XMF_REDACT_BLACK, XMF_REDACT_BLUR_NOT_SAFE, XMF_REDACT_SQUARES_NOT_SAFE,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -21,12 +22,12 @@ pub enum RedactorError {
     /// About the recording or the copy. [`WebmError::BadArgument`] is also for an area or a time that is not in the recording, and
     /// [`WebmError::Nothing`] means that there is nothing to hide.
     File(WebmError),
-    /// About the pictures. [`DecodeError::Unsupported`] is also for those that cannot be encoded again, for example with more than
+    /// About the pictures or the sound. [`DecodeError::Unsupported`] is also for those that cannot be encoded again, for example with more than
     /// 8 bits.
     Picture(DecodeError),
     /// The function that receives the progress stopped it.
     Cancelled,
-    /// An area is not black in the copy, which was removed.
+    /// An area is not black in the copy, or some sound is not silent. The copy was removed.
     NotHidden,
 }
 
@@ -44,9 +45,9 @@ impl fmt::Display for RedactorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::File(_) => "failed to read the recording, or to write the copy",
-            Self::Picture(_) => "failed to encode the pictures again",
+            Self::Picture(_) => "failed to change the pictures or the sound",
             Self::Cancelled => "the work was cancelled",
-            Self::NotHidden => "an area is not hidden in the copy",
+            Self::NotHidden => "an area or some sound is not hidden in the copy",
         })
     }
 }
@@ -66,6 +67,30 @@ impl RedactorError {
     }
 }
 
+/// What replaces the content of an area. Only black is for a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RedactStyle {
+    /// Nothing of the content stays.
+    #[default]
+    Black,
+    /// The content is blurred. This is not safe: a simple program found the right one of 5000 passwords each time. It is
+    /// for how the picture looks, where the content is no secret. No picture is left out for it.
+    BlurNotSafe,
+    /// The content becomes squares of 16 pixels. This is not safe either.
+    SquaresNotSafe,
+}
+
+impl RedactStyle {
+    fn code(self) -> u32 {
+        match self {
+            Self::Black => XMF_REDACT_BLACK,
+            Self::BlurNotSafe => XMF_REDACT_BLUR_NOT_SAFE,
+            Self::SquaresNotSafe => XMF_REDACT_SQUARES_NOT_SAFE,
+        }
+    }
+}
+
 /// Area to hide during a time. See [`Redactor::add_area`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RedactArea {
@@ -82,6 +107,8 @@ pub struct RedactArea {
     /// The size can change during a recording. Pictures of another size become entirely black during this time, since the area has no
     /// meaning there. When the size changes in the middle, add an area for each part of the time.
     pub picture_size: Option<(u32, u32)>,
+    /// Where areas have a part in common, black wins.
+    pub style: RedactStyle,
 }
 
 /// What [`Redactor::run`] did.
@@ -94,12 +121,12 @@ pub struct RedactSummary {
     pub lost_pictures: u64,
 }
 
-/// Hides parts of a finished recording in a copy: areas of the pictures, texts and tags. This is for example for a password that was
+/// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags. This is for example for a password that was
 /// on the screen.
 ///
 /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
 /// copy does not have what was there. Only the parts around these times are encoded again, with a little loss. The rest is copied without
-/// a change. The sound stays. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments and SRT
+/// a change. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments and SRT
 /// subtitles in Matroska files.
 ///
 /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
@@ -134,7 +161,7 @@ pub struct RedactSummary {
 ///     width: 300,
 ///     height: 40,
 ///     time: Duration::from_secs(5)..Duration::from_secs(9),
-///     picture_size: None,
+///     ..RedactArea::default()
 /// })?;
 /// let summary = redactor.run("redacted.webm", |_| ControlFlow::Continue(()))?;
 /// if summary.remaining_texts > 0 {
@@ -171,7 +198,7 @@ impl Redactor {
         Ok(Self { ptr })
     }
 
-    /// Makes an area black during a time. It grows to even positions, so it can be a little larger.
+    /// Hides an area during a time. It grows to even positions, so it can be a little larger.
     ///
     /// # Errors
     ///
@@ -184,6 +211,7 @@ impl Redactor {
             size => size.unwrap_or_default(),
         };
         let area = XmfRedactArea {
+            style: area.style.code(),
             x: area.x,
             y: area.y,
             width: area.width,
@@ -196,6 +224,22 @@ impl Redactor {
         };
         // SAFETY: The redactor and the area are valid.
         RedactorError::check(unsafe { XmfRedactor_AddArea(self.ptr, &area) })
+    }
+
+    /// Replaces the sound of a time by silence. The rest of the sound is copied without a change.
+    ///
+    /// It is silent for longer than asked, never shorter: usually up to 40 ms before and after. Nothing happens if there is no sound at
+    /// that time.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the time is empty or starts after the end of the recording, and with [`DecodeError::Unsupported`] if the file has other
+    /// sound than Opus with one or two channels, such as Vorbis. Nothing is then silent.
+    pub fn silence_sound(&mut self, time: Range<Duration>) -> Result<(), RedactorError> {
+        // SAFETY: The redactor is valid.
+        RedactorError::check(unsafe {
+            XmfRedactor_SilenceSound(self.ptr, nanoseconds(time.start), nanoseconds(time.end))
+        })
     }
 
     /// Removes the events, subtitles and chapters of a time, also those that only have a part in it, and from 100 ms before.
@@ -214,7 +258,7 @@ impl Redactor {
         unsafe { XmfRedactor_RemoveTags(self.ptr) };
     }
 
-    /// Writes the copy, then reads it again to check that the areas are black. This can take minutes.
+    /// Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent. This can take minutes.
     ///
     /// The copy appears when it is complete and right: until then, it is in the same folder with `.part` after its name. After an error,
     /// there is no copy, and a file that was there before is the same. It cannot be the recording.

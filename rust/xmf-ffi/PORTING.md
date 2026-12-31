@@ -520,7 +520,11 @@ pictures are encoded again.
   improve a still screen with each picture. With a quality of 3 or more, 11 of 7680 pictures had a larger difference from that. A grey text
   cursor makes 897 or more, and a letter 1208.
 - An area that hides nothing is an error, since the application is wrong about the recording.
-- `style` has one value. Black is the only one that leaves nothing of the content.
+- Black is the only `style` that leaves nothing of the content, and the only one that is checked. It is filled before the other styles, so that a
+  blur never sees what is under it, and once more after them.
+- `SilenceSound` replaces Opus packets by silent ones with the same duration, without encoding anything. The packets of a time and one more on
+  each side are silent, since a decoder mixes the end of a packet with the next one. In an experiment with speech, the 20 ms after the silence
+  had the hidden words at -27 dB without this, and -81 dB with it. The check of the copy finds the packets again.
 - Files that are encrypted, have transparency or several videos are refused: something would be lost, or stay, without a warning.
 
 ## WebM reader and writer

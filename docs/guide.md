@@ -427,7 +427,7 @@ fn hide(path: &str, output_path: &str) -> Result<(), RedactorError> {
         width: 300,
         height: 40,
         time: Duration::from_secs(5)..Duration::from_secs(9),
-        picture_size: None,
+        ..RedactArea::default()
     })?;
     let summary = redactor.run(output_path, |_| ControlFlow::Continue(()))?;
     if summary.remaining_texts > 0 {
@@ -451,9 +451,10 @@ if (redactor.RemainingTexts > 0)
 
 - The original does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
 - Texts of this time stay unless you remove them with `XmfRedactor_RemoveTexts`. `XmfRedactor_RemoveTags` removes the title and the tags.
-- The sound stays, and so does the same content at another time or place on the screen.
+- The sound stays, unless you make it silent with `XmfRedactor_SilenceSound`. The same content at another time or place on the screen stays.
 - During the time of an area, pictures where nothing else changes are left out, since their number would tell the length of a password. Faint
   changes, such as a highlight under the mouse, are only shown with the next picture. A few such pictures can stay, and more with VP8 at the lowest quality.
+- An area can also be blurred, or become squares. Do not use this for a secret: a simple program found the right one of 5000 passwords each time.
 
 ## Encrypt
 

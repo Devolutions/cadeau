@@ -249,7 +249,7 @@ fn hidden_areas_and_texts_are_the_same_in_mp4() {
             height: HEIGHT,
             start_ns: 5 * STEP_NS,
             end_ns: 6 * STEP_NS,
-            picture_size: None,
+            ..RedactArea::default()
         };
         redactor.add_area(&area).unwrap();
 
@@ -420,7 +420,14 @@ fn the_title_of_webm_becomes_a_tag_in_mp4() {
 #[test]
 fn a_damaged_event_is_no_sound() {
     let mut file = Extras::new(0).mp4();
-    let at = file.windows(15).position(|bytes| bytes == b"window\nNotepad\0").or_else(|| file.windows(14).position(|bytes| bytes == b"window\nNotepad")).unwrap();
+    let at = file
+        .windows(14)
+        .position(|bytes| {
+            bytes
+                == b"window
+Notepad"
+        })
+        .unwrap();
     file[at + 6] = b' ';
     let input = TempFile::with("extras-bad-event", &file);
     let output = TempFile::new("extras-bad-event-out");
@@ -429,4 +436,53 @@ fn a_damaged_event_is_no_sound() {
     let summary = redactor.run(&output.0, |_| ControlFlow::Continue(())).unwrap();
     let copy = fs::read(&output.0).unwrap();
     assert!(!copy.windows(7).any(|bytes| bytes == b"Notepad"), "{summary:?}");
+}
+
+/// Nothing of the sound of a time stays in MP4 either, and the rest keeps its times.
+#[test]
+fn sound_becomes_silent_in_both_containers() {
+    const SILENT: [u8; 3] = [0xFC, 0xFF, 0xFE];
+    for start_ns in [0, 705_000_000] {
+        let extras = Extras::new(start_ns);
+        // The second file has a hole in its sound.
+        let mut with_hole = extras.clone();
+        with_hole.sound.drain(20..30);
+        for extras in [extras, with_hole] {
+            for (name, file) in [("webm", extras.webm(VideoCodec::Vp8)), ("mp4", extras.mp4())] {
+                let input = TempFile::with(&format!("extras-silence-{name}"), &file);
+                let output = TempFile::new(&format!("extras-silence-out-{name}"));
+                // The writer of MP4 files can fill the holes with silence.
+                let before = Extras::read(&input.0);
+                for time in [
+                    0..400_000_000,
+                    720_000_000..1_000_000_000,
+                    1_100_000_000..1_110_000_000,
+                    0..u64::MAX,
+                ] {
+                    let mut redactor = Redactor::open(&input.0).unwrap();
+                    redactor.silence_sound(time.clone()).unwrap();
+                    redactor.run(&output.0, |_| ControlFlow::Continue(())).unwrap();
+                    let copied = Extras::read(&output.0);
+                    let case = format!("{name}, sound from {start_ns}, silent for {time:?}");
+                    assert_eq!((&copied.events, &copied.tags), (&before.events, &before.tags));
+                    // Silence can be there before a sound that starts late, but nothing moves.
+                    let added = copied.sound.len() - before.sound.len();
+                    let (added, sound) = copied.sound.split_at(added);
+                    assert!(added.iter().all(|(_, data, _)| data == &SILENT), "{case}");
+                    for (old, new) in before.sound.iter().zip(sound) {
+                        assert!(
+                            old.0.abs_diff(new.0) <= 1_000_000 && old.2 == new.2,
+                            "{case}: {old:?}, {new:?}"
+                        );
+                        // What is heard, with one more packet on each side.
+                        let heard_ns = old.0.saturating_sub(6_500_000);
+                        let is_silent =
+                            heard_ns < time.end.saturating_add(PACKET_NS) && heard_ns + 2 * PACKET_NS > time.start;
+                        let expected = if is_silent { &SILENT[..] } else { &old.1 };
+                        assert_eq!(new.1, expected, "{case}: {old:?}");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -6,12 +6,12 @@
 #include "XmfWebMTypes.h"
 
 /**
- * Hides parts of a finished recording in a copy: areas of the pictures, texts and tags. This is for example for a password that
+ * Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags. This is for example for a password that
  * was on the screen.
  *
  * It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
  * copy does not have what was there. Only the parts of the recording around these times are encoded again, with a little loss: from the
- * key frame before to the next one. The rest is copied without a change. The sound stays. What this
+ * key frame before to the next one. The rest is copied without a change. What this
  * library does not read is not copied, such as AAC sound in MP4 files, or attachments and SRT subtitles in Matroska files.
  *
  * An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
@@ -23,7 +23,7 @@
  * What this does not hide:
  *
  * - The original file, which does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
- * - The same content somewhere else: at another time or place on the screen, for example in the title of a window, in the sound, and in
+ * - The same content somewhere else: at another time or place on the screen, for example in the title of a window, and in the sound and
  *   the texts, unless they are removed.
  * - When something else changes on the screen at the same time. A few pictures can also stay on a still screen,
  *   and more in a VP8 recording of the lowest quality.
@@ -39,8 +39,15 @@ typedef struct xmf_redactor XmfRedactor;
 /** What replaces the content of an area. */
 typedef enum
 {
-	/** Nothing of the content stays. */
+	/** Nothing of the content stays. This is the only one for a secret. */
 	XMF_REDACT_BLACK = 0,
+	/**
+	 * The content is blurred. This is not safe: a simple program found the right one of 5000 passwords each time. It is for
+	 * how the picture looks, where the content is no secret. No picture is left out for it.
+	 */
+	XMF_REDACT_BLUR_NOT_SAFE = 1,
+	/** The content becomes squares of 16 pixels. This is not safe either. */
+	XMF_REDACT_SQUARES_NOT_SAFE = 2,
 } XmfRedactStyle;
 
 /** Area to hide during a time. Set all of it to 0 first, then struct_size. */
@@ -48,7 +55,7 @@ typedef struct
 {
 	/** sizeof(XmfRedactArea), so that fields can be added later. */
 	uint32_t struct_size;
-	/** XmfRedactStyle */
+	/** XmfRedactStyle. Where areas have a part in common, black wins. */
 	uint32_t style;
 	/** In pixels of the pictures, from the top left. The area grows to even positions, so it can be a little larger. */
 	uint32_t x;
@@ -108,6 +115,19 @@ extern "C"
 	XMF_EXPORT int XmfRedactor_AddArea(XmfRedactor* redactor, const XmfRedactArea* area);
 
 	/**
+	 * Replaces the sound of a time by silence. The rest of the sound is copied without a change.
+	 *
+	 * It is silent for longer than asked, never shorter: usually up to 40 ms before and after. Nothing happens if there is no sound at that
+	 * time.
+	 *
+	 * @param start  In nanoseconds.
+	 * @param end    In nanoseconds. It can be UINT64_MAX, for all the rest.
+	 * @return 0, XMF_WEBM_ERROR_ARGUMENT if the time is empty or starts after the end of the recording, or XMF_DECODE_ERROR_UNSUPPORTED if
+	 *         the file has other sound than Opus with one or two channels, such as Vorbis. Nothing is then silent.
+	 */
+	XMF_EXPORT int XmfRedactor_SilenceSound(XmfRedactor* redactor, uint64_t start, uint64_t end);
+
+	/**
 	 * Removes the events, subtitles and chapters of a time, also those that only have a part in it, and from 100 ms before.
 	 *
 	 * Without this, they stay: see XmfRedactor_GetRemainingTexts. XmfWebMReader and XmfMp4Reader read them.
@@ -126,7 +146,7 @@ extern "C"
 	XMF_EXPORT void XmfRedactor_RemoveTags(XmfRedactor* redactor);
 
 	/**
-	 * Writes the copy, then reads it again to check that the areas are black.
+	 * Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent.
 	 *
 	 * This can take minutes, so do not call it on the thread of a window. The copy appears when it is complete and right: until then, it
 	 * is in the same folder with ".part" after its name. After an error, or when the application cancels, there is no copy, and a file

@@ -3,6 +3,7 @@
 mod area;
 mod check;
 mod sound;
+mod style;
 
 use core::fmt;
 use core::ops::{ControlFlow, Range};
@@ -10,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::{env, error};
 
 pub use area::RedactArea;
-use area::{is_during, regions, with_margin, HiddenArea};
+use area::{is_during, regions, with_margin, HiddenArea, Region};
 use sound::{SilentPacket, SoundFile};
+pub use style::RedactStyle;
 use xmf_webm::{Packet, SegmentHeader, TagTarget, Track};
 
 use crate::rewrite::Input;
@@ -20,9 +22,10 @@ use crate::{
     PictureFormat, Progress, Rewrite, RewriteError, VideoCodec,
 };
 
-/// Hides parts of a finished recording in a copy: areas of the pictures, texts and tags.
+/// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags.
 ///
-/// The areas become black before the pictures are encoded again, so the copy does not have what was there. Only the groups of pictures
+/// The areas become black before the pictures are encoded again, so the copy does not have what was there. [Other styles](RedactStyle)
+/// do not hide a secret. Only the groups of pictures
 /// that an area touches are encoded again, with a little loss. The others are copied without a change.
 ///
 /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one,
@@ -35,9 +38,10 @@ use crate::{
 /// # What stays
 ///
 /// - The original. This never changes it.
-/// - The same content elsewhere: in another area or at another time, in texts, in the sound, in previews that were made before.
-/// - Pictures where something else changes. In a VP8 recording of the lowest quality, some stay on a still screen too, since the encoder
-///   improves it with each one.
+/// - The same content elsewhere: in another area or at another time, in texts and in the sound unless they are removed, in previews that
+///   were made before.
+/// - Pictures where something else changes. A few can stay on a still screen too, and more in a VP8 recording of the lowest quality, since
+///   the encoder improves it with each one.
 /// - The hidden content changed how the rest of these pictures was first encoded, in a way that cannot be seen. With the exact screen,
 ///   somebody could try passwords until everything is the same.
 ///
@@ -181,7 +185,7 @@ impl Redactor {
         self.duration_ns
     }
 
-    /// Makes an area black during a time. Its sides move to even positions, so that it can be a little larger.
+    /// Hides an area during a time. It becomes black, unless it has [another style](RedactStyle). Its sides move to even positions, so that it can be a little larger.
     ///
     /// Where the pictures have another size than the one of the area, they become entirely black, since its position has no meaning
     /// there. When the size changes in the middle, add an area for each part of the time.
@@ -277,6 +281,18 @@ impl Redactor {
     }
 }
 
+/// Hides regions, which can have parts in common.
+fn hide(regions: &[(Region, RedactStyle)], format: &PictureFormat, picture: &mut PictureBuffer) {
+    let is_black = |style: RedactStyle| style == RedactStyle::Black;
+    // Black comes first, since a blur would bring what is under it to what is around. It comes again at the end, since the blur also
+    // brings something into it.
+    let black = || regions.iter().filter(|(_, style)| is_black(*style));
+    let others = regions.iter().filter(|(_, style)| !is_black(*style));
+    for (region, style) in black().chain(others).chain(black()) {
+        region.hide(*style, format, picture.planes_mut());
+    }
+}
+
 /// The work of [`Redactor::run`].
 struct Hiding<'a, P> {
     redactor: &'a Redactor,
@@ -354,9 +370,8 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
 
     fn change(&mut self, picture: &mut PictureBuffer, shown: Range<u64>) {
         let format = *picture.format();
-        for region in regions(&self.redactor.areas, &shown, (format.width, format.height)) {
-            region.fill(&format, picture.planes_mut());
-        }
+        let regions: Vec<_> = regions(&self.redactor.areas, &shown, (format.width, format.height)).collect();
+        hide(&regions, &format, picture);
     }
 
     fn is_left_out(
@@ -365,10 +380,12 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         (last, last_shown): (&PictureBuffer, Range<u64>),
     ) -> bool {
         let size = (picture.format().width, picture.format().height);
-        let mut regions_now = regions(&self.redactor.areas, &shown, size).peekable();
-        // The last picture would stay on the screen, so it must hide the same areas.
-        regions_now.peek().is_some()
-            && regions_now.eq(regions(&self.redactor.areas, &last_shown, size))
+        let regions_now: Vec<_> = regions(&self.redactor.areas, &shown, size).collect();
+        // Another style shows the changes, so nothing is left out for it.
+        !regions_now.is_empty()
+            && regions_now.iter().all(|(_, style)| *style == RedactStyle::Black)
+            // The last picture would stay on the screen, so it must hide the same areas.
+            && regions(&self.redactor.areas, &last_shown, size).eq(regions_now)
             && picture.is_like(last)
     }
 
@@ -416,6 +433,71 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         match self.refusal {
             Some(_) => Err(RewriteError::Refused),
             None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // A panic is how a test fails.
+mod tests {
+    use xmf_color::{ChromaFormat, Plane};
+
+    use super::*;
+    use crate::{Colors, Picture};
+
+    #[test]
+    fn a_blur_does_not_spread_what_is_under_black() {
+        const SIZE: (u32, u32) = (64, 48);
+        let region = |x, y, width, height| {
+            let area = RedactArea {
+                x,
+                y,
+                width,
+                height,
+                end_ns: 1,
+                ..RedactArea::default()
+            };
+            let area = HiddenArea::new(&area, SIZE).unwrap();
+            regions(&[area], &(0..1), SIZE).next().unwrap().0
+        };
+        // The black area is inside of the others.
+        let secret = region(20, 12, 16, 16);
+        let around = region(4, 4, 50, 40);
+        for style in [RedactStyle::BlurNotSafe, RedactStyle::SquaresNotSafe] {
+            let regions = [(around, style), (secret, RedactStyle::Black)];
+            let [first, second] = [60u8, 200].map(|level| {
+                let luma: Vec<u8> = (0..SIZE.0 * SIZE.1)
+                    .map(|index| {
+                        let (x, y) = (index % SIZE.0, index / SIZE.0);
+                        let is_secret = (20..36).contains(&x) && (12..28).contains(&y);
+                        if is_secret {
+                            level
+                        } else {
+                            100
+                        }
+                    })
+                    .collect();
+                let gray = vec![128; 32 * 24];
+                let picture = Picture {
+                    width: SIZE.0,
+                    height: SIZE.1,
+                    bit_depth: 8,
+                    chroma: ChromaFormat::I420,
+                    colors: Colors::SCREEN,
+                    time_ns: 0,
+                    planes: [(&luma, 64), (&gray, 32), (&gray, 32)].map(|(data, stride)| Plane { data, stride }),
+                    alpha: None,
+                };
+                let mut picture = PictureBuffer::new(&picture, Colors::SCREEN);
+                let format = *picture.format();
+                hide(&regions, &format, &mut picture);
+                picture
+            });
+            for (first, second) in first.planes().iter().zip(second.planes()) {
+                assert!(first.data == second.data, "{style:?}");
+            }
+            let format = *first.format();
+            assert!(secret.is_black(&format, first.planes()));
         }
     }
 }

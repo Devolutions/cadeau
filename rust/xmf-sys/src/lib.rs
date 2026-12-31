@@ -156,6 +156,7 @@ pub mod raw {
             fn XmfRedactor_Open(inputPath: *const c_char, error: *mut c_int) -> *mut XmfRedactor,
             fn XmfRedactor_Close(redactor: *mut XmfRedactor) -> (),
             fn XmfRedactor_AddArea(redactor: *mut XmfRedactor, area: *const XmfRedactArea) -> c_int,
+            fn XmfRedactor_SilenceSound(redactor: *mut XmfRedactor, start: u64, end: u64) -> c_int,
             fn XmfRedactor_RemoveTexts(redactor: *mut XmfRedactor, start: u64, end: u64) -> c_int,
             fn XmfRedactor_RemoveTags(redactor: *mut XmfRedactor) -> (),
             fn XmfRedactor_Run(redactor: *mut XmfRedactor, outputPath: *const c_char, progress: XmfRedactorProgress, context: *mut c_void) -> c_int,

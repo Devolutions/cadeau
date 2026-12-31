@@ -3,15 +3,22 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use xmf_media::{RedactArea, RedactError, RedactSummary, Redactor};
+use xmf_media::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor};
 
 use crate::converter::{to_callback, XmfConverterProgress};
 use crate::media_error::rewrite_code;
 use crate::webm_types::{checked_size, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NOTHING, ERROR_NOT_HIDDEN};
 use crate::{guard, path};
 
-/// The only style: `XMF_REDACT_BLACK`.
-const BLACK: u32 = 0;
+/// Returns the style of an `XmfRedactStyle`.
+fn style_of(code: u32) -> Option<RedactStyle> {
+    match code {
+        0 => Some(RedactStyle::Black),
+        1 => Some(RedactStyle::BlurNotSafe),
+        2 => Some(RedactStyle::SquaresNotSafe),
+        _ => None,
+    }
+}
 
 /// Function that receives the progress, and returns `false` to cancel.
 pub type XmfRedactorProgress = XmfConverterProgress;
@@ -109,7 +116,10 @@ pub unsafe extern "C" fn XmfRedactor_AddArea(redactor: *mut XmfRedactor, area: *
     };
     // SAFETY: It is not null, and has all the fields.
     let area = unsafe { area.read() };
-    if area.style != BLACK || (area.picture_width == 0) != (area.picture_height == 0) {
+    let Some(style) = style_of(area.style) else {
+        return ERROR_ARGUMENT;
+    };
+    if (area.picture_width == 0) != (area.picture_height == 0) {
         return ERROR_ARGUMENT;
     }
     guard(ERROR_INTERNAL, || {
@@ -121,8 +131,23 @@ pub unsafe extern "C" fn XmfRedactor_AddArea(redactor: *mut XmfRedactor, area: *
             start_ns: area.start,
             end_ns: area.end,
             picture_size: (area.picture_width != 0).then_some((area.picture_width, area.picture_height)),
+            style,
         }))
     })
+}
+
+/// Replaces the sound of a time by silence. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `redactor` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRedactor_SilenceSound(redactor: *mut XmfRedactor, start: u64, end: u64) -> c_int {
+    // SAFETY: Same contract.
+    let Some(redactor) = (unsafe { redactor.as_mut() }) else {
+        return ERROR_ARGUMENT;
+    };
+    guard(ERROR_INTERNAL, || to_code(redactor.redactor.silence_sound(start..end)))
 }
 
 /// Removes the texts of a time. Returns 0 or an error.

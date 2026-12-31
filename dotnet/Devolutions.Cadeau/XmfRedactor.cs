@@ -6,11 +6,20 @@ using System.Threading;
 
 namespace Devolutions.Cadeau
 {
-    /// <summary>What replaces the content of an area.</summary>
+    /// <summary>What replaces the content of an area. Only black is for a secret.</summary>
     public enum XmfRedactStyle : uint
     {
         /// <summary>Nothing of the content stays.</summary>
         Black = 0,
+
+        /// <summary>
+        /// The content is blurred. This is not safe: a simple program found the right one of 5000 passwords each time.
+        /// It is for how the picture looks, where the content is no secret. No picture is left out for it.
+        /// </summary>
+        BlurNotSafe = 1,
+
+        /// <summary>The content becomes squares of 16 pixels. This is not safe either.</summary>
+        SquaresNotSafe = 2,
     }
 
     /// <summary>Area to hide during a time. See <see cref="XmfRedactor.AddArea"/>.</summary>
@@ -19,6 +28,7 @@ namespace Devolutions.Cadeau
     {
         internal uint StructSize;
 
+        /// <summary>Where areas have a part in common, black wins.</summary>
         public XmfRedactStyle Style;
 
         /// <summary>In pixels of the pictures, from the left.</summary>
@@ -51,14 +61,14 @@ namespace Devolutions.Cadeau
     }
 
     /// <summary>
-    /// Hides parts of a finished recording in a copy: areas of the pictures, texts and tags. This is for example for a password that was
+    /// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags. This is for example for a password that was
     /// on the screen. A redactor can be used from any thread, but only by one at a time.
     /// </summary>
     /// <remarks>
     /// <para>
     /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
     /// copy does not have what was there. Only the parts around these times are encoded again, with a little loss. The rest is copied
-    /// without a change. The sound stays. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments
+    /// without a change. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments
     /// and SRT subtitles in Matroska files.
     /// </para>
     /// <para>
@@ -105,6 +115,9 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfRedactor_AddArea")]
             public static extern int AddArea(RedactorHandle redactor, in XmfRedactArea area);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_SilenceSound")]
+            public static extern int SilenceSound(RedactorHandle redactor, ulong start, ulong end);
 
             [DllImport(Lib, EntryPoint = "XmfRedactor_RemoveTexts")]
             public static extern int RemoveTexts(RedactorHandle redactor, ulong start, ulong end);
@@ -158,6 +171,21 @@ namespace Devolutions.Cadeau
         }
 
         /// <summary>
+        /// Replaces the sound of a time by silence. The rest of the sound is copied without a change. It is silent for longer than asked,
+        /// never shorter: usually up to 40 ms before and after. Nothing happens if there is no sound at that time.
+        /// </summary>
+        /// <param name="start">In nanoseconds.</param>
+        /// <param name="end">In nanoseconds. It can be <see cref="ulong.MaxValue"/>, for all the rest.</param>
+        /// <exception cref="XmfWebMException">The time is empty or starts after the end of the recording.</exception>
+        /// <exception cref="XmfDecodeException">
+        /// The file has other sound than Opus with one or two channels, such as Vorbis. Nothing is then silent.
+        /// </exception>
+        public void SilenceSound(ulong start, ulong end)
+        {
+            Check(Ffi.SilenceSound(this.handle, start, end));
+        }
+
+        /// <summary>
         /// Removes the events, subtitles and chapters of a time, also those that only have a part in it, and from 100 ms before. Without
         /// this, they stay: see <see cref="RemainingTexts"/>.
         /// </summary>
@@ -190,7 +218,7 @@ namespace Devolutions.Cadeau
         public ulong LostPictures => Ffi.GetLostPictures(this.handle);
 
         /// <summary>
-        /// Writes the copy, then reads it again to check that the areas are black. This can take minutes, so do not call it on the thread
+        /// Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent. This can take minutes, so do not call it on the thread
         /// of a window.
         /// </summary>
         /// <remarks>
@@ -208,7 +236,7 @@ namespace Devolutions.Cadeau
         /// <exception cref="OperationCanceledException">The token stopped the work.</exception>
         /// <exception cref="XmfWebMException">
         /// The recording cannot be read, the copy cannot be written, there is nothing to hide (<see cref="XmfWebMError.Nothing"/>), or an
-        /// area is not black in the copy (<see cref="XmfWebMError.NotHidden"/>).
+        /// area is not black in the copy, or some sound is not silent (<see cref="XmfWebMError.NotHidden"/>).
         /// </exception>
         /// <exception cref="XmfDecodeException">
         /// The pictures cannot be encoded again, for example if they have more than 8 bits.
