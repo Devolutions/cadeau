@@ -18,6 +18,9 @@ use crate::parse::{
 };
 use crate::reader::{find_later_metadata, Packet};
 
+/// How many key frames in a row must look wrong before the key is.
+const MAX_WRONG_KEYFRAMES: usize = 10;
+
 /// Error returned when a recording cannot be rewritten.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -262,7 +265,9 @@ impl<R: Read + Seek> Recording<R> {
         Ok(())
     }
 
-    /// Fails if a track needs a key that is absent, or if the first key frame of a video shows that its key is wrong.
+    /// Fails if a track needs a key that is absent, or if the key frames of a video show that its key is wrong.
+    ///
+    /// A key frame can also be damaged, so several must agree.
     fn check_keys(&mut self) -> Result<(), RemuxError> {
         let mut unchecked = Vec::new();
         for mapping in &self.input_tracks {
@@ -279,13 +284,16 @@ impl<R: Read + Seek> Recording<R> {
         }
         let mut blocks = Blocks::new(self.clusters.clone());
         let mut data = Vec::new();
+        let mut last_error = None;
+        let mut wrong_count = 0;
         loop {
             unchecked.retain(|encryption| !self.keys.is_checked(encryption));
             if unchecked.is_empty() {
                 return Ok(());
             }
-            let Some(block) = blocks.next_block(self)? else {
-                return Ok(());
+            let next = blocks.next_block(self)?.filter(|_| wrong_count < MAX_WRONG_KEYFRAMES);
+            let Some(block) = next else {
+                return last_error.map_or(Ok(()), |error: ParseError| Err(error.into()));
             };
             let is_video = self.header.track(block.track).is_some_and(|track| track.is_video());
             if let Some(range) = block
@@ -294,7 +302,13 @@ impl<R: Read + Seek> Recording<R> {
                 .first()
                 .filter(|_| is_video && block.is_keyframe)
             {
-                self.read_frame(&block, *range, &mut data)?;
+                match self.read_frame(&block, *range, &mut data) {
+                    Err(error @ ParseError::WrongKey { .. }) => {
+                        last_error = Some(error);
+                        wrong_count += 1;
+                    }
+                    result => result?,
+                }
             }
         }
     }

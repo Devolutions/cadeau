@@ -123,6 +123,8 @@ cipher: the caller implements `FrameCipher`. The code is in `encryption.rs`.
 - `Reader::add_cipher` gives a key. Frames that are only partly encrypted, or not at all, can also be read.
 - Counter mode does not tell whether a key is right. The start of a VP8, VP9 or AV1 key frame does: if the first one is not valid,
   each frame that has this key gives `ParseError::WrongKey`. In a file without video, a wrong key gives noise.
+- A key frame can also be damaged. `Reader` then gives `WrongKey` up to the next good one, and goes on. A copy that needs the key
+  looks at 10 key frames before it refuses the file. When none is good, a damaged file and a wrong key look the same.
 - Remuxing copies encrypted frames as they are, with their IVs and the ID of the key. `Recording::add_cipher` decrypts them, and
   `Recording::encrypt` encrypts the copy. By default, when all the videos go to one track, they must have the same key.
 - `LiveStream` does not read the frames, so it works with encrypted ones.

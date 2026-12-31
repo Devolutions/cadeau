@@ -276,7 +276,8 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Also fails with [`ParseError::Encoded`] at each block whose frames are [compressed or encrypted](Self::track_encoding),
     /// then continues with the next one. To ignore them, [disable](Self::set_track_enabled) their track. With a
-    /// [wrong key](Self::add_cipher), each frame gives [`ParseError::WrongKey`] in the same way.
+    /// [wrong key](Self::add_cipher), each frame gives [`ParseError::WrongKey`] in the same way. This is also the case with the
+    /// right key when the first key frame is damaged, up to the next one.
     pub fn next_frame(&mut self) -> Result<Option<Packet<'_>>> {
         if self.is_stopped {
             return Ok(None);

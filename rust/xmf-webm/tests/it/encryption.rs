@@ -528,6 +528,42 @@ fn files_are_not_touched_when_a_key_is_wrong() {
 }
 
 #[test]
+fn a_damaged_keyframe_does_not_make_the_key_wrong() {
+    let damaged = |count: usize| {
+        let mut file = encrypted_file(7, 0);
+        let keyframes = stored(&file)
+            .into_iter()
+            .filter(|data| data.len() >= 9 + keyframe("secret picture 0").len());
+        let keyframes: Vec<_> = keyframes.take(count).collect();
+        for data in keyframes {
+            let mut windows = file.windows(data.len());
+            let offset = windows.position(|window| window == data).unwrap();
+            // The start code of the picture, after the signal byte and the IV.
+            file[offset + 9 + 3] ^= 0xFF;
+        }
+        file
+    };
+    let remux = |file: &[u8], key: u64| {
+        let mut recording = Recording::parse_with(Cursor::new(file), keep_all()).unwrap();
+        recording.add_cipher(KEY_ID, TestCipher(key));
+        recording.remux(Cursor::new(Vec::new())).map(Cursor::into_inner)
+    };
+    let file = damaged(1);
+    let copy = read(&remux(&file, 7).unwrap(), None).unwrap();
+    let whole = sorted(read(&plain_file(), None).unwrap());
+    let changed = sorted(copy)
+        .into_iter()
+        .zip(whole)
+        .filter(|(copied, whole)| copied != whole);
+    assert_eq!(changed.count(), 1);
+
+    let is_wrong = |result| matches!(result, Err(RemuxError::Parse(ParseError::WrongKey { .. })));
+    assert!(is_wrong(remux(&file, 8)));
+    // Nothing shows that the key is right.
+    assert!(is_wrong(remux(&damaged(usize::MAX), 7)));
+}
+
+#[test]
 fn damaged_encrypted_files_are_read_without_panics() {
     let file = encrypted_file(7, 0);
     let mut random = Random(1);
