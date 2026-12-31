@@ -1,9 +1,9 @@
 use std::io::Read;
 
-use xmf_webp::{DecodeError, Decoder};
+use xmf_webp::{encode_lossless, encode_lossy, DecodeError, Decoder, EncodeError};
 
 use crate::image::{decoded_len, packed_row_len};
-use crate::{DecodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer};
+use crate::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer, WebPCompression};
 
 /// Largest size of a WebP file, which has 32 bits in its header.
 const MAX_FILE_LEN: u64 = u32::MAX as u64 + 8;
@@ -16,6 +16,17 @@ fn decoding_error(error: DecodeError) -> ImageError {
         },
         DecodeError::OutOfMemory => ImageError::OutOfMemory,
         error => ImageError::malformed(ImageFormat::WebP, error),
+    }
+}
+
+fn encoding_error(error: EncodeError) -> ImageError {
+    match error {
+        EncodeError::OutOfMemory => ImageError::OutOfMemory,
+        // The view has checked the rest.
+        _ => ImageError::Unsupported {
+            format: ImageFormat::WebP,
+            feature: "more than 16383 pixels in a direction",
+        },
     }
 }
 
@@ -48,9 +59,12 @@ pub(crate) fn decode<B: PixelBuffer>(reader: impl Read, options: &DecodeOptions)
     Ok(Image::from_parts(pixels.0, width, height, step))
 }
 
-pub(crate) fn encode(_view: &ImageView<'_>) -> Result<Vec<u8>, ImageError> {
-    Err(ImageError::Unsupported {
-        format: ImageFormat::WebP,
-        feature: "saving",
-    })
+pub(crate) fn encode(view: &ImageView<'_>, options: &EncodeOptions) -> Result<Vec<u8>, ImageError> {
+    let (pixels, step) = (view.data(), view.step() as usize);
+    let (width, height) = (view.width(), view.height());
+    match options.webp_compression {
+        WebPCompression::Lossless(level) => encode_lossless(pixels, step, width, height, level),
+        WebPCompression::Lossy(quality) => encode_lossy(pixels, step, width, height, quality),
+    }
+    .map_err(encoding_error)
 }

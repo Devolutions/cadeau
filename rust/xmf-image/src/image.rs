@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Seek, Write as _};
 use std::path::Path;
 
+use xmf_webp::{LosslessLevel, LossyQuality};
+
 use crate::{bmp, png, webp, ImageError, ImageFormat};
 
 pub(crate) const BYTES_PER_PIXEL: u32 = 4;
@@ -35,6 +37,25 @@ impl Default for DecodeOptions {
 pub struct EncodeOptions {
     /// Trade-off between speed and size for PNG. Ignored for the other formats.
     pub png_compression: PngCompression,
+    /// How to compress WebP. Ignored for the other formats.
+    pub webp_compression: WebPCompression,
+}
+
+/// How to compress a WebP image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebPCompression {
+    /// No pixel changes, even transparent ones.
+    Lossless(LosslessLevel),
+    /// Much smaller files, with small differences. The transparency does not change.
+    Lossy(LossyQuality),
+}
+
+impl Default for WebPCompression {
+    /// Lossless, as for the other formats.
+    fn default() -> Self {
+        Self::Lossless(LosslessLevel::default())
+    }
 }
 
 /// Trade-off between speed and size when saving a PNG image.
@@ -315,7 +336,7 @@ impl<'a> ImageView<'a> {
         match format {
             ImageFormat::Png => png::encode(self, options),
             ImageFormat::Bmp => bmp::encode(self),
-            ImageFormat::WebP => webp::encode(self),
+            ImageFormat::WebP => webp::encode(self, options),
         }
     }
 
@@ -353,7 +374,7 @@ impl<'a> ImageView<'a> {
                 create_with(path, |file| bmp::write(self, &headers, file))
             }
             ImageFormat::WebP => {
-                let encoded = webp::encode(self)?;
+                let encoded = webp::encode(self, options)?;
                 create_with(path, |file| file.write_all(&encoded))
             }
         };
@@ -379,6 +400,11 @@ impl<'a> ImageView<'a> {
     #[must_use]
     pub fn step(&self) -> u32 {
         self.step
+    }
+
+    /// Returns the pixels, with the padding between the rows.
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
     }
 
     /// Returns the rows from top to bottom, without their padding.

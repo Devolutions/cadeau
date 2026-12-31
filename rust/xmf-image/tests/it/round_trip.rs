@@ -19,7 +19,7 @@ fn without_padding(view: ImageView<'_>, pixels: &[u8]) -> Vec<u8> {
 fn pixels_are_preserved() {
     let mut random = Random::new(3);
 
-    for format in [ImageFormat::Png, ImageFormat::Bmp] {
+    for format in [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::WebP] {
         for (width, height) in [(1, 1), (1, 7), (7, 1), (3, 5), (64, 33), (257, 100)] {
             for padding in [0, 1, 4, 64, 1000] {
                 let step = width * 4 + padding;

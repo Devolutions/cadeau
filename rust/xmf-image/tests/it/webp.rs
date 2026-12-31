@@ -1,6 +1,9 @@
 //! WebP files. The tests of `xmf-webp` check the pixels.
 
-use xmf_image::{DecodeOptions, Image, ImageError, ImageFormat};
+use xmf_image::{
+    DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, LosslessLevel, LossyQuality,
+    WebPCompression,
+};
 
 use crate::files::TempDir;
 
@@ -48,4 +51,40 @@ fn large_images_are_refused() {
     options.max_decoded_bytes -= 1;
     let error = Image::decode_with(LOSSY, ImageFormat::WebP, &options).expect_err("too large");
     assert!(matches!(error, ImageError::LimitExceeded));
+}
+
+#[test]
+fn compression_can_be_chosen() {
+    let original = Image::decode(LOSSY, ImageFormat::WebP).expect("valid file");
+    let encode = |compression| {
+        let mut options = EncodeOptions::default();
+        options.webp_compression = compression;
+        let encoded = original.as_view().encode_with(ImageFormat::WebP, &options);
+        encoded.expect("encoded")
+    };
+
+    let default = original.as_view().encode(ImageFormat::WebP).expect("encoded");
+    assert!(default == encode(WebPCompression::Lossless(LosslessLevel::default())));
+    let mut lengths = vec![default.len()];
+    for level in [LosslessLevel::FASTEST, LosslessLevel::SMALLEST] {
+        let encoded = encode(WebPCompression::Lossless(level));
+        assert!(Image::decode(&encoded, ImageFormat::WebP).expect("decoded") == original);
+        lengths.push(encoded.len());
+    }
+    for quality in [LossyQuality::LOWEST, LossyQuality::default()] {
+        let encoded = encode(WebPCompression::Lossy(quality));
+        let image = Image::decode(&encoded, ImageFormat::WebP).expect("decoded");
+        assert_eq!((image.width(), image.height()), (83, 61));
+        assert!(image != original);
+        assert!(lengths.iter().all(|&len| encoded.len() < len));
+    }
+}
+
+#[test]
+fn images_that_are_too_large_for_the_format_are_not_saved() {
+    let pixels = vec![0; 16384 * 4];
+    let view = ImageView::new(&pixels, 16384, 1, 16384 * 4).expect("valid view");
+    let error = view.encode(ImageFormat::WebP).expect_err("too wide");
+    assert!(matches!(error, ImageError::Unsupported { .. }), "{error:?}");
+    assert!(view.encode(ImageFormat::Png).is_ok());
 }

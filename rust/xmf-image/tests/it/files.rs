@@ -55,7 +55,7 @@ fn extension_gives_the_format() {
 fn files_are_saved_and_loaded() {
     let dir = TempDir::new("files");
     // Not ASCII, which the native implementation does not support when saving a PNG file on Windows.
-    for (name, signature) in [("é世.png", &b"\x89PNG"[..]), ("é世.bmp", b"BM")] {
+    for (name, signature) in [("é世.png", &b"\x89PNG"[..]), ("é世.bmp", b"BM"), ("é世.webp", b"RIFF")] {
         let path = dir.path().join(name);
         sample().save_file(&path).expect("saved");
         assert!(fs::read(&path).expect("file").starts_with(signature), "{name}");
@@ -79,7 +79,7 @@ fn files_have_the_same_content_as_encoded_images() {
             let pixels = random.bytes(ImageView::required_len(width, height, step).expect("valid dimensions"));
             let view = ImageView::new(&pixels, width, height, step).expect("valid view");
 
-            for format in [ImageFormat::Png, ImageFormat::Bmp] {
+            for format in [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::WebP] {
                 let context = format!("{format} {width}x{height} step {step}");
                 let path = dir.path().join("image");
                 view.save_file_with(&path, format, &EncodeOptions::default())
@@ -109,7 +109,7 @@ fn files_are_loaded_into_the_memory_of_the_caller() {
     }
 
     let dir = TempDir::new("memory");
-    for format in [ImageFormat::Png, ImageFormat::Bmp] {
+    for format in [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::WebP] {
         let path = dir.path().join("image");
         sample()
             .save_file_with(&path, format, &EncodeOptions::default())
