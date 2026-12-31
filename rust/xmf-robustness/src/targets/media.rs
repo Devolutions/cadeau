@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
 
-use xmf_media::{ChangeDetector, MaxSize, PictureChecker, Preview, PreviewMode, PreviewPicture, VideoCodec, VideoFile};
+use xmf_media::{
+    ChangeDetector, MaxSize, PictureChecker, Preview, PreviewMode, PreviewPicture, VideoCodec, VideoDecoder, VideoFile,
+};
 use xmf_webm::{shorten, ProblemKind, Reader, Recovery};
 
 use crate::input::Input;
@@ -44,7 +46,7 @@ fn checked(picture: PreviewPicture<'_>, max: MaxSize) -> (u32, u32, u64, Vec<u8>
     (picture.width, picture.height, picture.time_ns, pixels)
 }
 
-/// Makes pictures of a file at several times. An exact one does not depend on those before.
+/// Makes pictures of a file at several times. An exact one is right, whatever was shown before.
 pub(crate) fn preview(data: &[u8]) {
     let mut input = Input(data);
     let mut calls = Input(input.take(24));
@@ -55,21 +57,80 @@ pub(crate) fn preview(data: &[u8]) {
     });
 }
 
-/// Tells whether a preview can depend on those before, although both are pictures of the file.
+/// A picture of a file, or `None` where it cannot be decoded.
+type Shown = Option<(u32, u32, u64, Vec<u8>)>;
+
+/// Returns the pictures that can be the one of a time, or `None` if any can.
 ///
-/// After damage, only the index leads to the next pictures, and the reader forgets it when a part of it is wrong. A preview does
-/// not see which key frame it is at when two have the same time.
-fn can_depend_on_others(path: &Path) -> bool {
+/// In a valid file, there is only one. When times go back, several key frames can be the last one before the time, and which one is
+/// found depends on what was read before. After other damage, only the index leads to some of the key frames.
+fn possible_pictures(path: &Path, time_ns: u64) -> Option<Vec<Shown>> {
     let mut file = VideoFile::open(path).expect("it was opened before");
-    let mut times = HashSet::new();
-    loop {
-        match file.next_packet() {
-            Ok(Some(packet)) if packet.is_key_frame && !times.insert(packet.time_ns) => return true,
-            Ok(Some(_)) => {}
-            Ok(None) => return false,
-            Err(_) => return true,
+    let track = file.track();
+    let mut packets = Vec::new();
+    while let Some(packet) = file.next_packet().ok()? {
+        packets.push((packet.time_ns, packet.is_key_frame, packet.data.to_vec()));
+    }
+    // A cluster can seem to be in another one. Then the index leads to frames that reading does not find.
+    for time_ns in [time_ns, u64::MAX] {
+        let mut file = VideoFile::open(path).expect("it was opened before");
+        file.seek(time_ns).ok()?;
+        if let Some(found) = file.next_packet().ok()? {
+            let is_found =
+                |(time_ns, _, data): &(u64, bool, Vec<u8>)| (*time_ns, &data[..]) == (found.time_ns, found.data);
+            packets.iter().find(|packet| is_found(packet))?;
         }
     }
+    let keys = (0..packets.len()).filter(|index| packets[*index].1);
+    let first = keys.clone().next();
+    let is_possible = |index: &usize| packets[*index].0 <= time_ns || Some(*index) == first;
+    let is_sorted = packets.windows(2).all(|pair| pair[0].0 <= pair[1].0);
+    let mut keys: Vec<_> = keys.filter(is_possible).collect();
+    let mut key_times = HashSet::new();
+    if is_sorted && keys.iter().all(|index| key_times.insert(packets[*index].0)) {
+        keys.drain(..keys.len().saturating_sub(1));
+    }
+
+    let decode = |start: usize| {
+        let mut decoder = VideoDecoder::new(track.codec, 1);
+        decoder.set_colors(track.colors);
+        let last_ns = time_ns.max(packets[start].0);
+        for (time_ns, _, data) in &packets[start..] {
+            if decoder.picture().is_some() && *time_ns > last_ns {
+                break;
+            }
+            if data.is_empty() {
+                continue;
+            }
+            decoder.decode(data, *time_ns).ok()?;
+            while decoder.next_picture().is_some() {}
+        }
+        let picture = decoder.picture()?;
+        let step = 4 * picture.width as usize;
+        let mut pixels = vec![0; step * picture.height as usize];
+        picture.to_bgra(&mut pixels, step).ok()?;
+        Some((picture.width, picture.height, picture.time_ns, pixels))
+    };
+    Some(keys.into_iter().map(decode).collect())
+}
+
+/// Checks an exact picture, whatever the preview showed before.
+fn check_exact(path: &Path, preview: &mut Preview, time_ns: u64) {
+    let is_scaled = preview.file().track().display_size.is_some();
+    let max = MaxSize::default();
+    let shown = preview.last_picture(max).ok().map(|picture| checked(picture, max));
+    let Some(possible) = possible_pictures(path, time_ns) else {
+        return;
+    };
+    let is_possible = possible.iter().any(|expected| match (&shown, expected) {
+        (Some(shown), Some(expected)) if is_scaled => shown.2 == expected.2,
+        (shown, expected) => shown == expected,
+    });
+    assert!(
+        is_possible || (possible.is_empty() && shown.is_none()),
+        "another picture at {time_ns} ns, from {} key frames",
+        possible.len()
+    );
 }
 
 fn make_pictures(path: &Path, calls: &mut Input<'_>) {
@@ -93,15 +154,9 @@ fn make_pictures(path: &Path, calls: &mut Input<'_>) {
             3 => preview.picture(time_ns, PreviewMode::KeyFrame, max),
             _ => preview.picture(time_ns, PreviewMode::Exact, max),
         };
-        let picture = picture.ok().map(|picture| checked(picture, max));
+        let _ = picture.map(|picture| checked(picture, max));
         if kind % 6 > 3 {
-            let mut other = Preview::open(path).expect("it was opened before");
-            let expected = other.picture(time_ns, PreviewMode::Exact, max);
-            let expected = expected.ok().map(|picture| checked(picture, max));
-            assert!(
-                picture == expected || can_depend_on_others(path),
-                "another picture at {time_ns} ns"
-            );
+            check_exact(path, &mut preview, time_ns);
         }
     }
 }

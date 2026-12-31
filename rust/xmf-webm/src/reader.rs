@@ -769,6 +769,14 @@ impl<R: Read + Seek> Reader<R> {
         Ok(keyframe.map(|(_, timecode)| self.to_ns(timecode).unwrap_or(u64::MAX)))
     }
 
+    /// Returns where the next frame, or what is before it, starts in the file.
+    ///
+    /// After [`seek`](Self::seek), this tells two keyframes with the same time apart, which damaged files can have.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.cursor.position
+    }
+
     /// Looks for what was added to a file that is still being written. The position does not change.
     ///
     /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration, chapters, tags

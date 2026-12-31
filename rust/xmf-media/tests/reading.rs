@@ -158,6 +158,25 @@ fn previews_are_at_the_right_time() {
 }
 
 #[test]
+fn key_frames_with_the_same_time_are_different() {
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+        let mut data = recording(codec);
+        // The last cluster, which starts with picture 15, gets the time of the first one.
+        let time = [0xE7, 0x82, 0x0B, 0xB8];
+        let position = data.windows(4).position(|bytes| bytes == time).unwrap();
+        data[position + 2..position + 4].fill(0);
+        let file = TempFile::with(&format!("same-time-{codec}"), &data);
+        let mut preview = Preview::open(&file.0).unwrap();
+        let max = MaxSize::default();
+        let picture = preview.picture(0, PreviewMode::KeyFrame, max).unwrap();
+        assert!(is_level(picture.data, 0), "{codec}");
+        let picture = preview.picture(17 * STEP_NS, PreviewMode::Exact, max).unwrap();
+        assert_eq!(picture.time_ns, 4 * STEP_NS, "{codec}");
+        assert!(is_level(picture.data, 19), "{codec}");
+    }
+}
+
+#[test]
 fn pictures_can_follow_each_other() {
     let max = MaxSize::default();
     let file = TempFile::with("next", &recording(VideoCodec::Vp9));

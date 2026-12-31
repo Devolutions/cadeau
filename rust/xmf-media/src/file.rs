@@ -250,6 +250,15 @@ impl VideoFile {
         }
     }
 
+    /// Returns what is different for two key frames, when [`seek`](Self::seek) has just moved to them.
+    pub(crate) fn key_frame_position(&self) -> u64 {
+        match &self.source {
+            Source::WebM(reader) => reader.position(),
+            // For a time, this always finds the same one.
+            Source::Mp4(_) => 0,
+        }
+    }
+
     /// Returns the next packet, or `None` at the end of the file.
     ///
     /// # Errors

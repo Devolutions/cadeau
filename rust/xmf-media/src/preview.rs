@@ -149,8 +149,9 @@ fn fit((width, height): (u32, u32), (max_width, max_height): (u32, u32)) -> (u32
 /// Where the decoder is.
 #[derive(Debug, Clone, Copy)]
 struct Position {
-    /// Time of the key frame where it started.
+    /// Time of the key frame where it started, and its position, since damaged files can have two with the same time.
     key_ns: u64,
+    key_position: u64,
     /// Number of packets that were read from there, and time of the last one.
     packets: u64,
     time_ns: u64,
@@ -293,10 +294,12 @@ impl Preview {
     }
 
     /// Moves to the packet after those that the decoder had from this key frame, or to the key frame itself if the decoder
-    /// must start again because it is elsewhere, or after `last_ns`.
+    /// must start again because it is elsewhere, or after `last_ns`. The file must be at this key frame.
     fn locate(&mut self, key_ns: u64, last_ns: u64) -> Result<(), Error> {
+        let key_position = self.file.key_frame_position();
+        let is_same = |position: &Position| (position.key_ns, position.key_position) == (key_ns, key_position);
         let position = self.position.take();
-        let position = position.filter(|position| position.key_ns == key_ns && position.time_ns <= last_ns);
+        let position = position.filter(|position| is_same(position) && position.time_ns <= last_ns);
         let position = if let Some(position) = position {
             for _ in 0..position.packets {
                 self.file.next_packet()?;
@@ -307,6 +310,7 @@ impl Preview {
             self.is_converted = false;
             Position {
                 key_ns,
+                key_position,
                 packets: 0,
                 time_ns: key_ns,
             }
