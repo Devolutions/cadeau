@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::analysis::{palette_bits, Analysis, Colours, Origin, Pictures, Square, MOTIONS, SQUARE};
 use super::coding::{BlockWriter, Residual, TileMemory, WrittenTile};
 use super::costs::{Costs, BIT};
+use super::direction::Direction;
 use super::distortion::{subtract, transformed_sum};
 use super::history::MAX_OLDER;
 use super::memory::{boxed, filled, Boxed, OutOfMemory};
@@ -14,7 +15,7 @@ use super::palette::{Histogram, Palette};
 use super::samples::Samples;
 use crate::block::{Block, ColourMap, FrameInfo, MAX_COLOURS};
 use crate::entropy::Cdfs;
-use crate::recon::ReferenceList;
+use crate::recon::{ReferenceList, Surroundings};
 use crate::types::{BlockSize, IntraMode, MotionVector, MvMode, Partition, RefFrame, INTRA_FRAME, LAST_FRAME, NO_REF};
 
 /// Side of a superblock, in units of 4 samples.
@@ -27,6 +28,8 @@ pub struct FrameInput<'a> {
     pub analysis: &'a Analysis,
     /// The quantizer of each square of 8x8 of the previous picture, then of the older ones.
     pub qualities: [&'a [u8]; 1 + MAX_OLDER],
+    /// Whether this is a single picture: it has more time than a frame of a recording.
+    pub is_single: bool,
 }
 
 /// Kinds of blocks.
@@ -442,8 +445,52 @@ impl TileEncoder<'_> {
             best = best.min((cost, mode));
         }
         block.info.y_mode = best.1;
-        block.info.uv_mode = best.1;
-        Plan { block, cost: best.0 }
+        let mut plan = Plan { block, cost: best.0 };
+        if self.input.is_single {
+            self.find_direction(&mut plan, &around);
+        }
+        plan.block.info.uv_mode = plan.block.info.y_mode;
+        plan.block.angle_deltas[1] = plan.block.angle_deltas[0];
+        plan
+    }
+
+    /// Tries to continue the edges of the samples around the block.
+    fn find_direction(&mut self, plan: &mut Plan, around: &Surroundings) {
+        const COST: u32 = 6 * BIT;
+        /// Steps from the best direction, in both ways.
+        const STEPS: [i32; 2] = [2, 1];
+
+        if plan.cost <= COST {
+            return;
+        }
+        let block = &mut plan.block;
+        let source = self.source.at(block.column * 4, block.row * 4);
+        let direction = Direction::find(source, (block.info.size.width(), block.info.size.height()));
+        let mode = block.info.y_mode;
+        let mut cost = |direction: Direction| {
+            (block.info.y_mode, block.angle_deltas[0]) = direction.mode();
+            self.writer.predict_intra_luma(block, around);
+            self.residual_cost(block) + COST + u32::from(block.angle_deltas[0] != 0) * BIT
+        };
+        let mut best = (cost(direction), direction);
+        // The steps are for blocks that have a clear direction.
+        if best.0 <= plan.cost + plan.cost / 4 {
+            for step in STEPS {
+                let from = best.1;
+                for direction in [-step, step].into_iter().filter_map(|steps| from.turned(steps)) {
+                    let cost = cost(direction);
+                    if cost < best.0 {
+                        best = (cost, direction);
+                    }
+                }
+            }
+        }
+        if best.0 < plan.cost {
+            plan.cost = best.0;
+            (block.info.y_mode, block.angle_deltas[0]) = best.1.mode();
+        } else {
+            (block.info.y_mode, block.angle_deltas[0]) = (mode, 0);
+        }
     }
 
     fn best_inter(&mut self, row: usize, column: usize, size: BlockSize) -> Option<Plan> {

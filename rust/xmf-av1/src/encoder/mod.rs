@@ -5,6 +5,7 @@ mod changes;
 mod coding;
 mod config;
 mod costs;
+mod direction;
 mod distortion;
 mod error;
 mod frame;

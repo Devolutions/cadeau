@@ -116,6 +116,7 @@ fn encode(
         pictures,
         analysis: &analysis,
         qualities: Default::default(),
+        is_single: true,
     };
     let cdfs = Cdfs::new(quantizer);
     let mut memory = Vec::new();
