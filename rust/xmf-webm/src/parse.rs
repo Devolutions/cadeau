@@ -1322,6 +1322,9 @@ fn read_audio<R: Read + Seek>(
     codec_id: Option<Vec<u8>>,
     detail: Detail,
 ) -> Result<Track> {
+    /// A smaller frequency would become 0 in a copy, which no reader accepts.
+    const FREQUENCIES: std::ops::RangeInclusive<f64> = 1.0..=i32::MAX as f64;
+
     let mut sampling_frequency = 8000.0;
     let mut output_sampling_frequency = None;
     let mut channels = 1;
@@ -1333,14 +1336,13 @@ fn read_audio<R: Read + Seek>(
         match element.id {
             id::SAMPLING_FREQUENCY => {
                 sampling_frequency = source.float(element)?;
-                if sampling_frequency <= 0.0 || sampling_frequency > f64::from(i32::MAX) {
+                if !FREQUENCIES.contains(&sampling_frequency) {
                     return Err(ParseError::invalid(position, "the sampling frequency is out of range"));
                 }
             }
             id::OUTPUT_SAMPLING_FREQUENCY if detail == Detail::All => {
                 let frequency = valid(source.float(element))?;
-                output_sampling_frequency =
-                    frequency.filter(|frequency| (1.0..=f64::from(i32::MAX)).contains(frequency));
+                output_sampling_frequency = frequency.filter(|frequency| FREQUENCIES.contains(frequency));
             }
             id::CHANNELS => channels = source.positive_u32(element)?,
             id::BIT_DEPTH => bit_depth = Some(source.positive_u32(element)?),

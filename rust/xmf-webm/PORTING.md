@@ -40,6 +40,7 @@ field, and because the parser has to tolerate the same damage. The existing crat
   without a name or a text, and a file that ends in the ID of its first cluster. Failures to read a frame are `Parse` too, where libxmf returned `1`.
 - Values out of range are errors where libwebm wraps them around and writes a file that cannot be used: dimensions and
   channels over 32 bits, negative or huge timestamps, sampling frequencies over 31 bits, codec delays over 63 bits.
+- Sampling frequencies below 1 are errors. libxmf copied them as 0, which its own reader refuses.
 - Dimensions from 2^31 to 2^32 are copied, where libxmf made them negative.
 - Damage in what is not copied is ignored, where libwebm rejects it: seek head, chapters, cues, and unused settings of a
   track such as the lacing flag.

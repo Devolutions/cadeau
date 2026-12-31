@@ -16,7 +16,7 @@ use crate::ebml::{
     TAG_NAME, TAG_STRING, TIMECODE_SCALE, TRACKS, TRACK_ENTRY, TRACK_TYPE, VIDEO, VOID, WRITING_APP,
 };
 use crate::files::{
-    audio_video_recording, block, cluster, comparable_recordings, video_recording, video_track, TempDir, DELTA,
+    audio_video_recording, block, cluster, comparable_recordings, track, video_recording, video_track, TempDir, DELTA,
     KEYFRAME,
 };
 
@@ -469,4 +469,32 @@ fn a_new_timecode_scale_does_not_move_the_frames() {
     let output = recording.remux(Cursor::new(Vec::new())).expect("remux");
     let file = File::read(output.into_inner());
     assert_eq!(file.floats(&[INFO, DURATION]), [2_469.135_7]);
+}
+
+#[test]
+fn sampling_frequencies_that_become_zero_are_errors() {
+    let file = |frequency: f64| {
+        let settings = [element(SAMPLING_FREQUENCY, &frequency.to_be_bytes()), uint(CHANNELS, 2)];
+        let track = track(1, 2, b"A_OPUS", &element(AUDIO, &settings.concat()));
+        let clusters = vec![cluster(0, &[block(1, 0, KEYFRAME, b"sound")])];
+        crate::files::Recording::new(&[track], clusters).encode()
+    };
+    for frequency in [1e-300, 0.5, 0.0, -1.0, f64::NAN, 1e10] {
+        let file = file(frequency);
+        let is_invalid = |error: &ParseError| matches!(error, ParseError::Invalid { .. });
+        assert!(
+            Recording::parse(Cursor::new(&file)).is_err_and(|error| is_invalid(&error)),
+            "{frequency}"
+        );
+        assert!(
+            Reader::new(Cursor::new(&file)).is_err_and(|error| is_invalid(&error)),
+            "{frequency}"
+        );
+    }
+    for frequency in [1.0, 1.5, 44_100.0] {
+        let file = file(frequency);
+        let recording = Recording::parse(Cursor::new(&file)).expect("the file is valid");
+        let copy = recording.remux(Cursor::new(Vec::new())).expect("a copy");
+        assert!(Reader::new(copy).is_ok(), "{frequency}");
+    }
 }
