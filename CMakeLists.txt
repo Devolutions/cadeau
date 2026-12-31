@@ -12,6 +12,8 @@ option(WITH_XMF "Build Media Foundation library (XMF)" ON)
 
 option(CADEAU_INSTALL "Generate cmake installation script" ON)
 
+option(WITH_EXAMPLES "Build the examples of docs/guide.md" OFF)
+
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Release")
 endif()
@@ -73,6 +75,10 @@ if(WITH_XMF)
     include_directories(include)
 
     add_subdirectory(libxmf)
+
+    if(WITH_EXAMPLES)
+        add_subdirectory(docs/examples)
+    endif()
 endif()
 
 # installation

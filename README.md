@@ -17,29 +17,64 @@ Without CMake, define `XPP_STATIC` on Windows, and link the system libraries tha
 
 ## XMF: eXtreme Media Foundation
 
-Media foundation library built on top of the core performance primitives that supports image and video formats, using third-party dependencies:
+libxmf reads and writes images, and records, plays and edits videos. It is a shared library with a C interface, whose headers are in `libxmf`, so that an application can also load it while it runs, only when it needs it. It is written in Rust, with its own codecs. The functions are also in the crate [cadeau](rust/cadeau/README.md) for Rust, and in the package `Devolutions.Cadeau` for .NET.
 
- * BMP: Rust code of this repository
- * PNG: the [png](https://crates.io/crates/png) crate, with a zlib implementation in Rust
- * WebP: Rust code of this repository, derived from libwebp, with the VP8 code of the video
- * WebM: Rust code derived from libwebm for the files, and from libvpx for the VP8 and VP9 video
+[The guide](docs/guide.md) has examples in C, Rust and C#: record, record live, decode, make a thumbnail, cut and repair.
 
-libxmf is written in Rust too.
+| | Formats |
+| --- | --- |
+| Images | BMP, PNG, WebP |
+| Video, to record and to play | VP8, VP9, AV1, H.264 |
+| Sound | Opus |
+| Files | WebM (VP8, VP9, AV1 and Opus), MP4 (H.264, without sound) |
 
-The same codecs also run in a browser, as WebAssembly: [cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM there.
+ * **Record** a screen, with sound, events and tags. The size of the screen can change, a screen that does not change takes no space, and a recording can last for weeks.
+ * **Record live**: the same stream goes to viewers while it is recorded. Those who come late start at the last key frame.
+ * **Read** the packets of a file from any time, decode them to pictures, and make thumbnails and short clips.
+ * **Edit** WebM files without encoding them again: cut, join, split, and remove the parts where nothing happens.
+ * **Check and repair** files that were interrupted or damaged.
 
-libxmf is built as a shared library to faciliate importing all dependencies at once, but also to make it possible to load it as an optional runtime component. Advanced users may prefer to link everything statically into their application and that's fine too, it's just a bit more work.
+The crate [xmf-webm](rust/xmf-webm/PORTING.md) can also encrypt WebM files, which is not in the C interface. [cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM with VP8 and VP9 in a browser, as WebAssembly.
+
+### Which codec?
+
+| Codec | When |
+| --- | --- |
+| VP8 | The default. It takes little processor time, and browsers play it. |
+| VP9 | A better picture, mostly after a change of the whole screen, for more processor time and memory. |
+| AV1 | Sharp text in small files, for more processor time. Old devices cannot play it. |
+| H.264 | MP4 files, which nearly all programs and devices play. They have no sound, events or tags yet. |
 
 ## Building
 
-With CMake and [Rust](https://rustup.rs). The code is in the `rust` directory, and CMake builds it with `cargo`:
+With CMake 3.15 or later, Ninja and [Rust](https://rustup.rs). `rustup` installs the right version of Rust by itself. On Windows, use a developer prompt of Visual Studio.
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
+cmake --install build --prefix install
 ```
 
-When building for another platform, add its Rust target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
+`-DWITH_XMF=OFF` only builds libxpp, and `-DWITH_EXAMPLES=ON` also builds the C program of the guide. When building for another platform, add its Rust target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
+
+The code is in the `rust` directory, one crate for each codec and container. To work on it, Cargo is enough:
+
+```powershell
+cd rust
+cargo test --release --workspace --exclude cadeau --exclude xmf-sys
+cargo test -p cadeau -p xmf-sys --no-default-features --features xmf,dlopen
+```
+
+Most crates have a `PORTING.md` with their design, their limits and their measurements.
+
+## Differences from the C and C++ version
+
+The functions that existed have the same names and parameters, and a recording is still VP8 in WebM unless the application asks for something else. What changes:
+
+ * CMake and Rust are all it takes to build. Conan, Halide, libvpx, libwebm, libpng and zlib are gone.
+ * AV1, H.264, Opus, WebP, MP4, live streams, thumbnails, editing and repairing are new.
+ * On Linux and macOS, libxmf only exports the functions of its headers, as on Windows.
+ * A few details at the limits, such as sizes that are not supported, are in the notes of [libxmf](rust/xmf-ffi/PORTING.md) and [libxpp](rust/xpp-ffi/PORTING.md).
 
 ## Third-party software
 

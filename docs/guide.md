@@ -1,0 +1,326 @@
+# Guide
+
+How to record the screen, read a recording and cut it, in C, Rust and .NET. The [headers](../libxmf) describe all the functions.
+The Rust and .NET packages have the same ones.
+
+- **C**: use the headers of `include` and `libxmf`, and link with `xmf`. [examples/guide.c](examples/guide.c) is a whole program.
+- **Rust**: the crate `cadeau`. With its feature `dlopen`, first call `cadeau::xmf::init` with the path of the library.
+- **.NET**: the package `Devolutions.Cadeau`. [examples/Guide.cs](examples/Guide.cs) is a whole program.
+
+`cmake -DWITH_EXAMPLES=ON` also builds the C program.
+
+Pictures have 4 bytes per pixel: blue, green, red, and one that is ignored. The recorder counts time in milliseconds. All the other
+functions count in nanoseconds, and Rust has `Duration`.
+
+## Record
+
+```c
+XmfRecorder* recorder = XmfRecorder_New();
+XmfRecorder_SetFileName(recorder, path);
+XmfRecorder_SetFrameSize(recorder, WIDTH, HEIGHT);
+XmfRecorder_SetFrameRate(recorder, 10);
+XmfRecorder_SetCodec(recorder, XMF_RECORDER_CODEC_VP9);
+XmfRecorder_SetKeyFrameInterval(recorder, 2000);
+XmfRecorder_SetCurrentTime(recorder, 1);
+
+bool success = XmfRecorder_Init(recorder);
+
+for (int i = 0; success && i < 100; i++)
+{
+	draw(pixels, i);
+	XmfRecorder_SetCurrentTime(recorder, 1 + i * 100);
+	XmfRecorder_UpdateFrame(recorder, pixels, 0, 0, WIDTH, HEIGHT, STEP);
+}
+
+XmfRecorder_Uninit(recorder); // Completes the file.
+XmfRecorder_Free(recorder);
+```
+
+```rust,no_run
+use cadeau::xmf::recorder::{Recorder, RecorderCodec, RecorderError};
+use std::time::Duration;
+
+fn record(path: &str, pictures: &[Vec<u8>]) -> Result<(), RecorderError> {
+    let (width, height) = (640, 360);
+    let mut recorder = Recorder::builder(width, height)
+        .frame_rate(10)
+        .codec(RecorderCodec::Vp9)
+        .key_frame_interval(Duration::from_secs(2))
+        .current_time(1)
+        .init(path)?;
+
+    for (time, picture) in (1..).step_by(100).zip(pictures) {
+        recorder.set_current_time(time);
+        recorder.update_frame(picture, 0, 0, width, height, width * 4)?;
+    }
+    Ok(())
+} // Dropping the recorder completes the file.
+```
+
+```csharp
+using var recorder = new XmfRecorder();
+recorder.SetFileName(path);
+recorder.SetFrameSize(Width, Height);
+recorder.SetFrameRate(10);
+recorder.SetCodec(XmfRecorderCodec.Vp9);
+recorder.SetKeyFrameInterval(2000);
+recorder.SetCurrentTime(1);
+
+if (!recorder.Init())
+{
+    throw new InvalidOperationException("The recording cannot start.");
+}
+
+for (int i = 0; i < 100; i++)
+{
+    Draw(i);
+    recorder.SetCurrentTime((ulong)(1 + i * 100));
+    recorder.UpdateFrame(picture, 0, 0, Width, Height, Step);
+}
+```
+
+- **Time.** Without `SetCurrentTime`, the recorder uses the clock of the system. To give your own times, set the first one before the
+  recording starts.
+- **When the screen does not change**, call `XmfRecorder_Timeout` when `XmfRecorder_GetTimeout` says so. It writes the last picture,
+  which otherwise waits for the next one.
+- **Seeking.** Players can only seek to a key frame. By default these can be minutes apart, so set `SetKeyFrameInterval`: 10 seconds
+  is a good choice for a file.
+- **New size.** By default, larger pictures are ignored after the size changes. `XmfRecorder_SetResizeMode` lets the recording follow.
+- **Sound and events.** See `XmfRecorder_SetAudioFormat` and `XmfRecorder_SetEventsEnabled`. They need a WebM file, not H.264.
+
+## Record live
+
+The recorder writes to a buffer instead of a file, and the application sends what it reads from it. `XmfLiveStream` keeps what a viewer
+who comes late needs first. It takes WebM, so any codec but H.264.
+
+```c
+XmfBipBuffer* buffer = XmfBipBuffer_New(1024 * 1024);
+XmfLiveStream* stream = XmfLiveStream_New(0);
+
+XmfRecorder* recorder = XmfRecorder_New();
+XmfRecorder_SetBipBuffer(recorder, buffer); // Instead of XmfRecorder_SetFileName.
+```
+
+After each picture, and once more after `XmfRecorder_Uninit` for the end of the stream:
+
+```c
+while ((size = XmfBipBuffer_Read(buffer, piece, sizeof(piece))) > 0)
+{
+	if (XmfLiveStream_Write(stream, piece, size) != 0)
+		return false;
+	send_to_viewers(piece, size);
+}
+```
+
+For a new viewer:
+
+```c
+if (XmfLiveStream_GetStart(stream, &start, &start_size, &time) > 0)
+	send_to_viewers(start, start_size);
+```
+
+```rust,no_run
+use cadeau::xmf::{bip_buffer::BipBuffer, live_stream::LiveStream, recorder::Recorder};
+use std::time::Duration;
+
+fn record_live(pictures: &[Vec<u8>], send: impl Fn(&[u8])) -> Result<(), Box<dyn std::error::Error>> {
+    let (width, height) = (640, 360);
+    let mut buffer = BipBuffer::new(1024 * 1024);
+    let mut stream = LiveStream::new();
+    let mut recorder = Recorder::builder(width, height)
+        .bip_buffer(buffer.clone()) // Instead of the file.
+        .key_frame_interval(Duration::from_secs(2))
+        .init("")?;
+
+    let mut forward = |stream: &mut LiveStream| {
+        let mut piece = vec![0; buffer.used_size()];
+        buffer.read(&mut piece);
+        send(&piece);
+        stream.write(&piece)
+    };
+    for picture in pictures {
+        recorder.update_frame(picture, 0, 0, width, height, width * 4)?;
+        forward(&mut stream)?;
+    }
+
+    // What a viewer who comes now must receive first.
+    if let Some(start) = stream.start()? {
+        send(start.data);
+    }
+
+    drop(recorder);
+    forward(&mut stream)?; // The end of the stream.
+    Ok(())
+}
+```
+
+```csharp
+using var buffer = new XmfBipBuffer();
+using var stream = new XmfLiveStream();
+using var recorder = new XmfRecorder();
+recorder.SetBipBuffer(buffer); // Instead of SetFileName.
+```
+
+```csharp
+byte[] data = new byte[(int)buffer.GetUsedSize()];
+GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+buffer.Read(pin.AddrOfPinnedObject(), (nuint)data.Length);
+pin.Free();
+
+stream.Write(data);
+SendToViewers(data);
+```
+
+```csharp
+// What a viewer who comes now must receive first. It is null before the first key frame.
+byte[] start = stream.GetStart(out ulong time);
+```
+
+For viewers in a web page, set `XmfRecorder_SetMaxFrameInterval` to 1000 and call `XmfRecorder_Timeout` while the screen is still, or the
+video has holes.
+
+A server with several threads needs one lock around the writes and the starts, or a viewer can miss a piece. `XmfLiveStream.h` tells how,
+and what a web page must do.
+
+## Decode
+
+`XmfWebMReader` gives the packets of a file, and `XmfVideoDecoder` makes pictures of them. For MP4 files, `XmfMp4Reader` has the same
+functions.
+
+```c
+XmfWebMReader* reader = XmfWebMReader_Open(path, &error);
+if (!reader)
+	return error;
+XmfWebMReader_GetTrack(reader, video, &track);
+
+XmfVideoDecoder* decoder = XmfVideoDecoder_New(track.codec, 2);
+XmfVideoDecoder_SetCodecPrivate(decoder, track.codec_private, track.codec_private_size);
+XmfVideoDecoder_SetColors(decoder, track.color_matrix, track.color_range);
+
+while (XmfWebMReader_NextFrame(reader, &packet) > 0)
+{
+	if (packet.track != video)
+		continue;
+
+	XmfVideoDecoder_Decode(decoder, packet.data, packet.size, packet.time);
+
+	while (XmfVideoDecoder_NextFrame(decoder, &frame) > 0)
+	{
+		uint8_t* pixels = malloc((size_t) frame.width * frame.height * 4);
+		XmfVideoDecoder_ToBgra(decoder, pixels, frame.width, frame.height, frame.width * 4);
+		free(pixels); // Use them here.
+		count++;
+	}
+}
+
+XmfVideoDecoder_Free(decoder);
+XmfWebMReader_Close(reader);
+```
+
+```rust,no_run
+use cadeau::xmf::{decoder::VideoDecoder, webm::WebmReader};
+
+fn decode(path: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    const VIDEO: usize = 0; // Recordings have the video in their first track.
+    let mut count = 0;
+    let mut reader = WebmReader::open(path)?;
+    let mut decoder = VideoDecoder::for_track(&reader.tracks()[VIDEO], 2)?;
+
+    while let Some(packet) = reader.next_frame()? {
+        if packet.track != VIDEO {
+            continue;
+        }
+        decoder.decode(packet.data, packet.time)?;
+        while let Some(frame) = decoder.next_frame()? {
+            let _pixels = frame.to_bgra()?; // frame.width() x frame.height(), 4 bytes per pixel.
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+```
+
+```csharp
+using var reader = new XmfWebMReader(path);
+using var decoder = new XmfVideoDecoder(reader.Tracks[Video - 1], threads: 2);
+
+while (reader.TryReadFrame(out XmfWebMFrame packet))
+{
+    if (packet.Track != Video)
+    {
+        continue;
+    }
+
+    decoder.Decode(packet);
+
+    while (decoder.TryGetFrame(out XmfVideoFrame frame))
+    {
+        byte[] bgra = decoder.ToBgra(); // frame.Width x frame.Height, 4 bytes per pixel.
+        count++;
+    }
+}
+```
+
+With H.264, also call `XmfVideoDecoder_Flush` at the end, and read the last pictures.
+
+## Thumbnail
+
+`XmfPreview` opens WebM and MP4 files, even while they are being recorded. The first picture is the first one that is not empty.
+`XmfPreview_GetPicture` gives the one of any time, and `XmfPreview_SaveClip` a short video.
+
+```c
+XmfPreview* preview = XmfPreview_Open(path, &error);
+if (!preview)
+	return false;
+
+if (XmfPreview_GetFirstPicture(preview, 320, 180, &picture) == 0)
+	success = XmfImage_SaveFile(image_path, picture.data, picture.width, picture.height, picture.step);
+
+XmfPreview_Close(preview);
+```
+
+```rust,no_run
+use cadeau::xmf::preview::{Preview, PreviewLimits};
+
+fn save_thumbnail(path: &str, image_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut preview = Preview::open(path)?;
+    preview.first_picture(PreviewLimits::new(320, 180))?.save_file(image_path)?;
+    Ok(())
+}
+```
+
+```csharp
+using var preview = new XmfPreview(path);
+preview.GetFirstPicture(320, 180).SaveFile(imagePath);
+```
+
+## Cut
+
+This copies a part of a WebM file without encoding it again. The copy starts at the key frame before the start, so it can be longer than
+asked. Do not use it to hide something. `XmfWebMEdit.h` also joins and splits files, and `XmfWebMShorten.h` removes the parts where nothing
+happens.
+
+```c
+// From 5 to 8 seconds.
+return XmfWebM_CutFile(path, output_path, 5 * second, 8 * second, &real_start) == 0;
+```
+
+```rust,no_run
+use cadeau::xmf::{webm::WebmError, webm_edit::webm_cut};
+use std::time::Duration;
+
+fn cut(path: &str, output_path: &str) -> Result<Duration, WebmError> {
+    // From 5 to 8 seconds. The result is where the copy really starts.
+    webm_cut(path, output_path, Duration::from_secs(5), Some(Duration::from_secs(8)))
+}
+```
+
+```csharp
+// From 5 to 8 seconds.
+ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
+```
+
+## Repair
+
+A recording that was cut short, for example by a crash, still plays. `XmfWebMMuxer_Remux` and `XmfMp4_Remux` make a copy with an index
+and a duration. For a damaged WebM file, see `XmfWebM_CheckFile` and `XmfWebM_RepairFile`.

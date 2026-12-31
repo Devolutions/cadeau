@@ -1,0 +1,137 @@
+using System;
+using System.Runtime.InteropServices;
+using Devolutions.Cadeau;
+
+// The examples of docs/guide.md in C#. The program makes a recording in the current folder, then uses it.
+
+const int Width = 640;
+const int Height = 360;
+const int Step = Width * 4;
+
+byte[] pixels = new byte[Step * Height];
+GCHandle pin = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+IntPtr picture = pin.AddrOfPinnedObject();
+
+Record("guide.webm");
+RecordLive();
+int count = Decode("guide.webm");
+SaveThumbnail("guide.webm", "guide.png");
+Cut("guide.webm", "guide-cut.webm");
+
+pin.Free();
+Console.WriteLine(count == 100 ? "success" : "failure");
+return count == 100 ? 0 : 1;
+
+// Draws a square that moves. A pixel is blue, green, red and one byte that is not used.
+void Draw(int index)
+{
+    Array.Fill(pixels, (byte)40);
+    for (int y = 100; y < 200; y++)
+    {
+        Array.Fill(pixels, (byte)200, y * Step + index * 8 % (Width - 100) * 4, 100 * 4);
+    }
+}
+
+void Record(string path)
+{
+    using var recorder = new XmfRecorder();
+    recorder.SetFileName(path);
+    recorder.SetFrameSize(Width, Height);
+    recorder.SetFrameRate(10);
+    recorder.SetCodec(XmfRecorderCodec.Vp9);
+    recorder.SetKeyFrameInterval(2000);
+    recorder.SetCurrentTime(1);
+
+    if (!recorder.Init())
+    {
+        throw new InvalidOperationException("The recording cannot start.");
+    }
+
+    for (int i = 0; i < 100; i++)
+    {
+        Draw(i);
+        recorder.SetCurrentTime((ulong)(1 + i * 100));
+        recorder.UpdateFrame(picture, 0, 0, Width, Height, Step);
+    }
+} // Dispose completes the file.
+
+void SendToViewers(byte[] data) => Console.WriteLine($"live: {data.Length} bytes");
+
+void Forward(XmfBipBuffer buffer, XmfLiveStream stream)
+{
+    byte[] data = new byte[(int)buffer.GetUsedSize()];
+    GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+    buffer.Read(pin.AddrOfPinnedObject(), (nuint)data.Length);
+    pin.Free();
+
+    stream.Write(data);
+    SendToViewers(data);
+}
+
+void RecordLive()
+{
+    using var buffer = new XmfBipBuffer();
+    using var stream = new XmfLiveStream();
+    using var recorder = new XmfRecorder();
+    recorder.SetBipBuffer(buffer); // Instead of SetFileName.
+    recorder.SetFrameSize(Width, Height);
+    recorder.SetFrameRate(10);
+    recorder.SetKeyFrameInterval(2000);
+    recorder.SetCurrentTime(1);
+    recorder.Init();
+
+    for (int i = 0; i < 100; i++)
+    {
+        Draw(i);
+        recorder.SetCurrentTime((ulong)(1 + i * 100));
+        recorder.UpdateFrame(picture, 0, 0, Width, Height, Step);
+        Forward(buffer, stream);
+    }
+
+    // What a viewer who comes now must receive first. It is null before the first key frame.
+    byte[] start = stream.GetStart(out ulong time);
+    SendToViewers(start);
+
+    recorder.Uninit();
+    Forward(buffer, stream); // The end of the stream.
+}
+
+int Decode(string path)
+{
+    const int Video = 1; // Recordings have the video in their first track.
+    int count = 0;
+    using var reader = new XmfWebMReader(path);
+    using var decoder = new XmfVideoDecoder(reader.Tracks[Video - 1], threads: 2);
+
+    while (reader.TryReadFrame(out XmfWebMFrame packet))
+    {
+        if (packet.Track != Video)
+        {
+            continue;
+        }
+
+        decoder.Decode(packet);
+
+        while (decoder.TryGetFrame(out XmfVideoFrame frame))
+        {
+            byte[] bgra = decoder.ToBgra(); // frame.Width x frame.Height, 4 bytes per pixel.
+            count++;
+        }
+    }
+
+    return count;
+}
+
+void SaveThumbnail(string path, string imagePath)
+{
+    using var preview = new XmfPreview(path);
+    preview.GetFirstPicture(320, 180).SaveFile(imagePath);
+}
+
+void Cut(string path, string outputPath)
+{
+    const ulong Second = 1_000_000_000;
+
+    // From 5 to 8 seconds.
+    ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
+}

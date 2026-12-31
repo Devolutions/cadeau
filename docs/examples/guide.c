@@ -1,0 +1,184 @@
+/**
+ * The examples of docs/guide.md in C. The program makes a recording in the current folder, then uses it.
+ */
+
+#include "XmfBipBuffer.h"
+#include "XmfImage.h"
+#include "XmfLiveStream.h"
+#include "XmfPreview.h"
+#include "XmfRecorder.h"
+#include "XmfVideoDecoder.h"
+#include "XmfWebMEdit.h"
+#include "XmfWebMReader.h"
+
+#define WIDTH 640
+#define HEIGHT 360
+#define STEP (WIDTH * 4)
+
+/** Draws a square that moves. A pixel is blue, green, red and one byte that is not used. */
+static void draw(uint8_t* pixels, int index)
+{
+	memset(pixels, 40, STEP * HEIGHT);
+
+	for (int y = 100; y < 200; y++)
+		memset(&pixels[y * STEP + (index * 8 % (WIDTH - 100)) * 4], 200, 100 * 4);
+}
+
+static bool record(const char* path, uint8_t* pixels)
+{
+	XmfRecorder* recorder = XmfRecorder_New();
+	XmfRecorder_SetFileName(recorder, path);
+	XmfRecorder_SetFrameSize(recorder, WIDTH, HEIGHT);
+	XmfRecorder_SetFrameRate(recorder, 10);
+	XmfRecorder_SetCodec(recorder, XMF_RECORDER_CODEC_VP9);
+	XmfRecorder_SetKeyFrameInterval(recorder, 2000);
+	XmfRecorder_SetCurrentTime(recorder, 1);
+
+	bool success = XmfRecorder_Init(recorder);
+
+	for (int i = 0; success && i < 100; i++)
+	{
+		draw(pixels, i);
+		XmfRecorder_SetCurrentTime(recorder, 1 + i * 100);
+		XmfRecorder_UpdateFrame(recorder, pixels, 0, 0, WIDTH, HEIGHT, STEP);
+	}
+
+	XmfRecorder_Uninit(recorder); // Completes the file.
+	XmfRecorder_Free(recorder);
+	return success;
+}
+
+static void send_to_viewers(const uint8_t* data, size_t size)
+{
+	(void) data;
+	printf("live: %zu bytes\n", size);
+}
+
+static bool forward(XmfBipBuffer* buffer, XmfLiveStream* stream)
+{
+	uint8_t piece[16384];
+	int size;
+
+	while ((size = XmfBipBuffer_Read(buffer, piece, sizeof(piece))) > 0)
+	{
+		if (XmfLiveStream_Write(stream, piece, size) != 0)
+			return false;
+		send_to_viewers(piece, size);
+	}
+
+	return true;
+}
+
+static bool record_live(uint8_t* pixels)
+{
+	XmfBipBuffer* buffer = XmfBipBuffer_New(1024 * 1024);
+	XmfLiveStream* stream = XmfLiveStream_New(0);
+
+	XmfRecorder* recorder = XmfRecorder_New();
+	XmfRecorder_SetBipBuffer(recorder, buffer); // Instead of XmfRecorder_SetFileName.
+	XmfRecorder_SetFrameSize(recorder, WIDTH, HEIGHT);
+	XmfRecorder_SetFrameRate(recorder, 10);
+	XmfRecorder_SetKeyFrameInterval(recorder, 2000);
+	XmfRecorder_SetCurrentTime(recorder, 1);
+
+	bool success = XmfRecorder_Init(recorder);
+
+	for (int i = 0; success && i < 100; i++)
+	{
+		draw(pixels, i);
+		XmfRecorder_SetCurrentTime(recorder, 1 + i * 100);
+		XmfRecorder_UpdateFrame(recorder, pixels, 0, 0, WIDTH, HEIGHT, STEP);
+		success = forward(buffer, stream);
+	}
+
+	// What a viewer who comes now must receive first.
+	const uint8_t* start;
+	size_t start_size;
+	uint64_t time;
+	if (XmfLiveStream_GetStart(stream, &start, &start_size, &time) > 0)
+		send_to_viewers(start, start_size);
+
+	XmfRecorder_Uninit(recorder);
+	success = success && forward(buffer, stream); // The end of the stream.
+
+	XmfRecorder_Free(recorder);
+	XmfLiveStream_Free(stream);
+	XmfBipBuffer_Free(buffer);
+	return success;
+}
+
+static int decode(const char* path)
+{
+	const uint32_t video = 1; // Recordings have the video in their first track.
+	int error;
+	int count = 0;
+	XmfWebMTrackInfo track = { sizeof(track) };
+	XmfWebMFrame packet = { sizeof(packet) };
+	XmfVideoFrame frame = { sizeof(frame) };
+
+	XmfWebMReader* reader = XmfWebMReader_Open(path, &error);
+	if (!reader)
+		return error;
+	XmfWebMReader_GetTrack(reader, video, &track);
+
+	XmfVideoDecoder* decoder = XmfVideoDecoder_New(track.codec, 2);
+	XmfVideoDecoder_SetCodecPrivate(decoder, track.codec_private, track.codec_private_size);
+	XmfVideoDecoder_SetColors(decoder, track.color_matrix, track.color_range);
+
+	while (XmfWebMReader_NextFrame(reader, &packet) > 0)
+	{
+		if (packet.track != video)
+			continue;
+
+		XmfVideoDecoder_Decode(decoder, packet.data, packet.size, packet.time);
+
+		while (XmfVideoDecoder_NextFrame(decoder, &frame) > 0)
+		{
+			uint8_t* pixels = malloc((size_t) frame.width * frame.height * 4);
+			XmfVideoDecoder_ToBgra(decoder, pixels, frame.width, frame.height, frame.width * 4);
+			free(pixels); // Use them here.
+			count++;
+		}
+	}
+
+	XmfVideoDecoder_Free(decoder);
+	XmfWebMReader_Close(reader);
+	return count;
+}
+
+static bool save_thumbnail(const char* path, const char* image_path)
+{
+	int error;
+	bool success = false;
+	XmfPreviewPicture picture = { sizeof(picture) };
+
+	XmfPreview* preview = XmfPreview_Open(path, &error);
+	if (!preview)
+		return false;
+
+	if (XmfPreview_GetFirstPicture(preview, 320, 180, &picture) == 0)
+		success = XmfImage_SaveFile(image_path, picture.data, picture.width, picture.height, picture.step);
+
+	XmfPreview_Close(preview);
+	return success;
+}
+
+static bool cut(const char* path, const char* output_path)
+{
+	const uint64_t second = 1000000000;
+	uint64_t real_start;
+
+	// From 5 to 8 seconds.
+	return XmfWebM_CutFile(path, output_path, 5 * second, 8 * second, &real_start) == 0;
+}
+
+int main(void)
+{
+	static uint8_t pixels[STEP * HEIGHT];
+
+	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
+	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm");
+
+	puts(success ? "success" : "failure");
+	return success ? 0 : 1;
+}
