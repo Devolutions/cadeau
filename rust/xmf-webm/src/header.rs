@@ -8,6 +8,7 @@ use crate::av1::Av1Config;
 use crate::ebml::{
     encode_in_room, id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE,
 };
+use crate::encryption::Encryption;
 use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
 use crate::text::TextKind;
 use crate::vp9::Vp9Config;
@@ -287,6 +288,8 @@ pub struct Track {
     pub max_block_addition_id: u64,
     /// What the data that goes with the frames is.
     pub block_addition_mappings: Vec<BlockAdditionMapping>,
+    /// How the frames are encrypted, if they are. [`Muxer::set_cipher`](crate::Muxer::set_cipher) is then needed to write them.
+    pub encryption: Option<Encryption>,
     /// What is specific to video, audio or text.
     pub settings: TrackSettings,
 }
@@ -373,6 +376,7 @@ impl Track {
             seek_pre_roll_ns: 0,
             max_block_addition_id: 0,
             block_addition_mappings: Vec::new(),
+            encryption: None,
             settings,
         }
     }
@@ -402,6 +406,7 @@ impl Track {
         if self.codec_id == CodecId::Av1 && !has_private_data {
             return Err(MuxError::InvalidHeader("an AV1 track needs codec private data"));
         }
+        self.encryption.as_ref().map_or(Ok(()), Encryption::validate)?;
         match &self.settings {
             TrackSettings::Video(VideoSettings {
                 colour: Some(colour), ..
@@ -474,6 +479,9 @@ impl Track {
                 TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out)),
                 TrackSettings::Audio(audio) => put_master(out, id::AUDIO, |out| audio.write(out)),
                 TrackSettings::Text => {}
+            }
+            if let Some(encryption) = &self.encryption {
+                encryption.write(out);
             }
         });
     }

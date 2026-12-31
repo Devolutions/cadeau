@@ -33,7 +33,8 @@ extern "C" {
 	/**
 	 * Copies a WebM recording, which may not have been finished, to a new file that players can seek in.
 	 *
-	 * A file whose frames are compressed or encrypted is refused, and the output is not touched.
+	 * Encrypted frames stay encrypted, with the same key. A file whose frames are compressed, or encrypted in another way than
+	 * WebM allows, is refused, and the output is not touched.
 	 *
 	 * @return The same values as XmfWebMMuxer_RemuxEx.
 	 */
@@ -47,7 +48,8 @@ extern "C" {
 	 *
 	 * @param flags  Values of XmfWebMRemuxFlags, or 0 for the same file as XmfWebMMuxer_Remux.
 	 * @return 0, or -1001 if a file cannot be opened, -1002 if the input is invalid, -1003 if the output cannot be written,
-	 *         -1011 if frames are compressed or encrypted, or 1 for another error, such as an unknown flag.
+	 *         -1011 if frames are compressed, or encrypted in another way than WebM allows, or 1 for another error,
+	 *         such as an unknown flag.
 	 */
 	XMF_EXPORT int XmfWebMMuxer_RemuxEx(XmfWebMMuxer* muxer, const char* inputPath, const char* outputPath, uint32_t flags);
 

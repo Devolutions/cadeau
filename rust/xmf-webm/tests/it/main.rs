@@ -6,6 +6,7 @@ mod details;
 mod ebml;
 mod edit;
 mod encoding;
+mod encryption;
 mod files;
 mod live;
 mod mux;

@@ -6,7 +6,8 @@ use std::path::Path;
 use std::{error, fmt, mem, vec};
 
 use crate::ebml::{uint_len, SMALLEST_VOID};
-use crate::encoding::Storage;
+use crate::encoding::{Storage, TrackEncoding};
+use crate::encryption::{Cipher, EncryptedFrame, Encryption, FrameCipher, Keys};
 use crate::header::{BlockAddition, SegmentHeader, TrackNumber, MAX_CUES_ROOM};
 use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
@@ -121,6 +122,9 @@ pub struct Recording<R> {
     input_tracks: Vec<TrackMapping>,
     clusters: ClusterScanner,
     options: RemuxOptions,
+    keys: Keys,
+    /// How to encrypt the copy, with the first IV.
+    new_key: Option<(Encryption, Cipher, u64)>,
 }
 
 /// Where the frames of an input track go.
@@ -140,7 +144,8 @@ impl<R: Read + Seek> Recording<R> {
     /// # Errors
     ///
     /// Fails when the input fails, or when it is not a valid WebM file up to the point where it is cut short. Also fails
-    /// with [`ParseError::Encoded`] when the frames of a track to copy are compressed or encrypted.
+    /// with [`ParseError::Encoded`] when the frames of a track to copy are compressed, or encrypted in another way than
+    /// [WebM allows](crate::Track::encryption).
     pub fn parse(reader: R) -> Result<Self, ParseError> {
         Self::parse_with(reader, RemuxOptions::default())
     }
@@ -180,9 +185,17 @@ impl<R: Read + Seek> Recording<R> {
         } else {
             map_tracks(input.tracks, &mut header)
         };
-        // The header of the copy does not tell how frames are stored, so players could not read them.
+        // The header of the copy would not tell how to read such frames. When several tracks go to one, it only tells it for the
+        // last one.
         for mapping in &input_tracks {
-            if let (Some(track), Err(encoding)) = (mapping.output, mapping.storage.prefix()) {
+            let Some(track) = mapping.output else { continue };
+            let encryption = mapping.storage.encryption();
+            let encoding = match mapping.storage.prefix() {
+                Err(encoding) if encryption.is_none() => Some(encoding),
+                _ => Some(TrackEncoding::Encrypted)
+                    .filter(|_| header.track(track).and_then(|track| track.encryption.as_ref()) != encryption),
+            };
+            if let Some(encoding) = encoding {
                 return Err(ParseError::Encoded { track, encoding });
             }
         }
@@ -195,7 +208,108 @@ impl<R: Read + Seek> Recording<R> {
             input_tracks,
             clusters: input.clusters,
             options,
+            keys: Keys::default(),
+            new_key: None,
         })
+    }
+
+    /// Decrypts the frames of the tracks that are [encrypted](crate::Track::encryption) with the key that has this ID.
+    ///
+    /// **Anyone can read the copy** of these tracks, unless [`encrypt`](Self::encrypt) is used too. Without the key, frames are
+    /// copied as they are, and the copy needs the same key as the file. Only a video tells whether a key is right: without one, a
+    /// wrong key gives noise.
+    pub fn add_cipher(&mut self, key_id: &[u8], cipher: impl FrameCipher + Send + Sync + 'static) {
+        self.keys.add(key_id, Cipher::new(cipher));
+        self.update_encryption();
+    }
+
+    /// Encrypts all the tracks of the copy. See [`Muxer::set_cipher`] for `first_iv`.
+    ///
+    /// Tracks that are already encrypted must be decrypted at the same time, with [`add_cipher`](Self::add_cipher).
+    pub fn encrypt(&mut self, encryption: Encryption, cipher: impl FrameCipher + Send + Sync + 'static, first_iv: u64) {
+        self.new_key = Some((encryption, Cipher::new(cipher), first_iv));
+        self.update_encryption();
+    }
+
+    /// Makes the header tell how the frames of the copy are encrypted. Some of its tracks can be without frames.
+    fn update_encryption(&mut self) {
+        for track in &mut self.header.tracks {
+            if let Some((encryption, _, _)) = &self.new_key {
+                track.encryption = Some(encryption.clone());
+            } else if track.encryption.as_ref().is_some_and(|key| self.keys.has(key)) {
+                track.encryption = None;
+            }
+        }
+    }
+
+    /// Fails if the header was changed so that it does not tell how the frames of the copy are encrypted.
+    fn check_encryption(&self) -> Result<(), MuxError> {
+        let new = self.new_key.as_ref().map(|(encryption, _, _)| encryption);
+        for mapping in &self.input_tracks {
+            let Some(track) = mapping.output.and_then(|track| self.header.track(track)) else {
+                continue;
+            };
+            let kept = mapping.storage.encryption().filter(|key| !self.keys.has(key));
+            if track.encryption.as_ref() != new.or(kept) {
+                return Err(MuxError::InvalidHeader("the encryption of a track was changed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if a track needs a key that is absent, or if the first key frame of a video shows that its key is wrong.
+    fn check_keys(&mut self) -> Result<(), RemuxError> {
+        let mut unchecked = Vec::new();
+        for mapping in &self.input_tracks {
+            let (Some(track), Some(encryption)) = (mapping.output, mapping.storage.encryption()) else {
+                continue;
+            };
+            if self.keys.has(encryption) {
+                let is_video = self.header.track(track).is_some_and(|track| track.is_video());
+                unchecked.extend(Some(encryption.clone()).filter(|_| is_video));
+            } else if self.new_key.is_some() {
+                let encoding = TrackEncoding::Encrypted;
+                return Err(ParseError::Encoded { track, encoding }.into());
+            }
+        }
+        let mut blocks = Blocks::new(self.clusters.clone());
+        let mut data = Vec::new();
+        loop {
+            unchecked.retain(|encryption| !self.keys.is_checked(encryption));
+            if unchecked.is_empty() {
+                return Ok(());
+            }
+            let Some(block) = blocks.next_block(self)? else {
+                return Ok(());
+            };
+            let is_video = self.header.track(block.track).is_some_and(|track| track.is_video());
+            if let Some(range) = block
+                .frames
+                .as_slice()
+                .first()
+                .filter(|_| is_video && block.is_keyframe)
+            {
+                self.read_frame(&block, *range, &mut data)?;
+            }
+        }
+    }
+
+    /// Reads a frame, and decrypts it if there is a key.
+    fn read_frame(&mut self, block: &OpenBlock, range: FrameRange, data: &mut Vec<u8>) -> Result<(), ParseError> {
+        let storage = self.input_tracks.get(block.input).map(|mapping| &mapping.storage);
+        let prefix = storage.and_then(|storage| storage.prefix().ok());
+        self.source.read_frame(range, prefix.unwrap_or_default(), data)?;
+        let encryption = storage.and_then(Storage::encryption);
+        let (Some(encryption), Some(track)) = (encryption, self.header.track(block.track)) else {
+            return Ok(());
+        };
+        let frame = EncryptedFrame {
+            track: block.track,
+            codec: &track.codec_id,
+            is_keyframe: block.is_keyframe,
+            offset: range.offset,
+        };
+        self.keys.decrypt(encryption, frame, data)
     }
 
     /// Returns the header that [`remux`](Self::remux) writes.
@@ -206,7 +320,7 @@ impl<R: Read + Seek> Recording<R> {
     /// Allows changes to the header that [`remux`](Self::remux) writes, such as its application name or its tags.
     ///
     /// Tracks must keep their positions, because the frames refer to them. With another timecode scale, timestamps are
-    /// converted, thus rounded down when the new scale is coarser.
+    /// converted, thus rounded down when the new scale is coarser. [`encrypt`](Self::encrypt) changes the encryption, not this.
     pub fn header_mut(&mut self) -> &mut SegmentHeader {
         &mut self.header
     }
@@ -220,18 +334,25 @@ impl<R: Read + Seek> Recording<R> {
     /// # Errors
     ///
     /// Fails when a cluster starts with an invalid block, when the timestamps go backward, when there are no frames, or
-    /// when the input or the output fails.
+    /// when the input or the output fails. Also fails when a key is absent or [wrong](ParseError::WrongKey), and nothing is written
+    /// then, or when there is additional data to encrypt, such as the transparency of a video.
     pub fn remux<W: Write + Seek>(mut self, output: W) -> Result<W, RemuxError> {
+        self.check_encryption()?;
+        self.check_keys()?;
         if self.options.cues_first && self.header.cues_room.is_none() {
             self.header.cues_room = Some(self.measure_cues()?);
         }
         let mut muxer = Muxer::new_seekable(output, self.header.clone())?;
+        match self.new_key.take() {
+            Some((_, cipher, first_iv)) => muxer.set_boxed_cipher(cipher, first_iv)?,
+            None => muxer.copy_encrypted(),
+        }
         if let Some(duration) = self.duration {
             // The ratio is exactly 1 unless the scale was changed.
             muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
         }
         let mut frames = self.into_frames();
-        while let Some(packet) = frames.next_packet()? {
+        while let Some(packet) = frames.next_packet(true)? {
             muxer.write_unless_empty(packet)?;
         }
         Ok(muxer.finalize()?)
@@ -377,14 +498,16 @@ impl<R: Read + Seek> Frames<R> {
     ///
     /// # Errors
     ///
-    /// Fails when a cluster starts with an invalid block, when a timestamp is out of range, or when the input fails. There
-    /// are no more frames after an error.
+    /// Fails when a cluster starts with an invalid block, when a timestamp is out of range, when a key is absent or wrong, or
+    /// when the input fails. There are no more frames after an error.
     pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RemuxError> {
-        Ok(self.next_packet()?.map(|packet| packet.frame))
+        Ok(self.next_packet(false)?.map(|packet| packet.frame))
     }
 
     /// Returns the next frame with the duration of its block, which only matters for text.
-    fn next_packet(&mut self) -> Result<Option<Packet<'_>>, RemuxError> {
+    ///
+    /// Without its key, an encrypted frame is an error, or is returned as it is in the file.
+    fn next_packet(&mut self, accepts_encrypted: bool) -> Result<Option<Packet<'_>>, RemuxError> {
         if self.is_finished {
             return Ok(None);
         }
@@ -402,10 +525,12 @@ impl<R: Read + Seek> Frames<R> {
             }
         };
         let mapping = self.recording.input_tracks.get(block.input);
-        let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
-        self.recording
-            .source
-            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
+        let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
+        if !accepts_encrypted && encryption.is_some_and(|key| !self.recording.keys.has(key)) {
+            let (track, encoding) = (block.track, TrackEncoding::Encrypted);
+            return Err(ParseError::Encoded { track, encoding }.into());
+        }
+        self.recording.read_frame(block, range, &mut self.data)?;
         self.recording
             .source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
@@ -565,10 +690,27 @@ pub fn remux_file_with(
     output: impl AsRef<Path>,
     options: RemuxOptions,
 ) -> Result<(), RemuxError> {
+    remux_file_changed(input, output, options, |_| Ok(()))
+}
+
+/// Does the same as [`remux_file_with`], after `change` prepared the recording, for instance to change its key.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`remux_file`], or when `change` fails. The output is not touched then, nor when a key is absent or
+/// wrong.
+pub fn remux_file_changed(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: RemuxOptions,
+    change: impl FnOnce(&mut Recording<File>) -> Result<(), RemuxError>,
+) -> Result<(), RemuxError> {
     let input = open_input(input.as_ref()).map_err(RemuxError::Open)?;
     #[cfg(unix)]
     let input_metadata = input.metadata().map_err(RemuxError::Open)?;
-    let recording = Recording::parse_with(input, options)?;
+    let mut recording = Recording::parse_with(input, options)?;
+    change(&mut recording)?;
+    recording.check_keys()?;
     #[cfg(unix)]
     check_is_another_file(&input_metadata, output.as_ref()).map_err(RemuxError::Open)?;
     let output = File::create(output).map_err(RemuxError::Open)?;

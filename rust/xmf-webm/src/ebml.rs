@@ -87,6 +87,11 @@ pub(crate) mod id {
     pub(crate) const CONTENT_COMPRESSION: u32 = 0x5034;
     pub(crate) const CONTENT_COMP_ALGO: u32 = 0x4254;
     pub(crate) const CONTENT_COMP_SETTINGS: u32 = 0x4255;
+    pub(crate) const CONTENT_ENCRYPTION: u32 = 0x5035;
+    pub(crate) const CONTENT_ENC_ALGO: u32 = 0x47E1;
+    pub(crate) const CONTENT_ENC_KEY_ID: u32 = 0x47E2;
+    pub(crate) const CONTENT_ENC_AES_SETTINGS: u32 = 0x47E7;
+    pub(crate) const AES_SETTINGS_CIPHER_MODE: u32 = 0x47E8;
 
     pub(crate) const VIDEO: u32 = 0xE0;
     pub(crate) const FLAG_INTERLACED: u32 = 0x9A;

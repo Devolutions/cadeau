@@ -9,6 +9,7 @@ use std::{mem, vec};
 
 use crate::ebml::id;
 use crate::encoding::TrackEncoding;
+use crate::encryption::{Cipher, EncryptedFrame, FrameCipher, Keys};
 use crate::header::{BlockAddition, SegmentHeader, TrackNumber};
 use crate::metadata::resolve_tags;
 use crate::mux::Frame;
@@ -59,6 +60,7 @@ pub struct Reader<R> {
     additions: Vec<BlockAddition>,
     /// Tracks whose frames are skipped.
     disabled: BTreeSet<TrackNumber>,
+    keys: Keys,
     /// Whether an error prevents from going further.
     is_stopped: bool,
 }
@@ -235,6 +237,7 @@ impl<R: Read + Seek> Reader<R> {
             data: Vec::new(),
             additions: Vec::new(),
             disabled: BTreeSet::new(),
+            keys: Keys::default(),
             is_stopped: false,
         }
     }
@@ -269,7 +272,8 @@ impl<R: Read + Seek> Reader<R> {
     /// [`refresh`](Self::refresh).
     ///
     /// Also fails with [`ParseError::Encoded`] at each block whose frames are [compressed or encrypted](Self::track_encoding),
-    /// then continues with the next one. To ignore them, [disable](Self::set_track_enabled) their track.
+    /// then continues with the next one. To ignore them, [disable](Self::set_track_enabled) their track. With a
+    /// [wrong key](Self::add_cipher), each frame gives [`ParseError::WrongKey`] in the same way.
     pub fn next_frame(&mut self) -> Result<Option<Packet<'_>>> {
         if self.is_stopped {
             return Ok(None);
@@ -292,6 +296,21 @@ impl<R: Read + Seek> Reader<R> {
         let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
         self.source
             .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
+        if let Some(encryption) = mapping.and_then(|mapping| mapping.storage.encryption()) {
+            if let Some(track) = self.header.track(block.track) {
+                let frame = EncryptedFrame {
+                    track: block.track,
+                    codec: &track.codec_id,
+                    is_keyframe: block.is_keyframe,
+                    offset: range.offset,
+                };
+                if let Err(error) = self.keys.decrypt(encryption, frame, &mut self.data) {
+                    // Only this frame is lost.
+                    self.is_stopped = false;
+                    return Err(error);
+                }
+            }
+        }
         self.source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
@@ -310,13 +329,29 @@ impl<R: Read + Seek> Reader<R> {
         }))
     }
 
+    /// Decrypts the frames of the tracks that are [encrypted](crate::Track::encryption) with the key that has this ID.
+    ///
+    /// Call it once for each key of the file. A second key with the same ID replaces the first one. Nothing in the file tells
+    /// whether a key is the right one, but the first key frame of a video does. In a file without video, a wrong key gives noise.
+    pub fn add_cipher(&mut self, key_id: &[u8], cipher: impl FrameCipher + Send + Sync + 'static) {
+        self.keys.add(key_id, Cipher::new(cipher));
+    }
+
     /// Tells whether the frames of a track are compressed or encrypted. They cannot be read then.
+    ///
+    /// It is `None` once the reader has the [key](Self::add_cipher) of the track.
     ///
     /// Frames that only lost their first bytes ("header stripping") are complete when this returns `None`: the reader puts
     /// these bytes back.
     pub fn track_encoding(&self, track: TrackNumber) -> Option<TrackEncoding> {
         let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
-        mapping.and_then(|mapping| mapping.storage.prefix().err())
+        mapping.and_then(|mapping| self.unread_encoding(mapping))
+    }
+
+    /// Returns how the frames are stored, if they cannot be read.
+    fn unread_encoding(&self, mapping: &TrackMapping) -> Option<TrackEncoding> {
+        let has_key = mapping.storage.encryption().is_some_and(|key| self.keys.has(key));
+        mapping.storage.prefix().err().filter(|_| !has_key)
     }
 
     /// Skips the frames of a track, or returns them again.
@@ -480,7 +515,7 @@ impl<R: Read + Seek> Reader<R> {
         let Some(track) = mapping.output.filter(|track| !self.disabled.contains(track)) else {
             return Ok(None);
         };
-        if let Err(encoding) = mapping.storage.prefix() {
+        if let Some(encoding) = self.unread_encoding(mapping) {
             return Err(ParseError::Encoded { track, encoding });
         }
         let too_large = || ParseError::invalid(offset, "a timestamp is too large");

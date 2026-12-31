@@ -84,7 +84,7 @@ keep them.
 - With `keep_all`, `cut`, `join` and `split`, a video whose size is missing is copied with a size of 0, that `Reader` accepts. The
   default remux does the same as libxmf, which refuses its own copy.
 
-The elements of the WebM container guidelines that are still ignored are the ones for encryption.
+The elements for encryption have [their own section](#encryption).
 
 ## Reader
 
@@ -103,10 +103,30 @@ order of the file, and moves to the keyframe before any time. It is based on the
 - The duration is unknown when it is the placeholder of a recording that is not finished.
 - Frames of other tracks are skipped.
 
-Frames that are encrypted, or compressed as Matroska files allow, give an error, and `Reader::track_encoding` tells which tracks
-have them. Only the removal of the same first bytes from each frame ("header stripping") is undone. Remuxing does the same, and
-refuses the other files. libxmf copied such frames as they are, without the element that tells how to read them, so no player
-could read the copy.
+Frames that are compressed as Matroska files allow, or encrypted when the key is absent, give an error, and
+`Reader::track_encoding` tells which tracks have them. Only the removal of the same first bytes from each frame ("header
+stripping") is undone. Remuxing does the same, and refuses compressed files. libxmf copied such frames as they are, without the
+element that tells how to read them, so no player could read the copy.
+
+## Encryption
+
+This is not in libxmf. It follows <https://www.webmproject.org/docs/webm-encryption/>: AES-128 in counter mode. This crate has no
+cipher: the caller implements `FrameCipher`. The code is in `encryption.rs`.
+
+- `Track::encryption` has the ID of the key. `Muxer` refuses the frames of such a track until `set_cipher` is called, so that
+  nothing is written in clear by mistake. All the encrypted tracks of a file have the same key.
+- A block has one byte of flags, the 8 bytes of the IV, then the frame. The IVs start at the value that the caller gives, and grow
+  by one for each frame of any track, in the order of the file. After the largest one comes 0.
+- Frames are encrypted last. The changes to AV1 packets, the order of the blocks and the cues are the same as without encryption.
+- Video, sound and text can be encrypted. Times, sizes, chapters, tags and the title cannot. Additional data, such as the
+  transparency of VP8, cannot either, so a frame that has some is refused.
+- `Reader::add_cipher` gives a key. Frames that are only partly encrypted, or not at all, can also be read.
+- Counter mode does not tell whether a key is right. The start of a VP8, VP9 or AV1 key frame does: if the first one is not valid,
+  each frame that has this key gives `ParseError::WrongKey`. In a file without video, a wrong key gives noise.
+- Remuxing copies encrypted frames as they are, with their IVs and the ID of the key. `Recording::add_cipher` decrypts them, and
+  `Recording::encrypt` encrypts the copy. By default, when all the videos go to one track, they must have the same key.
+- `LiveStream` does not read the frames, so it works with encrypted ones.
+- Another algorithm or mode, or a key without an ID, is refused, and so are tracks that are compressed and encrypted.
 
 ## Text, chapters and tags
 
@@ -160,7 +180,7 @@ times again.
 - Text tracks with the same kind, language and name become one. Tags that the first recording does not have are added.
 - A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
 - Frames are sorted by time if they are less than a second away from their place.
-- Encrypted or compressed tracks are refused, and damaged parts are left out.
+- Encrypted or compressed tracks are refused, even when the key is known, and damaged parts are left out.
 
 ## Checking and repairing
 

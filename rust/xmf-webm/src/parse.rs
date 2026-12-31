@@ -69,6 +69,11 @@ pub enum ParseError {
         /// How they are stored.
         encoding: TrackEncoding,
     },
+    /// The key that was given for a track is not the one that its frames were encrypted with.
+    WrongKey {
+        /// The track, by its position in the header.
+        track: TrackNumber,
+    },
 }
 
 impl ParseError {
@@ -90,6 +95,7 @@ impl fmt::Display for ParseError {
                 };
                 write!(f, "the frames of track {} are {state}", track.get())
             }
+            Self::WrongKey { track } => write!(f, "the key of track {} is wrong", track.get()),
         }
     }
 }
@@ -968,6 +974,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
             }
         }
         // The frames cannot be decoded without it.
+        Storage::Encrypted(_) => {}
         Storage::Unreadable(encoding) if codec_private.is_some() => {
             codec_private = None;
             storage.frames = Storage::Unreadable(encoding);
@@ -995,6 +1002,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
     let description = description.map(|mut track| {
         track.name = name;
         track.codec_private = codec_private;
+        track.encryption = storage.frames.encryption().cloned();
         // libxmf only copies the delays of audio tracks.
         if !track.is_video() || detail == Detail::All {
             track.codec_delay_ns = codec_delay_ns;

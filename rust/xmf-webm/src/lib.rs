@@ -51,6 +51,7 @@ mod bits;
 mod ebml;
 mod edit;
 mod encoding;
+mod encryption;
 mod header;
 mod live;
 mod metadata;
@@ -68,6 +69,7 @@ pub use edit::{
     JoinError, Part, Problem, ProblemKind, Recovery, SplitLimits,
 };
 pub use encoding::TrackEncoding;
+pub use encryption::{Encryption, FrameCipher};
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
     Dimensions, DisplayUnit, Interlacing, MasteringMetadata, Projection, SegmentHeader, StereoMode, Track, TrackNumber,
@@ -78,6 +80,8 @@ pub use metadata::{Chapter, ChapterTitle, SimpleTag, Tag, TagTarget};
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;
 pub use reader::{Packet, Reader};
-pub use remux::{remux_file, remux_file_with, Frames, Mismatch, Recording, RemuxError, RemuxOptions};
+pub use remux::{
+    remux_file, remux_file_changed, remux_file_with, Frames, Mismatch, Recording, RemuxError, RemuxOptions,
+};
 pub use text::{TextCue, TextKind};
 pub use vp9::Vp9Config;

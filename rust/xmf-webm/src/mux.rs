@@ -8,6 +8,7 @@ use crate::av1;
 use crate::ebml::{
     encode_in_room, fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
+use crate::encryption::{Cipher, FrameCipher, Protection, FRAME_HEADER_LEN};
 use crate::header::{
     encode_seek_head, random_uid, BlockAddition, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track,
     TrackNumber,
@@ -157,6 +158,7 @@ pub struct Muxer<W> {
     /// Written after the last cluster.
     later_chapters: Vec<Chapter>,
     later_tags: Vec<Tag>,
+    protection: Protection,
     /// Whether a call failed after it changed the output or the state, which cannot be trusted anymore.
     has_failed: bool,
 }
@@ -281,6 +283,7 @@ impl<W: Write> Muxer<W> {
             end_ns: 0,
             later_chapters: Vec::new(),
             later_tags: Vec::new(),
+            protection: Protection::Missing,
             has_failed: false,
         })
     }
@@ -288,6 +291,48 @@ impl<W: Write> Muxer<W> {
     /// Returns the output, for instance to flush it.
     pub fn get_mut(&mut self) -> &mut W {
         &mut self.writer
+    }
+
+    /// Encrypts the frames of the tracks that have an [`encryption`](Track::encryption). Without this, they are refused.
+    ///
+    /// Each frame gets its own IV: `first_iv` for the first one, then one more each time. **The same IV must never be used twice
+    /// with a key**, or both frames can be read without it. When a key is for one file, any value is good. Otherwise, `first_iv`
+    /// must be random.
+    ///
+    /// Titles, tags, chapters, and the times and sizes of the frames are not encrypted.
+    ///
+    /// # Errors
+    ///
+    /// Fails after the first frame, when no track is encrypted, or when the tracks have different keys.
+    pub fn set_cipher(
+        &mut self,
+        cipher: impl FrameCipher + Send + Sync + 'static,
+        first_iv: u64,
+    ) -> Result<(), MuxError> {
+        self.set_boxed_cipher(Cipher::new(cipher), first_iv)
+    }
+
+    pub(crate) fn set_boxed_cipher(&mut self, cipher: Cipher, first_iv: u64) -> Result<(), MuxError> {
+        if self.is_header_written {
+            return Err(MuxError::InvalidHeader("the cipher comes after the first frame"));
+        }
+        let mut encryptions = self.header.tracks.iter().filter_map(|track| track.encryption.as_ref());
+        let first = encryptions
+            .next()
+            .ok_or(MuxError::InvalidHeader("no track is encrypted"))?;
+        if encryptions.any(|other| other != first) {
+            return Err(MuxError::InvalidHeader("the tracks have different keys"));
+        }
+        self.protection = Protection::Encrypt {
+            cipher,
+            next_iv: first_iv,
+        };
+        Ok(())
+    }
+
+    /// Writes the frames of the encrypted tracks as they are: they come from a file where they already are.
+    pub(crate) fn copy_encrypted(&mut self) {
+        self.protection = Protection::Copy;
     }
 
     /// Replaces the duration written by [`finalize`](Self::finalize), in timecode units.
@@ -414,7 +459,17 @@ impl<W: Write> Muxer<W> {
             .track(frame.track)
             .ok_or(MuxError::UnknownTrack(frame.track))?;
         let is_video = Track::is_video(track);
-        let is_av1 = track.codec_id == CodecId::Av1;
+        let is_encrypted = track.encryption.is_some();
+        let is_copied = match &self.protection {
+            _ if !is_encrypted => false,
+            Protection::Missing => return Err(MuxError::InvalidHeader("a track is encrypted, but there is no cipher")),
+            Protection::Encrypt { .. } if !packet.additions.is_empty() => {
+                return Err(MuxError::InvalidFrame("additional data cannot be encrypted"));
+            }
+            Protection::Encrypt { .. } => false,
+            Protection::Copy => true,
+        };
+        let is_av1 = track.codec_id == CodecId::Av1 && !is_copied;
         let block = Some(frame.data).filter(|_| is_av1).and_then(av1::block_data);
         let frame = match &block {
             Some(block) => Frame {
@@ -431,7 +486,8 @@ impl<W: Write> Muxer<W> {
         }
         let additions_len = packet.additions.iter().map(|addition| addition.data.len());
         let len = additions_len.fold(frame.data.len(), usize::saturating_add);
-        if len > MAX_FRAME_LEN {
+        let header_len = if is_encrypted { FRAME_HEADER_LEN } else { 0 };
+        if len > MAX_FRAME_LEN - header_len {
             return Err(MuxError::InvalidFrame("the frame is too large"));
         }
         if packet.additions.iter().any(|addition| addition.id == 0) {
@@ -767,7 +823,17 @@ impl<W: Write> Muxer<W> {
     ///
     /// A frame that is not a keyframe depends on the last one of its track.
     fn write_block(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
-        let frame = packet.frame;
+        let mut frame = packet.frame;
+        let is_encrypted = self
+            .header
+            .track(frame.track)
+            .is_some_and(|track| track.encryption.is_some());
+        let encrypted = Some(frame.data)
+            .filter(|_| is_encrypted)
+            .and_then(|data| self.protection.encrypt(data));
+        if let Some(data) = &encrypted {
+            frame.data = data;
+        }
         let timecode = self.timecode(frame.timestamp_ns);
         let track = self.header.track(frame.track);
         let is_text = track.is_some_and(Track::is_text);
