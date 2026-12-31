@@ -5,7 +5,8 @@ use wide::{i16x8, i32x8, u8x16};
 
 use crate::convert::yuv420_to_bgra;
 use crate::error::{ConvertError, PlaneName};
-use crate::plane::{check_plane, Plane, PlaneMut, Size, Yuv420, BYTES_PER_PIXEL};
+use crate::plane::{check_plane, Plane, PlaneMut, Size, Yuv420, Yuv444, BYTES_PER_PIXEL};
+use crate::yuv444::yuv444_to_bgra;
 
 /// How many pixels share a sample of U and V.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,8 +73,8 @@ pub struct YuvImage<'a> {
 
 /// Converts an image of any format to BGRA with 8 bits, and with an alpha of 255.
 ///
-/// Images like those of [`yuv420_to_bgra`] give the same bytes as this function. For the others, colors are at
-/// most 0.6 away from the exact ones. Each pixel has the U and the V of its block, without interpolation. Colors with a high
+/// Images like those of [`yuv420_to_bgra`] and [`yuv444_to_bgra`] give the same bytes as these functions. For the others,
+/// colors are at most 0.6 away from the exact ones. Each pixel has the U and the V of its block, without interpolation. Colors with a high
 /// dynamic range are not adapted to a usual screen.
 ///
 /// An empty image is accepted and does nothing.
@@ -82,17 +83,14 @@ pub struct YuvImage<'a> {
 ///
 /// Fails without writing anything when a plane cannot hold an image of this size, or when the format is not possible.
 pub fn yuv_to_bgra(src: &YuvImage<'_>, dst: &mut PlaneMut<'_>, size: Size) -> Result<(), ConvertError> {
-    const LIKE_YUV420: YuvFormat = YuvFormat {
-        bit_depth: 8,
-        chroma: ChromaFormat::I420,
-        matrix: Matrix::Bt709,
-        range: Range::Full,
-    };
-
     let format = src.format;
     let [y, u, v] = src.planes;
-    if format == LIKE_YUV420 {
-        return yuv420_to_bgra(Yuv420 { y, u, v }, dst, size);
+    if (format.bit_depth, format.matrix, format.range) == (8, Matrix::Bt709, Range::Full) {
+        match format.chroma {
+            ChromaFormat::I420 => return yuv420_to_bgra(Yuv420 { y, u, v }, dst, size),
+            ChromaFormat::I444 => return yuv444_to_bgra(Yuv444 { y, u, v }, dst, size),
+            _ => {}
+        }
     }
     let is_possible = format.matrix != Matrix::Identity || format.chroma == ChromaFormat::I444;
     if !(8..=12).contains(&format.bit_depth) || !is_possible {

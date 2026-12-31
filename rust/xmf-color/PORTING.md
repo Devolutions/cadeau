@@ -34,9 +34,9 @@ The C names say RGB, but the bytes are in B, G, R, A order.
 
 ## Other formats
 
-`yuv_to_bgra` is new. Images in the format of the C functions go through `yuv420_to_bgra`, for the same bytes. The other ones have the
-formulas of ITU-T H.273, with factors of 16 bits. The result is at most 0.6 away from the exact color: 0.5 for the rounding, and a little
-for the factors. Each pixel has the U and V of its block, as in C.
+`yuv_to_bgra` is new. Images in the format of the C functions go through `yuv420_to_bgra`, for the same bytes, and those in 4:4:4
+through `yuv444_to_bgra`. The other ones have the formulas of ITU-T H.273, with factors of 16 bits. The result is at most 0.6 away
+from the exact color: 0.5 for the rounding, and a little for the factors. Each pixel has the U and V of its block, as in C.
 
 `tests/yuv.rs` compares all the formats with a version in floating point.
 
@@ -46,8 +46,8 @@ for the factors. Each pixel has the U and V of its block, as in C.
 luma is the same as in 4:2:0, and so is the chroma of blocks of 2x2 pixels with a single color. To BGRA, the result is what
 4:2:0 gives for the same Y, U and V. The scalar versions define the results here too.
 
-`yuv_to_bgra` takes 4:4:4 images too, and gives the exact colors instead. The results differ by one level at most, since the
-factors of C are rounded.
+`yuv_to_bgra` calls `yuv444_to_bgra` for 4:4:4 images with 8 bits, BT.709 and the full range, so there is a single result for the
+recordings. The exact colors would differ by one level at most, since the factors of C are rounded.
 
 After both conversions, B, G and R are at most 4 levels away from the original, because of the rounding and of the luma
 factors.

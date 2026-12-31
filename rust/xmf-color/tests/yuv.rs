@@ -7,8 +7,8 @@ mod support;
 
 use support::noise;
 use xmf_color::{
-    yuv420_to_bgra, yuv_to_bgra, ChromaFormat, ConvertError, Matrix, Plane, PlaneMut, PlaneName, Range, Size, Yuv420,
-    YuvFormat, YuvImage,
+    yuv420_to_bgra, yuv444_to_bgra, yuv_to_bgra, ChromaFormat, ConvertError, Matrix, Plane, PlaneMut, PlaneName, Range,
+    Size, Yuv420, Yuv444, YuvFormat, YuvImage,
 };
 
 const CHROMA: [ChromaFormat; 5] = [
@@ -107,14 +107,9 @@ fn all_formats_have_the_right_colors() {
         if format.matrix == Matrix::Identity && format.chroma != ChromaFormat::I444 {
             continue;
         }
-        // This one gives the same bytes as before, which are less exact.
-        let is_old = format
-            == YuvFormat {
-                bit_depth: 8,
-                chroma: ChromaFormat::I420,
-                matrix: Matrix::Bt709,
-                range: Range::Full,
-            };
+        // These have the factors of C, which are less exact.
+        let is_like_c = matches!(format.chroma, ChromaFormat::I420 | ChromaFormat::I444)
+            && (format.bit_depth, format.matrix, format.range) == (8, Matrix::Bt709, Range::Full);
         let (step_x, step_y) = steps(format.chroma);
         for (width, height) in [(1usize, 1usize), (2, 3), (7, 2), (8, 1), (9, 4), (131, 21)] {
             let (stride, chroma_stride) = (width + 3, width.div_ceil(step_x) + 1);
@@ -156,7 +151,7 @@ fn all_formats_have_the_right_colors() {
                     for (color, expected) in pixel.iter().zip(expected) {
                         let difference = (f64::from(*color) - expected).abs();
                         assert!(
-                            difference < if is_old { 2.0 } else { 0.6 },
+                            difference < if is_like_c { 2.0 } else { 0.6 },
                             "{format:?}: {pixel:?} {expected}"
                         );
                     }
@@ -176,13 +171,30 @@ fn recordings_have_the_same_colors_as_before() {
     let [mut old, mut new] = [old, new];
     let [y, u, v] = planes;
     yuv420_to_bgra(Yuv420 { y, u, v }, &mut old, size).unwrap();
-    let format = YuvFormat {
+    let format = |chroma| YuvFormat {
         bit_depth: 8,
-        chroma: ChromaFormat::I420,
+        chroma,
         matrix: Matrix::Bt709,
         range: Range::Full,
     };
-    yuv_to_bgra(&YuvImage { planes, format }, &mut new, size).unwrap();
+    let image = YuvImage {
+        planes,
+        format: format(ChromaFormat::I420),
+    };
+    yuv_to_bgra(&image, &mut new, size).unwrap();
+    assert_eq!(results[0], results[1]);
+
+    let samples = [4, 5, 6].map(|seed| noise(seed, 33 * 5));
+    let planes = samples.each_ref().map(|data| Plane { data, stride: 33 });
+    let [old, new] = results.each_mut().map(|data| PlaneMut { data, stride: 33 * 4 });
+    let [mut old, mut new] = [old, new];
+    let [y, u, v] = planes;
+    yuv444_to_bgra(Yuv444 { y, u, v }, &mut old, size).unwrap();
+    let image = YuvImage {
+        planes,
+        format: format(ChromaFormat::I444),
+    };
+    yuv_to_bgra(&image, &mut new, size).unwrap();
     assert_eq!(results[0], results[1]);
 }
 
