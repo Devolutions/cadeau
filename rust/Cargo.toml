@@ -12,6 +12,7 @@ members = [
   "xmf-mp4",
   "xmf-aes",
   "xmf-av1",
+  "xmf-avif",
   "xmf-opus",
   "xmf-vorbis",
   "xmf-webp",

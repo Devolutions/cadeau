@@ -1611,6 +1611,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-avif"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "md-5",
+ "xmf-av1",
+ "xmf-color",
+]
+
+[[package]]
 name = "xmf-color"
 version = "0.0.0"
 dependencies = [

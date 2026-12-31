@@ -1,0 +1,23 @@
+[package]
+name = "xmf-avif"
+version = "0.0.0"
+description = "Pure Rust AVIF images for XMF"
+publish = false # Not released yet.
+edition.workspace = true
+license.workspace = true
+rust-version = "1.84" # For `xmf-av1`.
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = "1.14"
+xmf-av1 = { path = "../xmf-av1" }
+xmf-color = { path = "../xmf-color" }
+
+[dev-dependencies]
+md-5 = "0.10"
