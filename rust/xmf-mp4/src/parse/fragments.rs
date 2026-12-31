@@ -3,7 +3,7 @@
 use std::io::{Read, Seek};
 
 use super::source::{Element, Source};
-use super::{InputSample, Movie, ParseError, Pushed, Result};
+use super::{InputSample, Movie, ParseError, Pushed, Result, TrackSamples};
 use crate::boxes::kind;
 use crate::movie::DELTA_SAMPLE_FLAGS;
 
@@ -66,12 +66,9 @@ pub(super) fn read_fragment<R: Read + Seek>(
     fragment: Element,
     movie: &mut Movie,
 ) -> Result<()> {
-    let Some(defaults) = movie.defaults else {
-        return Ok(());
-    };
     source.for_each_child(fragment.start, fragment.end, |source, element| {
         if element.kind == kind::TRAF {
-            read_track_fragment(source, element, fragment.offset, defaults, movie)?;
+            read_track_fragment(source, element, fragment.offset, movie)?;
         }
         Ok(())
     })
@@ -102,7 +99,6 @@ fn read_track_fragment<R: Read + Seek>(
     source: &mut Source<R>,
     parent: Element,
     fragment_offset: u64,
-    mut defaults: FragmentDefaults,
     movie: &mut Movie,
 ) -> Result<()> {
     const HAS_BASE_OFFSET: u32 = 0x1;
@@ -115,9 +111,13 @@ fn read_track_fragment<R: Read + Seek>(
     let header = header.ok_or_else(|| ParseError::invalid(parent.offset, "a fragment has no header"))?;
     let (_, flags) = source.read_version(header)?;
     header.check_len(8)?;
-    if source.read_u32(header.start + 4)? != movie.track_id {
+    let track_id = source.read_u32(header.start + 4)?;
+    let Some(track) = movie.tracks_mut().find(|track| track.id == track_id) else {
         return Ok(());
-    }
+    };
+    let Some(mut defaults) = track.defaults else {
+        return Ok(());
+    };
     let mut fields = Fields {
         source,
         element: header,
@@ -135,7 +135,7 @@ fn read_track_fragment<R: Read + Seek>(
 
     let description = description
         .checked_sub(1)
-        .filter(|position| usize::try_from(*position).is_ok_and(|position| position < movie.track.descriptions.len()))
+        .filter(|position| usize::try_from(*position).is_ok_and(|position| position < track.header.descriptions.len()))
         .ok_or_else(|| ParseError::invalid(header.offset, "a fragment has no sample entry"))?;
 
     if let Some(element) = time {
@@ -147,10 +147,10 @@ fn read_track_fragment<R: Read + Seek>(
             source.read_u32(element.start + 4)?.into()
         };
         // The last sample lasts until this one. Times are relative to the first fragment.
-        let start = start.saturating_sub(*movie.first_time.get_or_insert(start));
-        movie
+        let start = start.saturating_sub(*track.first_time.get_or_insert(start));
+        track
             .index
-            .extend_last_sample(start.saturating_sub(movie.index.duration()));
+            .extend_last_sample(start.saturating_sub(track.index.duration()));
     }
 
     let mut offset = Some(base);
@@ -166,7 +166,7 @@ fn read_track_fragment<R: Read + Seek>(
                         description,
                     },
                     defaults,
-                    movie,
+                    track,
                 )?;
             }
         }
@@ -190,7 +190,7 @@ fn read_run<R: Read + Seek>(
     element: Element,
     run: Run,
     defaults: FragmentDefaults,
-    movie: &mut Movie,
+    track: &mut TrackSamples,
 ) -> Result<Option<u64>> {
     const HAS_DATA_OFFSET: u32 = 0x1;
     const HAS_FIRST_SAMPLE_FLAGS: u32 = 0x4;
@@ -220,7 +220,8 @@ fn read_run<R: Read + Seek>(
     };
     let first_flags = fields.next(HAS_FIRST_SAMPLE_FLAGS)?;
 
-    movie.index.push_chunk(offset, run.description);
+    track.has_fragments = true;
+    track.index.push_chunk(offset, run.description);
     // This ends: each sample either has fields in the box, or is a different part of the file.
     for number in 0..sample_count {
         let duration = fields.next(HAS_DURATIONS)?.unwrap_or(defaults.duration);
@@ -242,7 +243,7 @@ fn read_run<R: Read + Seek>(
             duration,
             is_keyframe: sample_flags & IS_NOT_KEYFRAME == 0,
         };
-        if movie.push_sample(sample, fields.source.len())? == Pushed::OutOfFile {
+        if track.push_sample(sample, fields.source.len())? == Pushed::OutOfFile {
             return Ok(None);
         }
         offset += u64::from(len);

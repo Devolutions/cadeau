@@ -66,7 +66,9 @@ impl Input {
                     xmf_mp4::Codec::H264 => VideoCodec::H264,
                     _ => return Err(Error::UnsupportedCodec.into()),
                 };
-                (codec, Source::Mp4(Box::new(recording.into_frames())))
+                let mut frames = recording.into_frames();
+                frames.set_track_enabled(xmf_mp4::Track::Audio, false);
+                (codec, Source::Mp4(Box::new(frames)))
             }
         };
         Ok(Self {

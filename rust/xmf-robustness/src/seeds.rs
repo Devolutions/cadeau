@@ -647,7 +647,7 @@ pub(crate) fn media_preview() -> Vec<Seed> {
     ];
     let files = videos()
         .into_iter()
-        .chain([mp4_file(false, usize::MAX), mp4_file(true, usize::MAX)]);
+        .chain([mp4_file(false, false, usize::MAX), mp4_file(true, true, usize::MAX)]);
     files
         .flat_map(|file| calls.map(|calls| [&calls[..], &file].concat()))
         .map(|data| Seed {
@@ -669,8 +669,8 @@ pub(crate) fn media_pictures() -> Vec<Seed> {
 }
 
 /// Makes an MP4 file whose pictures have `max_len` bytes at most, except the key frames.
-fn mp4_file(is_live: bool, max_len: usize) -> Vec<u8> {
-    use xmf_mp4::{Codec, Colour, Frame, MovieHeader, Muxer, VideoTrack};
+fn mp4_file(is_live: bool, has_sound: bool, max_len: usize) -> Vec<u8> {
+    use xmf_mp4::{AudioTrack, Codec, Colour, Frame, MovieHeader, Muxer, VideoTrack};
 
     let mut packets = h264_packets("xmf-mp4", "Static.264");
     for packet in &mut packets[1..] {
@@ -679,7 +679,10 @@ fn mp4_file(is_live: bool, max_len: usize) -> Vec<u8> {
     let mut video = VideoTrack::new(Codec::H264);
     video.colour = Some(Colour::full_range_bt709());
     let writer = Cursor::new(Vec::new());
-    let header = MovieHeader::new(video);
+    let mut header = MovieHeader::new(video);
+    if has_sound {
+        header.audio = Some(AudioTrack::opus(*b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0"));
+    }
     let muxer = if is_live {
         Muxer::new_live(writer, header)
     } else {
@@ -690,6 +693,12 @@ fn mp4_file(is_live: bool, max_len: usize) -> Vec<u8> {
         let position = index % 5;
         let frame = Frame::video(index as u64 * 40 * MS, position == 0, &packets[position]);
         muxer.write_frame(frame).expect("the frame is valid");
+        for time in [10, 30].into_iter().filter(|_| has_sound) {
+            // Silence of 20 ms.
+            let mut packet = Frame::audio((index as u64 * 40 + time) * MS, &[0xFC, 0xFF, 0xFE]);
+            packet.discard_padding_ns = if index == 14 && time == 30 { 5 * MS } else { 0 };
+            muxer.write_frame(packet).expect("the packet is valid");
+        }
     }
     muxer.finalize().expect("there are frames").into_inner()
 }
@@ -698,11 +707,17 @@ pub(crate) fn mp4() -> Vec<Seed> {
     use xmf_mp4::Recording;
 
     // Small frames, so that the damage is often in the structure of the file.
-    let file = mp4_file(false, 30);
+    let file = mp4_file(false, true, 30);
     let copy = Recording::parse(Cursor::new(&file)).expect("the file is valid");
     let copy = copy.remux(Vec::new()).expect("the file is valid");
     let mut seeds = Vec::new();
-    for file in [file, mp4_file(true, 30), copy] {
+    for file in [
+        mp4_file(false, false, 30),
+        mp4_file(true, false, 30),
+        mp4_file(true, true, 30),
+        file,
+        copy,
+    ] {
         for options in [&[0][..], &[4, 1, 0, 1, 0, 2, 0, 25 * 4 + 1, 5, 0, 0, 9, 0]] {
             seeds.push(Seed {
                 data: [options, &file].concat(),

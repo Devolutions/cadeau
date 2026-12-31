@@ -1,6 +1,7 @@
 //! Description of a recording, as given by the caller.
 
-use crate::codec::Codec;
+use crate::codec::{AudioCodec, Codec};
+use crate::opus;
 use crate::MuxError;
 
 const DEFAULT_FRAGMENT_DURATION_NS: u64 = 1_000_000_000;
@@ -9,12 +10,14 @@ const DEFAULT_FRAGMENT_BYTES: usize = 1024 * 1024;
 /// Keeps the size of a fragment below 32 bits, whatever the last frame is.
 pub(crate) const MAX_FRAGMENT_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Description of a recording: its track, and how it is cut into fragments.
+/// Description of a recording: its tracks, and how it is cut into fragments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MovieHeader {
     /// The video track.
     pub video: VideoTrack,
+    /// The sound, if there is some.
+    pub audio: Option<AudioTrack>,
     /// Duration after which a new fragment starts even without a key frame, in nanoseconds. Defaults to one second.
     ///
     /// An interrupted recording loses about as much.
@@ -32,6 +35,7 @@ impl MovieHeader {
     pub fn new(video: VideoTrack) -> Self {
         Self {
             video,
+            audio: None,
             max_fragment_duration_ns: DEFAULT_FRAGMENT_DURATION_NS,
             max_fragment_bytes: DEFAULT_FRAGMENT_BYTES,
         }
@@ -40,6 +44,9 @@ impl MovieHeader {
     pub(crate) fn validate(&self) -> Result<(), MuxError> {
         if self.max_fragment_bytes > MAX_FRAGMENT_BYTES {
             return Err(MuxError::InvalidHeader("the fragments are too large"));
+        }
+        if self.audio.as_ref().is_some_and(|audio| audio.opus_head().is_none()) {
+            return Err(MuxError::InvalidHeader("the header of the sound is invalid"));
         }
         match self.video.size {
             Some(size) if !size.is_valid() => Err(MuxError::InvalidHeader(
@@ -71,6 +78,37 @@ impl VideoTrack {
             size: None,
             colour: None,
         }
+    }
+}
+
+/// Description of a sound track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AudioTrack {
+    /// Codec of the packets.
+    pub codec: AudioCodec,
+    /// What the decoder needs before the packets, in the same form as in WebM. For Opus, this is the header `OpusHead`.
+    pub codec_private: Vec<u8>,
+}
+
+impl AudioTrack {
+    /// Creates a track for a stream of Opus, from its header `OpusHead`.
+    ///
+    /// Old Apple devices cannot play Opus in MP4 files. They show the video without sound.
+    ///
+    /// The sound should start with the first frame, with silence if needed: a file can say that it starts later, but some
+    /// players, such as those of Windows, then play it too early.
+    #[must_use]
+    pub fn opus(head: impl Into<Vec<u8>>) -> Self {
+        Self {
+            codec: AudioCodec::Opus,
+            codec_private: head.into(),
+        }
+    }
+
+    pub(crate) fn opus_head(&self) -> Option<opus::Head<'_>> {
+        let AudioCodec::Opus = self.codec;
+        opus::Head::parse(&self.codec_private)
     }
 }
 

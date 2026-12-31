@@ -12,7 +12,10 @@ pub(crate) mod kind {
     pub(crate) const COLR: FourCc = *b"colr";
     pub(crate) const CTTS: FourCc = *b"ctts";
     pub(crate) const DINF: FourCc = *b"dinf";
+    pub(crate) const DOPS: FourCc = *b"dOps";
     pub(crate) const DREF: FourCc = *b"dref";
+    pub(crate) const EDTS: FourCc = *b"edts";
+    pub(crate) const ELST: FourCc = *b"elst";
     pub(crate) const FREE: FourCc = *b"free";
     pub(crate) const FTYP: FourCc = *b"ftyp";
     pub(crate) const HDLR: FourCc = *b"hdlr";
@@ -25,6 +28,9 @@ pub(crate) mod kind {
     pub(crate) const MOOV: FourCc = *b"moov";
     pub(crate) const MVEX: FourCc = *b"mvex";
     pub(crate) const MVHD: FourCc = *b"mvhd";
+    pub(crate) const SBGP: FourCc = *b"sbgp";
+    pub(crate) const SGPD: FourCc = *b"sgpd";
+    pub(crate) const SMHD: FourCc = *b"smhd";
     pub(crate) const STBL: FourCc = *b"stbl";
     pub(crate) const STCO: FourCc = *b"stco";
     pub(crate) const STSC: FourCc = *b"stsc";

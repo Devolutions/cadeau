@@ -158,10 +158,12 @@ impl VideoFile {
             display_size: None,
             colors,
         };
+        let mut frames = recording.into_frames();
+        frames.set_track_enabled(xmf_mp4::Track::Audio, false);
         Ok(Self {
             file: copy,
             track,
-            source: Source::Mp4(Box::new(recording.into_frames())),
+            source: Source::Mp4(Box::new(frames)),
         })
     }
 

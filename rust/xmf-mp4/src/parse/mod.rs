@@ -11,9 +11,11 @@ use std::io::{self, Read, Seek};
 use std::{error, fmt};
 
 use crate::boxes::kind;
+use crate::codec::Codec;
 use crate::h264;
 use crate::index::{SampleCursor, SampleIndex};
-use crate::movie::TrackHeader;
+use crate::movie::{rescale, TrackHeader};
+use crate::opus;
 use fragments::{read_fragment, FragmentDefaults};
 pub(crate) use source::Source;
 use tables::read_movie;
@@ -71,20 +73,68 @@ impl From<io::Error> for ParseError {
 
 type Result<T, E = ParseError> = std::result::Result<T, E>;
 
-/// Video track of a file, with the samples that are entirely in it.
+/// The tracks of a file that can be read.
 #[derive(Debug)]
 pub(crate) struct Movie {
-    pub(crate) track: TrackHeader,
+    /// Codec of the video.
+    pub(crate) codec: Codec,
+    pub(crate) video: TrackSamples,
+    /// The first sound track whose codec is supported.
+    pub(crate) audio: Option<TrackSamples>,
+}
+
+impl Movie {
+    /// Returns the tracks that have samples. The video is the first one, and it is always there.
+    pub(crate) fn tracks(&self) -> impl Iterator<Item = &TrackSamples> {
+        let audio = self.audio.as_ref().filter(|audio| !audio.index.is_empty());
+        [&self.video].into_iter().chain(audio)
+    }
+
+    fn tracks_mut(&mut self) -> impl Iterator<Item = &mut TrackSamples> {
+        [&mut self.video].into_iter().chain(&mut self.audio)
+    }
+
+    fn has_samples(&self) -> bool {
+        !self.video.index.is_empty() || self.audio.as_ref().is_some_and(|audio| !audio.index.is_empty())
+    }
+
+    /// Makes the times of the sound relative to the first frame.
+    fn align_audio(&mut self) {
+        let video_start = self.video.start();
+        let to_audio = |time: i64| {
+            let magnitude = rescale(time.unsigned_abs(), self.video.header.timescale, opus::TIMESCALE);
+            i64::try_from(magnitude).unwrap_or(i64::MAX) * time.signum()
+        };
+        if let Some(audio) = &mut self.audio {
+            audio.header.start = audio.start().saturating_sub(to_audio(video_start));
+        }
+    }
+}
+
+/// A track of a file, with the samples that are entirely in it.
+#[derive(Debug)]
+pub(crate) struct TrackSamples {
+    pub(crate) header: TrackHeader,
     pub(crate) index: SampleIndex,
     /// Number of the track in the file.
-    track_id: u32,
+    id: u32,
     /// Present when fragments may follow.
     defaults: Option<FragmentDefaults>,
     /// Time of the first sample, since fragments may start at any time.
     first_time: Option<u64>,
+    /// What the edit list adds to the times, in units of the track.
+    shift: i64,
+    has_fragments: bool,
 }
 
-impl Movie {
+impl TrackSamples {
+    /// Returns when the first sample is played, in units of the track. The delay of the decoder does not count.
+    fn start(&self) -> i64 {
+        i64::try_from(self.first_time.unwrap_or(0))
+            .unwrap_or(i64::MAX)
+            .saturating_add(self.shift)
+    }
+
     /// Adds a sample to the last chunk, unless its data is not entirely in the file, which is where reading stops.
     fn push_sample(&mut self, sample: InputSample, file_len: u64) -> Result<Pushed> {
         let InputSample {
@@ -118,7 +168,7 @@ struct InputSample {
     is_keyframe: bool,
 }
 
-/// Result of [`Movie::push_sample`].
+/// Result of [`TrackSamples::push_sample`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pushed {
     Added,
@@ -141,8 +191,7 @@ struct Scan {
 pub(crate) fn read_file<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie> {
     let len = source.len();
     let mut scan = scan(source, 0, len)?;
-    let has_samples = |movie: &Option<Movie>| movie.as_ref().is_some_and(|movie| !movie.index.is_empty());
-    if !has_samples(&scan.movie) {
+    if !scan.movie.as_ref().is_some_and(Movie::has_samples) {
         // A file that lost its index, or whose finalization was interrupted, still has its fragments in its media data.
         if let Some((start, end)) = scan.media_data {
             let first = source.element(start, end).ok().flatten();
@@ -160,7 +209,10 @@ pub(crate) fn read_file<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie>
             None => ParseError::Truncated { offset: len },
         });
     };
-    detect_parameter_sets(source, &mut movie)?;
+    movie.align_audio();
+    if movie.video.has_fragments {
+        detect_parameter_sets(source, &mut movie.video)?;
+    }
     Ok(movie)
 }
 
@@ -216,7 +268,7 @@ fn scan<R: Read + Seek>(source: &mut Source<R>, mut position: u64, stop: u64) ->
 /// A live stream may repeat the description that it starts with. A file whose finalization was interrupted has the one
 /// of its fragments, then the final one, which has all the samples.
 fn replace_movie(current: &mut Option<Movie>, new: Movie) {
-    if current.is_none() || !new.index.is_empty() {
+    if current.is_none() || new.has_samples() {
         *current = Some(new);
     }
 }
@@ -224,24 +276,25 @@ fn replace_movie(current: &mut Option<Movie>, new: Movie) {
 /// Changes the sample entry when the key frames have parameter sets that it does not have.
 ///
 /// The fragments of an interrupted recording still refer to the description of its first frame, although the size of the
-/// video may have changed since. A complete file has the right type of sample entry.
-fn detect_parameter_sets<R: Read + Seek>(source: &mut Source<R>, movie: &mut Movie) -> Result<()> {
-    let [entry] = movie.track.descriptions.as_slice() else {
+/// video may have changed since. An index that comes after all the frames has the right type of sample entry, so that
+/// opening a complete file does not read its key frames.
+fn detect_parameter_sets<R: Read + Seek>(source: &mut Source<R>, video: &mut TrackSamples) -> Result<()> {
+    let [entry] = video.header.descriptions.as_slice() else {
         return Ok(());
     };
     let Some(config) = h264::DecoderConfig::from_entry(entry) else {
         return Ok(());
     };
     let mut cursor = SampleCursor::default();
-    for chunk in movie.index.chunks() {
+    for chunk in video.index.chunks() {
         // Each key frame starts a chunk in the files of this crate.
-        let first = cursor.next(&movie.index);
+        let first = cursor.next(&video.index);
         for _ in 1..chunk.sample_count {
-            cursor.next(&movie.index);
+            cursor.next(&video.index);
         }
         if let Some(first) = first.filter(|sample| sample.is_keyframe) {
             if has_other_parameter_sets(source, first.offset, first.len, &config)? {
-                movie.track.set_format(h264::FORMAT_WITH_SETS);
+                video.header.set_format(h264::FORMAT_WITH_SETS);
                 break;
             }
         }

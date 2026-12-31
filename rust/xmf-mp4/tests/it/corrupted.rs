@@ -2,10 +2,11 @@
 
 use std::io::Cursor;
 
-use xmf_mp4::Recording;
+use xmf_mp4::{Muxer, Recording};
 
+use crate::audio::{sound_header, write_with_sound, Packet};
 use crate::foreign::make_box;
-use crate::streams::{header, mux, mux_live, small_frames};
+use crate::streams::{header, mux, mux_live, small_frames, MS};
 
 /// Small deterministic generator (SplitMix64).
 struct Random(u64);
@@ -34,7 +35,17 @@ fn files() -> Vec<Vec<u8>> {
     let finished = mux(header(), &frames, None);
     let recording = Recording::parse(Cursor::new(&finished)).expect("parse");
     let copy = recording.remux(Vec::new()).expect("remux");
-    vec![finished, mux_live(header(), &frames, 400), copy]
+    let mut files = vec![finished, mux_live(header(), &frames, 400), copy];
+
+    let frames = small_frames(3, 2);
+    let packets: Vec<_> = (0..5).map(|number| Packet::new(10 + 20 * number)).collect();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), sound_header()).expect("create muxer");
+    write_with_sound(&mut muxer, &frames, &packets);
+    files.push(muxer.finalize_at(120 * MS).expect("finalize").into_inner());
+    let mut muxer = Muxer::new_live(Vec::new(), sound_header()).expect("create muxer");
+    write_with_sound(&mut muxer, &frames, &packets);
+    files.push(muxer.finalize_at(120 * MS).expect("finalize"));
+    files
 }
 
 /// Reads and copies a file that may be invalid, and checks the size of the results.

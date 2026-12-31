@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int};
 use core::ptr;
 use std::fs::File;
 
-use xmf_mp4::{Codec, Frames, ParseError, Recording};
+use xmf_mp4::{Codec, Frames, ParseError, Recording, Track};
 
 use crate::webm_types::{
     checked_size, ERROR_ARGUMENT, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_OPEN, ERROR_READ,
@@ -12,7 +12,7 @@ use crate::webm_types::{
 };
 use crate::{guard, path, XmfWebMFrame, XmfWebMTrackInfo};
 
-/// Number of the only track that `xmf-mp4` reads.
+/// Number of the only track that this reader gives.
 const TRACK: u32 = 1;
 
 /// Reads an MP4 file.
@@ -41,7 +41,8 @@ pub unsafe extern "C" fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_in
         let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
         let file = File::open(path).map_err(|_| ERROR_OPEN)?;
         let recording = Recording::parse(file).map_err(|error| to_code(&error))?;
-        let frames = recording.into_frames();
+        let mut frames = recording.into_frames();
+        frames.set_track_enabled(Track::Audio, false);
         Ok(Box::into_raw(Box::new(XmfMp4Reader { frames })))
     });
     let (reader, code) = match result {

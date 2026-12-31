@@ -166,12 +166,29 @@ impl SampleIndex {
         self.data_len
     }
 
-    /// Moves the chunks so that they follow each other from `offset`.
-    pub(crate) fn relocate(&mut self, mut offset: u64) {
-        for chunk in &mut self.chunks {
+    /// Tells where a chunk is.
+    pub(crate) fn move_chunk(&mut self, position: usize, offset: u64) {
+        if let Some(chunk) = self.chunks.get_mut(position) {
             chunk.offset = offset;
-            offset += chunk.len;
         }
+    }
+
+    /// Returns the position of the first sample that ends after `time`, or the number of samples if there is none.
+    pub(crate) fn find_end_after(&self, time: u64) -> u32 {
+        let mut position = 0;
+        let mut rest = time;
+        for run in &self.runs {
+            let count = match rest.checked_div(run.duration.into()) {
+                Some(steps) => u32::try_from(steps).map_or(run.count, |steps| run.count.min(steps)),
+                None => run.count,
+            };
+            position += count;
+            if count < run.count {
+                break;
+            }
+            rest -= u64::from(run.count) * u64::from(run.duration);
+        }
+        position
     }
 }
 
@@ -221,6 +238,11 @@ impl SampleCursor {
         let sizes = index.sizes.get(first..cursor.sample).unwrap_or_default();
         cursor.bytes_in_chunk = sizes.iter().map(|size| u64::from(*size)).sum();
         cursor
+    }
+
+    /// Returns whether there is no next sample.
+    pub(crate) fn is_at_end(&self, index: &SampleIndex) -> bool {
+        self.sample >= index.sizes.len()
     }
 
     /// Returns the next sample of `index`, which must always be the same one.
@@ -321,6 +343,15 @@ mod tests {
             assert_eq!(found, expected.or(first), "{time}");
         }
         assert_eq!(SampleIndex::default().find_keyframe(5), None);
+        for time in (0..=index.duration() + 30).chain([u64::MAX]) {
+            let ends_after = |(position, sample): (usize, &Sample)| {
+                let end = samples.get(position + 1).map_or(index.duration(), |next| next.time);
+                (end > time && end > sample.time).then_some(position)
+            };
+            let expected = samples.iter().enumerate().find_map(ends_after);
+            let found = index.find_end_after(time) as usize;
+            assert_eq!(found, expected.unwrap_or(samples.len()), "{time}");
+        }
         let mut without = SampleIndex::default();
         without.push_chunk(0, 0);
         assert!(without.push_sample(1, 1, false));

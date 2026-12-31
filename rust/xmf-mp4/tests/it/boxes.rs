@@ -78,10 +78,24 @@ impl<B: Bytes> File<B> {
             .read(node.payload.start, node.payload.end - node.payload.start)
     }
 
-    /// Opens a sample table. A live stream can have several descriptions, whose tables are all empty.
-    fn fields(&self, kind: &str) -> Fields {
-        let nodes = self.all(&["moov/trak/mdia/minf/stbl", kind].join("/"));
-        Fields::new(self.payload(nodes.first().expect("a sample table")))
+    /// Returns a box of a track, whose number starts at 0. A live stream can have several descriptions, and this is
+    /// for the first one.
+    pub(crate) fn in_track(&self, track: usize, path: &str) -> Option<&Node> {
+        let movie = self
+            .root
+            .iter()
+            .find(|node| node.kind == "moov")
+            .expect("a description");
+        let track = movie.children.iter().filter(|node| node.kind == "trak").nth(track);
+        path.split('/').try_fold(track.expect("a track"), |node, kind| {
+            node.children.iter().find(|child| child.kind == kind)
+        })
+    }
+
+    /// Opens a sample table.
+    fn fields(&self, track: usize, kind: &str) -> Fields {
+        let node = self.in_track(track, &["mdia/minf/stbl", kind].join("/"));
+        Fields::new(self.payload(node.expect("a sample table")))
     }
 
     /// Returns the times scales and the durations of the three boxes that have some, which must be the same.
@@ -104,9 +118,18 @@ impl<B: Bytes> File<B> {
         movie
     }
 
-    /// Reads the samples from the tables of a plain file.
+    /// Reads the samples of the video from the tables of a plain file.
     pub(crate) fn indexed_samples(&self) -> Vec<ReadSample> {
-        let mut fields = self.fields("stts");
+        self.indexed_samples_of(0)
+    }
+
+    /// Reads the samples of a track, whose number starts at 0.
+    pub(crate) fn indexed_samples_of(&self, track: usize) -> Vec<ReadSample> {
+        let has_table = |kind: &str| {
+            let path = ["mdia/minf/stbl", kind].join("/");
+            self.in_track(track, &path).is_some()
+        };
+        let mut fields = self.fields(track, "stts");
         fields.u32();
         let durations: Vec<u64> = (0..fields.u32())
             .flat_map(|_| {
@@ -117,29 +140,29 @@ impl<B: Bytes> File<B> {
             .collect();
         assert!(fields.is_empty());
 
-        let keyframes: Option<Vec<u64>> = (!self.all("moov/trak/mdia/minf/stbl/stss").is_empty()).then(|| {
-            let mut fields = self.fields("stss");
+        let keyframes: Option<Vec<u64>> = has_table("stss").then(|| {
+            let mut fields = self.fields(track, "stss");
             fields.u32();
             let numbers = (0..fields.u32()).map(|_| fields.u32()).collect();
             assert!(fields.is_empty());
             numbers
         });
 
-        let mut fields = self.fields("stsz");
+        let mut fields = self.fields(track, "stsz");
         assert_eq!((fields.u32(), fields.u32()), (0, 0));
         let lens: Vec<u64> = (0..fields.u32()).map(|_| fields.u32()).collect();
         assert!(fields.is_empty());
         assert_eq!(lens.len(), durations.len());
 
-        let has_large_offsets = !self.all("moov/trak/mdia/minf/stbl/co64").is_empty();
-        let mut fields = self.fields(if has_large_offsets { "co64" } else { "stco" });
+        let has_large_offsets = has_table("co64");
+        let mut fields = self.fields(track, if has_large_offsets { "co64" } else { "stco" });
         fields.u32();
         let offsets: Vec<u64> = (0..fields.u32())
             .map(|_| if has_large_offsets { fields.u64() } else { fields.u32() })
             .collect();
         assert!(fields.is_empty());
 
-        let mut fields = self.fields("stsc");
+        let mut fields = self.fields(track, "stsc");
         fields.u32();
         let runs: Vec<(u64, u64)> = (0..fields.u32())
             .map(|_| {
@@ -174,58 +197,88 @@ impl<B: Bytes> File<B> {
         samples
     }
 
-    /// Reads the samples of each fragment, and checks that they are exactly the `mdat` that follows.
+    /// Reads the samples of each fragment of a file without sound.
     pub(crate) fn fragments(&self) -> Vec<Vec<ReadSample>> {
-        let mut fragments: Vec<Vec<ReadSample>> = Vec::new();
+        let fragments = self.fragments_of_tracks().into_iter();
+        fragments
+            .map(|[video, sound]| {
+                assert!(!video.is_empty() && sound.is_empty());
+                video
+            })
+            .collect()
+    }
+
+    /// Reads the samples of the video and of the sound in each fragment, and checks that they are exactly the `mdat` that
+    /// follows.
+    pub(crate) fn fragments_of_tracks(&self) -> Vec<[Vec<ReadSample>; 2]> {
+        let mut fragments = Vec::new();
         for (number, pair) in self.root.windows(2).enumerate() {
             if pair[0].kind != "moof" {
                 continue;
             }
             let (moof, data) = (&pair[0], &pair[1]);
             assert_eq!(data.kind, "mdat", "box {number}");
-            let [header, track] = moof.children.as_slice() else {
-                panic!("unexpected children");
-            };
+            let (header, tracks) = moof.children.split_first().expect("a header");
             let mut fields = Fields::new(self.payload(header));
             assert_eq!((fields.u32(), fields.u32()), (0, fragments.len() as u64 + 1));
+            assert!(!tracks.is_empty());
 
-            let [header, start, run] = track.children.as_slice() else {
-                panic!("unexpected children");
-            };
-            let mut fields = Fields::new(self.payload(header));
-            assert_eq!(fields.u32(), 0x02_0020, "default-base-is-moof, and default flags");
-            assert_eq!((fields.u32(), fields.u32()), (1, 0x0101_0000));
-            let mut fields = Fields::new(self.payload(start));
-            assert_eq!(fields.u32() >> 24, 1);
-            let mut time = fields.u64();
-
-            let mut fields = Fields::new(self.payload(run));
-            assert_eq!(fields.u32(), 0x305);
-            let count = fields.u32();
-            let mut offset = moof.offset + fields.u32();
-            assert_eq!(offset, data.payload.start);
-            let mut flags = fields.u32();
-            let samples = (0..count)
-                .map(|_| {
-                    let (duration, len) = (fields.u32(), fields.u32());
-                    let sample = ReadSample {
-                        time,
-                        duration,
-                        is_keyframe: flags & 0x1_0000 == 0,
-                        offset,
-                        len,
-                    };
-                    flags = 0x0101_0000;
-                    time += duration;
-                    offset += len;
-                    sample
-                })
-                .collect();
-            assert!(fields.is_empty());
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut offset = data.payload.start;
+            for track in tracks {
+                let (track, track_samples, end) = self.track_fragment(moof, track, offset);
+                assert!(!track_samples.is_empty() && samples[track..].iter().all(Vec::is_empty));
+                samples[track] = track_samples;
+                offset = end;
+            }
             assert_eq!(offset, data.payload.end);
             fragments.push(samples);
         }
         fragments
+    }
+
+    /// Returns the number of the track of a `traf`, its samples, and the end of their data, which starts at `offset`.
+    fn track_fragment(&self, moof: &Node, node: &Node, mut offset: u64) -> (usize, Vec<ReadSample>, u64) {
+        const KEY_FRAME: u64 = 0x0200_0000;
+        const OTHER_FRAME: u64 = 0x0101_0000;
+
+        let [header, start, run] = node.children.as_slice() else {
+            panic!("unexpected children");
+        };
+        let mut fields = Fields::new(self.payload(header));
+        assert_eq!(fields.u32(), 0x02_0020, "default-base-is-moof, and default flags");
+        let (track, default_flags) = match (fields.u32(), fields.u32()) {
+            (1, flags @ OTHER_FRAME) => (0, flags),
+            (2, flags @ KEY_FRAME) => (1, flags),
+            other => panic!("unexpected track or flags: {other:?}"),
+        };
+        let mut fields = Fields::new(self.payload(start));
+        assert_eq!(fields.u32() >> 24, 1);
+        let mut time = fields.u64();
+
+        let mut fields = Fields::new(self.payload(run));
+        assert_eq!(fields.u32(), if track == 0 { 0x305 } else { 0x301 });
+        let count = fields.u32();
+        assert_eq!(moof.offset + fields.u32(), offset);
+        let mut flags = if track == 0 { fields.u32() } else { default_flags };
+        let samples = (0..count)
+            .map(|_| {
+                let (duration, len) = (fields.u32(), fields.u32());
+                let sample = ReadSample {
+                    time,
+                    duration,
+                    is_keyframe: flags & 0x1_0000 == 0,
+                    offset,
+                    len,
+                };
+                flags = default_flags;
+                time += duration;
+                offset += len;
+                sample
+            })
+            .collect();
+        assert!(fields.is_empty());
+        (track, samples, offset)
     }
 
     pub(crate) fn data(&self, sample: &ReadSample) -> Vec<u8> {

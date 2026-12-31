@@ -15,7 +15,7 @@ pub(crate) fn make_box(kind: &[u8; 4], payload: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Encodes 32-bit integers.
-fn ints(values: &[u32]) -> Vec<u8> {
+pub(crate) fn ints(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_be_bytes()).collect()
 }
 

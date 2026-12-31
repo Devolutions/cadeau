@@ -1,12 +1,10 @@
 //! Writes the boxes that describe a whole file: `ftyp` and `moov`.
 
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u32, FourCc};
-use crate::codec::{entry_size, Codec};
+use crate::codec::{encode_opus_entry, entry_size, Codec};
 use crate::header::Dimensions;
 use crate::index::SampleIndex;
-
-/// Number of the only track.
-pub(crate) const TRACK_ID: u32 = 1;
+use crate::opus;
 
 /// Flags of a sample that depends on others: a player cannot start there.
 pub(crate) const DELTA_SAMPLE_FLAGS: u32 = 0x0101_0000;
@@ -20,15 +18,37 @@ const IDENTITY_MATRIX: [u32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
 /// `und`, for undetermined, as three letters of 5 bits.
 const UNDETERMINED_LANGUAGE: u16 = 0x55C4;
 
-/// What a `moov` says besides its samples.
+/// What a track has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackKind {
+    Video(Codec),
+    Audio,
+}
+
+impl TrackKind {
+    /// Flags of the samples that do not have their own.
+    pub(crate) fn sample_flags(self) -> u32 {
+        match self {
+            Self::Video(_) => DELTA_SAMPLE_FLAGS,
+            Self::Audio => KEY_SAMPLE_FLAGS,
+        }
+    }
+}
+
+/// What a `moov` says about a track besides its samples.
 #[derive(Debug, Clone)]
 pub(crate) struct TrackHeader {
-    pub(crate) codec: Codec,
+    pub(crate) kind: TrackKind,
     /// Units per second of all the times and durations.
     pub(crate) timescale: u32,
     pub(crate) display: Display,
     /// Sample entries.
     pub(crate) descriptions: Vec<Vec<u8>>,
+    /// Time of the first sample. It is before the start of the file if it is negative. Always zero for the video.
+    pub(crate) start: i64,
+    /// Sound at the start of the first sample that the decoder adds. The times are those that the samples would have
+    /// without it, as in WebM.
+    pub(crate) delay: u32,
 }
 
 /// How to show the pictures.
@@ -54,13 +74,27 @@ impl Display {
 }
 
 impl TrackHeader {
-    /// Creates the header of a track that has a single sample entry.
-    pub(crate) fn new(codec: Codec, timescale: u32, entry: Vec<u8>) -> Self {
+    /// Creates the header of a video that has a single sample entry.
+    pub(crate) fn video(codec: Codec, timescale: u32, entry: Vec<u8>) -> Self {
         Self {
-            codec,
+            kind: TrackKind::Video(codec),
             timescale,
             display: Display::new(entry_size(&entry).unwrap_or(Dimensions::new(0, 0))),
             descriptions: vec![entry],
+            start: 0,
+            delay: 0,
+        }
+    }
+
+    /// Creates the header of a sound that starts with the file.
+    pub(crate) fn opus(head: &opus::Head<'_>) -> Self {
+        Self {
+            kind: TrackKind::Audio,
+            timescale: opus::TIMESCALE,
+            display: Display::new(Dimensions::new(0, 0)),
+            descriptions: vec![encode_opus_entry(head)],
+            start: 0,
+            delay: head.pre_skip.into(),
         }
     }
 
@@ -85,93 +119,229 @@ pub(crate) fn encode_file_type(codec: Codec) -> Vec<u8> {
     bytes
 }
 
-/// Encodes a `moov` whose samples are in the fragments that follow it.
-pub(crate) fn encode_fragmented_movie(track: &TrackHeader) -> Vec<u8> {
+/// When a track is played.
+struct Schedule {
+    /// Time before the track starts, in units of the movie.
+    gap: u64,
+    /// First time that is played, in units of the track.
+    first: u64,
+    /// How long it is played, in units of the movie.
+    duration: u64,
+}
+
+impl Schedule {
+    fn new(track: &TrackHeader, index: &SampleIndex, timescale: u32) -> Self {
+        let first = u64::from(track.delay) + 0i64.saturating_sub(track.start).max(0).unsigned_abs();
+        let duration = rescale(index.duration().saturating_sub(first), track.timescale, timescale);
+        Self {
+            gap: rescale(track.start.max(0).unsigned_abs(), track.timescale, timescale),
+            first,
+            duration,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.gap.saturating_add(self.duration)
+    }
+}
+
+/// Converts a time to another time scale.
+pub(crate) fn rescale(time: u64, from: u32, to: u32) -> u64 {
+    if from == to {
+        return time;
+    }
+    let (from, to) = (u128::from(from), u128::from(to));
+    u64::try_from((u128::from(time) * to + from / 2) / from).unwrap_or(u64::MAX)
+}
+
+/// Number of a track in the file. The video is the first one.
+pub(crate) fn track_id(position: usize) -> u32 {
+    to_u32(position + 1)
+}
+
+/// Encodes a `moov` whose samples are in the fragments that follow it. The video is the first track.
+pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader]) -> Vec<u8> {
+    let empty = SampleIndex::default();
+    let with_samples: Vec<_> = tracks.iter().map(|track| (*track, &empty)).collect();
     let mut bytes = Vec::new();
     put_box(&mut bytes, kind::MOOV, |out| {
-        put_movie(out, track, &SampleIndex::default());
+        put_movie(out, &with_samples);
         put_box(out, kind::MVEX, |out| {
-            put_full_box(out, kind::TREX, 0, 0, |out| {
-                put_u32(out, TRACK_ID);
-                put_u32(out, 1); // First sample entry.
-                put_u32(out, 0); // Duration.
-                put_u32(out, 0); // Size.
-                put_u32(out, DELTA_SAMPLE_FLAGS);
-            });
+            for (position, track) in tracks.iter().enumerate() {
+                put_full_box(out, kind::TREX, 0, 0, |out| {
+                    put_u32(out, track_id(position));
+                    put_u32(out, 1); // First sample entry.
+                    put_u32(out, 0); // Duration.
+                    put_u32(out, 0); // Size.
+                    put_u32(out, track.kind.sample_flags());
+                });
+            }
         });
     });
     bytes
 }
 
 /// Encodes a `moov` that has the position of all the samples. Returns `None` if it is 4 GiB or more.
-pub(crate) fn encode_movie(track: &TrackHeader, index: &SampleIndex) -> Option<Vec<u8>> {
+///
+/// The video is the first track.
+pub(crate) fn encode_movie(tracks: &[(&TrackHeader, &SampleIndex)]) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    put_box(&mut bytes, kind::MOOV, |out| put_movie(out, track, index));
+    put_box(&mut bytes, kind::MOOV, |out| put_movie(out, tracks));
     u32::try_from(bytes.len()).is_ok().then_some(bytes)
 }
 
-fn put_movie(out: &mut Vec<u8>, track: &TrackHeader, index: &SampleIndex) {
-    // The largest value means that the duration is unknown.
-    let duration = index.duration();
-    let version = u8::from(duration >= u64::from(u32::MAX));
-    let put_time = |out: &mut Vec<u8>, time: u64| match u32::try_from(time) {
+/// Version of a box whose times are on 32 bits if possible. The largest value means that the duration is unknown.
+fn time_version(duration: u64) -> u8 {
+    u8::from(duration >= u64::from(u32::MAX))
+}
+
+fn put_time(out: &mut Vec<u8>, version: u8, time: u64) {
+    match u32::try_from(time) {
         Ok(time) if version == 0 => put_u32(out, time),
         _ => put_u64(out, time),
-    };
-    let put_dates = |out: &mut Vec<u8>| {
-        put_time(out, 0); // Creation, unknown.
-        put_time(out, 0); // Modification, unknown.
-    };
+    }
+}
 
+fn put_unknown_dates(out: &mut Vec<u8>, version: u8) {
+    put_time(out, version, 0); // Creation.
+    put_time(out, version, 0); // Modification.
+}
+
+fn put_movie(out: &mut Vec<u8>, tracks: &[(&TrackHeader, &SampleIndex)]) {
+    let timescale = tracks.first().map_or(1, |(video, _)| video.timescale);
+    let schedules = tracks
+        .iter()
+        .map(|(track, index)| Schedule::new(track, index, timescale));
+    let schedules: Vec<_> = schedules.collect();
+    let duration = schedules.iter().map(Schedule::end).max().unwrap_or(0);
+    let version = time_version(duration);
     put_full_box(out, kind::MVHD, version, 0, |out| {
-        put_dates(out);
-        put_u32(out, track.timescale);
-        put_time(out, duration);
+        put_unknown_dates(out, version);
+        put_u32(out, timescale);
+        put_time(out, version, duration);
         put_u32(out, 1 << 16); // Speed.
         put_u16(out, 1 << 8); // Volume.
         out.extend_from_slice(&[0; 10]);
         IDENTITY_MATRIX.iter().for_each(|value| put_u32(out, *value));
         out.extend_from_slice(&[0; 24]);
-        put_u32(out, TRACK_ID + 1); // Next track.
+        put_u32(out, track_id(tracks.len())); // Next track.
     });
-    put_box(out, kind::TRAK, |out| {
-        const ENABLED_AND_IN_MOVIE: u32 = 3;
-        put_full_box(out, kind::TKHD, version, ENABLED_AND_IN_MOVIE, |out| {
-            put_dates(out);
-            put_u32(out, TRACK_ID);
+    for (position, ((track, index), schedule)) in tracks.iter().zip(&schedules).enumerate() {
+        put_box(out, kind::TRAK, |out| {
+            put_track(out, track_id(position), track, index, schedule);
+        });
+    }
+}
+
+fn put_track(out: &mut Vec<u8>, track_id: u32, track: &TrackHeader, index: &SampleIndex, schedule: &Schedule) {
+    const ENABLED_AND_IN_MOVIE: u32 = 3;
+    let is_audio = track.kind == TrackKind::Audio;
+    let version = time_version(schedule.end());
+    put_full_box(out, kind::TKHD, version, ENABLED_AND_IN_MOVIE, |out| {
+        put_unknown_dates(out, version);
+        put_u32(out, track_id);
+        put_u32(out, 0);
+        put_time(out, version, schedule.end());
+        out.extend_from_slice(&[0; 12]); // Layer and group.
+        put_u16(out, u16::from(is_audio) << 8); // Volume.
+        put_u16(out, 0);
+        track.display.matrix.iter().for_each(|value| put_u32(out, *value));
+        put_u32(out, track.display.width);
+        put_u32(out, track.display.height);
+    });
+    // The fragments of a track have their own times.
+    if is_audio && !index.is_empty() {
+        put_box(out, kind::EDTS, |out| put_edits(out, schedule));
+    }
+    put_box(out, kind::MDIA, |out| {
+        let version = time_version(index.duration());
+        put_full_box(out, kind::MDHD, version, 0, |out| {
+            put_unknown_dates(out, version);
+            put_u32(out, track.timescale);
+            put_time(out, version, index.duration());
+            put_u16(out, UNDETERMINED_LANGUAGE);
+            put_u16(out, 0);
+        });
+        let (handler, name): (_, &[u8]) = match track.kind {
+            TrackKind::Video(_) => (*b"vide", b"VideoHandler\0"),
+            TrackKind::Audio => (*b"soun", b"SoundHandler\0"),
+        };
+        put_full_box(out, kind::HDLR, 0, 0, |out| {
             put_u32(out, 0);
-            put_time(out, duration);
-            out.extend_from_slice(&[0; 16]); // Layer, group and volume.
-            track.display.matrix.iter().for_each(|value| put_u32(out, *value));
-            put_u32(out, track.display.width);
-            put_u32(out, track.display.height);
+            out.extend_from_slice(&handler);
+            out.extend_from_slice(&[0; 12]);
+            out.extend_from_slice(name);
         });
-        put_box(out, kind::MDIA, |out| {
-            put_full_box(out, kind::MDHD, version, 0, |out| {
-                put_dates(out);
-                put_u32(out, track.timescale);
-                put_time(out, duration);
-                put_u16(out, UNDETERMINED_LANGUAGE);
-                put_u16(out, 0);
-            });
-            put_full_box(out, kind::HDLR, 0, 0, |out| {
-                put_u32(out, 0);
-                out.extend_from_slice(b"vide");
-                out.extend_from_slice(&[0; 12]);
-                out.extend_from_slice(b"VideoHandler\0");
-            });
-            put_box(out, kind::MINF, |out| {
-                put_full_box(out, kind::VMHD, 0, 1, |out| out.extend_from_slice(&[0; 8]));
-                put_box(out, kind::DINF, |out| {
-                    put_full_box(out, kind::DREF, 0, 0, |out| {
-                        const SAME_FILE: u32 = 1;
-                        put_u32(out, 1);
-                        put_full_box(out, kind::URL, 0, SAME_FILE, |_| {});
-                    });
+        put_box(out, kind::MINF, |out| {
+            match track.kind {
+                TrackKind::Video(_) => put_full_box(out, kind::VMHD, 0, 1, |out| out.extend_from_slice(&[0; 8])),
+                TrackKind::Audio => put_full_box(out, kind::SMHD, 0, 0, |out| out.extend_from_slice(&[0; 4])),
+            }
+            put_box(out, kind::DINF, |out| {
+                put_full_box(out, kind::DREF, 0, 0, |out| {
+                    const SAME_FILE: u32 = 1;
+                    put_u32(out, 1);
+                    put_full_box(out, kind::URL, 0, SAME_FILE, |_| {});
                 });
-                put_box(out, kind::STBL, |out| put_sample_tables(out, track, index));
+            });
+            put_box(out, kind::STBL, |out| {
+                put_sample_tables(out, track, index);
+                if is_audio && !index.is_empty() {
+                    put_pre_roll(out, index);
+                }
             });
         });
+    });
+}
+
+/// Writes when the parts of a track are played: nothing until it starts, then all of it without its delay.
+fn put_edits(out: &mut Vec<u8>, schedule: &Schedule) {
+    const NOTHING: u64 = u64::MAX;
+    const NORMAL_SPEED: u32 = 1 << 16;
+    let gap = (schedule.gap > 0).then_some((schedule.gap, NOTHING));
+    // Zero would mean up to the end.
+    let edits: Vec<_> = gap
+        .into_iter()
+        .chain([(schedule.duration.max(1), schedule.first)])
+        .collect();
+    let is_small = |time: u64| time == NOTHING || i32::try_from(time).is_ok();
+    let version = u8::from(
+        !edits
+            .iter()
+            .all(|(duration, time)| is_small(*duration) && is_small(*time)),
+    );
+    put_full_box(out, kind::ELST, version, 0, |out| {
+        put_u32(out, to_u32(edits.len()));
+        for (duration, time) in edits {
+            put_time(out, version, duration);
+            if time == NOTHING && version == 0 {
+                put_u32(out, u32::MAX);
+            } else {
+                put_time(out, version, time);
+            }
+            put_u32(out, NORMAL_SPEED);
+        }
+    });
+}
+
+/// Writes how many samples a player must decode before the one where it starts.
+fn put_pre_roll(out: &mut Vec<u8>, index: &SampleIndex) {
+    const GROUPING: FourCc = *b"roll";
+    // The usual duration. Silence can have longer packets, and the last one can be shorter.
+    let usual = index.runs().iter().max_by_key(|run| run.count);
+    let sample_len = usual.map_or(0, |run| run.duration).max(1);
+    let count = i16::try_from(opus::PRE_ROLL.div_ceil(sample_len)).unwrap_or(i16::MAX);
+    put_full_box(out, kind::SGPD, 1, 0, |out| {
+        out.extend_from_slice(&GROUPING);
+        put_u32(out, 2); // Length of a description.
+        put_u32(out, 1); // Number of descriptions.
+        out.extend_from_slice(&(-count).to_be_bytes());
+    });
+    put_full_box(out, kind::SBGP, 0, 0, |out| {
+        out.extend_from_slice(&GROUPING);
+        put_u32(out, 1);
+        put_u32(out, index.len());
+        put_u32(out, 1); // First description.
     });
 }
 
@@ -188,7 +358,7 @@ fn put_sample_tables(out: &mut Vec<u8>, track: &TrackHeader, index: &SampleIndex
         }
     });
     // Without this box, all the samples are key frames.
-    if index.keyframes().len() < index.sizes().len() {
+    if track.kind != TrackKind::Audio && index.keyframes().len() < index.sizes().len() {
         put_full_box(out, kind::STSS, 0, 0, |out| {
             put_u32(out, to_u32(index.keyframes().len()));
             index.keyframes().iter().for_each(|number| put_u32(out, *number));

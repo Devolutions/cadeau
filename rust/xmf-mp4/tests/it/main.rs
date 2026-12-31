@@ -1,5 +1,6 @@
 //! Tests of the public API, with files generated on the fly, checked by an independent reader.
 
+mod audio;
 mod boxes;
 mod corrupted;
 mod finalize;

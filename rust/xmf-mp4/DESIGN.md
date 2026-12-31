@@ -1,7 +1,7 @@
 # MP4 files of XMF
 
-This crate writes MP4 files with one H.264 track, and repairs the ones that were interrupted. It has no dependency and
-no `unsafe` code. Its API follows `xmf-webm`.
+This crate writes MP4 files with an H.264 track, and an Opus track if there is sound. It also repairs the ones that were
+interrupted. It has no dependency and no `unsafe` code. Its API follows `xmf-webm`.
 
 ## Files
 
@@ -10,8 +10,8 @@ While recording to a seekable output, or for ever on an output that cannot seek:
 ```
 ftyp
 free            16 bytes, only in a seekable output
-moov            description of the video, without any sample
-moof mdat       a fragment: a few consecutive frames with their own index
+moov            description of the video and of the sound, without any sample
+moof mdat       a fragment: a few consecutive frames and their sound, with their own index
 moof mdat
 ...
 ```
@@ -27,6 +27,25 @@ moov            index of all the frames, which points into the fragments
 Players then see a plain MP4 file: this is the "hybrid MP4" of OBS. No frame is copied, and only the 16 bytes
 of the free box change at the start. `remux_file` and `Recording::remux` write `ftyp`, `moov` and `mdat`, in this order, so that a
 player can start before it has the whole file.
+
+## Sound
+
+The sound is a second track, whose times are in samples at 48 kHz.
+
+- The sample entry is `Opus`, with the header of the stream in a `dOps` box.
+- Each packet lasts until the next one. When its time is less than 1 ms away from the end of the previous one, it follows it,
+  since times that were rounded to milliseconds would change all the durations. Otherwise, the previous one becomes longer
+  or shorter. A sample has 12 hours at most, so packets of silence are added in longer pauses.
+- The last packet can be shorter than its content (`Frame::discard_padding_ns`): players stop there.
+- The decoder adds a delay, 6.5 ms with our encoder. An edit list skips it in the final index. Fragments have no edit
+  list, because players disagree about it, so that a player that does not know the delay plays the sound 6.5 ms later.
+  `Frames` gives the same times for both, which are the ones that the muxer had, and that WebM has.
+- The sound cannot start before the first frame. It can start later, with a gap in the edit list, but Media Foundation
+  ignores it: silence at the start is better.
+- `sgpd` and `sbgp` say that a player must decode 80 ms before the position of a seek.
+- Without a new frame, the sound still goes on. The fragments then only have sound, and the last frame waits, since its
+  end is not known.
+- A file whose header has a sound track, but where no packet came, has no such track in its final index.
 
 ## Interrupted recordings
 
@@ -80,17 +99,19 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
   are only used when needed: above 4 GiB, and above 13 hours.
 - **Codecs.** `codec.rs` has all that depends on the codec: a variant of `Codec` and of `Packager`, which turns frames into
   samples and gives the sample entry. The repair copies sample entries as they are; it only needs `Codec::from_format`,
-  and a way to unpack samples for `Frames`. An audio track needs a second `TrackHeader`, `SampleIndex` and `traf`;
-  `MovieHeader` and `Frame` are `non_exhaustive` for this.
+  and a way to unpack samples for `Frames`.
+- **The key frames of a finished file are not read when it is opened.** They are only needed for fragments, whose sample
+  entry does not know the parameter sets that came later.
 
 ## Limits
 
 - Memory: the current fragment, and the index of a seekable output, which is 4 bytes per frame, 8 more when the duration
   changes, 4 more for a key frame, and 24 per fragment. 10 hours at 30 frames per second make an index of 4.5 MB.
-- 2^26 frames in a file (12 days at 60 frames per second), 1 GiB in a frame, 31 sequence and 255 picture parameter sets.
-- No reordered frames (B frames), audio, encryption, dates or metadata.
-- The repair also reads plain and fragmented files from other writers, with these limits. It copies the first video track
-  only, and ignores edit lists.
+- 2^26 frames and packets of sound in a file (7 days at 60 frames per second), 1 GiB in a frame, 31 sequence and 255 picture parameter sets.
+- No reordered frames (B frames), encryption, dates or metadata, and no other sound than Opus.
+- The repair also reads plain and fragmented files from other writers, with these limits. It copies the first video track,
+  and the first sound track if it is in Opus. Edit lists only count for the time between both.
+- Sound that comes before the first frame is copied, but `Frames` does not return it, since it has no time.
 - Reading untrusted files: sizes are checked before memory is reserved for them, and the frames cannot be larger than the
   file in total, so that time and memory are proportional to its size. What follows damaged data is ignored.
 
@@ -118,6 +139,11 @@ The frame rate was irregular.
 - A real file of 4.5 GB, and its copy, were opened and seeked near their ends in FFmpeg, Chrome and Media Foundation.
 - `Windows.Media.Editing.MediaClip` opens finished and repaired files, but refuses fragments: it needs a duration in the
   header. This is a reason to repair a file before it is edited.
+- Sound was checked with files of 12 seconds that have a click and a white picture at each second (2026-12-31): finished, not
+  finalized, live and repaired, with 25 frames per second and with one frame every 5 seconds. In FFmpeg, the clicks are
+  exactly at their times when the file has its index, and 6.5 ms later in fragments. Media Foundation gives the same, except that
+  it ignores the gap before a sound that starts late. Chrome plays and seeks in all of them, also with Media Source
+  Extensions.
 - Files from FFmpeg (plain, fast start, fragmented, hybrid, QuickTime, with audio) were copied with the same frames.
 - **Not checked**: Safari, QuickTime and other Apple players, Firefox, VLC, Android, televisions, and Windows 10 or
   Windows Server. `avc3` is the most likely to be refused by some of them; it only appears when the video changes.

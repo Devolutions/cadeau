@@ -10,6 +10,7 @@
 use crate::boxes::{boxes, kind, put_box, put_u16, put_u32, FourCc, BOX_HEADER_LEN};
 use crate::h264;
 use crate::header::{Colour, Dimensions};
+use crate::opus;
 
 /// Codec of a video track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +37,14 @@ impl Codec {
             Self::H264 => *b"avc1",
         }
     }
+}
+
+/// Codec of a sound track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AudioCodec {
+    /// Opus. Frames are packets, without any framing.
+    Opus,
 }
 
 /// Converts the frames of an encoder into samples.
@@ -118,6 +127,35 @@ pub(crate) fn encode_entry(description: &Description, size: Dimensions, colour: 
         }
     });
     entry
+}
+
+/// Length of the sample entry of a sound before the boxes that it contains.
+pub(crate) const AUDIO_ENTRY_HEADER_LEN: usize = 36;
+
+/// Encodes the sample entry of a sound.
+pub(crate) fn encode_opus_entry(head: &opus::Head<'_>) -> Vec<u8> {
+    let mut entry = Vec::new();
+    put_box(&mut entry, OPUS_FORMAT, |out| {
+        out.extend_from_slice(&[0; 6]);
+        put_u16(out, SELF_REFERENCE);
+        out.extend_from_slice(&[0; 8]);
+        put_u16(out, head.channels.into());
+        put_u16(out, 16); // Bits per sample.
+        put_u32(out, 0);
+        put_u32(out, opus::TIMESCALE << 16);
+        head.put_box(out);
+    });
+    entry
+}
+
+/// Type of the sample entry of Opus.
+pub(crate) const OPUS_FORMAT: FourCc = *b"Opus";
+
+/// Returns the header of Opus in a sample entry.
+pub(crate) fn entry_opus_head(entry: &[u8]) -> Option<opus::Head<'_>> {
+    let mut children = boxes(entry.get(AUDIO_ENTRY_HEADER_LEN..)?);
+    let (_, head) = children.find(|(kind, _)| *kind == kind::DOPS)?;
+    opus::Head::from_box(&head[BOX_HEADER_LEN..])
 }
 
 /// Makes a sample entry that was read refer to the file itself. It must have its whole header.

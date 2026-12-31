@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use xmf_mp4::Recording;
+use xmf_mp4::{Recording, Track};
 
 use crate::input::Input;
 
@@ -22,27 +22,33 @@ pub(crate) fn mp4(data: &[u8]) {
         recording.dimensions(),
         recording.colour(),
         recording.duration_ns(),
+        recording.audio(),
     );
     let mut frames = recording.into_frames();
     // Lengths can become start codes, and the parameter sets are added to key frames.
     let max_len = 64 * file.len();
     let read = |frames: &mut xmf_mp4::Frames<_>, max_count: usize| {
-        let (mut total, mut steps) = (0, 0);
+        let (mut total, mut steps, mut pictures) = (0, 0, 0);
         while steps < max_count {
             match frames.next_frame() {
-                Ok(Some(frame)) => total += frame.data.len(),
+                Ok(Some(frame)) => {
+                    total += frame.data.len();
+                    pictures += usize::from(frame.track == Track::Video);
+                }
                 Ok(None) => break,
                 // An error is only for one frame.
                 Err(_) => {}
             }
             steps += 1;
-            assert!(steps <= frame_count, "more frames than the file has");
+            assert!(pictures <= frame_count, "more frames than the file has");
+            assert!(steps <= 2 * file.len(), "more frames than bytes");
         }
         assert!(total <= max_len, "{total} bytes from {}", file.len());
     };
     for _ in 0..count {
         let kind = calls.byte();
         if kind % 2 == 0 {
+            frames.set_track_enabled(Track::Audio, kind & 2 == 0);
             read(&mut frames, calls.u16().into());
         } else {
             let time = u64::from(calls.u16()) << (kind >> 2);
