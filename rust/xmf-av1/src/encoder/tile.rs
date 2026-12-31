@@ -191,8 +191,14 @@ impl TileEncoder<'_> {
                     }
                 }
                 let mut node = self.whole(square, residuals, place, level);
-                let half = 1 << level;
-                let can_be_whole = place.0 + half < self.frame.rows && place.1 + half < self.frame.columns;
+                let is_inside = |size: usize| place.0 + size <= self.frame.rows && place.1 + size <= self.frame.columns;
+                // The stream cannot have a block whose second half is outside. And only blocks that are inside can have a
+                // motion: the others would be coded again without the previous picture.
+                let can_be_whole = if node.choice == Choice::Residual && self.reference.is_some() {
+                    is_inside(2 << level)
+                } else {
+                    is_inside((1 << level) + 1)
+                };
                 if !can_be_whole || cost < node.cost {
                     (node.choice, node.cost) = (Choice::Split, cost);
                 }

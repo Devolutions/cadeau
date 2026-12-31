@@ -442,6 +442,38 @@ mod tests {
         }
     }
 
+    /// When only the chroma of a square changes, the rest of its block must stay as good, also in a block of 64x64 that
+    /// goes over the edge of the picture.
+    #[test]
+    fn small_changes_keep_the_quality_at_the_edges() {
+        const SIZE: (usize, usize) = (232, 168);
+        const LUMA: usize = SIZE.0 * SIZE.1;
+
+        // Noise, which a transform of 64x64 cannot code.
+        let mut state = 1u32;
+        let mut noise = || {
+            state = state.wrapping_mul(0x915_F77F).wrapping_add(1);
+            64 + (state >> 25) as u8
+        };
+        let mut frame: Vec<u8> = (0..LUMA).map(|_| noise()).collect();
+        frame.resize(LUMA * 3 / 2, 128);
+        let mut config = EncoderConfig::new(SIZE.0 as u32, SIZE.1 as u32);
+        config.max_quantizer = 60;
+        let mut encoder = Encoder::new(config).unwrap();
+        for index in 0..3 {
+            for (row, column) in [(70, 40), (40, 110)] {
+                frame[LUMA + row * SIZE.0 / 2 + column] = 128 + 60 * index as u8;
+            }
+            encoder
+                .encode(&image(&frame, SIZE.0 as u32, SIZE.1 as u32), FRAME * index, false)
+                .unwrap();
+            let plane = &encoder.last_planes()[0];
+            let rows = frame[..LUMA].chunks_exact(SIZE.0).enumerate();
+            let errors = rows.flat_map(|(y, row)| row.iter().zip(plane.row(y)).map(|(a, b)| a.abs_diff(*b)));
+            assert!(errors.max() <= Some(16), "frame {index}");
+        }
+    }
+
     #[test]
     fn tiles_are_decoded() {
         // The second size needs several tiles, also with one thread.
