@@ -440,6 +440,9 @@ with a side of 160 pixels, so that it does not depend on the size that the calle
 the same quality, VP8 was faster, but made files that are 12 to 25 % larger. When a picture is damaged, or when its packet has none, the last one stays. The output cannot be the recording: on Windows, a
 try to open it without sharing tells this, and elsewhere its device and inode.
 
+`XmfPreview_OpenWithKey` gives the key to `VideoFile`, with the trait `FrameCipher` of `xmf-webm`, so that `xmf-media` has no AES. A clip
+of an encrypted recording has the same key and key ID, and new IVs. If the key is missing then, there is no clip, instead of one in clear.
+
 `tests/preview.rs` has a test with damaged files, with the same two variables.
 
 ## Encryption

@@ -3,6 +3,8 @@ use std::path::Path;
 use xmf_color::{scale_bgra, Plane, PlaneMut};
 
 use crate::picture::to_size;
+use xmf_webm::FrameCipher;
+
 use crate::{DecodeError, Error, Picture, VideoDecoder, VideoFile};
 
 const BYTES_PER_PIXEL: usize = Picture::BYTES_PER_PIXEL;
@@ -184,18 +186,33 @@ impl Preview {
     ///
     /// Fails in the same cases as [`VideoFile::open`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = VideoFile::open(path)?;
+        Ok(Self::from_file(VideoFile::open(path)?))
+    }
+
+    /// Opens a file whose video is encrypted, with its key. The pictures are not encrypted.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`VideoFile::open_with_cipher`]. A wrong key gives an error with the first picture.
+    pub fn open_with_cipher(
+        path: impl AsRef<Path>,
+        cipher: impl FrameCipher + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        Ok(Self::from_file(VideoFile::open_with_cipher(path, cipher)?))
+    }
+
+    fn from_file(file: VideoFile) -> Self {
         let track = file.track();
         let mut decoder = VideoDecoder::new(track.codec, THREADS);
         decoder.set_colors(track.colors);
-        Ok(Self {
+        Self {
             file,
             decoder,
             position: None,
             full: Pixels::default(),
             is_converted: false,
             small: Pixels::default(),
-        })
+        }
     }
 
     /// Returns the duration, or `None` if the file does not tell it.

@@ -1,15 +1,15 @@
 //! Makes small pictures of recordings.
 
 use core::fmt;
-use std::ffi::{c_int, CString};
+use std::ffi::{c_int, CStr, CString};
 use std::path::Path;
 use std::slice;
 use std::time::Duration;
 
 use xmf_sys::{
     XmfImage_SaveFile, XmfPreview, XmfPreviewPicture, XmfPreview_Close, XmfPreview_GetDuration,
-    XmfPreview_GetFirstPicture, XmfPreview_GetPicture, XmfPreview_Open, XmfPreview_SaveClip, XMF_PREVIEW_EXACT,
-    XMF_PREVIEW_KEY_FRAME,
+    XmfPreview_GetFirstPicture, XmfPreview_GetPicture, XmfPreview_Open, XmfPreview_OpenWithKey, XmfPreview_SaveClip,
+    XMF_PREVIEW_EXACT, XMF_PREVIEW_KEY_FRAME,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -175,7 +175,7 @@ impl PreviewPicture<'_> {
 /// ```
 #[derive(Debug)]
 pub struct Preview {
-    // INVARIANT: A valid pointer returned by `XmfPreview_Open`, which is owned.
+    // INVARIANT: A valid pointer returned by `XmfPreview_Open` or `XmfPreview_OpenWithKey`, which is owned.
     ptr: *mut XmfPreview,
 }
 
@@ -184,12 +184,35 @@ unsafe impl Send for Preview {}
 
 impl Preview {
     /// Opens a WebM or MP4 file. Its content tells which one it is, and not its name. Other programs can still write to it.
+    ///
+    /// [`WebmError::Encoded`] means that the file is encrypted: see [`open_with_key`](Self::open_with_key).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PreviewError> {
-        let path = path.as_ref().to_str().and_then(|path| CString::new(path).ok());
+        Self::open_raw(path.as_ref(), |path, error| {
+            // SAFETY: The path is a null-terminated string, and the error is writable.
+            unsafe { XmfPreview_Open(path.as_ptr(), error) }
+        })
+    }
+
+    /// Opens an encrypted WebM file. [`WebmReader`](crate::xmf::webm::WebmReader) tells which key it needs.
+    ///
+    /// The pictures are not encrypted, nor are the images that [`PreviewPicture::save_file`] saves: do not put them where others can
+    /// see them. [`save_clip`](Self::save_clip) encrypts the clip with the key of the recording, and gives it the same ID.
+    ///
+    /// This does not tell whether the key is right. The first picture or clip does, with [`WebmError::WrongKey`]. The key is not
+    /// used if the video is not encrypted: clips are then not encrypted.
+    pub fn open_with_key(path: impl AsRef<Path>, key: &[u8; 16]) -> Result<Self, PreviewError> {
+        Self::open_raw(path.as_ref(), |path, error| {
+            // SAFETY: The path is a null-terminated string, the key has 16 bytes, and the error is writable.
+            unsafe { XmfPreview_OpenWithKey(path.as_ptr(), key.as_ptr(), error) }
+        })
+    }
+
+    /// `open` returns null, or a preview that nothing else has.
+    fn open_raw(path: &Path, open: impl FnOnce(&CStr, &mut c_int) -> *mut XmfPreview) -> Result<Self, PreviewError> {
+        let path = path.to_str().and_then(|path| CString::new(path).ok());
         let path = path.ok_or(PreviewError::File(WebmError::BadArgument))?;
         let mut error = 0;
-        // SAFETY: The path is a null-terminated string, and the error is writable.
-        let ptr = unsafe { XmfPreview_Open(path.as_ptr(), &mut error) };
+        let ptr = open(&path, &mut error);
         if ptr.is_null() {
             PreviewError::check(error)?;
             return Err(PreviewError::File(WebmError::Unexpected));
@@ -248,6 +271,9 @@ impl Preview {
     /// It starts with the picture of [`first_picture`](Self::first_picture). The others are keyframes, or exact pictures where
     /// there are not enough keyframes. They all have the size of the first one, rounded down to an even one: those of another
     /// shape are in the middle, on black. Where a picture is damaged, the one before stays.
+    ///
+    /// With the preview of an encrypted recording, the clip is encrypted with the same key.
+    /// [`webm_change_key`](crate::xmf::encryption::webm_change_key) can decrypt it.
     ///
     /// There can be 1 to 1000 pictures, and each one is shown from 20 milliseconds to 1 minute. A file that is already at `path` is
     /// replaced, but it cannot be the recording. After an error in the middle, there is no file.

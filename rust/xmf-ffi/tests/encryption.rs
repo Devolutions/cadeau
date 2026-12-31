@@ -535,6 +535,142 @@ fn encrypted_recordings_are_cut_split_and_joined_without_the_key() {
 }
 
 #[cfg(feature = "encryption")]
+struct Preview(*mut XmfPreview);
+
+#[cfg(feature = "encryption")]
+impl Preview {
+    fn open(path: &CString, key: Option<&[u8; 16]>) -> Result<Self, i32> {
+        let mut error = 1;
+        let preview = match key {
+            Some(key) => unsafe { XmfPreview_OpenWithKey(path.as_ptr(), key.as_ptr(), &mut error) },
+            None => unsafe { XmfPreview_Open(path.as_ptr(), &mut error) },
+        };
+        assert_eq!(preview.is_null(), error != 0);
+        if preview.is_null() {
+            Err(error)
+        } else {
+            Ok(Self(preview))
+        }
+    }
+
+    /// Returns the time and the pixels of the exact picture of a time in milliseconds.
+    fn picture(&self, time_ms: u64) -> Result<(u64, Vec<u8>), i32> {
+        let mut picture: XmfPreviewPicture = unsafe { mem::zeroed() };
+        picture.struct_size = size_of::<XmfPreviewPicture>() as u32;
+        match unsafe { XmfPreview_GetPicture(self.0, time_ms * 1_000_000, 1, 0, 0, &mut picture) } {
+            0 => {
+                let len = (picture.height * picture.step) as usize;
+                Ok((
+                    picture.time,
+                    unsafe { slice::from_raw_parts(picture.data, len) }.to_vec(),
+                ))
+            }
+            error => Err(error),
+        }
+    }
+
+    /// Saves a clip of 5 pictures.
+    fn clip(&self, path: &CString) -> i32 {
+        unsafe { XmfPreview_SaveClip(self.0, path.as_ptr(), 5, 200_000_000, 0, 0) }
+    }
+}
+
+#[cfg(feature = "encryption")]
+impl Drop for Preview {
+    fn drop(&mut self) {
+        unsafe { XmfPreview_Close(self.0) }
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn previews_of_encrypted_recordings_need_the_key() {
+    for codec in CODECS {
+        let directory = TempDir::new(&format!("preview-{codec}"));
+        let (clear, encrypted) = (directory.path("clear.webm"), directory.path("encrypted.webm"));
+        record(&Recorder::new(codec), &clear);
+        assert_eq!(change(&clear, &encrypted, None, Some((&KEY, ID))), 0);
+
+        assert_eq!(Preview::open(&encrypted, None).err(), Some(ERROR_ENCODED));
+        let (expected, preview) = (
+            Preview::open(&clear, None).unwrap(),
+            Preview::open(&encrypted, Some(&KEY)).unwrap(),
+        );
+        for time_ms in [2500, 0, 1234, 5900] {
+            assert!(
+                preview.picture(time_ms).unwrap() == expected.picture(time_ms).unwrap(),
+                "{codec}"
+            );
+        }
+
+        let wrong = Preview::open(&encrypted, Some(b"another good key")).unwrap();
+        assert_eq!(wrong.picture(0).err(), Some(ERROR_WRONG_KEY));
+        assert_eq!(wrong.picture(2500).err(), Some(ERROR_WRONG_KEY));
+        fs::write(directory.0.join("clip.webm"), "before").unwrap();
+        assert_eq!(wrong.clip(&directory.path("clip.webm")), ERROR_WRONG_KEY);
+        assert_eq!(directory.read("clip.webm"), b"before");
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn clips_have_the_encryption_of_their_recording() {
+    let directory = TempDir::new("clips");
+    let path = |name: &str| directory.path(name);
+    record(&Recorder::new(1), &path("clear.webm"));
+    assert_eq!(
+        change(&path("clear.webm"), &path("encrypted.webm"), None, Some((&KEY, ID))),
+        0
+    );
+    let preview = Preview::open(&path("encrypted.webm"), Some(&KEY)).unwrap();
+    for name in ["a.webm", "b.webm"] {
+        assert_eq!(preview.clip(&path(name)), 0);
+        let reader = Reader::open(&path(name));
+        assert_eq!(reader.key_id(1), ID);
+        assert_eq!(reader.packets(), Err(ERROR_ENCODED));
+        let packets = read(&path(name), Some(&KEY), ID).unwrap();
+        let times: Vec<_> = packets.iter().map(|(_, time, _)| time / 1_000_000).collect();
+        assert_eq!(times[0], 0);
+        assert_eq!(times.last(), Some(&1000));
+        let file = directory.read(name);
+        assert!(packets
+            .iter()
+            .all(|(.., data)| data.len() < 16 || !contains(&file, data)));
+        assert!(Preview::open(&path(name), Some(&KEY)).unwrap().picture(500).is_ok());
+    }
+    // No two frames can have the same IV with the same key.
+    let mut all: Vec<_> = ["encrypted.webm", "a.webm", "b.webm"]
+        .iter()
+        .flat_map(|name| ivs(&directory.read(name), 5))
+        .collect();
+    assert_eq!(all.len(), 15);
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 15);
+
+    // The recording is not encrypted, so the clip is not either.
+    let preview = Preview::open(&path("clear.webm"), Some(&KEY)).unwrap();
+    assert_eq!(preview.clip(&path("clear-clip.webm")), 0);
+    assert!(read(&path("clear-clip.webm"), None, ID).is_ok());
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn arguments_of_the_preview_are_checked() {
+    let directory = TempDir::new("preview-arguments");
+    let path = directory.path("a.webm");
+    record(&Recorder::new(1), &path);
+    unsafe {
+        for (path, key) in [(path.as_ptr(), ptr::null()), (ptr::null(), KEY.as_ptr())] {
+            let mut error = 0;
+            assert!(XmfPreview_OpenWithKey(path, key, &mut error).is_null());
+            assert_eq!(error, ERROR_ARGUMENT);
+        }
+        assert!(XmfPreview_OpenWithKey(ptr::null(), ptr::null(), ptr::null_mut()).is_null());
+    }
+}
+
+#[cfg(feature = "encryption")]
 #[test]
 fn arguments_of_the_reader_are_checked() {
     let directory = TempDir::new("arguments");
@@ -602,5 +738,7 @@ fn keys_are_refused_without_the_feature() {
             ERROR_UNSUPPORTED
         );
         XmfWebMReader_Close(reader);
+        assert!(XmfPreview_OpenWithKey(input.as_ptr(), KEY.as_ptr(), &mut error).is_null());
+        assert_eq!(error, ERROR_UNSUPPORTED);
     }
 }

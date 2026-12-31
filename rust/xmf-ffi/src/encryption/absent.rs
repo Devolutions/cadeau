@@ -6,7 +6,11 @@ use super::KEY_LEN;
 
 /// There is never a key, so that nothing can be written in clear by mistake.
 #[derive(Clone)]
-pub(crate) enum Aes128 {}
+pub(crate) struct Aes128(Never);
+
+/// It is private, so that the compiler does not warn about the code that has a key.
+#[derive(Clone)]
+enum Never {}
 
 impl Aes128 {
     pub(crate) fn new(_: &[u8; KEY_LEN]) -> Option<Self> {
@@ -16,7 +20,7 @@ impl Aes128 {
 
 impl FrameCipher for Aes128 {
     fn apply(&mut self, _: [u8; 8], _: &mut [u8]) {
-        match *self {}
+        match self.0 {}
     }
 }
 

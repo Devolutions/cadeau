@@ -53,11 +53,25 @@ extern "C"
 	 *
 	 * @param path   Path in UTF-8. On Windows, it can also be in the ANSI code page.
 	 * @param error  Receives 0 or an error. It can be NULL. XMF_DECODE_ERROR_UNSUPPORTED is for another codec, and
-	 *               XMF_WEBM_ERROR_NO_VIDEO for a file with only sound, and XMF_WEBM_ERROR_ENCODED for an encrypted file, whose
-	 *               key this cannot use yet.
+	 *               XMF_WEBM_ERROR_NO_VIDEO for a file with only sound, and XMF_WEBM_ERROR_ENCODED for an encrypted file: see
+	 *               XmfPreview_OpenWithKey.
 	 * @return The preview, to give to XmfPreview_Close, or NULL after an error.
 	 */
 	XMF_EXPORT XmfPreview* XmfPreview_Open(const char* path, int* error);
+
+	/**
+	 * Opens an encrypted WebM file, as XmfPreview_Open does. XmfWebMReader_GetKeyId tells which key it needs.
+	 *
+	 * The pictures are not encrypted, nor are the images that the application saves: do not put them where others can see them.
+	 * XmfPreview_SaveClip encrypts the clip with the key of the recording, and gives it the same ID.
+	 *
+	 * This does not tell whether the key is right. The first picture or clip does, with XMF_WEBM_ERROR_WRONG_KEY.
+	 *
+	 * @param key    16 bytes, which are copied. The key is not used if the video is not encrypted: clips are then not encrypted.
+	 * @param error  Receives 0 or an error, as with XmfPreview_Open. XMF_WEBM_ERROR_UNSUPPORTED means that this library was built
+	 *               without encryption.
+	 */
+	XMF_EXPORT XmfPreview* XmfPreview_OpenWithKey(const char* path, const uint8_t* key, int* error);
 
 	/** Closes the file and frees the preview, which can be NULL. */
 	XMF_EXPORT void XmfPreview_Close(XmfPreview* preview);
@@ -101,6 +115,8 @@ extern "C"
 	 * It starts with the picture of XmfPreview_GetFirstPicture. The others are key frames, or exact pictures where there are not
 	 * enough key frames. They all have the size of the first one, rounded down to an even one: those of another shape are in the
 	 * middle, on black. Where a picture is damaged, the one before stays.
+	 *
+	 * With the preview of an encrypted recording, the clip is encrypted with the same key. XmfWebM_ChangeKey can decrypt it.
 	 *
 	 * This takes about as long as making the pictures.
 	 *

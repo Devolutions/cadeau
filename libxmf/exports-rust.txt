@@ -44,6 +44,7 @@ XmfPreview_GetDuration
 XmfPreview_GetFirstPicture
 XmfPreview_GetPicture
 XmfPreview_Open
+XmfPreview_OpenWithKey
 XmfPreview_SaveClip
 XmfRecorder_CalculateBitRate
 XmfRecorder_Free

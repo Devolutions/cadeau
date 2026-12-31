@@ -13,7 +13,7 @@ use xmf_color::Range;
 use xmf_media::{
     Colors, Container, DecodeError, Error, MaxSize, Picture, Preview, PreviewMode, VideoCodec, VideoDecoder, VideoFile,
 };
-use xmf_webm::{CodecId, Colour, Dimensions, Track};
+use xmf_webm::{CodecId, Colour, Dimensions, Encryption, FrameCipher, Muxer, ParseError, Track};
 
 fn is_level(pixels: &[u8], index: u8) -> bool {
     pixels
@@ -53,6 +53,70 @@ fn all_the_pictures_are_decoded() {
         decoder.reset().unwrap();
         assert!(decoder.picture().is_none());
         assert_eq!(decoder.decode(&[], 0), Err(DecodeError::EmptyPacket));
+    }
+}
+
+/// Stands for AES, which is not in this crate.
+struct Xor(u8);
+
+impl FrameCipher for Xor {
+    fn apply(&mut self, iv: [u8; 8], data: &mut [u8]) {
+        data.iter_mut().for_each(|byte| *byte ^= self.0 ^ iv[7]);
+    }
+}
+
+fn encrypted_recording(codec: VideoCodec) -> Vec<u8> {
+    let packets = recordings::encode(codec);
+    let (mut header, track) = recordings::webm_header(codec, &packets[0].data);
+    header.tracks[0].encryption = Some(Encryption::new(*b"the id"));
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    muxer.set_cipher(Xor(0x5A), 7).unwrap();
+    for packet in &packets {
+        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    }
+    muxer.finalize().unwrap().into_inner()
+}
+
+#[test]
+fn encrypted_recordings_need_their_key() {
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+        let file = TempFile::with(&format!("encrypted-{codec}"), &encrypted_recording(codec));
+        let result = Preview::open(&file.0);
+        assert!(
+            matches!(result, Err(Error::Webm(ParseError::Encoded { .. }))),
+            "{codec}"
+        );
+
+        let mut preview = Preview::open_with_cipher(&file.0, Xor(0x5A)).unwrap();
+        assert_eq!(preview.file().key_id(), Some(&b"the id"[..]));
+        for index in [3, 12, 7] {
+            let time_ns = u64::from(index) * STEP_NS;
+            let picture = preview
+                .picture(time_ns, PreviewMode::Exact, MaxSize::default())
+                .unwrap();
+            assert_eq!(picture.time_ns, time_ns);
+            assert!(is_level(picture.data, index), "{codec}, picture {index}");
+        }
+
+        let mut preview = Preview::open_with_cipher(&file.0, Xor(0x11)).unwrap();
+        for _ in 0..2 {
+            let result = preview.first_picture(MaxSize::default()).map(|_| ());
+            assert!(
+                matches!(result, Err(Error::Webm(ParseError::WrongKey { .. }))),
+                "{codec}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_is_not_used_for_other_files() {
+    for codec in CODECS {
+        let file = TempFile::with(&format!("useless-key-{codec}"), &recording(codec));
+        let mut preview = Preview::open_with_cipher(&file.0, Xor(0x5A)).unwrap();
+        assert_eq!(preview.file().key_id(), None);
+        let picture = preview.first_picture(MaxSize::default()).unwrap();
+        assert!(is_level(picture.data, 0), "{codec}");
     }
 }
 

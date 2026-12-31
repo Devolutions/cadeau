@@ -363,10 +363,11 @@ XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
 - **Key.** It has 16 random bytes. Use a new one for each recording, and keep it: nothing can read the file without it.
 - **Record.** Call `XmfRecorder_SetEncryptionKey` before `XmfRecorder_Init`, and nothing is written in clear.
 - **Read.** Call `XmfWebMReader_AddKey` before the first frame. `XmfWebMReader_GetKeyId` tells which key the file needs.
+- **Pictures and clips.** `XmfPreview_OpenWithKey` opens an encrypted file. Its clips are encrypted with the same key, but its pictures
+  are not.
 - **Play in a web page.** See [player.html](../rust/cadeau/examples/encrypt/player.html).
 
-`XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted, and `XmfPreview` cannot open
-encrypted files.
+`XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted.
 
 ## Repair
 

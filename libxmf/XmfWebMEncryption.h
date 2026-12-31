@@ -13,6 +13,7 @@
  *
  * - XmfRecorder_SetEncryptionKey makes such recordings.
  * - XmfWebMReader_AddKey reads them.
+ * - XmfPreview_OpenWithKey makes pictures and clips of them.
  * - XmfWebM_ChangeKey encrypts, decrypts, or changes the key of a file that exists.
  *
  * What is not hidden: the times and sizes of the frames, the codecs, the tags, the chapters, the title and the ID of the key. Nor does

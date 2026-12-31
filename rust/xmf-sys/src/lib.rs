@@ -130,6 +130,7 @@ pub mod raw {
 
             // Preview
             fn XmfPreview_Open(path: *const c_char, error: *mut c_int) -> *mut XmfPreview,
+            fn XmfPreview_OpenWithKey(path: *const c_char, key: *const u8, error: *mut c_int) -> *mut XmfPreview,
             fn XmfPreview_Close(preview: *mut XmfPreview) -> (),
             fn XmfPreview_GetDuration(preview: *const XmfPreview) -> u64,
             fn XmfPreview_GetPicture(preview: *mut XmfPreview, time: u64, mode: u32, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,

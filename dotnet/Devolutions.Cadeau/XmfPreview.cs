@@ -103,6 +103,9 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfPreview_Open")]
             public static extern PreviewHandle Open(byte[] path, out int error);
 
+            [DllImport(Lib, EntryPoint = "XmfPreview_OpenWithKey")]
+            public static extern PreviewHandle OpenWithKey(byte[] path, byte[] key, out int error);
+
             [DllImport(Lib, EntryPoint = "XmfPreview_Close")]
             public static extern void Close(IntPtr preview);
 
@@ -122,16 +125,53 @@ namespace Devolutions.Cadeau
         /// <summary>
         /// Opens a WebM or MP4 file. Its content tells which one it is, and not its name. Other programs can still write to it.
         /// </summary>
-        /// <exception cref="XmfWebMException">The file cannot be read, or has no video.</exception>
+        /// <exception cref="XmfWebMException">
+        /// The file cannot be read, has no video, or is encrypted (<see cref="XmfWebMError.Encoded"/>).
+        /// </exception>
         /// <exception cref="XmfDecodeException">There is no decoder for the video.</exception>
-        public XmfPreview(string path)
+        public XmfPreview(string path) : this(path, null, hasKey: false)
+        {
+        }
+
+        /// <summary>
+        /// Opens an encrypted WebM file. <see cref="XmfWebMReader.GetKeyId"/> tells which key it needs.
+        /// </summary>
+        /// <remarks>
+        /// The pictures are not encrypted, nor are the images that the application saves: do not put them where others can see
+        /// them. <see cref="SaveClip"/> encrypts the clip with the key of the recording, and gives it the same ID.
+        ///
+        /// This does not tell whether the key is right. The first picture or clip does, with <see cref="XmfWebMError.WrongKey"/>.
+        /// The key is not used if the video is not encrypted: clips are then not encrypted.
+        /// </remarks>
+        /// <param name="path">Path of the file.</param>
+        /// <param name="key">16 bytes.</param>
+        /// <exception cref="XmfWebMException">
+        /// The file cannot be read, has no video, or the native library has no encryption.
+        /// </exception>
+        /// <exception cref="XmfDecodeException">There is no decoder for the video.</exception>
+        public XmfPreview(string path, byte[] key) : this(path, key, hasKey: true)
+        {
+        }
+
+        private XmfPreview(string path, byte[] key, bool hasKey)
         {
             if (path == null)
             {
                 throw new ArgumentNullException(nameof(path));
             }
 
-            this.handle = Ffi.Open(Encoding.UTF8.GetBytes(path + "\0"), out int error);
+            byte[] nativePath = Encoding.UTF8.GetBytes(path + "\0");
+            int error;
+            if (hasKey)
+            {
+                XmfWebMEncryption.CheckKey(key, nameof(key));
+                this.handle = Ffi.OpenWithKey(nativePath, key, out error);
+            }
+            else
+            {
+                this.handle = Ffi.Open(nativePath, out error);
+            }
+
             if (this.handle == null || this.handle.IsInvalid)
             {
                 throw ToException(error);

@@ -1,11 +1,12 @@
 //! See `XmfPreview.h`.
 
 use core::ffi::{c_char, c_int};
-use core::ptr;
+use core::{fmt, ptr};
 
 use xmf_media::{Error, MaxSize, Preview, PreviewMode, PreviewPicture};
 
 use crate::clip::{save_clip, ClipSettings};
+use crate::encryption::{cipher_from_c, Aes128};
 use crate::media_error::to_code;
 use crate::webm_types::{checked_size, ERROR_ARGUMENT, ERROR_INTERNAL};
 use crate::{guard, path};
@@ -40,8 +41,17 @@ fn max_size_from_c(width: u32, height: u32) -> MaxSize {
 }
 
 /// Makes pictures of a recording.
-#[derive(Debug)]
-pub struct XmfPreview(Preview);
+pub struct XmfPreview {
+    preview: Preview,
+    /// For the clips, which have the encryption of the recording.
+    cipher: Option<Aes128>,
+}
+
+impl fmt::Debug for XmfPreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.preview.fmt(f)
+    }
+}
 
 /// Runs `body` with the preview, and writes its picture. Returns 0 or an error.
 ///
@@ -61,7 +71,7 @@ unsafe fn with(
     let (Some(preview), Some(struct_size)) = (preview, struct_size) else {
         return ERROR_ARGUMENT;
     };
-    let preview = &mut preview.0;
+    let preview = &mut preview.preview;
     let result = guard(None, || {
         let made = body(preview).map(|made| XmfPreviewPicture {
             struct_size,
@@ -88,19 +98,13 @@ unsafe fn with(
     }
 }
 
-/// Opens a file. Returns null after an error.
+/// Gives a preview to the caller, or null and an error.
 ///
 /// # Safety
 ///
-/// `path` must be null or a null-terminated string. `error` must be null or writable.
-#[no_mangle]
-pub unsafe extern "C" fn XmfPreview_Open(path: *const c_char, error: *mut c_int) -> *mut XmfPreview {
-    let result = guard(Err(ERROR_INTERNAL), || {
-        // SAFETY: Same contract.
-        let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
-        let preview = Preview::open(path).map_err(|error| to_code(&error))?;
-        Ok(Box::into_raw(Box::new(XmfPreview(preview))))
-    });
+/// `error` must be null or writable.
+unsafe fn open(error: *mut c_int, body: impl FnOnce() -> Result<XmfPreview, c_int>) -> *mut XmfPreview {
+    let result = guard(Err(ERROR_INTERNAL), || Ok(Box::into_raw(Box::new(body()?))));
     let (preview, code) = match result {
         Ok(preview) => (preview, 0),
         Err(code) => (ptr::null_mut(), code),
@@ -112,16 +116,59 @@ pub unsafe extern "C" fn XmfPreview_Open(path: *const c_char, error: *mut c_int)
     preview
 }
 
+/// Opens a file. Returns null after an error.
+///
+/// # Safety
+///
+/// `path` must be null or a null-terminated string. `error` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfPreview_Open(path: *const c_char, error: *mut c_int) -> *mut XmfPreview {
+    let body = || {
+        // SAFETY: Same contract.
+        let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
+        let preview = Preview::open(path).map_err(|error| to_code(&error))?;
+        Ok(XmfPreview { preview, cipher: None })
+    };
+    // SAFETY: Same contract.
+    unsafe { open(error, body) }
+}
+
+/// Opens an encrypted file with its key. Returns null after an error.
+///
+/// # Safety
+///
+/// `path` must be null or a null-terminated string. `key` must be null or readable for 16 bytes. `error` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfPreview_OpenWithKey(
+    path: *const c_char,
+    key: *const u8,
+    error: *mut c_int,
+) -> *mut XmfPreview {
+    let body = || {
+        // SAFETY: Same contract.
+        let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
+        // SAFETY: Same contract.
+        let cipher = unsafe { cipher_from_c(key) }?;
+        let preview = Preview::open_with_cipher(path, cipher.clone()).map_err(|error| to_code(&error))?;
+        Ok(XmfPreview {
+            preview,
+            cipher: Some(cipher),
+        })
+    };
+    // SAFETY: Same contract.
+    unsafe { open(error, body) }
+}
+
 /// Closes the file and frees the preview.
 ///
 /// # Safety
 ///
-/// `preview` must be null or come from [`XmfPreview_Open`]. It cannot be used any more, nor its last picture.
+/// `preview` must be null or come from [`XmfPreview_Open`] or [`XmfPreview_OpenWithKey`]. It cannot be used any more, nor its last picture.
 #[no_mangle]
 pub unsafe extern "C" fn XmfPreview_Close(preview: *mut XmfPreview) {
     if !preview.is_null() {
         guard((), || {
-            // SAFETY: The caller gives back the box that `XmfPreview_Open` returned.
+            // SAFETY: The caller gives back the box that `open` returned.
             drop(unsafe { Box::from_raw(preview) });
         });
     }
@@ -136,7 +183,7 @@ pub unsafe extern "C" fn XmfPreview_Close(preview: *mut XmfPreview) {
 pub unsafe extern "C" fn XmfPreview_GetDuration(preview: *const XmfPreview) -> u64 {
     // SAFETY: Same contract.
     let preview = unsafe { preview.as_ref() };
-    preview.and_then(|preview| preview.0.duration_ns()).unwrap_or(0)
+    preview.and_then(|preview| preview.preview.duration_ns()).unwrap_or(0)
 }
 
 /// Makes a picture of what is shown at a time. Returns 0 or an error.
@@ -199,13 +246,13 @@ pub unsafe extern "C" fn XmfPreview_SaveClip(
     let (Some(preview), Some(path)) = (preview, path) else {
         return ERROR_ARGUMENT;
     };
-    let preview = &mut preview.0;
+    let XmfPreview { preview, cipher } = preview;
     let settings = ClipSettings {
         pictures,
         duration_ns: picture_duration,
         limits: max_size_from_c(max_width, max_height),
     };
-    let result = guard(None, || Some(save_clip(preview, &path, settings))).unwrap_or_else(|| {
+    let result = guard(None, || Some(save_clip(preview, cipher.as_ref(), &path, settings))).unwrap_or_else(|| {
         // The decoder stopped in the middle of something, so it must start again.
         preview.reset();
         Err(ERROR_INTERNAL)

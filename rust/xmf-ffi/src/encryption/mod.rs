@@ -12,7 +12,8 @@ use core::{fmt, slice};
 
 use xmf_webm::{remux_file_changed, Encryption, FrameCipher, ParseError, RemuxOptions, SegmentHeader, TrackEncoding};
 
-use self::cipher::{random_iv, Aes128};
+use self::cipher::random_iv;
+pub(crate) use self::cipher::Aes128;
 use crate::webm_edit::to_edit_code;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_UNSUPPORTED};
 use crate::{guard, path};
@@ -63,6 +64,14 @@ impl Key {
         Self::new(key, unsafe { slice::from_raw_parts(id, len) })
     }
 
+    /// Puts together the key that read a file, and the ID that this file has. The ID can be longer than those of the applications.
+    pub(crate) fn of_file(cipher: Aes128, id: &[u8]) -> Self {
+        Self {
+            cipher,
+            id: id.to_vec(),
+        }
+    }
+
     pub(crate) fn id(&self) -> &[u8] {
         &self.id
     }
@@ -101,6 +110,17 @@ impl fmt::Debug for FileKey {
 unsafe fn key_from_c<'a>(key: *const u8) -> Option<&'a [u8; KEY_LEN]> {
     // SAFETY: An array of bytes needs no alignment, and the caller guarantees the rest.
     unsafe { key.cast::<[u8; KEY_LEN]>().as_ref() }
+}
+
+/// Returns an error if the key is null, or if this library was built without encryption.
+///
+/// # Safety
+///
+/// `key` must be null or readable for 16 bytes, which do not change meanwhile.
+pub(crate) unsafe fn cipher_from_c(key: *const u8) -> Result<Aes128, c_int> {
+    // SAFETY: Same contract.
+    let key = unsafe { key_from_c(key) }.ok_or(ERROR_ARGUMENT)?;
+    Aes128::new(key).ok_or(ERROR_UNSUPPORTED)
 }
 
 /// Copies a file with another key. Without an old key, the file must not be encrypted, and without a new one, the copy is not.

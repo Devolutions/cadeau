@@ -24,8 +24,8 @@ written. `xmf::webm::WebmWriter` writes the frames of `VpxEncoder`, or of anothe
 ## Encrypt recordings
 
 `RecorderBuilder::encryption` encrypts the video, the sound and the events of a recording with AES-128, as WebM defines it.
-`WebmReader::add_key` reads such files, and `xmf::encryption::webm_change_key` encrypts or decrypts files that exist. The tags, and
-the times and sizes of the frames, stay readable. The example `encrypt` has a web page that plays the result in a browser, with
+`WebmReader::add_key` reads such files, and `xmf::encryption::webm_change_key` encrypts or decrypts files that exist.
+`Preview::open_with_key` makes pictures and encrypted clips of them. The tags, and the times and sizes of the frames, stay readable. The example `encrypt` has a web page that plays the result in a browser, with
 Clear Key.
 
 ## Example: generate a WebM file from a PNG image

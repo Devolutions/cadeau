@@ -10,6 +10,7 @@ use xmf_webm::Dimensions;
 
 use crate::codec::Codec;
 use crate::decode_error::{ERROR_NO_MEMORY, ERROR_TOO_LARGE};
+use crate::encryption::{Aes128, FileKey, Key};
 use crate::media_error::to_code;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_WRITE};
 use crate::writer::{Destination, EncodedFrame, RecordingWriter, WriterConfig};
@@ -108,7 +109,12 @@ struct ClipWriter {
 }
 
 impl ClipWriter {
-    fn new(path: &Path, (width, height): (u32, u32), duration_ns: u64) -> Result<Self, c_int> {
+    fn new(
+        path: &Path,
+        (width, height): (u32, u32),
+        duration_ns: u64,
+        encryption: Option<FileKey>,
+    ) -> Result<Self, c_int> {
         let bits_per_picture = u64::from(width) * u64::from(height) / PIXELS_PER_BIT;
         let bitrate = (bits_per_picture * NS_PER_MS / duration_ns).clamp(10, 100_000);
         let settings = EncoderSettings {
@@ -124,7 +130,7 @@ impl ClipWriter {
             sound: None,
             has_events: false,
             tags: None,
-            encryption: None, // `VideoFile` refuses encrypted files.
+            encryption,
             has_cues_first: false,
         };
         let writer = RecordingWriter::new(config, Destination::File(path.to_owned())).map_err(|_| ERROR_WRITE)?;
@@ -172,8 +178,24 @@ impl ClipWriter {
     }
 }
 
+/// Returns the encryption of a clip, which is the one of its recording. Without its key, there must be no clip: it would be in clear.
+fn clip_encryption(preview: &Preview, cipher: Option<&Aes128>) -> Result<Option<FileKey>, c_int> {
+    let Some(id) = preview.file().key_id() else {
+        return Ok(None);
+    };
+    let key = Key::of_file(cipher.ok_or(ERROR_INTERNAL)?.clone(), id);
+    key.for_new_file().map(Some).ok_or(ERROR_INTERNAL)
+}
+
 /// Writes a clip to a file, which is created or replaced. After an error, there is no file.
-pub(crate) fn save_clip(preview: &mut Preview, path: &Path, settings: ClipSettings) -> Result<(), c_int> {
+///
+/// `cipher` is the one that reads the recording.
+pub(crate) fn save_clip(
+    preview: &mut Preview,
+    cipher: Option<&Aes128>,
+    path: &Path,
+    settings: ClipSettings,
+) -> Result<(), c_int> {
     if !settings.is_valid() {
         return Err(ERROR_ARGUMENT);
     }
@@ -189,8 +211,9 @@ pub(crate) fn save_clip(preview: &mut Preview, path: &Path, settings: ClipSettin
         height: Some(height),
     };
     let end_ns = preview.end_ns().map_err(code)?;
+    let encryption = clip_encryption(preview, cipher)?;
 
-    let mut clip = ClipWriter::new(path, (width, height), settings.duration_ns)?;
+    let mut clip = ClipWriter::new(path, (width, height), settings.duration_ns, encryption)?;
     let result = (0..settings.pictures).try_for_each(|index| {
         if index == 0 {
             return clip.add(Some(&preview.last_picture(max).map_err(code)?));
@@ -218,4 +241,57 @@ pub(crate) fn save_clip(preview: &mut Preview, path: &Path, settings: ClipSettin
         let _ = fs::remove_file(path);
     }
     result
+}
+
+#[cfg(all(test, feature = "encryption"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::ffi::CString;
+    use std::{env, process};
+
+    use super::*;
+    use crate::{
+        XmfRecorder_Free, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetEncryptionKey, XmfRecorder_SetFileName,
+        XmfRecorder_SetFrameSize, XmfRecorder_Uninit, XmfRecorder_UpdateFrame,
+    };
+
+    #[test]
+    #[expect(clippy::multiple_unsafe_ops_per_block, reason = "one recorder, for a few calls")]
+    fn there_is_no_clip_without_the_key_of_the_recording() {
+        let path = |name: &str| env::temp_dir().join(format!("xmf-ffi-clip-{}-{name}.webm", process::id()));
+        let (input, output) = (path("input"), path("output"));
+        let text = CString::new(input.to_str().unwrap()).unwrap();
+        // SAFETY: The recorder is valid until it is freed, and the pointers come from live variables that are large enough.
+        unsafe {
+            let recorder = XmfRecorder_New();
+            XmfRecorder_SetFrameSize(recorder, 16, 16);
+            XmfRecorder_SetFileName(recorder, text.as_ptr());
+            assert!(XmfRecorder_SetEncryptionKey(
+                recorder,
+                [7; 16].as_ptr(),
+                b"id".as_ptr(),
+                2
+            ));
+            assert!(XmfRecorder_Init(recorder));
+            XmfRecorder_UpdateFrame(recorder, [99; 1024].as_ptr(), 0, 0, 16, 16, 64);
+            XmfRecorder_Uninit(recorder);
+            XmfRecorder_Free(recorder);
+        }
+        let cipher = Aes128::new(&[7; 16]).unwrap();
+        let mut preview = Preview::open_with_cipher(&input, cipher.clone()).unwrap();
+        let settings = ClipSettings {
+            pictures: 1,
+            duration_ns: MIN_DURATION_NS,
+            limits: MaxSize::default(),
+        };
+        let without = save_clip(&mut preview, None, &output, settings);
+        let is_absent = !output.exists();
+        let with = save_clip(&mut preview, Some(&cipher), &output, settings);
+        drop(preview);
+        let _ = fs::remove_file(&input);
+        let _ = fs::remove_file(&output);
+        assert_eq!(without, Err(ERROR_INTERNAL));
+        assert!(is_absent);
+        assert_eq!(with, Ok(()));
+    }
 }
