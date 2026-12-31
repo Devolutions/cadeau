@@ -18,7 +18,7 @@ namespace Devolutions.Cadeau
         /// <summary>The picture needs others that were not decoded. Continue with the next key frame.</summary>
         KeyFrameNeeded = -1104,
 
-        /// <summary>The picture has more than 2^28 pixels.</summary>
+        /// <summary>The picture has more than 2^28 pixels, or the headers of the sound ask for too much memory.</summary>
         TooLarge = -1105,
         NoMemory = -1106,
         Internal = -1107,

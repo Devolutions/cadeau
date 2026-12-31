@@ -2,6 +2,7 @@ set(MODULE_NAME "xmf")
 set(MODULE_PREFIX "XMF")
 
 set(${MODULE_PREFIX}_HEADERS
+    XmfAudioDecoder.h
     XmfImage.h
     XmfBmp.h
     XmfPng.h

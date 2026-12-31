@@ -13,6 +13,7 @@
 //! rather than undefined behavior. Panics stop at this interface, and become errors.
 
 mod audio;
+mod audio_decoder;
 mod buffer;
 mod clip;
 mod codec;
@@ -46,10 +47,11 @@ mod webm_writer;
 mod writer;
 
 #[cfg(test)]
-use libloading as _; // Used by the integration tests.
+use {libloading as _, xmf_vorbis as _}; // Used by the integration tests.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub use audio_decoder::*;
 pub use buffer::*;
 pub use image::*;
 pub use live_stream::*;

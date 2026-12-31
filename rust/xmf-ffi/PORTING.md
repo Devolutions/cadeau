@@ -372,15 +372,26 @@ can still return 0.
 `XmfLiveStream_*` are new. They call `LiveStream` of `xmf-webm`, see its notes. The name has no format, so that streams of fragmented MP4, which
 the recorder makes with H.264, can be added without new functions: the first bytes tell the format.
 
-## Opus decoder
+## Sound decoders
 
-`XmfOpusDecoder_*` are new. They call the decoder of `xmf-opus`, and remove the delay of the encoder and the padding of WebM.
+`XmfAudioDecoder_*` and `XmfOpusDecoder_*` are new. They are the C interface of `AudioDecoder` and `OpusDecoder` in `xmf-media`, which call the
+decoders of `xmf-opus` and `xmf-vorbis`. The first one keeps the format of the sound. The other only has Opus, and converts it. Both remove
+the delay of the encoder and the padding of WebM.
 
-- The times of WebM files are rounded to 1 ms. When the packets come from the start without a hole, the number of samples to remove comes
-  from the number of decoded samples instead, so it is exact.
+- The times of WebM files are rounded to 1 ms, and packets that share a block have the same time. So `sound_clock.rs` of `xmf-media` counts the decoded
+  samples, as long as this agrees with the times within 1 ms. When the packets come from the start without a hole, the number of samples to
+  remove is then exact. After a seek or a hole, the count starts again from the time of the file.
 - An empty packet is an error. For `xmf-opus`, it is a lost packet.
+- The codebooks of a Vorbis stream can have 2^20 codes and 2^22 numbers together. More gives `XMF_DECODE_ERROR_TOO_LARGE`. The largest of 88
+  files from various encoders have 19413 codes and 85928 numbers, about 50 times less.
+- The first packet of Vorbis has no samples, but some programs count some for it. FFmpeg counts those that there would be after another
+  block, and often writes a delay of the same duration. mkvmerge counts a quarter of the block, without a delay. The time of the second
+  packet tells which one it was. When it is in the same block as the first one, only the next block tells it: the times of the sound then
+  change once, by a quarter of the first block: 1.3 ms for the usual files at 48 kHz, and 16 ms at 8 kHz. No sample is lost or added.
+- After a damaged packet of Vorbis, the next one gives no samples, as after a seek: it would be added to a block from another place.
+- mkvmerge does not write where the sound of a Vorbis track ends, so that there can be some silence after it.
 
-`tests/opus_decoder.rs` has a test with damaged packets too, with the same two variables.
+`tests/audio_decoder.rs` and `tests/opus_decoder.rs` have tests with damaged packets too, with the same two variables.
 
 ## WebP
 

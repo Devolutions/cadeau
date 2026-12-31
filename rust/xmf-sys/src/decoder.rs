@@ -6,6 +6,8 @@ pub type XmfVideoDecoder = c_void;
 
 pub type XmfOpusDecoder = c_void;
 
+pub type XmfAudioDecoder = c_void;
+
 pub const XMF_DECODE_ERROR_ARGUMENT: c_int = -1101;
 /// The packet is damaged, or it is of another codec.
 pub const XMF_DECODE_ERROR_DAMAGED: c_int = -1102;
@@ -20,6 +22,11 @@ pub const XMF_VIDEO_CODEC_VP8: u32 = 1;
 pub const XMF_VIDEO_CODEC_VP9: u32 = 2;
 pub const XMF_VIDEO_CODEC_AV1: u32 = 3;
 pub const XMF_VIDEO_CODEC_H264: u32 = 10;
+
+/// With one or two channels.
+pub const XMF_AUDIO_CODEC_OPUS: u32 = 4;
+/// With up to 8 channels.
+pub const XMF_AUDIO_CODEC_VORBIS: u32 = 5;
 
 pub const XMF_CHROMA_MONOCHROME: u32 = 0;
 pub const XMF_CHROMA_420: u32 = 1;

@@ -278,6 +278,8 @@ while (reader.TryReadFrame(out XmfWebMFrame packet))
 
 With H.264, also call `XmfVideoDecoder_Flush` at the end, and read the last pictures.
 
+For the sound, `XmfAudioDecoder` decodes the packets of an Opus or Vorbis track. It is `AudioDecoder` in Rust.
+
 ## Thumbnail
 
 `XmfPreview` opens WebM and MP4 files, even while they are being recorded. The first picture is the first one that is not empty.

@@ -197,6 +197,28 @@ fn padding_is_removed() {
     assert!(samples == all[..samples.len()]);
 }
 
+/// mkvmerge writes such files.
+#[test]
+fn packets_of_a_block_have_one_time() {
+    let (private, mut packets) = encode(960, 50);
+    let decoder = Decoder::new(&private, 0, 0);
+    let all: Vec<_> = packets.iter().map(|packet| decoder.decode(packet).unwrap()).collect();
+    let times: Vec<u64> = packets.iter().map(|packet| packet.time).collect();
+    for (i, packet) in packets.iter_mut().enumerate() {
+        packet.time = times[i / 8 * 8];
+    }
+    decoder.reset();
+    for (i, (packet, expected)) in packets.iter().zip(&all).enumerate() {
+        assert!(decoder.decode(packet).unwrap() == *expected, "{i}");
+    }
+    // After a seek.
+    decoder.reset();
+    for (packet, (start, samples)) in packets.iter().zip(&all).skip(16) {
+        let result = decoder.decode(packet).unwrap();
+        assert_eq!((result.0, result.1.len()), (*start, samples.len()));
+    }
+}
+
 #[test]
 fn rates_and_channels_are_converted() {
     let (private, packets) = encode(960, 50);

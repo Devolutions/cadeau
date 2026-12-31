@@ -1,3 +1,9 @@
+XmfAudioDecoder_Decode
+XmfAudioDecoder_DecodeFloat
+XmfAudioDecoder_Free
+XmfAudioDecoder_GetFormat
+XmfAudioDecoder_New
+XmfAudioDecoder_Reset
 XmfBipBuffer_BufferSize
 XmfBipBuffer_Clear
 XmfBipBuffer_Free

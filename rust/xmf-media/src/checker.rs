@@ -69,7 +69,8 @@ impl TrackChecker {
                 true
             }
             Err(DecodeError::Damaged(_) | DecodeError::EmptyPacket) => false,
-            Err(DecodeError::OutOfMemory) => true,
+            // The last two are only for sound.
+            Err(DecodeError::OutOfMemory | DecodeError::HeadersTooLarge | DecodeError::BufferTooSmall) => true,
             Err(DecodeError::Unsupported(_) | DecodeError::TooLarge { .. } | DecodeError::KeyFrameNeeded) => {
                 !self.is_supported
             }

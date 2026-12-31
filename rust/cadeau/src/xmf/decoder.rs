@@ -1,15 +1,17 @@
-//! Decodes video and Opus sound, such as the frames of a [`WebmReader`](crate::xmf::webm::WebmReader).
+//! Decodes video and sound, such as the frames of a [`WebmReader`](crate::xmf::webm::WebmReader).
 
 use core::fmt;
 use std::ffi::c_int;
-use std::slice;
 use std::time::Duration;
+use std::{ptr, slice};
 
 use xmf_sys::{
-    XmfOpusDecoder, XmfOpusDecoder_Decode, XmfOpusDecoder_Free, XmfOpusDecoder_New, XmfOpusDecoder_Reset,
-    XmfVideoDecoder, XmfVideoDecoder_Decode, XmfVideoDecoder_Flush, XmfVideoDecoder_Free, XmfVideoDecoder_New,
-    XmfVideoDecoder_NextFrame, XmfVideoDecoder_Reset, XmfVideoDecoder_SetCodecPrivate, XmfVideoDecoder_SetColors,
-    XmfVideoDecoder_ToBgra, XmfVideoFrame, XMF_CHROMA_420, XMF_CHROMA_422, XMF_CHROMA_440, XMF_CHROMA_444,
+    XmfAudioDecoder, XmfAudioDecoder_Decode, XmfAudioDecoder_DecodeFloat, XmfAudioDecoder_Free,
+    XmfAudioDecoder_GetFormat, XmfAudioDecoder_New, XmfAudioDecoder_Reset, XmfOpusDecoder, XmfOpusDecoder_Decode,
+    XmfOpusDecoder_Free, XmfOpusDecoder_New, XmfOpusDecoder_Reset, XmfVideoDecoder, XmfVideoDecoder_Decode,
+    XmfVideoDecoder_Flush, XmfVideoDecoder_Free, XmfVideoDecoder_New, XmfVideoDecoder_NextFrame, XmfVideoDecoder_Reset,
+    XmfVideoDecoder_SetCodecPrivate, XmfVideoDecoder_SetColors, XmfVideoDecoder_ToBgra, XmfVideoFrame,
+    XMF_AUDIO_CODEC_OPUS, XMF_AUDIO_CODEC_VORBIS, XMF_CHROMA_420, XMF_CHROMA_422, XMF_CHROMA_440, XMF_CHROMA_444,
     XMF_DECODE_ERROR_ARGUMENT, XMF_DECODE_ERROR_DAMAGED, XMF_DECODE_ERROR_KEY_FRAME_NEEDED, XMF_DECODE_ERROR_NO_MEMORY,
     XMF_DECODE_ERROR_TOO_LARGE, XMF_DECODE_ERROR_UNSUPPORTED, XMF_VIDEO_CODEC_AV1, XMF_VIDEO_CODEC_H264,
     XMF_VIDEO_CODEC_VP8, XMF_VIDEO_CODEC_VP9,
@@ -27,7 +29,7 @@ pub enum DecodeError {
     Unsupported,
     /// The picture needs others that were not decoded. Continue with the next keyframe.
     KeyFrameNeeded,
-    /// The picture has more than 2^28 pixels.
+    /// The picture has more than 2^28 pixels, or the headers of the sound ask for too much memory.
     TooLarge,
     NoMemory,
     Unexpected,
@@ -42,7 +44,7 @@ impl fmt::Display for DecodeError {
             DecodeError::Damaged => "the packet is damaged, or it is of another codec",
             DecodeError::Unsupported => "the decoder does not support this stream",
             DecodeError::KeyFrameNeeded => "a keyframe is needed",
-            DecodeError::TooLarge => "the picture is too large",
+            DecodeError::TooLarge => "the picture or the headers of the sound are too large",
             DecodeError::NoMemory => "there is not enough memory",
             DecodeError::Unexpected => "an unexpected error happened",
         })
@@ -373,11 +375,11 @@ unsafe impl Send for OpusDecoder {}
 /// Decoded sound of a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Sound<'a> {
+pub struct Sound<'a, S = i16> {
     /// Time of the first sample.
     pub time: Duration,
     /// Samples. With two channels, they alternate, and the left one is first. There can be none at the start of a track.
-    pub samples: &'a [i16],
+    pub samples: &'a [S],
 }
 
 impl OpusDecoder {
@@ -453,5 +455,213 @@ impl Drop for OpusDecoder {
     fn drop(&mut self) {
         // SAFETY: The decoder is owned, and not used again.
         unsafe { XmfOpusDecoder_Free(self.ptr) };
+    }
+}
+
+/// Codecs of [`AudioDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AudioCodec {
+    /// With one or two channels.
+    Opus,
+    /// With up to 8 channels.
+    Vorbis,
+}
+
+impl AudioCodec {
+    /// Returns the codec of a WebM or MP4 track, or `None` if there is no decoder for it.
+    pub fn from_webm(codec: &WebmCodec) -> Option<Self> {
+        match codec {
+            WebmCodec::Opus => Some(Self::Opus),
+            WebmCodec::Vorbis => Some(Self::Vorbis),
+            _ => None,
+        }
+    }
+}
+
+/// Decodes the frames of a sound track. After an error, it can still be used for the next ones.
+///
+/// The sound keeps its rate and its channels. [`OpusDecoder`] can convert Opus to other ones.
+///
+/// # Examples
+///
+/// ```no_run
+/// use cadeau::xmf::decoder::AudioDecoder;
+/// use cadeau::xmf::webm::WebmReader;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut reader = WebmReader::open("video.webm")?;
+/// let mut decoder = AudioDecoder::for_track(&reader.tracks()[1])?;
+/// println!("{} channels at {} Hz", decoder.channels(), decoder.sample_rate());
+/// while let Some(packet) = reader.next_frame()? {
+///     if packet.track == 1 {
+///         let sound = decoder.decode(&packet)?;
+/// #       let _ = sound;
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct AudioDecoder {
+    // INVARIANT: A valid pointer returned by `XmfAudioDecoder_New`, which is owned.
+    ptr: *mut XmfAudioDecoder,
+    sample_rate: u32,
+    channels: u32,
+    /// The most samples that a packet can have, for each channel.
+    max_packet_len: u32,
+    // INVARIANT: Each is empty, or has room for `max_packet_len` samples of each channel.
+    samples: Vec<i16>,
+    float_samples: Vec<f32>,
+}
+
+// SAFETY: A decoder can be used from any thread, by one at a time.
+unsafe impl Send for AudioDecoder {}
+
+impl AudioDecoder {
+    /// Creates a decoder from the private data of the track and its delay. Opus uses the delay of the private data instead.
+    ///
+    /// This fails if the private data is damaged, or if there are more channels than what [`AudioCodec`] tells.
+    pub fn new(codec: AudioCodec, codec_private: &[u8], codec_delay: Duration) -> Result<Self, DecodeError> {
+        let codec = match codec {
+            AudioCodec::Opus => XMF_AUDIO_CODEC_OPUS,
+            AudioCodec::Vorbis => XMF_AUDIO_CODEC_VORBIS,
+        };
+        let delay = nanoseconds(codec_delay);
+        let mut error = 0;
+        // SAFETY: The data has this size.
+        let ptr = unsafe { XmfAudioDecoder_New(codec, codec_private.as_ptr(), codec_private.len(), delay, &mut error) };
+        DecodeError::check(error)?;
+        if ptr.is_null() {
+            return Err(DecodeError::Unexpected);
+        }
+        let mut decoder = Self {
+            ptr,
+            sample_rate: 0,
+            channels: 0,
+            max_packet_len: 0,
+            samples: Vec::new(),
+            float_samples: Vec::new(),
+        };
+        // SAFETY: The decoder is valid, and the other pointers are those of its fields.
+        let result = unsafe {
+            XmfAudioDecoder_GetFormat(
+                ptr,
+                ptr::addr_of_mut!(decoder.sample_rate),
+                ptr::addr_of_mut!(decoder.channels),
+                ptr::addr_of_mut!(decoder.max_packet_len),
+            )
+        };
+        DecodeError::check(result)?;
+        Ok(decoder)
+    }
+
+    /// Creates a decoder for a track, with its private data and its delay.
+    pub fn for_track(track: &WebmTrack) -> Result<Self, DecodeError> {
+        let codec = AudioCodec::from_webm(&track.codec).ok_or(DecodeError::Unsupported)?;
+        let delay = match track.kind {
+            WebmTrackKind::Audio { codec_delay, .. } => codec_delay,
+            _ => Duration::ZERO,
+        };
+        Self::new(codec, &track.codec_private, delay)
+    }
+
+    /// Samples per second. This is always 48000 for Opus.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Number of channels. The samples alternate, in this order:
+    ///
+    /// - 2: left, right
+    /// - 3: left, center, right
+    /// - 4: front left, front right, back left, back right
+    /// - 5: front left, center, front right, back left, back right
+    /// - 6: front left, center, front right, back left, back right, low frequencies
+    /// - 7: front left, center, front right, side left, side right, back center, low frequencies
+    /// - 8: front left, center, front right, side left, side right, back left, back right, low frequencies
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    /// Decodes a frame of the track to 16-bit samples. They must come in order.
+    ///
+    /// This removes the delay of the encoder, so that the sound has the right time. With Vorbis, there are no samples in the
+    /// first frame, and in the first one after a [`reset`](Self::reset) or a damaged frame.
+    pub fn decode(&mut self, frame: &WebmFrame<'_>) -> Result<Sound<'_>, DecodeError> {
+        self.samples.resize(self.room(), 0);
+        let mut start = 0;
+        // SAFETY: The decoder is valid, the data has this size, and there is room for the samples.
+        let result = unsafe {
+            XmfAudioDecoder_Decode(
+                self.ptr,
+                frame.data.as_ptr(),
+                frame.data.len(),
+                nanoseconds(frame.time),
+                frame.discard_padding,
+                self.samples.as_mut_ptr(),
+                self.max_packet_len,
+                &mut start,
+            )
+        };
+        let count = self.sample_count(result)?;
+        Ok(Sound {
+            time: Duration::from_nanos(start),
+            samples: &self.samples[..count],
+        })
+    }
+
+    /// Same as [`decode`](Self::decode), with floating-point samples.
+    ///
+    /// Their range is from -1 to 1, but loud sounds can be a little over it.
+    pub fn decode_float(&mut self, frame: &WebmFrame<'_>) -> Result<Sound<'_, f32>, DecodeError> {
+        self.float_samples.resize(self.room(), 0.0);
+        let mut start = 0;
+        // SAFETY: The decoder is valid, the data has this size, and there is room for the samples.
+        let result = unsafe {
+            XmfAudioDecoder_DecodeFloat(
+                self.ptr,
+                frame.data.as_ptr(),
+                frame.data.len(),
+                nanoseconds(frame.time),
+                frame.discard_padding,
+                self.float_samples.as_mut_ptr(),
+                self.max_packet_len,
+                &mut start,
+            )
+        };
+        let count = self.sample_count(result)?;
+        Ok(Sound {
+            time: Duration::from_nanos(start),
+            samples: &self.float_samples[..count],
+        })
+    }
+
+    /// Samples of all channels in the longest packet.
+    fn room(&self) -> usize {
+        self.max_packet_len as usize * self.channels as usize
+    }
+
+    /// Returns the samples of all channels, from the result of a call.
+    fn sample_count(&self, result: c_int) -> Result<usize, DecodeError> {
+        let count = usize::try_from(DecodeError::check(result)?).map_err(|_| DecodeError::Unexpected)?;
+        Ok(count * self.channels as usize)
+    }
+
+    /// Forgets the previous frames. Call it after a seek.
+    ///
+    /// Seek to an earlier time than the one that you want, and ignore the samples before it: 80 ms or more with Opus, and one
+    /// frame with Vorbis.
+    pub fn reset(&mut self) -> Result<(), DecodeError> {
+        // SAFETY: The decoder is valid.
+        DecodeError::check(unsafe { XmfAudioDecoder_Reset(self.ptr) })?;
+        Ok(())
+    }
+}
+
+impl Drop for AudioDecoder {
+    fn drop(&mut self) {
+        // SAFETY: The decoder is owned, and not used again.
+        unsafe { XmfAudioDecoder_Free(self.ptr) };
     }
 }

@@ -16,11 +16,11 @@ use crate::{mp4_reader, webm_reader};
 /// Returns a value of `XmfDecodeError`.
 pub(crate) fn decode_code(error: DecodeError) -> c_int {
     match error {
-        DecodeError::EmptyPacket => ERROR_ARGUMENT,
+        DecodeError::EmptyPacket | DecodeError::BufferTooSmall => ERROR_ARGUMENT,
         DecodeError::Damaged(_) => ERROR_DAMAGED,
         DecodeError::Unsupported(_) => ERROR_UNSUPPORTED,
         DecodeError::KeyFrameNeeded => ERROR_KEY_FRAME_NEEDED,
-        DecodeError::TooLarge { .. } => ERROR_TOO_LARGE,
+        DecodeError::TooLarge { .. } | DecodeError::HeadersTooLarge => ERROR_TOO_LARGE,
         _ => ERROR_NO_MEMORY,
     }
 }

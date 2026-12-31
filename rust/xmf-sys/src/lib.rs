@@ -199,6 +199,14 @@ pub mod raw {
             fn XmfLiveStream_Write(stream: *mut XmfLiveStream, data: *const u8, size: usize) -> c_int,
             fn XmfLiveStream_GetStart(stream: *const XmfLiveStream, data: *mut *const u8, size: *mut usize, time: *mut u64) -> c_int,
 
+            // Audio decoder
+            fn XmfAudioDecoder_New(codec: u32, codecPrivate: *const u8, size: usize, codecDelay: u64, error: *mut c_int) -> *mut XmfAudioDecoder,
+            fn XmfAudioDecoder_Free(decoder: *mut XmfAudioDecoder) -> (),
+            fn XmfAudioDecoder_GetFormat(decoder: *mut XmfAudioDecoder, sampleRate: *mut u32, channels: *mut u32, maxPacketLength: *mut u32) -> c_int,
+            fn XmfAudioDecoder_Decode(decoder: *mut XmfAudioDecoder, data: *const u8, size: usize, time: u64, discardPadding: i64, samples: *mut i16, capacity: u32, start: *mut u64) -> c_int,
+            fn XmfAudioDecoder_DecodeFloat(decoder: *mut XmfAudioDecoder, data: *const u8, size: usize, time: u64, discardPadding: i64, samples: *mut f32, capacity: u32, start: *mut u64) -> c_int,
+            fn XmfAudioDecoder_Reset(decoder: *mut XmfAudioDecoder) -> c_int,
+
             // Opus decoder
             fn XmfOpusDecoder_New(codecPrivate: *const u8, size: usize, sampleRate: u32, channels: u32) -> *mut XmfOpusDecoder,
             fn XmfOpusDecoder_Free(decoder: *mut XmfOpusDecoder) -> (),

@@ -124,6 +124,7 @@ fn recordings_are_remuxed_with_options() {
 fn exports_are_listed() {
     let listed: BTreeSet<&str> = include_str!("../../../libxmf/exports-rust.txt").lines().collect();
     let sources = [
+        include_str!("../src/audio_decoder.rs"),
         include_str!("../src/buffer.rs"),
         include_str!("../src/image.rs"),
         include_str!("../src/live_stream.rs"),

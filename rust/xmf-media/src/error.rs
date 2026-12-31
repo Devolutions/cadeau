@@ -22,6 +22,10 @@ pub enum DecodeError {
         /// Height in pixels.
         height: u32,
     },
+    /// The headers of the sound ask for too much memory. Those of encoders are far below the limit.
+    HeadersTooLarge,
+    /// The output is shorter than the sound of the packet.
+    BufferTooSmall,
     /// There is not enough memory.
     OutOfMemory,
 }
@@ -30,10 +34,12 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPacket => f.write_str("the packet is empty"),
-            Self::Unsupported(feature) => write!(f, "the video is not supported: {feature}"),
-            Self::Damaged(reason) => write!(f, "the picture is damaged: {reason}"),
+            Self::Unsupported(feature) => write!(f, "the stream is not supported: {feature}"),
+            Self::Damaged(reason) => write!(f, "the packet is damaged: {reason}"),
             Self::KeyFrameNeeded => f.write_str("the picture needs earlier ones that are missing"),
             Self::TooLarge { width, height } => write!(f, "the picture is too large: {width}x{height}"),
+            Self::HeadersTooLarge => f.write_str("the headers ask for too much memory"),
+            Self::BufferTooSmall => f.write_str("the output is shorter than the sound of the packet"),
             Self::OutOfMemory => f.write_str("there is not enough memory for the picture"),
         }
     }
