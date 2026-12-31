@@ -12,7 +12,7 @@ use crate::interleave::Interleaver;
 use crate::picture::{Chroma, Picture};
 use crate::recorder::bitrate;
 use crate::time_source::TimeSource;
-use crate::writer::{Destination, EncodedFrame, RecordingWriter, WriterConfig};
+use crate::writer::{Destination, EncodedFrame, RecordingError, RecordingWriter, WriteError, WriterConfig};
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 
@@ -249,11 +249,19 @@ impl Recording {
         })
     }
 
+    /// Returns why nothing more is recorded, if the output failed.
+    pub(crate) fn error(&self) -> Option<RecordingError> {
+        self.writer.error()
+    }
+
     /// Receives a frame in BGRA.
     ///
     /// The previous one is encoded, unless it is too recent: it is then replaced. An invalid frame is ignored. The
     /// [`ResizeMode`] tells what happens if the size is not the one of the recording.
     pub(crate) fn update(&mut self, frame: Plane<'_>, size: Size, clock: TimeSource) {
+        if self.error().is_some() {
+            return;
+        }
         if self.timeline.is_some() {
             self.update_at(frame, size, clock.now());
             return;
@@ -301,6 +309,9 @@ impl Recording {
 
     /// Encodes the last frame now, unless this was done.
     pub(crate) fn flush(&mut self, clock: TimeSource) {
+        if self.error().is_some() {
+            return;
+        }
         if self.timeline.is_some() {
             let now = clock.now();
             self.encode_waiting(now, 1);
@@ -309,27 +320,34 @@ impl Recording {
             self.encode_pending(clock, 1);
             self.repeat_still(clock);
         }
-        // The C interface cannot report that the output failed, and the next frames will fail too.
+        // The writer keeps the error.
         let _ = self.writer.flush();
     }
 
-    /// Encodes the last frame, and completes the output.
+    /// Encodes the last frame, and completes the output. Returns why something is missing at the end of the recording, if so.
     ///
     /// The file is deleted if it has no frame. Otherwise, it stays even if it could not be completed.
-    pub(crate) fn finish(mut self, clock: TimeSource) {
-        if self.timeline.is_some() {
+    pub(crate) fn finish(mut self, clock: TimeSource) -> Option<RecordingError> {
+        if self.error().is_some() {
+            // Nothing more can be written, but a file that has too many frames can have its index.
+        } else if self.timeline.is_some() {
             self.finish_timeline(clock.now());
         } else if self.is_pending {
             // The frame is kept even if no time has passed. Nothing more can be done if it cannot be encoded.
             let duration = self.elapsed(clock.now()).max(1);
             let _ = self.encode_for(duration);
         }
-        // The C interface has no way to report errors at this point.
         if self.last_timestamp_ns.is_none() {
-            let _ = self.writer.discard();
-        } else {
-            let _ = self.writer.finish();
+            let _ = self.writer.discard(); // An empty file is not a loss.
+            return None;
         }
+        let error = self.error();
+        let result = self.writer.finish();
+        error.or(match result {
+            Ok(()) => None,
+            Err(WriteError::Failed(error)) => Some(error),
+            Err(WriteError::Refused) => Some(RecordingError::Write),
+        })
     }
 
     /// Encodes the last frame if this was not done, and if it lasted for `min_duration`, which is not zero.
@@ -374,7 +392,8 @@ impl Recording {
 
     /// Returns how long the application can wait before it calls [`Self::flush`], because of a still picture.
     pub(crate) fn still_timeout(&self, clock: TimeSource) -> Option<u64> {
-        let interval = self.max_frame_interval.filter(|_| self.frame_count > 0)?;
+        let can_repeat = self.frame_count > 0 && self.error().is_none();
+        let interval = self.max_frame_interval.filter(|_| can_repeat)?;
         let now = clock.now();
         let elapsed = match &self.timeline {
             Some(timeline) => timeline.relative(now).saturating_sub(timeline.last_picture_time),
@@ -479,7 +498,7 @@ impl Recording {
             if let Some(timeline) = &mut self.timeline {
                 timeline.order.push_picture(&frame);
             } else {
-                // The C interface cannot report that the output failed, and the next frames will fail too.
+                // The writer keeps the error.
                 let _ = self.writer.write(&frame);
             }
         }
@@ -526,10 +545,14 @@ impl Recording {
             .filter(|timeline| timeline.origin.is_some())
     }
 
-    /// Receives sound, whose first sample is at `time` on the clock. Returns `false` if it comes from the future.
+    /// Receives sound, whose first sample is at `time` on the clock. Returns `false` if it comes from the future, or if the
+    /// output failed.
     ///
     /// What is before the first picture is ignored.
     pub(crate) fn update_sound(&mut self, samples: &[u8], time: u64, clock: TimeSource) -> bool {
+        if self.error().is_some() {
+            return false;
+        }
         let now = clock.now();
         self.encode_waiting(now, self.frame_duration);
         self.repeat_picture(now);
@@ -559,6 +582,9 @@ impl Recording {
     ///
     /// An event that comes before the first picture has its time. One that comes from the near future has the current time.
     pub(crate) fn add_event(&mut self, event: Event, time: u64, clock: TimeSource) -> bool {
+        if self.error().is_some() {
+            return false;
+        }
         let now = clock.now();
         if !self.timeline.as_ref().is_some_and(|timeline| timeline.has_events)
             || time > now.saturating_add(MAX_EVENT_ADVANCE)
@@ -599,7 +625,7 @@ impl Recording {
 
     /// Returns how long the application can wait before it calls [`Self::flush`], because of the events.
     pub(crate) fn event_timeout(&self, clock: TimeSource) -> Option<u64> {
-        let timeline = self.timeline.as_ref()?;
+        let timeline = self.timeline.as_ref().filter(|_| self.error().is_none())?;
         let now = timeline.relative(clock.now());
         let since = timeline.waiting_event?;
         if now < since {

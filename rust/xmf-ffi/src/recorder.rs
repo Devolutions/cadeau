@@ -14,7 +14,7 @@ use crate::picture::Chroma;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::tags::Tags;
 use crate::time_source::TimeSource;
-use crate::writer::Destination;
+use crate::writer::{Destination, RecordingError};
 use crate::{guard, path, XmfBipBuffer};
 
 const MIN_QUALITY: u32 = 1;
@@ -56,6 +56,8 @@ pub struct XmfRecorder {
     tags: Tags,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
+    /// Error of the last recording, once it is over.
+    last_error: Option<RecordingError>,
 }
 
 // Applications can use a recorder from several threads, one at a time.
@@ -87,6 +89,7 @@ impl XmfRecorder {
             has_events: false,
             tags: Tags::default(),
             last_update_time: 0,
+            last_error: None,
         }
     }
 
@@ -118,15 +121,23 @@ impl XmfRecorder {
                 None => Destination::File(self.filename.clone()?),
             };
             self.recording = Recording::new(config, destination);
+            if self.recording.is_some() {
+                self.last_error = None;
+            }
         }
         self.recording.as_mut()
     }
 
     fn stop(&mut self) {
         if let Some(recording) = self.recording.take() {
-            recording.finish(self.time_source);
+            self.last_error = recording.finish(self.time_source);
             self.last_update_time = 0;
         }
+    }
+
+    /// Returns why the recording in progress, or else the last one, is not complete.
+    fn error(&self) -> Option<RecordingError> {
+        self.recording.as_ref().map_or(self.last_error, Recording::error)
     }
 
     /// Receives a frame, or encodes the last one if `frame` is `None`. Starts a recording if there is none.
@@ -254,6 +265,20 @@ pub unsafe extern "C" fn XmfRecorder_Init(ctx: *mut XmfRecorder) -> bool {
 pub unsafe extern "C" fn XmfRecorder_Uninit(ctx: *mut XmfRecorder) {
     // SAFETY: Same contract.
     unsafe { with(ctx, (), XmfRecorder::stop) }
+}
+
+/// Tells why nothing more is recorded: a value of `XmfRecorderError`, or 0 if there was no error.
+///
+/// This is about the recording in progress, or else about the last one, including the end of its file. Another recording
+/// clears the error when it starts.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_GetError(ctx: *mut XmfRecorder) -> u32 {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, 0, |ctx| ctx.error().map_or(0, |error| error as u32)) }
 }
 
 /// Records a frame in BGRA, whose size is the one given to [`XmfRecorder_SetFrameSize`].
@@ -521,8 +546,9 @@ pub unsafe extern "C" fn XmfRecorder_SetAudioBitRate(ctx: *mut XmfRecorder, bit_
 /// Records sound, in the format given to [`XmfRecorder_SetAudioFormat`]. `time` is the time of the first sample, in
 /// milliseconds, on the clock of [`XmfRecorder_GetCurrentTime`].
 ///
-/// Returns false, and ignores the sound, if there is no recording, if it has another format, if `samples` is null, or if
-/// the sound ends more than one second after the current time. What is before the first frame is ignored.
+/// Returns false, and ignores the sound, if there is no recording, if its output failed, if it has another format, if
+/// `samples` is null, or if the sound ends more than one second after the current time. What is before the first frame is
+/// ignored.
 ///
 /// # Safety
 ///
@@ -571,9 +597,9 @@ pub unsafe extern "C" fn XmfRecorder_SetEventsEnabled(ctx: *mut XmfRecorder, ena
 
 /// Records an event. `time` is in milliseconds, on the clock of [`XmfRecorder_GetCurrentTime`].
 ///
-/// Returns false, and ignores the event, if there is no recording or if it has no track of events, if a text is null, is not
-/// UTF-8 or has more than 65536 bytes, if `kind` is empty or has several lines, if the time is more than one second after
-/// the current one, or if too many events wait for a frame: 1 MB.
+/// Returns false, and ignores the event, if there is no recording, if its output failed or if it has no track of events, if a
+/// text is null, is not UTF-8 or has more than 65536 bytes, if `kind` is empty or has several lines, if the time is more than
+/// one second after the current one, or if too many events wait for a frame: 1 MB.
 ///
 /// # Safety
 ///

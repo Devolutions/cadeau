@@ -30,17 +30,20 @@ for (int i = 0; success && i < 100; i++)
 	draw(pixels, i);
 	XmfRecorder_SetCurrentTime(recorder, 1 + i * 100);
 	XmfRecorder_UpdateFrame(recorder, pixels, 0, 0, WIDTH, HEIGHT, STEP);
+	success = XmfRecorder_GetError(recorder) == XMF_RECORDER_ERROR_NONE; // The disk can be full.
 }
 
 XmfRecorder_Uninit(recorder); // Completes the file.
+success = success && XmfRecorder_GetError(recorder) == XMF_RECORDER_ERROR_NONE;
 XmfRecorder_Free(recorder);
 ```
 
 ```rust,no_run
-use cadeau::xmf::recorder::{Recorder, RecorderCodec, RecorderError};
+use cadeau::xmf::recorder::{Recorder, RecorderCodec};
+use std::error::Error;
 use std::time::Duration;
 
-fn record(path: &str, pictures: &[Vec<u8>]) -> Result<(), RecorderError> {
+fn record(path: &str, pictures: &[Vec<u8>]) -> Result<(), Box<dyn Error>> {
     let (width, height) = (640, 360);
     let mut recorder = Recorder::builder(width, height)
         .frame_rate(10)
@@ -52,9 +55,13 @@ fn record(path: &str, pictures: &[Vec<u8>]) -> Result<(), RecorderError> {
     for (time, picture) in (1..).step_by(100).zip(pictures) {
         recorder.set_current_time(time);
         recorder.update_frame(picture, 0, 0, width, height, width * 4)?;
+        if let Some(error) = recorder.error() {
+            return Err(error.into()); // For example, the disk is full.
+        }
     }
+    recorder.finish()?; // Completes the file.
     Ok(())
-} // Dropping the recorder completes the file.
+}
 ```
 
 ```csharp
@@ -71,14 +78,23 @@ if (!recorder.Init())
     throw new InvalidOperationException("The recording cannot start.");
 }
 
-for (int i = 0; i < 100; i++)
+for (int i = 0; i < 100 && recorder.Error == XmfRecorderError.None; i++)
 {
     Draw(i);
     recorder.SetCurrentTime((ulong)(1 + i * 100));
     recorder.UpdateFrame(picture, 0, 0, Width, Height, Step);
 }
+
+recorder.Uninit(); // Completes the file.
+
+if (recorder.Error != XmfRecorderError.None)
+{
+    throw new InvalidOperationException($"The recording failed: {recorder.Error}"); // For example, the disk is full.
+}
 ```
 
+- **Full disk.** After an error, nothing more is recorded, and only `XmfRecorder_GetError` tells it. So look at it while you record, not
+  only at the end. What was recorded before stays readable, and a recording can go on in another file.
 - **Time.** Without `SetCurrentTime`, the recorder uses the clock of the system. To give your own times, set the first one before the
   recording starts.
 - **When the screen does not change**, call `XmfRecorder_Timeout` when `XmfRecorder_GetTimeout` says so. It writes the last picture,

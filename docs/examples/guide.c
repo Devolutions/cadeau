@@ -41,9 +41,11 @@ static bool record(const char* path, uint8_t* pixels)
 		draw(pixels, i);
 		XmfRecorder_SetCurrentTime(recorder, 1 + i * 100);
 		XmfRecorder_UpdateFrame(recorder, pixels, 0, 0, WIDTH, HEIGHT, STEP);
+		success = XmfRecorder_GetError(recorder) == XMF_RECORDER_ERROR_NONE; // The disk can be full.
 	}
 
 	XmfRecorder_Uninit(recorder); // Completes the file.
+	success = success && XmfRecorder_GetError(recorder) == XMF_RECORDER_ERROR_NONE;
 	XmfRecorder_Free(recorder);
 	return success;
 }

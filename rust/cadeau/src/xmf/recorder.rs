@@ -4,16 +4,17 @@ use std::path::Path;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfRecorder, XmfRecorder_AddEvent, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate,
-    XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
-    XmfRecorder_SetBipBuffer, XmfRecorder_SetChromaFormat, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst,
-    XmfRecorder_SetCurrentTime, XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate,
-    XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMaxFrameInterval,
-    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag, XmfRecorder_SetVideoQuality,
-    XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
-    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CHROMA_420, XMF_RECORDER_CHROMA_444, XMF_RECORDER_CODEC_AV1,
-    XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW,
-    XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder, XmfRecorder_AddEvent, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetError,
+    XmfRecorder_GetFrameRate, XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate,
+    XmfRecorder_SetAudioFormat, XmfRecorder_SetBipBuffer, XmfRecorder_SetChromaFormat, XmfRecorder_SetCodec,
+    XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime, XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName,
+    XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
+    XmfRecorder_SetMaxFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag,
+    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio,
+    XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32, XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CHROMA_420,
+    XMF_RECORDER_CHROMA_444, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
+    XMF_RECORDER_CODEC_VP9, XMF_RECORDER_ERROR_DISK_FULL, XMF_RECORDER_ERROR_FILE_LIMIT, XMF_RECORDER_ERROR_NONE,
+    XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -32,6 +33,30 @@ impl fmt::Display for RecorderError {
             RecorderError::BadArgument { name } => write!(f, "bad argument: {name}"),
             RecorderError::InitFailed => write!(f, "failed to initialize the recorder"),
         }
+    }
+}
+
+/// Why a recording failed. Nothing more is then recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordingError {
+    /// There is no space left on the disk, or for this user.
+    DiskFull,
+    /// The file or the buffer cannot be written, for another reason.
+    Write,
+    /// The file has the largest size of its disk, or the highest number of pictures of MP4. Another file can go on.
+    FileLimit,
+}
+
+impl std::error::Error for RecordingError {}
+
+impl fmt::Display for RecordingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DiskFull => "the disk is full",
+            Self::Write => "failed to write the recording",
+            Self::FileLimit => "the file cannot have more",
+        })
     }
 }
 
@@ -61,7 +86,7 @@ pub enum RecorderCodec {
     /// - A file whose size changes may not play on Apple devices.
     /// - [`RecorderBuilder::cues_first`] has no effect.
     /// - A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded,
-    ///   and nothing tells it. WebM has no such limit.
+    ///   and [`Recorder::error`] tells it. WebM has no such limit.
     H264,
 }
 
@@ -490,8 +515,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails when the samples have another format or an incomplete last frame, or when they end more than one second after
-    /// the current time.
+    /// Fails when the samples have another format or an incomplete last frame, when they end more than one second after the
+    /// current time, or when the recording [failed](Self::error).
     pub fn update_audio(&mut self, samples: AudioSamples<'_>, time: u64) -> Result<(), RecorderError> {
         const BAD_SAMPLES: RecorderError = RecorderError::BadArgument { name: "samples" };
 
@@ -536,8 +561,8 @@ impl Recorder {
     /// # Errors
     ///
     /// Fails without [`RecorderBuilder::events`], when `kind` is empty or has several lines, when a text contains a null
-    /// character or has more than 65536 bytes, or when the time is more than one second after the current one. Also when more
-    /// than 1 MB of events wait for a frame, such as the first one.
+    /// character or has more than 65536 bytes, when the time is more than one second after the current one, or when the recording
+    /// [failed](Self::error). Also when more than 1 MB of events wait for a frame, such as the first one.
     pub fn add_event(&mut self, kind: &str, text: &str, time: u64) -> Result<(), RecorderError> {
         let kind = CString::new(kind).map_err(|_| RecorderError::BadArgument { name: "kind" })?;
         let text = CString::new(text).map_err(|_| RecorderError::BadArgument { name: "text" })?;
@@ -550,6 +575,35 @@ impl Recorder {
         } else {
             Err(RecorderError::BadArgument { name: "event" })
         }
+    }
+
+    /// Tells whether the recording failed, for example because the disk is full. No other function tells it.
+    ///
+    /// Call this regularly while recording, such as after each frame, and not only at the end: once the recording failed,
+    /// nothing more is recorded, even if there is space again. This function only reads a value.
+    ///
+    /// What was recorded before the error can be read. To go on, start another recorder with another file.
+    ///
+    /// An error can come up to a second after the picture that it concerns. Pictures that the codec cannot encode, for example
+    /// because of their size, are not errors here: the recording goes on after them.
+    pub fn error(&self) -> Option<RecordingError> {
+        // SAFETY: FFI call with no outstanding precondition.
+        match unsafe { XmfRecorder_GetError(self.ptr) } {
+            XMF_RECORDER_ERROR_NONE => None,
+            XMF_RECORDER_ERROR_DISK_FULL => Some(RecordingError::DiskFull),
+            XMF_RECORDER_ERROR_FILE_LIMIT => Some(RecordingError::FileLimit),
+            _ => Some(RecordingError::Write),
+        }
+    }
+
+    /// Completes the recording. Dropping the recorder does it too, but cannot tell whether it worked.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the end of the recording could not be written, or when the recording [failed](Self::error) before.
+    pub fn finish(mut self) -> Result<(), RecordingError> {
+        self.uninit();
+        self.error().map_or(Ok(()), Err)
     }
 
     #[inline]

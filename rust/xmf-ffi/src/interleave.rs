@@ -73,7 +73,7 @@ impl Interleaver {
 
     /// Writes what nothing can precede anymore, if the next picture is not before `next_picture_ns`.
     ///
-    /// The C interface has no way to report that the output failed, and the next writes will fail too.
+    /// The writer keeps the error if the output fails, and the next writes will fail too.
     pub(crate) fn write(
         &mut self,
         mut sound: Option<&mut SoundEncoder>,

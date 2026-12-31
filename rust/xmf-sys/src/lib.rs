@@ -42,6 +42,15 @@ pub const XMF_RECORDER_RESIZE_KEEP: u32 = 0;
 /// A recording takes the size of the frames.
 pub const XMF_RECORDER_RESIZE_FOLLOW: u32 = 1;
 
+/// The recording did not fail.
+pub const XMF_RECORDER_ERROR_NONE: u32 = 0;
+/// There is no space left on the disk, or for this user.
+pub const XMF_RECORDER_ERROR_DISK_FULL: u32 = 1;
+/// The file or the buffer cannot be written, for another reason.
+pub const XMF_RECORDER_ERROR_WRITE: u32 = 2;
+/// The file cannot be larger, or have more pictures.
+pub const XMF_RECORDER_ERROR_FILE_LIMIT: u32 = 3;
+
 /// No sound. This is the default.
 pub const XMF_RECORDER_AUDIO_NONE: u32 = 0;
 /// Signed integers of 16 bits.
@@ -107,6 +116,7 @@ pub mod raw {
             fn XmfRecorder_SetBipBuffer(ctx: *mut XmfRecorder, bb: *mut XmfBipBuffer) -> (),
             fn XmfRecorder_Init(ctx: *mut XmfRecorder) -> bool,
             fn XmfRecorder_Uninit(ctx: *mut XmfRecorder) -> (),
+            fn XmfRecorder_GetError(ctx: *mut XmfRecorder) -> u32,
             fn XmfRecorder_New() -> *mut XmfRecorder,
             fn XmfRecorder_Free(ctx: *mut XmfRecorder) -> (),
 

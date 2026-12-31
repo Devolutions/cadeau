@@ -60,32 +60,79 @@ pub(crate) struct WriterConfig {
 }
 
 /// Writes a recording to a file or to a buffer.
-pub(crate) struct RecordingWriter(Output);
+pub(crate) struct RecordingWriter {
+    output: Output,
+    /// Why the output cannot have more, if it failed.
+    error: Option<RecordingError>,
+}
 
 enum Output {
     File(Container<BufWriter<File>>, PathBuf),
     Buffer(Container<BufferWriter>),
 }
 
-/// The output failed, or cannot have this frame.
-#[derive(Debug)]
-pub(crate) struct WriteError;
+/// Why a recording is over before its end. The values are those of `XmfRecorderError` in the C headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum RecordingError {
+    DiskFull = 1,
+    Write = 2,
+    FileLimit = 3,
+}
+
+impl From<&io::Error> for RecordingError {
+    #[allow(clippy::incompatible_msrv)] // `clippy.toml` has the version of the other crates.
+    fn from(error: &io::Error) -> Self {
+        /// `ErrorKind::QuotaExceeded` needs a newer Rust.
+        const QUOTA_EXCEEDED: i32 = if cfg!(windows) {
+            1295 // ERROR_DISK_QUOTA_EXCEEDED
+        } else if cfg!(any(target_os = "linux", target_os = "android")) {
+            122 // EDQUOT
+        } else {
+            69 // The one of the systems of Apple.
+        };
+        match error.kind() {
+            io::ErrorKind::StorageFull => Self::DiskFull,
+            io::ErrorKind::FileTooLarge => Self::FileLimit,
+            _ if error.raw_os_error() == Some(QUOTA_EXCEEDED) => Self::DiskFull,
+            _ => Self::Write,
+        }
+    }
+}
+
+/// Why something was not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    /// The output cannot have more.
+    Failed(RecordingError),
+    /// The output cannot have this frame, but can have the next ones.
+    Refused,
+}
 
 impl From<io::Error> for WriteError {
-    fn from(_: io::Error) -> Self {
-        Self
+    fn from(error: io::Error) -> Self {
+        Self::Failed(RecordingError::from(&error))
     }
 }
 
 impl From<MuxError> for WriteError {
-    fn from(_: MuxError) -> Self {
-        Self
+    fn from(error: MuxError) -> Self {
+        match error {
+            MuxError::Io(error) => error.into(),
+            MuxError::AlreadyFailed => Self::Failed(RecordingError::Write),
+            _ => Self::Refused,
+        }
     }
 }
 
 impl From<xmf_mp4::MuxError> for WriteError {
-    fn from(_: xmf_mp4::MuxError) -> Self {
-        Self
+    fn from(error: xmf_mp4::MuxError) -> Self {
+        match error {
+            xmf_mp4::MuxError::Io(error) => error.into(),
+            xmf_mp4::MuxError::TooManyFrames => Self::Failed(RecordingError::FileLimit),
+            xmf_mp4::MuxError::AlreadyFailed => Self::Failed(RecordingError::Write),
+            _ => Self::Refused,
+        }
     }
 }
 
@@ -107,14 +154,14 @@ impl<W: Write> Container<W> {
     fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), WriteError> {
         match self {
             Self::Webm(writer) => Ok(writer.write_sound(packet)?),
-            Self::Mp4(_) => Err(WriteError),
+            Self::Mp4(_) => Err(WriteError::Refused),
         }
     }
 
     fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
         match self {
             Self::Webm(writer) => Ok(writer.write_event(time_ns, event)?),
-            Self::Mp4(_) => Err(WriteError),
+            Self::Mp4(_) => Err(WriteError::Refused),
         }
     }
 
@@ -145,7 +192,7 @@ impl<W: Write> Container<W> {
 impl RecordingWriter {
     /// Creates the file, if any. Nothing is written before the first frame.
     pub(crate) fn new(config: WriterConfig, destination: Destination) -> io::Result<Self> {
-        Ok(Self(match destination {
+        let output = match destination {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
                 let container = match config.codec {
@@ -165,54 +212,72 @@ impl RecordingWriter {
                     _ => Container::Webm(WebmWriter::new(config, buffer, Muxer::new_live)),
                 })
             }
-        }))
+        };
+        Ok(Self { output, error: None })
+    }
+
+    /// Returns why the output cannot have more, if it failed. The first error stays, since the next ones come from it.
+    pub(crate) fn error(&self) -> Option<RecordingError> {
+        self.error
+    }
+
+    fn keep_error(&mut self, result: Result<(), WriteError>) -> Result<(), WriteError> {
+        if let Err(WriteError::Failed(error)) = result {
+            self.error.get_or_insert(error);
+        }
+        result
     }
 
     /// Writes a frame. After an error in the output, all the next frames fail too.
     ///
     /// The header of the file has the size of the first frame.
     pub(crate) fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), WriteError> {
-        match &mut self.0 {
+        let result = match &mut self.output {
             Output::File(writer, _) => writer.write(frame),
             Output::Buffer(writer) => writer.write(frame),
-        }
+        };
+        self.keep_error(result)
     }
 
     /// Writes a packet of sound. This is only possible after the first frame.
     pub(crate) fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), WriteError> {
-        match &mut self.0 {
+        let result = match &mut self.output {
             Output::File(writer, _) => writer.write_sound(packet),
             Output::Buffer(writer) => writer.write_sound(packet),
-        }
+        };
+        self.keep_error(result)
     }
 
     /// Writes an event. This is only possible after the first frame. It is in the output after the next one.
     pub(crate) fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
-        match &mut self.0 {
+        let result = match &mut self.output {
             Output::File(writer, _) => writer.write_event(time_ns, event),
             Output::Buffer(writer) => writer.write_event(time_ns, event),
-        }
+        };
+        self.keep_error(result)
     }
 
     /// Gives to the system what is still in the memory of the process, except what the muxer keeps.
     pub(crate) fn sync(&mut self) -> Result<(), WriteError> {
-        match &mut self.0 {
+        let result = match &mut self.output {
             Output::File(writer, _) => writer.sync(),
             Output::Buffer(writer) => writer.sync(),
-        }
+        };
+        self.keep_error(result)
     }
 
     /// Writes the frames that wait for the next one.
     pub(crate) fn flush(&mut self) -> Result<(), WriteError> {
-        match &mut self.0 {
+        let result = match &mut self.output {
             Output::File(writer, _) => writer.flush(),
             Output::Buffer(writer) => writer.flush(),
-        }
+        };
+        self.keep_error(result)
     }
 
     /// Completes the recording.
     pub(crate) fn finish(self) -> Result<(), WriteError> {
-        match self.0 {
+        match self.output {
             Output::File(writer, _) => {
                 writer.finish()?.into_inner().map_err(io::IntoInnerError::into_error)?;
             }
@@ -225,7 +290,7 @@ impl RecordingWriter {
 
     /// Deletes the file, if any.
     pub(crate) fn discard(self) -> io::Result<()> {
-        match self.0 {
+        match self.output {
             Output::File(writer, path) => {
                 // Windows cannot delete an open file.
                 drop(writer);
@@ -412,4 +477,29 @@ pub(crate) fn date_utc_ns() -> Option<i64> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let seconds = i64::try_from(now.as_secs()).ok()?;
     (seconds - START_OF_2001).checked_mul(1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_errors_of_the_output_stop_a_recording() {
+        let failed = |error| WriteError::Failed(error);
+        let limit = xmf_mp4::MuxError::TooManyFrames;
+        assert_eq!(WriteError::from(limit), failed(RecordingError::FileLimit));
+        let too_large = MuxError::Io(io::ErrorKind::FileTooLarge.into());
+        assert_eq!(WriteError::from(too_large), failed(RecordingError::FileLimit));
+        let full = MuxError::Io(io::ErrorKind::StorageFull.into());
+        assert_eq!(WriteError::from(full), failed(RecordingError::DiskFull));
+        let quota = if cfg!(windows) { 1295 } else { 122 };
+        if cfg!(any(windows, target_os = "linux")) {
+            let error = io::Error::from_raw_os_error(quota);
+            assert_eq!(WriteError::from(error), failed(RecordingError::DiskFull));
+        }
+        assert_eq!(WriteError::from(MuxError::AlreadyFailed), failed(RecordingError::Write));
+        assert_eq!(WriteError::from(MuxError::InvalidFrame("empty")), WriteError::Refused);
+        let late = xmf_mp4::MuxError::TimestampOutOfRange;
+        assert_eq!(WriteError::from(late), WriteError::Refused);
+    }
 }

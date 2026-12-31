@@ -43,7 +43,7 @@ typedef enum
 	 * - With XMF_RECORDER_RESIZE_FOLLOW, a file whose size changes may not play on Apple devices.
 	 * - XmfRecorder_SetCuesFirst has no effect.
 	 * - A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded, and
-	 *   nothing tells it. WebM has no such limit.
+	 *   XmfRecorder_GetError tells it. WebM has no such limit.
 	 */
 	XMF_RECORDER_CODEC_H264 = 3,
 } XmfRecorderCodec;
@@ -81,6 +81,21 @@ typedef enum
 	 */
 	XMF_RECORDER_RESIZE_FOLLOW = 1,
 } XmfRecorderResizeMode;
+
+/** Why nothing more is recorded. More values can come later. */
+typedef enum
+{
+	XMF_RECORDER_ERROR_NONE = 0,
+
+	/** There is no space left on the disk, or for this user. */
+	XMF_RECORDER_ERROR_DISK_FULL = 1,
+
+	/** The file or the buffer cannot be written, for another reason. */
+	XMF_RECORDER_ERROR_WRITE = 2,
+
+	/** The file has the largest size of its disk, or the highest number of pictures of MP4. Another file can go on. */
+	XMF_RECORDER_ERROR_FILE_LIMIT = 3,
+} XmfRecorderError;
 
 /** Format of the samples of sound. The channels are interleaved, and the samples have the byte order of the processor. */
 typedef enum
@@ -244,9 +259,9 @@ XMF_EXPORT void XmfRecorder_SetAudioBitRate(XmfRecorder* ctx, uint32_t bitRate);
  * @param samples     Can be unaligned.
  * @param frameCount  Number of samples of each channel.
  * @param time        Time of the first sample, in milliseconds, on the clock of XmfRecorder_GetCurrentTime.
- * @return            False if this sound is not recorded: there is no recording in progress, it has another format than the
- *                    last one given to XmfRecorder_SetAudioFormat, samples is null, or the sound ends more than one second
- *                    after the current time. Sound from before the first picture is ignored, and the result is true.
+ * @return            False if this sound is not recorded: there is no recording in progress, it failed, it has another format
+ *                    than the last one given to XmfRecorder_SetAudioFormat, samples is null, or the sound ends more than one
+ *                    second after the current time. Sound from before the first picture is ignored, and the result is true.
  */
 XMF_EXPORT bool XmfRecorder_UpdateAudio(XmfRecorder* ctx, const void* samples, uint32_t frameCount, uint64_t time);
 
@@ -278,8 +293,8 @@ XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
  * @param time  In milliseconds, on the clock of XmfRecorder_GetCurrentTime. An event from before the first frame is at the
  *              start. One that is older than what is already in the file is right after it. One from the next second has the
  *              current time.
- * @return      False if this event is not recorded: there is no recording in progress, or it has no events, a text is NULL,
- *              is not UTF-8 or has more than 65536 bytes, kind is empty or has several lines, or the time is more than one
+ * @return      False if this event is not recorded: there is no recording in progress, it failed, it has no events, a text is
+ *              NULL, is not UTF-8 or has more than 65536 bytes, kind is empty or has several lines, or the time is more than one
  *              second after the current one. Also if more than 1 MB of events wait for a frame, such as the first one.
  */
 XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const char* text, uint64_t time);
@@ -313,6 +328,29 @@ XMF_EXPORT void XmfRecorder_SetBipBuffer(XmfRecorder* ctx, XmfBipBuffer* bb);
 
 XMF_EXPORT bool XmfRecorder_Init(XmfRecorder* ctx);
 XMF_EXPORT void XmfRecorder_Uninit(XmfRecorder* ctx);
+
+/**
+ * Tells whether the recording failed, for example because the disk is full. No other function tells it.
+ *
+ * Call this regularly while recording, such as after each frame, and not only at the end: once the recording failed, nothing more
+ * is recorded, even if there is space again. An application that must keep a trace of everything has to know it at once. This
+ * function only reads a value.
+ *
+ * Call it also after XmfRecorder_Uninit, which writes the end of the file, and before XmfRecorder_Free. The error stays until
+ * another recording starts.
+ *
+ * What was recorded before the error can be read. If the file has no end, XmfWebM_RepairFile or XmfMp4_Remux makes a complete
+ * copy.
+ *
+ * To go on, call XmfRecorder_Uninit, then XmfRecorder_SetFileName with another name, since the same one would replace the file,
+ * and XmfRecorder_Init.
+ *
+ * An error can come up to a second after the picture that it concerns. Pictures that the codec cannot encode, for example
+ * because of their size, are not errors here: the recording goes on after them.
+ *
+ * @return  A value of XmfRecorderError.
+ */
+XMF_EXPORT uint32_t XmfRecorder_GetError(XmfRecorder* ctx);
 
 XMF_EXPORT XmfRecorder* XmfRecorder_New();
 XMF_EXPORT void XmfRecorder_Free(XmfRecorder* ctx);

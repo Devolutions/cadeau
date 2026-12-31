@@ -47,13 +47,20 @@ void Record(string path)
         throw new InvalidOperationException("The recording cannot start.");
     }
 
-    for (int i = 0; i < 100; i++)
+    for (int i = 0; i < 100 && recorder.Error == XmfRecorderError.None; i++)
     {
         Draw(i);
         recorder.SetCurrentTime((ulong)(1 + i * 100));
         recorder.UpdateFrame(picture, 0, 0, Width, Height, Step);
     }
-} // Dispose completes the file.
+
+    recorder.Uninit(); // Completes the file.
+
+    if (recorder.Error != XmfRecorderError.None)
+    {
+        throw new InvalidOperationException($"The recording failed: {recorder.Error}"); // For example, the disk is full.
+    }
+}
 
 void SendToViewers(byte[] data) => Console.WriteLine($"live: {data.Length} bytes");
 

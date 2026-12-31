@@ -42,6 +42,7 @@ XmfPreview_SaveClip
 XmfRecorder_CalculateBitRate
 XmfRecorder_Free
 XmfRecorder_GetCurrentTime
+XmfRecorder_GetError
 XmfRecorder_GetFrameRate
 XmfRecorder_GetTimeout
 XmfRecorder_Init

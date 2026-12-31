@@ -90,6 +90,7 @@ functions! {
     set_tag: XmfRecorder_SetTag(*mut XmfRecorder, *const c_char, *const c_char) -> bool;
     remux_ex: XmfWebMMuxer_RemuxEx(*mut XmfWebMMuxer, *const c_char, *const c_char, u32) -> c_int;
     add_event: XmfRecorder_AddEvent(*mut XmfRecorder, *const c_char, *const c_char, u64) -> bool;
+    get_error: XmfRecorder_GetError(*mut XmfRecorder) -> u32;
 }
 
 fn tested_new() -> NewFunctions {
@@ -1616,6 +1617,121 @@ fn files_can_be_read_during_the_recording() {
     assert_eq!(Movie::open(&path).frames.len(), 20);
 }
 
+/// Records 30 pictures of 100 ms, and returns the error after each of them.
+#[cfg(any(windows, target_os = "linux"))]
+fn record_with_errors(recorder: &Recorder, start: u32) -> Vec<u32> {
+    let get_error = tested_new().get_error;
+    (start..start + 30)
+        .map(|i| {
+            recorder.set_time(1000 + u64::from(i) * 100);
+            recorder.update(&Bgra::desktop(320, 200, i));
+            recorder.call(get_error)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_disks_are_reported() {
+    const DISK_FULL: u32 = 1;
+    let new = tested_new();
+    let directory = TempDir::new("full");
+    for codec in 0..4 {
+        for has_events in [false, true] {
+            if has_events && codec == 3 {
+                continue; // MP4 has no events.
+            }
+            let recorder = recorder(tested(), Path::new("/dev/full"), 320, 200);
+            assert!(recorder.choose(new.set_codec, codec));
+            recorder.set(new.set_events_enabled, has_events);
+            recorder.set(new.set_max_frame_interval, 500);
+            assert!(recorder.init());
+            assert_eq!(recorder.call(new.get_error), 0);
+            let errors = record_with_errors(&recorder, 0);
+            assert_eq!(*errors.last().unwrap(), DISK_FULL, "codec {codec}: {errors:?}");
+            assert!(errors.windows(2).all(|pair| pair[0] <= pair[1]), "the error stays");
+
+            // The application must not have to call a function again and again.
+            recorder.set_time(60_000);
+            recorder.flush();
+            assert_eq!(recorder.timeout(), 200);
+            // SAFETY: The recorder is valid, and the texts are null-terminated strings.
+            assert!(!unsafe { (new.add_event)(recorder.ptr, c"window".as_ptr(), c"a".as_ptr(), 60_000) });
+
+            recorder.uninit();
+            assert_eq!(recorder.call(new.get_error), DISK_FULL);
+
+            // The next recording has its own errors.
+            let path = directory.join("next");
+            recorder.set_file(&path);
+            assert!(recorder.init());
+            assert_eq!(recorder.call(new.get_error), 0);
+            assert_eq!(record_with_errors(&recorder, 600), [0; 30]);
+            recorder.uninit();
+            assert_eq!(recorder.call(new.get_error), 0);
+            assert!(Movie::open(&path).frames.len() >= 30);
+        }
+    }
+}
+
+/// The end of a short recording is only written when it is over.
+#[cfg(target_os = "linux")]
+#[test]
+fn errors_at_the_end_are_reported() {
+    let new = tested_new();
+    for codec in 0..4 {
+        let recorder = recorder(tested(), Path::new("/dev/full"), 32, 32);
+        assert!(recorder.choose(new.set_codec, codec));
+        recorder.update(&Bgra::grey(32, 32, 100));
+        recorder.uninit();
+        assert_eq!(recorder.call(new.get_error), 1, "codec {codec}");
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::incompatible_msrv)] // `File::lock` is only for this test.
+#[test]
+fn write_errors_are_reported() {
+    const WRITE: u32 = 2;
+    let new = tested_new();
+    let directory = TempDir::new("locked");
+    for codec in 0..4 {
+        let path = directory.join(&format!("{codec}"));
+        let recorder = recorder(tested(), &path, 320, 200);
+        assert!(recorder.choose(new.set_codec, codec));
+        assert_eq!(record_with_errors(&recorder, 0), [0; 30]);
+
+        // Windows then refuses the writes of the recorder.
+        let lock = fs::File::open(&path).unwrap();
+        lock.lock().unwrap();
+        let errors = record_with_errors(&recorder, 30);
+        assert_eq!(*errors.last().unwrap(), WRITE, "codec {codec}: {errors:?}");
+
+        // The recording stays over, even if the file can be written again.
+        drop(lock);
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(record_with_errors(&recorder, 60), [WRITE; 30]);
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
+        recorder.uninit();
+        assert_eq!(recorder.call(new.get_error), WRITE);
+
+        // What was recorded before can be read, after a repair.
+        let copy_path = directory.join("copy");
+        let (input, output) = (c_path(&path), c_path(&copy_path));
+        if codec == 3 {
+            // SAFETY: Both are null-terminated strings.
+            assert_eq!(unsafe { XmfMp4_Remux(input.as_ptr(), output.as_ptr()) }, 0);
+        } else {
+            // SAFETY: Same reason, and there is no array for the problems.
+            let result =
+                unsafe { XmfWebM_RepairFile(input.as_ptr(), output.as_ptr(), ptr::null(), 0, ptr::null_mut(), 0) };
+            assert!(result >= 0, "{result}");
+        }
+        let count = Movie::open(&copy_path).frames.len();
+        assert!((15..60).contains(&count), "codec {codec}: {count} frames");
+    }
+}
+
 #[test]
 fn buffer_can_be_released_before_the_recorder() {
     let functions = tested();
@@ -1723,6 +1839,8 @@ fn null_pointers_are_ignored() {
     unsafe { XmfRecorder_SetAudioBitRate(ptr::null_mut(), 1) };
     // SAFETY: Same reason.
     assert!(!unsafe { XmfRecorder_UpdateAudio(ptr::null_mut(), ptr::null(), 0, 0) });
+    // SAFETY: Same reason.
+    assert_eq!(unsafe { XmfRecorder_GetError(ptr::null_mut()) }, 0);
 
     let functions = Functions::LINKED;
     let recorder = Recorder {

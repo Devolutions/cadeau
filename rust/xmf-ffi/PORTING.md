@@ -50,7 +50,7 @@ Nothing used these, and no header declared them outside of `libxmf`:
 - `XmfRecorder_SetFrameSize` does not restart a recording. Larger frames are ignored, and smaller ones replace the top left
   corner of the picture.
 - A file without any frame is deleted. One that could not be completed is kept.
-- Errors in the output during a recording are not reported.
+- After an error in the output, nothing more is recorded, even if there is space again. No function that the C code has reports it.
 
 ### Differences
 
@@ -65,6 +65,16 @@ Nothing used these, and no header declared them outside of `libxmf`:
 - The frame durations have 64 bits. On Windows, the C code gave the encoder the lowest 32 bits, which only matters above 49
   days.
 - The picture starts green instead of undefined, if the first frame is smaller than the recording.
+
+### Errors
+
+`XmfRecorder_GetError` is new, and tells why nothing more is recorded. `RecordingWriter` keeps the first error, since the next ones come
+from it. Only errors that make the output unusable count: when a muxer refuses one frame, the recording goes on, as before.
+
+After an error, the recorder no longer encodes, and `XmfRecorder_GetTimeout` only follows the minimum frame rate. This changes no file. A
+file with too many pictures still gets its index. `XmfRecorder_UpdateAudio` and `XmfRecorder_AddEvent` then return false.
+
+The tests use `/dev/full` on Linux, and a lock on the file on Windows.
 
 ### Codecs
 

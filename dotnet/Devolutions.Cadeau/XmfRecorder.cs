@@ -53,7 +53,7 @@ namespace Devolutions.Cadeau
         /// <see cref="XmfRecorder.Init"/> fails with an audio format. With <see cref="XmfRecorderResizeMode.Follow"/>, a file whose
         /// size changes may not play on Apple devices. <see cref="XmfRecorder.SetCuesFirst"/> has no effect.
         /// A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded, and
-        /// nothing tells it. WebM has no such limit.
+        /// <see cref="XmfRecorder.Error"/> tells it. WebM has no such limit.
         /// </summary>
         H264 = 3,
     }
@@ -89,6 +89,24 @@ namespace Devolutions.Cadeau
         Follow = 1,
     }
 
+    /// <summary>Why nothing more is recorded. More values can come later.</summary>
+    public enum XmfRecorderError : uint
+    {
+        /// <summary>The recording did not fail.</summary>
+        None = 0,
+
+        /// <summary>There is no space left on the disk, or for this user.</summary>
+        DiskFull = 1,
+
+        /// <summary>The file or the buffer cannot be written, for another reason.</summary>
+        Write = 2,
+
+        /// <summary>
+        /// The file has the largest size of its disk, or the highest number of pictures of MP4. Another file can go on.
+        /// </summary>
+        FileLimit = 3,
+    }
+
     /// <summary>Format of the samples of sound. The channels are interleaved.</summary>
     public enum XmfRecorderAudioFormat : uint
     {
@@ -120,6 +138,9 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_Uninit")]
             public static extern void Uninit(XmfRecorderHandle ffh);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_GetError")]
+            public static extern uint GetError(XmfRecorderHandle ffh);
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetFileName")]
             public static extern void SetFileName(XmfRecorderHandle ffh, [MarshalAs(UnmanagedType.LPStr)] string filename);
@@ -276,6 +297,29 @@ namespace Devolutions.Cadeau
 
         public void Uninit() => Call(Ffi.Uninit);
 
+        /// <summary>
+        /// Tells whether the recording failed, for example because the disk is full. No other member tells it.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Read this regularly while recording, such as after each frame, and not only at the end: once the recording failed,
+        /// nothing more is recorded, even if there is space again.
+        /// </para>
+        /// <para>
+        /// Read it also after <see cref="Uninit"/>, which writes the end of the file, and before <see cref="Dispose"/>. The error
+        /// stays until another recording starts.
+        /// </para>
+        /// <para>
+        /// What was recorded before the error can be read. To go on, call <see cref="Uninit"/>, then <see cref="SetFileName"/>
+        /// with another name, since the same one would replace the file, and <see cref="Init"/>.
+        /// </para>
+        /// <para>
+        /// An error can come up to a second after the picture that it concerns. Pictures that the codec cannot encode, for example
+        /// because of their size, are not errors here: the recording goes on after them.
+        /// </para>
+        /// </remarks>
+        public XmfRecorderError Error => (XmfRecorderError)Call(Ffi.GetError);
+
         public void SetFileName(string filename) => Call(h => Ffi.SetFileName(h, filename));
 
         [Obsolete("Use SetBipBuffer with XmfBipBuffer instead")]
@@ -375,8 +419,8 @@ namespace Devolutions.Cadeau
         /// <param name="frameCount">Number of samples of each channel.</param>
         /// <param name="time">Time of the first sample, in milliseconds, on the clock of <see cref="GetCurrentTime"/>.</param>
         /// <returns>
-        /// False if this sound is not recorded: there is no recording in progress, it has another format, or the sound ends more
-        /// than one second after the current time.
+        /// False if this sound is not recorded: there is no recording in progress, it failed, it has another format, or the
+        /// sound ends more than one second after the current time.
         /// </returns>
         /// <remarks>
         /// Another thread can call this, but it can wait for as long as the encoding of a picture.
@@ -408,9 +452,9 @@ namespace Devolutions.Cadeau
         /// is right after it.
         /// </param>
         /// <returns>
-        /// False if this event is not recorded: there is no recording in progress, or it has no events, a text is null, contains a
-        /// null character or has more than 65536 bytes in UTF-8, <paramref name="kind"/> is empty or has several lines, or the
-        /// time is more than one second after the current one. Also if more than 1 MB of events wait for a frame.
+        /// False if this event is not recorded: there is no recording in progress, it failed, it has no events, a text is null,
+        /// contains a null character or has more than 65536 bytes in UTF-8, <paramref name="kind"/> is empty or has several
+        /// lines, or the time is more than one second after the current one. Also if more than 1 MB of events wait for a frame.
         /// </returns>
         /// <remarks>
         /// The events are plain text in the file: anyone who has it can read them and search in them. Never record passwords, and
