@@ -3,17 +3,17 @@
 use std::ops::Range;
 
 use super::analysis::{palette_bits, Analysis, Colours, Origin, Pictures, Square, MOTIONS, SQUARE};
-use super::coding::{BlockWriter, Residual, WrittenTile};
+use super::coding::{BlockWriter, Residual, TileMemory, WrittenTile};
 use super::costs::{Costs, BIT};
 use super::distortion::{subtract, transformed_sum};
 use super::history::MAX_OLDER;
+use super::memory::{boxed, filled, Boxed, OutOfMemory};
 use super::motion::MotionSearch;
 use super::moves::Move;
 use super::palette::{Histogram, Palette};
 use super::samples::Samples;
 use crate::block::{Block, ColourMap, FrameInfo, MAX_COLOURS};
 use crate::entropy::Cdfs;
-use crate::picture::Plane;
 use crate::recon::ReferenceList;
 use crate::types::{BlockSize, IntraMode, MotionVector, MvMode, Partition, RefFrame, INTRA_FRAME, LAST_FRAME, NO_REF};
 
@@ -76,8 +76,8 @@ struct TileEncoder<'a> {
     /// Luma samples of the reference.
     reference: Option<Samples<'a>>,
     costs: Costs,
-    tree: Box<Tree>,
-    residual: Box<[i16; 64 * 64]>,
+    tree: Boxed<Tree>,
+    residual: Vec<i16>,
 }
 
 /// Codes the tile that has these rows and columns, in units of 4 samples.
@@ -87,10 +87,10 @@ pub fn encode_tile<'a>(
     (rows, columns): (Range<usize>, Range<usize>),
     input: &FrameInput<'a>,
     cdfs: Cdfs,
-    planes: [Plane<u8>; 3],
-) -> WrittenTile {
+    memory: TileMemory,
+) -> Result<WrittenTile, OutOfMemory> {
     let source = input.pictures.source.planes;
-    let writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, planes);
+    let writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, memory)?;
     let mut tile = TileEncoder {
         writer,
         frame,
@@ -98,14 +98,15 @@ pub fn encode_tile<'a>(
         source: source[0],
         reference: input.pictures.previous.map(|(_, decoded)| decoded),
         costs: Costs::new(frame.header.quant.base_index),
-        tree: Box::new(Tree {
+        tree: boxed(Tree {
             levels: [[Node::default(); 64]; 4],
-        }),
-        residual: Box::new([0; 64 * 64]),
+        })?,
+        residual: filled(0, 64 * 64)?,
     };
     for row in rows.clone().step_by(SUPERBLOCK) {
         tile.writer.coder.start_row();
         for column in columns.clone().step_by(SUPERBLOCK) {
+            tile.writer.start_superblock()?;
             tile.writer.coder.start_superblock();
             tile.writer.recon.start_superblock(&tile.writer.coder.map, row, column);
             tile.choose(row, column);
@@ -115,7 +116,7 @@ pub fn encode_tile<'a>(
             tile.writer.grids.set_cdef(place, BlockSize::B64x64, indices);
         }
     }
-    tile.writer.finish()
+    Ok(tile.writer.finish())
 }
 
 impl TileEncoder<'_> {
@@ -133,7 +134,7 @@ impl TileEncoder<'_> {
                 == 0
             && !self.input.analysis.is_refined(row / 2, column / 2);
         if is_unchanged {
-            self.tree.levels[3][0] = Node {
+            self.tree[0].levels[3][0] = Node {
                 square: Square {
                     origin: Origin::Unchanged,
                     ..Square::default()
@@ -171,14 +172,14 @@ impl TileEncoder<'_> {
                 }
                 Origin::Older(_) | Origin::Outside => {}
             }
-            self.tree.levels[0][index] = self.whole(square, residuals, place, 0);
+            self.tree[0].levels[0][index] = self.whole(square, residuals, place, 0);
         }
         for level in 1..4 {
             let side = 8 >> level;
             for index in 0..side * side {
                 let (y, x) = (index / side, index % side);
                 let first = 4 * y * side + 2 * x;
-                let below = &self.tree.levels[level - 1];
+                let below = &self.tree[0].levels[level - 1];
                 let parts = [0, 1, 2 * side, 2 * side + 1].map(|offset| &below[first + offset]);
                 let cost = SPLIT_COST + parts.iter().map(|part| part.cost).sum::<u32>();
                 let square = Square::merge(parts.map(|part| &part.square));
@@ -195,7 +196,7 @@ impl TileEncoder<'_> {
                 if !can_be_whole || cost < node.cost {
                     (node.choice, node.cost) = (Choice::Split, cost);
                 }
-                self.tree.levels[level][index] = node;
+                self.tree[0].levels[level][index] = node;
             }
         }
     }
@@ -280,7 +281,7 @@ impl TileEncoder<'_> {
             return;
         }
         let size = SIZES[level];
-        let node = self.tree.levels[level][y * (8 >> level) + x];
+        let node = self.tree[0].levels[level][y * (8 >> level) + x];
         let partition = if node.choice == Choice::Split {
             Partition::Split
         } else {

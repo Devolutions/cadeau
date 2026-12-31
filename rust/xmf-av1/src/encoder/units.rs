@@ -1,5 +1,6 @@
 //! Writes the units of a packet ("OBU"): sections 5.3 and 5.11.1 of the specification.
 
+use super::memory::{reserve, OutOfMemory};
 use crate::bits::{write_leb128, BitWriter};
 use crate::header::TileInfo;
 
@@ -15,11 +16,15 @@ pub enum UnitKind {
 
 /// Adds a unit to a packet, with its size.
 pub fn write_unit(kind: UnitKind, payload: &[u8], packet: &mut Vec<u8>) {
+    start_unit(kind, payload.len(), packet);
+    packet.extend_from_slice(payload);
+}
+
+fn start_unit(kind: UnitKind, size: usize, packet: &mut Vec<u8>) {
     const HAS_SIZE: u8 = 0b10;
 
     packet.push((kind as u8) << 3 | HAS_SIZE);
-    write_leb128(payload.len() as u32, packet);
-    packet.extend_from_slice(payload);
+    write_leb128(size as u32, packet);
 }
 
 /// Sets how many bytes the sizes of the tiles take. The header of the frame has this number.
@@ -31,20 +36,33 @@ pub fn set_size_bytes(info: &mut TileInfo, tiles: &[Vec<u8>]) {
 }
 
 /// Adds a frame to a packet: its header, then its tiles.
-pub fn write_frame(header: BitWriter, info: &TileInfo, tiles: &[Vec<u8>], packet: &mut Vec<u8>) {
+pub fn write_frame(
+    header: BitWriter,
+    info: &TileInfo,
+    tiles: &[Vec<u8>],
+    packet: &mut Vec<u8>,
+) -> Result<(), OutOfMemory> {
+    /// More than what the start of a unit takes.
+    const UNIT_START: usize = 16;
+
     debug_assert_eq!(info.count(), tiles.len());
-    let mut payload = header.finish();
-    payload.reserve(tiles.iter().map(|tile| tile.len() + 4).sum());
-    if tiles.len() > 1 {
-        payload.push(0); // tile_start_and_end_present_flag
+    let header = header.finish();
+    let has_flag = tiles.len() > 1; // tile_start_and_end_present_flag
+    let sizes = tiles.len().saturating_sub(1) * info.size_bytes;
+    let size = header.len() + usize::from(has_flag) + sizes + tiles.iter().map(Vec::len).sum::<usize>();
+    reserve(packet, UNIT_START + size)?;
+    start_unit(UnitKind::Frame, size, packet);
+    packet.extend_from_slice(&header);
+    if has_flag {
+        packet.push(0);
     }
     for (index, tile) in tiles.iter().enumerate() {
         if index + 1 < tiles.len() {
-            payload.extend_from_slice(&(tile.len() as u32 - 1).to_le_bytes()[..info.size_bytes]);
+            packet.extend_from_slice(&(tile.len() as u32 - 1).to_le_bytes()[..info.size_bytes]);
         }
-        payload.extend_from_slice(tile);
+        packet.extend_from_slice(tile);
     }
-    write_unit(UnitKind::Frame, &payload, packet);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -76,7 +94,7 @@ mod tests {
             let mut packet = Vec::new();
             let mut header = BitWriter::new();
             header.bits(0xA5, 8);
-            write_frame(header, &info, &tiles, &mut packet);
+            write_frame(header, &info, &tiles, &mut packet).unwrap();
 
             assert_eq!(packet[0], 6 << 3 | 2);
             let (_, size_length) = crate::bits::read_leb128(&packet[1..]).unwrap();

@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use super::distortion::{absolute_sum, subtract};
+use super::memory::{boxed, filled, reserve, Boxed, OutOfMemory};
 use super::quantize::{LevelRange, Quantized, Quantizer};
 use super::samples::Samples;
 use crate::block::coefficients::{code, code_all_zero, CoefBlock};
@@ -79,9 +80,17 @@ pub struct BlockWriter<'a> {
     transforms: Vec<CodedTransform>,
     /// Levels of these transforms that have some.
     levels: Vec<i32>,
-    scratch: Box<Scratch>,
+    scratch: Boxed<Scratch>,
     /// Types of the luma transforms in a block of 64x64, for each block of 4x4.
     tx_types: [[TxType; CHUNK]; CHUNK],
+}
+
+/// Memory of a tile, which the next frames use again.
+#[derive(Debug, Default)]
+pub struct TileMemory {
+    pub planes: [Plane<u8>; 3],
+    /// The symbols.
+    pub data: Vec<u8>,
 }
 
 /// What a tile gives to the frame.
@@ -100,7 +109,7 @@ pub struct WrittenTile {
 }
 
 impl<'a> BlockWriter<'a> {
-    /// Starts a tile. The positions are in units of 4 samples, `source` has the whole planes, and `planes` give their
+    /// Starts a tile. The positions are in units of 4 samples, `source` has the whole planes, and `memory` the
     /// memory.
     pub fn new(
         frame: &'a FrameInfo<'a>,
@@ -108,8 +117,8 @@ impl<'a> BlockWriter<'a> {
         (rows, columns): (Range<usize>, Range<usize>),
         source: [Samples<'a>; 3],
         cdfs: Cdfs,
-        planes: [Plane<u8>; 3],
-    ) -> Self {
+        memory: TileMemory,
+    ) -> Result<Self, OutOfMemory> {
         /// Rounds levels down a little more than up: zeros and small levels take less bits.
         const ROUNDING: u32 = 28;
 
@@ -118,10 +127,12 @@ impl<'a> BlockWriter<'a> {
             coefs: [0; MAX_COEFS],
         };
         let quantizer = Quantizer::new(frame.header.quant.base_index, ROUNDING);
-        let encoder = RangeEncoder::new(frame.header.updates_cdfs);
-        Self {
-            recon: Reconstruction::new(frame, references, &rows, &columns, planes),
-            qualities: vec![frame.header.quant.base_index; rows.len() * columns.len() / 4],
+        let encoder = RangeEncoder::with_memory(memory.data, frame.header.updates_cdfs);
+        let mut levels = Vec::new();
+        reserve(&mut levels, MAX_SAMPLES * 3 / 2)?;
+        Ok(Self {
+            recon: Reconstruction::new(frame, references, &rows, &columns, memory.planes),
+            qualities: filled(frame.header.quant.base_index, rows.len() * columns.len() / 4)?,
             grids: BlockGrids::new(frame, rows.len(), columns.len()),
             references,
             source,
@@ -132,15 +143,23 @@ impl<'a> BlockWriter<'a> {
             origin: (rows.start, columns.start),
             has_chroma_error: false,
             transforms: Vec::new(),
-            levels: Vec::new(),
-            scratch: Box::new(Scratch {
+            levels,
+            scratch: boxed(Scratch {
                 residual: [0; MAX_SAMPLES],
                 coefs: [0; MAX_COEFS],
                 quantized: [quantized(), quantized()],
-            }),
+            })?,
             tx_types: [[TxType::DctDct; CHUNK]; CHUNK],
             coder: TileCoder::new(frame, rows, columns, encoder, cdfs),
-        }
+        })
+    }
+
+    /// Prepares the memory for the symbols of the next superblock.
+    pub fn start_superblock(&mut self) -> Result<(), OutOfMemory> {
+        /// More than the largest superblock: 6144 coefficients of 13 bytes, and the modes.
+        const MAX_BYTES: usize = 128 << 10;
+
+        reserve(self.coder.coder.data_mut(), MAX_BYTES)
     }
 
     pub fn finish(self) -> WrittenTile {
@@ -362,7 +381,7 @@ impl<'a> BlockWriter<'a> {
             residual,
             coefs,
             quantized: [first, second],
-        } = &mut *self.scratch;
+        } = &mut self.scratch[0];
         let residual = &mut residual[..width * height];
         subtract(source, prediction, (width, height), residual);
         let sum = absolute_sum(residual);

@@ -1,5 +1,6 @@
 //! Which parts of a picture are the same as in the previous one.
 
+use super::memory::{resize, OutOfMemory};
 use super::samples::Samples;
 
 /// Side of the squares that are compared.
@@ -24,25 +25,28 @@ pub struct PictureView<'a> {
 pub struct Changes {
     masks: Vec<u64>,
     columns: usize,
+    /// The differences of each square of a row, not 0 where it changed.
+    differences: Vec<u64>,
 }
 
 impl Changes {
     /// Compares two pictures of the same size, in all planes.
-    pub fn compare(&mut self, previous: &PictureView<'_>, current: &PictureView<'_>) {
+    pub fn compare(&mut self, previous: &PictureView<'_>, current: &PictureView<'_>) -> Result<(), OutOfMemory> {
         let (width, height) = (current.width, current.height);
         debug_assert!((previous.width, previous.height) == (width, height) && width % CELL == 0 && height % CELL == 0);
-        self.reset(width, height, 0);
-        let mut differences = vec![0u64; width / CELL];
+        self.reset(width, height, 0)?;
+        resize(&mut self.differences, width / CELL, 0)?;
+        let differences = &mut self.differences;
         for cell_row in 0..height / CELL {
             differences.fill(0);
             for y in cell_row * CELL..(cell_row + 1) * CELL {
                 let (a, b) = (previous.planes[0].row(y, width), current.planes[0].row(y, width));
-                add_differences::<CELL>(a, b, &mut differences, |bytes| u64::from_ne_bytes(*bytes));
+                add_differences::<CELL>(a, b, differences, |bytes| u64::from_ne_bytes(*bytes));
             }
             for (a, b) in previous.planes[1..].iter().zip(&current.planes[1..]) {
                 for y in cell_row * CELL / 2..(cell_row + 1) * CELL / 2 {
                     let (a, b) = (a.row(y, width / 2), b.row(y, width / 2));
-                    add_differences::<{ CELL / 2 }>(a, b, &mut differences, |bytes| u32::from_ne_bytes(*bytes).into());
+                    add_differences::<{ CELL / 2 }>(a, b, differences, |bytes| u32::from_ne_bytes(*bytes).into());
                 }
             }
             let start = cell_row / 8 * self.columns;
@@ -53,17 +57,18 @@ impl Changes {
                 }
             }
         }
+        Ok(())
     }
 
     /// Says that the whole picture changed.
-    pub fn set_all(&mut self, width: usize, height: usize) {
-        self.reset(width, height, u64::MAX);
+    pub fn set_all(&mut self, width: usize, height: usize) -> Result<(), OutOfMemory> {
+        self.reset(width, height, u64::MAX)
     }
 
-    fn reset(&mut self, width: usize, height: usize, mask: u64) {
+    fn reset(&mut self, width: usize, height: usize, mask: u64) -> Result<(), OutOfMemory> {
         self.columns = width.div_ceil(SUPERBLOCK);
         self.masks.clear();
-        self.masks.resize(self.columns * height.div_ceil(SUPERBLOCK), mask);
+        resize(&mut self.masks, self.columns * height.div_ceil(SUPERBLOCK), mask)
     }
 
     /// Returns the squares of a superblock that changed. The position is in superblocks.
@@ -137,7 +142,7 @@ mod tests {
                 height,
             });
             let mut changes = Changes::default();
-            changes.compare(&views[0], &views[1]);
+            changes.compare(&views[0], &views[1]).unwrap();
             changes
         };
         assert_eq!(compare(&planes, &planes).count(), 0);

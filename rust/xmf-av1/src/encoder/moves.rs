@@ -13,6 +13,7 @@ use std::ops::Range;
 use wide::{i16x8, CmpEq};
 
 use super::changes::Changes;
+use super::memory::{filled, reserve, resize, OutOfMemory};
 use super::samples::Samples;
 
 /// Side of the squares.
@@ -56,7 +57,7 @@ impl Move {
 }
 
 /// Memory of the search.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MoveFinder {
     squares: Table<Position>,
     votes: Table<u32>,
@@ -73,6 +74,15 @@ struct Position {
 }
 
 impl MoveFinder {
+    pub fn new() -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            squares: Table::new()?,
+            votes: Table::new()?,
+            rows: HashRows::default(),
+            lines: LineMatcher::default(),
+        })
+    }
+
     /// Returns the most frequent motions in the parts that changed, from the first one.
     ///
     /// `is_film` says which superblocks to ignore: the squares of a film are never exactly somewhere else.
@@ -83,11 +93,11 @@ impl MoveFinder {
         (width, height): (usize, usize),
         changes: &Changes,
         is_film: impl Fn(usize, usize) -> bool,
-    ) -> Vec<Move> {
+    ) -> Result<Vec<Move>, OutOfMemory> {
         self.squares.clear();
         self.votes.clear();
         if width < SIDE + LANES + 1 || height < SIDE {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         for (rows, columns) in changed_areas(changes, &is_film, width, height) {
@@ -101,7 +111,7 @@ impl MoveFinder {
                 if let Some(other) = squares.insert(square_key(previous.at(x, y)), position) {
                     other.is_repeated = true;
                 }
-            });
+            })?;
         }
         let mut repeated_count = 0;
         for (rows, columns) in changed_areas(changes, &is_film, width, height) {
@@ -119,26 +129,31 @@ impl MoveFinder {
                 if let Some(count) = votes.insert(key, 1) {
                     *count += 1;
                 }
-            });
+            })?;
         }
 
-        let mut moves: Vec<_> = self.votes.iter().filter(|(_, count)| *count >= MIN_VOTES).collect();
-        // The key makes the order the same each time.
-        moves.sort_unstable_by_key(|(key, count)| (std::cmp::Reverse(*count), *key));
-        let most_votes = moves.first().map_or(0, |(_, count)| *count);
-        let moves = moves.iter().map(|(key, _)| Move {
+        let mut best: Vec<(u64, u32)> = Vec::new();
+        for (key, count) in self.votes.iter().filter(|(_, count)| *count >= MIN_VOTES) {
+            // The key makes the order the same each time.
+            let is_better =
+                |other: &(u64, u32)| (std::cmp::Reverse(other.1), other.0) < (std::cmp::Reverse(count), key);
+            best.insert(best.iter().take_while(|other| is_better(other)).count(), (key, count));
+            best.truncate(MAX_MOVES);
+        }
+        let most_votes = best.first().map_or(0, |(_, count)| *count);
+        let moves = best.iter().map(|(key, _)| Move {
             x: (key >> 16) as i32 - LIMIT,
             y: (key & 0xFFFF) as i32 - LIMIT,
         });
-        let mut moves: Vec<_> = moves.take(MAX_MOVES).collect();
+        let mut moves: Vec<_> = moves.collect();
         if repeated_count >= MIN_VOTES && repeated_count > most_votes {
-            if let Some(found) = self.lines.find(previous, current, (width, height), changes) {
+            if let Some(found) = self.lines.find(previous, current, (width, height), changes)? {
                 moves.retain(|other| *other != found);
                 moves.insert(0, found);
                 moves.truncate(MAX_MOVES);
             }
         }
-        moves
+        Ok(moves)
     }
 }
 
@@ -147,6 +162,8 @@ impl MoveFinder {
 struct LineMatcher {
     /// The keys of the rows of the previous picture, with their positions, in order.
     keys: Vec<(u64, u16)>,
+    /// Those of the new picture.
+    new_keys: Vec<(u64, u16)>,
     /// Votes for each motion, from `-LIMIT`.
     votes: Vec<u32>,
 }
@@ -158,7 +175,7 @@ impl LineMatcher {
         current: Samples<'_>,
         (width, height): (usize, usize),
         changes: &Changes,
-    ) -> Option<Move> {
+    ) -> Result<Option<Move>, OutOfMemory> {
         /// Columns of superblocks to look at: those that changed the most.
         const COLUMNS: usize = 8;
         /// Rows that are at more places say nothing.
@@ -166,29 +183,29 @@ impl LineMatcher {
         /// Rows that the motion explains at least: about two lines of text.
         const MIN_ROWS: u32 = 16;
 
-        let mut columns: Vec<_> = (0..width / SUPERBLOCK)
-            .map(|column| {
-                let changed = (0..changes.row_count()).filter(|row| changes.superblock(*row, column) != 0);
-                (std::cmp::Reverse(changed.count()), column)
-            })
-            .collect();
+        let mut columns = Vec::new();
+        reserve(&mut columns, width / SUPERBLOCK)?;
+        columns.extend((0..width / SUPERBLOCK).map(|column| {
+            let changed = (0..changes.row_count()).filter(|row| changes.superblock(*row, column) != 0);
+            (std::cmp::Reverse(changed.count()), column)
+        }));
         columns.sort_unstable();
         self.votes.clear();
-        self.votes.resize(2 * LIMIT as usize + 1, 0);
+        resize(&mut self.votes, 2 * LIMIT as usize + 1, 0)?;
         for (count, column) in columns.into_iter().take(COLUMNS) {
             if count.0 == 0 {
                 break;
             }
             let has_changed = |y: &usize| changes.superblock(y / SUPERBLOCK, column) != 0;
-            let keys = |samples: Samples<'_>| {
+            for (keys, samples) in [(&mut self.keys, previous), (&mut self.new_keys, current)] {
                 let samples = samples.at(column * SUPERBLOCK, 0);
                 let rows = (0..height).filter(has_changed);
-                rows.filter_map(move |y| Some((line_key(samples.row(y, SUPERBLOCK))?, y as u16)))
-                    .collect::<Vec<_>>()
-            };
-            self.keys = keys(previous);
+                keys.clear();
+                reserve(keys, height)?;
+                keys.extend(rows.filter_map(|y| Some((line_key(samples.row(y, SUPERBLOCK))?, y as u16))));
+            }
             self.keys.sort_unstable();
-            for (key, y) in keys(current) {
+            for &(key, y) in &self.new_keys {
                 let start = self.keys.partition_point(|other| other.0 < key);
                 let places = self.keys[start..].iter().take_while(|other| other.0 == key);
                 if places.clone().take(MAX_PLACES + 1).count() > MAX_PLACES {
@@ -204,8 +221,9 @@ impl LineMatcher {
         }
         // The shortest one when several motions explain as much.
         let motions = (-LIMIT..=LIMIT).zip(&self.votes);
-        let (y, votes) = motions.max_by_key(|(y, votes)| (**votes, std::cmp::Reverse(y.abs()), *y))?;
-        (y != 0 && *votes >= MIN_ROWS).then_some(Move { x: 0, y })
+        let best = motions.max_by_key(|(y, votes)| (**votes, std::cmp::Reverse(y.abs()), *y));
+        let best = best.filter(|(y, votes)| *y != 0 && **votes >= MIN_ROWS);
+        Ok(best.map(|(y, _)| Move { x: 0, y }))
     }
 }
 
@@ -270,7 +288,7 @@ impl HashRows {
         rows: Range<usize>,
         columns: Range<usize>,
         mut found: impl FnMut(usize, usize),
-    ) {
+    ) -> Result<(), OutOfMemory> {
         /// Odd numbers. The hash of twice as many samples is the one of the first half times a power, plus the other one.
         const ROW_FACTOR: i16 = 0x6A35;
         const COLUMN_FACTOR: i16 = 0x3C6F;
@@ -279,13 +297,17 @@ impl HashRows {
         }
 
         if rows.is_empty() || columns.is_empty() {
-            return;
+            return Ok(());
         }
         let count = columns.len().next_multiple_of(LANES);
         // The hashes of the parts need some columns more.
-        self.parts.iter_mut().for_each(|row| row.resize(count + LANES, 0));
+        for row in &mut self.parts {
+            resize(row, count + LANES, 0)?;
+        }
         let all = self.one.iter_mut().chain(&mut self.two).chain(&mut self.four);
-        all.for_each(|row| row.resize(count, 0));
+        for row in all {
+            resize(row, count, 0)?;
+        }
 
         /// Joins the hashes of the samples before with those of the next ones.
         #[inline(always)]
@@ -341,6 +363,7 @@ impl HashRows {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -353,19 +376,19 @@ struct Table<T> {
     used: Vec<u16>,
 }
 
-impl<T: Copy + Default> Default for Table<T> {
-    fn default() -> Self {
-        Self {
-            cells: vec![(0, T::default()); 1 << Self::BITS],
-            used: Vec::new(),
-        }
-    }
-}
-
 impl<T: Copy + Default> Table<T> {
     const BITS: u32 = 15;
     /// How many cells are tried for a key.
     const TRIES: usize = 8;
+
+    fn new() -> Result<Self, OutOfMemory> {
+        let mut used = Vec::new();
+        reserve(&mut used, 1 << Self::BITS)?;
+        Ok(Self {
+            cells: filled((0, T::default()), 1 << Self::BITS)?,
+            used,
+        })
+    }
 
     fn clear(&mut self) {
         for cell in self.used.drain(..) {
@@ -442,9 +465,12 @@ mod tests {
             height: HEIGHT,
         };
         let mut changes = Changes::default();
-        changes.compare(&view(previous), &view(current));
+        changes.compare(&view(previous), &view(current)).unwrap();
         let (previous, current) = (Samples::new(previous, WIDTH), Samples::new(current, WIDTH));
-        MoveFinder::default().find(previous, current, (WIDTH, HEIGHT), &changes, |_, _| false)
+        let mut finder = MoveFinder::new().unwrap();
+        finder
+            .find(previous, current, (WIDTH, HEIGHT), &changes, |_, _| false)
+            .unwrap()
     }
 
     /// Copies the samples of a rectangle from a place that is `x` and `y` away.
@@ -515,8 +541,11 @@ mod tests {
         let view = Samples::new(&samples, 64);
         let mut changes = Changes::default();
         for size in [(8, 8), (16, 8), (24, 8), (8, 64)] {
-            changes.set_all(size.0, size.1);
-            assert_eq!(MoveFinder::default().find(view, view, size, &changes, |_, _| false), []);
+            changes.set_all(size.0, size.1).unwrap();
+            let found = MoveFinder::new()
+                .unwrap()
+                .find(view, view, size, &changes, |_, _| false);
+            assert_eq!(found, Ok(vec![]));
         }
     }
 }

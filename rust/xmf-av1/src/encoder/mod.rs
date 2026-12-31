@@ -10,6 +10,7 @@ mod error;
 mod headers;
 mod history;
 mod image;
+mod memory;
 mod motion;
 mod moves;
 mod palette;

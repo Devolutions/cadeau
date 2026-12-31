@@ -9,6 +9,7 @@ use wide::u8x16;
 use super::changes::{Changes, PictureView};
 use super::distortion::{is_equal, sad, subtract, transformed_sum};
 use super::history::{FrameChanges, MAX_OLDER};
+use super::memory::{reserve, resize, OutOfMemory};
 use super::motion::MotionSearch;
 use super::moves::Move;
 use super::rate::{RateControl, Residuals};
@@ -206,7 +207,7 @@ pub struct Analysis {
 
 impl Analysis {
     /// Looks at the squares that changed, and returns what they need.
-    pub fn run(&mut self, pictures: &Pictures<'_>, threads: usize) -> Residuals {
+    pub fn run(&mut self, pictures: &Pictures<'_>, threads: usize) -> Result<Residuals, OutOfMemory> {
         (self.columns, self.rows) = (pictures.source.width / SQUARE, pictures.source.height / SQUARE);
         self.squares.clear();
         let unchanged = Square {
@@ -214,18 +215,16 @@ impl Analysis {
             colours: Colours::ALL,
             ..Square::OUTSIDE
         };
-        self.squares.resize(self.columns * self.rows, unchanged);
+        resize(&mut self.squares, self.columns * self.rows, unchanged)?;
+        let superblock_count = self.columns.div_ceil(SUPERBLOCK) * self.rows.div_ceil(SUPERBLOCK);
         self.refined.clear();
-        self.refined.resize(
-            self.columns.div_ceil(SUPERBLOCK) * self.rows.div_ceil(SUPERBLOCK),
-            false,
-        );
+        resize(&mut self.refined, superblock_count, false)?;
         (self.moved_count, self.film_count, self.new_count) = (0, 0, 0);
         self.older_counts = [0; MAX_OLDER];
-        self.motions.resize(self.refined.len(), None);
+        resize(&mut self.motions, superblock_count, None)?;
         self.films.clear();
-        self.films.resize(self.refined.len(), false);
-        self.look_at_all(pictures, threads);
+        resize(&mut self.films, superblock_count, false)?;
+        self.look_at_all(pictures, threads)?;
         let mut residuals = Residuals::default();
         for superblock_row in 0..pictures.changes.row_count() {
             for (superblock_column, mask) in pictures.changes.row(superblock_row).iter().enumerate() {
@@ -249,17 +248,17 @@ impl Analysis {
                 }
             }
         }
-        residuals
+        Ok(residuals)
     }
 
     /// Looks at each square that changed.
-    fn look_at_all(&mut self, pictures: &Pictures<'_>, threads: usize) {
+    fn look_at_all(&mut self, pictures: &Pictures<'_>, threads: usize) -> Result<(), OutOfMemory> {
         /// Threads are only worth it for more squares.
         const MIN_CHANGES: usize = 4000;
 
         let columns = self.columns;
         if columns == 0 {
-            return;
+            return Ok(());
         }
         let look_at_rows = |(first_row, squares): (usize, &mut [Square])| {
             for (index, square) in squares.iter_mut().enumerate() {
@@ -276,8 +275,16 @@ impl Analysis {
             threads
         };
         let rows = self.squares.chunks_mut(columns * SUPERBLOCK).enumerate();
-        let jobs = rows.map(|(index, squares)| (index * SUPERBLOCK, squares)).collect();
-        run_jobs(threads, jobs, look_at_rows);
+        let jobs = rows.map(|(index, squares)| (index * SUPERBLOCK, squares));
+        if threads == 1 {
+            jobs.for_each(look_at_rows);
+        } else {
+            let mut list = Vec::new();
+            reserve(&mut list, jobs.len())?;
+            list.extend(jobs);
+            run_jobs(threads, list, look_at_rows);
+        }
+        Ok(())
     }
 
     /// The positions of the squares of a superblock that are in a mask, and in the picture.
@@ -602,7 +609,7 @@ mod tests {
             .collect();
         let plane = Samples::new(&samples, SIDE);
         let mut changes = Changes::default();
-        changes.set_all(SIDE, SIDE);
+        changes.set_all(SIDE, SIDE).unwrap();
         let pictures = Pictures {
             source: PictureView {
                 planes: [plane; 3],

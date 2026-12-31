@@ -2,6 +2,7 @@
 
 use super::changes::PictureView;
 use super::error::EncodeError;
+use super::memory::{filled, OutOfMemory};
 use super::samples::Samples;
 
 /// Samples of a plane, one byte each.
@@ -69,13 +70,15 @@ pub struct Source {
 impl Source {
     const SUPERBLOCK: usize = 64;
 
-    pub fn new(width: usize, height: usize) -> Self {
+    pub fn new(width: usize, height: usize) -> Result<Self, OutOfMemory> {
         let mut source = Self {
             planes: Default::default(),
             size: (width, height),
         };
-        source.planes = std::array::from_fn(|plane| vec![0; source.stride(plane) * source.allocated_rows(plane)]);
-        source
+        for plane in 0..3 {
+            source.planes[plane] = filled(0, source.stride(plane) * source.allocated_rows(plane))?;
+        }
+        Ok(source)
     }
 
     fn stride(&self, plane: usize) -> usize {
@@ -132,7 +135,7 @@ mod tests {
         let chroma = [50, 51, 52, 0, 53, 54, 55];
         let planes = [(&luma[..], 7), (&chroma, 4), (&chroma, 4)].map(|(data, stride)| ImagePlane { data, stride });
         let image = Image::new(5, 3, planes).expect("the planes are large enough");
-        let mut source = Source::new(5, 3);
+        let mut source = Source::new(5, 3).unwrap();
         source.copy_from(&image);
 
         assert_eq!(source.plane(0).row(1, 8), [7, 8, 9, 10, 11, 11, 11, 11]);

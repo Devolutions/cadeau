@@ -19,14 +19,26 @@ pub struct RangeEncoder {
 
 impl RangeEncoder {
     /// `is_adaptive` is false when the probabilities stay the same.
+    #[cfg(test)]
     pub fn new(is_adaptive: bool) -> Self {
+        Self::with_memory(Vec::new(), is_adaptive)
+    }
+
+    /// The same, with memory from another encoder. What it has is lost.
+    pub fn with_memory(mut data: Vec<u8>, is_adaptive: bool) -> Self {
+        data.clear();
         Self {
-            data: Vec::new(),
+            data,
             low: 0,
             pending: 0,
             range: 1 << 15,
             is_adaptive,
         }
+    }
+
+    /// The bytes that are written, to prepare memory for the next ones.
+    pub fn data_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.data
     }
 
     /// Writes a symbol with `symbol_count` values, and adapts its probabilities.

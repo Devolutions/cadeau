@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use super::analysis::{Analysis, Pictures};
 use super::changes::Changes;
+use super::coding::TileMemory;
 use super::coding::WrittenTile;
 use super::config::EncoderConfig;
 use super::error::{ConfigError, EncodeError};
 use super::headers::{frame_header, sequence_header, FrameSettings};
 use super::history::{History, Placement, StoredPicture, MAX_OLDER};
 use super::image::{Image, Source};
+use super::memory::{filled, OutOfMemory};
 use super::moves::MoveFinder;
 use super::rate::{RateControl, Residuals};
 use super::samples::Samples;
@@ -53,8 +55,8 @@ pub struct Encoder {
     /// Memory for the next image and its picture.
     source: Option<Source>,
     spare: [Plane<u8>; 3],
-    /// Memory for the tiles, when there are several ones.
-    tile_planes: Vec<[Plane<u8>; 3]>,
+    /// Memory for the tiles.
+    tile_memory: Vec<TileMemory>,
 }
 
 impl Encoder {
@@ -62,7 +64,7 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if a setting is out of its range.
+    /// Returns an error if a setting is out of its range, or if there is not enough memory.
     pub fn new(config: EncoderConfig) -> Result<Self, ConfigError> {
         config.check()?;
         Ok(Self {
@@ -71,11 +73,11 @@ impl Encoder {
             history: History::new(config.width, config.height),
             cdfs: None,
             changes: Changes::default(),
-            move_finder: MoveFinder::default(),
+            move_finder: MoveFinder::new()?,
             analysis: Analysis::default(),
             source: None,
             spare: Default::default(),
-            tile_planes: Vec::new(),
+            tile_memory: Vec::new(),
             config,
         })
     }
@@ -103,15 +105,27 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the image does not have the size of the configuration. The encoder can go on.
+    /// Returns an error if the image does not have the size of the configuration, or if there is not enough memory. The
+    /// encoder can go on: after the second one, its next frame is a key frame.
     pub fn encode(&mut self, image: &Image<'_>, time: Duration, needs_key: bool) -> Result<Packet, EncodeError> {
         if (image.width(), image.height()) != (self.config.width, self.config.height) {
             return Err(EncodeError::WrongSize);
         }
-        let mut image_copy = self.source.take().unwrap_or_else(|| {
-            let (width, height) = (self.config.width, self.config.height);
-            Source::new(width as usize, height as usize)
-        });
+        let result = self.encode_image(image, time, needs_key);
+        if result.is_err() {
+            // The state is not complete. Without the last picture, the next frame is a key frame.
+            self.history = History::new(self.config.width, self.config.height);
+            (self.source, self.spare) = (None, Default::default());
+            self.tile_memory = Vec::new();
+        }
+        Ok(result?)
+    }
+
+    fn encode_image(&mut self, image: &Image<'_>, time: Duration, needs_key: bool) -> Result<Packet, OutOfMemory> {
+        let mut image_copy = match self.source.take() {
+            Some(source) => source,
+            None => Source::new(self.config.width as usize, self.config.height as usize)?,
+        };
         image_copy.copy_from(image);
         let source = image_copy.view();
         let last = self.history.last().filter(|_| !needs_key);
@@ -121,7 +135,7 @@ impl Encoder {
         let mut older_slots = Vec::new();
         if let Some(last) = last {
             let previous = last.source.view();
-            self.changes.compare(&previous, &source);
+            self.changes.compare(&previous, &source)?;
             let size = (source.width, source.height);
             let analysis = &self.analysis;
             moves = self.move_finder.find(
@@ -130,10 +144,10 @@ impl Encoder {
                 size,
                 &self.changes,
                 |row, column| analysis.is_film_superblock(row, column),
-            );
+            )?;
             older_slots = self.history.find_older(&source, &self.changes);
         } else {
-            self.changes.set_all(source.width, source.height);
+            self.changes.set_all(source.width, source.height)?;
         }
         let older: Vec<_> = older_slots.iter().filter_map(|slot| self.history.get(*slot)).collect();
         let older_sources: Vec<_> = older.iter().map(|picture| picture.source.view()).collect();
@@ -152,7 +166,7 @@ impl Encoder {
             older: &older_sources,
         };
         self.rate.start(time);
-        let mut residuals = self.analysis.run(&pictures, self.config.threads);
+        let mut residuals = self.analysis.run(&pictures, self.config.threads)?;
         self.analysis
             .refine(&pictures, qualities[0], &self.rate, &mut residuals);
         let quantizer = self.rate.quantizer(&residuals, self.analysis.has_new_film());
@@ -197,19 +211,20 @@ impl Encoder {
             let columns = tiles.column_starts.windows(2);
             columns.map(|columns| (rows[0]..rows[1], columns[0]..columns[1]))
         });
-        let mut memory = std::mem::take(&mut self.tile_planes);
+        let mut memory = std::mem::take(&mut self.tile_memory);
         memory.resize_with(tiles.count().max(memory.len()), Default::default);
         let jobs: Vec<_> = areas.zip(memory).collect();
-        let mut tiles = run_jobs(self.config.threads, jobs, |(area, planes)| {
-            encode_tile(&info, &references, area, &input, cdfs.clone(), planes)
+        let tiles = run_jobs(self.config.threads, jobs, |(area, memory)| {
+            encode_tile(&info, &references, area, &input, cdfs.clone(), memory)
         });
+        let mut tiles = tiles.into_iter().collect::<Result<Vec<_>, _>>()?;
         let context_tile = (0..tiles.len())
             .max_by_key(|index| tiles[*index].data.len())
             .unwrap_or(0);
         let mut new_cdfs = tiles[context_tile].cdfs.clone();
         new_cdfs.reset_counts();
         let data: Vec<_> = tiles.iter_mut().map(|tile| std::mem::take(&mut tile.data)).collect();
-        let (mut new_planes, grids, new_qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_planes);
+        let (mut new_planes, grids, new_qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_memory)?;
         filter_frame(&info, &mut new_planes, &grids, &[], self.config.threads);
 
         let mut packet = Vec::new();
@@ -220,8 +235,11 @@ impl Encoder {
         set_size_bytes(&mut header.tiles, &data);
         let mut w = BitWriter::new();
         header.write(&mut w, &self.sequence, &self.history.headers());
-        write_frame(w, &header.tiles, &data, &mut packet);
+        write_frame(w, &header.tiles, &data, &mut packet)?;
         self.rate.finish(packet.len());
+        for (memory, data) in self.tile_memory.iter_mut().zip(data) {
+            memory.data = data;
+        }
 
         self.cdfs = Some(new_cdfs);
         let picture = StoredPicture {
@@ -273,12 +291,15 @@ fn join_tiles(
     frame: &FrameInfo<'_>,
     mut tiles: Vec<WrittenTile>,
     spare: &mut [Plane<u8>; 3],
-    free: &mut Vec<[Plane<u8>; 3]>,
-) -> ([Plane<u8>; 3], BlockGrids, Vec<u8>) {
+    free: &mut Vec<TileMemory>,
+) -> Result<([Plane<u8>; 3], BlockGrids, Vec<u8>), OutOfMemory> {
     if tiles.len() == 1 {
         let tile = tiles.remove(0);
-        free.push(std::mem::take(spare));
-        return (tile.planes, tile.grids, tile.qualities);
+        free.push(TileMemory {
+            planes: std::mem::take(spare),
+            ..TileMemory::default()
+        });
+        return Ok((tile.planes, tile.grids, tile.qualities));
     }
     let mut planes = std::mem::take(spare);
     for (index, plane) in planes.iter_mut().enumerate() {
@@ -288,7 +309,7 @@ fn join_tiles(
     }
     let mut grids = BlockGrids::new(frame, frame.rows, frame.columns);
     let columns = frame.columns / 2;
-    let mut qualities = vec![0; columns * frame.rows / 2];
+    let mut qualities = filled(0, columns * frame.rows / 2)?;
     for tile in tiles {
         let (row, column) = tile.origin;
         for (index, plane) in planes.iter_mut().enumerate() {
@@ -300,9 +321,12 @@ fn join_tiles(
         for (line, values) in lines.zip(tile.qualities.chunks_exact(tile.columns / 2)) {
             line[column / 2..][..values.len()].copy_from_slice(values);
         }
-        free.push(tile.planes);
+        free.push(TileMemory {
+            planes: tile.planes,
+            ..TileMemory::default()
+        });
     }
-    (planes, grids, qualities)
+    Ok((planes, grids, qualities))
 }
 
 impl fmt::Debug for Encoder {
