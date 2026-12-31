@@ -11,7 +11,7 @@ use crate::file::check_is_other;
 use crate::{Colors, Container, Error, VideoCodec};
 
 /// Packet of a recording.
-pub(super) enum InputPacket<'a> {
+pub(crate) enum InputPacket<'a> {
     Video(VideoPacket<'a>),
     /// Sound or text of a WebM file.
     Other(Packet<'a>),
@@ -22,17 +22,17 @@ pub(super) enum InputPacket<'a> {
     },
 }
 
-pub(super) struct VideoPacket<'a> {
-    pub(super) data: &'a [u8],
-    pub(super) time_ns: u64,
+pub(crate) struct VideoPacket<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) time_ns: u64,
     /// Whether decoding can start here, according to both the file and the stream.
-    pub(super) is_key_frame: bool,
-    pub(super) additions: &'a [BlockAddition],
+    pub(crate) is_key_frame: bool,
+    pub(crate) additions: &'a [BlockAddition],
 }
 
 /// The recording. It gives the same packets each time that it is read.
 #[derive(Debug)]
-pub(super) struct Input {
+pub(crate) struct Input {
     /// The same file as the one of the source.
     file: File,
     source: Source,
@@ -49,7 +49,7 @@ enum Source {
 }
 
 impl Input {
-    pub(super) fn open(path: &Path) -> Result<Self, RewriteError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, RewriteError> {
         let mut file = File::open(path).map_err(Error::Open)?;
         let container = Container::detect(&mut file)?;
         let copy = file.try_clone().map_err(Error::Open)?;
@@ -80,18 +80,32 @@ impl Input {
     }
 
     /// Fails if a path leads to this file. A path without a file is right.
-    pub(super) fn check_is_other(&self, path: &Path) -> Result<(), RewriteError> {
+    pub(crate) fn check_is_other(&self, path: &Path) -> Result<(), RewriteError> {
         check_is_other(&self.file, path).or_else(|error| match error.kind() {
             io::ErrorKind::NotFound => Ok(()),
             _ => Err(RewriteError::Create(error)),
         })
     }
 
-    pub(super) fn codec(&self) -> VideoCodec {
+    pub(crate) fn codec(&self) -> VideoCodec {
         self.codec
     }
 
-    pub(super) fn duration_ns(&self) -> Option<u64> {
+    /// Returns the width and the height that the file tells.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        match &self.source {
+            Source::WebM { reader, video } => match reader.header().track(*video).map(|track| &track.settings) {
+                Some(TrackSettings::Video(settings)) => (settings.size.width, settings.size.height),
+                _ => (0, 0),
+            },
+            Source::Mp4(frames) => {
+                let size = frames.recording().dimensions();
+                (size.width, size.height)
+            }
+        }
+    }
+
+    pub(crate) fn duration_ns(&self) -> Option<u64> {
         match &self.source {
             Source::WebM { reader, .. } => reader.duration_ns(),
             Source::Mp4(frames) => Some(frames.recording().duration_ns()),
@@ -99,7 +113,7 @@ impl Input {
     }
 
     /// Returns the tracks of a WebM file.
-    pub(super) fn tracks(&self) -> BTreeMap<TrackNumber, Track> {
+    pub(crate) fn tracks(&self) -> BTreeMap<TrackNumber, Track> {
         let Source::WebM { reader, .. } = &self.source else {
             return BTreeMap::new();
         };
@@ -109,7 +123,7 @@ impl Input {
     }
 
     /// Returns the header of a copy.
-    pub(super) fn header(&mut self) -> Result<FileHeader, RewriteError> {
+    pub(crate) fn header(&mut self) -> Result<FileHeader, RewriteError> {
         match &mut self.source {
             Source::WebM { reader, .. } => {
                 let header = xmf_webm::copy_header(reader).map_err(Error::Webm)?;
@@ -120,13 +134,23 @@ impl Input {
                 let mut video = xmf_mp4::VideoTrack::new(recording.codec());
                 video.size = Some(recording.dimensions());
                 video.colour = recording.colour();
-                Ok(FileHeader::Mp4(MovieHeader::new(video)))
+                let mut header = MovieHeader::new(video);
+                header.tags = recording.tags().to_vec();
+                Ok(FileHeader::Mp4(header))
             }
         }
     }
 
+    /// Returns whether the file has a track that copies do not have yet: the sound or the events of an MP4 file.
+    pub(crate) fn has_lost_tracks(&self) -> bool {
+        match &self.source {
+            Source::WebM { .. } => false,
+            Source::Mp4(frames) => frames.recording().audio().is_some() || frames.recording().has_events(),
+        }
+    }
+
     /// Returns the colors that the file tells.
-    pub(super) fn colors(&self) -> Colors {
+    pub(crate) fn colors(&self) -> Colors {
         match &self.source {
             Source::WebM { reader, video } => match reader.header().track(*video).map(|track| &track.settings) {
                 Some(TrackSettings::Video(settings)) => Colors::from_webm(settings).unwrap_or(Colors::UNKNOWN),
@@ -139,7 +163,7 @@ impl Input {
     }
 
     /// Fails if encoding the pictures again would lose something that `rewrite` does not accept.
-    pub(super) fn check_can_encode(&self, rewrite: &mut impl Rewrite) -> Result<(), RewriteError> {
+    pub(crate) fn check_can_encode(&self, rewrite: &mut impl Rewrite) -> Result<(), RewriteError> {
         let tracks = self.tracks();
         let mut videos = tracks.values().filter_map(|track| match &track.settings {
             TrackSettings::Video(video) => Some(video),
@@ -156,7 +180,7 @@ impl Input {
     }
 
     /// Gives all the packets, in the order of the file. Damaged parts are left out.
-    pub(super) fn read(
+    pub(crate) fn read(
         &mut self,
         mut take: impl FnMut(InputPacket<'_>) -> Result<(), RewriteError>,
     ) -> Result<(), RewriteError> {

@@ -38,7 +38,7 @@ pub struct PictureBuffer {
 
 impl PictureBuffer {
     /// Copies a picture that has the colors of the stream.
-    pub(super) fn new(picture: &Picture<'_>, file_colors: Colors) -> Self {
+    pub(crate) fn new(picture: &Picture<'_>, file_colors: Colors) -> Self {
         let format = PictureFormat {
             width: picture.width,
             height: picture.height,

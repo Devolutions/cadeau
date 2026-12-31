@@ -23,6 +23,8 @@ pub enum RewriteError {
     InputChanged,
     /// [`Rewrite::progress`](crate::Rewrite::progress) stopped the copy.
     Cancelled,
+    /// [`Rewrite::check`](crate::Rewrite::check) refused the copy.
+    Refused,
 }
 
 impl fmt::Display for RewriteError {
@@ -36,6 +38,7 @@ impl fmt::Display for RewriteError {
             Self::Encode(_) => f.write_str("failed to encode a picture"),
             Self::InputChanged => f.write_str("the recording changed while it was read"),
             Self::Cancelled => f.write_str("the copy was cancelled"),
+            Self::Refused => f.write_str("the copy is not right"),
         }
     }
 }
@@ -48,7 +51,7 @@ impl error::Error for RewriteError {
             Self::Webm(error) => Some(error),
             Self::Mp4(error) => Some(error),
             Self::Encode(error) => Some(error),
-            Self::Unsupported(_) | Self::InputChanged | Self::Cancelled => None,
+            Self::Unsupported(_) | Self::InputChanged | Self::Cancelled | Self::Refused => None,
         }
     }
 }

@@ -1,0 +1,136 @@
+use core::ops::{ControlFlow, Range};
+use std::path::Path;
+
+use super::area::{is_during, regions, HiddenArea};
+use super::RedactError;
+use crate::checker::checking_threads;
+use crate::rewrite::{report, Input, InputPacket, Plan};
+use crate::{
+    Colors, EncodeError, Error, Group, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError,
+    VideoDecoder,
+};
+
+/// Reads a copy and decodes the groups that the areas touch. Returns why it is not right.
+///
+/// This finds the groups and the times again, from the file alone.
+pub(super) fn check(
+    copy: &Path,
+    areas: &[HiddenArea],
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Option<RedactError>, RewriteError> {
+    let mut touched = Touched { areas, progress };
+    let mut input = Input::open(copy)?;
+    let plan = Plan::new(&mut input, &mut touched)?;
+    let mut check = Check {
+        areas,
+        decoder: VideoDecoder::new(input.codec(), checking_threads()),
+        file_colors: input.colors(),
+        pending: None,
+        is_decoding: false,
+        was_applied: vec![false; areas.len()],
+        is_hidden: true,
+    };
+
+    let mut started = 0usize;
+    let mut done = 0;
+    input.read(|packet| {
+        let InputPacket::Video(packet) = packet else {
+            return Ok(());
+        };
+        if packet.is_key_frame {
+            check.finish_group(packet.time_ns)?;
+            started += 1;
+        }
+        let Some(group) = started.checked_sub(1).and_then(|index| plan.groups.get(index)) else {
+            return Err(RewriteError::InputChanged);
+        };
+        if group.is_encoded {
+            check.is_decoding = true;
+            check.is_hidden &= check.decoder.decode(packet.data, packet.time_ns).is_ok();
+            check.take_pictures();
+        }
+        done += group.packet_work();
+        report(&mut touched, plan.progress(done))
+    })?;
+    check.finish_group(plan.end_ns)?;
+
+    Ok(if !check.is_hidden {
+        Some(RedactError::NotHidden)
+    } else if check.was_applied.contains(&false) {
+        // The end of the recording was not known before.
+        Some(RedactError::InvalidTime)
+    } else {
+        None
+    })
+}
+
+struct Check<'a> {
+    areas: &'a [HiddenArea],
+    decoder: VideoDecoder,
+    file_colors: Colors,
+    /// The last picture, with its time. The next one tells how long it is shown.
+    pending: Option<(PictureBuffer, u64)>,
+    /// Whether the decoder got a packet of the group.
+    is_decoding: bool,
+    /// Whether there was a picture for each area.
+    was_applied: Vec<bool>,
+    is_hidden: bool,
+}
+
+impl Check<'_> {
+    fn finish_group(&mut self, next_ns: u64) -> Result<(), RewriteError> {
+        if !self.is_decoding {
+            return Ok(());
+        }
+        self.is_decoding = false;
+        self.decoder.flush();
+        self.take_pictures();
+        self.check_pending(next_ns);
+        self.decoder.reset().map_err(Error::Decode)?;
+        Ok(())
+    }
+
+    fn take_pictures(&mut self) {
+        while let Some(picture) = self.decoder.next_picture() {
+            let time_ns = picture.time_ns;
+            let picture = PictureBuffer::new(&picture, self.file_colors);
+            self.check_pending(time_ns);
+            self.pending = Some((picture, time_ns));
+        }
+    }
+
+    fn check_pending(&mut self, end_ns: u64) {
+        let Some((picture, time_ns)) = self.pending.take() else {
+            return;
+        };
+        let shown = time_ns..end_ns;
+        let format = *picture.format();
+        let mut regions = regions(self.areas, &shown, (format.width, format.height));
+        self.is_hidden &= regions.all(|region| region.is_black(&format, picture.planes()));
+        for (area, was_applied) in self.areas.iter().zip(&mut self.was_applied) {
+            *was_applied |= is_during(&shown, &area.time);
+        }
+    }
+}
+
+/// Finds the groups that the areas touch.
+struct Touched<'a, P> {
+    areas: &'a [HiddenArea],
+    progress: P,
+}
+
+impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Touched<'_, P> {
+    fn needs_encoding(&mut self, group: &Group) -> bool {
+        let shown: Range<u64> = group.start_ns..group.end_ns;
+        self.areas.iter().any(|area| is_during(&shown, &area.time))
+    }
+
+    fn create_encoder(&mut self, _: &Group, _: &PictureFormat) -> Result<Box<dyn PictureEncoder>, EncodeError> {
+        // Nothing is encoded here.
+        Err(EncodeError::Failed)
+    }
+
+    fn progress(&mut self, progress: Progress) -> ControlFlow<()> {
+        (self.progress)(progress)
+    }
+}

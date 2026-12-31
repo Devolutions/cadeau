@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use xmf_webm::{Track, TrackNumber};
 
 use super::input::{Input, InputPacket, VideoPacket};
-use super::plan::{Plan, PlannedGroup, READING_PART};
+use super::plan::{Plan, PlannedGroup};
 use super::writer::Output;
-use super::{report, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary};
+use super::{report, PictureBuffer, PictureEncoder, PictureFormat, Rewrite, RewriteError, Summary};
 use crate::checker::checking_threads;
 use crate::{Colors, DecodeError, EncodeError, Error, VideoCodec, VideoDecoder};
 
@@ -121,9 +121,7 @@ impl<'a, R: Rewrite> Run<'a, R> {
         }
 
         self.done_work += group.packet_work();
-        #[allow(clippy::cast_precision_loss)] // It is only for the progress.
-        let part = self.done_work as f64 / self.plan.total_work.max(1) as f64;
-        report(self.rewrite, Progress::new(READING_PART + part * (1.0 - READING_PART)))
+        report(self.rewrite, self.plan.progress(self.done_work))
     }
 
     /// Decodes a packet, unless it needs one that is missing.

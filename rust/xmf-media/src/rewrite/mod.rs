@@ -19,8 +19,8 @@ use std::time::Duration;
 pub use buffer::{PictureBuffer, PictureFormat};
 pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
-use input::Input;
-use plan::Plan;
+pub(crate) use input::{Input, InputPacket};
+pub(crate) use plan::Plan;
 use run::Run;
 pub use writer::FileHeader;
 use writer::Output;
@@ -32,7 +32,8 @@ use crate::{EncodeError, EncodedPicture};
 pub trait Rewrite {
     /// Tells whether to encode the pictures of a group again. Otherwise, their packets are copied without a change.
     ///
-    /// This is called once for each group, in order, before anything is written.
+    /// This is called once for each group, in order, before anything is written. The groups before one that is encoded can be encoded
+    /// too: some encoders make frames that are not shown, and that can already have what comes later.
     fn needs_encoding(&mut self, group: &Group) -> bool;
 
     /// Tells whether pictures can be encoded again although the copy loses something. Otherwise, this is an error.
@@ -66,7 +67,8 @@ pub trait Rewrite {
     /// Changes the header of the copy, or replaces it for another codec or container.
     ///
     /// `header` is the one of the recording. `packet` is the first one of the video, for the settings that some codecs need. The
-    /// video goes to the first video track, and the other tracks must keep their numbers. An MP4 file only gets the video.
+    /// video goes to the first video track, and the other tracks must keep their numbers. An MP4 file only gets the video and
+    /// the tags.
     ///
     /// # Errors
     ///
@@ -83,6 +85,15 @@ pub trait Rewrite {
     /// Receives the progress, first with 0, and then often. [`ControlFlow::Break`] stops the copy, and nothing stays of it.
     fn progress(&mut self, _progress: Progress) -> ControlFlow<()> {
         ControlFlow::Continue(())
+    }
+
+    /// Checks the copy once it is complete, before it gets its name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the copy is not right, for example with [`RewriteError::Refused`]. It is then removed.
+    fn check(&mut self, _copy: &Path) -> Result<(), RewriteError> {
+        Ok(())
     }
 }
 
@@ -171,10 +182,17 @@ impl Progress {
             total: Self::TOTAL,
         }
     }
+
+    /// Returns the progress of a work that this one is a part of, such as the half from 0.5 to 1.
+    #[allow(clippy::cast_precision_loss)] // It is only a display.
+    pub(crate) fn scaled(self, part: Range<f64>) -> Self {
+        let done = self.done as f64 / self.total.max(1) as f64;
+        Self::new(part.start + done * (part.end - part.start))
+    }
 }
 
 /// Tells the progress, and stops the copy if asked.
-fn report(rewrite: &mut impl Rewrite, progress: Progress) -> Result<(), RewriteError> {
+pub(crate) fn report(rewrite: &mut impl Rewrite, progress: Progress) -> Result<(), RewriteError> {
     match rewrite.progress(progress) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => Err(RewriteError::Cancelled),
@@ -198,7 +216,7 @@ pub struct Summary {
 /// Each group is either copied without a change, or decoded, [changed](Rewrite::change) and encoded. The packets of a group that is
 /// encoded are never copied. After one that cannot be decoded, the others are left out up to the next key frame, since they would give
 /// wrong pictures. A picture that another one replaces at the same time is left out too. The times stay the same. Sound, texts, chapters and tags are copied,
-/// except the tags that count what is in the file.
+/// except the tags that count what is in the file. From an MP4 file, only the tags are.
 ///
 /// The copy is first written in a new file with `.part` after its name, or `.part2` and so on if there is one. It only gets its name once it is complete, and then replaces a
 /// file that has the same one. When this fails, that other file is still there, and the part is removed.
@@ -206,7 +224,8 @@ pub struct Summary {
 /// # Errors
 ///
 /// Fails when a file cannot be read or written, when both are the same, when the recording has no picture that can be decoded, when
-/// a track is encrypted, when [`Rewrite`] stops the copy, and when it does not [accept](Rewrite::accepts) a loss.
+/// a track is encrypted, when [`Rewrite`] stops the copy or [refuses](Rewrite::check) it, and when it does not
+/// [accept](Rewrite::accepts) a loss.
 pub fn rewrite_file(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -221,6 +240,7 @@ pub fn rewrite_file(
     let (file, mut part) = PartFile::create(output).map_err(RewriteError::Create)?;
     let header = input.header()?;
     let summary = Run::new(rewrite, plan, &input, Output::new(BufWriter::new(file), header)).run(&mut input)?;
+    rewrite.check(&part.path)?;
     replace(&part.path, output).map_err(RewriteError::Create)?;
     part.is_complete = true;
     Ok(summary)

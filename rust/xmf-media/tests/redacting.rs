@@ -1,0 +1,485 @@
+//! Tests of the copies where something is hidden.
+
+#![allow(clippy::unwrap_used)] // A panic is how a test fails.
+
+mod recordings;
+
+use std::fs;
+use std::io::Cursor;
+use std::ops::ControlFlow;
+use std::path::Path;
+
+use recordings::{
+    encode, frame, level, recording, webm_header, Packet, TempFile, CODECS, HEIGHT, KEY_FRAMES, PICTURES, STEP_NS,
+    WIDTH,
+};
+use xmf_media::{
+    EncodeError, Error, RedactArea, RedactError, RedactSummary, Redactor, RewriteError, VideoCodec, VideoDecoder,
+    VideoFile,
+};
+use xmf_webm::{Chapter, ChapterTitle, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track};
+use {xmf_color as _, xmf_opus as _, xmf_vorbis as _};
+
+const MS: u64 = 1_000_000;
+/// The area of the tests, from an odd position to another one.
+const LEFT: u32 = 33;
+const TOP: u32 = 17;
+const SIDE: u32 = 50;
+
+fn time(index: u8) -> u64 {
+    u64::from(index) * STEP_NS
+}
+
+fn area(start_ns: u64, end_ns: u64) -> RedactArea {
+    RedactArea {
+        x: LEFT,
+        y: TOP,
+        width: SIDE,
+        height: SIDE,
+        start_ns,
+        end_ns,
+        picture_size: None,
+    }
+}
+
+fn run(redactor: &Redactor, input: &Path) -> (TempFile, Result<RedactSummary, RedactError>) {
+    let name = input.file_name().unwrap().to_str().unwrap();
+    let output = TempFile(input.with_file_name(format!("{name}-copy")));
+    let result = redactor.run(&output.0, |_| ControlFlow::Continue(()));
+    assert!(!input.with_file_name(format!("{name}-copy.part")).exists());
+    assert_eq!(output.0.exists(), result.is_ok());
+    (output, result)
+}
+
+/// Hides areas, and returns the copy with the number of pictures that were encoded.
+fn hide(input: &TempFile, areas: &[RedactArea]) -> (TempFile, u64) {
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    areas.iter().for_each(|area| redactor.add_area(area).unwrap());
+    let (output, result) = run(&redactor, &input.0);
+    let summary = result.unwrap();
+    assert_eq!(summary.lost_pictures, 0);
+    (output, summary.encoded_pictures)
+}
+
+/// Decodes all the pictures. Returns their times, and the levels in the middle of the area, next to it, and in a corner.
+fn levels(path: &Path) -> Vec<(u64, [u8; 3])> {
+    let mut file = VideoFile::open(path).unwrap();
+    let mut decoder = VideoDecoder::new(file.track().codec, 1);
+    let mut levels = Vec::new();
+    let mut take = |decoder: &mut VideoDecoder| {
+        while let Some(picture) = decoder.next_picture() {
+            let luma = picture.planes[0];
+            let pixel = |x: u32, y: u32| luma.data[y as usize * luma.stride + x as usize];
+            let middle = SIDE / 2;
+            levels.push((
+                picture.time_ns,
+                [
+                    pixel(LEFT + middle, TOP + middle),
+                    pixel(LEFT + SIDE + 14, TOP + middle),
+                    pixel(WIDTH - 2, HEIGHT - 2),
+                ],
+            ));
+        }
+    };
+    while let Some(packet) = file.next_packet().unwrap() {
+        decoder.decode(packet.data, packet.time_ns).unwrap();
+        take(&mut decoder);
+    }
+    decoder.flush();
+    take(&mut decoder);
+    levels
+}
+
+/// Checks which pictures have the area in black, and that nothing else changed.
+fn assert_hidden(path: &Path, hidden: impl Fn(u8) -> bool, message: &str) {
+    let is_near = |level: u8, expected: u8| level.abs_diff(expected) <= 6;
+    let levels = levels(path);
+    assert_eq!(levels.len(), PICTURES.into(), "{message}");
+    for (index, (time_ns, [inside, beside, corner])) in (0..PICTURES).zip(levels) {
+        let expected = if hidden(index) { 0 } else { level(index) };
+        assert_eq!(time_ns, time(index), "{message}");
+        assert!(is_near(inside, expected), "{message}, picture {index}: {inside}");
+        assert!(is_near(beside, level(index)), "{message}, picture {index}: {beside}");
+        assert!(is_near(corner, level(index)), "{message}, picture {index}: {corner}");
+    }
+}
+
+fn packets(path: &Path) -> Vec<Vec<u8>> {
+    let mut file = VideoFile::open(path).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = file.next_packet().unwrap() {
+        packets.push(packet.data.to_vec());
+    }
+    packets
+}
+
+fn contains(file: &Path, content: &[u8]) -> bool {
+    fs::read(file)
+        .unwrap()
+        .windows(content.len())
+        .any(|window| window == content)
+}
+
+#[test]
+fn areas_are_black_and_the_rest_stays() {
+    for codec in CODECS {
+        let input = TempFile::with(&format!("redact-{codec}"), &recording(codec));
+        // Pictures 7 to 11, in the second and the third group.
+        let (output, encoded) = hide(&input, &[area(time(7) + 101 * MS, time(11) + 1)]);
+        assert_eq!(encoded, 10, "{codec}");
+        assert_hidden(&output.0, |index| (7..=11).contains(&index), &codec.to_string());
+
+        let copied = packets(&output.0);
+        let originals = packets(&input.0);
+        for (index, original) in originals.iter().enumerate() {
+            if !(5..15).contains(&index) {
+                assert_eq!(copied[index], *original, "{codec}, picture {index}");
+            } else if (7..=11).contains(&index) {
+                // It cannot be anywhere, for example between two others. Some are the same as one that is copied.
+                let is_copied = originals[..5].contains(original) || originals[15..].contains(original);
+                assert_eq!(contains(&output.0, original), is_copied, "{codec}, picture {index}");
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_pictures_are_hidden_with_a_margin() {
+    let codec = VideoCodec::Vp8;
+    let input = TempFile::with("redact-times", &recording(codec));
+    let cases = [
+        // In the middle of a picture, for a very short time.
+        (time(7) + 150 * MS, time(7) + 150 * MS + 1, 7..=7, 5),
+        // At a key frame, whose previous picture can be the same: it is in the group before.
+        (time(10), time(10) + 1, 9..=10, 10),
+        (time(10) + 99 * MS, time(11), 9..=10, 10),
+        (time(10) + 100 * MS, time(11), 10..=10, 5),
+        (0, 1, 0..=0, 5),
+        // Until the end, and after.
+        (time(18), u64::MAX, 17..=19, 5),
+        (0, u64::MAX, 0..=19, 20),
+    ];
+    for (start, end, hidden, expected) in cases {
+        let (output, encoded) = hide(&input, &[area(start, end)]);
+        assert_eq!(encoded, expected, "{start}");
+        assert_hidden(&output.0, |index| hidden.contains(&index), &start.to_string());
+    }
+}
+
+#[test]
+fn areas_have_their_own_times_and_positions() {
+    for codec in CODECS {
+        let input = TempFile::with(&format!("redact-areas-{codec}"), &recording(codec));
+        let areas = [
+            area(time(2) + 101 * MS, time(3)),
+            area(time(12) + 101 * MS, time(14)),
+            // Another place, in between.
+            RedactArea {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: HEIGHT,
+                ..area(0, time(18))
+            },
+        ];
+        let (output, encoded) = hide(&input, &areas);
+        assert_eq!(encoded, 20, "{codec}");
+        assert_hidden(&output.0, |index| matches!(index, 2 | 12 | 13), &codec.to_string());
+
+        let whole = RedactArea {
+            x: 0,
+            y: 0,
+            width: WIDTH,
+            height: HEIGHT,
+            ..area(0, u64::MAX)
+        };
+        let (output, _) = hide(&input, &[whole]);
+        assert!(levels_are_black(&output.0), "{codec}");
+    }
+}
+
+#[test]
+fn small_areas_are_accepted() {
+    for codec in CODECS {
+        let input = TempFile::with(&format!("redact-small-{codec}"), &recording(codec));
+        for side in [1, 2, 5, 8, 16, 31] {
+            // What is around is almost white.
+            let small = |x, y| RedactArea {
+                x,
+                y,
+                width: side,
+                height: side,
+                ..area(time(18), time(19))
+            };
+            hide(&input, &[small(0, 0), small(WIDTH - side, 0), small(75, 45)]);
+        }
+    }
+}
+
+fn levels_are_black(path: &Path) -> bool {
+    levels(path)
+        .iter()
+        .all(|(_, levels)| levels.iter().all(|level| *level <= 6))
+}
+
+#[test]
+fn pictures_of_another_size_are_entirely_black() {
+    let input = TempFile::with("redact-size", &recording(VideoCodec::Vp9));
+    let mut other = area(time(5) + 101 * MS, time(7));
+    other.picture_size = Some((WIDTH * 2, HEIGHT));
+    let (output, _) = hide(&input, &[other]);
+    for (index, (_, levels)) in (0..PICTURES).zip(levels(&output.0)) {
+        let is_black = levels.iter().all(|level| *level <= 6);
+        assert_eq!(is_black, matches!(index, 5 | 6), "picture {index}: {levels:?}");
+    }
+}
+
+/// Recording with VP8, events every second, chapters and tags.
+fn with_texts() -> Vec<u8> {
+    let video = encode(VideoCodec::Vp8);
+    let (mut header, track) = webm_header(VideoCodec::Vp8, &video[0].data);
+    let text = header.add_track(Track::text(TextKind::Metadata)).unwrap();
+    for (index, start_ms) in [0, 1_000, 3_000].into_iter().enumerate() {
+        let mut chapter = Chapter::new(start_ms * MS, &format!("chapter{index}"));
+        chapter.uid = Some(index as u64 + 1);
+        header.chapters.push(chapter);
+        let mut tag = Tag::new("COMMENT", &format!("about{index}"));
+        tag.targets.push(TagTarget::Chapter(index as u64 + 1));
+        header.tags.push(tag);
+    }
+    header.title = Some(b"title".to_vec());
+    header.tags.push(Tag::new("USER", "somebody"));
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for (index, packet) in video.iter().enumerate() {
+        muxer.write_frame(frame(track, packet)).unwrap();
+        if index % 5 == 0 {
+            // From 0, 1, 2 and 3 s, for half a second.
+            let content = format!("event{}", index / 5);
+            let cue = TextCue::new(&content);
+            muxer.write_text(text, packet.time_ns, Some(500 * MS), &cue).unwrap();
+        }
+    }
+    muxer.finalize().unwrap().into_inner()
+}
+
+#[test]
+fn texts_are_counted_or_removed() {
+    let input = TempFile::with("redact-texts", &with_texts());
+    let has = |output: &TempFile, texts: [&str; 11]| texts.map(|text| contains(&output.0, text.as_bytes()));
+    let texts = [
+        "event0", "event1", "event2", "event3", "chapter0", "chapter1", "chapter2", "about0", "about1", "title",
+        "somebody",
+    ];
+    assert_eq!(has(&input, texts), [true; 11]);
+
+    // The third event and the second chapter have a part in this time.
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.add_area(&area(2_200 * MS, 2_800 * MS)).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    assert_eq!(result.unwrap().remaining_texts, 2);
+    assert_eq!(has(&output, texts), [true; 11]);
+
+    redactor.remove_texts(2_550 * MS..2_600 * MS).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    assert_eq!(result.unwrap().remaining_texts, 0);
+    let expected = [true, true, false, true, true, false, true, true, false, true, true];
+    assert_eq!(has(&output, texts), expected);
+
+    // Without an area, the pictures are copied.
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.remove_tags();
+    let (output, result) = run(&redactor, &input.0);
+    assert_eq!(result.unwrap(), RedactSummary::default());
+    let expected = [true, true, true, true, true, true, true, false, false, false, false];
+    assert_eq!(has(&output, texts), expected);
+    assert_eq!(packets(&output.0), packets(&input.0));
+    let reader = Reader::new(fs::File::open(&output.0).unwrap()).unwrap();
+    let titles = |chapter: &Chapter| {
+        chapter
+            .titles
+            .iter()
+            .map(|title: &ChapterTitle| title.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&reader.header().chapters[0]), [b"chapter0".to_vec()]);
+}
+
+/// Makes an MP4 file whose header is changed. It has an event if the header has a track for them.
+fn mp4(change: impl FnOnce(&mut xmf_mp4::MovieHeader)) -> Vec<u8> {
+    let mut header = xmf_mp4::MovieHeader::new(xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264));
+    change(&mut header);
+    let has_events = header.events;
+    let mut muxer = xmf_mp4::Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &encode(VideoCodec::H264) {
+        let frame = xmf_mp4::Frame::video(packet.time_ns, packet.is_key_frame, &packet.data);
+        muxer.write_frame(frame).unwrap();
+        if has_events && packet.time_ns == time(3) {
+            muxer.write_event(packet.time_ns, "window", "secret").unwrap();
+        }
+    }
+    muxer.finalize_at(time(PICTURES)).unwrap().into_inner()
+}
+
+#[test]
+fn nothing_of_an_mp4_file_is_lost_without_a_word() {
+    let with_tags = mp4(|header| header.tags = vec![("USER".into(), "somebody".into())]);
+    let input = TempFile::with("redact-mp4-tags", &with_tags);
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.add_area(&area(time(2), time(3))).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    result.unwrap();
+    assert!(contains(&output.0, b"somebody"));
+    redactor.remove_tags();
+    let (output, result) = run(&redactor, &input.0);
+    result.unwrap();
+    assert!(!contains(&output.0, b"somebody"));
+
+    let input = TempFile::with("redact-mp4-events", &mp4(|header| header.events = true));
+    let result = Redactor::open(&input.0);
+    assert!(matches!(
+        result,
+        Err(RedactError::Rewrite(RewriteError::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn groups_before_with_a_hidden_frame_are_encoded() {
+    let mut video: Vec<Packet> = encode(VideoCodec::Vp8);
+    // The flag that tells that the frame is shown.
+    video[8].data[0] &= !0x10;
+    let (header, track) = webm_header(VideoCodec::Vp8, &video[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    video
+        .iter()
+        .for_each(|packet| muxer.write_frame(frame(track, packet)).unwrap());
+    let input = TempFile::with("redact-hidden", &muxer.finalize().unwrap().into_inner());
+
+    let hidden_frame = &video[8].data[video[8].data.len() / 2..];
+    assert!(contains(&input.0, hidden_frame));
+    // The area is in the third or in the fourth group, but the second one has the frame. An encoder can look that far ahead.
+    for index in [11, 16] {
+        let (output, encoded) = hide(&input, &[area(time(index), time(index + 1))]);
+        assert_eq!(encoded, u64::from(KEY_FRAMES) * 2 - 1);
+        assert!(!contains(&output.0, hidden_frame));
+    }
+    // It cannot have what comes before it.
+    let (output, encoded) = hide(&input, &[area(time(1), time(2))]);
+    assert_eq!(encoded, KEY_FRAMES.into());
+    assert!(contains(&output.0, hidden_frame));
+}
+
+#[test]
+fn mistakes_are_errors() {
+    let input = TempFile::with("redact-errors", &recording(VideoCodec::H264));
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    assert_eq!(redactor.size(), (WIDTH, HEIGHT));
+    assert_eq!(redactor.duration_ns(), Some(time(PICTURES)));
+    assert!(matches!(run(&redactor, &input.0).1, Err(RedactError::Nothing)));
+
+    let right = area(0, time(1));
+    for (x, y, width, height) in [
+        (WIDTH - 1, 0, 2, 2),
+        (0, HEIGHT, 1, 1),
+        (0, 0, 0, 2),
+        (0, 0, 2, 0),
+        (u32::MAX, 0, 2, 2),
+        (0, 1, 1, u32::MAX),
+    ] {
+        let area = RedactArea {
+            x,
+            y,
+            width,
+            height,
+            ..right
+        };
+        assert!(
+            matches!(redactor.add_area(&area), Err(RedactError::InvalidArea)),
+            "{area:?}"
+        );
+    }
+    for (start, end) in [(1, 1), (2, 1), (time(PICTURES), u64::MAX)] {
+        let result = redactor.add_area(&area(start, end));
+        assert!(matches!(result, Err(RedactError::InvalidTime)), "{start}");
+        let result = redactor.remove_texts(start..end);
+        assert!(matches!(result, Err(RedactError::InvalidTime)), "{start}");
+    }
+
+    redactor.add_area(&right).unwrap();
+    let before = fs::read(&input.0).unwrap();
+    let result = redactor.run(&input.0, |_| ControlFlow::Continue(()));
+    assert!(matches!(result, Err(RedactError::Rewrite(RewriteError::Create(_)))));
+    assert_eq!(fs::read(&input.0).unwrap(), before);
+
+    let missing = Redactor::open(input.0.with_extension("missing"));
+    assert!(matches!(
+        missing,
+        Err(RedactError::Rewrite(RewriteError::Input(Error::Open(_))))
+    ));
+}
+
+#[test]
+fn it_can_be_stopped_at_any_time() {
+    let input = TempFile::with("redact-stop", &recording(VideoCodec::Vp9));
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.add_area(&area(time(7), time(8))).unwrap();
+    let output = TempFile::new("redact-stopped");
+    fs::write(&output.0, b"another file").unwrap();
+    let mut steps = 0;
+    let mut last = 0;
+    let summary = redactor.run(&output.0, |progress| {
+        assert!(progress.done >= last && progress.done <= progress.total);
+        last = progress.done;
+        steps += 1;
+        ControlFlow::Continue(())
+    });
+    assert_eq!(summary.unwrap().encoded_pictures, 5);
+    assert_eq!(last, 1_000_000_000);
+
+    fs::write(&output.0, b"another file").unwrap();
+    for stop in 0..steps {
+        let mut step = 0;
+        let result = redactor.run(&output.0, |_| {
+            step += 1;
+            if step > stop {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(
+            matches!(result, Err(RedactError::Rewrite(RewriteError::Cancelled))),
+            "{stop}"
+        );
+        assert_eq!(fs::read(&output.0).unwrap(), b"another file", "{stop}");
+    }
+}
+
+#[test]
+fn areas_after_an_unknown_end_are_refused() {
+    let video = encode(VideoCodec::Vp8);
+    let (header, track) = webm_header(VideoCodec::Vp8, &video[0].data);
+    let mut muxer = Muxer::new_live(Vec::new(), header).unwrap();
+    video
+        .iter()
+        .for_each(|packet| muxer.write_frame(frame(track, packet)).unwrap());
+    let input = TempFile::with("redact-live", &muxer.finalize().unwrap());
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    assert_eq!(redactor.duration_ns(), None);
+
+    // The last picture has no known end.
+    redactor.add_area(&area(time(PICTURES - 1), u64::MAX)).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    assert_eq!(result.unwrap().encoded_pictures, 5);
+    assert_hidden(&output.0, |index| index >= 18, "live");
+
+    redactor.add_area(&area(time(PICTURES + 5), u64::MAX)).unwrap();
+    drop(output);
+    assert!(matches!(run(&redactor, &input.0).1, Err(RedactError::InvalidTime)));
+}
+
+#[test]
+fn errors_tell_what_happened() {
+    let error = RedactError::Rewrite(RewriteError::Encode(EncodeError::Failed));
+    assert!(std::error::Error::source(&error).is_some());
+    assert_eq!(RedactError::NotHidden.to_string(), "an area is not hidden in the copy");
+}

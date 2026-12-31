@@ -9,6 +9,7 @@
 //! - [`PictureChecker`] tells whether the pictures of a WebM file can be decoded.
 //! - [`ChangeDetector`] tells which pictures are not like the ones before.
 //! - [`rewrite_file`] copies a file with other pictures, and encodes only the parts that change.
+//! - [`Redactor`] hides areas of the pictures, texts and tags in a copy.
 //! - [`AudioDecoder`] decodes sound, and removes what the encoder added. [`OpusDecoder`] also converts it.
 //! - [`ActivityDetector`] also tells which sounds can be heard, to shorten a WebM file.
 //!
@@ -43,6 +44,7 @@ mod h264;
 mod opus_decoder;
 mod picture;
 mod preview;
+mod redact;
 mod rewrite;
 mod sound_clock;
 mod vorbis_decoder;
@@ -61,6 +63,7 @@ pub use file::{Container, VideoFile, VideoPacket, VideoTrack};
 pub use opus_decoder::OpusDecoder;
 pub use picture::Picture;
 pub use preview::{MaxSize, Preview, PreviewMode, PreviewPicture};
+pub use redact::{RedactArea, RedactError, RedactSummary, Redactor};
 pub use rewrite::{
     rewrite_file, CopyEncoder, FileHeader, Group, Loss, PictureBuffer, PictureEncoder, PictureFormat, Progress,
     Rewrite, RewriteError, Summary,

@@ -6,29 +6,31 @@ use crate::Error;
 const ENCODING_WORK: u64 = 100;
 
 /// Part of the progress for reading the recording the first time.
-pub(super) const READING_PART: f64 = 0.05;
+const READING_PART: f64 = 0.05;
 
 /// What becomes of the groups of a recording.
 #[derive(Debug)]
-pub(super) struct Plan {
+pub(crate) struct Plan {
     /// In the order of the file. There is at least one.
-    pub(super) groups: Vec<PlannedGroup>,
-    pub(super) end_ns: u64,
+    pub(crate) groups: Vec<PlannedGroup>,
+    pub(crate) end_ns: u64,
     /// The work for the progress.
-    pub(super) total_work: u64,
+    total_work: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PlannedGroup {
+pub(crate) struct PlannedGroup {
     pub(super) group: Group,
     /// Time of the key frame. In a damaged file, it may not be the earliest one.
     pub(super) key_frame_ns: u64,
-    pub(super) is_encoded: bool,
+    pub(crate) is_encoded: bool,
+    /// Whether a frame that is not shown can have something of the next groups.
+    may_show_next: bool,
 }
 
 impl PlannedGroup {
     /// Returns the work for one packet.
-    pub(super) fn packet_work(&self) -> u64 {
+    pub(crate) fn packet_work(&self) -> u64 {
         if self.is_encoded {
             ENCODING_WORK
         } else {
@@ -38,14 +40,22 @@ impl PlannedGroup {
 }
 
 impl Plan {
+    /// Returns the progress after the first reading.
+    pub(crate) fn progress(&self, done_work: u64) -> Progress {
+        #[allow(clippy::cast_precision_loss)] // It is only a display.
+        let part = done_work as f64 / self.total_work.max(1) as f64;
+        Progress::new(READING_PART + part * (1.0 - READING_PART))
+    }
+
     /// Reads the recording to find its groups.
-    pub(super) fn new(input: &mut Input, rewrite: &mut impl Rewrite) -> Result<Self, RewriteError> {
+    pub(crate) fn new(input: &mut Input, rewrite: &mut impl Rewrite) -> Result<Self, RewriteError> {
         let mut groups: Vec<PlannedGroup> = Vec::new();
         let duration_ns = input.duration_ns().unwrap_or(0);
         let mut end_ns = duration_ns;
         let mut last_done = 0;
         report(rewrite, Progress::new(0.0))?;
         let tracks = input.tracks();
+        let input_codec = input.codec();
         input.read(|packet| {
             let packet = match packet {
                 InputPacket::Video(packet) => packet,
@@ -73,9 +83,14 @@ impl Plan {
                     },
                     key_frame_ns: time_ns,
                     is_encoded: false,
+                    may_show_next: false,
                 });
             }
-            if let Some(PlannedGroup { group, .. }) = groups.last_mut() {
+            if let Some(PlannedGroup {
+                group, may_show_next, ..
+            }) = groups.last_mut()
+            {
+                *may_show_next |= input_codec.may_hide_frame(packet.data);
                 group.start_ns = group.start_ns.min(time_ns);
                 group.end_ns = group.end_ns.max(time_ns);
                 group.packets += 1;
@@ -95,6 +110,7 @@ impl Plan {
         for planned in &mut groups {
             planned.is_encoded = rewrite.needs_encoding(&planned.group);
         }
+        encode_what_shows_next(&mut groups);
         if groups.iter().any(|planned| planned.is_encoded) {
             input.check_can_encode(rewrite)?;
         }
@@ -107,5 +123,68 @@ impl Plan {
             end_ns,
             total_work,
         })
+    }
+}
+
+/// Also encodes the groups whose copy could still have what the new pictures of a later group do not.
+fn encode_what_shows_next(groups: &mut [PlannedGroup]) {
+    /// How many pictures an encoder can look ahead. libaom has 48 at most, and SVT-AV1 about 120.
+    const MAX_LOOKAHEAD: u64 = 250;
+
+    // Pictures from the end of the group to the next one that `Rewrite` chose, or `None` if there is no such one.
+    let mut distance = None;
+    for planned in groups.iter_mut().rev() {
+        if planned.is_encoded {
+            distance = Some(0);
+            continue;
+        }
+        planned.is_encoded = planned.may_show_next && distance.is_some_and(|distance| distance < MAX_LOOKAHEAD);
+        distance = distance.map(|distance: u64| distance.saturating_add(planned.group.packets));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the groups that are encoded, when only the last one is chosen.
+    fn encoded(groups: &[(u64, bool)]) -> Vec<bool> {
+        let mut groups: Vec<_> = groups
+            .iter()
+            .map(|&(packets, may_show_next)| PlannedGroup {
+                group: Group {
+                    start_ns: 0,
+                    end_ns: 0,
+                    packets,
+                    bytes: 0,
+                },
+                key_frame_ns: 0,
+                is_encoded: false,
+                may_show_next,
+            })
+            .collect();
+        encode_what_shows_next(&mut groups);
+        assert!(groups.iter().all(|planned| !planned.is_encoded));
+        if let Some(last) = groups.last_mut() {
+            last.is_encoded = true;
+        }
+        encode_what_shows_next(&mut groups);
+        groups.iter().map(|planned| planned.is_encoded).collect()
+    }
+
+    #[test]
+    fn frames_that_are_not_shown_are_not_copied_before() {
+        assert_eq!(
+            encoded(&[(100, false), (100, false), (100, false)]),
+            [false, false, true]
+        );
+        assert_eq!(encoded(&[(100, true), (100, true), (100, true)]), [true, true, true]);
+        // The encoder can look further than the next group.
+        assert_eq!(encoded(&[(100, true), (10, false), (100, true)]), [true, false, true]);
+        assert_eq!(encoded(&[(100, true), (250, true), (100, true)]), [false, true, true]);
+        assert_eq!(
+            encoded(&[(100, true), (150, false), (100, true), (1, false)]),
+            [false, false, true, true]
+        );
     }
 }

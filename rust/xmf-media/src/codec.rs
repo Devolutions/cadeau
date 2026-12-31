@@ -55,6 +55,71 @@ impl VideoCodec {
             }
         }
     }
+
+    /// Tells whether a packet can have a frame that is not shown, which can already have what comes later.
+    ///
+    /// This is also true for a packet that cannot be read.
+    pub(crate) fn may_hide_frame(self, packet: &[u8]) -> bool {
+        match self {
+            Self::Vp8 => packet.first().is_some_and(|tag| tag & 0x10 == 0),
+            Self::Vp9 => {
+                let (Some(first), Some(last)) = (packet.first(), packet.last()) else {
+                    return false;
+                };
+                // The end tells that there are several frames, and how many.
+                let has_several = last & 0xE0 == 0xC0 && last & 0x07 != 0;
+                let header = if first & 0x30 == 0x30 { *first } else { first >> 1 };
+                let (shows_older, is_shown) = (header & 0x04 != 0, header & 0x01 != 0);
+                has_several || !(shows_older || is_shown)
+            }
+            Self::Av1 => av1_may_hide_frame(packet).unwrap_or(true),
+            // It has no such frames.
+            Self::H264 => false,
+        }
+    }
+}
+
+/// Reads the units of an AV1 packet. Returns `None` if this fails.
+fn av1_may_hide_frame(mut packet: &[u8]) -> Option<bool> {
+    const FRAME_HEADER: u8 = 3;
+    const FRAME: u8 = 6;
+
+    while let Some((header, mut rest)) = packet.split_first() {
+        if header & 0x04 != 0 {
+            rest = rest.get(1..)?;
+        }
+        let len = if header & 0x02 == 0 {
+            rest.len()
+        } else {
+            let (len, after) = read_leb128(rest)?;
+            rest = after;
+            len
+        };
+        let unit = rest.get(..len)?;
+        if matches!(header >> 3 & 0x0F, FRAME_HEADER | FRAME) {
+            let start = unit.first()?;
+            let (shows_older, is_shown) = (start & 0x80 != 0, start & 0x10 != 0);
+            if !(shows_older || is_shown) {
+                return Some(true);
+            }
+        }
+        packet = &rest[len..];
+    }
+    Some(false)
+}
+
+/// Reads the size of an AV1 unit. Also returns what comes after it.
+fn read_leb128(data: &[u8]) -> Option<(usize, &[u8])> {
+    const MAX_LEN: usize = 8;
+
+    let mut value = 0u64;
+    for (index, byte) in data.iter().enumerate().take(MAX_LEN) {
+        value |= u64::from(byte & 0x7F) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((usize::try_from(value).ok()?, &data[index + 1..]));
+        }
+    }
+    None
 }
 
 impl fmt::Display for VideoCodec {
@@ -65,5 +130,44 @@ impl fmt::Display for VideoCodec {
             Self::Av1 => "AV1",
             Self::H264 => "H.264",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_that_are_not_shown_are_found() {
+        let cases: [(VideoCodec, &[u8], bool); 16] = [
+            (VideoCodec::Vp8, &[0x10, 0, 0], false),
+            (VideoCodec::Vp8, &[0x01, 0, 0], true),
+            (VideoCodec::Vp8, &[], false),
+            // Shown, not shown, and one that shows an older frame.
+            (VideoCodec::Vp9, &[0x82, 0], false),
+            (VideoCodec::Vp9, &[0x84, 0], true),
+            (VideoCodec::Vp9, &[0x88], false),
+            // The same with profile 3.
+            (VideoCodec::Vp9, &[0xB1, 0], false),
+            (VideoCodec::Vp9, &[0xB2, 0], true),
+            // Two frames.
+            (VideoCodec::Vp9, &[0x82, 0, 0xC1, 1, 1, 0xC1], true),
+            // A frame after a delimiter, then one that is not shown before one that is.
+            (VideoCodec::Av1, &[0x12, 0, 0x32, 1, 0x10], false),
+            (VideoCodec::Av1, &[0x12, 0, 0x32, 1, 0x20, 0x32, 1, 0x30], true),
+            (VideoCodec::Av1, &[0x12, 0, 0x1A, 1, 0x80], false),
+            (VideoCodec::Av1, &[0x36, 0, 0x81, 0], true),
+            // Damaged.
+            (VideoCodec::Av1, &[0x32, 5, 0x10], true),
+            (
+                VideoCodec::Av1,
+                &[0x32, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1],
+                true,
+            ),
+            (VideoCodec::H264, &[0, 0, 1, 0x41], false),
+        ];
+        for (codec, packet, expected) in cases {
+            assert_eq!(codec.may_hide_frame(packet), expected, "{codec}: {packet:02X?}");
+        }
     }
 }
