@@ -1,5 +1,6 @@
 //! Finds the direction of the edges of a block, for its prediction.
 
+use bytemuck::cast;
 use wide::{i16x8, i32x4};
 
 use super::samples::Samples;
@@ -58,7 +59,12 @@ impl Direction {
 
 /// Sums of the products of the differences between the columns (x) and the rows (y): xx, yy and xy.
 fn gradients(source: Samples<'_>, (width, height): (usize, usize)) -> [f32; 3] {
-    let vector = |row: &[u8], x: usize| i16x8::from(std::array::from_fn(|lane| i16::from(row[x + lane])));
+    #[inline(always)]
+    fn vector(row: &[u8], x: usize) -> i16x8 {
+        let samples = *row[x..].first_chunk().expect("the row has 8 samples");
+        i16x8::from_u8x16_low(cast([u64::from_ne_bytes(samples), 0]))
+    }
+
     let mut sums = [i32x4::ZERO; 3];
     for y in 0..height - 1 {
         let rows = [0, 1].map(|next| source.row(y + next, width));

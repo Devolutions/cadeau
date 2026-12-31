@@ -34,8 +34,8 @@ pub type ReferenceList<'a, S> = [Option<Reference<'a, S>>; REFS_PER_FRAME];
 /// What is around a block. The second values are for the chroma planes, whose block can start before.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Surroundings {
-    has_above: [bool; 2],
-    has_left: [bool; 2],
+    pub has_above: [bool; 2],
+    pub has_left: [bool; 2],
     /// Whether a block around has a smooth mode.
     is_smooth: [bool; 2],
 }

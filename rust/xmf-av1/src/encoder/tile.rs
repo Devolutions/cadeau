@@ -21,6 +21,11 @@ use crate::types::{BlockSize, IntraMode, MotionVector, MvMode, Partition, RefFra
 /// Side of a superblock, in units of 4 samples.
 const SUPERBLOCK: usize = 16;
 
+/// The sizes of the squares of each level.
+const SIZES: [BlockSize; 4] = [BlockSize::B8x8, BlockSize::B16x16, BlockSize::B32x32, BlockSize::B64x64];
+/// Cost of cutting a square, without its parts.
+const SPLIT_COST: u32 = 2 * BIT;
+
 /// The pictures of a frame, and what is known about them.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInput<'a> {
@@ -28,6 +33,8 @@ pub struct FrameInput<'a> {
     pub analysis: &'a Analysis,
     /// The quantizer of each square of 8x8 of the previous picture, then of the older ones.
     pub qualities: [&'a [u8]; 1 + MAX_OLDER],
+    /// Whether this is a single picture: it has more time than a frame of a recording.
+    pub is_single: bool,
 }
 
 /// Kinds of blocks.
@@ -55,6 +62,8 @@ struct Node {
     cost: u32,
     /// The palette, when it was already needed for the choice.
     palette: Option<Palette>,
+    /// Whether the search has already found that no direction is good.
+    has_no_direction: bool,
 }
 
 /// Choices for all the squares of a superblock.
@@ -115,6 +124,11 @@ pub fn encode_tile<'a>(
             tile.writer.recon.start_superblock(&tile.writer.coder.map, row, column);
             tile.writer.is_film = input.analysis.has_film_at(row / 2, column / 2);
             tile.choose(row, column);
+            if input.is_single {
+                tile.search((row, column), (0, 0), 3);
+                // The search has filled the picture with samples of the source.
+                tile.writer.recon.start_superblock(&tile.writer.coder.map, row, column);
+            }
             tile.encode_square((row, column), (0, 0), 3);
             let place = (row - rows.start, column - columns.start);
             let indices = tile.writer.coder.cdef_indices;
@@ -127,8 +141,6 @@ pub fn encode_tile<'a>(
 impl TileEncoder<'_> {
     /// Chooses the blocks of a superblock, from the smallest ones.
     fn choose(&mut self, row: usize, column: usize) {
-        /// Cost of cutting a square, without its parts.
-        const SPLIT_COST: u32 = 2 * BIT;
         /// Most bits for a square of 8x8 in a transform of 64x64, which only has a quarter of the coefficients.
         const MAX_WORST_COST: u32 = 8 * BIT;
 
@@ -302,10 +314,96 @@ impl TileEncoder<'_> {
         Palette::exact(colours).or_else(|| Histogram::new(source, (side, side), colours).palette(MAX_COLOURS))
     }
 
+    /// Chooses again the sizes of the blocks in a square, with their real predictions, and returns their cost. The
+    /// position is the one of [`Self::encode_square`].
+    ///
+    /// The blocks around are not coded yet, so the predictions come from the samples of the source.
+    fn search(&mut self, origin: (usize, usize), (y, x): (usize, usize), level: usize) -> u32 {
+        /// Costs of whole squares of each level that are good enough: they are not cut.
+        const GOOD_COSTS: [u32; 4] = [0, 40 * BIT, 100 * BIT, 400 * BIT];
+        /// Cost of a cut, whose parts also have more chroma blocks.
+        const CUT_COST: u32 = 5 * BIT;
+
+        let (row, column) = (origin.0 + (y << level) * 2, origin.1 + (x << level) * 2);
+        if row >= self.frame.rows || column >= self.frame.columns {
+            return 0;
+        }
+        let side = 8 >> level;
+        let index = y * side + x;
+        let old = self.tree[0].levels[level][index];
+        let mut node = if old.choice == Choice::Split {
+            self.whole(old.square, old.residuals, (row, column), level)
+        } else {
+            old
+        };
+
+        // A way that is much worse according to the quick costs is not tried.
+        let is_close = |cost: u32, other: u32| cost <= other.saturating_add(other / 8);
+        let half = (1 << level) + 1;
+        let can_be_whole = level == 0 || (row + half <= self.frame.rows && column + half <= self.frame.columns);
+        let (mut is_whole, mut is_cut) = (can_be_whole, level > 0);
+        if level > 0 && can_be_whole {
+            let first = 4 * y * side + 2 * x;
+            let parts =
+                [0, 1, 2 * side, 2 * side + 1].map(|offset| self.tree[0].levels[level - 1][first + offset].cost);
+            let parts = SPLIT_COST + parts.iter().sum::<u32>();
+            is_whole = node.cost != u32::MAX && is_close(node.cost, parts);
+            is_cut = !is_whole || is_close(parts, node.cost);
+        }
+        if is_whole {
+            self.find_real_cost(&mut node, (row, column), level);
+            is_cut &= node.cost > GOOD_COSTS[level];
+        } else {
+            node.cost = u32::MAX;
+        }
+        if is_cut {
+            let mut cost = CUT_COST;
+            for (part_y, part_x) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                cost += self.search(origin, (2 * y + part_y, 2 * x + part_x), level - 1);
+            }
+            if cost < node.cost {
+                (node.choice, node.cost) = (Choice::Split, cost);
+            }
+        } else {
+            self.fill(row, column, SIZES[level]);
+        }
+        self.tree[0].levels[level][index] = node;
+        node.cost
+    }
+
+    /// Replaces the quick cost of a whole square, and says if a residual is better than its palette.
+    fn find_real_cost(&mut self, node: &mut Node, (row, column): (usize, usize), level: usize) {
+        /// Cost of a block, with its chroma modes.
+        const BLOCK_COST: u32 = 5 * BIT;
+        /// Large transforms are worse than what the costs say, in 1/16.
+        const SIZE_FACTORS: [u32; 4] = [16, 16, 17, 18];
+
+        if node.choice == Choice::Copy || node.square.colours.count() < 2 {
+            return;
+        }
+        let costs = self.quick_intra(row, column, SIZES[level]);
+        node.has_no_direction = costs[1] > costs[0].saturating_add(costs[0] / 8);
+        let cost = BLOCK_COST + costs[0].min(costs[1]) / 16 * SIZE_FACTORS[level];
+        if node.choice != Choice::Palette || cost < node.cost {
+            (node.choice, node.cost, node.palette) = (Choice::Residual, cost, None);
+        }
+    }
+
+    /// Copies a block of the source to the picture, for the predictions of the next ones.
+    fn fill(&mut self, row: usize, column: usize, size: BlockSize) {
+        let place = self.writer.recon.place(&Block::new(row, column, size), 0);
+        let source = self.source.at(column * 4, row * 4);
+        let plane = &mut self.writer.recon.planes[0];
+        let lines = plane.samples[place.0 * 4 * plane.stride..].chunks_mut(plane.stride);
+        for (y, line) in lines.enumerate().take(size.height()) {
+            line[place.1 * 4..][..size.width()].copy_from_slice(source.row(y, size.width()));
+        }
+        self.writer.recon.finish_transform(0, place, size.largest_tx());
+    }
+
     /// Codes a square, whole or cut in four. `origin` is the place of the superblock, and the other position is in
     /// squares of the level.
     fn encode_square(&mut self, origin: (usize, usize), (y, x): (usize, usize), level: usize) {
-        const SIZES: [BlockSize; 4] = [BlockSize::B8x8, BlockSize::B16x16, BlockSize::B32x32, BlockSize::B64x64];
         let (row, column) = (origin.0 + (y << level) * 2, origin.1 + (x << level) * 2);
         if row >= self.frame.rows || column >= self.frame.columns {
             return;
@@ -358,10 +456,10 @@ impl TileEncoder<'_> {
                 if let Some(palette) = palette {
                     self.encode_palette(row, column, size, &palette);
                 } else {
-                    self.encode_residual(row, column, size, &node.square);
+                    self.encode_residual(row, column, size, node);
                 }
             }
-            _ => self.encode_residual(row, column, size, &node.square),
+            _ => self.encode_residual(row, column, size, node),
         }
     }
 
@@ -385,7 +483,8 @@ impl TileEncoder<'_> {
         })
     }
 
-    fn encode_residual(&mut self, row: usize, column: usize, size: BlockSize, square: &Square) {
+    fn encode_residual(&mut self, row: usize, column: usize, size: BlockSize, node: &Node) {
+        let square = &node.square;
         let inter = self.best_inter(row, column, size);
         let count = size.width() * size.height() / 64;
         // Intra prediction is almost never better in a film, even when the motion is not good.
@@ -395,7 +494,7 @@ impl TileEncoder<'_> {
         let mut plan = match inter {
             Some(inter) if inter.cost <= good_cost => inter,
             inter => {
-                let intra = self.best_intra(row, column, size);
+                let intra = self.best_intra(row, column, size, !node.has_no_direction);
                 inter.filter(|inter| inter.cost < intra.cost).unwrap_or(intra)
             }
         };
@@ -451,7 +550,24 @@ impl TileEncoder<'_> {
         }
     }
 
-    fn best_intra(&mut self, row: usize, column: usize, size: BlockSize) -> Plan {
+    /// Returns the costs of the average and of the best direction. They are enough for the search.
+    fn quick_intra(&mut self, row: usize, column: usize, size: BlockSize) -> [u32; 2] {
+        const DC_COST: u32 = 2 * BIT;
+
+        let mut block = Block::new(row, column, size);
+        block.info.refs = [INTRA_FRAME, NO_REF];
+        block.transforms.size = size.largest_tx();
+        let mut around = self.writer.recon.surroundings(&self.writer.coder.map, &block);
+        // The blocks of the search are not in the map.
+        let place = self.writer.recon.place(&block, 0);
+        (around.has_above, around.has_left) = ([place.0 > 0; 2], [place.1 > 0; 2]);
+        self.writer.predict_intra_luma(&block, &around);
+        let cost = self.residual_cost(&block) + DC_COST;
+        let mut plan = Plan { block, cost };
+        [cost, self.find_direction(&mut plan, &around, cost)]
+    }
+
+    fn best_intra(&mut self, row: usize, column: usize, size: BlockSize, can_have_direction: bool) -> Plan {
         const MODES: [(IntraMode, u32); 5] = [
             (IntraMode::Dc, 2 * BIT),
             (IntraMode::Vertical, 3 * BIT),
@@ -476,22 +592,24 @@ impl TileEncoder<'_> {
         }
         block.info.y_mode = best.1;
         let mut plan = Plan { block, cost: best.0 };
-        if self.reference.is_none() {
-            self.find_direction(&mut plan, &around);
+        if self.reference.is_none() && can_have_direction {
+            let max_cost = plan.cost + plan.cost / 4;
+            self.find_direction(&mut plan, &around, max_cost);
         }
         plan.block.info.uv_mode = plan.block.info.y_mode;
         plan.block.angle_deltas[1] = plan.block.angle_deltas[0];
         plan
     }
 
-    /// Tries to continue the edges of the samples around the block.
-    fn find_direction(&mut self, plan: &mut Plan, around: &Surroundings) {
+    /// Tries to continue the edges of the samples around the block. The directions next to the best one are only tried
+    /// when it costs at most `max_cost`: the block has a clear direction. Returns the best cost.
+    fn find_direction(&mut self, plan: &mut Plan, around: &Surroundings, max_cost: u32) -> u32 {
         const COST: u32 = 6 * BIT;
         /// Steps from the best direction, in both ways.
         const STEPS: [i32; 2] = [2, 1];
 
         if plan.cost <= COST {
-            return;
+            return u32::MAX;
         }
         let block = &mut plan.block;
         let source = self.source.at(block.column * 4, block.row * 4);
@@ -503,8 +621,7 @@ impl TileEncoder<'_> {
             self.residual_cost(block) + COST + u32::from(block.angle_deltas[0] != 0) * BIT
         };
         let mut best = (cost(direction), direction);
-        // The steps are for blocks that have a clear direction.
-        if best.0 <= plan.cost + plan.cost / 4 {
+        if best.0 <= max_cost {
             for step in STEPS {
                 let from = best.1;
                 for direction in [-step, step].into_iter().filter_map(|steps| from.turned(steps)) {
@@ -521,6 +638,7 @@ impl TileEncoder<'_> {
         } else {
             (block.info.y_mode, block.angle_deltas[0]) = (mode, 0);
         }
+        best.0
     }
 
     fn best_inter(&mut self, row: usize, column: usize, size: BlockSize) -> Option<Plan> {

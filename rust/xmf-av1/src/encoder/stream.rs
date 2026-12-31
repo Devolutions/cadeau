@@ -202,6 +202,7 @@ impl Encoder {
             pictures,
             analysis: &self.analysis,
             qualities,
+            is_single: false,
         };
         let threads = self.config.threads;
         let mut tiles = encode_tiles(&info, &references, &input, &cdfs, threads, &mut self.tile_memory)?;
