@@ -512,6 +512,7 @@ fn webm_file(video: Track, packets: &[Vec<u8>], is_live: bool, cues_room: Option
     let mut header = SegmentHeader::new("xmf");
     header.has_only_keyframe_cues = true;
     header.has_sorted_blocks = true;
+    header.has_event_list = true;
     header.cues_room = cues_room;
     let encryption = video.encryption.clone();
     let is_av1 = video.codec_id == CodecId::Av1;

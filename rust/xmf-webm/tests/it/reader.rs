@@ -625,6 +625,7 @@ fn the_reader_agrees_with_the_remuxer() {
         header.has_sorted_blocks = false;
         header.has_detailed_cues = false;
         header.has_previous_sizes = false;
+        header.has_event_list = false;
         if reader.header().tags.is_empty() {
             // Nothing tells that there are some after the clusters.
             header.tags.clear();

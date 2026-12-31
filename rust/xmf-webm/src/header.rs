@@ -71,6 +71,18 @@ pub struct SegmentHeader {
     pub has_detailed_cues: bool,
     /// Whether each cluster has the size of the previous one, which lets players read the file backward.
     pub has_previous_sizes: bool,
+    /// Whether a seekable file has a list of its events at the end, so that a player finds them without reading all the file.
+    ///
+    /// The events are the texts of the only track of [metadata](crate::TextKind::Metadata), without the one of the
+    /// [signatures](crate::Track::signatures). The list has their blocks again, as they are stored, thus encrypted if they are.
+    /// [`Reader::event_list`](crate::Reader::event_list) reads it, and other programs ignore it.
+    ///
+    /// The text of each event is then twice in the file: a program that removes one without copying the file must also remove the
+    /// list. Copies made with this crate have their own list, with what they have.
+    ///
+    /// There is no list when there are no events, when there are several such tracks, when one has more than a text and its duration,
+    /// when the list would take more than 32 MiB, and for now in a signed file. The list stays in memory until the end. A [`Reader`](crate::Reader) does not set this.
+    pub has_event_list: bool,
     /// Tags, written before the first cluster. [`Muxer::add_tag`](crate::Muxer::add_tag) can add other ones later.
     pub tags: Vec<Tag>,
     /// Chapters, in order, written before the first cluster.
@@ -96,6 +108,7 @@ impl SegmentHeader {
             cues_room: None,
             has_detailed_cues: false,
             has_previous_sizes: false,
+            has_event_list: false,
             tags: Vec::new(),
             chapters: Vec::new(),
         }

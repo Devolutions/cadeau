@@ -5,21 +5,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
+use std::ops::Range;
 use std::{mem, vec};
 
 use crate::attachment::Attachment;
 use crate::ebml::id;
 use crate::encoding::{Storage, TrackEncoding, Zlib, ZlibDecoder};
 use crate::encryption::{Cipher, EncryptedFrame, FrameCipher, Keys};
+use crate::event_list::{self, EventList, FoundList};
 use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber};
 use crate::metadata::resolve_tags;
-use crate::mux::Frame;
+use crate::mux::{Frame, MAX_TIME_NS};
 use crate::opus;
 use crate::parse::{
     read_block, read_block_group, read_cues, read_header, valid, AdditionRange, Block, Cue, Detail, Element,
     FrameRange, InputHeader, ParseError, Result, Source,
 };
 use crate::remux::{map_all_tracks, LeftOutTrack, TrackMapping};
+use crate::text::TextCue;
 use crate::{vorbis, webvtt};
 
 /// Reads the frames of a WebM file in order, from the start or from any time.
@@ -514,6 +517,109 @@ impl<R: Read + Seek> Reader<R> {
             },
             duration_ns: block.duration_ns,
             additions: &self.additions,
+        }))
+    }
+
+    /// Returns where the list of the events is in the file, if it has [one](SegmentHeader::has_event_list).
+    ///
+    /// This only reads a few bytes near the end of the file. A player that downloads the file can then get the list at once. The
+    /// events themselves are not checked: [`event_list`](Self::event_list) can still return `None`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails.
+    pub fn event_list_range(&mut self) -> Result<Option<Range<u64>>> {
+        Ok(self.find_event_list()?.map(|(list, _)| list.range))
+    }
+
+    /// Reads the list of the events, or returns `None` if the file has no [list](SegmentHeader::has_event_list), or a damaged one.
+    ///
+    /// There can be events without a list: [`next_frame`](Self::next_frame) finds them. The position in the frames does not change.
+    ///
+    /// The list is not compared with the events, which [`check_event_list`](crate::check_event_list) does. To copy a file, take
+    /// its frames, and not what the list has.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails.
+    pub fn event_list(&mut self) -> Result<Option<EventList>> {
+        match self.find_event_list()? {
+            Some((list, track)) => list.read(&mut self.source, track),
+            None => Ok(None),
+        }
+    }
+
+    fn find_event_list(&mut self) -> Result<Option<(FoundList, TrackNumber)>> {
+        let Segment {
+            start,
+            stop,
+            cues_position,
+            ..
+        } = self.segment;
+        let Some(list) = event_list::find(&mut self.source, cues_position, stop, start)? else {
+            return Ok(None);
+        };
+        let mut tracks = self.tracks.iter();
+        // The muxer does not compress.
+        let is_stored =
+            |storage: &Storage| storage.encryption().is_some() || storage.prefix().is_ok_and(<[u8]>::is_empty);
+        let mapping = tracks.find(|mapping| mapping.input_number == list.track && is_stored(&mapping.storage));
+        let track = mapping.and_then(|mapping| mapping.output);
+        Ok(track
+            .filter(|track| self.header.listed_track() == Some(*track))
+            .map(|track| (list, track)))
+    }
+
+    /// Returns the next event of a list, as [`next_frame`](Self::next_frame) gives it, or `None` at the end.
+    ///
+    /// [`TextCue::parse`](crate::TextCue::parse) reads its data. The position in the frames does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`next_frame`](Self::next_frame) for an event that is encrypted, then continues with the next
+    /// one. Without the key, each event gives [`ParseError::Encoded`]. With a wrong key, each one gives [`ParseError::WrongKey`], also
+    /// when no key frame of the video was read yet.
+    pub fn next_event(&mut self, list: &mut EventList) -> Result<Option<Packet<'_>>> {
+        let Some(event) = list.next_event(&mut self.data) else {
+            return Ok(None);
+        };
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(list.track));
+        if let Some(encoding) = mapping.and_then(|mapping| self.unread_encoding(mapping)) {
+            return Err(ParseError::Encoded {
+                track: list.track,
+                encoding,
+            });
+        }
+        let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
+        if let (Some(encryption), Some(track)) = (encryption.filter(|_| !self.is_raw), self.header.track(list.track)) {
+            let frame = EncryptedFrame {
+                track: list.track,
+                codec: &track.codec_id,
+                is_keyframe: true,
+                offset: list.offset,
+            };
+            self.keys.decrypt(encryption, frame, &mut self.data)?;
+            // A list can be read before any key frame, which would tell whether the key is right.
+            if !self.keys.is_checked(encryption) && TextCue::parse(&self.data).is_none() {
+                return Err(ParseError::WrongKey { track: list.track });
+            }
+        }
+        let to_ns = |timecode: u64| i64::try_from(timecode).ok().and_then(|timecode| self.to_ns(timecode));
+        let duration_ns = event.duration.map(|duration| to_ns(duration).unwrap_or(MAX_TIME_NS));
+        let default_duration_ns = self
+            .header
+            .track(list.track)
+            .and_then(|track| track.default_duration_ns);
+        Ok(Some(Packet {
+            frame: Frame {
+                track: list.track,
+                timestamp_ns: to_ns(event.timecode).unwrap_or(MAX_TIME_NS),
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data: &self.data,
+            },
+            duration_ns: duration_ns.or(default_duration_ns),
+            additions: &[],
         }))
     }
 

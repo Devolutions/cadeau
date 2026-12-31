@@ -38,7 +38,7 @@ fn keyframe(text: &str) -> Vec<u8> {
 }
 
 /// Header with a video, sound and events.
-fn header(encryption: Option<&Encryption>) -> SegmentHeader {
+pub(crate) fn header(encryption: Option<&Encryption>) -> SegmentHeader {
     let mut header = SegmentHeader::new("test");
     let tracks = [
         Track::video(CodecId::Vp8, Dimensions::new(640, 480)),
@@ -52,7 +52,7 @@ fn header(encryption: Option<&Encryption>) -> SegmentHeader {
     header
 }
 
-fn write_all(muxer: &mut Muxer<Cursor<Vec<u8>>>, header: &SegmentHeader) -> Result<(), MuxError> {
+pub(crate) fn write_all(muxer: &mut Muxer<Cursor<Vec<u8>>>, header: &SegmentHeader) -> Result<(), MuxError> {
     let [video, audio, events] = [0, 1, 2].map(|index| header.track_number(index).unwrap());
     for index in 0..30u64 {
         let timestamp_ns = index * 40_000_000;

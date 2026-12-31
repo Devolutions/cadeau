@@ -214,6 +214,7 @@ impl WebmFile {
         let mut header = SegmentHeader::new("xmf");
         header.has_only_keyframe_cues = true;
         header.has_sorted_blocks = true;
+        header.has_event_list = true;
         Self {
             destination: None,
             header,

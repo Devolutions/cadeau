@@ -220,6 +220,7 @@ impl<R: Read + Seek> Recording<R> {
         header.chapters = input.chapters;
         header.has_only_keyframe_cues = options.keep_all;
         header.has_sorted_blocks = options.keep_all;
+        header.has_event_list = options.keep_all;
         if options.keep_all {
             header.has_previous_sizes = has_previous_sizes;
             if let Some(position) = input.cues_position {

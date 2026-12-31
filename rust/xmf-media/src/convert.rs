@@ -338,6 +338,7 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
             }
         };
         header.has_only_keyframe_cues = true;
+        header.has_event_list = true;
         header.has_detailed_cues = false;
         header.cues_room = Some(self.cues_room());
         Ok(FileHeader::WebM(header))

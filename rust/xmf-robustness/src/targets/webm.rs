@@ -4,9 +4,9 @@ use std::io::{Cursor, Read, Seek};
 
 use xmf_mp4::DecoderConfig;
 use xmf_webm::{
-    convert_to_webm, cut, join, shorten, split, Av1Config, CodecId, Encryption, LiveStream, ParseError, ProblemKind,
-    Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits, TextCue, TrackEncoding, UnsupportedTracks,
-    Vp9Config, ZlibDecoder,
+    check_event_list, convert_to_webm, cut, join, shorten, split, Av1Config, CodecId, Encryption, EventListCheck,
+    LiveStream, ParseError, ProblemKind, Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits, TextCue,
+    TrackEncoding, UnsupportedTracks, Vp9Config, ZlibDecoder,
 };
 
 use super::rewrite::without_useless_units;
@@ -32,6 +32,27 @@ fn read<R: Read + Seek>(reader: &mut Reader<R>, max_count: usize, len: usize) ->
         assert!(steps <= len, "more frames than bytes");
     }
     total
+}
+
+/// Reads the list of the events, and returns whether there is one.
+fn read_events<R: Read + Seek>(reader: &mut Reader<R>, len: usize) -> bool {
+    let Some(mut list) = reader.event_list().expect("only the file can fail") else {
+        return false;
+    };
+    let mut steps = 0;
+    while !matches!(reader.next_event(&mut list), Ok(None)) {
+        steps += 1;
+        assert!(steps <= len, "more events than bytes");
+    }
+    true
+}
+
+/// Checks that a copy has the right list of its events, or none.
+fn check_events(copy: &[u8]) {
+    let mut reader = open(copy).expect("the copy is valid");
+    let check = check_event_list(Cursor::new(copy)).expect("the copy is valid");
+    assert_ne!(check, EventListCheck::Wrong);
+    assert_eq!(read_events(&mut reader, copy.len()), check == EventListCheck::Right);
 }
 
 /// Reads, seeks, and reads again, while the file grows.
@@ -88,7 +109,9 @@ pub(crate) fn reader(data: &[u8]) {
     len.set(file.len());
     let _ = reader.refresh();
     let _ = reader.seek(0);
+    read_events(&mut reader, file.len());
     read(&mut reader, usize::MAX, file.len());
+    let _ = check_event_list(Cursor::new(file));
 }
 
 /// Copies a file with all the options.
@@ -114,6 +137,7 @@ pub(crate) fn copy(data: &[u8]) {
     // The copy keeps a few values that the reader refuses.
     if let Ok(copy) = Recording::parse(Cursor::new(&output)) {
         copy.remux(Cursor::new(Vec::new())).expect("the copy is valid");
+        check_events(&output);
     }
 }
 
@@ -135,6 +159,7 @@ pub(crate) fn edit(data: &[u8]) {
         let output = output.into_inner();
         if let Some(mut reader) = open(&output) {
             read(&mut reader, usize::MAX, output.len());
+            check_events(&output);
         }
         output.len()
     };
@@ -235,6 +260,7 @@ pub(crate) fn repair(data: &[u8]) {
     let output = output.into_inner();
     let mut reader = open(&output).expect("the copy is valid");
     assert!(read(&mut reader, usize::MAX, output.len()) <= file.len());
+    check_events(&output);
     let mut copy = Recovery::new(Cursor::new(&output)).expect("the copy is valid");
     for problem in copy.check().expect("the copy is valid") {
         // The index is about keyframes, and maybe none is left.

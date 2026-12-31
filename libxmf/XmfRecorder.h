@@ -287,6 +287,9 @@ XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
  * Without XmfRecorder_SetEncryptionKey, the events are plain text in the file: anyone who has it can read them and search in
  * them. Never record passwords, and note that the text of a command can contain one.
  *
+ * A finished WebM file has each event twice: also in a list at its end, so that a player finds them without reading the whole
+ * file. A program that changes the text of an event without making another file must change both.
+ *
  * The same rule about threads as for XmfRecorder_UpdateAudio applies.
  *
  * @param kind  One line of UTF-8, not empty. The list is free. Prefer "window", "login", "command" and "alert" for what they

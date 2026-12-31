@@ -251,6 +251,10 @@ before the first picture, or if the codec refuses the size of the frames: `AddEv
 **MP4.** The events are a track of 3GPP text (`tx3g`), where both texts have at most 65,534 bytes together. A file without any event has no such
 track. When an event must be in the file, `flush_finished` of the muxer writes everything but the last picture.
 
+**List.** A finished WebM file has the events a second time, before the index at the end, so that a player finds them without reading the whole
+file. A program that changes an event in place must change it there too. `../xmf-webm/PORTING.md` has the format, and tells when there is no list. A
+live stream has none. The recorder keeps the list in memory until the end: 32 MiB at most.
+
 ### Tags
 
 `XmfRecorder_SetTag` is new. The tags are in the header of the segment, in one group about the whole file, because a program that stops

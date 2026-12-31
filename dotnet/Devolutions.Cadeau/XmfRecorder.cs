@@ -470,6 +470,8 @@ namespace Devolutions.Cadeau
         /// <remarks>
         /// Without <see cref="SetEncryptionKey"/>, the events are plain text in the file: anyone who has it can read them and search
         /// in them. Never record passwords, and note that the text of a command can contain one. Browsers play the file, but ignore the events.
+        /// A finished WebM file has each event twice: also in a list at its end, so that a player finds them without reading the
+        /// whole file. A program that changes the text of an event without making another file must change both.
         /// </remarks>
         public bool AddEvent(string kind, string text, ulong time)
         {

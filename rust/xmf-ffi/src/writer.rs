@@ -352,6 +352,7 @@ impl<W: Write> WebmWriter<W> {
                 // They are before the first frame, so that a recording that is cut short has them.
                 header.tags.extend(tags::to_webm(&self.config.tags));
                 // Media Source needs it.
+                header.has_event_list = self.config.has_events;
                 header.has_sorted_blocks = self.config.sound.is_some() || self.config.has_events;
                 let tracks = Tracks {
                     video: header.add_track(self.track(frame)?)?,

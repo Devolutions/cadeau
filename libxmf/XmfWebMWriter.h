@@ -106,7 +106,8 @@ extern "C"
 	 * Programs that convert the track to a WebVTT file cut the text at an empty line, and at "-->".
 	 *
 	 * For the events of a recording, use a track with XMF_WEBM_CODEC_METADATA. They are in the file soon after they are
-	 * written, unlike chapters.
+	 * written, unlike chapters. A finished file also has a list of them at its end, for players: a program that changes the text
+	 * of an event without making another file must change both.
 	 *
 	 * @param time      In nanoseconds. It is rounded down to the millisecond.
 	 * @param duration  In nanoseconds, or 0 if it is unknown. Players may not show a text without a duration.

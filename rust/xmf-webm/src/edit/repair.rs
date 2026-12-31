@@ -427,6 +427,7 @@ impl<R: Read + Seek> Recovery<R> {
             // The signatures are also for the tags. They stay right for what is not repaired.
             header.has_only_keyframe_cues = true;
             header.has_sorted_blocks = true;
+            header.has_event_list = true;
         } else {
             prepare_header(&mut header);
         }

@@ -53,6 +53,7 @@ mod ebml;
 mod edit;
 mod encoding;
 mod encryption;
+mod event_list;
 mod header;
 mod live;
 mod metadata;
@@ -78,6 +79,7 @@ pub use edit::{
 };
 pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};
+pub use event_list::{check_event_list, EventList, EventListCheck};
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
     Dimensions, DisplayUnit, Interlacing, MasteringMetadata, Projection, SegmentHeader, StereoMode, Track, TrackNumber,

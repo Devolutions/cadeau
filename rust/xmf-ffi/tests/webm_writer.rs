@@ -15,7 +15,10 @@ use std::path::PathBuf;
 use std::{env, process};
 
 use xmf_ffi::*;
-use xmf_webm::{CodecId, Dimensions, Frame, Muxer, Reader, RemuxOptions, SegmentHeader, TextCue, Track, TrackSettings};
+use xmf_webm::{
+    check_event_list, CodecId, Dimensions, EventListCheck, Frame, Muxer, Reader, RemuxOptions, SegmentHeader, TextCue,
+    Track, TrackSettings,
+};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1000 * MS;
@@ -433,6 +436,8 @@ fn texts_chapters_and_tags_are_in_the_file() {
                 (info.kind, info.codec)
             });
             assert_eq!(kinds, [(3, METADATA), (1, codec), (3, SUBTITLES)]);
+            let input = Cursor::new(fs::read(&file.0).unwrap());
+            assert_eq!(check_event_list(input).unwrap(), EventListCheck::Right);
             let (title, language) = (Some("Alert".to_owned()), Some("eng".to_owned()));
             assert_eq!(chapters(reader), [(0, 2000, None, None), (9000, 0, title, language)]);
             let mut found = tags(reader);

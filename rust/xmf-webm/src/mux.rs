@@ -9,6 +9,7 @@ use crate::ebml::{
     encode_in_room, fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
 use crate::encryption::{Cipher, FrameCipher, Protection, MAX_OVERHEAD};
+use crate::event_list::EventListWriter;
 use crate::header::{
     encode_seek_head, random_uid, BlockAddition, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track,
     TrackNumber,
@@ -168,6 +169,8 @@ pub struct Muxer<W> {
     later_tags: Vec<Tag>,
     protection: Protection,
     signer: Option<Box<Signer>>,
+    /// The track of the events, and their list.
+    event_list: Option<(TrackNumber, EventListWriter)>,
     /// Whether a call failed after it changed the output or the state, which cannot be trusted anymore.
     has_failed: bool,
 }
@@ -271,6 +274,9 @@ impl<W: Write> Muxer<W> {
         };
         header.fill_uids();
         let encoded_header = EncodedHeader::new(&header, kind)?;
+        // Nothing would tell where the list of a live output is.
+        let has_event_list = header.has_event_list && patch.is_some();
+        let event_track = header.listed_track().filter(|_| has_event_list);
         Ok(Self {
             writer,
             patch,
@@ -294,6 +300,7 @@ impl<W: Write> Muxer<W> {
             later_tags: Vec::new(),
             protection: Protection::Missing,
             signer: None,
+            event_list: event_track.map(|track| (track, EventListWriter::default())),
             has_failed: false,
         })
     }
@@ -641,6 +648,10 @@ impl<W: Write> Muxer<W> {
 
         let mut seek_entries = mem::take(&mut self.encoded_header.seek_entries);
         self.write_later_metadata(&mut seek_entries)?;
+        // Just before the index: Chromium would download it with the index if it was after.
+        if let Some((track, events)) = self.event_list.take() {
+            events.write(self.segment_position(), track.get(), |bytes| self.write(bytes))?;
+        }
         let cues_position = self.write_cues()?;
         seek_entries.push(SeekEntry {
             id: id::CUES,
@@ -991,6 +1002,15 @@ impl<W: Write> Muxer<W> {
             }
             None => false,
         };
+
+        if let Some((_, events)) = self.event_list.as_mut().filter(|(events, _)| *events == frame.track) {
+            let has_padding = frame.discard_padding_ns.is_some_and(|padding| padding != 0);
+            if packet.additions.is_empty() && !has_padding {
+                events.push(timecode, packet.duration_ns.map(to_duration), frame.data);
+            } else {
+                events.give_up();
+            }
+        }
 
         self.write(&before)?;
         self.write(frame.data)?;

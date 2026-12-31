@@ -951,6 +951,9 @@ impl WebmWriter {
     /// Writes a text of the text track at a position in the file, with the same order as [`write_frame`](Self::write_frame).
     ///
     /// Without a duration, players may not show it. See [`WebmCue`] for the characters that need care.
+    ///
+    /// The texts of a track of metadata are events. A finished file also has a list of them at its end, for players: a program
+    /// that changes the text of an event without making another file must change both.
     pub fn write_text(
         &mut self,
         track: usize,

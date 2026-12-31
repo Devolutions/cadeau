@@ -590,6 +590,9 @@ impl Recorder {
     /// in them. Never record passwords, and note that the text of a command can contain one. Browsers play the file, but ignore
     /// the events.
     ///
+    /// A finished WebM file has each event twice: also in a list at its end, so that a player finds them without reading the
+    /// whole file. A program that changes the text of an event without making another file must change both.
+    ///
     /// `kind` is one line. The list is free: prefer `window`, `login`, `command` and `alert` for what they mean. If `text` has
     /// several values, prefer JSON on one line. A text with blank lines or `-->` is stored exactly, but a program that exports
     /// the track to a `.vtt` file may split it, or make a false entry of it.

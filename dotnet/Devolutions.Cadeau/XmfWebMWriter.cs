@@ -224,6 +224,10 @@ namespace Devolutions.Cadeau
         /// <param name="time">In nanoseconds.</param>
         /// <param name="duration">In nanoseconds, or 0 if it is unknown: players may then not show the text.</param>
         /// <exception cref="XmfWebMException">The text cannot be written.</exception>
+        /// <remarks>
+        /// The texts of a track of metadata are events. A finished file also has a list of them at its end, for players: a program
+        /// that changes the text of an event without making another file must change both.
+        /// </remarks>
         public void WriteText(uint track, string text, ulong time, ulong duration)
         {
             byte[] bytes = ToText(text ?? throw new ArgumentNullException(nameof(text)));

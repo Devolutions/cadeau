@@ -16,7 +16,7 @@ const MAX_KEY_ID_LEN: usize = 512;
 const IS_ENCRYPTED: u8 = 1;
 const HAS_PARTITIONS: u8 = 2;
 
-const IV_LEN: usize = 8;
+pub(crate) const IV_LEN: usize = 8;
 
 /// What is before each encrypted frame.
 const FRAME_HEADER_LEN: usize = 1 + IV_LEN;
@@ -179,6 +179,25 @@ fn put_text_partitions(out: &mut Vec<u8>, len: usize) {
     // The muxer refuses frames whose size needs more bytes.
     let [.., a, b, c, d] = (len as u64).to_be_bytes();
     out.extend([a, b, c, d]);
+}
+
+/// Returns the IV and the encrypted text of what the muxer stores for a text, or `None` if something else in it is not as usual.
+pub(crate) fn split_stored_text(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = data.strip_prefix(&[IS_ENCRYPTED | HAS_PARTITIONS])?;
+    let iv = rest.get(..IV_LEN)?;
+    let text = data.get(MAX_OVERHEAD..)?;
+    let mut partitions = Vec::with_capacity(MAX_OVERHEAD - FRAME_HEADER_LEN);
+    put_text_partitions(&mut partitions, text.len());
+    (data[FRAME_HEADER_LEN..MAX_OVERHEAD] == partitions).then_some((iv, text))
+}
+
+/// Writes what the muxer stores for a text, from its IV followed by the encrypted text.
+pub(crate) fn put_stored_text(out: &mut Vec<u8>, iv_and_text: &[u8]) {
+    let (iv, text) = iv_and_text.split_at(IV_LEN.min(iv_and_text.len()));
+    out.push(IS_ENCRYPTED | HAS_PARTITIONS);
+    out.extend_from_slice(iv);
+    put_text_partitions(out, text.len());
+    out.extend_from_slice(text);
 }
 
 /// Whether a frame can be one of an encrypted track, which starts with flags, then with an IV if it is encrypted.

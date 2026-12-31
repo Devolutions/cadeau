@@ -9,6 +9,7 @@ mod ebml;
 mod edit;
 mod encoding;
 mod encryption;
+mod event_list;
 mod files;
 mod live;
 mod matroska;

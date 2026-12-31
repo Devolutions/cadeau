@@ -102,7 +102,8 @@ if (recorder.Error != XmfRecorderError.None)
   is a good choice for a file.
 - **New size.** By default, larger pictures are ignored after the size changes. `XmfRecorder_SetResizeMode` lets the recording follow.
 - **Sound and events.** See `XmfRecorder_SetAudioFormat` and `XmfRecorder_SetEventsEnabled`. An MP4 file has them too, but old Apple devices do not play
-  its sound.
+  its sound. A finished WebM file has the text of each event twice, the second time in a list at its end: a program that changes one in
+  place, without making another file, must change both.
 
 ## Record live
 

@@ -62,6 +62,8 @@ The output is the one of libwebm unless one of these is used:
 - `SegmentHeader::has_detailed_cues` adds the position of the block in its cluster to each cue, and its duration when it is known.
   `Reader` then goes straight to the keyframe, without the rest of the cluster. The duration is not needed for this.
 - `SegmentHeader::has_previous_sizes` adds the size of the previous cluster to each cluster (`PrevSize`).
+- `SegmentHeader::has_event_list` adds a [list of the events](#list-of-the-events) at the end of the file. The copies of `keep_all`, `cut`, `join`, `split`,
+  `shorten`, `convert_to_webm`, `copy_header` and the repair always have one when there are events. Without events, their bytes are the same as before.
 - `RemuxOptions::cues_first` calculates the room from the input. A little of it is left empty.
 - `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video, audio and WebVTT tracks are
   copied with their settings, and so are the chapters and the tags, which go to the start of the file. The blocks are in order,
@@ -245,6 +247,54 @@ What other programs do with a file that has the four kinds of text, chapters and
 | libxmf, when remuxing | Dropped | Dropped | Dropped | Dropped after the frames |
 
 A web page can show the text with a `<track>` element and a WebVTT file, or read it from the file itself with `Reader`.
+
+## List of the events
+
+This is not in libxmf, nor in WebM. The events of a recording are between its pictures, so a player on a web page would have to download the
+whole file to show them. A finished file has them again in one place after the last cluster, for `Reader::event_list`. The code is in
+`event_list.rs`.
+
+The list is the content of a `Void` element, which ends where the index (`Cues`) starts, or at the end of the segment when the index is before
+the clusters. It is thus found with the position of the index, from the seek head. The integers with a fixed size are big-endian.
+
+| Bytes | Content |
+|---|---|
+| 13 | `CADEAU_EVENTS` |
+| 1 | Version: 1 |
+| 8 | Position of the element in the content of the segment, like in the seek head |
+| 1 | Number of the track of the events |
+| ... | The events, in the order of their blocks |
+| 8 | Size of the whole element, with its ID and its size, which always has 8 bytes |
+| 13 | `CADEAU_EVENTS` |
+
+Each event has three integers of variable size (7 bits in each byte, the lowest ones first, and the highest bit set when there are more bytes), then its data:
+
+- The difference with the time of the previous event, or with 0, in units of the file. Its sign is in the lowest bit: 0, -1, 1, -2 are 0, 1, 2, 3.
+- The duration of the block in units of the file, plus 1, or 0 when it has none.
+- The size of the data, multiplied by 2, plus 1 when it is encrypted and short.
+- The data of the block, thus encrypted if it is. When it is encrypted as this crate does, its 41 bytes that are always the same are left out: only the IV
+  and the encrypted text are there.
+
+Notes:
+
+- **The text of an event is twice in the file.** A program that removes or changes an event in place, without making another file, must also change
+  the list. For instance, it can replace the content of the element with zeros.
+- The events are the texts of the only track of metadata, which the headers tell. With several such tracks, or an event that has additional data or
+  a padding, there is no list: it could not have everything. When one of the 41 bytes above is not the usual one, all of the data is in the list.
+- There is none either in a live stream, or in a file that is not finished.
+- There is none in a file with signatures, and `Reader` ignores one that is there. `check_signatures` accepts any `Void` and does not compare its content
+  yet, so someone could add a false list.
+- The muxer keeps the list in memory until the end, 32 MiB at most. When there is more, the file has no list. A recording with 10 events each second during 8 hours takes about
+  6 MB.
+- It is made from the blocks that are written, and the functions that copy files never read the one of the original. A removed event is thus not in the copy.
+- `Reader` accepts a list when its position, its size and its track are right, and each event can be read. It does not compare it with the blocks:
+  `check_event_list` does, and does not need the key. Both find the list with the same function, `event_list::find`.
+- With a wrong key, `Reader::next_event` gives an error even before a key frame shows it, unless the noise looks like a cue by chance.
+- Why `Void`: `mkvmerge` can copy a tag into the parts that it cuts, with all the events of the recording, and FFmpeg does so with a tag of text. Neither copies a `Void`.
+- Why before the index: Chromium downloads what is after the index together with it.
+
+Files with a list play in Chromium 156, also with Media Source, in Media Foundation, FFmpeg and GStreamer 1.24, and MKVToolNix 103 reads them. None of them gives a
+warning. Firefox is not tested. `mkvpropedit` keeps the list when it changes the title or the tags.
 
 ## Cutting, joining and splitting
 

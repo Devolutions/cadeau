@@ -396,6 +396,7 @@ fn keep_index_style<R: Read + Seek>(header: &mut SegmentHeader, reader: &mut Rea
 fn prepare_header(header: &mut SegmentHeader) {
     header.has_only_keyframe_cues = true;
     header.has_sorted_blocks = true;
+    header.has_event_list = true;
     header.remove_signatures();
     for tag in &mut header.tags {
         remove_statistics(&mut tag.simple_tags);

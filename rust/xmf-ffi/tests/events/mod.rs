@@ -1,6 +1,6 @@
 //! Recordings with events.
 
-use xmf_webm::TextCue;
+use xmf_webm::{check_event_list, EventListCheck, TextCue};
 
 use super::*;
 
@@ -112,6 +112,20 @@ fn events_and_pictures_have_the_same_times() {
         record();
         let data = fs::read(&path).unwrap();
         let (movie, events) = read(&data);
+        if codec != H264 {
+            assert_eq!(check_event_list(Cursor::new(&data)).unwrap(), EventListCheck::Right);
+            let mut reader = Reader::new(Cursor::new(&data)).unwrap();
+            let mut list = reader.event_list().unwrap().unwrap();
+            for event in &events {
+                let packet = reader.next_event(&mut list).unwrap().unwrap();
+                assert_eq!(
+                    packet.frame.timestamp_ns / 1_000_000,
+                    u64::try_from(event.time).unwrap()
+                );
+                assert_eq!(TextCue::parse(packet.frame.data).unwrap().text, event.text);
+            }
+            assert_eq!(reader.next_event(&mut list).unwrap(), None);
+        }
         assert_eq!(
             events,
             [
@@ -147,7 +161,11 @@ fn events_and_pictures_have_the_same_times() {
         recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
         recorder.set_time(1000);
         record();
-        let (live, live_events) = read(&buffer.read_all());
+        let live = buffer.read_all();
+        if codec != H264 {
+            assert_eq!(check_event_list(Cursor::new(&live)).unwrap(), EventListCheck::Missing);
+        }
+        let (live, live_events) = read(&live);
         let mut events = events;
         if codec == H264 {
             // The last picture before this event is not the same.
