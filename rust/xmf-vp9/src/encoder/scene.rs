@@ -45,6 +45,23 @@ pub fn frame(width: usize, height: usize, time: usize) -> Vec<u8> {
     samples
 }
 
+/// The same recording in 4:4:4, with colored text: the ink of each line has its own color.
+pub fn colored_frame(width: usize, height: usize, time: usize) -> Vec<u8> {
+    let mut samples = Vec::with_capacity(3 * width * height);
+    for y in 0..height {
+        samples.extend((0..width).map(|x| luma(x, y, width, height, time) as u8));
+    }
+    for plane in 0..2 {
+        for y in 0..height {
+            samples.extend((0..width).map(|x| match luma(x, y, width, height, time) {
+                30 => (40 + noise((y + 4 * time) / 14, plane, 7) * 3 / 4) as u8,
+                luma => (128 + luma / 8 * (1 - plane) + plane * (x * 20 / width)) as u8,
+            }));
+        }
+    }
+    samples
+}
+
 /// Black and white squares without colors, with a size that changes every 64 samples.
 ///
 /// With high quantizers, the inverse transforms of such pictures need more than 16 bits.

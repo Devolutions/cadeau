@@ -1,4 +1,4 @@
-//! 8-bit 4:2:0 pictures with a border, as sources, references and reconstructions.
+//! 8-bit pictures with a border, as sources, references and reconstructions.
 
 use std::collections::TryReserveError;
 use std::ops::Range;
@@ -96,22 +96,30 @@ impl Plane {
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
     pub planes: [Plane; 3],
+    /// Logarithm of the width and height of the luma, divided by those of the chroma.
+    chroma_shift: usize,
 }
 
 impl Picture {
-    pub fn new(width: usize, height: usize) -> Result<Self, TryReserveError> {
-        Picture::with_columns(width, height, 0..(width + 7) & !7, BORDER)
+    pub fn new(width: usize, height: usize, chroma_shift: usize) -> Result<Self, TryReserveError> {
+        Picture::with_columns(width, height, chroma_shift, 0..(width + 7) & !7, BORDER)
     }
 
     /// Some of the columns of a picture, for the reconstruction of a tile. The size of the planes is the one of the whole
     /// picture.
-    pub fn strip(width: usize, height: usize, columns: Range<usize>) -> Result<Self, TryReserveError> {
-        Picture::with_columns(width, height, columns, STRIP_BORDER)
+    pub fn strip(
+        width: usize,
+        height: usize,
+        chroma_shift: usize,
+        columns: Range<usize>,
+    ) -> Result<Self, TryReserveError> {
+        Picture::with_columns(width, height, chroma_shift, columns, STRIP_BORDER)
     }
 
     fn with_columns(
         width: usize,
         height: usize,
+        chroma_shift: usize,
         columns: Range<usize>,
         border: usize,
     ) -> Result<Self, TryReserveError> {
@@ -132,14 +140,24 @@ impl Picture {
             })
         };
         Ok(Picture {
-            planes: [plane(0)?, plane(1)?, plane(1)?],
+            planes: [plane(0)?, plane(chroma_shift)?, plane(chroma_shift)?],
+            chroma_shift,
         })
+    }
+
+    /// Logarithm of the width and height of the luma, divided by those of a plane.
+    fn shift(&self, plane: usize) -> usize {
+        if plane == 0 {
+            0
+        } else {
+            self.chroma_shift
+        }
     }
 
     /// Copies the columns that a strip has. They are those of the luma.
     pub fn copy_strip(&mut self, strip: &Picture, columns: Range<usize>) {
-        for (i, (plane, strip)) in self.planes.iter_mut().zip(&strip.planes).enumerate() {
-            let shift = usize::from(i > 0);
+        let shifts = [0, 1, 2].map(|plane| self.shift(plane));
+        for ((plane, strip), shift) in self.planes.iter_mut().zip(&strip.planes).zip(shifts) {
             let (first, width) = (columns.start >> shift, columns.len() >> shift);
             for y in 0..plane.height {
                 let start = plane.at(first, y);
@@ -150,8 +168,9 @@ impl Picture {
 
     /// Extends the borders of a reconstruction, so that it can be a reference.
     pub fn extend_reference(&mut self) {
-        for (i, plane) in self.planes.iter_mut().enumerate() {
-            let border = if i == 0 { INNER_BORDER } else { INNER_BORDER / 2 };
+        let shifts = [0, 1, 2].map(|plane| self.shift(plane));
+        for (plane, shift) in self.planes.iter_mut().zip(shifts) {
+            let border = INNER_BORDER >> shift;
             plane.extend(
                 border,
                 border + plane.width - plane.crop_width,
@@ -168,8 +187,8 @@ impl Picture {
             extent(luma.width) - luma.crop_width,
             extent(luma.height) - luma.crop_height,
         );
-        for (i, plane) in self.planes.iter_mut().enumerate() {
-            let shift = usize::from(i > 0);
+        let shifts = [0, 1, 2].map(|plane| self.shift(plane));
+        for (plane, shift) in self.planes.iter_mut().zip(shifts) {
             plane.extend(SOURCE_BORDER >> shift, right >> shift, bottom >> shift);
         }
     }

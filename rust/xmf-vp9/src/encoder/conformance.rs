@@ -11,6 +11,8 @@ use crate::{Decoder, DecoderConfig};
 
 #[derive(Clone, Copy)]
 struct Case {
+    /// 1 for 4:2:0, 0 for 4:4:4.
+    chroma_shift: usize,
     width: usize,
     height: usize,
     frames: usize,
@@ -28,6 +30,7 @@ struct Case {
 
 fn encoder(case: &Case, speed: Speed) -> FrameEncoder {
     FrameEncoder::new(StreamConfig {
+        chroma_shift: case.chroma_shift,
         rate: RateConfig {
             width: case.width,
             height: case.height,
@@ -118,6 +121,7 @@ fn check_all(cases: &[(Speed, Case)]) {
 
 fn case(width: usize, height: usize, kilobits: i64, hash: u64) -> Case {
     Case {
+        chroma_shift: 1,
         width,
         height,
         frames: 12,
@@ -177,6 +181,24 @@ fn later_key_frame_matches_libvpx() {
     }));
 }
 
+/// The hashes come from the library itself: `xmf.dll` only encodes 4:2:0.
+#[test]
+fn full_color_matches_libvpx() {
+    let colored = |width, height, kilobits, hash| Case {
+        chroma_shift: 0,
+        content: scene::colored_frame,
+        ..case(width, height, kilobits, hash)
+    };
+    check_all(&[
+        (Speed::Four, colored(200, 136, 300, 0x7399_4f9b_a214_9903)),
+        (Speed::Four, colored(323, 181, 2000, 0x8dde_f889_e0c5_c944)),
+        (Speed::Six, colored(64, 64, 300, 0x6895_73ef_e4a4_3eb8)),
+        (Speed::Six, colored(392, 296, 700, 0x3fcf_bc6e_d2b1_da80)),
+        (Speed::Nine, colored(201, 135, 300, 0x1708_e2bd_3072_5abe)),
+        (Speed::Nine, colored(720, 500, 1500, 0x4e47_57cc_8419_a7d9)),
+    ]);
+}
+
 /// Some blocks need more than 16 bits, which libvpx does not have.
 #[test]
 fn high_contrast_matches_libvpx() {
@@ -217,6 +239,11 @@ fn several_threads_give_correct_streams() {
         hash: None,
         ..case(1040, 136, 400, 0)
     });
+    let colored = Case {
+        chroma_shift: 0,
+        content: scene::colored_frame,
+        ..two_threads
+    };
     let noise = Case {
         frames: 2,
         kilobits: 100_000,
@@ -224,7 +251,7 @@ fn several_threads_give_correct_streams() {
         content: scene::all_noise,
         ..two_threads
     };
-    for case in [two_threads, four_threads, noise] {
+    for case in [two_threads, four_threads, colored, noise] {
         check_all(&[Speed::Four, Speed::Six, Speed::Nine].map(|speed| (speed, case)));
     }
 }

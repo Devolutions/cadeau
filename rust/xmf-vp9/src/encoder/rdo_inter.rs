@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::bitstream::InterContext;
-use super::block::{plane_block_size, EIGHTTAP, SWITCHABLE_FILTERS};
+use super::block::{EIGHTTAP, SWITCHABLE_FILTERS};
 use super::cost::cost_bit;
 use super::dsp::{differences, spread, View};
 use super::inter::{Candidates, Limits};
@@ -314,7 +314,7 @@ impl TileCoder<'_> {
         let step = self.frame.quantizer.steps()[1] as u32 >> 3;
         let (mut rate, mut distortion) = (0, 0);
         for plane in planes {
-            let size = plane_block_size(self.block.size, plane);
+            let size = self.block.plane_size(plane);
             let index = usize::from(size);
             let output = if is_apart {
                 View::new(&self.worker.scratch.prediction[plane], 64)
@@ -465,7 +465,7 @@ impl TileCoder<'_> {
         if luma.rate == NO_RATE {
             return None;
         }
-        let tx_size = usize::from(self.mode.uv_tx_size());
+        let tx_size = usize::from(self.uv_tx_size());
         let (chroma, chroma_mode_rate) = match chroma[tx_size] {
             Some(chroma) => chroma,
             None => {

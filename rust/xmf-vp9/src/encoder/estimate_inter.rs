@@ -539,7 +539,7 @@ impl TileCoder<'_> {
                 if !self.superblock.uses_chroma[plane - 1] {
                     continue;
                 }
-                for block in self.tx_blocks(plane, self.mode.uv_tx_size()) {
+                for block in self.tx_blocks(plane, self.uv_tx_size()) {
                     self.predict_intra(&block, mode, frame.skips_encoding);
                     let samples = block.samples();
                     let (cost, _) = self.model_chroma(plane, [block.column, block.row], samples, samples);

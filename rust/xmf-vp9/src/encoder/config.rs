@@ -5,7 +5,7 @@ use super::frame::StreamConfig;
 use super::quantize::quantizer_to_qindex;
 use super::ratecontrol::RateConfig;
 use super::speed::Speed;
-use crate::frame::{ColorRange, ColorSpace};
+use crate::frame::{ChromaFormat, ColorRange, ColorSpace};
 
 /// Unit of the timestamps, in seconds: `numerator / denominator`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,10 @@ pub struct EncoderConfig {
     pub width: u32,
     /// Height of the frames, in pixels, from 1 to 65535.
     pub height: u32,
+    /// Chroma subsampling of the frames: 4:2:0, or 4:4:4 for sharp colors.
+    ///
+    /// 4:4:4 streams have profile 1, which few hardware decoders support.
+    pub chroma_format: ChromaFormat,
     /// Unit of the timestamps.
     pub timebase: Timebase,
     /// Target bitrate, in kbit/s.
@@ -64,6 +68,7 @@ impl EncoderConfig {
         Self {
             width,
             height,
+            chroma_format: ChromaFormat::I420,
             timebase: Timebase {
                 numerator: 1,
                 denominator: 30,
@@ -110,6 +115,11 @@ impl EncoderConfig {
     /// Checks the settings, and converts them for the frame encoder.
     pub fn to_stream_config(&self) -> Result<StreamConfig, ConfigError> {
         self.check()?;
+        let chroma_shift = match self.chroma_format {
+            ChromaFormat::I420 => 1,
+            ChromaFormat::I444 => 0,
+            format => return Err(ConfigError::UnsupportedChromaFormat(format)),
+        };
         // Until the first frames tell the true frame rate. A timebase that is too fine says nothing about it.
         let frame_rate = match f64::from(self.timebase.denominator) / f64::from(self.timebase.numerator) {
             rate if rate > 180.0 => 30.0,
@@ -119,6 +129,7 @@ impl EncoderConfig {
         let raw_kilobits = (raw_bits * frame_rate / 1000.0) as u32;
         let (width, height) = (self.width as usize, self.height as usize);
         Ok(StreamConfig {
+            chroma_shift,
             rate: RateConfig {
                 width,
                 height,

@@ -28,6 +28,8 @@ use crate::codec::workers::Workers;
 /// The settings of a stream.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamConfig {
+    /// 1 for 4:2:0, 0 for 4:4:4.
+    pub chroma_shift: usize,
     pub rate: RateConfig,
     pub speed: Speed,
     /// Color space and range, as in the stream.
@@ -124,14 +126,14 @@ impl FrameEncoder {
                 history: SuperblockHistory::new(rows, &(start..end))?,
                 state: TileState::default(),
                 recon: if tiles > 1 {
-                    Picture::strip(width, height, start * 8..end * 8)?
+                    Picture::strip(width, height, config.chroma_shift, start * 8..end * 8)?
                 } else {
                     Picture::default()
                 },
             })
         };
         let probs = FrameContext::default();
-        let picture = || Picture::new(width, height);
+        let picture = || Picture::new(width, height, config.chroma_shift);
         let sources = [picture()?, picture()?];
         let pictures = [picture()?, picture()?, picture()?, picture()?];
         Ok(FrameEncoder {
@@ -263,12 +265,13 @@ impl FrameEncoder {
 
         let level = loopfilter::pick_level(qindex, is_key);
         if refresh.contains(&true) {
-            loopfilter::filter_frame(&mut recon, &self.tiles, level);
+            loopfilter::filter_frame(&mut recon, &self.tiles, level, self.config.chroma_shift);
         }
         recon.extend_reference();
         self.pictures[free] = recon;
 
         let mut header = FrameHeader {
+            chroma_shift: self.config.chroma_shift,
             is_key,
             color: self.config.color,
             width,
@@ -319,6 +322,7 @@ impl FrameEncoder {
             height,
         };
         let frame = FrameParams {
+            chroma_shift: self.config.chroma_shift,
             features,
             is_key,
             qindex,
@@ -409,7 +413,7 @@ impl Tile {
             columns: self.columns.clone(),
             tile: &mut self.state,
             worker,
-            entropy: EntropyContext::new(columns),
+            entropy: EntropyContext::new(columns, frame.chroma_shift),
             partitions: PartitionContext {
                 above: vec![0; columns.div_ceil(8) * 8],
                 left: [0; 8],

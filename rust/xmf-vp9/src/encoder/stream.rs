@@ -66,7 +66,7 @@ pub struct Packet<'a> {
 
 /// VP9 encoder.
 ///
-/// It writes streams of profile 0, which have 8 bits and 4:2:0 subsampling.
+/// It writes streams with 8 bits: profile 0 for 4:2:0 subsampling, and profile 1 for 4:4:4.
 ///
 /// # Examples
 ///
@@ -142,6 +142,9 @@ impl Encoder {
         self.clock.set_first_timestamp(timestamp);
         if (image.width(), image.height()) != (self.config.width, self.config.height) {
             return Err(EncodeError::WrongSize);
+        }
+        if image.chroma_format() != self.config.chroma_format {
+            return Err(EncodeError::WrongChromaFormat);
         }
         let FrameFlags {
             force_key_frame,

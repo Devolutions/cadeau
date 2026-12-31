@@ -679,7 +679,7 @@ mod tests {
 
     #[test]
     fn four_blocks_are_compared_like_one() {
-        let [mut plane, ..] = Picture::new(STRIDE, 65).expect("enough memory").planes;
+        let [mut plane, ..] = Picture::new(STRIDE, 65, 1).expect("enough memory").planes;
         for [a, b] in &planes() {
             for (sample, &value) in plane.data.iter_mut().zip(b.iter().cycle()) {
                 *sample = value;

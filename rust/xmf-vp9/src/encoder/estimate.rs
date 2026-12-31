@@ -1,6 +1,6 @@
 //! Estimates of the cost of a block, for the faster presets, and the modes of the key frames (`vp9_pickmode.c`).
 
-use super::block::{plane_block_size, SWITCHABLE_FILTERS};
+use super::block::SWITCHABLE_FILTERS;
 use super::cost::cost_bit;
 use super::dsp::{square_differences, variance, View};
 use super::forward::{forward4_pair, forward_transform, hadamard16x16, hadamard8x8, walsh_hadamard};
@@ -56,7 +56,7 @@ struct Parts {
 impl TileCoder<'_> {
     /// Width and height of a plane of the block, in samples.
     pub fn dimensions(&self, plane: usize) -> (usize, usize) {
-        let size = usize::from(plane_block_size(self.block.size, plane));
+        let size = usize::from(self.block.plane_size(plane));
         (4 * usize::from(NUM_4X4_WIDE[size]), 4 * usize::from(NUM_4X4_HIGH[size]))
     }
 
@@ -179,7 +179,7 @@ impl TileCoder<'_> {
 
     /// Whether the residual of a chroma plane of a large block is not worth coding.
     pub fn is_chroma_negligible(&self, plane: usize, tx_size: u8) -> bool {
-        let size = plane_block_size(self.block.size, plane);
+        let size = self.block.plane_size(plane);
         let (width, height) = self.dimensions(plane);
         let blocks_log2 = samples_log2(size) - 4 - 2 * u32::from(tx_size.min(MAX_TXSIZE[usize::from(size)]));
         let [dc_limit, ac_limit] = self

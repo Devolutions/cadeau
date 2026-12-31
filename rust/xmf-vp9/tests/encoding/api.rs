@@ -1,8 +1,8 @@
 //! Behavior of the encoder that does not depend on libvpx.
 
 use xmf_vp9::{
-    ColorRange, ColorSpace, ConfigError, Decoder, DecoderConfig, EncodeError, Encoder, EncoderConfig, FrameFlags,
-    Image, ImagePlane, References, Speed, Timebase,
+    ChromaFormat, ColorRange, ColorSpace, ConfigError, Decoder, DecoderConfig, EncodeError, Encoder, EncoderConfig,
+    FrameFlags, Image, ImagePlane, References, Speed, Timebase,
 };
 
 use crate::picture::Picture;
@@ -77,6 +77,46 @@ fn colors_are_written_in_key_frames() {
             assert_eq!(changed, [4]);
         }
     }
+}
+
+#[test]
+fn full_color_is_kept() {
+    for speed in [Speed::Four, Speed::Six, Speed::Nine] {
+        let mut encoder = encoder(|config| {
+            config.chroma_format = ChromaFormat::I444;
+            (config.speed, config.bitrate, config.max_quantizer) = (speed, 5000, 0);
+        });
+        let mut decoder = Decoder::new(DecoderConfig::default());
+        for time in 0..4 {
+            let source = Picture::colored(WIDTH, HEIGHT, time);
+            let timestamp = i64::try_from(time).expect("small");
+            let packet = encoder.encode(&source.as_image(), timestamp, 1, FrameFlags::default());
+            let packet = packet.expect("the image is valid").expect("frames are not dropped");
+            decoder.decode(packet.data).expect("the packet is valid");
+            let frame = decoder.next_frame().expect("the frame is shown");
+            assert_eq!(frame.chroma_format(), ChromaFormat::I444);
+            let planes = frame.planes();
+            let samples = planes.iter().flat_map(|plane| plane.rows()).flatten();
+            assert!(samples.eq(source.samples()), "{speed:?}, frame {time}");
+        }
+    }
+}
+
+#[test]
+fn other_chroma_formats_are_refused() {
+    for format in [ChromaFormat::I422, ChromaFormat::I440] {
+        let mut config = EncoderConfig::new(16, 16);
+        config.chroma_format = format;
+        let result = Encoder::new(config).map(drop);
+        assert_eq!(result, Err(ConfigError::UnsupportedChromaFormat(format)));
+    }
+    let mut encoder = encoder(|config| config.chroma_format = ChromaFormat::I444);
+    let mut encode = |picture: &Picture| {
+        let packet = encoder.encode(&picture.as_image(), 0, 1, FrameFlags::default());
+        packet.map(|packet| packet.is_some())
+    };
+    assert_eq!(encode(&picture(0)), Err(EncodeError::WrongChromaFormat));
+    assert_eq!(encode(&Picture::colored(WIDTH, HEIGHT, 0)), Ok(true));
 }
 
 /// The frames must not depend on the number of threads of the decoder.
@@ -202,6 +242,24 @@ fn small_planes_are_refused() {
     assert_eq!(image(0, 3, (9, 3), (4, 2)), too_small);
     assert_eq!(image(3, 0, (9, 3), (4, 2)), too_small);
     assert_eq!(image(3, u32::MAX, (9, 9), (4, 2)), too_small);
+
+    // Chroma planes with half the width, half the height, or neither.
+    for (format, len) in [
+        (ChromaFormat::I422, 6),
+        (ChromaFormat::I440, 6),
+        (ChromaFormat::I444, 9),
+    ] {
+        let image = |len: usize| {
+            let stride = if format == ChromaFormat::I422 { 2 } else { 3 };
+            let [luma, chroma] = [(9, 3), (len, stride)].map(|(len, stride)| ImagePlane {
+                data: &[0; 9][..len],
+                stride,
+            });
+            Image::with_chroma_format(3, 3, format, [luma, chroma, chroma]).map(drop)
+        };
+        assert_eq!(image(len), Ok(()), "{format:?}");
+        assert_eq!(image(len - 1), too_small, "{format:?}");
+    }
 }
 
 /// The packets only depend on the visible samples.

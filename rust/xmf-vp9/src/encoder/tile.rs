@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::bitstream::{FrameCounts, InterContext};
-use super::block::{ModeGrid, ModeInfo, Neighbors, PartitionContext};
+use super::block::{plane_block_size, ModeGrid, ModeInfo, Neighbors, PartitionContext};
 use super::dsp::View;
 use super::estimate_inter::EstimateFactors;
 use super::motion::MotionCosts;
@@ -20,6 +20,8 @@ use crate::codec::tables::{NUM_4X4_HIGH, NUM_4X4_WIDE, TX_MODE_SELECT};
 
 /// Everything that stays the same during a frame.
 pub struct FrameParams<'a> {
+    /// Logarithm of the width and height of the luma, divided by those of the chroma: 1 for 4:2:0, 0 for 4:4:4.
+    pub chroma_shift: usize,
     pub features: &'a SpeedFeatures,
     pub is_key: bool,
     pub qindex: i32,
@@ -116,6 +118,8 @@ pub struct Block {
     pub row: usize,
     pub column: usize,
     pub size: u8,
+    /// The one of the frame.
+    pub chroma_shift: usize,
     pub neighbors: Neighbors,
     /// Columns and rows of 4x4 luma blocks that are inside the frame.
     pub visible: [usize; 2],
@@ -124,17 +128,33 @@ pub struct Block {
 }
 
 impl Block {
+    /// Logarithm of the width and height of the luma, divided by those of a plane.
+    #[inline]
+    pub fn shift(&self, plane: usize) -> usize {
+        if plane == 0 {
+            0
+        } else {
+            self.chroma_shift
+        }
+    }
+
+    /// Size of the block in a plane.
+    #[inline]
+    pub fn plane_size(&self, plane: usize) -> u8 {
+        plane_block_size(self.size, self.shift(plane))
+    }
+
     /// Position of its first sample in a plane.
     #[inline]
     pub fn origin(&self, plane: usize) -> (usize, usize) {
-        let shift = if plane == 0 { 3 } else { 2 };
+        let shift = 3 - self.shift(plane);
         (self.column << shift, self.row << shift)
     }
 
     /// Columns and rows of 4x4 blocks of a plane that are inside the frame.
     #[inline]
     pub fn visible(&self, plane: usize) -> [usize; 2] {
-        let shift = usize::from(plane > 0);
+        let shift = self.shift(plane);
         self.visible.map(|blocks| blocks >> shift)
     }
 }
@@ -243,10 +263,10 @@ pub struct EntropyContext {
 }
 
 impl EntropyContext {
-    pub fn new(mode_columns: usize) -> Self {
+    pub fn new(mode_columns: usize, chroma_shift: usize) -> Self {
         let blocks = mode_columns.div_ceil(8) * 16;
         EntropyContext {
-            above: [blocks, blocks / 2, blocks / 2].map(|len| vec![0; len]),
+            above: [blocks, blocks >> chroma_shift, blocks >> chroma_shift].map(|len| vec![0; len]),
             left: [[0; 16]; 3],
         }
     }
@@ -291,6 +311,7 @@ impl TileCoder<'_> {
             row,
             column,
             size,
+            chroma_shift: self.frame.chroma_shift,
             neighbors: self.modes.neighbors(row, column, self.columns.start),
             visible: [
                 usize::from(NUM_4X4_WIDE[index]).min((self.modes.columns - column) * 2),
@@ -322,7 +343,7 @@ impl TileCoder<'_> {
     /// Index of the first above and left entropy contexts of the block.
     #[inline]
     pub fn context_start(&self, plane: usize) -> (usize, usize) {
-        let shift = usize::from(plane == 0);
+        let shift = 1 - self.block.shift(plane);
         (self.block.column << shift, (self.block.row % 8) << shift)
     }
 
@@ -335,7 +356,7 @@ impl TileCoder<'_> {
         // The blocks around the current one do not change, so it is enough to keep the whole superblock.
         let first = column / 8 * 8;
         for (plane, saved) in saved.above.iter_mut().enumerate() {
-            let len = if plane == 0 { 16 } else { 8 };
+            let len = 16 >> if plane == 0 { 0 } else { self.frame.chroma_shift };
             saved[..len].copy_from_slice(&self.entropy.above[plane][first / 8 * len..][..len]);
         }
         saved.partition[0].copy_from_slice(&self.partitions.above[first..first + 8]);
@@ -346,7 +367,7 @@ impl TileCoder<'_> {
     pub fn restore_contexts(&mut self, column: usize, saved: &SavedContexts) {
         let first = column / 8 * 8;
         for (plane, saved) in saved.above.iter().enumerate() {
-            let len = if plane == 0 { 16 } else { 8 };
+            let len = 16 >> if plane == 0 { 0 } else { self.frame.chroma_shift };
             self.entropy.above[plane][first / 8 * len..][..len].copy_from_slice(&saved[..len]);
         }
         self.entropy.left = saved.left;

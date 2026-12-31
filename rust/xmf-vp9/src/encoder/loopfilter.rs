@@ -1,4 +1,4 @@
-//! The loop filter for 8-bit 4:2:0 pictures (`vp9_loopfilter.c`).
+//! The loop filter for 8-bit pictures (`vp9_loopfilter.c`).
 
 use super::bitstream::LOOP_FILTER_REFERENCE_DELTAS;
 use super::block::ModeGrid;
@@ -19,7 +19,7 @@ pub fn pick_level(qindex: i32, is_key: bool) -> i32 {
 }
 
 /// Filters a frame, in the order of the decoders.
-pub fn filter_frame(picture: &mut Picture, tiles: &[Tile], level: i32) {
+pub fn filter_frame(picture: &mut Picture, tiles: &[Tile], level: i32, chroma_shift: usize) {
     if level == 0 {
         return;
     }
@@ -42,6 +42,7 @@ pub fn filter_frame(picture: &mut Picture, tiles: &[Tile], level: i32) {
                 modes: &tile.modes,
                 levels: &levels,
                 limits: &limits,
+                chroma_shift,
             };
             for column in tile.columns.clone().step_by(8) {
                 filter_superblock(&mut views, &blocks, row, column);
@@ -56,6 +57,7 @@ struct CodedBlocks<'a> {
     /// By reference.
     levels: &'a [u8; 4],
     limits: &'a [Limits; 64],
+    chroma_shift: usize,
 }
 
 impl Blocks for CodedBlocks<'_> {
@@ -66,7 +68,7 @@ impl Blocks for CodedBlocks<'_> {
 
     #[inline]
     fn subsampling(&self) -> [usize; 2] {
-        [1, 1]
+        [self.chroma_shift; 2]
     }
 
     #[inline]
@@ -84,7 +86,11 @@ impl Blocks for CodedBlocks<'_> {
         let mode = self.modes.at(row, column);
         Block {
             size: mode.size,
-            tx_size: if is_chroma { mode.uv_tx_size() } else { mode.tx_size },
+            tx_size: if is_chroma {
+                mode.uv_tx_size(self.chroma_shift)
+            } else {
+                mode.tx_size
+            },
             has_residual: !(mode.is_inter() && mode.skip),
             level: self.levels[mode.reference.max(0) as usize],
         }

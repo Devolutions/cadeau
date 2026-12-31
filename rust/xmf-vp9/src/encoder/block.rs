@@ -67,12 +67,12 @@ impl ModeInfo {
 
     /// Transform size of the chroma planes.
     #[inline]
-    pub fn uv_tx_size(&self) -> u8 {
+    pub fn uv_tx_size(&self, chroma_shift: usize) -> u8 {
         if self.size < BLOCK_8X8 {
             TX_4X4
         } else {
             self.tx_size
-                .min(MAX_TXSIZE[usize::from(plane_block_size(self.size, 1))])
+                .min(MAX_TXSIZE[usize::from(plane_block_size(self.size, chroma_shift))])
         }
     }
 
@@ -88,11 +88,10 @@ impl ModeInfo {
     }
 }
 
-/// Size of a block in one of the planes. Blocks smaller than 8x8 count as 8x8.
+/// Size of a block in a plane whose width and height are divided by `1 << shift`. Blocks smaller than 8x8 count as 8x8.
 #[inline]
-pub fn plane_block_size(size: u8, plane: usize) -> u8 {
-    let subsampling = usize::from(plane > 0);
-    SS_SIZE_LOOKUP[usize::from(size.max(BLOCK_8X8))][subsampling][subsampling]
+pub fn plane_block_size(size: u8, shift: usize) -> u8 {
+    SS_SIZE_LOOKUP[usize::from(size.max(BLOCK_8X8))][shift][shift]
 }
 
 /// The partition of a square block of size `size` whose first part has size `part`.

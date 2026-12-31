@@ -547,9 +547,10 @@ impl TileCoder<'_> {
         }
         // The estimates only look at the chroma where it changes more than the luma.
         let shift = if frame.is_scene_change { 5 } else { 2 };
+        let (width, height) = (width >> frame.chroma_shift, height >> frame.chroma_shift);
         self.superblock.uses_chroma = std::array::from_fn(|i| {
             let (source, output) = (self.source(i + 1), self.output(i + 1));
-            by_width!(width / 2, sad_of(source, output, height / 2)) > sad >> shift
+            by_width!(width, sad_of(source, output, height)) > sad >> shift
         });
         sad
     }

@@ -1,6 +1,5 @@
 //! Choices that compare the true rate and distortion of the possibilities (`vp9_rdopt.c`).
 
-use super::block::plane_block_size;
 use super::cost::cost_bit;
 use super::dsp::{block_error, differences, subtract, View};
 use super::rd::{largest_rate, rd_cost, RdCost, NO_RATE};
@@ -91,7 +90,7 @@ impl TileCoder<'_> {
         }
         let multiplier = self.frame.multiplier;
         let (start_above, start_left) = self.context_start(plane);
-        let size = usize::from(plane_block_size(self.block.size, plane));
+        let size = usize::from(self.block.plane_size(plane));
         let mut above = copy_flags(&self.entropy.above[plane][start_above..], NUM_4X4_WIDE[size]);
         let mut left = copy_flags(&self.entropy.left[plane][start_left..], NUM_4X4_HIGH[size]);
         let is_inter = self.mode.is_inter();
@@ -194,7 +193,7 @@ impl TileCoder<'_> {
 
     /// Computes the residual of a whole plane.
     pub fn subtract_plane(&mut self, plane: usize) {
-        let size = usize::from(plane_block_size(self.block.size, plane));
+        let size = usize::from(self.block.plane_size(plane));
         let (x, y) = self.block.origin(plane);
         subtract(
             &mut self.worker.scratch.residual[plane],
@@ -426,7 +425,7 @@ impl TileCoder<'_> {
             self.subtract_plane(1);
             self.subtract_plane(2);
         }
-        let tx_size = self.mode.uv_tx_size();
+        let tx_size = self.uv_tx_size();
         let mut total = PlaneCost {
             rate: 0,
             distortion: 0,

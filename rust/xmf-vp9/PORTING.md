@@ -51,7 +51,7 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 
 # Encoder
 
-`src/encoder` gives the same bytes as libvpx, for everything that `XmfVpxEncoder` can ask for: one pass in real time, constant bitrate, no lookahead, error resilient, profile 0 with 8 bits, screen content.
+`src/encoder` gives the same bytes as libvpx, for everything that `XmfVpxEncoder` can ask for: one pass in real time, constant bitrate, no lookahead, error resilient, profile 0 with 8 bits, screen content. It can also write 4:4:4 in profile 1: see "Full color".
 
 The reference is libvpx on a processor with AVX2. Its functions for AVX break one kind of tie differently from those in C, when they compare motion vectors: see `best_of_square` in `src/encoder/motion.rs`. The other vector functions that the encoder needs give the same results as those in C, for the values that they can receive.
 
@@ -97,7 +97,7 @@ The values of `EncodeError` and `ConfigError` are `VPX_CODEC_INVALID_PARAM` (8),
 
 ## Left out, because no caller can reach it
 
-Two passes, lookahead, alternate reference frames, compound prediction, variable bit rate and constant quality, recoding a frame to reach its size, spatial and temporal layers, resizing and scaled references, segmentation and adaptive quantization, noise estimation and denoising, trellis quantization, tile rows, row threading, blocks smaller than 8x8 in inter frames, frame parameters other than error resilient ones (saved probabilities, vectors of the previous frame), and profiles 1 to 3.
+Two passes, lookahead, alternate reference frames, compound prediction, variable bit rate and constant quality, recoding a frame to reach its size, spatial and temporal layers, resizing and scaled references, segmentation and adaptive quantization, noise estimation and denoising, trellis quantization, tile rows, row threading, blocks smaller than 8x8 in inter frames, frame parameters other than error resilient ones (saved probabilities, vectors of the previous frame), 4:2:2, 4:4:0, and more than 8 bits.
 
 ## Behavior kept from libvpx
 
@@ -115,6 +115,28 @@ Two passes, lookahead, alternate reference frames, compound prediction, variable
 - With several threads and tile columns, the loop filter works in the order of the decoders, so that they show what the encoder expects. The one of `xmf.dll` works in another order, for the reason given in "Differences" of the decoder, so the packets are the same only with one thread, or without loss.
 - Images with 16-bit samples (`VPX_IMG_FMT_I42016`, `0x902`) are not supported. The decoder gives such images for 10 and 12-bit streams, so the C layer has to refuse them: `VPX_ERROR` with `VPX_CODEC_INVALID_PARAM` (8), as libvpx does for the other formats that it refuses.
 - Times that are centuries away from the first one give `TimeOutOfRange`.
+
+## Full color
+
+With `chroma_format` set to `ChromaFormat::I444`, the encoder takes 4:4:4 images and writes streams of profile 1. The text of a screen then keeps its colors. The default is 4:2:0, with the same packets as before.
+
+`xmf.dll` refuses such images, so the reference is libvpx 1.10.0 itself, with the settings of `XmfVpxEncoder.c`, `g_profile` set to 1 and `VPX_IMG_FMT_I444`. In 4:2:0, this reference gives the same packets as `xmf.dll`. In 4:4:4, it gives the same ones as this encoder, except for the differences above. The hashes of the test `full_color_matches_libvpx` come from it.
+
+What is different from 4:2:0:
+
+- The chroma has the size of the luma for the prediction, the motion vectors, the contexts and the borders.
+- The transforms of the chroma have the size of those of the luma. In blocks smaller than 8x8, each chroma plane has four of 4x4 samples.
+- The key frames have three more bits after the color space: the subsampling, and a reserved one.
+
+There are twice as many samples as in 4:2:0. On 1920x1080 pictures of made-up colored text at 2000 kbit/s, with one thread, this takes:
+
+| Speed | Encode, performance core | Encode, efficiency core | Decode, both cores |
+| --- | --- | --- | --- |
+| 4 | +41% | +38% | +38% to +40% |
+| 6 | +69% | +69% | +59% to +60% |
+| 9 | +49% | +43% | +58% to +68% |
+
+The packets are 9% to 33% larger, as the bitrate does not limit such pictures much. The time of 4:2:0 did not change.
 
 # Threads
 

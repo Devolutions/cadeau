@@ -1,7 +1,7 @@
 //! Predicts blocks from the references, and finds the vectors that they can share with the blocks around them
 //! (`vp9_reconinter.c`, `vp9_mvref_common.c`).
 
-use super::block::{plane_block_size, ModeInfo};
+use super::block::ModeInfo;
 use super::dsp::View;
 use super::picture::{Picture, Plane};
 use super::tile::{Motion, TileCoder};
@@ -196,7 +196,7 @@ impl TileCoder<'_> {
     }
 
     fn area(&self, plane: usize) -> Area {
-        let size = usize::from(plane_block_size(self.block.size, plane));
+        let size = usize::from(self.block.plane_size(plane));
         let (x, y) = self.block.origin(plane);
         Area {
             plane,
@@ -209,7 +209,7 @@ impl TileCoder<'_> {
 
     /// Where the prediction of a plane starts in its reference, in sixteenths of a sample.
     fn position(&self, area: &Area) -> [i32; 2] {
-        let scale = if area.plane == 0 { 2 } else { 1 };
+        let scale = 2 >> self.block.shift(area.plane);
         let edges = self.edges();
         let limit = |[before, after]: [i32; 2], len: usize| {
             let margin = (INTERP_EXTEND + len as i32) * 16;

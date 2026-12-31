@@ -505,7 +505,7 @@ impl TileCoder<'_> {
             mode.tx_size = TX_4X4;
         }
         counts.tx_totals[usize::from(mode.tx_size)] += 1;
-        counts.tx_totals[usize::from(mode.uv_tx_size())] += 1;
+        counts.tx_totals[usize::from(mode.uv_tx_size(self.frame.chroma_shift))] += 1;
         if self.frame.is_key {
             return;
         }

@@ -1,6 +1,5 @@
 //! Codes what is left of a block after its prediction (`vp9_encodemb.c`, `vp9_tokenize.c`).
 
-use super::block::plane_block_size;
 use super::dsp::{energy, subtract, View, RESIDUAL_STRIDE};
 use super::forward::{forward_transform, walsh_hadamard};
 use super::quantize::Quantized;
@@ -126,7 +125,7 @@ impl TileCoder<'_> {
     /// The visible transform blocks of a plane of the current block, in coding order.
     #[inline]
     pub fn tx_blocks(&self, plane: usize, tx_size: u8) -> TxBlocks {
-        let size = plane_block_size(self.block.size, plane);
+        let size = self.block.plane_size(plane);
         TxBlocks {
             next: TxBlock {
                 plane,
@@ -140,12 +139,18 @@ impl TileCoder<'_> {
         }
     }
 
+    /// Transform size of the chroma planes of the current block.
+    #[inline]
+    pub fn uv_tx_size(&self) -> u8 {
+        self.mode.uv_tx_size(self.frame.chroma_shift)
+    }
+
     #[inline]
     pub fn plane_tx_size(&self, plane: usize) -> u8 {
         if plane == 0 {
             self.mode.tx_size
         } else {
-            self.mode.uv_tx_size()
+            self.uv_tx_size()
         }
     }
 
@@ -187,7 +192,7 @@ impl TileCoder<'_> {
 
     fn clear_entropy_contexts(&mut self) {
         for plane in 0..3 {
-            let size = usize::from(plane_block_size(self.block.size, plane));
+            let size = usize::from(self.block.plane_size(plane));
             let (above, left) = self.context_start(plane);
             self.entropy.above[plane][above..][..usize::from(NUM_4X4_WIDE[size])].fill(0);
             self.entropy.left[plane][left..][..usize::from(NUM_4X4_HIGH[size])].fill(0);
@@ -205,7 +210,7 @@ impl TileCoder<'_> {
         } = *block;
         let (x, y) = self.block.origin(plane);
         let (x, y) = (x + 4 * column, y + 4 * row);
-        let size = plane_block_size(self.block.size, plane);
+        let size = self.block.plane_size(plane);
         let samples = if from_source {
             &self.frame.source.planes[plane]
         } else {
