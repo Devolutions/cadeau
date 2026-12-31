@@ -168,6 +168,9 @@ times again.
 
 - A cut starts at the keyframe at or before the time that was asked, and tells which one. Without such a keyframe, it starts
   at the start of the recording.
+- When the picture is still for more than 10 seconds before the start, the last keyframe can be hours before. The pictures from
+  this keyframe on are then 10 ms apart, or less if there are more than 90, just before the time that was asked, and the still part is
+  left out with its sound. With several videos, or more than 450 pictures, the copy starts at the keyframe.
 - Opus is exact to a millisecond at both ends. The decoder needs 80 ms of sound to be right: the copy has them, and its codec delay and
   pre-skip are longer by as much, so that they are not played (RFC 7845, 4.2). The last packet has a `DiscardPadding`.
   **What is not played is still in the file: a cut must not be used to hide something.** Other codecs are cut at whole packets.

@@ -296,8 +296,8 @@ preview.GetFirstPicture(320, 180).SaveFile(imagePath);
 
 ## Cut
 
-This copies a part of a WebM file without encoding it again. The copy starts at the key frame before the start, so it can be longer than
-asked. Do not use it to hide something. `XmfWebMEdit.h` also joins and splits files, and `XmfWebMShorten.h` removes the parts where nothing
+This copies a part of a WebM file without encoding it again. The copy starts at the key frame before the start, so it can be a few seconds
+longer than asked. Do not use it to hide something. `XmfWebMEdit.h` also joins and splits files, and `XmfWebMShorten.h` removes the parts where nothing
 happens.
 
 ```c

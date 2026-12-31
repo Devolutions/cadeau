@@ -27,7 +27,9 @@ extern "C" {
 	/**
 	 * Copies what is between two times.
 	 *
-	 * The copy starts at the key frame at or before the start, or at the start of the file if there is none.
+	 * The copy starts at the key frame at or before the start, or at the start of the file if there is none. This can be long
+	 * before when the screen is still. If nothing changes for more than 10 seconds before the start, the copy starts less than a
+	 * second before it instead: the pictures from the key frame on are very close together, and the time after them is left out.
 	 *
 	 * Do not use this function to hide something. The copy has more than what is between the times: the pictures from the
 	 * key frame to the start, which players show, and about 100 ms of sound before the copy starts. The decoder needs this

@@ -473,6 +473,85 @@ fn a_cut_moves_text_chapters_tags_and_the_date() {
     assert_eq!((chapters.len(), chapters[0].uid, chapters[0].start_ns), (1, Some(2), 0));
 }
 
+/// A recording whose picture does not change between two times. The number of its pictures is their index.
+fn still_file(start: u64, end: u64) -> Vec<u8> {
+    let source = Source {
+        texts: vec![
+            (4 * SECOND, Some(40 * SECOND), "long"),
+            (20 * SECOND, Some(SECOND), "early"),
+        ],
+        text_name: Some("events"),
+        chapters: vec![Chapter::new(3 * SECOND, "active"), Chapter::new(20 * SECOND, "still")],
+        ..Source::new(60 * SECOND)
+    };
+    let header = source.header();
+    let mut reader = open(source.encode());
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header.clone()).unwrap();
+    while let Some(packet) = reader.next_frame().unwrap() {
+        let frame = packet.frame;
+        let is_video = header.track(frame.track).unwrap().is_video();
+        if !is_video || !(start..end).contains(&frame.timestamp_ns) {
+            muxer.write_packet(packet).unwrap();
+        }
+    }
+    muxer.set_end(60 * SECOND);
+    muxer.finalize().unwrap().into_inner()
+}
+
+#[test]
+fn a_cut_in_a_long_still_part_starts_where_it_was_asked() {
+    // There is a key frame each second. The next picture after the still part is not one.
+    let last = 5 * SECOND + 4 * PICTURE;
+    let next = 50 * SECOND + 3 * PICTURE;
+    let mut reader = open(still_file(last, next));
+    let (start, end) = (30 * SECOND, 52 * SECOND);
+    let (file, part) = cut(&mut reader, start, Some(end), Cursor::new(Vec::new())).unwrap();
+    // The key frame and the 3 pictures after it are at 10 ms from each other.
+    let real_start = start - 40 * MS;
+    assert_eq!((part.start_ns, part.end_ns), (real_start, end));
+
+    let (header, duration, frames) = read(file.get_ref());
+    assert_eq!(duration, end - real_start);
+    let first = 5 * SECOND / PICTURE;
+    let pictures = of_track(&frames, 1);
+    let expected = (first..first + 4)
+        .map(|number| (us((number - first) * 10 * MS), Some(number)))
+        .chain((next / PICTURE..end / PICTURE).map(|number| (us(number * PICTURE - real_start), Some(number))));
+    assert!(pictures
+        .iter()
+        .map(|frame| (frame.time_us, frame.number()))
+        .eq(expected));
+    assert!(pictures[0].is_keyframe);
+
+    // The sound is the one of the time that was asked.
+    let sounds = of_track(&frames, 2);
+    let is_right = |frame: &&&Read| {
+        let time = i64::try_from(frame.number().unwrap() * PACKET / 1_000).unwrap();
+        time - us(DELAY) == frame.time_us + us(real_start) || frame.time_us < 0
+    };
+    assert_eq!(sounds.iter().filter(is_right).count(), sounds.len());
+    assert!(sounds[0].time_us <= 0);
+
+    // So are the text that is still shown, and the chapters.
+    let texts = of_track(&frames, 3);
+    assert_eq!(texts.len(), 1);
+    assert_eq!(
+        (texts[0].time_us, texts[0].duration),
+        (0, Some(44 * SECOND - real_start))
+    );
+    assert_eq!(header.chapters.len(), 1);
+
+    // Pictures shortly before the start keep their times.
+    let short = cut(&mut reader, last + 9 * SECOND, Some(end), Cursor::new(Vec::new()))
+        .unwrap()
+        .1;
+    assert_eq!(short.start_ns, 5 * SECOND);
+    let in_time = cut(&mut reader, 5 * SECOND, Some(end), Cursor::new(Vec::new()))
+        .unwrap()
+        .1;
+    assert_eq!(in_time.start_ns, 5 * SECOND);
+}
+
 #[test]
 fn nothing_can_be_between_the_times() {
     let file = Source::new(5 * SECOND).encode();

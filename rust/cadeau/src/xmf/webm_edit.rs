@@ -19,7 +19,8 @@ use crate::xmf::webm::{nanoseconds, WebmError};
 /// Copies what is between two times, and returns the time of the input at which the copy starts. Without `end`, this is until the
 /// end of the file.
 ///
-/// The copy starts at the key frame at or before `start`, or at the start of the file if there is none. The sound just before is also in
+/// The copy starts at the key frame at or before `start`, or at the start of the file if there is none. When the picture is still for
+/// more than 10 seconds before `start`, the copy starts less than a second before it instead. The sound just before is also in
 /// the file, since the decoder needs it, but players do not play it: do not use this function to hide something.
 ///
 /// # Errors

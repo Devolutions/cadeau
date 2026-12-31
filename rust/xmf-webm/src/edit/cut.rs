@@ -18,10 +18,29 @@ use crate::remux::RemuxError;
 /// Longest sound to keep before the start. Files can ask for more than the 80 ms of Opus.
 const MAX_PRE_ROLL_NS: u64 = 500_000_000;
 
+/// How long the picture must be still before the start, for the still part to be left out. This is longer than the usual time
+/// between two keyframes, so that most cuts just start at a keyframe.
+const MIN_STILL_NS: u64 = 10_000_000_000;
+
+/// Time between two pictures that are only there for the next ones, unless there are many.
+const LEAD_SPACING_NS: u64 = 10_000_000;
+
+/// Longest time for all these pictures. The output must still be able to sort them with the sound.
+const MAX_LEAD_NS: u64 = 900_000_000;
+
+const MS: u64 = 1_000_000;
+
+/// With more pictures than this, they would be too close together.
+const MAX_LEAD_PICTURES: u64 = 450;
+
 /// Copies what is between two times to `output`, which is returned. Without an end, this goes to the end of the recording.
 ///
 /// Decoding can only start at a keyframe: the copy starts at the last one at or before `start_ns`, or at the start of the
 /// recording if there is none. [`Part::start_ns`] tells its time, which becomes 0 in the copy. `end_ns` is exact.
+///
+/// The last keyframe can be long before a still part. When nothing changes for more than 10 seconds before `start_ns`, the copy
+/// starts less than a second before it instead: the pictures from the keyframe on are needed, but they are put close together, and the
+/// time after them is left out. This is only done with a single video track.
 ///
 /// - The keyframes are those of the first video track, or else those of the first audio track.
 /// - Opus is cut within its packets, at both ends. The copy has a little sound from before the start, since the decoder needs it,
@@ -62,6 +81,8 @@ pub(super) struct Plan {
     /// Time of the first frame.
     start_ns: u64,
     end_ns: Option<u64>,
+    /// Pictures that come before a still part.
+    early: Option<EarlyPictures>,
     /// Where to start to read, before the first frame.
     lead: Cursor,
     /// Header of the copy.
@@ -71,11 +92,24 @@ pub(super) struct Plan {
     texts: Vec<OwnedFrame>,
 }
 
+/// Pictures that the ones of the copy need, from a keyframe to a still part. They are put close together, just before the time that
+/// was asked.
+#[derive(Debug, Clone, Copy)]
+struct EarlyPictures {
+    keyframe: Cursor,
+    count: u64,
+    spacing_ns: u64,
+    /// Time of the first picture that keeps its time, or later.
+    end_ns: u64,
+}
+
 #[derive(Debug)]
 enum TrackPlan {
     Video {
         /// Whether to wait for a keyframe.
         is_waiting: bool,
+        /// The pictures before this time are not copied, or already were.
+        first_ns: u64,
     },
     Opus {
         delay_ns: u64,
@@ -128,7 +162,17 @@ impl Plan {
         }
         // Without a keyframe before the start, everything is kept from the start of the file.
         let keyframe_ns = reader.seek(start_ns)?.filter(|time| *time <= start_ns);
-        let start_ns = keyframe_ns.unwrap_or(0);
+        let keyframe = reader.cursor();
+        let early = match keyframe_ns {
+            Some(keyframe_ns) if start_ns - keyframe_ns >= MIN_STILL_NS => {
+                find_early_pictures(reader, keyframe, start_ns)?
+            }
+            _ => None,
+        };
+        let start_ns = match early {
+            Some(early) => early.end_ns - early.count * early.spacing_ns,
+            None => keyframe_ns.unwrap_or(0),
+        };
 
         // Files are not always sorted, and the sound starts earlier than the video.
         let lead_ns = start_ns.checked_sub(WINDOW_NS);
@@ -150,7 +194,8 @@ impl Plan {
         header.date_utc_ns = header.date_utc_ns.map(|date| date.saturating_add(signed(start_ns)));
         let to_plan = |track: &Track| match (&track.settings, &track.codec_id) {
             (TrackSettings::Video(_), _) => TrackPlan::Video {
-                is_waiting: keyframe_ns.is_some(),
+                is_waiting: keyframe_ns.is_some() && early.is_none(),
+                first_ns: early.map_or(start_ns, |early| early.end_ns),
             },
             (TrackSettings::Audio(_), CodecId::Opus) if has_opus_header(track) => TrackPlan::Opus {
                 delay_ns: track.codec_delay_ns,
@@ -163,6 +208,7 @@ impl Plan {
         let mut plan = Self {
             start_ns,
             end_ns,
+            early,
             lead,
             tracks: header.tracks.iter().map(to_plan).collect(),
             header,
@@ -276,6 +322,9 @@ impl Plan {
         for text in self.texts.drain(..) {
             output.push(text)?;
         }
+        if let Some(early) = self.early {
+            write_early_pictures(reader, early, main, &mut output)?;
+        }
         // Where the recording ends, as far as it was read.
         let mut end_ns = reader.duration_ns().unwrap_or(0).max(self.start_ns);
         enable_tracks(reader, |_, _| true);
@@ -339,9 +388,9 @@ impl Plan {
         let mut discard_padding_ns = frame.discard_padding_ns;
         let mut duration_ns = None;
         let time_ns = match self.tracks.get_mut(frame.track.index())? {
-            TrackPlan::Video { is_waiting } => {
-                *is_waiting &= !frame.is_keyframe || time_ns < start_ns;
-                if *is_waiting || time_ns < start_ns || time_ns >= limit_ns {
+            TrackPlan::Video { is_waiting, first_ns } => {
+                *is_waiting &= !frame.is_keyframe || time_ns < *first_ns;
+                if *is_waiting || time_ns < *first_ns || time_ns >= limit_ns {
                     return None;
                 }
                 time_ns - start_ns
@@ -388,6 +437,76 @@ impl Plan {
             additions: packet.additions.to_vec(),
         })
     }
+}
+
+/// Finds the pictures from a keyframe to `start_ns`, if there is a long still part between them and this time.
+///
+/// Returns `None` when there is none, or when these pictures cannot be put together: there are too many, or several videos.
+fn find_early_pictures<R: Read + Seek>(
+    reader: &mut Reader<R>,
+    keyframe: Cursor,
+    start_ns: u64,
+) -> Result<Option<EarlyPictures>, RemuxError> {
+    let header = reader.header();
+    let main = header.effective_cues_track();
+    let is_video = header.track(main).is_some_and(Track::is_video);
+    if !is_video || header.tracks.iter().filter(|track| track.is_video()).count() > 1 {
+        return Ok(None);
+    }
+    enable_tracks(reader, |_, index| index == main.index());
+    reader.set_cursor(keyframe);
+    let mut count = 0;
+    loop {
+        match reader.next_block() {
+            Ok(Some(block)) if block.timestamp_ns < start_ns => {
+                count += block.frames.len() as u64;
+                if start_ns - block.timestamp_ns < MIN_STILL_NS || count > MAX_LEAD_PICTURES {
+                    return Ok(None);
+                }
+            }
+            Ok(_) => break,
+            Err(error) => ignore_damage(error)?,
+        }
+    }
+    // Whole milliseconds, like the times of nearly all the files, so that the next pictures keep theirs.
+    let spacing_ns = LEAD_SPACING_NS.min(MAX_LEAD_NS / MS / count.max(1) * MS);
+    Ok(Some(EarlyPictures {
+        keyframe,
+        count,
+        spacing_ns,
+        end_ns: start_ns,
+    })
+    .filter(|_| count > 0))
+}
+
+fn write_early_pictures<R: Read + Seek, W: Write + Seek>(
+    reader: &mut Reader<R>,
+    early: EarlyPictures,
+    main: TrackNumber,
+    output: &mut Output<W>,
+) -> Result<(), RemuxError> {
+    enable_tracks(reader, |_, index| index == main.index());
+    reader.set_cursor(early.keyframe);
+    let mut index = 0;
+    while index < early.count {
+        match reader.next_frame() {
+            Ok(Some(packet)) if packet.frame.timestamp_ns < early.end_ns => {
+                output.push(OwnedFrame {
+                    track: main,
+                    timestamp_ns: index * early.spacing_ns,
+                    duration_ns: None,
+                    is_keyframe: packet.frame.is_keyframe,
+                    discard_padding_ns: packet.frame.discard_padding_ns,
+                    data: packet.frame.data.to_vec(),
+                    additions: packet.additions.to_vec(),
+                })?;
+                index += 1;
+            }
+            Ok(_) => break,
+            Err(error) => ignore_damage(error)?,
+        }
+    }
+    Ok(())
 }
 
 /// Time after which there is nothing to copy, although the frames are not exactly in order.

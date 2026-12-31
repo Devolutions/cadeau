@@ -30,7 +30,8 @@ namespace Devolutions.Cadeau
 
         /// <summary>
         /// Copies what is between two times. The copy starts at the key frame at or before the start, or at the start of the file
-        /// if there is none. The sound just before is also in the file, since the decoder needs it, but players do not play it: do
+        /// if there is none. When the picture is still for more than 10 seconds before the start, the copy starts less than a second
+        /// before it instead. The sound just before is also in the file, since the decoder needs it, but players do not play it: do
         /// not use this method to hide something.
         /// </summary>
         /// <param name="end">0 for the end of the file.</param>
