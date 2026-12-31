@@ -444,11 +444,13 @@ fn cuts_start_at_key_frames() {
     assert_eq!(events, "0:00:00.700  command  dir\\nexit\n");
 
     let result = to_file("cut", &path, &output, &["--end", "0.5", "--json", "--force"]);
+    result.check_success();
     assert_eq!(
         result.stdout,
         "{\"version\": 1, \"startNs\": 0, \"endNs\": 500000000}\n"
     );
     let result = to_file("cut", &path, &output, &["--start", "2", "--force"]);
+    result.check_success();
     assert_eq!(result.stdout, "Copied 0:00:02.000 to 0:00:02.900.\n");
 }
 

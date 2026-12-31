@@ -3,7 +3,8 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::{env, io};
+use std::time::Duration;
+use std::{env, io, thread};
 
 use crate::failure::Failure;
 use crate::text::quoted;
@@ -89,8 +90,8 @@ impl Output {
     /// Gives its name to the file, which must be closed.
     pub(crate) fn finish(self) -> Result<(), Failure> {
         let result = match self.existing {
-            Existing::Replace => fs::rename(&self.part, &self.path),
-            Existing::Keep => rename_new(&self.part, &self.path, |from, to| fs::hard_link(from, to)),
+            Existing::Replace => retry(|| fs::rename(&self.part, &self.path)),
+            Existing::Keep => rename_new(&self.part, &self.path),
         };
         result.map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => exists(&self.path),
@@ -120,7 +121,7 @@ pub(crate) fn finish_all(outputs: Vec<Output>) -> Result<(), Failure> {
 impl Drop for Output {
     fn drop(&mut self) {
         // After a success, it is no longer there.
-        let _ = fs::remove_file(&self.part);
+        let _ = retry(|| fs::remove_file(&self.part));
     }
 }
 
@@ -128,15 +129,40 @@ fn exists(path: &Path) -> Failure {
     Failure::Work(format!("{} exists: use \"--force\" to replace it", quoted(path)))
 }
 
-/// Renames a file, but not over another one, even if it was made just before.
-fn rename_new(from: &Path, to: &Path, link: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
-    match link(from, to) {
-        Ok(()) => fs::remove_file(from),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-        // Some disks have no links, such as those with exFAT. A file that is made between these lines is then lost.
-        Err(_) if fs::symlink_metadata(to).is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
-        Err(_) => fs::rename(from, to),
+/// Does something with a file, again and again for about a second if another program has it open.
+///
+/// On Windows, antivirus programs open new files for a moment, and they cannot be replaced or deleted during this time.
+fn retry(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match action() {
+            Err(error)
+                if cfg!(windows)
+                    && delay < Duration::from_secs(1)
+                    && (error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) =>
+            {
+                thread::sleep(delay);
+                delay *= 2;
+            }
+            result => return result,
+        }
     }
+}
+
+/// Renames a file, but not over another one, even if it was made just before.
+///
+/// A hard link would also do it, but not on all disks. And on Windows, some files made like this could not be replaced for
+/// more than a minute.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    // This fails if there is such a file. The empty one is ours, so it can be replaced.
+    File::options().write(true).create_new(true).open(to)?;
+    let result = retry(|| fs::rename(from, to));
+    if result.is_err() {
+        let _ = retry(|| fs::remove_file(to));
+    }
+    result
 }
 
 /// Tells whether two paths lead to the same file.
@@ -194,27 +220,21 @@ mod tests {
         fs::read_to_string(path).expect("the file is there")
     }
 
-    fn no_links(_: &Path, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
     #[test]
     fn new_files_do_not_replace_others() {
         let folder = Folder::new("new");
-        for (index, link) in [|a: &Path, b: &Path| fs::hard_link(a, b), no_links]
-            .into_iter()
-            .enumerate()
-        {
-            let (from, to) = (folder.file("from", "new"), folder.0.join(format!("to{index}")));
-            rename_new(&from, &to, link).expect("there is no such file");
-            assert_eq!(read(&to), "new");
-            assert!(!from.exists());
+        let (from, to) = (folder.file("from", "new"), folder.0.join("to"));
+        rename_new(&from, &to).expect("there is no such file");
+        assert_eq!(read(&to), "new");
+        assert_eq!(folder.names(), ["to"]);
 
-            let from = folder.file("from", "newer");
-            let error = rename_new(&from, &to, link).expect_err("there is such a file");
-            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-            assert_eq!((read(&to), read(&from)), ("new".to_owned(), "newer".to_owned()));
-        }
+        let from = folder.file("from", "newer");
+        let error = rename_new(&from, &to).expect_err("there is such a file");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!((read(&to), read(&from)), ("new".to_owned(), "newer".to_owned()));
+
+        assert!(rename_new(&folder.0.join("none"), &folder.0.join("a")).is_err());
+        assert_eq!(folder.names(), ["from", "to"]);
     }
 
     #[test]
@@ -254,6 +274,31 @@ mod tests {
         // Two programs cannot write the same file.
         assert!(Output::create(path.clone(), Existing::Replace, &[]).is_err());
         output.finish().expect("it can be replaced");
+        assert_eq!(read(&path), "new");
+        assert_eq!(folder.names(), ["a"]);
+    }
+
+    /// An antivirus program does the same.
+    #[cfg(windows)]
+    #[test]
+    fn files_that_are_open_for_a_moment_are_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let folder = Folder::new("open");
+        let path = folder.file("a", "old");
+        let output = Output::create(path.clone(), Existing::Replace, &[]).expect("it can be replaced");
+        fs::write(output.part(), "new").expect("the file can be written");
+        let mut options = File::options();
+        let open = options.read(true).share_mode(FILE_SHARE_READ).open(&path);
+        let open = open.expect("the file can be read");
+        assert!(fs::rename(output.part(), &path).is_err());
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(open);
+        });
+        output.finish().expect("it is only open for a moment");
+        thread.join().expect("the thread does not panic");
         assert_eq!(read(&path), "new");
         assert_eq!(folder.names(), ["a"]);
     }
