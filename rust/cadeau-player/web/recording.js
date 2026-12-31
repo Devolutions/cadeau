@@ -298,18 +298,43 @@ export function parseEvents(value) {
     .filter((event) => event.time >= 0 && event.time < Infinity);
 }
 
-/** Downloads events in the form of `cadeau events FILE --json`. */
-export async function downloadEvents(url, signal) {
-  let value;
+/**
+ * Checks still parts that come from the application, or from `cadeau still FILE --json`. Those that overlap become one.
+ *
+ * @returns {{ start: number, end: number }[]} In order, in seconds.
+ */
+export function parseStillParts(value) {
+  const parts = Array.isArray(value) ? value : value?.still;
+  if (!Array.isArray(parts)) {
+    throw new RecordingError("damaged", "The still parts do not have the expected format.");
+  }
+  const sorted = parts
+    .map((part) => ({ start: Number(part?.start ?? part?.startNs / 1e9), end: Number(part?.end ?? part?.endNs / 1e9) }))
+    .filter(({ start, end }) => start >= 0 && end > start && end < Infinity)
+    .sort((first, second) => first.start - second.start);
+  const merged = [];
+  for (const part of sorted) {
+    const last = merged.at(-1);
+    // Not those that only touch: something happens there, such as an event.
+    if (last && part.start < last.end) {
+      last.end = Math.max(last.end, part.end);
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged;
+}
+
+/** Downloads a file in JSON, such as those of `cadeau events` and `cadeau still`. */
+export async function downloadJson(url, signal) {
   try {
     const response = await fetch(url, { signal });
     if (!response.ok) {
       throw new Error(`the server answered ${response.status}`);
     }
-    value = await response.json();
+    return await response.json();
   } catch (error) {
     signal.throwIfAborted();
-    throw new RecordingError("network", "The events could not be downloaded.", error);
+    throw new RecordingError("network", `${url} could not be downloaded.`, error);
   }
-  return parseEvents(value);
 }

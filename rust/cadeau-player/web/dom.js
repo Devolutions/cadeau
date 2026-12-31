@@ -23,6 +23,7 @@ const PATHS = {
   next: "M17 5h2v14h-2zM5 5v14l11-7z",
   sound: "M3 9v6h4l5 5V4L7 9zM14 8v8a4.5 4.5 0 0 0 0-8z",
   muted: "M3 9v6h4l5 5V4L7 9zM15 8.5 13.6 10l2 2-2 2 1.4 1.5 2-2 2 2 1.4-1.5-2-2 2-2L19 8.5l-2 2z",
+  skip: "M3 5v14l8-7zM11 5v14l8-7zM19 5h2v14h-2z",
   screen: "M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z",
 };
 
@@ -55,13 +56,13 @@ export function clock(time, longest = time) {
   return `${Math.floor(minutes / 60)}:${pad(minutes % 60)}:${pad(seconds % 60)}`;
 }
 
-/** Returns how many entries, in order of time, are at `time` or before. */
-export function countUntil(entries, time) {
+/** Returns how many entries, in order of time, are at `time` or before. `name` is the member that has their time. */
+export function countUntil(entries, time, name = "time") {
   let start = 0;
   let end = entries.length;
   while (start < end) {
     const middle = (start + end) >> 1;
-    if (entries[middle].time <= time) {
+    if (entries[middle][name] <= time) {
       start = middle + 1;
     } else {
       end = middle;

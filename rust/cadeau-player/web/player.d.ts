@@ -23,6 +23,17 @@ export interface EventFile {
   events: { timeNs: number; kind: string; text: string }[];
 }
 
+/** Part of a recording where nothing happens. The times are in seconds. */
+export interface StillPart {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Still parts in the form of `cadeau still FILE --json`. */
+export interface StillPartFile {
+  still: { startNs: number; endNs: number }[];
+}
+
 export type ErrorCode =
   /** A part of the recording or of the player could not be downloaded. */
   | "network"
@@ -51,6 +62,8 @@ export interface Labels {
   mute: string;
   unmute: string;
   volume: string;
+  skipStillParts: string;
+  stillPart: string;
   fullScreen: string;
   events: string;
   search: string;
@@ -80,6 +93,11 @@ export interface PlayerOptions {
    * default, this happens up to 100 MB, and the player shows a button above. The events of a `Blob` are always read by default.
    */
   readEvents?: boolean;
+  /**
+   * The parts where nothing happens, or the address of a file that `cadeau still FILE --json` made. The player shows them, and has a
+   * button to skip them.
+   */
+  stillParts?: string | URL | StillPartFile | StillPart[];
   /** Finds the key of an encrypted recording, which has 16 bytes. It is called once for each ID. */
   key?: (keyId: Uint8Array) => Uint8Array | Promise<Uint8Array>;
   /** Whether the keyboard controls the player when it has the focus. True by default. */
@@ -94,7 +112,7 @@ export interface PlayerEventMap {
   detailsread: CustomEvent<null>;
   /** The events of the recording were all read. This does not come with the option `events`. */
   eventsread: CustomEvent<{ unreadableCount: number }>;
-  /** The recording cannot be played, or only its events are missing if `isFatal` is false. */
+  /** The recording cannot be played, or only its events or its still parts are missing if `isFatal` is false. */
   error: CustomEvent<{ code: ErrorCode; error: RecordingError; isFatal: boolean }>;
 }
 
@@ -116,6 +134,10 @@ export class CadeauPlayer extends EventTarget {
   /** Position in seconds. */
   currentTime: number;
   playbackRate: number;
+  /** The option `stillParts`, in order. */
+  readonly stillParts: readonly StillPart[];
+  /** Whether playing skips the still parts, except their first second and their end. False at first, and the user can change it. */
+  skipsStillParts: boolean;
 
   play(): Promise<void>;
   pause(): void;

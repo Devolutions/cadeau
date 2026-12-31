@@ -166,7 +166,7 @@ async function open(options) {
   await send("Page.navigate", { url: `${origin}/web/example.html?${Math.random()}` });
   await until("the page", () => document.readyState === "complete" && document.getElementById("player") !== null);
   await run(
-    async ({ file, blob, key, events, readEvents, width }) => {
+    async ({ file, blob, key, events, readEvents, stillParts, width }) => {
       const { CadeauPlayer } = await import("/pkg/player.js");
       window.log = { errors: [], selected: [], keys: 0, violations: [], isRead: false };
       addEventListener("securitypolicyviolation", (event) => window.log.violations.push(event.violatedDirective));
@@ -178,7 +178,7 @@ async function open(options) {
         window.log.keyId = new TextDecoder().decode(id);
         return new TextEncoder().encode(key);
       });
-      const player = new CadeauPlayer(parent, { source, events, readEvents, key: findKey });
+      const player = new CadeauPlayer(parent, { source, events, readEvents, stillParts, key: findKey });
       window.player = player;
       window.root = parent.firstElementChild.shadowRoot;
       window.find = (selector) => window.root.querySelector(selector);
@@ -479,6 +479,75 @@ const tests = {
         { time: 2, kind: "b", text: "second" },
       ]);
     }
+  },
+
+  async "skipping the still parts"() {
+    const file = { version: 1, still: [{ startNs: 40e9, endNs: 50e9 }, { startNs: 5e9, endNs: 25e9 }], unknown: [] };
+    writeFileSync(join(files, "still.json"), JSON.stringify(file));
+    for (const stillParts of [file, "/files/still.json", [{ start: 5, end: 20 }, { start: 15, end: 25 }, { start: 40, end: 50 }, { start: 9, end: 9 }]]) {
+      await open({ file: "clear.webm", stillParts });
+      await ready();
+      await until("the button", () => !window.find("[aria-pressed]").hidden);
+      assert.deepEqual(await run(() => window.player.stillParts), [{ start: 5, end: 25 }, { start: 40, end: 50 }]);
+    }
+    await eventsRead();
+
+    // Records the times that are shown.
+    await run(() => {
+      window.times = [];
+      window.player.video.addEventListener("timeupdate", () => window.times.push(window.player.currentTime));
+    });
+    const play = async (from, to) => {
+      await run((from) => {
+        window.player.pause();
+        window.player.currentTime = from;
+        window.times.length = 0;
+        return window.player.play();
+      }, from);
+      await until(`playing until ${to}`, (to) => window.player.currentTime >= to, to);
+      await run(() => window.player.pause());
+      return await run(() => window.times);
+    };
+    const between = (times, start, end) => times.filter((time) => time > start && time < end);
+    // It is off at first.
+    assert.equal(await run(() => window.player.skipsStillParts), false);
+    assert.ok(between(await play(5.5, 7.5), 6.2, 7.4).length > 0);
+
+    await run(() => window.find(".timeline").focus());
+    await press("s");
+    assert.equal(await run(() => window.find("[aria-pressed]").getAttribute("aria-pressed")), "true");
+    let times = await play(4.5, 25.2);
+    assert.ok(between(times, 5, 6.1).length > 0, `its start is shown: ${times}`);
+    assert.deepEqual(between(times, 6.5, 24.4), []);
+    assert.ok(between(times, 24.4, 25).length > 0, `its end is shown: ${times}`);
+    // A position in the part, for a second.
+    times = await play(12, 24.5);
+    assert.ok(between(times, 12, 13.1).length > 0, `${times}`);
+    assert.deepEqual(between(times, 13.5, 24.4), []);
+    // While it is paused, nothing moves.
+    await run(() => (window.player.currentTime = 44));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    same(await time(), 44);
+
+    const still = await run(() => {
+      const canvas = window.find(".marks");
+      const context = canvas.getContext("2d");
+      const alphaAt = (second) => {
+        const data = context.getImageData(Math.round((canvas.width * second) / 60), 0, 1, canvas.height).data;
+        return Math.min(...data.filter((_, i) => i % 4 === 3));
+      };
+      return [2.2, 10.2, 30.2, 45.2].map((second) => alphaAt(second) > 20);
+    });
+    assert.deepEqual(still, [false, true, false, true], "the gray parts of the timeline");
+
+    // Without any part, there is no button, and an address that fails does not stop the recording.
+    await open({ file: "clear.webm", stillParts: { still: [] } });
+    await eventsRead();
+    assert.ok(await run(() => window.find("[aria-pressed]").hidden));
+    await open({ file: "clear.webm", stillParts: "/files/absent.json" });
+    await until("the error", () => window.log.errors.length === 1);
+    await eventsRead();
+    assert.deepEqual(await run(() => window.log.errors), [["network", false]]);
   },
 
   async "a button for large files"() {

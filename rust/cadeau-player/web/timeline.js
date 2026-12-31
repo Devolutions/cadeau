@@ -26,11 +26,12 @@ export class Timeline {
   #rows = [];
   #colors = [];
   #chapters = [];
+  #stillParts = [];
   #duration = 0;
   #time = 0;
 
   /**
-   * @param {{ position: string }} labels
+   * @param {{ position: string, stillPart: string }} labels
    * @param {(time: number) => void} onSeek
    * @param {(event: object) => void} onSelect
    */
@@ -63,6 +64,12 @@ export class Timeline {
     this.#draw();
   }
 
+  /** @param {{ start: number, end: number }[]} parts In order of time. */
+  setStillParts(parts) {
+    this.#stillParts = parts;
+    this.#draw();
+  }
+
   setTime(time, duration, buffered) {
     const hasChanged = duration !== this.#duration;
     this.#time = time;
@@ -81,7 +88,8 @@ export class Timeline {
 
   #draw() {
     const width = this.#canvas.clientWidth;
-    const height = this.#rows.length * ROW_HEIGHT;
+    // The still parts need a row, even without any event.
+    const height = Math.max(this.#rows.length, this.#stillParts.length > 0 ? 1 : 0) * ROW_HEIGHT;
     const ratio = devicePixelRatio || 1;
     this.#canvas.style.height = `${height}px`;
     this.#canvas.width = Math.round(width * ratio);
@@ -94,6 +102,11 @@ export class Timeline {
     const toX = (time) => Math.min(width - 1, Math.round((width * time) / this.#duration));
     const styles = getComputedStyle(this.element);
     context.fillStyle = styles.color;
+    context.globalAlpha = 0.16;
+    for (const { start, end } of this.#stillParts) {
+      const x = toX(start);
+      context.fillRect(x, 0, Math.max(1, toX(end) - x), height);
+    }
     context.globalAlpha = 0.35;
     for (const { time } of this.#chapters) {
       context.fillRect(toX(time), 0, 1, height);
@@ -159,6 +172,11 @@ export class Timeline {
     }
     const text = shorten(found?.text ?? chapter?.title ?? "");
     this.#tip.replaceChildren(title, element("bdi", { className: "text" }, text));
+    const part = this.#stillParts[countUntil(this.#stillParts, time, "start") - 1];
+    if (!found && part && time < part.end) {
+      const [start, end] = [clock(part.start, this.#duration), clock(part.end, this.#duration)];
+      this.#tip.append(element("div", { className: "still" }, `${this.#labels.stillPart}: ${start} – ${end}`));
+    }
     this.#tip.hidden = false;
     this.#pointer.hidden = false;
     const width = this.element.clientWidth;

@@ -28,8 +28,11 @@ the computer.
   signed recordings, those that were interrupted, and those of older versions. The player then downloads the whole file. It does this by
   itself up to 100 MB, which takes about 1.3 seconds without counting the network. Above, it shows a button. `cadeau remux` makes a copy
   with a list, and the option `events` avoids the download too.
+- **Still parts**: the option `stillParts` takes what `cadeau still FILE --json` writes. The timeline shows them in gray, and a button skips
+  them while playing. It is off at first. The first second of each part stays, since it shows what just changed.
 - **Keyboard**, when the player has the focus: Space, the arrows (5 seconds), Page Up and Page Down (1 minute), Home, End, `<` and `>` (speed),
-  N and P (next and previous event), F (full screen), M (sound), and `/` (search). `keyboard: false` turns these off.
+  N and P (next and previous event), S (skip the still parts), F (full screen), M (sound), and `/` (search). `keyboard: false` turns these
+  off.
 - **Texts** are in English. The option `labels` replaces them.
 - **Colors** follow the `color-scheme` of the page. These variables change them: `--cadeau-background`, `--cadeau-raised`, `--cadeau-border`,
   `--cadeau-text`, `--cadeau-faint`, `--cadeau-accent`, and `--cadeau-kind-1` to `--cadeau-kind-8` and `--cadeau-kind-other` for the events.
@@ -104,4 +107,3 @@ The style needs `light-dark()` and container queries: Chrome 123, Firefox 120 an
 
 - Recordings that are still being made.
 - Files whose video the browser does not play, such as H.265.
-- Skipping the still parts.

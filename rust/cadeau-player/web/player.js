@@ -3,7 +3,7 @@
 import { decrypt, Keys } from "./clear-key.js";
 import { clock, countUntil, element, icon } from "./dom.js";
 import { EventList } from "./list.js";
-import { downloadEvents, parseEvents, Recording, RecordingError } from "./recording.js";
+import { downloadJson, parseEvents, parseStillParts, Recording, RecordingError } from "./recording.js";
 import { css } from "./style.js";
 import { Timeline } from "./timeline.js";
 
@@ -19,6 +19,8 @@ const LABELS = {
   mute: "Mute",
   unmute: "Unmute",
   volume: "Volume",
+  skipStillParts: "Skip the still parts",
+  stillPart: "Nothing happens",
   fullScreen: "Full screen",
   events: "Events",
   search: "Search the events",
@@ -45,6 +47,12 @@ const MAX_AUTOMATIC_LENGTH = 100 * 1024 * 1024;
 
 /** Kinds with their own color and row. The next ones share the last row. */
 const OWN_KIND_COUNT = 8;
+
+/** What stays of a still part, in seconds: its start shows what just changed, and its end is just before the next change. */
+const STILL_START = 1;
+const STILL_END = 0.5;
+/** Less than this is not worth a seek, which may also end a little before its target. */
+const MIN_SKIP = 0.5;
 
 const ACCENTS = /\p{Diacritic}/gu;
 const fold = (text) => text.normalize("NFD").replace(ACCENTS, "").toLowerCase();
@@ -76,6 +84,11 @@ export class CadeauPlayer extends EventTarget {
   #shown = [];
   #chapters = [];
   #tags = [];
+  /** Parts where nothing happens, in order, as `{ start, end }`. */
+  #stillParts = [];
+  #isSkipping = false;
+  /** The last position that someone chose, since skipping must not leave it at once. */
+  #chosenTime = 0;
   #kinds = new Map();
   #hidden = new Set();
   #texts = new WeakMap();
@@ -129,6 +142,7 @@ export class CadeauPlayer extends EventTarget {
     return this.#video.currentTime;
   }
   set currentTime(time) {
+    this.#chosenTime = time;
     this.#video.currentTime = Math.min(Math.max(0, time), this.duration || Infinity);
     this.#update();
   }
@@ -137,6 +151,18 @@ export class CadeauPlayer extends EventTarget {
   }
   set playbackRate(rate) {
     this.#video.playbackRate = rate;
+  }
+
+  get stillParts() {
+    return this.#stillParts;
+  }
+  get skipsStillParts() {
+    return this.#isSkipping;
+  }
+  set skipsStillParts(isSkipping) {
+    this.#isSkipping = Boolean(isSkipping);
+    this.#controls.skip.setAttribute("aria-pressed", String(this.#isSkipping));
+    this.#update();
   }
 
   /** The files that were not finished do not tell their duration. */
@@ -262,7 +288,7 @@ export class CadeauPlayer extends EventTarget {
   // The file
 
   #open() {
-    const { source, events } = this.#options;
+    const { source, events, stillParts } = this.#options;
     const { signal } = this.#abort;
     const isBlob = source instanceof Blob;
     this.#address = isBlob ? URL.createObjectURL(source) : new URL(source, document.baseURI).href;
@@ -281,14 +307,31 @@ export class CadeauPlayer extends EventTarget {
         return error;
       },
     );
-    if (Array.isArray(events) || (events && !(events instanceof URL) && typeof events === "object")) {
+    const isAddress = (option) => typeof option === "string" || option instanceof URL;
+    if (isAddress(events)) {
+      downloadJson(new URL(events, document.baseURI), signal)
+        .then((found) => this.#setEvents(parseEvents(found)))
+        .catch((error) => this.#failEvents(error));
+    } else if (events != null) {
       this.#setEvents(parseEvents(events));
-    } else if (events !== undefined) {
-      downloadEvents(new URL(events, document.baseURI), signal).then(
-        (found) => this.#setEvents(found),
-        (error) => this.#failEvents(error),
-      );
     }
+    if (isAddress(stillParts)) {
+      downloadJson(new URL(stillParts, document.baseURI), signal)
+        .then((found) => this.#setStillParts(parseStillParts(found)))
+        .catch((error) => this.#reportError(error)); // The recording plays without them.
+    } else if (stillParts != null) {
+      this.#setStillParts(parseStillParts(stillParts));
+    }
+  }
+
+  #setStillParts(parts) {
+    if (this.#abort.signal.aborted) {
+      return;
+    }
+    this.#stillParts = parts;
+    this.#controls.skip.hidden = parts.length === 0;
+    this.#timeline.setStillParts(parts);
+    this.#update();
   }
 
   #onOpen(recording) {
@@ -301,7 +344,7 @@ export class CadeauPlayer extends EventTarget {
     this.#chapters = recording.chapters.sort(isNewer);
     this.#show();
     this.dispatchEvent(new CustomEvent("detailsread"));
-    if (this.#options.events !== undefined || !recording.hasEvents) {
+    if (this.#options.events != null || !recording.hasEvents) {
       recording.hasEvents = false; // None to read.
       recording.close();
       return;
@@ -346,7 +389,14 @@ export class CadeauPlayer extends EventTarget {
     const error = isKnown ? reason : new RecordingError("damaged", "The events could not be read.", reason);
     const isAboutKey = ["encrypted", "wrong-key"].includes(error.code);
     this.#setStatus(this.#labels[isAboutKey ? error.code : "eventsFailed"]);
-    this.dispatchEvent(new CustomEvent("error", { detail: { code: error.code, error, isFatal: false } }));
+    this.#reportError(error);
+  }
+
+  /** Tells the application about an error that does not stop the recording. */
+  #reportError(error) {
+    if (!this.#abort.signal.aborted) {
+      this.dispatchEvent(new CustomEvent("error", { detail: { code: error.code, error, isFatal: false } }));
+    }
   }
 
   async #onVideoError() {
@@ -404,6 +454,9 @@ export class CadeauPlayer extends EventTarget {
     controls.previous = this.#button("previousEvent", "previous", () => this.#step(-1), keys && "P");
     controls.next = this.#button("nextEvent", "next", () => this.#step(1), keys && "N");
     controls.clock = element("span", { className: "clock" });
+    controls.skip = this.#button("skipStillParts", "skip", () => (this.skipsStillParts = !this.#isSkipping), keys && "S");
+    controls.skip.hidden = true;
+    controls.skip.setAttribute("aria-pressed", "false");
     controls.speed = element("select", {
       "aria-label": labels.speed,
       title: labels.speed,
@@ -423,6 +476,7 @@ export class CadeauPlayer extends EventTarget {
       controls.previous,
       controls.next,
       controls.clock,
+      controls.skip,
       controls.speed,
       controls.mute,
       controls.volume,
@@ -468,7 +522,28 @@ export class CadeauPlayer extends EventTarget {
     this.#update();
   }
 
+  /** Goes near the end of a still part, once its start was shown. */
+  #skipStillPart() {
+    const { video } = this;
+    if (!this.#isSkipping || video.paused || video.seeking) {
+      return;
+    }
+    const time = video.currentTime;
+    const part = this.#stillParts[countUntil(this.#stillParts, time, "start") - 1];
+    if (!part) {
+      return;
+    }
+    const isChosen = this.#chosenTime >= part.start && this.#chosenTime <= time;
+    const shownFrom = isChosen ? this.#chosenTime : part.start;
+    const target = part.end - STILL_END;
+    // At a high speed, one second of the recording is too short to see something.
+    if (time >= shownFrom + STILL_START * Math.max(1, video.playbackRate) && target - time >= MIN_SKIP) {
+      video.currentTime = target;
+    }
+  }
+
   #update() {
+    this.#skipStillPart();
     const { video, duration } = this;
     const time = video.currentTime;
     let buffered = 0;
@@ -666,6 +741,7 @@ export class CadeauPlayer extends EventTarget {
       p: () => this.#step(-1),
       f: () => this.#toggleFullScreen(),
       m: () => (this.#video.muted = !this.#video.muted),
+      s: () => this.#stillParts.length > 0 && (this.skipsStillParts = !this.#isSkipping),
       "/": () => !this.#controls.side.hidden && this.#controls.search.focus(),
     };
     const action = actions[key.length === 1 ? key.toLowerCase() : key];

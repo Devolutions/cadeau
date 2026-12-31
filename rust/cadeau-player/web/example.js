@@ -13,14 +13,21 @@ function findKey() {
   return Uint8Array.from(digits.match(/../g), (pair) => parseInt(pair, 16));
 }
 
-function open() {
+async function open() {
   const [file] = byId("file").files;
+  const [still] = byId("still").files;
+  let stillParts;
+  try {
+    stillParts = still && JSON.parse(await still.text());
+  } catch (error) {
+    console.warn("the still parts cannot be read", error);
+  }
   player?.destroy();
   byId("tags").replaceChildren();
   if (!file) {
     return;
   }
-  player = new CadeauPlayer(byId("player"), { source: file, key: findKey });
+  player = new CadeauPlayer(byId("player"), { source: file, stillParts, key: findKey });
   player.addEventListener("detailsread", (event) => {
     for (const { name, value } of event.target.tags) {
       const [term, description] = [document.createElement("dt"), document.createElement("dd")];
@@ -34,5 +41,6 @@ function open() {
 }
 
 byId("file").addEventListener("change", open);
+byId("still").addEventListener("change", open);
 byId("key").addEventListener("change", open);
 byId("form").addEventListener("submit", (event) => event.preventDefault());

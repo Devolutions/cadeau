@@ -79,6 +79,7 @@ button:disabled { cursor: default; opacity: 0.4; }
   width: max-content;
   z-index: 1;
 }
+.tip .still { color: var(--faint); }
 .tip .text { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 
 /* The buttons */
@@ -86,6 +87,7 @@ button:disabled { cursor: default; opacity: 0.4; }
 .controls button { display: grid; height: 2rem; place-items: center; width: 2rem; }
 svg { fill: currentColor; height: 1.25rem; pointer-events: none; width: 1.25rem; }
 .clock { font-variant-numeric: tabular-nums; margin-inline: 0.5rem auto; white-space: nowrap; }
+.controls button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 18%, var(--background)); color: var(--accent); }
 .controls select { height: 2rem; padding: 0 0.25rem; }
 .volume { accent-color: var(--accent); width: 5rem; }
 
@@ -121,6 +123,6 @@ svg { fill: currentColor; height: 1.25rem; pointer-events: none; width: 1.25rem;
 @media (forced-colors: active) {
   .bar, .player { border: 1px solid; }
   .played, .cursor { background: Highlight; }
-  .row[aria-current] { border-color: Highlight; }
+  .row[aria-current], .controls button[aria-pressed="true"] { border-color: Highlight; }
 }
 `;
