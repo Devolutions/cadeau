@@ -66,6 +66,15 @@ typedef enum
 	 * error. Pictures that are encrypted are not decoded.
 	 */
 	XMF_WEBM_CHECK_PICTURES = 1,
+	/**
+	 * Only for XmfWebM_RepairFile, with XMF_WEBM_CHECK_PICTURES: leaves out the pictures that are damaged, and those after
+	 * them, up to the next key frame.
+	 *
+	 * The previous picture stays during that time, which is the duration of XMF_WEBM_PROBLEM_INVALID_PICTURE. This can be long:
+	 * XmfRecorder makes a key frame each 5 seconds at most, and later when the screen is still. With VP8, most damaged pictures
+	 * are not found, so the copy can still have some that look wrong.
+	 */
+	XMF_WEBM_LEAVE_OUT_DAMAGED_PICTURES = 2,
 } XmfWebMCheckFlags;
 
 #ifdef __cplusplus
@@ -92,7 +101,7 @@ extern "C" {
 	 * After a damaged part, the copy goes on at the next place that makes sense, which is usually the next key frame. The frame
 	 * before that part is left out, since it can be damaged too, and so are the pictures that cannot be decoded. The previous
 	 * picture stays during that time, and there is no sound. Times do not change, except those that are wrong. Pictures that are
-	 * damaged are copied, since the next ones need them. The input is never changed.
+	 * damaged are copied, since the next ones need them, unless XMF_WEBM_LEAVE_OUT_DAMAGED_PICTURES is used. The input is never changed.
 	 *
 	 * Frames that are encrypted are copied as they are, without the key.
 	 *

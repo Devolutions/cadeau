@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use xmf_media::PictureChecker;
 use xmf_webm::{
-    repair_file, repair_file_and_check_pictures, Packet, Problem, ProblemKind, Recovery, RemuxError, Track,
+    repair_file, repair_file_and_check_pictures, repair_file_without_invalid_pictures, Packet, Problem, ProblemKind,
+    Recovery, RemuxError, Track,
 };
 
 use crate::webm_edit::to_edit_code;
@@ -15,6 +16,7 @@ use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_OPEN};
 use crate::{guard, path};
 
 const CHECK_PICTURES: u32 = 1;
+const CHECK_AND_LEAVE_OUT_PICTURES: u32 = CHECK_PICTURES | 2;
 
 /// Something wrong in a file.
 #[repr(C)]
@@ -78,11 +80,11 @@ unsafe fn give(result: Result<Vec<Problem>, c_int>, problems: *mut XmfWebMProble
     c_int::try_from(found.len()).unwrap_or(c_int::MAX)
 }
 
-fn check_arguments(flags: u32, problems: *mut XmfWebMProblem, capacity: u32) -> Result<bool, c_int> {
-    if flags & !CHECK_PICTURES != 0 || (problems.is_null() && capacity != 0) {
+fn check_place(problems: *mut XmfWebMProblem, capacity: u32) -> Result<(), c_int> {
+    if problems.is_null() && capacity != 0 {
         return Err(ERROR_ARGUMENT);
     }
-    Ok(flags & CHECK_PICTURES != 0)
+    Ok(())
 }
 
 /// Finds what is wrong in a file. Returns the number of problems or an error, which is negative.
@@ -98,7 +100,12 @@ pub unsafe extern "C" fn XmfWebM_CheckFile(
     capacity: u32,
 ) -> c_int {
     let result = guard(Err(ERROR_INTERNAL), || {
-        let checks_pictures = check_arguments(flags, problems, capacity)?;
+        check_place(problems, capacity)?;
+        let checks_pictures = match flags {
+            0 => false,
+            CHECK_PICTURES => true,
+            _ => return Err(ERROR_ARGUMENT),
+        };
         // SAFETY: Same contract.
         let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
         let file = File::open(path).map_err(|_| ERROR_OPEN)?;
@@ -132,7 +139,7 @@ pub unsafe extern "C" fn XmfWebM_RepairFile(
     capacity: u32,
 ) -> c_int {
     let result = guard(Err(ERROR_INTERNAL), || {
-        let checks_pictures = check_arguments(flags, problems, capacity)?;
+        check_place(problems, capacity)?;
         // SAFETY: Same contract.
         let input = unsafe { path::from_c(input_path) }.ok_or(ERROR_ARGUMENT)?;
         // SAFETY: Same contract.
@@ -144,12 +151,14 @@ pub unsafe extern "C" fn XmfWebM_RepairFile(
             Some(unsafe { path::from_c(header_path) }.ok_or(ERROR_ARGUMENT)?)
         };
         let header = header.as_deref();
-        let result = if checks_pictures {
-            let mut checker = PictureChecker::new();
-            let is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
-            repair_file_and_check_pictures(input, output, header, is_right)
-        } else {
-            repair_file(input, output, header)
+        let mut checker = PictureChecker::new();
+        let is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
+        let result = match flags {
+            0 => repair_file(input, output, header),
+            CHECK_PICTURES => repair_file_and_check_pictures(input, output, header, is_right),
+            CHECK_AND_LEAVE_OUT_PICTURES => repair_file_without_invalid_pictures(input, output, header, is_right),
+            // Damaged pictures are only known when they are checked.
+            _ => return Err(ERROR_ARGUMENT),
         };
         result.map_err(|error| to_edit_code(&error))
     });

@@ -5,11 +5,11 @@ use std::ptr;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfWebMProblem, XmfWebM_CheckFile, XmfWebM_RepairFile, XMF_WEBM_CHECK_PICTURES, XMF_WEBM_PROBLEM_ANOTHER_RECORDING,
-    XMF_WEBM_PROBLEM_DAMAGED_DATA, XMF_WEBM_PROBLEM_DAMAGED_HEADER, XMF_WEBM_PROBLEM_EXTRA_BYTES,
-    XMF_WEBM_PROBLEM_INVALID_PICTURE, XMF_WEBM_PROBLEM_MISSING_KEY_FRAME, XMF_WEBM_PROBLEM_NO_INDEX,
-    XMF_WEBM_PROBLEM_SOUND_GAP, XMF_WEBM_PROBLEM_TRUNCATED, XMF_WEBM_PROBLEM_UNFINISHED, XMF_WEBM_PROBLEM_WRONG_INDEX,
-    XMF_WEBM_PROBLEM_WRONG_TIME,
+    XmfWebMProblem, XmfWebM_CheckFile, XmfWebM_RepairFile, XMF_WEBM_CHECK_PICTURES,
+    XMF_WEBM_LEAVE_OUT_DAMAGED_PICTURES, XMF_WEBM_PROBLEM_ANOTHER_RECORDING, XMF_WEBM_PROBLEM_DAMAGED_DATA,
+    XMF_WEBM_PROBLEM_DAMAGED_HEADER, XMF_WEBM_PROBLEM_EXTRA_BYTES, XMF_WEBM_PROBLEM_INVALID_PICTURE,
+    XMF_WEBM_PROBLEM_MISSING_KEY_FRAME, XMF_WEBM_PROBLEM_NO_INDEX, XMF_WEBM_PROBLEM_SOUND_GAP,
+    XMF_WEBM_PROBLEM_TRUNCATED, XMF_WEBM_PROBLEM_UNFINISHED, XMF_WEBM_PROBLEM_WRONG_INDEX, XMF_WEBM_PROBLEM_WRONG_TIME,
 };
 
 use crate::xmf::webm::WebmError;
@@ -161,21 +161,35 @@ pub fn webm_repair(
     header: Option<&Path>,
     check: WebmCheck,
 ) -> Result<WebmReport, WebmError> {
-    let input = to_c_path(input.as_ref())?;
-    let output = to_c_path(output.as_ref())?;
+    repair(input.as_ref(), output.as_ref(), header, check.flags())
+}
+
+/// Same as [`webm_repair`] with [`WebmCheck::Pictures`], without the pictures that are damaged, and those after them, up to the next
+/// key frame.
+///
+/// The previous picture stays during that time, which is the duration of [`WebmProblemKind::InvalidPicture`]. This can be long:
+/// the recorder makes a key frame each 5 seconds at most, and later when the screen is still. With VP8, most damaged pictures are
+/// not found, so the copy can still have some that look wrong.
+///
+/// # Errors
+///
+/// Same as [`webm_repair`].
+pub fn webm_repair_without_damaged_pictures(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    header: Option<&Path>,
+) -> Result<WebmReport, WebmError> {
+    let flags = XMF_WEBM_CHECK_PICTURES | XMF_WEBM_LEAVE_OUT_DAMAGED_PICTURES;
+    repair(input.as_ref(), output.as_ref(), header, flags)
+}
+
+fn repair(input: &Path, output: &Path, header: Option<&Path>, flags: u32) -> Result<WebmReport, WebmError> {
+    let input = to_c_path(input)?;
+    let output = to_c_path(output)?;
     let header = header.map(to_c_path).transpose()?;
     let header = header.as_ref().map_or(ptr::null(), |header| header.as_ptr());
     // SAFETY: The paths are null-terminated, or null for the header. The caller gives writable problems.
-    report(|problems| unsafe {
-        XmfWebM_RepairFile(
-            input.as_ptr(),
-            output.as_ptr(),
-            header,
-            check.flags(),
-            problems,
-            CAPACITY,
-        )
-    })
+    report(|problems| unsafe { XmfWebM_RepairFile(input.as_ptr(), output.as_ptr(), header, flags, problems, CAPACITY) })
 }
 
 /// Calls a function that receives room for [`CAPACITY`] problems, and returns their number or an error.

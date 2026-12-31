@@ -23,6 +23,7 @@ pub use repair::{Problem, ProblemKind, Recovery};
 pub use shorten::shorten;
 pub use split::{split, SplitLimits};
 
+use self::repair::Judge;
 use crate::header::{SegmentHeader, Track};
 use crate::metadata::{SimpleTag, Tag};
 use crate::reader::{Packet, Reader};
@@ -190,14 +191,31 @@ pub fn repair_file_and_check_pictures(
     header: Option<&Path>,
     mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
 ) -> Result<Vec<Problem>, RemuxError> {
-    repair_file_with(input.as_ref(), output.as_ref(), header, Some(&mut is_right))
+    let judge = Judge::that_keeps(&mut is_right);
+    repair_file_with(input.as_ref(), output.as_ref(), header, Some(judge))
+}
+
+/// Same as [`repair_file_and_check_pictures`], without the pictures that are damaged, like
+/// [`Recovery::repair_without_invalid_pictures`].
+///
+/// # Errors
+///
+/// Fails in the same cases as [`repair_file`]. The output is incomplete when all the pictures are damaged and there is nothing else.
+pub fn repair_file_without_invalid_pictures(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    header: Option<&Path>,
+    mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
+) -> Result<Vec<Problem>, RemuxError> {
+    let judge = Judge::that_leaves_out(&mut is_right);
+    repair_file_with(input.as_ref(), output.as_ref(), header, Some(judge))
 }
 
 fn repair_file_with(
     input: &Path,
     output: &Path,
     header: Option<&Path>,
-    judge: Option<repair::Judge<'_>>,
+    judge: Option<Judge<'_>>,
 ) -> Result<Vec<Problem>, RemuxError> {
     let input = InputFile::open(input)?;
     // On Windows, creating the output only fails for the files that are still open.

@@ -13,6 +13,8 @@ namespace Devolutions.Cadeau
 
         private const uint CheckPictures = 1;
 
+        private const uint LeaveOutDamagedPictures = 2;
+
         private static class Ffi
         {
             private const string Lib = "xmf";
@@ -65,11 +67,27 @@ namespace Devolutions.Cadeau
         /// </exception>
         public static XmfWebMReport Repair(string inputPath, string outputPath, string headerPath = null, bool checkPictures = false)
         {
+            return Repair(inputPath, outputPath, headerPath, checkPictures ? CheckPictures : 0);
+        }
+
+        /// <summary>
+        /// Same as <see cref="Repair(string, string, string, bool)"/>, with pictures that are checked, and without those that are
+        /// damaged and those after them, up to the next key frame. The previous picture stays during that time, which is the
+        /// duration of <see cref="XmfWebMProblemKind.InvalidPicture"/>. This can be long: the recorder makes a key frame each
+        /// 5 seconds at most, and later when the screen is still. With VP8, most damaged pictures are not found, so the copy can
+        /// still have some that look wrong.
+        /// </summary>
+        public static XmfWebMReport RepairWithoutDamagedPictures(string inputPath, string outputPath, string headerPath = null)
+        {
+            return Repair(inputPath, outputPath, headerPath, CheckPictures | LeaveOutDamagedPictures);
+        }
+
+        private static XmfWebMReport Repair(string inputPath, string outputPath, string headerPath, uint flags)
+        {
             byte[] input = ToUtf8(inputPath, nameof(inputPath));
             byte[] output = ToUtf8(outputPath, nameof(outputPath));
             byte[] header = headerPath == null ? null : ToUtf8(headerPath, nameof(headerPath));
             XmfWebMProblem[] problems = new XmfWebMProblem[Capacity];
-            uint flags = checkPictures ? CheckPictures : 0;
             return new XmfWebMReport(problems, Ffi.RepairFile(input, output, header, flags, problems, Capacity));
         }
 

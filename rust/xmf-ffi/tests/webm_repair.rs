@@ -26,6 +26,7 @@ const DAMAGED_DATA: u32 = 6;
 const INVALID_PICTURE: u32 = 11;
 
 const CHECK_PICTURES: u32 = 1;
+const LEAVE_OUT_DAMAGED_PICTURES: u32 = 2;
 
 const EMPTY: XmfWebMProblem = XmfWebMProblem {
     kind: 0,
@@ -181,8 +182,34 @@ fn pictures_are_checked() {
         assert!(start - found[0].offset < 20, "codec {codec}: {found:?}");
 
         let output = dir.path("output.webm");
-        assert_eq!(repair(&input, &output, None, CHECK_PICTURES), (count, found));
+        assert_eq!(repair(&input, &output, None, CHECK_PICTURES), (count, found.clone()));
         assert_eq!(dir.count_frames("output.webm"), 60);
+
+        let mut reader = Reader::new(std::io::Cursor::new(&file)).unwrap();
+        let mut frames = Vec::new();
+        while let Some(packet) = reader.next_frame().unwrap() {
+            frames.push((packet.frame.timestamp_ns, packet.frame.is_keyframe));
+        }
+        let next = (21..60).find(|index| frames[*index].1).unwrap();
+        assert!((22..=30).contains(&next));
+        let (count, left_out) = repair(&input, &output, None, CHECK_PICTURES | LEAVE_OUT_DAMAGED_PICTURES);
+        assert_eq!((count, left_out[0].kind), (1, INVALID_PICTURE), "codec {codec}");
+        assert_eq!((left_out[0].offset, left_out[0].time), (found[0].offset, found[0].time));
+        assert_eq!(
+            left_out[0].duration,
+            frames[next].0 - frames[20].0,
+            "codec {codec}: {left_out:?}"
+        );
+        assert_eq!(dir.count_frames("output.webm"), 60 - (next - 20), "codec {codec}");
+        assert_eq!(check(&output, CHECK_PICTURES), (0, Vec::new()), "codec {codec}");
+        assert_eq!(
+            check(&input, CHECK_PICTURES | LEAVE_OUT_DAMAGED_PICTURES).0,
+            ERROR_ARGUMENT
+        );
+        assert_eq!(
+            repair(&input, &output, None, LEAVE_OUT_DAMAGED_PICTURES).0,
+            ERROR_ARGUMENT
+        );
     }
 }
 

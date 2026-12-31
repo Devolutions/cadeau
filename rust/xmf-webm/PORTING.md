@@ -198,6 +198,8 @@ times again.
 - Only the structure is read. Changed bytes inside a frame are only found by a decoder, which the caller gives. With one changed bit, the
   decoders of VP9 and AV1 fail almost always, but the one of VP8 in 6 cases of 100.
 - Pictures after a hole wait for a keyframe. The sound does not.
+- Pictures that a decoder refuses are copied, since the next ones need them. `repair_without_invalid_pictures` leaves them out, up to
+  the next keyframe: the duration of the problem is then what is lost.
 - A single wrong time is replaced with the one of the previous frame. When the clock starts again, this is another recording, and the
   copy stops.
 - Sound that is missing stays missing: silence is not written. Gaps of less than 500 ms are not problems, as Opus leaves out up to 400 ms

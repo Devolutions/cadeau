@@ -44,6 +44,8 @@ pub const XMF_WEBM_PROBLEM_EXTRA_BYTES: u32 = 12;
 
 /// Also decodes the pictures.
 pub const XMF_WEBM_CHECK_PICTURES: u32 = 1;
+/// Leaves out the pictures that are damaged, up to the next key frame.
+pub const XMF_WEBM_LEAVE_OUT_DAMAGED_PICTURES: u32 = 2;
 
 /// Also counts sound below -60 dBFS as silence.
 pub const XMF_WEBM_SHORTEN_QUIET_SOUND: u32 = 1;

@@ -579,6 +579,77 @@ fn caller_can_check_the_pictures() {
 }
 
 #[test]
+fn damaged_pictures_can_be_left_out() {
+    let file = SOURCE.encode();
+    let repair = |wrong: &[u64]| {
+        let mut recovery = Recovery::new(Cursor::new(&file)).unwrap();
+        let mut last = None;
+        let (copy, problems) = recovery
+            .repair_without_invalid_pictures(Cursor::new(Vec::new()), |_, packet| {
+                let time = packet.frame.timestamp_ns / MS;
+                // It never receives what comes after a damaged picture.
+                assert!(last.is_none() || packet.frame.is_keyframe, "{time}");
+                last = Some(time).filter(|time| wrong.contains(time));
+                last.is_none()
+            })
+            .unwrap();
+        let mut copy = Recovery::new(Cursor::new(copy.into_inner())).unwrap();
+        assert_eq!(copy.check().unwrap(), []);
+        let (copy, _) = copy.repair(Cursor::new(Vec::new())).unwrap();
+        let copy = copy.into_inner();
+        let reader = Reader::new(Cursor::new(&copy)).unwrap();
+        assert_eq!(reader.duration_ns(), Some(60 * SECOND));
+        let problems: Vec<_> = problems
+            .iter()
+            .filter(|problem| problem.kind != ProblemKind::Unfinished)
+            .map(|problem| {
+                assert_eq!(problem.kind, ProblemKind::InvalidPicture);
+                assert!(problem.size > 0);
+                (problem.time_ns / MS, problem.duration_ns / MS)
+            })
+            .collect();
+        (problems, frames(&copy))
+    };
+    let without = |ranges: &[(u64, u64)]| {
+        let is_lost = |frame: &Content| {
+            let is_inside = |(start, end): &(u64, u64)| (*start..*end).contains(&frame.1);
+            frame.0 == 1 && ranges.iter().any(is_inside)
+        };
+        let mut frames = frames(&file);
+        frames.retain(|frame| !is_lost(frame));
+        frames
+    };
+
+    assert_eq!(repair(&[]), (vec![], frames(&file)));
+    // Two places, the second one with a keyframe that is damaged too.
+    let (problems, copy) = repair(&[12_300, 31_000, 35_000]);
+    assert_eq!(problems, [(12_300, 2_700), (31_000, 9_000)]);
+    assert!(copy == without(&[(12_300, 15_000), (31_000, 40_000)]));
+    // The start and the end.
+    let (problems, copy) = repair(&[0, 58_000]);
+    assert_eq!((problems[0], problems[1].0), ((0, 5_000), 58_000));
+    assert!((1_900..=2_000).contains(&problems[1].1), "{problems:?}");
+    assert!(copy == without(&[(0, 5_000), (58_000, 60_000)]));
+}
+
+#[test]
+fn nothing_is_left_when_all_the_pictures_are_damaged() {
+    let mut header = SegmentHeader::new("test");
+    let video = header.add_track(Track::video(CodecId::Vp8, SIZE)).unwrap();
+    let mut muxer = Muxer::new_live(Cursor::new(Vec::new()), header).unwrap();
+    for index in 0..10 {
+        let data = picture(index, index == 0, SIZE);
+        muxer
+            .write_frame(frame(video, index * 100 * MS, index == 0, &data))
+            .unwrap();
+    }
+    let file = muxer.finalize().unwrap();
+    let mut recovery = Recovery::new(file).unwrap();
+    let result = recovery.repair_without_invalid_pictures(Cursor::new(Vec::new()), |_, _| false);
+    assert!(matches!(result, Err(RemuxError::NothingToCopy)));
+}
+
+#[test]
 fn files_can_be_checked_and_repaired() {
     let dir = TempDir::new("repair");
     let path = |name| dir.join(name);

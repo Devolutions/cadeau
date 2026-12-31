@@ -131,7 +131,30 @@ struct Content<R> {
 }
 
 /// Tells whether a picture can be decoded.
-pub(super) type Judge<'a> = &'a mut dyn FnMut(&Track, Packet<'_>) -> bool;
+type IsRight<'a> = &'a mut dyn FnMut(&Track, Packet<'_>) -> bool;
+
+/// Finds the pictures that are damaged.
+pub(super) struct Judge<'a> {
+    is_right: IsRight<'a>,
+    /// Whether to leave them out, with those after them, up to a keyframe.
+    leaves_out: bool,
+}
+
+impl<'a> Judge<'a> {
+    pub(super) fn that_keeps(is_right: IsRight<'a>) -> Self {
+        Self {
+            is_right,
+            leaves_out: false,
+        }
+    }
+
+    pub(super) fn that_leaves_out(is_right: IsRight<'a>) -> Self {
+        Self {
+            is_right,
+            leaves_out: true,
+        }
+    }
+}
 
 /// Receives the frames, and returns whether to go on.
 type Sink<'a> = &'a mut dyn FnMut(OwnedFrame) -> Result<bool, RemuxError>;
@@ -302,7 +325,7 @@ impl<R: Read + Seek> Recovery<R> {
         &mut self,
         mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
     ) -> Result<Vec<Problem>, RemuxError> {
-        self.check_all(Some(&mut is_right))
+        self.check_all(Some(Judge::that_keeps(&mut is_right)))
     }
 
     fn check_all(&mut self, judge: Option<Judge<'_>>) -> Result<Vec<Problem>, RemuxError> {
@@ -346,7 +369,25 @@ impl<R: Read + Seek> Recovery<R> {
         mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
     ) -> Result<(W, Vec<Problem>), RemuxError> {
         self.prepare()?;
-        self.write(output, Some(&mut is_right))
+        self.write(output, Some(Judge::that_keeps(&mut is_right)))
+    }
+
+    /// Same as [`repair_and_check_pictures`](Self::repair_and_check_pictures), without the pictures that are damaged.
+    ///
+    /// The pictures that come after them are left out too, up to the next keyframe, since they can look wrong. The previous
+    /// picture stays during that time, which is the duration of the [problem](ProblemKind::InvalidPicture).
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`repair`](Self::repair). It is only known at the end that there is
+    /// [nothing to copy](RemuxError::NothingToCopy) since all the pictures are damaged.
+    pub fn repair_without_invalid_pictures<W: Write + Seek>(
+        &mut self,
+        output: W,
+        mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
+    ) -> Result<(W, Vec<Problem>), RemuxError> {
+        self.prepare()?;
+        self.write(output, Some(Judge::that_leaves_out(&mut is_right)))
     }
 
     /// Checks that there is something to copy.
@@ -381,13 +422,18 @@ impl<R: Read + Seek> Recovery<R> {
         let mut header = content.reader.header().clone();
         prepare_header(&mut header);
         let mut output = Output::with_window(output, header, REPAIR_WINDOW_NS)?;
+        let mut is_empty = true;
         let walk = content.walk(
             judge,
             Some(&mut |frame| {
+                is_empty = false;
                 output.push(frame)?;
                 Ok(true)
             }),
         )?;
+        if is_empty {
+            return Err(RemuxError::NothingToCopy);
+        }
         let output = output.finish(walk.end_ns.max(content.duration_ns.unwrap_or(0)))?;
 
         let mut problems = self.problems.clone();
@@ -418,6 +464,8 @@ struct TrackState {
     lost: Option<Problem>,
     /// Pictures that are damaged, until one that is right.
     invalid: Option<Problem>,
+    /// Whether the pictures are left out since then.
+    is_left_out: bool,
     /// When the next packet of sound is expected.
     next_sound_ns: Option<u64>,
     /// Only for Opus.
@@ -487,7 +535,11 @@ impl<R: Read + Seek> Content<R> {
             let end_ns = walk.end_ns;
             let until_end = |problem: Problem| problem.until(end_ns);
             walk.problems.extend(state.lost.map(until_end));
-            walk.problems.extend(state.invalid);
+            walk.problems.extend(if state.is_left_out {
+                state.invalid.map(until_end)
+            } else {
+                state.invalid
+            });
             walk.problems.extend(state.wrong_time);
         }
         Ok(walk)
@@ -559,6 +611,11 @@ impl Walk {
         let Step { block, track, .. } = step;
         let time_ns = step.time_ns;
         if track.is_video() {
+            if state.is_left_out && !block.is_keyframe {
+                step.add_to(&mut state.invalid, ProblemKind::InvalidPicture);
+                self.end_ns = self.end_ns.max(time_ns);
+                return Ok(true);
+            }
             if state.is_waiting && !block.is_keyframe {
                 step.add_to(&mut state.lost, ProblemKind::MissingKeyframe);
                 return Ok(true);
@@ -609,11 +666,16 @@ impl Walk {
                     data,
                 })
             };
-            if judge(track, packet) {
+            state.is_left_out = false;
+            if (judge.is_right)(track, packet) {
                 self.problems
                     .extend(state.invalid.take().map(|problem| problem.until(time_ns)));
             } else {
                 step.add_to(&mut state.invalid, ProblemKind::InvalidPicture);
+                if judge.leaves_out {
+                    state.is_left_out = true;
+                    return Ok(true);
+                }
             }
         }
         let Some(sink) = sink else { return Ok(true) };
