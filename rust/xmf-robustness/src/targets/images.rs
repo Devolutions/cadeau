@@ -76,9 +76,8 @@ fn check_jpeg_encoder(image: &Image, seed: usize) {
     );
 }
 
-/// Largest average of the differences after the best quality of AVIF. It is less than 1 for noise, but the edges of a small picture
-/// can have more.
-const MAX_AVERAGE_AVIF_DIFFERENCE: u64 = 10;
+/// Largest difference of a color after the best quality of AVIF.
+const MAX_AVIF_DIFFERENCE: u8 = 32;
 
 fn check_avif_encoder(image: &Image, seed: usize) {
     let (width, height) = (image.width(), image.height());
@@ -104,10 +103,10 @@ fn check_avif_encoder(image: &Image, seed: usize) {
         .flat_map(|pixel| [pixel[1], pixel[1], pixel[1], 255])
         .collect();
     let copy = encode(&gray, width * 4, 100);
-    let sum: u64 = gray.iter().zip(&copy).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    let largest = gray.iter().zip(&copy).map(|(a, b)| a.abs_diff(*b)).max();
     assert!(
-        sum <= MAX_AVERAGE_AVIF_DIFFERENCE * gray.len() as u64,
-        "AVIF changes the pixels"
+        largest <= Some(MAX_AVIF_DIFFERENCE),
+        "AVIF changes the pixels by {largest:?}"
     );
     assert!(
         copy.chunks_exact(4).all(|pixel| pixel[3] == 255),
