@@ -2,12 +2,12 @@ use std::ffi::c_ulong;
 
 use xmf_sys::{
     XmfVpxEncoder, XmfVpxEncoderConfig, XmfVpxEncoderErrorCode, XmfVpxEncoderQuantizerRange, XmfVpxEncoder_Create,
-    XmfVpxEncoder_CreateEx, XmfVpxEncoder_Destroy, XmfVpxEncoder_EncodeFrame, XmfVpxEncoder_Flush,
-    XmfVpxEncoder_FreeEncodedFrame, XmfVpxEncoder_GetEncodedFrame, XmfVpxEncoder_GetLastCreateError,
-    XmfVpxEncoder_GetLastError, XmfVpxEncoder_GetPacket, XMF_VPX_UNSET,
+    XmfVpxEncoder_CreateEx, XmfVpxEncoder_Destroy, XmfVpxEncoder_EncodeBgra, XmfVpxEncoder_EncodeFrame,
+    XmfVpxEncoder_Flush, XmfVpxEncoder_FreeEncodedFrame, XmfVpxEncoder_GetEncodedFrame,
+    XmfVpxEncoder_GetLastCreateError, XmfVpxEncoder_GetLastError, XmfVpxEncoder_GetPacket, XMF_VPX_UNSET,
 };
 
-use crate::xmf::vpx::{VpxCodec, VpxError, VpxImage, VpxPacket};
+use crate::xmf::vpx::{VpxCodec, VpxError, VpxImage, VpxImageFormat, VpxPacket};
 
 #[derive(Debug, Clone, Copy)]
 pub enum VpxEncoderPreset {
@@ -27,12 +27,16 @@ pub struct VpxEncoderBuilder {
     preset: VpxEncoderPreset,
     min_quantizer: Option<u8>,
     max_quantizer: Option<u8>,
+    image_format: Option<VpxImageFormat>,
 }
 
 pub struct VpxEncoder {
     // INVARIANT: A valid pointer to a properly initialized XmfVpxEncoder.
     // INVARIANT: The pointer is owned.
     ptr: *mut XmfVpxEncoder,
+    // INVARIANT: This is the size of the images of the encoder.
+    width: u32,
+    height: u32,
 }
 
 impl VpxEncoder {
@@ -55,6 +59,46 @@ impl VpxEncoder {
 
         // SAFETY: Per invariant, the pointer is valid.
         let ret = unsafe { XmfVpxEncoder_EncodeFrame(self.ptr, image.ptr, pts, duration, flags) };
+
+        if ret != 0 {
+            return Err(self.last_error());
+        }
+
+        Ok(())
+    }
+
+    /// Same as [`Self::encode_frame`], with an image in BGRA that has the size of the encoder. The alpha is ignored.
+    ///
+    /// The rows are `stride` bytes apart. The image is converted to the format of the encoder, with the colors of
+    /// [`Recorder`](crate::xmf::recorder::Recorder): BT.709 and the full range. The stream does not tell this: a WebM file must.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `bgra` or `stride` is too small, or if the encoder fails.
+    pub fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        pts: i64,
+        duration: usize,
+        flags: u32,
+    ) -> Result<(), VpxError> {
+        const TOO_SMALL: VpxError = VpxError::Other("the image is smaller than the encoder");
+
+        // `unsigned long` has 32 bits on Windows.
+        let duration = c_ulong::try_from(duration).map_err(|_| VpxError::Other("frame duration is too long"))?;
+        let step = u32::try_from(stride).map_err(|_| VpxError::Other("the stride is too large"))?;
+        let to_usize = |value: u32| usize::try_from(value).ok();
+        let row_len = to_usize(self.width).and_then(|width| width.checked_mul(4));
+        let row_len = row_len.filter(|len| *len <= stride).ok_or(TOO_SMALL)?;
+        let last_row = to_usize(self.height).and_then(|height| height.checked_sub(1)?.checked_mul(stride));
+        let len = last_row.and_then(|start| start.checked_add(row_len)).ok_or(TOO_SMALL)?;
+        if bgra.len() < len {
+            return Err(TOO_SMALL);
+        }
+
+        // SAFETY: Per invariant, the pointer is valid, and the image has this size. All its rows are in the slice.
+        let ret = unsafe { XmfVpxEncoder_EncodeBgra(self.ptr, bgra.as_ptr(), step, pts, duration, flags) };
 
         if ret != 0 {
             return Err(self.last_error());
@@ -182,6 +226,7 @@ impl VpxEncoderBuilder {
             preset: VpxEncoderPreset::Default,
             min_quantizer: None,
             max_quantizer: None,
+            image_format: None,
         }
     }
 
@@ -254,6 +299,19 @@ impl VpxEncoderBuilder {
         self
     }
 
+    /// Sets the format of the images to encode: [`VpxImageFormat::I420`], or [`VpxImageFormat::I444`] with VP9.
+    ///
+    /// Unset is [`VpxImageFormat::I420`]. [`VpxImageFormat::I444`] keeps the colors of small text, and takes more time and
+    /// space. Players decode such videos without the graphics card, and Safari probably does not play them.
+    ///
+    /// The encoder refuses the images of the other format. [`Self::build`] fails if the encoder does not have this format.
+    /// Setting it requires the XMF library written in Rust: older ones ignore it, and then refuse the images.
+    #[must_use]
+    pub fn image_format(mut self, image_format: VpxImageFormat) -> Self {
+        self.image_format = Some(image_format);
+        self
+    }
+
     pub fn build(self) -> Result<VpxEncoder, VpxError> {
         let preset = match self.preset {
             VpxEncoderPreset::Default => xmf_sys::XmfVpxEncoderPreset::Default,
@@ -272,13 +330,14 @@ impl VpxEncoderBuilder {
             preset,
         };
 
-        let ptr = if self.min_quantizer.is_none() && self.max_quantizer.is_none() {
+        let ptr = if self.min_quantizer.is_none() && self.max_quantizer.is_none() && self.image_format.is_none() {
             // SAFETY: FFI call with no outstanding precondition.
             unsafe { XmfVpxEncoder_Create(config) }
         } else {
             let quantizer_range = XmfVpxEncoderQuantizerRange {
                 min_quantizer: self.min_quantizer.map_or(XMF_VPX_UNSET, i32::from),
                 max_quantizer: self.max_quantizer.map_or(XMF_VPX_UNSET, i32::from),
+                image_format: self.image_format.map_or(XMF_VPX_UNSET, |format| format.0),
                 ..XmfVpxEncoderQuantizerRange::default()
             };
             // SAFETY: `quantizer_range` is a valid, initialized struct that outlives the call.
@@ -294,6 +353,10 @@ impl VpxEncoderBuilder {
             return Err(error.into());
         }
 
-        Ok(VpxEncoder { ptr })
+        Ok(VpxEncoder {
+            ptr,
+            width: self.width,
+            height: self.height,
+        })
     }
 }

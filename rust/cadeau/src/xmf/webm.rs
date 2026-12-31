@@ -319,6 +319,8 @@ impl WebmTrack {
 }
 
 /// Colors of a video track, as codes of ITU-T H.273 where 2 means unknown.
+///
+/// Set all of them, or none: with only some, Chrome and Edge can stop after the first picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WebmColors {
     pub primaries: u32,

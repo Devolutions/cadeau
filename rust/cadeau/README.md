@@ -15,6 +15,11 @@ The plane does not expose a single byte slice, because libvpx may leave the padd
 Code that takes a base pointer and a stride, such as a C or SIMD color converter, can use the unsafe `as_ptr()` with `stride()`, `width()` and `height()`.
 Its safety section lists what the caller must uphold: read only the `width()` pixel bytes of each row, and stop using the pointer before the image is dropped.
 
+## Encode in full color
+
+`VpxEncoder::encode_bgra` encodes the pixels of a program. `VpxEncoderBuilder::image_format(VpxImageFormat::I444)` keeps the colors
+of small text with VP9, while 4:2:0 is the default. See its documentation for what this costs, and which players support it.
+
 ## Read and write WebM files
 
 `xmf::webm::WebmReader` gives the encoded frames of a file, from the start or from any time, even while the file is being

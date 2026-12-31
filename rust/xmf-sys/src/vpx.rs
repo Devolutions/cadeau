@@ -144,6 +144,8 @@ pub struct XmfVpxEncoderQuantizerRange {
     pub struct_size: u32,
     pub min_quantizer: i32,
     pub max_quantizer: i32,
+    /// `VPX_IMG_FMT_I420`, or `VPX_IMG_FMT_I444` for VP9. Unset is the first one. Older libraries ignore it.
+    pub image_format: i32,
 }
 
 impl Default for XmfVpxEncoderQuantizerRange {
@@ -153,6 +155,7 @@ impl Default for XmfVpxEncoderQuantizerRange {
             struct_size: u32::try_from(core::mem::size_of::<Self>()).expect("small struct"),
             min_quantizer: XMF_VPX_UNSET,
             max_quantizer: XMF_VPX_UNSET,
+            image_format: XMF_VPX_UNSET,
         }
     }
 }

@@ -210,6 +210,78 @@ fn encoder_with_quantizer_range_encodes_a_key_frame() {
 
 #[cfg(not(feature = "dlopen"))]
 #[test]
+fn encoder_accepts_444_images_with_vp9() {
+    use super::{VpxCodec, VpxDecoder, VpxImageFormat};
+
+    let decoder = || {
+        let builder = VpxDecoder::builder().codec(VpxCodec::VP9).threads(1);
+        builder.build().expect("create decoder")
+    };
+    let mut source = decoder();
+    source
+        .decode(RED_33X19_VP9_444_KEY_FRAME)
+        .expect("decode synthetic red frame");
+    let image = source.next_frame().expect("decoded image");
+
+    let builder = || test_encoder(33, 19).codec(VpxCodec::VP9);
+    let mut encoder = builder()
+        .image_format(VpxImageFormat::I444)
+        .build()
+        .expect("create encoder");
+    encoder.encode_frame(&image, 0, 1, 0).expect("encode frame");
+    let frame = encoder.next_frame().expect("get encoded frame").expect("encoded frame");
+    let mut decoder = decoder();
+    decoder.decode(&frame).expect("decode again");
+    let image = decoder.next_frame().expect("decoded image");
+    let planes = image.i444_planes().expect("I444 planes");
+    for (plane, value) in [(planes.y, 53u8), (planes.u, 99), (planes.v, 255)] {
+        assert!(plane.rows().flatten().all(|&sample| sample.abs_diff(value) <= 3));
+    }
+
+    // 4:2:0 is the default, and the only format of VP8.
+    let mut encoder = builder().build().expect("create encoder");
+    encoder
+        .encode_frame(&image, 0, 1, 0)
+        .expect_err("the format of the image is wrong");
+    let vp8 = test_encoder(33, 19).image_format(VpxImageFormat::I444);
+    assert!(vp8.build().is_err());
+}
+
+#[cfg(not(feature = "dlopen"))]
+#[test]
+fn encoder_converts_bgra_images() {
+    use super::{VpxCodec, VpxDecoder, VpxImageFormat};
+
+    // Red, with 4 bytes between the rows, but not after the last one.
+    let stride = 33 * 4 + 4;
+    let mut bgra = [0, 0, 255, 0].repeat(34 * 19);
+    bgra.truncate(stride * 19 - 4);
+
+    let mut encoder = test_encoder(33, 19)
+        .codec(VpxCodec::VP9)
+        .image_format(VpxImageFormat::I444)
+        .build()
+        .expect("create encoder");
+    encoder.encode_bgra(&bgra, stride, 0, 1, 0).expect("encode image");
+    let frame = encoder.next_frame().expect("get encoded frame").expect("encoded frame");
+    let builder = VpxDecoder::builder().codec(VpxCodec::VP9).threads(1);
+    let mut decoder = builder.build().expect("create decoder");
+    decoder.decode(&frame).expect("decode frame");
+    let image = decoder.next_frame().expect("decoded image");
+    let planes = image.i444_planes().expect("I444 planes");
+    for (plane, value) in [(planes.y, 54u8), (planes.u, 99), (planes.v, 255)] {
+        assert!(plane.rows().flatten().all(|&sample| sample.abs_diff(value) <= 3));
+    }
+
+    for (len, stride) in [(bgra.len() - 1, stride), (bgra.len(), 33 * 4 - 1), (0, stride)] {
+        encoder
+            .encode_bgra(&bgra[..len], stride, 1, 1, 0)
+            .expect_err("the image is too small");
+    }
+}
+
+#[cfg(not(feature = "dlopen"))]
+#[test]
 fn encoder_rejects_invalid_quantizer_range() {
     use xmf_sys::{XmfVpxEncoderError, XmfVpxEncoderErrorCode};
 
