@@ -64,6 +64,7 @@ impl<W: Write + Seek> CopyWriter<W> {
             discard_padding_ns: frame.discard_padding_ns,
             data: frame.data.to_vec(),
             additions: packet.additions.to_vec(),
+            is_invisible: packet.is_invisible,
         })
     }
 

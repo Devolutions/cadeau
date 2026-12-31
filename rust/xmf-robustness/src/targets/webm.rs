@@ -567,6 +567,7 @@ mod tests {
 
     #[test]
     fn matroska_files_are_converted() {
+        let mut without_webm_tracks = 0;
         for seed in seeds::webm_matroska() {
             let (kind, file) = seed.data.split_first().expect("there is a file");
             matroska(&seed.data);
@@ -576,10 +577,16 @@ mod tests {
             let mut reader = Reader::new_matroska(Cursor::new(file)).expect("the file is valid");
             reader.set_zlib_decoder(Twice);
             let output = Cursor::new(Vec::new());
-            let (output, _) = convert_to_webm(&mut reader, output, UnsupportedTracks::LeaveOut).expect("a copy");
+            let result = convert_to_webm(&mut reader, output, UnsupportedTracks::LeaveOut);
+            if matches!(result, Err(RemuxError::NothingToCopy)) {
+                without_webm_tracks += 1;
+                continue;
+            }
+            let (output, _) = result.expect("a copy");
             let mut copy = Reader::new(output).expect("the copy is valid");
             let (frames, is_whole) = webm_frames(&mut copy);
             assert!(is_whole && !frames.is_empty());
         }
+        assert_eq!(without_webm_tracks, 1);
     }
 }

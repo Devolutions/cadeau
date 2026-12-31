@@ -194,7 +194,7 @@ impl SegmentHeader {
         self.tracks.iter().try_for_each(Track::validate)
     }
 
-    fn is_webm(&self) -> bool {
+    pub(crate) fn is_webm(&self) -> bool {
         self.tracks
             .iter()
             .all(|track| !matches!(track.codec_id, CodecId::Srt | CodecId::Other(_)))

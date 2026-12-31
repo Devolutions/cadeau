@@ -11,7 +11,7 @@ use super::{
 use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
 use crate::metadata::{Chapter, TagTarget};
 use crate::opus::{self, Head};
-use crate::order::check_order;
+use crate::order::{can_reorder, MAX_REORDERED};
 use crate::reader::{Cursor, Packet, Reader};
 use crate::remux::RemuxError;
 
@@ -48,8 +48,9 @@ const MAX_LEAD_PICTURES: u64 = 450;
 /// - A text that is shown when the copy starts or ends is kept, for a shorter time.
 /// - Chapters and the date of the file move with the frames. Tags are kept, except those that count what is in the file.
 ///
-/// Files that are not WebM can have pictures that come after later ones, which they need, such as the B-frames of H.264. They are
-/// refused, like by the other functions that copy recordings.
+/// Files that are not WebM can have pictures that come after later ones, which they need, such as the B-frames of H.264. The copy
+/// then has a few pictures from after the end, if the last ones need them. They are marked as [invisible](Packet::is_invisible), but
+/// not all players know this mark, and these can show them for a fraction of a second.
 ///
 /// Encrypted frames are copied as they are, so the key is not needed. How long their sound lasts is not known exactly then: the
 /// time from one packet to the next tells it, and the end can be wrong if the packets do not all have the same duration.
@@ -61,9 +62,8 @@ const MAX_LEAD_PICTURES: u64 = 450;
 /// # Errors
 ///
 /// Fails with [`RemuxError::NothingToCopy`] when there is no frame between the times, with
-/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, with
-/// [`ParseError::Invalid`](crate::ParseError::Invalid) when the pictures are not in the order of their times, and when the input or
-/// the output fails.
+/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and
+/// when the input or the output fails.
 pub fn cut<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     start_ns: u64,
@@ -112,6 +112,15 @@ enum TrackPlan {
         first_ns: u64,
         /// Time of the last picture that was copied. The next ones can need it, so they are not earlier.
         last_ns: u64,
+    },
+    /// Video whose pictures can come after later ones.
+    ReorderedVideo {
+        /// Whether to wait for a keyframe.
+        is_waiting: bool,
+        /// The pictures before this time are not copied, or already were.
+        first_ns: u64,
+        /// Position in the file after the last picture that is shown before the end. It can need all those before it.
+        needed_until: u64,
     },
     Opus {
         delay_ns: u64,
@@ -187,17 +196,24 @@ impl Plan {
         }
         let lead = reader.cursor();
         enable_tracks(reader, |_, _| true);
-        check_order(reader, lead, limit_ns(end_ns))?;
+        let needed_until = find_last_pictures(reader, lead, end_ns)?;
 
         let mut header = reader.header().clone();
         prepare_header(&mut header);
         keep_index_style(&mut header, reader)?;
         move_chapters(&mut header, start_ns, end_ns);
         header.date_utc_ns = header.date_utc_ns.map(|date| date.saturating_add(signed(start_ns)));
-        let to_plan = |track: &Track| match (&track.settings, &track.codec_id) {
+        let is_waiting = keyframe_ns.is_some() && early.is_none();
+        let first_ns = early.map_or(start_ns, |early| early.end_ns);
+        let to_plan = |(track, needed_until): (&Track, u64)| match (&track.settings, &track.codec_id) {
+            (TrackSettings::Video(_), _) if can_reorder(track) => TrackPlan::ReorderedVideo {
+                is_waiting,
+                first_ns,
+                needed_until,
+            },
             (TrackSettings::Video(_), _) => TrackPlan::Video {
-                is_waiting: keyframe_ns.is_some() && early.is_none(),
-                first_ns: early.map_or(start_ns, |early| early.end_ns),
+                is_waiting,
+                first_ns,
                 last_ns: 0,
             },
             (TrackSettings::Audio(_), CodecId::Opus) if has_opus_header(track) => TrackPlan::Opus {
@@ -213,7 +229,7 @@ impl Plan {
             end_ns,
             early,
             lead,
-            tracks: header.tracks.iter().map(to_plan).collect(),
+            tracks: header.tracks.iter().zip(needed_until).map(to_plan).collect(),
             header,
             texts: Vec::new(),
         };
@@ -310,6 +326,7 @@ impl Plan {
             discard_padding_ns: None,
             data: text.data.clone(),
             additions: text.additions.clone(),
+            is_invisible: false,
         };
         self.texts = texts.iter().filter(is_shown).map(to_frame).collect();
     }
@@ -332,7 +349,11 @@ impl Plan {
         let mut end_ns = reader.duration_ns().unwrap_or(0).max(self.start_ns);
         enable_tracks(reader, |_, _| true);
         reader.set_cursor(self.lead);
+        let is_reordered = self.header.track(main).is_some_and(can_reorder);
+        // How many pictures after the end can come before one that is not.
+        let mut left = if is_reordered { MAX_REORDERED } else { 0 };
         loop {
+            let position = reader.cursor().position();
             let packet = match reader.next_frame() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => break,
@@ -344,9 +365,12 @@ impl Plan {
             let duration_ns = self.duration_ns(&packet);
             end_ns = end_ns.max(self.end_of(&packet, duration_ns));
             if packet.frame.track == main && packet.frame.timestamp_ns >= limit_ns {
-                break;
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
             }
-            if let Some(frame) = self.take(&packet, duration_ns) {
+            if let Some(frame) = self.take(&packet, duration_ns, position) {
                 output.push(frame)?;
             }
         }
@@ -376,20 +400,23 @@ impl Plan {
                     .saturating_add(duration_ns)
                     .saturating_sub(delay_ns.saturating_add(padding_ns))
             }
+            _ if packet.is_invisible => 0,
             // A text can last for longer than the picture.
             Some(TrackPlan::Text) => 0,
             _ => start_ns,
         }
     }
 
-    /// Returns a packet as the copy has it, or `None` if it is not between the times.
-    fn take(&mut self, packet: &Packet<'_>, packet_ns: u64) -> Option<OwnedFrame> {
+    /// Returns a packet as the copy has it, or `None` if it is not between the times. `position` is one from the end of the previous
+    /// block to the start of this one.
+    fn take(&mut self, packet: &Packet<'_>, packet_ns: u64, position: u64) -> Option<OwnedFrame> {
         let start_ns = self.start_ns;
         let limit_ns = self.end_ns.unwrap_or(u64::MAX);
         let frame = packet.frame;
         let time_ns = frame.timestamp_ns;
         let mut discard_padding_ns = frame.discard_padding_ns;
         let mut duration_ns = None;
+        let mut is_invisible = packet.is_invisible;
         let time_ns = match self.tracks.get_mut(frame.track.index())? {
             TrackPlan::Video {
                 is_waiting,
@@ -407,6 +434,20 @@ impl Plan {
                     return None;
                 }
                 *last_ns = time_ns;
+                time_ns - start_ns
+            }
+            TrackPlan::ReorderedVideo {
+                is_waiting,
+                first_ns,
+                needed_until,
+            } => {
+                *is_waiting &= !frame.is_keyframe || time_ns < *first_ns;
+                let is_after_end = time_ns >= limit_ns;
+                // The pictures before the first one, which come after it, also need those of before.
+                if *is_waiting || time_ns < *first_ns || (is_after_end && position >= *needed_until) {
+                    return None;
+                }
+                is_invisible |= is_after_end;
                 time_ns - start_ns
             }
             TrackPlan::Opus { delay_ns, first_ns, .. } => {
@@ -449,6 +490,7 @@ impl Plan {
             discard_padding_ns,
             data: frame.data.to_vec(),
             additions: packet.additions.to_vec(),
+            is_invisible,
         })
     }
 }
@@ -464,6 +506,7 @@ fn find_early_pictures<R: Read + Seek>(
     let header = reader.header();
     let main = header.effective_cues_track();
     let is_video = header.track(main).is_some_and(Track::is_video);
+    let is_reordered = header.track(main).is_some_and(can_reorder);
     if !is_video || header.tracks.iter().filter(|track| track.is_video()).count() > 1 {
         return Ok(None);
     }
@@ -471,6 +514,8 @@ fn find_early_pictures<R: Read + Seek>(
     reader.set_cursor(keyframe);
     let mut count = 0;
     let mut last_ns = 0;
+    // Those after the start can come before one that is not.
+    let mut left = if is_reordered { MAX_REORDERED } else { 0 };
     loop {
         match reader.next_block() {
             Ok(Some(block)) if block.timestamp_ns < start_ns => {
@@ -481,6 +526,10 @@ fn find_early_pictures<R: Read + Seek>(
                     return Ok(None);
                 }
                 last_ns = block.timestamp_ns;
+            }
+            Ok(Some(block)) if left > 0 => {
+                left -= 1;
+                last_ns = last_ns.max(block.timestamp_ns);
             }
             Ok(_) => break,
             Err(error) => ignore_damage(error)?,
@@ -517,6 +566,7 @@ fn write_early_pictures<R: Read + Seek, W: Write + Seek>(
                     discard_padding_ns: packet.frame.discard_padding_ns,
                     data: packet.frame.data.to_vec(),
                     additions: packet.additions.to_vec(),
+                    is_invisible: packet.is_invisible,
                 })?;
                 index += 1;
             }
@@ -525,6 +575,37 @@ fn write_early_pictures<R: Read + Seek, W: Write + Seek>(
         }
     }
     Ok(())
+}
+
+/// Returns the position after the last picture before `end_ns` of each video whose pictures can come after later ones. The pictures
+/// from `start` to there are needed, even when they are shown after the end.
+fn find_last_pictures<R: Read + Seek>(
+    reader: &mut Reader<R>,
+    start: Cursor,
+    end_ns: Option<u64>,
+) -> Result<Vec<u64>, RemuxError> {
+    let is_reordered: Vec<_> = reader.header().tracks.iter().map(can_reorder).collect();
+    let mut positions = vec![0; is_reordered.len()];
+    let Some(end_ns) = end_ns.filter(|_| is_reordered.contains(&true)) else {
+        return Ok(positions);
+    };
+    enable_tracks(reader, |_, index| is_reordered[index]);
+    // How many pictures after the end each track can still have before one that is not.
+    let to_left = |is_reordered: &bool| if *is_reordered { MAX_REORDERED } else { 0 };
+    let mut left: Vec<_> = is_reordered.iter().map(to_left).collect();
+    reader.set_cursor(start);
+    while left.iter().any(|left| *left > 0) {
+        match reader.next_block() {
+            Ok(Some(block)) if block.timestamp_ns < end_ns => {
+                positions[block.track.index()] = reader.cursor().position();
+            }
+            Ok(Some(block)) => left[block.track.index()] = left[block.track.index()].saturating_sub(1),
+            Ok(None) => break,
+            Err(error) => ignore_damage(error)?,
+        }
+    }
+    enable_tracks(reader, |_, _| true);
+    Ok(positions)
 }
 
 /// Time after which there is nothing to copy, although the frames are not exactly in order.

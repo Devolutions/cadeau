@@ -8,6 +8,7 @@ use std::io::{Read, Seek};
 use super::{hash_start, parse_text, BlockContent, Claim, Hash, SignatureVerifier, DURATION_NS, MAX_ALGORITHM_LEN};
 use crate::ebml::{id, other_id};
 use crate::event_list::{EventListCheck, EventListChecker};
+use crate::order::can_reorder;
 use crate::parse::{read_header, valid, Block, Detail, Element, InputHeader, Result, Source};
 use crate::reader::{Cursor, Step};
 use crate::text::TextCue;
@@ -196,8 +197,10 @@ impl<R: Read + Seek> File<R> {
         let mut indexes = Vec::new();
         let mut has_timecode = false;
         let mut are_claims_right = true;
-        // A signature has the time of the frame before it.
+        // A signature has the time of the frame before it, or the latest one when pictures can come after later ones.
         let mut last_timecode = 0;
+        let mut descriptions = self.input.tracks.iter().filter_map(|track| track.description.as_ref());
+        let is_reordered = descriptions.any(can_reorder);
         let max_duration = DURATION_NS / self.scale_ns.max(1) + 1;
         let mut event_list = EventListChecker::new(&mut self.source, &self.input)?;
         let (end, is_end) = self.walk(|source, position, item| {
@@ -235,7 +238,11 @@ impl<R: Read + Seek> File<R> {
             let track = usize::try_from(block.track - 1).unwrap_or(usize::MAX);
             if let Some(count) = counts.get_mut(track) {
                 *count += 1;
-                last_timecode = block.timecode;
+                last_timecode = if is_reordered {
+                    block.timecode.max(last_timecode)
+                } else {
+                    block.timecode
+                };
                 event_list.add_block(source, block)?;
                 return Ok(true);
             }

@@ -19,6 +19,7 @@ mod picture_order;
 mod reader;
 mod reference;
 mod remux;
+mod reordered;
 mod repair;
 mod retry;
 mod shorten;

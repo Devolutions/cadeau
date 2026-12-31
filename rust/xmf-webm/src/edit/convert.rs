@@ -195,6 +195,7 @@ impl Plan {
                     discard_padding_ns: frame.discard_padding_ns,
                     data,
                     additions: packet.additions.to_vec(),
+                    is_invisible: false,
                 })?;
             }
         })?;

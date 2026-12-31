@@ -8,7 +8,7 @@ use super::{check_is_clear, check_tracks, enable_tracks, ignore_damage, keep_ind
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::mux::Frame;
 use crate::opus;
-use crate::order::{PictureOrder, PictureTimes};
+use crate::order::{can_reorder, PictureTimes};
 use crate::parse::FrameRange;
 use crate::reader::{BlockInfo, Packet, Reader};
 use crate::remux::RemuxError;
@@ -37,7 +37,8 @@ type Judge<'a> = &'a mut dyn FnMut(&Track, Packet<'_>) -> bool;
 /// - for each packet of sound, in the order of the file. It tells whether the packet can be heard;
 /// - then for the pictures of the parts without sound, in the order of the file. It tells whether the picture is another one than
 ///   the last picture for which it returned `true`. Pictures are only left out just before a keyframe, so that all of them can be
-///   decoded.
+///   decoded. When pictures come after a later one, which only files that are not WebM have, a change in one of them counts for
+///   all of them.
 ///
 /// When in doubt, it must return `true`.
 ///
@@ -53,9 +54,7 @@ type Judge<'a> = &'a mut dyn FnMut(&Track, Packet<'_>) -> bool;
 /// # Errors
 ///
 /// Fails with [`RemuxError::NothingToCopy`] when there is no frame, with [`ParseError::Encoded`](crate::ParseError::Encoded) when
-/// a track is compressed or encrypted, even if the reader has the key, with
-/// [`ParseError::Invalid`](crate::ParseError::Invalid) when a file that is not WebM has pictures that come after later ones, and when the
-/// input or the output fails.
+/// a track is compressed or encrypted, even if the reader has the key, and when the input or the output fails.
 pub fn shorten<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     output: W,
@@ -73,6 +72,8 @@ struct Picture {
     is_keyframe: bool,
     /// Whether it must be decoded to know if it changes something.
     is_needed: bool,
+    /// Whether it can come after a later one.
+    is_reordered: bool,
     is_changed: bool,
     /// What it becomes in the copy.
     place: Place,
@@ -188,7 +189,8 @@ impl Plan {
             let picture = &self.pictures[*index];
             let indexes = repeats.entry(picture.track).or_default();
             if picture.is_keyframe {
-                unneeded.append(indexes);
+                let first = self.first_unneeded(indexes, *index);
+                unneeded.extend(indexes.drain(first..));
             }
             indexes.push(*index);
         }
@@ -224,6 +226,30 @@ impl Plan {
                 self.pictures[index].place = Place::At(time_ns);
             }
         }
+    }
+
+    /// Returns how many of these pictures must stay, among those of a pause that are before the keyframe at `keyframe`. The positions
+    /// are in the order of the times.
+    ///
+    /// Only a picture that can come after later ones can need one of them, although it is shown before the pause.
+    fn first_unneeded(&self, indexes: &mut [usize], keyframe: usize) -> usize {
+        let Some(track) = indexes.first().map(|index| &self.pictures[*index]) else {
+            return 0;
+        };
+        if !track.is_reordered {
+            return 0;
+        }
+        let track = track.track;
+        indexes.sort_unstable();
+        // Those between the first one and the keyframe, from the last one.
+        let start = indexes[0].min(keyframe);
+        let between = (start..keyframe).rev();
+        let needing = between
+            .filter(|index| self.pictures[*index].track == track)
+            .find(|index| indexes.binary_search(index).is_err());
+        let first = needing.map_or(0, |needing| indexes.partition_point(|index| *index < needing));
+        indexes[..first].sort_unstable_by_key(|index| self.pictures[*index].time_ns);
+        first
     }
 
     /// Converts a time of the recording.
@@ -282,6 +308,7 @@ impl Plan {
                 discard_padding_ns: block.discard_padding_ns,
                 data,
                 additions,
+                is_invisible: block.is_invisible,
             })?;
             Ok(())
         })?;
@@ -306,7 +333,6 @@ impl Survey {
             is_empty: true,
             ..Self::default()
         };
-        let mut order = PictureOrder::new(reader.header());
         let mut main_sound = None;
         let mut seen = BTreeSet::new();
         for_each_frame(reader, |reader, block, frame, time_ns| {
@@ -314,16 +340,16 @@ impl Survey {
                 return Ok(());
             };
             survey.is_empty = false;
-            if let Some(order) = &mut order {
-                order.add(track, block.track, time_ns, frame.offset)?;
-            }
             if track.is_video() {
-                survey.end_ns = survey.end_ns.max(time_ns);
+                if !block.is_invisible {
+                    survey.end_ns = survey.end_ns.max(time_ns);
+                }
                 survey.pictures.push(Picture {
                     track: block.track,
                     time_ns,
                     is_keyframe: block.is_keyframe,
                     is_needed: false,
+                    is_reordered: can_reorder(track),
                     // The first one always is.
                     is_changed: seen.insert(block.track),
                     place: Place::Same,
@@ -387,10 +413,21 @@ fn choose_pictures(pictures: &mut [Picture], pauses: &[Pause]) {
     tracks.sort_unstable();
     tracks.dedup();
     for track in tracks {
+        // Pictures that come after a later one are followed by the next one of their times.
+        let mut times: Vec<_> = pictures
+            .iter()
+            .filter(|picture| picture.track == track && picture.is_reordered)
+            .map(|picture| picture.time_ns)
+            .collect();
+        times.sort_unstable();
         // Going back, whether the pictures until the previous keyframe are needed.
         let mut is_needed = false;
         let mut next_ns = u64::MAX;
         for picture in pictures.iter_mut().rev().filter(|picture| picture.track == track) {
+            if picture.is_reordered {
+                let next = times.partition_point(|time_ns| *time_ns <= picture.time_ns);
+                next_ns = times.get(next).copied().unwrap_or(u64::MAX);
+            }
             let index = pauses.partition_point(|pause| pause.end_ns <= picture.time_ns);
             let is_in_pause = pauses.get(index).is_some_and(|pause| pause.start_ns < next_ns);
             is_needed |= is_in_pause;
@@ -410,12 +447,12 @@ fn find_changes<R: Read + Seek>(
         return Ok(());
     }
     let tracks = reader.header().tracks.clone();
-    let mut pictures = pictures.iter_mut();
+    let mut next_pictures = pictures.iter_mut();
     for_each_frame(reader, |reader, block, frame, time_ns| {
         let Some(track) = tracks.get(block.track.index()).filter(|track| track.is_video()) else {
             return Ok(());
         };
-        let Some(picture) = pictures.next().filter(|picture| picture.is_needed) else {
+        let Some(picture) = next_pictures.next().filter(|picture| picture.is_needed) else {
             return Ok(());
         };
         let mut additions = Vec::new();
@@ -426,7 +463,51 @@ fn find_changes<R: Read + Seek>(
         };
         picture.is_changed |= is_active(track, packet);
         Ok(())
-    })
+    })?;
+    share_changes(pictures);
+    Ok(())
+}
+
+/// Makes a change count for all the pictures that are not in the order of their times: each was compared with one that is not
+/// always shown before it.
+fn share_changes(pictures: &mut [Picture]) {
+    /// Picture that is later than those that come after it.
+    struct Latest {
+        time_ns: u64,
+        /// It, and those that come after it.
+        indexes: Vec<usize>,
+        is_changed: bool,
+    }
+
+    let mut latest: BTreeMap<TrackNumber, Latest> = BTreeMap::new();
+    for index in 0..pictures.len() {
+        let picture = &pictures[index];
+        if !picture.is_reordered {
+            continue;
+        }
+        let new = Latest {
+            time_ns: picture.time_ns,
+            indexes: vec![index],
+            is_changed: picture.is_changed,
+        };
+        match latest.get_mut(&picture.track) {
+            Some(latest) if picture.time_ns < latest.time_ns => {
+                let was_changed = latest.is_changed;
+                latest.is_changed |= picture.is_changed;
+                latest.indexes.push(index);
+                if !was_changed && latest.is_changed {
+                    latest
+                        .indexes
+                        .iter()
+                        .for_each(|index| pictures[*index].is_changed = true);
+                }
+                pictures[index].is_changed = latest.is_changed;
+            }
+            _ => {
+                latest.insert(picture.track, new);
+            }
+        }
+    }
 }
 
 /// Moves the ends of a part to the starts of two packets of sound, if there is sound there.
@@ -472,6 +553,7 @@ fn for_each_frame<R: Read + Seek>(
 fn packet<'a>(block: &BlockInfo, time_ns: u64, data: &'a [u8]) -> Packet<'a> {
     Packet {
         duration_ns: block.duration_ns,
+        is_invisible: block.is_invisible,
         ..Packet::new(Frame {
             track: block.track,
             timestamp_ns: time_ns,

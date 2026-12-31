@@ -105,9 +105,6 @@ extern "C" {
 	 *
 	 * Frames that are encrypted are copied as they are, without the key.
 	 *
-	 * Matroska files (.mkv) can have pictures that come after later ones, such as the B-frames of H.264. This is not a problem
-	 * for XmfWebM_CheckFile, but they cannot be copied: they are refused with XMF_WEBM_ERROR_INVALID_FILE.
-	 *
 	 * @param outputPath  It cannot be one of the other files. After an error, it can be incomplete.
 	 * @param headerPath  Another recording, made with the same settings, in case the header of this one is lost. It can be null.
 	 *                    Only its tracks are used, not its title, date, tags and chapters. The codec and the size of the

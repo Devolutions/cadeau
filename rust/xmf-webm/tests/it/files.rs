@@ -51,13 +51,18 @@ impl Recording {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
+        self.encode_as("webm")
+    }
+
+    /// Encodes the file with another document type.
+    pub(crate) fn encode_as(&self, document: &str) -> Vec<u8> {
         let encode = if self.is_live { live_element } else { element };
         let mut segment = [self.info.as_slice(), &self.tracks, &self.tags].concat();
         for cluster in &self.clusters {
             segment.extend(encode(CLUSTER, cluster));
         }
         segment.extend(&self.trailer);
-        let mut file = element(EBML, &element(DOC_TYPE, b"webm"));
+        let mut file = element(EBML, &element(DOC_TYPE, document.as_bytes()));
         file.extend(encode(SEGMENT, &segment));
         file
     }

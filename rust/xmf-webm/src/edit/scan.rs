@@ -11,6 +11,9 @@ use super::sorter::WINDOW_NS;
 use crate::ebml::{id, other_id};
 use crate::parse::{read_block, read_block_group, Element, ParseError, Result, Source};
 
+/// How much earlier than another one a picture that needs it can be. Slow videos can have a picture per second.
+const REORDERED_WINDOW_NS: u64 = 10 * WINDOW_NS;
+
 /// How many bytes to search at once.
 const SEARCH_LEN: usize = 64 * 1024;
 
@@ -29,6 +32,8 @@ pub(super) struct Layout {
     pub(super) timecode_scale_ns: u64,
     /// Numbers of the tracks, or nothing if they are not known.
     pub(super) tracks: Option<Vec<u64>>,
+    /// Numbers of the videos whose pictures can come after later ones.
+    pub(super) reordered_tracks: Vec<u64>,
 }
 
 /// What was found in a file, without the data of its frames.
@@ -126,9 +131,19 @@ impl Layout {
             .min(i64::MAX as u64)
     }
 
-    /// Largest difference between times that are in order for the output.
-    pub(super) fn window(&self) -> i64 {
-        i64::try_from(WINDOW_NS / self.timecode_scale_ns.max(1)).unwrap_or(i64::MAX)
+    /// Largest difference between times of a track that are in order for the output.
+    fn window(&self, track: u64) -> i64 {
+        self.to_window(self.reordered_tracks.contains(&track))
+    }
+
+    /// Same as [`window`](Self::window), for clusters.
+    pub(super) fn cluster_window(&self) -> i64 {
+        self.to_window(!self.reordered_tracks.is_empty())
+    }
+
+    fn to_window(&self, is_reordered: bool) -> i64 {
+        let window_ns = if is_reordered { REORDERED_WINDOW_NS } else { WINDOW_NS };
+        i64::try_from(window_ns / self.timecode_scale_ns.max(1)).unwrap_or(i64::MAX)
     }
 }
 
@@ -244,7 +259,7 @@ pub(super) fn scan<R: Read + Seek>(source: &mut Source<R>, layout: &Layout) -> R
                     cluster.first = Some(cluster.first.map_or(timecode, |first| first.min(timecode)));
                     cluster.last_block = Some((position, timecode));
                     scan.wrong_times
-                        .extend(cluster.wrong_time(track, timecode, frame, layout.window()));
+                        .extend(cluster.wrong_time(track, timecode, frame, layout.window(track)));
                 }
                 _ => {}
             }
@@ -313,7 +328,11 @@ impl Scan {
 impl OpenCluster {
     /// Returns the largest timecode of its blocks, without those that are wrong.
     fn last_time(&self) -> Option<i64> {
-        self.tracks.values().map(|times| times.last).max()
+        // A picture can come after later ones.
+        self.tracks
+            .values()
+            .map(|times| times.max.max(Some(times.last)))
+            .max()?
     }
 
     /// Returns the position of a frame whose time is wrong, now that the next one of its track is known.

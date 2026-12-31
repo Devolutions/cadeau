@@ -7,12 +7,12 @@ use std::mem;
 use super::clock::SoundClock;
 use super::scan::{is_block_at, scan, search, Layout, ScannedCluster};
 use super::sorter::{Output, OwnedFrame};
-use super::{check_tracks, enable_tracks, prepare_header};
+use super::{check_tracks, prepare_header};
 use crate::av1::Av1Config;
 use crate::encryption::has_frame_header;
 use crate::header::{CodecId, Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
 use crate::mux::Frame;
-use crate::order::{can_reorder, PictureOrder};
+use crate::order::can_reorder;
 use crate::parse::{read_cues, read_header, valid, Detail, FrameRange, InputHeader, InputTrack, ParseError, Source};
 use crate::reader::{BlockInfo, Cursor, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
@@ -129,6 +129,8 @@ struct Content<R> {
     wrong_times: BTreeSet<u64>,
     /// Duration that the file tells, if its end is there.
     duration_ns: Option<u64>,
+    /// Whether something before the first cluster is lost, which can be another one.
+    is_start_lost: bool,
 }
 
 /// Tells whether a picture can be decoded.
@@ -233,11 +235,18 @@ impl<R: Read + Seek> Recovery<R> {
             }
         };
 
+        let is_reordered = |track: &&InputTrack| track.description.as_ref().is_some_and(can_reorder);
         let layout = Layout {
             start,
             stop: header.segment_stop(),
             timecode_scale_ns: header.info.timecode_scale_ns,
             tracks: Some(header.tracks.iter().map(|track| track.number).collect()),
+            reordered_tracks: header
+                .tracks
+                .iter()
+                .filter(is_reordered)
+                .map(|track| track.number)
+                .collect(),
         };
         let scan = scan(&mut source, &layout)?;
         let mut clusters = scan.clusters;
@@ -281,7 +290,12 @@ impl<R: Read + Seek> Recovery<R> {
                 *problem = problem.until(duration_ns);
             }
         }
+        let first = clusters.first().map_or(0, |cluster| cluster.start);
+        let is_start_lost = problems.iter().any(|problem| {
+            matches!(problem.kind, ProblemKind::DamagedData | ProblemKind::DamagedHeader) && problem.offset < first
+        });
         let mut content = Content {
+            is_start_lost,
             duration_ns: reader.duration_ns().filter(|_| has_end),
             reader,
             clusters,
@@ -350,8 +364,7 @@ impl<R: Read + Seek> Recovery<R> {
     /// # Errors
     ///
     /// Fails when the header cannot be read, with [`RemuxError::NothingToCopy`] when there are no frames, with
-    /// [`ParseError::Encoded`] when a track is compressed, when a file that
-    /// is not WebM has pictures that come after later ones, and when the input or the output fails.
+    /// [`ParseError::Encoded`] when a track is compressed, and when the input or the output fails.
     pub fn repair<W: Write + Seek>(&mut self, output: W) -> Result<(W, Vec<Problem>), RemuxError> {
         self.prepare()?;
         self.write(output, None)
@@ -396,7 +409,6 @@ impl<R: Read + Seek> Recovery<R> {
     pub(super) fn prepare(&mut self) -> Result<(), RemuxError> {
         let content = self.content()?;
         check_tracks(&content.reader)?;
-        content.check_order()?;
         let mut is_empty = true;
         content.walk(
             None,
@@ -470,6 +482,10 @@ struct TrackState {
     wrong_time: Option<Problem>,
     /// Whether a keyframe is needed.
     is_waiting: bool,
+    /// Whether something before this keyframe is lost.
+    is_after_damage: bool,
+    /// Time of the first keyframe after damage. The earlier pictures that come after it need what is lost.
+    first_ns: u64,
     /// Pictures that cannot be decoded, until a keyframe.
     lost: Option<Problem>,
     /// Pictures that are damaged, until one that is right.
@@ -489,6 +505,7 @@ impl<R: Read + Seek> Content<R> {
             reader,
             clusters,
             wrong_times,
+            is_start_lost,
             ..
         } = self;
         for index in 0..reader.header().tracks.len() {
@@ -501,6 +518,7 @@ impl<R: Read + Seek> Content<R> {
         let tracks = reader.header().tracks.clone();
         let to_state = |track: &Track| TrackState {
             is_waiting: track.is_video(),
+            is_after_damage: *is_start_lost && can_reorder(track),
             clock: Some(track)
                 .filter(|track| track.codec_id == CodecId::Opus)
                 .map(SoundClock::new),
@@ -536,6 +554,7 @@ impl<R: Read + Seek> Content<R> {
             if cluster.is_damaged {
                 for (track, state) in tracks.iter().zip(&mut states) {
                     state.is_waiting |= track.is_video();
+                    state.is_after_damage |= can_reorder(track);
                     state.next_sound_ns = None;
                 }
             }
@@ -552,26 +571,6 @@ impl<R: Read + Seek> Content<R> {
             walk.problems.extend(state.wrong_time);
         }
         Ok(walk)
-    }
-
-    /// Fails if the pictures are not in the order of their times, except those whose time is wrong.
-    fn check_order(&mut self) -> Result<(), RemuxError> {
-        let Some(mut order) = PictureOrder::new(self.reader.header()) else {
-            return Ok(());
-        };
-        enable_tracks(&mut self.reader, |_, _| true);
-        for cluster in &self.clusters {
-            let cursor = Cursor::in_cluster(cluster.start, cluster.blocks, cluster.timecode);
-            self.reader.set_cursor(cursor);
-            while let Some(block) = next_block(&mut self.reader, cluster.stop)? {
-                let offset = block.frames.first().map_or(0, |frame| frame.offset);
-                let track = self.reader.header().track(block.track);
-                if let Some(track) = track.filter(|_| !self.wrong_times.contains(&offset)) {
-                    order.add(track, block.track, block.timestamp_ns, offset)?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Checks that the first keyframe of each video track is what its settings tell, and that the first frame of the encrypted
@@ -649,6 +648,14 @@ impl Walk {
                 step.add_to(&mut state.lost, ProblemKind::MissingKeyframe);
                 return Ok(true);
             }
+            if state.is_waiting && state.is_after_damage {
+                state.first_ns = time_ns;
+                state.is_after_damage = false;
+            }
+            if time_ns < state.first_ns {
+                step.add_to(&mut state.lost, ProblemKind::MissingKeyframe);
+                return Ok(true);
+            }
             state.is_waiting = false;
             self.problems
                 .extend(state.lost.take().map(|problem| problem.until(time_ns)));
@@ -668,7 +675,7 @@ impl Walk {
             let padding_ns = u64::try_from(padding_ns.unwrap_or(0)).unwrap_or(0);
             let not_played_ns = track.codec_delay_ns.saturating_add(padding_ns);
             self.end_ns = self.end_ns.max(end_ns.saturating_sub(not_played_ns));
-        } else if !track.is_text() {
+        } else if !track.is_text() && !block.is_invisible {
             self.end_ns = self.end_ns.max(time_ns);
         }
 
@@ -687,6 +694,7 @@ impl Walk {
             let packet = Packet {
                 additions: &additions,
                 duration_ns: block.duration_ns,
+                is_invisible: block.is_invisible,
                 ..Packet::new(Frame {
                     track: block.track,
                     timestamp_ns: time_ns,
@@ -716,6 +724,7 @@ impl Walk {
             discard_padding_ns: padding_ns,
             data: data.to_vec(),
             additions,
+            is_invisible: block.is_invisible,
         })
     }
 
@@ -852,7 +861,7 @@ fn first_cluster<R: Read + Seek>(source: &mut Source<R>) -> Result<Option<u64>, 
 
 /// Corrects the times of the clusters that are alone in being wrong. Removes everything after the time starts again.
 fn correct_times(clusters: &mut Vec<ScannedCluster>, layout: &Layout) -> Vec<Problem> {
-    let window = layout.window();
+    let window = layout.cluster_window();
     let mut problems = Vec::new();
     // Time of the last block so far.
     let mut last: Option<i64> = None;

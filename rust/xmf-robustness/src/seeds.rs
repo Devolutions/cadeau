@@ -756,6 +756,7 @@ fn webm(options: &[&[u8]]) -> Vec<Seed> {
         webm_file(vp9_track, &vp9, false, Some(1 << 10)),
         webm_file(av1_track, &av1, false, None),
         webm_with_laces(),
+        matroska_with_late_pictures(),
     ];
     let mut seeds = Vec::new();
     for recording in &recordings {
@@ -800,6 +801,37 @@ fn matroska_with_codecs() -> Vec<u8> {
             packet.duration_ns = Some(30 * MS).filter(|_| track == srt);
             muxer.write_packet(packet).expect("the frame is valid");
         }
+    }
+    muxer.finalize().expect("there are frames").into_inner()
+}
+
+/// Makes a Matroska file whose pictures can come after later ones, also around the key frames, with sound and pictures that must not
+/// be shown.
+fn matroska_with_late_pictures() -> Vec<u8> {
+    let mut header = SegmentHeader::new("xmf");
+    let video = Track::video(CodecId::Other(b"V_MPEG4/ISO/AVC".to_vec()), Dimensions::new(64, 48));
+    let video = header.add_track(video).expect("the track is valid");
+    let sound = Track::audio(CodecId::Other(b"A_AAC".to_vec()), 48_000.0, 2);
+    let sound = header.add_track(sound).expect("the track is valid");
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), with_uids(header)).expect("the header is valid");
+    // The groups of 6 pictures start with a key frame, which the last pictures of the previous group need.
+    let times = [
+        0, 4, 2, 1, 3, 5, 9, 7, 8, 13, 11, 10, 12, 14, 15, 18, 16, 17, 22, 20, 19, 21, 23, 24,
+    ];
+    for (index, time) in (0u8..).zip(times) {
+        let frame = |track, time: u64, is_keyframe, data| Frame {
+            track,
+            timestamp_ns: time * 40 * MS,
+            is_keyframe,
+            discard_padding_ns: None,
+            data,
+        };
+        let data = [0, index, 7];
+        let mut packet = Packet::new(frame(video, time, index % 6 == 0, &data));
+        packet.is_invisible = index % 11 == 10;
+        muxer.write_packet(packet).expect("the frame is valid");
+        let packet = Packet::new(frame(sound, index.into(), true, &data));
+        muxer.write_packet(packet).expect("the frame is valid");
     }
     muxer.finalize().expect("there are frames").into_inner()
 }

@@ -15,6 +15,7 @@ use crate::header::{
     TrackNumber,
 };
 use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
+use crate::order::can_reorder;
 use crate::reader::Packet;
 use crate::signature::{FrameSigner, Signer};
 use crate::text::TextCue;
@@ -31,6 +32,9 @@ const BLOCK_HEADER_LEN: usize = 4;
 /// Largest frame that libwebm can write.
 const MAX_FRAME_LEN: usize = 0x7FFF_FFFF - BLOCK_HEADER_LEN;
 
+/// Lowest timecode of a block, compared with its cluster. Only used next to pictures that come after later ones.
+const MIN_BLOCK_TIMECODE: i64 = -0x8000;
+
 /// Limit on the memory used by audio frames that wait for a video frame. This is hours of audio.
 const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 
@@ -38,6 +42,7 @@ const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 const QUEUED_FRAME_OVERHEAD: usize = 64;
 
 const KEYFRAME_FLAG: u8 = 0x80;
+const INVISIBLE_FLAG: u8 = 0x08;
 
 /// Largest time, about 292 years. Parsers, this one included, reject larger integers.
 pub(crate) const MAX_TIME_NS: u64 = i64::MAX as u64;
@@ -140,6 +145,9 @@ impl Frame<'_> {
 ///
 /// When there is a video track, audio and text frames are held until the next video frame, so that the audio of a keyframe goes
 /// in the same cluster. When that video frame is too far for this, the audio is written before its cluster.
+///
+/// Matroska files can have codecs whose pictures need later ones, such as H.264 with B-frames. These pictures come in the order in
+/// which they are decoded, and each has the time at which it is shown.
 #[derive(Debug)]
 pub struct Muxer<W> {
     writer: W,
@@ -151,6 +159,10 @@ pub struct Muxer<W> {
     position: u64,
     header: SegmentHeader,
     has_video: bool,
+    /// Whether there are pictures that can come after later ones. The times are then only compared within the other tracks.
+    is_reordered: bool,
+    /// Whether the file can have frames that are not shown.
+    is_matroska: bool,
     cues_track: TrackNumber,
     encoded_header: EncodedHeader,
     is_header_written: bool,
@@ -208,6 +220,7 @@ struct QueuedFrame {
     duration_ns: Option<u64>,
     data: Vec<u8>,
     additions: Vec<BlockAddition>,
+    is_invisible: bool,
 }
 
 impl QueuedFrame {
@@ -222,6 +235,7 @@ impl QueuedFrame {
             },
             duration_ns: self.duration_ns,
             additions: &self.additions,
+            is_invisible: self.is_invisible,
         }
     }
 }
@@ -283,6 +297,8 @@ impl<W: Write> Muxer<W> {
             origin,
             position: 0,
             has_video: header.has_video(),
+            is_reordered: header.tracks.iter().any(can_reorder),
+            is_matroska: !header.is_webm(),
             cues_track: header.effective_cues_track(),
             last_track_timestamps_ns: vec![0; header.tracks.len()],
             header,
@@ -477,6 +493,10 @@ impl<W: Write> Muxer<W> {
     /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted. A video frame
     /// can also be older than the audio frames that are held. Those of 2^63 ns and more are refused.
     ///
+    /// When a video is not in a codec of WebM, its frames come in the order in which they are decoded, and their timestamps can go
+    /// back. The frames of the other tracks must then be in order within their track. They should come next to the video frames
+    /// that are shown at the same time, since players do not look for them further than a second or so.
+    ///
     /// AV1 frames are temporal units. What a file should not have is removed: temporal delimiters, padding and repeated
     /// frame headers. They are only marked as keyframes if they are, since the format forbids it otherwise.
     ///
@@ -550,19 +570,22 @@ impl<W: Write> Muxer<W> {
         if frame.timestamp_ns > MAX_TIME_NS {
             return Err(MuxError::InvalidFrame(TIME_IS_TOO_LARGE));
         }
-        if frame.timestamp_ns < self.last_timestamp_ns {
+        let previous_ns = if !self.is_reordered {
+            self.last_timestamp_ns
+        } else if can_reorder(track) {
+            0
+        } else {
+            let last_ns = self.last_track_timestamps_ns.get(frame.track.index());
+            last_ns.copied().unwrap_or(0)
+        };
+        if frame.timestamp_ns < previous_ns {
             return Err(MuxError::NonMonotonicTimestamp {
-                previous_ns: self.last_timestamp_ns,
+                previous_ns,
                 timestamp_ns: frame.timestamp_ns,
             });
         }
 
-        let timecode = self.timecode(frame.timestamp_ns);
-        let age = self
-            .cluster
-            .as_ref()
-            .map(|cluster| timecode.wrapping_sub(cluster.timecode));
-        let is_out_of_reach = age.is_some_and(|age| age > MAX_BLOCK_TIMECODE);
+        let is_out_of_reach = self.cluster.is_some() && self.relative_timecode(frame.timestamp_ns).is_none();
         let is_held = self.has_video && !is_video && !is_out_of_reach;
         if is_held {
             self.check_queueable(&packet)?;
@@ -578,22 +601,20 @@ impl<W: Write> Muxer<W> {
         if is_held {
             self.queue_frame(&packet);
         } else {
-            self.write_now(packet, age, is_video)?;
+            self.write_now(packet, is_video)?;
         }
         self.has_failed = false;
         Ok(true)
     }
 
     /// Writes a frame, after the ones that were held.
-    ///
-    /// `age` is the difference between the timecodes of the frame and of the current cluster.
-    fn write_now(&mut self, packet: Packet<'_>, age: Option<u64>, is_video: bool) -> Result<(), MuxError> {
+    fn write_now(&mut self, packet: Packet<'_>, is_video: bool) -> Result<(), MuxError> {
         let frame = packet.frame;
-        let needs_cluster = match age {
+        let needs_cluster = match self.relative_timecode(frame.timestamp_ns) {
             None => true,
-            Some(age) => {
-                age > MAX_BLOCK_TIMECODE
-                    || (frame.is_keyframe && is_video)
+            Some(relative) => {
+                let age = u64::try_from(relative).unwrap_or(0);
+                (frame.is_keyframe && is_video)
                     || age.saturating_mul(self.header.timecode_scale_ns) >= MAX_CLUSTER_DURATION_NS
             }
         };
@@ -724,6 +745,7 @@ impl<W: Write> Muxer<W> {
                 duration_ns: packet.duration_ns,
                 data: frame.data.to_vec(),
                 additions: packet.additions.to_vec(),
+                is_invisible: packet.is_invisible,
             },
         );
     }
@@ -755,12 +777,19 @@ impl<W: Write> Muxer<W> {
 
     /// Returns whether the current cluster can hold the frame.
     fn is_in_reach(&self, frame: &QueuedFrame) -> bool {
-        let timecode = self.timecode(frame.timestamp_ns);
-        let age = self
-            .cluster
-            .as_ref()
-            .and_then(|cluster| timecode.checked_sub(cluster.timecode));
-        age.is_some_and(|age| age <= MAX_BLOCK_TIMECODE)
+        self.relative_timecode(frame.timestamp_ns).is_some()
+    }
+
+    /// Returns a time in the current cluster, in timecode units, or `None` when it cannot hold it.
+    ///
+    /// It is only negative next to pictures that come after later ones.
+    fn relative_timecode(&self, timestamp_ns: u64) -> Option<i16> {
+        let cluster = self.cluster.as_ref()?;
+        let relative = relative(self.timecode(timestamp_ns), cluster.timecode);
+        let first = if self.is_reordered { MIN_BLOCK_TIMECODE } else { 0 };
+        i16::try_from(relative)
+            .ok()
+            .filter(|relative| i64::from(*relative) >= first)
     }
 
     /// Writes the queued frames that end before `timestamp_ns` in the current cluster, until one that it cannot hold. The
@@ -780,14 +809,18 @@ impl<W: Write> Muxer<W> {
         let packet = frame.as_packet();
         self.queued_bytes -= memory_size(&packet);
         self.write_block(packet)?;
-        if frame.timestamp_ns > self.last_timestamp_ns {
+        if frame.timestamp_ns > self.last_timestamp_ns || self.is_reordered {
             self.set_last_timestamp(frame.track, frame.timestamp_ns);
         }
         Ok(())
     }
 
     fn set_last_timestamp(&mut self, track: TrackNumber, timestamp_ns: u64) {
-        self.last_timestamp_ns = timestamp_ns;
+        self.last_timestamp_ns = if self.is_reordered {
+            timestamp_ns.max(self.last_timestamp_ns)
+        } else {
+            timestamp_ns
+        };
         if let Some(last) = self.last_track_timestamps_ns.get_mut(track.index()) {
             *last = timestamp_ns;
         }
@@ -936,19 +969,18 @@ impl<W: Write> Muxer<W> {
         let reference_ns = self.last_track_timestamps_ns.get(frame.track.index()).copied();
         let reference = self.timecode(reference_ns.unwrap_or_default());
         let relative_timecode = self
-            .cluster
-            .as_ref()
-            .and_then(|cluster| timecode.checked_sub(cluster.timecode))
-            .filter(|relative| *relative <= MAX_BLOCK_TIMECODE)
-            .and_then(|relative| u16::try_from(relative).ok())
+            .relative_timecode(frame.timestamp_ns)
             .ok_or(MuxError::TimestampOutOfRange)?;
+        // A signed file cannot have such a frame, which some players would show.
+        let is_invisible = packet.is_invisible && self.is_matroska && self.signer.is_none();
+        let other_flags = if is_invisible { INVISIBLE_FLAG } else { 0 };
         let [timecode_high, timecode_low] = relative_timecode.to_be_bytes();
         let block_header = |flags: u8| {
             [
                 0x80 | frame.track.get(), // One byte variable-length integer.
                 timecode_high,
                 timecode_low,
-                flags,
+                flags | other_flags,
             ]
         };
         let block_len = BLOCK_HEADER_LEN + frame.data.len();
@@ -998,7 +1030,13 @@ impl<W: Write> Muxer<W> {
                     ..packet
                 };
                 let duration = packet.duration_ns.filter(|_| is_text).map(to_duration);
-                signer.add(&stored, timecode, duration, frame.timestamp_ns)
+                // The time of a signature never goes back.
+                let time_ns = if self.is_reordered {
+                    frame.timestamp_ns.max(signer.time_ns())
+                } else {
+                    frame.timestamp_ns
+                };
+                signer.add(&stored, timecode, duration, time_ns)
             }
             None => false,
         };

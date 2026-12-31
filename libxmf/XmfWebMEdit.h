@@ -12,8 +12,9 @@
  * and tags are kept. Files whose frames are compressed are refused. Times are in nanoseconds. Paths are in UTF-8. An
  * output cannot be one of the inputs. After an error, it can be incomplete.
  *
- * Matroska files (.mkv) can have pictures that come after later ones, such as the B-frames of H.264. They are refused with
- * XMF_WEBM_ERROR_INVALID_FILE, before the output is touched. A cut only looks at the part to copy.
+ * Matroska files (.mkv) can have pictures that come after later ones, such as the B-frames of H.264. When the last pictures of a
+ * cut need some from after its end, the copy has these too, marked as invisible. Not all players know this mark, and these can
+ * show them for a fraction of a second.
  *
  * Encrypted files do not need their key: the copy has the same frames, which need the same key. The time from one packet of
  * sound to the next then tells how long they last. If they do not all last the same, the sound can end a little too early or

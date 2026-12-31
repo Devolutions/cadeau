@@ -11,7 +11,6 @@ use crate::encryption::{Cipher, EncryptedFrame, Encryption, FrameCipher, Keys};
 use crate::header::{BlockAddition, SegmentHeader, TrackNumber, MAX_CUES_ROOM};
 use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
-use crate::order::PictureOrder;
 use crate::parse::{
     read_cues, read_header, valid, AdditionRange, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack,
     ParseError, Source,
@@ -164,7 +163,6 @@ pub struct Recording<R> {
     keys: Keys,
     /// How to encrypt the copy, with the first IV.
     new_key: Option<(Encryption, Cipher, u64)>,
-    is_order_checked: bool,
 }
 
 /// Where the frames of an input track go.
@@ -258,7 +256,6 @@ impl<R: Read + Seek> Recording<R> {
             options,
             keys: Keys::default(),
             new_key: None,
-            is_order_checked: false,
         })
     }
 
@@ -354,25 +351,6 @@ impl<R: Read + Seek> Recording<R> {
         }
     }
 
-    /// Fails if the pictures are not in the order of their times. The copy would fail too, but later.
-    ///
-    /// The codecs of WebM are not checked: this would read their blocks once more.
-    fn check_order(&mut self) -> Result<(), RemuxError> {
-        let order = PictureOrder::new(&self.header).filter(|_| !self.is_order_checked);
-        self.is_order_checked = true;
-        let Some(mut order) = order else {
-            return Ok(());
-        };
-        let mut blocks = Blocks::new(self.clusters.clone());
-        while let Some(block) = blocks.next_block(self)? {
-            let offset = block.frames.as_slice().first().map_or(0, |frame| frame.offset);
-            if let Some(track) = self.header.track(block.track) {
-                order.add(track, block.track, block.timestamp_ns, offset)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Reads a frame, and decrypts it if there is a key.
     fn read_frame(&mut self, block: &OpenBlock, range: FrameRange, data: &mut Vec<u8>) -> Result<(), ParseError> {
         let storage = self.input_tracks.get(block.input).map(|mapping| &mapping.storage);
@@ -412,14 +390,12 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// # Errors
     ///
-    /// Fails when a cluster starts with an invalid block, when the timestamps go backward, when there are no frames, or
-    /// when the input or the output fails. Nothing is written when a key is absent or [wrong](ParseError::WrongKey), nor when a file
-    /// that is not WebM has pictures that come after later ones, such as the B-frames of H.264.
+    /// Fails when a cluster starts with an invalid block, when the timestamps of a track go backward, when there are no frames, or
+    /// when the input or the output fails. Nothing is written when a key is absent or [wrong](ParseError::WrongKey).
     /// Also fails when there is additional data to encrypt, such as the transparency of a video.
     pub fn remux<W: Write + Seek>(mut self, output: W) -> Result<W, RemuxError> {
         self.check_encryption()?;
         self.check_keys()?;
-        self.check_order()?;
         if self.options.cues_first && self.header.cues_room.is_none() {
             self.header.cues_room = Some(self.measure_cues()?);
         }
@@ -527,6 +503,7 @@ impl<R: Read + Seek> Recording<R> {
             } else {
                 Vec::new()
             },
+            is_invisible: block.is_invisible,
             frames: block.frames.into_iter(),
         }))
     }
@@ -571,6 +548,7 @@ struct OpenBlock {
     discard_padding_ns: Option<i64>,
     /// Given with the first frame.
     additions: Vec<AdditionRange>,
+    is_invisible: bool,
     frames: vec::IntoIter<FrameRange>,
 }
 
@@ -626,6 +604,7 @@ impl<R: Read + Seek> Frames<R> {
         Ok(Some(Packet {
             duration_ns: block.duration_ns,
             additions: &self.additions,
+            is_invisible: block.is_invisible,
             ..Packet::new(frame)
         }))
     }
@@ -798,7 +777,6 @@ pub fn remux_file_changed(
     let mut recording = Recording::parse_with(input, options)?;
     change(&mut recording)?;
     recording.check_keys()?;
-    recording.check_order()?;
     #[cfg(unix)]
     check_is_another_file(&input_metadata, output.as_ref()).map_err(RemuxError::Open)?;
     let output = File::create(output).map_err(RemuxError::Open)?;

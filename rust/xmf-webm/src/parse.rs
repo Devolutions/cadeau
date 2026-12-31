@@ -526,6 +526,8 @@ pub(crate) struct Block {
     /// Absolute timecode, which may be negative.
     pub(crate) timecode: i64,
     pub(crate) is_keyframe: bool,
+    /// Whether its frames are only there for the next ones, and must not be shown.
+    pub(crate) is_invisible: bool,
     /// Duration of all the frames together, in timecode units.
     pub(crate) duration: Option<u64>,
     pub(crate) discard_padding_ns: Option<i64>,
@@ -1649,6 +1651,7 @@ pub(crate) fn read_block<R: Read + Seek>(
 ) -> Result<Block> {
     const LACING_MASK: u8 = 0x06;
     const KEYFRAME_FLAG: u8 = 0x80;
+    const INVISIBLE_FLAG: u8 = 0x08;
 
     let track = source.read_size(element.start, Some(element.end))?;
     if track.value == 0 {
@@ -1682,6 +1685,7 @@ pub(crate) fn read_block<R: Read + Seek>(
         track: track.value,
         timecode,
         is_keyframe: flags & KEYFRAME_FLAG != 0,
+        is_invisible: flags & INVISIBLE_FLAG != 0,
         duration: None,
         discard_padding_ns: None,
         additions: Vec::new(),

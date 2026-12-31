@@ -543,6 +543,42 @@ fn late_frames_are_not_proven() {
 }
 
 /// Players could show what is hidden in these places.
+/// Matroska files can have pictures that come after later ones.
+#[test]
+fn pictures_in_the_order_of_decoding_can_be_signed() {
+    let mut header = SegmentHeader::new("test");
+    let codec = CodecId::Other(b"V_MPEG4/ISO/AVC".to_vec());
+    let video = header
+        .add_track(Track::video(codec, Dimensions::new(640, 480)))
+        .unwrap();
+    header.add_track(Track::signatures()).unwrap();
+    let write = |times: &[u64]| {
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header.clone()).unwrap();
+        muxer.set_signer(KEY).unwrap();
+        for (index, time) in times.iter().enumerate() {
+            let data = format!("picture {time}");
+            let frame = frame(video, time * SECOND / 2, index % 8 == 0, data.as_bytes());
+            muxer.write_frame(frame).unwrap();
+        }
+        muxer.finalize().unwrap().into_inner()
+    };
+    let times: Vec<_> = (0..10)
+        .flat_map(|group| [4, 2, 1, 3].map(|time| 4 * group + time))
+        .collect();
+    let file = write(&times);
+    let (result, _) = check(&file);
+    assert_eq!(result, SignatureResult::Complete);
+    // In another place, with another time, or without one.
+    for change in 0..3 {
+        let copy = copy_with(&file, |frames| match change {
+            0 => frames.swap(9, 10),
+            1 => frames[9].1 += SECOND / 2,
+            _ => drop(frames.remove(9)),
+        });
+        assert_ne!(check(&copy).0, SignatureResult::Complete, "change {change}");
+    }
+}
+
 #[test]
 fn hidden_parts_are_refused() {
     let file = recording(Kind::Seekable, true);

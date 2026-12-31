@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // A panic is how a test fails.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::Path;
 
@@ -866,7 +866,7 @@ fn other_audio_must_be_everywhere() {
 }
 
 #[test]
-fn pictures_that_come_after_later_ones_are_refused() {
+fn pictures_that_come_after_later_ones_are_copied() {
     let dir = TempDir::new("order");
     let [input, sorted, output] = ["input.mkv", "sorted.mkv", "output.mkv"].map(|name| dir.join(name));
     let encode = |codec: &[u8], times: [i16; 4]| {
@@ -909,23 +909,28 @@ fn pictures_that_come_after_later_ones_are_refused() {
         &|input| remux_file_with(input, &output, all.clone()),
     ];
     for (index, edit) in edits.iter().enumerate() {
-        let result = edit(&input);
-        assert!(
-            matches!(result, Err(RemuxError::Parse(ParseError::Invalid { .. }))),
-            "{index}: {result:?}"
-        );
-        assert_eq!(fs::read(&output).unwrap(), b"old", "{index}");
-    }
-    for edit in edits {
-        edit(&sorted).unwrap();
+        for input in [&input, &sorted] {
+            edit(input).unwrap_or_else(|error| panic!("{index}: {error}"));
+        }
     }
 
-    // This is not a problem of the file, and a cut can still copy what is in order.
+    // This is not a problem of the file.
     let kinds = |path| check_file(path).unwrap().into_iter().map(|problem| problem.kind);
     assert!(kinds(&input).eq(kinds(&sorted)));
     assert_eq!(cut_file(&input, &output, 0, Some(SECOND)).unwrap().end_ns, SECOND);
     // One picture before the end needs one after it.
-    assert!(cut_file(&input, &output, 0, Some(2 * SECOND + 250 * MS)).is_err());
+    cut_file(&input, &output, 0, Some(2 * SECOND + 250 * MS)).unwrap();
+    let mut reader = Reader::new(File::open(&output).unwrap()).unwrap();
+    let mut pictures = Vec::new();
+    while let Some(packet) = reader.next_frame().unwrap() {
+        let time_ms = packet.frame.timestamp_ns / MS;
+        pictures.push((time_ms, packet.is_invisible));
+    }
+    drop(reader);
+    assert_eq!(
+        pictures[8..],
+        [(2_000, false), (2_300, true), (2_100, false), (2_200, false)]
+    );
 
     // The codecs of WebM have no such pictures: this is damage, and does not prevent a copy.
     fs::write(&input, encode(b"V_VP9", [0, 300, 100, 200])).unwrap();

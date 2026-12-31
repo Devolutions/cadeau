@@ -17,6 +17,7 @@ use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber};
 use crate::metadata::resolve_tags;
 use crate::mux::{Frame, MAX_TIME_NS};
 use crate::opus;
+use crate::order::can_reorder;
 use crate::parse::{
     read_block, read_block_group, read_cues, read_header, valid, AdditionRange, Block, Cue, Detail, Element,
     FrameRange, InputHeader, ParseError, Result, Source,
@@ -87,6 +88,9 @@ pub struct Packet<'a> {
     pub duration_ns: Option<u64>,
     /// Additional data, such as the transparency of the picture.
     pub additions: &'a [BlockAddition],
+    /// Whether the frame is only there for the next ones, and must not be shown. WebM does not have this, and a muxer only keeps it
+    /// in Matroska files that are not signed.
+    pub is_invisible: bool,
 }
 
 impl<'a> Packet<'a> {
@@ -97,6 +101,7 @@ impl<'a> Packet<'a> {
             frame,
             duration_ns: None,
             additions: &[],
+            is_invisible: false,
         }
     }
 }
@@ -181,6 +186,7 @@ struct OpenBlock {
     /// Whether the duration of each frame comes from its data.
     are_packets_timed: bool,
     is_keyframe: bool,
+    is_invisible: bool,
     discard_padding_ns: Option<i64>,
     /// Given with the first frame.
     additions: Vec<AdditionRange>,
@@ -258,6 +264,7 @@ pub(crate) struct BlockInfo {
     /// Duration of each frame.
     pub(crate) duration_ns: Option<u64>,
     pub(crate) is_keyframe: bool,
+    pub(crate) is_invisible: bool,
     pub(crate) discard_padding_ns: Option<i64>,
     pub(crate) additions: Vec<AdditionRange>,
     pub(crate) frames: Vec<FrameRange>,
@@ -517,6 +524,7 @@ impl<R: Read + Seek> Reader<R> {
             },
             duration_ns: block.duration_ns,
             additions: &self.additions,
+            is_invisible: block.is_invisible,
         }))
     }
 
@@ -621,6 +629,7 @@ impl<R: Read + Seek> Reader<R> {
             },
             duration_ns: duration_ns.or(default_duration_ns),
             additions: &[],
+            is_invisible: false,
         }))
     }
 
@@ -817,6 +826,7 @@ impl<R: Read + Seek> Reader<R> {
                     timestamp_ns: block.timestamp_ns,
                     duration_ns: block.duration_ns,
                     is_keyframe: block.is_keyframe,
+                    is_invisible: block.is_invisible,
                     discard_padding_ns: block.discard_padding_ns,
                     additions: block.additions,
                     frames: block.frames.collect(),
@@ -943,6 +953,7 @@ impl<R: Read + Seek> Reader<R> {
             duration_ns,
             are_packets_timed,
             is_keyframe: block.is_keyframe,
+            is_invisible: block.is_invisible && self.is_matroska,
             discard_padding_ns: block.discard_padding_ns,
             additions: block.additions,
             frames: block.frames.into_iter(),
@@ -1152,6 +1163,10 @@ impl<R: Read + Seek> Reader<R> {
         let Some(track) = self.main_track() else {
             return Ok(None);
         };
+        let is_reordered = self
+            .header
+            .track(self.header.effective_cues_track())
+            .is_some_and(can_reorder);
         let mut keyframe = None;
         let from_cue = match timecode {
             Some(timecode) => self.keyframe_from_cue(position, timecode)?,
@@ -1163,8 +1178,9 @@ impl<R: Read + Seek> Reader<R> {
             match valid(next.step(&mut self.source, self.segment.stop))? {
                 Some(Step::Cluster) if next.cluster.is_some_and(|cluster| cluster.start != position) => break,
                 Some(Step::Block(block)) if block.track == track => {
-                    // Frames are in order.
-                    if timecode.is_some_and(|timecode| block.timecode > timecode) {
+                    let is_later = timecode.is_some_and(|timecode| block.timecode > timecode);
+                    // The frames are in order. With pictures that come after later ones, only the keyframes are.
+                    if is_later && (block.is_keyframe || !is_reordered) {
                         break;
                     }
                     if block.is_keyframe {

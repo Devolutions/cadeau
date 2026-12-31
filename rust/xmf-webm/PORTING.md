@@ -327,9 +327,16 @@ times again.
   need those before it. A time that goes back, which only damaged files have, becomes the one before. This is the same in all the
   copies. A picture that a cut leaves out, because its time is after the end, takes the next ones with it, up to a keyframe.
 - Compressed tracks are refused, and damaged parts are left out.
-- Matroska files can have pictures that come after later ones that they need, such as the B-frames of H.264. Sorting them would make
-  them wrong, so these files are refused before anything is written, also by the repair, the remuxing and the shortening. Only the
-  codecs that are not those of WebM are checked: with VP8, VP9 and AV1, a picture that is late is damage.
+- Matroska files can have pictures that come after later ones that they need, such as the B-frames of H.264. With the codecs that are
+  not those of WebM, all the copies keep the order of the file and the times. With VP8, VP9 and AV1, a picture that is late is damage.
+  - The other tracks are sorted next to these pictures: a picture takes the place of the earliest one that comes after it. This
+    assumes 16 late pictures at most, the limit of H.264 and HEVC. The muxer only compares times within the other tracks, and blocks can
+    be earlier than their cluster.
+  - A cut can need pictures from after its end. They are in the copy with the "invisible" flag of Matroska, and do not count for the
+    duration. FFmpeg ignores this flag. The pictures that are shown before the first keyframe but come after it are left out.
+  - After damage, a repair leaves out the pictures that are shown before the next keyframe, since they need what is lost.
+  - When a copy is shortened, a change in one of these pictures counts for the group: each was compared with one that is not always
+    shown before it.
 - Encrypted frames are copied as they are, with their IVs, even when the key is known: each part needs the key of the recording.
   - The first byte of an Opus packet tells how long it lasts, but it is encrypted. The time from one packet to the next is used
     instead, so the ends are only exact when all the packets last the same.

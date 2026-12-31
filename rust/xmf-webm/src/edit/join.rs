@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
+use std::mem;
 
 use super::clock::SoundClock;
 use super::sorter::{Output, OwnedFrame};
@@ -15,7 +16,7 @@ use crate::header::{
 use crate::metadata::{Tag, TagTarget};
 use crate::mux::MuxError;
 use crate::opus::{self, Head};
-use crate::order::PictureOrder;
+use crate::order::can_reorder;
 use crate::reader::{BlockInfo, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
 use crate::vp9::Vp9Config;
@@ -64,9 +65,8 @@ const ROUNDING_NS: i64 = 1_000_000;
 /// # Errors
 ///
 /// Fails with [`RemuxError::Mismatch`] when a recording cannot follow the previous ones, with [`RemuxError::NothingToCopy`]
-/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, with
-/// [`ParseError::Invalid`](crate::ParseError::Invalid) when a file that is not WebM has pictures that come after later ones, and when an input or
-/// the output fails.
+/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and
+/// when an input or the output fails.
 pub fn join<R: Read + Seek, W: Write + Seek>(inputs: &mut [Reader<R>], output: W) -> Result<(W, Vec<u64>), JoinError> {
     let set_raw = |inputs: &mut [Reader<R>], is_raw| inputs.iter_mut().for_each(|input| input.set_raw(is_raw));
     set_raw(inputs, true);
@@ -259,8 +259,19 @@ impl Plan {
             output: output.map_err(|error| to_error(None)(error.into()))?,
             tracks: &self.header.tracks,
             sounds: self.sounds.clone(),
+            next: Vec::new(),
+            is_first_written: vec![false; self.header.tracks.len()],
         };
-        for (index, (plan, input)) in self.inputs.iter().zip(inputs).enumerate() {
+        for (index, plan) in self.inputs.iter().enumerate() {
+            writer.next = match (self.inputs.get(index + 1), inputs.get_mut(index + 1)) {
+                (Some(plan), Some(input)) => plan
+                    .first_pictures(input)
+                    .map_err(|error| to_error(Some(index + 1))(error))?,
+                _ => Vec::new(),
+            };
+            let Some(input) = inputs.get_mut(index) else {
+                break;
+            };
             writer.copy(plan, input, index == 0).map_err(|error| match error {
                 RemuxError::Mux(MuxError::Io(_)) => to_error(None)(error),
                 error => to_error(Some(index))(error),
@@ -277,6 +288,18 @@ struct Writer<'plan, W> {
     output: Output<W>,
     tracks: &'plan [Track],
     sounds: Vec<Sound>,
+    /// What the next input starts with.
+    next: Vec<FirstPicture>,
+    /// Whether the first picture of the input was already written with the previous one, by track.
+    is_first_written: Vec<bool>,
+}
+
+/// First picture of an input, in a track whose pictures can come after later ones.
+struct FirstPicture {
+    track: TrackNumber,
+    /// In the output.
+    time_ns: u64,
+    data: Vec<u8>,
 }
 
 impl<W: Write + Seek> Writer<'_, W> {
@@ -287,6 +310,7 @@ impl<W: Write + Seek> Writer<'_, W> {
         is_first: bool,
     ) -> Result<(), RemuxError> {
         let mut has_started = vec![false; self.sounds.len()];
+        let mut is_first_written = mem::replace(&mut self.is_first_written, vec![false; self.tracks.len()]);
         for (sound, range) in self.sounds.iter_mut().zip(&plan.sounds) {
             // The first recording can also start without sound, as it does alone.
             if !(is_first && range.is_some()) {
@@ -326,7 +350,21 @@ impl<W: Write + Seek> Writer<'_, W> {
             for (index, range) in plan.sounds.iter().enumerate() {
                 self.fill(index, *range, plan.start_ns, has_started[index], time_ns)?;
             }
+            // Its time was the start of this input.
+            if mem::take(&mut is_first_written[track.index()]) {
+                continue;
+            }
             let mut frame = to_owned(&packet, track, unsigned(time_ns));
+            if frame.is_invisible && frame.is_keyframe {
+                // When a recording was split just before a keyframe that the last pictures need, both parts have it. Decoding it
+                // twice could break the next pictures.
+                let mut next = self.next.iter();
+                if let Some(next) = next.find(|next| next.track == track && next.data == frame.data) {
+                    frame.timestamp_ns = next.time_ns;
+                    frame.is_invisible = false;
+                    self.is_first_written[track.index()] = true;
+                }
+            }
             if let Some(index) = sound_index {
                 let sound = &mut self.sounds[index];
                 let is_late = sound.position_ns.is_some_and(|position| position < time_ns);
@@ -407,6 +445,7 @@ impl<W: Write + Seek> Writer<'_, W> {
                 discard_padding_ns: Some(padding_ns).filter(|padding| *padding > 0),
                 data: opus::silence(sound.is_stereo, frame_count),
                 additions: Vec::new(),
+                is_invisible: false,
             })?;
             let duration_ns = i64::from(frame_count) * opus::SILENT_FRAME_NS - padding_ns;
             position_ns += duration_ns;
@@ -426,10 +465,37 @@ fn to_owned(packet: &Packet<'_>, track: TrackNumber, timestamp_ns: u64) -> Owned
         discard_padding_ns: packet.frame.discard_padding_ns,
         data: packet.frame.data.to_vec(),
         additions: packet.additions.to_vec(),
+        is_invisible: packet.is_invisible,
     }
 }
 
 impl InputPlan {
+    /// Reads the first picture of the tracks where the previous input can also have it.
+    fn first_pictures<R: Read + Seek>(&self, input: &mut Reader<R>) -> Result<Vec<FirstPicture>, RemuxError> {
+        let mut is_searched: Vec<_> = input.header().tracks.iter().map(can_reorder).collect();
+        let mut pictures = Vec::new();
+        enable_tracks(input, |_, index| is_searched[index]);
+        input.rewind();
+        while is_searched.contains(&true) {
+            match input.next_frame() {
+                Ok(Some(packet)) => {
+                    let index = packet.frame.track.index();
+                    let is_first = mem::take(&mut is_searched[index]);
+                    if let Some(track) = self.outputs.get(index).copied().filter(|_| is_first) {
+                        pictures.push(FirstPicture {
+                            track,
+                            time_ns: self.start_ns.saturating_add(packet.frame.timestamp_ns),
+                            data: packet.frame.data.to_vec(),
+                        });
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => ignore_damage(error)?,
+            }
+        }
+        Ok(pictures)
+    }
+
     /// Returns the duration of the input, and finds when it has sound.
     fn measure<R: Read + Seek>(&mut self, input: &mut Reader<R>, sounds: &[Sound]) -> Result<u64, RemuxError> {
         #[derive(Default, Clone, Copy)]
@@ -439,10 +505,27 @@ impl InputPlan {
             step_ns: Option<u64>,
         }
 
+        impl TrackEnd {
+            /// Adds a picture that can be earlier than the last one.
+            fn add_reordered(&mut self, time_ns: u64, duration_ns: Option<u64>) {
+                match self.last_ns {
+                    // It is between the last one and the others.
+                    Some(last_ns) if time_ns < last_ns => {
+                        let step_ns = last_ns - time_ns;
+                        self.step_ns = Some(self.step_ns.map_or(step_ns, |step| step.min(step_ns)));
+                    }
+                    Some(last_ns) if time_ns == last_ns => {}
+                    last_ns => {
+                        self.step_ns = duration_ns.or_else(|| last_ns.map(|last_ns| time_ns - last_ns));
+                        self.last_ns = Some(time_ns);
+                    }
+                }
+            }
+        }
+
         self.sounds = vec![None; sounds.len()];
         let mut ends = vec![TrackEnd::default(); self.outputs.len()];
         let mut clocks: Vec<_> = input.header().tracks.iter().map(SoundClock::new).collect();
-        let mut order = PictureOrder::new(input.header());
         let mut text_end_ns = 0;
         enable_tracks(input, |_, _| true);
         input.rewind();
@@ -478,11 +561,13 @@ impl InputPlan {
                 text_end_ns = text_end_ns.max(time_ns.saturating_add(block.duration_ns.unwrap_or(0)));
                 continue;
             }
-            if let (Some(order), Some(track)) = (&mut order, input.header().track(block.track)) {
-                let offset = block.frames.first().map_or(0, |frame| frame.offset);
-                order.add(track, block.track, time_ns, offset)?;
-            }
             let end = &mut ends[index];
+            if can_reorder(&input.header().tracks[index]) {
+                if !block.is_invisible {
+                    end.add_reordered(time_ns, block.duration_ns);
+                }
+                continue;
+            }
             let last_step_ns = end.last_ns.map(|last_ns| time_ns.saturating_sub(last_ns));
             end.step_ns = block
                 .duration_ns
