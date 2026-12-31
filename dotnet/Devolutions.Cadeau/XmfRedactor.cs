@@ -66,11 +66,16 @@ namespace Devolutions.Cadeau
     /// from 100 ms before.
     /// </para>
     /// <para>
+    /// During this time, pictures where nothing changes outside of the areas are left out, except key frames: when somebody types a
+    /// password, their number would tell its length. Faint changes, such as a highlight under the mouse, are only shown with the next
+    /// picture.
+    /// </para>
+    /// <para>
     /// This does not hide the original file, which does not change: delete it if nobody must see it, with the thumbnails, clips and copies
     /// made before. It does not hide the same content at another time or place on the screen, in the sound, and in the texts, unless they
-    /// are removed. The number of pictures stays: when somebody types a password, there is one for each key, which tells its length. The
-    /// rest of these pictures was encoded a little differently because of the hidden content, in a way that cannot be seen: somebody who
-    /// has the exact screen could try passwords until everything is the same.
+    /// are removed. A few pictures can also stay on a still screen, and more in a VP8 recording of the lowest quality. The rest of the pictures was
+    /// encoded a little differently because of the hidden content, in a way that cannot be seen: somebody who has the exact screen could
+    /// try passwords until everything is the same.
     /// </para>
     /// </remarks>
     public sealed class XmfRedactor : IDisposable

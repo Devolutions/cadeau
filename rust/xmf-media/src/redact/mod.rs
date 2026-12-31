@@ -26,11 +26,16 @@ use crate::{
 /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one,
 /// and from 100 ms before.
 ///
+/// During the time of an area, pictures where nothing changes outside of the areas are left out, except key frames. When somebody types
+/// a password, their number would tell its length. Faint changes, such as a highlight under the mouse, count as nothing: they are only
+/// shown with the next picture that stays.
+///
 /// # What stays
 ///
 /// - The original. This never changes it.
 /// - The same content elsewhere: in another area or at another time, in texts, in the sound, in previews that were made before.
-/// - The number of pictures. When somebody types, there is one for each key.
+/// - Pictures where something else changes. In a VP8 recording of the lowest quality, some stay on a still screen too, since the encoder
+///   improves it with each one.
 /// - The hidden content changed how the rest of these pictures was first encoded, in a way that cannot be seen. With the exact screen,
 ///   somebody could try passwords until everything is the same.
 ///

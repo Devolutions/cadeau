@@ -17,12 +17,16 @@
  * An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
  * from 100 ms before.
  *
+ * During this time, pictures where nothing changes outside of the areas are left out, except key frames: when somebody types a password,
+ * their number would tell its length. Faint changes, such as a highlight under the mouse, are only shown with the next picture.
+ *
  * What this does not hide:
  *
  * - The original file, which does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
  * - The same content somewhere else: at another time or place on the screen, for example in the title of a window, in the sound, and in
  *   the texts, unless they are removed.
- * - The number of pictures. When somebody types a password, there is one for each key, which tells its length.
+ * - When something else changes on the screen at the same time. A few pictures can also stay on a still screen,
+ *   and more in a VP8 recording of the lowest quality.
  * - What the hidden content changed around it. It used a part of the bitrate, so the rest of these pictures was encoded a little
  *   differently, in a way that cannot be seen. Somebody who has the exact screen could try passwords until everything is the same.
  *

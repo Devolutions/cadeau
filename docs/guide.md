@@ -449,7 +449,8 @@ if (redactor.RemainingTexts > 0)
 - The original does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
 - Texts of this time stay unless you remove them with `XmfRedactor_RemoveTexts`. `XmfRedactor_RemoveTags` removes the title and the tags.
 - The sound stays, and so does the same content at another time or place on the screen.
-- The number of pictures stays. When somebody types a password, it tells the length.
+- During the time of an area, pictures where nothing else changes are left out, since their number would tell the length of a password. Faint
+  changes, such as a highlight under the mouse, are only shown with the next picture. A few such pictures can stay, and more with VP8 at the lowest quality.
 
 ## Encrypt
 
