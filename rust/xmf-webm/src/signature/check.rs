@@ -5,7 +5,7 @@
 
 use std::io::{Read, Seek};
 
-use super::{hash_start, parse_text, BlockContent, Claim, Hash, SignatureVerifier, MAX_ALGORITHM_LEN};
+use super::{hash_start, parse_text, BlockContent, Claim, Hash, SignatureVerifier, DURATION_NS, MAX_ALGORITHM_LEN};
 use crate::ebml::{id, other_id};
 use crate::parse::{read_header, valid, Block, Detail, Element, InputHeader, Result, Source};
 use crate::reader::{Cursor, Step};
@@ -194,6 +194,9 @@ impl<R: Read + Seek> File<R> {
         let mut indexes = Vec::new();
         let mut has_timecode = false;
         let mut are_claims_right = true;
+        // A signature has the time of the frame before it.
+        let mut last_timecode = 0;
+        let max_duration = DURATION_NS / self.scale_ns.max(1) + 1;
         let (end, is_end) = self.walk(|source, position, item| {
             let block = match item {
                 Item::Block(block) => block,
@@ -225,10 +228,15 @@ impl<R: Read + Seek> File<R> {
             let track = usize::try_from(block.track - 1).unwrap_or(usize::MAX);
             if let Some(count) = counts.get_mut(track) {
                 *count += 1;
+                last_timecode = block.timecode;
                 return Ok(true);
             }
             let range = block.frames[0];
-            are_claims_right = track == track_count && range.len <= MAX_TEXT_LEN && block.additions.is_empty();
+            are_claims_right = track == track_count
+                && range.len <= MAX_TEXT_LEN
+                && block.additions.is_empty()
+                && block.timecode == last_timecode
+                && block.duration.is_some_and(|duration| duration <= max_duration);
             if !are_claims_right {
                 return Ok(false);
             }

@@ -410,6 +410,15 @@ fn changed_frames_are_found() {
     let complete = (SignatureResult::Complete, 23 * SECOND);
     assert_eq!(check(&copy_with(&file, |_| {})), complete);
 
+    // Another time or duration of a signature would make the recording seem longer.
+    for (time_ns, duration_ns) in [(40 * SECOND, 1_000_000), (22_760_000_000, 9 * SECOND)] {
+        let result = copy_with(&file, |frames| {
+            let signature = frames.last_mut().unwrap();
+            (signature.1, signature.3) = (time_ns, Some(duration_ns));
+        });
+        assert_eq!(check(&result), (SignatureResult::Changed, 0));
+    }
+
     let find = |frames: &[Read], text: &str| {
         let text = text.as_bytes();
         frames.iter().position(|frame| frame.4.ends_with(text)).unwrap()

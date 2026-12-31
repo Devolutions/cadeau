@@ -9,8 +9,8 @@ use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompres
 use xmf_opus::{Channels, SampleRate, StreamHeader};
 use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
 use xmf_webm::{
-    Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet,
-    SegmentHeader, Tag, TextCue, TextKind, Track, Vp9Config,
+    Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, FrameHasher, FrameSigner,
+    Muxer, Packet, SegmentHeader, SignatureVerifier, Tag, TextCue, TextKind, Track, Vp9Config,
 };
 
 use crate::input::PacketWriter;
@@ -494,6 +494,16 @@ pub(crate) fn jpeg() -> Vec<Seed> {
 /// ID of the key of the encrypted recordings.
 pub(crate) const KEY_ID: &[u8] = b"key";
 
+/// Chooses the IDs that would be random, so that an input is the same each time.
+fn with_uids(mut header: SegmentHeader) -> SegmentHeader {
+    let tracks = header.tracks.iter_mut().map(|track| &mut track.uid);
+    let chapters = header.chapters.iter_mut().map(|chapter| &mut chapter.uid);
+    for (index, uid) in (1..).zip(tracks.chain(chapters)) {
+        *uid = Some(index * 0x0012_3456_789A_BCDE);
+    }
+    header
+}
+
 /// Replaces AES: `xmf-webm` does not know which cipher it uses.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TestCipher(pub(crate) u64);
@@ -535,9 +545,9 @@ fn webm_file(video: Track, packets: &[Vec<u8>], is_live: bool, cues_room: Option
 
     let writer = Cursor::new(Vec::new());
     let muxer = if is_live {
-        Muxer::new_live(writer, header)
+        Muxer::new_live(writer, with_uids(header))
     } else {
-        Muxer::new_seekable(writer, header)
+        Muxer::new_seekable(writer, with_uids(header))
     };
     let mut muxer = muxer.expect("the header is valid");
     if encryption.is_some() {
@@ -680,7 +690,7 @@ fn matroska_with_codecs() -> Vec<u8> {
     header.cues_track = Some(vp8);
     header.tags = vec![Tag::new("TITLE", "a film")];
 
-    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), with_uids(header)).expect("the header is valid");
     for (index, picture) in (0..).zip(pictures.iter().cycle().take(8)) {
         let picture = avc_packet(picture).1;
         let text = b"<i>one</i> &amp; <font color=\"red\">two</font>";
@@ -866,6 +876,143 @@ pub(crate) fn webm_encryption() -> Vec<Seed> {
     seeds
 }
 
+/// Signs without a secret, which is enough to find damage.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TestKey;
+
+impl TestKey {
+    fn hash(data: &[u8], start: u64) -> [u8; 8] {
+        let add = |sum: u64, byte: &u8| (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01B3).rotate_left(23);
+        data.iter().fold(start, add).to_le_bytes()
+    }
+}
+
+impl FrameHasher for TestKey {
+    fn sha256(&self, data: &[u8]) -> [u8; 32] {
+        let mut hash = [0; 32];
+        for (start, part) in (1..).zip(hash.chunks_exact_mut(8)) {
+            part.copy_from_slice(&Self::hash(data, start));
+        }
+        hash
+    }
+}
+
+impl FrameSigner for TestKey {
+    fn algorithm(&self) -> &str {
+        "test"
+    }
+
+    fn sign(&self, message: &[u8]) -> Option<Vec<u8>> {
+        Some(Self::hash(message, 5).to_vec())
+    }
+}
+
+impl SignatureVerifier for TestKey {
+    fn verify(&self, algorithm: &str, message: &[u8], signature: &[u8]) -> bool {
+        algorithm == self.algorithm() && signature == Self::hash(message, 5)
+    }
+}
+
+/// Recordings with signatures, and whether they have their end.
+pub(crate) fn signed_recordings() -> Vec<(Vec<u8>, bool)> {
+    const SECOND: u64 = 1_000 * MS;
+
+    let write = |is_live: bool, is_encrypted: bool, count: u64, is_finished: bool| {
+        let mut header = SegmentHeader::new("xmf");
+        header.title = Some(b"A title".to_vec());
+        header.date_utc_ns = Some(1_234_567_890);
+        header.has_sorted_blocks = true;
+        header.tags.push(Tag::new("USER", "someone"));
+        header.chapters.push(Chapter::new(0, "The start"));
+        header.chapters.push(Chapter::new(5 * SECOND, "The rest"));
+        for mut track in [
+            Track::video(CodecId::Vp8, Dimensions::new(64, 48)),
+            Track::audio(CodecId::Opus, 48_000.0, 2),
+            Track::text(TextKind::Metadata),
+        ] {
+            track.encryption = is_encrypted.then(|| Encryption::new(KEY_ID));
+            header.add_track(track).expect("the track is valid");
+        }
+        header.add_track(Track::signatures()).expect("the track is valid");
+        let [video, audio, events] = [0, 1, 2].map(|index| header.track_number(index).expect("there are four tracks"));
+        let output = Cursor::new(Vec::new());
+        let muxer = if is_live {
+            Muxer::new_live(output, with_uids(header))
+        } else {
+            Muxer::new_seekable(output, with_uids(header))
+        };
+        let mut muxer = muxer.expect("the header is valid");
+        if is_encrypted {
+            muxer.set_cipher(TestCipher(1), 5).expect("nothing was written");
+        }
+        muxer.set_signer(TestKey).expect("nothing was written");
+        for index in 0..count {
+            let time_ns = index * SECOND;
+            let is_keyframe = index % 4 == 0;
+            let start: &[u8] = if is_keyframe {
+                b"\x10\0\0\x9D\x01\x2A\x40\0\x30\0"
+            } else {
+                b"\x11"
+            };
+            let picture = [start, format!("picture {index}").as_bytes()].concat();
+            let sound = format!("\u{1}sound {index}");
+            for (track, delay_ns, is_keyframe, data) in [
+                (video, 0, is_keyframe, picture.as_slice()),
+                (audio, 300_000, true, sound.as_bytes()),
+            ] {
+                let frame = Frame {
+                    track,
+                    timestamp_ns: time_ns + delay_ns,
+                    is_keyframe,
+                    discard_padding_ns: None,
+                    data,
+                };
+                muxer.write_frame(frame).expect("the frame is valid");
+            }
+            if index % 5 == 0 {
+                let text = format!("event {index}");
+                muxer
+                    .write_text(events, time_ns + 260 * MS, Some(SECOND), &TextCue::new(&text))
+                    .expect("the text is valid");
+            }
+        }
+        if is_finished {
+            muxer.set_end(count * SECOND);
+            muxer.finalize().expect("there are frames").into_inner()
+        } else {
+            muxer.get_mut().get_ref().clone()
+        }
+    };
+    let kinds = [
+        (false, false, 23, true),
+        (true, false, 14, true),
+        (false, true, 13, true),
+        (false, false, 25, false),
+        // Only the last signature.
+        (false, false, 3, true),
+    ];
+    kinds
+        .into_iter()
+        .map(|(is_live, is_encrypted, count, is_finished)| {
+            (write(is_live, is_encrypted, count, is_finished), is_finished)
+        })
+        .collect()
+}
+
+/// Signed recordings, after a byte with options and a time.
+pub(crate) fn webm_signature() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for (recording, _) in signed_recordings() {
+        for options in [[0, 0], [1, 9]] {
+            seeds.push(Seed {
+                data: [&options, recording.as_slice()].concat(),
+                starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
+}
+
 /// Videos that can be decoded, with still parts.
 fn videos() -> Vec<Vec<u8>> {
     let size = Dimensions::new(64, 48);
@@ -886,7 +1033,7 @@ fn videos() -> Vec<Vec<u8>> {
             _ => Track::video(codec, size),
         };
         let video = header.add_track(track).expect("the track is valid");
-        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), with_uids(header)).expect("the header is valid");
         // Each stream starts with its only key frame.
         for (index, (is_keyframe, data)) in (0..3)
             .flat_map(|_| packets.iter().enumerate().map(|(index, data)| (index == 0, data)))
@@ -1036,7 +1183,7 @@ fn layered(is_opaque: bool) -> Vec<u8> {
     let video = header.add_track(video).expect("the track is valid");
     let sound = Track::audio(CodecId::Opus, 48_000.0, 2);
     let sound = header.add_track(sound).expect("the track is valid");
-    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), with_uids(header)).expect("the header is valid");
     let sounds = opus_packets("voice-stereo.bit");
     for (index, (picture, layer)) in pictures.iter().zip(layers).enumerate() {
         let mut write = |track, is_keyframe, data, additions| {

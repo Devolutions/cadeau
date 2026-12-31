@@ -6,6 +6,7 @@ mod mp4;
 mod mp4_writer;
 mod redact;
 mod rewrite;
+mod signature;
 mod sound;
 mod video;
 mod webm;
@@ -13,7 +14,7 @@ mod webm;
 use crate::{seeds, Target};
 
 /// All the targets.
-pub static TARGETS: [Target; 26] = [
+pub static TARGETS: [Target; 27] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -31,6 +32,7 @@ pub static TARGETS: [Target; 26] = [
     Target::new("webm-repair", seeds::webm_repair, webm::repair),
     Target::new("webm-live", seeds::webm_live, webm::live),
     Target::new("webm-encryption", seeds::webm_encryption, webm::encryption),
+    Target::new("webm-signature", seeds::webm_signature, signature::signature),
     Target::new("webm-matroska", seeds::webm_matroska, webm::matroska),
     Target::new("mp4", seeds::mp4, mp4::mp4),
     Target::new("mp4-writer", seeds::mp4_writer, mp4_writer::mp4_writer),

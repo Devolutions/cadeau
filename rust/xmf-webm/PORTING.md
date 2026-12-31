@@ -188,6 +188,7 @@ version=1 algorithm=ed25519 time=10000000000 end=0 frames=101,500,2 signature=<h
 ```
 
 - `time` is the one of the last frame, in nanoseconds, or the end of the recording when `end` is 1. This one is the last block.
+  The block has the time of the last frame, and lasts a millisecond.
 - `frames` has the number of frames before it, for each of the other tracks in the order of the header.
 - What is signed is `xmf-webm-signature`, a zero byte, the text before ` signature=`, a zero byte, the hash of the header, then the hash
   of each of these tracks. All the hashes are SHA-256.

@@ -81,3 +81,22 @@ impl Target {
         data
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A number would not be enough to make a damaged input again.
+    #[test]
+    fn valid_inputs_are_always_the_same() {
+        for target in &TARGETS {
+            let (first, second) = ((target.make_seeds)(), (target.make_seeds)());
+            let is_same = |(first, second): (&Seed, &Seed)| first.data == second.data && first.starts == second.starts;
+            assert!(
+                first.len() == second.len() && first.iter().zip(&second).all(is_same),
+                "{}",
+                target.name
+            );
+        }
+    }
+}

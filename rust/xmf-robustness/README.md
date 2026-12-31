@@ -26,6 +26,7 @@ the absence of a panic:
 | `webm-copy`, `webm-edit`, `webm-repair` | Copying, cutting, joining, splitting, shortening, checking and repairing          |
 | `webm-live`                             | Joining a live stream                                                             |
 | `webm-encryption`                       | Reading and copying encrypted frames, with, without and with another key           |
+| `webm-signature`                        | Signed recordings: what is proven must be exactly what was signed                 |
 | `webm-matroska`                         | Reading other Matroska files: attachments, compressed frames, conversion to WebM  |
 | `mp4`                                   | Reading, seeking and copying                                                      |
 | `mp4-writer`                            | Writing frames, sound and events in any order, to a file that can fail            |
