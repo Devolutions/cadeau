@@ -463,3 +463,45 @@ fn a_change_of_the_events_is_found() {
     // It is not where it says.
     assert_eq!(listed(&twice), None);
 }
+
+#[test]
+fn a_frame_can_end_like_a_list() {
+    // As when the wrong size of a damaged frame goes over the end of an old list. It is the last thing before the index, then the last
+    // thing of the file.
+    let data = [&[0x55; 20], MARK].concat();
+    for cues_room in [None, Some(1000)] {
+        for has_events in [false, true] {
+            let mut header = header(None);
+            header.cues_room = cues_room;
+            header.has_only_keyframe_cues = true;
+            header.has_event_list = true;
+            if !has_events {
+                header
+                    .tracks
+                    .retain(|track| track.codec_id != xmf_webm::CodecId::WebVtt(TextKind::Metadata));
+            }
+            let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header.clone()).unwrap();
+            let track = header.track_number(0).unwrap();
+            let frame = Frame {
+                track,
+                timestamp_ns: 0,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data: &data,
+            };
+            muxer.write_frame(frame).unwrap();
+            let file = muxer.finalize().unwrap().into_inner();
+            assert_eq!(listed(&file), None);
+            assert_eq!(check(&file), EventListCheck::Missing, "{cues_room:?} {has_events}");
+
+            // What follows the damage is not known, so such a mark can be the end of a list.
+            let position = file
+                .windows(4)
+                .rposition(|bytes| bytes == [0x1F, 0x43, 0xB6, 0x75])
+                .unwrap();
+            let mut damaged = file;
+            damaged[position + 12..][..4].fill(0);
+            assert_eq!(check(&damaged), EventListCheck::Wrong, "{cues_room:?} {has_events}");
+        }
+    }
+}

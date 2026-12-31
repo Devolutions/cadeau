@@ -466,8 +466,10 @@ impl EventListChecker {
         input: &InputHeader,
         is_whole: bool,
     ) -> Result<EventListCheck> {
-        let Some(found) = self.found else {
-            let has_list = !self.lists.is_empty() || has_mark_at_end(source, input)?;
+        // Without a track of events, the reader shows no list.
+        let Some(found) = self.found.filter(|_| self.track.is_some() || !is_whole) else {
+            // When nothing is damaged, a mark that is not in one of these elements is in the data of a frame.
+            let has_list = !self.lists.is_empty() || !is_whole && has_mark_at_end(source, input)?;
             return Ok(if has_list {
                 EventListCheck::Wrong
             } else {
