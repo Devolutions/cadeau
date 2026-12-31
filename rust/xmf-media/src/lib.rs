@@ -9,6 +9,7 @@
 //! - [`ChangeDetector`] tells which pictures are not like the ones before.
 //! - [`rewrite_file`] copies a file with other pictures, and encodes only the parts that change.
 //! - [`AudioDecoder`] decodes sound, and removes what the encoder added. [`OpusDecoder`] also converts it.
+//! - [`ActivityDetector`] also tells which sounds can be heard, to shorten a WebM file.
 //!
 //! # Examples
 //!
@@ -26,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+mod activity;
 mod audio_decoder;
 mod changes;
 mod checker;
@@ -42,6 +44,7 @@ mod rewrite;
 mod sound_clock;
 mod vorbis_decoder;
 
+pub use activity::{ActivityDetector, Silence};
 pub use audio_decoder::{AudioCodec, AudioDecoder, AudioSample, Sound};
 pub use changes::ChangeDetector;
 pub use checker::PictureChecker;

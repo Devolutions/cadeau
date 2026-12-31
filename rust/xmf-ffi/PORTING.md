@@ -373,7 +373,8 @@ can still return 0.
 
 ## Copies without the still parts
 
-`XmfWebM_ShortenFile` is new. It calls `shorten_file` of `xmf-webm`, see its notes, and decodes the packets to know what changes:
+`XmfWebM_ShortenFile` is new. It calls `shorten_file` of `xmf-webm`, see its notes, and decodes the packets to know what changes,
+with `ActivityDetector` of `xmf-media`:
 
 - A picture is the same as the last one that changed when no block of 8x8 samples, in any plane, has a sum of differences above 320, that
   is 5 levels per sample. An encoder improves a picture that is repeated. With VP8 at the lowest quality, some repeated pictures are above

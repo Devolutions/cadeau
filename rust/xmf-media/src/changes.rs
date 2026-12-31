@@ -99,7 +99,7 @@ fn is_same_plane(data: &[u8], stride: usize, last: &[u8], width: usize, bit_dept
             .zip(last.chunks(block_len));
         for (difference, (block, last)) in differences.iter_mut().zip(blocks) {
             *difference += if is_wide {
-                let sample = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]);
+                let sample = |bytes: &[u8]| u16::from_ne_bytes([bytes[0], bytes[1]]);
                 let samples = block.chunks_exact(2).zip(last.chunks_exact(2));
                 samples
                     .map(|(a, b)| u32::from(sample(a).abs_diff(sample(b))))
