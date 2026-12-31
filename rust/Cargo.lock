@@ -685,6 +685,7 @@ dependencies = [
  "xmf-color",
  "xmf-h264",
  "xmf-image",
+ "xmf-media",
  "xmf-mp4",
  "xmf-opus",
  "xmf-stream",
@@ -713,6 +714,19 @@ dependencies = [
  "libloading",
  "png",
  "xmf-webp",
+]
+
+[[package]]
+name = "xmf-media"
+version = "0.0.0"
+dependencies = [
+ "xmf-av1",
+ "xmf-color",
+ "xmf-h264",
+ "xmf-mp4",
+ "xmf-vp8",
+ "xmf-vp9",
+ "xmf-webm",
 ]
 
 [[package]]

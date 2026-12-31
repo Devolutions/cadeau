@@ -4,12 +4,11 @@ use core::ffi::{c_char, c_int};
 use core::ptr;
 use std::collections::BTreeMap;
 
+use xmf_media::{ChangeDetector, VideoCodec};
 use xmf_opus::{Channels, Decoder, SampleRate, StreamHeader};
 use xmf_webm::{shorten_file, CodecId, Packet, Part, Track};
 
-use crate::video_decoder::ChangeDetector;
 use crate::webm_edit::to_edit_code;
-use crate::webm_repair::video_codec;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL};
 use crate::{guard, path};
 
@@ -64,7 +63,7 @@ impl Activity {
                 .map_or(true, |peak| peak > self.max_silent_sample);
         }
         // The additions can be the transparency, which is not decoded.
-        let Some(codec) = video_codec(track).filter(|_| packet.additions.is_empty()) else {
+        let Some(codec) = VideoCodec::from_webm(&track.codec_id).filter(|_| packet.additions.is_empty()) else {
             return true;
         };
         let detector = self.pictures.entry(number);

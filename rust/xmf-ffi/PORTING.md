@@ -296,8 +296,8 @@ Its test of the tile columns fails with a library that has the C code, for the r
 
 ## Video decoder
 
-`XmfVideoDecoder_*` are new. They call the decoders of `xmf-vp8`, `xmf-vp9`, `xmf-av1` and `xmf-h264`, and `yuv_to_bgra` of `xmf-color`.
-`XmfVpxDecoder_*` did not change.
+`XmfVideoDecoder_*` are new. They are the C interface of `VideoDecoder` in `xmf-media`, which calls the decoders of `xmf-vp8`,
+`xmf-vp9`, `xmf-av1` and `xmf-h264`, and `yuv_to_bgra` of `xmf-color`. `XmfVpxDecoder_*` did not change.
 
 - The planes stay in the memory of the crates, without a copy. The decoder forgets them before it does anything else.
 - All codecs have the limit of `XmfVpxDecoder`, 2^28 pixels. The defaults of the crates are lower.
@@ -366,13 +366,14 @@ data. The index is only read when the file is opened, so there is no `Refresh`.
 
 ## Previews
 
-`XmfPreview_*` are new. `VideoFile` gives the packets of a WebM or MP4 file, `XmfVideoDecoder` decodes them, and `scale_bgra` of
-`xmf-color` makes the picture smaller. The last picture of the decoder is kept, so that several times with the same key frame are only
-decoded once. The first picture that is not empty is searched in a copy with a side of 160 pixels, so that it does not depend on the
-size that the caller wants.
+`XmfPreview_*` are new. They are the C interface of `Preview` in `xmf-media`. There, `VideoFile` gives the packets of a WebM or MP4
+file, `VideoDecoder` decodes them, and `scale_bgra` of `xmf-color` makes the picture smaller. The last picture of the decoder is
+kept, so that several times with the same key frame are only decoded once. The first picture that is not empty is searched in a copy
+with a side of 160 pixels, so that it does not depend on the size that the caller wants.
 
-`XmfPreview_SaveClip` encodes such pictures with VP9, and writes them with the writer of the recorder. For 12 pictures of a screen with
-the same quality, VP8 was faster, but made files that are 12 to 25 % larger. The output cannot be the recording: on Windows, a try to open it without sharing tells this, and elsewhere its device and inode.
+`XmfPreview_SaveClip`, in `clip.rs`, encodes such pictures with VP9, and writes them with the writer of the recorder. For 12 pictures of a screen with
+the same quality, VP8 was faster, but made files that are 12 to 25 % larger. When a picture is damaged, or when its packet has none, the last one stays. The output cannot be the recording: on Windows, a
+try to open it without sharing tells this, and elsewhere its device and inode.
 
 `tests/preview.rs` has a test with damaged files, with the same two variables.
 

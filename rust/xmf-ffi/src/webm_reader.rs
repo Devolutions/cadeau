@@ -5,11 +5,13 @@ use core::ptr;
 use std::ffi::CString;
 use std::fs::File;
 
+use xmf_media::Colors;
 use xmf_webm::{
     Chapter, CodecId, Interlacing, ParseError, Reader, SegmentHeader, SimpleTag, TagTarget, TextKind, Track,
     TrackEncoding, TrackSettings, VideoSettings,
 };
 
+use crate::video_decoder::range_to_c;
 use crate::webm_types::{
     checked_size, AUDIO, ERROR_ARGUMENT, ERROR_ENCODED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE,
     ERROR_OPEN, ERROR_READ, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED, TRACK_INTERLACED,
@@ -259,11 +261,8 @@ pub unsafe extern "C" fn XmfWebMReader_GetTrack(
 }
 
 /// Returns the matrix and the range of the colors, as in `XmfWebMTrackInfo`.
-pub(crate) fn matrix_and_range(video: &VideoSettings) -> (u32, u32) {
-    video.colour.as_ref().map_or((0, 0), |colour| {
-        let range = color_code(colour.range).filter(|range| matches!(range, 1 | 2));
-        (color_code(colour.matrix_coefficients).unwrap_or(2), range.unwrap_or(0))
-    })
+fn matrix_and_range(video: &VideoSettings) -> (u32, u32) {
+    Colors::from_webm(video).map_or((0, 0), |colors| (colors.matrix, range_to_c(colors.range)))
 }
 
 fn color_code(value: Option<u64>) -> Option<u32> {

@@ -2,15 +2,14 @@
 
 use core::ffi::{c_char, c_int};
 use core::ptr;
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::PathBuf;
 
+use xmf_media::PictureChecker;
 use xmf_webm::{
-    repair_file, repair_file_and_check_pictures, CodecId, Packet, Problem, ProblemKind, Recovery, RemuxError, Track,
+    repair_file, repair_file_and_check_pictures, Packet, Problem, ProblemKind, Recovery, RemuxError, Track,
 };
 
-use crate::video_decoder::{PictureChecker, VideoCodec};
 use crate::webm_edit::to_edit_code;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_OPEN};
 use crate::{guard, path};
@@ -54,31 +53,6 @@ impl XmfWebMProblem {
             time: problem.time_ns,
             duration: problem.duration_ns,
         }
-    }
-}
-
-/// Decodes the pictures of all the tracks.
-#[derive(Default)]
-struct Checkers(BTreeMap<u8, PictureChecker>);
-
-impl Checkers {
-    fn is_right(&mut self, track: &Track, packet: &Packet<'_>) -> bool {
-        let Some(codec) = video_codec(track) else {
-            return true;
-        };
-        let checker = self.0.entry(packet.frame.track.get());
-        let checker = checker.or_insert_with(|| PictureChecker::new(codec));
-        checker.is_right(packet.frame.data)
-    }
-}
-
-/// Returns `None` if the library cannot decode the pictures of the track.
-pub(crate) fn video_codec(track: &Track) -> Option<VideoCodec> {
-    match track.codec_id {
-        CodecId::Vp8 => Some(VideoCodec::Vp8),
-        CodecId::Vp9 => Some(VideoCodec::Vp9),
-        CodecId::Av1 => Some(VideoCodec::Av1),
-        _ => None,
     }
 }
 
@@ -131,8 +105,8 @@ pub unsafe extern "C" fn XmfWebM_CheckFile(
         let check = || -> Result<Vec<Problem>, RemuxError> {
             let mut recovery = Recovery::new(file)?;
             if checks_pictures {
-                let mut checkers = Checkers::default();
-                recovery.check_pictures(|track, packet| checkers.is_right(track, &packet))
+                let mut checker = PictureChecker::new();
+                recovery.check_pictures(|track, packet| checker.is_right(track, &packet))
             } else {
                 recovery.check()
             }
@@ -171,8 +145,8 @@ pub unsafe extern "C" fn XmfWebM_RepairFile(
         };
         let header = header.as_deref();
         let result = if checks_pictures {
-            let mut checkers = Checkers::default();
-            let is_right = |track: &Track, packet: Packet<'_>| checkers.is_right(track, &packet);
+            let mut checker = PictureChecker::new();
+            let is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
             repair_file_and_check_pictures(input, output, header, is_right)
         } else {
             repair_file(input, output, header)

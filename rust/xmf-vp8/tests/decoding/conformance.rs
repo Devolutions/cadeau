@@ -1,7 +1,7 @@
 //! Compares the frames with those of libvpx, from their MD5.
 
 use md5::{Digest, Md5};
-use xmf_vp8::{Decoder, DecoderConfig};
+use xmf_vp8::{DecodeError, Decoder, DecoderConfig};
 
 use crate::craft;
 use crate::media::{expected_md5s, fixture, frame_md5, hex, Random, FIXTURES};
@@ -46,10 +46,16 @@ fn hidden_frames_are_not_returned() {
         decoder.decode(&packet).expect("the packet is valid");
         // The bit of the frame header that says if the frame is shown.
         let is_shown = packet[0] >> 4 & 1 == 1;
-        assert_eq!(decoder.next_frame().is_some(), is_shown);
+        assert!(decoder.last_frame().is_none(), "the frame was not returned yet");
+        let frame = decoder.next_frame().map(frame_md5);
+        assert_eq!(frame.is_some(), is_shown);
+        assert!(decoder.next_frame().is_none());
+        assert_eq!(decoder.last_frame().map(frame_md5), frame);
         hidden += usize::from(!is_shown);
     }
     assert_eq!(hidden, 2);
+    assert_eq!(decoder.decode(&[]), Err(DecodeError::EmptyPacket));
+    assert!(decoder.last_frame().is_none());
 }
 
 #[test]

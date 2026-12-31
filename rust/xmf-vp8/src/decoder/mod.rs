@@ -89,6 +89,9 @@ impl Decoder {
     /// Damaged data does not always give an error. The format has no checksum, and data that ends too early is read as
     /// if zeros followed.
     pub fn decode(&mut self, packet: &[u8]) -> Result<()> {
+        if let Some(stream) = &mut self.stream {
+            stream.is_taken = false;
+        }
         if packet.is_empty() {
             return Err(DecodeError::EmptyPacket);
         }
@@ -116,6 +119,11 @@ impl Decoder {
     /// If the last packet gave an error, this can still return the frame of an earlier packet.
     pub fn next_frame(&mut self) -> Option<&Frame> {
         self.stream.as_mut()?.next_frame()
+    }
+
+    /// The frame that [`next_frame`](Self::next_frame) returned after the last packet, or `None` if it returned none.
+    pub fn last_frame(&self) -> Option<&Frame> {
+        self.stream.as_ref()?.last_frame()
     }
 
     /// Allocates the buffers for a key frame with a new size, in a packet of `packet_len` bytes.
@@ -232,6 +240,8 @@ struct Stream {
     is_shown: bool,
     /// Whether there is a frame that was not returned yet.
     is_ready: bool,
+    /// Whether the frame of the last packet was returned.
+    is_taken: bool,
 }
 
 impl Stream {
@@ -242,6 +252,7 @@ impl Stream {
             has_key_frame: false,
             is_shown: false,
             is_ready: false,
+            is_taken: false,
         }
     }
 
@@ -250,7 +261,12 @@ impl Stream {
             return None;
         }
         self.is_ready = false;
+        self.is_taken = true;
         Some(&self.buffers.frames[self.buffers.shown])
+    }
+
+    fn last_frame(&self) -> Option<&Frame> {
+        self.is_taken.then(|| &self.buffers.frames[self.buffers.shown])
     }
 
     fn decode(&mut self, packet: &[u8]) -> Result<()> {

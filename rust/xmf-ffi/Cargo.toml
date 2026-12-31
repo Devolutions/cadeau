@@ -22,6 +22,7 @@ xmf-av1 = { path = "../xmf-av1" }
 xmf-color = { path = "../xmf-color" }
 xmf-h264 = { path = "../xmf-h264" }
 xmf-image = { path = "../xmf-image" }
+xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus" }
 xmf-stream = { path = "../xmf-stream" }

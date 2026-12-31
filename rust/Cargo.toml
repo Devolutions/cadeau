@@ -13,6 +13,7 @@ members = [
   "xmf-opus",
   "xmf-webp",
   "xmf-color",
+  "xmf-media",
   "xmf-xpp",
   "xmf-stream",
   "xmf-ffi",

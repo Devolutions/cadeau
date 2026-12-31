@@ -1,0 +1,24 @@
+[package]
+name = "xmf-media"
+version = "0.0.0"
+description = "Pure Rust reading of recordings for XMF: files, codecs and pictures together"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+rust-version = "1.84" # For `xmf-av1`.
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-av1 = { path = "../xmf-av1" }
+xmf-color = { path = "../xmf-color" }
+xmf-h264 = { path = "../xmf-h264" }
+xmf-mp4 = { path = "../xmf-mp4" }
+xmf-vp8 = { path = "../xmf-vp8" }
+xmf-vp9 = { path = "../xmf-vp9" }
+xmf-webm = { path = "../xmf-webm" }

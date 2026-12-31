@@ -642,6 +642,35 @@ fn clips_have_one_size() {
     }
 }
 
+/// VP8 can have packets without a picture. When they are the last ones, the picture before them stays.
+#[test]
+fn clips_can_end_without_a_picture() {
+    let path = TempFile::new("clip-hidden.webm");
+    record(&path, VP8, 1000, 1, &changing(6));
+    let all = decode(&path, VP8);
+    assert!(all.iter().all(|picture| picture.0), "each packet is a key frame");
+    let mut data = fs::read(&path.0).unwrap();
+    let keys: Vec<_> = (3..data.len() - 3)
+        .filter(|at| data[*at..].starts_with(b"\x9D\x01\x2A"))
+        .collect();
+    assert_eq!(keys.len(), all.len());
+    let (shown, hidden) = keys.split_at(keys.len() - 2);
+    for at in hidden {
+        data[at - 3] &= !0x10; // The bit that says that the frame is shown.
+    }
+    fs::write(&path.0, &data).unwrap();
+
+    let preview = Preview::open(&path).unwrap();
+    assert_eq!(preview.get(u64::MAX, KEY_FRAME, (0, 0)).err(), Some(ERROR_NO_VIDEO));
+    let clip = TempFile::new("clip-hidden-out.webm");
+    assert_eq!(preview.clip(&clip, 12, 100 * MS, (0, 0)), 0);
+    let pictures = decode(&clip, VP9);
+    assert_eq!(pictures.len(), 13);
+    let expected = &all[shown.len() - 1].1;
+    assert!(difference(&pictures[11].1, expected) <= 8);
+    assert!(difference(&pictures[12].1, expected) <= 8);
+}
+
 #[test]
 fn wrong_clips_give_errors() {
     let path = TempFile::new("clip-errors.webm");
