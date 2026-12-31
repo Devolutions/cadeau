@@ -8,8 +8,8 @@ use xmf_h264::access_units;
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
 use xmf_opus::{Channels, SampleRate, StreamHeader};
 use xmf_webm::{
-    Av1Config, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, SegmentHeader, Tag,
-    TextCue, TextKind, Track, Vp9Config,
+    Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet,
+    SegmentHeader, Tag, TextCue, TextKind, Track, Vp9Config,
 };
 
 use crate::input::PacketWriter;
@@ -928,7 +928,88 @@ fn videos_with(options: &[&[u8]]) -> Vec<Seed> {
 }
 
 pub(crate) fn media_redact() -> Vec<Seed> {
-    videos_with(&[&[20, 20, 200, 210, 0, 255, 0], &[100, 0, 255, 30, 70, 90, 3]])
+    let mut seeds = videos_with(&[&[20, 20, 200, 210, 0, 255, 0], &[100, 0, 255, 30, 70, 90, 3]]);
+    let layers = [
+        (true, [0, 0, 255, 255, 60, 90, 0]),
+        (true, [40, 40, 200, 200, 0, 120, 4]),
+        (false, [40, 40, 200, 200, 0, 120, 12]),
+    ];
+    seeds.extend(layers.map(|(is_opaque, options)| Seed {
+        data: [&options[..], &layered(is_opaque)].concat(),
+        starts: vec![0, options.len()],
+    }));
+    let options = [40, 40, 200, 200, 20, 120, 4];
+    seeds.push(Seed {
+        data: [&options[..], &mp4_file(false, true, usize::MAX)].concat(),
+        starts: vec![0, options.len()],
+    });
+    seeds
+}
+
+/// Makes a recording with sound, and with a layer for the transparency of each picture, as browsers do.
+fn layered(is_opaque: bool) -> Vec<u8> {
+    use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane};
+
+    const SIZE: (u32, u32) = (64, 48);
+    let encode = |level: &dyn Fn(usize, usize) -> u8| -> Vec<Vec<u8>> {
+        let mut config = EncoderConfig::new(SIZE.0, SIZE.1);
+        config.timebase.denominator = 10;
+        let mut encoder = Encoder::new(config).expect("the configuration is valid");
+        let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
+        let chroma = vec![128; width / 2 * height / 2];
+        let encode = |index: usize| {
+            let luma: Vec<u8> = (0..width * height)
+                .map(|position| level(index, position % width))
+                .collect();
+            let plane = |data, stride| ImagePlane { data, stride };
+            let planes = [
+                plane(&luma[..], width),
+                plane(&chroma[..], width / 2),
+                plane(&chroma[..], width / 2),
+            ];
+            let image = Image::new(SIZE.0, SIZE.1, planes).expect("the planes are large enough");
+            let mut flags = FrameFlags::default();
+            flags.force_key_frame = index % 4 == 0;
+            let time = i64::try_from(index).unwrap_or(0);
+            let packet = encoder.encode(&image, time, 1, flags);
+            packet
+                .expect("the picture is valid")
+                .expect("none is left out")
+                .data
+                .to_vec()
+        };
+        (0..12).map(encode).collect()
+    };
+    let pictures = encode(&|index, x| (100 + index * 8 + x).to_le_bytes()[0]);
+    let layers = encode(&|index, x| if is_opaque || x > index { 255 } else { 0 });
+
+    let mut header = SegmentHeader::new("xmf");
+    let mut video = Track::video(CodecId::Vp8, Dimensions::new(SIZE.0, SIZE.1));
+    video.max_block_addition_id = 1;
+    if let Some(settings) = video.video_settings_mut() {
+        settings.has_alpha = true;
+    }
+    let video = header.add_track(video).expect("the track is valid");
+    let sound = Track::audio(CodecId::Opus, 48_000.0, 2);
+    let sound = header.add_track(sound).expect("the track is valid");
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+    let sounds = opus_packets("voice-stereo.bit");
+    for (index, (picture, layer)) in pictures.iter().zip(layers).enumerate() {
+        let mut write = |track, is_keyframe, data, additions| {
+            let mut packet = Packet::new(Frame {
+                track,
+                timestamp_ns: index as u64 * 100 * MS,
+                is_keyframe,
+                discard_padding_ns: None,
+                data,
+            });
+            packet.additions = additions;
+            muxer.write_packet(packet).expect("the packet is valid");
+        };
+        write(sound, true, &sounds[index][..], &[]);
+        write(video, index % 4 == 0, picture, &[BlockAddition { id: 1, data: layer }]);
+    }
+    muxer.finalize().expect("there are frames").into_inner()
 }
 
 pub(crate) fn media_convert() -> Vec<Seed> {

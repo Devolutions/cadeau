@@ -1,14 +1,15 @@
 //! Copies with other pictures, made by the encoders: some with hidden areas, and some with another codec.
 
 use std::cell::OnceCell;
-use std::fs;
+use std::fs::{self, File};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
 use xmf_media::{
-    Converter, ConverterSettings, Error, RedactArea, RedactError, Redactor, RewriteError, VideoCodec, VideoDecoder,
-    VideoFile,
+    Container, Converter, ConverterSettings, Error, RedactArea, RedactError, Redactor, RewriteError, VideoCodec,
+    VideoDecoder, VideoFile,
 };
+use xmf_webm::{Reader, Track, TrackSettings};
 
 use super::media::TemporaryFile;
 use crate::input::Input;
@@ -24,6 +25,9 @@ const MAX_PIXELS: u32 = 1 << 20;
 
 /// Times of a copy can have another unit.
 const MAX_TIME_ERROR_NS: u64 = 1_000_000;
+
+/// Frame of Opus that is silent.
+const SILENT_FRAME: [u8; 2] = [0xff, 0xfe];
 
 const OLD: &[u8] = b"a file that was there before";
 
@@ -161,6 +165,50 @@ fn check_hidden(copy: &Path, area: &RedactArea, size: (u32, u32)) {
     check(None);
 }
 
+/// Checks that a copy has no transparency if some of its pictures are new, and that the sound of a time is silent.
+fn check_packets(copy: &Path, has_area: bool, silent_time: Option<Range<u64>>) {
+    let is_silence = |packet: &[u8]| match packet {
+        // One frame, or their number.
+        [_, frame @ ..] if frame.len() == 2 => frame == SILENT_FRAME,
+        [_, _, frames @ ..] => frames.chunks(2).all(|frame| frame == SILENT_FRAME),
+        _ => false,
+    };
+    let check_sound = |time_ns: u64, delay_ns: u64, packet: &[u8]| {
+        let is_during = silent_time.as_ref().is_some_and(|time| {
+            let time_ns = time_ns.saturating_sub(delay_ns);
+            time_ns >= time.start.saturating_add(MAX_TIME_ERROR_NS)
+                && time_ns.saturating_add(MAX_TIME_ERROR_NS) < time.end
+        });
+        assert!(!is_during || is_silence(packet), "the sound at {time_ns} ns stays");
+    };
+    let mut file = File::open(copy).expect("the copy exists");
+    if Container::detect(&mut file).expect("the copy has a format") == Container::Mp4 {
+        let recording = xmf_mp4::Recording::parse(file).expect("the copy is valid");
+        let mut frames = recording.into_frames();
+        while let Ok(Some(frame)) = frames.next_frame() {
+            if frame.track == xmf_mp4::Track::Audio {
+                check_sound(frame.timestamp_ns, 0, frame.data);
+            }
+        }
+        return;
+    }
+    let mut reader = Reader::new(file).expect("the copy is valid");
+    let header = reader.header().clone();
+    let is_transparent = |track: &Track| matches!(&track.settings, TrackSettings::Video(video) if video.has_alpha);
+    assert!(
+        !has_area || !header.tracks.iter().any(is_transparent),
+        "the copy says that it is transparent"
+    );
+    while let Ok(Some(packet)) = reader.next_frame() {
+        match header.track(packet.frame.track) {
+            Some(track) if matches!(track.settings, TrackSettings::Audio(_)) => {
+                check_sound(packet.frame.timestamp_ns, track.codec_delay_ns, packet.frame.data);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Hides an area of a file.
 pub(crate) fn redact(data: &[u8]) {
     let mut input = Input(data);
@@ -200,9 +248,17 @@ pub(crate) fn redact(data: &[u8]) {
         if options & 2 != 0 {
             redactor.remove_tags();
         }
+        let is_silent = options & 4 != 0 && redactor.silence_sound(area.start_ns..area.end_ns).is_ok();
+        if options & 8 != 0 {
+            redactor.drop_transparency();
+        }
         match redactor.run(copy, |_| ControlFlow::Continue(())) {
-            Ok(_) if is_added => check_hidden(copy, &area, size),
-            Ok(_) => {}
+            Ok(_) => {
+                if is_added {
+                    check_hidden(copy, &area, size);
+                }
+                check_packets(copy, is_added, is_silent.then_some(area.start_ns..area.end_ns));
+            }
             Err(error) => {
                 assert!(!matches!(error, RedactError::Rewrite(RewriteError::Cancelled)));
                 // The library can also refuse its own copy, for example when pictures were lost. That is safe, and the test below checks
@@ -256,6 +312,6 @@ mod tests {
             count(redact, seeds::media_redact()),
             count(convert, seeds::media_convert()),
         );
-        assert_eq!(counts, (8, 12), "files are not copied any more");
+        assert_eq!(counts, (12, 12), "files are not copied any more");
     }
 }
