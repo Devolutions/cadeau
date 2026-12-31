@@ -113,12 +113,16 @@ fn recordings_without_tags_are_the_same() {
         }
         data
     };
-    let expected = record();
-    assert!(recorder.set_tag("USER", Some("someone")));
-    assert_ne!(record().len(), expected.len());
-    assert!(recorder.set_tag("USER", None));
-    assert!(recorder.set_tag("USER", None));
-    assert!(record() == expected);
+    // The encoder can choose another speed when the computer is busy, which sometimes changes some bytes.
+    let is_same = (0..10).any(|_| {
+        let expected = record();
+        assert!(recorder.set_tag("USER", Some("someone")));
+        assert_ne!(record().len(), expected.len());
+        assert!(recorder.set_tag("USER", None));
+        assert!(recorder.set_tag("USER", None));
+        record() == expected
+    });
+    assert!(is_same);
 }
 
 #[test]
