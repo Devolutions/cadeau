@@ -7,7 +7,8 @@
 #![allow(clippy::unwrap_used)]
 
 use core::ffi::{c_char, c_int, c_void};
-use core::ptr;
+use core::mem::{self, size_of};
+use core::{ptr, slice};
 use std::ffi::{CStr, CString, OsString};
 use std::io::Cursor;
 use std::ops::RangeInclusive;
@@ -856,6 +857,116 @@ fn h264_pictures_can_stay_for_days() {
         assert_levels(still, &vec![60; count]);
         let end = i64::try_from(200 + hours * HOUR).unwrap();
         assert_eq!((movie.times()[1], *movie.times().last().unwrap()), (100, end));
+    }
+}
+
+/// The times no longer have 32 bits of milliseconds after 49 days.
+#[test]
+fn recordings_can_last_for_months() {
+    /// Below the 5 hours after which H.264 repeats a picture, even for the second one, which stays twice as long.
+    const STEP: u64 = 2 * 3_600_000;
+    const PER_DAY: u64 = 12;
+    const COUNT: u64 = 60 * PER_DAY;
+    const NS_PER_MS: u64 = 1_000_000;
+    let directory = TempDir::new("months");
+    let level = |index: u64| 40 + u8::try_from(index * 37 % 160).unwrap();
+    // The first picture lasts for 100 ms, so all the others are late by this much.
+    let shown_at = |time_ms: u64| level(((time_ms - 100) / STEP).max(1));
+
+    for codec in [0, 1, 2, H264] {
+        let path = directory.join(if codec == H264 { "a.mp4" } else { "a.webm" });
+        let recorder = recorder(tested(), &path, 32, 32);
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
+        recorder.set(tested_new().set_key_frame_interval, 24 * 3_600_000);
+        let record = |mut on_picture: Box<dyn FnMut(u64) + '_>| {
+            for index in 0..=COUNT {
+                recorder.set_time(1000 + index * STEP);
+                recorder.update(&Bgra::grey(32, 32, level(index)));
+                on_picture(index);
+            }
+            recorder.uninit();
+        };
+        record(Box::new(|_| {}));
+
+        let movie = Movie::open(&path);
+        let end = i64::try_from(COUNT * STEP + 100).unwrap();
+        assert_eq!(movie.frames.len() as u64, COUNT + 1, "codec {codec}");
+        assert_eq!(movie.times().last(), Some(&end), "codec {codec}");
+        assert!(movie
+            .key_times()
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] <= 24 * 3_600_000));
+
+        // SAFETY: The path is a null-terminated string, and the other pointers are writable.
+        let preview = unsafe { XmfPreview_Open(c_path(&path).as_ptr(), ptr::null_mut()) };
+        for time in [
+            STEP / 2,
+            30 * PER_DAY * STEP + 5000,
+            50 * PER_DAY * STEP - 5000,
+            COUNT * STEP - STEP / 2,
+        ] {
+            // SAFETY: A structure of numbers and pointers can be null.
+            let mut picture: XmfPreviewPicture = unsafe { mem::zeroed() };
+            picture.struct_size = u32::try_from(size_of::<XmfPreviewPicture>()).unwrap();
+            // SAFETY: The preview is valid, and so is the structure.
+            let result = unsafe { XmfPreview_GetPicture(preview, time * NS_PER_MS, 1, 0, 0, &mut picture) };
+            assert_eq!(result, 0);
+            // SAFETY: The picture has at least one pixel until the next call.
+            assert_levels(&[unsafe { *picture.data }], &[shown_at(time)]);
+        }
+        // SAFETY: Nothing uses it any more.
+        unsafe { XmfPreview_Close(preview) };
+        if codec == H264 {
+            continue;
+        }
+
+        // Cutting after 55 days.
+        let cut = directory.join("b.webm");
+        let start = 55 * PER_DAY * STEP + 1000;
+        let mut real_start = 0;
+        // SAFETY: The paths are null-terminated strings, and the time is writable.
+        let result = unsafe {
+            let (input, output) = (c_path(&path), c_path(&cut));
+            XmfWebM_CutFile(input.as_ptr(), output.as_ptr(), start * NS_PER_MS, 0, &mut real_start)
+        };
+        assert_eq!(result, 0);
+        assert!((start - 25 * 3_600_000..=start).contains(&(real_start / NS_PER_MS)));
+        let part = Movie::open(&cut);
+        assert_eq!(
+            part.levels(9, 9)[..],
+            movie.levels(9, 9)[movie.frames.len() - part.frames.len()..]
+        );
+
+        // A viewer who comes after 55 days.
+        let buffer = Buffer::new(tested());
+        recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
+        recorder.set_time(1000);
+        let stream = XmfLiveStream_New(0);
+        let mut late = Vec::new();
+        record(Box::new(|index| {
+            let piece = buffer.read_all();
+            // SAFETY: The stream is valid, and the piece is readable.
+            assert_eq!(unsafe { XmfLiveStream_Write(stream, piece.as_ptr(), piece.len()) }, 0);
+            if index == 55 * PER_DAY {
+                let (mut data, mut size, mut time) = (ptr::null(), 0, 0);
+                // SAFETY: The stream is valid, and the pointers are writable.
+                let result = unsafe { XmfLiveStream_GetStart(stream, &mut data, &mut size, &mut time) };
+                assert_eq!(result, 1);
+                assert!((54 * PER_DAY * STEP..=55 * PER_DAY * STEP).contains(&(time / NS_PER_MS)));
+                // SAFETY: The data has this size until the next write.
+                late.extend_from_slice(unsafe { slice::from_raw_parts(data, size) });
+            } else if !late.is_empty() {
+                late.extend(piece);
+            }
+        }));
+        late.extend(buffer.read_all());
+        // SAFETY: Nothing uses it any more.
+        unsafe { XmfLiveStream_Free(stream) };
+        let late = Movie::parse(&late);
+        let first = movie.frames.len() - late.frames.len();
+        assert_eq!(late.times(), movie.times()[first..], "codec {codec}");
+        assert_levels(&late.levels(9, 9), &movie.levels(9, 9)[first..]);
     }
 }
 

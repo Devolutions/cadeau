@@ -59,6 +59,8 @@ pub enum RecorderCodec {
     /// - There is no sound yet: [`RecorderBuilder::init`] fails with [`RecorderBuilder::audio`].
     /// - A file whose size changes may not play on Apple devices.
     /// - [`RecorderBuilder::cues_first`] has no effect.
+    /// - A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded,
+    ///   and nothing tells it. WebM has no such limit.
     H264,
 }
 

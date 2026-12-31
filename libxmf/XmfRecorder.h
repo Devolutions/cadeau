@@ -42,6 +42,8 @@ typedef enum
 	 * - There is no sound yet: XmfRecorder_Init returns false if XmfRecorder_SetAudioFormat gave a format.
 	 * - With XMF_RECORDER_RESIZE_FOLLOW, a file whose size changes may not play on Apple devices.
 	 * - XmfRecorder_SetCuesFirst has no effect.
+	 * - A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded, and
+	 *   nothing tells it. WebM has no such limit.
 	 */
 	XMF_RECORDER_CODEC_H264 = 3,
 } XmfRecorderCodec;

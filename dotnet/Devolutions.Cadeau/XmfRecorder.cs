@@ -52,6 +52,8 @@ namespace Devolutions.Cadeau
         /// is rounded up: the last column or row is there twice. There is no sound yet, so
         /// <see cref="XmfRecorder.Init"/> fails with an audio format. With <see cref="XmfRecorderResizeMode.Follow"/>, a file whose
         /// size changes may not play on Apple devices. <see cref="XmfRecorder.SetCuesFirst"/> has no effect.
+        /// A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded, and
+        /// nothing tells it. WebM has no such limit.
         /// </summary>
         H264 = 3,
     }
