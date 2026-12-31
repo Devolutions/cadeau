@@ -2,11 +2,14 @@
 
 use std::io::{Cursor, Read, Seek};
 
+use xmf_mp4::DecoderConfig;
 use xmf_webm::{
-    cut, join, shorten, split, Av1Config, CodecId, Encryption, LiveStream, ParseError, ProblemKind, Reader, Recording,
-    Recovery, RemuxError, RemuxOptions, SplitLimits, TextCue, Vp9Config,
+    convert_to_webm, cut, join, shorten, split, Av1Config, CodecId, Encryption, LiveStream, ParseError, ProblemKind,
+    Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits, TextCue, TrackEncoding, UnsupportedTracks,
+    Vp9Config, ZlibDecoder,
 };
 
+use super::rewrite::without_useless_units;
 use crate::input::{GrowingFile, Input};
 use crate::seeds::{TestCipher, KEY_ID};
 
@@ -285,6 +288,35 @@ pub(crate) fn live(data: &[u8]) {
     }
 }
 
+/// Returns the shortest packet with the same sound frames. The writer can make a packet longer before it encrypts it.
+fn without_opus_padding(packet: &[u8]) -> Vec<u8> {
+    const HAS_PADDING: u8 = 1 << 6;
+
+    let [first, count, data @ ..] = packet else {
+        return packet.to_vec();
+    };
+    if first & 3 != 3 {
+        return packet.to_vec();
+    }
+    let mut data = data;
+    if count & HAS_PADDING != 0 {
+        let Some(more) = data.iter().position(|byte| *byte != 255) else {
+            return packet.to_vec();
+        };
+        let len = 254 * more + usize::from(data[more]);
+        data = &data[more + 1..];
+        data = &data[..data.len().saturating_sub(len)];
+    }
+    // One frame, two of the same size, or two with the size of the first one do not need the number.
+    let first = first & !3;
+    match count & !HAS_PADDING {
+        1 => [&[first], data].concat(),
+        2 => [&[first | 1], data].concat(),
+        0x82 => [&[first | 2], data].concat(),
+        count => [&[first | 3, count], data].concat(),
+    }
+}
+
 /// Returns the data of all the frames that are not empty, except those of AV1, whose delimiters are not copied. Also returns
 /// whether all the key frames of a VP9 video are whole.
 fn decrypted(file: &[u8], options: &RemuxOptions, key: TestCipher) -> Result<(Vec<Vec<u8>>, bool), RemuxError> {
@@ -301,7 +333,12 @@ fn decrypted(file: &[u8], options: &RemuxOptions, key: TestCipher) -> Result<(Ve
             are_whole &= track.codec_id == CodecId::Vp9 && Vp9Config::from_packet(frame.data).is_some();
         }
         if !frame.data.is_empty() && track.codec_id != CodecId::Av1 {
-            all.push(frame.data.to_vec());
+            let is_opus = matches!(track.codec_id, CodecId::Opus);
+            all.push(if is_opus {
+                without_opus_padding(frame.data)
+            } else {
+                frame.data.to_vec()
+            });
         }
     }
     // A copy puts the frames of a damaged file in the order of their times.
@@ -350,5 +387,164 @@ pub(crate) fn encryption(data: &[u8]) {
         // The copy keeps a few values that the reader refuses. The right key seems wrong when a key frame is damaged.
         Err(RemuxError::Parse(ParseError::WrongKey { .. })) => assert!(!are_whole, "the key is right"),
         Err(_) => {}
+    }
+}
+
+/// Replaces zlib: `xmf-webm` does not know what decompresses.
+struct Twice;
+
+impl ZlibDecoder for Twice {
+    fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {
+        let is_valid = data.first() != Some(&0xFF) && data.len() <= max_len / 2;
+        is_valid.then(|| data.repeat(2))
+    }
+}
+
+/// Reads the attachments of a file, in small pieces.
+fn read_attachments<R: Read + Seek>(reader: &mut Reader<R>, len: usize) {
+    let sizes: Vec<_> = reader.attachments().iter().map(|file| file.size).collect();
+    for (index, size) in sizes.into_iter().enumerate().take(8) {
+        assert!(size <= len as u64, "an attachment is larger than the file");
+        let (mut offset, mut buffer) = (0, [0; 999]);
+        while let Ok(count @ 1..) = reader.read_attachment(index, offset, &mut buffer) {
+            offset += count as u64;
+        }
+        assert_eq!(offset, size, "the attachment is in the file");
+    }
+}
+
+/// Reads the pictures and sounds that a WebM file can have. Returns whether nothing is damaged too.
+fn webm_frames<R: Read + Seek>(reader: &mut Reader<R>) -> (Vec<(Vec<u8>, u64)>, bool) {
+    let tracks = reader.header().tracks.clone();
+    for index in 0..tracks.len() {
+        let number = reader.header().track_number(index).expect("the track is there");
+        let is_readable = !matches!(reader.track_encoding(number), Some(TrackEncoding::Compressed));
+        reader.set_track_enabled(number, is_readable);
+    }
+    reader.rewind();
+    let (mut frames, mut is_whole) = (Vec::new(), true);
+    loop {
+        match reader.next_frame() {
+            Ok(Some(packet)) => {
+                let frame = packet.frame;
+                let track = &tracks[usize::from(frame.track.get()) - 1];
+                if track.is_text() || matches!(track.codec_id, CodecId::Other(_)) {
+                    continue;
+                }
+                let is_av1 = track.codec_id == CodecId::Av1;
+                // The writer removes some units, and frames that are empty.
+                let data = Some(frame.data).filter(|_| is_av1).and_then(without_useless_units);
+                let data = data.unwrap_or_else(|| frame.data.to_vec());
+                if !data.is_empty() {
+                    frames.push((data, frame.timestamp_ns));
+                }
+            }
+            Ok(None) => return (frames, is_whole),
+            Err(_) => is_whole = false,
+        }
+    }
+}
+
+/// Reads a Matroska file with what WebM does not have, and makes a WebM file from it.
+pub(crate) fn matroska(data: &[u8]) {
+    let (kind, file) = data.split_first().unwrap_or((&0, &[]));
+    let new = || {
+        let mut reader = Reader::new_matroska(Cursor::new(file)).ok()?;
+        if kind & 1 == 0 {
+            reader.set_zlib_decoder(Twice);
+        }
+        Some(reader)
+    };
+    let Some(mut reader) = new() else { return };
+    read_attachments(&mut reader, file.len());
+    let configs: Vec<_> = reader
+        .header()
+        .tracks
+        .iter()
+        .map(|track| DecoderConfig::parse(track.codec_private.as_deref()?))
+        .collect();
+    let (mut total, mut steps) = (0, 0);
+    let mut picture = Vec::new();
+    loop {
+        match reader.next_frame() {
+            Ok(Some(packet)) => {
+                let frame = packet.frame;
+                total += frame.data.len();
+                if let Some(config) = &configs[usize::from(frame.track.get()) - 1] {
+                    let _ = config.unpack(frame.data, frame.is_keyframe, &mut picture);
+                    // Lengths of one byte can become start codes.
+                    assert!(picture.len() <= 5 * frame.data.len() + 5 * file.len());
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+        steps += 1;
+        assert!(steps <= file.len(), "more frames than bytes");
+    }
+    assert!(total <= 2 * file.len(), "{total} bytes from {}", file.len());
+
+    let unsupported = if kind & 2 == 0 {
+        UnsupportedTracks::LeaveOut
+    } else {
+        UnsupportedTracks::Refuse
+    };
+    let mut reader = new().expect("it was opened before");
+    let track_count = reader.header().tracks.len();
+    let result = convert_to_webm(&mut reader, Cursor::new(Vec::new()), unsupported);
+    let Ok((output, _)) = result else { return };
+    let mut copy = Reader::new(Cursor::new(output.into_inner())).expect("the copy is valid");
+    let tracks = &copy.header().tracks;
+    assert!(tracks.len() <= track_count);
+    assert!(tracks
+        .iter()
+        .all(|track| !matches!(track.codec_id, CodecId::Srt | CodecId::Other(_))));
+    assert!(copy.attachments().is_empty());
+    let (mut expected, is_whole) = webm_frames(&mut new().expect("it was opened before"));
+    let (mut copied, _) = webm_frames(&mut copy);
+    if is_whole {
+        // The copy is sorted by time, and each packet of a block now has its own time in the unit of the file.
+        let unit = copy.header().timecode_scale_ns;
+        expected.sort();
+        copied.sort();
+        assert_eq!(copied.len(), expected.len(), "other frames");
+        let mut pairs = copied.iter().zip(&expected);
+        assert!(
+            pairs.all(|((data, time), (old_data, old_time))| data == old_data && time.abs_diff(*old_time) <= unit),
+            "other frames"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seeds;
+
+    #[test]
+    fn valid_files_are_opened() {
+        // Only the file is after the options.
+        for seed in seeds::webm_copy() {
+            let mut reader = open(&seed.data[1..]).expect("the file is valid");
+            assert!(webm_frames(&mut reader).1);
+        }
+    }
+
+    #[test]
+    fn matroska_files_are_converted() {
+        for seed in seeds::webm_matroska() {
+            let (kind, file) = seed.data.split_first().expect("there is a file");
+            matroska(&seed.data);
+            if *kind != 0 {
+                continue;
+            }
+            let mut reader = Reader::new_matroska(Cursor::new(file)).expect("the file is valid");
+            reader.set_zlib_decoder(Twice);
+            let output = Cursor::new(Vec::new());
+            let (output, _) = convert_to_webm(&mut reader, output, UnsupportedTracks::LeaveOut).expect("a copy");
+            let mut copy = Reader::new(output).expect("the copy is valid");
+            let (frames, is_whole) = webm_frames(&mut copy);
+            assert!(is_whole && !frames.is_empty());
+        }
     }
 }

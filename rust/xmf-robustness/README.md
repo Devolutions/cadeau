@@ -14,21 +14,27 @@ the absence of a panic:
 - a picture that can be read is the same after it is written and read again;
 - the result does not depend on how a live stream is cut into pieces, or on where the reader was before;
 - a file without its damaged pictures has none left;
-- a file whose writing fails still has what was flushed before.
+- a file whose writing fails still has what was flushed before;
+- a file with pictures that are encoded again has no original packet of them.
 
 | Target                                  | What it tests                                                                     |
 | --------------------------------------- | --------------------------------------------------------------------------------- |
 | `vp8`, `vp9`, `av1`, `h264`             | Sequences of packets, with changes of size, flushes, and 1 to 4 threads           |
-| `opus`                                  | Sequences of packets, with losses, corrections and resets                         |
-| `png`, `bmp`, `webp`                    | Reading a picture, then writing it in all the formats                             |
+| `opus`, `vorbis`                        | Sequences of packets, with losses, corrections and resets                         |
+| `png`, `bmp`, `webp`, `jpeg`, `avif`    | Reading a picture, then writing it in all the formats                             |
 | `webm-reader`                           | Reading, seeking and choosing tracks, in a file that can grow                     |
 | `webm-copy`, `webm-edit`, `webm-repair` | Copying, cutting, joining, splitting, shortening, checking and repairing          |
 | `webm-live`                             | Joining a live stream                                                             |
 | `webm-encryption`                       | Reading and copying encrypted frames, with, without and with another key           |
+| `webm-matroska`                         | Reading other Matroska files: attachments, compressed frames, conversion to WebM  |
 | `mp4`                                   | Reading, seeking and copying                                                      |
 | `mp4-writer`                            | Writing frames, sound and events in any order, to a file that can fail            |
 | `media-preview`                         | Pictures of a file at several times and sizes, for all the codecs                 |
 | `media-pictures`                        | Leaving out the damaged pictures of a file, or its still parts                    |
+| `media-sound`                           | Sound packets of a file, with wrong times too                                     |
+| `media-rewrite`                         | Encoding some groups of pictures again, and copying the others                    |
+| `media-redact`                          | Hiding an area, which must be black in the whole copy                             |
+| `media-convert`                         | Encoding a file with another codec                                                |
 
 ## Usage
 

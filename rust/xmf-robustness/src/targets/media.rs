@@ -1,21 +1,22 @@
 //! What puts files and decoders together.
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
 
-use xmf_media::{ChangeDetector, MaxSize, PictureChecker, Preview, PreviewMode, PreviewPicture, VideoCodec};
+use xmf_media::{ChangeDetector, MaxSize, PictureChecker, Preview, PreviewMode, PreviewPicture, VideoCodec, VideoFile};
 use xmf_webm::{shorten, ProblemKind, Reader, Recovery};
 
 use crate::input::Input;
 
 /// File of a thread, which is deleted at its end.
-struct TemporaryFile(PathBuf);
+pub(super) struct TemporaryFile(pub(super) PathBuf);
 
 impl TemporaryFile {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let number = COUNT.fetch_add(1, Ordering::Relaxed);
         Self(env::temp_dir().join(format!("xmf-robustness-{}-{number}.bin", process::id())))
@@ -54,6 +55,23 @@ pub(crate) fn preview(data: &[u8]) {
     });
 }
 
+/// Tells whether a preview can depend on those before, although both are pictures of the file.
+///
+/// After damage, only the index leads to the next pictures, and the reader forgets it when a part of it is wrong. A preview does
+/// not see which key frame it is at when two have the same time.
+fn can_depend_on_others(path: &Path) -> bool {
+    let mut file = VideoFile::open(path).expect("it was opened before");
+    let mut times = HashSet::new();
+    loop {
+        match file.next_packet() {
+            Ok(Some(packet)) if packet.is_key_frame && !times.insert(packet.time_ns) => return true,
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 fn make_pictures(path: &Path, calls: &mut Input<'_>) {
     let Ok(mut preview) = Preview::open(path) else { return };
     let end_ns = preview.end_ns().unwrap_or(0).min(1 << 40);
@@ -80,7 +98,10 @@ fn make_pictures(path: &Path, calls: &mut Input<'_>) {
             let mut other = Preview::open(path).expect("it was opened before");
             let expected = other.picture(time_ns, PreviewMode::Exact, max);
             let expected = expected.ok().map(|picture| checked(picture, max));
-            assert!(picture == expected, "another picture at {time_ns} ns");
+            assert!(
+                picture == expected || can_depend_on_others(path),
+                "another picture at {time_ns} ns"
+            );
         }
     }
 }

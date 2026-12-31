@@ -21,6 +21,7 @@ xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus" }
+xmf-vorbis = { path = "../xmf-vorbis" }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }
 xmf-webm = { path = "../xmf-webm" }

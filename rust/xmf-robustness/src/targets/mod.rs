@@ -4,6 +4,8 @@ mod images;
 mod media;
 mod mp4;
 mod mp4_writer;
+mod redact;
+mod rewrite;
 mod sound;
 mod video;
 mod webm;
@@ -11,23 +13,31 @@ mod webm;
 use crate::{seeds, Target};
 
 /// All the targets.
-pub static TARGETS: [Target; 18] = [
+pub static TARGETS: [Target; 26] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
     Target::new("h264", seeds::h264, video::h264),
     Target::new("opus", seeds::opus, sound::opus),
+    Target::new("vorbis", seeds::vorbis, sound::vorbis),
     Target::new("png", seeds::png, images::png),
     Target::new("bmp", seeds::bmp, images::bmp),
     Target::new("webp", seeds::webp, images::webp),
+    Target::new("jpeg", seeds::jpeg, images::jpeg),
+    Target::new("avif", seeds::avif, images::avif),
     Target::new("webm-reader", seeds::webm_reader, webm::reader),
     Target::new("webm-copy", seeds::webm_copy, webm::copy),
     Target::new("webm-edit", seeds::webm_edit, webm::edit),
     Target::new("webm-repair", seeds::webm_repair, webm::repair),
     Target::new("webm-live", seeds::webm_live, webm::live),
     Target::new("webm-encryption", seeds::webm_encryption, webm::encryption),
+    Target::new("webm-matroska", seeds::webm_matroska, webm::matroska),
     Target::new("mp4", seeds::mp4, mp4::mp4),
     Target::new("mp4-writer", seeds::mp4_writer, mp4_writer::mp4_writer),
     Target::new("media-preview", seeds::media_preview, media::preview),
     Target::new("media-pictures", seeds::media_pictures, media::pictures),
+    Target::new("media-sound", seeds::media_sound, sound::media),
+    Target::new("media-rewrite", seeds::media_rewrite, rewrite::rewrite),
+    Target::new("media-redact", seeds::media_redact, redact::redact),
+    Target::new("media-convert", seeds::media_convert, redact::convert),
 ];

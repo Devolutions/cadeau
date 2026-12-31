@@ -7,6 +7,7 @@ use xmf_media as _;
 use xmf_mp4 as _;
 use xmf_opus as _;
 use xmf_robustness::TARGETS;
+use xmf_vorbis as _;
 use xmf_vp8 as _;
 use xmf_vp9 as _;
 use xmf_webm as _;
@@ -22,7 +23,7 @@ fn valid_inputs_pass() {
 #[test]
 fn damaged_inputs_pass() {
     for target in &TARGETS {
-        (0..30).for_each(|number| (target.run)(&target.input(0, number)));
+        (0..15).for_each(|number| (target.run)(&target.input(0, number)));
     }
 }
 

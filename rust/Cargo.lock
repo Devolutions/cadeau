@@ -1730,6 +1730,7 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
+ "xmf-vorbis",
  "xmf-vp8",
  "xmf-vp9",
  "xmf-webm",

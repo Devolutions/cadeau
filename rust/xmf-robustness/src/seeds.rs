@@ -8,8 +8,8 @@ use xmf_h264::access_units;
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
 use xmf_opus::{Channels, SampleRate, StreamHeader};
 use xmf_webm::{
-    Av1Config, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, SegmentHeader, Tag, TextCue,
-    TextKind, Track, Vp9Config,
+    Av1Config, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, SegmentHeader, Tag,
+    TextCue, TextKind, Track, Vp9Config,
 };
 
 use crate::input::PacketWriter;
@@ -222,6 +222,92 @@ pub(crate) fn opus() -> Vec<Seed> {
     seeds
 }
 
+/// Returns the headers, as they are in WebM, and the packets of an Ogg file with one Vorbis stream.
+fn vorbis_packets(name: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+    const PAGE_HEADER_LEN: usize = 27;
+
+    let file = read("xmf-vorbis", name);
+    let mut packets = vec![Vec::new()];
+    let mut rest = &file[..];
+    while let Some(&count) = rest.get(PAGE_HEADER_LEN - 1) {
+        let (lengths, mut data) = rest[PAGE_HEADER_LEN..].split_at(count.into());
+        for &len in lengths {
+            let (part, others) = data.split_at(len.into());
+            packets.last_mut().expect("never empty").extend(part);
+            if len < 255 {
+                packets.push(Vec::new());
+            }
+            data = others;
+        }
+        rest = data;
+    }
+    packets.pop();
+    let sound = packets.split_off(3);
+    let mut headers = vec![2];
+    for header in &packets[..2] {
+        headers.resize(headers.len() + header.len() / 255, 255);
+        headers.push((header.len() % 255).to_le_bytes()[0]);
+    }
+    headers.extend(packets.concat());
+    (headers, sound)
+}
+
+const VORBIS_FILES: [&str; 4] = ["mono.ogg", "stereo.ogg", "surround.ogg", "other-encoder.ogg"];
+
+/// Writes `private` with its length, after the options.
+fn with_private_data(options: &[u8], private: &[u8]) -> PacketWriter {
+    let len = u16::try_from(private.len()).expect("the headers are short");
+    PacketWriter::new(&[options, &len.to_le_bytes(), private].concat())
+}
+
+pub(crate) fn vorbis() -> Vec<Seed> {
+    let mut random = Random::new(4);
+    let mut seeds = Vec::new();
+    for name in VORBIS_FILES {
+        let (headers, packets) = vorbis_packets(name);
+        for start in 0..8 {
+            let mut writer = with_private_data(&[], &headers);
+            for packet in packets.iter().skip(start * 3).take(12) {
+                writer.add(
+                    [0, 1, 2, 4, 5, 15, 0xE4][random.below(if start < 4 { 5 } else { 7 })],
+                    packet,
+                );
+            }
+            seeds.push(writer.into_seed());
+        }
+    }
+    seeds
+}
+
+pub(crate) fn media_sound() -> Vec<Seed> {
+    let mut random = Random::new(5);
+    let opus = StreamHeader::new(SampleRate::Hz48000, Channels::Stereo, 312).to_bytes();
+    let opus = ["voice-stereo.bit", "changes.bit"].map(|name| (0, opus.to_vec(), opus_packets(name)));
+    let vorbis = VORBIS_FILES
+        .map(vorbis_packets)
+        .map(|(headers, packets)| (1, headers, packets));
+    let mut seeds = Vec::new();
+    for (codec, private, packets) in opus.into_iter().chain(vorbis) {
+        for start in 0..4 {
+            // The delay is 6.5 ms, or none.
+            let options: &[u8] = if start % 2 == 0 {
+                &[codec, 0]
+            } else {
+                &[codec, 5, 0x14, 5]
+            };
+            let mut writer = with_private_data(options, &private);
+            for packet in packets.iter().skip(start * 5).take(16) {
+                writer.add(
+                    [0, 4, 4, 4, 29, 0xA4][random.below(if start < 2 { 4 } else { 6 })],
+                    packet,
+                );
+            }
+            seeds.push(writer.into_seed());
+        }
+    }
+    seeds
+}
+
 fn files(files: impl IntoIterator<Item = Vec<u8>>) -> Vec<Seed> {
     let seed = |data| Seed { data, starts: vec![0] };
     files.into_iter().map(seed).collect()
@@ -329,6 +415,39 @@ pub(crate) fn webp() -> Vec<Seed> {
     files(names.map(|name| read("xmf-webp", name)).into_iter().chain(ours))
 }
 
+pub(crate) fn avif() -> Vec<Seed> {
+    let names = [
+        "animated.avif",
+        "gray.avif",
+        "i420-10bit.avif",
+        "i420.avif",
+        "i444-alpha.avif",
+        "premultiplied.avif",
+        "rgb.avif",
+    ];
+    files(names.map(|name| read("xmf-avif", name)))
+}
+
+pub(crate) fn jpeg() -> Vec<Seed> {
+    let names = [
+        "411.jpg",
+        "420.jpg",
+        "422.jpg",
+        "440.jpg",
+        "444.jpg",
+        "averages.jpg",
+        "cmyk.jpg",
+        "gray.jpg",
+        "partial.jpg",
+        "progressive.jpg",
+        "rgb.jpg",
+        "scans.jpg",
+        "ycck.jpg",
+    ];
+    let ours = pictures(ImageFormat::Jpeg, &[EncodeOptions::default()]);
+    files(names.map(|name| read("xmf-jpeg", name)).into_iter().chain(ours))
+}
+
 /// ID of the key of the encrypted recordings.
 pub(crate) const KEY_ID: &[u8] = b"key";
 
@@ -408,20 +527,21 @@ fn webm_file(video: Track, packets: &[Vec<u8>], is_live: bool, cues_room: Option
     muxer.finalize().expect("there are frames").into_inner()
 }
 
+/// Makes an element of a WebM file. The payload must have less than 16 KB.
+fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let len = match payload.len() {
+        len @ 0..=126 => vec![0x80 | len.to_le_bytes()[0]],
+        len => {
+            let [high, low] = u16::try_from(len).unwrap_or(0).to_be_bytes();
+            vec![0x40 | high, low]
+        }
+    };
+    [id, &len, payload].concat()
+}
+
 /// Makes a file with what the muxer does not write: several frames in a block, and frames without their first bytes.
 fn webm_with_laces() -> Vec<u8> {
     // Up to 126 bytes, or an unknown size.
-    fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
-        let len = match payload.len() {
-            len @ 0..=126 => vec![0x80 | len.to_le_bytes()[0]],
-            len => {
-                let [high, low] = u16::try_from(len).unwrap_or(0).to_be_bytes();
-                vec![0x40 | high, low]
-            }
-        };
-        [id, &len, payload].concat()
-    }
-
     const ENCODINGS: &[u8] = &[0x6D, 0x80];
     const ENCODING: &[u8] = &[0x62, 0x40];
     const COMPRESSION: &[u8] = &[0x50, 0x34];
@@ -443,6 +563,7 @@ fn webm_with_laces() -> Vec<u8> {
         element(&[0xD7], &[2]),
         element(&[0x83], &[2]),
         element(&[0x86], b"A_VORBIS"),
+        element(&[0xE1], &element(&[0x9F], &[2])),
     ];
     let tracks = [element(&[0xAE], &video.concat()), element(&[0xAE], &sound.concat())].concat();
     let info = element(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]);
@@ -495,6 +616,111 @@ fn webm(options: &[&[u8]]) -> Vec<Seed> {
             seeds.push(Seed {
                 data: [options, recording.as_slice()].concat(),
                 starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
+}
+
+/// Makes a Matroska file with codecs that WebM does not have, and subtitles.
+fn matroska_with_codecs() -> Vec<u8> {
+    let mut header = SegmentHeader::new("xmf");
+    let size = Dimensions::new(64, 48);
+    let pictures = h264_packets("xmf-mp4", "Static.264");
+    let mut h264 = Track::video(CodecId::Other(b"V_MPEG4/ISO/AVC".to_vec()), size);
+    h264.codec_private = Some(avc_packet(&pictures[0]).0);
+    let h264 = header.add_track(h264).expect("the track is valid");
+    let srt = header.add_track(Track::srt()).expect("the track is valid");
+    let vp8 = Track::video(CodecId::Vp8, size);
+    let vp8 = header.add_track(vp8).expect("the track is valid");
+    header.cues_track = Some(vp8);
+    header.tags = vec![Tag::new("TITLE", "a film")];
+
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+    for (index, picture) in (0..).zip(pictures.iter().cycle().take(8)) {
+        let picture = avc_packet(picture).1;
+        let text = b"<i>one</i> &amp; <font color=\"red\">two</font>";
+        let frames = [(h264, &picture[..]), (vp8, &[0, index, 7]), (srt, text)];
+        for (track, data) in frames {
+            let frame = Frame {
+                track,
+                timestamp_ns: u64::from(index) * 40 * MS,
+                is_keyframe: index % 5 == 0 || track == srt,
+                discard_padding_ns: None,
+                data: &data[..data.len().min(60)],
+            };
+            let mut packet = Packet::new(frame);
+            packet.duration_ns = Some(30 * MS).filter(|_| track == srt);
+            muxer.write_packet(packet).expect("the frame is valid");
+        }
+    }
+    muxer.finalize().expect("there are frames").into_inner()
+}
+
+/// Makes a Matroska file with compressed frames, and with attachments.
+fn matroska_with_attachments() -> Vec<u8> {
+    let compression = element(&[0x50, 0x34], &element(&[0x42, 0x54], &[0]));
+    let compressed = element(&[0x6D, 0x80], &element(&[0x62, 0x40], &compression));
+    let track = |number: u8, kind: u8, codec: &[u8], others: &[u8]| {
+        let content = [
+            element(&[0xD7], &[number]),
+            element(&[0x83], &[kind]),
+            element(&[0x86], codec),
+            others.to_vec(),
+        ];
+        element(&[0xAE], &content.concat())
+    };
+    let size = element(&[0xE0], &[element(&[0xB0], &[64]), element(&[0xBA], &[48])].concat());
+    let tracks = [
+        track(1, 1, b"V_VP8", &[size, compressed.clone()].concat()),
+        track(2, 17, b"S_TEXT/UTF8", &compressed),
+        track(3, 17, b"S_TEXT/ASS", &[]),
+    ];
+    let attachment = |name: &[u8], data: &[u8]| {
+        let content = [
+            element(&[0x46, 0x6E], name),
+            element(&[0x46, 0x60], b"text/plain"),
+            element(&[0x46, 0x7E], b"About this"),
+            element(&[0x46, 0x5C], data),
+        ];
+        element(&[0x61, 0xA7], &content.concat())
+    };
+    let attachments = [attachment(b"notes.txt", &[b'a'; 1500]), attachment(b"empty", b"")];
+    let text = |data: &[u8]| {
+        let block = [&[0x82, 0, 5, 0], data].concat();
+        element(&[0xA0], &[element(&[0xA1], &block), element(&[0x9B], &[20])].concat())
+    };
+    let cluster = |time: u8| {
+        let blocks = [
+            element(&[0xE7], &[time]),
+            element(&[0xA3], b"\x81\x00\x00\x80key"),
+            text(b"<b>one</b> "),
+            element(&[0xA3], b"\x83\x00\x08\x80other"),
+            element(&[0xA3], b"\x81\x00\x28\x00delta"),
+        ];
+        element(&[0x1F, 0x43, 0xB6, 0x75], &blocks.concat())
+    };
+    let segment = [
+        element(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &element(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]),
+        ),
+        element(&[0x16, 0x54, 0xAE, 0x6B], &tracks.concat()),
+        element(&[0x19, 0x41, 0xA4, 0x69], &attachments.concat()),
+        cluster(0),
+        cluster(80),
+    ];
+    let header = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"matroska"));
+    [header, element(&[0x18, 0x53, 0x80, 0x67], &segment.concat())].concat()
+}
+
+pub(crate) fn webm_matroska() -> Vec<Seed> {
+    let mut seeds = webm(&[&[0]]);
+    for file in [matroska_with_codecs(), matroska_with_attachments()] {
+        for kind in 0..3 {
+            seeds.push(Seed {
+                data: [&[kind], file.as_slice()].concat(),
+                starts: vec![0, 1],
             });
         }
     }
@@ -666,6 +892,47 @@ pub(crate) fn media_pictures() -> Vec<Seed> {
             starts: vec![0, 4],
         })
         .collect()
+}
+
+pub(crate) fn media_rewrite() -> Vec<Seed> {
+    let options = [
+        [0, 0b010, 0, 0],
+        [3, 0b101, 0, 0],
+        [6, 0xFF, 0xFF, 0],
+        [1, 0b110, 0, 220],
+    ];
+    let files = videos()
+        .into_iter()
+        .chain([mp4_file(false, true, usize::MAX), mp4_file(true, false, usize::MAX)]);
+    files
+        .flat_map(|file| options.map(|options| [&options[..], &file].concat()))
+        .map(|data| Seed {
+            data,
+            starts: vec![0, 4],
+        })
+        .collect()
+}
+
+/// Files with pictures, after the options of a target: two of them for each file.
+fn videos_with(options: &[&[u8]]) -> Vec<Seed> {
+    let files = videos().into_iter().chain([mp4_file(false, false, usize::MAX)]);
+    let options = options.iter().cycle();
+    files
+        .flat_map(|file| [file.clone(), file])
+        .zip(options)
+        .map(|(file, options)| Seed {
+            data: [options, file.as_slice()].concat(),
+            starts: vec![0, options.len()],
+        })
+        .collect()
+}
+
+pub(crate) fn media_redact() -> Vec<Seed> {
+    videos_with(&[&[20, 20, 200, 210, 0, 255, 0], &[100, 0, 255, 30, 70, 90, 3]])
+}
+
+pub(crate) fn media_convert() -> Vec<Seed> {
+    videos_with(&[&[0, 4, 200], &[1, 8, 20], &[2, 1, 60], &[3, 4, 30]])
 }
 
 /// Makes an MP4 file whose pictures have `max_len` bytes at most, except the key frames.
