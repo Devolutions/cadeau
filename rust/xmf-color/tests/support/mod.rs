@@ -6,7 +6,7 @@ use std::env;
 use std::path::PathBuf;
 
 use libloading::Library;
-use xmf_color::{Plane, PlaneMut, Size, Yuv420, Yuv420Mut};
+use xmf_color::{Plane, PlaneMut, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut};
 
 /// Path of the DLL to compare with. Without it, `build-deps/reference/xmf.dll` is used.
 pub(crate) const DLL_VARIABLE: &str = "XMF_REFERENCE_LIBRARY";
@@ -191,4 +191,23 @@ fn assert_image(image: &Image, size: Size) {
 
 fn to_u32(value: usize) -> u32 {
     u32::try_from(value).expect("test sizes fit in 32 bits")
+}
+
+/// Planes of a 4:4:4 image to read, with the same stride.
+pub(crate) fn read_yuv444(planes: &[Vec<u8>; 3], stride: usize) -> Yuv444<'_> {
+    let [y, u, v] = [0, 1, 2].map(|i| Plane {
+        data: &planes[i],
+        stride,
+    });
+    Yuv444 { y, u, v }
+}
+
+/// Planes of a 4:4:4 image to write, with the same stride.
+pub(crate) fn write_yuv444(planes: &mut [Vec<u8>; 3], stride: usize) -> Yuv444Mut<'_> {
+    let [y, u, v] = planes;
+    Yuv444Mut {
+        y: PlaneMut { data: y, stride },
+        u: PlaneMut { data: u, stride },
+        v: PlaneMut { data: v, stride },
+    }
 }

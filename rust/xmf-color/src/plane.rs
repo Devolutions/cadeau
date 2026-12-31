@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use crate::error::{ConvertError, PlaneName};
 
 /// Size of a BGRA pixel in bytes.
@@ -100,14 +102,30 @@ pub struct Rect {
     pub height: usize,
 }
 
+impl<'a> Plane<'a> {
+    /// The bytes from the start of a row.
+    pub(crate) fn row(self, y: usize) -> &'a [u8] {
+        &self.data[y * self.stride..]
+    }
+}
+
+impl PlaneMut<'_> {
+    /// The bytes from the start of a row.
+    pub(crate) fn row_mut(&mut self, y: usize) -> &mut [u8] {
+        &mut self.data[y * self.stride..]
+    }
+}
+
 impl Size {
-    fn is_empty(self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
 }
 
 impl Rect {
-    pub(crate) fn whole(size: Size) -> Self {
+    /// All of a frame.
+    #[must_use]
+    pub fn whole(size: Size) -> Self {
         Self {
             x: 0,
             y: 0,
@@ -116,31 +134,45 @@ impl Rect {
         }
     }
 
-    /// Grows the rectangle to whole 2x2 blocks, without leaving the frame.
-    ///
-    /// The result starts at even coordinates, and has an odd size only at an odd edge of the frame.
-    pub(crate) fn align_to_blocks(self, size: Size) -> Result<Self, ConvertError> {
-        let error = ConvertError::RectOutOfBounds { rect: self, size };
-
-        let right = self.x.checked_add(self.width).filter(|right| *right <= size.width);
-        let bottom = self.y.checked_add(self.height).filter(|bottom| *bottom <= size.height);
-        let (Some(right), Some(bottom)) = (right, bottom) else {
-            return Err(error);
-        };
-
-        if self.width == 0 || self.height == 0 {
-            return Ok(Self::default());
+    /// Checks that the rectangle is inside the frame.
+    pub(crate) fn check(self, size: Size) -> Result<(), ConvertError> {
+        let is_inside = |start: usize, len: usize, end: usize| start.checked_add(len).is_some_and(|sum| sum <= end);
+        if is_inside(self.x, self.width, size.width) && is_inside(self.y, self.height, size.height) {
+            Ok(())
+        } else {
+            Err(ConvertError::RectOutOfBounds { rect: self, size })
         }
+    }
 
-        let (x, y) = (self.x & !1, self.y & !1);
+    /// Grows a rectangle that is inside the frame to whole blocks of this width and height, without leaving the frame.
+    ///
+    /// An empty one stays empty.
+    pub(crate) fn grow(self, [block_width, block_height]: [usize; 2], size: Size) -> Self {
+        if self.width == 0 || self.height == 0 {
+            return Self::default();
+        }
+        // The planes have room for the frame, so the ends are far from the integer limit.
+        let grow = |start: usize, len: usize, block: usize, end: usize| {
+            let first = start / block * block;
+            (first, (start + len).next_multiple_of(block).min(end) - first)
+        };
+        let (x, width) = grow(self.x, self.width, block_width, size.width);
+        let (y, height) = grow(self.y, self.height, block_height, size.height);
+        Self { x, y, width, height }
+    }
 
-        // `size` was validated, so the right and bottom edges are far from the integer limit.
-        Ok(Self {
-            x,
-            y,
-            width: (right + right % 2).min(size.width) - x,
-            height: (bottom + bottom % 2).min(size.height) - y,
+    /// The part of the rectangle in these rows, if any.
+    pub(crate) fn rows_in(self, rows: &Range<usize>) -> Option<Self> {
+        let (start, end) = (self.y.max(rows.start), (self.y + self.height).min(rows.end));
+        (start < end && self.width > 0).then(|| Self {
+            y: start,
+            height: end - start,
+            ..self
         })
+    }
+
+    pub(crate) fn rows(self) -> Range<usize> {
+        self.y..self.y + self.height
     }
 }
 

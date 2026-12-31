@@ -1,4 +1,4 @@
-//! Times the conversions on a 1920x1200 frame, against the reference DLL if there is one.
+//! Times the conversions on a 1920x1200 frame, on one thread, against the reference DLL if there is one.
 //!
 //! ```powershell
 //! $env:XMF_REFERENCE_LIBRARY = 'C:\path\to\xmf.dll'
@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use support::{noise, Image, Reference};
 use xmf_color::{
-    bgra_to_yuv420, bgra_to_yuv444, scalar, yuv420_to_bgra, yuv444_to_bgra, Plane, PlaneMut, Size, Yuv444, Yuv444Mut,
+    avc444_to_bgra, bgra_to_avc444, bgra_to_yuv420, bgra_to_yuv444, scalar, yuv420_to_bgra, yuv444_to_bgra, Avc444,
+    Avc444Layout, Avc444Mut, ChromaFilter, Plane, PlaneMut, Rect, Size, Threads, Yuv444, Yuv444Mut,
 };
 
 const SIZE: Size = Size {
@@ -115,6 +116,9 @@ fn main() {
     compare("YCbCr to BGRA", &mut versions);
 
     compare_yuv444(src);
+    for layout in [Avc444Layout::V1, Avc444Layout::V2] {
+        compare_avc444(src, layout);
+    }
 }
 
 fn compare_yuv444(src: Plane<'_>) {
@@ -160,4 +164,56 @@ fn compare_yuv444(src: Plane<'_>) {
         ),
     ];
     compare("YCbCr 4:4:4 to BGRA", &mut versions);
+}
+
+fn compare_avc444(src: Plane<'_>, layout: Avc444Layout) {
+    let mut views = [(); 4].map(|()| Image::new(SIZE, 0, 0));
+    let whole = [Rect::whole(SIZE)];
+    let [main, auxiliary, fast_main, fast_auxiliary] = &mut views;
+    let view = |main, auxiliary| Avc444Mut {
+        main: Some(Image::as_yuv_mut(main)),
+        auxiliary: Some(Image::as_yuv_mut(auxiliary)),
+        size: SIZE,
+        layout,
+    };
+    let (mut for_scalar, mut for_simd) = (view(main, auxiliary), view(fast_main, fast_auxiliary));
+    let mut versions: Vec<Version<'_>> = vec![
+        (
+            "scalar",
+            Box::new(|| scalar::bgra_to_avc444(black_box(src), SIZE, &mut for_scalar).expect("valid planes")),
+        ),
+        (
+            "fast",
+            Box::new(|| {
+                bgra_to_avc444(black_box(src), SIZE, &mut for_simd, &whole, Threads::NONE).expect("valid planes");
+            }),
+        ),
+    ];
+    compare(&format!("BGRA to AVC444 {layout:?}"), &mut versions);
+    drop(versions);
+
+    let src = Avc444 {
+        main: views[0].as_yuv(),
+        auxiliary: views[1].as_yuv(),
+        size: SIZE,
+        layout,
+    };
+    let filter = ChromaFilter::default();
+    let mut frames = [(); 2].map(|()| vec![0; STRIDE * SIZE.height]);
+    let [for_scalar, for_simd] = &mut frames;
+    let [mut for_scalar, mut for_simd] = [for_scalar, for_simd].map(|data| PlaneMut { data, stride: STRIDE });
+    let mut versions: Vec<Version<'_>> = vec![
+        (
+            "scalar",
+            Box::new(|| scalar::avc444_to_bgra(black_box(&src), filter, &mut for_scalar, SIZE).expect("valid planes")),
+        ),
+        (
+            "fast",
+            Box::new(|| {
+                avc444_to_bgra(black_box(&src), filter, &mut for_simd, SIZE, &whole, Threads::NONE)
+                    .expect("valid planes");
+            }),
+        ),
+    ];
+    compare(&format!("AVC444 {layout:?} to BGRA"), &mut versions);
 }

@@ -146,7 +146,15 @@ pub(crate) fn forward<K: Kernels>(
         (dst.u.data.len(), dst.u.stride),
         (dst.v.data.len(), dst.v.stride),
     )?;
-    let rect = rect.align_to_blocks(size)?;
+    rect.check(size)?;
+    forward_part::<K>(src, dst, 0, rect.grow([2, 2], size));
+    Ok(())
+}
+
+/// Converts whole blocks, which can only end with half a block at the edges of the frame.
+///
+/// `dst` starts at the row `first_row` of the frame, which is even.
+pub(crate) fn forward_part<K: Kernels>(src: Plane<'_>, dst: &mut Yuv420Mut<'_>, first_row: usize, rect: Rect) {
     let end = rect.y + rect.height;
 
     for top in (rect.y..end).step_by(2) {
@@ -157,19 +165,18 @@ pub(crate) fn forward<K: Kernels>(
             &[]
         };
 
-        K::luma_row(top_row, row_mut(&mut dst.y, rect.x, top, rect.width));
+        let line = top - first_row;
+        K::luma_row(top_row, row_mut(&mut dst.y, rect.x, line, rect.width));
 
         if !bottom_row.is_empty() {
-            K::luma_row(bottom_row, row_mut(&mut dst.y, rect.x, top + 1, rect.width));
+            K::luma_row(bottom_row, row_mut(&mut dst.y, rect.x, line + 1, rect.width));
         }
 
-        let (x, y, width) = (rect.x / 2, top / 2, rect.width.div_ceil(2));
+        let (x, y, width) = (rect.x / 2, line / 2, rect.width.div_ceil(2));
         let u = row_mut(&mut dst.u, x, y, width);
         let v = row_mut(&mut dst.v, x, y, width);
         K::chroma_row(top_row, bottom_row, u, v);
     }
-
-    Ok(())
 }
 
 pub(crate) fn backward<K: Kernels>(
@@ -186,7 +193,8 @@ pub(crate) fn backward<K: Kernels>(
         (src.u.data.len(), src.u.stride),
         (src.v.data.len(), src.v.stride),
     )?;
-    let rect = rect.align_to_blocks(size)?;
+    rect.check(size)?;
+    let rect = rect.grow([2, 2], size);
     let (chroma_x, chroma_width) = (rect.x / 2, rect.width.div_ceil(2));
 
     for line in rect.y..rect.y + rect.height {

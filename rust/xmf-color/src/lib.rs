@@ -10,6 +10,9 @@
 //! [`yuv_to_bgra`] also accepts the other formats of video decoders, with the exact colors.
 //! [`scale_bgra`] makes images smaller.
 //!
+//! The functions that end with `_rects` convert the parts of a large image that changed, on one or more [`Threads`].
+//! [`avc444_to_bgra`] and [`bgra_to_avc444`] are for the two views that the Remote Desktop Protocol makes of a 4:4:4 image.
+//!
 //! # Examples
 //!
 //! ```
@@ -37,21 +40,28 @@
 
 #![forbid(unsafe_code)]
 
+mod avc444;
 mod convert;
 mod error;
 mod plane;
+mod regions;
 pub mod scalar;
 mod scale;
 mod simd;
 mod yuv;
 mod yuv444;
 
+pub use avc444::{
+    avc444_to_bgra, avc444_to_yuv444, bgra_to_avc444, bgra_to_avc444_changes, Avc444, Avc444Changes, Avc444Layout,
+    Avc444Mut, ChromaFilter,
+};
 pub use convert::{
     bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, bgra_to_yuv420_rect, yuv420_row_to_bgra, yuv420_to_bgra,
     yuv420_to_bgra_rect,
 };
 pub use error::{ConvertError, PlaneName};
 pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut};
+pub use regions::{bgra_to_yuv420_rects, bgra_to_yuv444_rects, yuv420_to_bgra_rects, yuv444_to_bgra_rects, Threads};
 pub use scale::scale_bgra;
 pub use yuv::{yuv_to_bgra, ChromaFormat, Matrix, Range, YuvFormat, YuvImage};
 pub use yuv444::{bgra_row_to_yuv444, bgra_to_yuv444, yuv444_row_to_bgra, yuv444_to_bgra};

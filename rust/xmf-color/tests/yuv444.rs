@@ -4,32 +4,13 @@
 
 mod support;
 
-use support::noise;
+use support::{noise, read_yuv444 as read, write_yuv444 as write};
 use xmf_color::{
     bgra_row_to_yuv444, bgra_to_yuv420, bgra_to_yuv444, scalar, yuv420_to_bgra, yuv444_row_to_bgra, yuv444_to_bgra,
     ConvertError, Plane, PlaneMut, PlaneName, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut,
 };
 
 const FILL: u8 = 0xA5;
-
-type Planes = [Vec<u8>; 3];
-
-fn read(planes: &Planes, stride: usize) -> Yuv444<'_> {
-    let [y, u, v] = [0, 1, 2].map(|i| Plane {
-        data: &planes[i],
-        stride,
-    });
-    Yuv444 { y, u, v }
-}
-
-fn write(planes: &mut Planes, stride: usize) -> Yuv444Mut<'_> {
-    let [y, u, v] = planes;
-    Yuv444Mut {
-        y: PlaneMut { data: y, stride },
-        u: PlaneMut { data: u, stride },
-        v: PlaneMut { data: v, stride },
-    }
-}
 
 /// Length of a plane whose last row ends without padding.
 fn len(row: usize, stride: usize, size: Size) -> usize {

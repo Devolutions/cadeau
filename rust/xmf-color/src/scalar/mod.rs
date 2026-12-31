@@ -3,6 +3,10 @@
 //! They define the expected results, and follow the C code closely. The functions at the crate
 //! root return the same bytes faster, so use these only to check them.
 
+mod avc444;
+
+pub use avc444::{avc444_to_bgra, bgra_to_avc444};
+
 use crate::convert::{backward, forward, Kernels};
 use crate::error::ConvertError;
 use crate::plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut, BYTES_PER_PIXEL};
