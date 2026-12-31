@@ -346,6 +346,40 @@ fn bad_arguments_of_jpeg_are_errors() {
 }
 
 #[test]
+fn avif_images_are_loaded() {
+    let file = include_bytes!("../../xmf-avif/tests/data/i444-alpha.avif");
+    let directory = TempDir::new("avif");
+    let (path, text) = directory.file("a.avif");
+    fs::write(path, file).unwrap();
+    let image = load(&text).unwrap();
+    assert_eq!((image.size, image.step), ((83, 61), 83 * 4));
+    assert!(image.data.chunks(4).any(|pixel| pixel[3] < 255));
+
+    // The extension does not matter.
+    let (path, text) = directory.file("a.bin");
+    let load_avif = |name: *const _| {
+        let (mut data, mut width, mut height) = (ptr::null_mut(), 0, 0);
+        let result = unsafe { XmfAvif_LoadFile(name, &mut data, &mut width, &mut height, ptr::null_mut()) };
+        result.then(|| {
+            assert_eq!((width, height), (83, 61));
+            let copy = unsafe { slice::from_raw_parts(data, 83 * 61 * 4) }.to_vec();
+            unsafe { XmfImage_FreeData(data) };
+            copy
+        })
+    };
+    fs::write(&path, file).unwrap();
+    assert!(load_avif(text.as_ptr()) == Some(image.data));
+    fs::write(path, &file[..1000]).unwrap();
+    assert!(load_avif(text.as_ptr()).is_none());
+    assert!(load_avif(ptr::null()).is_none());
+
+    // It cannot be saved.
+    let (path, text) = directory.file("b.avif");
+    assert!(!unsafe { XmfImage_SaveFile(text.as_ptr(), [0; 4].as_ptr(), 1, 1, 4) });
+    assert!(!path.exists());
+}
+
+#[test]
 fn null_pointers_are_errors() {
     let null = ptr::null_mut();
     let path = c"a.png".as_ptr();

@@ -43,6 +43,8 @@ fn extension_gives_the_format() {
         ("a.WebP", ImageFormat::WebP),
         ("a.jpg", ImageFormat::Jpeg),
         ("a.JPEG", ImageFormat::Jpeg),
+        ("a.avif", ImageFormat::Avif),
+        ("a.AVIF", ImageFormat::Avif),
     ] {
         assert_eq!(ImageFormat::from_path(path).ok(), Some(expected), "{path}");
     }

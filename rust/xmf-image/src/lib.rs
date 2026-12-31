@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+mod avif;
 mod bmp;
 mod error;
 mod format;

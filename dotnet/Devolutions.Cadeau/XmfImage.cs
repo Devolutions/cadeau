@@ -68,6 +68,11 @@ namespace Devolutions.Cadeau
             public static extern void FreeData(IntPtr data);
         }
 
+        /// <summary>
+        /// Loads a PNG, BMP, WebP, JPEG or AVIF file, depending on its extension. SaveFile does not have AVIF.
+        /// </summary>
+        /// <param name="data">Receives BGRA pixels. Give them to FreeData.</param>
+        /// <returns>False if the file cannot be read, or if it is not a valid image.</returns>
         public static bool LoadFile(string filename, ref IntPtr data, ref uint width, ref uint height, ref uint step)
         {
             unsafe {

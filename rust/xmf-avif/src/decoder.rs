@@ -10,7 +10,8 @@ use crate::transform::Area;
 /// Decoder of an AVIF file.
 ///
 /// Its size is known before anything as large as the picture is allocated, so that pictures that are too large can be
-/// refused. Decoding needs up to 4 more bytes for each pixel, and 1 more with transparency.
+/// refused. A crop can make a picture small when what must be decoded is large, see
+/// [`coded_width`](Self::coded_width). Decoding needs up to 4 more bytes for each pixel, and 1 more with transparency.
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -48,6 +49,18 @@ impl<'a> Decoder<'a> {
     #[must_use]
     pub fn height(&self) -> u32 {
         self.container.transform.height
+    }
+
+    /// Width of what must be decoded, before the crop and the rotation.
+    #[must_use]
+    pub fn coded_width(&self) -> u32 {
+        self.container.width
+    }
+
+    /// Height of what must be decoded, before the crop and the rotation.
+    #[must_use]
+    pub fn coded_height(&self) -> u32 {
+        self.container.height
     }
 
     /// Whether some pixels may be transparent.

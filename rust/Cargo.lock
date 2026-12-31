@@ -1615,7 +1615,7 @@ name = "xmf-avif"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
- "md-5",
+ "md-5 0.10.6",
  "xmf-av1",
  "xmf-color",
 ]
@@ -1672,6 +1672,7 @@ version = "0.0.0"
 dependencies = [
  "libloading",
  "png",
+ "xmf-avif",
  "xmf-jpeg",
  "xmf-webp",
 ]

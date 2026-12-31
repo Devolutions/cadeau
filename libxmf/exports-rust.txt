@@ -179,3 +179,4 @@ XmfWebP_SaveMemory
 XmfJpeg_LoadFile
 XmfJpeg_SaveFile
 XmfJpeg_SaveMemory
+XmfAvif_LoadFile

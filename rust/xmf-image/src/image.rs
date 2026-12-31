@@ -6,7 +6,7 @@ use std::path::Path;
 use xmf_jpeg::Quality as JpegQuality;
 use xmf_webp::{LosslessLevel, LossyQuality};
 
-use crate::{bmp, jpeg, png, webp, ImageError, ImageFormat};
+use crate::{avif, bmp, jpeg, png, webp, ImageError, ImageFormat};
 
 pub(crate) const BYTES_PER_PIXEL: u32 = 4;
 
@@ -178,6 +178,7 @@ impl<B: PixelBuffer> Image<B> {
             ImageFormat::Bmp => bmp::decode(reader, options),
             ImageFormat::WebP => webp::decode(reader, options),
             ImageFormat::Jpeg => jpeg::decode(reader, options),
+            ImageFormat::Avif => avif::decode(reader, options),
         }
     }
 }
@@ -335,13 +336,14 @@ impl<'a> ImageView<'a> {
     ///
     /// # Errors
     ///
-    /// Fails if the image is too large for the format, or if there is not enough memory.
+    /// Fails if the image is too large for the format, if there is not enough memory, or if the format can only be loaded.
     pub fn encode_with(&self, format: ImageFormat, options: &EncodeOptions) -> Result<Vec<u8>, ImageError> {
         match format {
             ImageFormat::Png => png::encode(self, options),
             ImageFormat::Bmp => bmp::encode(self),
             ImageFormat::WebP => webp::encode(self, options),
             ImageFormat::Jpeg => jpeg::encode(self, options),
+            ImageFormat::Avif => Err(avif::saving_error()),
         }
     }
 
@@ -386,6 +388,7 @@ impl<'a> ImageView<'a> {
                 let encoded = jpeg::encode(self, options)?;
                 create_with(path, |file| file.write_all(&encoded))
             }
+            ImageFormat::Avif => return Err(avif::saving_error()),
         };
         written.map_err(ImageError::Io)
     }

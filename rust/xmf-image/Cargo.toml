@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "Pure Rust image loading and saving for XMF"
 publish = false # Not released until it replaces the native implementation.
 edition.workspace = true
+rust-version = "1.84" # For `xmf-avif`.
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -13,9 +14,15 @@ keywords.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["avif"]
+# Loads AVIF files, with the AV1 decoder. Without it, they are an error.
+avif = ["dep:xmf-avif"]
+
 [dependencies]
 # Uses `fdeflate`, and `flate2` with its default `miniz_oxide` backend: no C zlib.
 png = "0.18.1"
+xmf-avif = { path = "../xmf-avif", optional = true }
 xmf-jpeg = { path = "../xmf-jpeg" }
 xmf-webp = { path = "../xmf-webp" }
 

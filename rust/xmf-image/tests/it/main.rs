@@ -2,6 +2,7 @@
 
 use png as _; // Dependency of the library, not used here so that the expected values do not depend on it.
 
+mod avif;
 mod bmp;
 mod files;
 mod generator;

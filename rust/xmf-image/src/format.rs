@@ -15,6 +15,10 @@ pub enum ImageFormat {
     WebP,
     /// JPEG, which always loses something when it is saved, and has no transparency.
     Jpeg,
+    /// AVIF, which can only be loaded. Only the main picture of an animation is loaded.
+    ///
+    /// Without the feature `avif`, loading it is an error too.
+    Avif,
 }
 
 impl ImageFormat {
@@ -22,7 +26,8 @@ impl ImageFormat {
     ///
     /// # Errors
     ///
-    /// Returns [`ImageError::UnknownExtension`] if the extension is missing or is not `png`, `bmp`, `webp`, `jpg` or `jpeg`.
+    /// Returns [`ImageError::UnknownExtension`] if the extension is missing or is not `png`, `bmp`, `webp`, `jpg`,
+    /// `jpeg` or `avif`.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ImageError> {
         // `Path::extension` finds none in `.png`, which the native implementation accepts.
         let name = path.as_ref().file_name().unwrap_or_default().as_encoded_bytes();
@@ -39,9 +44,17 @@ impl ImageFormat {
             Ok(Self::WebP)
         } else if extension.eq_ignore_ascii_case(b"jpg") || extension.eq_ignore_ascii_case(b"jpeg") {
             Ok(Self::Jpeg)
+        } else if extension.eq_ignore_ascii_case(b"avif") {
+            Ok(Self::Avif)
         } else {
             Err(ImageError::UnknownExtension)
         }
+    }
+
+    /// Whether images can be saved in this format.
+    #[must_use]
+    pub fn can_be_saved(self) -> bool {
+        self != Self::Avif
     }
 }
 
@@ -52,6 +65,7 @@ impl fmt::Display for ImageFormat {
             Self::Bmp => "BMP",
             Self::WebP => "WebP",
             Self::Jpeg => "JPEG",
+            Self::Avif => "AVIF",
         })
     }
 }

@@ -34,6 +34,7 @@ pub struct Image {
 }
 
 impl Image {
+    /// Loads a PNG, BMP, WebP, JPEG or AVIF file, depending on the extension.
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, ImageError> {
         Self::load_file_impl(path.as_ref())
     }
@@ -90,7 +91,7 @@ impl Image {
 
     /// Saves a PNG, BMP, WebP or JPEG file, depending on the extension.
     ///
-    /// No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
+    /// AVIF files can only be loaded. No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), ImageError> {
         self.save_with(path.as_ref(), |path, data, width, height, step| {
             // SAFETY: Per invariants, len(data) == height * step

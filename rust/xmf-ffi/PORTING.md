@@ -421,6 +421,11 @@ steps are errors. `XmfWebP_SaveMemory` allocates the file like the pixels of a l
 `XmfJpeg_*` are new, and are like those of WebP. `XmfImage_SaveFile` returned false for a `.jpg` name: now it saves a file with the quality
 90.
 
+## AVIF
+
+`XmfAvif_LoadFile` is new, and `XmfImage_LoadFile` returned false for an `.avif` name. Files cannot be saved. The limit of 1 GiB is for the
+pixels before the crop too.
+
 ## MP4 reader
 
 `XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`, so that sound

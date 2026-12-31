@@ -23,7 +23,7 @@ workspace = true
 
 [dependencies]
 xmf-color = { path = "../xmf-color" }
-xmf-image = { path = "../xmf-image", optional = true }
+xmf-image = { path = "../xmf-image", default-features = false, optional = true }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }
 xmf-webm = { path = "../xmf-webm" }

@@ -59,7 +59,9 @@ impl Encoding {
     /// Reads the format from the name of the output, and the quality from [`QUALITY`].
     pub(crate) fn take(args: &mut Args, output: &Path) -> Result<Self, Failure> {
         let format = ImageFormat::from_path(output)
-            .map_err(|_| args.usage("the name of the output must end with .png, .jpg, .webp or .bmp"))?;
+            .ok()
+            .filter(|format| format.can_be_saved())
+            .ok_or_else(|| args.usage("the name of the output must end with .png, .jpg, .webp or .bmp"))?;
         let mut options = EncodeOptions::default();
         if let Some(quality) = args.take(QUALITY.name) {
             let wrong = || args.usage("the quality is a number from 0 to 100");

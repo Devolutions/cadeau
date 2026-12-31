@@ -152,9 +152,37 @@ pub unsafe extern "C" fn XmfJpeg_LoadFile(
     }
 }
 
+/// Loads a AVIF file. See [`XmfImage_LoadFile`]. It is an error in a build without AV1.
+///
+/// # Safety
+///
+/// Same as [`XmfImage_LoadFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfAvif_LoadFile(
+    filename: *const c_char,
+    data: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    step: *mut u32,
+) -> bool {
+    // SAFETY: Same contract.
+    unsafe {
+        load(
+            filename,
+            Some(ImageFormat::Avif),
+            Output {
+                data,
+                width,
+                height,
+                step,
+            },
+        )
+    }
+}
+
 /// Saves BGRA pixels to a PNG, BMP, WebP or JPEG file, depending on its extension.
 ///
-/// No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
+/// AVIF files cannot be saved. No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
 ///
 /// # Safety
 ///

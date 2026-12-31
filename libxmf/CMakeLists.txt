@@ -6,6 +6,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfImage.h
     XmfBmp.h
     XmfPng.h
+    XmfAvif.h
     XmfBipBuffer.h
     XmfDecodeError.h
     XmfJpeg.h

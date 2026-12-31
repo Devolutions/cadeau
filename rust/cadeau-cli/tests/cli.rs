@@ -1124,6 +1124,10 @@ fn wrong_command_lines_give_errors() {
             "must end with .png, .jpg, .webp or .bmp",
         ),
         (
+            &["picture", "a", "-o", "b.avif", "--at", "1"],
+            "must end with .png, .jpg, .webp or .bmp",
+        ),
+        (
             &["picture", "a", "-o", "b.png", "--at", "1", "--quality", "5"],
             "only JPEG and WebP have a quality",
         ),
