@@ -1,0 +1,45 @@
+//! Compares the readers and the writers of XMF with FFmpeg, which must be in the `PATH`. See `README.md`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use xmf_container_check::{check_all, ffprobe, mp4, save, webm};
+use xmf_mp4 as _;
+use xmf_webm as _;
+
+const USAGE: &str = "xmf-container-check FOLDER [FILTER]          makes the files in a folder, and compares them
+xmf-container-check --show ffprobe|webm|mp4 FILE     shows what a file has
+xmf-container-check --save FOLDER                    makes the files of the test that needs no FFmpeg";
+
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["--show", "ffprobe", file] => ffprobe::read(file.as_ref()).map(|movie| movie.to_string()),
+        ["--show", "webm", file] => webm::read(file.as_ref()).map(|movie| movie.to_string()),
+        ["--show", "mp4", file] => mp4::read(file.as_ref()).map(|movie| movie.to_string()),
+        ["--save", folder] => {
+            let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+            save(&PathBuf::from(folder), &output).map(|()| String::new())
+        }
+        [folder, ref filter @ ..] if filter.len() < 2 && !folder.starts_with('-') => {
+            let filter = filter.first().copied().unwrap_or("");
+            check_all(&PathBuf::from(folder), filter, 4)
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match result {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}

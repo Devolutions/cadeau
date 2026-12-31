@@ -1,0 +1,19 @@
+[package]
+name = "xmf-container-check"
+version = "0.0.0"
+description = "Compares the readers and the writers of XMF with FFmpeg"
+readme = "README.md"
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version = "1.84"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-mp4 = { path = "../xmf-mp4" }
+xmf-webm = { path = "../xmf-webm" }

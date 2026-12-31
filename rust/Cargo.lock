@@ -1649,6 +1649,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-container-check"
+version = "0.0.0"
+dependencies = [
+ "xmf-mp4",
+ "xmf-webm",
+]
+
+[[package]]
 name = "xmf-ffi"
 version = "0.0.0"
 dependencies = [

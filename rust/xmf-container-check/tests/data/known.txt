@@ -1,0 +1,10 @@
+camera.mov	read	error: invalid file at offset : reordered frames are not supported
+film.mkv	read	track lost	ass
+film.mkv	copy	number of attachments
+film.mkv	remux	number of attachments
+film.mp4	read	error: invalid file at offset : reordered frames are not supported
+fragments.mp4	read	number of packets	h264
+fragments.mp4	read	track lost	aac
+fragments.mp4	copy	error: no frames to write
+fragments.mp4	remux	error: failed to write the recording: no frames to write
+recording.mp4	read	sound dropped at the end	opus
