@@ -46,14 +46,41 @@ enum State {
 }
 
 /// Copy of a [`Packet`].
-struct OwnedPacket {
+pub(super) struct OwnedPacket {
     track: TrackNumber,
     timestamp_ns: u64,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
     duration_ns: Option<u64>,
-    data: Vec<u8>,
+    pub(super) data: Vec<u8>,
     additions: Vec<BlockAddition>,
+}
+
+impl OwnedPacket {
+    pub(super) fn new(packet: &Packet<'_>) -> Self {
+        Self {
+            track: packet.frame.track,
+            timestamp_ns: packet.frame.timestamp_ns,
+            is_keyframe: packet.frame.is_keyframe,
+            discard_padding_ns: packet.frame.discard_padding_ns,
+            duration_ns: packet.duration_ns,
+            data: packet.frame.data.to_vec(),
+            additions: packet.additions.to_vec(),
+        }
+    }
+
+    pub(super) fn packet(&self) -> Packet<'_> {
+        let mut packet = Packet::new(Frame {
+            track: self.track,
+            timestamp_ns: self.timestamp_ns,
+            is_keyframe: self.is_keyframe,
+            discard_padding_ns: self.discard_padding_ns,
+            data: &self.data,
+        });
+        packet.duration_ns = self.duration_ns;
+        packet.additions = &self.additions;
+        packet
+    }
 }
 
 impl Output {
@@ -101,15 +128,7 @@ impl Output {
     /// Writes a packet of another track.
     pub(super) fn write_other(&mut self, packet: Packet<'_>) -> Result<(), RewriteError> {
         match &mut self.state {
-            State::Waiting { packets, .. } => packets.push(OwnedPacket {
-                track: packet.frame.track,
-                timestamp_ns: packet.frame.timestamp_ns,
-                is_keyframe: packet.frame.is_keyframe,
-                discard_padding_ns: packet.frame.discard_padding_ns,
-                duration_ns: packet.duration_ns,
-                data: packet.frame.data.to_vec(),
-                additions: packet.additions.to_vec(),
-            }),
+            State::Waiting { packets, .. } => packets.push(OwnedPacket::new(&packet)),
             State::WebM { writer, .. } => writer.write(packet)?,
             State::Mp4(writer) => writer.write_other(&packet)?,
             State::Failed => {}
@@ -144,16 +163,7 @@ impl Output {
             FileHeader::Mp4(header) => State::Mp4(Box::new(Mp4Writer::new(file, header, self.extra_tracks)?)),
         };
         for owned in &packets {
-            let mut packet = Packet::new(Frame {
-                track: owned.track,
-                timestamp_ns: owned.timestamp_ns,
-                is_keyframe: owned.is_keyframe,
-                discard_padding_ns: owned.discard_padding_ns,
-                data: &owned.data,
-            });
-            packet.duration_ns = owned.duration_ns;
-            packet.additions = &owned.additions;
-            self.write_other(packet)?;
+            self.write_other(owned.packet())?;
         }
         Ok(())
     }

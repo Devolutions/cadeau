@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use super::input::{Input, InputPacket};
 use super::{report, Group, Progress, Rewrite, RewriteError};
 use crate::Error;
@@ -26,6 +28,16 @@ pub(crate) struct PlannedGroup {
     pub(crate) is_encoded: bool,
     /// Whether a frame that is not shown can have something of the next groups.
     may_show_next: bool,
+    /// Width and height, if the key frame tells them.
+    size: Option<(u32, u32)>,
+}
+
+/// Part of a recording that is encoded alone, with its own encoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlannedPart {
+    pub(super) groups: Range<usize>,
+    /// Whether a group before it has another size than the first one.
+    pub(super) follows_other_size: bool,
 }
 
 impl PlannedGroup {
@@ -45,6 +57,50 @@ impl Plan {
         #[allow(clippy::cast_precision_loss)] // It is only a display.
         let part = done_work as f64 / self.total_work.max(1) as f64;
         Progress::new(READING_PART + part * (1.0 - READING_PART))
+    }
+
+    /// Returns the group whose key frame has this time, which must be the one with this index.
+    pub(super) fn next_group(&self, index: usize, key_frame_ns: u64) -> Result<PlannedGroup, RewriteError> {
+        let group = self.groups.get(index).copied();
+        group
+            .filter(|group| group.key_frame_ns == key_frame_ns)
+            .ok_or(RewriteError::InputChanged)
+    }
+
+    /// Returns the number of pixels of the largest picture, from the size that the file tells and those of the key frames.
+    pub(super) fn largest_picture(&self, file_size: (u32, u32)) -> u64 {
+        let sizes = self.groups.iter().filter_map(|planned| planned.size);
+        let pixels = |(width, height)| u64::from(width) * u64::from(height);
+        sizes.map(pixels).fold(pixels(file_size), u64::max)
+    }
+
+    /// Shares the groups between parts. This only depends on the recording, so that the copy is always the same.
+    pub(super) fn parts(&self) -> Vec<PlannedPart> {
+        /// Shortest time of a part, except the last one. A new encoder costs some size and quality.
+        const MIN_PART_NS: u64 = 60 * 1_000_000_000;
+
+        let first_size = self.groups.first().and_then(|planned| planned.size);
+        let mut has_other_size = false;
+        let mut part_ns = 0;
+        let mut parts: Vec<PlannedPart> = Vec::new();
+        for (index, planned) in self.groups.iter().enumerate() {
+            let start_ns = planned.key_frame_ns;
+            match parts.last_mut() {
+                Some(part) if start_ns.saturating_sub(part_ns) < MIN_PART_NS => part.groups.end = index + 1,
+                _ => {
+                    part_ns = start_ns;
+                    parts.push(PlannedPart {
+                        groups: Range {
+                            start: index,
+                            end: index + 1,
+                        },
+                        follows_other_size: has_other_size,
+                    });
+                }
+            }
+            has_other_size |= planned.size != first_size;
+        }
+        parts
     }
 
     /// Reads the recording to find its groups.
@@ -84,6 +140,7 @@ impl Plan {
                     key_frame_ns: time_ns,
                     is_encoded: false,
                     may_show_next: false,
+                    size: input_codec.key_frame_size(packet.data),
                 });
             }
             if let Some(PlannedGroup {
@@ -161,6 +218,7 @@ mod tests {
                 key_frame_ns: 0,
                 is_encoded: false,
                 may_show_next,
+                size: None,
             })
             .collect();
         encode_what_shows_next(&mut groups);

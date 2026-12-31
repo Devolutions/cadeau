@@ -56,6 +56,22 @@ impl VideoCodec {
         }
     }
 
+    /// Returns the width and the height of the pictures that start with a key frame. They are not known for H.264.
+    pub(crate) fn key_frame_size(self, packet: &[u8]) -> Option<(u32, u32)> {
+        let size = match self {
+            Self::Vp8 => {
+                // The first two bits of each number are for its display.
+                let side = |bytes: &[u8]| u32::from(u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3FFF);
+                let sides = packet.get(6..10)?;
+                return Some((side(&sides[..2]), side(&sides[2..])));
+            }
+            Self::Vp9 => Vp9Config::from_packet(packet)?.size(),
+            Self::Av1 => Av1Config::from_packet(packet)?.size(),
+            Self::H264 => return None,
+        };
+        Some((size.width, size.height))
+    }
+
     /// Tells whether a packet can have a frame that is not shown, which can already have what comes later.
     ///
     /// This is also true for a packet that cannot be read.

@@ -78,6 +78,7 @@ impl EncoderSettings {
             colors: crate::Colors::SCREEN,
             max_quantizer: None,
             is_live: true,
+            threads: None,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::fs::{self, File};
+use std::num::NonZeroUsize;
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
@@ -274,14 +275,35 @@ pub(crate) fn convert(data: &[u8]) {
     let mut input = Input(data);
     let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
     let mut settings = ConverterSettings::new(codecs[usize::from(input.byte() % 4)]);
-    settings.quality = u32::from(input.byte() % 10) + 1;
+    let choice = input.byte();
+    settings.quality = u32::from(choice % 10) + 1;
+    let threads = NonZeroUsize::new(usize::from(choice / 10 % 4) + 1);
     settings.key_frame_interval = u32::from(input.byte()) * 8 + 1;
     with_files(input.0, |original, copy| {
         let Ok(mut converter) = Converter::open(original) else {
             return check_unchanged(copy);
         };
         let _ = converter.losses(settings.codec);
-        if converter.run(copy, settings, |_| ControlFlow::Continue(())).is_err() {
+        let container = File::open(original).map(|mut file| Container::detect(&mut file).ok());
+        let is_mp4 = container.expect("it was opened before") == Some(Container::Mp4);
+        let mut convert = |threads| {
+            settings.threads = threads;
+            converter
+                .run(copy, settings, |_| ControlFlow::Continue(()))
+                .map_err(|error| format!("{error:?}"))
+        };
+        let result = convert(threads);
+        // The number of threads never matters, except that a WebM copy of an MP4 file has the time of the conversion.
+        if choice >= 200 && threads.is_some_and(|threads| threads.get() > 1) {
+            let first = fs::read(copy).expect("there is a file");
+            assert_eq!(result, convert(NonZeroUsize::new(1)));
+            let second = fs::read(copy).expect("there is a file");
+            assert!(
+                first == second || first.len() == second.len() && is_mp4,
+                "the threads change the copy"
+            );
+        }
+        if result.is_err() {
             return check_unchanged(copy);
         }
         let mut count = 0;

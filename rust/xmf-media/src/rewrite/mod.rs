@@ -6,7 +6,9 @@ mod error;
 mod extras;
 mod input;
 mod mp4_writer;
+mod parts;
 mod plan;
+mod reencoder;
 mod run;
 mod writer;
 
@@ -23,6 +25,7 @@ pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
 pub(crate) use extras::{add_to_webm, Mp4Extras};
 pub(crate) use input::{is_layer, Input, InputPacket, LAYER_ID};
+pub use parts::{Part, PartEncoders, Parts};
 pub(crate) use plan::Plan;
 use run::Run;
 pub use writer::FileHeader;
@@ -48,6 +51,18 @@ pub trait Rewrite {
     /// where the next key frames are. Otherwise, each group has its own encoder, and starts with a key frame.
     fn keeps_encoder(&self) -> bool {
         false
+    }
+
+    /// Returns how to encode several parts of the recording at the same time, or `None` for one encoder after the other.
+    ///
+    /// This is asked once, and only used when all the groups are encoded and the pictures stay as they are: [`PartEncoders`] then
+    /// creates the encoders, and [`create_encoder`](Self::create_encoder), [`change`](Self::change) and
+    /// [`is_left_out`](Self::is_left_out) are not called. The other methods are always called on the same thread. The copy does not
+    /// depend on the number of threads.
+    ///
+    /// A part has at least 60 seconds, and starts with a key frame of the recording.
+    fn parts(&self) -> Option<Parts> {
+        None
     }
 
     /// Creates an encoder. Its first packet must be a key frame.
@@ -262,13 +277,12 @@ pub fn rewrite_file(
     let (file, mut part) = PartFile::create(output).map_err(RewriteError::Create)?;
     let header = input.header()?;
     let extra_tracks = input.extra_tracks();
-    let summary = Run::new(
-        rewrite,
-        plan,
-        &input,
-        Output::new(BufWriter::new(file), header, extra_tracks),
-    )
-    .run(&mut input)?;
+    let writer = Output::new(BufWriter::new(file), header, extra_tracks);
+    let parts = rewrite.parts();
+    let summary = match parts.filter(|_| plan.groups.iter().all(|planned| planned.is_encoded)) {
+        Some(parts) => parts::run(&parts, rewrite, &plan, &mut input, writer)?,
+        None => Run::new(rewrite, plan, &input, writer).run(&mut input)?,
+    };
     rewrite.check(&part.path, &summary)?;
     replace(&part.path, output).map_err(RewriteError::Create)?;
     part.is_complete = true;

@@ -35,6 +35,10 @@ pub struct EncoderSettings {
     /// Whether the pictures come from a screen now. VP8 is then faster when the computer is slow, so its packets are not always the
     /// same.
     pub is_live: bool,
+    /// Number of threads, or `None` for the usual one: up to 4 for AV1, and one for the others. VP9 and H.264 always have one.
+    ///
+    /// The packets of AV1 depend on it, and those of VP8 do not.
+    pub threads: Option<u32>,
 }
 
 /// Encoded picture.
@@ -210,6 +214,7 @@ fn vp8(settings: EncoderSettings) -> Result<xmf_vp8::Encoder, EncodeError> {
         denominator: 1000,
     };
     config.bitrate = settings.bitrate;
+    config.threads = settings.threads.unwrap_or(1);
     if settings.has_timed_key_frames {
         // The default is 128 frames, which is only 4 seconds at the highest frame rate. VP9 has this value too.
         config.max_key_frame_interval = 9999;
@@ -295,9 +300,15 @@ impl Av1Encoder {
     fn new(settings: EncoderSettings) -> Result<Self, EncodeError> {
         let mut config = xmf_av1::EncoderConfig::new(settings.width, settings.height);
         config.bitrate = settings.bitrate;
-        // Half of the processors stay free. Only frames with many changes use the threads.
-        let processors = std::thread::available_parallelism().map_or(1, usize::from);
-        config.threads = (processors / 2).clamp(1, 4);
+        // Only frames with many changes use the threads.
+        config.threads = match settings.threads {
+            Some(threads) => usize::try_from(threads).unwrap_or(usize::MAX),
+            None => {
+                // Half of the processors stay free.
+                let processors = std::thread::available_parallelism().map_or(1, usize::from);
+                (processors / 2).clamp(1, 4)
+            }
+        };
         // The container also has them, but some players only use those of the stream.
         config.matrix_coefficients = match u8::try_from(settings.colors.matrix) {
             Ok(matrix) if matrix != 0 => matrix,

@@ -1,6 +1,9 @@
+use core::num::NonZeroUsize;
 use core::ops::{ControlFlow, Range};
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xmf_color::{ChromaFormat, Plane};
@@ -11,8 +14,8 @@ use crate::file::Source;
 use crate::picture::to_size;
 use crate::{
     add_to_webm, rewrite_file, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncodedPicture, EncoderInput,
-    EncoderSettings, Error, FileHeader, Group, Loss, Mp4Extras, Picture, PictureBuffer, PictureEncoder, PictureFormat,
-    Progress, Rewrite, RewriteError, VideoCodec, VideoDecoder, VideoFile,
+    EncoderSettings, Error, FileHeader, Group, Loss, Mp4Extras, Part, PartEncoders, Parts, Picture, PictureBuffer,
+    PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, VideoCodec, VideoDecoder, VideoFile,
 };
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -32,6 +35,11 @@ pub struct ConverterSettings {
     pub frame_rate: u32,
     /// Longest time between key frames, in milliseconds, when there are pictures. Players can seek to them.
     pub key_frame_interval: u32,
+    /// Largest number of threads, up to 8. The new file does not depend on it.
+    ///
+    /// By default, it is half of the processors, and fewer for very large pictures, which need much memory. Long recordings with
+    /// several key frames use them best: each thread converts a part of at least one minute.
+    pub threads: Option<NonZeroUsize>,
 }
 
 impl ConverterSettings {
@@ -43,6 +51,7 @@ impl ConverterSettings {
             quality: 5,
             frame_rate: 24,
             key_frame_interval: 10_000,
+            threads: None,
         }
     }
 }
@@ -188,9 +197,11 @@ impl Converter {
     ) -> Result<(), RewriteError> {
         self.lost_pictures = 0;
         let mut conversion = Conversion {
-            settings,
+            encoders: Arc::new(ConversionEncoders {
+                settings,
+                videos: Mutex::default(),
+            }),
             duration_ns: self.file.duration_ns(),
-            video: None,
             progress,
             last_progress: None,
         };
@@ -217,12 +228,17 @@ fn video_settings(track: &Track) -> Option<&VideoSettings> {
     }
 }
 
-struct Conversion<F> {
+/// Creates the encoders of all the parts.
+struct ConversionEncoders {
     settings: ConverterSettings,
+    /// Size and colors of the first encoder of each part.
+    videos: Mutex<BTreeMap<usize, (Dimensions, Colors)>>,
+}
+
+struct Conversion<F> {
+    encoders: Arc<ConversionEncoders>,
     /// Duration of the recording, only to choose the room for the cues.
     duration_ns: Option<u64>,
-    /// Size and colors of the first encoder.
-    video: Option<(Dimensions, Colors)>,
     progress: F,
     last_progress: Option<Instant>,
 }
@@ -241,56 +257,24 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
         true
     }
 
-    fn create_encoder(&mut self, _: &Group, format: &PictureFormat) -> Result<Box<dyn PictureEncoder>, EncodeError> {
-        let codec = self.settings.codec;
-        // Some decoders cannot play odd sizes after others. The recorder does the same.
-        let is_even = self.video.is_some() || codec == VideoCodec::H264;
-        let side = |side: u32| match side.checked_next_multiple_of(2) {
-            Some(even) if is_even => even,
-            _ => side,
-        };
-        let (width, height) = (side(format.width), side(format.height));
-        let mut settings = EncoderSettings {
-            has_timed_key_frames: true,
-            is_live: false,
-            chroma: match format.chroma {
-                ChromaFormat::I444 if codec == VideoCodec::Vp9 => Chroma::I444,
-                _ => Chroma::I420,
-            },
-            colors: match format.known_colors() {
-                // Older recordings of this library do not tell their colors.
-                Colors::UNKNOWN => Colors::SCREEN,
-                colors => colors,
-            },
-            ..EncoderSettings::screen(width, height, self.settings.frame_rate, self.settings.quality)
-        };
-        let interval = Some(Duration::from_millis(self.settings.key_frame_interval.into()));
+    fn parts(&self) -> Option<Parts> {
+        Some(Parts {
+            encoders: Arc::clone(&self.encoders) as Arc<dyn PartEncoders>,
+            threads: self.encoders.settings.threads,
+        })
+    }
 
-        let has_same_samples = format.bit_depth == 8
-            && match format.chroma {
-                ChromaFormat::I420 => true,
-                ChromaFormat::I444 => settings.chroma == Chroma::I444,
-                _ => false,
-            };
-        let copied = has_same_samples.then(|| CopyEncoder::new(codec, settings, interval));
-        let encoder: Box<dyn PictureEncoder> = match copied {
-            Some(Ok(encoder)) => Box::new(encoder),
-            // It can also be that the codec cannot tell these colors.
-            None | Some(Err(EncodeError::Unsupported(_))) => {
-                settings.colors = Colors::SCREEN;
-                let encoder = CopyEncoder::new(codec, settings, interval)?;
-                Box::new(ConvertingEncoder::new(encoder, format, settings.chroma)?)
-            }
-            Some(Err(error)) => return Err(error),
-        };
-        self.video
-            .get_or_insert((Dimensions { width, height }, settings.colors));
-        Ok(encoder)
+    fn create_encoder(&mut self, _: &Group, _: &PictureFormat) -> Result<Box<dyn PictureEncoder>, EncodeError> {
+        // The parts have their own.
+        Err(EncodeError::Failed)
     }
 
     fn header(&mut self, header: FileHeader, packet: &[u8]) -> Result<FileHeader, RewriteError> {
-        let (size, colors) = self.video.ok_or(EncodeError::Failed)?;
-        if self.settings.codec == VideoCodec::H264 {
+        // This is for the first packet, so the parts before it have no pictures.
+        let first = self.encoders.videos().values().next().copied();
+        let (size, colors) = first.ok_or(EncodeError::Failed)?;
+        let codec = self.encoders.settings.codec;
+        if codec == VideoCodec::H264 {
             let mut video = xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264);
             video.colour = colors.to_mp4().map(|mut colour| {
                 let [primaries, transfer] = primaries_and_transfer(&header);
@@ -310,13 +294,13 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
                 }
             }));
         }
-        let mut new = webm_track(self.settings.codec, size, packet, colors).ok_or(EncodeError::Failed)?;
+        let mut new = webm_track(codec, size, packet, colors).ok_or(EncodeError::Failed)?;
         if let Some(colour) = new.video_settings_mut().and_then(|video| video.colour.as_mut()) {
-            let mut codes = primaries_and_transfer(&header);
-            if self.settings.codec == VideoCodec::Av1 && codes.contains(&None) {
-                codes = usual_primaries_and_transfer(colors);
+            let mut known = primaries_and_transfer(&header);
+            if codec == VideoCodec::Av1 && known.contains(&None) {
+                known = usual_primaries_and_transfer(colors);
             }
-            let [primaries, transfer] = codes;
+            let [primaries, transfer] = known;
             keep_known(colour.primaries.get_or_insert(UNKNOWN_COLOR.into()), primaries);
             keep_known(
                 colour.transfer_characteristics.get_or_insert(UNKNOWN_COLOR.into()),
@@ -358,9 +342,76 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
     }
 }
 
+impl ConversionEncoders {
+    fn videos(&self) -> MutexGuard<'_, BTreeMap<usize, (Dimensions, Colors)>> {
+        self.videos.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl PartEncoders for ConversionEncoders {
+    fn create_encoder(&self, part: &Part, format: &PictureFormat) -> Result<Box<dyn PictureEncoder>, EncodeError> {
+        /// More would make its pictures larger.
+        const AV1_THREADS: u32 = 4;
+
+        let codec = self.settings.codec;
+        // Some decoders cannot play odd sizes after others. The recorder does the same.
+        let is_even = self.videos().contains_key(&part.index) || part.follows_other_size || codec == VideoCodec::H264;
+        let side = |side: u32| match side.checked_next_multiple_of(2) {
+            Some(even) if is_even => even,
+            _ => side,
+        };
+        let (width, height) = (side(format.width), side(format.height));
+        let mut settings = EncoderSettings {
+            has_timed_key_frames: true,
+            is_live: false,
+            chroma: match format.chroma {
+                ChromaFormat::I444 if codec == VideoCodec::Vp9 => Chroma::I444,
+                _ => Chroma::I420,
+            },
+            colors: match format.known_colors() {
+                // Older recordings of this library do not tell their colors.
+                Colors::UNKNOWN => Colors::SCREEN,
+                colors => colors,
+            },
+            threads: match codec {
+                // Its packets depend on the number, so this must not depend on the settings or on the computer.
+                VideoCodec::Av1 if part.is_only => Some(AV1_THREADS),
+                VideoCodec::Av1 => Some(1),
+                _ => u32::try_from(part.encoder_threads).ok(),
+            },
+            ..EncoderSettings::screen(width, height, self.settings.frame_rate, self.settings.quality)
+        };
+        let interval = Some(Duration::from_millis(self.settings.key_frame_interval.into()));
+
+        let has_same_samples = format.bit_depth == 8
+            && match format.chroma {
+                ChromaFormat::I420 => true,
+                ChromaFormat::I444 => settings.chroma == Chroma::I444,
+                _ => false,
+            };
+        let copied = has_same_samples.then(|| CopyEncoder::new(codec, settings, interval));
+        let encoder: Box<dyn PictureEncoder> = match copied {
+            Some(Ok(encoder)) => Box::new(encoder),
+            // It can also be that the codec cannot tell these colors.
+            None | Some(Err(EncodeError::Unsupported(_))) => {
+                settings.colors = Colors::SCREEN;
+                let encoder = CopyEncoder::new(codec, settings, interval)?;
+                Box::new(ConvertingEncoder::new(encoder, format, settings.chroma)?)
+            }
+            Some(Err(error)) => return Err(error),
+        };
+        self.videos()
+            .entry(part.index)
+            .or_insert((Dimensions { width, height }, settings.colors));
+        Ok(encoder)
+    }
+}
+
 impl<F> Conversion<F> {
     /// Returns enough room for the cues at the start, unless the size of the pictures changes all the time.
     fn cues_room(&self) -> usize {
+        /// Shortest time of a part.
+        const MIN_PART_MS: u64 = 60_000;
         /// Room for each cue, in bytes. They take 22 to 26.
         const CUE_ROOM: u64 = 26;
         /// Room for a short file, or when the duration is not known.
@@ -369,7 +420,9 @@ impl<F> Conversion<F> {
         const MAX_ROOM: u64 = 1024 * 1024;
 
         let duration = self.duration_ns.unwrap_or(0) / NS_PER_MS;
-        let key_frames = duration / u64::from(self.settings.key_frame_interval.max(1)) + 100;
+        let interval = u64::from(self.encoders.settings.key_frame_interval.max(1));
+        // Each part of the conversion also starts with one.
+        let key_frames = duration / interval + duration / MIN_PART_MS + 100;
         let room = key_frames.saturating_mul(CUE_ROOM).clamp(MIN_ROOM, MAX_ROOM);
         usize::try_from(room).unwrap_or(0)
     }
