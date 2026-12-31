@@ -9,12 +9,12 @@ use xmf_sys::{
     XmfAudioDecoder, XmfAudioDecoder_Decode, XmfAudioDecoder_DecodeFloat, XmfAudioDecoder_Free,
     XmfAudioDecoder_GetFormat, XmfAudioDecoder_New, XmfAudioDecoder_Reset, XmfOpusDecoder, XmfOpusDecoder_Decode,
     XmfOpusDecoder_Free, XmfOpusDecoder_New, XmfOpusDecoder_Reset, XmfVideoDecoder, XmfVideoDecoder_Decode,
-    XmfVideoDecoder_Flush, XmfVideoDecoder_Free, XmfVideoDecoder_New, XmfVideoDecoder_NextFrame, XmfVideoDecoder_Reset,
-    XmfVideoDecoder_SetCodecPrivate, XmfVideoDecoder_SetColors, XmfVideoDecoder_ToBgra, XmfVideoFrame,
-    XMF_AUDIO_CODEC_OPUS, XMF_AUDIO_CODEC_VORBIS, XMF_CHROMA_420, XMF_CHROMA_422, XMF_CHROMA_440, XMF_CHROMA_444,
-    XMF_DECODE_ERROR_ARGUMENT, XMF_DECODE_ERROR_DAMAGED, XMF_DECODE_ERROR_KEY_FRAME_NEEDED, XMF_DECODE_ERROR_NO_MEMORY,
-    XMF_DECODE_ERROR_TOO_LARGE, XMF_DECODE_ERROR_UNSUPPORTED, XMF_VIDEO_CODEC_AV1, XMF_VIDEO_CODEC_H264,
-    XMF_VIDEO_CODEC_VP8, XMF_VIDEO_CODEC_VP9,
+    XmfVideoDecoder_DecodeWithAlpha, XmfVideoDecoder_Flush, XmfVideoDecoder_Free, XmfVideoDecoder_New,
+    XmfVideoDecoder_NextFrame, XmfVideoDecoder_Reset, XmfVideoDecoder_SetCodecPrivate, XmfVideoDecoder_SetColors,
+    XmfVideoDecoder_ToBgra, XmfVideoFrame, XMF_AUDIO_CODEC_OPUS, XMF_AUDIO_CODEC_VORBIS, XMF_CHROMA_420,
+    XMF_CHROMA_422, XMF_CHROMA_440, XMF_CHROMA_444, XMF_DECODE_ERROR_ARGUMENT, XMF_DECODE_ERROR_DAMAGED,
+    XMF_DECODE_ERROR_KEY_FRAME_NEEDED, XMF_DECODE_ERROR_NO_MEMORY, XMF_DECODE_ERROR_TOO_LARGE,
+    XMF_DECODE_ERROR_UNSUPPORTED, XMF_VIDEO_CODEC_AV1, XMF_VIDEO_CODEC_H264, XMF_VIDEO_CODEC_VP8, XMF_VIDEO_CODEC_VP9,
 };
 
 use crate::xmf::webm::{nanoseconds, WebmCodec, WebmFrame, WebmTrack, WebmTrackKind};
@@ -208,6 +208,26 @@ impl VideoDecoder {
         DecodeError::check(result).map(|_| ())
     }
 
+    /// Same as [`decode`](Self::decode), with the transparency of the picture, such as [`WebmFrame::alpha`]. Only VP8 and VP9 have
+    /// it, and `None` gives an opaque picture.
+    ///
+    /// There is no picture after an error, even if only the transparency is damaged.
+    pub fn decode_with_alpha(&mut self, data: &[u8], alpha: Option<&[u8]>, time: Duration) -> Result<(), DecodeError> {
+        let alpha = alpha.unwrap_or_default();
+        // SAFETY: The decoder is valid, and the data has these sizes.
+        let result = unsafe {
+            XmfVideoDecoder_DecodeWithAlpha(
+                self.ptr,
+                data.as_ptr(),
+                data.len(),
+                alpha.as_ptr(),
+                alpha.len(),
+                nanoseconds(time),
+            )
+        };
+        DecodeError::check(result).map(|_| ())
+    }
+
     /// Returns the next picture. A packet usually gives one, but it can also give none, or several with H.264.
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame<'_>>, DecodeError> {
         let mut raw = XmfVideoFrame::default();
@@ -309,7 +329,21 @@ impl VideoFrame<'_> {
         Some((unsafe { slice::from_raw_parts(*data, len) }, stride))
     }
 
-    /// Converts the picture to 4 bytes per pixel: blue, green, red, and 255. There is nothing between the rows.
+    /// Returns the alpha of each pixel, with the size and the bits of Y, and the number of bytes between the starts of two rows.
+    ///
+    /// `None` is an opaque picture. 0 is transparent, and the largest value is opaque. The colors are not multiplied by it.
+    pub fn alpha(&self) -> Option<(&[u8], usize)> {
+        if self.raw.alpha.is_null() {
+            return None;
+        }
+        let stride = self.raw.alpha_stride;
+        let row = self.raw.width as usize * if self.raw.bit_depth > 8 { 2 } else { 1 };
+        let len = (self.raw.height as usize - 1) * stride + row;
+        // SAFETY: The plane has these rows, and is valid until the decoder changes, which needs this borrow to end.
+        Some((unsafe { slice::from_raw_parts(self.raw.alpha, len) }, stride))
+    }
+
+    /// Converts the picture to 4 bytes per pixel: blue, green, red, and alpha, which is 255 for an opaque picture. There is nothing between the rows.
     ///
     /// Videos with a high dynamic range look pale, since nothing adapts them to a usual screen.
     pub fn to_bgra(&self) -> Result<Vec<u8>, DecodeError> {

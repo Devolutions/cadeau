@@ -316,6 +316,15 @@ impl WebmTrack {
         }
         self
     }
+
+    /// Tells that the pictures of a VP8 or VP9 track have transparency: see [`WebmFrame::alpha`]. Does nothing for the other kinds.
+    #[must_use]
+    pub fn with_transparency(mut self) -> Self {
+        if let WebmTrackKind::Video { is_transparent, .. } = &mut self.kind {
+            *is_transparent = true;
+        }
+        self
+    }
 }
 
 /// Colors of a video track, as codes of ITU-T H.273 where 2 means unknown.
@@ -352,8 +361,7 @@ pub enum WebmTrackKind {
         /// Colors, when they are known.
         colors: Option<WebmColors>,
         is_interlaced: bool,
-        /// Whether the pictures have transparency. [`WebmReader::next_frame`] does not give it, only the opaque pictures, and
-        /// [`WebmWriter::add_track`] ignores this.
+        /// Whether the pictures have transparency: see [`WebmFrame::alpha`].
         is_transparent: bool,
     },
     #[non_exhaustive]
@@ -510,6 +518,9 @@ pub struct WebmFrame<'a> {
     /// Nanoseconds to remove from the end of the decoded sound, or from its start if negative.
     pub discard_padding: i64,
     pub data: &'a [u8],
+    /// Transparency of a VP8 or VP9 picture, for [`VideoDecoder::decode_with_alpha`](crate::xmf::decoder::VideoDecoder::decode_with_alpha).
+    /// This is another packet of the same codec, whose Y plane is the alpha.
+    pub alpha: Option<&'a [u8]>,
 }
 
 impl<'a> WebmFrame<'a> {
@@ -525,6 +536,8 @@ impl<'a> WebmFrame<'a> {
             discard_padding: frame.discard_padding,
             // SAFETY: The data has this size, and the caller guarantees the rest.
             data: unsafe { slice::from_raw_parts(frame.data, frame.size) },
+            // SAFETY: Same as above, when there is some.
+            alpha: (!frame.alpha.is_null()).then(|| unsafe { slice::from_raw_parts(frame.alpha, frame.alpha_size) }),
         }
     }
 
@@ -537,7 +550,15 @@ impl<'a> WebmFrame<'a> {
             is_keyframe: false,
             discard_padding: 0,
             data,
+            alpha: None,
         }
+    }
+
+    /// Gives the transparency of the picture. The track must be [transparent](WebmTrack::with_transparency).
+    #[must_use]
+    pub fn with_alpha(mut self, alpha: Option<&'a [u8]>) -> Self {
+        self.alpha = alpha;
+        self
     }
 
     /// Tells whether decoding can start there. It does not matter for sound.
@@ -867,8 +888,9 @@ impl WebmWriter {
                 display_size,
                 colors,
                 is_interlaced,
-                is_transparent: _,
+                is_transparent,
             } => {
+                set(XMF_WEBM_TRACK_TRANSPARENT, *is_transparent);
                 set(XMF_WEBM_TRACK_INTERLACED, *is_interlaced);
                 info.kind = XMF_WEBM_VIDEO;
                 (info.width, info.height) = (*width, *height);
@@ -913,6 +935,8 @@ impl WebmWriter {
             discard_padding: frame.discard_padding,
             data: frame.data.as_ptr(),
             size: frame.data.len(),
+            alpha: frame.alpha.map_or(ptr::null(), <[u8]>::as_ptr),
+            alpha_size: frame.alpha.map_or(0, <[u8]>::len),
             ..XmfWebMFrame::default()
         };
         // SAFETY: The writer is valid. The structure has its size, and the data lives until the end of the call.

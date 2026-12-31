@@ -203,6 +203,9 @@ and what a web page must do.
 `XmfWebMReader` gives the packets of a file, and `XmfVideoDecoder` makes pictures of them. For MP4 files, `XmfMp4Reader` is
 used in the same way.
 
+These programs show transparent videos as opaque in C and Rust. For the transparency, call `XmfVideoDecoder_DecodeWithAlpha` or
+`decode_with_alpha` with the `alpha` of the packet. In .NET, `Decode(packet)` already does it.
+
 ```c
 XmfWebMReader* reader = XmfWebMReader_Open(path, &error);
 if (!reader)

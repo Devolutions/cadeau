@@ -213,6 +213,7 @@ pub mod raw {
             fn XmfVideoDecoder_SetCodecPrivate(decoder: *mut XmfVideoDecoder, data: *const u8, size: usize) -> c_int,
             fn XmfVideoDecoder_SetColors(decoder: *mut XmfVideoDecoder, matrix: u32, range: u32) -> c_int,
             fn XmfVideoDecoder_Decode(decoder: *mut XmfVideoDecoder, data: *const u8, size: usize, time: u64) -> c_int,
+            fn XmfVideoDecoder_DecodeWithAlpha(decoder: *mut XmfVideoDecoder, data: *const u8, size: usize, alpha: *const u8, alpha_size: usize, time: u64) -> c_int,
             fn XmfVideoDecoder_NextFrame(decoder: *mut XmfVideoDecoder, frame: *mut XmfVideoFrame) -> c_int,
             fn XmfVideoDecoder_Flush(decoder: *mut XmfVideoDecoder) -> c_int,
             fn XmfVideoDecoder_Reset(decoder: *mut XmfVideoDecoder) -> c_int,

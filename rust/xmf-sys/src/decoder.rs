@@ -57,6 +57,9 @@ pub struct XmfVideoFrame {
     pub planes: [*const u8; 3],
     /// Bytes between the starts of two rows.
     pub strides: [usize; 3],
+    /// Null if the picture is opaque.
+    pub alpha: *const u8,
+    pub alpha_stride: usize,
 }
 
 impl Default for XmfVideoFrame {
@@ -74,6 +77,8 @@ impl Default for XmfVideoFrame {
             time: 0,
             planes: [ptr::null(); 3],
             strides: [0; 3],
+            alpha: ptr::null(),
+            alpha_stride: 0,
         }
     }
 }

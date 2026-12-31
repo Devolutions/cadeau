@@ -180,6 +180,9 @@ pub struct XmfWebMFrame {
     pub discard_padding: i64,
     pub data: *const u8,
     pub size: usize,
+    /// Transparency of a picture, or null.
+    pub alpha: *const u8,
+    pub alpha_size: usize,
 }
 
 impl Default for XmfWebMFrame {
@@ -194,6 +197,8 @@ impl Default for XmfWebMFrame {
             discard_padding: 0,
             data: ptr::null(),
             size: 0,
+            alpha: ptr::null(),
+            alpha_size: 0,
         }
     }
 }
