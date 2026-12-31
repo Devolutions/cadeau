@@ -52,11 +52,11 @@ impl EncoderSettings {
             bitrate: bitrate.saturating_mul(2).clamp(MIN_BITRATE, MAX_BITRATE),
             chroma,
             colors: format.colors,
-            // Measured on a recording of a screen: 0.4 to 0.6 dB less than the first encoding.
+            // Measured on recordings of screens. The best quality that the AV1 encoder uses for them is also 90.
             max_quantizer: match codec {
                 VideoCodec::Vp8 | VideoCodec::Vp9 => Some(30),
                 VideoCodec::H264 => Some(20),
-                VideoCodec::Av1 => None,
+                VideoCodec::Av1 => Some(90),
             },
             has_timed_key_frames: true,
             is_live: false,

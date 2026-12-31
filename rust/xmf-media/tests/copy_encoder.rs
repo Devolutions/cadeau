@@ -406,10 +406,10 @@ fn full_chroma_is_kept_by_vp9_only() {
 
 #[test]
 fn the_highest_quantizer_limits_the_loss() {
-    // AV1 has no such setting yet.
     for (codec, limits) in [
         (VideoCodec::Vp8, [15, 60]),
         (VideoCodec::Vp9, [15, 60]),
+        (VideoCodec::Av1, [60, 255]),
         (VideoCodec::H264, [15, 45]),
     ] {
         let input = Source::new(codec).save("quantizer");
@@ -452,15 +452,14 @@ fn settings_that_a_codec_does_not_have_are_refused() {
             codec == VideoCodec::Vp8,
             "{codec}"
         );
-        if codec != VideoCodec::Av1 {
-            let max_quantizer = Some(64);
-            assert!(
-                !is_supported(EncoderSettings {
-                    max_quantizer,
-                    ..settings
-                }),
-                "{codec}"
-            );
-        }
+        // AV1 has another scale, in which 0 means without loss.
+        let max_quantizer = Some(if codec == VideoCodec::Av1 { 0 } else { 64 });
+        assert!(
+            !is_supported(EncoderSettings {
+                max_quantizer,
+                ..settings
+            }),
+            "{codec}"
+        );
     }
 }

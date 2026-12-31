@@ -30,7 +30,7 @@ pub struct EncoderSettings {
     /// Without a range, it is the full one.
     pub colors: Colors,
     /// Worst quality that the encoder may use to keep the bitrate, or `None` for the usual one. A lower number is a better quality.
-    /// It goes to 63 for VP8 and VP9, and to 51 for H.264, which does not go below 12.
+    /// It goes to 63 for VP8 and VP9, from 1 to 255 for AV1, and to 51 for H.264, which does not go below 12.
     pub max_quantizer: Option<u8>,
     /// Whether the pictures come from a screen now. VP8 is then faster when the computer is slow, so its packets are not always the
     /// same.
@@ -304,6 +304,9 @@ impl Av1Encoder {
             _ => return Err(BAD_COLORS),
         };
         config.is_full_range = is_full_range(settings.colors);
+        if let Some(quantizer) = settings.max_quantizer {
+            config.max_quantizer = quantizer;
+        }
         Ok(Self {
             encoder: xmf_av1::Encoder::new(config).map_err(|error| match error {
                 xmf_av1::ConfigError::OutOfMemory => EncodeError::OutOfMemory,
