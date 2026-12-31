@@ -44,7 +44,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | VP8 | The default. It takes little processor time, and browsers play it. |
 | VP9 | A better picture, mostly after a change of the whole screen, for more processor time and memory. |
 | AV1 | Sharp text in small files, for more processor time. Old devices cannot play it. |
-| H.264 | MP4 files, which nearly all programs and devices play. They have no sound, events or tags yet. |
+| H.264 | MP4 files, which nearly all programs and devices play. Old Apple devices do not play their sound. |
 
 ## Command-line tool
 

@@ -124,7 +124,7 @@ impl XmfRecorder {
                     has_constant_size: false, // The recording knows it.
                 }),
                 has_events: self.has_events,
-                tags: self.tags.to_webm(),
+                tags: self.tags.to_vec(),
                 encryption: match &self.encryption {
                     EncryptionSetting::Off => None,
                     EncryptionSetting::On(key) => Some(key.clone()),

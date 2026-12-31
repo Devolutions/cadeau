@@ -98,7 +98,8 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
 - **Durations.** A frame lasts until the next one. The last one lasts until the time given to `finalize_at`, or as long as
   the previous one, up to 100 ms. As a consequence, a fragment is only written when the next frame comes.
 - **Still screen.** When the encoder has nothing to encode, the last frames wait in memory. A recorder should then call
-  `flush_until` with the current time.
+  `flush_until` with the current time. In a live stream with sound or events, this would leave a gap when the next frame comes
+  later. The recorder then calls `flush_finished`, which keeps the last frame, and writes this frame again a little later.
 - **Timestamps that do not increase** are errors, and the frame is ignored. Since the next frames depend on it, a recorder
   should correct the time *before* it encodes: for instance, the previous timestamp plus one millisecond. Timestamps that
   increase by less than a unit are accepted, and moved by a few microseconds.

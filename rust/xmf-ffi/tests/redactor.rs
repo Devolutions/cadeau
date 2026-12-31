@@ -14,7 +14,6 @@ use std::{env, fs, process};
 use xmf_ffi::*;
 
 const CODECS: [u32; 4] = [0, 1, 2, 3];
-const H264: u32 = 3;
 const SIZE: (u32, u32) = (128, 96);
 const MS: u64 = 1_000_000;
 
@@ -43,7 +42,7 @@ impl Drop for TempFile {
     }
 }
 
-/// Records 3 seconds of a light screen. WebM files also have an event after 1 second, and a tag.
+/// Records 3 seconds of a light screen, with an event after 1 second, and a tag.
 fn record(name: &str, codec: u32) -> TempFile {
     let (width, height) = SIZE;
     let file = TempFile::new(name);
@@ -53,17 +52,15 @@ fn record(name: &str, codec: u32) -> TempFile {
         XmfRecorder_SetFrameSize(recorder, width, height);
         XmfRecorder_SetFrameRate(recorder, 10);
         XmfRecorder_SetFileName(recorder, file.text().as_ptr());
-        if codec != H264 {
-            XmfRecorder_SetEventsEnabled(recorder, true);
-            assert!(XmfRecorder_SetTag(recorder, c"USER".as_ptr(), c"somebody".as_ptr()));
-        }
+        XmfRecorder_SetEventsEnabled(recorder, true);
+        assert!(XmfRecorder_SetTag(recorder, c"USER".as_ptr(), c"somebody".as_ptr()));
         XmfRecorder_SetCurrentTime(recorder, 1000);
         assert!(XmfRecorder_Init(recorder));
         for index in 0..30u8 {
             XmfRecorder_SetCurrentTime(recorder, 1000 + u64::from(index) * 100);
             let pixels = vec![200 + index; (width * height * 4) as usize];
             XmfRecorder_UpdateFrame(recorder, pixels.as_ptr(), 0, 0, width, height, width * 4);
-            if index == 10 && codec != H264 {
+            if index == 10 {
                 assert!(XmfRecorder_AddEvent(
                     recorder,
                     c"test".as_ptr(),
@@ -188,18 +185,16 @@ fn areas_and_texts_are_hidden() {
         assert!(blue_at(&output, 500 * MS, inside) > 180);
         assert!(blue_at(&output, 2000 * MS, inside) > 180);
 
-        assert_eq!(redactor.remaining_texts(), u64::from(codec != H264));
-        if codec != H264 {
-            assert!(contains(&output, b"secret text") && contains(&output, b"somebody"));
-            assert_eq!(unsafe { XmfRedactor_RemoveTexts(redactor.0, 1000 * MS, 1500 * MS) }, 0);
-            unsafe { XmfRedactor_RemoveTags(redactor.0) };
-            // It also works without a function.
-            let path = output.text();
-            let result = unsafe { XmfRedactor_Run(redactor.0, path.as_ptr(), None, ptr::null_mut()) };
-            assert_eq!(result, 0);
-            assert_eq!(redactor.remaining_texts(), 0);
-            assert!(!contains(&output, b"secret text") && !contains(&output, b"somebody"));
-        }
+        assert_eq!(redactor.remaining_texts(), 1, "{codec}");
+        assert!(contains(&output, b"secret text") && contains(&output, b"somebody"));
+        assert_eq!(unsafe { XmfRedactor_RemoveTexts(redactor.0, 1000 * MS, 1500 * MS) }, 0);
+        unsafe { XmfRedactor_RemoveTags(redactor.0) };
+        // It also works without a function.
+        let path = output.text();
+        let result = unsafe { XmfRedactor_Run(redactor.0, path.as_ptr(), None, ptr::null_mut()) };
+        assert_eq!(result, 0);
+        assert_eq!(redactor.remaining_texts(), 0, "{codec}");
+        assert!(!contains(&output, b"secret text") && !contains(&output, b"somebody"));
     }
 }
 

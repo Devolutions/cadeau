@@ -24,8 +24,8 @@ impl Codec {
         }
     }
 
-    /// Whether the file can also have sound, events and tags, and be encrypted.
-    pub(crate) fn supports_extras(self) -> bool {
+    /// Whether the file can be encrypted.
+    pub(crate) fn supports_encryption(self) -> bool {
         self != Self::H264
     }
 

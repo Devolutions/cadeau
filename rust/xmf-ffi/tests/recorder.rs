@@ -17,6 +17,8 @@ use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use xmf_ffi::*;
+use xmf_opus::StreamHeader;
+use xmf_webm::{CodecId, Reader, TextKind};
 
 mod events;
 mod sound;
@@ -297,6 +299,127 @@ struct Frame {
     data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Picture,
+    Sound,
+    /// The data has the form that it has in WebM.
+    Event,
+}
+
+struct Packet {
+    kind: Kind,
+    time_ns: u64,
+    is_key: bool,
+    data: Vec<u8>,
+    padding_ns: i64,
+}
+
+/// The packets of all the tracks of a WebM or MP4 file, which can be cut short.
+struct Contents {
+    codec: String,
+    /// `OpusHead`.
+    sound_header: Option<Vec<u8>>,
+    has_events: bool,
+    /// In milliseconds.
+    duration: Option<f64>,
+    tags: Vec<(String, String)>,
+    packets: Vec<Packet>,
+}
+
+impl Contents {
+    fn read(data: &[u8]) -> Self {
+        if data.get(4..8) == Some(b"ftyp") {
+            Self::read_mp4(data)
+        } else {
+            Self::read_webm(data)
+        }
+    }
+
+    fn read_webm(data: &[u8]) -> Self {
+        let mut reader = Reader::new(Cursor::new(data)).unwrap();
+        let header = reader.header();
+        let mut contents = Self {
+            codec: String::from_utf8(header.tracks[0].codec_id.as_bytes().to_vec()).unwrap(),
+            sound_header: None,
+            has_events: false,
+            duration: reader.duration_ns().map(|duration| duration as f64 / 1e6),
+            tags: Vec::new(),
+            packets: Vec::new(),
+        };
+        for tag in &header.tags {
+            assert!(tag.targets.is_empty() && tag.level.is_none());
+            for tag in &tag.simple_tags {
+                let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+                contents.tags.push((text(&tag.name), text(&tag.value)));
+            }
+        }
+        let mut kinds = Vec::new();
+        for track in &header.tracks {
+            if track.is_text() {
+                assert_eq!(track.codec_id, CodecId::WebVtt(TextKind::Metadata));
+                assert_eq!(track.name.as_deref(), Some(&b"Events"[..]));
+                assert!(!track.is_default);
+                contents.has_events = true;
+                kinds.push(Kind::Event);
+            } else if track.codec_id == CodecId::Opus {
+                let head = track.codec_private.clone().unwrap();
+                assert_eq!(
+                    track.codec_delay_ns,
+                    StreamHeader::parse(&head).unwrap().codec_delay_ns()
+                );
+                contents.sound_header = Some(head);
+                kinds.push(Kind::Sound);
+            } else {
+                kinds.push(Kind::Picture);
+            }
+        }
+        while let Ok(Some(packet)) = reader.next_frame() {
+            let frame = packet.frame;
+            let kind = kinds[usize::from(frame.track.get()) - 1];
+            assert_eq!(packet.duration_ns, (kind == Kind::Event).then_some(1_000_000_000));
+            contents.packets.push(Packet {
+                kind,
+                time_ns: frame.timestamp_ns,
+                is_key: frame.is_keyframe,
+                data: frame.data.to_vec(),
+                padding_ns: frame.discard_padding_ns.unwrap_or(0),
+            });
+        }
+        contents
+    }
+
+    fn read_mp4(data: &[u8]) -> Self {
+        let recording = xmf_mp4::Recording::parse(Cursor::new(data)).unwrap();
+        let mut contents = Self {
+            codec: "H264".to_owned(),
+            sound_header: recording.audio().map(|audio| audio.codec_private),
+            has_events: recording.has_events(),
+            duration: Some(recording.duration_ns() as f64 / 1e6),
+            tags: recording.tags().to_vec(),
+            packets: Vec::new(),
+        };
+        let mut frames = recording.into_frames();
+        while let Ok(Some(frame)) = frames.next_frame() {
+            let event = frame
+                .event()
+                .map(|(kind, text)| format!("{kind}\n\n{text}").into_bytes());
+            contents.packets.push(Packet {
+                kind: match frame.track {
+                    xmf_mp4::Track::Audio => Kind::Sound,
+                    xmf_mp4::Track::Events => Kind::Event,
+                    _ => Kind::Picture,
+                },
+                time_ns: frame.timestamp_ns,
+                is_key: frame.is_keyframe,
+                data: event.unwrap_or_else(|| frame.data.to_vec()),
+                padding_ns: frame.discard_padding_ns.try_into().unwrap(),
+            });
+        }
+        contents
+    }
+}
+
 /// What a WebM file contains.
 #[derive(Debug, Default)]
 struct Movie {
@@ -334,6 +457,8 @@ impl Movie {
             ..Self::default()
         };
         let mut frames = recording.into_frames();
+        frames.set_track_enabled(xmf_mp4::Track::Audio, false);
+        frames.set_track_enabled(xmf_mp4::Track::Events, false);
         while let Some(frame) = frames.next_frame().unwrap() {
             movie.frames.push(Frame {
                 // WebM files start at 1 ms, but MP4 files start at 0.
@@ -1057,16 +1182,10 @@ fn interrupted_h264_recordings_can_be_repaired() {
 }
 
 #[test]
-fn h264_has_no_sound_yet() {
-    let directory = TempDir::new("no-sound");
+fn h264_needs_a_large_enough_size() {
+    let directory = TempDir::new("small");
     let path = directory.join("a.mp4");
     let recorder = h264_recorder(&path, 32, 32);
-    // SAFETY: The recorder is valid, and only this thread uses it.
-    let set_audio = |format| unsafe { XmfRecorder_SetAudioFormat(recorder.ptr, format, 48_000, 2) };
-    assert!(set_audio(1));
-    assert!(!recorder.init());
-    assert!(!path.exists());
-    assert!(set_audio(0));
     assert!(recorder.init());
     recorder.uninit();
     // The smallest size is 16x16, and an odd one is rounded up.
@@ -1638,9 +1757,6 @@ fn full_disks_are_reported() {
     let directory = TempDir::new("full");
     for codec in 0..4 {
         for has_events in [false, true] {
-            if has_events && codec == 3 {
-                continue; // MP4 has no events.
-            }
             let recorder = recorder(tested(), Path::new("/dev/full"), 320, 200);
             assert!(recorder.choose(new.set_codec, codec));
             recorder.set(new.set_events_enabled, has_events);

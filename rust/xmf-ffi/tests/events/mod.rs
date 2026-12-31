@@ -1,10 +1,10 @@
 //! Recordings with events.
 
-use xmf_webm::{CodecId, Reader, TextCue, TextKind};
+use xmf_webm::TextCue;
 
 use super::*;
 
-const CODECS: [u32; 3] = [0, 1, 2];
+const CODECS: [u32; 4] = [0, 1, 2, H264];
 
 impl Recorder {
     pub(super) fn add_event(&self, kind: &str, text: &str, time: u64) -> bool {
@@ -43,32 +43,25 @@ fn event(time: i64, kind: &str, text: &str) -> Event {
 /// Reads the pictures and the events of a recording, which can be cut short, and checks their order.
 pub(super) fn read(data: &[u8]) -> (Movie, Vec<Event>) {
     let (mut movie, mut events) = (Movie::default(), Vec::new());
-    let mut reader = Reader::new(Cursor::new(data)).unwrap();
-    let tracks = &reader.header().tracks;
-    movie.codec = String::from_utf8(tracks[0].codec_id.as_bytes().to_vec()).unwrap();
-    let text = tracks.last().unwrap();
-    assert_eq!(text.codec_id, CodecId::WebVtt(TextKind::Metadata));
-    assert_eq!(text.name.as_deref(), Some(&b"Events"[..]));
-    assert!(!text.is_default);
-    movie.duration = reader.duration_ns().map(|duration| duration as f64 / 1e6);
-    let text_track = tracks.len();
+    let contents = Contents::read(data);
+    // A complete MP4 file has no track without events.
+    assert!(contents.has_events || contents.codec == "H264");
+    movie.codec = contents.codec;
+    movie.duration = contents.duration;
     let mut last_time = 0;
-    while let Ok(Some(packet)) = reader.next_frame() {
-        let frame = packet.frame;
-        let time = i64::try_from(frame.timestamp_ns / 1_000_000).unwrap();
+    for packet in contents.packets {
+        let time = i64::try_from(packet.time_ns / 1_000_000).unwrap();
         assert!(time >= last_time, "{time} after {last_time}");
         last_time = time;
-        let track = usize::from(frame.track.get());
-        if track == text_track {
-            assert_eq!(packet.duration_ns, Some(1_000_000_000));
-            let cue = TextCue::parse(frame.data).unwrap();
+        if packet.kind == Kind::Event {
+            let cue = TextCue::parse(&packet.data).unwrap();
             assert_eq!(cue.settings, "");
             events.push(event(time, cue.identifier, cue.text));
-        } else if track == 1 {
+        } else if packet.kind == Kind::Picture {
             movie.frames.push(Frame {
                 time,
-                is_key: frame.is_keyframe,
-                data: frame.data.to_vec(),
+                is_key: packet.is_key,
+                data: packet.data,
             });
         }
     }
@@ -140,7 +133,8 @@ fn events_and_pictures_have_the_same_times() {
             "{times:?}"
         );
         assert!(times.contains(&4100) && times.len() <= 7, "{times:?}");
-        assert_eq!(movie.duration, Some(7000.0));
+        // The last picture has a duration in MP4.
+        assert_eq!(movie.duration, Some(if codec == H264 { 7001.0 } else { 7000.0 }));
         let level = |time: i64| {
             let index = times.iter().rposition(|other| *other <= time).unwrap();
             movie.decode_any_size()[index].color(9, 9)[0]
@@ -154,7 +148,24 @@ fn events_and_pictures_have_the_same_times() {
         recorder.set_time(1000);
         record();
         let (live, live_events) = read(&buffer.read_all());
-        assert_eq!((live.frames, live_events), (movie.frames, events));
+        let mut events = events;
+        if codec == H264 {
+            // The last picture before this event is not the same.
+            events[5].time = 450;
+        }
+        assert_eq!(live_events, events);
+        if codec == H264 {
+            // Still pictures come again soon, since they are only in the stream with the next one.
+            let times = live.times();
+            assert!(times.contains(&200) && times.contains(&450), "{times:?}");
+            assert!(
+                [0, 250, 4100, 7000].iter().all(|time| times.contains(time)),
+                "{times:?}"
+            );
+            assert_levels(&[live.decode_any_size().last().unwrap().color(9, 9)[0]], &[100]);
+        } else {
+            assert_eq!(live.frames, movie.frames);
+        }
     }
 }
 
@@ -163,7 +174,14 @@ fn events_and_pictures_have_the_same_times() {
 fn events_are_soon_in_the_file() {
     let directory = TempDir::new("soon");
     let path = directory.join("a.webm");
-    for (codec, frame_rate, has_sound) in [(0, 5, false), (1, 1, false), (2, 30, false), (0, 5, true)] {
+    for (codec, frame_rate, has_sound) in [
+        (0, 5, false),
+        (1, 1, false),
+        (2, 30, false),
+        (0, 5, true),
+        (H264, 5, false),
+        (H264, 30, true),
+    ] {
         let recorder = event_recorder(&path, codec);
         recorder.set(recorder.functions.set_minimum_frame_rate, frame_rate);
         if has_sound {
@@ -196,26 +214,37 @@ fn events_are_soon_in_the_file() {
 fn recordings_that_are_cut_short_have_their_events() {
     let directory = TempDir::new("cut");
     let path = directory.join("a.webm");
-    let recorder = event_recorder(&path, 0);
-    recorder.update(&Bgra::grey(32, 32, 20));
-    for i in 0..40u64 {
-        recorder.wait_until(1000 + 130 * i);
-        if i % 7 == 0 {
-            recorder.update(&Bgra::desktop(32, 32, u32::try_from(i).unwrap()));
+    let buffer = Buffer::new(tested());
+    for codec in [0, H264] {
+        let recorder = event_recorder(&path, codec);
+        if codec == H264 {
+            // The end of a file changes its start.
+            recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
         }
-        assert!(recorder.add_event("window", &i.to_string(), recorder.time()));
+        recorder.update(&Bgra::grey(32, 32, 20));
+        for i in 0..40u64 {
+            recorder.wait_until(1000 + 130 * i);
+            if i % 7 == 0 {
+                recorder.update(&Bgra::desktop(32, 32, u32::try_from(i).unwrap()));
+            }
+            assert!(recorder.add_event("window", &i.to_string(), recorder.time()));
+        }
+        recorder.uninit();
+        let data = if codec == H264 {
+            buffer.read_all()
+        } else {
+            fs::read(&path).unwrap()
+        };
+        let (_, events) = read(&data);
+        assert_eq!(events.len(), 40);
+        let mut count = 0;
+        for len in 1200..data.len() {
+            let (_, cut) = read(&data[..len]);
+            assert!(cut.len() >= count && events.starts_with(&cut), "{len}");
+            count = cut.len();
+        }
+        assert_eq!(count, 40);
     }
-    recorder.uninit();
-    let data = fs::read(&path).unwrap();
-    let (_, events) = read(&data);
-    assert_eq!(events.len(), 40);
-    let mut count = 0;
-    for len in 600..data.len() {
-        let (_, cut) = read(&data[..len]);
-        assert!(cut.len() >= count && events.starts_with(&cut), "{len}");
-        count = cut.len();
-    }
-    assert_eq!(count, 40);
 }
 
 #[test]
@@ -254,34 +283,37 @@ fn wrong_events_are_refused() {
     recorder.uninit();
     assert_eq!(Movie::open(&path).times(), [1]);
 
-    // MP4 files have no text yet.
-    // SAFETY: The recorder is valid, and only this thread uses it.
-    assert!(unsafe { (tested_new().set_codec)(recorder.ptr, H264) });
-    recorder.set(tested_new().set_events_enabled, true);
-    assert!(!recorder.init());
-    recorder.set(tested_new().set_events_enabled, false);
-    assert!(recorder.init());
+    // In MP4, both texts have at most 65,534 bytes together.
+    let recorder = event_recorder(&path, H264);
+    recorder.update(&Bgra::grey(32, 32, 20));
+    assert!(!recorder.add_event("window", &"a".repeat(65_529), 1000));
+    assert!(recorder.add_event("window", &"a".repeat(65_528), 1000));
+    recorder.uninit();
+    let events = read(&fs::read(&path).unwrap()).1;
+    assert_eq!((events.len(), events[0].text.len()), (1, 65_528));
 }
 
 #[test]
 fn events_use_little_memory() {
     let directory = TempDir::new("flood");
     let path = directory.join("a.webm");
-    let recorder = event_recorder(&path, 0);
-    assert!(recorder.init());
-    let text = "a".repeat(60_000);
-    // Before the first picture, they wait in memory.
-    let count = (0..100).filter(|_| recorder.add_event("window", &text, 1000)).count();
-    assert_eq!(count, 17);
-    recorder.update(&Bgra::grey(32, 32, 20));
-    // After that, pictures are encoded so that the file can have them all, even if the time does not change.
-    for _ in 0..100 {
-        assert!(recorder.add_event("window", &text, 1000));
+    for codec in [0, H264] {
+        let recorder = event_recorder(&path, codec);
+        assert!(recorder.init());
+        let text = "a".repeat(60_000);
+        // Before the first picture, they wait in memory.
+        let count = (0..100).filter(|_| recorder.add_event("window", &text, 1000)).count();
+        assert_eq!(count, 17);
+        recorder.update(&Bgra::grey(32, 32, 20));
+        // After that, pictures are encoded so that the file can have them all, even if the time does not change.
+        for _ in 0..100 {
+            assert!(recorder.add_event("window", &text, 1000));
+        }
+        recorder.uninit();
+        let (movie, events) = read(&fs::read(&path).unwrap());
+        assert_eq!(events.len(), 117);
+        assert!(movie.frames.len() < 12, "{:?}", movie.times());
     }
-    recorder.uninit();
-    let (movie, events) = read(&fs::read(&path).unwrap());
-    assert_eq!(events.len(), 117);
-    assert!(movie.frames.len() < 12, "{:?}", movie.times());
 }
 
 #[test]

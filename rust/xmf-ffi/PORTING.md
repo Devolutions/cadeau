@@ -225,8 +225,11 @@ slept, is a hole: one call must not write hours of silence.
 **Order** (`interleave.rs`). A picture waits for the sound before it, for one second at most. Then silence takes its place. A picture that stays
 for one second is encoded again, because players of live streams stop at the last picture. The last picture is there again at the end.
 
-**MP4.** `RecordingWriter` gets the header of the stream, then packets in order, with a time and the padding at the end. A writer for MP4
-needs nothing else.
+**MP4.** `RecordingWriter` gives the header of the stream, then packets in order, with a time and the padding at the end, to both writers. A
+picture in MP4 has its duration, which is only known with the next one here. A live stream cannot have it earlier: a shorter duration makes
+a hole, where players stop. So a new picture is encoded again after 200 ms, and with sound, a still one every 200 ms: a player would otherwise be one second
+late. The fragments of a live stream
+with sound have 100 ms at most. Files keep fragments of one second.
 
 ### Events
 
@@ -245,7 +248,8 @@ or flushed.
 **Memory.** At most 1 MB of events wait for a picture. When there are more, the last picture is encoded again at once. This is not possible
 before the first picture, or if the codec refuses the size of the frames: `AddEvent` then returns false.
 
-MP4 has no events: `XmfRecorder_Init` returns false instead of losing them.
+**MP4.** The events are a track of 3GPP text (`tx3g`), where both texts have at most 65,534 bytes together. A file without any event has no such
+track. When an event must be in the file, `flush_finished` of the muxer writes everything but the last picture.
 
 ### Tags
 
@@ -253,7 +257,7 @@ MP4 has no events: `XmfRecorder_Init` returns false instead of losing them.
 does not write what is at the end. They change neither the pictures nor their times. An empty value is refused, since `XmfWebMMuxer_Remux`
 fails on a file that has one, like the original. Tags of the header stay in the files that it writes, with all the options.
 
-MP4 has no tags: `XmfRecorder_Init` returns false instead of losing them.
+MP4 has them in the first bytes, also before the frames.
 
 ### Encryption
 

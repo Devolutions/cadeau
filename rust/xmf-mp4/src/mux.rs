@@ -627,6 +627,30 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
+    /// Writes what was received so far, except the last frame, because its end is not known yet.
+    ///
+    /// Unlike [`flush_until`](Self::flush_until), this never makes a gap in a live stream. To show the last frame, write it
+    /// again with a later time.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`write_frame`](Self::write_frame) when the output fails.
+    pub fn flush_finished(&mut self) -> Result<(), MuxError> {
+        if self.has_failed {
+            return Err(MuxError::AlreadyFailed);
+        }
+        let Some(clock) = self.clock else {
+            return Ok(());
+        };
+        self.has_failed = true;
+        let held = self.fragment.split_last(clock.last);
+        self.write_fragment()?;
+        self.fragment = held;
+        self.fragment_start = clock.last;
+        self.has_failed = false;
+        Ok(())
+    }
+
     /// Writes the remaining frames and, for a seekable output, the index. Then flushes the output.
     ///
     /// The last frame is shown as long as the previous one, but at most 100 ms.

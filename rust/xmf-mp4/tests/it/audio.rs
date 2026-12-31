@@ -72,14 +72,19 @@ pub(crate) fn merge(frames: &[TestFrame], packets: &[Packet]) -> Vec<AnyFrame> {
     all
 }
 
+/// Writes what [`merge`] returns.
+pub(crate) fn write_packet<W: Write>(muxer: &mut Muxer<W>, (track, time_ns, is_keyframe, padding_ns, data): &AnyFrame) {
+    let mut frame = match track {
+        Track::Video => Frame::video(*time_ns, *is_keyframe, data),
+        _ => Frame::audio(*time_ns, data),
+    };
+    frame.discard_padding_ns = *padding_ns;
+    muxer.write_frame(frame).expect("write a frame");
+}
+
 pub(crate) fn write_with_sound<W: Write>(muxer: &mut Muxer<W>, frames: &[TestFrame], packets: &[Packet]) {
-    for (track, time_ns, is_keyframe, padding_ns, data) in merge(frames, packets) {
-        let mut frame = match track {
-            Track::Video => Frame::video(time_ns, is_keyframe, &data),
-            _ => Frame::audio(time_ns, &data),
-        };
-        frame.discard_padding_ns = padding_ns;
-        muxer.write_frame(frame).expect("write a frame");
+    for packet in merge(frames, packets) {
+        write_packet(muxer, &packet);
     }
 }
 

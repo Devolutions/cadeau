@@ -48,7 +48,7 @@ impl Drop for TempFile {
     }
 }
 
-/// Records 2 seconds. WebM files also have events and a tag.
+/// Records 2 seconds, with an event and a tag.
 fn record(name: &str, codec: u32, (width, height): (u32, u32)) -> TempFile {
     let file = TempFile::new(name);
     unsafe {
@@ -57,10 +57,8 @@ fn record(name: &str, codec: u32, (width, height): (u32, u32)) -> TempFile {
         XmfRecorder_SetFrameSize(recorder, width, height);
         XmfRecorder_SetFrameRate(recorder, 10);
         XmfRecorder_SetFileName(recorder, file.text().as_ptr());
-        if codec != H264 {
-            XmfRecorder_SetEventsEnabled(recorder, true);
-            assert!(XmfRecorder_SetTag(recorder, c"USER".as_ptr(), c"somebody".as_ptr()));
-        }
+        XmfRecorder_SetEventsEnabled(recorder, true);
+        assert!(XmfRecorder_SetTag(recorder, c"USER".as_ptr(), c"somebody".as_ptr()));
         XmfRecorder_SetCurrentTime(recorder, 1000);
         assert!(XmfRecorder_Init(recorder));
         for index in 0..20u8 {
@@ -68,9 +66,7 @@ fn record(name: &str, codec: u32, (width, height): (u32, u32)) -> TempFile {
             let pixels = vec![index * 10; (width * height * 4) as usize];
             XmfRecorder_UpdateFrame(recorder, pixels.as_ptr(), 0, 0, width, height, width * 4);
         }
-        if codec != H264 {
-            assert!(XmfRecorder_AddEvent(recorder, c"test".as_ptr(), c"text".as_ptr(), 2000));
-        }
+        assert!(XmfRecorder_AddEvent(recorder, c"test".as_ptr(), c"text".as_ptr(), 2000));
         XmfRecorder_Uninit(recorder);
         XmfRecorder_Free(recorder);
     }

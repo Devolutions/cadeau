@@ -49,8 +49,11 @@ namespace Devolutions.Cadeau
         /// <summary>
         /// H.264 in MP4, which nearly all devices and programs can play. The file name should end with ".mp4".
         /// The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
-        /// is rounded up: the last column or row is there twice. There is no sound yet, so
-        /// <see cref="XmfRecorder.Init"/> fails with an audio format. With <see cref="XmfRecorderResizeMode.Follow"/>, a file whose
+        /// is rounded up: the last column or row is there twice. The sound is in Opus, as in WebM:
+        /// old Apple devices play the pictures without it. In a live stream with sound or events, a picture is only there with the
+        /// next one: a still one comes again after 200 ms, and then every 200 ms with sound, when the application calls
+        /// <see cref="XmfRecorder.Timeout"/> or gives sound.
+        /// <see cref="XmfRecorder.Init"/> fails with an encryption key. With <see cref="XmfRecorderResizeMode.Follow"/>, a file whose
         /// size changes may not play on Apple devices. <see cref="XmfRecorder.SetCuesFirst"/> has no effect.
         /// A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded, and
         /// <see cref="XmfRecorder.Error"/> tells it. WebM has no such limit.
@@ -434,8 +437,8 @@ namespace Devolutions.Cadeau
 
         /// <summary>
         /// Gives a track of events to the next recording, for <see cref="AddEvent"/>. A recording in progress does not change.
-        /// With events, each picture has the time when the recorder received it, as with sound. <see cref="Init"/> returns false
-        /// with events and <see cref="XmfRecorderCodec.H264"/>, since MP4 files cannot have events yet.
+        /// With events, each picture has the time when the recorder received it, as with sound. With
+        /// <see cref="XmfRecorderCodec.H264"/>, a recording that had no event has no such track.
         /// </summary>
         public void SetEventsEnabled(bool enabled) => Call(h => Ffi.SetEventsEnabled(h, enabled));
 
@@ -473,8 +476,7 @@ namespace Devolutions.Cadeau
 
         /// <summary>
         /// Changes a tag of the next recordings, which tells what they are. The tags stay for all the recordings that follow,
-        /// until they are changed. A recording in progress does not change. <see cref="Init"/> returns false with tags and
-        /// <see cref="XmfRecorderCodec.H264"/>, since MP4 files cannot have tags yet.
+        /// until they are changed. A recording in progress does not change. MP4 files have them too.
         /// </summary>
         /// <param name="name">
         /// Prefer the names of the list of Matroska where there is one, such as "TITLE", "COMMENT" and "DATE_RECORDED".

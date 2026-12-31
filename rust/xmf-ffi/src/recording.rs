@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use xmf_color::{Plane, Size};
 use xmf_media::{Chroma, EncodeError, EncoderInput, EncoderSettings, VideoEncoder};
-use xmf_webm::{Dimensions, Tag};
+use xmf_webm::Dimensions;
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
 use crate::codec::Codec;
@@ -37,6 +37,10 @@ const MAX_CLUSTER_AGE: i64 = 29_000;
 
 /// Duration of the picture that ends a cluster, in milliseconds.
 const CLOSING_DURATION: u64 = 1;
+
+/// How long a new picture can wait for the next one in a live stream of MP4 with sound or events, in milliseconds. Then, it is encoded
+/// again, because its fragment has its duration.
+const MAX_HOLD: u32 = 200;
 
 /// How long an event waits for a picture, in milliseconds. Then, the last picture is encoded again, because the muxer only
 /// writes the event with the next one.
@@ -97,7 +101,7 @@ pub(crate) struct RecordingConfig {
     pub(crate) has_cues_first: bool,
     pub(crate) audio: Option<AudioConfig>,
     pub(crate) has_events: bool,
-    pub(crate) tags: Option<Tag>,
+    pub(crate) tags: Vec<(String, String)>,
     pub(crate) encryption: Option<Key>,
 }
 
@@ -165,10 +169,14 @@ struct Timeline {
     min_picture_time: i64,
     /// Start of the last encoded picture.
     last_picture_time: i64,
+    /// Whether the output is a live stream of MP4, where a picture is only written with the next one.
+    is_live_mp4: bool,
+    /// Whether the viewers of such a stream wait for the last picture.
+    is_picture_held: bool,
 }
 
 impl Timeline {
-    fn new(audio: Option<AudioConfig>, has_events: bool) -> Self {
+    fn new(audio: Option<AudioConfig>, has_events: bool, is_live_mp4: bool) -> Self {
         Self {
             sound: audio.map(SoundEncoder::new),
             has_events,
@@ -179,6 +187,8 @@ impl Timeline {
             picture_time: 0,
             min_picture_time: 0,
             last_picture_time: 0,
+            is_live_mp4,
+            is_picture_held: false,
         }
     }
 
@@ -195,12 +205,11 @@ impl Timeline {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, if the size, the colors, the sound, the events, the tags or
-    /// the encryption are not supported, or if there is a key but no random number.
+    /// Starts a recording. Returns `None` if the file cannot be created, if the size, the colors or the encryption are
+    /// not supported, or if there is a key but no random number.
     pub(crate) fn new(mut config: RecordingConfig, destination: Destination) -> Option<Self> {
         let has_timeline = config.audio.is_some() || config.has_events;
-        let has_extras = has_timeline || config.tags.is_some() || config.encryption.is_some();
-        if has_extras && !config.codec.supports_extras() {
+        if config.encryption.is_some() && !config.codec.supports_encryption() {
             return None;
         }
         let encryption = match config.encryption.take() {
@@ -218,13 +227,14 @@ impl Recording {
         };
         let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
-        let timeline = has_timeline.then(|| Box::new(Timeline::new(config.audio, config.has_events)));
+        let is_live_mp4 = config.codec == Codec::H264 && matches!(destination, Destination::Buffer(_));
+        let timeline = has_timeline.then(|| Box::new(Timeline::new(config.audio, config.has_events, is_live_mp4)));
         let sound = timeline.as_ref().and_then(|timeline| timeline.sound.as_ref());
         let writer = WriterConfig {
             codec: config.codec,
             sound: sound.map(SoundEncoder::header),
             has_events: config.has_events,
-            tags: config.tags.take(),
+            tags: core::mem::take(&mut config.tags),
             encryption,
             has_cues_first: config.has_cues_first,
         };
@@ -402,7 +412,9 @@ impl Recording {
     /// Returns how long the application can wait before it calls [`Self::flush`], because of a still picture.
     pub(crate) fn still_timeout(&self, clock: TimeSource) -> Option<u64> {
         let can_repeat = self.frame_count > 0 && self.error().is_none();
-        let interval = self.max_frame_interval.filter(|_| can_repeat)?;
+        let is_held = self.timeline.as_ref().is_some_and(|timeline| timeline.is_picture_held);
+        let interval = [self.max_frame_interval, is_held.then_some(MAX_HOLD.into())];
+        let interval = interval.into_iter().flatten().min().filter(|_| can_repeat)?;
         let now = clock.now();
         let elapsed = match &self.timeline {
             Some(timeline) => timeline.relative(now).saturating_sub(timeline.last_picture_time),
@@ -594,6 +606,9 @@ impl Recording {
         if self.error().is_some() {
             return false;
         }
+        if self.config.codec == Codec::H264 && !event.fits_in_mp4() {
+            return false;
+        }
         let now = clock.now();
         if !self.timeline.as_ref().is_some_and(|timeline| timeline.has_events)
             || time > now.saturating_add(MAX_EVENT_ADVANCE)
@@ -710,6 +725,11 @@ impl Recording {
             (Some(interval), None) => interval,
             (None, None) => i64::MAX,
         };
+        let interval = if timeline.is_picture_held {
+            interval.min(MAX_HOLD.into())
+        } else {
+            interval
+        };
         let is_late = |since: i64| now < since || now.saturating_sub(since) >= MAX_EVENT_DELAY;
         let start = if timeline.waiting_event.is_some_and(is_late) {
             timeline.waiting_event = Some(now); // Not again too soon if this fails.
@@ -720,6 +740,8 @@ impl Recording {
             return;
         };
         timeline.last_picture_time = now; // Same reason.
+                                          // The sound goes on, and players stop at the last picture that they have.
+        timeline.is_picture_held = timeline.is_live_mp4 && timeline.sound.is_some();
         let _ = self.encode_at(start, 1);
     }
 
@@ -759,6 +781,7 @@ impl Recording {
     /// Shows the next picture at least the shortest duration after this one, which is new.
     fn limit_frame_rate(&mut self, start: i64) {
         if let Some(timeline) = &mut self.timeline {
+            timeline.is_picture_held = timeline.is_live_mp4;
             timeline.min_picture_time = start.saturating_add_unsigned(self.frame_duration);
         }
     }

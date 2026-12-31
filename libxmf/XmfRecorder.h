@@ -39,7 +39,10 @@ typedef enum
 	 *
 	 * - The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
 	 *   is rounded up: the last column or row is there twice.
-	 * - There is no sound yet: XmfRecorder_Init returns false if XmfRecorder_SetAudioFormat gave a format.
+	 * - The sound is in Opus, as in WebM. Old Apple devices play the pictures without it.
+	 * - In a live stream with sound or events, a picture is only there with the next one. A still one comes again after 200 ms,
+	 *   and then every 200 ms with sound, when the application calls XmfRecorder_Timeout or gives sound.
+	 * - XmfRecorder_Init returns false if XmfRecorder_SetEncryptionKey gave a key.
 	 * - With XMF_RECORDER_RESIZE_FOLLOW, a file whose size changes may not play on Apple devices.
 	 * - XmfRecorder_SetCuesFirst has no effect.
 	 * - A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded, and
@@ -272,14 +275,14 @@ XMF_EXPORT bool XmfRecorder_UpdateAudio(XmfRecorder* ctx, const void* samples, u
  * With events, as with sound, each picture has the time when the recorder received it. Call XmfRecorder_Timeout regularly, as
  * XmfRecorder_GetTimeout tells, so that the events are soon in the file, even if the screen does not change.
  *
- * XmfRecorder_Init returns false with events and XMF_RECORDER_CODEC_H264: MP4 files cannot have events yet.
+ * With XMF_RECORDER_CODEC_H264, the events are a track of 3GPP text. A recording that had no event has no such track.
  */
 XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
 
 /**
- * Records something that happens, such as a change of window, so that it can be found later with XmfWebMReader. The track is
- * WebVTT metadata, with the name "Events". Browsers play the file, but ignore this track: a page needs a reader of WebM, and
- * can then give the events to a <track> element.
+ * Records something that happens, such as a change of window, so that it can be found later with XmfWebMReader or
+ * XmfMp4Reader. In WebM, the track is WebVTT metadata, with the name "Events". Browsers play the file, but ignore this track:
+ * a page needs a reader of WebM, and can then give the events to a <track> element.
  *
  * Without XmfRecorder_SetEncryptionKey, the events are plain text in the file: anyone who has it can read them and search in
  * them. Never record passwords, and note that the text of a command can contain one.
@@ -294,7 +297,7 @@ XMF_EXPORT void XmfRecorder_SetEventsEnabled(XmfRecorder* ctx, bool enabled);
  *              start. One that is older than what is already in the file is right after it. One from the next second has the
  *              current time.
  * @return      False if this event is not recorded: there is no recording in progress, it failed, it has no events, a text is
- *              NULL, is not UTF-8 or has more than 65536 bytes, kind is empty or has several lines, or the time is more than one
+ *              NULL, is not UTF-8 or has more than 65536 bytes (65534 for both together in MP4), kind is empty or has several lines, or the time is more than one
  *              second after the current one. Also if more than 1 MB of events wait for a frame, such as the first one.
  */
 XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const char* text, uint64_t time);
@@ -308,7 +311,7 @@ XMF_EXPORT bool XmfRecorder_AddEvent(XmfRecorder* ctx, const char* kind, const c
  *
  * The tags are plain text: anyone who has the file can read them, even when it is encrypted.
  *
- * XmfRecorder_Init returns false with tags and XMF_RECORDER_CODEC_H264: MP4 files cannot have tags yet.
+ * MP4 files have them too. XmfMp4Reader_GetTag then gives "TITLE" and "COMMENT" last, because they have their own place.
  *
  * @param name   UTF-8, not empty. Prefer the names of the list of Matroska where there is one, such as "TITLE", "COMMENT" and
  *               "DATE_RECORDED". Otherwise, prefer simple names in capitals, such as "USER", "COMPUTER" and "SESSION_ID".

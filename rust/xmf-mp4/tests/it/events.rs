@@ -4,7 +4,7 @@ use std::io::{Cursor, Write};
 
 use xmf_mp4::{Frame, MovieHeader, MuxError, Muxer, ParseError, Recording, RemuxError, Track};
 
-use crate::audio::{copy, merge, packets, read_all, sound_header, write_with_sound, AnyFrame, Packet};
+use crate::audio::{copy, merge, packets, read_all, sound_header, write_packet, write_with_sound, AnyFrame, Packet};
 use crate::boxes::{File, ReadSample};
 use crate::foreign::{ints, make_box};
 use crate::outputs::{Journal, Pipe};
@@ -404,6 +404,40 @@ fn an_interrupted_recording_keeps_its_events_and_its_tags() {
     let file = File::read(live);
     let samples = file.fragments_of_tracks().into_iter().flatten().flatten();
     check_truncations(&file.bytes, &samples.collect::<Vec<_>>(), &frames, &EVENTS);
+}
+
+#[test]
+fn everything_but_the_last_frame_can_be_written() {
+    let (frames, packets) = (small_frames(30, 10), packets(30, 55));
+    let mut muxer = Muxer::new_live(Pipe::default(), with_events(sound_header())).expect("create muxer");
+    muxer.flush_finished().expect("no frames yet");
+    let mut events = EVENTS.iter().peekable();
+    let mut frame_count = 0;
+    for packet in merge(&frames, &packets) {
+        let (track, time_ns) = (packet.0, packet.1);
+        while let Some((time, kind, text)) = events.next_if(|event| event.0 * MS < time_ns) {
+            muxer.write_event(time * MS, kind, text).expect("write event");
+        }
+        write_packet(&mut muxer, &packet);
+        frame_count += usize::from(track == Track::Video);
+        muxer.flush_finished().expect("flush");
+        let file = muxer.get_mut().bytes.clone();
+        muxer.flush_finished().expect("nothing to flush");
+        assert_eq!(muxer.get_mut().bytes.len(), file.len());
+        if frame_count > 1 {
+            // The stream can stop here.
+            let read = read_all(&mut Recording::parse(Cursor::new(file)).expect("parse").into_frames());
+            let count = |track| read.iter().filter(|frame| frame.0 == track).count();
+            assert_eq!(count(Track::Video), frame_count - 1);
+            assert_eq!(count(Track::Events), EVENTS.len() - events.len());
+        }
+    }
+    for (time, kind, text) in events {
+        muxer.write_event(time * MS, kind, text).expect("write event");
+    }
+    let file = muxer.finalize_at(1200 * MS).expect("finalize").bytes;
+    let recording = Recording::parse(Cursor::new(file)).expect("parse");
+    assert!(read_all(&mut recording.into_frames()) == expected(&frames, &packets, &EVENTS));
 }
 
 #[test]

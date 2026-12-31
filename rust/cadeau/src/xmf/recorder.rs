@@ -83,7 +83,10 @@ pub enum RecorderCodec {
     ///
     /// - The size is at least 16x16, and at most 36864 blocks of 16x16 pixels, for example 4096x2304. An odd width or height
     ///   is rounded up: the last column or row is there twice.
-    /// - There is no sound yet: [`RecorderBuilder::init`] fails with [`RecorderBuilder::audio`].
+    /// - The sound is in Opus, as in WebM. Old Apple devices play the pictures without it.
+    /// - In a live stream with sound or events, a picture is only there with the next one. A still one comes again after
+    ///   200 ms, and then every 200 ms with sound, when the application calls [`Recorder::timeout`] or gives sound.
+    /// - [`RecorderBuilder::init`] fails with [`RecorderBuilder::encryption`].
     /// - A file whose size changes may not play on Apple devices.
     /// - [`RecorderBuilder::cues_first`] has no effect.
     /// - A file has at most 67 million pictures: 25 days at 30 per second, or 77 days at 10. The next ones are not recorded,
@@ -339,7 +342,7 @@ impl RecorderBuilder {
     /// Chooses whether there is a track of events, which [`Recorder::add_event`] fills.
     ///
     /// With events, each picture has the time when the recorder received it, as with [`audio`](Self::audio).
-    /// [`init`](Self::init) fails with [`RecorderCodec::H264`], since MP4 files cannot have events yet.
+    /// With [`RecorderCodec::H264`], a recording that had no event has no such track.
     #[must_use]
     pub fn events(mut self, enabled: bool) -> Self {
         self.events = enabled;
@@ -356,8 +359,7 @@ impl RecorderBuilder {
     /// `SESSION_ID`.
     ///
     /// [`init`](Self::init) fails with [`RecorderError::BadArgument`] if a text is empty, contains a null character or has more
-    /// than 65536 bytes, or if all the tags have more than 1 MB. It also fails with [`RecorderCodec::H264`], since MP4 files
-    /// cannot have tags yet.
+    /// than 65536 bytes, or if all the tags have more than 1 MB. MP4 files have the tags too.
     #[must_use]
     pub fn tag(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.tags.push((name.into(), value.into()));

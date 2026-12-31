@@ -1,10 +1,6 @@
 //! Recordings with sound.
 
-use std::io::Cursor;
 use std::time::Instant;
-
-use xmf_opus::StreamHeader;
-use xmf_webm::{CodecId, Reader};
 
 use super::*;
 
@@ -67,18 +63,10 @@ impl SoundMovie {
 
     /// Reads a recording, checks the order of the packets, and decodes the sound.
     fn parse(data: &[u8]) -> Self {
-        let mut reader = Reader::new(Cursor::new(data)).unwrap();
+        let contents = Contents::read(data);
         let mut movie = Self::default();
-        let tracks = &reader.header().tracks;
-        // The third one is for the events.
-        assert!(matches!(tracks.len(), 2 | 3));
-        movie.pictures.codec = match tracks[0].codec_id {
-            CodecId::Vp8 => "V_VP8".to_owned(),
-            CodecId::Vp9 => "V_VP9".to_owned(),
-            _ => "V_AV1".to_owned(),
-        };
-        let opus = StreamHeader::parse(tracks[1].codec_private.as_deref().unwrap()).unwrap();
-        assert_eq!(tracks[1].codec_delay_ns, opus.codec_delay_ns());
+        movie.pictures.codec = contents.codec;
+        let opus = StreamHeader::parse(&contents.sound_header.unwrap()).unwrap();
 
         let channels = match opus.channels {
             xmf_opus::Channels::Mono => 1,
@@ -89,20 +77,20 @@ impl SoundMovie {
         let mut position = -i64::from(opus.pre_skip);
         let mut last_loud = i64::MIN / 2;
         let mut last_time = 0;
-        while let Some(packet) = reader.next_frame().unwrap() {
-            let frame = packet.frame;
-            let time = i64::try_from(frame.timestamp_ns / 1_000_000).unwrap();
+        for packet in contents.packets {
+            // MP4 has other units.
+            let time = i64::try_from((packet.time_ns + 500_000) / 1_000_000).unwrap();
             assert!(time >= last_time, "{time} after {last_time}");
             last_time = time;
-            if frame.track.get() == 1 {
+            if packet.kind == Kind::Picture {
                 movie.pictures.frames.push(Frame {
                     time,
-                    is_key: frame.is_keyframe,
-                    data: frame.data.to_vec(),
+                    is_key: packet.is_key,
+                    data: packet.data,
                 });
                 continue;
             }
-            if frame.track.get() == 3 {
+            if packet.kind == Kind::Event {
                 continue;
             }
             movie.packet_count += 1;
@@ -110,7 +98,7 @@ impl SoundMovie {
             assert!(start >= position);
             movie.has_holes |= start > position;
             position = start;
-            let len = decoder.decode(frame.data, &mut output).unwrap();
+            let len = decoder.decode(&packet.data, &mut output).unwrap();
             for samples in output[..len * channels].chunks_exact(channels) {
                 assert!(samples[0].is_finite());
                 if samples[0].abs() > 0.05 {
@@ -121,7 +109,7 @@ impl SoundMovie {
                 }
                 position += 1;
             }
-            position -= frame.discard_padding_ns.unwrap_or(0) * 48_000 / 1_000_000_000;
+            position -= packet.padding_ns * 48_000 / 1_000_000_000;
         }
         movie.sound_end = position;
         movie
@@ -171,6 +159,8 @@ fn sound_and_pictures_have_the_same_times() {
         (VP9, S16, 16_000, 1, true),
         (AV1, S16, 48_000, 1, false),
         (AV1, F32, 48_000, 2, true),
+        (H264, S16, 48_000, 2, false),
+        (H264, F32, 48_000, 1, true),
     ] {
         let recorder = sound_recorder(&path, format, rate, channels);
         // SAFETY: The recorder is valid, and only this thread uses it.
@@ -185,14 +175,31 @@ fn sound_and_pictures_have_the_same_times() {
         } else {
             SoundMovie::open(&path)
         };
-        assert_eq!(movie.pictures.codec, ["V_VP8", "V_VP9", "V_AV1"][codec as usize]);
+        assert_eq!(
+            movie.pictures.codec,
+            ["V_VP8", "V_VP9", "V_AV1", "H264"][codec as usize]
+        );
         movie.assert_beeps(&[0, 1000, 2000]);
         assert_eq!(movie.sound_end, 2540 * 48);
         // The last picture is there again at the end.
-        assert_eq!(movie.pictures.times(), [0, 100, 1000, 1100, 2000, 2100, 2540]);
+        let mut expected = vec![0, 100, 1000, 1100, 2000, 2100, 2540];
+        let mut expected_levels = vec![255, 0, 255, 0, 255, 0, 0];
+        if is_live && codec == H264 {
+            // A still picture comes again every 200 ms, since it is only in the stream with the next one.
+            for start in [2100, 1100, 100] {
+                let index = expected.iter().position(|time| *time == start).unwrap() + 1;
+                for time in [800, 600, 400, 200] {
+                    if start + time < 2540 {
+                        expected.insert(index, start + time);
+                        expected_levels.insert(index, 0);
+                    }
+                }
+            }
+        }
+        assert_eq!(movie.pictures.times(), expected);
         let levels = movie.pictures.decode_any_size();
         let levels: Vec<_> = levels.iter().map(|picture| picture.color(9, 9)[0]).collect();
-        assert_levels(&levels, &[255, 0, 255, 0, 255, 0, 0]);
+        assert_levels(&levels, &expected_levels);
     }
 }
 
@@ -399,7 +406,7 @@ fn the_clock_can_go_back_with_sound() {
 fn the_size_can_change_with_sound() {
     let directory = TempDir::new("sizes");
     let path = directory.join("a.webm");
-    for codec in [VP8, VP9, AV1] {
+    for codec in [VP8, VP9, AV1, H264] {
         let recorder = sound_recorder(&path, S16, 48_000, 1);
         // SAFETY: The recorder is valid, and only this thread uses it.
         assert!(unsafe { (tested_new().set_codec)(recorder.ptr, codec) });
@@ -475,7 +482,7 @@ fn random_calls_give_valid_recordings() {
             random.pick(0..=1) * random.pick(1..=900_000),
         );
         // SAFETY: The recorder is valid, and only this thread uses it.
-        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, random.pick(VP8..=AV1)) });
+        assert!(unsafe { (tested_new().set_codec)(recorder.ptr, random.pick(VP8..=H264)) });
         let has_events = random.pick(0..=1) == 1;
         recorder.set(tested_new().set_events_enabled, has_events);
         let mut event_count = 0;

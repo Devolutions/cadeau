@@ -101,7 +101,8 @@ if (recorder.Error != XmfRecorderError.None)
 - **Seeking.** Players can only seek to a key frame. By default these can be minutes apart, so set `SetKeyFrameInterval`: 10 seconds
   is a good choice for a file.
 - **New size.** By default, larger pictures are ignored after the size changes. `XmfRecorder_SetResizeMode` lets the recording follow.
-- **Sound and events.** See `XmfRecorder_SetAudioFormat` and `XmfRecorder_SetEventsEnabled`. They need a WebM file, not H.264.
+- **Sound and events.** See `XmfRecorder_SetAudioFormat` and `XmfRecorder_SetEventsEnabled`. An MP4 file has them too, but old Apple devices do not play
+  its sound.
 
 ## Record live
 

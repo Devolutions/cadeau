@@ -129,7 +129,7 @@ impl ClipWriter {
             codec: CODEC,
             sound: None,
             has_events: false,
-            tags: None,
+            tags: Vec::new(),
             encryption,
             has_cues_first: false,
         };

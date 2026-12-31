@@ -9,15 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use xmf_media::{webm_track, Colors};
 use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
-use xmf_webm::{
-    CodecId, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber,
-};
+use xmf_webm::{CodecId, Dimensions, Frame, MuxError, Muxer, SegmentHeader, TextCue, TextKind, Track, TrackNumber};
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
 use crate::encryption::FileKey;
 use crate::events::Event;
 use crate::mp4::Mp4Writer;
+use crate::tags;
 
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
 const FILE_BLOCK: usize = 4096;
@@ -54,8 +53,8 @@ pub(crate) struct WriterConfig {
     pub(crate) sound: Option<StreamHeader>,
     /// Whether there is a track for the events.
     pub(crate) has_events: bool,
-    /// Tags about the whole recording.
-    pub(crate) tags: Option<Tag>,
+    /// Names and values about the whole recording. Each name is there once.
+    pub(crate) tags: Vec<(String, String)>,
     /// Encrypts the picture, the sound and the events.
     pub(crate) encryption: Option<FileKey>,
     /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
@@ -158,14 +157,14 @@ impl<W: Write> Container<W> {
     fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), WriteError> {
         match self {
             Self::Webm(writer) => Ok(writer.write_sound(packet)?),
-            Self::Mp4(_) => Err(WriteError::Refused),
+            Self::Mp4(writer) => Ok(writer.write_sound(packet)?),
         }
     }
 
     fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
         match self {
             Self::Webm(writer) => Ok(writer.write_event(time_ns, event)?),
-            Self::Mp4(_) => Err(WriteError::Refused),
+            Self::Mp4(writer) => Ok(writer.write_event(time_ns, event)?),
         }
     }
 
@@ -180,7 +179,7 @@ impl<W: Write> Container<W> {
     fn sync(&mut self) -> Result<(), WriteError> {
         match self {
             Self::Webm(writer) => writer.sync()?,
-            Self::Mp4(_) => {} // This is only for the events.
+            Self::Mp4(writer) => writer.sync()?,
         }
         Ok(())
     }
@@ -200,7 +199,7 @@ impl RecordingWriter {
             Destination::File(path) => {
                 let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
                 let container = match config.codec {
-                    Codec::H264 => Container::Mp4(Mp4Writer::new(file, xmf_mp4::Muxer::new_seekable, false)),
+                    Codec::H264 => Container::Mp4(Mp4Writer::new(config, file, xmf_mp4::Muxer::new_seekable, false)),
                     _ => Container::Webm(WebmWriter::new(config, file, Muxer::new_seekable)),
                 };
                 Output::File(container, path)
@@ -212,7 +211,7 @@ impl RecordingWriter {
                     ..config
                 };
                 Output::Buffer(match config.codec {
-                    Codec::H264 => Container::Mp4(Mp4Writer::new(buffer, xmf_mp4::Muxer::new_live, true)),
+                    Codec::H264 => Container::Mp4(Mp4Writer::new(config, buffer, xmf_mp4::Muxer::new_live, true)),
                     _ => Container::Webm(WebmWriter::new(config, buffer, Muxer::new_live)),
                 })
             }
@@ -348,7 +347,7 @@ impl<W: Write> WebmWriter<W> {
                     header.has_only_keyframe_cues = true;
                 }
                 // They are before the first frame, so that a recording that is cut short has them.
-                header.tags.extend(self.config.tags.take());
+                header.tags.extend(tags::to_webm(&self.config.tags));
                 // Media Source needs it.
                 header.has_sorted_blocks = self.config.sound.is_some() || self.config.has_events;
                 let tracks = Tracks {

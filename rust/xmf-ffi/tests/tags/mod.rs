@@ -1,7 +1,5 @@
 //! Recordings with tags.
 
-use xmf_webm::Reader;
-
 use super::*;
 
 const LIMIT: usize = 65_536;
@@ -38,16 +36,7 @@ impl Recorder {
 
 /// Returns the names and values of the tags in the header of a file, which can be cut short.
 fn tags(data: &[u8]) -> Vec<(String, String)> {
-    let reader = Reader::new(Cursor::new(data)).unwrap();
-    let mut tags = Vec::new();
-    for tag in &reader.header().tags {
-        assert!(tag.targets.is_empty() && tag.level.is_none());
-        for tag in &tag.simple_tags {
-            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
-            tags.push((text(&tag.name), text(&tag.value)));
-        }
-    }
-    tags
+    Contents::read(data).tags
 }
 
 fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -95,6 +84,16 @@ fn tags_are_those_of_the_next_recordings() {
     recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
     recorder.record();
     assert_eq!(tags(&buffer.read_all()), read());
+
+    // The title comes last in MP4.
+    recorder.set_codec(H264);
+    recorder.record();
+    let expected = pairs(&[("SESSION_ID", "2"), ("TITLE", "Première\nsession 🎁")]);
+    assert_eq!(tags(&buffer.read_all()), expected);
+    recorder.set(recorder.functions.set_bip_buffer, ptr::null_mut());
+    recorder.record();
+    assert_eq!(read(), expected);
+    assert_eq!(Movie::open(&path).frames.len(), 2);
 }
 
 /// Neither the pictures nor the header depend on tags that are not there anymore.
@@ -148,14 +147,6 @@ fn wrong_tags_are_refused() {
     assert!(!unsafe { (tested_new().set_tag)(ptr::null_mut(), c"A".as_ptr(), c"2".as_ptr()) });
     recorder.record();
     assert_eq!(tags(&fs::read(&path).unwrap()), pairs(&[("A", "1")]));
-
-    // MP4 files have no tags yet.
-    recorder.set_codec(H264);
-    fs::remove_file(&path).unwrap();
-    assert!(!recorder.init());
-    assert!(!path.exists());
-    assert!(recorder.set_tag("A", None));
-    assert!(recorder.init());
 }
 
 /// All the tags have at most 1 MB, and are complete even if the recording is cut short.

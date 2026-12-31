@@ -36,16 +36,21 @@ impl Tags {
         true
     }
 
-    /// Returns the tag of a file that has them all, if there are any.
-    pub(crate) fn to_webm(&self) -> Option<Tag> {
-        let simple_tags = self.0.iter().map(|(name, value)| SimpleTag {
-            name: name.clone().into_bytes(),
-            value: value.clone().into_bytes(),
-            ..SimpleTag::default()
-        });
-        (!self.0.is_empty()).then(|| Tag {
-            simple_tags: simple_tags.collect(),
-            ..Tag::default()
-        })
+    /// Returns the names and the values.
+    pub(crate) fn to_vec(&self) -> Vec<(String, String)> {
+        self.0.clone()
     }
+}
+
+/// Returns the tag of a WebM file that has all these names and values, if there are any.
+pub(crate) fn to_webm(tags: &[(String, String)]) -> Option<Tag> {
+    let simple_tags = tags.iter().map(|(name, value)| SimpleTag {
+        name: name.clone().into_bytes(),
+        value: value.clone().into_bytes(),
+        ..SimpleTag::default()
+    });
+    (!tags.is_empty()).then(|| Tag {
+        simple_tags: simple_tags.collect(),
+        ..Tag::default()
+    })
 }
