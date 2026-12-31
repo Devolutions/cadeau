@@ -345,6 +345,24 @@ XMF_EXPORT bool XmfRecorder_SetTag(XmfRecorder* ctx, const char* name, const cha
  */
 XMF_EXPORT bool XmfRecorder_SetEncryptionKey(XmfRecorder* ctx, const uint8_t* key, const uint8_t* keyId, uint32_t keyIdSize);
 
+/**
+ * Signs the next recordings with Ed25519, in files and in live streams, so that XmfWebM_CheckSignature can tell whether somebody
+ * changed them. A recording in progress does not change. XmfWebMSignature.h tells what this proves, and what it does not.
+ *
+ * There is a signature every 10 seconds, and one at the end from XmfRecorder_Uninit. Each of them takes about 230 bytes. A recording
+ * can be signed and encrypted: this is another key.
+ *
+ * After an error, no recording can start until this function succeeds: XmfRecorder_Init returns false, and frames are ignored.
+ * So no recording is without its signatures if the application does not look at the result.
+ *
+ * XmfRecorder_Init also returns false with a key and XMF_RECORDER_CODEC_H264, since MP4 files cannot be signed.
+ *
+ * @param key  Private key of 32 random bytes, which are copied. NULL stops the signatures, which is the default, and the result is
+ *             true. XmfWebM_GetPublicKey gives the public key.
+ * @return     False if this library was built without signatures.
+ */
+XMF_EXPORT bool XmfRecorder_SetSigningKey(XmfRecorder* ctx, const uint8_t* key);
+
 XMF_EXPORT void XmfRecorder_SetCurrentTime(XmfRecorder* ctx, uint64_t currentTime);
 XMF_EXPORT uint64_t XmfRecorder_GetCurrentTime(XmfRecorder* ctx);
 

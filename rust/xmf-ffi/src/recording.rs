@@ -11,6 +11,7 @@ use crate::codec::Codec;
 use crate::encryption::Key;
 use crate::events::Event;
 use crate::interleave::Interleaver;
+use crate::signature::SigningKey;
 use crate::time_source::TimeSource;
 use crate::writer::{Destination, EncodedFrame, RecordingError, RecordingWriter, WriteError, WriterConfig};
 
@@ -103,6 +104,7 @@ pub(crate) struct RecordingConfig {
     pub(crate) has_events: bool,
     pub(crate) tags: Vec<(String, String)>,
     pub(crate) encryption: Option<Key>,
+    pub(crate) signing_key: Option<Box<SigningKey>>,
 }
 
 impl RecordingConfig {
@@ -205,11 +207,12 @@ impl Timeline {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, if the size, the colors or the encryption are
-    /// not supported, or if there is a key but no random number.
+    /// Starts a recording. Returns `None` if the file cannot be created, if the size, the colors, the encryption or the
+    /// signatures are not supported, or if there is a key but no random number.
     pub(crate) fn new(mut config: RecordingConfig, destination: Destination) -> Option<Self> {
         let has_timeline = config.audio.is_some() || config.has_events;
-        if config.encryption.is_some() && !config.codec.supports_encryption() {
+        let has_key = config.encryption.is_some() || config.signing_key.is_some();
+        if has_key && !config.codec.supports_keys() {
             return None;
         }
         let encryption = match config.encryption.take() {
@@ -236,6 +239,7 @@ impl Recording {
             has_events: config.has_events,
             tags: core::mem::take(&mut config.tags),
             encryption,
+            signing_key: config.signing_key.take(),
             has_cues_first: config.has_cues_first,
         };
         let writer = RecordingWriter::new(writer, destination).ok()?;

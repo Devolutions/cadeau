@@ -16,6 +16,7 @@ use crate::codec::Codec;
 use crate::encryption::FileKey;
 use crate::events::Event;
 use crate::mp4::Mp4Writer;
+use crate::signature::SigningKey;
 use crate::tags;
 
 /// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
@@ -57,6 +58,8 @@ pub(crate) struct WriterConfig {
     pub(crate) tags: Vec<(String, String)>,
     /// Encrypts the picture, the sound and the events.
     pub(crate) encryption: Option<FileKey>,
+    /// Signs all of it.
+    pub(crate) signing_key: Option<Box<SigningKey>>,
     /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
     pub(crate) has_cues_first: bool,
 }
@@ -366,9 +369,17 @@ impl<W: Write> WebmWriter<W> {
                 for track in &mut header.tracks {
                     track.encryption = encryption.as_ref().map(|key| key.encryption.clone());
                 }
+                let signing_key = self.config.signing_key.take();
+                if signing_key.is_some() {
+                    // After the encryption: anyone must be able to check the file.
+                    header.add_track(Track::signatures())?;
+                }
                 let mut muxer = (self.create)(output, header)?;
                 if let Some(key) = encryption {
                     muxer.set_cipher(key.cipher, key.first_iv)?;
+                }
+                if let Some(key) = signing_key {
+                    muxer.set_signer(*key)?;
                 }
                 State::Started(Box::new(muxer), tracks)
             }

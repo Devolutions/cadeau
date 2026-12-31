@@ -490,6 +490,44 @@ XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
 
 `XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted.
 
+## Sign
+
+A recording can be signed with a private key (Ed25519). Anyone who has the public key can then tell whether somebody changed it:
+
+```c
+XmfWebMSignatureInfo info = { .struct_size = sizeof(info) };
+int result = XmfWebM_CheckSignature(path, public_key, &info);
+return result == 0 && info.has_end;
+```
+
+```rust,no_run
+use cadeau::xmf::{signature::webm_check_signature, webm::WebmError};
+
+fn is_unchanged(path: &str, public_key: &[u8; 32]) -> Result<bool, WebmError> {
+    match webm_check_signature(path, public_key) {
+        Ok(signature) => Ok(signature.has_end),
+        Err(WebmError::Signature) => Ok(false),
+        Err(error) => Err(error), // For example, there is no such file.
+    }
+}
+```
+
+```csharp
+XmfWebMSignature signature = XmfWebMSignature.Check(path, publicKey); // Throws an exception if the file was changed.
+return signature.HasEnd;
+```
+
+- **Record.** Call `XmfRecorder_SetSigningKey` before `XmfRecorder_Init`. There is a signature every 10 seconds, and one at the end.
+- **Keys.** The private key has 32 random bytes. `XmfWebM_GetPublicKey` gives the public one. Whoever has the private key can sign
+  anything, so keep it where only the recorder can read it.
+- **Missing end.** After a crash, the file has no last signature, and is only proven up to `info.time`. It looks the same when
+  somebody removed the end.
+- **What is proven.** The one who recorded had the key, and nothing changed since. This does not prove when it was recorded.
+- **Copies.** A repaired file keeps its signatures. All the other copies lose them, so keep the original file.
+- **Encryption.** A file can be signed and encrypted. Checking it does not need the key of the encryption.
+
+`XmfWebMSignature.h` has the details. MP4 files cannot be signed.
+
 ## Matroska files
 
 WebM is the part of Matroska that browsers play. This copies a Matroska file (`.mkv`) to a WebM one, without encoding it again:

@@ -162,7 +162,7 @@ fn open_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Reader<File>,
         let Some(track) = header.track_number(index) else {
             continue;
         };
-        if !header.tracks[index].is_text() {
+        if !header.tracks[index].is_text() || header.tracks[index].is_signatures() {
             reader.set_track_enabled(track, false);
         } else if let Some(encoding) = reader.track_encoding(track) {
             return Err(Failure::read_with_key(path, &ParseError::Encoded { track, encoding }));

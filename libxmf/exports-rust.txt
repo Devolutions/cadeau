@@ -80,6 +80,7 @@ XmfRecorder_SetKeyFrameInterval
 XmfRecorder_SetMaxFrameInterval
 XmfRecorder_SetMinimumFrameRate
 XmfRecorder_SetResizeMode
+XmfRecorder_SetSigningKey
 XmfRecorder_SetChromaFormat
 XmfRecorder_SetVideoQuality
 XmfRecorder_Timeout
@@ -186,8 +187,10 @@ XmfWebMWriter_WriteFrame
 XmfWebMWriter_WriteText
 XmfWebM_ChangeKey
 XmfWebM_CheckFile
+XmfWebM_CheckSignature
 XmfWebM_ConvertContainer
 XmfWebM_CutFile
+XmfWebM_GetPublicKey
 XmfWebM_JoinFiles
 XmfWebM_RepairFile
 XmfWebM_ShortenFile

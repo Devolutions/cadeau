@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "C interface of the pure Rust parts of XMF, linked into the native library"
 publish = false # Only built by CMake, as part of the native library.
 edition.workspace = true
-rust-version = "1.89" # For `xmf-aes`, and 1.84 for `xmf-av1`.
+rust-version = "1.89" # For `xmf-aes` and `xmf-sign`, and 1.84 for `xmf-av1`.
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND BSD-2-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx, `xmf-opus` from libopus, `xmf-vorbis` from libvorbis. `xmf-av1` has tables of the AV1 specification, and `xmf-h264` is derived from openh264.
 homepage.workspace = true
 repository.workspace = true
@@ -18,9 +18,11 @@ crate-type = ["staticlib", "rlib"]
 workspace = true
 
 [features]
-default = ["encryption"]
+default = ["encryption", "signatures"]
 # Recordings that need a key. Without it, the functions are there, but fail.
 encryption = ["dep:xmf-aes"]
+# Recordings that prove that nobody changed them. Without it, the functions are there, but fail.
+signatures = ["dep:xmf-sign"]
 
 [dependencies]
 miniz_oxide = "0.8" # Decompresses the frames of old Matroska files. `png` uses this version too.
@@ -30,6 +32,7 @@ xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus" }
+xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }

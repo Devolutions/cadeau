@@ -131,6 +131,7 @@ impl ClipWriter {
             has_events: false,
             tags: Vec::new(),
             encryption,
+            signing_key: None,
             has_cues_first: false,
         };
         let writer = RecordingWriter::new(config, Destination::File(path.to_owned())).map_err(|_| ERROR_WRITE)?;

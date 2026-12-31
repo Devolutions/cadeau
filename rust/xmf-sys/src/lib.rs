@@ -115,6 +115,7 @@ pub mod raw {
             fn XmfRecorder_AddEvent(ctx: *mut XmfRecorder, kind: *const c_char, text: *const c_char, time: u64) -> bool,
             fn XmfRecorder_SetTag(ctx: *mut XmfRecorder, name: *const c_char, value: *const c_char) -> bool,
             fn XmfRecorder_SetEncryptionKey(ctx: *mut XmfRecorder, key: *const u8, keyId: *const u8, keyIdSize: u32) -> bool,
+            fn XmfRecorder_SetSigningKey(ctx: *mut XmfRecorder, key: *const u8) -> bool,
             fn XmfRecorder_SetCurrentTime(ctx: *mut XmfRecorder, currentTime: u64) -> (),
             fn XmfRecorder_GetCurrentTime(ctx: *mut XmfRecorder) -> u64,
             fn XmfRecorder_SetFileName(ctx: *mut XmfRecorder, filename: *const c_char) -> (),
@@ -230,6 +231,10 @@ pub mod raw {
 
             // Encryption
             fn XmfWebM_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKey: *const u8, newKey: *const u8, newKeyId: *const u8, newKeyIdSize: u32) -> c_int,
+
+            // Signatures
+            fn XmfWebM_GetPublicKey(key: *const u8, publicKey: *mut u8) -> c_int,
+            fn XmfWebM_CheckSignature(path: *const c_char, publicKey: *const u8, info: *mut XmfWebMSignatureInfo) -> c_int,
 
             // Repair
             fn XmfWebM_CheckFile(path: *const c_char, flags: u32, problems: *mut XmfWebMProblem, capacity: u32) -> c_int,

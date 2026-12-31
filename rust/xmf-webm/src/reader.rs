@@ -277,7 +277,7 @@ struct OpenCluster {
 
 /// What a cursor moved over.
 #[derive(Debug)]
-enum Step {
+pub(crate) enum Step {
     /// The header of a cluster. The cursor is now inside.
     Cluster,
     Block(Block),
@@ -1145,7 +1145,7 @@ pub(crate) fn find_later_metadata<R: Read + Seek>(source: &mut Source<R>, input:
 }
 
 impl Cursor {
-    fn at(position: u64) -> Self {
+    pub(crate) fn at(position: u64) -> Self {
         Self {
             position,
             cluster: None,
@@ -1167,7 +1167,7 @@ impl Cursor {
     /// Moves over the next element, which must be complete. A cluster only has to have a complete header.
     ///
     /// After an error, the cursor cannot be used.
-    fn step<R: Read + Seek>(&mut self, source: &mut Source<R>, segment_stop: Option<u64>) -> Result<Step> {
+    pub(crate) fn step<R: Read + Seek>(&mut self, source: &mut Source<R>, segment_stop: Option<u64>) -> Result<Step> {
         if self.cluster_stop().is_some_and(|stop| self.position >= stop) {
             self.cluster = None;
         }

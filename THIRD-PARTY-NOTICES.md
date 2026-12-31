@@ -531,9 +531,9 @@ Some of them are only in the library for some systems.
 | [windows-link](https://github.com/microsoft/windows-rs) | [MIT](#mit-license) | Microsoft Corporation |
 | [windows-sys](https://github.com/microsoft/windows-rs) | [MIT](#mit-license) | Microsoft Corporation |
 
-### Encryption
+### Encryption and signatures
 
-AES comes from [picky](https://github.com/Devolutions/picky-rs), which uses many crates. Only a small part of their code is in the library. A library that is built without the feature `encryption` has none of them.
+AES, Ed25519 and SHA-256 come from [picky](https://github.com/Devolutions/picky-rs), which uses many crates. Only a small part of their code is in the library. A library that is built without the features `encryption` and `signatures` has none of them.
 
 | Crate | License | Copyright |
 | --- | --- | --- |

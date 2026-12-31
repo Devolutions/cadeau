@@ -17,7 +17,7 @@
  * - XmfWebM_ChangeKey encrypts, decrypts, or changes the key of a file that exists.
  *
  * What is not hidden: the times and sizes of the frames, the codecs, the tags, the chapters, the title and the ID of the key. Nor does
- * this tell whether somebody changed the file.
+ * this tell whether somebody changed the file: see XmfWebMSignature.h.
  *
  * Files that the first versions encrypted can lose their sound, or half a second of pictures after an event, when a browser plays
  * them from src. Nothing is missing in them: XmfWebM_ChangeKey makes a right copy, also with the same key and the same ID.

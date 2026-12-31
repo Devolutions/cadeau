@@ -145,7 +145,10 @@ impl Converter {
                         let number = header.track_number(index);
                         match track.settings {
                             TrackSettings::Audio(_) => losses.sound |= number != extras.tracks.sound,
-                            TrackSettings::Text => losses.text |= number != extras.tracks.events,
+                            // The signatures are of no use in another file.
+                            TrackSettings::Text if !track.is_signatures() => {
+                                losses.text |= number != extras.tracks.events;
+                            }
                             _ => {}
                         }
                     }

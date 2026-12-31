@@ -71,6 +71,7 @@ impl Plan {
         reader: &mut Reader<R>,
         unsupported: UnsupportedTracks,
     ) -> Result<Self, RemuxError> {
+        let signatures = reader.header().signature_track();
         let input = reader.header().clone();
         let mut header = SegmentHeader {
             tracks: Vec::new(),
@@ -88,7 +89,8 @@ impl Plan {
             let is_encrypted = track.encryption.is_some();
             let number = reader.header().track_number(index);
             let is_readable = is_encrypted || number.is_some_and(|number| reader.track_encoding(number).is_none());
-            let target = match to_webm(track).filter(|_| is_readable) {
+            let is_kept = is_readable && (number.is_none() || number != signatures);
+            let target = match to_webm(track).filter(|_| is_kept) {
                 Some(track) => Some(Target {
                     track: header.add_track(track).map_err(RemuxError::Mux)?,
                     is_text,
@@ -102,7 +104,9 @@ impl Plan {
             };
             targets.push(target);
         }
-        let left_out = reader.tracks_without(|track| targets.get(track.index()).is_some_and(|target| target.is_some()));
+        // The signatures are not lost: they are not right for a copy.
+        let is_copied = |track: TrackNumber| targets.get(track.index()).is_some_and(|target| target.is_some());
+        let left_out = reader.tracks_without(|track| Some(track) == signatures || is_copied(track));
         if is_refused && unsupported == UnsupportedTracks::Refuse {
             return Err(RemuxError::Unsupported { left_out });
         }

@@ -24,8 +24,8 @@ impl Codec {
         }
     }
 
-    /// Whether the file can be encrypted.
-    pub(crate) fn supports_encryption(self) -> bool {
+    /// Whether the file can be encrypted and signed.
+    pub(crate) fn supports_keys(self) -> bool {
         self != Self::H264
     }
 

@@ -11,6 +11,7 @@ members = [
   "xmf-h264",
   "xmf-mp4",
   "xmf-aes",
+  "xmf-sign",
   "xmf-av1",
   "xmf-avif",
   "xmf-opus",

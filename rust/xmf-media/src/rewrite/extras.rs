@@ -106,7 +106,7 @@ fn is_supported(audio: Option<AudioTrack>, tags: Vec<(String, String)>) -> bool 
 }
 
 fn is_event_track(track: &Track) -> bool {
-    track.codec_id == CodecId::WebVtt(TextKind::Metadata)
+    track.codec_id == CodecId::WebVtt(TextKind::Metadata) && !track.is_signatures()
 }
 
 /// Tells whether a tag of FFmpeg or mkvmerge counts what is in the file. No copy has them.

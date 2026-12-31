@@ -22,10 +22,14 @@ Convert("guide.webm", "guide.mp4");
 Hide("guide.webm", "guide-hidden.webm");
 Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
+byte[] signingKey = new byte[XmfWebMSignature.KeySize]; // A real key is random too.
+RecordSigned("guide-signed.webm", signingKey);
+bool isUnchanged = IsUnchanged("guide-signed.webm", XmfWebMSignature.GetPublicKey(signingKey));
 
 pin.Free();
-Console.WriteLine(count == 100 ? "success" : "failure");
-return count == 100 ? 0 : 1;
+bool success = count == 100 && isUnchanged;
+Console.WriteLine(success ? "success" : "failure");
+return success ? 0 : 1;
 
 // Draws a square that moves. A pixel is blue, green, red and one byte that is not used.
 void Draw(int index)
@@ -180,6 +184,36 @@ void Encrypt(string path, string outputPath, byte[] key)
 {
     byte[] keyId = Encoding.UTF8.GetBytes("recording 1"); // Anyone can read it in the file.
     XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
+}
+
+// Records one second with a signature.
+void RecordSigned(string path, byte[] key)
+{
+    using var recorder = new XmfRecorder();
+    recorder.SetFileName(path);
+    recorder.SetFrameSize(Width, Height);
+    recorder.SetFrameRate(10);
+    recorder.SetCurrentTime(1);
+
+    if (!recorder.SetSigningKey(key) || !recorder.Init())
+    {
+        throw new InvalidOperationException("The recording cannot start.");
+    }
+
+    for (int i = 0; i < 10; i++)
+    {
+        Draw(i);
+        recorder.SetCurrentTime((ulong)(1 + i * 100));
+        recorder.UpdateFrame(picture, 0, 0, Width, Height, Step);
+    }
+
+    recorder.Uninit();
+}
+
+bool IsUnchanged(string path, byte[] publicKey)
+{
+    XmfWebMSignature signature = XmfWebMSignature.Check(path, publicKey); // Throws an exception if the file was changed.
+    return signature.HasEnd;
 }
 
 void ConvertFile(string path, string outputPath)

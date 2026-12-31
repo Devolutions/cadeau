@@ -134,7 +134,8 @@ pub struct RemuxOptions {
     ///
     /// The input is then read twice, but without its frames the first time.
     pub cues_first: bool,
-    /// Copies all the video, audio and WebVTT tracks, the chapters and tags, and settings that are lost otherwise.
+    /// Copies all the video, audio and WebVTT tracks, the chapters and tags, and settings that are lost otherwise. The
+    /// [signatures](crate::Track::signatures) are left out.
     ///
     /// Each track then keeps its own frames. Chapters and tags go before the clusters. The settings are the ID, language, default duration, flags and delays of the
     /// tracks, the size, unit and cropping of the display, the stereo mode, the exact sampling frequency, and the title and
@@ -203,6 +204,7 @@ impl<R: Read + Seek> Recording<R> {
         let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
         let mut input = read_header(&mut source, detail)?;
         input.leave_out_matroska_texts();
+        input.leave_out_signatures();
         let duration = input.duration();
         let has_previous_sizes = check_clusters(&mut source, input.clusters.clone())?;
         if options.keep_all {

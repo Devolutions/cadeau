@@ -364,11 +364,13 @@ fn check_tracks<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Enables the tracks at the positions for which `is_enabled` returns `true`, and disables the others.
+/// Enables the tracks at the positions for which `is_enabled` returns `true`, and disables the others. The signatures are never
+/// enabled.
 fn enable_tracks<R: Read + Seek>(reader: &mut Reader<R>, is_enabled: impl Fn(&SegmentHeader, usize) -> bool) {
     for index in 0..reader.header().tracks.len() {
         if let Some(track) = reader.header().track_number(index) {
-            let is_enabled = is_enabled(reader.header(), index);
+            let is_signatures = reader.header().signature_track() == Some(track);
+            let is_enabled = !is_signatures && is_enabled(reader.header(), index);
             reader.set_track_enabled(track, is_enabled);
         }
     }
@@ -390,10 +392,11 @@ fn keep_index_style<R: Read + Seek>(header: &mut SegmentHeader, reader: &mut Rea
     Ok(())
 }
 
-/// Sets what is the same for all the copies.
+/// Sets what is the same for all the copies that change something.
 fn prepare_header(header: &mut SegmentHeader) {
     header.has_only_keyframe_cues = true;
     header.has_sorted_blocks = true;
+    header.remove_signatures();
     for tag in &mut header.tags {
         remove_statistics(&mut tag.simple_tags);
     }

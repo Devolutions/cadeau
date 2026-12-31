@@ -438,6 +438,13 @@ impl InputHeader {
         }
     }
 
+    /// Ignores the track of the signatures, which are not right for a changed copy.
+    pub(crate) fn leave_out_signatures(&mut self) {
+        if let Some(track) = self.tracks.last_mut() {
+            track.description = track.description.take().filter(|track| !track.is_signatures());
+        }
+    }
+
     /// Position of the first element that may be a cluster.
     pub(crate) fn clusters_position(&self) -> u64 {
         self.clusters.position

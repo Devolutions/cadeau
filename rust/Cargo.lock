@@ -1646,6 +1646,7 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
+ "xmf-sign",
  "xmf-stream",
  "xmf-vorbis",
  "xmf-vp8",
@@ -1733,6 +1734,14 @@ dependencies = [
  "xmf-vorbis",
  "xmf-vp8",
  "xmf-vp9",
+ "xmf-webm",
+]
+
+[[package]]
+name = "xmf-sign"
+version = "0.0.0"
+dependencies = [
+ "picky",
  "xmf-webm",
 ]
 

@@ -22,10 +22,10 @@ use xmf_sys::{
     XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO,
     XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING,
     XMF_WEBM_ERROR_NOT_HIDDEN, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN,
-    XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_TRACK,
-    XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE, XMF_WEBM_ERROR_WRONG_KEY, XMF_WEBM_KEY_FRAME,
-    XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED,
-    XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
+    XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_SIGNATURE, XMF_WEBM_ERROR_TOO_MUCH_WAITING,
+    XMF_WEBM_ERROR_TRACK, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE, XMF_WEBM_ERROR_WRONG_KEY,
+    XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
+    XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -72,6 +72,8 @@ pub enum WebmError {
     Cancelled,
     /// An area is not black in the copy, or some sound is not silent. The copy was removed.
     NotHidden,
+    /// The file is not signed, was changed or is damaged, or another key signed it.
+    Signature,
     Unexpected,
 }
 
@@ -100,6 +102,7 @@ impl fmt::Display for WebmError {
             WebmError::Track => "the output cannot have one of the tracks",
             WebmError::Cancelled => "the work was cancelled",
             WebmError::NotHidden => "an area or some sound is not hidden in the copy",
+            WebmError::Signature => "the file is not signed with this key, or was changed",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -130,6 +133,7 @@ impl WebmError {
             XMF_WEBM_ERROR_TRACK => Err(Self::Track),
             XMF_WEBM_ERROR_CANCELLED => Err(Self::Cancelled),
             XMF_WEBM_ERROR_NOT_HIDDEN => Err(Self::NotHidden),
+            XMF_WEBM_ERROR_SIGNATURE => Err(Self::Signature),
             _ => Err(Self::Unexpected),
         }
     }

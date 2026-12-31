@@ -171,6 +171,49 @@ FFmpeg, but not with Media Source. They drop what does not look right, so the mu
 
 Files from before this change are read as before. A copy with `Recording::add_cipher` and `Recording::encrypt` repairs them.
 
+## Signatures
+
+This is not in libxmf, nor in WebM. `Muxer::set_signer` signs a file every 10 seconds and at the end, and `check_signatures` checks it. The code is
+in `signature/`. This crate has no cryptography: the caller implements `FrameHasher`, `FrameSigner` and `SignatureVerifier`.
+
+The signatures are in the last track, a WebVTT track of metadata with the name `Cadeau signatures`, which is never encrypted. Players ignore
+it. Each text is one line, and there is only one way to write it:
+
+```text
+version=1 algorithm=ed25519 time=10000000000 end=0 frames=101,500,2 signature=<hexadecimal digits>
+```
+
+- `time` is the one of the last frame, in nanoseconds, or the end of the recording when `end` is 1. This one is the last block.
+- `frames` has the number of frames before it, for each of the other tracks in the order of the header.
+- What is signed is `xmf-webm-signature`, a zero byte, the text before ` signature=`, a zero byte, the hash of the header, then the hash
+  of each of these tracks. All the hashes are SHA-256.
+- The hash of the header is the one of the ID (4 bytes) and the hash of the content of each of these elements, in the order of the file: the tracks, the
+  tags, the chapters, and what is in the segment information, except its duration and the names of the programs. Before the first cluster,
+  anything else but an index, a void or a CRC is refused.
+- The hash of a track starts with the one of the header. Each frame replaces it with the hash of: the previous one, a byte of flags
+  (1 for a key frame, 2 when there is a duration, 4 for a padding), the time of the block (8 bytes, signed), the duration (8 bytes), the padding (8
+  bytes, signed), the hash of the data, and the ID (8 bytes) and the hash of each addition. Numbers are big-endian. Times are in units of
+  the file. The data is the one of the block, thus encrypted if it is.
+
+Notes:
+
+- Another algorithm can come later without another version: its name is signed too. The verifier gets this name, and must refuse
+  those that it does not know.
+- There is a hash for each track because a repair can change the order of the frames that have the same time.
+- `check_signatures` refuses everything that this crate does not write, for instance laced blocks, or a cluster that seems to be in another
+  one: a player could show it otherwise. The index is not signed, since a repair writes it again, but it must lead to clusters.
+- Without the end, the file can have more frames after the last signature. If one of them has an earlier time, the file is only proven up
+  to this time, since a player would show it there.
+- Only the repair keeps the signatures, and the statistics tags of a signed file, which other copies lose. All the other copies leave out
+  the track. A copy could be signed again, but by someone else, so this is up to the application.
+- `Muxer::add_tag` and `Muxer::add_chapter` fail, and so do detailed cues: these come after the frames.
+- A repair works when frames are damaged, but the result is then not right any more, since frames are missing. The part before the
+  damage is still proven: `SignatureCheck::proven_ns` tells how much.
+- The file is read twice: once for the texts, then for the hashes. Without the end, it is read a third time, for the times.
+
+One bit was changed in each byte of the files of the tests: all of these changes are found, except those that have no effect, such as
+the names of the programs.
+
 ## Text, chapters and tags
 
 These are not in libxmf, and nothing writes them by default. They follow the WebM container guidelines and RFC 9559.

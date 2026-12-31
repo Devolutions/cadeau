@@ -62,6 +62,7 @@ mod order;
 mod parse;
 mod reader;
 mod remux;
+mod signature;
 mod srt;
 mod text;
 mod vorbis;
@@ -91,5 +92,6 @@ pub use remux::{
     remux_file, remux_file_changed, remux_file_with, Frames, LeftOutTrack, Mismatch, Recording, RemuxError,
     RemuxOptions, TrackKind,
 };
+pub use signature::{check_signatures, FrameHasher, FrameSigner, SignatureCheck, SignatureResult, SignatureVerifier};
 pub use text::{TextCue, TextKind};
 pub use vp9::Vp9Config;

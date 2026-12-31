@@ -211,6 +211,10 @@ namespace Devolutions.Cadeau
             [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool SetEncryptionKey(XmfRecorderHandle ffh, byte[] key, byte[] keyId, uint keyIdSize);
 
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetSigningKey")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool SetSigningKey(XmfRecorderHandle ffh, byte[] key);
+
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCurrentTime")]
             public static extern void SetCurrentTime(XmfRecorderHandle ffh,
                 ulong currentTime);
@@ -523,6 +527,30 @@ namespace Devolutions.Cadeau
             byte[] id = key == null || key.Length == XmfWebMEncryption.KeySize ? keyId : null;
             byte[] anyKey = key == null || key.Length == XmfWebMEncryption.KeySize ? key : new byte[XmfWebMEncryption.KeySize];
             return Call(h => Ffi.SetEncryptionKey(h, anyKey, id, (uint)(id?.Length ?? 0)));
+        }
+
+        /// <summary>
+        /// Signs the next recordings with Ed25519, in files and in live streams, so that <see cref="XmfWebMSignature.Check"/> can tell
+        /// whether somebody changed them. A recording in progress does not change.
+        ///
+        /// There is a signature every 10 seconds, and one at the end. After an error, no recording can start until this method
+        /// returns true, so that none is without its signatures. <see cref="Init"/> also returns false with a key and
+        /// <see cref="XmfRecorderCodec.H264"/>, since MP4 files cannot be signed.
+        /// </summary>
+        /// <param name="key">
+        /// Private key of 32 random bytes, or null to stop the signatures. <see cref="XmfWebMSignature.GetPublicKey"/> gives the
+        /// public key.
+        /// </param>
+        /// <returns>False if the native library has no signatures.</returns>
+        /// <exception cref="ArgumentException">The key does not have 32 bytes. The setting does not change then.</exception>
+        public bool SetSigningKey(byte[] key)
+        {
+            if (key != null)
+            {
+                XmfWebMSignature.CheckKey(key, nameof(key));
+            }
+
+            return Call(h => Ffi.SetSigningKey(h, key));
         }
 
         /// <summary>Returns a null-terminated text, or null if this is not possible.</summary>

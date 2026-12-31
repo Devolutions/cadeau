@@ -536,7 +536,10 @@ fn add_input<R: Read + Seek>(
     }
 
     let mut plan = InputPlan::default();
-    let tracks = input.header().tracks.clone();
+    let mut tracks = input.header().tracks.clone();
+    if input.header().signature_track().is_some() {
+        tracks.pop();
+    }
     for (index, mut track) in tracks.into_iter().enumerate() {
         let has_unknown_format = track.codec_private.is_none() && track.encryption.is_none();
         if track.codec_id == CodecId::Vp9 && has_unknown_format && input_index > 0 {

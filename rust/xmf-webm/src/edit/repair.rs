@@ -423,7 +423,13 @@ impl<R: Read + Seek> Recovery<R> {
     ) -> Result<(W, Vec<Problem>), RemuxError> {
         let content = self.content()?;
         let mut header = content.reader.header().clone();
-        prepare_header(&mut header);
+        if header.signature_track().is_some() {
+            // The signatures are also for the tags. They stay right for what is not repaired.
+            header.has_only_keyframe_cues = true;
+            header.has_sorted_blocks = true;
+        } else {
+            prepare_header(&mut header);
+        }
         let mut output = Output::with_window(output, header, REPAIR_WINDOW_NS)?;
         let mut is_empty = true;
         let walk = content.walk(

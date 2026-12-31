@@ -15,6 +15,7 @@ use crate::header::{
 };
 use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
 use crate::reader::Packet;
+use crate::signature::{FrameSigner, Signer};
 use crate::text::TextCue;
 
 /// Block timecodes are signed 16-bit offsets from their cluster, and only positive ones are written.
@@ -41,6 +42,8 @@ const KEYFRAME_FLAG: u8 = 0x80;
 pub(crate) const MAX_TIME_NS: u64 = i64::MAX as u64;
 
 const TIME_IS_TOO_LARGE: &str = "the time is too large";
+
+const LATER_IS_NOT_SIGNED: &str = "the tags and chapters of a signed file must be in its header";
 
 /// Error returned by a [`Muxer`].
 #[derive(Debug)]
@@ -164,6 +167,7 @@ pub struct Muxer<W> {
     later_chapters: Vec<Chapter>,
     later_tags: Vec<Tag>,
     protection: Protection,
+    signer: Option<Box<Signer>>,
     /// Whether a call failed after it changed the output or the state, which cannot be trusted anymore.
     has_failed: bool,
 }
@@ -289,6 +293,7 @@ impl<W: Write> Muxer<W> {
             later_chapters: Vec::new(),
             later_tags: Vec::new(),
             protection: Protection::Missing,
+            signer: None,
             has_failed: false,
         })
     }
@@ -335,6 +340,28 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
+    /// Signs the file. The last track must be the one for the [signatures](Track::signatures).
+    ///
+    /// There is a signature every 10 seconds, and one at the end from [`finalize`](Self::finalize). Each of them is for all that is
+    /// before it: the frames as the file has them, thus encrypted if they are, with their times, and the tracks, title, date, tags
+    /// and chapters of the header. [`check_signatures`](crate::check_signatures) checks them.
+    ///
+    /// # Errors
+    ///
+    /// Fails after the first frame, when the last track is not the one for the signatures, when there are
+    /// [detailed cues](SegmentHeader::has_detailed_cues), which are not possible, or when the algorithm has no valid name.
+    pub fn set_signer(&mut self, signer: impl FrameSigner + Send + Sync + 'static) -> Result<(), MuxError> {
+        if self.is_header_written {
+            return Err(MuxError::InvalidHeader("the signer comes after the first frame"));
+        }
+        if !self.later_chapters.is_empty() || !self.later_tags.is_empty() {
+            return Err(MuxError::InvalidHeader(LATER_IS_NOT_SIGNED));
+        }
+        let signer = Signer::new(Box::new(signer), &self.header, &self.encoded_header.bytes)?;
+        self.signer = Some(Box::new(signer));
+        Ok(())
+    }
+
     /// Writes the frames of the encrypted tracks as they are: they come from a file where they already are.
     pub(crate) fn copy_encrypted(&mut self) {
         self.protection = Protection::Copy;
@@ -358,11 +385,14 @@ impl<W: Write> Muxer<W> {
     ///
     /// # Errors
     ///
-    /// Fails when the times are invalid, or when there are [chapters](SegmentHeader::chapters) at the start of the file: it can
-    /// only have one list.
+    /// Fails when the times are invalid, when there are [chapters](SegmentHeader::chapters) at the start of the file, which can
+    /// only have one list, or when the file is [signed](Self::set_signer).
     pub fn add_chapter(&mut self, mut chapter: Chapter) -> Result<(), MuxError> {
         if !self.header.chapters.is_empty() {
             return Err(MuxError::InvalidHeader("there are chapters at the start of the file"));
+        }
+        if self.signer.is_some() {
+            return Err(MuxError::InvalidHeader(LATER_IS_NOT_SIGNED));
         }
         chapter.validate()?;
         chapter.uid.get_or_insert_with(random_uid);
@@ -376,8 +406,11 @@ impl<W: Write> Muxer<W> {
     ///
     /// # Errors
     ///
-    /// Fails when the tag is about a track that does not exist.
+    /// Fails when the tag is about a track that does not exist, or when the file is [signed](Self::set_signer).
     pub fn add_tag(&mut self, tag: Tag) -> Result<(), MuxError> {
+        if self.signer.is_some() {
+            return Err(MuxError::InvalidHeader(LATER_IS_NOT_SIGNED));
+        }
         tag.validate(&self.header)?;
         self.later_tags.push(tag);
         Ok(())
@@ -469,6 +502,9 @@ impl<W: Write> Muxer<W> {
             .header
             .track(frame.track)
             .ok_or(MuxError::UnknownTrack(frame.track))?;
+        if self.signer.as_ref().is_some_and(|signer| signer.track() == frame.track) {
+            return Err(MuxError::InvalidFrame("only the muxer writes the signatures"));
+        }
         let is_video = Track::is_video(track);
         let is_encrypted = track.encryption.is_some();
         let is_copied = match &self.protection {
@@ -587,6 +623,9 @@ impl<W: Write> Muxer<W> {
             return Err(MuxError::NoFrames);
         }
         self.write_all_queued()?;
+        if self.signer.is_some() {
+            self.write_signature(Some(self.last_timestamp_ns.max(self.end_ns)))?;
+        }
         self.finish_cluster()?;
 
         let duration = self
@@ -833,10 +872,39 @@ impl<W: Write> Muxer<W> {
         }
     }
 
-    /// Writes a frame in the current cluster, and its cue point when it is the first one of the indexed track.
+    /// Writes a frame in the current cluster, and a signature when it is time for one.
     ///
     /// A frame that is not a keyframe depends on the last one of its track.
     fn write_block(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
+        if self.put_block(packet)? {
+            self.write_signature(None)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a signature after the last frame. `end_ns` is the end of the recording, if this is it.
+    fn write_signature(&mut self, end_ns: Option<u64>) -> Result<(), MuxError> {
+        let Some(signer) = &mut self.signer else {
+            return Ok(());
+        };
+        let (data, duration_ns) = signer.sign(end_ns)?;
+        let frame = Frame {
+            track: signer.track(),
+            timestamp_ns: signer.time_ns(),
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: &data,
+        };
+        self.put_block(Packet {
+            duration_ns: Some(duration_ns),
+            ..Packet::new(frame)
+        })?;
+        Ok(())
+    }
+
+    /// Writes a block in the current cluster, and its cue point when it is the first one of the indexed track. Returns whether it is
+    /// time to sign.
+    fn put_block(&mut self, packet: Packet<'_>) -> Result<bool, MuxError> {
         let mut frame = packet.frame;
         let encrypted = self
             .header
@@ -849,8 +917,9 @@ impl<W: Write> Muxer<W> {
         let timecode = self.timecode(frame.timestamp_ns);
         let track = self.header.track(frame.track);
         let is_text = track.is_some_and(Track::is_text);
+        let timecode_scale_ns = self.header.timecode_scale_ns;
         let to_duration = |duration_ns: u64| {
-            let end = self.timecode(frame.timestamp_ns.saturating_add(duration_ns));
+            let end = frame.timestamp_ns.saturating_add(duration_ns) / timecode_scale_ns;
             (end - timecode).max(duration_ns.min(1))
         };
         let reference_ns = self.last_track_timestamps_ns.get(frame.track.index()).copied();
@@ -907,6 +976,22 @@ impl<W: Write> Muxer<W> {
         let default_duration_ns = track.and_then(|track| track.default_duration_ns);
         let duration = packet.duration_ns.or(default_duration_ns).map(to_duration);
 
+        let must_sign = match &mut self.signer {
+            Some(signer) => {
+                let stored = Packet {
+                    frame: Frame {
+                        // A text always looks like one.
+                        is_keyframe: frame.is_keyframe || is_text,
+                        ..frame
+                    },
+                    ..packet
+                };
+                let duration = packet.duration_ns.filter(|_| is_text).map(to_duration);
+                signer.add(&stored, timecode, duration, frame.timestamp_ns)
+            }
+            None => false,
+        };
+
         self.write(&before)?;
         self.write(frame.data)?;
         self.write(&after)?;
@@ -918,7 +1003,7 @@ impl<W: Write> Muxer<W> {
             if self.is_cue_pending && frame.track == self.cues_track {
                 self.is_cue_pending = false;
                 if self.header.has_only_keyframe_cues && !frame.is_keyframe {
-                    return Ok(());
+                    return Ok(must_sign);
                 }
                 self.cues.push(CuePoint {
                     timecode,
@@ -929,7 +1014,7 @@ impl<W: Write> Muxer<W> {
                 });
             }
         }
-        Ok(())
+        Ok(must_sign)
     }
 
     /// Writes the cues before the clusters if there is room, or else at the end. Returns their position in the segment.

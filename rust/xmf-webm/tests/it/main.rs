@@ -20,5 +20,6 @@ mod reference;
 mod remux;
 mod repair;
 mod shorten;
+mod signature;
 mod text;
 mod vp9;

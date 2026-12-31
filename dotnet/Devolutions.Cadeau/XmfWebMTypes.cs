@@ -73,6 +73,11 @@ namespace Devolutions.Cadeau
         /// An area is not black in the copy, or some sound is not silent. The copy was removed. See <see cref="XmfRedactor"/>.
         /// </summary>
         NotHidden = -1021,
+
+        /// <summary>
+        /// The file is not signed, was changed or is damaged, or another key signed it. See <see cref="XmfWebMSignature"/>.
+        /// </summary>
+        Signature = -1022,
     }
 
     public class XmfWebMException : IOException

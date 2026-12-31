@@ -10,6 +10,7 @@ pub mod preview;
 mod progress;
 pub mod recorder;
 pub mod redactor;
+pub mod signature;
 pub mod vpx;
 pub mod webm;
 pub mod webm_edit;

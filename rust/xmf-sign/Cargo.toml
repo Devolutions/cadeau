@@ -1,0 +1,19 @@
+[package]
+name = "xmf-sign"
+version = "0.0.0"
+description = "Ed25519 for the signed recordings of XMF"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+rust-version = "1.89" # For `picky`.
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+picky = { version = "7.0.1", default-features = false }
+xmf-webm = { path = "../xmf-webm" }

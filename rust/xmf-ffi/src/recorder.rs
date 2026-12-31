@@ -13,6 +13,7 @@ use crate::codec::Codec;
 use crate::encryption::Key;
 use crate::events::Event;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
+use crate::signature::{signing_key_from_c, SigningKey};
 use crate::tags::Tags;
 use crate::time_source::TimeSource;
 use crate::writer::{Destination, RecordingError};
@@ -31,6 +32,16 @@ enum EncryptionSetting {
     Off,
     On(Key),
     /// The application gave a key that cannot be used. It may not look at the result, so nothing is recorded.
+    Refused,
+}
+
+/// Whether the next recordings are signed.
+#[derive(Debug, Default)]
+enum SigningSetting {
+    #[default]
+    Off,
+    On(Box<SigningKey>),
+    /// As for the encryption.
     Refused,
 }
 
@@ -62,6 +73,7 @@ pub struct XmfRecorder {
     has_events: bool,
     tags: Tags,
     encryption: EncryptionSetting,
+    signing: SigningSetting,
     /// Time of the last call that gave or flushed a frame. Zero means that there was none.
     last_update_time: u64,
     /// Error of the last recording, once it is over.
@@ -97,6 +109,7 @@ impl XmfRecorder {
             has_events: false,
             tags: Tags::default(),
             encryption: EncryptionSetting::default(),
+            signing: SigningSetting::default(),
             last_update_time: 0,
             last_error: None,
         }
@@ -129,6 +142,11 @@ impl XmfRecorder {
                     EncryptionSetting::Off => None,
                     EncryptionSetting::On(key) => Some(key.clone()),
                     EncryptionSetting::Refused => return None,
+                },
+                signing_key: match &self.signing {
+                    SigningSetting::Off => None,
+                    SigningSetting::On(key) => Some(key.clone()),
+                    SigningSetting::Refused => return None,
                 },
             };
             let destination = match &self.buffer {
@@ -678,6 +696,33 @@ pub unsafe extern "C" fn XmfRecorder_SetEncryptionKey(
             return false;
         };
         ctx.encryption = EncryptionSetting::On(key);
+        true
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
+}
+
+/// Signs the next recordings with Ed25519, or stops this if `key` is null. A recording in progress does not change.
+///
+/// Returns false if this library was built without signatures. No recording can start then, until this function succeeds.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile. `key` must be null or readable for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetSigningKey(ctx: *mut XmfRecorder, key: *const u8) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        if key.is_null() {
+            ctx.signing = SigningSetting::Off;
+            return true;
+        }
+        // It stays so after any error, even a panic.
+        ctx.signing = SigningSetting::Refused;
+        // SAFETY: Same contract.
+        let Ok(key) = (unsafe { signing_key_from_c(key) }) else {
+            return false;
+        };
+        ctx.signing = SigningSetting::On(key);
         true
     };
     // SAFETY: Same contract.

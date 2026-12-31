@@ -9,7 +9,7 @@ namespace Devolutions.Cadeau
     /// <see cref="XmfRecorder.SetEncryptionKey"/> makes encrypted recordings, and <see cref="XmfWebMReader.AddKey"/> reads them.
     ///
     /// The times and sizes of the frames, the tags, the chapters, the title and the ID of the key are not hidden. Nor does this
-    /// tell whether somebody changed the file.
+    /// tell whether somebody changed the file: see <see cref="XmfWebMSignature"/>.
     ///
     /// Files that the first versions encrypted can lose sound or pictures in browsers. <see cref="ChangeKey"/> makes a right
     /// copy, also with the same key.

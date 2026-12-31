@@ -34,6 +34,7 @@ pub const XMF_WEBM_ERROR_UNSUPPORTED: c_int = -1018;
 pub const XMF_WEBM_ERROR_TRACK: c_int = -1019;
 pub const XMF_WEBM_ERROR_CANCELLED: c_int = -1020;
 pub const XMF_WEBM_ERROR_NOT_HIDDEN: c_int = -1021;
+pub const XMF_WEBM_ERROR_SIGNATURE: c_int = -1022;
 
 pub const XMF_WEBM_CONTAINER_WEBM: u32 = 1;
 pub const XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS: u32 = 1;
@@ -298,6 +299,25 @@ pub struct XmfWebMProblem {
     pub size: u64,
     pub time: u64,
     pub duration: u64,
+}
+
+/// What the signatures of a file prove.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMSignatureInfo {
+    pub struct_size: u32,
+    pub has_end: u32,
+    pub time: u64,
+}
+
+impl Default for XmfWebMSignatureInfo {
+    fn default() -> Self {
+        Self {
+            struct_size: struct_size::<Self>(),
+            has_end: 0,
+            time: 0,
+        }
+    }
 }
 
 impl Default for XmfWebMTag {

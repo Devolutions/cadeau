@@ -1,7 +1,7 @@
 //! Encrypts and decrypts WebM files, with AES-128 as WebM defines it. Browsers can play such files with Clear Key.
 //!
 //! The times and sizes of the frames, the tags, the chapters, the title and the ID of the key are not hidden. Nor does this tell
-//! whether somebody changed the file.
+//! whether somebody changed the file: see [`signature`](crate::xmf::signature).
 //!
 //! Files that the first versions encrypted can lose sound or pictures in browsers. [`webm_change_key`] makes a right copy, also with
 //! the same key.

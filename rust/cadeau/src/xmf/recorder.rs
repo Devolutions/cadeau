@@ -9,16 +9,17 @@ use xmf_sys::{
     XmfRecorder_SetAudioFormat, XmfRecorder_SetBipBuffer, XmfRecorder_SetChromaFormat, XmfRecorder_SetCodec,
     XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime, XmfRecorder_SetEncryptionKey, XmfRecorder_SetEventsEnabled,
     XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval,
-    XmfRecorder_SetMaxFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag,
-    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio,
-    XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32, XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CHROMA_420,
-    XMF_RECORDER_CHROMA_444, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
-    XMF_RECORDER_CODEC_VP9, XMF_RECORDER_ERROR_DISK_FULL, XMF_RECORDER_ERROR_FILE_LIMIT, XMF_RECORDER_ERROR_NONE,
-    XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder_SetMaxFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode,
+    XmfRecorder_SetSigningKey, XmfRecorder_SetTag, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
+    XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
+    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CHROMA_420, XMF_RECORDER_CHROMA_444, XMF_RECORDER_CODEC_AV1,
+    XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_ERROR_DISK_FULL,
+    XMF_RECORDER_ERROR_FILE_LIMIT, XMF_RECORDER_ERROR_NONE, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
 use crate::xmf::encryption::EncryptionKey;
+use crate::xmf::signature::SigningKey;
 
 #[derive(Debug, Clone)]
 pub enum RecorderError {
@@ -206,6 +207,7 @@ pub struct RecorderBuilder {
     events: bool,
     tags: Vec<(String, String)>,
     encryption: Option<EncryptionKey>,
+    signing_key: Option<SigningKey>,
     current_time: Option<u64>,
     bip_buffer: Option<BipBuffer>,
 }
@@ -236,6 +238,7 @@ impl RecorderBuilder {
             events: false,
             tags: Vec::new(),
             encryption: None,
+            signing_key: None,
             current_time: None,
             bip_buffer: None,
         }
@@ -380,6 +383,17 @@ impl RecorderBuilder {
         self
     }
 
+    /// Signs the recording every 10 seconds and at the end, so that anyone who has the public key can tell whether somebody changed
+    /// it. See [`signature`](crate::xmf::signature).
+    ///
+    /// [`init`](Self::init) fails with [`RecorderError::BadArgument`] if the library was built without signatures. It also fails with
+    /// [`RecorderCodec::H264`], since MP4 files cannot be signed.
+    #[must_use]
+    pub fn signing_key(mut self, key: SigningKey) -> Self {
+        self.signing_key = Some(key);
+        self
+    }
+
     #[must_use]
     pub fn current_time(mut self, current_time: u64) -> Self {
         self.current_time = Some(current_time);
@@ -440,6 +454,10 @@ impl RecorderBuilder {
 
         if let Some(key) = &self.encryption {
             recorder.set_encryption_key(key)?;
+        }
+
+        if let Some(key) = &self.signing_key {
+            recorder.set_signing_key(key)?;
         }
 
         if let Some(current_time) = self.current_time {
@@ -806,6 +824,15 @@ impl Recorder {
             Ok(())
         } else {
             Err(RecorderError::BadArgument { name: "encryption" })
+        }
+    }
+
+    fn set_signing_key(&mut self, key: &SigningKey) -> Result<(), RecorderError> {
+        // SAFETY: The key has 32 bytes.
+        if unsafe { XmfRecorder_SetSigningKey(self.ptr, key.as_ptr()) } {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "signing_key" })
         }
     }
 

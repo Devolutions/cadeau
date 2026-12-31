@@ -13,6 +13,7 @@
 #include "XmfWebMEdit.h"
 #include "XmfWebMEncryption.h"
 #include "XmfWebMReader.h"
+#include "XmfWebMSignature.h"
 
 #define WIDTH 640
 #define HEIGHT 360
@@ -232,8 +233,40 @@ static bool encrypt(const char* path, const char* output_path, const uint8_t* ke
 	return XmfWebM_ChangeKey(path, output_path, NULL, key, (const uint8_t*) key_id, (uint32_t) strlen(key_id)) == 0;
 }
 
+/** Records one second with a signature. */
+static bool record_signed(const char* path, uint8_t* pixels, const uint8_t* key)
+{
+	XmfRecorder* recorder = XmfRecorder_New();
+	XmfRecorder_SetFileName(recorder, path);
+	XmfRecorder_SetFrameSize(recorder, WIDTH, HEIGHT);
+	XmfRecorder_SetFrameRate(recorder, 10);
+	XmfRecorder_SetCurrentTime(recorder, 1);
+	bool success = XmfRecorder_SetSigningKey(recorder, key) && XmfRecorder_Init(recorder);
+
+	for (int i = 0; success && i < 10; i++)
+	{
+		draw(pixels, i);
+		XmfRecorder_SetCurrentTime(recorder, 1 + i * 100);
+		XmfRecorder_UpdateFrame(recorder, pixels, 0, 0, WIDTH, HEIGHT, STEP);
+	}
+
+	XmfRecorder_Uninit(recorder);
+	success = success && XmfRecorder_GetError(recorder) == XMF_RECORDER_ERROR_NONE;
+	XmfRecorder_Free(recorder);
+	return success;
+}
+
+static bool is_unchanged(const char* path, const uint8_t* public_key)
+{
+	XmfWebMSignatureInfo info = { .struct_size = sizeof(info) };
+	int result = XmfWebM_CheckSignature(path, public_key, &info);
+	return result == 0 && info.has_end;
+}
+
 int main(void)
 {
+	const uint8_t signing_key[XMF_WEBM_SIGNING_KEY_SIZE] = { 1, 2, 3 }; // A real key is random too.
+	uint8_t public_key[XMF_WEBM_SIGNING_KEY_SIZE];
 	const uint8_t key[XMF_WEBM_KEY_SIZE] = { 1, 2, 3 }; // A real key is random.
 	static uint8_t pixels[STEP * HEIGHT];
 
@@ -242,6 +275,9 @@ int main(void)
 	               convert("guide.webm", "guide.mp4") &&
 	               hide("guide.webm", "guide-hidden.webm") &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&
+	               record_signed("guide-signed.webm", pixels, signing_key) &&
+	               XmfWebM_GetPublicKey(signing_key, public_key) == 0 && is_unchanged("guide-signed.webm", public_key) &&
+	               !is_unchanged("guide.webm", public_key) && // It is not signed.
 	               convert_matroska("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
 	puts(success ? "success" : "failure");

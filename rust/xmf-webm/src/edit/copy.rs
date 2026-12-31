@@ -9,7 +9,8 @@ use crate::ParseError;
 
 /// Returns the header for a [`CopyWriter`] that writes the frames of a recording again, with changes.
 ///
-/// It has the same tracks, texts and tags, except the tags that count what is in the file.
+/// It has the same tracks, texts and tags, except the tags that count what is in the file. It does not have the
+/// [signatures](crate::Track::signatures), which the reader then skips.
 ///
 /// # Errors
 ///
@@ -18,6 +19,9 @@ use crate::ParseError;
 pub fn copy_header<R: Read + Seek>(reader: &mut Reader<R>) -> Result<SegmentHeader, ParseError> {
     check_is_clear(reader)?;
     check_tracks(reader)?;
+    if let Some(signatures) = reader.header().signature_track() {
+        reader.set_track_enabled(signatures, false);
+    }
     let mut header = reader.header().clone();
     prepare_header(&mut header);
     keep_index_style(&mut header, reader)?;

@@ -48,6 +48,8 @@ typedef enum
 	XMF_WEBM_ERROR_CANCELLED = -1020,
 	/** An area is not black in the copy, or some sound is not silent. The copy was removed. See XmfRedactor.h. */
 	XMF_WEBM_ERROR_NOT_HIDDEN = -1021,
+	/** The file is not signed, was changed or is damaged, or another key signed it. See XmfWebMSignature.h. */
+	XMF_WEBM_ERROR_SIGNATURE = -1022,
 } XmfWebMError;
 
 typedef enum

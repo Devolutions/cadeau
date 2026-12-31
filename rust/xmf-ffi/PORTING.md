@@ -274,6 +274,12 @@ padding for this. A gap of more than one hour is still a hole. The size of the p
 
 MP4 has no encryption: `XmfRecorder_Init` returns false.
 
+### Signatures
+
+`XmfRecorder_SetSigningKey` is new. As for the encryption, after an error the recorder refuses to start until it gets a key that is
+valid, or a null one. MP4 has no signatures: `XmfRecorder_Init` returns false. The track of the signatures is the last one, and is never
+encrypted.
+
 ### Tests
 
 `tests/recorder.rs` calls the C functions of this crate, or those of the library in `XMF_LIBRARY`. With the C recorder,
@@ -483,6 +489,21 @@ the packets that FFmpeg takes out of them to the same bytes as this library. FFm
 Until 2026-12-31, encrypted files lost data when they were not played through Media Source: all the sound with a bitrate such as
 30000, most of it after `XmfWebM_ChangeKey` on a normal recording, and the pictures after an event, up to the next cluster. The notes of
 `xmf-webm` tell why. `XmfWebM_ChangeKey` repairs these files, also with the same key and the same ID.
+
+## Signatures
+
+`signature/` has the keys, and `XmfWebM_GetPublicKey` and `XmfWebM_CheckSignature`. Ed25519 and SHA-256 are in the crate `xmf-sign`, and come
+from `picky`. The notes of `xmf-webm` have the format. This is all behind the feature `signatures`, which is on by default: without it,
+all the functions exist, but they fail with `XMF_WEBM_ERROR_UNSUPPORTED`, and `xmf.dll` is 1.33 MB smaller.
+
+- Copies of the private key can stay in the memory of the program. The header tells it.
+- Keys of small order are refused, as are signatures made with them.
+- `SigningKey` does not show the key with `Debug`.
+- `XmfWebM_CheckSignature` fills the structure after an error too: a file that somebody changed is still right up to a time.
+- The converter, the redactor and the clips of a preview write no signature, and leave out those of the input.
+
+`tests/signature.rs` makes signed recordings with all the codecs, then changes and copies them. The tests of `xmf-sign` have the results of
+RFC 8032 and FIPS 180-4.
 
 ## Converter
 
