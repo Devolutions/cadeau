@@ -90,7 +90,7 @@ pub(super) fn inverse_prediction_gain_q30(a_q12: &[i16]) -> i32 {
             let next = i64::from(x.saturating_sub(product)) * i64::from(rc_mult2);
             i32::try_from(rshift_round64(next, mult2_q as u32))
         };
-        for n in 0..(k + 1) / 2 {
+        for n in 0..k.div_ceil(2) {
             let (x, y) = (a_q24[n], a_q24[k - n - 1]);
             let (Ok(new_x), Ok(new_y)) = (step(x, y), step(y, x)) else {
                 return 0;

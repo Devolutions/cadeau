@@ -180,11 +180,7 @@ fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
 /// Index of the frame where reading must continue after seeking to `time`.
 fn sought(packets: &[Packet], main_track: u8, time: u64) -> Option<usize> {
     let is_keyframe = |packet: &&Packet| packet.0 == main_track && packet.2;
-    let last = packets
-        .iter()
-        .filter(is_keyframe)
-        .filter(|packet| packet.1 <= time)
-        .last();
+    let last = packets.iter().filter(is_keyframe).rfind(|packet| packet.1 <= time);
     let found = last.or_else(|| packets.iter().find(is_keyframe))?;
     // The data is random, but it can be the same twice.
     packets.iter().position(|packet| std::ptr::eq(packet, found))

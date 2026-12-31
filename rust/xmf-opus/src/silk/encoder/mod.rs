@@ -612,7 +612,7 @@ mod tests {
             encoder
                 .encode(&mut control, &samples, &mut range, Prefill::No, None)
                 .unwrap();
-            let length = (range.tell() as usize + 7) / 8;
+            let length = (range.tell() as usize).div_ceil(8);
             range.finish();
             hash = fnv1a(hash, &range.data()[..length]);
         }

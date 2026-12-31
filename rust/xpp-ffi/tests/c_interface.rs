@@ -468,6 +468,7 @@ fn tables_have_the_functions_of_their_flags() {
 
 /// The functions of the table are the exported ones, in the right fields.
 #[test]
+#[allow(clippy::fn_to_numeric_cast_any)] // `fn_addr_eq` needs Rust 1.85.
 fn the_table_works() {
     // SAFETY: The table is valid, and nothing writes to it.
     let table = unsafe { &*XppPrimitives_Get() };
@@ -480,11 +481,11 @@ fn the_table_works() {
     // SAFETY: Both images are inside of the memory.
     assert_eq!(unsafe { copy(to, 16, 0, 0, 4, 2, from, 16, 0, 0) }, XPP_SUCCESS);
     assert_eq!(call_compare(compare, &mut memory, places, (16, 2)), (0, EMPTY));
-    assert!(table.Compare32 != table.Compare8);
+    assert!(table.Compare32.map(|function| function as *const ()) != Some(compare as *const ()));
     assert!(table
         .YCoCgRToRGB_16s_P3AC4R
-        .is_some_and(|function| function == JOIN_WORDS[1]));
+        .is_some_and(|function| function as *const () == JOIN_WORDS[1] as *const ()));
     assert!(table
         .RGBToYCoCgR420_8u_P3AC4R
-        .is_some_and(|function| function == SPLIT_BYTES[1]));
+        .is_some_and(|function| function as *const () == SPLIT_BYTES[1] as *const ()));
 }

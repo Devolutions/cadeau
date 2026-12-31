@@ -47,7 +47,7 @@ pub(super) fn coefficients<const ORDER: usize>(autocorrelation: &[f32]) -> [f32;
         rr += autocorrelation[i + 1];
         let r = -(rr / error);
         lpc[i] = r;
-        for j in 0..(i + 1) / 2 {
+        for j in 0..i.div_ceil(2) {
             let (a, b) = (lpc[j], lpc[i - 1 - j]);
             lpc[j] = a + r * b;
             lpc[i - 1 - j] = b + r * a;

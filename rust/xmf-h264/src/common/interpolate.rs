@@ -543,7 +543,7 @@ mod tests {
 
     /// The sample at a position in quarters, by the definition of clause 8.4.2.2.1.
     fn simple_luma(src: &[u8], at: usize, [x, y]: [u8; 2]) -> u8 {
-        let average = |a: u8, b: u8| ((u16::from(a) + u16::from(b) + 1) / 2) as u8;
+        let average = |a: u8, b: u8| (u16::from(a) + u16::from(b)).div_ceil(2) as u8;
         let across = |at| sample_across(src, at);
         let down = |at| sample_down(src, at, STRIDE);
         let center = sample_center(src, at, STRIDE);
@@ -649,7 +649,7 @@ mod tests {
     fn averages_are_rounded_up() {
         for samples in test_samples(STRIDE * 24) {
             let other = &samples[100..];
-            let expected = |at: usize| ((u16::from(samples[at]) + u16::from(samples[at + 100]) + 1) / 2) as u8;
+            let expected = |at: usize| (u16::from(samples[at]) + u16::from(samples[at + 100])).div_ceil(2) as u8;
             for (width, height) in [(16, 16), (8, 8), (4, 4)] {
                 let mut out = vec![7; 20 * 17];
                 average(

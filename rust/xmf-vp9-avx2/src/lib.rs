@@ -426,7 +426,7 @@ mod tests {
                 unsigned(signed(a).saturating_sub(signed(b)))
             });
             check(x.equals(y), &|a, b| if a == b { 255 } else { 0 });
-            check(x.average(y), &|a, b| ((u16::from(a) + u16::from(b) + 1) / 2) as u8);
+            check(x.average(y), &|a, b| (u16::from(a) + u16::from(b)).div_ceil(2) as u8);
             check(x + y, &u8::wrapping_add);
             check(x - y, &u8::wrapping_sub);
             check(x & y, &|a, b| a & b);

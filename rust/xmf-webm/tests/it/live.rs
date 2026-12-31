@@ -150,7 +150,7 @@ fn keyframes_can_be_in_groups() {
     let reference = uint(REFERENCE_BLOCK, 20);
     let duration = uint(BLOCK_DURATION, 20);
     let blocks = [
-        block_group(1, 0, b"first", &[duration.clone()]),
+        block_group(1, 0, b"first", std::slice::from_ref(&duration)),
         block_group(1, 20, b"second", &[duration.clone(), reference.clone()]),
         block_group(1, 40, b"third", &[duration]),
         block_group(1, 60, b"fourth", &[reference]),

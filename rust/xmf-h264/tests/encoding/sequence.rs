@@ -112,7 +112,7 @@ pub(crate) fn picture(scene: Scene, [width, height]: [usize; 2], time: usize) ->
             Scene::Still => desktop(x, y, 0, w, h),
         }
     };
-    let (chroma_width, chroma_height) = ((width + 1) / 2, (height + 1) / 2);
+    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
     let plane = |i: usize| {
         (0..chroma_width * chroma_height)
             .map(|at| color(at % chroma_width * 2, at / chroma_width * 2)[i])

@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// One of our encoders, with the number of frames in a second.
 enum AnyEncoder {
     Av1(Box<Encoder>, u32),
-    Vp9(xmf_vp9::Encoder),
+    Vp9(Box<xmf_vp9::Encoder>),
 }
 
 impl AnyEncoder {
@@ -93,7 +93,7 @@ impl AnyEncoder {
             };
             config.timebase.denominator = rate;
             config.bitrate = kbps;
-            return Ok(Self::Vp9(xmf_vp9::Encoder::new(config)?));
+            return Ok(Self::Vp9(Box::new(xmf_vp9::Encoder::new(config)?)));
         }
         let threads = name.strip_prefix("av1").ok_or("unknown encoder")?;
         let mut config = EncoderConfig::new(width, height);

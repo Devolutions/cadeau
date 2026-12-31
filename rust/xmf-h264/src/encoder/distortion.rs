@@ -188,7 +188,7 @@ mod tests {
             assert_eq!(sad::<W, H>(a, 40, b, 40), plain);
             assert_eq!(satd::<W, H>(a, 40, b, 40), plain_satd(a, b, [W, H], 40));
             let average: Vec<u8> = (0..700)
-                .map(|i| ((u16::from(b[i]) + u16::from(b[i + 700]) + 1) / 2) as u8)
+                .map(|i| (u16::from(b[i]) + u16::from(b[i + 700])).div_ceil(2) as u8)
                 .collect();
             let expected = satd::<W, H>(a, 40, &average, 40);
             assert_eq!(satd_of_average::<W, H>(a, 40, (b, 40), (&b[700..], 40)), expected);

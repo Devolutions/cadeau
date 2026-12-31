@@ -108,12 +108,7 @@ fn parse_args<'a>(mut input: &[&'a str]) -> io::Result<Args<'a>> {
                 args.show_usage = true;
                 input = rest;
             }
-            [unexpected_arg, ..] => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("unexpected argument: {unexpected_arg}"),
-                ))
-            }
+            [unexpected_arg, ..] => return Err(io::Error::other(format!("unexpected argument: {unexpected_arg}"))),
             [] => break,
         }
     }

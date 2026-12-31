@@ -156,7 +156,7 @@ impl<'a> BitReader<'a> {
 
     /// Goes to the next byte and returns the bytes from there, with the [`PADDING`].
     pub fn aligned_bytes(&mut self) -> &'a [u8] {
-        self.at = (self.at + 7) / 8 * 8;
+        self.at = self.at.div_ceil(8) * 8;
         self.bytes.get(self.at / 8..).unwrap_or(&[])
     }
 

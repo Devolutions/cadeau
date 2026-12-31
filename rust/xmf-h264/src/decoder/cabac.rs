@@ -489,7 +489,7 @@ impl Syntax for Cabac<'_> {
     }
 
     fn samples(&mut self, out: &mut [u8; PCM_LEN]) -> Result<()> {
-        let start = (self.engine.position() + 7) / 8;
+        let start = self.engine.position().div_ceil(8);
         let bytes = self.engine.bytes.get(start..).unwrap_or(&[]);
         out.copy_from_slice(bytes.get(..PCM_LEN).ok_or(corrupt("truncated samples"))?);
         let rest = &bytes[PCM_LEN..];

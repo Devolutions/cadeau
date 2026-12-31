@@ -214,7 +214,7 @@ pub(super) fn schur(reflection: &mut [f32], correlation: &[f32]) -> f32 {
 /// Converts reflection coefficients to the taps of a prediction filter.
 pub(super) fn reflection_to_taps(a: &mut [f32], reflection: &[f32]) {
     for (k, &rc) in reflection.iter().enumerate() {
-        for n in 0..(k + 1) / 2 {
+        for n in 0..k.div_ceil(2) {
             let (tmp1, tmp2) = (a[n], a[k - n - 1]);
             a[n] = tmp1 + tmp2 * rc;
             a[k - n - 1] = tmp2 + tmp1 * rc;
@@ -332,7 +332,7 @@ pub(super) fn burg(a: &mut [f32], x: &[f32], block_length: usize, min_inverse_ga
             inverse_gain = next_inverse_gain;
         }
 
-        for k in 0..(n + 1) / 2 {
+        for k in 0..n.div_ceil(2) {
             let (tmp1, tmp2) = (taps[k], taps[n - k - 1]);
             taps[k] = tmp1 + rc * tmp2;
             taps[n - k - 1] = tmp2 + rc * tmp1;

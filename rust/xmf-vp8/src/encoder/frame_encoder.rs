@@ -832,7 +832,7 @@ impl FrameEncoder {
 
 /// Number of columns and of rows of macroblocks.
 fn size_in_mbs(config: &EncoderConfig) -> (usize, usize) {
-    let mbs = |size: u32| (size as usize + 15) / 16;
+    let mbs = |size: u32| (size as usize).div_ceil(16);
     (mbs(config.width), mbs(config.height))
 }
 
