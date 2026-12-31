@@ -1,6 +1,6 @@
 # Porting notes
 
-How this crate reads the same JPEG files as libjpeg-turbo 3.2.2, with the same pixels.
+How this crate reads JPEG files with the same pixels as libjpeg-turbo 3.2.2, and writes the same files.
 
 The C library `xmf.dll` never had JPEG pictures, so there is no original function to replace. The code is derived from libjpeg-turbo, and from the specification of the format ([ITU-T T.81](https://www.w3.org/Graphics/JPEG/itu-t81.pdf)). No other JPEG implementation was used. `README.ijg` is the original file, as its license asks.
 
@@ -39,6 +39,34 @@ What makes it faster than the SSE2 code, without changing the pixels:
 
 Arithmetic coding, 12 bits per sample, files without loss, hierarchical files, a number of rows that is only known after the picture, sampling factors that are not multiples of each other, decoding to other formats than BGRA, cropping, scaling, incremental decoding, color profiles, and the orientation that some cameras add.
 
+## Encoder
+
+`Encoder` gives the files of `cjpeg -quality`, byte for byte, with the accurate transform (`JDCT_ISLOW`): baseline, YCbCr, in one scan.
+
+| Part of libjpeg-turbo | Module of `encoder` |
+| --- | --- |
+| `jcparam.c`, `jcmarker.c`, `jccoefct.c`, `jcprepct.c` | `mod` |
+| `jccolor.c`, `jcsample.c` | `color` |
+| `jfdctint.c`, `jfdctint-sse2.asm`, `jcdctmgr.c`, `jquanti-sse2.asm` | `transform` |
+| `jchuff.c` | `entropy`, `huffman` |
+
+The tables of the codes are made for the picture unless the caller asks for the usual ones, as with `cjpeg -optimize`. From the quality 90, each pixel keeps its colors, as with `cjpeg -sample 1x1`: small colored text is blurred otherwise. `cjpeg` always uses `2x2` by default.
+
+What makes it faster than the SSE2 code, without changing the files:
+
+- The symbols of the blocks and the numbers after them are kept instead of the coefficients, so that the coefficients are only read once. The table of the codes has a place for these numbers, so that both are written at once.
+- The factors of the colors have a known sum, so that the colors need two products less for each value.
+- Blocks of one color, which screens have a lot of, have no transform.
+
+### Differences
+
+- The tables of the coefficients always have 8 bits, as with `cjpeg -baseline`. `cjpeg` alone gives larger numbers below the quality 25, that some programs do not read.
+- The numbers of symbols have 64 bits, so that the tables of very large pictures are right too.
+
+### Left out
+
+Progressive files, gray and CMYK files, restart markers, arithmetic coding, 12 bits per sample, smoothing, other tables of coefficients, color profiles and other segments.
+
 ## Tests
 
-The tests `reference` compare the crate with libjpeg-turbo. [`tests/decoding/main.rs`](tests/decoding/main.rs) tells how to run them. `examples/compare_speed.rs` compares the speeds.
+The tests `reference` compare the crate with libjpeg-turbo. [`tests/decoding/main.rs`](tests/decoding/main.rs) and [`tests/encoding/main.rs`](tests/encoding/main.rs) tell how to run them. `examples/compare_speed.rs` compares the speeds.

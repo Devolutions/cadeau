@@ -20,3 +20,11 @@ pub(crate) fn zeros<T: Copy + Default>(len: usize) -> Result<Vec<T>, OutOfMemory
     values.resize(len, T::default());
     Ok(values)
 }
+
+/// Returns a copy of the values.
+pub(crate) fn copy<T: Copy>(values: &[T]) -> Result<Vec<T>, OutOfMemory> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(values.len()).map_err(|_| OutOfMemory)?;
+    copy.extend_from_slice(values);
+    Ok(copy)
+}

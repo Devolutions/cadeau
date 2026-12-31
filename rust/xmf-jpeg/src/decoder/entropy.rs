@@ -2,8 +2,9 @@
 
 use crate::decoder::bit_reader::BitReader;
 use crate::decoder::huffman::DecodingTable;
-use crate::decoder::markers::{next_marker, Scan, NATURAL_ORDER};
+use crate::decoder::markers::{next_marker, Scan};
 use crate::error::{DecodeError, Result};
+use crate::tables::NATURAL_ORDER;
 
 /// Coefficients of 8x8 pixels, in the order of the pixels.
 pub(super) type Block = [i16; 64];
