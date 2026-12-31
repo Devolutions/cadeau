@@ -1,6 +1,8 @@
 # Builds a crate of the workspace in rust/ as a static library, with cargo.
 #
-# add_rust_static_library(<target> CRATE <crate name>)
+# add_rust_static_library(<target> CRATE <crate name> [FEATURES all | none | <feature>...])
+#
+# "all", which is the default, means the default features of the crate.
 #
 # The Rust version comes from rust/rust-toolchain.toml when cargo is installed with rustup. Set CADEAU_RUST_TARGET to
 # override the target triple.
@@ -47,7 +49,7 @@ function(cadeau_rust_target OUTPUT)
 endfunction()
 
 function(add_rust_static_library NAME)
-    cmake_parse_arguments(ARG "" "CRATE" "" ${ARGN})
+    cmake_parse_arguments(ARG "" "CRATE" "FEATURES" ${ARGN})
 
     find_program(CARGO_COMMAND cargo NO_CMAKE_FIND_ROOT_PATH)
     if(NOT CARGO_COMMAND)
@@ -66,12 +68,23 @@ function(add_rust_static_library NAME)
         list(APPEND CARGO_ENV "RUSTFLAGS=-Ctarget-feature=+crt-static")
     endif()
 
+    set(FEATURE_ARGS "")
+    if(NOT ("${ARG_FEATURES}" MATCHES "^(all)?$"))
+        set(FEATURE_ARGS --no-default-features)
+        if(NOT ("${ARG_FEATURES}" STREQUAL "none"))
+            # Cargo stops at an unknown name.
+            string(REPLACE ";" "," FEATURES "${ARG_FEATURES}")
+            list(APPEND FEATURE_ARGS --features "${FEATURES}")
+        endif()
+        message(STATUS "Features of ${ARG_CRATE}: ${ARG_FEATURES}")
+    endif()
+
     message(STATUS "Rust target of ${ARG_CRATE}: ${RUST_TARGET}")
 
     # Cargo finds out by itself what must be built again.
     add_custom_target(${NAME}-cargo
         COMMAND ${CMAKE_COMMAND} -E env ${CARGO_ENV}
-            ${CARGO_COMMAND} build --locked --release --package ${ARG_CRATE} --target ${RUST_TARGET}
+            ${CARGO_COMMAND} build --locked --release --package ${ARG_CRATE} ${FEATURE_ARGS} --target ${RUST_TARGET}
         WORKING_DIRECTORY "${RUST_DIR}"
         BYPRODUCTS "${LIBRARY}"
         COMMENT "Building ${ARG_CRATE}"

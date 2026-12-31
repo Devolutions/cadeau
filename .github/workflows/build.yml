@@ -6,6 +6,10 @@ on:
         description: 'build version number'
         default: "latest"
         required: true
+      features:
+        description: 'features of xmf: all, none, or a list such as "opus,webp"'
+        default: "all"
+        required: true
 env:
   target-distro: "ubuntu-18.04"
 jobs:
@@ -76,6 +80,25 @@ jobs:
       - name: Test the libraries
         working-directory: rust
         run: cargo test --release --locked --no-fail-fast --target ${{ matrix.target }} --workspace --exclude cadeau --exclude xmf-sys
+
+      # The features do not depend on the platform. Each crate has its own command: together, they would share their features.
+      - name: Test without optional features
+        if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $Common = '--release', '--locked', '--target', '${{ matrix.target }}'
+          $Metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          foreach ($Package in $Metadata.packages | Where-Object name -in 'xmf-ffi', 'xmf-media', 'xmf-image') {
+            $Features = @($Package.features.PSObject.Properties.Name | Where-Object { $_ -and $_ -ne 'default' })
+            if (-not $Features) { continue }
+            cargo test @Common -p $Package.name --no-default-features
+            foreach ($Feature in $Features) {
+              Write-Host "$($Package.name) with only $Feature"
+              cargo check @Common -p $Package.name --no-default-features --features $Feature
+            }
+          }
 
       # With "dlopen", they do not need the native library to link
       - name: Test the bindings
@@ -162,6 +185,8 @@ jobs:
 
       - name: Build cadeau (${{matrix.os}}-${{matrix.arch}})
         shell: pwsh
+        env:
+          XMF_FEATURES: ${{ github.event.inputs.features }}
         run: |
           $DotNetOs = '${{matrix.os}}'
           $DotNetArch = '${{matrix.arch}}'
@@ -179,6 +204,7 @@ jobs:
           $CMakeArgs += @("-DCMAKE_INSTALL_PREFIX=$InstallPath")
           $CMakeArgs += @("-DWITH_XMF=ON")
           $CMakeArgs += @("-DWITH_EXAMPLES=ON")
+          $CMakeArgs += @("-DXMF_FEATURES=$Env:XMF_FEATURES")
 
           if ($DotNetOs -eq 'win') {
             $MsvcArch = @{'x64'='x64';'arm64'='ARM64'}[$DotNetArch]
@@ -275,5 +301,6 @@ jobs:
       - name: Upload managed components
         uses: actions/upload-artifact@v7
         with:
-          name: cadeau-nupkg
+          # The release only takes "cadeau-nupkg", so it cannot publish a library without some codecs
+          name: ${{ github.event.inputs.features == 'all' && 'cadeau-nupkg' || 'cadeau-nupkg-custom' }}
           path: package/*.nupkg

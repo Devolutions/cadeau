@@ -53,7 +53,14 @@ add_library(${MODULE_NAME} SHARED
 
 # All the functions are implemented in Rust, so there is no source to tell the language of the linker.
 set_target_properties(${MODULE_NAME} PROPERTIES LINKER_LANGUAGE C)
-add_rust_static_library(xmf-ffi CRATE xmf-ffi)
+
+# All the functions are always there. Those of a missing codec return an error.
+set(XMF_FEATURES "all" CACHE STRING
+    "What libxmf has besides the original functions: all, none, or a list of features of the crate xmf-ffi")
+if("${XMF_FEATURES}" STREQUAL "")
+    message(FATAL_ERROR "XMF_FEATURES is empty, use all or none")
+endif()
+add_rust_static_library(xmf-ffi CRATE xmf-ffi FEATURES ${XMF_FEATURES})
 
 target_link_libraries(${MODULE_NAME} PRIVATE xmf-ffi)
 

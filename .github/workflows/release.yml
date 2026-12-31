@@ -44,6 +44,9 @@ jobs:
 
           Write-Host "Downloading run $RunId"
           & gh run download $RunId -n 'cadeau-nupkg'
+          if ($LASTEXITCODE -ne 0) {
+            throw "Run $RunId has no package to publish. A build with other features than 'all' has 'cadeau-nupkg-custom'."
+          }
           $NupkgFile = Get-Item .\Devolutions.Cadeau.*.nupkg
           $NugetName = $NupkgFile.BaseName
 
