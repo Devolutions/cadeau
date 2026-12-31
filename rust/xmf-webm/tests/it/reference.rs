@@ -14,8 +14,8 @@ use xmf_webm::{
 };
 
 use crate::ebml::{
-    element, raw_element, File, ReadFrame, DATE_UTC, INFO, PIXEL_HEIGHT, PIXEL_WIDTH, SEEK, SEEK_HEAD, SIMPLE_TAG, TAG,
-    TAG_STRING, TRACKS, TRACK_ENTRY, TRACK_UID, VIDEO,
+    element, raw_element, File, ReadFrame, DATE_UTC, DURATION, INFO, PIXEL_HEIGHT, PIXEL_WIDTH, SEEK, SEEK_HEAD,
+    SIMPLE_TAG, TAG, TAG_STRING, TRACKS, TRACK_ENTRY, TRACK_UID, VIDEO,
 };
 use crate::files::{
     self, audio_track, block, cluster, comparable_recordings, video_recording, video_track, TempDir, KEYFRAME,
@@ -386,6 +386,27 @@ fn truncated_files_are_remuxed_like_the_reference() {
             .collect();
         assert_eq!(differences, expected);
     }
+}
+
+/// The original copies the placeholder that is there until the recording ends, so the copy lasts 1 ms.
+#[test]
+fn interrupted_recordings_only_differ_by_their_duration() {
+    let Some(reference) = Reference::open() else {
+        return;
+    };
+    let directory = TempDir::new("interrupted");
+    let input = crate::remux::interrupted_recording(20);
+    let expected = File::read(reference.remux(&directory, &input).expect("remux"));
+    let actual = File::read(remux_with_uids_of(&input, &expected));
+    assert_eq!(actual.floats(&[INFO, DURATION]), [380.0]);
+    assert_eq!(expected.floats(&[INFO, DURATION]), [1.0]);
+    let differences = actual
+        .bytes
+        .iter()
+        .zip(&expected.bytes)
+        .filter(|(actual, expected)| actual != expected);
+    assert!(differences.count() <= 8, "more than the duration");
+    assert_eq!(actual.bytes.len(), expected.bytes.len());
 }
 
 #[test]

@@ -111,10 +111,8 @@ impl Segment {
             clippy::cast_sign_loss
         )]
         let to_ns = |duration: f64| (duration * info.timecode_scale_ns as f64).round() as u64;
-        // libwebm, and the muxer of this crate, write a duration of 1 until they know it.
-        let is_real = |duration: &f64| *duration > 0.0 && !(input.is_unfinished && (*duration - 1.0).abs() < 0.01);
         Self {
-            duration_ns: info.duration.filter(is_real).map(to_ns),
+            duration_ns: input.duration().filter(|duration| *duration > 0.0).map(to_ns),
             start: input.segment_start,
             stop: input.segment_stop(),
             cues_position: input.cues_position,

@@ -4,7 +4,10 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::path::Path;
 
-use xmf_webm::{remux_file, MuxError, ParseError, Recording, RemuxError};
+use xmf_webm::{
+    cut, join, remux_file, shorten, split_file, CodecId, Dimensions, Encryption, Frame, MuxError, Muxer, ParseError,
+    Reader, Recording, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Track,
+};
 
 use crate::ebml::{
     element, float, uint, File, ReadFrame, AUDIO, CHANNELS, CLUSTER, CODEC_DELAY, CODEC_ID, CODEC_PRIVATE, CUES,
@@ -36,6 +39,80 @@ fn data(file: &File) -> Vec<String> {
         .into_iter()
         .map(|frame| String::from_utf8_lossy(&frame.data).into_owned())
         .collect()
+}
+
+/// File of a recorder that was killed, with a picture each 20 ms and a keyframe each 200 ms. It has the duration that a muxer writes until
+/// it knows the real one.
+pub(crate) fn interrupted_recording(count: u64) -> Vec<u8> {
+    let mut header = SegmentHeader::new("test");
+    let track = Track::video(CodecId::Vp8, Dimensions::new(64, 48));
+    let track = header.add_track(track).expect("track");
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("muxer");
+    for index in 0..count {
+        let data = index.to_string().into_bytes();
+        let frame = Frame {
+            track,
+            timestamp_ns: index * 20_000_000,
+            is_keyframe: index % 10 == 0,
+            discard_padding_ns: None,
+            data: &data,
+        };
+        muxer.write_frame(frame).expect("frame");
+    }
+    muxer.get_mut().get_ref().clone()
+}
+
+#[test]
+fn copies_of_interrupted_recordings_have_their_real_duration() {
+    let input = interrupted_recording(20);
+    let placeholder = [1.0];
+    let duration = |file: Vec<u8>| File::read(file).floats(&[INFO, DURATION]);
+    assert_eq!(duration(input.clone()), placeholder);
+
+    for (keep_all, cues_first, is_encrypted) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut options = RemuxOptions::default();
+        options.keep_all = keep_all;
+        options.cues_first = cues_first;
+        let mut recording = Recording::parse_with(Cursor::new(&input), options).expect("parse");
+        if is_encrypted {
+            recording.encrypt(Encryption::new(b"id"), crate::encryption::TestCipher(1), 0);
+        }
+        let output = recording.remux(Cursor::new(Vec::new())).expect("remux");
+        assert_eq!(duration(output.into_inner()), [380.0], "{keep_all} {cues_first}");
+    }
+
+    let open = || Reader::new(Cursor::new(input.clone())).expect("read");
+    let output = || Cursor::new(Vec::new());
+    let (file, part) = cut(&mut open(), 0, None, output()).expect("cut");
+    assert_eq!((duration(file.into_inner()), part.end_ns), (vec![380.0], 380_000_000));
+    let (file, part) = cut(&mut open(), 210_000_000, None, output()).expect("cut");
+    assert_eq!((duration(file.into_inner()), part.start_ns), (vec![180.0], 200_000_000));
+    // The last picture of each recording lasts as long as the others.
+    let (file, starts) = join(&mut [open(), open()], output()).expect("join");
+    assert_eq!((duration(file.into_inner()), starts[1]), (vec![800.0], 400_000_000));
+    let (file, _) = shorten(&mut open(), output(), 1_000_000_000, |_, _| true).expect("shorten");
+    assert_eq!(duration(file.into_inner()), [380.0]);
+    let limits = SplitLimits {
+        max_duration_ns: Some(200_000_000),
+        max_size: None,
+    };
+    let directory = TempDir::new("interrupted_parts");
+    let path = directory.join("input.webm");
+    fs::write(&path, &input).expect("write");
+    let parts = split_file(&path, limits, |index| directory.join(&format!("{index}.webm"))).expect("split");
+    assert_eq!(parts.len(), 2);
+    let part = |index| duration(fs::read(directory.join(&format!("{index}.webm"))).expect("part"));
+    assert_eq!([part(1), part(2)], [[200.0], [180.0]]);
+
+    // A recording that has ended keeps its duration, even if it is the same.
+    let mut finished = video_recording();
+    finished.info = element(INFO, &[uint(TIMECODE_SCALE, 1_000_000), float(DURATION, 1.0)].concat());
+    assert_eq!(duration(remux(&finished.encode()).expect("remux").bytes), placeholder);
 }
 
 #[test]

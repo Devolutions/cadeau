@@ -29,6 +29,8 @@ field, and because the parser has to tolerate the same damage. The existing crat
   by comparing the device and inode elsewhere. libxmf has the same lock on Windows, and erased the file elsewhere. As in
   libxmf, an existing output is replaced directly, not through a temporary file: when the copy fails after it started,
   the previous content is lost and an incomplete file is left.
+- The copy of a recording that was interrupted has its real duration, up to its last frame. libwebm writes a duration of 1 until it
+  knows the real one, and libxmf copied it: the copy lasted 1 ms, although all its frames were there.
 - After a failure of the output, all the calls to a `Muxer` return an error, including `finalize`. libwebm carries on.
 - A video frame can come more than 32.767 s after audio that is held for it. The audio then goes before the cluster of
   the video frame, whereas libwebm fails. More than 32.767 s of audio can also come after a video frame.

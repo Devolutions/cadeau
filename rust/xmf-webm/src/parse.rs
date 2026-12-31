@@ -409,6 +409,14 @@ pub(crate) struct InputHeader {
 }
 
 impl InputHeader {
+    /// Duration in timecode units, unless it is only a placeholder.
+    ///
+    /// libwebm, and the muxer of this crate, write a duration of 1 until they know it. It stays there when a recording is interrupted.
+    pub(crate) fn duration(&self) -> Option<f64> {
+        let is_placeholder = |duration: &f64| self.is_unfinished && (*duration - 1.0).abs() < 0.01;
+        self.info.duration.filter(|duration| !is_placeholder(duration))
+    }
+
     /// End of the segment, when it is known and within the file.
     pub(crate) fn segment_stop(&self) -> Option<u64> {
         self.clusters.segment_stop
