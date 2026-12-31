@@ -212,22 +212,49 @@ fn fill<const N: usize>(out: &mut [u8], stride: usize, row: impl Fn(usize) -> [u
 /// Predicts a luma block at the start of `out`.
 pub fn predict_16x16(mode: Intra16x16, around: &Around<16>, out: &mut [u8], stride: usize) {
     let Around { above, left, .. } = around;
-    let (above_samples, left_samples) = (above.iter().copied(), left.iter().copied());
-    let dc = match mode {
-        Intra16x16::Vertical => return fill(out, stride, |_| *above),
-        Intra16x16::Horizontal => return fill(out, stride, |y| [left[y]; 16]),
-        Intra16x16::Plane => return predict_plane(around, out, stride),
-        Intra16x16::Dc => average(above_samples.chain(left_samples), 5),
-        Intra16x16::DcLeft => average(left_samples, 4),
-        Intra16x16::DcAbove => average(above_samples, 4),
+    match mode {
+        Intra16x16::Vertical => fill(out, stride, |_| *above),
+        Intra16x16::Horizontal => fill(out, stride, |y| [left[y]; 16]),
+        Intra16x16::Plane => predict_plane(around, out, stride),
+        _ => {
+            let dc = dc_16x16(mode, around);
+            fill(out, stride, |_| [dc; 16]);
+        }
+    }
+}
+
+/// The sample of the DC predictions of a luma block.
+#[inline]
+pub fn dc_16x16(mode: Intra16x16, Around { above, left, .. }: &Around<16>) -> u8 {
+    let (above, left) = (above.iter().copied(), left.iter().copied());
+    match mode {
+        Intra16x16::DcLeft => average(left, 4),
+        Intra16x16::DcAbove => average(above, 4),
         Intra16x16::DcMiddle => 128,
-    };
-    fill(out, stride, |_| [dc; 16]);
+        _ => average(above.chain(left), 5),
+    }
 }
 
 /// Predicts a chroma block at the start of `out`.
 pub fn predict_chroma(mode: IntraChroma, around: &Around<8>, out: &mut [u8], stride: usize) {
     let Around { above, left, .. } = around;
+    match mode {
+        IntraChroma::Vertical => fill(out, stride, |_| *above),
+        IntraChroma::Horizontal => fill(out, stride, |y| [left[y]; 8]),
+        IntraChroma::Plane => predict_plane(around, out, stride),
+        _ => {
+            let dc = dc_chroma(mode, around);
+            fill(out, stride, |y| {
+                let [a, b] = dc[y / 4];
+                [a, a, a, a, b, b, b, b]
+            });
+        }
+    }
+}
+
+/// The samples of the four 4x4 blocks of the DC predictions of a chroma block.
+#[inline]
+pub fn dc_chroma(mode: IntraChroma, Around { above, left, .. }: &Around<8>) -> [[u8; 2]; 2] {
     let half = |samples: &[u8; 8], start: usize| {
         [
             samples[start],
@@ -238,51 +265,68 @@ pub fn predict_chroma(mode: IntraChroma, around: &Around<8>, out: &mut [u8], str
     };
     let one = |samples: [u8; 4]| average(samples.into_iter(), 2);
     let ([a, b], [c, d]) = ([half(above, 0), half(above, 4)], [half(left, 0), half(left, 4)]);
-    // The averages of the four blocks of 4x4.
-    let dc = match mode {
-        IntraChroma::Vertical => return fill(out, stride, |_| *above),
-        IntraChroma::Horizontal => return fill(out, stride, |y| [left[y]; 8]),
-        IntraChroma::Plane => return predict_plane(around, out, stride),
-        IntraChroma::Dc => {
-            let both = |a: [u8; 4], b: [u8; 4]| average(a.into_iter().chain(b), 3);
-            [[both(a, c), one(b)], [one(d), both(b, d)]]
-        }
+    match mode {
         IntraChroma::DcLeft => [[one(c); 2], [one(d); 2]],
         IntraChroma::DcAbove => [[one(a), one(b)]; 2],
         IntraChroma::DcMiddle => [[128; 2]; 2],
-    };
-    fill(out, stride, |y| {
-        let [a, b] = dc[y / 4];
-        [a, a, a, a, b, b, b, b]
-    });
+        _ => {
+            let both = |a: [u8; 4], b: [u8; 4]| average(a.into_iter().chain(b), 3);
+            [[both(a, c), one(b)], [one(d), both(b, d)]]
+        }
+    }
 }
 
 fn predict_plane<const N: usize>(around: &Around<N>, out: &mut [u8], stride: usize) {
-    let Around { above, left, corner } = around;
-    let slope = |samples: &[u8; N]| {
-        let sum: i32 = (1..=N / 2)
-            .map(|i| {
-                let before = if i == N / 2 { *corner } else { samples[N / 2 - 1 - i] };
-                i as i32 * (i32::from(samples[N / 2 - 1 + i]) - i32::from(before))
-            })
-            .sum();
-        if N == 16 {
-            (5 * sum + 32) >> 6
-        } else {
-            (17 * sum + 16) >> 5
+    PlaneRows::new(around).write::<N>(out, stride);
+}
+
+/// The rows of the plane prediction of a block of `N` columns, from the first one.
+pub struct PlaneRows<const N: usize> {
+    /// The first eight values of the next row, with a scale of 32.
+    next: i16x8,
+    across: i16,
+    down: i16,
+}
+
+impl<const N: usize> PlaneRows<N> {
+    #[inline]
+    pub fn new(around: &Around<N>) -> Self {
+        let Around { above, left, corner } = around;
+        let slope = |samples: &[u8; N]| {
+            let sum: i32 = (1..=N / 2)
+                .map(|i| {
+                    let before = if i == N / 2 { *corner } else { samples[N / 2 - 1 - i] };
+                    i as i32 * (i32::from(samples[N / 2 - 1 + i]) - i32::from(before))
+                })
+                .sum();
+            if N == 16 {
+                (5 * sum + 32) >> 6
+            } else {
+                (17 * sum + 16) >> 5
+            }
+        };
+        // The values fit in 16 bits: the slopes are at most 5 * 36 * 255 / 64 and 17 * 10 * 255 / 32.
+        let (across, down) = (slope(above) as i16, slope(left) as i16);
+        let middle = 16 * (i16::from(above[N - 1]) + i16::from(left[N - 1])) + 16;
+        let before = N as i16 / 2 - 1;
+        let steps = i16x8::new([0, 1, 2, 3, 4, 5, 6, 7]) * i16x8::splat(across);
+        PlaneRows {
+            next: i16x8::splat(middle - before * down - before * across) + steps,
+            across,
+            down,
         }
-    };
-    // The values fit in 16 bits: the slopes are at most 5 * 36 * 255 / 64 and 17 * 10 * 255 / 32.
-    let (across, down) = (slope(above) as i16, slope(left) as i16);
-    let middle = 16 * (i16::from(above[N - 1]) + i16::from(left[N - 1])) + 16;
-    let before = N as i16 / 2 - 1;
-    let steps = i16x8::new([0, 1, 2, 3, 4, 5, 6, 7]) * i16x8::splat(across);
-    let mut first = i16x8::splat(middle - before * down - before * across) + steps;
-    for_each_row::<N, N>(out, stride, |_, out| {
-        let last = first + i16x8::splat(across << 3);
-        store::<N>(narrow(first >> 5, last >> 5), out);
-        first += i16x8::splat(down);
-    });
+    }
+
+    /// Writes the next `H` rows.
+    #[inline]
+    pub fn write<const H: usize>(&mut self, out: &mut [u8], stride: usize) {
+        let (mut first, half, down) = (self.next, i16x8::splat(self.across << 3), i16x8::splat(self.down));
+        for_each_row::<N, H>(out, stride, |_, out| {
+            store::<N>(narrow(first >> 5, (first + half) >> 5), out);
+            first += down;
+        });
+        self.next = first;
+    }
 }
 
 #[cfg(test)]

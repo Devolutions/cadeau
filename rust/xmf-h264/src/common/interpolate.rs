@@ -4,14 +4,16 @@
 //! samples.
 
 use wide::{i16x8, u8x16};
+use xmf_vp9_avx2::Avx2;
 
+use super::interpolate_avx2::{self as with_avx2, Direction, HalfSamples, Source};
 use super::lanes::{
     add_pairs, average_up, even_columns, join_even_and_odd, join_halves, load, load_rows, narrow, narrow_i32,
     odd_columns, store, widen_first, MAX_STRIDE,
 };
 
 /// Strides are at least this: the widest rows are those of the filters, for 16 columns.
-const MIN_STRIDE: usize = 16 + 5;
+pub(super) const MIN_STRIDE: usize = 16 + 5;
 
 /// Calls a function whose generic parameter is the width of a block.
 macro_rules! by_width {
@@ -41,6 +43,15 @@ pub fn predict_luma(
 ) {
     if fraction == [0, 0] {
         copy(&src[at..], stride, dst, dst_stride, [width, height]);
+        return;
+    }
+    if let Some(avx2) = Avx2::detect().filter(|_| width >= 8 && height % 2 == 0 && stride >= MIN_STRIDE) {
+        let source = Source {
+            samples: src,
+            stride,
+            height,
+        };
+        with_avx2::predict_luma(avx2, source, at, dst, dst_stride, fraction, width);
         return;
     }
     match width {
@@ -320,14 +331,14 @@ fn sums_of_column(src: &[u8], at: usize, stride: usize) -> i16x8 {
 
 /// [`across_rows`] for one column.
 #[inline(always)]
-fn across_column(src: &[u8], at: usize, stride: usize) -> u8x16 {
+pub(super) fn across_column(src: &[u8], at: usize, stride: usize) -> u8x16 {
     let sums = round(sums_of_column(src, at, stride));
     narrow(sums, sums)
 }
 
 /// [`center_rows`] for one column.
 #[inline(always)]
-fn center_column(src: &[u8], at: usize, stride: usize) -> u8x16 {
+pub(super) fn center_column(src: &[u8], at: usize, stride: usize) -> u8x16 {
     let first = sums_of_column(src, at - 2 * stride, stride);
     let last = sums_of_column(src, at + 3 * stride, stride);
     let mut sums = [0; 13];
@@ -351,7 +362,7 @@ fn filter_sums([a, b, c, d, e, f]: [i16x8; 6]) -> i16x8 {
 
 /// A filter that gives a block: the arguments are those of [`filter_across`].
 macro_rules! filter {
-    ($(#[$documentation:meta])* $name:ident, $rows:ident $(, $column:ident)?) => {
+    ($(#[$documentation:meta])* $name:ident, $direction:ident, $rows:ident $(, $column:ident)?) => {
         $(#[$documentation])*
         pub fn $name(
             src: &[u8],
@@ -361,6 +372,21 @@ macro_rules! filter {
             dst_stride: usize,
             [width, height]: [usize; 2],
         ) {
+            if let Some(avx2) = Avx2::detect() {
+                let work = HalfSamples {
+                    direction: Direction::$direction,
+                    src,
+                    at,
+                    stride,
+                    out: dst,
+                    out_stride: dst_stride,
+                    size: [width, height],
+                };
+                if work.is_possible() {
+                    avx2.run(work);
+                    return;
+                }
+            }
             let mut start = 0;
             while start + 16 <= width {
                 put::<Two8>($rows::<Two8>(src, at + start, stride, height), &mut dst[start..], dst_stride);
@@ -389,18 +415,18 @@ macro_rules! filter {
 filter! {
     /// Half samples between the columns: each is at the right of the sample at the same place.
     ///
-    /// The block has at least 8 columns. See [`predict_luma`] for the samples that must be around it.
-    filter_across, across_rows, across_column
+    /// The block has at least 8 columns. This can also change the columns after it, up to the 16th one. See [`predict_luma`] for the samples that must be around it.
+    filter_across, Across, across_rows, across_column
 }
 
 filter! {
     /// Half samples between the rows: each is below the sample at the same place. See [`filter_across`].
-    filter_down, down_rows
+    filter_down, Down, down_rows
 }
 
 filter! {
     /// Half samples between both the columns and the rows. See [`filter_across`].
-    filter_center, center_rows, center_column
+    filter_center, Center, center_rows, center_column
 }
 
 /// Predicts a chroma block of 2, 4 or 8 columns.
@@ -420,6 +446,19 @@ pub fn predict_chroma(
     let src = &src[at..];
     if fraction == [0, 0] {
         copy(src, stride, dst, dst_stride, [width, height]);
+        return;
+    }
+    if let Some(avx2) = Avx2::detect().filter(|_| width >= 4 && height % 2 == 0 && stride >= MIN_STRIDE) {
+        let source = Source {
+            samples: src,
+            stride,
+            height,
+        };
+        if width == 8 {
+            with_avx2::predict_chroma::<8>(avx2, source, dst, dst_stride, fraction);
+        } else {
+            with_avx2::predict_chroma::<4>(avx2, source, dst, dst_stride, fraction);
+        }
         return;
     }
     match width {
@@ -460,8 +499,20 @@ pub fn copy(src: &[u8], stride: usize, dst: &mut [u8], dst_stride: usize, [width
 
 #[inline(always)]
 fn copy_rows<const W: usize>(src: &[u8], stride: usize, dst: &mut [u8], dst_stride: usize, height: usize) {
-    for (row, out) in (0..height).zip(dst.chunks_mut(dst_stride)) {
-        out[..W].copy_from_slice(&src[row * stride..][..W]);
+    assert!(stride <= MAX_STRIDE && dst_stride <= MAX_STRIDE, "invalid stride");
+    let mut row = 0;
+    // Four rows at a time, whose bounds are checked once. Without a loop, the compiler sees that they are inside.
+    while row + 4 <= height {
+        let from = &src[row * stride..][..3 * stride + W];
+        let to = &mut dst[row * dst_stride..][..3 * dst_stride + W];
+        to[..W].copy_from_slice(&from[..W]);
+        to[dst_stride..dst_stride + W].copy_from_slice(&from[stride..stride + W]);
+        to[2 * dst_stride..2 * dst_stride + W].copy_from_slice(&from[2 * stride..2 * stride + W]);
+        to[3 * dst_stride..3 * dst_stride + W].copy_from_slice(&from[3 * stride..3 * stride + W]);
+        row += 4;
+    }
+    for row in row..height {
+        dst[row * dst_stride..][..W].copy_from_slice(&src[row * stride..][..W]);
     }
 }
 
@@ -619,6 +670,8 @@ mod tests {
                 for (filter, fraction) in filters {
                     let mut out = vec![7; 20 * 18];
                     filter(&samples, AT, STRIDE, &mut out, 20, [width, height]);
+                    // These columns can change.
+                    out.chunks_mut(20).for_each(|row| row[width.min(16)..16].fill(7));
                     let expected = |at| simple_luma(&samples, at, fraction);
                     check(width, height, &out, 20, expected, &format!("{fraction:?}"));
                 }

@@ -2,7 +2,9 @@
 
 use bytemuck::cast;
 use wide::{i16x8, i32x4, u8x16};
+use xmf_vp9_avx2::Avx2;
 
+use super::distortion_avx2::Satd;
 use crate::common::lanes::{average_up, load, load_rows, swap_4x4_pair, widen_first, widen_last};
 
 /// Sums of absolute differences: the first two lanes are for the first eight samples, and the others for the last ones.
@@ -36,6 +38,12 @@ pub(super) fn sad_with_row<const W: usize, const H: usize>(block: &[u8], stride:
     sad_of_rows(load_rows::<W, H>(block, stride), [load::<W>(row); H])
 }
 
+/// Sum of the absolute differences between a block of `N` columns and rows without gaps, and these rows.
+#[inline(always)]
+pub(super) fn sad_of_lines<const N: usize>(block: &[u8], row: impl Fn(usize) -> u8x16) -> i32 {
+    sad_of_rows::<N>(load_rows::<N, N>(block, N), std::array::from_fn(row))
+}
+
 #[inline(always)]
 fn sad_of_rows<const H: usize>(a: [u8x16; H], b: [u8x16; H]) -> i32 {
     let mut sums = i32x4::ZERO;
@@ -57,24 +65,43 @@ pub(super) fn sad_of_two_8x8(a: &[u8], a_stride: usize, b: &[u8], b_stride: usiz
     [a + b, c + d]
 }
 
-/// For the same blocks, the sums of the differences with their signs, and the largest absolute differences.
+/// Differences of a block of 8x8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BlockDifferences {
+    /// Sum of the absolute differences.
+    pub(super) sad: i32,
+    /// Sum of the differences with their signs.
+    pub(super) sum: i32,
+    /// Largest absolute difference.
+    pub(super) largest: i32,
+}
+
+/// The differences of the same blocks as [`sad_of_two_8x8`].
 #[inline]
-pub(super) fn signed_differences(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> [(i32, i32); 2] {
+pub(super) fn signed_differences(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> [BlockDifferences; 2] {
     let (a, b) = (load_rows::<16, 8>(a, a_stride), load_rows::<16, 8>(b, b_stride));
-    let mut sums = i32x4::ZERO;
+    let (mut sads, mut sums) = (i32x4::ZERO, i32x4::ZERO);
     let mut largest = u8x16::ZERO;
     for (a, b) in a.into_iter().zip(b) {
+        sads += absolute_differences(a, b);
         sums += absolute_differences(a, u8x16::ZERO) - absolute_differences(b, u8x16::ZERO);
         largest = largest.max(a.saturating_sub(b) | b.saturating_sub(a));
     }
-    let [a, b, c, d] = sums.to_array();
-    let (first, last) = (widen_first(largest).reduce_max(), widen_last(largest).reduce_max());
-    [(a + b, first.into()), (c + d, last.into())]
+    let (sads, sums) = (sads.to_array(), sums.to_array());
+    let largest = [widen_first(largest), widen_last(largest)].map(|largest| largest.reduce_max());
+    [0, 1].map(|i| BlockDifferences {
+        sad: sads[2 * i] + sads[2 * i + 1],
+        sum: sums[2 * i] + sums[2 * i + 1],
+        largest: largest[i].into(),
+    })
 }
 
 /// Half of the sum of the absolute values of the Hadamard transforms of the 4x4 blocks of the differences.
 #[inline]
 pub(super) fn satd<const W: usize, const H: usize>(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> i32 {
+    if let Some(avx2) = Avx2::detect().filter(|_| W >= 8) {
+        return avx2.run(Satd::<_, W, H>((a, a_stride), (b, b_stride)));
+    }
     satd_of_rows::<W, H>(load_rows::<W, H>(a, a_stride), load_rows::<W, H>(b, b_stride))
 }
 
@@ -86,6 +113,9 @@ pub(super) fn satd_of_average<const W: usize, const H: usize>(
     (a, a_stride): (&[u8], usize),
     (b, b_stride): (&[u8], usize),
 ) -> i32 {
+    if let Some(avx2) = Avx2::detect().filter(|_| W >= 8) {
+        return avx2.run(Satd::<_, W, H>((block, stride), [(a, a_stride), (b, b_stride)]));
+    }
     let mut average = load_rows::<W, H>(a, a_stride);
     for (a, b) in average.iter_mut().zip(load_rows::<W, H>(b, b_stride)) {
         *a = average_up(*a, b);
@@ -201,11 +231,11 @@ mod tests {
             let (a, b) = samples.split_at(1500);
             let expected = [0, 8].map(|x| {
                 let pairs = (0..64).map(|i| i / 8 * 40 + i % 8 + x).map(|at| (a[at], b[at]));
-                let sum: i32 = pairs.clone().map(|(a, b)| i32::from(a) - i32::from(b)).sum();
-                (
-                    sum,
-                    pairs.map(|(a, b)| i32::from(a.abs_diff(b))).max().expect("not empty"),
-                )
+                BlockDifferences {
+                    sad: pairs.clone().map(|(a, b)| i32::from(a.abs_diff(b))).sum(),
+                    sum: pairs.clone().map(|(a, b)| i32::from(a) - i32::from(b)).sum(),
+                    largest: pairs.map(|(a, b)| i32::from(a.abs_diff(b))).max().expect("not empty"),
+                }
             });
             assert_eq!(signed_differences(a, 40, b, 40), expected);
             let sads = [0, 8].map(|x| sad::<8, 8>(&a[x..], 40, &b[x..], 40));

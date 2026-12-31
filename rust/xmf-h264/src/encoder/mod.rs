@@ -10,17 +10,21 @@ mod cavlc;
 mod config;
 mod deblock;
 mod distortion;
+mod distortion_avx2;
 mod error;
 mod features;
 mod image;
 mod inter;
 mod intra;
+mod intra_cost;
 mod lines;
+mod lines_avx2;
 mod macroblock;
 mod motion;
 mod param_sets;
 mod picture;
 mod quantize;
+mod quantize_avx2;
 mod rate;
 mod residual;
 #[cfg(test)]
@@ -336,7 +340,7 @@ impl Encoder {
         let source = &current.source;
         if let Some(reference) = reference {
             self.analysis.compare(source, &reference.source);
-            if params.detect_background {
+            if params.detect_background && !reference.source.key {
                 self.analysis.find_background(source, &reference.source);
             }
         }

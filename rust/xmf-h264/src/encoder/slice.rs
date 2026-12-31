@@ -15,6 +15,7 @@ use super::rate::{Rate, SliceRate};
 use super::residual::{Chroma, Levels, Luma};
 use super::store::MAX_REFERENCES;
 use crate::common::interpolate;
+use crate::common::intra::Intra16x16;
 
 /// More than the bytes of any macroblock, or than those that end a slice.
 const MAX_MACROBLOCK_BYTES: usize = 8 << 10;
@@ -196,11 +197,10 @@ pub(super) struct SliceCoder<'a> {
     pub(super) lambda: i32,
     pub(super) source_luma: Luma,
     pub(super) source_chroma: Chroma,
-    /// Best predictions, and those being tried.
-    pub(super) luma_predictions: [Luma; 2],
-    pub(super) chroma_predictions: [Chroma; 2],
-    /// Which of the luma predictions is the best.
-    pub(super) best_luma: usize,
+    pub(super) luma_prediction: Luma,
+    pub(super) chroma_prediction: Chroma,
+    /// The best intra prediction of the whole macroblock.
+    pub(super) mode_16x16: Intra16x16,
     pub(super) prediction: Prediction,
     pub(super) levels: Levels,
 }
@@ -225,9 +225,9 @@ impl<'a> SliceCoder<'a> {
             lambda: 0,
             source_luma: [0; 256],
             source_chroma: [0; 128],
-            luma_predictions: [[0; 256]; 2],
-            chroma_predictions: [[0; 128]; 2],
-            best_luma: 0,
+            luma_prediction: [0; 256],
+            chroma_prediction: [0; 128],
+            mode_16x16: Intra16x16::DcMiddle,
             prediction: Prediction::default(),
             levels: Levels::default(),
         }
@@ -405,7 +405,7 @@ impl<'a> SliceCoder<'a> {
                 self.skip_run = 0;
             }
         } else {
-            let cost = self.choose_16x16();
+            let cost = self.choose_16x16(i32::MAX);
             self.code_intra(cost);
         }
         self.cache.set_counts(&self.mb.counts);

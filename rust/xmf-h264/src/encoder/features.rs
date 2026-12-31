@@ -12,6 +12,8 @@ use crate::common::memory::filled;
 
 /// Side of the blocks.
 const SIDE: usize = 8;
+/// Number of positions that are tested together.
+const GROUP: usize = 8;
 const SUM_COUNT: usize = SIDE * SIDE * 255 + 1;
 /// Cost of a block in proportion of the quantizer step, and what is added to the step.
 const COST_BY_STEP: u32 = 30;
@@ -119,24 +121,22 @@ fn block_8x8(picture: &Picture, block: usize) -> (&[u8], usize, usize) {
     (&plane.samples()[at..], at, plane.stride())
 }
 
-/// A position in the index, which is the end of the list of a sum.
-const END: u32 = u32::MAX;
+/// Number of positions of a list that follow each other in memory, with the link to the next ones. This is the size of a
+/// line of the cache.
+const LINKED: usize = 16;
+/// The end of a list.
+const END: u32 = 0;
 
 /// Lists of positions for some sums.
 #[derive(Debug, Clone)]
 pub(super) struct Index {
     /// Whether each sum is searched. The others are not in the index, because finding their positions takes time.
     is_searched: Vec<bool>,
-    /// First entry with each sum.
+    /// Place of the first position with each sum in `entries`.
     first: Vec<u32>,
-    entries: Vec<Entry>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Entry {
-    position: [u16; 2],
-    /// The next entry with the same sum.
-    next: u32,
+    /// Groups of [`LINKED`] entries. The last one is the place of the next position with the same sum, and the others are
+    /// positions, with the row in the high bits. The first group is not used.
+    entries: Vec<u32>,
 }
 
 impl Index {
@@ -164,42 +164,123 @@ impl Index {
         let row = |y: usize| &plane.samples()[plane.position(0, y)..][..plane.width()];
         // The last column and the last row of blocks are not used.
         let (width, height) = (plane.width() - SIDE, plane.height() - SIDE);
+        self.entries.resize(LINKED, 0);
         // Sums of the columns of 8 samples, then of the blocks.
         let mut columns = filled(0u16, plane.width())?;
-        let mut values = filled(0, plane.width())?;
         let mut sums = filled(0, plane.width())?;
-        for y in height..height + SIDE - 1 {
+        for y in height..height + SIDE {
             for (column, &sample) in columns.iter_mut().zip(row(y)) {
                 *column += u16::from(sample);
             }
         }
         // From the last position to the first one, so that each entry is the first of its list.
         for y in (0..height).rev() {
-            for (column, &sample) in columns.iter_mut().zip(row(y)) {
-                *column += u16::from(sample);
+            for ((column, &first), &last) in columns.iter_mut().zip(row(y)).zip(row(y + SIDE)) {
+                *column = column.wrapping_add(first.into()).wrapping_sub(last.into());
             }
-            values.copy_from_slice(&columns);
-            sums_of_eight(&mut values, &mut sums);
-            self.entries.try_reserve(width).ok()?;
-            for (x, &sum) in sums[..width].iter().enumerate().rev() {
-                if self.is_searched[usize::from(sum)] {
-                    let next = std::mem::replace(&mut self.first[usize::from(sum)], self.entries.len() as u32);
-                    self.entries.push(Entry {
-                        position: [x as u16, y as u16],
-                        next,
-                    });
+            sums_of_eight(&columns, &mut sums);
+            self.add_row(&sums[..width], y)?;
+        }
+        Some(())
+    }
+
+    /// Adds the positions of a row, from the last one.
+    fn add_row(&mut self, sums: &[u16], y: usize) -> Option<()> {
+        let is_searched: &[bool; SUM_COUNT] = self.is_searched[..].try_into().ok()?;
+        // Each position may need a group.
+        self.entries.try_reserve(LINKED * sums.len()).ok()?;
+        let mut add = |x: usize, sum: u16| {
+            let sum = usize::from(sum);
+            if is_searched[sum] {
+                let first = &mut self.first[sum];
+                if *first as usize % LINKED == 0 {
+                    // The group is full, or this is the end of the list.
+                    let last = self.entries.len() + LINKED - 1;
+                    self.entries.resize(last, 0);
+                    self.entries.push(*first);
+                    *first = last as u32;
                 }
+                *first -= 1;
+                self.entries[*first as usize] = (y << 16 | x) as u32;
             }
-            for (column, &sample) in columns.iter_mut().zip(row(y + SIDE - 1)) {
-                *column -= u16::from(sample);
+        };
+        let groups = sums.chunks_exact(GROUP);
+        let start = sums.len() - groups.remainder().len();
+        for (x, &sum) in groups.remainder().iter().enumerate().rev() {
+            add(start + x, sum);
+        }
+        for (group, sums) in groups.enumerate().rev() {
+            // Most groups have no position to add. One branch is enough for them.
+            let sums: &[u16; GROUP] = sums.try_into().expect("the chunk has this length");
+            let [a, b, c, d, e, f, g, h] = sums.map(|sum| is_searched[usize::from(sum)]);
+            if a | b | c | d | e | f | g | h {
+                for (x, &sum) in sums.iter().enumerate().rev() {
+                    add(GROUP * group + x, sum);
+                }
             }
         }
         Some(())
     }
 
     fn positions(&self, sum: u16) -> impl Iterator<Item = [u16; 2]> + '_ {
-        let entry = |index: u32| self.entries.get(index as usize);
-        std::iter::successors(entry(self.first[usize::from(sum)]), move |last| entry(last.next))
-            .map(|entry| entry.position)
+        let mut place = self.first[usize::from(sum)];
+        std::iter::from_fn(move || {
+            if place as usize % LINKED == LINKED - 1 {
+                place = self.entries[place as usize];
+            }
+            if place == END {
+                return None;
+            }
+            let position = *self.entries.get(place as usize)?;
+            place += 1;
+            Some([position as u16, (position >> 16) as u16])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::test_samples;
+
+    #[test]
+    fn finds_all_the_blocks_with_the_same_sum() {
+        let mut picture = Picture::new(4, 3).expect("there is enough memory");
+        let plane = &mut picture.planes[0];
+        let (width, height) = (plane.width(), plane.height());
+        let samples = test_samples(width).into_iter().next().expect("there are some");
+        for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+            // Flat parts, so that some sums are there many times.
+            let at = plane.position(x, y);
+            plane.samples_mut()[at] = if x / 12 % 2 == 0 {
+                90
+            } else {
+                samples[(x * 7 + y) % width] & 3
+            };
+        }
+
+        let mut index = Index::new().expect("there is enough memory");
+        // The second time, the index has the positions of the first one.
+        for _ in 0..2 {
+            index.clear();
+            index
+                .is_searched
+                .iter_mut()
+                .step_by(3)
+                .for_each(|searched| *searched = true);
+            index.read(&picture).expect("there is enough memory");
+            let plane = &picture.planes[0];
+            let mut expected = vec![Vec::new(); SUM_COUNT];
+            for (x, y) in (0..height - 8).flat_map(|y| (0..width - 8).map(move |x| (x, y))) {
+                let sum = sum_of_8x8(&plane.samples()[plane.position(x, y)..], plane.stride());
+                if sum % 3 == 0 {
+                    expected[usize::from(sum)].push([x as u16, y as u16]);
+                }
+            }
+            assert!(expected.iter().any(|positions| positions.len() > 2 * LINKED));
+            for (sum, expected) in expected.into_iter().enumerate() {
+                assert_eq!(index.positions(sum as u16).collect::<Vec<_>>(), expected);
+            }
+        }
     }
 }

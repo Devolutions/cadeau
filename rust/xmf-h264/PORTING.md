@@ -106,29 +106,29 @@ Everything that a stream says is checked, and the loops end with the data. A pac
 
 # Speed
 
-One thread, `wide` for the vector instructions, `safe_arch` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas openh264 selects AVX2 when it runs.
+One thread. This crate has no `unsafe`: `wide` has most of the SSE2 instructions, and `safe_arch` the few others. On processors with AVX2, the crate `xmf-vp9-avx2` has the vectors of 32 bytes, for the interpolation, and in the encoder also for the Hadamard transforms, the transform with the quantization, and the search along lines. The processor is checked when it runs, as openh264 does. The feature `avx2`, on by default, can be turned off. The packets and the pictures are the same, byte for byte, with and without AVX2.
 
-These are the times relative to openh264 v2.7.0 with its assembly: for the median frame, for the 95th percentile, and for all frames together. openh264 is built with nasm 2.16.03 and clang-cl 23.1.7 (`-O2`, `HAVE_AVX2`), and this crate with Rust 1.84 and `codegen-units = 1`. Both work on the same frames in turn, and the shortest time of several rounds counts for each frame. Each number is the highest of 3 such runs. The first version of this crate was only measured once. The process only runs on one performance core of an Intel Core Ultra 9 285HX. The AVX2 code of openh264 can leave the processor in a state that slows down the SSE2 code that comes next, so this state is reset before each measure of this crate.
+These are the times relative to openh264 v2.7.0 with its assembly: for the median frame, for the 95th percentile, and for all frames together. openh264 is built with nasm 2.16.03 and clang-cl 23.1.7 (`-O2`, `HAVE_AVX2`), and this crate with Rust 1.89 and `codegen-units = 1`. Both work on the same frames in turn, and the shortest time of several rounds counts for each frame. Each number is the highest of at least 3 such runs. The first version of this crate was only measured once. The process only runs on one performance core of an Intel Core Ultra 9 285HX. The AVX2 code of openh264 can leave the processor in a state that slows down the SSE2 code that comes next, so this state is reset before each measure of this crate.
 
 The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, and the synthetic film 1280 × 720.
 
-| Encoder | First version | Now |
-| --- | --- | --- |
-| Recording, low complexity | 1.75, 2.66, 2.02 | 0.67, 0.61, 0.66 |
-| Recording, low complexity, CABAC | 1.76, 2.45, 2.00 | 0.73, 0.63, 0.66 |
-| Desktop, low complexity | 1.73, 1.73, 1.72 | 0.73, 0.98, 0.83 |
-| Desktop, high complexity, CABAC | 1.95, 1.62, 1.97 | 1.00, 1.02, 1.06 |
-| First key frame of the desktop, low complexity | 1.61 | 0.93 |
-| Film, low complexity | 2.24, 0.96, 2.05 | 1.22, 0.71, 1.16 |
-| Film, medium complexity | 2.25, 1.54, 2.19 | 1.33, 0.91, 1.27 |
-| Film, high complexity, CABAC, 8 Mbit/s | 1.97, 1.44, 1.93 | 1.30, 0.96, 1.28 |
+| Encoder | First version | SSE2 | AVX2 |
+| --- | --- | --- | --- |
+| Recording, low complexity | 1.75, 2.66, 2.02 | 0.67, 0.61, 0.66 | 0.72, 0.60, 0.65 |
+| Recording, low complexity, CABAC | 1.76, 2.45, 2.00 | 0.73, 0.63, 0.66 | 0.76, 0.61, 0.66 |
+| Desktop, low complexity | 1.73, 1.73, 1.72 | 0.73, 0.98, 0.83 | 0.74, 0.86, 0.82 |
+| Desktop, high complexity, CABAC | 1.95, 1.62, 1.97 | 1.00, 1.02, 1.06 | 0.98, 0.91, 0.98 |
+| First key frame of the desktop, low complexity | 1.61 | 0.93 | 0.79 |
+| Film, low complexity | 2.24, 0.96, 2.05 | 1.22, 0.71, 1.16 | 1.06, 0.68, 0.98 |
+| Film, medium complexity | 2.25, 1.54, 2.19 | 1.33, 0.91, 1.27 | 1.11, 0.75, 1.02 |
+| Film, high complexity, CABAC, 8 Mbit/s | 1.97, 1.44, 1.93 | 1.30, 0.96, 1.28 | 1.06, 0.78, 1.03 |
 
-| Decoder | First version | Now |
-| --- | --- | --- |
-| Recording | 1.31, 1.03, 1.16 | 0.94, 0.88, 0.88 |
-| Recording, CABAC | 1.03, 0.74, 0.95 | 0.82, 0.71, 0.77 |
-| Desktop | 1.34, 1.07, 1.19 | 0.93, 1.03, 0.93 |
-| Film | 1.55, 0.74, 1.38 | 1.15, 0.67, 1.05 |
-| Film, CABAC, 8 Mbit/s | 0.93, 0.65, 0.90 | 0.77, 0.61, 0.75 |
+| Decoder | First version | SSE2 | AVX2 |
+| --- | --- | --- | --- |
+| Recording | 1.31, 1.03, 1.16 | 0.94, 0.88, 0.88 | 0.94, 0.96, 0.88 |
+| Recording, CABAC | 1.03, 0.74, 0.95 | 0.82, 0.71, 0.77 | 0.81, 0.72, 0.76 |
+| Desktop | 1.34, 1.07, 1.19 | 0.93, 1.03, 0.93 | 0.97, 1.04, 0.93 |
+| Film | 1.55, 0.74, 1.38 | 1.15, 0.67, 1.05 | 1.03, 0.64, 0.93 |
+| Film, CABAC, 8 Mbit/s | 0.93, 0.65, 0.90 | 0.77, 0.61, 0.75 | 0.73, 0.59, 0.72 |
 
-What remains for the film is mostly the interpolation and the Hadamard transforms, where AVX2 works on twice as many samples at a time.
+With AVX2, all contents take less time in total than with openh264, except the film with medium and high complexity, which takes 2 to 3% more. The median frame of the film takes 6 to 11% more to encode.

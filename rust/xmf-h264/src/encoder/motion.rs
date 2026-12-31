@@ -1,11 +1,15 @@
 //! Search of the motion vectors.
 
+use xmf_vp9_avx2::{Avx2, Work};
+
 use super::bits::se_size;
 use super::distortion::{sad, sad_with_row, satd, satd_of_average};
+use super::distortion_avx2::{Rows, Satd};
 use super::features::Features;
 use super::lines::{Candidates, LineSums};
 use super::macroblock::Mv;
 use crate::common::interpolate::{average, copy, filter_across, filter_center, filter_down};
+use crate::common::interpolate_avx2::{Direction, HalfSamples};
 use crate::common::plane::Plane;
 
 /// Steps of the search around a position.
@@ -98,7 +102,7 @@ pub(super) fn offset(at: usize, stride: usize, [x, y]: [i32; 2]) -> usize {
 
 impl<'a> Block<'a> {
     /// The cost of a vector, in quarters of a sample.
-    #[inline]
+    #[inline(always)]
     fn mv_cost(&self, x: i32, y: i32) -> i32 {
         let bits = se_size(x - i32::from(self.predicted.x)) + se_size(y - i32::from(self.predicted.y));
         self.lambda * bits as i32
@@ -245,10 +249,12 @@ impl<'a> Block<'a> {
         let (min, max) = (self.range.min[axis], self.range.max[axis]);
         // What all the vectors of the line cost.
         let least_mv_cost = self.mv_cost_on_line(axis);
-        for start in (min..max).step_by(8) {
-            let mut mask = candidates.test(self.position[axis] + start, *best_cost - least_mv_cost);
+        let (mut start, first) = (min, self.position[axis]);
+        while let Some((found, mut mask)) = candidates.next(first + start, first + max, *best_cost - least_mv_cost) {
+            let found = found - first;
+            start = found + Candidates::step();
             while mask != 0 {
-                let value = start + mask.trailing_zeros() as i32;
+                let value = found + mask.trailing_zeros() as i32;
                 mask &= mask - 1;
                 if value >= max {
                     break;
@@ -313,6 +319,28 @@ impl<'a> Block<'a> {
         buffers: &mut Buffers,
         out: &mut [u8],
     ) {
+        if let Some(avx2) = Avx2::detect() {
+            avx2.run(Refine::<W, H, CW, CH> {
+                block: self,
+                found,
+                has_satd,
+                buffers,
+                out,
+            });
+        } else {
+            self.refine_with::<W, H, CW, CH>(WithoutAvx2, found, has_satd, buffers, out);
+        }
+    }
+
+    #[inline(always)]
+    fn refine_with<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+        &self,
+        functions: impl Functions,
+        found: &mut Found,
+        has_satd: bool,
+        buffers: &mut Buffers,
+        out: &mut [u8],
+    ) {
         #[derive(Clone, Copy, PartialEq)]
         enum Half {
             None,
@@ -325,26 +353,29 @@ impl<'a> Block<'a> {
         let (reference, stride) = (self.reference, self.stride);
         let [x, y] = [i32::from(found.mv.x), i32::from(found.mv.y)];
         let at = offset(self.at, stride, [x >> 2, y >> 2]);
-        let cost = |samples: &[u8], stride: usize, x: i32, y: i32| {
-            satd::<CW, CH>(self.source, STRIDE, samples, stride) + self.mv_cost(x, y)
-        };
-        let mut best_cost = if has_satd {
-            found.satd + self.mv_cost(x, y)
+        // There are no closures here: with AVX2, they would be functions that do not have its instructions.
+        let source = (self.source, STRIDE);
+        let satd = if has_satd {
+            found.satd
         } else {
-            cost(&reference[at..], stride, x, y)
+            functions.satd::<CW, CH>(source, (&reference[at..], stride))
         };
+        let mut best_cost = satd + self.mv_cost(x, y);
 
         let Buffers { down, across, center } = buffers;
-        filter_down(reference, at - stride, stride, down, HALF_STRIDE, [W, H + 1]);
-        filter_across(reference, at - 1, stride, across, HALF_STRIDE, [W + 1, H]);
+        let src = (reference, stride);
+        functions.half_samples(Direction::Down, src, at - stride, down, [W, H + 1]);
+        functions.half_samples(Direction::Across, src, at - 1, across, [W + 1, H]);
         let mut half = Half::None;
-        for (samples, position, side) in [
+        let candidates = [
             (&down[..], [x, y - 2], Half::Above),
             (&down[HALF_STRIDE..], [x, y + 2], Half::Below),
             (&across[..], [x - 2, y], Half::Left),
             (&across[1..], [x + 2, y], Half::Right),
-        ] {
-            let cost = cost(samples, HALF_STRIDE, position[0], position[1]);
+        ];
+        for (samples, position, side) in candidates {
+            let cost =
+                functions.satd::<CW, CH>(source, (samples, HALF_STRIDE)) + self.mv_cost(position[0], position[1]);
             if cost < best_cost {
                 best_cost = cost;
                 half = side;
@@ -354,18 +385,23 @@ impl<'a> Block<'a> {
         let start = at - 1 - stride;
         match half {
             Half::None => {}
-            Half::Above => filter_center(reference, start, stride, center, HALF_STRIDE, [W + 1, H]),
+            Half::Above => functions.half_samples(Direction::Center, src, start, center, [W + 1, H]),
             Half::Below => {
-                let out = &mut center[HALF_STRIDE..];
-                filter_center(reference, start + stride, stride, out, HALF_STRIDE, [W + 1, H]);
+                functions.half_samples(
+                    Direction::Center,
+                    src,
+                    start + stride,
+                    &mut center[HALF_STRIDE..],
+                    [W + 1, H],
+                );
             }
-            Half::Left => filter_center(reference, start, stride, center, HALF_STRIDE, [W, H + 1]),
-            Half::Right => filter_center(reference, start + 1, stride, &mut center[1..], HALF_STRIDE, [W, H + 1]),
+            Half::Left => functions.half_samples(Direction::Center, src, start, center, [W, H + 1]),
+            Half::Right => functions.half_samples(Direction::Center, src, start + 1, &mut center[1..], [W, H + 1]),
         }
 
         // The positions above, below, at the left and at the right are averages of two others.
         let (down, across, center) = (&down[..], &across[..], &center[..]);
-        let whole = |at: usize| (&reference[at..], stride);
+        let whole = |at: usize| (&reference[at..], stride); // This has no vectors.
         let (first, second, [half_x, half_y]) = match half {
             Half::None => (
                 [down, &down[HALF_STRIDE..], across, &across[1..]],
@@ -421,8 +457,9 @@ impl<'a> Block<'a> {
             [half_x - 1, half_y],
             [half_x + 1, half_y],
         ];
-        for ((first, (second, stride)), position) in first.into_iter().zip(second).zip(positions) {
-            let cost = satd_of_average::<CW, CH>(self.source, STRIDE, (first, HALF_STRIDE), (second, stride))
+        for i in 0..4 {
+            let ((first, (second, stride)), position) = ((first[i], second[i]), positions[i]);
+            let cost = functions.satd_of_average::<CW, CH>(source, [(first, HALF_STRIDE), (second, stride)])
                 + self.mv_cost(position[0], position[1]);
             if cost < best_cost {
                 best_cost = cost;
@@ -442,6 +479,84 @@ impl<'a> Block<'a> {
         }
         found.mv = Mv::new(best[0], best[1]);
         found.cost = best_cost;
+    }
+}
+
+/// The functions of [`Block::refine`]. They write the half samples with a stride of [`HALF_STRIDE`].
+trait Functions: Copy {
+    fn satd<const W: usize, const H: usize>(self, a: Rows<'_>, b: Rows<'_>) -> i32;
+
+    fn satd_of_average<const W: usize, const H: usize>(self, block: Rows<'_>, others: [Rows<'_>; 2]) -> i32;
+
+    fn half_samples(self, direction: Direction, src: Rows<'_>, at: usize, out: &mut [u8], size: [usize; 2]);
+}
+
+#[derive(Clone, Copy)]
+struct WithoutAvx2;
+
+impl Functions for WithoutAvx2 {
+    #[inline(always)]
+    fn satd<const W: usize, const H: usize>(self, a: Rows<'_>, b: Rows<'_>) -> i32 {
+        satd::<W, H>(a.0, a.1, b.0, b.1)
+    }
+
+    #[inline(always)]
+    fn satd_of_average<const W: usize, const H: usize>(self, block: Rows<'_>, [a, b]: [Rows<'_>; 2]) -> i32 {
+        satd_of_average::<W, H>(block.0, block.1, a, b)
+    }
+
+    #[inline(always)]
+    fn half_samples(self, direction: Direction, (src, stride): Rows<'_>, at: usize, out: &mut [u8], size: [usize; 2]) {
+        let filter = match direction {
+            Direction::Across => filter_across,
+            Direction::Down => filter_down,
+            Direction::Center => filter_center,
+        };
+        filter(src, at, stride, out, HALF_STRIDE, size);
+    }
+}
+
+impl Functions for Avx2 {
+    #[inline(always)]
+    fn satd<const W: usize, const H: usize>(self, a: Rows<'_>, b: Rows<'_>) -> i32 {
+        Satd::<_, W, H>(a, b).run(self)
+    }
+
+    #[inline(always)]
+    fn satd_of_average<const W: usize, const H: usize>(self, block: Rows<'_>, others: [Rows<'_>; 2]) -> i32 {
+        Satd::<_, W, H>(block, others).run(self)
+    }
+
+    #[inline(always)]
+    fn half_samples(self, direction: Direction, (src, stride): Rows<'_>, at: usize, out: &mut [u8], size: [usize; 2]) {
+        HalfSamples {
+            direction,
+            src,
+            at,
+            stride,
+            out,
+            out_stride: HALF_STRIDE,
+            size,
+        }
+        .run(self);
+    }
+}
+
+struct Refine<'a, 'b, const W: usize, const H: usize, const CW: usize, const CH: usize> {
+    block: &'a Block<'b>,
+    found: &'a mut Found,
+    has_satd: bool,
+    buffers: &'a mut Buffers,
+    out: &'a mut [u8],
+}
+
+impl<const W: usize, const H: usize, const CW: usize, const CH: usize> Work for Refine<'_, '_, W, H, CW, CH> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self, avx2: Avx2) {
+        self.block
+            .refine_with::<W, H, CW, CH>(avx2, self.found, self.has_satd, self.buffers, self.out);
     }
 }
 

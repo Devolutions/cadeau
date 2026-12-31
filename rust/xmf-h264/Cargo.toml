@@ -14,8 +14,14 @@ keywords.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["avx2"]
+# Uses AVX2 on processors that have it. The packets and the samples are the same without it.
+avx2 = ["xmf-vp9-avx2/detect"]
+
 [dependencies]
 bytemuck = { version = "1.14", features = ["extern_crate_alloc"] }
+xmf-vp9-avx2 = { path = "../xmf-vp9-avx2", default-features = false }
 wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]

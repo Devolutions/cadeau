@@ -4,7 +4,9 @@
 //! need to compare the samples of most blocks.
 
 use wide::u16x8;
+use xmf_vp9_avx2::Avx2;
 
+use super::lines_avx2::{Next, STEP};
 use crate::common::memory::filled;
 use crate::common::plane::Plane;
 
@@ -12,7 +14,8 @@ use crate::common::plane::Plane;
 const SIDE: usize = 8;
 /// The first position of a line, before the start of the picture.
 const START: usize = 16;
-/// How much longer than the picture a line is. Eight positions can always be read after a useful one.
+/// How much longer than the picture a line is. The search can always read [`STEP`] positions after a useful
+/// one, and as many 8 positions further.
 const MARGIN: usize = START + 24;
 
 /// Sums of the blocks of 8x8 along two lines next to each other.
@@ -95,7 +98,7 @@ impl LineSums {
                         *sum += u16::from(sample);
                     }
                 }
-                sums_of_eight(&mut self.buffer, sums);
+                sums_of_eight(&self.buffer, sums);
             }
         }
         Some([top, bottom])
@@ -103,18 +106,13 @@ impl LineSums {
 }
 
 /// Writes the sums of eight values that follow each other. The last seven sums are not calculated.
-pub(super) fn sums_of_eight(values: &mut [u16], sums: &mut [u16]) {
-    let len = values.len().min(sums.len());
-    let (values, sums) = (&mut values[..len], &mut sums[..len]);
-    for distance in [1, 2] {
-        // Each value is read before it changes.
-        for i in 0..len - distance {
-            values[i] += values[i + distance];
-        }
-    }
-    let count = len - 7;
-    for ((sum, &first), &second) in sums[..count].iter_mut().zip(&values[..count]).zip(&values[4..]) {
-        *sum = first + second;
+pub(super) fn sums_of_eight(values: &[u16], sums: &mut [u16]) {
+    let count = values.len().min(sums.len()) - 7;
+    let values = &values[..count + 7];
+    // Slices with the same length, so that the bounds are not checked again.
+    let [a, b, c, d, e, f, g, h]: [&[u16]; 8] = std::array::from_fn(|i| &values[i..][..count]);
+    for (i, sum) in sums[..count].iter_mut().enumerate() {
+        *sum = a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + g[i] + h[i];
     }
 }
 
@@ -146,10 +144,42 @@ impl<'a> Candidates<'a> {
         }
     }
 
+    /// The next blocks from `start` that can have a difference below `limit`: the position of the first one that was
+    /// tested, and a bit for each. Those from `end` do not count, but can have a bit. The positions are relative to the
+    /// start of the picture.
+    #[inline]
+    pub(super) fn next(&self, start: i32, end: i32, limit: i32) -> Option<(i32, u32)> {
+        if let Some(avx2) = Avx2::detect() {
+            let index = |position: i32| (position + START as i32) as usize;
+            let next = avx2.run(Next {
+                lines: self.lines,
+                sums: self.sums,
+                is_large: self.is_large,
+                start: index(start),
+                end: index(end),
+                limit: limit.clamp(0, 0xFFFF) as u16,
+            });
+            return next.map(|(at, mask)| (at as i32 - START as i32, mask));
+        }
+        (start..end)
+            .step_by(8)
+            .map(|position| (position, self.test(position, limit)))
+            .find(|(_, mask)| *mask != 0)
+    }
+
+    /// How far the next search starts after a position of [`next`](Self::next).
+    pub(super) fn step() -> i32 {
+        if Avx2::detect().is_some() {
+            STEP as i32
+        } else {
+            8
+        }
+    }
+
     /// Which of the eight blocks from `position` can have a difference below `limit`, from the lowest bit. `position` is
     /// relative to the start of the picture.
     #[inline(always)]
-    pub(super) fn test(&self, position: i32, limit: i32) -> u32 {
+    fn test(&self, position: i32, limit: i32) -> u32 {
         let at = (position + START as i32) as usize;
         let difference = |line: usize, part: usize| {
             let sums: [u16; 8] = self.lines[line][at + SIDE * part..][..8]
@@ -225,8 +255,24 @@ mod tests {
                         |line: usize, part: usize| i32::from(lines[line][at + 8 * part].abs_diff(sums[part][line]));
                     let least = difference(0, 0) + difference(1, 0) + difference(0, 1) + difference(1, 1);
                     assert_eq!(large.test(position, limit) >> i & 1 != 0, least < limit.min(0xFFFF));
+                    let next = large.next(position + i, position + i + 1, limit);
+                    let is_first = next.is_some_and(|(start, mask)| start == position + i && mask & 1 != 0);
+                    assert_eq!(is_first, least < limit.min(0xFFFF));
                     let least = i32::from(lines[1][at].abs_diff(700));
                     assert_eq!(small.test(position, limit) >> i & 1 != 0, least < limit.min(0xFFFF));
+                    let mut found = Vec::new();
+                    let mut start = position + i;
+                    while let Some((first, mask)) = small.next(start, 16, limit) {
+                        found.extend(
+                            (0..32)
+                                .filter(|i| mask >> i & 1 != 0)
+                                .map(|i| first + i)
+                                .filter(|at| *at < 16),
+                        );
+                        start = first + Candidates::step();
+                    }
+                    let is_below = |at: &i32| i32::from(lines[1][(at + 16) as usize].abs_diff(700)) < limit.min(0xFFFF);
+                    assert_eq!(found, (position + i..16).filter(is_below).collect::<Vec<_>>());
                 }
             }
         }

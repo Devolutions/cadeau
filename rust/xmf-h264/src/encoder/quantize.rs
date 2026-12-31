@@ -2,7 +2,10 @@
 
 use bytemuck::{cast, cast_ref};
 use wide::{i16x8, i8x16, u16x8, CmpEq};
+use xmf_vp9_avx2::Avx2;
 
+use super::quantize_avx2::{CodeChroma, CodeLuma};
+use super::residual::{Chroma, Luma, QUARTERS};
 use crate::common::lanes::{join_first, join_last, load, load_rows, swap_4x4_pair, widen_first};
 use crate::common::tables::DEQUANTIZATION_4X4;
 
@@ -188,13 +191,31 @@ impl Quantizer {
         cast::<u16x8, u128>(above) == 0
     }
 
+    #[inline(always)]
+    pub(super) fn rounding(&self) -> &[i16; 8] {
+        self.rounding.as_array_ref()
+    }
+
+    #[inline(always)]
+    pub(super) fn factors(&self) -> &[i16; 8] {
+        self.factors.as_array_ref()
+    }
+
     /// The quantizer of the DC coefficients that had another transform.
     #[inline]
-    pub(super) fn of_dc(self) -> (i16, i16) {
+    fn of_dc(self) -> (i16, i16) {
         (
             self.rounding.as_array_ref()[0] << 1,
             self.factors.as_array_ref()[0] >> 1,
         )
+    }
+
+    /// Transform and quantization of the DC coefficients of the blocks of a chroma plane.
+    #[inline]
+    pub(super) fn chroma_dc(self, [a, b, c, d]: [i16; 4]) -> [i16; 4] {
+        let quantizer = self.of_dc();
+        let (s0, s1, s2, s3) = (a + c, a - c, b + d, b - d);
+        [s0 + s2, s0 - s2, s1 + s3, s1 - s3].map(|value| quantize_dc(value, quantizer))
     }
 
     /// Quantizes a block, and returns the largest absolute value.
@@ -316,11 +337,11 @@ pub(super) fn nonzero_count(levels: &Block) -> i8 {
     nonzero_mask(levels).count_ones() as i8
 }
 
-/// How much a block with only ones is worth: little when the ones are far from each other.
+/// How much a block with only ones is worth: little when the ones are far from each other. `mask` is the one of
+/// [`nonzero_mask`].
 #[inline]
-pub(super) fn weight(levels: &Block) -> i32 {
+pub(super) fn weight(mut mask: u32) -> i32 {
     const WEIGHTS: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let mut mask = nonzero_mask(levels);
     let mut weight = 0;
     let mut previous = -1;
     while mask != 0 {
@@ -370,33 +391,123 @@ pub(super) fn quantize_luma_dc(blocks: &[FourBlocks; 4], quantizer: Quantizer) -
     levels
 }
 
-/// Transform of the DC coefficients of a chroma plane.
-#[inline]
-fn chroma_dc(blocks: &FourBlocks) -> [i16; 4] {
-    let [a, b, c, d] = [blocks[0][0], blocks[1][0], blocks[2][0], blocks[3][0]];
-    let (s0, s1, s2, s3) = (a + c, a - c, b + d, b - d);
-    [s0 + s2, s0 - s2, s1 + s3, s1 - s3]
+/// Which levels of four blocks are not zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Nonzero {
+    /// The [`nonzero_mask`] of each block.
+    pub(super) masks: [u32; 4],
+    /// Whether a block has levels above 1.
+    pub(super) large: [bool; 4],
 }
 
-/// Transform and quantization of the DC coefficients of a chroma plane, which become zeros in the blocks.
+/// Transform and quantization of the difference between two luma blocks. `blocks` receives the levels in raster order.
+///
+/// With `only_small`, this can stop at the first level above 1.
 #[inline]
-pub(super) fn quantize_chroma_dc(blocks: &mut FourBlocks, quantizer: Quantizer) -> [i16; 4] {
-    let dc = chroma_dc(blocks);
-    for block in blocks {
-        block[0] = 0;
+pub(super) fn code_luma(
+    source: &Luma,
+    prediction: &Luma,
+    quantizer: Quantizer,
+    only_small: bool,
+    blocks: &mut [FourBlocks; 4],
+    levels: &mut [Block; 16],
+) -> [Nonzero; 4] {
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.run(CodeLuma {
+            source,
+            prediction,
+            quantizer,
+            only_small,
+            blocks,
+            levels,
+        });
     }
-    let quantizer = quantizer.of_dc();
-    dc.map(|value| quantize_dc(value, quantizer))
+    code_luma_without_avx2(source, prediction, quantizer, only_small, blocks, levels)
 }
 
-/// Whether a DC coefficient of a chroma plane does not become zero.
+fn code_luma_without_avx2(
+    source: &Luma,
+    prediction: &Luma,
+    quantizer: Quantizer,
+    only_small: bool,
+    blocks: &mut [FourBlocks; 4],
+    levels: &mut [Block; 16],
+) -> [Nonzero; 4] {
+    let mut found = [Nonzero::default(); 4];
+    for (i, (at, levels)) in QUARTERS.into_iter().zip(levels.chunks_exact_mut(4)).enumerate() {
+        blocks[i] = transform_8x8(&source[at..], 16, &prediction[at..], 16);
+        found[i] = quantize_four(&mut blocks[i], levels, quantizer, scan);
+        if only_small && found[i].large != [false; 4] {
+            break;
+        }
+    }
+    found
+}
+
+/// Transform and quantization of the difference between two chroma blocks. `dc` receives the DC levels, `levels` the others,
+/// and `blocks` the same ones in raster order.
 #[inline]
-pub(super) fn has_chroma_dc(blocks: &FourBlocks, quantizer: Quantizer) -> bool {
-    let (rounding, factor) = quantizer.of_dc();
-    let threshold = (i32::from(u16::MAX) / i32::from(factor) - i32::from(rounding)) as i16;
-    chroma_dc(blocks)
-        .iter()
-        .any(|value| i32::from(*value).abs() > i32::from(threshold))
+pub(super) fn code_chroma(
+    source: &Chroma,
+    prediction: &Chroma,
+    quantizer: Quantizer,
+    dc: &mut [[i16; 4]; 2],
+    blocks: &mut [FourBlocks; 2],
+    levels: &mut [[Block; 4]; 2],
+) -> [Nonzero; 2] {
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.run(CodeChroma {
+            source,
+            prediction,
+            quantizer,
+            dc,
+            blocks,
+            levels,
+        });
+    }
+    code_chroma_without_avx2(source, prediction, quantizer, dc, blocks, levels)
+}
+
+fn code_chroma_without_avx2(
+    source: &Chroma,
+    prediction: &Chroma,
+    quantizer: Quantizer,
+    dc: &mut [[i16; 4]; 2],
+    blocks: &mut [FourBlocks; 2],
+    levels: &mut [[Block; 4]; 2],
+) -> [Nonzero; 2] {
+    [0, 1].map(|plane| {
+        let blocks = &mut blocks[plane];
+        *blocks = transform_8x8(&source[64 * plane..], 8, &prediction[64 * plane..], 8);
+        dc[plane] = quantizer.chroma_dc([0, 1, 2, 3].map(|i| std::mem::take(&mut blocks[i][0])));
+        quantize_four(blocks, &mut levels[plane], quantizer, scan_ac)
+    })
+}
+
+#[inline(always)]
+fn quantize_four(
+    blocks: &mut FourBlocks,
+    levels: &mut [Block],
+    quantizer: Quantizer,
+    scan: impl Fn(&Block) -> Block,
+) -> Nonzero {
+    let mut found = Nonzero::default();
+    if quantizer.makes_zeros(blocks) {
+        *blocks = [[0; 16]; 4];
+        levels.fill([0; 16]);
+        return found;
+    }
+    for (i, (block, levels)) in blocks.iter_mut().zip(levels).enumerate() {
+        let largest = quantizer.block(block);
+        if largest == 0 {
+            *levels = [0; 16];
+            continue;
+        }
+        *levels = scan(block);
+        found.masks[i] = nonzero_mask(levels);
+        found.large[i] = largest > 1;
+    }
+    found
 }
 
 /// The four blocks as one array.
@@ -408,6 +519,7 @@ pub(super) fn flat(blocks: &FourBlocks) -> &[i16; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::test_samples;
 
     #[test]
     fn scans_in_the_order_of_the_stream() {
@@ -421,6 +533,7 @@ mod tests {
     #[test]
     fn weights_depend_on_the_runs() {
         let mut levels = [0; 16];
+        let weight = |levels: &Block| weight(nonzero_mask(levels));
         assert_eq!((weight(&levels), nonzero_count(&levels)), (0, 0));
         levels[0] = 1;
         assert_eq!(weight(&levels), 3);
@@ -447,6 +560,49 @@ mod tests {
                     i32::from(largest),
                     expected.iter().map(|x| i32::from(*x).abs()).max().expect("not empty")
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn all_the_processors_give_the_same_levels() {
+        for (samples, qp) in (0..=51).flat_map(|qp| test_samples(512 + 52).map(|samples| (samples, qp))) {
+            for (intra, shift) in [(false, 0), (false, 2), (true, 3), (false, 4), (true, 5), (false, 6)] {
+                let quantizer = Quantizer::new(qp, intra);
+                let source: &Luma = samples[usize::from(qp)..][..256]
+                    .try_into()
+                    .expect("it has this length");
+                // The differences are smaller and smaller.
+                let prediction: Luma = std::array::from_fn(|i| {
+                    let difference = (i32::from(samples[i + 256]) - 128) >> shift;
+                    (i32::from(source[i]) + difference).clamp(0, 255) as u8
+                });
+                let luma = [code_luma, code_luma_without_avx2].map(|code| {
+                    let (mut blocks, mut levels) = ([[[7; 16]; 4]; 4], [[7; 16]; 16]);
+                    let found = code(source, &prediction, quantizer, false, &mut blocks, &mut levels);
+                    let stopped = code(
+                        source,
+                        &prediction,
+                        quantizer,
+                        true,
+                        &mut [[[0; 16]; 4]; 4],
+                        &mut [[0; 16]; 16],
+                    );
+                    let is_small = |found: [Nonzero; 4]| found.iter().all(|found| found.large == [false; 4]);
+                    assert_eq!(is_small(found), is_small(stopped));
+                    assert!(!is_small(found) || found == stopped);
+                    (found, blocks, levels)
+                });
+                assert_eq!(luma[0], luma[1], "{qp}, {intra}, {shift}");
+
+                let source = source[..128].try_into().expect("it has this length");
+                let prediction = prediction[..128].try_into().expect("it has this length");
+                let chroma = [code_chroma, code_chroma_without_avx2].map(|code| {
+                    let (mut dc, mut blocks, mut levels) = ([[7; 4]; 2], [[[7; 16]; 4]; 2], [[[7; 16]; 4]; 2]);
+                    let found = code(source, prediction, quantizer, &mut dc, &mut blocks, &mut levels);
+                    (found, dc, blocks, levels)
+                });
+                assert_eq!(chroma[0], chroma[1], "{qp}, {intra}, {shift}");
             }
         }
     }

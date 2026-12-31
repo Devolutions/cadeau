@@ -7,7 +7,7 @@ use xmf_mp4::{Codec, Dimensions, Frame, MovieHeader, Muxer, Recording, VideoTrac
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;
-use {bytemuck as _, libloading as _, md5 as _, wide as _}; // Used by the library and by other tests.
+use {bytemuck as _, libloading as _, md5 as _, wide as _, xmf_vp9_avx2 as _}; // Used by the library and by other tests.
 
 /// Number of frames with each size.
 const COUNT: u32 = 5;

@@ -167,7 +167,7 @@ impl SliceCoder<'_> {
             Some(cost) => cost,
             None => self.search_16x16(reference, expected_sad),
         };
-        let intra_cost = self.choose_16x16();
+        let intra_cost = self.choose_16x16(cost);
         if intra_cost < cost {
             self.code_intra(intra_cost);
         } else if skip_cost.is_some() {
@@ -217,7 +217,7 @@ impl SliceCoder<'_> {
         }
         let [luma, cb, cr] = &mut self.target.planes;
         residual::reconstruct_inter(
-            (&self.luma_predictions[0], &self.chroma_predictions[0]),
+            (&self.luma_prediction, &self.chroma_prediction),
             &self.inter.residual,
             self.mb.coded,
             [&mut luma[self.at[0]..], &mut cb[self.at[1]..], &mut cr[self.at[1]..]],
@@ -268,7 +268,7 @@ impl SliceCoder<'_> {
     /// Codes a macroblock of the background, which does not move.
     fn code_background(&mut self, reference: &Reference<'_>) {
         self.predict(reference, Mv::ZERO);
-        self.mb.sad = sad::<16, 16>(&self.source_luma, 16, &self.luma_predictions[0], 16);
+        self.mb.sad = sad::<16, 16>(&self.source_luma, 16, &self.luma_prediction, 16);
         self.mb.mv_16x16 = Mv::ZERO;
         self.mb.mvs = [Mv::ZERO; 16];
         if self.cache.skip_mv() == Mv::ZERO {
@@ -305,7 +305,7 @@ impl SliceCoder<'_> {
         }
         let mv = Mv::new(4 * x, 4 * y);
         self.predict(reference, mv);
-        self.mb.sad = sad::<16, 16>(&self.source_luma, 16, &self.luma_predictions[0], 16);
+        self.mb.sad = sad::<16, 16>(&self.source_luma, 16, &self.luma_prediction, 16);
         self.inter.skip_sad = self.mb.sad;
         self.mb.mv_16x16 = mv;
         self.mb.mvs = [mv; 16];
@@ -329,8 +329,8 @@ impl SliceCoder<'_> {
             reference.picture,
             position,
             mv,
-            &mut self.luma_predictions[0],
-            &mut self.chroma_predictions[0],
+            &mut self.luma_prediction,
+            &mut self.chroma_prediction,
         );
     }
 
@@ -373,8 +373,8 @@ impl SliceCoder<'_> {
 
     /// Skips the macroblock, with the prediction of [`predict_skip`](Self::predict_skip).
     fn skip(&mut self) {
-        self.luma_predictions[0] = self.inter.skip_luma;
-        self.chroma_predictions[0] = self.inter.skip_chroma;
+        self.luma_prediction = self.inter.skip_luma;
+        self.chroma_prediction = self.inter.skip_chroma;
         self.mb.kind = MbKind::Skip;
         self.finish_skip();
         self.inter.is_still = self.mb.mvs[0] == Mv::ZERO;
@@ -392,7 +392,7 @@ impl SliceCoder<'_> {
     fn code_prediction(&mut self) {
         residual::code_inter(
             (&self.source_luma, &self.source_chroma),
-            (&self.luma_predictions[0], &self.chroma_predictions[0]),
+            (&self.luma_prediction, &self.chroma_prediction),
             &mut self.mb,
             &mut self.levels,
             &mut self.inter.residual,
@@ -631,8 +631,8 @@ impl SliceCoder<'_> {
             _ => {
                 let predicted = self.cache.predicted_mv([0, 0], 4);
                 self.refine_part::<16, 16, 16, 16>(reference, 0, [0, 0], predicted, self.inter.whole);
-                let chroma = &self.chroma_predictions[0];
-                self.inter.skip_sad = sad::<16, 16>(&self.source_luma, 16, &self.luma_predictions[0], 16)
+                let chroma = &self.chroma_prediction;
+                self.inter.skip_sad = sad::<16, 16>(&self.source_luma, 16, &self.luma_prediction, 16)
                     + sad::<8, 8>(&self.source_chroma, 8, chroma, 8)
                     + sad::<8, 8>(&self.source_chroma[64..], 8, &chroma[64..], 8);
             }
@@ -661,7 +661,7 @@ impl SliceCoder<'_> {
             &mut found,
             self.frame.use_satd,
             &mut self.inter.buffers,
-            &mut self.luma_predictions[0][16 * y + x..],
+            &mut self.luma_prediction[16 * y + x..],
         );
 
         self.prediction.mvs[part] = predicted;
@@ -677,7 +677,7 @@ impl SliceCoder<'_> {
             position,
             [x / 2, y / 2],
             found.mv,
-            &mut self.chroma_predictions[0],
+            &mut self.chroma_prediction,
             [W / 2, H / 2],
         );
     }

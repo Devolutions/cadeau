@@ -57,43 +57,71 @@ const LUMA: BlockKind = block_kind(8, 29, 20, 15, 5);
 const CHROMA_DC: BlockKind = block_kind(12, 44, 30, 3, 4);
 const CHROMA_AC: BlockKind = block_kind(16, 47, 39, 14, 5);
 
-/// The arithmetic coder.
-#[derive(Debug, Clone)]
-struct Coder {
-    states: States,
+/// The interval after the least probable symbol.
+#[derive(Clone, Copy)]
+struct AfterLeast {
+    /// The range before it grows, by `shift` bits.
+    old_range: u8,
+    shift: u8,
+    range: u16,
+}
+
+/// The same indexes as in [`LEAST_RANGES`].
+static AFTER_LEAST: [[AfterLeast; 4]; 64] = {
+    let mut table = [[AfterLeast {
+        old_range: 0,
+        shift: 0,
+        range: 0,
+    }; 4]; 64];
+    let mut i = 0;
+    while i < 4 * 64 {
+        let old_range = LEAST_RANGES[i / 4][i % 4];
+        let shift = old_range.leading_zeros() as u8 + 1;
+        table[i / 4][i % 4] = AfterLeast {
+            old_range,
+            shift,
+            range: (old_range as u16) << shift,
+        };
+        i += 1;
+    }
+    table
+};
+
+/// The interval of the arithmetic coder. This is a value, so that the compiler can keep it in registers.
+#[derive(Debug, Clone, Copy)]
+struct Interval {
     /// Low end of the interval. The `low_bits` first bits are known, except for a carry.
     low: u64,
     low_bits: u32,
     /// By how much the interval grew since the last change of `low`.
     shift: u32,
     range: u32,
-    bytes: Vec<u8>,
 }
 
-impl Coder {
+impl Interval {
     /// Moves the low end by the pending shift.
-    #[inline]
-    fn update_low(&mut self) {
+    #[inline(always)]
+    fn update_low(&mut self, bytes: &mut Vec<u8>) {
         let shift = std::mem::take(&mut self.shift);
         if self.low_bits + shift < u64::BITS {
             self.low_bits += shift;
             self.low <<= shift;
         } else {
-            self.write_low(shift);
+            *self = self.write_low(shift, bytes);
         }
     }
 
     /// Writes the complete bytes, and moves the low end.
     #[cold]
-    fn write_low(&mut self, mut shift: u32) {
+    fn write_low(mut self, mut shift: u32, bytes: &mut Vec<u8>) -> Self {
         loop {
             let first = u64::BITS - 1 - self.low_bits;
             let low = self.low << first;
             if low >> 63 != 0 {
-                self.carry();
+                carry(bytes);
             }
             // The next 48 bits.
-            self.bytes.extend_from_slice(&(low << 1).to_be_bytes()[..6]);
+            bytes.extend_from_slice(&(low << 1).to_be_bytes()[..6]);
             shift -= first;
             self.low_bits = KEPT_LOW_BITS;
             self.low = low & ((1 << KEPT_LOW_BITS) - 1);
@@ -103,83 +131,129 @@ impl Coder {
         }
         self.low_bits += shift;
         self.low <<= shift;
+        self
     }
 
-    /// Adds one to the bytes already written.
-    fn carry(&mut self) {
-        for byte in self.bytes.iter_mut().rev() {
-            *byte = byte.wrapping_add(1);
-            if *byte != 0 {
-                break;
-            }
-        }
-    }
-
-    #[inline]
-    fn encode(&mut self, context: usize, symbol: bool) {
-        let state = self.states[context];
-        let least = u32::from(LEAST_RANGES[usize::from(state >> 1) & 63][(self.range >> 6 & 3) as usize]);
+    /// Encodes a symbol, and changes the state of its context.
+    #[inline(always)]
+    fn encode(&mut self, state: &mut u8, symbol: bool, bytes: &mut Vec<u8>) {
+        let index = usize::from(*state & 127);
+        let least = u32::from(LEAST_RANGES[index >> 1][(self.range >> 6 & 3) as usize]);
         let range = self.range - least;
-        if (state & 1 != 0) == symbol {
+        if (index & 1 != 0) == symbol {
             let shift = (range >> 8) ^ 1;
             self.range = range << shift;
             self.shift += shift;
-            self.states[context] = NEXT_STATES[1][usize::from(state & 127)];
+            *state = NEXT_STATES[1][index];
         } else {
-            self.states[context] = NEXT_STATES[0][usize::from(state & 127)];
-            self.update_low();
+            *state = NEXT_STATES[0][index];
+            self.update_low(bytes);
             self.low += u64::from(range);
             self.shift = least.leading_zeros() - 23;
             self.range = least << self.shift;
         }
     }
 
+    /// Like [`encode`](Self::encode), but without a branch that depends on the symbol. This is faster for the symbols that the
+    /// processor does not predict well.
+    #[inline(always)]
+    fn encode_without_branch(&mut self, state: &mut u8, symbol: bool, bytes: &mut Vec<u8>) {
+        let index = usize::from(*state & 127);
+        let is_least = (index & 1) as u32 ^ u32::from(symbol);
+        // All the bits for the least probable symbol, and for the other one.
+        let (if_least, if_most) = (0u32.wrapping_sub(is_least), is_least.wrapping_sub(1));
+        let least = AFTER_LEAST[index >> 1][(self.range >> 6 & 3) as usize];
+        let range = self.range - u32::from(least.old_range);
+        *state = NEXT_STATES[is_least as usize ^ 1][index];
+
+        // Only the least probable symbol changes the low end.
+        let applied = self.shift & if_least;
+        let pending = self.shift - applied;
+        self.shift = applied;
+        self.update_low(bytes);
+        self.low += u64::from(range & if_least);
+        let shift = (range >> 8) ^ 1;
+        self.shift = pending + (shift & if_most | u32::from(least.shift) & if_least);
+        self.range = (range << (shift & 31)) & if_most | u32::from(least.range) & if_least;
+    }
+
     /// Encodes a symbol whose two values are as probable.
+    #[inline(always)]
+    fn bypass(&mut self, symbol: bool, bytes: &mut Vec<u8>) {
+        self.shift += 1;
+        self.update_low(bytes);
+        self.low += u64::from(self.range & 0u32.wrapping_sub(symbol.into()));
+    }
+
+    /// Encodes an Exp-Golomb code of order `order`, without contexts.
+    fn golomb(mut self, mut order: u32, mut value: u32, bytes: &mut Vec<u8>) -> Self {
+        while value >= 1 << order {
+            self.bypass(true, bytes);
+            value -= 1 << order;
+            order += 1;
+        }
+        self.bypass(false, bytes);
+        for bit in (0..order).rev() {
+            self.bypass(value >> bit & 1 != 0, bytes);
+        }
+        self
+    }
+}
+
+/// Adds one to the bytes already written.
+#[cold]
+fn carry(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut().rev() {
+        *byte = byte.wrapping_add(1);
+        if *byte != 0 {
+            break;
+        }
+    }
+}
+
+/// The arithmetic coder.
+#[derive(Debug, Clone)]
+struct Coder {
+    states: States,
+    interval: Interval,
+    bytes: Vec<u8>,
+}
+
+impl Coder {
+    #[inline]
+    fn encode(&mut self, context: usize, symbol: bool) {
+        self.interval.encode(&mut self.states[context], symbol, &mut self.bytes);
+    }
+
     #[inline]
     fn bypass(&mut self, symbol: bool) {
-        self.shift += 1;
-        self.update_low();
-        if symbol {
-            self.low += u64::from(self.range);
-        }
+        self.interval.bypass(symbol, &mut self.bytes);
     }
 
     /// Encodes that this is not the end of the slice, nor a macroblock of samples.
     #[inline]
     fn go_on(&mut self) {
-        self.range -= 2;
-        let shift = (self.range >> 8) ^ 1;
-        self.range <<= shift;
-        self.shift += shift;
+        let interval = &mut self.interval;
+        interval.range -= 2;
+        let shift = (interval.range >> 8) ^ 1;
+        interval.range <<= shift;
+        interval.shift += shift;
     }
 
     /// Ends the slice, with the bit that ends the NAL unit.
     fn finish(&mut self) {
-        self.range -= 2;
-        self.update_low();
-        self.low += u64::from(self.range);
-        self.shift = 7;
-        self.update_low();
-        self.low |= 0x80;
-        let low = self.low << (u64::BITS - 1 - self.low_bits);
+        let Coder { interval, bytes, .. } = self;
+        interval.range -= 2;
+        interval.update_low(bytes);
+        interval.low += u64::from(interval.range);
+        interval.shift = 7;
+        interval.update_low(bytes);
+        interval.low |= 0x80;
+        let low = interval.low << (u64::BITS - 1 - interval.low_bits);
         if low >> 63 != 0 {
-            self.carry();
+            carry(bytes);
         }
-        self.bytes
-            .extend_from_slice(&(low << 1).to_be_bytes()[..self.low_bits as usize / 8]);
-    }
-
-    /// Encodes an Exp-Golomb code of order `order`, without contexts.
-    fn golomb(&mut self, mut order: u32, mut value: u32) {
-        while value >= 1 << order {
-            self.bypass(true);
-            value -= 1 << order;
-            order += 1;
-        }
-        self.bypass(false);
-        for bit in (0..order).rev() {
-            self.bypass(value >> bit & 1 != 0);
-        }
+        bytes.extend_from_slice(&(low << 1).to_be_bytes()[..interval.low_bits as usize / 8]);
     }
 
     /// Encodes a part of the difference with a predicted vector. `around` is the sum of those of the neighbors.
@@ -201,7 +275,7 @@ impl Coder {
         if size < 9 {
             self.encode(context, false);
         } else {
-            self.golomb(3, size - 9);
+            self.interval = self.interval.golomb(3, size - 9, &mut self.bytes);
         }
         self.bypass(value < 0);
     }
@@ -212,15 +286,25 @@ impl Coder {
         if mask == 0 {
             return;
         }
+        let Coder { states, bytes, .. } = self;
+        let mut interval = self.interval;
         let last = 31 - mask.leading_zeros() as usize;
-        for i in 0..=last.min(kind.last - 1) {
+        let count = (last + 1).min(kind.last);
+        // The symbols and the positions of their contexts, first all of them and then those that exist.
+        let mut symbols = [(0u8, false); 32];
+        let mut len = 0;
+        for i in 0..count {
             let is_significant = mask >> i & 1 != 0;
-            self.encode(SIGNIFICANT + kind.significant + i, is_significant);
-            if is_significant {
-                self.encode(LAST + kind.significant + i, i == last);
-            }
+            symbols[len & 31] = (i as u8, is_significant);
+            symbols[(len + 1) & 31] = ((LAST - SIGNIFICANT + i) as u8, i == last);
+            len += 1 + usize::from(is_significant);
+        }
+        let contexts = &mut states[SIGNIFICANT + kind.significant..][..LAST - SIGNIFICANT + 16];
+        for &(context, symbol) in &symbols[..len] {
+            interval.encode_without_branch(&mut contexts[usize::from(context)], symbol, bytes);
         }
 
+        let states = &mut states[kind.level..][..10];
         let mut ones = 1;
         let mut large = 0;
         let mut rest = mask;
@@ -229,25 +313,25 @@ impl Coder {
             rest ^= 1 << position;
             let level = block[position as usize & 15];
             let size = u32::from(level.unsigned_abs());
-            let context = kind.level + if large > 0 { 0 } else { ones };
+            let context = if large > 0 { 0 } else { ones };
+            interval.encode_without_branch(&mut states[context], size > 1, bytes);
             if size == 1 {
-                self.encode(context, false);
                 ones = (ones + 1).min(4);
             } else {
-                self.encode(context, true);
                 large += 1;
-                let context = kind.level + 4 + large.min(kind.max_large);
+                let state = &mut states[4 + large.min(kind.max_large)];
                 for _ in 2..size.min(15) {
-                    self.encode(context, true);
+                    interval.encode(state, true, bytes);
                 }
                 if size < 15 {
-                    self.encode(context, false);
+                    interval.encode(state, false, bytes);
                 } else {
-                    self.golomb(0, size - 15);
+                    interval = interval.golomb(0, size - 15, bytes);
                 }
             }
-            self.bypass(level < 0);
+            interval.bypass(level < 0, bytes);
         }
+        self.interval = interval;
     }
 }
 
@@ -288,10 +372,12 @@ impl CabacWriter {
         CabacWriter {
             coder: Coder {
                 states: initial_states(usize::from(inter_slice), qp),
-                low: 0,
-                low_bits: FIRST_LOW_BITS,
-                shift: 0,
-                range: 510,
+                interval: Interval {
+                    low: 0,
+                    low_bits: FIRST_LOW_BITS,
+                    shift: 0,
+                    range: 510,
+                },
                 bytes: Vec::new(),
             },
             is_first: true,
@@ -308,7 +394,7 @@ impl CabacWriter {
 
     /// Number of bits written so far, like openh264 counts them for the rate control.
     pub(super) fn position(&self) -> i32 {
-        self.coder.bytes.len() as i32 * 8 + self.coder.low_bits as i32 - FIRST_LOW_BITS as i32
+        self.coder.bytes.len() as i32 * 8 + self.coder.interval.low_bits as i32 - FIRST_LOW_BITS as i32
     }
 
     /// Ends the slice, and returns its bytes.

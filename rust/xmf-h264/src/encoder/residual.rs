@@ -2,14 +2,12 @@
 
 use super::macroblock::Macroblock;
 use super::quantize::{
-    dequantize, flat, has_chroma_dc, nonzero_count, quantize_chroma_dc, quantize_luma_dc, scan, scan_ac, transform_4x4,
-    transform_8x8, weight, Block, FourBlocks, Quantizer,
+    code_chroma, code_luma, dequantize, flat, nonzero_count, quantize_luma_dc, scan, scan_ac, transform_4x4,
+    transform_8x8, weight, Block, FourBlocks, Nonzero, Quantizer,
 };
 use crate::common::interpolate;
 use crate::common::tables::{BLOCK_TO_RASTER, CHROMA_QP, DEQUANTIZATION_4X4};
-use crate::common::transform::{
-    add_four_4x4, hadamard_2x2, hadamard_4x4, reconstruct_4x4, reconstruct_dc, reconstruct_four_4x4,
-};
+use crate::common::transform::{hadamard_2x2, hadamard_4x4, reconstruct_4x4, reconstruct_dc, reconstruct_four_4x4};
 
 /// A 16x16 luma block.
 pub(super) type Luma = [u8; 256];
@@ -17,7 +15,7 @@ pub(super) type Luma = [u8; 256];
 pub(super) type Chroma = [u8; 128];
 
 /// Positions of the 8x8 blocks in a [`Luma`].
-const QUARTERS: [usize; 4] = [0, 8, 128, 136];
+pub(super) const QUARTERS: [usize; 4] = [0, 8, 128, 136];
 
 /// Below this weight, the coefficients of a macroblock are not worth their bits.
 const MIN_LUMA_WEIGHT: i32 = 6;
@@ -145,24 +143,21 @@ fn code_inter_luma(
     residual: &mut Residual,
 ) {
     let quantizer = Quantizer::new(mb.qp, false);
+    let found = code_luma(
+        source,
+        prediction,
+        quantizer,
+        false,
+        &mut residual.luma,
+        &mut levels.luma,
+    );
     let mut weights = [0; 4];
-    for (i, at) in QUARTERS.into_iter().enumerate() {
-        residual.luma[i] = transform_8x8(&source[at..], 16, &prediction[at..], 16);
-        if quantizer.makes_zeros(&residual.luma[i]) {
-            levels.luma[4 * i..4 * i + 4].fill([0; 16]);
-            continue;
-        }
-        for (block, levels) in residual.luma[i].iter_mut().zip(&mut levels.luma[4 * i..]) {
-            let largest = quantizer.block(block);
-            if largest == 0 {
-                *levels = [0; 16];
-                continue;
-            }
-            *levels = scan(block);
-            if largest > 1 {
-                weights[i] += LARGE_WEIGHT;
-            } else if weights[i] < MIN_LUMA_WEIGHT {
-                weights[i] += weight(levels);
+    for (total, found) in weights.iter_mut().zip(found) {
+        for (mask, is_large) in found.masks.into_iter().zip(found.large) {
+            if is_large {
+                *total += LARGE_WEIGHT;
+            } else if *total < MIN_LUMA_WEIGHT {
+                *total += weight(mask);
             }
         }
     }
@@ -173,7 +168,7 @@ fn code_inter_luma(
             mb.coded |= 1 << i;
             for (j, block) in blocks.iter_mut().enumerate() {
                 let index = 4 * i + j;
-                mb.counts[usize::from(BLOCK_TO_RASTER[index])] = nonzero_count(&levels.luma[index]);
+                mb.counts[usize::from(BLOCK_TO_RASTER[index])] = found[i].masks[j].count_ones() as i8;
                 dequantize(block, mb.qp);
             }
         } else {
@@ -182,48 +177,50 @@ fn code_inter_luma(
     }
 }
 
-/// Transforms and quantizes a chroma plane. Returns the coefficients for the inverse transform.
-fn code_chroma_plane(
-    source: &[u8],
-    prediction: &[u8],
-    plane: usize,
+/// Transforms and quantizes the chroma. `blocks` receives the coefficients for the inverse transform.
+fn code_chroma_planes(
+    source: &Chroma,
+    prediction: &Chroma,
     mb: &mut Macroblock,
     levels: &mut Levels,
-) -> FourBlocks {
-    let intra = mb.kind.is_intra();
-    let quantizer = Quantizer::new(mb.chroma_qp, intra);
-    let mut blocks = transform_8x8(source, 8, prediction, 8);
-    let mut dc = quantize_chroma_dc(&mut blocks, quantizer);
-    levels.chroma_dc[plane] = dc;
-    let mut total = 0;
-    let is_zero = quantizer.makes_zeros(&blocks);
-    if is_zero {
-        levels.chroma[plane] = [[0; 16]; 4];
+    blocks: &mut [FourBlocks; 2],
+) {
+    let quantizer = Quantizer::new(mb.chroma_qp, mb.kind.is_intra());
+    let found = code_chroma(
+        source,
+        prediction,
+        quantizer,
+        &mut levels.chroma_dc,
+        blocks,
+        &mut levels.chroma,
+    );
+    for (plane, (blocks, found)) in blocks.iter_mut().zip(found).enumerate() {
+        choose_chroma_levels(plane, found, levels.chroma_dc[plane], mb, blocks);
     }
-    for (block, levels) in blocks.iter_mut().zip(&mut levels.chroma[plane]).filter(|_| !is_zero) {
-        let largest = quantizer.block(block);
-        if largest == 0 {
-            *levels = [0; 16];
-            continue;
-        }
-        *levels = scan_ac(block);
+}
+
+/// Chooses which levels of a chroma plane are worth their bits, and multiplies them by the steps of the quantizer.
+fn choose_chroma_levels(plane: usize, found: Nonzero, mut dc: [i16; 4], mb: &mut Macroblock, blocks: &mut FourBlocks) {
+    let intra = mb.kind.is_intra();
+    let mut total = 0;
+    for (mask, is_large) in found.masks.into_iter().zip(found.large).filter(|(mask, _)| *mask != 0) {
         if intra {
             total = MIN_CHROMA_WEIGHT;
-        } else if largest > 1 {
+        } else if is_large {
             total += LARGE_WEIGHT;
         } else if total < MIN_CHROMA_WEIGHT {
-            total += weight(levels);
+            total += weight(mask);
         }
     }
     let count_at = |block: usize| 16 + 2 * plane + block / 2 * 4 + block % 2;
     if total < MIN_CHROMA_WEIGHT {
-        blocks = [[0; 16]; 4];
+        *blocks = [[0; 16]; 4];
         for block in 0..4 {
             mb.counts[count_at(block)] = 0;
         }
     } else {
         for (i, block) in blocks.iter_mut().enumerate() {
-            mb.counts[count_at(i)] = nonzero_count(&levels.chroma[plane][i]);
+            mb.counts[count_at(i)] = found.masks[i].count_ones() as i8;
             dequantize(block, mb.chroma_qp);
         }
         mb.coded = mb.coded & 15 | CHROMA_AC_CODED;
@@ -238,7 +235,6 @@ fn code_chroma_plane(
             block[0] = ((i32::from(dc) * step) >> 1) as i16;
         }
     }
-    blocks
 }
 
 /// Codes the chroma of an intra macroblock, and writes its reconstruction to `out`.
@@ -250,10 +246,10 @@ pub(super) fn code_intra_chroma(
     out: [&mut [u8]; 2],
     stride: usize,
 ) {
+    let mut blocks = [FourBlocks::default(); 2];
+    code_chroma_planes(source, prediction, mb, levels, &mut blocks);
     for (plane, out) in out.into_iter().enumerate() {
-        let (source, prediction) = (&source[64 * plane..], &prediction[64 * plane..]);
-        let blocks = code_chroma_plane(source, prediction, plane, mb, levels);
-        reconstruct_four_4x4(flat(&blocks), prediction, 8, out, stride);
+        reconstruct_four_4x4(flat(&blocks[plane]), &prediction[64 * plane..], 8, out, stride);
     }
 }
 
@@ -267,10 +263,7 @@ pub(super) fn code_inter(
 ) {
     mb.coded = 0;
     code_inter_luma(source.0, prediction.0, mb, levels, residual);
-    for plane in 0..2 {
-        let (source, prediction) = (&source.1[64 * plane..], &prediction.1[64 * plane..]);
-        residual.chroma[plane] = code_chroma_plane(source, prediction, plane, mb, levels);
-    }
+    code_chroma_planes(source.1, prediction.1, mb, levels, &mut residual.chroma);
 }
 
 /// Writes the reconstruction of an inter macroblock to `out`.
@@ -282,44 +275,40 @@ pub(super) fn reconstruct_inter(
     strides: [usize; 2],
 ) {
     let [luma, cb, cr] = out;
-    interpolate::copy(prediction.0, 16, luma, strides[0], [16, 16]);
     for (i, at) in QUARTERS.into_iter().enumerate() {
+        let (prediction, out) = (&prediction.0[at..], &mut luma[at / 16 * strides[0] + at % 16..]);
         if coded & (1 << i) != 0 {
-            let out = &mut luma[at / 16 * strides[0] + at % 16..];
-            add_four_4x4(flat(&residual.luma[i]), out, strides[0]);
+            reconstruct_four_4x4(flat(&residual.luma[i]), prediction, 16, out, strides[0]);
+        } else {
+            interpolate::copy(prediction, 16, out, strides[0], [8, 8]);
         }
     }
     for (plane, out) in [cb, cr].into_iter().enumerate() {
-        interpolate::copy(&prediction.1[64 * plane..], 8, out, strides[1], [8, 8]);
+        let prediction = &prediction.1[64 * plane..];
         if coded >> 4 != 0 {
-            add_four_4x4(flat(&residual.chroma[plane]), out, strides[1]);
+            reconstruct_four_4x4(flat(&residual.chroma[plane]), prediction, 8, out, strides[1]);
+        } else {
+            interpolate::copy(prediction, 8, out, strides[1], [8, 8]);
         }
     }
 }
 
 /// Whether the difference with the prediction is small enough to skip the macroblock.
 pub(super) fn can_skip(source: (&Luma, &Chroma), prediction: (&Luma, &Chroma), qp: u8) -> bool {
-    // Whether the coefficients become zeros, or a few ones.
-    let is_small = |mut blocks: FourBlocks, quantizer: Quantizer, total: &mut i32, limit: i32, chroma: bool| {
-        quantizer.makes_zeros(&blocks)
-            || blocks.iter_mut().all(|block| {
-                let largest = quantizer.block(block);
-                if largest == 1 {
-                    *total += weight(&if chroma { scan_ac(block) } else { scan(block) });
-                }
-                largest <= 1 && *total < limit
-            })
+    // Whether the levels are zeros, or a few ones.
+    let is_small = |found: &[Nonzero], limit: i32| {
+        found.iter().all(|found| found.large == [false; 4])
+            && found.iter().flat_map(|found| found.masks).map(weight).sum::<i32>() < limit
     };
+    // The levels are not kept.
+    let (mut blocks, mut levels) = ([FourBlocks::default(); 4], [Block::default(); 16]);
     let quantizer = Quantizer::new(qp, false);
-    let mut total = 0;
-    let small_luma = QUARTERS.into_iter().all(|at| {
-        let blocks = transform_8x8(&source.0[at..], 16, &prediction.0[at..], 16);
-        is_small(blocks, quantizer, &mut total, MIN_LUMA_WEIGHT, false)
-    });
+    let found = code_luma(source.0, prediction.0, quantizer, true, &mut blocks, &mut levels);
+    if !is_small(&found, MIN_LUMA_WEIGHT) {
+        return false;
+    }
+    let (mut dc, mut blocks, mut levels) = <([_; 2], [_; 2], [_; 2])>::default();
     let quantizer = Quantizer::new(CHROMA_QP[usize::from(qp)], false);
-    small_luma
-        && [0, 64].into_iter().all(|at| {
-            let blocks = transform_8x8(&source.1[at..], 8, &prediction.1[at..], 8);
-            !has_chroma_dc(&blocks, quantizer) && is_small(blocks, quantizer, &mut 0, MIN_CHROMA_WEIGHT, true)
-        })
+    let found = code_chroma(source.1, prediction.1, quantizer, &mut dc, &mut blocks, &mut levels);
+    dc == [[0; 4]; 2] && found.iter().all(|found| is_small(&[*found], MIN_CHROMA_WEIGHT))
 }

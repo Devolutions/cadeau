@@ -2,11 +2,13 @@
 
 use super::bits::ue_size;
 use super::distortion::{sad_of_4x4, satd_of_two_4x4, widen_4x4};
+use super::intra_cost::FlatCosts;
 use super::macroblock::{MbKind, ABOVE, ABOVE_RIGHT, CORNER, LEFT, POSITIONS};
 use super::residual::{self, Luma};
 use super::slice::SliceCoder;
 use crate::common::intra::{
-    predict_16x16, predict_4x4, predict_chroma, Around, Around4x4, Intra16x16, Intra4x4, IntraChroma,
+    dc_16x16, dc_chroma, predict_16x16, predict_4x4, predict_chroma, Around, Around4x4, Intra16x16, Intra4x4,
+    IntraChroma, PlaneRows,
 };
 use crate::common::tables::BLOCK_TO_RASTER;
 
@@ -254,31 +256,55 @@ impl Best4x4<'_> {
 }
 
 impl SliceCoder<'_> {
-    /// Chooses the best prediction of the whole macroblock. Returns its cost.
-    pub(super) fn choose_16x16(&mut self) -> i32 {
-        let around = if self.cache.neighbors & ABOVE != 0 {
-            Around::<16>::new(self.target.planes[0], self.at[0], self.target.strides[0])
+    fn around_16x16(&self) -> Around<16> {
+        let (plane, at, stride) = (&*self.target.planes[0], self.at[0], self.target.strides[0]);
+        if self.cache.neighbors & ABOVE != 0 {
+            Around::new(plane, at, stride)
         } else {
-            Around::left_only(self.target.planes[0], self.at[0], self.target.strides[0])
-        };
-        let mut best_cost = i32::MAX;
-        let mut best = 0;
+            Around::left_only(plane, at, stride)
+        }
+    }
+
+    /// Chooses the best prediction of the whole macroblock. Returns its cost, or `limit` if this is not lower.
+    pub(super) fn choose_16x16(&mut self, limit: i32) -> i32 {
+        let around = self.around_16x16();
+        let mut best_cost = limit;
+        let costs = FlatCosts::<16>::new(&self.source_luma, !self.frame.fast_intra);
         for &mode in MODES_16X16[usize::from(self.cache.neighbors & 7)] {
             let number = number_16x16(mode);
             let least_cost = self.lambda * ue_size(number.into()) as i32;
             if least_cost >= best_cost {
                 continue;
             }
-            let prediction = &mut self.luma_predictions[1 - best];
-            predict_16x16(mode, &around, prediction, 16);
-            let cost = least_cost + self.frame.luma_cost::<16, 16>(prediction, &self.source_luma);
+            let difference = match mode {
+                Intra16x16::Vertical => costs.vertical(&around.above),
+                Intra16x16::Horizontal => costs.horizontal(&around.left),
+                Intra16x16::Plane => {
+                    // The first half is often enough to see that this is not the best one.
+                    let mut rows = PlaneRows::new(&around);
+                    let mut difference = 0;
+                    for (prediction, source) in self
+                        .luma_prediction
+                        .chunks_exact_mut(128)
+                        .zip(self.source_luma.chunks_exact(128))
+                    {
+                        rows.write::<8>(prediction, 16);
+                        difference += self.frame.luma_cost::<16, 8>(prediction, source);
+                        if least_cost + difference >= best_cost {
+                            break;
+                        }
+                    }
+                    difference
+                }
+                _ => costs.dc([[dc_16x16(mode, &around); 2]; 2]),
+            };
+            let cost = least_cost + difference;
             if cost < best_cost {
                 best_cost = cost;
-                best = 1 - best;
+                self.mode_16x16 = mode;
                 self.prediction.mode_16x16 = number;
             }
         }
-        self.best_luma = best;
         best_cost
     }
 
@@ -297,9 +323,11 @@ impl SliceCoder<'_> {
         }
         if self.mb.kind == MbKind::Intra16x16 {
             self.mb.coded = 0;
+            let around = self.around_16x16();
+            predict_16x16(self.mode_16x16, &around, &mut self.luma_prediction, 16);
             residual::code_intra_16x16(
                 &self.source_luma,
-                &self.luma_predictions[self.best_luma],
+                &self.luma_prediction,
                 &mut self.mb,
                 &mut self.levels,
                 &mut self.target.planes[0][self.at[0]..],
@@ -391,28 +419,39 @@ impl SliceCoder<'_> {
             }
         });
         let mut best_cost = i32::MAX;
-        let mut best = 0;
+        let mut best = IntraChroma::Dc;
+        let use_transform = !self.frame.fast_intra;
+        let costs = [0, 64].map(|start| FlatCosts::<8>::new(&self.source_chroma[start..start + 64], use_transform));
         for &mode in MODES_CHROMA[usize::from(self.cache.neighbors & 7)] {
             let number = number_chroma(mode);
             let mut cost = self.lambda * ue_size(number.into()) as i32;
             if cost >= best_cost {
                 continue;
             }
-            let prediction = &mut self.chroma_predictions[1 - best];
             for (plane, around) in around.iter().enumerate() {
-                let prediction = &mut prediction[64 * plane..];
-                predict_chroma(mode, around, prediction, 8);
-                cost += self.frame.chroma_cost(prediction, &self.source_chroma[64 * plane..]);
+                cost += match mode {
+                    IntraChroma::Vertical => costs[plane].vertical(&around.above),
+                    IntraChroma::Horizontal => costs[plane].horizontal(&around.left),
+                    IntraChroma::Plane => {
+                        let prediction = &mut self.chroma_prediction[64 * plane..];
+                        predict_chroma(mode, around, prediction, 8);
+                        self.frame.chroma_cost(prediction, &self.source_chroma[64 * plane..])
+                    }
+                    _ => costs[plane].dc(dc_chroma(mode, around)),
+                };
             }
             if cost < best_cost {
                 best_cost = cost;
-                best = 1 - best;
+                best = mode;
                 self.mb.chroma_mode = number;
             }
         }
+        for (plane, around) in around.iter().enumerate() {
+            predict_chroma(best, around, &mut self.chroma_prediction[64 * plane..], 8);
+        }
         residual::code_intra_chroma(
             &self.source_chroma,
-            &self.chroma_predictions[best],
+            &self.chroma_prediction,
             &mut self.mb,
             &mut self.levels,
             [&mut cb[at..], &mut cr[at..]],

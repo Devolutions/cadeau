@@ -2,7 +2,7 @@
 
 use super::background::{find_background, Differences, Unit};
 use super::config::Params;
-use super::distortion::{sad, sad_of_two_8x8, sad_with_row, signed_differences};
+use super::distortion::{sad, sad_of_two_8x8, sad_with_row, signed_differences, BlockDifferences};
 use super::picture::Picture;
 use super::scene::Motion;
 use crate::common::memory::filled;
@@ -17,6 +17,8 @@ pub(super) struct Analysis {
     pub(super) sads: Vec<[i32; 4]>,
     /// Their sum.
     pub(super) total: i32,
+    /// Whether [`compare`](Self::compare) also prepares the detection of the background.
+    detect_background: bool,
     differences: Vec<Differences>,
     /// Memory for the detection of the background.
     units: Vec<Unit>,
@@ -38,6 +40,7 @@ impl Analysis {
         Some(Analysis {
             sads: filled([0; 4], count)?,
             total: 0,
+            detect_background: params.detect_background,
             differences: filled(Differences::default(), video_count)?,
             units: filled(Unit::default(), video_count)?,
             background: filled(false, count)?,
@@ -50,9 +53,26 @@ impl Analysis {
     /// Measures the differences of a P frame with the source of its reference.
     pub(super) fn compare(&mut self, source: &Picture, reference: &Picture) {
         self.sads.clear();
+        self.differences.clear();
+        self.background.fill(false);
         self.total = 0;
+        let detect_background = self.detect_background && !reference.key;
         for_each_macroblock(source, |_, at, a, stride| {
             let b = &reference.planes[0].samples()[at..];
+            if detect_background {
+                let above = signed_differences(a, stride, b, stride);
+                let below = signed_differences(&a[8 * stride..], stride, &b[8 * stride..], stride);
+                let all =
+                    |of: fn(&BlockDifferences) -> i32| [of(&above[0]), of(&above[1]), of(&below[0]), of(&below[1])];
+                let sads = all(|block| block.sad);
+                self.total = self.total.wrapping_add(sads.iter().sum::<i32>());
+                self.sads.push(sads);
+                self.differences.push(Differences {
+                    sums: all(|block| block.sum),
+                    largest: all(|block| block.largest),
+                });
+                return;
+            }
             let [first, second] = sad_of_two_8x8(a, stride, b, stride);
             let [third, fourth] = sad_of_two_8x8(&a[8 * stride..], stride, &b[8 * stride..], stride);
             let sads = [first, second, third, fourth];
@@ -61,24 +81,8 @@ impl Analysis {
         });
     }
 
-    /// Finds the background, after [`compare`](Self::compare).
+    /// Finds the background, after [`compare`](Self::compare). There is none if the reference is a key frame.
     pub(super) fn find_background(&mut self, source: &Picture, reference: &Picture) {
-        self.background.clear();
-        self.background.resize(self.sads.len(), false);
-        if reference.key {
-            return;
-        }
-        self.differences.clear();
-        for_each_macroblock(source, |_, at, a, stride| {
-            let b = &reference.planes[0].samples()[at..];
-            let above = signed_differences(a, stride, b, stride);
-            let below = signed_differences(&a[8 * stride..], stride, &b[8 * stride..], stride);
-            let differences = Differences {
-                sums: [above[0].0, above[1].0, below[0].0, below[1].0],
-                largest: [above[0].1, above[1].1, below[0].1, below[1].1],
-            };
-            self.differences.push(differences);
-        });
         let width = source.planes[0].width() / 16;
         find_background(
             source,

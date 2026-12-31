@@ -1,13 +1,14 @@
-//! Vectors of 32 bytes for `xmf-vp9`, on processors with AVX2.
+//! Vectors of 32 bytes for `xmf-vp9` and `xmf-h264`, on processors with AVX2.
 //!
-//! This crate has all the `unsafe` code of the codec, and nothing else of it. All its functions are safe:
+//! This crate has all the `unsafe` code of the codecs, and nothing else of them. All its functions are safe:
 //!
 //! - A vector only comes from an [`Avx2`] or from other vectors, and an [`Avx2`] only exists on a processor with these
 //!   instructions.
 //! - Memory is only read and written through references to arrays of the right length.
 //!
 //! The compiler only uses the instructions inside of [`Avx2::run`]. All that runs there must have the attribute
-//! `#[inline(always)]`. Elsewhere, the operations give the same results, but each one is a call.
+//! `#[inline(always)]`. Elsewhere, the operations give the same results, but each one is a call. So a closure needs this
+//! attribute too, and stable Rust only accepts it on a closure that is an argument, not on one in a `let`.
 
 #![allow(clippy::inline_always)]
 // Without the instructions, there is nothing to call the functions with.
@@ -25,11 +26,13 @@ mod available {
     pub(crate) use std::mem::transmute;
 
     pub(crate) type Register = __m256i;
+    pub(crate) type HalfRegister = __m128i;
     pub(crate) type Proof = ();
 }
 #[cfg(not(all(target_arch = "x86_64", feature = "detect")))]
 mod available {
     pub(crate) type Register = std::convert::Infallible;
+    pub(crate) type HalfRegister = std::convert::Infallible;
     pub(crate) type Proof = std::convert::Infallible;
 }
 
@@ -43,6 +46,10 @@ pub struct Avx2(Proof);
 /// 32 bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct U8x32(Register);
+
+/// 16 bytes, to make 16 values of 16 bits or from them.
+#[derive(Clone, Copy, Debug)]
+pub struct U8x16(HalfRegister);
 
 /// 16 signed values of 16 bits.
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +209,7 @@ instructions! { U8x32:
     /// The bytes from `START` in each half, followed by the first ones of the other vector.
     from_byte<const START>(self, other: Self) -> Self { U8x32(_mm256_alignr_epi8::<START>(other.0, self.0)) }
 
-    /// The bytes at the given positions, separately for each half. The positions must be under 16.
+    /// The bytes at the given positions, separately for each half. The positions must be under 16, or 255 to get 0.
     shuffle(self, positions: Self) -> Self { U8x32(_mm256_shuffle_epi8(self.0, positions.0)) }
 
     /// The last half, then the first half of the other vector.
@@ -284,6 +291,128 @@ instructions! { U8x32:
     either(self, other: Self) -> Self { U8x32(_mm256_or_si256(self.0, other.0)) }
 
     differing(self, other: Self) -> Self { U8x32(_mm256_xor_si256(self.0, other.0)) }
+}
+
+instructions! { Avx2:
+    load_16(self, bytes: &[u8; 16]) -> U8x16 { U8x16(transmute::<[u8; 16], __m128i>(*bytes)) }
+
+    from_i16(self, values: [i16; 16]) -> I16x16 { I16x16(transmute::<[i16; 16], __m256i>(values)) }
+}
+
+instructions! { U8x16:
+    to_array(self) -> [u8; 16] { transmute::<__m128i, [u8; 16]>(self.0) }
+
+    /// Unsigned values of 16 bits, in the same order.
+    widen(self) -> I16x16 { I16x16(_mm256_cvtepu8_epi16(self.0)) }
+
+    /// The averages, rounded up.
+    average(self, other: Self) -> Self { U8x16(_mm_avg_epu8(self.0, other.0)) }
+
+    /// The bytes twice, once in each half.
+    twice(self) -> U8x32 { U8x32(_mm256_broadcastsi128_si256(self.0)) }
+}
+
+instructions! { U8x32:
+    first_half(self) -> U8x16 { U8x16(_mm256_castsi256_si128(self.0)) }
+
+    last_half(self) -> U8x16 { U8x16(_mm256_extracti128_si256::<1>(self.0)) }
+
+    /// [`high_bits`](Self::high_bits) as a signed value.
+    signs(self) -> i32 { _mm256_movemask_epi8(self.0) }
+}
+
+impl U8x32 {
+    /// The highest bit of each byte, from the lowest bit.
+    #[inline(always)]
+    #[must_use]
+    pub fn high_bits(self) -> u32 {
+        u32::from_ne_bytes(self.signs().to_ne_bytes())
+    }
+
+    /// Pairs of bytes as values of 16 bits, in little-endian order.
+    #[inline(always)]
+    #[must_use]
+    pub fn to_words(self) -> I16x16 {
+        I16x16(self.0)
+    }
+}
+
+instructions! { I16x16:
+    to_array(self) -> [i16; 16] { transmute::<__m256i, [i16; 16]>(self.0) }
+
+    /// -1 where the values are equal, and 0 elsewhere.
+    equals(self, other: Self) -> Self { I16x16(_mm256_cmpeq_epi16(self.0, other.0)) }
+
+    /// Subtracts the values as unsigned ones.
+    saturating_sub_unsigned(self, other: Self) -> Self { I16x16(_mm256_subs_epu16(self.0, other.0)) }
+
+    /// The absolute values. The one of -32768 does not change.
+    absolute(self) -> Self { I16x16(_mm256_abs_epi16(self.0)) }
+
+    shift_left<const SHIFT>(self) -> Self { I16x16(_mm256_slli_epi16::<SHIFT>(self.0)) }
+
+    /// `self * other / (1 << 16)`, rounded down.
+    times_high(self, other: Self) -> Self { I16x16(_mm256_mulhi_epi16(self.0, other.0)) }
+
+    /// Interleaves the first four values of each half.
+    unpack_low(self, other: Self) -> Self { I16x16(_mm256_unpacklo_epi16(self.0, other.0)) }
+
+    /// Interleaves the last four values of each half.
+    unpack_high(self, other: Self) -> Self { I16x16(_mm256_unpackhi_epi16(self.0, other.0)) }
+
+    /// Interleaves the first two pairs of values of each half.
+    unpack_low_pairs(self, other: Self) -> Self { I16x16(_mm256_unpacklo_epi32(self.0, other.0)) }
+
+    /// Interleaves the last two pairs of values of each half.
+    unpack_high_pairs(self, other: Self) -> Self { I16x16(_mm256_unpackhi_epi32(self.0, other.0)) }
+
+    /// The opposites of the values where the other vector is negative, and 0 where it is 0.
+    with_sign_of(self, other: Self) -> Self { I16x16(_mm256_sign_epi16(self.0, other.0)) }
+
+    /// Limits the values to signed bytes, in the order of [`narrow`](Self::narrow).
+    narrow_signed(self, last: Self) -> U8x32 { U8x32(_mm256_packs_epi16(self.0, last.0)) }
+
+    /// The even values of this vector, and the odd ones of the other.
+    alternate(self, other: Self) -> Self { I16x16(_mm256_blend_epi16::<0b1010_1010>(self.0, other.0)) }
+
+    /// Moves each even value to the next place, and leaves 0.
+    even_to_odd(self) -> Self { I16x16(_mm256_slli_epi32::<16>(self.0)) }
+
+    /// Moves each odd value to the previous place, and leaves 0.
+    odd_to_even(self) -> Self { I16x16(_mm256_srli_epi32::<16>(self.0)) }
+
+    /// The last half, then the first half of the other vector.
+    last_and_first(self, other: Self) -> Self { I16x16(_mm256_permute2x128_si256::<0x21>(self.0, other.0)) }
+
+    /// The first halves of both vectors.
+    first_halves(self, other: Self) -> Self { I16x16(_mm256_permute2x128_si256::<0x20>(self.0, other.0)) }
+
+    /// The last halves of both vectors.
+    last_halves(self, other: Self) -> Self { I16x16(_mm256_permute2x128_si256::<0x31>(self.0, other.0)) }
+}
+
+instructions! { U8x16:
+    /// Limits eight values from each vector to bytes.
+    narrow_eights(self, last: Self) -> Self { U8x16(_mm_packus_epi16(self.0, last.0)) }
+}
+
+impl I16x16 {
+    /// Limits the values to bytes, in the same order.
+    #[inline(always)]
+    #[must_use]
+    pub fn narrow_all(self) -> U8x16 {
+        let bytes = self.to_bytes();
+        bytes.first_half().narrow_eights(bytes.last_half())
+    }
+}
+
+impl I32x8 {
+    /// The sum of the values, which wraps around.
+    #[inline(always)]
+    #[must_use]
+    pub fn total(self) -> i32 {
+        self.to_array().into_iter().fold(0, i32::wrapping_add)
+    }
 }
 
 /// Operators, which wrap around.
@@ -539,6 +668,80 @@ mod tests {
             assert_eq!(x.dot(y).to_array(), sums);
             let sum = x.dot(y) + x.dot(y);
             assert_eq!(sum.to_array(), sums.map(|sum| sum.wrapping_mul(2)));
+        });
+    }
+
+    #[test]
+    fn halves_are_like_vectors() {
+        for_each_pair(|avx2, a, b| {
+            let (first, last): (&[u8; 16], &[u8; 16]) = (part(&a, 0), part(&b, 16));
+            let (x, y) = (avx2.load_16(first), avx2.load_16(last));
+            assert_eq!(x.to_array(), *first);
+            assert_eq!(x.widen().to_array(), first.map(i16::from));
+            assert_eq!(x.widen().narrow_all().to_array(), *first);
+            assert_eq!(x.twice().to_array(), std::array::from_fn(|i| first[i % 16]));
+            let average = |i: usize| ((u16::from(first[i]) + u16::from(last[i]) + 1) >> 1) as u8;
+            assert_eq!(x.average(y).to_array(), std::array::from_fn(average));
+            assert_eq!(avx2.load(&a).first_half().to_array(), *first);
+            assert_eq!(avx2.load(&b).last_half().to_array(), *last);
+        });
+    }
+
+    #[test]
+    fn words_go_to_their_positions() {
+        for_each_pair(|avx2, a, b| {
+            let (a, b) = (words(a), words(b));
+            let (x, y) = (avx2.from_i16(a), avx2.from_i16(b));
+            assert_eq!(x.to_array(), a);
+            assert_eq!(x.to_bytes().to_words().to_array(), a);
+            assert_eq!(x.narrow_all().to_array(), a.map(|word| word.clamp(0, 255) as u8));
+            assert_eq!(x.absolute().to_array(), a.map(i16::wrapping_abs));
+            assert_eq!(x.shift_left::<3>().to_array(), a.map(|word| word.wrapping_mul(8)));
+            let odd_only = |i: usize| if i % 2 == 1 { a[i - 1] } else { 0 };
+            assert_eq!(x.even_to_odd().to_array(), std::array::from_fn(odd_only));
+            let even_only = |i: usize| if i % 2 == 0 { a[i + 1] } else { 0 };
+            assert_eq!(x.odd_to_even().to_array(), std::array::from_fn(even_only));
+            let check = |result: I16x16, lane: &dyn Fn(i16, i16) -> i16| {
+                assert_eq!(result.to_array(), std::array::from_fn(|i| lane(a[i], b[i])));
+            };
+            check(x.equals(y), &|a, b| if a == b { -1 } else { 0 });
+            check(x.saturating_sub_unsigned(y), &|a, b| {
+                (a as u16).saturating_sub(b as u16) as i16
+            });
+            check(x.with_sign_of(y), &|a, b| a.wrapping_mul(b.signum()));
+            check(x.times_high(y), &|a, b| ((i32::from(a) * i32::from(b)) >> 16) as i16);
+            let products = a.iter().zip(&b).map(|(&a, &b)| i32::from(a) * i32::from(b));
+            assert_eq!(x.dot(y).total(), products.fold(0, i32::wrapping_add));
+
+            let narrow: [u8; 32] = std::array::from_fn(|i| {
+                let from = if i / 8 % 2 == 0 { a } else { b };
+                from[i / 16 * 8 + i % 8].clamp(-128, 127) as u8
+            });
+            assert_eq!(x.narrow_signed(y).to_array(), narrow);
+            let high_bits = (0..32).fold(0, |bits, i| bits | u32::from(narrow[i] >> 7) << i);
+            assert_eq!(x.narrow_signed(y).high_bits(), high_bits);
+
+            // Whether a lane is from the other vector, and its position there. The arguments are its position in its half,
+            // and the start of this half.
+            let check = |result: I16x16, from: &dyn Fn(usize, usize) -> (bool, usize)| {
+                let lane = |i: usize| match from(i % 8, i / 8 * 8) {
+                    (false, position) => a[position],
+                    (true, position) => b[position],
+                };
+                assert_eq!(result.to_array(), std::array::from_fn(lane));
+            };
+            check(x.unpack_low(y), &|i, half| (i % 2 == 1, half + i / 2));
+            check(x.unpack_high(y), &|i, half| (i % 2 == 1, half + 4 + i / 2));
+            check(x.unpack_low_pairs(y), &|i, half| {
+                (i / 2 % 2 == 1, half + i / 4 * 2 + i % 2)
+            });
+            check(x.unpack_high_pairs(y), &|i, half| {
+                (i / 2 % 2 == 1, half + 4 + i / 4 * 2 + i % 2)
+            });
+            check(x.alternate(y), &|i, half| (i % 2 == 1, half + i));
+            check(x.last_and_first(y), &|i, half| (half == 8, 8 - half + i));
+            check(x.first_halves(y), &|i, half| (half == 8, i));
+            check(x.last_halves(y), &|i, half| (half == 8, 8 + i));
         });
     }
 
