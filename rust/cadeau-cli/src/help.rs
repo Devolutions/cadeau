@@ -338,7 +338,9 @@ copy to someone. In particular:
 - The recording does not change, and still shows everything.
 - What you hide can also be in other places, at other times, in the sound, in
   texts, or in pictures that were saved before.
-- The number of pictures stays. When somebody types, each key makes one.
+- During the time of an area, pictures where nothing else changes are left out,
+  since each key that is typed makes one. A few can stay, and more in a VP8
+  recording of the lowest quality.
 - What is hidden left invisible traces in the rest of these pictures. Someone
   who has the exact screen could use them to check a guess of a password.
   Change a password that was recorded.

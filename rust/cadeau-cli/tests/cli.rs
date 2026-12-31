@@ -1046,7 +1046,7 @@ fn areas_texts_and_tags_can_be_hidden() {
         let expected = concat!(
             "Hid 1 area, and checked the copy. Encoded again: 10 pictures.\n",
             "The copy still has:\n",
-            "  its number of pictures, which can tell how many keys were typed\n",
+            "  the pictures where something else changed\n",
             "  22 texts (events, subtitles and chapters), 4 at the time of an area: \"--texts\" removes those of a time\n",
             "  the title and the tags: \"--tags\" removes them\n",
             "  the names of the tracks\n",
@@ -1103,7 +1103,7 @@ fn areas_texts_and_tags_can_be_hidden() {
     let expected = concat!(
         "Hid 1 area, and checked the copy. Encoded again: 4 pictures.\n",
         "The copy still has:\n",
-        "  its number of pictures, which can tell how many keys were typed\n",
+        "  the pictures where something else changed\n",
         "  20 texts (events, subtitles and chapters), 8 at the time of an area: \"--texts\" removes those of a time\n",
         "  the title and the tags: \"--tags\" removes them\n",
         "  the sound\n",
@@ -1115,7 +1115,7 @@ fn areas_texts_and_tags_can_be_hidden() {
     let expected = concat!(
         "Hid 1 area, and checked the copy. Encoded again: 4 pictures.\n",
         "The copy still has:\n",
-        "  its number of pictures, which can tell how many keys were typed\n",
+        "  the pictures where something else changed\n",
         "  the sound\n",
     );
     assert_eq!(result.stdout, expected);

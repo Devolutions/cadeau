@@ -215,12 +215,18 @@ fn write_result(areas: usize, summary: &RedactSummary, rest: &Rest, stdout: &mut
         let areas = Count(areas, "area");
         let pictures = Count(pictures, "picture");
         writeln!(stdout, "Hid {areas}, and checked the copy. Encoded again: {pictures}.")?;
+        if summary.left_out_pictures > 0 {
+            let pictures = Count(summary.left_out_pictures, "picture");
+            writeln!(stdout, "Left out, since nothing else changed: {pictures}.")?;
+        }
     }
     writeln!(stdout, "The copy still has:")?;
-    writeln!(
-        stdout,
-        "  its number of pictures, which can tell how many keys were typed"
-    )?;
+    let pictures = if areas > 0 {
+        "the pictures where something else changed"
+    } else {
+        "all the pictures"
+    };
+    writeln!(stdout, "  {pictures}")?;
     if rest.texts > 0 {
         let texts = Count(rest.texts, "text");
         write!(stdout, "  {texts} (events, subtitles and chapters)")?;
