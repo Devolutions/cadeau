@@ -2,13 +2,14 @@
 
 use std::io::{Read, Seek};
 
-use super::fragments::read_defaults;
+use super::fragments::{read_defaults, FragmentDefaults};
 use super::source::{Element, Source};
-use super::{InputSample, Movie, ParseError, Pushed, Result, TrackSamples};
+use super::{Grouping, Movie, ParseError, Pushed, RecordedTrack, Result, Rules, TrackSamples};
 use crate::boxes::{kind, FourCc};
 use crate::codec::{entry_opus_head, reset_data_reference, Codec, ENTRY_HEADER_LEN, OPUS_FORMAT};
 use crate::event;
-use crate::index::SampleIndex;
+use crate::file::Edit;
+use crate::index::NewSample;
 use crate::movie::{rescale, Display, TrackHeader, TrackKind};
 use crate::opus;
 use crate::tags::{NAME_SPACE, OLD_HANDLER, OLD_NAMES, TEXT};
@@ -26,7 +27,7 @@ pub(super) fn read_movie<R: Read + Seek>(source: &mut Source<R>, parent: Element
     let mut video = None;
     let mut audio = None;
     let mut events = None;
-    let (mut tags, mut old_tags) = (Vec::new(), Vec::new());
+    let mut tags = Tags::default();
     let mut movie_timescale = 0;
     let mut extension = None;
     let mut unsupported = None;
@@ -46,7 +47,7 @@ pub(super) fn read_movie<R: Read + Seek>(source: &mut Source<R>, parent: Element
                 Track::Other => {}
             },
             kind::MVEX => extension = Some(element),
-            kind::META | kind::UDTA => ignore_damage(read_tags(source, element, &mut tags, &mut old_tags))?,
+            kind::META | kind::UDTA => ignore_damage(read_tags(source, element, &mut tags))?,
             _ => {}
         }
         Ok(())
@@ -54,34 +55,33 @@ pub(super) fn read_movie<R: Read + Seek>(source: &mut Source<R>, parent: Element
     let (codec, video) = video
         .ok_or_else(|| unsupported.unwrap_or_else(|| ParseError::invalid(parent.offset, "there is no video track")))?;
     // The other tracks are optional, and must have their own numbers.
-    let audio = audio.filter(|audio: &TrackSamples| audio.id != video.id);
-    let events = events.filter(|events: &TrackSamples| {
-        events.id != video.id && audio.as_ref().map_or(true, |audio| audio.id != events.id)
+    let audio = audio.filter(|audio: &RecordedTrack| audio.samples.id != video.samples.id);
+    let events = events.filter(|events: &RecordedTrack| {
+        events.samples.id != video.samples.id
+            && audio
+                .as_ref()
+                .map_or(true, |audio| audio.samples.id != events.samples.id)
     });
-    for (name, value) in old_tags {
-        if !tags.iter().any(|(other, _)| other.eq_ignore_ascii_case(&name)) {
-            tags.push((name, value));
-        }
-    }
     let mut movie = Movie {
         codec,
         video,
         audio,
         events,
-        tags,
+        tags: tags.merge(),
     };
     if let Some(element) = extension {
         for track in movie.tracks_mut() {
-            track.defaults = Some(read_defaults(source, element, track.id)?);
+            track.samples.defaults = Some(FragmentDefaults::NONE);
         }
+        read_defaults(source, element, &mut movie)?;
     }
     Ok(movie)
 }
 
 enum Track {
-    Video(Codec, Box<TrackSamples>),
-    Audio(Box<TrackSamples>),
-    Events(Box<TrackSamples>),
+    Video(Codec, Box<RecordedTrack>),
+    Audio(Box<RecordedTrack>),
+    Events(Box<RecordedTrack>),
     /// Video track that cannot be read.
     Unsupported(ParseError),
     Other,
@@ -174,14 +174,19 @@ fn read_supported_track<R: Read + Seek>(
         },
     };
     let shift = match edits {
-        Some(edits) => match read_shift(source, edits, movie_timescale, timescale, delay) {
+        Some(edits) => match read_edits(source, edits) {
             Err(error @ ParseError::Io(_)) => return Err(error),
-            shift => shift.unwrap_or(0),
+            edits => {
+                let shift = shift_of(&edits.unwrap_or_default(), movie_timescale, timescale);
+                shift.map_or(0, |shift| shift.saturating_add(delay.into()))
+            }
         },
         None => 0,
     };
 
-    let mut track = TrackSamples {
+    let mut samples = TrackSamples::new(id, descriptions.len(), Rules::Recording, None);
+    read_samples(source, table, &mut samples)?;
+    let track = Box::new(RecordedTrack {
         header: TrackHeader {
             kind,
             timescale,
@@ -190,18 +195,9 @@ fn read_supported_track<R: Read + Seek>(
             start: 0,
             delay,
         },
-        index: SampleIndex::default(),
-        id,
-        defaults: None,
-        first_time: None,
+        samples,
         shift,
-        has_fragments: false,
-    };
-    read_samples(source, table, &mut track)?;
-    if !track.index.is_empty() {
-        track.first_time = Some(0);
-    }
-    let track = Box::new(track);
+    });
     Ok(match kind {
         TrackKind::Video(codec) => Track::Video(codec, track),
         TrackKind::Audio => Track::Audio(track),
@@ -245,13 +241,29 @@ fn ignore_damage(result: Result<()>) -> Result<()> {
     })
 }
 
-/// Reads the tags of a `meta`, or of a `udta` that has one. Those of the older form are in `old_tags`.
-fn read_tags<R: Read + Seek>(
-    source: &mut Source<R>,
-    element: Element,
-    tags: &mut Vec<(String, String)>,
-    old_tags: &mut Vec<(String, String)>,
-) -> Result<()> {
+/// Names and values.
+#[derive(Debug, Default)]
+pub(crate) struct Tags {
+    tags: Vec<(String, String)>,
+    /// Those of the older form.
+    old: Vec<(String, String)>,
+}
+
+impl Tags {
+    /// Returns all of them. Those of the older form are the last ones, without those that both forms have.
+    pub(crate) fn merge(self) -> Vec<(String, String)> {
+        let Self { mut tags, old } = self;
+        for (name, value) in old {
+            if !tags.iter().any(|(other, _)| other.eq_ignore_ascii_case(&name)) {
+                tags.push((name, value));
+            }
+        }
+        tags
+    }
+}
+
+/// Reads the tags of a `meta`, or of a `udta` that has one.
+pub(crate) fn read_tags<R: Read + Seek>(source: &mut Source<R>, element: Element, tags: &mut Tags) -> Result<()> {
     let meta = match element.kind {
         kind::UDTA => source.find_children(element, [kind::META])?[0],
         _ => Some(element),
@@ -270,17 +282,17 @@ fn read_tags<R: Read + Seek>(
     handler.check_len(12)?;
     match source.read_array(handler.start + 8)? {
         // Only the first box of each form counts.
-        NAME_SPACE if tags.is_empty() => {
+        NAME_SPACE if tags.tags.is_empty() => {
             // Each name is used once, so that the result is not larger than the file.
             let mut names = read_tag_names(source, required(names, meta)?)?;
-            read_tag_values(source, values, tags, |kind| {
+            read_tag_values(source, values, &mut tags.tags, |kind| {
                 let position = usize::try_from(u32::from_be_bytes(kind)).ok()?.checked_sub(1)?;
                 names.get_mut(position)?.take()
             })
         }
-        OLD_HANDLER if old_tags.is_empty() => {
+        OLD_HANDLER if tags.old.is_empty() => {
             let mut names = OLD_NAMES.to_vec();
-            read_tag_values(source, values, old_tags, |kind| {
+            read_tag_values(source, values, &mut tags.old, |kind| {
                 let position = names.iter().position(|(_, other)| *other == kind)?;
                 Some(names.remove(position).0.to_owned())
             })
@@ -329,29 +341,20 @@ fn read_text<R: Read + Seek>(source: &mut Source<R>, start: u64, end: u64) -> Re
     Ok(String::from_utf8(bytes).ok())
 }
 
-/// Returns how much later the edit list plays the samples than their times, in units of the track.
-///
-/// Only the first part that has samples counts. The delay of the decoder is not in the result.
-fn read_shift<R: Read + Seek>(
-    source: &mut Source<R>,
-    edits: Element,
-    movie_timescale: u32,
-    timescale: u32,
-    delay: u32,
-) -> Result<i64> {
+/// Reads an `edts`.
+pub(crate) fn read_edits<R: Read + Seek>(source: &mut Source<R>, edits: Element) -> Result<Vec<Edit>> {
     let [Some(list)] = source.find_children(edits, [kind::ELST])? else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     let is_large = source.read_version(list)?.0 == 1;
     list.check_len(8)?;
-    let count = source.read_u32(list.start + 4)?.min(MAX_EDITS);
-    let mut gap = 0u64;
-    let mut offset = list.start + 8;
-    for _ in 0..count {
-        let entry_len = if is_large { 20 } else { 12 };
-        list.check_len(offset - list.start + entry_len)?;
-        // The time is signed, and -1 where there is nothing to play.
-        let (duration, time) = if is_large {
+    let entry_len = if is_large { 20 } else { 12 };
+    let count = u64::from(source.read_u32(list.start + 4)?.min(MAX_EDITS)).min((list.len() - 8) / entry_len);
+    let mut edits = Vec::new();
+    for number in 0..count {
+        let offset = list.start + 8 + number * entry_len;
+        // The time is signed.
+        let (duration, media_time) = if is_large {
             let time = source.read_u64(offset + 8)?;
             (source.read_u64(offset)?, i64::from_be_bytes(time.to_be_bytes()))
         } else {
@@ -359,17 +362,31 @@ fn read_shift<R: Read + Seek>(
             let time = i32::from_be_bytes(time.to_be_bytes());
             (source.read_u32(offset)?.into(), time.into())
         };
-        if time >= 0 {
+        edits.push(Edit {
+            duration,
+            media_time: media_time.try_into().ok(),
+            rate: source.read_u32(offset + entry_len - 4)?,
+        });
+    }
+    Ok(edits)
+}
+
+/// Returns how much later an edit list plays the samples than their times, in units of the track.
+///
+/// Only the first part that has samples counts. Without any, this returns `None`.
+pub(crate) fn shift_of(edits: &[Edit], movie_timescale: u32, timescale: u32) -> Option<i64> {
+    let mut gap = 0u64;
+    for edit in edits {
+        if let Some(media_time) = edit.media_time {
             let gap = match movie_timescale {
                 0 => 0,
                 _ => i64::try_from(rescale(gap, movie_timescale, timescale)).unwrap_or(i64::MAX),
             };
-            return Ok(gap.saturating_sub(time).saturating_add(delay.into()));
+            return Some(gap.saturating_sub(i64::try_from(media_time).unwrap_or(i64::MAX)));
         }
-        gap = gap.saturating_add(duration);
-        offset += entry_len;
+        gap = gap.saturating_add(edit.duration);
     }
-    Ok(0)
+    None
 }
 
 /// Returns the number of the track, and how to show it.
@@ -434,60 +451,64 @@ fn read_descriptions<R: Read + Seek>(source: &mut Source<R>, element: Element) -
 }
 
 /// Reads the sample tables. They are empty when the samples are in fragments.
-fn read_samples<R: Read + Seek>(source: &mut Source<R>, table: Element, track: &mut TrackSamples) -> Result<()> {
-    const KINDS: [FourCc; 7] = [
+pub(crate) fn read_samples<R: Read + Seek>(
+    source: &mut Source<R>,
+    table: Element,
+    track: &mut TrackSamples,
+) -> Result<()> {
+    const KINDS: [FourCc; 9] = [
         kind::STTS,
         kind::STSS,
         kind::STSC,
         kind::STSZ,
+        kind::STZ2,
         kind::STCO,
         kind::CO64,
         kind::CTTS,
+        kind::SDTP,
     ];
-    let [durations, keyframes, chunk_runs, sizes, offsets, large_offsets, composition] =
+    let [durations, keyframes, chunk_runs, sizes, small_sizes, offsets, large_offsets, composition, dependencies] =
         source.find_children(table, KINDS)?;
 
-    let sizes = read_sizes(source, required(sizes, table)?)?;
+    let mut sizes = match (sizes, small_sizes) {
+        (None, Some(element)) => read_small_sizes(source, element)?,
+        (element, _) => read_sizes(source, required(element, table)?)?,
+    };
     if sizes.is_empty() {
         return Ok(());
     }
-    if let Some(element) = composition {
-        let entries = source.read_table::<2>(element, 4)?;
-        if entries.iter().any(|[_, offset]| *offset != 0) {
-            return Err(ParseError::invalid(
-                element.offset,
-                "reordered frames are not supported",
-            ));
-        }
-    }
-    let mut durations = source.read_table::<2>(required(durations, table)?, 4)?.into_iter();
-    let keyframes = match keyframes {
-        Some(element) => Some(source.read_table::<1>(element, 4)?),
+    track.first_time = Some(0);
+    let mut durations = Runs::new(match durations {
+        // Samples without a duration are not worth an error.
+        None if track.rules == Rules::Any => Vec::new(),
+        element => source.read_table::<2>(required(element, table)?, 4)?,
+    });
+    let mut composition = Runs::new(match composition {
+        Some(element) => source.read_table::<2>(element, 4)?,
+        None => Vec::new(),
+    });
+    let mut keyframes = match keyframes {
+        Some(element) => Some(source.read_table::<1>(element, 4)?.into_iter().peekable()),
         None => None,
     };
+    let mut dependencies = match dependencies {
+        Some(element) if track.rules == Rules::Any => {
+            let mut bytes = Vec::new();
+            element.check_len(4)?;
+            source.read_to(element.start + 4, element.len() - 4, &mut bytes)?;
+            bytes
+        }
+        _ => Vec::new(),
+    }
+    .into_iter();
     let chunk_runs = source.read_table::<3>(required(chunk_runs, table)?, 4)?;
-    let chunk_offsets: Vec<u64> = match (offsets, large_offsets) {
-        (Some(element), _) => {
-            let entries = source.read_table::<1>(element, 4)?;
-            entries.into_iter().map(|[offset]| offset.into()).collect()
-        }
-        (None, element) => {
-            let element = required(element, table)?;
-            element.check_len(8)?;
-            let count = source.read_u32(element.start + 4)?;
-            let entries = source.read_entries::<2>(element, 8, count)?;
-            entries
-                .into_iter()
-                .map(|[high, low]| u64::from(high) << 32 | u64::from(low))
-                .collect()
-        }
-    };
+    let chunk_offsets = read_chunk_offsets(source, table, offsets, large_offsets)?;
 
-    let description_count = u32::try_from(track.header.descriptions.len()).unwrap_or(u32::MAX);
-    let mut sizes = sizes.into_iter();
+    // The samples of a sound without compression all have the same size, and one unit of time.
+    let grouping = track
+        .grouping
+        .filter(|_| sizes.is_constant() && durations.is_constant(1));
     let mut number = 0u32;
-    let mut duration_run = [0, 0];
-    let mut keyframe_position = 0;
     let mut chunk_runs = chunk_runs.into_iter().peekable();
     let mut chunk_run = [0, 0, 1];
     for (chunk_number, chunk_offset) in (1u32..).zip(chunk_offsets) {
@@ -495,37 +516,36 @@ fn read_samples<R: Read + Seek>(source: &mut Source<R>, table: Element, track: &
             chunk_run = run;
         }
         let [_, sample_count, description] = chunk_run;
-        if description == 0 || description > description_count {
-            return Err(ParseError::invalid(table.offset, "a chunk has no sample entry"));
-        }
-        track.index.push_chunk(chunk_offset, description - 1);
+        let description = track.check_description(description, table.offset)?;
+        track.index.push_chunk(chunk_offset, description);
         let mut offset = chunk_offset;
+        if let Some(grouping) = grouping {
+            let sample_count = sizes.take(sample_count);
+            if push_groups(source, track, grouping, offset, sample_count)? == Pushed::OutOfFile {
+                return Ok(());
+            }
+            if sizes.is_empty() {
+                return Ok(());
+            }
+            continue;
+        }
         for _ in 0..sample_count {
             let Some(len) = sizes.next() else {
                 return Ok(());
             };
             number += 1;
-            while duration_run[0] == 0 {
-                // Samples without a duration are not worth an error.
-                duration_run = durations.next().unwrap_or([u32::MAX, 0]);
-            }
-            duration_run[0] -= 1;
-            let is_keyframe = match &keyframes {
-                None => true,
-                Some(numbers) => {
-                    while numbers.get(keyframe_position).is_some_and(|[other]| *other < number) {
-                        keyframe_position += 1;
-                    }
-                    numbers.get(keyframe_position) == Some(&[number])
-                }
-            };
-            let sample = InputSample {
-                offset,
+            let is_keyframe = keyframes.as_mut().map_or(true, |numbers| {
+                while numbers.next_if(|[other]| *other < number).is_some() {}
+                numbers.peek() == Some(&[number])
+            });
+            let sample = NewSample {
                 len,
-                duration: duration_run[1],
+                duration: durations.next(),
+                composition_offset: signed(composition.next()),
                 is_keyframe,
+                dependencies: dependencies.next().unwrap_or(0),
             };
-            if track.push_sample(sample, source.len())? == Pushed::OutOfFile {
+            if track.push_sample(source, offset, sample)? == Pushed::OutOfFile {
                 return Ok(());
             }
             offset += u64::from(len);
@@ -534,20 +554,178 @@ fn read_samples<R: Read + Seek>(source: &mut Source<R>, table: Element, track: &
     Ok(())
 }
 
-fn read_sizes<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Vec<u32>> {
+/// Reads the bits of an integer as signed.
+pub(super) fn signed(value: u32) -> i32 {
+    i32::from_be_bytes(value.to_be_bytes())
+}
+
+/// Adds the samples of a chunk of sound without compression, as packets of about 20 ms.
+pub(super) fn push_groups<R>(
+    source: &mut Source<R>,
+    track: &mut TrackSamples,
+    grouping: Grouping,
+    mut offset: u64,
+    sample_count: u32,
+) -> Result<Pushed> {
+    const PACKET_SAMPLES: u32 = 1024;
+    let Grouping { unit_len, unit_samples } = grouping;
+    let units_per_packet = (PACKET_SAMPLES / unit_samples).max(1);
+    let mut units = sample_count / unit_samples;
+    while units > 0 {
+        let count = units.min(units_per_packet);
+        // A larger one is not in the file.
+        let len = count.saturating_mul(unit_len);
+        let sample = NewSample {
+            len,
+            duration: count * unit_samples,
+            is_keyframe: true,
+            ..NewSample::default()
+        };
+        if track.push_sample(source, offset, sample)? == Pushed::OutOfFile {
+            return Ok(Pushed::OutOfFile);
+        }
+        offset += u64::from(len);
+        units -= count;
+    }
+    Ok(Pushed::Added)
+}
+
+/// Reads where the chunks are.
+fn read_chunk_offsets<R: Read + Seek>(
+    source: &mut Source<R>,
+    table: Element,
+    offsets: Option<Element>,
+    large_offsets: Option<Element>,
+) -> Result<Vec<u64>> {
+    if let Some(element) = offsets {
+        let entries = source.read_table::<1>(element, 4)?;
+        return Ok(entries.into_iter().map(|[offset]| offset.into()).collect());
+    }
+    let element = required(large_offsets, table)?;
+    let entries = source.read_table::<2>(element, 4)?;
+    let offsets = entries
+        .into_iter()
+        .map(|[high, low]| u64::from(high) << 32 | u64::from(low));
+    Ok(offsets.collect())
+}
+
+/// The values of a table whose entries have a number of samples and their value.
+struct Runs {
+    entries: Vec<[u32; 2]>,
+    position: usize,
+    /// Samples of the current entry that were returned.
+    used: u32,
+}
+
+impl Runs {
+    fn new(entries: Vec<[u32; 2]>) -> Self {
+        Self {
+            entries,
+            position: 0,
+            used: 0,
+        }
+    }
+
+    /// Returns the value of the next sample, or 0 after the end of the table.
+    fn next(&mut self) -> u32 {
+        while let Some([count, value]) = self.entries.get(self.position) {
+            if self.used < *count {
+                self.used += 1;
+                return *value;
+            }
+            self.position += 1;
+            self.used = 0;
+        }
+        0
+    }
+
+    fn is_constant(&self, value: u32) -> bool {
+        self.entries.iter().all(|[_, other]| *other == value)
+    }
+}
+
+/// Sizes of the samples.
+enum Sizes {
+    Same { len: u32, count: u32 },
+    Each(std::vec::IntoIter<u32>),
+}
+
+impl Sizes {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Same { count, .. } => *count == 0,
+            Self::Each(sizes) => sizes.len() == 0,
+        }
+    }
+
+    fn is_constant(&self) -> bool {
+        matches!(self, Self::Same { .. })
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Same { len, count } => {
+                *count = count.checked_sub(1)?;
+                Some(*len)
+            }
+            Self::Each(sizes) => sizes.next(),
+        }
+    }
+
+    /// Removes samples of the same size. Returns how many there were, up to `count`.
+    fn take(&mut self, count: u32) -> u32 {
+        match self {
+            Self::Same { count: left, .. } => {
+                let taken = count.min(*left);
+                *left -= taken;
+                taken
+            }
+            Self::Each(_) => 0,
+        }
+    }
+}
+
+fn read_sizes<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Sizes> {
     element.check_len(12)?;
-    let size = source.read_u32(element.start + 4)?;
+    let len = source.read_u32(element.start + 4)?;
     let count = source.read_u32(element.start + 8)?;
-    if size == 0 {
-        let entries = source.read_entries::<1>(element, 12, count)?;
-        return Ok(entries.into_iter().map(|[size]| size).collect());
+    if len != 0 {
+        return Ok(Sizes::Same { len, count });
     }
-    // There is no table that limits the count.
-    if u64::from(size) * u64::from(count) > source.len() {
-        return Err(ParseError::invalid(
-            element.offset,
-            "the samples are larger than the file",
-        ));
-    }
-    Ok(vec![size; usize::try_from(count).unwrap_or(0)])
+    let entries = source.read_entries::<1>(element, 12, count)?;
+    let sizes: Vec<_> = entries.into_iter().map(|[size]| size).collect();
+    Ok(Sizes::Each(sizes.into_iter()))
+}
+
+/// Reads an `stz2`, whose sizes have 4, 8 or 16 bits.
+fn read_small_sizes<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Sizes> {
+    element.check_len(12)?;
+    let [.., bits] = source.read_array::<4>(element.start + 4)?;
+    let count = source.read_u32(element.start + 8)?;
+    let mut bytes = Vec::new();
+    let len = (u64::from(count) * u64::from(bits)).div_ceil(8);
+    element.check_len(12 + len)?;
+    source.read_to(element.start + 12, len, &mut bytes)?;
+    let mut sizes: Vec<u32> = match bits {
+        4 => bytes
+            .iter()
+            .flat_map(|byte| [byte >> 4, byte & 15])
+            .map(u32::from)
+            .collect(),
+        8 => bytes.iter().copied().map(u32::from).collect(),
+        16 => {
+            let sizes = bytes.chunks_exact(2);
+            sizes
+                .map(|bytes| u32::from(bytes[0]) << 8 | u32::from(bytes[1]))
+                .collect()
+        }
+        _ => {
+            return Err(ParseError::invalid(
+                element.offset,
+                "the sizes have a wrong number of bits",
+            ))
+        }
+    };
+    sizes.truncate(usize::try_from(count).unwrap_or(usize::MAX));
+    Ok(Sizes::Each(sizes.into_iter()))
 }

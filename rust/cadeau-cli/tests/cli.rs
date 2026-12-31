@@ -234,6 +234,32 @@ fn info_reads_all_codecs() {
 }
 
 #[test]
+fn info_reads_mp4_files_of_other_programs() {
+    let folder = Folder::new("other-mp4");
+    let mut data = recordings::recording(VideoCodec::H264);
+    // This file only has to look like another codec.
+    for (old, new) in [(b"avc1", b"hvc1"), (b"avcC", b"hvcC")] {
+        let mut position = 0;
+        while let Some(found) = data[position..].windows(4).position(|bytes| bytes == old) {
+            position += found;
+            data[position..position + 4].copy_from_slice(new);
+        }
+    }
+    let path = folder.file("other.mp4", &data);
+    let info = with_file("info", &path, &["--json"]);
+    info.check_success();
+    for expected in [
+        "\"codec\": \"hevc\", \"width\": 160, \"height\": 96, \"frames\": 20",
+        "\"keyFrames\": 4, \"maxKeyFrameGapNs\": 1000000000",
+    ] {
+        assert!(info.stdout.contains(expected), "{expected}: {}", info.stdout);
+    }
+    let text = with_file("info", &path, &[]);
+    text.check_success();
+    assert!(text.stdout.contains("Video, HEVC, 160x96"), "{}", text.stdout);
+}
+
+#[test]
 fn info_finds_damage() {
     let folder = Folder::new("damage");
     let data = rich(None);

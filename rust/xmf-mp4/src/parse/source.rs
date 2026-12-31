@@ -12,6 +12,8 @@ pub(crate) struct Source<R> {
     /// Absent after an error of the input: nothing tells how much of it was read.
     position: Option<u64>,
     len: u64,
+    /// How many samples can still be read. Without a limit, a small file could tell that all its tracks have the same data.
+    sample_budget: u64,
 }
 
 /// Box whose payload is known to be within its parent, or within the file.
@@ -39,6 +41,27 @@ impl Element {
     }
 }
 
+impl<R> Source<R> {
+    /// Length of the file.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Starts to count the samples again.
+    pub(crate) fn reset_sample_budget(&mut self) {
+        // Most samples have more than one byte. A file can have two copies of its index.
+        self.sample_budget = self.len.saturating_mul(2);
+    }
+
+    /// Counts a sample. Returns `false` if there are more of them than what a file of this length can have.
+    #[must_use]
+    pub(crate) fn count_sample(&mut self) -> bool {
+        let left = self.sample_budget.checked_sub(1);
+        self.sample_budget = left.unwrap_or(0);
+        left.is_some()
+    }
+}
+
 impl<R: Read + Seek> Source<R> {
     pub(crate) fn new(mut reader: R) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
@@ -51,12 +74,8 @@ impl<R: Read + Seek> Source<R> {
             reader: BufReader::with_capacity(64 * 1024, reader),
             position: Some(0),
             len,
+            sample_budget: 0,
         })
-    }
-
-    /// Length of the file.
-    pub(crate) fn len(&self) -> u64 {
-        self.len
     }
 
     /// Fills `buffer` with the bytes at `offset`. After an error, this can be called again.

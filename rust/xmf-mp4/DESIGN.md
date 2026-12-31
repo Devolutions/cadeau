@@ -92,6 +92,25 @@ They are names and values, at the end of `moov`. They are written first, so that
 - When a file has both forms, `Recording::tags` returns the first one, and what only the other one has. Other names of the older
   form, and values that are not texts, are not read or copied.
 
+## Files of other programs
+
+`Recording` only accepts what `Muxer` can write. The module `file` reads the files of all programs, also those of QuickTime, with all
+their tracks. It gives the packets as they are in the file, for any codec. Both read files with the same code, in `src/parse`. The
+differences are the `Rules`: a recording has no empty sample, and no frame that is shown in another order than it is decoded.
+
+- **Times.** A packet has the time at which it is decoded, and the one at which it is shown. Both have the edit list: what is
+  before the start is negative, such as the delay of AAC. Only the first part of the edit list that plays something counts, like in
+  most players, and the caller can see the others. Offsets that are negative move the time of decoding, so that it is never after the other one.
+- **Sound without compression** has a sample for each instant, 48000 per second for example. It is grouped into packets of 1024 samples
+  at most, that are in a single chunk. The size of a sample then comes from its format, because the tables of QuickTime files have a
+  wrong one.
+- **Order.** Packets come in the order of the file as long as the tracks are less than one second apart. Reading is then sequential
+  for most files.
+- **Seeking** goes to a key frame of the video that is shown before the time. The other tracks go to what is played with it.
+- **Damage.** A track that cannot be read does not prevent reading the others, and `Reader::damage` tells the first problem. The
+  number of packets is limited by the size of the file: a small file could otherwise tell that hundreds of tracks have the same data.
+- **Memory.** It is about the one of the tables in the file. A file of 1 GB with 1.7 million packets opens in 0.4 seconds.
+
 ## Interrupted recordings
 
 | Interruption | Result |

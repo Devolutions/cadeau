@@ -17,8 +17,10 @@ pub(crate) mod kind {
     pub(crate) const DOPS: FourCc = *b"dOps";
     pub(crate) const DREF: FourCc = *b"dref";
     pub(crate) const EDTS: FourCc = *b"edts";
+    pub(crate) const ELNG: FourCc = *b"elng";
     pub(crate) const ELST: FourCc = *b"elst";
     pub(crate) const FREE: FourCc = *b"free";
+    pub(crate) const FRMA: FourCc = *b"frma";
     pub(crate) const FTAB: FourCc = *b"ftab";
     pub(crate) const FTYP: FourCc = *b"ftyp";
     pub(crate) const HDLR: FourCc = *b"hdlr";
@@ -34,9 +36,12 @@ pub(crate) mod kind {
     pub(crate) const MOOV: FourCc = *b"moov";
     pub(crate) const MVEX: FourCc = *b"mvex";
     pub(crate) const MVHD: FourCc = *b"mvhd";
+    pub(crate) const NAME: FourCc = *b"name";
     pub(crate) const NMHD: FourCc = *b"nmhd";
     pub(crate) const SBGP: FourCc = *b"sbgp";
+    pub(crate) const SDTP: FourCc = *b"sdtp";
     pub(crate) const SGPD: FourCc = *b"sgpd";
+    pub(crate) const SINF: FourCc = *b"sinf";
     pub(crate) const SMHD: FourCc = *b"smhd";
     pub(crate) const STBL: FourCc = *b"stbl";
     pub(crate) const STCO: FourCc = *b"stco";
@@ -45,17 +50,20 @@ pub(crate) mod kind {
     pub(crate) const STSS: FourCc = *b"stss";
     pub(crate) const STSZ: FourCc = *b"stsz";
     pub(crate) const STTS: FourCc = *b"stts";
+    pub(crate) const STZ2: FourCc = *b"stz2";
     pub(crate) const TFDT: FourCc = *b"tfdt";
     pub(crate) const TFHD: FourCc = *b"tfhd";
     pub(crate) const TKHD: FourCc = *b"tkhd";
     pub(crate) const TRAF: FourCc = *b"traf";
     pub(crate) const TRAK: FourCc = *b"trak";
+    pub(crate) const TREF: FourCc = *b"tref";
     pub(crate) const TREX: FourCc = *b"trex";
     pub(crate) const TRUN: FourCc = *b"trun";
     pub(crate) const UDTA: FourCc = *b"udta";
     pub(crate) const URL: FourCc = *b"url ";
     pub(crate) const VMHD: FourCc = *b"vmhd";
     pub(crate) const VPCC: FourCc = *b"vpcC";
+    pub(crate) const WAVE: FourCc = *b"wave";
 }
 
 /// Size and type.

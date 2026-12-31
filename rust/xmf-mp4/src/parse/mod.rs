@@ -13,12 +13,14 @@ use std::{error, fmt};
 use crate::boxes::kind;
 use crate::codec::Codec;
 use crate::h264;
-use crate::index::{SampleCursor, SampleIndex};
+use crate::index::{NewSample, SampleCursor, SampleIndex};
 use crate::movie::{rescale, TrackHeader};
 use crate::mux::Track;
+pub(crate) use fragments::read_defaults as enable_fragments;
 use fragments::{read_fragment, FragmentDefaults};
-pub(crate) use source::Source;
+pub(crate) use source::{Element, Source};
 use tables::read_movie;
+pub(crate) use tables::{read_edits, read_samples, read_tags, shift_of, Tags};
 
 /// Error returned when a file cannot be read.
 #[derive(Debug)]
@@ -41,7 +43,7 @@ pub enum ParseError {
 }
 
 impl ParseError {
-    fn invalid(offset: u64, reason: &'static str) -> Self {
+    pub(crate) fn invalid(offset: u64, reason: &'static str) -> Self {
         Self::Invalid { offset, reason }
     }
 }
@@ -71,42 +73,38 @@ impl From<io::Error> for ParseError {
     }
 }
 
-type Result<T, E = ParseError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = ParseError> = std::result::Result<T, E>;
 
 /// The tracks of a file that can be read.
 #[derive(Debug)]
 pub(crate) struct Movie {
     /// Codec of the video.
     pub(crate) codec: Codec,
-    pub(crate) video: TrackSamples,
+    pub(crate) video: RecordedTrack,
     /// The first sound track whose codec is supported.
-    pub(crate) audio: Option<TrackSamples>,
-    pub(crate) events: Option<TrackSamples>,
+    pub(crate) audio: Option<RecordedTrack>,
+    pub(crate) events: Option<RecordedTrack>,
     /// Names and values.
     pub(crate) tags: Vec<(String, String)>,
 }
 
 impl Movie {
     /// Returns the tracks that have samples. The video is the first one, and it is always there.
-    pub(crate) fn tracks(&self) -> impl Iterator<Item = &TrackSamples> {
+    pub(crate) fn tracks(&self) -> impl Iterator<Item = &RecordedTrack> {
         let others = self.audio.iter().chain(&self.events);
-        let others = others.filter(|track| !track.index.is_empty());
+        let others = others.filter(|track| !track.samples.index.is_empty());
         [&self.video].into_iter().chain(others)
     }
 
-    fn tracks_mut(&mut self) -> impl Iterator<Item = &mut TrackSamples> {
+    fn tracks_mut(&mut self) -> impl Iterator<Item = &mut RecordedTrack> {
         [&mut self.video]
             .into_iter()
             .chain(&mut self.audio)
             .chain(&mut self.events)
     }
 
-    fn has_samples(&self) -> bool {
-        self.tracks().any(|track| !track.index.is_empty())
-    }
-
     /// Returns a track.
-    pub(crate) fn track(&self, track: Track) -> Option<&TrackSamples> {
+    pub(crate) fn track(&self, track: Track) -> Option<&RecordedTrack> {
         match track {
             Track::Video => Some(&self.video),
             Track::Audio => self.audio.as_ref(),
@@ -128,48 +126,147 @@ impl Movie {
         }
         // Like in a finished file, the last event lasts until the end of the video.
         if let Some(events) = events {
-            let video_end = rescale(video.index.duration(), video.header.timescale, events.header.timescale);
-            let end = i128::from(events.header.start) + i128::from(events.index.duration());
+            let video_end = rescale(
+                video.samples.index.duration(),
+                video.header.timescale,
+                events.header.timescale,
+            );
+            let end = i128::from(events.header.start) + i128::from(events.samples.index.duration());
             let missing = i128::from(video_end) - end;
-            events.index.extend_last_sample(u64::try_from(missing).unwrap_or(0));
+            events
+                .samples
+                .index
+                .extend_last_sample(u64::try_from(missing).unwrap_or(0));
         }
     }
 }
 
-/// A track of a file, with the samples that are entirely in it.
+impl Description for Movie {
+    fn read<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Self> {
+        read_movie(source, element)
+    }
+
+    fn has_samples(&self) -> bool {
+        self.tracks().any(|track| !track.samples.index.is_empty())
+    }
+
+    fn track_mut(&mut self, id: u32) -> Option<&mut TrackSamples> {
+        self.tracks_mut()
+            .map(|track| &mut track.samples)
+            .find(|track| track.id == id)
+    }
+}
+
+/// A track of a [`Movie`].
+#[derive(Debug)]
+pub(crate) struct RecordedTrack {
+    pub(crate) header: TrackHeader,
+    pub(crate) samples: TrackSamples,
+    /// What the edit list adds to the times, in units of the track.
+    shift: i64,
+}
+
+impl RecordedTrack {
+    /// Returns when the first sample is played, in units of the track. The delay of the decoder does not count.
+    fn start(&self) -> i64 {
+        i64::try_from(self.samples.first_time())
+            .unwrap_or(i64::MAX)
+            .saturating_add(self.shift)
+    }
+}
+
+/// What a `moov` gives.
+pub(crate) trait Description: Sized {
+    /// Reads a `moov`, with the samples that are in its tables.
+    fn read<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Self>;
+
+    fn has_samples(&self) -> bool;
+
+    /// Returns the track that has this number in the file, if its samples are needed.
+    fn track_mut(&mut self, id: u32) -> Option<&mut TrackSamples>;
+}
+
+/// Which samples can be read. The others are errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rules {
+    /// Those of a [`Movie`]: none is empty, and they are shown in the order in which they are decoded.
+    Recording,
+    Any,
+}
+
+/// The samples of a track that are entirely in the file.
 #[derive(Debug)]
 pub(crate) struct TrackSamples {
-    pub(crate) header: TrackHeader,
     pub(crate) index: SampleIndex,
     /// Number of the track in the file.
-    id: u32,
+    pub(crate) id: u32,
+    rules: Rules,
+    /// Number of sample entries.
+    description_count: usize,
+    /// How sound without compression is grouped.
+    grouping: Option<Grouping>,
     /// Present when fragments may follow.
     defaults: Option<FragmentDefaults>,
     /// Time of the first sample, since fragments may start at any time.
     first_time: Option<u64>,
-    /// What the edit list adds to the times, in units of the track.
-    shift: i64,
     has_fragments: bool,
 }
 
+/// How a constant number of bytes makes a constant number of samples of sound.
+///
+/// In these tracks, each sample is only a few bytes, so that a packet has many of them. There is no other table for them than their
+/// count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Grouping {
+    /// Bytes that cannot be separated. The size of a sample in the tables is not always right.
+    pub(crate) unit_len: u32,
+    /// Samples in a unit: more than one if the sound is compressed.
+    pub(crate) unit_samples: u32,
+}
+
 impl TrackSamples {
-    /// Returns when the first sample is played, in units of the track. The delay of the decoder does not count.
-    fn start(&self) -> i64 {
-        i64::try_from(self.first_time.unwrap_or(0))
-            .unwrap_or(i64::MAX)
-            .saturating_add(self.shift)
+    pub(crate) fn new(id: u32, description_count: usize, rules: Rules, grouping: Option<Grouping>) -> Self {
+        Self {
+            index: SampleIndex::default(),
+            id,
+            rules,
+            description_count,
+            grouping,
+            defaults: None,
+            first_time: None,
+            has_fragments: false,
+        }
+    }
+
+    /// Returns the time of the first sample.
+    pub(crate) fn first_time(&self) -> u64 {
+        self.first_time.unwrap_or(0)
+    }
+
+    /// Accepts samples in fragments, whose defaults can come next.
+    pub(crate) fn allow_fragments(&mut self) {
+        self.defaults = Some(FragmentDefaults::NONE);
+    }
+
+    /// Checks the number of a sample entry, which starts at 1, and returns its position.
+    fn check_description(&self, number: u32, offset: u64) -> Result<u32> {
+        number
+            .checked_sub(1)
+            .filter(|position| usize::try_from(*position).is_ok_and(|position| position < self.description_count))
+            .ok_or_else(|| ParseError::invalid(offset, "samples have no sample entry"))
     }
 
     /// Adds a sample to the last chunk, unless its data is not entirely in the file, which is where reading stops.
-    fn push_sample(&mut self, sample: InputSample, file_len: u64) -> Result<Pushed> {
-        let InputSample {
-            offset,
-            len,
-            duration,
-            is_keyframe,
-        } = sample;
-        if len == 0 {
-            return Err(ParseError::invalid(offset, "a sample is empty"));
+    fn push_sample<R>(&mut self, source: &mut Source<R>, offset: u64, sample: NewSample) -> Result<Pushed> {
+        let file_len = source.len();
+        let len = sample.len;
+        if self.rules == Rules::Recording {
+            if len == 0 {
+                return Err(ParseError::invalid(offset, "a sample is empty"));
+            }
+            if sample.composition_offset != 0 {
+                return Err(ParseError::invalid(offset, "reordered frames are not supported"));
+            }
         }
         if offset > file_len || u64::from(len) > file_len - offset {
             return Ok(Pushed::OutOfFile);
@@ -177,20 +274,11 @@ impl TrackSamples {
         if self.index.data_len() + u64::from(len) > file_len {
             return Err(ParseError::invalid(offset, "the samples are larger than the file"));
         }
-        if !self.index.push_sample(len, duration, is_keyframe) {
+        if !source.count_sample() || !self.index.push(sample) {
             return Err(ParseError::invalid(offset, "there are too many samples"));
         }
         Ok(Pushed::Added)
     }
-}
-
-/// Sample whose position is not checked yet.
-#[derive(Debug, Clone, Copy)]
-struct InputSample {
-    offset: u64,
-    len: u32,
-    duration: u32,
-    is_keyframe: bool,
 }
 
 /// Result of [`TrackSamples::push_sample`].
@@ -201,22 +289,32 @@ enum Pushed {
 }
 
 /// What reading a sequence of top level boxes gives.
-#[derive(Debug, Default)]
-struct Scan {
-    movie: Option<Movie>,
+#[derive(Debug)]
+struct Scan<T> {
+    movie: Option<T>,
     /// Start of the payload of the first `mdat`, and its end when it is in the file.
     media_data: Option<(u64, u64)>,
     /// Why reading stopped before the end, or why a `moov` was ignored.
     damage: Option<ParseError>,
 }
 
-/// Reads the description and the samples of a file.
+/// Reads the tracks of a recording.
 ///
 /// A file that was interrupted, or damaged, gives the samples that come before the damage.
-pub(crate) fn read_file<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie> {
+pub(crate) fn read_recording<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie> {
+    let (mut movie, _) = read_file::<Movie, _>(source)?;
+    movie.align_tracks();
+    if movie.video.samples.has_fragments {
+        detect_parameter_sets(source, &mut movie.video)?;
+    }
+    Ok(movie)
+}
+
+/// Reads the description and the samples of a file. Also returns why some of it was not read.
+pub(crate) fn read_file<T: Description, R: Read + Seek>(source: &mut Source<R>) -> Result<(T, Option<ParseError>)> {
     let len = source.len();
-    let mut scan = scan(source, 0, len)?;
-    if !scan.movie.as_ref().is_some_and(Movie::has_samples) {
+    let mut scan = scan::<T, R>(source, 0, len)?;
+    if !scan.movie.as_ref().is_some_and(T::has_samples) {
         // A file that lost its index, or whose finalization was interrupted, still has its fragments in its media data.
         if let Some((start, end)) = scan.media_data {
             let first = match source.element(start, end) {
@@ -224,29 +322,27 @@ pub(crate) fn read_file<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie>
                 element => element.ok().flatten(),
             };
             if first.is_some_and(|element| element.kind == kind::MOOV) {
-                let nested = self::scan(source, start, end)?;
+                let nested = self::scan::<T, R>(source, start, end)?;
                 if nested.movie.is_some() {
                     scan = nested;
                 }
             }
         }
     }
-    let Some(mut movie) = scan.movie else {
-        return Err(match scan.damage {
-            Some(error) => error,
-            None => ParseError::Truncated { offset: len },
-        });
-    };
-    movie.align_tracks();
-    if movie.video.has_fragments {
-        detect_parameter_sets(source, &mut movie.video)?;
+    match scan.movie {
+        Some(movie) => Ok((movie, scan.damage)),
+        None => Err(scan.damage.unwrap_or(ParseError::Truncated { offset: len })),
     }
-    Ok(movie)
 }
 
 /// Reads the boxes from `position` to `stop`. Only the errors of the input are returned.
-fn scan<R: Read + Seek>(source: &mut Source<R>, mut position: u64, stop: u64) -> Result<Scan> {
-    let mut scan = Scan::default();
+fn scan<T: Description, R: Read + Seek>(source: &mut Source<R>, mut position: u64, stop: u64) -> Result<Scan<T>> {
+    source.reset_sample_budget();
+    let mut scan = Scan {
+        movie: None,
+        media_data: None,
+        damage: None,
+    };
     while position < stop {
         let element = match source.element(position, stop) {
             Ok(Some(element)) => element,
@@ -268,7 +364,7 @@ fn scan<R: Read + Seek>(source: &mut Source<R>, mut position: u64, stop: u64) ->
             break;
         }
         let result = match element.kind {
-            kind::MOOV => read_movie(source, element).map(|movie| replace_movie(&mut scan.movie, movie)),
+            kind::MOOV => T::read(source, element).map(|movie| replace_movie(&mut scan.movie, movie)),
             kind::MOOF => match &mut scan.movie {
                 Some(movie) => read_fragment(source, element, movie),
                 None => Ok(()),
@@ -295,7 +391,7 @@ fn scan<R: Read + Seek>(source: &mut Source<R>, mut position: u64, stop: u64) ->
 ///
 /// A live stream may repeat the description that it starts with. A file whose finalization was interrupted has the one
 /// of its fragments, then the final one, which has all the samples.
-fn replace_movie(current: &mut Option<Movie>, new: Movie) {
+fn replace_movie<T: Description>(current: &mut Option<T>, new: T) {
     if current.is_none() || new.has_samples() {
         *current = Some(new);
     }
@@ -306,7 +402,7 @@ fn replace_movie(current: &mut Option<Movie>, new: Movie) {
 /// The fragments of an interrupted recording still refer to the description of its first frame, although the size of the
 /// video may have changed since. An index that comes after all the frames has the right type of sample entry, so that
 /// opening a complete file does not read its key frames.
-fn detect_parameter_sets<R: Read + Seek>(source: &mut Source<R>, video: &mut TrackSamples) -> Result<()> {
+fn detect_parameter_sets<R: Read + Seek>(source: &mut Source<R>, video: &mut RecordedTrack) -> Result<()> {
     let [entry] = video.header.descriptions.as_slice() else {
         return Ok(());
     };
@@ -314,11 +410,11 @@ fn detect_parameter_sets<R: Read + Seek>(source: &mut Source<R>, video: &mut Tra
         return Ok(());
     };
     let mut cursor = SampleCursor::default();
-    for chunk in video.index.chunks() {
+    for chunk in video.samples.index.chunks() {
         // Each key frame starts a chunk in the files of this crate.
-        let first = cursor.next(&video.index);
+        let first = cursor.next(&video.samples.index);
         for _ in 1..chunk.sample_count {
-            cursor.next(&video.index);
+            cursor.next(&video.samples.index);
         }
         if let Some(first) = first.filter(|sample| sample.is_keyframe) {
             if has_other_parameter_sets(source, first.offset, first.len, &config)? {

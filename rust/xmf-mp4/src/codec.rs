@@ -237,14 +237,17 @@ pub(crate) fn entry_size(entry: &[u8]) -> Option<Dimensions> {
 pub(crate) fn entry_colour(entry: &[u8]) -> Option<Colour> {
     let descriptions = entry_boxes(entry).filter(|(kind, _)| *kind == kind::COLR);
     descriptions
-        .filter_map(|(_, description)| parse_colour(description))
+        .filter_map(|(_, description)| parse_colour(&description[BOX_HEADER_LEN..]))
         .next()
-        .or_else(|| vpx::entry_colour(entry))
+        .or_else(|| {
+            let (_, config) = entry_boxes(entry).find(|(kind, _)| *kind == kind::VPCC)?;
+            vpx::parse_colour(&config[BOX_HEADER_LEN..])
+        })
 }
 
-/// Reads a `colr` box. Returns `None` when it is a colour profile.
-fn parse_colour(description: &[u8]) -> Option<Colour> {
-    let &[p1, p0, t1, t0, m1, m0, range, ..] = description.get(BOX_HEADER_LEN..)?.strip_prefix(b"nclx")? else {
+/// Reads the content of a `colr` box. Returns `None` when it is a colour profile.
+pub(crate) fn parse_colour(content: &[u8]) -> Option<Colour> {
+    let &[p1, p0, t1, t0, m1, m0, range, ..] = content.strip_prefix(b"nclx")? else {
         return None;
     };
     Some(Colour {

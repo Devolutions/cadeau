@@ -13,7 +13,7 @@ use crate::index::{Sample, SampleCursor, SampleIndex};
 use crate::movie::{encode_file_type, encode_movie, TrackHeader, TrackKind};
 use crate::mux::{Frame, MuxError, Track};
 use crate::opus;
-use crate::parse::{read_file, Movie, ParseError, Source, TrackSamples};
+use crate::parse::{read_recording, Movie, ParseError, RecordedTrack, Source};
 
 /// Error returned when a recording cannot be rewritten.
 #[derive(Debug)]
@@ -81,7 +81,7 @@ impl<R: Read + Seek> Recording<R> {
     /// Fails when the input fails, or when it has no description of a supported video track.
     pub fn parse(reader: R) -> Result<Self, ParseError> {
         let mut source = Source::new(reader)?;
-        let movie = read_file(&mut source)?;
+        let movie = read_recording(&mut source)?;
         Ok(Self { source, movie })
     }
 
@@ -114,7 +114,7 @@ impl<R: Read + Seek> Recording<R> {
         self.movie
             .events
             .as_ref()
-            .is_some_and(|events| !events.index.is_empty())
+            .is_some_and(|events| !events.samples.index.is_empty())
     }
 
     /// Returns the names and the values that tell what the file is. `TITLE` and `COMMENT` are the last ones.
@@ -124,16 +124,16 @@ impl<R: Read + Seek> Recording<R> {
 
     /// Returns the number of frames of the video that can be read.
     pub fn frame_count(&self) -> u32 {
-        self.movie.video.index.len()
+        self.movie.video.samples.index.len()
     }
 
     /// Returns the time at which the last frame ends, or the sound if it is longer, in nanoseconds.
     pub fn duration_ns(&self) -> u64 {
         let video = &self.movie.video;
-        let video_end = to_ns(video.index.duration(), video.header.timescale);
+        let video_end = to_ns(video.samples.index.duration(), video.header.timescale);
         let audio_end = self.movie.audio.as_ref().map_or(0, |audio| {
             // The delay of the decoder makes the sound end earlier.
-            let duration = audio.index.duration().saturating_sub(audio.header.delay.into());
+            let duration = audio.samples.index.duration().saturating_sub(audio.header.delay.into());
             track_time_ns(&audio.header, duration).unwrap_or(0)
         });
         video_end.max(audio_end)
@@ -148,14 +148,14 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// Fails when there are no frames, or when the input or the output fails.
     pub fn remux<W: Write>(mut self, mut output: W) -> Result<W, RemuxError> {
-        if self.movie.video.index.is_empty() {
+        if self.movie.video.samples.index.is_empty() {
             return Err(MuxError::NoFrames.into());
         }
         let tracks: Vec<_> = self.movie.tracks().collect();
         let order = chunk_order(&tracks);
         let mut copies: Vec<_> = tracks
             .iter()
-            .map(|track| (&track.header, track.index.clone()))
+            .map(|track| (&track.header, track.samples.index.clone()))
             .collect();
         let start =
             encode_start(self.movie.codec, &mut copies, &order, &self.movie.tags).ok_or(MuxError::TooManyFrames)?;
@@ -164,7 +164,7 @@ impl<R: Read + Seek> Recording<R> {
 
         let mut buffer = Vec::new();
         for place in order {
-            let chunk = tracks[place.track].index.chunks()[place.chunk];
+            let chunk = tracks[place.track].samples.index.chunks()[place.chunk];
             let end = chunk.offset + chunk.len;
             let mut position = chunk.offset;
             while position < end {
@@ -208,14 +208,14 @@ struct Place {
 }
 
 /// Returns all the chunks, in the order of the input. Those of a track stay in order.
-fn chunk_order(tracks: &[&TrackSamples]) -> Vec<Place> {
-    let chunk_count = tracks.iter().map(|track| track.index.chunks().len()).sum();
+fn chunk_order(tracks: &[&RecordedTrack]) -> Vec<Place> {
+    let chunk_count = tracks.iter().map(|track| track.samples.index.chunks().len()).sum();
     let mut next = vec![0; tracks.len()];
     let mut order = Vec::with_capacity(chunk_count);
     loop {
         let waiting = tracks.iter().zip(&next).enumerate();
-        let offsets = waiting.filter_map(|(track, (samples, chunk))| {
-            let offset = samples.index.chunks().get(*chunk)?.offset;
+        let offsets = waiting.filter_map(|(track, (recorded, chunk))| {
+            let offset = recorded.samples.index.chunks().get(*chunk)?.offset;
             Some((offset, Place { track, chunk: *chunk }))
         });
         let Some((_, place)) = offsets.min_by_key(|(offset, _)| *offset) else {
@@ -319,12 +319,12 @@ struct Position {
 
 impl Position {
     /// Returns the time of the next sample, or `None` at the end.
-    fn peek(&mut self, track: &TrackSamples) -> Option<u64> {
+    fn peek(&mut self, track: &RecordedTrack) -> Option<u64> {
         if self.is_disabled {
             return None;
         }
         while self.next.is_none() {
-            let sample = self.cursor.next(&track.index)?;
+            let sample = self.cursor.next(&track.samples.index)?;
             // Text tracks have samples without a text where there is nothing.
             if track.header.kind == TrackKind::Events && usize::try_from(sample.len) == Ok(event::EMPTY_SAMPLE.len()) {
                 continue;
@@ -370,22 +370,22 @@ impl<R: Read + Seek> Frames<R> {
     pub fn seek(&mut self, time_ns: u64) -> Option<u64> {
         let movie = &self.recording.movie;
         let timescale = movie.video.header.timescale;
-        let keyframe = movie.video.index.find_keyframe(from_ns(time_ns, timescale))?;
-        let sample = SampleCursor::at(&movie.video.index, keyframe).next(&movie.video.index)?;
+        let keyframe = movie.video.samples.index.find_keyframe(from_ns(time_ns, timescale))?;
+        let sample = SampleCursor::at(&movie.video.samples.index, keyframe).next(&movie.video.samples.index)?;
         let keyframe_ns = to_ns(sample.time, timescale);
         for (track, position) in TRACKS.iter().zip(&mut self.positions) {
-            let Some(samples) = movie.track(*track) else {
+            let Some(recorded) = movie.track(*track) else {
                 continue;
             };
-            let TrackHeader { timescale, start, .. } = samples.header;
+            let TrackHeader { timescale, start, .. } = recorded.header;
             let number = if *track == Track::Video {
                 keyframe
             } else {
                 let time = i128::from(from_ns(keyframe_ns, timescale)) - i128::from(start);
                 let time = u64::try_from(time.max(0)).unwrap_or(u64::MAX);
-                samples.index.find_end_after(time)
+                recorded.samples.index.find_end_after(time)
             };
-            position.move_to(&samples.index, number);
+            position.move_to(&recorded.samples.index, number);
         }
         Some(keyframe_ns)
     }
@@ -412,10 +412,10 @@ impl<R: Read + Seek> Frames<R> {
         let movie = &self.recording.movie;
         let positions = TRACKS.iter().zip(&mut self.positions);
         let next = positions.filter_map(|(track, position)| {
-            let samples = movie.track(*track)?;
-            Some((position.peek(samples)?, *track, samples, position))
+            let recorded = movie.track(*track)?;
+            Some((position.peek(recorded)?, *track, recorded, position))
         });
-        let Some((time_ns, track, samples, position)) = next.min_by_key(|(time_ns, ..)| *time_ns) else {
+        let Some((time_ns, track, recorded, position)) = next.min_by_key(|(time_ns, ..)| *time_ns) else {
             return Ok(None);
         };
         let Some((sample, _)) = position.next else {
@@ -455,8 +455,8 @@ impl<R: Read + Seek> Frames<R> {
             Track::Audio => {
                 let len = opus::packet_len(&self.sample).ok_or_else(|| invalid("a packet of sound is invalid"))?;
                 // The last packet is shorter when its end is not played.
-                if position.cursor.is_at_end(&samples.index) {
-                    let duration = samples.index.duration() - sample.time;
+                if position.cursor.is_at_end(&recorded.samples.index) {
+                    let duration = recorded.samples.index.duration() - sample.time;
                     let padding = u64::from(len).saturating_sub(duration);
                     frame.discard_padding_ns = to_ns(padding, opus::TIMESCALE);
                 }
@@ -486,7 +486,7 @@ pub fn remux_file(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(
     #[cfg(unix)]
     let input_metadata = input.metadata().map_err(RemuxError::Open)?;
     let recording = Recording::parse(input)?;
-    if recording.movie.video.index.is_empty() {
+    if recording.movie.video.samples.index.is_empty() {
         return Err(MuxError::NoFrames.into());
     }
     #[cfg(unix)]

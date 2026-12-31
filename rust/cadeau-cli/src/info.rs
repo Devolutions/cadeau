@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use xmf_media::Container;
+use xmf_mp4::file::{CodecName, MediaKind, SampleEntry};
 use xmf_webm::{
     CodecId, ParseError, Problem, ProblemKind, Reader, SegmentHeader, SimpleTag, TagTarget, Track, TrackEncoding,
     TrackSettings,
@@ -54,9 +55,17 @@ struct TrackInfo {
 
 #[derive(Debug)]
 enum Kind {
-    Video { width: u32, height: u32 },
-    Audio { sample_rate: f32, channels: u32 },
+    Video {
+        width: u32,
+        height: u32,
+    },
+    Audio {
+        sample_rate: f32,
+        channels: u32,
+    },
     Text,
+    /// Other data, such as time codes.
+    Other,
 }
 
 /// What the frames of a track are.
@@ -127,10 +136,25 @@ fn size_of(path: &Path, file: &File) -> Result<u64, Failure> {
 fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
     let failure = |error: xmf_mp4::ParseError| Failure::read(path, &error);
     let size = size_of(path, &file)?;
-    let recording = xmf_mp4::Recording::parse(file).map_err(failure)?;
+    let reader = xmf_mp4::file::Reader::new(&file).map_err(failure)?;
+    let recording = match xmf_mp4::Recording::parse(&file) {
+        Ok(recording) => {
+            let extras = usize::from(recording.audio().is_some()) + usize::from(recording.has_events());
+            if reader.tracks().len() != 1 + extras {
+                return read_any_mp4(path, reader, size);
+            }
+            recording
+        }
+        Err(xmf_mp4::ParseError::Io(error)) => return Err(Failure::read(path, &error)),
+        // It does not come from this library.
+        Err(_) => return read_any_mp4(path, reader, size),
+    };
     let dimensions = recording.dimensions();
     let codec = match recording.codec() {
         xmf_mp4::Codec::H264 => "h264",
+        xmf_mp4::Codec::Av1 => "av1",
+        xmf_mp4::Codec::Vp9 => "vp9",
+        xmf_mp4::Codec::Vp8 => "vp8",
         _ => "unknown",
     };
     let duration_ns = recording.duration_ns();
@@ -189,6 +213,95 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
         problems: Vec::new(),
         outcome: Outcome::Done,
     })
+}
+
+/// Reads a file that other programs made, with any tracks.
+fn read_any_mp4(path: &Path, mut reader: xmf_mp4::file::Reader<&File>, size: u64) -> Result<Info, Failure> {
+    let mut tracks = Vec::new();
+    for (number, track) in (1..=u8::MAX).zip(reader.tracks()) {
+        let is_encrypted = track.entries.iter().any(SampleEntry::is_encrypted);
+        tracks.push(TrackInfo {
+            number,
+            kind: describe_mp4_track(track),
+            codec: name_mp4_codec(track.entries.first()),
+            name: track.name.clone(),
+            key_id: None,
+            frames: if is_encrypted {
+                Err(TrackEncoding::Encrypted)
+            } else {
+                Ok(Frames::default())
+            },
+        });
+    }
+    for number in 0..reader.tracks().len() {
+        let is_read = tracks.get(number).is_some_and(|track| track.frames.is_ok());
+        reader.set_track_enabled(number, is_read);
+    }
+    while let Some(packet) = reader.next_packet().map_err(|error| Failure::read(path, &error))? {
+        if let Some(Ok(frames)) = tracks.get_mut(packet.track).map(|track| &mut track.frames) {
+            // What is before the start is only for the decoder.
+            let time_ns = u64::try_from(packet.presentation_ns).unwrap_or(0);
+            frames.add(time_ns, 0, packet.is_keyframe, packet.data);
+        }
+    }
+    let tags = reader.tags().iter().map(|(name, value)| TagInfo {
+        name: name.clone(),
+        value: value.clone(),
+        target: None,
+    });
+    Ok(Info {
+        container: Container::Mp4,
+        size,
+        duration_ns: reader.duration_ns(),
+        is_finished: None,
+        title: None,
+        tags: tags.collect(),
+        tracks,
+        chapters: Vec::new(),
+        signatures: 0,
+        problems: Vec::new(),
+        outcome: Outcome::Done,
+    })
+}
+
+fn describe_mp4_track(track: &xmf_mp4::file::Track) -> Kind {
+    let entry = track.entries.first();
+    match track.kind {
+        MediaKind::Video => {
+            let size = entry.and_then(SampleEntry::dimensions);
+            Kind::Video {
+                width: size.map_or(0, |size| size.width),
+                height: size.map_or(0, |size| size.height),
+            }
+        }
+        MediaKind::Audio => {
+            let settings = entry.and_then(SampleEntry::audio);
+            let sample_rate = settings.map_or(0.0, |settings| settings.sample_rate);
+            Kind::Audio {
+                // Rates above 65535 are often missing. The times then have the same unit.
+                #[allow(clippy::cast_possible_truncation, reason = "a rate does not need more precision")]
+                sample_rate: if sample_rate > 0.0 {
+                    sample_rate
+                } else {
+                    f64::from(track.timescale)
+                } as f32,
+                channels: settings.map_or(0, |settings| settings.channels),
+            }
+        }
+        MediaKind::Text => Kind::Text,
+        _ => Kind::Other,
+    }
+}
+
+/// Returns the usual name of a codec, or its type in the file if this program does not know it.
+fn name_mp4_codec(entry: Option<&SampleEntry>) -> String {
+    match entry.map(|entry| (entry.codec(), entry.format())) {
+        None => "unknown".to_owned(),
+        // The events of recordings have this name.
+        Some((CodecName::TimedText, _)) => "tx3g".to_owned(),
+        Some((CodecName::Unknown, format)) => to_text(&format),
+        Some((codec, _)) => codec.to_string(),
+    }
 }
 
 fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure> {
@@ -380,6 +493,7 @@ fn track_to_json(track: &TrackInfo) -> Object {
             .with("sampleRate", sample_rate)
             .with("channels", u64::from(channels)),
         Kind::Text => object.with("type", "text").with("codec", codec),
+        Kind::Other => object.with("type", "other").with("codec", codec),
     };
     let object = object.with_some("name", track.name.as_deref());
     let object = match &track.frames {
@@ -457,6 +571,8 @@ fn write_track(track: &TrackInfo, output: &mut dyn Write) -> io::Result<()> {
         "vp9" => "VP9".to_owned(),
         "av1" => "AV1".to_owned(),
         "h264" => "H.264".to_owned(),
+        "hevc" => "HEVC".to_owned(),
+        "aac" | "mp3" | "flac" | "alac" => track.codec.to_ascii_uppercase(),
         "opus" => "Opus".to_owned(),
         "vorbis" => "Vorbis".to_owned(),
         "webvtt" => "WebVTT".to_owned(),
@@ -474,6 +590,7 @@ fn write_track(track: &TrackInfo, output: &mut dyn Write) -> io::Result<()> {
             )?;
         }
         Kind::Text => write!(output, "Text, {codec}")?,
+        Kind::Other => write!(output, "Other, {codec}")?,
     }
     if let Some(name) = &track.name {
         write!(output, ", {}", quoted(name.as_ref()))?;

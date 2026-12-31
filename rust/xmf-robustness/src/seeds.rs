@@ -1396,6 +1396,188 @@ pub(crate) fn mp4() -> Vec<Seed> {
     seeds
 }
 
+/// Files with any kind of track.
+pub(crate) fn any_mp4() -> Vec<Seed> {
+    let mut seeds = mp4();
+    for is_fragmented in [false, true] {
+        let file = other_mp4_file(is_fragmented);
+        let reader = xmf_mp4::file::Reader::new(Cursor::new(&file)).expect("the file is valid");
+        assert!(reader.damage().is_none(), "{:?}", reader.damage());
+        assert!(reader.tracks().iter().all(|track| track.packet_count() > 0));
+        for options in [&[0][..], &[4, 1, 0, 1, 0, 2, 0, 25 * 4 + 1, 5, 0, 0, 9, 0]] {
+            seeds.push(Seed {
+                data: [options, &file].concat(),
+                starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
+}
+
+fn mp4_box(kind: &[u8; 4], payload: &[&[u8]]) -> Vec<u8> {
+    let payload = payload.concat();
+    let len = u32::try_from(8 + payload.len()).unwrap_or(0).to_be_bytes();
+    [&len[..], kind, &payload].concat()
+}
+
+/// Makes a file with frames in another order than their times, sound without compression, and the boxes that recordings do not have.
+fn other_mp4_file(is_fragmented: bool) -> Vec<u8> {
+    fn ints(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|value| value.to_be_bytes()).collect()
+    }
+    let start = mp4_box(b"ftyp", &[b"qt  \0\0\0\0isom"]);
+    let samples: Vec<u8> = (0..=255).cycle().take(900).collect();
+    let data = mp4_box(b"mdat", &[&samples]);
+    // The video has 100 bytes, and the sound has the others.
+    let video_offset = 28;
+    let sound_offset = video_offset + 100;
+
+    let track = |id: u32, handler: &[u8; 4], entry: &[u8], tables: &[u8], extras: &[u8]| {
+        let mut header = ints(&[7, 0, 1000, id, 0, 5, 0, 0, 1, 0x100_0000]);
+        header.extend_from_slice(&ints(&[
+            0,
+            1 << 16,
+            0,
+            u32::MAX << 16,
+            0,
+            0,
+            0,
+            0,
+            1 << 30,
+            64 << 16,
+            64 << 16,
+        ]));
+        let references = mp4_box(b"dref", &[&ints(&[0, 1]), &mp4_box(b"url ", &[&ints(&[1])])]);
+        let table = [&mp4_box(b"stsd", &[&ints(&[0, 1]), entry]), tables].concat();
+        let media = [
+            mp4_box(b"mdhd", &[&ints(&[0, 0, 0, 1000, 0, 0x15C7_0000])]),
+            mp4_box(b"hdlr", &[&ints(&[0, 0]), handler, &[0; 12], b"Handler\0"]),
+            mp4_box(b"elng", &[&[0; 4], b"en-US\0"]),
+            mp4_box(
+                b"minf",
+                &[&mp4_box(b"dinf", &[&references]), &mp4_box(b"stbl", &[&table])],
+            ),
+        ];
+        let edits = mp4_box(
+            b"edts",
+            &[&mp4_box(
+                b"elst",
+                &[&ints(&[0, 2, 1, u32::MAX, 1 << 16, 4, 40, 1 << 16])],
+            )],
+        );
+        let name = mp4_box(b"udta", &[&mp4_box(b"name", &[b"Name"]), &[0; 4]]);
+        let reference = mp4_box(b"tref", &[&mp4_box(b"cdsc", &[&ints(&[1, 2])])]);
+        let media = mp4_box(b"mdia", &[&media.concat()]);
+        mp4_box(
+            b"trak",
+            &[&mp4_box(b"tkhd", &[&header]), &edits, &reference, &media, &name, extras],
+        )
+    };
+    let mut fixed = [0; 78];
+    fixed[7] = 1;
+    fixed[25] = 64;
+    fixed[27] = 64;
+    let video_boxes = [
+        mp4_box(b"hvcC", &[&[1; 24]]),
+        mp4_box(b"colr", &[b"nclx", &[0, 9, 0, 16, 0, 9, 0]]),
+        mp4_box(b"clap", &[&ints(&[60, 1, 60, 1, 0, 1, 0, 1])]),
+        mp4_box(b"mdcv", &[&[1; 24]]),
+        mp4_box(b"clli", &[&[1; 4]]),
+        mp4_box(b"sinf", &[&mp4_box(b"frma", &[b"hvc1"])]),
+    ];
+    let video_entry = mp4_box(b"encv", &[&fixed, &video_boxes.concat()]);
+    let video_tables = [
+        mp4_box(b"stts", &[&ints(&[0, 2, 9, 40, 1, 20])]),
+        mp4_box(b"stss", &[&ints(&[0, 2, 1, 6])]),
+        mp4_box(b"ctts", &[&ints(&[0, 3, 1, 40, 1, 120, 8, 0])]),
+        mp4_box(
+            b"sdtp",
+            &[&[0; 4], &[0x20, 0x10, 0x18, 0x18, 0x10, 0x20, 0x10, 0x18, 0x18, 0x10]],
+        ),
+        mp4_box(b"stsc", &[&ints(&[0, 1, 1, 5, 1])]),
+        mp4_box(b"stz2", &[&ints(&[0, 8, 10]), &[20, 5, 5, 5, 5, 40, 5, 5, 5, 5]]),
+        mp4_box(b"co64", &[&ints(&[0, 2, 0, video_offset, 0, video_offset + 40])]),
+    ];
+    let mut sound = [0; 28 + 16];
+    sound[7] = 1;
+    sound[9] = 1;
+    sound[17] = 1;
+    sound[19] = 16;
+    sound[24] = 31;
+    // It describes MPEG audio too, so that both ways are tried.
+    let stream = [
+        &[0; 4][..],
+        &[3, 23, 0, 0, 0, 4, 17, 0x40],
+        &[0; 12],
+        &[5, 2, 0x12, 0x10],
+    ]
+    .concat();
+    let sound_boxes = mp4_box(b"wave", &[&mp4_box(b"enda", &[&[0, 1]]), &mp4_box(b"esds", &[&stream])]);
+    let sound_entry = mp4_box(b"in24", &[&sound, &sound_boxes]);
+    let sound_tables = [
+        mp4_box(b"stts", &[&ints(&[0, 1, 260, 1])]),
+        mp4_box(b"stsc", &[&ints(&[0, 1, 1, 130, 1])]),
+        mp4_box(b"stsz", &[&ints(&[0, 1, 260])]),
+        mp4_box(b"stco", &[&ints(&[0, 2, sound_offset, sound_offset + 390])]),
+    ];
+    let empty_tables = [
+        mp4_box(b"stts", &[&ints(&[0, 0])]),
+        mp4_box(b"stsc", &[&ints(&[0, 0])]),
+        mp4_box(b"stsz", &[&ints(&[0, 0, 0])]),
+        mp4_box(b"stco", &[&ints(&[0, 0])]),
+    ];
+    let tables = |full: &[Vec<u8>]| {
+        if is_fragmented {
+            empty_tables.concat()
+        } else {
+            full.concat()
+        }
+    };
+    let mut movie = vec![
+        mp4_box(b"mvhd", &[&ints(&[0, 1000, 1000, 100, 38]), &[0; 80]]),
+        track(1, b"vide", &video_entry, &tables(&video_tables), &[]),
+        track(2, b"soun", &sound_entry, &tables(&sound_tables), &[]),
+    ];
+    if !is_fragmented {
+        return [start, data, mp4_box(b"moov", &[&movie.concat()])].concat();
+    }
+    let defaults =
+        [[0, 1, 1, 40, 10, 0x101_0000], [0, 2, 1, 1, 3, 0]].map(|values| mp4_box(b"trex", &[&ints(&values)]));
+    movie.push(mp4_box(b"mvex", &[&defaults.concat()]));
+    let runs = [
+        mp4_box(b"tfhd", &[&ints(&[0, 1])]),
+        mp4_box(b"tfdt", &[&ints(&[0, 100])]),
+        mp4_box(
+            b"trun",
+            &[&ints(&[
+                0x0100_0A05,
+                3,
+                8,
+                0x200_0000,
+                10,
+                40,
+                20,
+                u32::MAX - 39,
+                10,
+                0,
+            ])],
+        ),
+    ];
+    let sound_runs = [
+        mp4_box(b"tfhd", &[&ints(&[0, 2])]),
+        mp4_box(b"trun", &[&ints(&[0, 260])]),
+        mp4_box(b"trun", &[&ints(&[0, 1])]),
+    ];
+    let fragment = mp4_box(
+        b"moof",
+        &[
+            &mp4_box(b"traf", &[&runs.concat()]),
+            &mp4_box(b"traf", &[&sound_runs.concat()]),
+        ],
+    );
+    [start, mp4_box(b"moov", &[&movie.concat()]), fragment, data].concat()
+}
+
 /// Calls for the writer of MP4 files. The first byte of each one has its kind, and how much time goes by before it.
 pub(crate) fn mp4_writer() -> Vec<Seed> {
     use xmf_mp4::Codec;

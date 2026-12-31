@@ -5,8 +5,8 @@
 use xmf_bitstream::vp9::{level_of, KeyFrame, Subsampling};
 use xmf_bitstream::{vp8, Size};
 
-use crate::boxes::{kind, put_full_box, put_u16, FourCc, BOX_HEADER_LEN};
-use crate::codec::{entry_boxes, Description};
+use crate::boxes::{kind, put_full_box, put_u16, FourCc};
+use crate::codec::Description;
 use crate::header::{Colour, Dimensions};
 
 pub(crate) const VP8_FORMAT: FourCc = *b"vp08";
@@ -134,10 +134,9 @@ impl Packager {
     }
 }
 
-/// Returns the colours that a `vpcC` box tells, if it tells some.
-pub(crate) fn entry_colour(entry: &[u8]) -> Option<Colour> {
-    let (_, config) = entry_boxes(entry).find(|(kind, _)| *kind == kind::VPCC)?;
-    let &[1, _, _, _, _, _, format, primaries, transfer, matrix, ..] = config.get(BOX_HEADER_LEN..)? else {
+/// Returns the colours that the content of a `vpcC` box tells, if it tells some.
+pub(crate) fn parse_colour(content: &[u8]) -> Option<Colour> {
+    let &[1, _, _, _, _, _, format, primaries, transfer, matrix, ..] = content else {
         return None;
     };
     let is_known = [primaries, transfer, matrix].iter().any(|code| *code != UNSPECIFIED);

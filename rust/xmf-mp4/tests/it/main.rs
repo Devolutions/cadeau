@@ -11,6 +11,7 @@ mod large;
 mod mux;
 mod outputs;
 mod parameter_sets;
+mod reader;
 mod remux;
 mod retry;
 mod streams;

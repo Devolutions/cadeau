@@ -8,14 +8,18 @@ pub(crate) const MAX_SAMPLE_DURATION: u64 = i32::MAX as u64;
 
 /// The samples of a track, in the order of their timestamps.
 ///
-/// Runs and chunks make it about as small as in the file: 4 bytes per sample, 8 more when the duration changes, 4 more
-/// for key frames, and 16 bytes per chunk.
+/// Runs and chunks make it about as small as in the file: 4 bytes per sample, 8 more when the duration or the composition offset
+/// changes, 4 more for key frames if there are other frames, and 24 bytes per chunk.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SampleIndex {
     sizes: Vec<u32>,
     runs: Vec<Run>,
-    /// Numbers of the key frames, starting at 1.
-    keyframes: Vec<u32>,
+    /// How much later samples are shown than decoded. Empty as long as this is zero.
+    offsets: Vec<OffsetRun>,
+    /// Numbers of the key frames, starting at 1. Absent as long as all the samples are key frames.
+    keyframes: Option<Vec<u32>>,
+    /// What each sample tells about the others that it needs. Empty as long as nothing is known.
+    dependencies: Vec<u8>,
     chunks: Vec<Chunk>,
     duration: u64,
     data_len: u64,
@@ -26,6 +30,13 @@ pub(crate) struct SampleIndex {
 pub(crate) struct Run {
     pub(crate) count: u32,
     pub(crate) duration: u32,
+}
+
+/// Consecutive samples that have the same composition offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OffsetRun {
+    pub(crate) count: u32,
+    pub(crate) offset: i32,
 }
 
 /// Consecutive samples whose data is contiguous.
@@ -45,8 +56,24 @@ pub(crate) struct Sample {
     pub(crate) offset: u64,
     pub(crate) len: u32,
     pub(crate) time: u64,
+    pub(crate) duration: u32,
+    /// How much later it is shown than decoded.
+    pub(crate) composition_offset: i32,
     pub(crate) is_keyframe: bool,
+    /// As in an `sdtp` box, or zero if nothing is known.
+    pub(crate) dependencies: u8,
     pub(crate) description: u32,
+}
+
+/// What is known of a sample besides its position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NewSample {
+    pub(crate) len: u32,
+    pub(crate) duration: u32,
+    pub(crate) composition_offset: i32,
+    pub(crate) is_keyframe: bool,
+    /// As in an `sdtp` box.
+    pub(crate) dependencies: u8,
 }
 
 impl SampleIndex {
@@ -67,18 +94,57 @@ impl SampleIndex {
     /// Adds a sample to the last chunk. Returns `false` when there are too many samples, or no chunk.
     #[must_use]
     pub(crate) fn push_sample(&mut self, len: u32, duration: u32, is_keyframe: bool) -> bool {
-        let Some(chunk) = self.chunks.last_mut().filter(|_| self.sizes.len() < MAX_SAMPLES) else {
+        self.push(NewSample {
+            len,
+            duration,
+            is_keyframe,
+            ..NewSample::default()
+        })
+    }
+
+    /// Like [`push_sample`](Self::push_sample), with all that a sample can have.
+    #[must_use]
+    pub(crate) fn push(&mut self, sample: NewSample) -> bool {
+        let NewSample { len, duration, .. } = sample;
+        let count = self.sizes.len();
+        let Some(chunk) = self.chunks.last_mut().filter(|_| count < MAX_SAMPLES) else {
             return false;
         };
         chunk.len += u64::from(len);
         self.data_len += u64::from(len);
         chunk.sample_count += 1;
+        let previous = self.len();
         self.sizes.push(len);
-        if is_keyframe {
-            self.keyframes.push(self.len());
+        match &mut self.keyframes {
+            Some(keyframes) if sample.is_keyframe => keyframes.push(previous + 1),
+            None if !sample.is_keyframe => self.keyframes = Some((1..=previous).collect()),
+            _ => {}
+        }
+        if sample.composition_offset != 0 || !self.offsets.is_empty() {
+            self.push_offset(previous, sample.composition_offset);
+        }
+        if sample.dependencies != 0 && self.dependencies.is_empty() {
+            self.dependencies.resize(count, 0);
+        }
+        if sample.dependencies != 0 || !self.dependencies.is_empty() {
+            self.dependencies.push(sample.dependencies);
         }
         self.push_duration(duration);
         true
+    }
+
+    /// Adds the composition offset of a sample. The ones before have none if this is the first run.
+    fn push_offset(&mut self, previous: u32, offset: i32) {
+        if self.offsets.is_empty() && previous > 0 {
+            self.offsets.push(OffsetRun {
+                count: previous,
+                offset: 0,
+            });
+        }
+        match self.offsets.last_mut() {
+            Some(run) if run.offset == offset => run.count += 1,
+            _ => self.offsets.push(OffsetRun { count: 1, offset }),
+        }
     }
 
     fn push_duration(&mut self, duration: u32) {
@@ -121,8 +187,14 @@ impl SampleIndex {
         &self.runs
     }
 
-    pub(crate) fn keyframes(&self) -> &[u32] {
-        &self.keyframes
+    /// Numbers of the key frames, starting at 1, or `None` if all the samples are key frames.
+    pub(crate) fn keyframes(&self) -> Option<&[u32]> {
+        self.keyframes.as_deref()
+    }
+
+    /// Composition offsets, or nothing if they are all zero.
+    pub(crate) fn offsets(&self) -> &[OffsetRun] {
+        &self.offsets
     }
 
     /// The chunks that have samples.
@@ -152,8 +224,46 @@ impl SampleIndex {
             }
             rest -= duration;
         }
-        let after = self.keyframes.partition_point(|number| *number <= started);
-        self.keyframes.get(after.saturating_sub(1)).map(|number| number - 1)
+        let Some(keyframes) = &self.keyframes else {
+            return (!self.is_empty()).then(|| started.saturating_sub(1));
+        };
+        let after = keyframes.partition_point(|number| *number <= started);
+        keyframes.get(after.saturating_sub(1)).map(|number| number - 1)
+    }
+
+    /// Returns the position of the key frame that comes before a sample, or after it.
+    pub(crate) fn find_other_keyframe(&self, position: u32, is_before: bool) -> Option<u32> {
+        let Some(keyframes) = &self.keyframes else {
+            let other = if is_before {
+                position.checked_sub(1)
+            } else {
+                position.checked_add(1)
+            };
+            return other.filter(|other| *other < self.len());
+        };
+        let found = if is_before {
+            keyframes.partition_point(|number| *number <= position).checked_sub(1)?
+        } else {
+            keyframes.partition_point(|number| *number <= position.saturating_add(1))
+        };
+        keyframes.get(found).map(|number| number - 1)
+    }
+
+    /// Makes the last sample end at `time`, if it starts before.
+    pub(crate) fn set_end(&mut self, time: u64) {
+        let Some(run) = self.runs.last_mut() else {
+            return;
+        };
+        let start = self.duration - u64::from(run.duration);
+        let Some(duration) = time.checked_sub(start) else {
+            return;
+        };
+        run.count -= 1;
+        if run.count == 0 {
+            self.runs.pop();
+        }
+        self.duration = start;
+        self.push_duration(u32::try_from(duration.min(MAX_SAMPLE_DURATION)).unwrap_or(0));
     }
 
     /// Total duration.
@@ -201,6 +311,8 @@ pub(crate) struct SampleCursor {
     bytes_in_chunk: u64,
     run: usize,
     samples_in_run: u32,
+    offset_run: usize,
+    samples_in_offset_run: u32,
     keyframe: usize,
     time: u64,
 }
@@ -208,8 +320,9 @@ pub(crate) struct SampleCursor {
 impl SampleCursor {
     /// Returns the cursor before the sample at `position`, which starts at 0.
     pub(crate) fn at(index: &SampleIndex, position: u32) -> Self {
+        let keyframes = index.keyframes().unwrap_or_default();
         let mut cursor = Self {
-            keyframe: index.keyframes.partition_point(|number| *number <= position),
+            keyframe: keyframes.partition_point(|number| *number <= position),
             ..Self::default()
         };
         let mut rest = position;
@@ -221,6 +334,15 @@ impl SampleCursor {
             }
             rest -= run.count;
             cursor.run += 1;
+        }
+        let mut rest = position;
+        for run in &index.offsets {
+            cursor.samples_in_offset_run = rest.min(run.count);
+            if rest <= run.count {
+                break;
+            }
+            rest -= run.count;
+            cursor.offset_run += 1;
         }
         let mut rest = position;
         for chunk in &index.chunks {
@@ -248,6 +370,7 @@ impl SampleCursor {
     /// Returns the next sample of `index`, which must always be the same one.
     pub(crate) fn next(&mut self, index: &SampleIndex) -> Option<Sample> {
         let len = *index.sizes.get(self.sample)?;
+        let dependencies = index.dependencies.get(self.sample).copied().unwrap_or(0);
         self.sample += 1;
 
         let mut chunk = index.chunks.get(self.chunk)?;
@@ -270,18 +393,34 @@ impl SampleCursor {
         let time = self.time;
         self.time += u64::from(run.duration);
 
-        let is_keyframe = index
-            .keyframes
-            .get(self.keyframe)
-            .is_some_and(|number| usize::try_from(*number).ok() == Some(self.sample));
-        if is_keyframe {
-            self.keyframe += 1;
+        let mut composition_offset = 0;
+        if let Some(mut offsets) = index.offsets.get(self.offset_run) {
+            if self.samples_in_offset_run == offsets.count {
+                self.offset_run += 1;
+                self.samples_in_offset_run = 0;
+                offsets = index.offsets.get(self.offset_run)?;
+            }
+            self.samples_in_offset_run += 1;
+            composition_offset = offsets.offset;
         }
+
+        let is_keyframe = match &index.keyframes {
+            None => true,
+            Some(keyframes) => {
+                let next = keyframes.get(self.keyframe);
+                let is_next = next.is_some_and(|number| usize::try_from(*number).ok() == Some(self.sample));
+                self.keyframe += usize::from(is_next);
+                is_next
+            }
+        };
         Some(Sample {
             offset,
             len,
             time,
+            duration: run.duration,
+            composition_offset,
             is_keyframe,
+            dependencies,
             description: chunk.description,
         })
     }
@@ -304,11 +443,21 @@ mod tests {
                 let duration = [10, 10, 10, 0, 0, 7, 7, 25][number % 8];
                 let is_keyframe = [2, 3, 4, 9, 15].contains(&number);
                 let len = 5 + u32::try_from(number).expect("small number");
-                assert!(index.push_sample(len, duration, is_keyframe));
+                let composition_offset = [0, 0, 5, 5, -3, 0, 0][number % 7];
+                assert!(index.push(NewSample {
+                    len,
+                    duration,
+                    composition_offset,
+                    is_keyframe,
+                    dependencies: 0,
+                }));
                 samples.push(Sample {
                     offset,
                     len,
                     time,
+                    duration,
+                    composition_offset,
+                    dependencies: 0,
                     is_keyframe,
                     description: chunk % 2,
                 });
@@ -356,5 +505,62 @@ mod tests {
         without.push_chunk(0, 0);
         assert!(without.push_sample(1, 1, false));
         assert_eq!(without.find_keyframe(0), None);
+    }
+
+    #[test]
+    fn the_key_frames_around_a_sample_are_found() {
+        let (index, samples) = index();
+        for position in 0..samples.len() {
+            let is_keyframe = |sample: &Sample| sample.is_keyframe;
+            let before = samples[..position].iter().rposition(is_keyframe);
+            let after = samples[position + 1..].iter().position(is_keyframe);
+            let found = [true, false].map(|is_before| {
+                let number = u32::try_from(position).expect("there are few samples");
+                let found = index.find_other_keyframe(number, is_before);
+                found.map(|position| position as usize)
+            });
+            assert_eq!(found, [before, after.map(|after| position + 1 + after)], "{position}");
+        }
+    }
+
+    #[test]
+    fn a_track_of_key_frames_needs_no_list() {
+        let mut index = SampleIndex::default();
+        assert_eq!(index.find_keyframe(0), None);
+        index.push_chunk(0, 0);
+        for _ in 0..5 {
+            assert!(index.push_sample(1, 10, true));
+        }
+        assert_eq!(index.keyframes(), None);
+        assert_eq!(
+            [0, 9, 10, 1000].map(|time| index.find_keyframe(time)),
+            [0, 0, 1, 4].map(Some)
+        );
+        assert_eq!(index.find_other_keyframe(4, false), None);
+        assert_eq!(index.find_other_keyframe(4, true), Some(3));
+        assert!(SampleCursor::at(&index, 3)
+            .next(&index)
+            .is_some_and(|sample| sample.is_keyframe));
+        assert!(index.push_sample(1, 10, false) && index.push_sample(1, 10, true));
+        assert_eq!(index.keyframes(), Some(&[1, 2, 3, 4, 5, 7][..]));
+    }
+
+    #[test]
+    fn the_last_sample_can_end_at_another_time() {
+        let mut index = SampleIndex::default();
+        index.set_end(5);
+        index.push_chunk(0, 0);
+        assert!(index.push_sample(1, 10, true) && index.push_sample(1, 10, true));
+        for (end, expected) in [
+            (25, 25),
+            (12, 12),
+            (10, 10),
+            (9, 10),
+            (u64::MAX, 10 + MAX_SAMPLE_DURATION),
+        ] {
+            index.set_end(end);
+            assert_eq!(index.duration(), expected);
+        }
+        assert_eq!(index.len(), 2);
     }
 }

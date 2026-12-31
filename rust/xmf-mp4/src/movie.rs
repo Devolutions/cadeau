@@ -387,10 +387,11 @@ fn put_sample_tables(out: &mut Vec<u8>, track: &TrackHeader, index: &SampleIndex
         }
     });
     // Without this box, all the samples are key frames.
-    if matches!(track.kind, TrackKind::Video(_)) && index.keyframes().len() < index.sizes().len() {
+    let keyframes = index.keyframes().filter(|_| matches!(track.kind, TrackKind::Video(_)));
+    if let Some(keyframes) = keyframes {
         put_full_box(out, kind::STSS, 0, 0, |out| {
-            put_u32(out, to_u32(index.keyframes().len()));
-            index.keyframes().iter().for_each(|number| put_u32(out, *number));
+            put_u32(out, to_u32(keyframes.len()));
+            keyframes.iter().for_each(|number| put_u32(out, *number));
         });
     }
 

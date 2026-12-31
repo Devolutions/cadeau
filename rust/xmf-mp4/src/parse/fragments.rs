@@ -3,8 +3,10 @@
 use std::io::{Read, Seek};
 
 use super::source::{Element, Source};
-use super::{InputSample, Movie, ParseError, Pushed, Result, TrackSamples};
+use super::tables::{push_groups, signed};
+use super::{Description, Grouping, ParseError, Pushed, Result, Rules, TrackSamples};
 use crate::boxes::kind;
+use crate::index::NewSample;
 use crate::movie::DELTA_SAMPLE_FLAGS;
 
 /// Flag of the samples where a player cannot start.
@@ -20,19 +22,28 @@ pub(super) struct FragmentDefaults {
     flags: u32,
 }
 
-/// Reads the defaults of a track from an `mvex`.
-pub(super) fn read_defaults<R: Read + Seek>(
+impl FragmentDefaults {
+    /// Those of a track for which the file has none.
+    pub(super) const NONE: Self = Self {
+        description: 1,
+        duration: 0,
+        len: 0,
+        flags: DELTA_SAMPLE_FLAGS,
+    };
+}
+
+/// Reads the defaults of the tracks from an `mvex`.
+pub(crate) fn read_defaults<R: Read + Seek>(
     source: &mut Source<R>,
     parent: Element,
-    track_id: u32,
-) -> Result<FragmentDefaults> {
-    let mut defaults = None;
+    movie: &mut impl Description,
+) -> Result<()> {
     source.for_each_child(parent.start, parent.end, |source, element| {
         if element.kind == kind::TREX {
             element.check_len(24)?;
             let [_, id, description, duration, len, flags] = read_integers(source, element.start)?;
-            if id == track_id {
-                defaults = Some(FragmentDefaults {
+            if let Some(track) = movie.track_mut(id) {
+                track.defaults = Some(FragmentDefaults {
                     description,
                     duration,
                     len,
@@ -41,13 +52,7 @@ pub(super) fn read_defaults<R: Read + Seek>(
             }
         }
         Ok(())
-    })?;
-    Ok(defaults.unwrap_or(FragmentDefaults {
-        description: 1,
-        duration: 0,
-        len: 0,
-        flags: DELTA_SAMPLE_FLAGS,
-    }))
+    })
 }
 
 fn read_integers<R: Read + Seek, const N: usize>(source: &mut Source<R>, offset: u64) -> Result<[u32; N]> {
@@ -64,11 +69,13 @@ fn read_integers<R: Read + Seek, const N: usize>(source: &mut Source<R>, offset:
 pub(super) fn read_fragment<R: Read + Seek>(
     source: &mut Source<R>,
     fragment: Element,
-    movie: &mut Movie,
+    movie: &mut impl Description,
 ) -> Result<()> {
+    // Without another position, the data of a track follows the one of the previous track.
+    let mut next = fragment.offset;
     source.for_each_child(fragment.start, fragment.end, |source, element| {
         if element.kind == kind::TRAF {
-            read_track_fragment(source, element, fragment.offset, movie)?;
+            next = read_track_fragment(source, element, fragment.offset, next, movie)?;
         }
         Ok(())
     })
@@ -95,28 +102,31 @@ impl<R: Read + Seek> Fields<'_, R> {
     }
 }
 
+/// Reads a `traf`, whose data can start at `next`. Returns where the data of the next one can start.
 fn read_track_fragment<R: Read + Seek>(
     source: &mut Source<R>,
     parent: Element,
     fragment_offset: u64,
-    movie: &mut Movie,
-) -> Result<()> {
+    next: u64,
+    movie: &mut impl Description,
+) -> Result<u64> {
     const HAS_BASE_OFFSET: u32 = 0x1;
     const HAS_DESCRIPTION: u32 = 0x2;
     const HAS_DURATION: u32 = 0x8;
     const HAS_LEN: u32 = 0x10;
     const HAS_FLAGS: u32 = 0x20;
+    const STARTS_AT_FRAGMENT: u32 = 0x2_0000;
 
     let [header, time] = source.find_children(parent, [kind::TFHD, kind::TFDT])?;
     let header = header.ok_or_else(|| ParseError::invalid(parent.offset, "a fragment has no header"))?;
     let (_, flags) = source.read_version(header)?;
     header.check_len(8)?;
     let track_id = source.read_u32(header.start + 4)?;
-    let Some(track) = movie.tracks_mut().find(|track| track.id == track_id) else {
-        return Ok(());
+    let Some(track) = movie.track_mut(track_id) else {
+        return Ok(next);
     };
     let Some(mut defaults) = track.defaults else {
-        return Ok(());
+        return Ok(next);
     };
     let mut fields = Fields {
         source,
@@ -124,7 +134,11 @@ fn read_track_fragment<R: Read + Seek>(
         flags,
         position: 8,
     };
-    let mut base = fragment_offset;
+    let mut base = if flags & STARTS_AT_FRAGMENT == 0 && track.rules == Rules::Any {
+        next
+    } else {
+        fragment_offset
+    };
     if let (Some(high), Some(low)) = (fields.next(HAS_BASE_OFFSET)?, fields.next(HAS_BASE_OFFSET)?) {
         base = u64::from(high) << 32 | u64::from(low);
     }
@@ -133,10 +147,7 @@ fn read_track_fragment<R: Read + Seek>(
     defaults.len = fields.next(HAS_LEN)?.unwrap_or(defaults.len);
     defaults.flags = fields.next(HAS_FLAGS)?.unwrap_or(defaults.flags);
 
-    let description = description
-        .checked_sub(1)
-        .filter(|position| usize::try_from(*position).is_ok_and(|position| position < track.header.descriptions.len()))
-        .ok_or_else(|| ParseError::invalid(header.offset, "a fragment has no sample entry"))?;
+    let description = track.check_description(description, header.offset)?;
 
     if let Some(element) = time {
         let is_large = source.read_version(element)?.0 == 1;
@@ -148,30 +159,31 @@ fn read_track_fragment<R: Read + Seek>(
         };
         // The last sample lasts until this one. Times are relative to the first fragment.
         let start = start.saturating_sub(*track.first_time.get_or_insert(start));
-        track
-            .index
-            .extend_last_sample(start.saturating_sub(track.index.duration()));
+        if track.rules == Rules::Recording {
+            let missing = start.saturating_sub(track.index.duration());
+            track.index.extend_last_sample(missing);
+        } else {
+            // It can also be shorter: otherwise, small differences would add up.
+            track.index.set_end(start);
+        }
     }
 
-    let mut offset = Some(base);
+    let mut offset = base;
+    let mut is_complete = true;
     source.for_each_child(parent.start, parent.end, |source, element| {
-        if element.kind == kind::TRUN {
-            if let Some(start) = offset {
-                offset = read_run(
-                    source,
-                    element,
-                    Run {
-                        base,
-                        start,
-                        description,
-                    },
-                    defaults,
-                    track,
-                )?;
-            }
+        if element.kind == kind::TRUN && is_complete {
+            let run = Run {
+                base,
+                start: offset,
+                description,
+            };
+            let end = read_run(source, element, run, defaults, track)?;
+            is_complete = end.is_some();
+            offset = end.unwrap_or(offset);
         }
         Ok(())
-    })
+    })?;
+    Ok(offset)
 }
 
 /// Where the samples of a run are.
@@ -211,9 +223,8 @@ fn read_run<R: Read + Seek>(
     let mut offset = match fields.next(HAS_DATA_OFFSET)? {
         Some(data_offset) => {
             // The offset is signed.
-            let data_offset = i64::from(i32::from_be_bytes(data_offset.to_be_bytes()));
             run.base
-                .checked_add_signed(data_offset)
+                .checked_add_signed(signed(data_offset).into())
                 .ok_or_else(|| ParseError::invalid(element.offset, "a fragment has an invalid offset"))?
         }
         None => run.start,
@@ -222,6 +233,17 @@ fn read_run<R: Read + Seek>(
 
     track.has_fragments = true;
     track.index.push_chunk(offset, run.description);
+    if flags & (HAS_DURATIONS | HAS_LENS) == 0 && defaults.duration == 1 {
+        let grouping = track.grouping.filter(|grouping| {
+            let Grouping { unit_len, unit_samples } = *grouping;
+            (unit_len, unit_samples) == (defaults.len, 1)
+        });
+        if let Some(grouping) = grouping {
+            let pushed = push_groups(fields.source, track, grouping, offset, sample_count)?;
+            let len = u64::from(sample_count) * u64::from(defaults.len);
+            return Ok((pushed == Pushed::Added).then_some(offset + len));
+        }
+    }
     // This ends: each sample either has fields in the box, or is a different part of the file.
     for number in 0..sample_count {
         let duration = fields.next(HAS_DURATIONS)?.unwrap_or(defaults.duration);
@@ -231,19 +253,20 @@ fn read_run<R: Read + Seek>(
             Some(flags) if number == 0 => flags,
             _ => sample_flags.unwrap_or(defaults.flags),
         };
-        if fields.next(HAS_COMPOSITION_OFFSETS)?.is_some_and(|offset| offset != 0) {
-            return Err(ParseError::invalid(
-                element.offset,
-                "reordered frames are not supported",
-            ));
-        }
-        let sample = InputSample {
-            offset,
+        let composition_offset = fields.next(HAS_COMPOSITION_OFFSETS)?.unwrap_or(0);
+        let [first_byte, second_byte, ..] = sample_flags.to_be_bytes();
+        let sample = NewSample {
             len,
             duration,
+            composition_offset: signed(composition_offset),
             is_keyframe: sample_flags & IS_NOT_KEYFRAME == 0,
+            // The same bits as in the tables.
+            dependencies: match track.rules {
+                Rules::Recording => 0,
+                Rules::Any => first_byte << 4 | second_byte >> 4,
+            },
         };
-        if track.push_sample(sample, fields.source.len())? == Pushed::OutOfFile {
+        if track.push_sample(fields.source, offset, sample)? == Pushed::OutOfFile {
             return Ok(None);
         }
         offset += u64::from(len);
