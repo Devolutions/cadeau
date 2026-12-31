@@ -132,6 +132,8 @@ XmfWebMMuxer_Remux
 XmfWebMMuxer_RemuxEx
 XmfWebMReader_AddKey
 XmfWebMReader_Close
+XmfWebMReader_GetAttachment
+XmfWebMReader_GetAttachmentCount
 XmfWebMReader_GetChapter
 XmfWebMReader_GetChapterCount
 XmfWebMReader_GetDuration
@@ -142,6 +144,7 @@ XmfWebMReader_GetTrack
 XmfWebMReader_GetTrackCount
 XmfWebMReader_NextFrame
 XmfWebMReader_Open
+XmfWebMReader_ReadAttachment
 XmfWebMReader_Refresh
 XmfWebMReader_Seek
 XmfWebMReader_SetTrackEnabled

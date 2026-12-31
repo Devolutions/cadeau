@@ -69,8 +69,13 @@ typedef enum
 	XMF_WEBM_CODEC_DESCRIPTIONS = 8,
 	/** WebVTT text for programs, such as the events of a recording. Players do not show it. */
 	XMF_WEBM_CODEC_METADATA = 9,
-	/** Only XmfMp4Reader has it: it is not read from WebM files, nor written to them. */
+	/**
+	 * Frames with start codes, and with their parameter sets before the key frames. XmfMp4Reader has them, and XmfWebMReader for
+	 * Matroska files (.mkv). They cannot be written to WebM files.
+	 */
 	XMF_WEBM_CODEC_H264 = 10,
+	/** Subtitles of Matroska files (.mkv), in the format of SRT files. They cannot be written to WebM files. */
+	XMF_WEBM_CODEC_SRT = 11,
 } XmfWebMCodec;
 
 /** Why the frames of a track cannot be read. */
@@ -175,10 +180,12 @@ typedef struct
 	/** Nanoseconds to remove from the end of the decoded sound, or from its start if negative. */
 	int64_t discard_padding;
 	/**
-	 * Encoded data. For text, this is UTF-8 without a null character at the end, made of these parts:
+	 * Encoded data. For WebVTT text, this is UTF-8 without a null character at the end, made of these parts:
 	 * - an identifier, usually empty, and a line feed;
 	 * - WebVTT settings such as "line:0", usually empty, and a line feed;
 	 * - the text, which can have several lines.
+	 *
+	 * With XMF_WEBM_CODEC_SRT, there is only the text. It can have tags, such as "<i>".
 	 */
 	const uint8_t* data;
 	size_t size;
@@ -229,5 +236,27 @@ typedef struct
 	/** Values of XmfWebMTagFlags. */
 	uint32_t flags;
 } XmfWebMTag;
+
+/**
+ * File that is inside a Matroska file (.mkv), such as a cover or a font.
+ *
+ * Do not trust what is here, since it comes from the file. The name can be a path, such as "..\..\program.exe": do not write to
+ * the path that it gives, choose a name instead.
+ */
+typedef struct
+{
+	/** sizeof(XmfWebMAttachment), so that fields can be added later. */
+	uint32_t struct_size;
+	/** Always 0. */
+	uint32_t reserved;
+	/** Name of the file in UTF-8, or NULL. */
+	const char* name;
+	/** Type of the content, such as "image/png", or NULL. The content can be something else. */
+	const char* media_type;
+	/** Text about the file in UTF-8, or NULL. */
+	const char* description;
+	/** Bytes of the content. */
+	uint64_t size;
+} XmfWebMAttachment;
 
 #endif /* XMF_WEBM_TYPES_H */

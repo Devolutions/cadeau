@@ -166,6 +166,7 @@ impl<R: Read + Seek> Recording<R> {
         let mut source = Source::new(reader)?;
         let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
         let mut input = read_header(&mut source, detail)?;
+        input.leave_out_srt();
         let duration = input.duration();
         let has_previous_sizes = check_clusters(&mut source, input.clusters.clone())?;
         if options.keep_all {

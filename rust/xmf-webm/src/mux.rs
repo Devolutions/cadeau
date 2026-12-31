@@ -399,8 +399,9 @@ impl<W: Write> Muxer<W> {
         duration_ns: Option<u64>,
         cue: &TextCue<'_>,
     ) -> Result<(), MuxError> {
-        if !self.header.track(track).ok_or(MuxError::UnknownTrack(track))?.is_text() {
-            return Err(MuxError::InvalidFrame("the track is not text"));
+        let codec_id = &self.header.track(track).ok_or(MuxError::UnknownTrack(track))?.codec_id;
+        if !matches!(codec_id, CodecId::WebVtt(_)) {
+            return Err(MuxError::InvalidFrame("the track is not in WebVTT"));
         }
         let frame = Frame {
             track,

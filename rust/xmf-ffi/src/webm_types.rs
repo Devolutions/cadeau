@@ -107,6 +107,18 @@ pub struct XmfWebMTag {
     pub flags: u32,
 }
 
+/// File that is inside another one.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMAttachment {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub name: *const c_char,
+    pub media_type: *const c_char,
+    pub description: *const c_char,
+    pub size: u64,
+}
+
 /// Reads the size that the caller set at the start of a structure. Returns `None` if it has no room for `T`.
 ///
 /// # Safety

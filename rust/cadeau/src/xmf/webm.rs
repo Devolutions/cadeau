@@ -7,19 +7,21 @@ use std::time::Duration;
 use std::{ptr, slice};
 
 use xmf_sys::{
-    XmfWebMChapter, XmfWebMFrame, XmfWebMReader, XmfWebMReader_AddKey, XmfWebMReader_Close, XmfWebMReader_GetChapter,
+    XmfWebMAttachment, XmfWebMChapter, XmfWebMFrame, XmfWebMReader, XmfWebMReader_AddKey, XmfWebMReader_Close,
+    XmfWebMReader_GetAttachment, XmfWebMReader_GetAttachmentCount, XmfWebMReader_GetChapter,
     XmfWebMReader_GetChapterCount, XmfWebMReader_GetDuration, XmfWebMReader_GetKeyId, XmfWebMReader_GetTag,
     XmfWebMReader_GetTagCount, XmfWebMReader_GetTrack, XmfWebMReader_GetTrackCount, XmfWebMReader_NextFrame,
-    XmfWebMReader_Open, XmfWebMReader_Refresh, XmfWebMReader_Seek, XmfWebMReader_SetTrackEnabled, XmfWebMTag,
-    XmfWebMTrackInfo, XmfWebMWriter, XmfWebMWriter_AddChapter, XmfWebMWriter_AddTag, XmfWebMWriter_AddTrack,
-    XmfWebMWriter_Finish, XmfWebMWriter_Free, XmfWebMWriter_New, XmfWebMWriter_SetBipBuffer, XmfWebMWriter_SetCuesRoom,
-    XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1,
-    XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_H264, XMF_WEBM_CODEC_METADATA,
-    XMF_WEBM_CODEC_OPUS, XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8,
-    XMF_WEBM_CODEC_VP9, XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT,
-    XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO,
-    XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING,
-    XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
+    XmfWebMReader_Open, XmfWebMReader_ReadAttachment, XmfWebMReader_Refresh, XmfWebMReader_Seek,
+    XmfWebMReader_SetTrackEnabled, XmfWebMTag, XmfWebMTrackInfo, XmfWebMWriter, XmfWebMWriter_AddChapter,
+    XmfWebMWriter_AddTag, XmfWebMWriter_AddTrack, XmfWebMWriter_Finish, XmfWebMWriter_Free, XmfWebMWriter_New,
+    XmfWebMWriter_SetBipBuffer, XmfWebMWriter_SetCuesRoom, XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame,
+    XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1, XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS,
+    XMF_WEBM_CODEC_H264, XMF_WEBM_CODEC_METADATA, XMF_WEBM_CODEC_OPUS, XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SRT,
+    XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9,
+    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_DIFFERENT_AUDIO,
+    XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED,
+    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME,
+    XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
     XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE, XMF_WEBM_ERROR_WRONG_KEY,
     XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
     XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
@@ -136,8 +138,14 @@ pub enum WebmCodec {
     Descriptions,
     /// WebVTT text for programs, such as the events of a recording. Players do not show it.
     Metadata,
-    /// Only [`Mp4Reader`](crate::xmf::mp4::Mp4Reader) has it: it is not read from WebM files, nor written to them.
+    /// Frames with start codes, and with their parameter sets before the key frames.
+    ///
+    /// [`Mp4Reader`](crate::xmf::mp4::Mp4Reader) has them, and [`WebmReader`] for Matroska files (`.mkv`). They cannot be written
+    /// to WebM files.
     H264,
+    /// Subtitles of Matroska files (`.mkv`), in the format of SRT files: their frames only have text, with tags such as `<i>`. They
+    /// cannot be written to WebM files.
+    Srt,
     /// Another codec, with its name in the file.
     Other(String),
 }
@@ -208,6 +216,7 @@ impl WebmTrack {
                 XMF_WEBM_CODEC_DESCRIPTIONS => WebmCodec::Descriptions,
                 XMF_WEBM_CODEC_METADATA => WebmCodec::Metadata,
                 XMF_WEBM_CODEC_H264 => WebmCodec::H264,
+                XMF_WEBM_CODEC_SRT => WebmCodec::Srt,
                 _ => WebmCodec::Other(codec_id.unwrap_or_default()),
             },
             codec_private,
@@ -418,6 +427,21 @@ pub struct WebmTag {
     pub is_default: bool,
 }
 
+/// File that is inside a Matroska file (`.mkv`), such as a cover or a font.
+///
+/// Do not trust what is here, since it comes from the file. The name can be a path, such as `..\..\program.exe`: do not write to the
+/// path that it gives, choose a name instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebmAttachment {
+    pub name: Option<String>,
+    /// Type of the content, such as `image/png`. The content can be something else.
+    pub media_type: Option<String>,
+    pub description: Option<String>,
+    /// Bytes of the content.
+    pub size: u64,
+}
+
 impl WebmTag {
     /// Creates a tag about the whole file.
     pub fn new(name: &str, value: &str) -> Self {
@@ -626,6 +650,42 @@ impl WebmReader {
         (0..count).map(get).collect()
     }
 
+    /// Returns the files that are inside this one. WebM files have none, but other Matroska files can.
+    pub fn attachments(&self) -> Result<Vec<WebmAttachment>, WebmError> {
+        // SAFETY: The reader is valid.
+        let count = unsafe { XmfWebMReader_GetAttachmentCount(self.ptr) };
+        let get = |index| {
+            let mut attachment = XmfWebMAttachment::default();
+            // SAFETY: The reader is valid, and the structure has its size.
+            WebmError::check(unsafe { XmfWebMReader_GetAttachment(self.ptr, index, &mut attachment) })?;
+            Ok(WebmAttachment {
+                // SAFETY: It is null, or a null-terminated string that lives until the reader changes.
+                name: unsafe { text(attachment.name) },
+                // SAFETY: Same as above.
+                media_type: unsafe { text(attachment.media_type) },
+                // SAFETY: Same as above.
+                description: unsafe { text(attachment.description) },
+                size: attachment.size,
+            })
+        };
+        (0..count).map(get).collect()
+    }
+
+    /// Reads a part of the file at a position in [`attachments`](Self::attachments), from `offset`.
+    ///
+    /// Returns how many bytes of `buffer` were filled. This is less than its size at the end of the content only, and 0 after it. The
+    /// next frame stays the same.
+    pub fn read_attachment(&mut self, index: usize, offset: u64, buffer: &mut [u8]) -> Result<usize, WebmError> {
+        let index = u32::try_from(index).map_err(|_| WebmError::BadArgument)?;
+        let mut count = 0;
+        // SAFETY: The reader is valid, and the buffer has this size.
+        let result = unsafe {
+            XmfWebMReader_ReadAttachment(self.ptr, index, offset, buffer.as_mut_ptr(), buffer.len(), &mut count)
+        };
+        WebmError::check(result)?;
+        Ok(count)
+    }
+
     /// Skips the frames of the track at a position in [`tracks`](Self::tracks), or returns them again.
     ///
     /// The data of the skipped frames is not read. To look for a text in a file, disable the other tracks.
@@ -756,6 +816,7 @@ impl WebmWriter {
                 WebmCodec::Descriptions => XMF_WEBM_CODEC_DESCRIPTIONS,
                 WebmCodec::Metadata => XMF_WEBM_CODEC_METADATA,
                 WebmCodec::H264 => XMF_WEBM_CODEC_H264,
+                WebmCodec::Srt => XMF_WEBM_CODEC_SRT,
                 WebmCodec::Other(_) => XMF_WEBM_CODEC_OTHER,
             },
             default_duration: track.default_duration.map_or(0, nanoseconds),

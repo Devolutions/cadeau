@@ -65,7 +65,8 @@ The output is the one of libwebm unless one of these is used:
 - `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video, audio and WebVTT tracks are
   copied with their settings, and so are the chapters and the tags, which go to the start of the file. The blocks are in order,
   and the cues index the keyframes of the video. The two details above are written when the input has them. These are still
-  lost: other tracks, and all the lists of chapters but the first one. Invalid values are left out.
+  lost: other tracks, attachments, and all the lists of chapters but the first one. Invalid values are left out. With a
+  codec that WebM does not have, the copy is a Matroska file.
 
 In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter. Times of 2^63 ns and more are
 refused, where libwebm writes a file that nothing can read.
@@ -91,7 +92,7 @@ The elements for encryption have [their own section](#encryption).
 
 ## Reader
 
-`Reader` is new: libxmf had no function to read a file. It gives the frames of the video, audio and WebVTT tracks in the
+`Reader` is new: libxmf had no function to read a file. It gives the frames of the video, audio and text tracks in the
 order of the file, and moves to the keyframe before any time. It is based on the parser of the remuxer, with these differences:
 
 - The remuxer copies a file from start to end, and refuses most damage as libwebm does. The reader gives an error for a
@@ -105,6 +106,15 @@ order of the file, and moves to the keyframe before any time. It is based on the
 - Negative times become 0.
 - The duration is unknown when it is the placeholder of a recording that is not finished.
 - Frames of other tracks are skipped.
+
+It also reads Matroska files that are not WebM:
+
+- The frames of other video and audio codecs are given as they are. `xmf-ffi` puts start codes in those of H.264.
+- `Reader::new_matroska` also gives the subtitles of SRT files, as `CodecId::Srt`. `Reader::new` and the functions that copy
+  files still leave them out: with them, the copy could not be a WebM file. The time and the duration are those of the frame, and the data is only the text.
+  Other formats of subtitles are skipped.
+- `Reader::attachments` lists the files that are inside, and `Reader::read_attachment` reads them in pieces, whatever their size. The
+  name comes from the file and can be a path, so nothing here writes them to a folder.
 
 Frames that are compressed as Matroska files allow, or encrypted when the key is absent, give an error, and
 `Reader::track_encoding` tells which tracks have them. Only the removal of the same first bytes from each frame ("header

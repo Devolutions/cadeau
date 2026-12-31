@@ -63,6 +63,15 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfWebMReader_GetTag")]
             public static extern int GetTag(ReaderHandle reader, uint index, ref XmfWebMTagInfo tag);
 
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetAttachmentCount")]
+            public static extern uint GetAttachmentCount(ReaderHandle reader);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_GetAttachment")]
+            public static extern int GetAttachment(ReaderHandle reader, uint index, ref XmfWebMAttachmentInfo attachment);
+
+            [DllImport(Lib, EntryPoint = "XmfWebMReader_ReadAttachment")]
+            public static extern int ReadAttachment(ReaderHandle reader, uint index, ulong offset, byte[] buffer, UIntPtr size, out UIntPtr read);
+
             [DllImport(Lib, EntryPoint = "XmfWebMReader_SetTrackEnabled")]
             public static extern int SetTrackEnabled(ReaderHandle reader, uint track, [MarshalAs(UnmanagedType.U1)] bool enabled);
 
@@ -189,6 +198,54 @@ namespace Devolutions.Cadeau
             }
 
             return tags;
+        }
+
+        /// <summary>Returns the files that are inside this one. WebM files have none, but other Matroska files can.</summary>
+        public XmfWebMAttachment[] GetAttachments()
+        {
+            XmfWebMAttachment[] attachments = new XmfWebMAttachment[Ffi.GetAttachmentCount(this.handle)];
+            for (int index = 0; index < attachments.Length; index++)
+            {
+                XmfWebMAttachmentInfo info = new XmfWebMAttachmentInfo { StructSize = (uint)Marshal.SizeOf<XmfWebMAttachmentInfo>() };
+                XmfWebMException.Check(Ffi.GetAttachment(this.handle, (uint)index, ref info));
+                attachments[index] = new XmfWebMAttachment
+                {
+                    Name = XmfWebMText.Read(info.Name),
+                    MediaType = XmfWebMText.Read(info.MediaType),
+                    Description = XmfWebMText.Read(info.Description),
+                    Size = info.Size,
+                };
+            }
+
+            return attachments;
+        }
+
+        /// <summary>Reads a part of the content of an attachment. The next frame stays the same.</summary>
+        /// <param name="index">Position of the attachment in <see cref="GetAttachments"/>.</param>
+        /// <param name="offset">Where to start, from the start of the content.</param>
+        /// <param name="buffer">Receives the bytes.</param>
+        /// <returns>The number of bytes. It is less than the size of the buffer at the end of the content only, and 0 after it.</returns>
+        /// <exception cref="XmfWebMException">There is no such attachment, or it cannot be read.</exception>
+        public int ReadAttachment(int index, ulong offset, byte[] buffer)
+        {
+            if (buffer == null)
+            {
+                throw new ArgumentNullException(nameof(buffer));
+            }
+
+            if (index < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(index));
+            }
+
+            // The library refuses a null pointer, which an empty array can give.
+            if (buffer.Length == 0)
+            {
+                return 0;
+            }
+
+            XmfWebMException.Check(Ffi.ReadAttachment(this.handle, (uint)index, offset, buffer, (UIntPtr)buffer.Length, out UIntPtr read));
+            return (int)read;
         }
 
         /// <summary>

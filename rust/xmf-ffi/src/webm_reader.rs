@@ -4,11 +4,13 @@ use core::ffi::{c_char, c_int};
 use core::ptr;
 use std::ffi::CString;
 use std::fs::File;
+use std::slice;
 
 use xmf_media::Colors;
+use xmf_mp4::DecoderConfig;
 use xmf_webm::{
-    Chapter, CodecId, Interlacing, ParseError, Reader, SegmentHeader, SimpleTag, TagTarget, TextKind, Track,
-    TrackEncoding, TrackSettings, VideoSettings,
+    Attachment, Chapter, CodecId, Interlacing, ParseError, Reader, SegmentHeader, SimpleTag, TagTarget, TextKind,
+    Track, TrackEncoding, TrackSettings, VideoSettings,
 };
 
 use crate::encryption::Key;
@@ -18,7 +20,10 @@ use crate::webm_types::{
     ERROR_OPEN, ERROR_READ, ERROR_WRONG_KEY, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED,
     TRACK_INTERLACED, TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
 };
-use crate::{guard, path, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
+use crate::{guard, path, XmfWebMAttachment, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
+
+/// Codec ID of H.264 frames that have lengths instead of start codes.
+const H264_ID: &[u8] = b"V_MPEG4/ISO/AVC";
 
 /// Reads a WebM file.
 #[derive(Debug)]
@@ -29,6 +34,9 @@ pub struct XmfWebMReader {
     /// Same for these, but until the reader is refreshed.
     chapters: Vec<ChapterTexts>,
     tags: Vec<FlatTag>,
+    attachments: Vec<AttachmentTexts>,
+    /// The last frame, for the codecs whose frames are not given as they are in the file.
+    frame: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -36,6 +44,16 @@ struct TrackTexts {
     codec_id: CString,
     name: Option<CString>,
     language: Option<CString>,
+    /// Only for H.264, unless this is damaged: the frames are then given as they are.
+    h264: Option<DecoderConfig>,
+}
+
+#[derive(Debug)]
+struct AttachmentTexts {
+    name: Option<CString>,
+    media_type: Option<CString>,
+    description: Option<CString>,
+    size: u64,
 }
 
 #[derive(Debug)]
@@ -97,6 +115,17 @@ impl ChapterTexts {
     }
 }
 
+impl AttachmentTexts {
+    fn new(attachment: &Attachment) -> Self {
+        Self {
+            name: to_text(&attachment.name).filter(|name| !name.is_empty()),
+            media_type: to_text(&attachment.media_type).filter(|kind| !kind.is_empty()),
+            description: attachment.description.as_ref().and_then(to_text),
+            size: attachment.size,
+        }
+    }
+}
+
 /// Lists the tags of the file and of its tracks. Those about chapters, or about other tags, are left out.
 fn flatten_tags(header: &SegmentHeader) -> Vec<FlatTag> {
     let mut flat = Vec::new();
@@ -132,6 +161,8 @@ impl XmfWebMReader {
             reader,
             chapters: Vec::new(),
             tags: Vec::new(),
+            attachments: Vec::new(),
+            frame: Vec::new(),
         };
         reader.update_metadata();
         reader
@@ -141,6 +172,7 @@ impl XmfWebMReader {
         let header = self.reader.header();
         self.chapters = header.chapters.iter().map(ChapterTexts::new).collect();
         self.tags = flatten_tags(header);
+        self.attachments = self.reader.attachments().iter().map(AttachmentTexts::new).collect();
     }
 }
 
@@ -151,6 +183,11 @@ impl TrackTexts {
             codec_id: CString::new(track.codec_id.as_bytes()).unwrap_or_default(),
             name: track.name.as_ref().and_then(to_text),
             language: language.and_then(to_text),
+            h264: track
+                .codec_private
+                .as_deref()
+                .filter(|_| track.is_video() && track.codec_id.as_bytes() == H264_ID)
+                .and_then(DecoderConfig::parse),
         }
     }
 }
@@ -176,7 +213,7 @@ pub unsafe extern "C" fn XmfWebMReader_Open(path: *const c_char, error: *mut c_i
         // SAFETY: Same contract.
         let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
         let file = File::open(path).map_err(|_| ERROR_OPEN)?;
-        let reader = Reader::new(file).map_err(|error| to_code(&error))?;
+        let reader = Reader::new_matroska(file).map_err(|error| to_code(&error))?;
         Ok(Box::into_raw(Box::new(XmfWebMReader::new(reader))))
     });
     let (reader, code) = match result {
@@ -360,7 +397,9 @@ fn to_flags(track: &Track) -> u32 {
 }
 
 fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
-    let codec_private = track.codec_private.as_deref().filter(|data| !data.is_empty());
+    let codec_private = track.codec_private.as_deref();
+    // The key frames have what the decoder needs.
+    let codec_private = codec_private.filter(|data| !data.is_empty() && texts.h264.is_none());
     let mut info = XmfWebMTrackInfo {
         struct_size: 0,
         kind: match &track.settings {
@@ -378,6 +417,8 @@ fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
             CodecId::WebVtt(TextKind::Captions) => 7,
             CodecId::WebVtt(TextKind::Descriptions) => 8,
             CodecId::WebVtt(TextKind::Metadata) => 9,
+            _ if texts.h264.is_some() => 10,
+            CodecId::Srt => 11,
             _ => 0,
         },
         width: 0,
@@ -529,6 +570,91 @@ pub unsafe extern "C" fn XmfWebMReader_GetTag(reader: *const XmfWebMReader, inde
     0
 }
 
+/// Returns the number of attachments.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetAttachmentCount(reader: *const XmfWebMReader) -> u32 {
+    // SAFETY: Same contract.
+    let reader = unsafe { reader.as_ref() };
+    reader.map_or(0, |reader| u32::try_from(reader.attachments.len()).unwrap_or(0))
+}
+
+/// Gets an attachment, whose index starts at 0. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere. `attachment` must be null or writable for the size at its start.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_GetAttachment(
+    reader: *const XmfWebMReader,
+    index: u32,
+    attachment: *mut XmfWebMAttachment,
+) -> c_int {
+    // SAFETY: Same contract.
+    let Some(struct_size) = (unsafe { checked_size(attachment) }) else {
+        return ERROR_ARGUMENT;
+    };
+    // SAFETY: Same contract.
+    let attachments = unsafe { reader.as_ref() }.map_or(&[][..], |reader| &reader.attachments);
+    let Some(found) = usize::try_from(index).ok().and_then(|index| attachments.get(index)) else {
+        return ERROR_ARGUMENT;
+    };
+    // SAFETY: It has room for the structure.
+    unsafe {
+        attachment.write(XmfWebMAttachment {
+            struct_size,
+            reserved: 0,
+            name: or_null(found.name.as_ref()),
+            media_type: or_null(found.media_type.as_ref()),
+            description: or_null(found.description.as_ref()),
+            size: found.size,
+        });
+    }
+    0
+}
+
+/// Reads a part of an attachment. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `reader` must be null or valid, and not be in use elsewhere. `buffer` must be null or writable for `size` bytes, and `read` must
+/// be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebMReader_ReadAttachment(
+    reader: *mut XmfWebMReader,
+    index: u32,
+    offset: u64,
+    buffer: *mut u8,
+    size: usize,
+    read: *mut usize,
+) -> c_int {
+    let (code, count) = guard((ERROR_INTERNAL, 0), || {
+        // SAFETY: Same contract.
+        let reader = unsafe { reader.as_mut() };
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(reader) = reader.filter(|reader| index < reader.attachments.len()) else {
+            return (ERROR_ARGUMENT, 0);
+        };
+        if read.is_null() || buffer.is_null() || isize::try_from(size).is_err() {
+            return (ERROR_ARGUMENT, 0);
+        }
+        // SAFETY: The caller guarantees that these bytes are writable. They may have no value yet.
+        unsafe { buffer.write_bytes(0, size) };
+        // SAFETY: They now have one, and nothing else uses them.
+        let buffer = unsafe { slice::from_raw_parts_mut(buffer, size) };
+        let result = reader.reader.read_attachment(index, offset, buffer);
+        result.map_or_else(|error| (to_code(&error), 0), |count| (0, count))
+    });
+    if !read.is_null() {
+        // SAFETY: The caller guarantees that it is writable.
+        unsafe { read.write(count) };
+    }
+    code
+}
+
 /// Skips the frames of a track, or returns them again. Returns 0 or an error.
 ///
 /// # Safety
@@ -571,6 +697,17 @@ pub unsafe extern "C" fn XmfWebMReader_NextFrame(reader: *mut XmfWebMReader, fra
             Ok(None) => return 0,
             Err(error) => return to_code(&error),
         };
+        let texts = reader.texts.get(usize::from(packet.frame.track.get()) - 1);
+        let data = match texts.and_then(|texts| texts.h264.as_ref()) {
+            None => packet.frame.data,
+            Some(config) => {
+                let unpacked = config.unpack(packet.frame.data, packet.frame.is_keyframe, &mut reader.frame);
+                if unpacked.is_none() {
+                    return ERROR_INVALID_FILE;
+                }
+                &reader.frame
+            }
+        };
         // SAFETY: It has room for the structure.
         unsafe {
             frame.write(XmfWebMFrame {
@@ -581,8 +718,8 @@ pub unsafe extern "C" fn XmfWebMReader_NextFrame(reader: *mut XmfWebMReader, fra
                 time: packet.frame.timestamp_ns,
                 duration: packet.duration_ns.unwrap_or(0),
                 discard_padding: packet.frame.discard_padding_ns.unwrap_or(0),
-                data: packet.frame.data.as_ptr(),
-                size: packet.frame.data.len(),
+                data: data.as_ptr(),
+                size: data.len(),
             });
         }
         1

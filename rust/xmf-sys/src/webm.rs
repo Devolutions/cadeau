@@ -67,8 +67,10 @@ pub const XMF_WEBM_CODEC_SUBTITLES: u32 = 6;
 pub const XMF_WEBM_CODEC_CAPTIONS: u32 = 7;
 pub const XMF_WEBM_CODEC_DESCRIPTIONS: u32 = 8;
 pub const XMF_WEBM_CODEC_METADATA: u32 = 9;
-/// Only `XmfMp4Reader` has it: it is not read from WebM files, nor written to them.
+/// Frames with start codes, and with their parameter sets before the key frames.
 pub const XMF_WEBM_CODEC_H264: u32 = 10;
+/// Subtitles in the format of SRT files.
+pub const XMF_WEBM_CODEC_SRT: u32 = 11;
 
 pub const XMF_WEBM_ENCODING_NONE: u32 = 0;
 pub const XMF_WEBM_ENCODING_COMPRESSED: u32 = 1;
@@ -205,6 +207,33 @@ pub struct XmfWebMChapter {
     pub language: *const c_char,
     /// Name for programs.
     pub id: *const c_char,
+}
+
+/// File that is inside another one. Its name can be a path, so do not trust it.
+///
+/// The default value has the right `struct_size`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMAttachment {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub name: *const c_char,
+    pub media_type: *const c_char,
+    pub description: *const c_char,
+    pub size: u64,
+}
+
+impl Default for XmfWebMAttachment {
+    fn default() -> Self {
+        Self {
+            struct_size: struct_size::<Self>(),
+            reserved: 0,
+            name: ptr::null(),
+            media_type: ptr::null(),
+            description: ptr::null(),
+            size: 0,
+        }
+    }
 }
 
 impl Default for XmfWebMChapter {

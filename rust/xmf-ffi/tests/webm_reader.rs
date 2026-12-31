@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::{env, process};
 
 use xmf_ffi::*;
-use xmf_webm::{CodecId, Colour, Dimensions, Frame, Muxer, SegmentHeader, Track};
+use xmf_webm::{CodecId, Colour, Dimensions, Frame, Muxer, Packet, SegmentHeader, Track};
 
 const MS: u64 = 1_000_000;
 
@@ -307,6 +307,162 @@ fn encrypted_tracks_are_reported() {
     }
 }
 
+/// Settings of an H.264 stream with sizes of 4 bytes, the content of an `avcC` box.
+const AVCC: &[u8] = b"\x01\x42\xC0\x0A\xFF\xE1\0\x06\x67\x42\xC0\x0A\xDA\x71\x01\0\x04\x68\xCE\x3C\x80";
+
+fn write_h264(path: &TempFile, codec_private: &[u8], frames: &[&[u8]]) {
+    let mut header = SegmentHeader::new("tests");
+    let mut track = Track::video(CodecId::Other(b"V_MPEG4/ISO/AVC".to_vec()), Dimensions::new(16, 16));
+    track.codec_private = Some(codec_private.to_vec());
+    let track = header.add_track(track).unwrap();
+    let mut muxer = Muxer::new_seekable(File::create(&path.0).unwrap(), header).unwrap();
+    for (index, data) in (0..).zip(frames) {
+        let frame = Frame {
+            track,
+            timestamp_ns: index * 40 * MS,
+            is_keyframe: index % 2 == 0,
+            discard_padding_ns: None,
+            data,
+        };
+        muxer.write_frame(frame).unwrap();
+    }
+    muxer.finalize().unwrap();
+}
+
+/// Returns the code and the data of all the frames.
+fn read_all(reader: *mut XmfWebMReader) -> Vec<Result<Vec<u8>, c_int>> {
+    let mut frames = Vec::new();
+    loop {
+        let mut frame = new_frame();
+        match unsafe { XmfWebMReader_NextFrame(reader, &mut frame) } {
+            0 => return frames,
+            1 => frames.push(Ok(unsafe { slice::from_raw_parts(frame.data, frame.size) }.to_vec())),
+            error => frames.push(Err(error)),
+        }
+    }
+}
+
+#[test]
+fn h264_frames_have_start_codes() {
+    let path = TempFile::new("h264.mkv");
+    let frames: [&[u8]; 4] = [
+        b"\0\0\0\x03\x65\x88\x84",
+        b"\0\0\0\x03\x41\x9A\x02\0\0\0\x01\x06",
+        // The size is too large.
+        b"\0\0\0\x04\x65\x88\x84",
+        b"\0\0\0\x03\x41\x9A\x04",
+    ];
+    write_h264(&path, AVCC, &frames);
+    let (reader, error) = open(&path.text());
+    assert_eq!(error, 0);
+    let mut info = new_info();
+    assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, 1, &mut info) }, 0);
+    assert_eq!((info.kind, info.codec, info.width, info.height), (1, 10, 16, 16));
+    assert_eq!(text(info.codec_id).as_deref(), Some("V_MPEG4/ISO/AVC"));
+    assert!(info.codec_private.is_null() && info.codec_private_size == 0);
+    let expected = [
+        Ok(b"\0\0\0\x01\x67\x42\xC0\x0A\xDA\x71\0\0\0\x01\x68\xCE\x3C\x80\0\0\0\x01\x65\x88\x84".to_vec()),
+        Ok(b"\0\0\0\x01\x41\x9A\x02\0\0\0\x01\x06".to_vec()),
+        Err(-1002),
+        Ok(b"\0\0\0\x01\x41\x9A\x04".to_vec()),
+    ];
+    assert_eq!(read_all(reader), expected);
+    unsafe { XmfWebMReader_Close(reader) };
+
+    // Without valid settings, nothing tells how to convert the frames.
+    write_h264(&path, &AVCC[..10], &frames);
+    let (reader, error) = open(&path.text());
+    assert_eq!(error, 0);
+    assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, 1, &mut info) }, 0);
+    assert_eq!((info.codec, info.codec_private_size), (0, 10));
+    assert_eq!(read_all(reader), frames.map(|frame| Ok(frame.to_vec())));
+    unsafe { XmfWebMReader_Close(reader) };
+}
+
+fn new_attachment() -> XmfWebMAttachment {
+    let mut attachment: XmfWebMAttachment = unsafe { mem::zeroed() };
+    attachment.struct_size = u32::try_from(size_of_val(&attachment)).unwrap();
+    attachment
+}
+
+#[test]
+fn subtitles_and_attachments_of_matroska_files_are_read() {
+    let mut header = SegmentHeader::new("tests");
+    let track = header.add_track(Track::srt()).unwrap();
+    let mut muxer = Muxer::new_live(Vec::new(), header).unwrap();
+    let mut packet = Packet::new(Frame {
+        track,
+        timestamp_ns: 0,
+        is_keyframe: true,
+        discard_padding_ns: None,
+        data: b"<i>one</i>",
+    });
+    packet.duration_ns = Some(300 * MS);
+    muxer.write_packet(packet).unwrap();
+    let mut file = muxer.finalize().unwrap();
+    // Two files: the first one has a name, a type and 5 bytes, and the second one has 1 byte.
+    let attachments = b"\x19\x41\xA4\x69\x9E\
+        \x61\xA7\x94\x46\x6E\x83a\\b\x46\x60\x83t/x\x46\x5C\x85hello\
+        \x61\xA7\x84\x46\x5C\x81z";
+    let clusters = file.windows(4).position(|id| id == b"\x1F\x43\xB6\x75").unwrap();
+    file.splice(clusters..clusters, attachments.iter().copied());
+    let path = TempFile::new("attachments.mkv");
+    fs::write(&path.0, file).unwrap();
+
+    let (reader, error) = open(&path.text());
+    assert_eq!(error, 0);
+    let mut info = new_info();
+    let mut attachment = new_attachment();
+    let mut buffer = [0xFF; 4];
+    let mut count = 9;
+    unsafe {
+        assert_eq!(XmfWebMReader_GetTrack(reader, 1, &mut info), 0);
+        assert_eq!((info.kind, info.codec), (3, 11));
+
+        assert_eq!(XmfWebMReader_GetAttachmentCount(reader), 2);
+        assert_eq!(XmfWebMReader_GetAttachment(reader, 0, &mut attachment), 0);
+        assert_eq!(text(attachment.name).as_deref(), Some("a\\b"));
+        assert_eq!(text(attachment.media_type).as_deref(), Some("t/x"));
+        assert_eq!((attachment.description, attachment.size), (ptr::null(), 5));
+
+        let mut read = |index, offset, size| {
+            let code = XmfWebMReader_ReadAttachment(reader, index, offset, buffer.as_mut_ptr(), size, &mut count);
+            (code, buffer[..count].to_vec())
+        };
+        assert_eq!(read(0, 0, 4), (0, b"hell".to_vec()));
+        assert_eq!(read(0, 4, 4), (0, b"o".to_vec()));
+        assert_eq!(read(0, 5, 4), (0, Vec::new()));
+        assert_eq!(read(1, 0, 4), (0, b"z".to_vec()));
+        assert_eq!(read(2, 0, 4), (-1006, Vec::new()));
+        assert_eq!(read(0, 0, 0), (0, Vec::new()));
+
+        assert_eq!(XmfWebMReader_GetAttachment(reader, 1, &mut attachment), 0);
+        assert_eq!((attachment.name, attachment.media_type), (ptr::null(), ptr::null()));
+        assert_eq!(XmfWebMReader_GetAttachment(reader, 2, &mut attachment), -1006);
+        assert_eq!(XmfWebMReader_GetAttachment(ptr::null(), 0, &mut attachment), -1006);
+        assert_eq!(XmfWebMReader_GetAttachment(reader, 0, ptr::null_mut()), -1006);
+        attachment.struct_size -= 1;
+        assert_eq!(XmfWebMReader_GetAttachment(reader, 0, &mut attachment), -1006);
+        assert_eq!(XmfWebMReader_GetAttachmentCount(ptr::null()), 0);
+        let null = ptr::null_mut();
+        assert_eq!(
+            XmfWebMReader_ReadAttachment(ptr::null_mut(), 0, 0, buffer.as_mut_ptr(), 4, &mut count),
+            -1006
+        );
+        assert_eq!(XmfWebMReader_ReadAttachment(reader, 0, 0, null, 4, &mut count), -1006);
+        assert_eq!(
+            XmfWebMReader_ReadAttachment(reader, 0, 0, buffer.as_mut_ptr(), 4, ptr::null_mut()),
+            -1006
+        );
+
+        let mut frame = new_frame();
+        assert_eq!(XmfWebMReader_NextFrame(reader, &mut frame), 1);
+        assert_eq!(frame.duration, 300 * MS);
+        assert_eq!(slice::from_raw_parts(frame.data, frame.size), b"<i>one</i>");
+        XmfWebMReader_Close(reader);
+    }
+}
+
 /// The bindings and the headers count on it.
 #[test]
 #[cfg(target_pointer_width = "64")]
@@ -323,4 +479,8 @@ fn layout_of_the_structures() {
         offset(ptr::addr_of!(frame.data).cast(), ptr::addr_of!(frame).cast()),
         40
     );
+    let attachment = new_attachment();
+    assert_eq!(size_of_val(&attachment), 40);
+    let start = ptr::addr_of!(attachment).cast();
+    assert_eq!(offset(ptr::addr_of!(attachment.size).cast(), start), 32);
 }

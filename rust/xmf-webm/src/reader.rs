@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::{mem, vec};
 
+use crate::attachment::Attachment;
 use crate::ebml::id;
 use crate::encoding::TrackEncoding;
 use crate::encryption::{Cipher, EncryptedFrame, FrameCipher, Keys};
@@ -49,6 +50,7 @@ use crate::remux::{map_all_tracks, TrackMapping};
 pub struct Reader<R> {
     source: Source<R>,
     header: SegmentHeader,
+    attachments: Vec<Attachment>,
     tracks: Vec<TrackMapping>,
     segment: Segment,
     index: Index,
@@ -211,8 +213,26 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Self::with_input(source, input))
     }
 
-    /// Reads a file whose headers were read.
-    pub(crate) fn with_input(source: Source<R>, input: InputHeader) -> Self {
+    /// Does the same as [`new`](Self::new), and also gives the [SRT](crate::CodecId::Srt) tracks, which WebM does not allow.
+    ///
+    /// The other functions of this crate leave these tracks out, unless they get such a reader. Their copy is then a Matroska file.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`new`](Self::new).
+    pub fn new_matroska(input: R) -> Result<Self> {
+        let mut source = Source::new(input)?;
+        let input = read_whole_header(&mut source)?;
+        Ok(Self::with_all_tracks(source, input))
+    }
+
+    /// Reads a file whose headers were read, without its SRT tracks.
+    pub(crate) fn with_input(source: Source<R>, mut input: InputHeader) -> Self {
+        input.leave_out_srt();
+        Self::with_all_tracks(source, input)
+    }
+
+    fn with_all_tracks(source: Source<R>, input: InputHeader) -> Self {
         let segment = Segment::new(&input);
         let start = input.clusters_position();
 
@@ -226,6 +246,7 @@ impl<R: Read + Seek> Reader<R> {
         Self {
             source,
             header,
+            attachments: input.attachments,
             tracks,
             segment,
             index: Index {
@@ -245,13 +266,40 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Returns the tracks and the general information of the file.
     ///
-    /// This has only video, audio and WebVTT tracks. The frames refer to them by their position here, which is not always
+    /// This has only video, audio and WebVTT tracks, and SRT ones with [`new_matroska`](Self::new_matroska). The frames refer to them by their position here, which is not always
     /// their number in the file. The name of the application that wrote the file is not kept.
     ///
     /// Chapters and tags can be after the frames. This has them if the start of the file tells where they are, which is not
     /// the case for a live recording.
     pub fn header(&self) -> &SegmentHeader {
         &self.header
+    }
+
+    /// Returns the files that are inside this one. WebM files have none, but other Matroska files can.
+    ///
+    /// Those that are after the frames are only known if the start of the file tells where they are.
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    /// Reads a part of the file at a position in [`attachments`](Self::attachments), from `offset`.
+    ///
+    /// Returns how many bytes of `buffer` were filled. This is less than its size only at the end of the content, and 0 after it.
+    /// The position in the frames does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails, or when the file became shorter.
+    pub fn read_attachment(&mut self, index: usize, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let Some(attachment) = self.attachments.get(index) else {
+            return Ok(0);
+        };
+        let left = attachment.size.saturating_sub(offset);
+        let len = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
+        if len > 0 {
+            self.source.read_at(attachment.offset + offset, &mut buffer[..len])?;
+        }
+        Ok(len)
     }
 
     /// Returns the duration, or `None` if the file does not tell it, like a recording that is not finished.
@@ -429,8 +477,8 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Looks for what was added to a file that is still being written. The position does not change.
     ///
-    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration, chapters and
-    /// tags can also become known.
+    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration, chapters, tags
+    /// and attachments can also become known.
     ///
     /// # Errors
     ///
@@ -441,6 +489,7 @@ impl<R: Read + Seek> Reader<R> {
         if let Some(input) = valid(read_whole_header(&mut self.source))? {
             let segment = Segment::new(&input);
             self.header.chapters = input.chapters;
+            self.attachments = input.attachments;
             self.header.tags = resolve_tags(input.tags, &self.header);
             if segment.cues_position != self.segment.cues_position {
                 self.index.cues = None;
@@ -825,7 +874,7 @@ pub(crate) struct IndexStyle {
     pub(crate) has_previous_sizes: bool,
 }
 
-/// Reads the header, and the tags and chapters that it places after the first cluster.
+/// Reads the header, and the tags, chapters and attachments that it places after the first cluster.
 fn read_whole_header<R: Read + Seek>(source: &mut Source<R>) -> Result<InputHeader> {
     let mut input = read_header(source, Detail::All)?;
     for position in mem::take(&mut input.later_positions) {

@@ -10,6 +10,7 @@ mod encoding;
 mod encryption;
 mod files;
 mod live;
+mod matroska;
 mod mux;
 mod options;
 mod reader;

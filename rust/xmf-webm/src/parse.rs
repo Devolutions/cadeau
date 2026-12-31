@@ -6,6 +6,7 @@
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::{error, fmt};
 
+use crate::attachment::{read_attachments, Attachment};
 use crate::ebml::id;
 use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
 use crate::header::{
@@ -397,6 +398,8 @@ pub(crate) struct InputHeader {
     pub(crate) tags: Vec<InputTag>,
     /// Only with [`Detail::All`].
     pub(crate) chapters: Vec<Chapter>,
+    /// Only with [`Detail::All`].
+    pub(crate) attachments: Vec<Attachment>,
     pub(crate) clusters: ClusterScanner,
     /// Positions in the cues are relative to this one.
     pub(crate) segment_start: u64,
@@ -404,7 +407,7 @@ pub(crate) struct InputHeader {
     pub(crate) is_unfinished: bool,
     /// Where the cues are said to be. Only with [`Detail::All`].
     pub(crate) cues_position: Option<u64>,
-    /// Where there may be tags and chapters after the first cluster. Only with [`Detail::All`].
+    /// Where there may be tags, chapters and attachments after the first cluster. Only with [`Detail::All`].
     pub(crate) later_positions: Vec<u64>,
 }
 
@@ -420,6 +423,13 @@ impl InputHeader {
     /// End of the segment, when it is known and within the file.
     pub(crate) fn segment_stop(&self) -> Option<u64> {
         self.clusters.segment_stop
+    }
+
+    /// Ignores the SRT tracks, like the other ones that WebM does not have.
+    pub(crate) fn leave_out_srt(&mut self) {
+        for track in &mut self.tracks {
+            track.description = track.description.take().filter(|track| track.codec_id != CodecId::Srt);
+        }
     }
 
     /// Position of the first element that may be a cluster.
@@ -456,7 +466,7 @@ pub(crate) struct InputInfo {
     pub(crate) date_utc_ns: Option<i64>,
 }
 
-/// Track of the input. Only video, audio and WebVTT tracks are described, and the last ones only with [`Detail::All`].
+/// Track of the input. Only video, audio, WebVTT and SRT tracks are described, and the last two only with [`Detail::All`].
 #[derive(Debug)]
 pub(crate) struct InputTrack {
     pub(crate) number: u64,
@@ -523,6 +533,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
     let mut tracks = None;
     let mut tags = None;
     let mut chapters = Vec::new();
+    let mut attachments = Vec::new();
     let mut seek_entries = Vec::new();
     while position < segment_stop.unwrap_or(source.len) {
         let (id, size_offset) = source.read_id(position, segment_stop)?;
@@ -561,6 +572,9 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
             id::CHAPTERS if detail == Detail::All && chapters.is_empty() => {
                 chapters = valid(read_chapters(source, element))?.unwrap_or_default();
             }
+            id::ATTACHMENTS if detail == Detail::All && attachments.is_empty() => {
+                attachments = valid(read_attachments(source, element))?.unwrap_or_default();
+            }
             _ => {}
         }
         position = element.end;
@@ -577,7 +591,8 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         let entries = seek_entries.iter().filter(move |(target, _)| *target == u64::from(id));
         entries.map(|(_, offset)| segment_start.saturating_add(*offset))
     };
-    let mut later_positions: Vec<_> = positions_of(id::TAGS).chain(positions_of(id::CHAPTERS)).collect();
+    let later_ids = [id::TAGS, id::CHAPTERS, id::ATTACHMENTS];
+    let mut later_positions: Vec<_> = later_ids.into_iter().flat_map(positions_of).collect();
     later_positions.retain(|target| *target >= position);
     later_positions.sort_unstable();
     later_positions.dedup();
@@ -586,6 +601,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         tracks: tracks.ok_or_else(|| missing("the tracks are missing"))?,
         tags: tags.unwrap_or_default(),
         chapters,
+        attachments,
         clusters: ClusterScanner { position, segment_stop },
         segment_start,
         is_unfinished,
@@ -641,6 +657,7 @@ impl InputHeader {
             tracks,
             tags: Vec::new(),
             chapters: Vec::new(),
+            attachments: Vec::new(),
             clusters: ClusterScanner {
                 position: 0,
                 segment_stop: None,
@@ -657,7 +674,7 @@ impl InputHeader {
         self.clusters.segment_stop = None;
     }
 
-    /// Adds the tags and chapters at `position`, if there are some there.
+    /// Adds the tags, chapters or attachments at `position`, if there are some there.
     pub(crate) fn read_later<R: Read + Seek>(&mut self, source: &mut Source<R>, position: u64) -> Result<()> {
         let Some(element) = valid(source.child(position, source.len))? else {
             return Ok(());
@@ -668,6 +685,9 @@ impl InputHeader {
                 .extend(valid(read_tags(source, element, Detail::All))?.unwrap_or_default()),
             id::CHAPTERS if self.chapters.is_empty() => {
                 self.chapters = valid(read_chapters(source, element))?.unwrap_or_default();
+            }
+            id::ATTACHMENTS if self.attachments.is_empty() => {
+                self.attachments = valid(read_attachments(source, element))?.unwrap_or_default();
             }
             _ => {}
         }
@@ -1002,6 +1022,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
         (Some(TextKind::SUBTITLE_TYPE | TextKind::METADATA_TYPE), None, None) if detail == Detail::All => {
             match codec_id.map(CodecId::from) {
                 Some(CodecId::WebVtt(kind)) => Some(Track::text(kind)),
+                Some(CodecId::Srt) => Some(Track::srt()),
                 _ => None,
             }
         }

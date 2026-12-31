@@ -5,7 +5,7 @@
 #include "XmfWebMTypes.h"
 
 /**
- * Reads the frames of a WebM file, from the start or from any time.
+ * Reads the frames of a WebM file, from the start or from any time. It also reads other Matroska files (.mkv).
  *
  * The file may be cut short, or be a recording that is still being written. It does not need an index: the reader then
  * looks through the file at the first seek, and remembers what it found.
@@ -31,7 +31,7 @@ extern "C"
 	/** Closes the file and frees the reader, which can be NULL. */
 	XMF_EXPORT void XmfWebMReader_Close(XmfWebMReader* reader);
 
-	/** @return The number of video, audio and WebVTT tracks. Other tracks are ignored, and their frames too. */
+	/** @return The number of video, audio, WebVTT and SRT tracks. Other tracks are ignored, and their frames too. */
 	XMF_EXPORT uint32_t XmfWebMReader_GetTrackCount(const XmfWebMReader* reader);
 
 	/**
@@ -100,6 +100,31 @@ extern "C"
 	 */
 	XMF_EXPORT int XmfWebMReader_GetTag(const XmfWebMReader* reader, uint32_t index, XmfWebMTag* tag);
 
+	/** @return The number of files that are inside this one. WebM files have none, but other Matroska files can. */
+	XMF_EXPORT uint32_t XmfWebMReader_GetAttachmentCount(const XmfWebMReader* reader);
+
+	/**
+	 * Gets what a file tells about an attachment. Read the warning of XmfWebMAttachment.
+	 *
+	 * @param index       From 0 to XmfWebMReader_GetAttachmentCount, excluded.
+	 * @param attachment  Receives the attachment. Set its struct_size first. Its texts are valid until XmfWebMReader_Refresh, or
+	 *                    until the reader is closed.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_GetAttachment(const XmfWebMReader* reader, uint32_t index, XmfWebMAttachment* attachment);
+
+	/**
+	 * Reads a part of the content of an attachment. The next frame stays the same.
+	 *
+	 * @param index   From 0 to XmfWebMReader_GetAttachmentCount, excluded.
+	 * @param offset  Where to start, from the start of the content.
+	 * @param buffer  Receives the bytes.
+	 * @param size    Size of the buffer.
+	 * @param read    Receives the number of bytes. It is less than the size at the end of the content only, and 0 after it.
+	 * @return 0, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMReader_ReadAttachment(XmfWebMReader* reader, uint32_t index, uint64_t offset, uint8_t* buffer, size_t size, size_t* read);
+
 	/**
 	 * Skips the frames of a track, or returns them again. All the tracks are enabled at first.
 	 *
@@ -139,7 +164,7 @@ extern "C"
 	 * Looks for what was added to a file that is still being written. The position does not change.
 	 *
 	 * When XmfWebMReader_NextFrame returned 0, this allows it to return the frames written since then. The duration, the
-	 * chapters and the tags can also change.
+	 * chapters, the tags and the attachments can also change.
 	 *
 	 * @return 0, or an XmfWebMError.
 	 */

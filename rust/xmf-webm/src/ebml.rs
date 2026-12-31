@@ -164,6 +164,12 @@ pub(crate) mod id {
     pub(crate) const CHAP_COUNTRY: u32 = 0x437E;
 
     pub(crate) const ATTACHMENTS: u32 = 0x1941_A469;
+    pub(crate) const ATTACHED_FILE: u32 = 0x61A7;
+    pub(crate) const FILE_DESCRIPTION: u32 = 0x467E;
+    pub(crate) const FILE_NAME: u32 = 0x466E;
+    pub(crate) const FILE_MEDIA_TYPE: u32 = 0x4660;
+    pub(crate) const FILE_DATA: u32 = 0x465C;
+
     pub(crate) const CUES: u32 = 0x1C53_BB6B;
     pub(crate) const CUE_POINT: u32 = 0xBB;
     pub(crate) const CUE_TIME: u32 = 0xB3;

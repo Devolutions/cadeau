@@ -167,6 +167,7 @@ unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
         CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 => Some(VIDEO),
         CodecId::Opus | CodecId::Vorbis => Some(AUDIO),
         CodecId::WebVtt(_) => Some(TEXT),
+        CodecId::Srt => return None,
         _ => None,
     };
     if expected_kind.is_some_and(|expected| expected != info.kind) {

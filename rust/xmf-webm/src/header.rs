@@ -184,7 +184,7 @@ impl SegmentHeader {
     fn is_webm(&self) -> bool {
         self.tracks
             .iter()
-            .all(|track| !matches!(track.codec_id, CodecId::Other(_)))
+            .all(|track| !matches!(track.codec_id, CodecId::Srt | CodecId::Other(_)))
     }
 }
 
@@ -220,6 +220,9 @@ pub enum CodecId {
     Vorbis,
     /// `D_WEBVTT/SUBTITLES` and so on. [`Track::text`] makes such a track.
     WebVtt(TextKind),
+    /// `S_TEXT/UTF8`, the subtitles of SRT files. [`Track::srt`] makes such a track. The file is then marked as Matroska
+    /// rather than WebM.
+    Srt,
     /// Any other codec ID. The file is then marked as Matroska rather than WebM.
     Other(Vec<u8>),
 }
@@ -235,6 +238,7 @@ impl CodecId {
             Self::Opus => b"A_OPUS",
             Self::Vorbis => b"A_VORBIS",
             Self::WebVtt(kind) => kind.codec_id(),
+            Self::Srt => b"S_TEXT/UTF8",
             Self::Other(id) => id,
         }
     }
@@ -248,6 +252,7 @@ impl From<Vec<u8>> for CodecId {
             b"V_AV1" => Self::Av1,
             b"A_OPUS" => Self::Opus,
             b"A_VORBIS" => Self::Vorbis,
+            b"S_TEXT/UTF8" => Self::Srt,
             _ => TextKind::from_codec_id(&id).map_or(Self::Other(id), Self::WebVtt),
         }
     }
@@ -359,6 +364,15 @@ impl Track {
         track
     }
 
+    /// Creates a track of subtitles in the format of SRT files, which WebM does not allow.
+    ///
+    /// Its frames only have the text, with tags such as `<i>`. Write them with
+    /// [`Muxer::write_packet`](crate::Muxer::write_packet) and their duration.
+    #[must_use]
+    pub fn srt() -> Self {
+        Self::new(CodecId::Srt, TrackSettings::Text)
+    }
+
     fn new(codec_id: CodecId, settings: TrackSettings) -> Self {
         Self {
             codec_id,
@@ -417,8 +431,8 @@ impl Track {
             TrackSettings::Video(VideoSettings {
                 colour: Some(colour), ..
             }) if !colour.is_valid() => Err(MuxError::InvalidHeader("the colour description is invalid")),
-            TrackSettings::Text if !matches!(self.codec_id, CodecId::WebVtt(_)) => {
-                Err(MuxError::InvalidHeader("a text track is not in WebVTT"))
+            TrackSettings::Text if !matches!(self.codec_id, CodecId::WebVtt(_) | CodecId::Srt) => {
+                Err(MuxError::InvalidHeader("a text track is not in WebVTT or SRT"))
             }
             _ => Ok(()),
         }

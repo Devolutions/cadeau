@@ -248,9 +248,11 @@ fn put_unit(sample: &mut Vec<u8>, unit: &[u8]) {
     sample.extend_from_slice(unit);
 }
 
-/// Decoder configuration read from a file.
+/// What a file tells about its H.264 frames, apart from them: their parameter sets, and how they are stored.
+///
+/// This is the content of the `avcC` box of MP4 files, and the private data of the tracks of Matroska files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DecoderConfig {
+pub struct DecoderConfig {
     /// Bytes of the length in front of each NAL unit: 1, 2 or 4.
     length_size: usize,
     sets: ParameterSets,
@@ -261,12 +263,13 @@ impl DecoderConfig {
     pub(crate) fn from_entry(entry: &[u8]) -> Option<Self> {
         entry_boxes(entry)
             .find(|(kind, _)| *kind == kind::AVCC)
-            .and_then(|(_, config)| Self::parse(config))
+            .and_then(|(_, config)| Self::parse(config.get(BOX_HEADER_LEN..)?))
     }
 
-    /// Parses an `avcC` box.
-    fn parse(config: &[u8]) -> Option<Self> {
-        let mut bytes = config.get(BOX_HEADER_LEN..)?;
+    /// Parses the content of an `avcC` box. Returns `None` if it is not valid.
+    #[must_use]
+    pub fn parse(config: &[u8]) -> Option<Self> {
+        let mut bytes = config;
         let &[1, _, _, _, length_byte, sps_count] = take(&mut bytes, 6)? else {
             return None;
         };
@@ -292,26 +295,31 @@ impl DecoderConfig {
         self.sets.contains(unit)
     }
 
-    /// Converts a sample to a byte stream, with the parameter sets in front of key frames.
+    /// Converts a frame of the file to a byte stream (Annex B), with the parameter sets in front of key frames.
     ///
-    /// Returns `None` when a length does not match the sample.
-    pub(crate) fn unpack(&self, mut sample: &[u8], is_keyframe: bool, frame: &mut Vec<u8>) -> Option<()> {
+    /// `frame` is replaced. Returns `None` when a length does not match the sample.
+    #[must_use = "the frame can be invalid"]
+    pub fn unpack(&self, sample: &[u8], is_keyframe: bool, frame: &mut Vec<u8>) -> Option<()> {
         frame.clear();
-        let mut units = Vec::new();
-        while !sample.is_empty() {
-            let len = take(&mut sample, self.length_size)?
-                .iter()
-                .fold(0, |len, byte| len << 8 | usize::from(*byte));
-            units.push(take(&mut sample, len)?);
-        }
+        let mut has_sets = false;
+        self.for_each_unit(sample, |unit| has_sets |= unit_type(unit) == unit_type::SPS)?;
         let mut put = |unit: &[u8]| {
             frame.extend_from_slice(&START_CODE);
             frame.extend_from_slice(unit);
         };
-        if is_keyframe && !units.iter().any(|unit| unit_type(unit) == unit_type::SPS) {
+        if is_keyframe && !has_sets {
             self.sets.units().for_each(&mut put);
         }
-        units.into_iter().for_each(put);
+        self.for_each_unit(sample, put)
+    }
+
+    fn for_each_unit<'data>(&self, mut sample: &'data [u8], mut body: impl FnMut(&'data [u8])) -> Option<()> {
+        while !sample.is_empty() {
+            let len = take(&mut sample, self.length_size)?
+                .iter()
+                .fold(0, |len, byte| len << 8 | usize::from(*byte));
+            body(take(&mut sample, len)?);
+        }
         Some(())
     }
 }

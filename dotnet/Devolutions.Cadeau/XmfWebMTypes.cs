@@ -111,8 +111,17 @@ namespace Devolutions.Cadeau
         /// <summary>WebVTT text for programs, such as the events of a recording. Players do not show it.</summary>
         Metadata = 9,
 
-        /// <summary>Only <see cref="XmfMp4Reader"/> has it: it is not read from WebM files, nor written to them.</summary>
+        /// <summary>
+        /// Frames with start codes, and with their parameter sets before the key frames. <see cref="XmfMp4Reader"/> has them, and
+        /// <see cref="XmfWebMReader"/> for Matroska files (.mkv). They cannot be written to WebM files.
+        /// </summary>
         H264 = 10,
+
+        /// <summary>
+        /// Subtitles of Matroska files (.mkv), in the format of SRT files: their frames only have text, with tags such as
+        /// "&lt;i&gt;". They cannot be written to WebM files.
+        /// </summary>
+        Srt = 11,
     }
 
     /// <summary>Why the frames of a track cannot be read.</summary>
@@ -333,6 +342,26 @@ namespace Devolutions.Cadeau
         public bool IsDefault { get; set; } = true;
     }
 
+    /// <summary>File that is inside a Matroska file (.mkv), such as a cover or a font.</summary>
+    /// <remarks>
+    /// Do not trust what is here, since it comes from the file. The name can be a path, such as "..\..\program.exe": do not write to
+    /// the path that it gives, choose a name instead.
+    /// </remarks>
+    public sealed class XmfWebMAttachment
+    {
+        /// <summary>Name of the file, or null.</summary>
+        public string Name { get; set; }
+
+        /// <summary>Type of the content, such as "image/png", or null. The content can be something else.</summary>
+        public string MediaType { get; set; }
+
+        /// <summary>Text about the file, or null.</summary>
+        public string Description { get; set; }
+
+        /// <summary>Bytes of the content.</summary>
+        public ulong Size { get; set; }
+    }
+
     internal static class XmfWebMText
     {
         public static byte[] ReadBytes(IntPtr data, int size)
@@ -383,6 +412,17 @@ namespace Devolutions.Cadeau
         public IntPtr Data;
         public UIntPtr DataSize;
         public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct XmfWebMAttachmentInfo
+    {
+        public uint StructSize;
+        public uint Reserved;
+        public IntPtr Name;
+        public IntPtr MediaType;
+        public IntPtr Description;
+        public ulong Size;
     }
 
     [Flags]

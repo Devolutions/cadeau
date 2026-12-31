@@ -475,3 +475,7 @@ FFmpeg 9.1 cannot decrypt WebM itself. It also reads WebVTT in its demuxer: afte
 - Tags that come before the header is written are in it. The other ones, and all the chapters, are at the end of the file.
 - A tag with an empty value is refused, since `XmfWebMMuxer_Remux` fails on a file that has one, like in libxmf.
 - The reader gives the tags as one list, without those about chapters or about other tags. The Rust crate has everything.
+- The reader converts the H.264 frames of Matroska files with `DecoderConfig` of `xmf-mp4`, so that they are like those of
+  `XmfMp4Reader`. When the private data of the track is not valid, the codec is "other" and the frames stay as they are.
+- Nothing writes an attachment to a folder, since its name can be a path that the maker of the file chose. The caller reads it in
+  pieces, and chooses a name.

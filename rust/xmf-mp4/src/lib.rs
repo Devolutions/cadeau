@@ -48,6 +48,7 @@ mod parse;
 mod remux;
 
 pub use codec::Codec;
+pub use h264::DecoderConfig;
 pub use header::{Colour, Dimensions, MovieHeader, VideoTrack};
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;

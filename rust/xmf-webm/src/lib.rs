@@ -46,6 +46,7 @@
 #[cfg(test)]
 use libloading as _; // Only used by the integration tests.
 
+mod attachment;
 mod av1;
 mod bits;
 mod ebml;
@@ -64,6 +65,7 @@ mod remux;
 mod text;
 mod vp9;
 
+pub use attachment::Attachment;
 pub use av1::Av1Config;
 pub use edit::{
     check_file, copy_header, cut, cut_file, join, join_files, repair_file, repair_file_and_check_pictures,
