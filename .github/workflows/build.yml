@@ -106,6 +106,12 @@ jobs:
         working-directory: rust
         run: cargo test --locked --no-fail-fast --target ${{ matrix.target }} -p cadeau -p xmf-sys --no-default-features --features xmf,dlopen
 
+      # With overflow checks. Each commit has other inputs, but the same ones if the job starts again.
+      - name: Test with damaged files
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo run --profile checked --locked --target ${{ matrix.target }} -p xmf-robustness -- --seconds 60 --seed ${{ github.sha }}
+
   build-native:
     name: Native build
     runs-on: ${{ matrix.runner }}
