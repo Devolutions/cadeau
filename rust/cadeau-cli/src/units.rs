@@ -1,5 +1,7 @@
 //! Reads times and sizes of the command line.
 
+use core::ops::Range;
+
 const SECOND_NS: u64 = 1_000_000_000;
 
 /// Reads a time such as `90`, `1:30` or `1:02:03.5`, in nanoseconds.
@@ -20,6 +22,20 @@ pub(crate) fn parse_time(text: &str) -> Option<u64> {
         Some(_) => return None,
     };
     seconds.checked_mul(SECOND_NS)?.checked_add(fraction_ns)
+}
+
+/// Reads a part of a recording such as `1:30-2:00`, `1:30-`, `-2:00` or `all`, in nanoseconds. It is never empty.
+pub(crate) fn parse_time_range(text: &str) -> Option<Range<u64>> {
+    if text == "all" {
+        return Some(0..u64::MAX);
+    }
+    let (start, end) = text.split_once('-').filter(|sides| *sides != ("", ""))?;
+    let side = |text: &str, default| match text {
+        "" => Some(default),
+        _ => parse_time(text),
+    };
+    let range = side(start, 0)?..side(end, u64::MAX)?;
+    (!range.is_empty()).then_some(range)
 }
 
 /// Reads a size such as `500MB` or `500MiB`, in bytes. The unit is needed, since a number alone is not clear.
@@ -82,6 +98,22 @@ mod tests {
             "٣",
         ] {
             assert_eq!(parse_time(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn time_ranges() {
+        let second = |count: u64| count * SECOND_NS;
+        for (text, expected) in [
+            ("1:30-2:00", second(90)..second(120)),
+            ("5-", second(5)..u64::MAX),
+            ("-5", 0..second(5)),
+            ("all", 0..u64::MAX),
+        ] {
+            assert_eq!(parse_time_range(text), Some(expected), "{text}");
+        }
+        for text in ["", "-", "5", "5-5", "6-5", "-0", "1-2-3", "a-5", "5 - 6", "All"] {
+            assert_eq!(parse_time_range(text), None, "{text}");
         }
     }
 

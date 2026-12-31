@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::{error, fmt, io};
 
+use xmf_media::RewriteError;
 use xmf_webm::{ParseError, RemuxError, TrackEncoding};
 
 use crate::text::{clean, quoted};
@@ -39,19 +40,18 @@ impl Failure {
 
     /// Same as [`read`](Self::read), for the commands that can have a key.
     pub(crate) fn read_with_key(path: &Path, error: &(dyn error::Error + 'static)) -> Self {
-        let mut errors = std::iter::successors(Some(error), |error| error.source());
-        let needs_key = errors.any(|error| {
-            matches!(
-                error.downcast_ref(),
-                Some(ParseError::Encoded {
-                    encoding: TrackEncoding::Encrypted,
-                    ..
-                })
-            )
-        });
-        if needs_key {
+        if needs_key(error) {
             let path = quoted(path);
             return Self::Work(format!("{path} is encrypted: its key is needed, with \"--key\""));
+        }
+        Self::read(path, error)
+    }
+
+    /// Same as [`read`](Self::read), for the commands that cannot have a key.
+    pub(crate) fn read_decrypted(path: &Path, error: &(dyn error::Error + 'static)) -> Self {
+        if needs_key(error) {
+            let path = quoted(path);
+            return Self::Work(format!("{path} is encrypted: use \"cadeau decrypt\" before"));
         }
         Self::read(path, error)
     }
@@ -66,6 +66,17 @@ impl Failure {
             RemuxError::Open(error) => Self::read(input, error),
             RemuxError::Parse(error) => Self::read(input, error),
             RemuxError::Mux(error) => Self::write(output, error),
+            error => Self::Work(format!("cannot copy {}: {}", quoted(input), causes(error))),
+        }
+    }
+
+    /// Error of a function of `xmf-media` that encodes `input` again to `output`, which was just created.
+    pub(crate) fn rewrite(input: &Path, output: &Path, error: &RewriteError) -> Self {
+        match error {
+            RewriteError::Input(error) => Self::read_decrypted(input, error),
+            RewriteError::Create(error) => Self::write(output, error),
+            RewriteError::Webm(error) => Self::write(output, error),
+            RewriteError::Mp4(error) => Self::write(output, error),
             error => Self::Work(format!("cannot copy {}: {}", quoted(input), causes(error))),
         }
     }
@@ -85,6 +96,20 @@ impl fmt::Display for Failure {
             Self::Stdout(error) => write!(f, "cannot print the results: {}", causes(error)),
         }
     }
+}
+
+/// Tells whether an error is that a recording is encrypted.
+fn needs_key(error: &(dyn error::Error + 'static)) -> bool {
+    let mut errors = std::iter::successors(Some(error), |error| error.source());
+    errors.any(|error| {
+        matches!(
+            error.downcast_ref(),
+            Some(ParseError::Encoded {
+                encoding: TrackEncoding::Encrypted,
+                ..
+            })
+        )
+    })
 }
 
 /// Returns the message of an error and of its causes.

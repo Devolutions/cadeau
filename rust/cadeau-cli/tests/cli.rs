@@ -869,6 +869,202 @@ fn pictures_of_encrypted_recordings_need_the_key() {
     }
 }
 
+/// WebM recording whose pictures can be decoded, with everything else that it can have.
+fn full(codec: VideoCodec) -> Vec<u8> {
+    let packets = recordings::encode(codec);
+    let (mut header, video) = recordings::webm_header(codec, &packets[0].data);
+    let sound = header.add_track(Track::audio(CodecId::Opus, 48_000.0, 2)).unwrap();
+    let mut events = Track::text(TextKind::Metadata);
+    events.name = Some(b"Events".to_vec());
+    let events = header.add_track(events).unwrap();
+    header.title = Some("Title".into());
+    header.tags = vec![Tag::new("USER", "alice")];
+    header.chapters = vec![Chapter::new(0, "Start"), Chapter::new(3000 * MS, "End")];
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for (packet, index) in packets.iter().zip(0..) {
+        muxer.write_frame(recordings::frame(video, packet)).unwrap();
+        let mut frame = recordings::frame(sound, packet);
+        (frame.is_keyframe, frame.data) = (true, b"\xFC\xFF\xFE");
+        muxer.write_frame(frame).unwrap();
+        let text = format!("text {index}");
+        muxer
+            .write_text(events, packet.time_ns, None, &TextCue::new(&text))
+            .unwrap();
+    }
+    muxer.finalize().unwrap().into_inner()
+}
+
+/// Checks the picture at a time, which can be a little different after it was encoded again.
+#[track_caller]
+fn check_picture(folder: &Folder, path: &Path, time: &str, expected: impl Fn(usize, usize) -> u8) {
+    let output = folder.path("check.bmp");
+    to_file("picture", path, &output, &["--at", time]).check_success();
+    let image = Image::load_file(&output).unwrap();
+    fs::remove_file(&output).unwrap();
+    let width = image.width() as usize;
+    assert_eq!((image.width(), image.height()), (recordings::WIDTH, recordings::HEIGHT));
+    for (index, pixel) in image.data().chunks_exact(4).enumerate() {
+        let (x, y) = (index % width, index / width);
+        let expected = expected(x, y);
+        assert!(
+            pixel[0].abs_diff(expected) <= 12,
+            "{time}, {x}, {y}: {pixel:?}, {expected}"
+        );
+    }
+}
+
+#[test]
+fn recordings_can_have_another_codec() {
+    let folder = Folder::new("convert");
+    let names = ["vp8", "vp9", "av1", "h264"];
+    for (codec, from) in recordings::CODECS.into_iter().zip(names) {
+        let path = folder.file("a", &recordings::recording(codec));
+        for to in names {
+            let output = folder.path(if to == "h264" { "b.mp4" } else { "b.webm" });
+            let result = to_file("convert", &path, &output, &["--codec", to, "--force"]);
+            result.check_success();
+            assert_eq!(result.stdout, "", "{from} to {to}");
+            let info = with_file("info", &output, &["--json"]).stdout;
+            assert!(info.contains(&format!("\"codec\": \"{to}\"")), "{from} to {to}: {info}");
+            check_picture(&folder, &output, "1.4", |_, _| recordings::level(7));
+            check_picture(&folder, &output, "3.8", |_, _| recordings::level(19));
+        }
+    }
+
+    // What the copy cannot have is told, even if there is an error later.
+    let path = folder.file("full.webm", &full(VideoCodec::Vp8));
+    let result = to_file("convert", &path, &folder.path("full.mp4"), &[]);
+    result.check_success();
+    let lost = concat!(
+        "The copy will not have:\n  the sound\n  the events, subtitles and other texts\n",
+        "  the chapters\n  the tags\n"
+    );
+    assert_eq!(result.stdout, lost);
+    let output = folder.path("copy.webm");
+    let result = to_file("convert", &path, &output, &["--codec", "VP9", "--quality", "10"]);
+    result.check_success();
+    assert_eq!(result.stdout, "");
+    assert_eq!(
+        with_file("events", &output, &["--csv"]),
+        with_file("events", &path, &["--csv"])
+    );
+    to_file("convert", &path, &output, &["--codec", "vp9"]).check_failure(1, "copy.webm\" exists");
+    to_file("convert", &path, &path, &["--codec", "vp9", "--force"]).check_failure(1, "is also an input");
+
+    // A damaged picture.
+    let mut packets = recordings::encode(VideoCodec::Vp8);
+    packets[19].data.truncate(4);
+    let (header, track) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &packets {
+        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    }
+    let path = folder.file("damaged.webm", muxer.finalize().unwrap().get_ref());
+    let result = to_file("convert", &path, &folder.path("damaged.mp4"), &[]);
+    assert_eq!((result.code, result.stderr.as_str()), (3, ""), "{result:?}");
+    assert!(result.stdout.starts_with("Left out 1 damaged picture:"), "{result:?}");
+}
+
+#[test]
+fn areas_texts_and_tags_can_be_hidden() {
+    const BLACK: u8 = 0;
+    let folder = Folder::new("hide");
+    let area = "40x20+16+32@1-1.5";
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+        let path = folder.file("a.webm", &full(codec));
+        let output = folder.path("b.webm");
+        let result = to_file("hide", &path, &output, &["--area", area, "--force"]);
+        result.check_success();
+        // 100 ms before the area, there is the picture of 0.8 s, whose group starts at 0 s.
+        let expected = concat!(
+            "Hid 1 area, and checked the copy. Encoded again: 10 pictures.\n",
+            "The copy still has:\n",
+            "  its number of pictures, which can tell how many keys were typed\n",
+            "  22 texts (events, subtitles and chapters), 4 at the time of an area: \"--texts\" removes those of a time\n",
+            "  the title and the tags: \"--tags\" removes them\n",
+            "  the names of the tracks\n",
+            "  the sound\n",
+        );
+        assert_eq!(result.stdout, expected, "{codec}");
+        check_picture(&folder, &output, "0.6", |_, _| recordings::level(3));
+        for (time, index) in [("0.8", 4), ("1", 5), ("1.4", 7)] {
+            check_picture(&folder, &output, time, |x, y| {
+                // Encoders change what is just around it.
+                let is_hidden = (16..56).contains(&x) && (32..52).contains(&y);
+                if is_hidden {
+                    BLACK
+                } else {
+                    recordings::level(index)
+                }
+            });
+        }
+        check_picture(&folder, &output, "1.6", |_, _| recordings::level(8));
+
+        let options = [
+            "--area", area, "--area", "2x2+0+0", "--texts", "1-1.5", "--texts", "3-", "--tags",
+        ];
+        let result = to_file("hide", &path, &output, &[&options[..], &["--force"]].concat());
+        result.check_success();
+        assert!(result.stdout.starts_with("Hid 2 areas"), "{result:?}");
+        assert!(!result.stdout.contains("--tags"), "{result:?}");
+        let events = with_file("events", &output, &[]).stdout;
+        let numbers: Vec<_> = events.lines().filter_map(|line| line.split("text ").nth(1)).collect();
+        assert_eq!(
+            numbers,
+            ["0", "1", "2", "3", "4", "8", "9", "10", "11", "12", "13", "14"]
+        );
+        let info = with_file("info", &output, &[]).stdout;
+        assert!(
+            !info.contains("alice") && !info.contains("Title") && !info.contains("End"),
+            "{info}"
+        );
+    }
+
+    let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
+    let output = folder.path("b.mp4");
+    let result = to_file("hide", &path, &output, &["--area", area]);
+    result.check_success();
+    assert_eq!(result.stdout.lines().count(), 3, "{result:?}");
+    check_picture(&folder, &output, "3", |_, _| recordings::level(15));
+
+    let output = folder.path("c.mp4");
+    for (option, value, message) in [
+        ("--area", "40x20+130+0", "which have 160x96 pixels"),
+        ("--area", "0x20+0+0", "\"0x20+0+0\" is not an area of the pictures"),
+        ("--area", "4x2+0+0@5-6", "is after the end of the recording"),
+        ("--texts", "9-", "\"9-\" is after the end of the recording"),
+    ] {
+        to_file("hide", &path, &output, &[option, value]).check_failure(1, message);
+    }
+    assert_eq!(folder.names(), ["a.mp4", "a.webm", "b.mp4", "b.webm"]);
+}
+
+#[test]
+fn some_recordings_must_be_copied_before() {
+    let folder = Folder::new("before");
+    let key = folder.file("key", KEY.as_bytes());
+    let clear = folder.file("clear.webm", &full(VideoCodec::Vp8));
+    let encrypted = folder.path("encrypted.webm");
+    to_file("encrypt", &clear, &encrypted, &["--key", key.to_str().unwrap()]).check_success();
+    let matroska = folder.file("a.mkv", &matroska(&["V_VP8", "S_TEXT/UTF8"]));
+    let output = folder.path("b.webm");
+    for (command, options) in [("convert", &["--codec", "vp8"][..]), ("hide", &["--tags"])] {
+        to_file(command, &encrypted, &output, options).check_failure(1, "is encrypted: use \"cadeau decrypt\" before");
+        to_file(command, &matroska, &output, options)
+            .check_failure(1, "it is a Matroska file, so use \"cadeau remux\"");
+    }
+    let (mut header, track) = recordings::webm_header(VideoCodec::Vp8, &[]);
+    header.tracks[0].video_settings_mut().unwrap().has_alpha = true;
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &recordings::encode(VideoCodec::Vp8) {
+        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    }
+    let transparent = folder.file("clear.webm", muxer.finalize().unwrap().get_ref());
+    let message = "clear.webm\": the recording cannot be encoded again: the pictures are transparent";
+    to_file("hide", &transparent, &output, &["--tags"]).check_failure(1, message);
+    assert_eq!(folder.names(), ["a.mkv", "clear.webm", "encrypted.webm", "key"]);
+}
+
 #[test]
 fn pauses_get_shorter() {
     let folder = Folder::new("shorten");
@@ -1246,8 +1442,6 @@ fn wrong_files_give_errors() {
 fn wrong_command_lines_give_errors() {
     run::<&str>([]).check_failure(2, "a command is needed (see \"cadeau --help\")");
     run(["inof"]).check_failure(2, "unknown command \"inof\"");
-    // It is planned.
-    run(["convert"]).check_failure(2, "unknown command \"convert\"");
     for (args, message) in [
         (&["info"][..], "a file is needed (see \"cadeau info --help\")"),
         (&["info", "a", "b"], "one file too many: \"b\""),
@@ -1307,6 +1501,33 @@ fn wrong_command_lines_give_errors() {
             "a size is a number and its unit",
         ),
         (&["split", "a", "-o", "b", "--max-time", "0"], "a limit cannot be 0"),
+        (
+            &["convert", "a", "-o", "b.webm"],
+            "the codec is needed, with \"--codec\"",
+        ),
+        (
+            &["convert", "a", "-o", "b", "--codec", "vp7"],
+            "\"vp7\" is not one of the codecs",
+        ),
+        (
+            &["convert", "a", "-o", "b.MP4", "--codec", "AV1"],
+            "AV1 makes a WebM file, so its name cannot end with .mp4",
+        ),
+        (
+            &["convert", "a", "-o", "b.webm", "--codec", "h264"],
+            "H.264 makes an MP4 file, so its name cannot end with .webm",
+        ),
+        (&["convert", "a", "-o", "b.mp4", "--quality", "0"], "from 1 to 10"),
+        (&["convert", "a", "-o", "b.mp4", "--quality", "11"], "from 1 to 10"),
+        (
+            &["hide", "a", "-o", "b"],
+            "\"--area\", \"--texts\" or \"--tags\" is needed",
+        ),
+        (
+            &["hide", "a", "-o", "b", "--area", "1x2+3+4", "--area", "1,2"],
+            "\"1,2\" is not an area such as",
+        ),
+        (&["hide", "a", "-o", "b", "--texts", "5"], "\"5\" is not a time such as"),
         (&["encrypt", "a", "-o", "b"], "the key is needed, with \"--key\""),
         (&["decrypt", "a", "-o", "b"], "the key is needed, with \"--key\""),
         (&["encrypt", "a", "-o", "b", "--key-id", "123"], "two for each byte"),
@@ -1330,6 +1551,10 @@ fn help_is_for_each_command() {
         "repair",
         "thumbnails",
         "shorten",
+        "convert",
+        "hide",
+        "encrypt",
+        "decrypt",
     ] {
         let help = run([command, "--help"]);
         help.check_success();
@@ -1457,12 +1682,15 @@ fn damaged_files_are_harmless() {
             ("encrypt", &["--key", key]),
             ("encrypt", &["--key", key, "--old-key", key]),
             ("decrypt", &["--key", key]),
+            ("convert", &["--codec", "vp8"]),
+            ("convert", &["--codec", "h264"]),
+            ("hide", &["--area", "32x16+8+8@1-2", "--texts", "1-2", "--tags"]),
         ] {
             // Only the name tells to make a WebM file from a Matroska one.
             let output = folder.path(if command == "remux" { "b.webm" } else { "b.bmp" });
             let result = to_file(command, &path, &output, options);
-            let is_expected =
-                matches!(result.code, 0 | 1) || (matches!(command, "repair" | "thumbnails") && result.code == 3);
+            let is_expected = matches!(result.code, 0 | 1)
+                || (matches!(command, "repair" | "thumbnails" | "convert" | "hide") && result.code == 3);
             assert!(is_expected, "{round} {command}: {result:?}");
             assert_eq!(
                 result.code == 1,

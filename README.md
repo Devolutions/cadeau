@@ -57,6 +57,8 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | `picture`, `thumbnails` | Save what a recording shows at a time, or small pictures of all of it, as PNG, JPEG, WebP or BMP |
 | `cut`, `join`, `split`, `shorten` | Edit WebM files without encoding them again |
 | `remux` | Makes a copy where players can seek, from a recording that was interrupted or that a browser made. Also copies Matroska files to WebM |
+| `convert` | Makes a copy with another video codec: VP8, VP9 or AV1 in WebM, or H.264 in MP4 |
+| `hide` | Makes a copy where areas of the pictures are black, or without some texts, for instance when a password was recorded. It tells what the copy still has |
 | `check`, `repair` | Tell what is damaged, and copy the rest |
 | `encrypt`, `decrypt` | Make a copy that needs a key, or that no longer needs it |
 
@@ -64,6 +66,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 cadeau info recording.webm
 cadeau cut recording.webm --start 1:30 --end 2:00 -o part.webm
 cadeau thumbnails recording.webm --count 10 -o small.jpg
+cadeau hide recording.webm --area 300x40+100+200@1:30-2:00 --texts 1:30-2:00 -o hidden.webm
 cadeau encrypt recording.webm --key key.txt -o encrypted.webm
 ```
 

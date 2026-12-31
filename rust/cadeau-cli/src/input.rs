@@ -4,6 +4,7 @@ use std::fs::File;
 use std::path::Path;
 
 use xmf_media::{Container, Error, Preview};
+use xmf_webm::Reader;
 
 use crate::failure::Failure;
 use crate::key::Key;
@@ -45,6 +46,22 @@ pub(crate) fn check_webm(path: &Path, action: &str) -> Result<(), Failure> {
         Container::WebM => Ok(()),
         _ => Err(not_webm(path, action)),
     }
+}
+
+/// Fails if the file is Matroska. Without this, its tracks that WebM cannot have would be lost without telling it.
+pub(crate) fn check_not_matroska(path: &Path, action: &str) -> Result<(), Failure> {
+    let (file, container) = open(path)?;
+    if container != Container::WebM {
+        return Ok(());
+    }
+    let reader = Reader::new(file).map_err(|error| Failure::read(path, &error))?;
+    if reader.is_matroska() {
+        return Err(Failure::Work(format!(
+            "{} cannot be {action}: it is a Matroska file, so use \"cadeau remux\" before to make a .webm file",
+            quoted(path)
+        )));
+    }
+    Ok(())
 }
 
 fn not_webm(path: &Path, action: &str) -> Failure {

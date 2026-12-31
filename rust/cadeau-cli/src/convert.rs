@@ -1,0 +1,108 @@
+//! `cadeau convert`
+
+use std::io::{self, Write};
+use std::path::Path;
+
+use xmf_media::{Converter, ConverterSettings, Losses, VideoCodec};
+
+use crate::args::{Args, Opt, FORCE, OUTPUT};
+use crate::failure::{Failure, Outcome};
+use crate::input;
+use crate::new_file::{Existing, Output};
+use crate::picture::QUALITY;
+use crate::progress::Meter;
+use crate::text::{quoted, Count};
+
+const CODEC: Opt = Opt::value("--codec");
+
+pub(crate) const OPTIONS: &[Opt] = &[CODEC, QUALITY, OUTPUT, FORCE];
+
+pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
+    let path = args.take_file()?;
+    let output = args.take_output()?;
+    let codec = take_codec(&mut args, &output)?;
+    let mut settings = ConverterSettings::new(codec);
+    if let Some(quality) = args.take(QUALITY.name) {
+        let quality = quality.to_str().and_then(|quality| quality.parse().ok());
+        let quality = quality.filter(|quality| (1..=10).contains(quality));
+        settings.quality = quality.ok_or_else(|| args.usage("the quality is a number from 1 to 10"))?;
+    }
+
+    input::check_not_matroska(&path, "converted")?;
+    let mut converter = Converter::open(&path).map_err(|error| Failure::read_decrypted(&path, &error))?;
+    let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
+    // This can take a long time, so people must have it before.
+    write_losses(&converter.losses(codec), stdout)
+        .and_then(|()| stdout.flush())
+        .map_err(Failure::Stdout)?;
+    let mut meter = Meter::new();
+    let result = converter.run(output.part(), settings, |progress| meter.show(progress));
+    drop(meter);
+    result.map_err(|error| Failure::rewrite(&path, output.path(), &error))?;
+    output.finish()?;
+    write_lost_pictures(converter.lost_pictures(), stdout)
+}
+
+/// Reads the codec. The name of the output must be right for it, since programs rely on this name.
+fn take_codec(args: &mut Args, output: &Path) -> Result<VideoCodec, Failure> {
+    let codec = args.take(CODEC.name);
+    let is_named = |end: &str| {
+        let extension = output.extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case(end))
+    };
+    let codec = match codec {
+        None if is_named("mp4") => VideoCodec::H264,
+        None => return Err(args.usage("the codec is needed, with \"--codec\"")),
+        Some(codec) => match codec.to_ascii_lowercase().to_str() {
+            Some("vp8") => VideoCodec::Vp8,
+            Some("vp9") => VideoCodec::Vp9,
+            Some("av1") => VideoCodec::Av1,
+            Some("h264") => VideoCodec::H264,
+            _ => {
+                let codec = quoted(codec.as_ref());
+                return Err(args.usage(&format!("{codec} is not one of the codecs: vp8, vp9, av1 and h264")));
+            }
+        },
+    };
+    let (container, wrong_end) = match codec {
+        VideoCodec::H264 => ("an MP4", "webm"),
+        _ => ("a WebM", "mp4"),
+    };
+    if is_named(wrong_end) {
+        return Err(args.usage(&format!(
+            "{codec} makes {container} file, so its name cannot end with .{wrong_end}"
+        )));
+    }
+    Ok(codec)
+}
+
+fn write_losses(losses: &Losses, stdout: &mut dyn Write) -> io::Result<()> {
+    let losses = [
+        (losses.sound, "the sound"),
+        (losses.text, "the events, subtitles and other texts"),
+        (losses.chapters, "the chapters"),
+        (losses.tags, "the tags"),
+        (losses.other_video, "the videos after the first one"),
+        (losses.transparency, "the transparency"),
+        (
+            losses.colors,
+            "a part of the colors, which have more details in the recording",
+        ),
+        (losses.attachments, "the attached files"),
+    ];
+    let mut losses = losses.iter().filter(|(is_lost, _)| *is_lost).peekable();
+    if losses.peek().is_some() {
+        writeln!(stdout, "The copy will not have:")?;
+    }
+    losses.try_for_each(|(_, what)| writeln!(stdout, "  {what}"))
+}
+
+/// Tells how many pictures a copy does not have because they are damaged.
+pub(crate) fn write_lost_pictures(count: u64, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
+    if count == 0 {
+        return Ok(Outcome::Done);
+    }
+    let count = Count(count, "damaged picture");
+    writeln!(stdout, "Left out {count}: the one before stays on the screen").map_err(Failure::Stdout)?;
+    Ok(Outcome::Damaged)
+}

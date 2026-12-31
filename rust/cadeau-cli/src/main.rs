@@ -8,11 +8,13 @@ use {xmf_av1 as _, xmf_h264 as _, xmf_vp8 as _, xmf_vp9 as _};
 
 mod args;
 mod check;
+mod convert;
 mod cut;
 mod encrypt;
 mod events;
 mod failure;
 mod help;
+mod hide;
 mod info;
 mod input;
 mod join;
@@ -22,6 +24,7 @@ mod new_file;
 mod pattern;
 mod picture;
 mod problem;
+mod progress;
 mod remux;
 mod repair;
 mod shorten;
@@ -78,6 +81,8 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
         Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),
         Some("split") => command_with(stdout, "split", help::SPLIT, split::OPTIONS, rest, split::run),
         Some("remux") => command_with(stdout, "remux", help::REMUX, remux::OPTIONS, rest, remux::run),
+        Some("convert") => command_with(stdout, "convert", help::CONVERT, convert::OPTIONS, rest, convert::run),
+        Some("hide") => command_with(stdout, "hide", help::HIDE, hide::OPTIONS, rest, hide::run),
         Some("encrypt") => {
             let (help, options) = (help::ENCRYPT, encrypt::ENCRYPT_OPTIONS);
             command_with(stdout, "encrypt", help, options, rest, encrypt::encrypt)

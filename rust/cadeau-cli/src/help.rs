@@ -16,6 +16,8 @@ Commands:
   remux       Copies a recording to a file where players can seek
   check       Tells what is wrong in a recording
   repair      Copies what can be read of a damaged recording
+  convert     Copies a recording with another codec
+  hide        Copies a recording with black areas, or without texts or tags
   encrypt     Copies a recording so that only those who have a key can read it
   decrypt     Copies an encrypted recording so that anyone can read it
 
@@ -277,6 +279,70 @@ WebVTT ones, without their colors. Other subtitles and attached files are left
 out, and this tells which ones. The index of such a copy is at its end.
 
 What is damaged is left out without telling it: use "cadeau check" before.
+"#;
+
+pub(crate) const CONVERT: &str = r#"Copies a recording with another video codec. The rest stays as it is, if the
+new file can have it.
+
+Usage: cadeau convert FILE -o OUTPUT [--codec CODEC] [--quality QUALITY]
+
+Options:
+      --codec CODEC      vp8, vp9 or av1 to make a WebM file, or h264 to make
+                         an MP4 file. It is only needed if the name of the
+                         output does not end with .mp4
+      --quality QUALITY  From 1 to 10. The size of the video is proportional to
+                         it. The default is 5
+  -o, --output OUTPUT    The copy
+      --force            Replaces this file if it exists
+  -h, --help             Prints this text
+
+This encodes all the pictures again, which takes time and loses some quality.
+Before it starts, this tells what the copy will not have. MP4 files have no
+texts, chapters or sound here. From MP4 files, only the video is copied, and
+sound that is not Opus is not even told. The recording does not change.
+
+The exit code is 3 when damaged pictures were left out.
+Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
+need "cadeau remux".
+"#;
+
+pub(crate) const HIDE: &str = r#"Copies a recording with black areas, or without some of its texts, for instance
+when it shows a password.
+
+Usage: cadeau hide FILE -o OUTPUT [--area AREA ...] [--texts TIME ...] [--tags]
+
+Options:
+      --area AREA      Makes a part of the pictures black: its size, then the
+                       position of its top left corner, in pixels, then its
+                       time, such as 300x40+100+200@1:30-2:00
+      --texts TIME     Removes the events, subtitles and chapters of a time
+      --tags           Removes the title and the tags
+  -o, --output OUTPUT  The copy
+      --force          Replaces this file if it exists
+  -h, --help           Prints this text
+
+A time is 1:30-2:00, 1:30- for the rest of the recording, -2:00 for its start,
+or all. An area without a time is for the whole recording. --area and --texts
+can be there several times.
+
+An area starts 100 ms before its time, and lasts for whole pictures. If the
+size of the pictures changes, those that do not have the size of the file, as
+"cadeau info" tells it, become entirely black. Then the copy is decoded to
+check that the areas are black. If one is not, there is no copy.
+
+WHAT STAYS: this tells what the copy still has. Check it before you give the
+copy to someone. In particular:
+- The recording does not change, and still shows everything.
+- What you hide can also be in other places, at other times, in the sound, in
+  texts, or in pictures that were saved before.
+- The number of pictures stays. When somebody types, each key makes one.
+- What is hidden left invisible traces in the rest of these pictures. Someone
+  who has the exact screen could use them to check a guess of a password.
+  Change a password that was recorded.
+
+The exit code is 3 when damaged pictures were left out.
+Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
+need "cadeau remux". MP4 files with sound or events are not supported yet.
 "#;
 
 pub(crate) const ENCRYPT: &str = r#"Copies a WebM recording so that only those who have a key can read it.

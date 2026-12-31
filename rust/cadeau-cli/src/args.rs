@@ -14,6 +14,8 @@ pub(crate) struct Opt {
     pub(crate) name: &'static str,
     pub(crate) short: Option<&'static str>,
     pub(crate) has_value: bool,
+    /// Whether it can be there several times.
+    pub(crate) is_repeated: bool,
 }
 
 impl Opt {
@@ -23,6 +25,15 @@ impl Opt {
             name,
             short: None,
             has_value: true,
+            is_repeated: false,
+        }
+    }
+
+    /// Same as [`value`](Self::value), but it can be there several times.
+    pub(crate) const fn values(name: &'static str) -> Self {
+        Self {
+            is_repeated: true,
+            ..Self::value(name)
         }
     }
 
@@ -32,6 +43,7 @@ impl Opt {
             name,
             short: None,
             has_value: false,
+            is_repeated: false,
         }
     }
 }
@@ -40,6 +52,7 @@ pub(crate) const OUTPUT: Opt = Opt {
     name: "--output",
     short: Some("-o"),
     has_value: true,
+    is_repeated: false,
 };
 pub(crate) const FORCE: Opt = Opt::flag("--force");
 pub(crate) const JSON: Opt = Opt::flag("--json");
@@ -49,6 +62,7 @@ const HELP: Opt = Opt {
     name: "--help",
     short: Some("-h"),
     has_value: false,
+    is_repeated: false,
 };
 
 /// What follows the name of a command.
@@ -99,7 +113,7 @@ impl Args {
                 (false, None) => OsString::new(),
                 (false, Some(_)) => return Err(parsed.usage(&format!("option {quoted_name} has no value"))),
             };
-            if parsed.has(option.name) {
+            if !option.is_repeated && parsed.has(option.name) {
                 return Err(parsed.usage(&format!("option {quoted_name} is there twice")));
             }
             parsed.options.push((option.name, value));
@@ -122,6 +136,11 @@ impl Args {
     pub(crate) fn take(&mut self, name: &str) -> Option<OsString> {
         let index = self.options.iter().position(|(option, _)| *option == name)?;
         Some(self.options.remove(index).1)
+    }
+
+    /// Returns the values of an option that can be there several times, and removes them.
+    pub(crate) fn take_all(&mut self, name: &str) -> Vec<OsString> {
+        std::iter::from_fn(|| self.take(name)).collect()
     }
 
     /// Returns the only file.
@@ -171,7 +190,7 @@ impl Args {
 mod tests {
     use super::*;
 
-    const OPTIONS: &[Opt] = &[OUTPUT, JSON];
+    const OPTIONS: &[Opt] = &[OUTPUT, JSON, Opt::values("--part")];
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse("test", OPTIONS, args.iter().map(OsString::from)).map_err(|failure| {
@@ -195,6 +214,9 @@ mod tests {
         let mut args = parse(&["-o", "--json", "--", "-a"]).expect("the options are right");
         assert_eq!(args.take_output().expect("there is one"), PathBuf::from("--json"));
         assert_eq!(args.take_file().expect("there is one"), PathBuf::from("-a"));
+        let mut args = parse(&["--part", "b", "--part=a"]).expect("the options are right");
+        assert_eq!(args.take_all("--part"), ["b", "a"]);
+        assert!(args.take_all("--part").is_empty());
         let mut args = parse(&["-"]).expect("this is a file");
         assert_eq!(args.take_file().expect("there is one"), PathBuf::from("-"));
     }
