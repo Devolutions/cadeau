@@ -387,7 +387,7 @@ impl Stream {
                         // The prediction uses the macroblock on the left.
                         copy_macroblocks(frame, frames, row, &copies);
                         copies.1 = 0..0;
-                        reconstruct::predict_intra(frame, position, info, has_residual.then_some(&residual));
+                        reconstruct::predict_intra(frame, position, info, has_residual.then_some(&mut residual));
                     }
                     Some(reference) => predict::predict_inter(
                         frame,
@@ -400,7 +400,6 @@ impl Stream {
                 }
                 if has_residual {
                     reconstruct::add_residual(frame, position, info.mode, &mut residual);
-                    residual.clear();
                 }
                 is_complete &= !reader.is_past_end();
             }

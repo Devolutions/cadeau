@@ -197,7 +197,9 @@ What made the most difference, compared with a direct port:
 - The residual is added to two blocks at once, which takes as long as one.
 - The predictions of the chroma modes are compared in registers, without writing them to a block.
 - The sums of the neighbors, for the mode `Dc`, add 8 samples in one 64-bit integer.
-- The decoder keeps the same buffer for the coefficients of all macroblocks, and clears only the blocks that it used.
+- The decoder keeps the same buffer for the coefficients of all macroblocks. It clears each block right after it used it, when it is still in the cache.
+- The arithmetic decoder also waits for each new range. Two tables give the shift and the next range, and its fields stay in registers when the data ends.
+- Each 4x4 block of an intra macroblock needs the samples of the one before. The decoder keeps them in registers, and predicts a block with averages of bytes in one 128-bit integer. Otherwise, it reads samples that were just written, and the processor waits.
 
 ## Tests
 

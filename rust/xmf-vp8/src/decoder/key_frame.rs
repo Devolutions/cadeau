@@ -95,7 +95,7 @@ pub fn decode_key_frame(packet: &[u8], config: &DecoderConfig, mut on_rows: impl
     predict::fill_above_frame(&mut frame);
     for mb_row in 0..mb_rows {
         if mb_row - window_start == WINDOW {
-            // The loop filter changes the end of the row above, and intra prediction uses it.
+            // The loop filter changes the end of the row above, and intra prediction uses it. Its second half was not given.
             let distance = complete - 1 - window_start;
             let kept = WINDOW - distance;
             frame.move_up(distance, kept);
@@ -131,10 +131,9 @@ pub fn decode_key_frame(packet: &[u8], config: &DecoderConfig, mut on_rows: impl
                 info.skip_coeff = !has_residual;
             }
             let position = MbPosition { row, col };
-            reconstruct::predict_intra(&mut frame, position, info, has_residual.then_some(&residual));
+            reconstruct::predict_intra(&mut frame, position, info, has_residual.then_some(&mut residual));
             if has_residual {
                 reconstruct::add_residual(&mut frame, position, info.mode, &mut residual);
-                residual.clear();
             }
         }
         if reader.is_starved() {

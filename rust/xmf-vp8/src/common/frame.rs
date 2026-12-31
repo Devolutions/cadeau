@@ -45,10 +45,11 @@ impl PlaneBuffer {
         self.origin + y * self.stride + x
     }
 
-    /// Copies rows to the start of the plane, with their left and right borders.
-    fn move_up(&mut self, start: usize, count: usize) {
-        let (from, to) = (self.at(0, start) - self.border, self.at(0, 0) - self.border);
-        self.data.copy_within(from..from + count * self.stride, to);
+    /// Moves rows by `distance` to get to `rows`, with their left and right borders.
+    fn move_up(&mut self, distance: usize, rows: Range<usize>) {
+        let to = self.at(0, rows.start) - self.border;
+        let from = to + distance * self.stride;
+        self.data.copy_within(from..from + rows.len() * self.stride, to);
     }
 
     /// Repeats the samples at the edges of the given rows over the left and right borders.
@@ -98,10 +99,10 @@ impl FrameBuffer {
         })
     }
 
-    /// Copies rows of macroblocks to the start of the frame.
+    /// Moves rows of macroblocks to the start of the frame, except the first half of the first one, which is lost.
     pub(crate) fn move_up(&mut self, mb_start: usize, mb_count: usize) {
         for (plane, size) in self.planes.iter_mut().zip([16, 8, 8]) {
-            plane.move_up(mb_start * size, mb_count * size);
+            plane.move_up(mb_start * size, size / 2..mb_count * size);
         }
     }
 

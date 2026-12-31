@@ -31,12 +31,11 @@ pub(crate) struct Residual {
     pub(crate) uv: [[Block; 4]; 2],
 }
 
-impl Residual {
-    /// Makes all blocks empty.
+impl Block {
+    /// Makes the block empty.
+    #[inline]
     pub(crate) fn clear(&mut self) {
-        // Without a check of each block, whose result the processor cannot predict.
-        self.y = [Block::default(); 16];
-        self.uv = [[Block::default(); 4]; 2];
+        *self = Self::default();
     }
 }
 

@@ -6,7 +6,7 @@
 use bytemuck::cast;
 use wide::{i16x8, u8x16};
 
-use crate::common::rows::{read_row, widen_first, write_row};
+use crate::common::rows::{read_row, widen, widen_first, write_row};
 #[cfg(target_feature = "simd128")]
 use crate::common::simd128;
 
@@ -75,14 +75,42 @@ fn upper_half(lanes: Lanes) -> Lanes {
     cast([upper; 2])
 }
 
-/// Adds the inverse DCT of `coeffs` to the 4x4 block at `position`.
+/// Inverse DCT. The rows of the result are in the first four lanes.
 #[inline]
-pub(crate) fn idct_add(coeffs: &[i16; 16], samples: &mut [u8], position: usize, stride: usize) {
+fn idct(coeffs: &[i16; 16]) -> [Lanes; 4] {
     let rows: [[i16; 4]; 4] = cast(*coeffs);
     let [mut first, other @ ..] = transpose(idct_1d(rows.map(|row| cast([row; 2]))));
     first += Lanes::splat(4);
-    let residual = transpose(idct_1d([first, other[0], other[1], other[2]]));
-    add_rows(residual.map(|row| row >> 3), samples, position, stride);
+    transpose(idct_1d([first, other[0], other[1], other[2]])).map(|row| row >> 3)
+}
+
+/// Adds the inverse DCT of `coeffs` to the 4x4 block at `position`.
+#[inline]
+pub(crate) fn idct_add(coeffs: &[i16; 16], samples: &mut [u8], position: usize, stride: usize) {
+    add_rows(idct(coeffs), samples, position, stride);
+}
+
+/// Returns the sum of a 4x4 block and of the inverse DCT of `coeffs`.
+#[inline]
+pub(crate) fn idct_sum(coeffs: &[i16; 16], block: [[u8; 4]; 4]) -> [[u8; 4]; 4] {
+    let [r0, r1, r2, r3] = idct(coeffs).map(|row| cast::<_, [u64; 2]>(row)[0]);
+    sum_of_rows([cast([r0, r1]), cast([r2, r3])], block)
+}
+
+/// Same as [`idct_sum`] when only the first coefficient is not zero.
+#[inline]
+pub(crate) fn idct_dc_sum(dc: i16, block: [[u8; 4]; 4]) -> [[u8; 4]; 4] {
+    sum_of_rows([Lanes::splat(dc.wrapping_add(4) >> 3); 2], block)
+}
+
+/// Each half of the residual has two rows.
+#[inline]
+fn sum_of_rows(residual: [Lanes; 2], block: [[u8; 4]; 4]) -> [[u8; 4]; 4] {
+    let [a, b] = widen(cast(block));
+    cast(u8x16::narrow_i16x8(
+        a.saturating_add(residual[0]),
+        b.saturating_add(residual[1]),
+    ))
 }
 
 /// Same as [`idct_add`] for two blocks side by side.

@@ -3,6 +3,40 @@
 /// Added to [`BoolDecoder::count`] when the data ends, so that the zeros that follow need no refill.
 const LOTS_OF_BITS: i32 = 0x4000_0000;
 
+/// The last bytes of the data that go in [`BoolDecoder::value`], with the first one at `shift`, and how many there are.
+#[cold]
+#[inline(never)]
+fn last_bytes(data: &[u8], shift: i32) -> (u64, usize) {
+    let len = data.len().min(((shift + 8) / 8) as usize);
+    let bits = data[..len]
+        .iter()
+        .zip((0..=shift).rev().step_by(8))
+        .fold(0, |bits, (&byte, shift)| bits | u64::from(byte) << shift);
+    (bits, len)
+}
+
+/// Number of bits to shift, for each size of the range.
+const SHIFTS: [u8; 256] = {
+    let mut shifts = [0; 256];
+    let mut range = 1;
+    while range < 128 {
+        shifts[range] = (range as u8).leading_zeros() as u8;
+        range += 1;
+    }
+    shifts
+};
+
+/// [`BoolDecoder::last`] after the shift, for each size of the range.
+const NEXT_LAST: [u8; 256] = {
+    let mut lasts = [0; 256];
+    let mut range = 1;
+    while range < 256 {
+        lasts[range] = ((range << SHIFTS[range]) - 1) as u8;
+        range += 1;
+    }
+    lasts
+};
+
 /// Reads booleans of known probabilities. After the end of the data, reads zero bits.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BoolDecoder<'a> {
@@ -56,29 +90,17 @@ impl<'a> BoolDecoder<'a> {
             self.count += len * 8;
             self.data = &self.data[len as usize..];
         } else {
-            // By value, so that the compiler can keep the fields in registers.
-            *self = self.clone().filled_from_last_bytes(shift);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn filled_from_last_bytes(mut self, mut shift: i32) -> Self {
-        if self.is_strict {
-            self.is_starved |= self.data.is_empty();
-        } else if (self.data.len() as i32) * 8 <= shift + 8 {
-            self.count += LOTS_OF_BITS;
-        }
-        while let Some((&byte, rest)) = self.data.split_first() {
-            if shift < 0 {
-                break;
+            // Each field by value, so that the compiler can keep them in registers.
+            if self.is_strict {
+                self.is_starved |= self.data.is_empty();
+            } else if (self.data.len() as i32) * 8 <= shift + 8 {
+                self.count += LOTS_OF_BITS;
             }
-            self.value |= u64::from(byte) << shift;
-            self.count += 8;
-            self.data = rest;
-            shift -= 8;
+            let (bits, len) = last_bytes(self.data, shift);
+            self.value |= bits;
+            self.count += len as i32 * 8;
+            self.data = &self.data[len..];
         }
-        self
     }
 
     /// Reads a boolean that is false with a probability of `probability / 256`.
@@ -121,10 +143,10 @@ impl<'a> BoolDecoder<'a> {
     /// Brings the range back between 128 and 255.
     #[inline]
     fn normalize(&mut self, range: u32) {
-        let shift = 7 ^ (31 ^ (range | 1).leading_zeros());
-        self.last = (range << shift) - 1;
+        let shift = SHIFTS[usize::from(range as u8)];
+        self.last = NEXT_LAST[usize::from(range as u8)].into();
         self.value <<= shift;
-        self.count -= shift as i32;
+        self.count -= i32::from(shift);
     }
 
     /// Reads a boolean that is false half of the time.

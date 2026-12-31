@@ -6,6 +6,7 @@ use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::inter::{Interpolation, SubPixel};
 use crate::common::intra::{BlockNeighborhood, Neighborhood};
 use crate::common::modes::{MbEdges, MbMode, ModeInfo, Mv};
+use crate::common::rows::read_row;
 
 /// Sample above the frame.
 const ABOVE: u8 = 127;
@@ -96,16 +97,17 @@ pub(crate) fn block_neighborhood(
 ) -> BlockNeighborhood {
     let stride = luma.stride;
     let position = mb_position + block_offset(block, stride);
-    let mut above = [0; 8];
-    above.copy_from_slice(&luma.data[position - stride..][..8]);
-    if block % 4 == 3 {
-        above[4..].copy_from_slice(&above_right);
-    }
-    BlockNeighborhood {
-        above,
-        left: core::array::from_fn(|y| luma.data[position + y * stride - 1]),
-        above_left: luma.data[position - stride - 1],
-    }
+    let above_right = if block % 4 == 3 {
+        above_right
+    } else {
+        // Not at the same time as the first ones: each block was written alone, and the processor would have to wait.
+        read_row(&luma.data, position - stride + 4)
+    };
+    let left = (0..4).fold(0, |samples, y| {
+        samples << 8 | u32::from(luma.data[position + y * stride - 1])
+    });
+    let above = [read_row(&luma.data, position - stride), above_right];
+    BlockNeighborhood::new(left, luma.data[position - stride - 1], above.map(u32::from_le_bytes))
 }
 
 /// Offset of a 4x4 luma block from the start of its macroblock.
