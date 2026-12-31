@@ -1,7 +1,10 @@
 use core::ops::{ControlFlow, Range};
 use std::path::Path;
 
+use xmf_webm::Frame;
+
 use super::area::{is_during, regions, HiddenArea};
+use super::sound::{is_silent, is_sound, SilentPacket, SoundFile};
 use super::RedactError;
 use crate::checker::checking_threads;
 use crate::rewrite::{report, Input, InputPacket, Plan};
@@ -16,6 +19,7 @@ use crate::{
 pub(super) fn check(
     copy: &Path,
     areas: &[HiddenArea],
+    silent_times: &[Range<u64>],
     progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Option<RedactError>, RewriteError> {
     let mut touched = Touched { areas, progress };
@@ -31,11 +35,23 @@ pub(super) fn check(
         is_hidden: true,
     };
 
+    let tracks = input.tracks();
+    let mut silence = SilentPacket::default();
+
     let mut started = 0usize;
     let mut done = 0;
     input.read(|packet| {
-        let InputPacket::Video(packet) = packet else {
-            return Ok(());
+        let packet = match packet {
+            InputPacket::Video(packet) => packet,
+            InputPacket::Other(packet) => {
+                let Frame { data, timestamp_ns, .. } = packet.frame;
+                let sound = tracks.get(&packet.frame.track).filter(|track| is_sound(track));
+                if sound.is_some_and(|track| is_silent(silent_times, SoundFile::Copy, track, timestamp_ns, data)) {
+                    check.is_hidden &= silence.like(data) == Some(data);
+                }
+                return Ok(());
+            }
+            InputPacket::Damage { .. } => return Ok(()),
         };
         if packet.is_key_frame {
             check.finish_group(packet.time_ns)?;

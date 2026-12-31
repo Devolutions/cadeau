@@ -14,11 +14,12 @@ use recordings::{
     KEY_FRAMES, PICTURES, STEP_NS, WIDTH,
 };
 use xmf_media::{
-    EncodeError, Error, RedactArea, RedactError, RedactSummary, Redactor, RewriteError, VideoCodec, VideoDecoder,
-    VideoFile,
+    AudioCodec, AudioDecoder, EncodeError, Error, RedactArea, RedactError, RedactSummary, Redactor, RewriteError,
+    VideoCodec, VideoDecoder, VideoFile,
 };
-use xmf_webm::{Chapter, ChapterTitle, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track};
-use {xmf_color as _, xmf_opus as _, xmf_vorbis as _};
+use xmf_opus::{Application, Bitrate, Channels, SampleRate, StreamHeader};
+use xmf_webm::{Chapter, ChapterTitle, CodecId, Frame, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track};
+use {xmf_color as _, xmf_vorbis as _};
 
 const MS: u64 = 1_000_000;
 /// The area of the tests, from an odd position to another one.
@@ -370,6 +371,142 @@ fn texts_are_counted_or_removed() {
     assert_eq!(titles(&reader.header().chapters[0]), [b"chapter0".to_vec()]);
 }
 
+/// Samples of a packet of 20 ms.
+const PACKET_LEN: usize = 960;
+
+/// Recording of 3 s with a sound like a voice.
+fn with_sound(application: Application, bitrate: u32) -> Vec<u8> {
+    let video = encode(VideoCodec::Vp8);
+    let (mut header, video_track) = webm_header(VideoCodec::Vp8, &video[0].data);
+    let mut encoder = xmf_opus::Encoder::new(SampleRate::Hz48000, Channels::Mono, application);
+    let mut settings = encoder.settings().clone();
+    settings.bitrate = Bitrate::BitsPerSecond(bitrate);
+    encoder.set_settings(settings);
+    let head = StreamHeader::new(SampleRate::Hz48000, Channels::Mono, encoder.lookahead());
+    let mut track = Track::audio(CodecId::Opus, 48_000.0, 1);
+    track.codec_private = Some(head.to_bytes().to_vec());
+    track.codec_delay_ns = head.codec_delay_ns();
+    let sound_track = header.add_track(track).unwrap();
+
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    let mut video = video.iter().peekable();
+    let mut phase = 0.0f32;
+    for index in 0..150u16 {
+        let time_ns = u64::from(index) * 20 * MS;
+        while let Some(packet) = video.next_if(|packet| packet.time_ns <= time_ns) {
+            muxer.write_frame(frame(video_track, packet)).unwrap();
+        }
+        let samples = [(); PACKET_LEN].map(|()| {
+            phase = (phase + 180.0 / 48_000.0).fract();
+            (1..8u8)
+                .map(|harmonic| (phase * f32::from(harmonic) * std::f32::consts::TAU).sin() / f32::from(harmonic))
+                .sum::<f32>()
+                * 0.2
+        });
+        let mut packet = [0; 1500];
+        let len = encoder.encode(&samples, &mut packet).unwrap();
+        let sound = Frame {
+            track: sound_track,
+            timestamp_ns: time_ns,
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: &packet[..len],
+        };
+        muxer.write_frame(sound).unwrap();
+    }
+    muxer.finalize().unwrap().into_inner()
+}
+
+/// Returns the packets of the sound with their times, and all the samples.
+fn sound(path: &Path) -> (Vec<(u64, Vec<u8>)>, Vec<f32>) {
+    let mut file = Reader::new(fs::File::open(path).unwrap()).unwrap();
+    let track = file.header().tracks[1].clone();
+    let number = file.header().track_number(1);
+    let mut decoder = AudioDecoder::new(AudioCodec::Opus, &track.codec_private.unwrap(), track.codec_delay_ns).unwrap();
+    let (mut packets, mut samples) = (Vec::new(), Vec::new());
+    let mut out = vec![0f32; decoder.max_packet_len()];
+    while let Some(packet) = file.next_frame().unwrap() {
+        if Some(packet.frame.track) == number {
+            let time_ns = packet.frame.timestamp_ns;
+            let len = decoder.decode(packet.frame.data, time_ns, 0, &mut out).unwrap().len;
+            samples.extend_from_slice(&out[..len]);
+            packets.push((time_ns, packet.frame.data.to_vec()));
+        }
+    }
+    (packets, samples)
+}
+
+/// Returns the largest sample, from a time in milliseconds to another one.
+fn loudest(samples: &[f32], from_ms: usize, to_ms: usize) -> f32 {
+    let samples = &samples[from_ms * 48..to_ms * 48];
+    samples.iter().fold(0.0, |loudest, sample| loudest.max(sample.abs()))
+}
+
+#[test]
+fn sound_can_be_silent() {
+    let voice = Application::Voice;
+    for (application, bitrate) in [(Application::Audio, 64_000), (voice, 24_000), (voice, 12_000)] {
+        let name = format!("redact-sound-{bitrate}");
+        let input = TempFile::with(&name, &with_sound(application, bitrate));
+        let mut redactor = Redactor::open(&input.0).unwrap();
+        redactor.silence_sound(1_000 * MS..2_000 * MS).unwrap();
+        let (output, result) = run(&redactor, &input.0);
+        assert_eq!(result.unwrap(), RedactSummary::default());
+        assert_eq!(packets(&output.0), packets(&input.0));
+
+        let ((old, old_samples), (new, samples)) = (sound(&input.0), sound(&output.0));
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old_samples.len(), samples.len());
+        for ((time_ns, old), (new_time_ns, new)) in old.iter().zip(&new) {
+            assert_eq!(time_ns, new_time_ns);
+            // They are heard 6.5 ms earlier. One more on each side is silent, since the decoder mixes it with the next one: without
+            // this, the first 20 ms after the silence have a part of the hidden sound.
+            let is_silent = (980 * MS..=2_020 * MS).contains(time_ns);
+            assert_eq!(new == &[0xf8, 0xff, 0xfe], is_silent, "{bitrate}, {time_ns}");
+            assert_eq!(old == new, !is_silent, "{bitrate}, {time_ns}");
+        }
+        assert!(loudest(&old_samples, 1_000, 2_000) > 0.1);
+        assert!(loudest(&samples, 1_000, 2_000) < 1e-3, "{bitrate}");
+        assert!(loudest(&samples, 2_100, 2_900) > 0.1, "{bitrate}");
+    }
+}
+
+#[test]
+fn only_opus_can_be_silent() {
+    let video = encode(VideoCodec::Vp8);
+    // Six channels are several streams in a packet.
+    let surround = [
+        b"OpusHead\x01\x06\0\0\x80\xBB\0\0\0\0\x01".as_slice(),
+        &[4, 2, 0, 4, 1, 2, 3, 5],
+    ]
+    .concat();
+    for (codec, private) in [(CodecId::Vorbis, b"private".to_vec()), (CodecId::Opus, surround)] {
+        let (mut header, track) = webm_header(VideoCodec::Vp8, &video[0].data);
+        let mut sound = Track::audio(codec, 48_000.0, 2);
+        sound.codec_private = Some(private);
+        header.add_track(sound).unwrap();
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+        muxer.write_frame(frame(track, &video[0])).unwrap();
+        muxer.write_frame(frame(track, &video[1])).unwrap();
+        let input = TempFile::with("redact-other-sound", &muxer.finalize().unwrap().into_inner());
+        let mut redactor = Redactor::open(&input.0).unwrap();
+        let result = redactor.silence_sound(0..MS);
+        assert!(matches!(
+            result,
+            Err(RedactError::Rewrite(RewriteError::Unsupported(_)))
+        ));
+    }
+
+    // Without sound, there is nothing to do.
+    let input = TempFile::with("redact-no-sound", &recording(VideoCodec::Vp8));
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.silence_sound(0..u64::MAX).unwrap();
+    let (output, result) = run(&redactor, &input.0);
+    result.unwrap();
+    assert_eq!(packets(&output.0), packets(&input.0));
+    assert!(matches!(redactor.silence_sound(0..0), Err(RedactError::InvalidTime)));
+}
+
 /// Makes an MP4 file whose header is changed. It has an event if the header has a track for them.
 fn mp4(change: impl FnOnce(&mut xmf_mp4::MovieHeader)) -> Vec<u8> {
     let mut header = xmf_mp4::MovieHeader::new(xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264));
@@ -551,5 +688,8 @@ fn areas_after_an_unknown_end_are_refused() {
 fn errors_tell_what_happened() {
     let error = RedactError::Rewrite(RewriteError::Encode(EncodeError::Failed));
     assert!(std::error::Error::source(&error).is_some());
-    assert_eq!(RedactError::NotHidden.to_string(), "an area is not hidden in the copy");
+    assert_eq!(
+        RedactError::NotHidden.to_string(),
+        "an area or some sound is not hidden in the copy"
+    );
 }

@@ -11,7 +11,7 @@ use crate::{Colors, PictureFormat};
 const MARGIN_NS: u64 = 100_000_000;
 
 /// Largest error of the times of a copy, whose unit can be another one.
-const MAX_TIME_ERROR_NS: u64 = 1_000_000;
+pub(super) const MAX_TIME_ERROR_NS: u64 = 1_000_000;
 
 /// Part of the pictures to make black during a time. See [`Redactor::add_area`](crate::Redactor::add_area).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

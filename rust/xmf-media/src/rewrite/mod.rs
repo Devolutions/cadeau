@@ -92,7 +92,7 @@ pub trait Rewrite {
     ///
     /// The sound and the events of an MP4 file have the form that they have in WebM: an event is a [`TextCue`](xmf_webm::TextCue)
     /// whose identifier is its kind.
-    fn other_packet<'a>(&mut self, _track: &Track, packet: Packet<'a>) -> Option<Packet<'a>> {
+    fn other_packet<'a>(&'a mut self, _track: &Track, packet: Packet<'a>) -> Option<Packet<'a>> {
         Some(packet)
     }
 

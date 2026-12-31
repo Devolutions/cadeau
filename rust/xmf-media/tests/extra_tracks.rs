@@ -415,3 +415,18 @@ fn the_title_of_webm_becomes_a_tag_in_mp4() {
         assert_eq!(recording.tags(), [("TITLE".to_owned(), expected.to_owned())]);
     }
 }
+
+/// The text of an event that has no kind is not taken for a packet of sound.
+#[test]
+fn a_damaged_event_is_no_sound() {
+    let mut file = Extras::new(0).mp4();
+    let at = file.windows(15).position(|bytes| bytes == b"window\nNotepad\0").or_else(|| file.windows(14).position(|bytes| bytes == b"window\nNotepad")).unwrap();
+    file[at + 6] = b' ';
+    let input = TempFile::with("extras-bad-event", &file);
+    let output = TempFile::new("extras-bad-event-out");
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.remove_texts(0..u64::MAX).unwrap();
+    let summary = redactor.run(&output.0, |_| ControlFlow::Continue(())).unwrap();
+    let copy = fs::read(&output.0).unwrap();
+    assert!(!copy.windows(7).any(|bytes| bytes == b"Notepad"), "{summary:?}");
+}

@@ -2,6 +2,7 @@
 
 mod area;
 mod check;
+mod sound;
 
 use core::fmt;
 use core::ops::{ControlFlow, Range};
@@ -10,6 +11,7 @@ use std::{env, error};
 
 pub use area::RedactArea;
 use area::{is_during, regions, with_margin, HiddenArea};
+use sound::{SilentPacket, SoundFile};
 use xmf_webm::{Packet, SegmentHeader, TagTarget, Track};
 
 use crate::rewrite::Input;
@@ -71,6 +73,9 @@ pub struct Redactor {
     areas: Vec<HiddenArea>,
     /// When the texts are removed.
     text_times: Vec<Range<u64>>,
+    /// When there is no sound.
+    silent_times: Vec<Range<u64>>,
+    has_unknown_sound: bool,
     removes_tags: bool,
 }
 
@@ -98,7 +103,7 @@ pub enum RedactError {
     InvalidTime,
     /// There is nothing to hide.
     Nothing,
-    /// An area is not black in the copy, which is removed.
+    /// An area is not black in the copy, or some sound is not silent. The copy is removed.
     NotHidden,
     /// The copy cannot be made.
     Rewrite(RewriteError),
@@ -110,7 +115,7 @@ impl fmt::Display for RedactError {
             Self::InvalidArea => "the area is not in the pictures",
             Self::InvalidTime => "the time is not in the recording",
             Self::Nothing => "there is nothing to hide",
-            Self::NotHidden => "an area is not hidden in the copy",
+            Self::NotHidden => "an area or some sound is not hidden in the copy",
             Self::Rewrite(_) => "failed to make the copy",
         })
     }
@@ -146,6 +151,7 @@ impl Redactor {
         let mut input = Input::open(&path)?;
         // This fails for the files that cannot be copied, such as encrypted ones.
         input.header()?;
+        let tracks = input.tracks();
         let redactor = Self {
             codec: input.codec(),
             size: input.size(),
@@ -153,6 +159,10 @@ impl Redactor {
             path,
             areas: Vec::new(),
             text_times: Vec::new(),
+            silent_times: Vec::new(),
+            has_unknown_sound: tracks
+                .values()
+                .any(|track| sound::is_sound(track) && !sound::can_be_silent(track)),
             removes_tags: false,
         };
         input.check_can_encode(&mut Hiding::new(&redactor, |_| ControlFlow::Continue(())))?;
@@ -202,6 +212,24 @@ impl Redactor {
         Ok(())
     }
 
+    /// Replaces the sound of a time by silence. The packets have the same times, and the other ones are copied without a change.
+    ///
+    /// The silence starts and ends up to 40 ms earlier and later with packets of 20 ms, which are the usual ones: the decoder also
+    /// mixes a part of a packet in the next one. Nothing happens if there is no sound at that time.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`RedactError::InvalidTime`], and with [`RewriteError::Unsupported`] if the file has other sound than Opus with one or
+    /// two channels.
+    pub fn silence_sound(&mut self, time_ns: Range<u64>) -> Result<(), RedactError> {
+        self.check_time(&time_ns)?;
+        if self.has_unknown_sound {
+            return Err(RewriteError::Unsupported("only Opus sound can be replaced by silence").into());
+        }
+        self.silent_times.push(time_ns);
+        Ok(())
+    }
+
     /// Removes the title of the file and all its tags, which have no time. The names of the tracks stay.
     pub fn remove_tags(&mut self) {
         self.removes_tags = true;
@@ -215,7 +243,7 @@ impl Redactor {
         Ok(())
     }
 
-    /// Writes the copy, and checks that the areas are black in it.
+    /// Writes the copy, and checks that the areas are black and the sound silent in it.
     ///
     /// The copy only appears when it is complete and right, as with [`rewrite_file`]. It cannot be the recording.
     ///
@@ -223,14 +251,15 @@ impl Redactor {
     ///
     /// # Errors
     ///
-    /// Fails with [`RedactError::Nothing`] if there is no area, text or tag to hide, with [`RedactError::InvalidTime`] if the file does
+    /// Fails with [`RedactError::Nothing`] if there is no area, sound, text or tag to hide, with [`RedactError::InvalidTime`] if the file does
     /// not tell its duration and an area is after its end, with [`RedactError::NotHidden`], and when the copy cannot be made.
     pub fn run(
         &self,
         output: impl AsRef<Path>,
         progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<RedactSummary, RedactError> {
-        if self.areas.is_empty() && self.text_times.is_empty() && !self.removes_tags {
+        let has_times = !(self.areas.is_empty() && self.text_times.is_empty() && self.silent_times.is_empty());
+        if !has_times && !self.removes_tags {
             return Err(RedactError::Nothing);
         }
         let mut hiding = Hiding::new(self, progress);
@@ -253,6 +282,7 @@ struct Hiding<'a, P> {
     redactor: &'a Redactor,
     progress: P,
     remaining_texts: u64,
+    silence: SilentPacket,
     /// Why the copy is refused.
     refusal: Option<RedactError>,
 }
@@ -266,6 +296,7 @@ impl<'a, P: FnMut(Progress) -> ControlFlow<()>> Hiding<'a, P> {
             redactor,
             progress,
             remaining_texts: 0,
+            silence: SilentPacket::default(),
             refusal: None,
         }
     }
@@ -353,8 +384,21 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         Ok(header)
     }
 
-    fn other_packet<'a>(&mut self, track: &Track, packet: Packet<'a>) -> Option<Packet<'a>> {
+    fn other_packet<'a>(&'a mut self, track: &Track, mut packet: Packet<'a>) -> Option<Packet<'a>> {
         let start_ns = packet.frame.timestamp_ns;
+        if sound::is_sound(track) {
+            if sound::is_silent(
+                &self.redactor.silent_times,
+                SoundFile::Recording,
+                track,
+                start_ns,
+                packet.frame.data,
+            ) {
+                packet.frame.data = self.silence.like(packet.frame.data)?;
+                packet.additions = &[];
+            }
+            return Some(packet);
+        }
         let end_ns = start_ns.saturating_add(packet.duration_ns.unwrap_or(0));
         let is_removed = track.is_text() && self.is_text_removed(&(start_ns..end_ns));
         (!is_removed).then_some(packet)
@@ -366,8 +410,9 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
 
     fn check(&mut self, copy: &Path) -> Result<(), RewriteError> {
         let areas: Vec<_> = self.redactor.areas.iter().map(HiddenArea::to_check).collect();
+        let silent_times = &self.redactor.silent_times;
         let progress = |progress: Progress| (self.progress)(progress.scaled(Self::COPY_PART..1.0));
-        self.refusal = check::check(copy, &areas, progress)?;
+        self.refusal = check::check(copy, &areas, silent_times, progress)?;
         match self.refusal {
             Some(_) => Err(RewriteError::Refused),
             None => Ok(()),
