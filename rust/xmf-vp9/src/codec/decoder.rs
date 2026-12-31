@@ -4,6 +4,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use xmf_threads::Workers;
+
 use super::boolcoder::BoolDecoder;
 use super::first_n;
 use super::frame::{lock, Frame, FrameInfo, Geometry, MiGrid, Planes, Pools};
@@ -16,7 +18,6 @@ use super::probs::{adapt_coef_probs, adapt_noncoef_probs, Counts, FrameContext};
 use super::sample::Sample;
 use super::tables::*;
 use super::tile::{FrameShared, RefUse, Strip, TileDecoder};
-use super::workers::Workers;
 use crate::error::{corrupt, DecodeError, Result};
 
 /// Frames narrower than this many superblocks are decoded on one thread.

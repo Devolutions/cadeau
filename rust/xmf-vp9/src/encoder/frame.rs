@@ -5,6 +5,8 @@ use std::mem;
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
+use xmf_threads::Workers;
+
 use super::bitstream::{
     tile_column_limits, tile_start, write_frame, FrameCounts, FrameData, FrameHeader, InterContext, TileData,
 };
@@ -23,7 +25,6 @@ use super::vector::VectorCosts;
 use crate::codec::frame::lock;
 use crate::codec::probs::FrameContext;
 use crate::codec::tables::TX_MODE_SELECT;
-use crate::codec::workers::Workers;
 
 /// The settings of a stream.
 #[derive(Clone, Copy, Debug)]

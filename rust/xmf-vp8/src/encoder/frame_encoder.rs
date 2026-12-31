@@ -1,5 +1,9 @@
 //! Encoding of the frames, one after the other.
 
+use core::iter::repeat_with;
+
+use xmf_threads::Workers;
+
 use crate::common::context::EdgeContext;
 use crate::common::frame::FrameBuffer;
 use crate::common::inter::Interpolation;
@@ -10,8 +14,7 @@ use crate::common::modes::MbMode;
 use crate::common::modes::ModeGrid;
 use crate::common::predict::MotionConfig;
 use crate::common::quant::QuantDeltas;
-use crate::common::workers::{Workers, MAX_THREADS};
-use crate::common::HAS_THREADS;
+use crate::common::{HAS_THREADS, MAX_THREADS};
 use crate::encoder::bitstream::{
     write_coefficients, FrameToWrite, RefFrameCounts, RefFrameProbs, Refreshes, Segmentation, MAX_FIRST_PARTITION_LEN,
 };
@@ -31,7 +34,6 @@ use crate::encoder::skin;
 use crate::encoder::speed::{ErrorHistogram, SpeedFeatures};
 use crate::encoder::tokens::TokenList;
 use crate::encoder::{FrameFlags, Image, References};
-use core::iter::repeat_with;
 
 /// Differences between the filter levels of the macroblocks.
 const FILTER_DELTAS: LevelDeltas = LevelDeltas {

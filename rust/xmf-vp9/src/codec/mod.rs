@@ -30,7 +30,6 @@ pub(crate) mod transform8;
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)] // Generated code.
 mod transform_gen;
-pub(crate) mod workers;
 
 /// The first `N` elements of `s`, or `None` when it is shorter.
 #[inline]

@@ -1,0 +1,18 @@
+[package]
+name = "xmf-threads"
+version = "0.0.0"
+description = "Threads of the video codecs of XMF"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+rust-version = "1.80" # For `rayon-core`.
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rayon-core = "1.13"

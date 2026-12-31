@@ -1,4 +1,8 @@
 //! The threads of a decoder or an encoder, which stay between the frames.
+//!
+//! `PORTING.md` of `xmf-vp9` has the reasons for this design.
+
+#![forbid(unsafe_code)]
 
 use std::sync::{mpsc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -7,12 +11,14 @@ use std::{io, mem, process};
 use rayon_core::{ThreadBuilder, ThreadPool, ThreadPoolBuilder};
 
 /// Up to `threads` threads, with the one that calls.
+#[derive(Debug)]
 pub struct Workers {
     threads: usize,
     /// Starts with the first work that can be shared. It has nothing if no thread could start.
     pool: OnceLock<Option<Pool>>,
 }
 
+#[derive(Debug)]
 struct Pool {
     /// The process that has the threads: a copy of it that `fork` makes does not.
     process: u32,
@@ -22,13 +28,18 @@ struct Pool {
 }
 
 impl Workers {
+    /// Prepares the threads, but starts none.
+    #[must_use]
     pub fn new(threads: usize) -> Self {
-        Workers {
+        Self {
             threads,
             pool: OnceLock::new(),
         }
     }
 
+    /// The number of threads, with the one that calls.
+    #[must_use]
+    #[inline]
     pub fn threads(&self) -> usize {
         self.threads
     }
@@ -88,7 +99,7 @@ impl Pool {
                 sent.map_err(|_| io::ErrorKind::BrokenPipe.into())
             })
             .build();
-        Some(Pool {
+        Some(Self {
             process: process::id(),
             pool: pool.ok(),
             threads,

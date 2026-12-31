@@ -112,7 +112,7 @@ impl Progress {
 
 /// Locks a mutex, even if a thread panicked with it. The panic goes to the caller of [`Workers::run`] anyway.
 ///
-/// [`Workers::run`]: crate::common::workers::Workers::run
+/// [`Workers::run`]: xmf_threads::Workers::run
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -320,8 +320,9 @@ impl<W: RowWork> Drop for PanicGuard<'_, '_, W> {
 mod tests {
     use core::sync::atomic::AtomicU32;
 
+    use xmf_threads::Workers;
+
     use super::*;
-    use crate::common::workers::Workers;
 
     /// Checks the order of the macroblocks, in rounds of different sizes.
     struct Checks {

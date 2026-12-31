@@ -5,7 +5,7 @@ description = "Pure Rust VP8 encoding and decoding for XMF"
 publish = false # Not released until it replaces the native implementation.
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # Derived from libvpx, see `LICENSE-libvpx`.
-rust-version = "1.80" # For `rayon-core`.
+rust-version = "1.80" # For `xmf-threads`.
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -16,8 +16,8 @@ workspace = true
 
 [dependencies]
 bytemuck = "1.14"
-rayon-core = "1.13"
 wide = "0.7.33" # 0.8 needs a newer Rust than the workspace supports.
+xmf-threads = { path = "../xmf-threads" }
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
 safe_arch = { version = "0.7", features = ["bytemuck"] } # The version of `wide`, for what it does not have.

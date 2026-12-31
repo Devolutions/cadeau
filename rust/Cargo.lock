@@ -1776,6 +1776,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-threads"
+version = "0.0.0"
+dependencies = [
+ "rayon-core",
+]
+
+[[package]]
 name = "xmf-vorbis"
 version = "0.0.0"
 dependencies = [
@@ -1792,9 +1799,9 @@ dependencies = [
  "bytemuck",
  "libloading",
  "md-5 0.10.6",
- "rayon-core",
  "safe_arch",
  "wide",
+ "xmf-threads",
 ]
 
 [[package]]
@@ -1804,9 +1811,9 @@ dependencies = [
  "bytemuck",
  "libloading",
  "md-5 0.10.6",
- "rayon-core",
  "safe_arch",
  "wide",
+ "xmf-threads",
  "xmf-vp9-avx2",
 ]
 

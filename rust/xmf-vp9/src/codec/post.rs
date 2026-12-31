@@ -14,11 +14,12 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 
+use xmf_threads::Workers;
+
 use super::frame::{lock, Buffers, Geometry, MiGrid, Pools};
 use super::loopfilter::{filter_superblock, Decoded, LfFrame, PlaneView};
 use super::sample::Sample;
 use super::tile::Strip;
-use super::workers::Workers;
 use crate::error::Result;
 
 /// Rows of the superblocks above that the loop filter of a row of superblocks reads. It changes at most 7 of them.

@@ -143,7 +143,7 @@ What no caller can reach:
 
 `EncoderConfig::threads` and `DecoderConfig::threads` are 1 by default. With more, the packets and the samples are the same as with one thread, so the packets are still those of libvpx. Only the speed that `Speed::Automatic` chooses can change, since it depends on the measured time. libvpx makes one more token partition for each thread, and its packets change. This crate always makes a single one.
 
-There is at most one thread for every 300 macroblocks, and at most 8. So pictures of fewer than 600 macroblocks, about 480 × 320 pixels, use one: starting the others would take longer than they save. The threads of a codec sleep between the frames, and stop with it. They are those of VP9 (`common/workers.rs`, a copy of the file of `xmf-vp9`, whose `PORTING.md` has the details). Without threads, as in a browser, the calling thread does everything.
+There is at most one thread for every 300 macroblocks, and at most 8. So pictures of fewer than 600 macroblocks, about 480 × 320 pixels, use one: starting the others would take longer than they save. The threads of a codec sleep between the frames, and stop with it. They come from the crate `xmf-threads`, which VP9 also uses. The `PORTING.md` of `xmf-vp9` has the details. Without threads, as in a browser, the calling thread does everything.
 
 The threads process rows of macroblocks, each a little behind the row above (`common/wavefront.rs`). There is no `unsafe`: each row is processed in a small buffer, then copied to the frame.
 
@@ -157,57 +157,79 @@ Speed compared with one thread, for the mean time of the frames, on performance 
 
 | | 2 threads | 4 threads | 8 threads |
 | --- | --- | --- | --- |
-| Encoder, recording, speed 4 | 1.23 | 1.65 | 1.75 |
-| Encoder, recording, speed 8 | 1.29 | 1.87 | 2.14 |
-| Encoder, synthetic desktop, speed 8 | 1.34 | 1.83 | 1.99 |
-| Encoder, film with noise, speed 4 | 1.56 | 2.47 | 3.03 |
-| Encoder, film with noise, speed 8 | 1.39 | 1.66 | 1.71 |
-| Encoder, whole screen changes, speed 8 | 1.33 | 1.42 | 1.40 |
-| Decoder, recording | 1.24 | 1.87 | 2.24 |
-| Decoder, synthetic desktop | 1.28 | 1.58 | 1.71 |
-| Decoder, film with noise, 2 Mbit/s | 1.55 | 2.58 | 2.71 |
-| Decoder, film with noise, 10 Mbit/s | 1.58 | 1.68 | 1.69 |
-| Decoder, whole screen changes, 10 Mbit/s | 1.46 | 1.41 | 1.25 |
+| Encoder, recording, speed 4 | 1.18 | 1.54 | 1.66 |
+| Encoder, recording, speed 8 | 1.27 | 1.83 | 2.09 |
+| Encoder, synthetic desktop, speed 8 | 1.32 | 1.79 | 1.92 |
+| Encoder, film with noise, speed 4 | 1.56 | 2.47 | 3.07 |
+| Encoder, film with noise, speed 8 | 1.39 | 1.68 | 1.72 |
+| Encoder, whole screen changes, speed 8 | 1.33 | 1.40 | 1.40 |
+| Decoder, recording | 1.23 | 1.80 | 2.00 |
+| Decoder, synthetic desktop | 1.28 | 1.53 | 1.58 |
+| Decoder, film with noise, 2 Mbit/s | 1.57 | 2.53 | 2.39 |
+| Decoder, film with noise, 10 Mbit/s | 1.58 | 1.56 | 1.34 |
+| Decoder, whole screen changes, 10 Mbit/s | 1.46 | 1.39 | 1.22 |
 
 So more than 4 threads help little at these sizes. For pictures of 1920 × 1080 pixels, the encoder uses 17.5 MB with one thread, 19.2 MB with 2, 20.2 MB with 4 and 22.1 MB with 8. The decoder uses 14.5, 15.3, 15.8 and 16.6 MB. The stacks of the threads are not included.
 
 ## Speed
 
-One thread, `wide` for the vector instructions, `safe_arch` or `core::arch::wasm32` for the few that `wide` does not have, and no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
+The code uses `wide` for the vector instructions, `safe_arch` or `core::arch::wasm32` for the few that `wide` does not have. It has no `unsafe`. The baseline is SSE2 on x86-64, whereas libvpx selects AVX2 when it runs.
 
-These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`: for the median frame, for the 95th percentile, and for all frames together. The encoder and libvpx encode the same frames in turn, and the shortest time of 3 or 4 rounds counts for each frame. The median and the percentile do not include the frames that the rate control drops, which take almost no time. Each number is the highest of 3 such runs. Two runs differ by up to 5%. The process only runs on one core of an Intel Core Ultra 9 285HX, with a high priority. This processor has two kinds of cores, and the performance ones are the reference. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
+These are the times relative to the libvpx of `xmf.dll`, with `codegen-units = 1`: for the median frame, for the 95th percentile, and for all frames together. The encoder and libvpx encode the same frames in turn, and the shortest time of 3 or 4 rounds counts for each frame. The median and the percentile do not include the frames that the rate control drops, which take almost no time. Each number is the highest of 3 such runs. Two runs differ by up to 5%. The process has one thread, except in the last table. It only runs on one core of an Intel Core Ultra 9 285HX, with a high priority. This processor has two kinds of cores, and the performance ones are the reference. The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 1920 × 1080 pixels, with more changes per frame than usual: text everywhere, scrolling and new windows.
 
 On a performance core:
 
 | | Recording | Synthetic desktop |
 | --- | --- | --- |
-| Decoder | 0.86, 1.01, 0.90 | 0.87, 0.88, 0.88 |
-| Encoder, speed 4, settings of the preset default | 0.58, 0.74, 0.59 | 0.83, 0.89, 0.82 |
-| Encoder, speed 8, settings of the preset sane | 0.58, 0.76, 0.62 | 0.77, 0.85, 0.75 |
-| Encoder, speed 12, settings of the preset best performance | 0.54, 0.71, 0.59 | 0.66, 0.77, 0.67 |
+| Decoder | 0.80, 0.88, 0.82 | 0.81, 0.75, 0.79 |
+| Encoder, speed 4, settings of the preset default | 0.59, 0.73, 0.62 | 0.82, 0.87, 0.83 |
+| Encoder, speed 8, settings of the preset sane | 0.64, 0.68, 0.65 | 0.77, 0.88, 0.76 |
+| Encoder, speed 12, settings of the preset best performance | 0.59, 0.76, 0.62 | 0.67, 0.81, 0.68 |
 
 Two contents for which almost every macroblock changes, with the settings of the same presets:
 
 | | Film with noise | Whole screen changes at each frame |
 | --- | --- | --- |
-| Encoder, speed 4 | 0.98, 0.99, 0.95 | 0.85, 0.80, 0.85 |
-| Encoder, speed 8 | 0.98, 1.00, 0.95 | 0.79, 0.74, 0.78 |
-| Encoder, speed 12 | 0.95, 0.96, 0.91 | 0.74, 0.75, 0.73 |
+| Decoder, 2 Mbit/s | 1.06, 1.03, 1.05 | |
+| Decoder, 10 Mbit/s | 0.96, 0.75, 0.92 | 0.80, 0.72, 0.80 |
+| Encoder, speed 4 | 0.97, 0.96, 0.94 | 0.84, 0.84, 0.84 |
+| Encoder, speed 8 | 0.98, 0.99, 0.94 | 0.82, 0.75, 0.78 |
+| Encoder, speed 12 | 0.95, 0.95, 0.90 | 0.76, 0.75, 0.74 |
 
 On an efficiency core:
 
 | | Recording | Synthetic desktop |
 | --- | --- | --- |
-| Decoder | 0.98, 1.06, 1.00 | 0.96, 0.98, 0.98 |
-| Encoder, speed 4, settings of the preset default | 0.62, 0.77, 0.64 | 0.84, 0.90, 0.83 |
-| Encoder, speed 8, settings of the preset sane | 0.61, 0.77, 0.66 | 0.77, 0.85, 0.76 |
-| Encoder, speed 12, settings of the preset best performance | 0.62, 0.79, 0.65 | 0.70, 0.78, 0.71 |
+| Decoder | 0.93, 1.01, 0.94 | 0.87, 0.80, 0.83 |
+| Encoder, speed 4, settings of the preset default | 0.64, 0.76, 0.66 | 0.82, 0.88, 0.82 |
+| Encoder, speed 8, settings of the preset sane | 0.70, 0.78, 0.72 | 0.78, 0.87, 0.79 |
+| Encoder, speed 12, settings of the preset best performance | 0.69, 0.79, 0.69 | 0.73, 0.82, 0.74 |
 
 | | Film with noise | Whole screen changes at each frame |
 | --- | --- | --- |
-| Encoder, speed 4 | 0.98, 0.99, 0.96 | 0.88, 0.86, 0.88 |
-| Encoder, speed 8 | 0.96, 0.96, 0.93 | 0.83, 0.81, 0.80 |
-| Encoder, speed 12 | 0.94, 0.93, 0.92 | 0.78, 0.76, 0.76 |
+| Decoder, 2 Mbit/s | 1.17, 1.14, 1.18 | |
+| Decoder, 10 Mbit/s | 1.01, 0.81, 0.98 | 0.87, 0.79, 0.86 |
+| Encoder, speed 4 | 0.99, 1.00, 0.96 | 0.87, 0.88, 0.86 |
+| Encoder, speed 8 | 1.01, 1.01, 0.98 | 0.85, 0.78, 0.82 |
+| Encoder, speed 12 | 0.99, 1.00, 0.96 | 0.79, 0.78, 0.77 |
+
+The decoder is thus slower than libvpx on the film at 2 Mbit/s. All the other contents take about the same time or less.
+
+With several threads, on the performance cores. libvpx still has one thread, since `xmf.dll` ignores their number for VP8:
+
+| | 2 threads | 4 threads | 8 threads |
+| --- | --- | --- | --- |
+| Decoder, recording | 0.76, 0.58, 0.70 | 0.40, 0.40, 0.41 | 0.39, 0.51, 0.43 |
+| Decoder, synthetic desktop | 0.69, 0.60, 0.64 | 0.43, 0.63, 0.50 | 0.42, 0.66, 0.55 |
+| Decoder, film with noise, 2 Mbit/s | 0.67, 0.67, 0.68 | 0.39, 0.39, 0.41 | 0.40, 0.41, 0.39 |
+| Decoder, film with noise, 10 Mbit/s | 0.55, 0.65, 0.58 | 0.54, 0.65, 0.58 | 0.56, 0.75, 0.61 |
+| Decoder, whole screen changes, 10 Mbit/s | 0.55, 0.58, 0.56 | 0.53, 0.61, 0.55 | 0.69, 0.71, 0.69 |
+| Encoder, recording, speed 4 | 0.50, 0.48, 0.50 | 0.38, 0.38, 0.37 | 0.38, 0.33, 0.35 |
+| Encoder, recording, speed 8 | 0.51, 0.51, 0.51 | 0.32, 0.32, 0.33 | 0.29, 0.34, 0.31 |
+| Encoder, synthetic desktop, speed 8 | 0.58, 0.66, 0.58 | 0.39, 0.55, 0.41 | 0.37, 0.56, 0.40 |
+| Encoder, film with noise, speed 4 | 0.60, 0.62, 0.60 | 0.36, 0.41, 0.38 | 0.30, 0.39, 0.33 |
+| Encoder, film with noise, speed 8 | 0.74, 0.76, 0.68 | 0.59, 0.59, 0.54 | 0.59, 0.61, 0.55 |
+| Encoder, whole screen changes, speed 8 | 0.60, 0.60, 0.59 | 0.56, 0.46, 0.54 | 0.60, 0.44, 0.57 |
 
 With the noise, the time goes to the variance at fractions of a pixel, the six-tap filter, the transform, the sums of absolute differences and the coefficients to write. libvpx has AVX2 or SSSE3 code for all but the last.
 
@@ -233,7 +255,7 @@ What made the most difference, compared with a direct port:
 - The sums of the neighbors, for the mode `Dc`, add 8 samples in one 64-bit integer.
 - The decoder keeps the same buffer for the coefficients of all macroblocks. It clears each block right after it used it, when it is still in the cache.
 - The arithmetic decoder also waits for each new range. Two tables give the shift and the next range, and its fields stay in registers when the data ends.
-- Each 4x4 block of an intra macroblock needs the samples of the one before. The decoder keeps them in registers, and predicts a block with averages of bytes in one 128-bit integer. Otherwise, it reads samples that were just written, and the processor waits.
+- Each 4x4 block of an intra macroblock needs the samples of the one before. The decoder keeps them in registers, and predicts a block with averages of bytes in one 128-bit integer. Otherwise, it reads samples that were just written, and the processor waits. The mode `TrueMotion` uses vector registers for the same reason: the compiler does not always inline `map` on arrays, and a call goes through the memory. The encoder tries all modes for each block of a key frame, which then takes 20 to 30% longer.
 
 ## Tests
 

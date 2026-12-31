@@ -8,12 +8,13 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
+use xmf_threads::Workers;
+
 use crate::common::frame::{FrameBuffer, Part, RowSamples};
 use crate::common::loop_filter::{FilterKind, LoopFilter};
 use crate::common::memory::{collected, filled};
 use crate::common::modes::ModeGrid;
 use crate::common::wavefront::{lock, Round, RowWork, Wavefront};
-use crate::common::workers::Workers;
 use crate::encoder::filter_level::{
     compared_lines, find_unfiltered, Changes, Errors, FilterSettings, LevelBuffers, LevelChoice, LevelMask, LevelRow,
     UnfilteredMb, MAX_LEVELS, OVERLAP,

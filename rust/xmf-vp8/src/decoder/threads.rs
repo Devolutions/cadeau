@@ -9,6 +9,8 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, TryLockError};
 
+use xmf_threads::Workers;
+
 use crate::common::context::EdgeContext;
 use crate::common::frame::{FrameBuffer, Part, RowSamples};
 use crate::common::loop_filter::LoopFilter;
@@ -16,7 +18,6 @@ use crate::common::memory::{collected, filled};
 use crate::common::modes::{ModeGrid, ModeInfo, RefFrame};
 use crate::common::predict::{self, MbPosition, MotionConfig};
 use crate::common::wavefront::{lock, Round, RowWork, Wavefront};
-use crate::common::workers::Workers;
 use crate::decoder::header::{FrameHeader, TokenPartitions};
 use crate::decoder::modes::ModeReader;
 use crate::decoder::reconstruct;

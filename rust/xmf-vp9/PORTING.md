@@ -140,7 +140,7 @@ The packets are 9% to 33% larger, as the bitrate does not limit such pictures mu
 
 # Threads
 
-An encoder and a decoder each have their own threads (`codec/workers.rs`). They start with the first frame that has several tile columns, and sleep between the frames. To start new threads for each frame would take 0.1 to 0.2 ms.
+An encoder and a decoder each have their own threads, from the crate `xmf-threads`, which VP8 also uses. They start with the first frame that has several tile columns, and sleep between the frames. To start new threads for each frame would take 0.1 to 0.2 ms.
 
 - `rayon-core` gives them their work. It needs Rust 1.80, while most of the other crates support 1.74.
 - When an encoder or a decoder is dropped, it waits until its threads end, so that the library can be unloaded after that. `rayon-core` alone would not wait. For this reason, one must not be dropped in `DllMain`: there, Windows does not let a thread end, and it would wait forever.

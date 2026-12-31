@@ -6,6 +6,7 @@ members = [
   "xmf-sys",
   "xmf-image",
   "xmf-webm",
+  "xmf-threads",
   "xmf-vp8",
   "xmf-vp9",
   "xmf-vp9-avx2",

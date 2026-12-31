@@ -9,13 +9,14 @@
 use core::ops::Range;
 use std::sync::Mutex;
 
+use xmf_threads::Workers;
+
 use crate::common::context::EdgeContext;
 use crate::common::frame::{FrameBuffer, Part, RowSamples};
 use crate::common::memory::{collected, filled};
 use crate::common::modes::{MbEdges, MbMode, ModeGrid, ModeInfo, Mv, RefFrame};
 use crate::common::predict::{self, MbPosition};
 use crate::common::wavefront::{lock, Round, RowWork, Wavefront};
-use crate::common::workers::Workers;
 use crate::encoder::bitstream::RefFrameCounts;
 use crate::encoder::distortion::LazyWideMb;
 use crate::encoder::error::EncodeError;
