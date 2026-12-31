@@ -79,8 +79,10 @@ Usage: cadeau picture FILE --at TIME -o OUTPUT [--key-frame] [--quality NUMBER]
 Options:
       --at TIME         Time in the recording, such as 90, 1:30 or 1:02:03.5
       --key-frame       Takes the key frame before, which is faster
-      --quality NUMBER  From 0 to 100, for a smaller WebP that is not exact
-  -o, --output OUTPUT   The picture: its name ends with .png, .webp or .bmp
+      --quality NUMBER  From 0 to 100, for JPEG and WebP. Without this option,
+                        it is 90 for JPEG, and WebP is exact
+  -o, --output OUTPUT   The picture: its name ends with .png, .jpg, .webp or
+                        .bmp
       --force           Replaces this file if it exists
   -h, --help            Prints this text
 

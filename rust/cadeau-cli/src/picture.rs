@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Write;
 
-use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
+use xmf_image::{EncodeOptions, ImageFormat, ImageView, JpegQuality, LossyQuality, WebPCompression};
 use xmf_media::{MaxSize, Preview, PreviewMode};
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
@@ -24,17 +24,20 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let time_ns = time_ns.ok_or_else(|| args.usage("the time is needed, with \"--at\""))?;
     let output = args.take_output()?;
     let format = ImageFormat::from_path(&output)
-        .map_err(|_| args.usage("the name of the output must end with .png, .webp or .bmp"))?;
+        .map_err(|_| args.usage("the name of the output must end with .png, .jpg, .webp or .bmp"))?;
     let mut options = EncodeOptions::default();
     if let Some(quality) = args.take(QUALITY.name) {
+        let wrong = || args.usage("the quality is a number from 0 to 100");
         let quality = quality.to_str().and_then(|quality| quality.parse().ok());
-        let quality = quality
-            .and_then(LossyQuality::new)
-            .ok_or_else(|| args.usage("the quality is a number from 0 to 100"))?;
-        if format != ImageFormat::WebP {
-            return Err(args.usage("only WebP has a quality"));
+        let quality = quality.ok_or_else(wrong)?;
+        match format {
+            ImageFormat::WebP => {
+                let quality = LossyQuality::new(quality).ok_or_else(wrong)?;
+                options.webp_compression = WebPCompression::Lossy(quality);
+            }
+            ImageFormat::Jpeg => options.jpeg_quality = JpegQuality::new(quality).ok_or_else(wrong)?,
+            _ => return Err(args.usage("only JPEG and WebP have a quality")),
         }
-        options.webp_compression = WebPCompression::Lossy(quality);
     }
     let mode = if args.has(KEY_FRAME.name) {
         PreviewMode::KeyFrame
