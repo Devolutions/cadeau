@@ -282,7 +282,7 @@ impl Analysis {
             let mut list = Vec::new();
             reserve(&mut list, jobs.len())?;
             list.extend(jobs);
-            run_jobs(threads, list, look_at_rows);
+            run_jobs(threads, list, look_at_rows)?;
         }
         Ok(())
     }

@@ -3,6 +3,7 @@
 use crate::bits::{read_leb128, BitReader};
 use crate::error::{DecodeError, Result};
 use crate::header::TileInfo;
+use crate::memory::reserve;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitKind {
@@ -117,6 +118,7 @@ pub fn read_tile_group<'data>(mut data: &'data [u8], info: &TileInfo, tiles: &mu
     if range.0 != tiles.len() || range.1 < range.0 || range.1 >= count {
         return Err(DecodeError::Corrupt("the tiles are not in order"));
     }
+    reserve(tiles, range.1 + 1 - range.0)?;
     for _ in range.0..range.1 {
         if data.len() < info.size_bytes {
             return Err(CUT);

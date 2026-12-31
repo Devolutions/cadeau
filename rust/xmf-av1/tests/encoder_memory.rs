@@ -13,6 +13,10 @@ use xmf_av1::{ConfigError, Decoder, EncodeError, Encoder, EncoderConfig, Image, 
 /// Smallest size of the allocations that can fail. The smaller ones do not depend on the picture, or little.
 const MIN_SIZE: usize = 4 << 10;
 
+/// Distance between the allocations of a frame that are checked. Builds without optimization would need minutes for all
+/// of them.
+const STEP: usize = if cfg!(debug_assertions) { 7 } else { 1 };
+
 /// Number of an allocation that never happens.
 const NEVER: usize = usize::MAX;
 
@@ -134,10 +138,10 @@ fn encoder_is_not_created_without_memory() {
     }
 }
 
-/// Checks each large allocation for the picture of a time. After the error, the encoder must write a key frame, and the
+/// Checks the large allocations for the picture of a time. After the error, the encoder must write a key frame, and the
 /// next packets must be valid.
 fn check_picture(time: usize, threads: usize) {
-    for index in 0.. {
+    for index in (0..).step_by(STEP) {
         let mut encoder = Encoder::new(config(threads)).unwrap();
         for time in 0..time {
             encode(&mut encoder, time, NEVER).0.unwrap();
@@ -158,7 +162,6 @@ fn check_picture(time: usize, threads: usize) {
 }
 
 #[test]
-#[ignore = "the memory of the code that the decoder also uses cannot fail yet"]
 fn frames_are_errors_without_memory() {
     for time in [0, 1, 4] {
         check_picture(time, 1);
@@ -166,7 +169,6 @@ fn frames_are_errors_without_memory() {
 }
 
 #[test]
-#[ignore = "the memory of the code that the decoder also uses cannot fail yet"]
 fn frames_with_threads_are_errors_without_memory() {
     check_picture(0, 3);
 }

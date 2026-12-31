@@ -32,7 +32,7 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 
 - `forbid(unsafe_code)`. Vectors come from the crate `wide`, and have 128 bits. `vector.rs` has what `wide` misses.
 - A frame with one tile is decoded one row of superblocks after the other, in a small memory that stays in the cache (`filter/rows.rs`). The filters write the rows that are done to the frame. With more than one thread, they run on their own one, at the same time (`pipeline` in `threads.rs`). The tiles of a frame with several of them are decoded at the same time, and then the whole frame is filtered.
-- The decoder keeps the memory of old frames and tiles for the next ones.
+- The decoder keeps the memory of old frames and tiles for the next ones. An allocation that is large, or whose size comes from the stream, goes through `memory.rs`: when it fails, the packet gives `OutOfMemory`, and the decoder starts again at the next key frame.
 - Screens have large areas with one colour. The filters look for them first, because they do not change them.
 - 8 and 10 bits, 4:2:0, 4:4:4 or luma only. Not 12 bits, nor 4:2:2, nor large scale tiles.
 - A packet gives at most one frame: the last one that it shows. With layers, this is the largest one.

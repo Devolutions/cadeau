@@ -1,5 +1,6 @@
 //! Super-resolution, which makes the rows wider: section 7.16 of the specification.
 
+use crate::memory::OutOfMemory;
 use crate::picture::Plane;
 use crate::sample::Sample;
 use crate::tables::filters::UPSCALE;
@@ -38,14 +39,14 @@ impl Scaler {
         }
     }
 
-    pub fn scale<S: Sample>(&self, plane: &Plane<S>, rows: usize, bit_depth: u8) -> Plane<S> {
+    pub fn scale<S: Sample>(&self, plane: &Plane<S>, rows: usize, bit_depth: u8) -> Result<Plane<S>, OutOfMemory> {
         let mut out = Plane::default();
-        out.resize((self.width, rows), (self.width.next_multiple_of(8), rows));
+        out.resize((self.width, rows), (self.width.next_multiple_of(8), rows))?;
         let lines = out.samples.chunks_exact_mut(out.stride);
         for (out, source) in lines.zip(plane.samples.chunks_exact(plane.stride)) {
             self.scale_row(source, bit_depth, &mut out[..self.width]);
         }
-        out
+        Ok(out)
     }
 
     pub fn scale_row<S: Sample>(&self, source: &[S], bit_depth: u8, out: &mut [S]) {

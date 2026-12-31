@@ -14,6 +14,7 @@ mod wiener;
 use wide::i16x8;
 
 use crate::block::{unit_counts, FrameInfo, RestorationFilter, RestorationUnit};
+use crate::memory::OutOfMemory;
 use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
 pub use grids::{BlockGrids, EdgeCell};
@@ -29,17 +30,17 @@ pub fn filter_frame<S: Sample>(
     grids: &BlockGrids,
     units: &[RestorationUnit],
     threads: usize,
-) {
+) -> Result<(), OutOfMemory> {
     let mut filter = RowFilter::new(frame);
     if filter.is_used() {
         let mut rows = RowBuffer::default();
         for row in (0..frame.rows).step_by(frame.superblock4()) {
-            rows.start_superblocks(frame, row);
+            rows.start_superblocks(frame, row)?;
             rows.load(frame, planes, grids);
-            filter.push(&mut rows, planes);
+            filter.push(&mut rows, planes)?;
         }
     }
-    finish_frame(frame, planes, filter.stripe_edges, units, threads);
+    finish_frame(frame, planes, filter.stripe_edges, units, threads)
 }
 
 /// Does the filters that come after the loop filter and CDEF.
@@ -49,7 +50,7 @@ pub fn finish_frame<S: Sample>(
     edges: [Option<StripeEdges<S>>; 3],
     units: &[RestorationUnit],
     threads: usize,
-) {
+) -> Result<(), OutOfMemory> {
     let colour = &frame.sequence.colour;
     let header = frame.header;
     let size = &header.size;
@@ -59,20 +60,21 @@ pub fn finish_frame<S: Sample>(
         let height = round_up(size.height, y);
         if size.has_superres() {
             let scaler = superres::Scaler::new(coded_width, width, (frame.columns * 4) >> x);
-            *plane = scaler.scale(plane, height, colour.bit_depth);
-            edges = edges.map(|edges| edges.scale(&scaler, colour.bit_depth));
+            *plane = scaler.scale(plane, height, colour.bit_depth)?;
+            edges = edges.map(|edges| edges.scale(&scaler, colour.bit_depth)).transpose()?;
         }
         (plane.width, plane.height) = (width, height);
         if let Some(edges) = edges {
             let counts = unit_counts(frame, index);
-            let mut filters = Grid::new(counts.0, counts.1, RestorationFilter::None);
+            let mut filters = Grid::new(counts.0, counts.1, RestorationFilter::None)?;
             for unit in units.iter().filter(|unit| usize::from(unit.plane) == index) {
                 filters.fill((unit.row.into(), unit.column.into()), (1, 1), unit.filter);
             }
             let unit_log2 = header.restoration.unit_log2[index];
-            restoration::filter(plane, &edges, &filters, unit_log2, y, colour.bit_depth, threads);
+            restoration::filter(plane, &edges, &filters, unit_log2, y, colour.bit_depth, threads)?;
         }
     }
+    Ok(())
 }
 
 /// Writes a row of samples. `values` returns a group of eight, and limits do not matter.

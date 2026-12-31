@@ -6,6 +6,7 @@ use wide::{i16x8, i32x4};
 
 use super::{round2, MAX_BLOCK};
 use crate::header::InterpFilter;
+use crate::memory::{filled, OutOfMemory};
 use crate::sample::Sample;
 use crate::tables::filters::interpolation;
 use crate::vector::{dot, interleave, pack};
@@ -48,9 +49,9 @@ impl<'a, S> Source<'a, S> {
 #[derive(Debug, Clone)]
 pub struct SourceBuffer<S>(Vec<S>);
 
-impl<S: Sample> Default for SourceBuffer<S> {
-    fn default() -> Self {
-        Self(vec![S::default(); MAX_SOURCE * MAX_SOURCE])
+impl<S: Sample> SourceBuffer<S> {
+    pub fn new() -> Result<Self, OutOfMemory> {
+        filled(S::default(), MAX_SOURCE * MAX_SOURCE).map(Self)
     }
 }
 
@@ -201,13 +202,13 @@ pub struct FilterMemory {
     pairs: Vec<[i16x8; 2]>,
 }
 
-impl Default for FilterMemory {
-    fn default() -> Self {
+impl FilterMemory {
+    pub fn new() -> Result<Self, OutOfMemory> {
         const LINES: usize = MAX_BLOCK + TAPS - 1;
-        Self {
-            lines: vec![i16x8::ZERO; LINES],
-            pairs: vec![[i16x8::ZERO; 2]; LINES - 1],
-        }
+        Ok(Self {
+            lines: filled(i16x8::ZERO, LINES)?,
+            pairs: filled([i16x8::ZERO; 2], LINES - 1)?,
+        })
     }
 }
 
@@ -492,8 +493,8 @@ mod tests {
             width: SIDE,
             height: SIDE,
         };
-        let mut buffer = SourceBuffer::default();
-        let mut memory = FilterMemory::default();
+        let mut buffer = SourceBuffer::new().unwrap();
+        let mut memory = FilterMemory::new().unwrap();
         for (x, y) in [(4, 5), (-6, 3), (40, 44), (-300, 20), (12, 500), (60, -60)] {
             let source = plane.block(x, y, (16, 8), &mut buffer);
             let mut out = [0u16; 16 * 8];
@@ -518,8 +519,8 @@ mod tests {
             width: SIDE,
             height: SIDE,
         };
-        let mut buffer = SourceBuffer::default();
-        let mut memory = FilterMemory::default();
+        let mut buffer = SourceBuffer::new().unwrap();
+        let mut memory = FilterMemory::new().unwrap();
         for (x, y) in (0..16).map(|i| (i, 15 - i)) {
             for size in [(4, 8), (16, 4), (32, 32)] {
                 let mut out = vec![0u16; size.0 * size.1];
@@ -543,8 +544,8 @@ mod tests {
     #[test]
     fn predictions_have_the_values_of_the_specification() {
         fn check<S: Sample>(plane: &ReferencePlane<'_, S>, bit_depth: u8) {
-            let mut buffer = SourceBuffer::default();
-            let mut memory = FilterMemory::default();
+            let mut buffer = SourceBuffer::new().unwrap();
+            let mut memory = FilterMemory::new().unwrap();
             for filter in InterpFilter::ALL {
                 for (width, height) in [(2, 2), (4, 8), (8, 4), (16, 16), (32, 8)] {
                     for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {

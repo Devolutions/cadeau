@@ -13,14 +13,17 @@ use crate::error::{DecodeError, Result};
 use crate::filter::{filter_frame, finish_frame, grain, BlockGrids, RowBuffer, RowFilter};
 use crate::frame::{Format, Frame, Samples};
 use crate::header::{
-    FrameHeader, FrameType, References, SequenceHeader, UncompressedHeader, REFS_PER_FRAME, REF_SLOTS,
+    Colour, FilmGrain, FrameHeader, FrameType, References, SequenceHeader, UncompressedHeader, REFS_PER_FRAME,
+    REF_SLOTS,
 };
+use crate::memory::{boxed, reserve, Boxed};
 use crate::obu::{read_tile_group, UnitKind, Units};
 use crate::picture::{resize_planes, Grid, Plane};
+use crate::predict::blend::prepare_wedges;
 use crate::recon::{Reference, ReferenceList, SCALE_BITS};
 use crate::threads::{pipeline, run_jobs};
 use store::{Pool, StoredFrame, StoredSample};
-use tile::{decode_tile, DecodedTile, NextRows};
+use tile::{decode_tile, DecodedTile, NextRows, WorkMemory};
 
 /// Largest number of threads that a [`Decoder`] uses.
 const MAX_THREADS: usize = 64;
@@ -117,6 +120,10 @@ impl Decoder {
             self.headers = Default::default();
             self.output = None;
         }
+        if result == Err(DecodeError::OutOfMemory) {
+            // The next key frame may need this memory.
+            self.pool = Pool::default();
+        }
         self.is_output_ready = self.output.is_some();
         result
     }
@@ -212,7 +219,7 @@ impl Decoder {
         if !frame.header.is_showable {
             return Err(DecodeError::Corrupt("a frame cannot be shown again"));
         }
-        self.show(&frame);
+        self.show(&frame)?;
         if frame.header.frame_type == FrameType::Key {
             // It starts the stream again, as if it was just decoded.
             self.store(u8::MAX, &frame);
@@ -220,20 +227,29 @@ impl Decoder {
         Ok(())
     }
 
-    fn show(&mut self, frame: &StoredFrame) {
+    fn show(&mut self, frame: &StoredFrame) -> Result<()> {
         let colour = &frame.sequence.colour;
         let samples = match &frame.header.film_grain {
             None => Arc::clone(&frame.samples),
             Some(params) => {
-                let mut samples = Samples::clone(&frame.samples);
-                match &mut samples {
-                    Samples::Eight(planes) => grain::add(planes, params, colour),
-                    Samples::Ten(planes) => grain::add(planes, params, colour),
+                fn copy<S: StoredSample>(
+                    pool: &mut Pool,
+                    planes: &[Plane<S>; 3],
+                    params: &FilmGrain,
+                    colour: &Colour,
+                ) -> Result<Samples> {
+                    let mut planes = S::copy(pool, planes)?;
+                    grain::add(&mut planes, params, colour)?;
+                    Ok(S::wrap(planes))
                 }
-                Arc::new(samples)
+                Arc::new(match &*frame.samples {
+                    Samples::Eight(planes) => copy(&mut self.pool, planes, params, colour)?,
+                    Samples::Ten(planes) => copy(&mut self.pool, planes, params, colour)?,
+                })
             }
         };
         self.output = Some(Frame::new(samples, frame.format, frame.header.size));
+        Ok(())
     }
 
     /// Reference frame update process
@@ -257,7 +273,7 @@ impl Decoder {
         };
         let frame = Arc::new(frame);
         if frame.header.is_shown {
-            self.show(&frame);
+            self.show(&frame)?;
         }
         self.store(frame.header.refreshed_slots, &frame);
         Ok(())
@@ -280,6 +296,9 @@ impl Decoder {
         };
         let mut references: ReferenceList<'_, S> = [None; REFS_PER_FRAME];
         if !header.is_intra() {
+            if sequence.enable_masked_compound || sequence.enable_inter_intra {
+                prepare_wedges()?;
+            }
             for (reference, stored) in references.iter_mut().zip(&stored) {
                 let stored = stored.as_ref().filter(|stored| stored.format == format);
                 let planes = stored.and_then(|stored| S::planes(&stored.samples));
@@ -311,23 +330,25 @@ impl Decoder {
             .and_then(|previous| previous.segments.clone());
         let cdfs = match previous {
             Some(previous) => Arc::clone(&previous.cdfs),
-            None => Arc::new(Cdfs::new(header.quant.base_index)),
+            None => Arc::new(boxed(Cdfs::new(header.quant.base_index))?),
         };
 
         let info = |motion_field| {
             let segments = previous_segments.as_ref().map(|segments| segments.as_slice());
             FrameInfo::new(&sequence, &header, motion_field, segments, is_scaled)
         };
-        let motion_field = header.uses_ref_frame_mvs.then(|| {
+        let motion_field = if header.uses_ref_frame_mvs {
             let saved = stored.each_ref().map(|stored| stored.as_ref()?.motion.as_ref());
-            MotionField::new(&info(None), saved)
-        });
+            Some(MotionField::new(&info(None), saved)?)
+        } else {
+            None
+        };
         let info = info(motion_field.as_ref());
 
-        let decoded = self.decode_tiles(&info, &references, &tiles, &cdfs)?;
+        let decoded = self.decode_tiles(&info, &references, &tiles, &cdfs[0])?;
         let cdfs = if header.saves_adapted_cdfs {
             let mut cdfs = decoded.cdfs;
-            cdfs.reset_counts();
+            cdfs[0].reset_counts();
             Arc::new(cdfs)
         } else {
             cdfs
@@ -363,7 +384,8 @@ impl Decoder {
         let info = &frame.header.tiles;
         let threads = self.config.threads;
         let pool = S::pool(&mut self.pool);
-        let mut jobs = Vec::with_capacity(tiles.len());
+        let mut jobs = Vec::new();
+        reserve(&mut jobs, tiles.len())?;
         for (index, data) in tiles.iter().enumerate() {
             let (row, column) = (index / info.columns(), index % info.columns());
             let rows = info.row_starts[row]..info.row_starts[row + 1];
@@ -372,36 +394,44 @@ impl Decoder {
         }
         let mut planes = pool.take_planes();
         let work = &pool.work;
-        let decode = |(area, data, parts), next_rows: Option<NextRows<'_, S>>| {
+        let decode = |(area, data, parts), next_rows: Option<NextRows<'_, S>>| -> Result<DecodedTile<S>> {
             let lock = || work.lock().unwrap_or_else(PoisonError::into_inner);
-            let memory = lock().pop().unwrap_or_default();
+            let memory = lock().pop();
+            let memory = memory.map_or_else(WorkMemory::new, Ok)?;
             let (tile, memory) = decode_tile(frame, references, area, data, cdfs.clone(), parts, next_rows, memory)?;
-            lock().push(memory);
+            let mut work = lock();
+            reserve(&mut work, 1)?;
+            work.push(memory);
             Ok(tile)
         };
 
         let mut filter = RowFilter::new(frame);
-        let mut tiles: Vec<DecodedTile<S>>;
-        let units: Vec<RestorationUnit>;
+        let mut tiles: Vec<DecodedTile<S>> = Vec::new();
+        let mut units: Vec<RestorationUnit> = Vec::new();
         if jobs.len() > 1 {
-            tiles = run_jobs(threads, jobs, |job| decode(job, None))
-                .into_iter()
-                .collect::<Result<_>>()?;
-            let grids = join_tiles(frame, &tiles, &mut planes);
-            units = tiles.iter().flat_map(|tile| &tile.restoration).copied().collect();
-            filter_frame(frame, &mut planes, &grids, &units, threads);
+            reserve(&mut tiles, jobs.len())?;
+            for tile in run_jobs(threads, jobs, |job| decode(job, None))? {
+                tiles.push(tile?);
+            }
+            let grids = join_tiles(frame, &tiles, &mut planes)?;
+            for tile in &tiles {
+                reserve(&mut units, tile.restoration.len())?;
+                units.extend_from_slice(&tile.restoration);
+            }
+            filter_frame(frame, &mut planes, &grids, &units, threads)?;
         } else {
+            reserve(&mut tiles, 1)?;
             let mut job = jobs.pop().ok_or(DecodeError::Corrupt("a frame has no tiles"))?;
             let mut tile = if filter.is_used() {
-                resize_planes(&mut planes, &frame.sequence.colour, 2, (frame.rows, frame.columns), 0);
+                resize_planes(&mut planes, &frame.sequence.colour, 2, (frame.rows, frame.columns), 0)?;
                 let mut filter_rows = |rows: &mut RowBuffer<S>| filter.push(rows, &mut planes);
                 if threads > 1 {
                     let run = |next_rows: NextRows<'_, S>| decode(job, Some(next_rows));
-                    pipeline(&mut pool.rows, filter_rows, run)?
+                    pipeline(&mut pool.rows, filter_rows, run)??
                 } else {
                     let mut next_rows = |mut rows: RowBuffer<S>| {
-                        filter_rows(&mut rows);
-                        rows
+                        filter_rows(&mut rows)?;
+                        Ok(rows)
                     };
                     decode(job, Some(&mut next_rows))?
                 }
@@ -412,24 +442,29 @@ impl Decoder {
                 tile
             };
             units = std::mem::take(&mut tile.restoration);
-            tiles = vec![tile];
-            finish_frame(frame, &mut planes, filter.stripe_edges, &units, threads);
+            tiles.push(tile);
+            finish_frame(frame, &mut planes, filter.stripe_edges, &units, threads)?;
         }
 
         let segments = match &mut tiles[..] {
             [tile] => std::mem::take(&mut tile.parts.segments),
-            _ => join_segments(frame, &tiles),
+            _ => join_segments(frame, &tiles)?,
         };
         let mut motion = (!frame.header.is_intra()).then(|| self.pool.motion.pop().unwrap_or_default());
         if let Some(motion) = &mut motion {
-            motion.reset(frame);
-            tiles.iter().for_each(|tile| motion.save(frame, &tile.parts.blocks));
+            motion.reset(frame)?;
+            for tile in &tiles {
+                motion.save(frame, &tile.parts.blocks)?;
+            }
         }
         let context_tile = tiles
             .get(info.context_tile)
             .ok_or(DecodeError::Corrupt("a tile is missing"))?;
-        let cdfs = context_tile.cdfs.clone();
-        S::pool(&mut self.pool).parts = tiles.into_iter().map(|tile| tile.parts).collect();
+        let cdfs = boxed(context_tile.cdfs.clone())?;
+        let parts = &mut S::pool(&mut self.pool).parts;
+        parts.clear();
+        reserve(parts, tiles.len())?;
+        parts.extend(tiles.into_iter().map(|tile| tile.parts));
         Ok(DecodedFrame {
             planes,
             cdfs,
@@ -444,10 +479,10 @@ fn join_tiles<S: StoredSample>(
     frame: &FrameInfo<'_>,
     tiles: &[DecodedTile<S>],
     planes: &mut [Plane<S>; 3],
-) -> BlockGrids {
+) -> Result<BlockGrids> {
     let colour = &frame.sequence.colour;
-    resize_planes(planes, colour, 2, (frame.rows, frame.columns), 0);
-    let mut grids = BlockGrids::new(frame, frame.rows, frame.columns);
+    resize_planes(planes, colour, 2, (frame.rows, frame.columns), 0)?;
+    let mut grids = BlockGrids::new(frame, frame.rows, frame.columns)?;
     for tile in tiles {
         let (row, column) = tile.start();
         for (index, plane) in planes.iter_mut().enumerate().take(colour.plane_count()) {
@@ -456,26 +491,26 @@ fn join_tiles<S: StoredSample>(
         }
         grids.paste((row, column), &tile.parts.rows.grids);
     }
-    grids
+    Ok(grids)
 }
 
 /// The segments of the frame, or nothing when it has none.
-fn join_segments<S>(frame: &FrameInfo<'_>, tiles: &[DecodedTile<S>]) -> Grid<u8> {
+fn join_segments<S>(frame: &FrameInfo<'_>, tiles: &[DecodedTile<S>]) -> Result<Grid<u8>> {
     if !frame.header.segmentation.is_enabled {
-        return Grid::default();
+        return Ok(Grid::default());
     }
-    let mut segments = Grid::new(frame.rows, frame.columns, 0);
+    let mut segments = Grid::new(frame.rows, frame.columns, 0)?;
     for tile in tiles {
         let (row, column) = tile.start();
         segments.paste(row, column, &tile.parts.segments);
     }
-    segments
+    Ok(segments)
 }
 
 /// The result of all tiles of a frame.
 struct DecodedFrame<S> {
     planes: [Plane<S>; 3],
-    cdfs: Cdfs,
+    cdfs: Boxed<Cdfs>,
     segments: Grid<u8>,
     motion: Option<SavedMvs>,
 }

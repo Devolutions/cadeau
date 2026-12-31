@@ -1,4 +1,4 @@
-//! Tests of the encoders when there is not enough memory.
+//! Tests of the encoders and of the AV1 decoder when there is not enough memory.
 //!
 //! They are in their own program, because it replaces the allocator.
 
@@ -12,6 +12,7 @@ use core::ffi::c_int;
 use core::mem::size_of;
 use core::ptr;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::time::Duration;
 
 use xmf_ffi::*;
 use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane};
@@ -175,4 +176,47 @@ fn vp8_encoder_without_enough_memory_gives_an_error() {
 #[test]
 fn vp9_encoder_without_enough_memory_gives_an_error() {
     check(1);
+}
+
+#[test]
+fn av1_decoder_without_enough_memory_gives_an_error() {
+    /// `XMF_VIDEO_CODEC_AV1`
+    const AV1: u32 = 3;
+    /// `XMF_DECODE_ERROR_NO_MEMORY`
+    const ERROR_NO_MEMORY: c_int = -1106;
+
+    let luma: Vec<u8> = (0..WIDTH * HEIGHT)
+        .map(|index| (index * index / 77).to_le_bytes()[0])
+        .collect();
+    let chroma = vec![128; luma.len() / 4];
+    let plane = |data, width: u32| xmf_av1::ImagePlane {
+        data,
+        stride: width as usize,
+    };
+    let planes = [
+        plane(&luma[..], WIDTH),
+        plane(&chroma[..], WIDTH / 2),
+        plane(&chroma[..], WIDTH / 2),
+    ];
+    let image = xmf_av1::Image::new(WIDTH, HEIGHT, planes).unwrap();
+    let mut encoder = xmf_av1::Encoder::new(xmf_av1::EncoderConfig::new(WIDTH, HEIGHT)).unwrap();
+    let packet = encoder.encode(&image, Duration::ZERO, true).unwrap().data;
+
+    for index in 0.. {
+        let decoder = XmfVideoDecoder_New(AV1, 1);
+        let decode = || unsafe { XmfVideoDecoder_Decode(decoder, packet.as_ptr(), packet.len(), 0) };
+        let (result, has_failed) = with_failure(index, decode);
+        assert_eq!(
+            result,
+            if has_failed { ERROR_NO_MEMORY } else { 0 },
+            "allocation {index}"
+        );
+        // The decoder can still be used.
+        assert_eq!(decode(), 0, "allocation {index}");
+        unsafe { XmfVideoDecoder_Free(decoder) };
+        if !has_failed {
+            assert!(index > 0);
+            break;
+        }
+    }
 }

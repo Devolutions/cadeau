@@ -2,6 +2,7 @@
 
 use super::tile::FrameInfo;
 use super::{BlockInfo, BlockMap};
+use crate::memory::{filled, reserve, resize, OutOfMemory};
 use crate::types::{
     MotionVector, RefFrame, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME,
     LAST_FRAME, NO_REF,
@@ -44,14 +45,15 @@ pub struct SavedMvs {
 
 impl SavedMvs {
     /// Starts another frame. All blocks have to be saved after this.
-    pub fn reset(&mut self, frame: &FrameInfo<'_>) {
+    pub fn reset(&mut self, frame: &FrameInfo<'_>) -> Result<(), OutOfMemory> {
         (self.rows, self.columns) = (frame.rows / 2, frame.columns / 2);
-        self.blocks.resize(self.rows * self.columns, SavedMotion::NONE);
+        resize(&mut self.blocks, self.rows * self.columns, SavedMotion::NONE)?;
         self.ref_order_hints = frame.header.ref_order_hints;
+        Ok(())
     }
 
     /// Motion field motion vector storage process, for the blocks of a tile.
-    pub fn save(&mut self, frame: &FrameInfo<'_>, map: &BlockMap) {
+    pub fn save(&mut self, frame: &FrameInfo<'_>, map: &BlockMap) -> Result<(), OutOfMemory> {
         // Whether the motion towards each reference is saved. Only those that are shown before this frame are.
         let mut is_saved = [false; ALTREF_FRAME as usize + 1];
         for reference in LAST_FRAME..=ALTREF_FRAME {
@@ -70,6 +72,7 @@ impl SavedMvs {
         // Most blocks cover many places, so this finds the motion of each block once.
         let mut motions = std::mem::take(&mut self.of_blocks);
         motions.clear();
+        reserve(&mut motions, map.blocks().len() + 1)?;
         motions.push(SavedMotion::NONE);
         motions.extend(map.blocks().iter().map(motion));
         let (first_column, columns) = (map.columns().start / 2, map.columns().len() / 2);
@@ -80,6 +83,7 @@ impl SavedMvs {
             }
         }
         self.of_blocks = motions;
+        Ok(())
     }
 }
 
@@ -126,11 +130,11 @@ fn project(mv: MotionVector, numerator: i32, denominator: i32) -> MotionVector {
 impl MotionField {
     /// Motion field estimation process. `saved` has the motion of each reference, from `LAST_FRAME`. It is `None` for
     /// intra frames and for the frames of another size.
-    pub fn new(frame: &FrameInfo<'_>, saved: [Option<&SavedMvs>; 7]) -> Self {
+    pub fn new(frame: &FrameInfo<'_>, saved: [Option<&SavedMvs>; 7]) -> Result<Self, OutOfMemory> {
         let (rows, columns) = (frame.rows / 2, frame.columns / 2);
         let mut field = Self {
             columns,
-            blocks: vec![Trajectory::default(); rows * columns],
+            blocks: filled(Trajectory::default(), rows * columns)?,
             // From a reference to the frame. This is not always the opposite of the other way, since distances wrap.
             distances: (frame.header.ref_order_hints)
                 .map(|hint| frame.sequence.distance(frame.header.order_hint, hint)),
@@ -155,7 +159,7 @@ impl MotionField {
         if left >= 0 {
             field.add(frame, saved[index(LAST2_FRAME)], LAST2_FRAME, false);
         }
-        field
+        Ok(field)
     }
 
     /// Projection process: adds the motion of a reference. Returns whether it has some.

@@ -3,6 +3,7 @@
 use super::tile::Neighbours;
 use super::{Block, Coder, TileCoder};
 use crate::entropy::Cdf;
+use crate::memory::{filled, OutOfMemory};
 use crate::types::IntraMode;
 
 /// Colours of a palette.
@@ -15,13 +16,11 @@ const MAX_SIDE: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColourMap(Vec<u8>);
 
-impl Default for ColourMap {
-    fn default() -> Self {
-        Self(vec![0; MAX_SIDE * MAX_SIDE])
-    }
-}
-
 impl ColourMap {
+    pub fn new() -> Result<Self, OutOfMemory> {
+        filled(0, MAX_SIDE * MAX_SIDE).map(Self)
+    }
+
     /// Distance between the rows.
     pub const STRIDE: usize = MAX_SIDE;
 

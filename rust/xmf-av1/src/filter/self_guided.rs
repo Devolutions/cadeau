@@ -7,6 +7,7 @@ use wide::{i16x8, i32x4, u32x4};
 
 use super::restoration::{Source, MARGIN};
 use super::store_row;
+use crate::memory::{resize, OutOfMemory};
 use crate::sample::Sample;
 use crate::vector::{dot, interleave, load, load_wide, pack, round};
 
@@ -71,12 +72,12 @@ pub fn filter<S: Sample>(
     out: &mut [S],
     stride: usize,
     scratch: &mut Scratch,
-) {
+) -> Result<(), OutOfMemory> {
     let params = &PARAMS[usize::from(set)];
     for (pass, (radius, strength)) in params.iter().enumerate() {
         match radius {
-            2 => box_filter::<S, 5>(source, pass, *strength, &columns, scratch),
-            1 => box_filter::<S, 3>(source, pass, *strength, &columns, scratch),
+            2 => box_filter::<S, 5>(source, pass, *strength, &columns, scratch)?,
+            1 => box_filter::<S, 3>(source, pass, *strength, &columns, scratch)?,
             _ => (),
         }
     }
@@ -101,6 +102,7 @@ pub fn filter<S: Sample>(
             pack([0, 1].map(|half| round(both[half] + own[half], RESTORED_BITS + WEIGHT_BITS)))
         });
     }
+    Ok(())
 }
 
 /// Box filter process, with boxes of `SIDE` samples on each side.
@@ -110,7 +112,7 @@ fn box_filter<S: Sample, const SIDE: usize>(
     strength: u32,
     columns: &Range<usize>,
     scratch: &mut Scratch,
-) {
+) -> Result<(), OutOfMemory> {
     let count = (SIDE * SIDE) as u32;
     let scale = {
         let divisor = count * count * strength;
@@ -124,11 +126,11 @@ fn box_filter<S: Sample, const SIDE: usize>(
     let used_len = (width + 2).next_multiple_of(8);
     // Vectors also read after the end.
     let line_len = used_len + 8;
-    scratch.shares.resize(line_len * (height + 2), 0);
-    scratch.means.resize(line_len * (height + 2), 0);
+    resize(&mut scratch.shares, line_len * (height + 2), 0)?;
+    resize(&mut scratch.means, line_len * (height + 2), 0)?;
     let sums_len = (width + 2 * MARGIN).next_multiple_of(8);
-    scratch.squares.resize(sums_len + 16, 0);
-    scratch.sums.resize(sums_len + 16, 0);
+    resize(&mut scratch.squares, sums_len + 16, 0)?;
+    resize(&mut scratch.sums, sums_len + 16, 0)?;
     // The first pass only uses one row out of two.
     for line in (0..height + 2).step_by(if pass == 0 { 2 } else { 1 }) {
         // Row 0 is just before the stripe.
@@ -196,7 +198,7 @@ fn box_filter<S: Sample, const SIDE: usize>(
         ..
     } = scratch;
     let filtered = &mut filtered[pass];
-    filtered.resize(out_len * height, 0);
+    resize(filtered, out_len * height, 0)?;
     for (row, out) in filtered.chunks_exact_mut(out_len).enumerate() {
         let samples = &source.row(row + MARGIN, columns)[MARGIN..];
         let shares: [&[i16]; 3] = std::array::from_fn(|line| &shares[(row + line) * line_len..][..line_len]);
@@ -215,6 +217,7 @@ fn box_filter<S: Sample, const SIDE: usize>(
             out.copy_from_slice(&pack(values).to_array());
         }
     }
+    Ok(())
 }
 
 /// Weighted sum of a value and of those around: their weights are 4, and 3 in the corners.
@@ -311,7 +314,7 @@ mod tests {
         for (width, set) in (0..16).flat_map(|set| [(6, set), (17, set)]) {
             let height = 7;
             let samples: Vec<S> = noise(width * height, bit_depth);
-            let source = Source::new(&samples, width, width, (None, None), bit_depth);
+            let source = Source::new(&samples, width, width, (None, None), bit_depth).unwrap();
             let mut out = samples.clone();
             filter(
                 &source,
@@ -321,7 +324,8 @@ mod tests {
                 &mut out,
                 width,
                 &mut Scratch::default(),
-            );
+            )
+            .unwrap();
 
             let filtered = [0, 1].map(|pass| {
                 let params = PARAMS[usize::from(set)][pass];

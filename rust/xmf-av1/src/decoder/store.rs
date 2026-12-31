@@ -8,6 +8,7 @@ use crate::entropy::Cdfs;
 use crate::filter::RowBuffer;
 use crate::frame::{Format, Samples};
 use crate::header::{FrameHeader, SequenceHeader};
+use crate::memory::{Boxed, OutOfMemory};
 use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
 
@@ -18,7 +19,7 @@ pub struct StoredFrame {
     pub header: Arc<FrameHeader>,
     pub samples: Arc<Samples>,
     pub format: Format,
-    pub cdfs: Arc<Cdfs>,
+    pub cdfs: Arc<Boxed<Cdfs>>,
     /// `None` for intra frames.
     pub motion: Option<SavedMvs>,
     /// Segment of each block of 4x4. `None` when they are all 0.
@@ -86,6 +87,15 @@ pub trait StoredSample: Sample {
     fn planes(samples: &Samples) -> Option<&[Plane<Self>; 3]>;
 
     fn wrap(planes: [Plane<Self>; 3]) -> Samples;
+
+    /// Copies the samples of a frame, in the memory of an old one if there is one.
+    fn copy(pool: &mut Pool, planes: &[Plane<Self>; 3]) -> Result<[Plane<Self>; 3], OutOfMemory> {
+        let mut copy = Self::pool(pool).take_planes();
+        for (copy, plane) in copy.iter_mut().zip(planes) {
+            copy.copy_from(plane)?;
+        }
+        Ok(copy)
+    }
 
     fn pool(pool: &mut Pool) -> &mut SamplePool<Self>;
 }

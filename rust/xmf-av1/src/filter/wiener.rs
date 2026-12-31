@@ -6,6 +6,7 @@ use wide::i16x8;
 
 use super::restoration::{Source, MARGIN};
 use super::store_row;
+use crate::memory::{reserve, OutOfMemory};
 use crate::sample::Sample;
 use crate::vector::{clamp, dot, interleave, load, pack, round};
 
@@ -22,7 +23,7 @@ pub fn filter<S: Sample>(
     out: &mut [S],
     stride: usize,
     lines: &mut Vec<[i16; 8]>,
-) {
+) -> Result<(), OutOfMemory> {
     let bit_depth = u32::from(source.bit_depth);
     // The filters are symmetric, and the sum of their taps is one.
     let [vertical, horizontal] = taps.map(|taps| {
@@ -37,6 +38,7 @@ pub fn filter<S: Sample>(
     let limit = (1 << (bit_depth + 1 + FILTER_BITS - ROUND[0] as u32)) - 1;
     let (least, most) = (i16x8::splat(-offset as i16), i16x8::splat((limit - offset) as i16));
     lines.clear();
+    reserve(lines, groups * (source.height() + 2 * MARGIN))?;
     for row in 0..source.height() + 2 * MARGIN {
         let samples = source.row(row, &columns);
         lines.extend((0..groups).map(|group| {
@@ -69,6 +71,7 @@ pub fn filter<S: Sample>(
             pack(parts.map(|sums| round(sums, ROUND[1])))
         });
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -104,7 +107,7 @@ mod tests {
             [[0; 3]; 2],
         ] {
             let samples: Vec<S> = noise(width * height, bit_depth);
-            let source = Source::new(&samples, width, width, (None, None), bit_depth);
+            let source = Source::new(&samples, width, width, (None, None), bit_depth).unwrap();
             for columns in [0..32, 32..45, 3..8] {
                 let mut out = samples.clone();
                 filter(
@@ -114,7 +117,8 @@ mod tests {
                     &mut out[columns.start..],
                     width,
                     &mut Vec::new(),
-                );
+                )
+                .unwrap();
                 for (position, value) in out.iter().enumerate() {
                     let (row, column) = (position / width, position % width);
                     let expected = if columns.contains(&column) {

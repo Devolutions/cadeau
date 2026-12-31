@@ -216,7 +216,7 @@ impl Encoder {
         let jobs: Vec<_> = areas.zip(memory).collect();
         let tiles = run_jobs(self.config.threads, jobs, |(area, memory)| {
             encode_tile(&info, &references, area, &input, cdfs.clone(), memory)
-        });
+        })?;
         let mut tiles = tiles.into_iter().collect::<Result<Vec<_>, _>>()?;
         let context_tile = (0..tiles.len())
             .max_by_key(|index| tiles[*index].data.len())
@@ -225,7 +225,7 @@ impl Encoder {
         new_cdfs.reset_counts();
         let data: Vec<_> = tiles.iter_mut().map(|tile| std::mem::take(&mut tile.data)).collect();
         let (mut new_planes, grids, new_qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_memory)?;
-        filter_frame(&info, &mut new_planes, &grids, &[], self.config.threads);
+        filter_frame(&info, &mut new_planes, &grids, &[], self.config.threads)?;
 
         let mut packet = Vec::new();
         if is_key {
@@ -305,9 +305,9 @@ fn join_tiles(
     for (index, plane) in planes.iter_mut().enumerate() {
         let shift = usize::from(index > 0);
         let size = ((frame.columns * 4) >> shift, (frame.rows * 4) >> shift);
-        plane.resize(size, size);
+        plane.resize(size, size)?;
     }
-    let mut grids = BlockGrids::new(frame, frame.rows, frame.columns);
+    let mut grids = BlockGrids::new(frame, frame.rows, frame.columns)?;
     let columns = frame.columns / 2;
     let mut qualities = filled(0, columns * frame.rows / 2)?;
     for tile in tiles {

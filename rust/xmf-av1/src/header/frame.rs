@@ -803,9 +803,13 @@ impl Parser<'_, '_> {
             let height = rows.div_ceil(1 << info.rows_log2);
             info.row_starts = (0..rows).step_by(height).collect();
         } else {
+            const TOO_MANY: DecodeError = DecodeError::Corrupt("the frame has too many tiles");
             let mut widest = 0;
             let mut start = 0;
             while start < columns {
+                if info.column_starts.len() == MAX_COLUMNS {
+                    return Err(TOO_MANY);
+                }
                 info.column_starts.push(start);
                 let width = self.r.below((columns - start).min(max_width) as u32)? as usize + 1;
                 widest = widest.max(width);
@@ -819,14 +823,14 @@ impl Parser<'_, '_> {
             let max_height = (max_area / widest).max(1);
             start = 0;
             while start < rows {
+                if info.row_starts.len() == MAX_ROWS {
+                    return Err(TOO_MANY);
+                }
                 info.row_starts.push(start);
                 start += self.r.below((rows - start).min(max_height) as u32)? as usize + 1;
             }
             info.columns_log2 = log2(1, info.column_starts.len());
             info.rows_log2 = log2(1, info.row_starts.len());
-        }
-        if info.column_starts.len() > MAX_COLUMNS || info.row_starts.len() > MAX_ROWS {
-            return Err(DecodeError::Corrupt("the frame has too many tiles"));
         }
         for start in info.column_starts.iter_mut().chain(&mut info.row_starts) {
             *start <<= block_log2;

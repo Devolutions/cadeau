@@ -104,10 +104,10 @@ pub fn encode_tile<'a>(
         residual: filled(0, 64 * 64)?,
     };
     for row in rows.clone().step_by(SUPERBLOCK) {
-        tile.writer.coder.start_row();
+        tile.writer.coder.start_row()?;
         for column in columns.clone().step_by(SUPERBLOCK) {
             tile.writer.start_superblock()?;
-            tile.writer.coder.start_superblock();
+            tile.writer.coder.start_superblock()?;
             tile.writer.recon.start_superblock(&tile.writer.coder.map, row, column);
             tile.choose(row, column);
             tile.encode_square((row, column), (0, 0), 3);

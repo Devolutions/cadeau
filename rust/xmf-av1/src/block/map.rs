@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use super::BlockInfo;
+use crate::memory::{reserve, resize, OutOfMemory};
 
 /// The blocks that are already coded.
 #[derive(Debug, Clone, Default)]
@@ -17,12 +18,21 @@ pub struct BlockMap {
 
 impl BlockMap {
     /// Removes all blocks, and takes the size of another tile.
-    pub fn reset(&mut self, rows: Range<usize>, columns: Range<usize>) {
+    pub fn reset(&mut self, rows: Range<usize>, columns: Range<usize>) -> Result<(), OutOfMemory> {
         self.numbers.clear();
-        self.numbers.resize(rows.len() * columns.len(), 0);
+        resize(&mut self.numbers, rows.len() * columns.len(), 0)?;
         self.blocks.clear();
         self.rows = rows;
         self.columns = columns;
+        Ok(())
+    }
+
+    /// Makes place for the blocks of the next superblock, so that [`Self::insert`] does not have to.
+    pub fn start_superblock(&mut self) -> Result<(), OutOfMemory> {
+        /// Blocks of 4x4 in 128x128 samples.
+        const MOST: usize = 32 * 32;
+
+        reserve(&mut self.blocks, MOST)
     }
 
     pub fn rows(&self) -> &Range<usize> {

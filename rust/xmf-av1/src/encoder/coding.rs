@@ -131,9 +131,9 @@ impl<'a> BlockWriter<'a> {
         let mut levels = Vec::new();
         reserve(&mut levels, MAX_SAMPLES * 3 / 2)?;
         Ok(Self {
-            recon: Reconstruction::new(frame, references, &rows, &columns, memory.planes),
+            recon: Reconstruction::new(frame, references, &rows, &columns, memory.planes)?,
             qualities: filled(frame.header.quant.base_index, rows.len() * columns.len() / 4)?,
-            grids: BlockGrids::new(frame, rows.len(), columns.len()),
+            grids: BlockGrids::new(frame, rows.len(), columns.len())?,
             references,
             source,
             zero_limit: quantizer.zero_limit(),
@@ -150,7 +150,7 @@ impl<'a> BlockWriter<'a> {
                 quantized: [quantized(), quantized()],
             })?,
             tx_types: [[TxType::DctDct; CHUNK]; CHUNK],
-            coder: TileCoder::new(frame, rows, columns, encoder, cdfs),
+            coder: TileCoder::new(frame, rows, columns, encoder, cdfs)?,
         })
     }
 

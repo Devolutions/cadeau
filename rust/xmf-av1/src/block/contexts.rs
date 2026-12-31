@@ -1,6 +1,7 @@
 //! What the blocks leave along an edge for the contexts of the next ones.
 
 use super::MAX_COLOURS;
+use crate::memory::{resize, OutOfMemory};
 use crate::types::TxSize;
 
 /// State along the lower edge of the blocks above, or along the right edge of the blocks on the left.
@@ -24,18 +25,18 @@ const MARGIN: usize = 32;
 
 impl EdgeContexts {
     /// Goes back to the start of a tile whose edge has this length.
-    pub fn reset(&mut self, len: usize) {
+    pub fn reset(&mut self, len: usize) -> Result<(), OutOfMemory> {
         let len = len + MARGIN;
         for coefs in &mut self.coefs {
             coefs.clear();
-            coefs.resize(len, 0);
+            resize(coefs, len, 0)?;
         }
         self.tx_sides.clear();
-        self.tx_sides.resize(len, 64);
+        resize(&mut self.tx_sides, len, 64)?;
         self.predicts_segment.clear();
-        self.predicts_segment.resize(len, false);
+        resize(&mut self.predicts_segment, len, false)?;
         // These are only read where a block says that it has a palette.
-        self.palettes.resize(len, [[0; MAX_COLOURS]; 2]);
+        resize(&mut self.palettes, len, [[0; MAX_COLOURS]; 2])
     }
 
     /// Returns the contexts of `count` units.

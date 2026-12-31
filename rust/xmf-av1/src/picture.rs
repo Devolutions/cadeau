@@ -1,6 +1,7 @@
 //! Memory of the frames.
 
 use crate::header::Colour;
+use crate::memory::{copy, filled, resize, OutOfMemory};
 use crate::predict::inter::ReferencePlane;
 
 /// Samples of a plane. There can be more of them after the visible ones, for the blocks that cross the edges.
@@ -15,10 +16,19 @@ pub struct Plane<S> {
 
 impl<S: Copy + Default> Plane<S> {
     /// Changes the size. The samples keep any values. The memory holds `allocated` columns and rows.
-    pub fn resize(&mut self, (width, height): (usize, usize), allocated: (usize, usize)) {
+    pub fn resize(&mut self, (width, height): (usize, usize), allocated: (usize, usize)) -> Result<(), OutOfMemory> {
+        resize(&mut self.samples, allocated.0 * allocated.1, S::default())?;
         self.stride = allocated.0;
-        self.samples.resize(allocated.0 * allocated.1, S::default());
         (self.width, self.height) = (width, height);
+        Ok(())
+    }
+
+    /// Becomes a copy of another plane.
+    pub fn copy_from(&mut self, other: &Self) -> Result<(), OutOfMemory> {
+        copy(&mut self.samples, &other.samples)?;
+        self.stride = other.stride;
+        (self.width, self.height) = (other.width, other.height);
+        Ok(())
     }
 
     /// Returns the visible samples, for the prediction of another frame.
@@ -54,7 +64,7 @@ pub fn resize_planes<S: Copy + Default>(
     side: usize,
     (rows, columns): (usize, usize),
     margin: usize,
-) {
+) -> Result<(), OutOfMemory> {
     planes[colour.plane_count()..].fill(Plane::default());
     let allocated = (
         columns.next_multiple_of(side) * 4,
@@ -65,8 +75,9 @@ pub fn resize_planes<S: Copy + Default>(
         plane.resize(
             ((columns * 4) >> x, (rows * 4) >> y),
             (allocated.0 >> x, allocated.1 >> y),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Values for each block of some size.
@@ -77,18 +88,17 @@ pub struct Grid<T> {
 }
 
 impl<T: Copy> Grid<T> {
-    pub fn new(rows: usize, columns: usize, value: T) -> Self {
-        Self {
-            cells: vec![value; rows * columns],
-            columns,
-        }
+    pub fn new(rows: usize, columns: usize, value: T) -> Result<Self, OutOfMemory> {
+        let cells = filled(value, rows * columns)?;
+        Ok(Self { cells, columns })
     }
 
     /// Changes the size, and gives the same value to all cells.
-    pub fn reset(&mut self, rows: usize, columns: usize, value: T) {
+    pub fn reset(&mut self, rows: usize, columns: usize, value: T) -> Result<(), OutOfMemory> {
         self.cells.clear();
-        self.cells.resize(rows * columns, value);
+        resize(&mut self.cells, rows * columns, value)?;
         self.columns = columns;
+        Ok(())
     }
 
     pub fn rows(&self) -> usize {

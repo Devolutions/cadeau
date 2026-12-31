@@ -3,6 +3,7 @@
 use wide::u8x16;
 
 use crate::block::{BlockInfo, FrameInfo};
+use crate::memory::OutOfMemory;
 use crate::picture::Grid;
 use crate::types::{BlockSize, TxSize};
 
@@ -106,14 +107,14 @@ pub struct BlockGrids {
 
 impl BlockGrids {
     /// The size is in units of 4 samples.
-    pub fn new(frame: &FrameInfo<'_>, rows: usize, columns: usize) -> Self {
+    pub fn new(frame: &FrameInfo<'_>, rows: usize, columns: usize) -> Result<Self, OutOfMemory> {
         let mut grids = Self::default();
-        grids.reset(frame, rows, columns);
-        grids
+        grids.reset(frame, rows, columns)?;
+        Ok(grids)
     }
 
     /// Removes all values, and takes another size.
-    pub fn reset(&mut self, frame: &FrameInfo<'_>, rows: usize, columns: usize) {
+    pub fn reset(&mut self, frame: &FrameInfo<'_>, rows: usize, columns: usize) -> Result<(), OutOfMemory> {
         let colour = &frame.sequence.colour;
         let header = frame.header;
         self.shifts = (usize::from(colour.subsampling_x), usize::from(colour.subsampling_y));
@@ -122,14 +123,14 @@ impl BlockGrids {
         let has_loop_filter = Self::uses_loop_filter(frame);
         let luma = size_if(has_loop_filter, (0, 0));
         let chroma = size_if(has_loop_filter && !colour.is_monochrome, (self.shifts.1, self.shifts.0));
-        self.edges[0].reset(luma.0, luma.1, EdgeCell::default());
-        self.edges[1].reset(chroma.0, chroma.1, EdgeCell::default());
-        self.levels.reset(luma.0, luma.1, [0; 4]);
+        self.edges[0].reset(luma.0, luma.1, EdgeCell::default())?;
+        self.edges[1].reset(chroma.0, chroma.1, EdgeCell::default())?;
+        self.levels.reset(luma.0, luma.1, [0; 4])?;
 
         let coded = size_if(header.cdef.is_some(), (1, 1));
-        self.is_coded.reset(coded.0, coded.1, false);
+        self.is_coded.reset(coded.0, coded.1, false)?;
         let (rows, columns) = size_if(header.cdef.is_some(), (0, 0));
-        self.cdef.reset(rows.div_ceil(16), columns.div_ceil(16), NO_CDEF);
+        self.cdef.reset(rows.div_ceil(16), columns.div_ceil(16), NO_CDEF)
     }
 
     pub fn uses_loop_filter(frame: &FrameInfo<'_>) -> bool {

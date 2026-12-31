@@ -6,6 +6,7 @@ use wide::{i16x8, i32x4};
 
 use super::inter::Half;
 use super::{round2, MAX_BLOCK};
+use crate::memory::{reserve, OutOfMemory};
 use crate::sample::Sample;
 use crate::types::BlockSize;
 use crate::vector::{interleave, pack};
@@ -260,10 +261,20 @@ pub const fn has_wedge(size: BlockSize) -> bool {
     )
 }
 
+static WEDGE_TABLE: OnceLock<Wedges> = OnceLock::new();
+
+/// Makes the masks of the wedges, unless they are there. [`wedge_mask`] needs them.
+pub fn prepare_wedges() -> Result<(), OutOfMemory> {
+    if WEDGE_TABLE.get().is_none() {
+        // Another thread can be faster. Its masks are the same.
+        let _ = WEDGE_TABLE.set(Wedges::new()?);
+    }
+    Ok(())
+}
+
 /// Returns the mask of a wedge for luma, or `None` when the blocks of this size have none.
 pub fn wedge_mask(size: BlockSize, is_inverse: bool, index: usize) -> Option<Mask<'static>> {
-    static TABLE: OnceLock<Wedges> = OnceLock::new();
-    let wedges = TABLE.get_or_init(Wedges::new);
+    let wedges = WEDGE_TABLE.get()?;
     let area = size.width() * size.height();
     let start = wedges.starts[size.index()]? + (index % WEDGES + WEDGES * usize::from(is_inverse)) * area;
     Some(Mask {
@@ -274,7 +285,7 @@ pub fn wedge_mask(size: BlockSize, is_inverse: bool, index: usize) -> Option<Mas
 }
 
 impl Wedges {
-    fn new() -> Self {
+    fn new() -> Result<Self, OutOfMemory> {
         const HORIZONTAL: u8 = 0;
         const VERTICAL: u8 = 1;
         const OBLIQUE_27: u8 = 2;
@@ -322,6 +333,7 @@ impl Wedges {
         for &size in BlockSize::ALL.iter().filter(|size| has_wedge(**size)) {
             starts[size.index()] = Some(weights.len());
             let (width, height) = (size.width(), size.height());
+            reserve(&mut weights, 2 * WEDGES * width * height)?;
             let own = match width.cmp(&height) {
                 std::cmp::Ordering::Less => TALL,
                 std::cmp::Ordering::Greater => WIDE,
@@ -348,7 +360,7 @@ impl Wedges {
                 }
             }
         }
-        Self { weights, starts }
+        Ok(Self { weights, starts })
     }
 }
 
@@ -383,6 +395,7 @@ mod tests {
 
     #[test]
     fn wedges_have_two_opposite_masks() {
+        prepare_wedges().unwrap();
         for &size in BlockSize::ALL {
             for index in 0..WEDGES {
                 let masks = [false, true].map(|is_inverse| wedge_mask(size, is_inverse, index));

@@ -3,6 +3,7 @@
 use super::tile::FrameInfo;
 use super::{Coder, TileCoder};
 use crate::header::RestorationType;
+use crate::memory::{reserve, OutOfMemory};
 
 /// `Wiener_Taps_Min`, `Wiener_Taps_Max` and `Wiener_Taps_K`
 const WIENER_LIMITS: [(i32, i32, u32); 3] = [(-5, 10, 1), (-23, 8, 2), (-17, 46, 3)];
@@ -79,10 +80,10 @@ impl<C: Coder> TileCoder<'_, C> {
         row: usize,
         column: usize,
         choose: impl Fn(usize, usize, usize) -> RestorationFilter,
-    ) {
+    ) -> Result<(), OutOfMemory> {
         let header = self.frame.header;
         if header.allows_intra_block_copy {
-            return;
+            return Ok(());
         }
         let colour = &self.frame.sequence.colour;
         let side = self.frame.superblock4();
@@ -109,6 +110,7 @@ impl<C: Coder> TileCoder<'_, C> {
             for unit_row in first_row(row)..row_count.min(first_row(row + side)) {
                 for unit_column in first_column(column)..column_count.min(first_column(column + side)) {
                     let filter = self.code_unit(plane, kind, choose(plane, unit_row, unit_column));
+                    reserve(&mut self.restoration, 1)?;
                     self.restoration.push(RestorationUnit {
                         plane: plane as u8,
                         row: unit_row as u16,
@@ -118,6 +120,7 @@ impl<C: Coder> TileCoder<'_, C> {
                 }
             }
         }
+        Ok(())
     }
 
     /// `read_lr_unit()`

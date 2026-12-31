@@ -9,6 +9,7 @@ use crate::block::{
 use crate::entropy::{Cdfs, RangeDecoder};
 use crate::error::{DecodeError, Result};
 use crate::filter::{EdgeCell, RowBuffer};
+use crate::memory::{filled, OutOfMemory};
 use crate::picture::Grid;
 use crate::recon::{Dequantizer, Reconstruction, ReferenceList, Scratch, Surroundings};
 use crate::sample::Sample;
@@ -55,7 +56,7 @@ impl<S> Default for TileParts<S> {
 }
 
 /// Takes each row of superblocks when it is done, and gives the memory of another one.
-pub type NextRows<'a, S> = &'a mut dyn FnMut(RowBuffer<S>) -> RowBuffer<S>;
+pub type NextRows<'a, S> = &'a mut dyn FnMut(RowBuffer<S>) -> std::result::Result<RowBuffer<S>, OutOfMemory>;
 
 /// Memory for the work on a tile, which another one can use after it.
 #[derive(Debug)]
@@ -67,14 +68,14 @@ pub struct WorkMemory<S> {
     line: [Vec<S>; 3],
 }
 
-impl<S: Sample> Default for WorkMemory<S> {
-    fn default() -> Self {
-        Self {
-            coder: TileMemory::default(),
-            scratch: Scratch::default(),
-            coefs: vec![0; MAX_COEFS],
+impl<S: Sample> WorkMemory<S> {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            coder: TileMemory::new()?,
+            scratch: Scratch::new()?,
+            coefs: filled(0, MAX_COEFS)?,
             line: Default::default(),
-        }
+        })
     }
 }
 
@@ -114,7 +115,7 @@ pub fn decode_tile<'a, S: Sample>(
         (0, 0)
     };
     let mut segments = parts.segments;
-    segments.reset(segments_size.0, segments_size.1, 0);
+    segments.reset(segments_size.0, segments_size.1, 0)?;
     let mut tile = TileDecoder {
         coder: TileCoder::with_memory(
             frame,
@@ -124,7 +125,7 @@ pub fn decode_tile<'a, S: Sample>(
             cdfs,
             parts.blocks,
             memory.coder,
-        ),
+        )?,
         recon: Reconstruction::with_scratch(frame, references, origin, memory.scratch),
         rows: parts.rows,
         segments,
@@ -133,7 +134,7 @@ pub fn decode_tile<'a, S: Sample>(
         tx_types: [[TxType::DctDct; 16]; 16],
     };
     if next_rows.is_none() {
-        tile.rows.start_tile(frame, rows.len(), columns.len());
+        tile.rows.start_tile(frame, rows.len(), columns.len())?;
         tile.recon.set_planes(std::mem::take(&mut tile.rows.planes), 0, 0);
     }
 
@@ -145,14 +146,14 @@ pub fn decode_tile<'a, S: Sample>(
     let mut line = memory.line;
     for row in rows.clone().step_by(superblock.height4()) {
         if next_rows.is_some() {
-            tile.start_rows(row, &line);
+            tile.start_rows(row, &line)?;
         }
-        tile.coder.start_row();
+        tile.coder.start_row()?;
         for column in columns.clone().step_by(superblock.width4()) {
-            tile.coder.start_superblock();
+            tile.coder.start_superblock()?;
             tile.recon.start_superblock(&tile.coder.map, row, column);
             tile.coder
-                .code_restoration(row, column, |_, _, _| RestorationFilter::None);
+                .code_restoration(row, column, |_, _, _| RestorationFilter::None)?;
             tile.decode_partition(row, column, superblock)?;
             let place = (row - origin.0 - tile.rows.first_row, column - origin.1);
             tile.rows.grids.set_cdef(place, superblock, tile.coder.cdef_indices);
@@ -160,9 +161,9 @@ pub fn decode_tile<'a, S: Sample>(
         if let Some(next_rows) = &mut next_rows {
             tile.rows.planes = std::mem::take(&mut tile.recon.planes);
             if row + superblock.height4() < rows.end {
-                tile.rows.save_last_line(&mut line);
+                tile.rows.save_last_line(&mut line)?;
             }
-            tile.rows = next_rows(tile.rows);
+            tile.rows = next_rows(tile.rows)?;
         }
     }
     if !tile.coder.coder.has_valid_end() {
@@ -194,13 +195,14 @@ pub fn decode_tile<'a, S: Sample>(
 
 impl<S: Sample> TileDecoder<'_, '_, S> {
     /// Prepares the memory for a row of superblocks. `line` has the samples above it.
-    fn start_rows(&mut self, row: usize, line: &[Vec<S>; 3]) {
-        self.rows.start_superblocks(self.coder.frame, row);
+    fn start_rows(&mut self, row: usize, line: &[Vec<S>; 3]) -> Result<()> {
+        self.rows.start_superblocks(self.coder.frame, row)?;
         if row > 0 {
             self.rows.set_line_above(self.coder.frame, line);
         }
         let planes = std::mem::take(&mut self.rows.planes);
         self.recon.set_planes(planes, row, self.rows.margin);
+        Ok(())
     }
 
     fn decode_partition(&mut self, row: usize, column: usize, square: BlockSize) -> Result<()> {

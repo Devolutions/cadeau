@@ -13,6 +13,7 @@ pub use inter::SCALE_BITS;
 
 use crate::block::{Block, BlockInfo, BlockMap, FrameInfo};
 use crate::header::{MotionType, REFS_PER_FRAME};
+use crate::memory::{filled, OutOfMemory};
 use crate::picture::{resize_planes, Plane};
 use crate::predict::inter::{FilterMemory, Half, ReferencePlane, SourceBuffer};
 use crate::predict::intra::Edges;
@@ -72,17 +73,17 @@ pub struct Scratch<S> {
     mask: Vec<u8>,
 }
 
-impl<S: Sample> Default for Scratch<S> {
-    fn default() -> Self {
+impl<S: Sample> Scratch<S> {
+    pub fn new() -> Result<Self, OutOfMemory> {
         const LEN: usize = MAX_BLOCK * MAX_BLOCK;
-        Self {
+        Ok(Self {
             edges: Edges::default(),
-            source: SourceBuffer::default(),
-            filter: FilterMemory::default(),
-            halves: [vec![Half::default(); LEN], vec![Half::default(); LEN]],
-            other: vec![S::default(); LEN],
-            mask: vec![0; LEN],
-        }
+            source: SourceBuffer::new()?,
+            filter: FilterMemory::new()?,
+            halves: [filled(Half::default(), LEN)?, filled(Half::default(), LEN)?],
+            other: filled(S::default(), LEN)?,
+            mask: filled(0, LEN)?,
+        })
     }
 }
 
@@ -94,12 +95,12 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
         rows: &Range<usize>,
         columns: &Range<usize>,
         mut planes: [Plane<S>; 3],
-    ) -> Self {
+    ) -> Result<Self, OutOfMemory> {
         let (colour, side) = (&frame.sequence.colour, frame.superblock4());
-        resize_planes(&mut planes, colour, side, (rows.len(), columns.len()), 0);
-        let mut recon = Self::with_scratch(frame, references, (rows.start, columns.start), Scratch::default());
+        resize_planes(&mut planes, colour, side, (rows.len(), columns.len()), 0)?;
+        let mut recon = Self::with_scratch(frame, references, (rows.start, columns.start), Scratch::new()?);
         recon.planes = planes;
-        recon
+        Ok(recon)
     }
 
     /// Starts a tile at a row and a column, with the memory of another one. It needs [`Self::set_planes`] before the

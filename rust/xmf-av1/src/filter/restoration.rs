@@ -6,6 +6,7 @@
 use super::superres::Scaler;
 use super::{round_up, self_guided, wiener};
 use crate::block::RestorationFilter;
+use crate::memory::{reserve, OutOfMemory};
 use crate::picture::{Grid, Plane};
 use crate::sample::Sample;
 use crate::threads::run_jobs;
@@ -45,7 +46,7 @@ impl<S: Sample> StripeEdges<S> {
     }
 
     /// Keeps a row if it is needed. They come in order.
-    pub fn add(&mut self, row: usize, samples: &[S]) {
+    pub fn add(&mut self, row: usize, samples: &[S]) -> Result<(), OutOfMemory> {
         // Whether the row is near the start of a stripe that is in the frame, but not the first one.
         let is_needed = |row: usize| {
             let position = row + EDGE_ROWS + (STRIPE_OFFSET >> self.shift);
@@ -53,22 +54,24 @@ impl<S: Sample> StripeEdges<S> {
             stripe > 0 && distance < 2 * EDGE_ROWS && stripe_start(stripe, self.shift) < self.height
         };
         if row >= self.height {
-            return;
+            return Ok(());
         }
         // The last row is repeated.
         let count = if row + 1 == self.height { EDGE_ROWS } else { 1 };
         for _ in (row..row + count).filter(|row| is_needed(*row)) {
+            reserve(&mut self.rows.samples, samples.len())?;
             self.rows.samples.extend_from_slice(samples);
             self.rows.height += 1;
         }
         (self.rows.stride, self.rows.width) = (samples.len(), samples.len());
+        Ok(())
     }
 
-    pub fn scale(&self, scaler: &Scaler, bit_depth: u8) -> Self {
-        Self {
-            rows: scaler.scale(&self.rows, self.rows.height, bit_depth),
+    pub fn scale(&self, scaler: &Scaler, bit_depth: u8) -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            rows: scaler.scale(&self.rows, self.rows.height, bit_depth)?,
             ..*self
-        }
+        })
     }
 
     /// Returns the two rows before a stripe, and the two rows after it.
@@ -96,7 +99,7 @@ pub fn filter<S: Sample>(
     shift: u32,
     bit_depth: u8,
     threads: usize,
-) {
+) -> Result<(), OutOfMemory> {
     let (stride, width, height) = (plane.stride, plane.width, plane.height);
     let mut stripes = Vec::new();
     let mut rest = &mut plane.samples[..height * stride];
@@ -107,17 +110,18 @@ pub fn filter<S: Sample>(
         }
         let (samples, after) = rest.split_at_mut((end - start) * stride);
         rest = after;
+        reserve(&mut stripes, 1)?;
         stripes.push((stripe, samples));
     }
 
-    run_jobs(threads, stripes, |(stripe, samples)| {
+    let results = run_jobs(threads, stripes, |(stripe, samples)| {
         // All rows of a stripe are in the same unit.
         let unit_row = ((stripe * STRIPE) >> shift >> unit_log2).min(filters.rows() - 1);
         let filters = filters.row(unit_row);
         if filters.iter().all(|filter| *filter == RestorationFilter::None) {
-            return;
+            return Ok(());
         }
-        let source = Source::new(samples, stride, width, edges.around(stripe), bit_depth);
+        let source = Source::new(samples, stride, width, edges.around(stripe), bit_depth)?;
         let mut lines = Vec::new();
         let mut scratch = self_guided::Scratch::default();
         for (column, filter) in filters.iter().enumerate() {
@@ -130,13 +134,17 @@ pub fn filter<S: Sample>(
             let out = &mut samples[start..];
             match filter {
                 RestorationFilter::None => (),
-                RestorationFilter::Wiener(taps) => wiener::filter(&source, taps, start..end, out, stride, &mut lines),
+                RestorationFilter::Wiener(taps) => {
+                    wiener::filter(&source, taps, start..end, out, stride, &mut lines)?;
+                }
                 RestorationFilter::SelfGuided { set, weights } => {
-                    self_guided::filter(&source, *set, *weights, start..end, out, stride, &mut scratch);
+                    self_guided::filter(&source, *set, *weights, start..end, out, stride, &mut scratch)?;
                 }
             }
         }
-    });
+        Ok(())
+    })?;
+    results.into_iter().collect()
 }
 
 impl<S: Sample> Source<S> {
@@ -146,22 +154,24 @@ impl<S: Sample> Source<S> {
         width: usize,
         (above, below): (Option<[&[S]; 2]>, Option<[&[S]; 2]>),
         bit_depth: u8,
-    ) -> Self {
+    ) -> Result<Self, OutOfMemory> {
+        // There are 64 of them at most.
         let rows: Vec<&[S]> = samples.chunks(stride).map(|row| &row[..width]).collect();
         let (first, last) = (rows[0], rows[rows.len() - 1]);
         let above = above.map_or([first; MARGIN], |[a, b]| [a, a, b].map(|row| &row[..width]));
         let below = below.map_or([last; MARGIN], |[a, b]| [a, b, b].map(|row| &row[..width]));
-        let mut copy = Vec::with_capacity((width + 2 * MARGIN + PADDING) * (rows.len() + 2 * MARGIN));
+        let mut copy = Vec::new();
+        reserve(&mut copy, (width + 2 * MARGIN + PADDING) * (rows.len() + 2 * MARGIN))?;
         for row in above.iter().chain(&rows).chain(&below) {
             copy.extend_from_slice(&[row[0]; MARGIN]);
             copy.extend_from_slice(row);
             copy.extend_from_slice(&[row[width - 1]; MARGIN + PADDING]);
         }
-        Self {
+        Ok(Self {
             samples: copy,
             stride: width + 2 * MARGIN + PADDING,
             bit_depth,
-        }
+        })
     }
 
     /// Number of rows, without those around.

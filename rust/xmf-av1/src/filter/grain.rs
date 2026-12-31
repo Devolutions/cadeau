@@ -1,6 +1,7 @@
 //! Film grain: section 7.18.3 of the specification. It only changes the frames that are shown.
 
 use crate::header::{Colour, FilmGrain, GrainPlane};
+use crate::memory::{filled, OutOfMemory};
 use crate::picture::Plane;
 use crate::sample::Sample;
 use crate::tables::gaussian::GAUSSIAN;
@@ -34,7 +35,7 @@ struct Grain {
 }
 
 /// Adds noise to a frame that has its visible size.
-pub fn add<S: Sample>(planes: &mut [Plane<S>; 3], grain: &FilmGrain, colour: &Colour) {
+pub fn add<S: Sample>(planes: &mut [Plane<S>; 3], grain: &FilmGrain, colour: &Colour) -> Result<(), OutOfMemory> {
     let bit_depth = colour.bit_depth;
     let chroma_shifts = (usize::from(colour.subsampling_x), usize::from(colour.subsampling_y));
     let shifts = [(0, 0), chroma_shifts, chroma_shifts];
@@ -43,20 +44,21 @@ pub fn add<S: Sample>(planes: &mut [Plane<S>; 3], grain: &FilmGrain, colour: &Co
         !grain.planes[plane].points.is_empty() || scales_from_luma
     };
 
-    let luma_grain = Grain::new(grain, 0, (0, 0), has_noise(0), None, bit_depth);
+    let luma_grain = Grain::new(grain, 0, (0, 0), has_noise(0), None, bit_depth)?;
     let (luma, chroma) = planes.split_at_mut(1);
     // The noise of chroma depends on the luma samples from before the noise.
     for (index, plane) in chroma.iter_mut().enumerate().take(colour.plane_count() - 1) {
         let index = index + 1;
         if has_noise(index) {
             let other = has_noise(0).then_some(&luma_grain);
-            let noise = Grain::new(grain, index, shifts[index], true, other, bit_depth);
-            add_plane(plane, Some(&luma[0]), grain, index, &noise, shifts[index], colour);
+            let noise = Grain::new(grain, index, shifts[index], true, other, bit_depth)?;
+            add_plane(plane, Some(&luma[0]), grain, index, &noise, shifts[index], colour)?;
         }
     }
     if has_noise(0) {
-        add_plane(&mut luma[0], None, grain, 0, &luma_grain, (0, 0), colour);
+        add_plane(&mut luma[0], None, grain, 0, &luma_grain, (0, 0), colour)?;
     }
+    Ok(())
 }
 
 impl Grain {
@@ -68,7 +70,7 @@ impl Grain {
         has_noise: bool,
         luma: Option<&Self>,
         bit_depth: u8,
-    ) -> Self {
+    ) -> Result<Self, OutOfMemory> {
         /// Rows and columns without filter, at the start and on the right.
         const BORDER: usize = 3;
         /// What changes the seed for each plane.
@@ -78,9 +80,9 @@ impl Grain {
         let height = if y_shift == 1 { 38 } else { GRAIN_HEIGHT };
         let mut random = Random(params.seed ^ SEEDS[plane]);
         let shift = 12 - bit_depth + params.grain_shift;
-        let mut values = vec![0i16; width * height];
+        let mut values = filled(0i16, width * height)?;
         if !has_noise {
-            return Self { values, width, height };
+            return Ok(Self { values, width, height });
         }
         for value in &mut values {
             let noise = i32::from(GAUSSIAN[random.next(11)]);
@@ -124,7 +126,7 @@ impl Grain {
                 row[x] = (i32::from(row[x]) + (sum >> shift)).clamp(-half, half - 1) as i16;
             }
         }
-        Self { values, width, height }
+        Ok(Self { values, width, height })
     }
 }
 
@@ -224,7 +226,7 @@ fn add_plane<S: Sample>(
     noise: &Grain,
     (x_shift, y_shift): (usize, usize),
     colour: &Colour,
-) {
+) -> Result<(), OutOfMemory> {
     let bit_depth = colour.bit_depth;
     let depth_shift = bit_depth - 8;
     let half = 128 << depth_shift;
@@ -257,10 +259,10 @@ fn add_plane<S: Sample>(
     let (width, height) = (plane.width, plane.height);
     // Noise of a row of blocks, with the rows that overlap with the next blocks.
     let stripe_height = block_height + overlap_y;
-    let mut stripe = vec![0i16; width * stripe_height];
-    let mut previous = stripe.clone();
-    let mut bases = vec![0u16; width];
-    let mut scales = vec![0i16; width];
+    let mut stripe = filled(0i16, width * stripe_height)?;
+    let mut previous = filled(0i16, width * stripe_height)?;
+    let mut bases = filled(0u16, width)?;
+    let mut scales = filled(0i16, width)?;
     for (number, lines) in plane.samples.chunks_mut(plane.stride * block_height).enumerate() {
         let first_row = number * block_height;
         if first_row >= height {
@@ -315,4 +317,5 @@ fn add_plane<S: Sample>(
             }
         }
     }
+    Ok(())
 }

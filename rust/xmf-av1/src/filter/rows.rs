@@ -9,6 +9,7 @@ use super::grids::{BlockGrids, EdgeCell};
 use super::restoration::StripeEdges;
 use super::{cdef, deblock};
 use crate::block::FrameInfo;
+use crate::memory::{copy, OutOfMemory};
 use crate::picture::{resize_planes, Plane};
 use crate::sample::Sample;
 
@@ -46,23 +47,23 @@ impl<S> Default for RowBuffer<S> {
 
 impl<S: Sample> RowBuffer<S> {
     /// Prepares the memory for a whole tile. The sizes are in units of 4 luma samples.
-    pub fn start_tile(&mut self, frame: &FrameInfo<'_>, rows: usize, columns: usize) {
-        self.resize(frame, (0, rows), columns, 0);
+    pub fn start_tile(&mut self, frame: &FrameInfo<'_>, rows: usize, columns: usize) -> Result<(), OutOfMemory> {
+        self.resize(frame, (0, rows), columns, 0)
     }
 
     /// Prepares the memory for a row of superblocks of a frame, before the filters.
-    pub fn start_superblocks(&mut self, frame: &FrameInfo<'_>, row: usize) {
+    pub fn start_superblocks(&mut self, frame: &FrameInfo<'_>, row: usize) -> Result<(), OutOfMemory> {
         let count = frame.superblock4().min(frame.rows - row);
-        self.resize(frame, (row, count), frame.columns, MARGIN);
+        self.resize(frame, (row, count), frame.columns, MARGIN)
     }
 
     /// Copies the last line of each plane.
-    pub fn save_last_line(&self, line: &mut [Vec<S>; 3]) {
+    pub fn save_last_line(&self, line: &mut [Vec<S>; 3]) -> Result<(), OutOfMemory> {
         for (plane, line) in self.planes.iter().zip(line) {
-            line.clear();
             let start = plane.samples.len() - plane.stride;
-            line.extend_from_slice(&plane.samples[start..]);
+            copy(line, &plane.samples[start..])?;
         }
+        Ok(())
     }
 
     /// Puts a line of each plane just before the first row.
@@ -90,11 +91,18 @@ impl<S: Sample> RowBuffer<S> {
         self.grids.load(grids, self.first_row);
     }
 
-    fn resize(&mut self, frame: &FrameInfo<'_>, (row, rows): (usize, usize), columns: usize, margin: usize) {
+    fn resize(
+        &mut self,
+        frame: &FrameInfo<'_>,
+        (row, rows): (usize, usize),
+        columns: usize,
+        margin: usize,
+    ) -> Result<(), OutOfMemory> {
         let (colour, side) = (&frame.sequence.colour, frame.superblock4());
-        resize_planes(&mut self.planes, colour, side, (rows, columns), margin);
-        self.grids.reset(frame, rows, columns);
+        resize_planes(&mut self.planes, colour, side, (rows, columns), margin)?;
+        self.grids.reset(frame, rows, columns)?;
         (self.first_row, self.margin) = (row, margin);
+        Ok(())
     }
 }
 
@@ -143,7 +151,7 @@ impl<'a, S: Sample> RowFilter<'a, S> {
     }
 
     /// Filters the next rows, and writes to the frame those that are done.
-    pub fn push(&mut self, rows: &mut RowBuffer<S>, out: &mut [Plane<S>; 3]) {
+    pub fn push(&mut self, rows: &mut RowBuffer<S>, out: &mut [Plane<S>; 3]) -> Result<(), OutOfMemory> {
         let frame = self.frame;
         let colour = &frame.sequence.colour;
         let is_first = rows.first_row == 0;
@@ -176,9 +184,9 @@ impl<'a, S: Sample> RowFilter<'a, S> {
             if let Some(edges) = &mut self.stripe_edges[index] {
                 let lines = plane.samples[(start >> y) * plane.stride..].chunks_exact(plane.stride);
                 let numbers = frame_row(start) >> y..frame_row(end) >> y;
-                numbers
-                    .zip(lines)
-                    .for_each(|(row, line)| edges.add(row, &line[..plane.width]));
+                for (row, line) in numbers.zip(lines) {
+                    edges.add(row, &line[..plane.width])?;
+                }
             }
         }
         if let Some(params) = frame.header.cdef.as_ref().filter(|_| self.has_cdef) {
@@ -197,29 +205,26 @@ impl<'a, S: Sample> RowFilter<'a, S> {
             }
         }
         if !is_last {
-            self.last.save(frame, rows, row_count * 4);
+            self.last.save(frame, rows, row_count * 4)?;
         }
+        Ok(())
     }
 }
 
 impl<S: Sample> LastRows<S> {
     /// Copies the last rows of a buffer that has `row_count` rows of luma samples after its margin.
-    fn save(&mut self, frame: &FrameInfo<'_>, rows: &RowBuffer<S>, row_count: usize) {
-        fn copy<T: Copy>(out: &mut Vec<T>, values: &[T]) {
-            out.clear();
-            out.extend_from_slice(values);
-        }
+    fn save(&mut self, frame: &FrameInfo<'_>, rows: &RowBuffer<S>, row_count: usize) -> Result<(), OutOfMemory> {
         for (index, (plane, out)) in rows.planes.iter().zip(&mut self.samples).enumerate() {
             let y = frame.sequence.colour.shifts(index).1;
             let rows = row_count >> y..(row_count + MARGIN) >> y;
-            copy(out, &plane.samples[rows.start * plane.stride..rows.end * plane.stride]);
+            copy(out, &plane.samples[rows.start * plane.stride..rows.end * plane.stride])?;
         }
         let grids = &rows.grids;
         for (grid, out) in grids.edges.iter().zip(&mut self.edges) {
-            copy(out, grid.last_row());
+            copy(out, grid.last_row())?;
         }
-        copy(&mut self.levels, grids.levels.last_row());
-        copy(&mut self.is_coded, grids.is_coded.last_row());
-        copy(&mut self.cdef, grids.cdef.last_row());
+        copy(&mut self.levels, grids.levels.last_row())?;
+        copy(&mut self.is_coded, grids.is_coded.last_row())?;
+        copy(&mut self.cdef, grids.cdef.last_row())
     }
 }

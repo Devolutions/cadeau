@@ -36,6 +36,7 @@ mod error;
 mod filter;
 mod frame;
 mod header;
+mod memory;
 mod obu;
 mod picture;
 mod predict;

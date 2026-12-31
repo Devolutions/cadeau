@@ -227,7 +227,7 @@ mod tests {
         let shear = Shear::new(&params).unwrap();
         for (x, y) in [(0, 0), (16, 8), (32, 32)] {
             let mut out = [0u8; 64];
-            let mut buffer = SourceBuffer::default();
+            let mut buffer = SourceBuffer::new().unwrap();
             predict(&reference, &params, &shear, (x, y), false, 8, &mut buffer, &mut out, 8);
             for (row, out) in out.chunks(8).enumerate() {
                 assert_eq!(out, &samples[(y + row) * 40 + x..][..8]);

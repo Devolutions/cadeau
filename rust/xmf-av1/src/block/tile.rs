@@ -7,6 +7,7 @@ use super::filter_units::RestorationState;
 use super::{BlockInfo, BlockMap, ColourMap, EdgeContexts, MotionField, MvStack, RestorationUnit};
 use crate::entropy::Cdfs;
 use crate::header::{FrameHeader, Segmentation, SequenceHeader, REFS_PER_FRAME};
+use crate::memory::OutOfMemory;
 use crate::types::{RefFrame, INTRA_FRAME, LAST_FRAME};
 
 /// What all the blocks of a frame share.
@@ -71,12 +72,23 @@ impl<'a> FrameInfo<'a> {
 }
 
 /// Memory of a tile that is done, for the next one.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TileMemory {
     above: EdgeContexts,
     left: EdgeContexts,
     levels: Levels,
     colour_maps: [ColourMap; 2],
+}
+
+impl TileMemory {
+    pub fn new() -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            above: EdgeContexts::default(),
+            left: EdgeContexts::default(),
+            levels: Levels::default(),
+            colour_maps: [ColourMap::new()?, ColourMap::new()?],
+        })
+    }
 }
 
 /// Reads or writes a tile.
@@ -110,16 +122,15 @@ pub struct TileCoder<'a, C> {
 
 impl<'a, C> TileCoder<'a, C> {
     /// Starts a tile. The positions are in units of 4 samples.
-    pub fn new(frame: &'a FrameInfo<'a>, rows: Range<usize>, columns: Range<usize>, coder: C, cdfs: Cdfs) -> Self {
-        Self::with_memory(
-            frame,
-            rows,
-            columns,
-            coder,
-            cdfs,
-            BlockMap::default(),
-            TileMemory::default(),
-        )
+    pub fn new(
+        frame: &'a FrameInfo<'a>,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        coder: C,
+        cdfs: Cdfs,
+    ) -> Result<Self, OutOfMemory> {
+        let memory = TileMemory::new()?;
+        Self::with_memory(frame, rows, columns, coder, cdfs, BlockMap::default(), memory)
     }
 
     /// The same as [`Self::new`], with the memory of another tile. The blocks of `map` are removed.
@@ -131,17 +142,17 @@ impl<'a, C> TileCoder<'a, C> {
         cdfs: Cdfs,
         mut map: BlockMap,
         memory: TileMemory,
-    ) -> Self {
+    ) -> Result<Self, OutOfMemory> {
         let TileMemory {
             mut above,
             mut left,
             levels,
             colour_maps,
         } = memory;
-        above.reset(columns.len());
-        left.reset(rows.len());
-        map.reset(rows, columns);
-        Self {
+        above.reset(columns.len())?;
+        left.reset(rows.len())?;
+        map.reset(rows, columns)?;
+        Ok(Self {
             frame,
             coder,
             cdfs,
@@ -158,7 +169,7 @@ impl<'a, C> TileCoder<'a, C> {
             has_deltas: false,
             cdef_indices: [None; 4],
             cdef_choice: 0,
-        }
+        })
     }
 
     /// Returns the blocks, and the memory for another tile.
@@ -173,14 +184,15 @@ impl<'a, C> TileCoder<'a, C> {
     }
 
     /// Prepares the state for a row of superblocks: `clear_left_context()`.
-    pub fn start_row(&mut self) {
-        self.left.reset(self.map.rows().len());
+    pub fn start_row(&mut self) -> Result<(), OutOfMemory> {
+        self.left.reset(self.map.rows().len())
     }
 
     /// Prepares the state for a superblock.
-    pub fn start_superblock(&mut self) {
+    pub fn start_superblock(&mut self) -> Result<(), OutOfMemory> {
         self.has_deltas = self.frame.header.deltas.quantizer.is_some();
         self.cdef_indices = [None; 4];
+        self.map.start_superblock()
     }
 
     /// Levels of the loop filter for a block: section 7.14.5 of the specification.
