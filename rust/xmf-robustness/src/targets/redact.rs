@@ -59,9 +59,7 @@ struct Shown {
 }
 
 /// Decodes a file as a player does: after an error, the picture before stays. Returns whether there is none.
-///
-/// Decoders accept some damaged key frames after another picture, so they can also start again at each one.
-fn decode(path: &Path, restarts: bool, mut take: impl FnMut(Shown)) -> bool {
+fn decode(path: &Path, mut take: impl FnMut(Shown)) -> bool {
     let mut file = VideoFile::open(path).expect("the file is valid");
     let track = file.track();
     let mut decoder = VideoDecoder::new(track.codec, 1);
@@ -70,9 +68,6 @@ fn decode(path: &Path, restarts: bool, mut take: impl FnMut(Shown)) -> bool {
     loop {
         let is_end = match file.next_packet() {
             Ok(Some(packet)) => {
-                if restarts && packet.is_key_frame {
-                    decoder.reset().expect("a decoder can always start again");
-                }
                 is_right &= decoder.decode(packet.data, packet.time_ns).is_ok();
                 false
             }
@@ -110,16 +105,11 @@ fn decode(path: &Path, restarts: bool, mut take: impl FnMut(Shown)) -> bool {
     }
 }
 
-/// Tells whether pictures cannot be decoded, or do not follow each other.
-fn is_damaged(path: &Path) -> bool {
-    !decode(path, true, |_| {}) || !is_sorted(path)
-}
-
 /// Tells whether each picture is later than the one before.
 fn is_sorted(path: &Path) -> bool {
     let mut last_ns = None;
     let mut is_sorted = true;
-    decode(path, false, |shown| {
+    decode(path, |shown| {
         is_sorted &= last_ns < Some(shown.time_ns);
         last_ns = Some(shown.time_ns);
     });
@@ -167,7 +157,7 @@ fn check_hidden(copy: &Path, area: &RedactArea, size: (u32, u32)) {
             shown.time_ns
         );
     };
-    decode(copy, false, |shown| check(Some(shown)));
+    decode(copy, |shown| check(Some(shown)));
     check(None);
 }
 
@@ -215,12 +205,8 @@ pub(crate) fn redact(data: &[u8]) {
             Ok(_) => {}
             Err(error) => {
                 assert!(!matches!(error, RedactError::Rewrite(RewriteError::Cancelled)));
-                // The library found that its own copy is wrong. This can be when pictures are lost: the one before stays on the screen,
-                // and MP4 files start at the first picture.
-                assert!(
-                    !matches!(error, RedactError::NotHidden) || is_damaged(original),
-                    "the area is not hidden"
-                );
+                // The library can also refuse its own copy, for example when pictures were lost. That is safe, and the test below checks
+                // that it does not happen with valid files.
                 check_unchanged(copy);
             }
         }
@@ -243,7 +229,7 @@ pub(crate) fn convert(data: &[u8]) {
             return check_unchanged(copy);
         }
         let mut count = 0;
-        let is_right = decode(copy, false, |_| count += 1);
+        let is_right = decode(copy, |_| count += 1);
         // The writer sorts the frames by time, which is wrong where the times of a damaged file go back.
         assert!(is_right || !is_sorted(original), "the copy is damaged");
         assert!(count > 0);
@@ -265,11 +251,11 @@ mod tests {
             });
             copied.count()
         };
-        // The others cannot be encoded again.
+        // The areas are hidden in all the files, except in four whose format has no encoder.
         let counts = (
             count(redact, seeds::media_redact()),
             count(convert, seeds::media_convert()),
         );
-        assert!(counts.0 >= 4 && counts.1 >= 6, "{counts:?}");
+        assert_eq!(counts, (8, 12), "files are not copied any more");
     }
 }
