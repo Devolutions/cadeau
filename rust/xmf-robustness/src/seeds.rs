@@ -1,0 +1,714 @@
+//! Valid inputs, made from the test files of the crates.
+
+use std::fs;
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use xmf_h264::access_units;
+use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
+use xmf_opus::{Channels, SampleRate, StreamHeader};
+use xmf_webm::{
+    Av1Config, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, SegmentHeader, Tag, TextCue,
+    TextKind, Track, Vp9Config,
+};
+
+use crate::input::PacketWriter;
+use crate::{Random, Seed};
+
+const MS: u64 = 1_000_000;
+
+/// Largest input made from packets. Longer ones would mostly take time.
+const MAX_LEN: usize = 60_000;
+
+/// Returns the content of `tests/data/{name}` of a crate.
+fn read(crate_name: &str, name: &str) -> Vec<u8> {
+    let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", crate_name, "tests", "data", name]
+        .iter()
+        .collect();
+    fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// Returns the packets of an IVF file.
+fn ivf(crate_name: &str, name: &str) -> Vec<Vec<u8>> {
+    const FILE_HEADER_LEN: usize = 32;
+    const HEADER_LEN: usize = 12;
+
+    let file = read(crate_name, name);
+    let mut packets = Vec::new();
+    let mut rest = &file[FILE_HEADER_LEN..];
+    while let Some(Ok(len)) = rest.get(..4).map(<[u8; 4]>::try_from) {
+        let (packet, others) = rest[HEADER_LEN..].split_at(u32::from_le_bytes(len) as usize);
+        packets.push(packet.to_vec());
+        rest = others;
+    }
+    packets
+}
+
+fn h264_packets(crate_name: &str, name: &str) -> Vec<Vec<u8>> {
+    access_units(&read(crate_name, name)).map(<[u8]>::to_vec).collect()
+}
+
+/// The start of a valid stream, for the decoders that got damaged packets before.
+pub(crate) mod clean {
+    use super::{h264_packets, ivf};
+
+    fn start(mut packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        packets.truncate(2);
+        packets
+    }
+
+    pub(crate) fn vp8() -> Vec<Vec<u8>> {
+        start(ivf("xmf-vp8", "cadeau.ivf"))
+    }
+
+    pub(crate) fn vp9() -> Vec<Vec<u8>> {
+        start(ivf("xmf-vp9", "cadeau.ivf"))
+    }
+
+    pub(crate) fn av1() -> Vec<Vec<u8>> {
+        start(ivf("xmf-av1", "screen.ivf"))
+    }
+
+    pub(crate) fn h264() -> Vec<Vec<u8>> {
+        start(h264_packets("xmf-h264", "test_vd_1d.264"))
+    }
+}
+
+/// Makes inputs from the packets of streams: a whole one, its first packet, and its start with other options.
+fn streams(streams: &[Vec<Vec<u8>>]) -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for packets in streams {
+        for (options, count) in [(0, usize::MAX), (0, 1), (2, 3), (1, 6)] {
+            let mut writer = PacketWriter::new(&[options]);
+            for packet in packets.iter().take(count) {
+                if writer.data.len() + packet.len() <= MAX_LEN {
+                    writer.add(0, packet);
+                }
+            }
+            seeds.push(writer.into_seed());
+        }
+    }
+    seeds
+}
+
+impl PacketWriter {
+    fn into_seed(self) -> Seed {
+        Seed {
+            data: self.data,
+            starts: self.starts,
+        }
+    }
+}
+
+pub(crate) fn vp8() -> Vec<Seed> {
+    let names = ["cadeau.ivf", "altref.ivf", "partitions.ivf", "profile3.ivf"];
+    streams(&names.map(|name| ivf("xmf-vp8", name)))
+}
+
+pub(crate) fn vp9() -> Vec<Seed> {
+    let names = [
+        "adaptive.ivf",
+        "altref.ivf",
+        "cadeau-tiles.ivf",
+        "cadeau.ivf",
+        "i420-12bit.ivf",
+        "i422-10bit.ivf",
+        "i440.ivf",
+        "i444.ivf",
+        "intra-only.ivf",
+        "scaled.ivf",
+    ];
+    streams(&names.map(|name| ivf("xmf-vp9", name)))
+}
+
+pub(crate) fn av1() -> Vec<Seed> {
+    let names = [
+        "compound.ivf",
+        "i420-10bit-grain.ivf",
+        "i444-10bit.ivf",
+        "i444.ivf",
+        "lossless.ivf",
+        "monochrome.ivf",
+        "resilient.ivf",
+        "scaled.ivf",
+        "screen.ivf",
+        "tiles.ivf",
+    ];
+    streams(&names.map(|name| ivf("xmf-av1", name)))
+}
+
+/// The private data of an MP4 file for the parameter sets of a packet, and the packet as in such a file.
+fn avc_packet(packet: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let starts: Vec<usize> = (0..packet.len().saturating_sub(2))
+        .filter(|start| packet[*start..].starts_with(&[0, 0, 1]))
+        .collect();
+    let mut sets = [Vec::new(), Vec::new()];
+    let mut units = Vec::new();
+    for (index, start) in starts.iter().enumerate() {
+        let mut end = starts.get(index + 1).copied().unwrap_or(packet.len());
+        if end < packet.len() && packet[end - 1] == 0 {
+            end -= 1; // Of a start code of four bytes.
+        }
+        let unit = &packet[start + 3..end];
+        let len = u32::try_from(unit.len()).unwrap_or(0).to_be_bytes();
+        let (target, len) = match unit.first().map_or(0, |byte| byte & 31) {
+            7 => (&mut sets[0], &len[2..]),
+            8 => (&mut sets[1], &len[2..]),
+            _ => (&mut units, &len[..]),
+        };
+        target.extend_from_slice(len);
+        target.extend_from_slice(unit);
+    }
+    let [sps, pps] = sets;
+    let levels = sps.get(3..6).unwrap_or(&[66, 0, 30]);
+    let configuration = [&[1], levels, &[0xFF, 0xE1], &sps, &[1], &pps].concat();
+    (configuration, units)
+}
+
+pub(crate) fn h264() -> Vec<Seed> {
+    let names = [
+        "test_vd_1d.264",
+        "test_vd_rc.264",
+        "Cisco_Men_whisper_640x320_CABAC_Bframe_9.264",
+        "Cisco_Men_whisper_640x320_CAVLC_Bframe_9.264",
+    ];
+    let packets = names.map(|name| h264_packets("xmf-h264", name));
+    let mut seeds = streams(&packets);
+    seeds.extend(streams(&[h264_packets("xmf-mp4", "Static.264")]));
+    for packets in packets {
+        let (configuration, _) = avc_packet(&packets[0]);
+        // The packets of the next streams are read in another way.
+        let mut writer = PacketWriter::new(&[8]);
+        writer.add(8, &configuration);
+        for packet in packets.iter().take(4) {
+            writer.add(0, &avc_packet(packet).1);
+        }
+        seeds.push(writer.into_seed());
+    }
+    seeds
+}
+
+/// Returns the packets of a file of `opus_demo`.
+fn opus_packets(name: &str) -> Vec<Vec<u8>> {
+    const HEADER_LEN: usize = 8;
+
+    let file = read("xmf-opus", name);
+    let mut packets = Vec::new();
+    let mut rest = &file[..];
+    while let Some(Ok(len)) = rest.get(..4).map(<[u8; 4]>::try_from) {
+        let (packet, others) = rest[HEADER_LEN..].split_at(u32::from_be_bytes(len) as usize);
+        packets.push(packet.to_vec());
+        rest = others;
+    }
+    packets
+}
+
+pub(crate) fn opus() -> Vec<Seed> {
+    let header = StreamHeader::new(SampleRate::Hz48000, Channels::Stereo, 312).to_bytes();
+    let mut random = Random::new(1);
+    let mut seeds = Vec::new();
+    for name in ["voice.bit", "voice-stereo.bit", "music.bit", "changes.bit"] {
+        let packets = opus_packets(name);
+        for options in 0..10 {
+            let mut writer = PacketWriter::new(&[&[options], &header[..]].concat());
+            for packet in &packets {
+                // Sometimes, the packet is lost or the decoder starts again.
+                let kind = [0, 1, 3, 4, 0xC5, 0xC6, 7][random.below(if options < 4 { 1 } else { 7 })];
+                writer.add(kind, packet);
+            }
+            seeds.push(writer.into_seed());
+        }
+    }
+    seeds
+}
+
+fn files(files: impl IntoIterator<Item = Vec<u8>>) -> Vec<Seed> {
+    let seed = |data| Seed { data, starts: vec![0] };
+    files.into_iter().map(seed).collect()
+}
+
+/// Makes files from pictures that have different kinds of content.
+fn pictures(format: ImageFormat, options: &[EncodeOptions]) -> Vec<Vec<u8>> {
+    let mut random = Random::new(2);
+    let mut files = Vec::new();
+    for (width, height) in [(1, 1), (17, 9), (70, 40)] {
+        let len = 4 * width as usize * height as usize;
+        let noise: Vec<u8> = (0..len).map(|_| random.byte()).collect();
+        let few_colors = (0..len / 4).flat_map(|index| [[0, 0, 0, 255], [9, 80, 200, 255], [255; 4]][index / 5 % 3]);
+        let gradient = (0..len).map(|index| (index / 11).to_le_bytes()[0] | if index % 4 == 3 { 255 } else { 0 });
+        for pixels in [few_colors.collect(), gradient.collect(), noise] {
+            let view = ImageView::new(&pixels, width, height, width * 4).expect("the picture is valid");
+            files.extend(
+                options
+                    .iter()
+                    .map(|options| view.encode_with(format, options).expect("the picture is valid")),
+            );
+        }
+    }
+    files
+}
+
+/// Makes PNG files with the other types of pixels, which this library does not write.
+fn other_png() -> Vec<Vec<u8>> {
+    let chunk = |kind: &[u8], data: &[u8]| {
+        let len = u32::try_from(data.len()).unwrap_or(0).to_be_bytes();
+        // The target repairs the checksums.
+        [&len, kind, data, &[0; 4]].concat()
+    };
+    let mut files = Vec::new();
+    let types = [
+        (0, 1),
+        (0, 2),
+        (0, 4),
+        (0, 8),
+        (0, 16),
+        (2, 8),
+        (2, 16),
+        (3, 1),
+        (3, 4),
+        (3, 8),
+        (4, 8),
+        (4, 16),
+        (6, 8),
+        (6, 16),
+    ];
+    for (color, depth) in types {
+        for is_interlaced in [0, 1] {
+            let header = [&[0, 0, 0, 13, 0, 0, 0, 9][..], &[depth, color, 0, 0, is_interlaced]].concat();
+            // More rows than needed. Stored data, with a checksum of 0 that the reader may refuse.
+            let pixels: Vec<u8> = (0..13 * 9 * 8 + 64)
+                .map(|index: usize| (index % 4).to_le_bytes()[0])
+                .collect();
+            let len = u16::try_from(pixels.len()).unwrap_or(0);
+            let data = [
+                &[0x78, 1, 1],
+                &len.to_le_bytes()[..],
+                &(!len).to_le_bytes(),
+                &pixels,
+                &[0; 4],
+            ]
+            .concat();
+            let mut file = b"\x89PNG\r\n\x1A\n".to_vec();
+            file.extend(chunk(b"IHDR", &header));
+            if color == 3 {
+                file.extend(chunk(b"PLTE", &[7; 3 * 16]));
+                file.extend(chunk(b"tRNS", &[0, 9]));
+            }
+            file.extend(chunk(b"IDAT", &data));
+            file.extend(chunk(b"IEND", &[]));
+            files.push(file);
+        }
+    }
+    files
+}
+
+pub(crate) fn png() -> Vec<Seed> {
+    files(
+        pictures(ImageFormat::Png, &[EncodeOptions::default()])
+            .into_iter()
+            .chain(other_png()),
+    )
+}
+
+pub(crate) fn bmp() -> Vec<Seed> {
+    files(pictures(ImageFormat::Bmp, &[EncodeOptions::default()]))
+}
+
+pub(crate) fn webp() -> Vec<Seed> {
+    let names = [
+        "lossless-opaque.webp",
+        "lossless.webp",
+        "lossy-alpha.webp",
+        "lossy.webp",
+        "palette.webp",
+        "simple-filter.webp",
+    ];
+    let mut lossy = EncodeOptions::default();
+    lossy.webp_compression = WebPCompression::Lossy(LossyQuality::default());
+    let ours = pictures(ImageFormat::WebP, &[EncodeOptions::default(), lossy]);
+    files(names.map(|name| read("xmf-webp", name)).into_iter().chain(ours))
+}
+
+/// ID of the key of the encrypted recordings.
+pub(crate) const KEY_ID: &[u8] = b"key";
+
+/// Replaces AES: `xmf-webm` does not know which cipher it uses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TestCipher(pub(crate) u64);
+
+impl FrameCipher for TestCipher {
+    fn apply(&mut self, iv: [u8; 8], data: &mut [u8]) {
+        let mut random = Random::new(u64::from_be_bytes(iv).wrapping_mul(0x1234_5677) ^ self.0);
+        for byte in data {
+            *byte ^= random.byte();
+        }
+    }
+}
+
+/// Makes a recording with video, sound, text, chapters and tags. If the video is encrypted, the rest is too.
+fn webm_file(video: Track, packets: &[Vec<u8>], is_live: bool, cues_room: Option<usize>) -> Vec<u8> {
+    let mut header = SegmentHeader::new("xmf");
+    header.has_only_keyframe_cues = true;
+    header.has_sorted_blocks = true;
+    header.cues_room = cues_room;
+    let encryption = video.encryption.clone();
+    let is_av1 = video.codec_id == CodecId::Av1;
+    let video = header.add_track(video).expect("the track is valid");
+    let mut sound = Track::audio(CodecId::Opus, 48_000.0, 2);
+    sound.codec_private = Some(
+        StreamHeader::new(SampleRate::Hz48000, Channels::Stereo, 312)
+            .to_bytes()
+            .to_vec(),
+    );
+    sound.codec_delay_ns = 6_500_000;
+    sound.seek_pre_roll_ns = 80 * MS;
+    sound.encryption = encryption.clone();
+    let sound = header.add_track(sound).expect("the track is valid");
+    let mut text = Track::text(TextKind::Metadata);
+    text.encryption = encryption.clone();
+    let text = header.add_track(text).expect("the track is valid");
+    header.chapters = vec![Chapter::new(0, "one"), Chapter::new(100 * MS, "two")];
+    header.tags = vec![Tag::new("TITLE", "a recording")];
+
+    let writer = Cursor::new(Vec::new());
+    let muxer = if is_live {
+        Muxer::new_live(writer, header)
+    } else {
+        Muxer::new_seekable(writer, header)
+    };
+    let mut muxer = muxer.expect("the header is valid");
+    if encryption.is_some() {
+        muxer.set_cipher(TestCipher(1), 1).expect("the tracks are encrypted");
+    }
+    let sounds = opus_packets("voice-stereo.bit");
+    // Small frames, so that the damage is often in the structure of the file. But a whole
+    // key frame of AV1 shows whether a key is right.
+    let max_len = if encryption.is_some() && is_av1 { usize::MAX } else { 60 };
+    for (index, data) in packets.iter().cycle().take(12).enumerate() {
+        let timestamp_ns = index as u64 * 40 * MS;
+        let mut write = |track, is_keyframe, data| {
+            let frame = Frame {
+                track,
+                timestamp_ns,
+                is_keyframe,
+                discard_padding_ns: None,
+                data,
+            };
+            muxer.write_frame(frame).expect("the frame is valid");
+        };
+        write(sound, true, &sounds[index][..sounds[index].len().min(20)]);
+        write(video, index % 5 == 0, &data[..data.len().min(max_len)]);
+        if index % 4 == 1 {
+            let cue = TextCue::new("an event");
+            muxer
+                .write_text(text, timestamp_ns, Some(50 * MS), &cue)
+                .expect("the text is valid");
+        }
+    }
+    muxer.finalize().expect("there are frames").into_inner()
+}
+
+/// Makes a file with what the muxer does not write: several frames in a block, and frames without their first bytes.
+fn webm_with_laces() -> Vec<u8> {
+    // Up to 126 bytes, or an unknown size.
+    fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let len = match payload.len() {
+            len @ 0..=126 => vec![0x80 | len.to_le_bytes()[0]],
+            len => {
+                let [high, low] = u16::try_from(len).unwrap_or(0).to_be_bytes();
+                vec![0x40 | high, low]
+            }
+        };
+        [id, &len, payload].concat()
+    }
+
+    const ENCODINGS: &[u8] = &[0x6D, 0x80];
+    const ENCODING: &[u8] = &[0x62, 0x40];
+    const COMPRESSION: &[u8] = &[0x50, 0x34];
+    const REMOVED_BYTES: &[u8] = &[0x42, 0x55];
+
+    let encoding = element(
+        COMPRESSION,
+        &[element(&[0x42, 0x54], &[3]), element(REMOVED_BYTES, b"\x30\x01")].concat(),
+    );
+    let size = [element(&[0xB0], &[1, 64]), element(&[0xBA], &[240])].concat();
+    let video = [
+        element(&[0xD7], &[1]),
+        element(&[0x83], &[1]),
+        element(&[0x86], b"V_VP8"),
+        element(&[0xE0], &size),
+        element(ENCODINGS, &element(ENCODING, &encoding)),
+    ];
+    let sound = [
+        element(&[0xD7], &[2]),
+        element(&[0x83], &[2]),
+        element(&[0x86], b"A_VORBIS"),
+    ];
+    let tracks = [element(&[0xAE], &video.concat()), element(&[0xAE], &sound.concat())].concat();
+    let info = element(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]);
+    let simple = |payload: &[u8]| element(&[0xA3], payload);
+    let group = [
+        element(&[0xA1], b"\x82\x00\x20\x00sound"),
+        element(&[0x9B], &[20]),
+        element(&[0x75, 0xA2], &[0x7F, 0]),
+    ];
+    let blocks = [
+        element(&[0xE7], &[0]),
+        simple(b"\x81\x00\x00\x80key"),
+        simple(b"\x82\x00\x00\x02\x02\x03\x02onetwo-the rest"), // Xiph
+        simple(b"\x82\x00\x10\x04\x02aabbcc"),                  // Same size
+        simple(b"\x82\x00\x18\x06\x02\x83\xBFaaabbcccc"),       // EBML
+        element(&[0xA0], &group.concat()),
+        simple(b"\x81\x00\x30\x00delta"),
+    ];
+    let segment = [
+        element(&[0x15, 0x49, 0xA9, 0x66], &info),
+        element(&[0x16, 0x54, 0xAE, 0x6B], &tracks),
+        element(&[0x1F, 0x43, 0xB6, 0x75], &blocks.concat()),
+        element(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &[element(&[0xE7], &[100]), simple(b"\x81\x00\x00\x80again")].concat(),
+        ),
+    ];
+    let header = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"webm"));
+    [header, element(&[0x18, 0x53, 0x80, 0x67], &segment.concat())].concat()
+}
+
+/// Recordings, with the options of the target before them.
+fn webm(options: &[&[u8]]) -> Vec<Seed> {
+    let size = Dimensions::new(64, 48);
+    let vp9 = ivf("xmf-vp9", "cadeau.ivf");
+    let av1 = ivf("xmf-av1", "screen.ivf");
+    let vp9_track = Track::vp9(&Vp9Config::from_packet(&vp9[0]).expect("a key frame"));
+    let av1_track = Track::av1(&Av1Config::from_packet(&av1[0]).expect("a key frame"));
+    let small: Vec<_> = (0..12).map(|index| vec![0, index, 7]).collect();
+    let recordings = [
+        webm_file(Track::video(CodecId::Vp8, size), &small, false, None),
+        webm_file(Track::video(CodecId::Vp8, size), &small, true, None),
+        webm_file(vp9_track, &vp9, false, Some(1 << 10)),
+        webm_file(av1_track, &av1, false, None),
+        webm_with_laces(),
+    ];
+    let mut seeds = Vec::new();
+    for recording in &recordings {
+        for options in options {
+            seeds.push(Seed {
+                data: [options, recording.as_slice()].concat(),
+                starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
+}
+
+pub(crate) fn webm_reader() -> Vec<Seed> {
+    webm(&[
+        &[0, 0],
+        &[4, 0, 2, 1, 0, 0, 5, 0, 26 * 8 + 2, 2, 0, 0, 200, 0],
+        &[
+            7,
+            200,
+            0,
+            9,
+            0,
+            6,
+            40,
+            1,
+            27 * 8 + 3,
+            1,
+            0,
+            1,
+            99,
+            0,
+            5,
+            1,
+            0,
+            6,
+            0,
+            9,
+            22 * 8 + 4,
+            9,
+            9,
+        ],
+        &[5, 160, 5, 0, 0, 27 * 8 + 2, 3, 0, 0, 9, 0, 13, 0, 0, 27 * 8 + 2, 1, 0],
+    ])
+}
+
+pub(crate) fn webm_copy() -> Vec<Seed> {
+    webm(&[&[0], &[1], &[2], &[3]])
+}
+
+pub(crate) fn webm_edit() -> Vec<Seed> {
+    let mut seeds = webm(&[
+        &[0, 100, 0, 2, 200, 0, 9, 0, 0, 0, 0],
+        &[1, 200, 0, 2, 0, 0, 0, 0],
+        &[1, 0, 0, 0, 4, 0, 0],
+        &[2, 0, 0, 0, 0, 0, 0],
+        &[2, 0, 0, 0, 0, 200, 1],
+        &[3, 100, 0, 4, 0, 0, 0, 0, 0],
+    ]);
+    // Without the key.
+    for kind in 0..4 {
+        for file in encrypted_recordings() {
+            seeds.push(Seed {
+                data: [&[kind, 100, 0, 2, 0, 0, 0, 0, 0], file.as_slice()].concat(),
+                starts: vec![0, 9],
+            });
+        }
+    }
+    seeds
+}
+
+pub(crate) fn webm_repair() -> Vec<Seed> {
+    webm(&[&[0], &[1], &[2], &[4]])
+}
+
+pub(crate) fn webm_live() -> Vec<Seed> {
+    webm(&[&[99, 0], &[99, 3, 50, 0, 7, 1, 90, 0], &[3, 200, 2, 0, 1, 0, 1]])
+}
+
+/// Recordings whose frames are all encrypted.
+fn encrypted_recordings() -> [Vec<u8>; 2] {
+    let vp9 = ivf("xmf-vp9", "cadeau.ivf");
+    let av1 = ivf("xmf-av1", "screen.ivf");
+    let tracks = [
+        (Track::vp9(&Vp9Config::from_packet(&vp9[0]).expect("a key frame")), &vp9),
+        (Track::av1(&Av1Config::from_packet(&av1[0]).expect("a key frame")), &av1),
+    ];
+    tracks.map(|(mut track, packets)| {
+        track.encryption = Some(Encryption::new(KEY_ID));
+        webm_file(track, &packets[..1], false, None)
+    })
+}
+
+pub(crate) fn webm_encryption() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for recording in encrypted_recordings() {
+        for options in 0..8 {
+            seeds.push(Seed {
+                data: [&[options], recording.as_slice()].concat(),
+                starts: vec![0, 1],
+            });
+        }
+    }
+    // Encrypts files that are not.
+    seeds.extend(webm(&[&[2], &[6]]));
+    seeds
+}
+
+/// Videos that can be decoded, with still parts.
+fn videos() -> Vec<Vec<u8>> {
+    let size = Dimensions::new(64, 48);
+    let codecs = [
+        (CodecId::Vp8, "xmf-vp8", "profile3.ivf"),
+        (CodecId::Vp9, "xmf-vp9", "scaled.ivf"),
+        (CodecId::Av1, "xmf-av1", "monochrome.ivf"),
+        (CodecId::Av1, "xmf-av1", "resilient.ivf"),
+        (CodecId::Av1, "xmf-av1", "i444-10bit.ivf"),
+    ];
+    let write = |(codec, crate_name, name): (CodecId, &str, &str)| {
+        let mut packets = ivf(crate_name, name);
+        packets.truncate(12);
+        let mut header = SegmentHeader::new("xmf");
+        header.has_only_keyframe_cues = true;
+        let track = match Av1Config::from_packet(&packets[0]) {
+            Some(config) if codec == CodecId::Av1 => Track::av1(&config),
+            _ => Track::video(codec, size),
+        };
+        let video = header.add_track(track).expect("the track is valid");
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+        // Each stream starts with its only key frame.
+        for (index, (is_keyframe, data)) in (0..3)
+            .flat_map(|_| packets.iter().enumerate().map(|(index, data)| (index == 0, data)))
+            .enumerate()
+        {
+            let frame = Frame {
+                track: video,
+                timestamp_ns: index as u64 * 100 * MS,
+                is_keyframe,
+                discard_padding_ns: None,
+                data,
+            };
+            muxer.write_frame(frame).expect("the frame is valid");
+        }
+        muxer.finalize().expect("there are frames").into_inner()
+    };
+    codecs.map(write).into()
+}
+
+pub(crate) fn media_preview() -> Vec<Seed> {
+    let calls = [
+        [
+            0, 200, 200, 0, 4, 200, 200, 100, 4, 20, 200, 30, 3, 9, 9, 180, 1, 200, 200, 90, 2, 5, 200, 0,
+        ],
+        [
+            4, 200, 200, 255, 4, 200, 200, 7, 5, 200, 200, 8, 1, 200, 200, 99, 1, 200, 200, 120, 4, 200, 200, 130,
+        ],
+    ];
+    let files = videos()
+        .into_iter()
+        .chain([mp4_file(false, usize::MAX), mp4_file(true, usize::MAX)]);
+    files
+        .flat_map(|file| calls.map(|calls| [&calls[..], &file].concat()))
+        .map(|data| Seed {
+            data,
+            starts: vec![0, 24],
+        })
+        .collect()
+}
+
+pub(crate) fn media_pictures() -> Vec<Seed> {
+    videos()
+        .into_iter()
+        .flat_map(|file| [[0, 0, 0, 0], [1, 100, 0, 4]].map(|options| [&options[..], &file].concat()))
+        .map(|data| Seed {
+            data,
+            starts: vec![0, 4],
+        })
+        .collect()
+}
+
+/// Makes an MP4 file whose pictures have `max_len` bytes at most, except the key frames.
+fn mp4_file(is_live: bool, max_len: usize) -> Vec<u8> {
+    use xmf_mp4::{Codec, Colour, Frame, MovieHeader, Muxer, VideoTrack};
+
+    let mut packets = h264_packets("xmf-mp4", "Static.264");
+    for packet in &mut packets[1..] {
+        packet.truncate(max_len);
+    }
+    let mut video = VideoTrack::new(Codec::H264);
+    video.colour = Some(Colour::full_range_bt709());
+    let writer = Cursor::new(Vec::new());
+    let header = MovieHeader::new(video);
+    let muxer = if is_live {
+        Muxer::new_live(writer, header)
+    } else {
+        Muxer::new_seekable(writer, header)
+    };
+    let mut muxer = muxer.expect("the header is valid");
+    for index in 0..15 {
+        let position = index % 5;
+        let frame = Frame::video(index as u64 * 40 * MS, position == 0, &packets[position]);
+        muxer.write_frame(frame).expect("the frame is valid");
+    }
+    muxer.finalize().expect("there are frames").into_inner()
+}
+
+pub(crate) fn mp4() -> Vec<Seed> {
+    use xmf_mp4::Recording;
+
+    // Small frames, so that the damage is often in the structure of the file.
+    let file = mp4_file(false, 30);
+    let copy = Recording::parse(Cursor::new(&file)).expect("the file is valid");
+    let copy = copy.remux(Vec::new()).expect("the file is valid");
+    let mut seeds = Vec::new();
+    for file in [file, mp4_file(true, 30), copy] {
+        for options in [&[0][..], &[4, 1, 0, 1, 0, 2, 0, 25 * 4 + 1, 5, 0, 0, 9, 0]] {
+            seeds.push(Seed {
+                data: [options, &file].concat(),
+                starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
+}
