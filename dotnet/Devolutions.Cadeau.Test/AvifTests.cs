@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 
 namespace Devolutions.Cadeau.Test
 {
-    // Checks that XmfImage loads AVIF files. Run with `Devolutions.Cadeau.Test avif <file>`, with xmf next to the executable.
+    // Checks that XmfImage loads and saves AVIF files. Run with `Devolutions.Cadeau.Test avif <file>`, with xmf next to the executable.
     // The file is rust/xmf-avif/tests/data/i444-alpha.avif.
     internal static class AvifTests
     {
@@ -25,8 +25,21 @@ namespace Devolutions.Cadeau.Test
             GCHandle pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
             try
             {
-                bool isSaved = XmfImage.SaveFile(path, pinned.AddrOfPinnedObject(), width, height, step);
-                Assert(!isSaved && !File.Exists(path), "SaveFile made a file");
+                IntPtr saved = pinned.AddrOfPinnedObject();
+                Assert(XmfImage.SaveAvif(path, saved, width, height, step, 60), "SaveAvif failed");
+                byte[] file = XmfImage.EncodeAvif(saved, width, height, step, 60);
+                Assert(file != null && file.SequenceEqual(File.ReadAllBytes(path)), "EncodeAvif is different");
+                Assert(XmfImage.SaveFile(path, saved, width, height, step), "SaveFile failed");
+                file = XmfImage.EncodeAvif(saved, width, height, step, 90);
+                Assert(file.SequenceEqual(File.ReadAllBytes(path)), "SaveFile does not use the quality 90");
+                Assert(XmfImage.LoadFile(path, ref data, ref width, ref height, ref step), "The saved file was not loaded");
+                XmfImage.FreeData(data);
+                Assert(width == 83 && height == 61, "The size changed");
+                Assert(!XmfImage.SaveAvif(path, saved, width, height, step, 101), "Quality 101 was accepted");
+                Assert(!XmfImage.SaveAvif(null, saved, width, height, step, 75), "A null name was accepted");
+                Assert(XmfImage.EncodeAvif(IntPtr.Zero, width, height, step, 75) == null, "Null pixels were accepted");
+                Console.WriteLine("PASS saving");
+
                 File.WriteAllBytes(path, File.ReadAllBytes(source).Take(1000).ToArray());
                 Assert(!XmfImage.LoadFile(path, ref data, ref width, ref height, ref step), "A damaged file was loaded");
                 Console.WriteLine("PASS errors");

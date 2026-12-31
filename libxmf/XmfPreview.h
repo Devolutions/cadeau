@@ -11,7 +11,7 @@
  * It reads the first video track of a WebM file (VP8, VP9 or AV1) or of an MP4 file (H.264). The file can be a recording that is
  * still being written: the preview then has what was there when it was opened.
  *
- * XmfImage_SaveFile saves a picture as a PNG, WebP, JPEG or BMP file.
+ * XmfImage_SaveFile saves a picture as a PNG, WebP, JPEG, AVIF or BMP file.
  *
  * Errors about the file are an XmfWebMError, from -1001 to -1099. Those about its pictures are an XmfDecodeError, from -1101 to
  * -1199. An argument that is not valid is always XMF_WEBM_ERROR_ARGUMENT, and an internal error XMF_WEBM_ERROR_INTERNAL. After

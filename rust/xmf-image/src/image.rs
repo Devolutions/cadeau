@@ -6,7 +6,7 @@ use std::path::Path;
 use xmf_jpeg::Quality as JpegQuality;
 use xmf_webp::{LosslessLevel, LossyQuality};
 
-use crate::{avif, bmp, jpeg, png, webp, ImageError, ImageFormat};
+use crate::{avif, bmp, jpeg, png, webp, AvifQuality, ImageError, ImageFormat};
 
 pub(crate) const BYTES_PER_PIXEL: u32 = 4;
 
@@ -42,6 +42,8 @@ pub struct EncodeOptions {
     pub webp_compression: WebPCompression,
     /// Quality of JPEG. Ignored for the other formats. The default is 90.
     pub jpeg_quality: JpegQuality,
+    /// Quality of AVIF. Ignored for the other formats. The default is 90.
+    pub avif_quality: AvifQuality,
 }
 
 /// How to compress a WebP image.
@@ -336,14 +338,14 @@ impl<'a> ImageView<'a> {
     ///
     /// # Errors
     ///
-    /// Fails if the image is too large for the format, if there is not enough memory, or if the format can only be loaded.
+    /// Fails if the image is too large for the format, if there is not enough memory, or if the format is not in this build.
     pub fn encode_with(&self, format: ImageFormat, options: &EncodeOptions) -> Result<Vec<u8>, ImageError> {
         match format {
             ImageFormat::Png => png::encode(self, options),
             ImageFormat::Bmp => bmp::encode(self),
             ImageFormat::WebP => webp::encode(self, options),
             ImageFormat::Jpeg => jpeg::encode(self, options),
-            ImageFormat::Avif => Err(avif::saving_error()),
+            ImageFormat::Avif => avif::encode(self, options),
         }
     }
 
@@ -388,7 +390,10 @@ impl<'a> ImageView<'a> {
                 let encoded = jpeg::encode(self, options)?;
                 create_with(path, |file| file.write_all(&encoded))
             }
-            ImageFormat::Avif => return Err(avif::saving_error()),
+            ImageFormat::Avif => {
+                let encoded = avif::encode(self, options)?;
+                create_with(path, |file| file.write_all(&encoded))
+            }
         };
         written.map_err(ImageError::Io)
     }

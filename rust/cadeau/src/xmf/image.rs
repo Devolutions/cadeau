@@ -4,8 +4,8 @@ use std::mem::MaybeUninit;
 use std::path::Path;
 
 use xmf_sys::{
-    XmfImage_FreeData, XmfImage_LoadFile, XmfImage_SaveFile, XmfJpeg_SaveFile, XmfJpeg_SaveMemory, XmfWebP_SaveFile,
-    XmfWebP_SaveLosslessFile, XmfWebP_SaveMemory,
+    XmfAvif_SaveFile, XmfAvif_SaveMemory, XmfImage_FreeData, XmfImage_LoadFile, XmfImage_SaveFile, XmfJpeg_SaveFile,
+    XmfJpeg_SaveMemory, XmfWebP_SaveFile, XmfWebP_SaveLosslessFile, XmfWebP_SaveMemory,
 };
 
 #[derive(Debug, Clone)]
@@ -89,9 +89,9 @@ impl Image {
         })
     }
 
-    /// Saves a PNG, BMP, WebP or JPEG file, depending on the extension.
+    /// Saves a PNG, BMP, WebP, JPEG or AVIF file, depending on the extension.
     ///
-    /// AVIF files can only be loaded. No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
+    /// No pixel changes, except in JPEG and AVIF files, which have the quality 90. JPEG has no transparency.
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), ImageError> {
         self.save_with(path.as_ref(), |path, data, width, height, step| {
             // SAFETY: Per invariants, len(data) == height * step
@@ -117,6 +117,17 @@ impl Image {
         self.save_with(path.as_ref(), |path, data, width, height, step| {
             // SAFETY: Per invariants, len(data) == height * step
             unsafe { XmfJpeg_SaveFile(path, data, width, height, step, u32::from(quality)) }
+        })
+    }
+
+    /// Saves an AVIF file, with small differences, also in the transparency. The colors of invisible pixels are lost.
+    ///
+    /// `quality` is from 0, for the smallest file, to 100, for the best image. 75 is usual. An image has 16384 pixels at most
+    /// in each direction.
+    pub fn save_avif(&self, path: impl AsRef<Path>, quality: u8) -> Result<(), ImageError> {
+        self.save_with(path.as_ref(), |path, data, width, height, step| {
+            // SAFETY: Per invariants, len(data) == height * step
+            unsafe { XmfAvif_SaveFile(path, data, width, height, step, u32::from(quality)) }
         })
     }
 
@@ -214,6 +225,16 @@ pub fn encode_jpeg(pixels: &[u8], width: u32, height: u32, step: u32, quality: u
     encode_with(pixels, height, step, |file, size| {
         // SAFETY: `encode_with` checks that there are at least height * step bytes, and gives live variables.
         unsafe { XmfJpeg_SaveMemory(pixels.as_ptr(), width, height, step, u32::from(quality), file, size) }
+    })
+}
+
+/// Compresses BGRA pixels to an AVIF file in memory, for example to send it. The rows are `step` bytes apart.
+///
+/// `quality` is the one of [`Image::save_avif`].
+pub fn encode_avif(pixels: &[u8], width: u32, height: u32, step: u32, quality: u8) -> Result<Vec<u8>, ImageError> {
+    encode_with(pixels, height, step, |file, size| {
+        // SAFETY: `encode_with` checks that there are at least height * step bytes, and gives live variables.
+        unsafe { XmfAvif_SaveMemory(pixels.as_ptr(), width, height, step, u32::from(quality), file, size) }
     })
 }
 

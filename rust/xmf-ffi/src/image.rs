@@ -4,8 +4,8 @@ use core::{mem, slice};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 use xmf_image::{
-    DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, JpegQuality, LosslessLevel, LossyQuality,
-    PixelBuffer, WebPCompression,
+    AvifQuality, DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, JpegQuality, LosslessLevel,
+    LossyQuality, PixelBuffer, WebPCompression,
 };
 
 use crate::{guard, path};
@@ -152,7 +152,7 @@ pub unsafe extern "C" fn XmfJpeg_LoadFile(
     }
 }
 
-/// Loads a AVIF file. See [`XmfImage_LoadFile`]. It is an error in a build without AV1.
+/// Loads an AVIF file. See [`XmfImage_LoadFile`]. It is an error in a build without AV1.
 ///
 /// # Safety
 ///
@@ -180,9 +180,9 @@ pub unsafe extern "C" fn XmfAvif_LoadFile(
     }
 }
 
-/// Saves BGRA pixels to a PNG, BMP, WebP or JPEG file, depending on its extension.
+/// Saves BGRA pixels to a PNG, BMP, WebP, JPEG or AVIF file, depending on its extension.
 ///
-/// AVIF files cannot be saved. No pixel changes, except in a JPEG file, which has the quality 90 and no transparency.
+/// No pixel changes, except in JPEG and AVIF files, which have the quality 90. JPEG has no transparency.
 ///
 /// # Safety
 ///
@@ -384,6 +384,59 @@ pub unsafe extern "C" fn XmfJpeg_SaveMemory(
     }
 }
 
+/// Saves BGRA pixels to an AVIF file, with small differences. It is an error in a build without AV1.
+///
+/// `quality` is from 0 to 100.
+///
+/// # Safety
+///
+/// Same as [`XmfImage_SaveFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfAvif_SaveFile(
+    filename: *const c_char,
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    quality: u32,
+) -> bool {
+    let Some(options) = avif(quality) else {
+        return false;
+    };
+    // SAFETY: Same contract.
+    unsafe { save(filename, Some(ImageFormat::Avif), data, (width, height, step), &options) }
+}
+
+/// Same as [`XmfAvif_SaveFile`], with the file in memory. See [`XmfWebP_SaveMemory`].
+///
+/// # Safety
+///
+/// Same as [`XmfWebP_SaveMemory`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfAvif_SaveMemory(
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    quality: u32,
+    file: *mut *mut u8,
+    file_size: *mut usize,
+) -> bool {
+    let Some(options) = avif(quality) else {
+        return false;
+    };
+    // SAFETY: Same contract.
+    unsafe {
+        save_memory(
+            ImageFormat::Avif,
+            data,
+            (width, height, step),
+            &options,
+            (file, file_size),
+        )
+    }
+}
+
 /// Compresses an image in memory that the caller releases with [`XmfImage_FreeData`].
 ///
 /// # Safety
@@ -432,6 +485,12 @@ fn jpeg(quality: u32) -> Option<EncodeOptions> {
     Some(options)
 }
 
+fn avif(quality: u32) -> Option<EncodeOptions> {
+    let mut options = EncodeOptions::default();
+    options.avif_quality = u8::try_from(quality).ok().and_then(AvifQuality::new)?;
+    Some(options)
+}
+
 fn webp(compression: WebPCompression) -> EncodeOptions {
     let mut options = EncodeOptions::default();
     options.webp_compression = compression;
@@ -442,8 +501,8 @@ fn webp(compression: WebPCompression) -> EncodeOptions {
 ///
 /// # Safety
 ///
-/// `data` must be null or come from one of the functions that load an image, from [`XmfWebP_SaveMemory`] or from
-/// [`XmfJpeg_SaveMemory`], and must not be used again.
+/// `data` must be null or come from one of the functions that load an image, or that save one in memory, and must not be
+/// used again.
 #[no_mangle]
 pub unsafe extern "C" fn XmfImage_FreeData(data: *mut u8) {
     guard((), || {

@@ -134,12 +134,12 @@ Usage: cadeau picture FILE --at TIME -o OUTPUT [--key-frame] [--quality NUMBER]
 Options:
       --at TIME         Time in the recording, such as 90, 1:30 or 1:02:03.5
       --key-frame       Takes the key frame before, which is faster
-      --quality NUMBER  From 0 to 100, for JPEG and WebP. Without this option,
-                        it is 90 for JPEG, and WebP is exact
+      --quality NUMBER  From 0 to 100, for JPEG, WebP and AVIF. Without this
+                        option, it is 90 for JPEG and AVIF, and WebP is exact
       --key KEYFILE     File with the key of an encrypted recording, or - for
                         the standard input. "cadeau encrypt --help" tells more
-  -o, --output OUTPUT   The picture: its name ends with .png, .jpg, .webp or
-                        .bmp
+  -o, --output OUTPUT   The picture: its name ends with .png, .jpg, .webp,
+                        .avif or .bmp
       --force           Replaces this file if it exists
   -h, --help            Prints this text
 
@@ -157,12 +157,13 @@ Options:
       --count NUMBER     How many pictures, at equal distances: 999 at most
       --every TIME       Time between two pictures, such as 90 or 1:30
       --max-side PIXELS  Largest width and height. The default is 320
-      --quality NUMBER   From 0 to 100, for JPEG and WebP. Without this option,
-                         it is 90 for JPEG, and WebP is exact
+      --quality NUMBER   From 0 to 100, for JPEG, WebP and AVIF. Without this
+                         option, it is 90 for JPEG and AVIF, and WebP is exact
       --key KEYFILE      File with the key of an encrypted recording, or - for
                          the standard input. "cadeau encrypt --help" tells more
   -o, --output OUTPUT    With "a.jpg", the files are a-001.jpg, a-002.jpg...
-                         The names end with .png, .jpg, .webp or .bmp
+                         The names end with .png, .jpg, .webp, .avif or
+                         .bmp
       --json             Prints JSON, for programs
       --force            Replaces these files if they exist
   -h, --help             Prints this text

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use xmf_image::{EncodeOptions, ImageFormat, ImageView, JpegQuality, LossyQuality, WebPCompression};
+use xmf_image::{AvifQuality, EncodeOptions, ImageFormat, ImageView, JpegQuality, LossyQuality, WebPCompression};
 use xmf_media::{MaxSize, PreviewMode, PreviewPicture};
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
@@ -61,7 +61,7 @@ impl Encoding {
         let format = ImageFormat::from_path(output)
             .ok()
             .filter(|format| format.can_be_saved())
-            .ok_or_else(|| args.usage("the name of the output must end with .png, .jpg, .webp or .bmp"))?;
+            .ok_or_else(|| args.usage("the name of the output must end with .png, .jpg, .webp, .avif or .bmp"))?;
         let mut options = EncodeOptions::default();
         if let Some(quality) = args.take(QUALITY.name) {
             let wrong = || args.usage("the quality is a number from 0 to 100");
@@ -73,7 +73,8 @@ impl Encoding {
                     options.webp_compression = WebPCompression::Lossy(quality);
                 }
                 ImageFormat::Jpeg => options.jpeg_quality = JpegQuality::new(quality).ok_or_else(wrong)?,
-                _ => return Err(args.usage("only JPEG and WebP have a quality")),
+                ImageFormat::Avif => options.avif_quality = AvifQuality::new(quality).ok_or_else(wrong)?,
+                _ => return Err(args.usage("only JPEG, WebP and AVIF have a quality")),
             }
         }
         Ok(Self { format, options })

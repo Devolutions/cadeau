@@ -35,6 +35,7 @@ mod webp;
 #[cfg(test)]
 use libloading as _; // Only used by the integration tests.
 
+pub use crate::avif::AvifQuality;
 pub use crate::error::ImageError;
 pub use crate::format::ImageFormat;
 pub use crate::image::{DecodeOptions, EncodeOptions, Image, ImageView, PixelBuffer, PngCompression, WebPCompression};

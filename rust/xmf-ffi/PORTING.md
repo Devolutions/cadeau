@@ -425,8 +425,8 @@ steps are errors. `XmfWebP_SaveMemory` allocates the file like the pixels of a l
 
 ## AVIF
 
-`XmfAvif_LoadFile` is new, and `XmfImage_LoadFile` returned false for an `.avif` name. Files cannot be saved. The limit of 1 GiB is for the
-pixels before the crop too.
+`XmfAvif_*` are new, and are like those of JPEG. `XmfImage_LoadFile` and `XmfImage_SaveFile` returned false for an `.avif` name: now files
+are saved with the quality 90. The limit of 1 GiB is for the pixels before the crop too.
 
 ## MP4 reader
 

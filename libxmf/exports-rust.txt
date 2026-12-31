@@ -197,3 +197,5 @@ XmfJpeg_LoadFile
 XmfJpeg_SaveFile
 XmfJpeg_SaveMemory
 XmfAvif_LoadFile
+XmfAvif_SaveFile
+XmfAvif_SaveMemory

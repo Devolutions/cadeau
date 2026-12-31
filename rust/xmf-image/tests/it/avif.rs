@@ -1,5 +1,7 @@
 //! AVIF files. The tests of `xmf-avif` check the pixels.
 
+#[cfg(feature = "avif")]
+use xmf_image::{AvifQuality, EncodeOptions};
 use xmf_image::{Image, ImageError, ImageFormat, ImageView};
 
 use crate::files::TempDir;
@@ -72,24 +74,51 @@ fn large_images_are_refused() {
     }
 }
 
+#[cfg(feature = "avif")]
+#[test]
+fn files_are_saved() {
+    assert!(ImageFormat::Avif.can_be_saved());
+    let original = Image::decode(TRANSPARENT, ImageFormat::Avif).expect("valid file");
+    let dir = TempDir::new("avif-saving");
+    let path = dir.path().join("picture.avif");
+    let save = |quality| {
+        let mut options = EncodeOptions::default();
+        options.avif_quality = AvifQuality::new(quality).expect("at most 100");
+        let encoded = original.as_view().encode_with(ImageFormat::Avif, &options);
+        encoded.expect("a small image")
+    };
+    original.save_file(&path).expect("saved");
+    assert!(std::fs::read(&path).expect("saved") == save(90));
+    assert!(save(10).len() < save(90).len());
+
+    let saved = Image::load_file(&path).expect("loaded");
+    assert_eq!((saved.width(), saved.height()), (83, 61));
+    let alphas = |image: &Image| image.data().iter().skip(3).step_by(4).copied().collect::<Vec<_>>();
+    let pairs = alphas(&saved).into_iter().zip(alphas(&original));
+    assert!(pairs.into_iter().all(|(a, b)| a.abs_diff(b) <= 24));
+    assert_eq!(AvifQuality::new(101), None);
+}
+
+#[cfg(feature = "avif")]
+#[test]
+fn too_large_images_are_not_saved() {
+    let pixels = vec![0; 16385 * 4];
+    let view = ImageView::new(&pixels, 16385, 1, 16385 * 4).expect("valid view");
+    let error = view.encode(ImageFormat::Avif).expect_err("too wide");
+    assert!(matches!(error, ImageError::Unsupported { .. }), "{error:?}");
+}
+
 #[cfg(not(feature = "avif"))]
 #[test]
 fn files_are_not_supported() {
     let error = Image::decode(TRANSPARENT, ImageFormat::Avif).expect_err("not in this build");
     assert!(matches!(error, ImageError::Unsupported { .. }), "{error:?}");
-}
 
-#[test]
-fn files_are_not_saved() {
     assert!(!ImageFormat::Avif.can_be_saved());
-    let view = ImageView::new(&[1, 2, 3, 4], 1, 1, 4).expect("valid view");
     let dir = TempDir::new("avif-saving");
     let path = dir.path().join("picture.avif");
-    for error in [
-        view.encode(ImageFormat::Avif).expect_err("not saved"),
-        view.save_file(&path).expect_err("not saved"),
-    ] {
-        assert!(matches!(error, ImageError::Unsupported { .. }), "{error:?}");
-    }
+    let view = ImageView::new(&[1, 2, 3, 4], 1, 1, 4).expect("valid view");
+    let error = view.save_file(&path).expect_err("not in this build");
+    assert!(matches!(error, ImageError::Unsupported { .. }), "{error:?}");
     assert!(!path.exists());
 }

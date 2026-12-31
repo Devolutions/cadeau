@@ -254,6 +254,8 @@ pub mod raw {
             fn XmfImage_SaveFile(filename: *const c_char, data: *const u8, width: u32, height: u32, step: u32) -> bool,
             fn XmfImage_FreeData(data: *mut u8) -> (),
             fn XmfAvif_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,
+            fn XmfAvif_SaveFile(filename: *const c_char, data: *const u8, width: u32, height: u32, step: u32, quality: u32) -> bool,
+            fn XmfAvif_SaveMemory(data: *const u8, width: u32, height: u32, step: u32, quality: u32, file: *mut *mut u8, fileSize: *mut usize) -> bool,
             fn XmfJpeg_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,
             fn XmfJpeg_SaveFile(filename: *const c_char, data: *const u8, width: u32, height: u32, step: u32, quality: u32) -> bool,
             fn XmfJpeg_SaveMemory(data: *const u8, width: u32, height: u32, step: u32, quality: u32, file: *mut *mut u8, fileSize: *mut usize) -> bool,

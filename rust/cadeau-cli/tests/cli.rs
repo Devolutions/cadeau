@@ -1205,20 +1205,21 @@ fn pictures_are_those_of_the_time() {
         }
     }
     let path = folder.path("a");
-    for name in ["b.bmp", "b.WebP", "b.png", "b.jpg", "b.jpeg"] {
+    for name in ["b.bmp", "b.WebP", "b.png", "b.jpg", "b.jpeg", "b.avif"] {
         let output = folder.path(name);
         to_file("picture", &path, &output, &["--at", "1"]).check_success();
         assert!(is_picture(&output, 5));
         let format = ImageFormat::from_path(&output).unwrap();
         assert!(Image::decode(&fs::read(&output).unwrap(), format).is_ok());
     }
-    for name in ["c.webp", "c.jpg"] {
+    for name in ["c.webp", "c.jpg", "c.avif"] {
         let output = folder.path(name);
         to_file("picture", &path, &output, &["--at", "1", "--quality", "50"]).check_success();
         assert!(is_picture(&output, 5), "{name}");
     }
     let size = |name| fs::read(folder.path(name)).unwrap().len();
     assert!(size("c.jpg") < size("b.jpg"));
+    assert!(size("c.avif") < size("b.avif"));
 
     // The frames of this file are not pictures.
     let path = folder.file("bad.webm", &rich(None));
@@ -1463,15 +1464,11 @@ fn wrong_command_lines_give_errors() {
         ),
         (
             &["picture", "a", "-o", "b.gif", "--at", "1"],
-            "must end with .png, .jpg, .webp or .bmp",
-        ),
-        (
-            &["picture", "a", "-o", "b.avif", "--at", "1"],
-            "must end with .png, .jpg, .webp or .bmp",
+            "must end with .png, .jpg, .webp, .avif or .bmp",
         ),
         (
             &["picture", "a", "-o", "b.png", "--at", "1", "--quality", "5"],
-            "only JPEG and WebP have a quality",
+            "only JPEG, WebP and AVIF have a quality",
         ),
         (
             &["picture", "a", "-o", "b.webp", "--at", "1", "--quality", "101"],
@@ -1479,6 +1476,10 @@ fn wrong_command_lines_give_errors() {
         ),
         (
             &["picture", "a", "-o", "b.jpg", "--at", "1", "--quality", "101"],
+            "from 0 to 100",
+        ),
+        (
+            &["picture", "a", "-o", "b.avif", "--at", "1", "--quality", "101"],
             "from 0 to 100",
         ),
         (

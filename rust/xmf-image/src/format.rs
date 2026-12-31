@@ -15,9 +15,9 @@ pub enum ImageFormat {
     WebP,
     /// JPEG, which always loses something when it is saved, and has no transparency.
     Jpeg,
-    /// AVIF, which can only be loaded. Only the main picture of an animation is loaded.
+    /// AVIF, which always loses something when it is saved. Only the main picture of an animation is loaded.
     ///
-    /// Without the feature `avif`, loading it is an error too.
+    /// Without the feature `avif`, loading and saving it are errors.
     Avif,
 }
 
@@ -51,10 +51,10 @@ impl ImageFormat {
         }
     }
 
-    /// Whether images can be saved in this format.
+    /// Whether images can be saved in this format, with the features of this build.
     #[must_use]
     pub fn can_be_saved(self) -> bool {
-        self != Self::Avif
+        self != Self::Avif || cfg!(feature = "avif")
     }
 }
 

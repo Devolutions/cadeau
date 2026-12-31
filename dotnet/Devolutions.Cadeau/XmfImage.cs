@@ -64,12 +64,24 @@ namespace Devolutions.Cadeau
                 IntPtr data, uint width, uint height, uint step, uint quality,
                 out IntPtr file, out UIntPtr fileSize);
 
+            [DllImport("xmf", EntryPoint="XmfAvif_SaveFile")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool SaveAvif(
+                byte[] filename,
+                IntPtr data, uint width, uint height, uint step, uint quality);
+
+            [DllImport("xmf", EntryPoint="XmfAvif_SaveMemory")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool EncodeAvif(
+                IntPtr data, uint width, uint height, uint step, uint quality,
+                out IntPtr file, out UIntPtr fileSize);
+
             [DllImport("xmf", EntryPoint="XmfImage_FreeData")]
             public static extern void FreeData(IntPtr data);
         }
 
         /// <summary>
-        /// Loads a PNG, BMP, WebP, JPEG or AVIF file, depending on its extension. SaveFile does not have AVIF.
+        /// Loads a PNG, BMP, WebP, JPEG or AVIF file, depending on its extension.
         /// </summary>
         /// <param name="data">Receives BGRA pixels. Give them to FreeData.</param>
         /// <returns>False if the file cannot be read, or if it is not a valid image.</returns>
@@ -80,6 +92,10 @@ namespace Devolutions.Cadeau
             }
         }
 
+        /// <summary>
+        /// Saves BGRA pixels to a PNG, BMP, WebP, JPEG or AVIF file, depending on its extension. No pixel changes, except in JPEG
+        /// and AVIF files, which have the quality 90.
+        /// </summary>
         public static bool SaveFile(string filename, IntPtr data, uint width, uint height, uint step)
         {
             unsafe {
@@ -135,6 +151,30 @@ namespace Devolutions.Cadeau
         public static byte[] EncodeJpeg(IntPtr data, uint width, uint height, uint step, uint quality)
         {
             if (!ffi.EncodeJpeg(data, width, height, step, quality, out IntPtr file, out UIntPtr fileSize))
+            {
+                return null;
+            }
+
+            return TakeFile(file, fileSize);
+        }
+
+        /// <summary>
+        /// Saves BGRA pixels to an AVIF file, with small differences, also in the transparency. The colors of invisible pixels
+        /// are lost.
+        /// </summary>
+        /// <param name="quality">
+        /// From 0, for the smallest file, to 100, for the best image. 75 is usual. SaveFile uses 90.
+        /// </param>
+        /// <returns>False if an argument is not valid, or if the file cannot be written.</returns>
+        public static bool SaveAvif(string filename, IntPtr data, uint width, uint height, uint step, uint quality)
+        {
+            return ffi.SaveAvif(ToUtf8(filename), data, width, height, step, quality);
+        }
+
+        /// <summary>Same as SaveAvif, but returns the file instead of saving it, or null after an error.</summary>
+        public static byte[] EncodeAvif(IntPtr data, uint width, uint height, uint step, uint quality)
+        {
+            if (!ffi.EncodeAvif(data, width, height, step, quality, out IntPtr file, out UIntPtr fileSize))
             {
                 return null;
             }

@@ -374,10 +374,77 @@ fn avif_images_are_loaded() {
     fs::write(path, &file[..1000]).unwrap();
     assert!(load_avif(text.as_ptr()).is_none());
     assert!(load_avif(ptr::null()).is_none());
+}
 
-    // It cannot be saved.
-    let (path, text) = directory.file("b.avif");
-    assert!(!unsafe { XmfImage_SaveFile(text.as_ptr(), [0; 4].as_ptr(), 1, 1, 4) });
+#[test]
+fn avif_images_are_saved() {
+    let directory = TempDir::new("avif-saving");
+    // Gradients, with 4 bytes of padding, and a transparency that is never 0.
+    let (width, height, step) = (50, 30, 204);
+    let pixels: Vec<u8> = (0..step * height)
+        .map(|i| u8::try_from(if i % 4 == 3 { 100 + i % step / 2 } else { i % step }).unwrap())
+        .collect();
+    let (path, text) = directory.file("a.avif");
+    let mut last_size = 0;
+    for quality in [0, 50, 90, 100] {
+        assert!(unsafe { XmfAvif_SaveFile(text.as_ptr(), pixels.as_ptr(), width, height, step, quality) });
+        let (mut file, mut size) = (ptr::null_mut(), 0);
+        assert!(unsafe { XmfAvif_SaveMemory(pixels.as_ptr(), width, height, step, quality, &mut file, &mut size) });
+        let encoded = unsafe { slice::from_raw_parts(file, size) }.to_vec();
+        unsafe { XmfImage_FreeData(file) };
+        assert!(encoded == fs::read(&path).unwrap());
+        assert!(size > last_size, "{quality}");
+        last_size = size;
+
+        assert!(unsafe { XmfImage_SaveFile(text.as_ptr(), pixels.as_ptr(), width, height, step) });
+        assert_eq!(encoded == fs::read(&path).unwrap(), quality == 90);
+    }
+    let image = load(&text).unwrap();
+    assert_eq!(image.size, (width, height));
+    let rows = pixels.chunks(step as usize).map(|row| &row[..200]);
+    for (pixel, original) in image.data.chunks(4).zip(rows.flat_map(|row| row.chunks(4))) {
+        assert!(
+            pixel.iter().zip(original).all(|(a, b)| a.abs_diff(*b) < 12),
+            "{pixel:?} for {original:?}"
+        );
+    }
+}
+
+#[test]
+fn bad_arguments_of_avif_are_errors() {
+    let directory = TempDir::new("avif-errors");
+    let (path, text) = directory.file("a.avif");
+    let row = vec![255; 16385 * 4];
+    let (name, data) = (text.as_ptr(), row.as_ptr());
+    let (mut file, mut size) = (ptr::null_mut(), 1);
+    unsafe {
+        assert!(!XmfAvif_SaveFile(name, data, 2, 2, 8, 101));
+        assert!(!XmfAvif_SaveFile(name, data, 2, 2, 8, 256 + 75));
+        for (width, height, step) in [
+            (0, 2, 8),
+            (2, 0, 8),
+            (2, 2, 0),
+            (2, 2, 7),
+            (2, 2, 8u32.wrapping_neg()),
+            (16385, 1, 16385 * 4),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert!(
+                !XmfAvif_SaveFile(name, data, width, height, step, 75),
+                "{width}x{height}, {step}"
+            );
+            assert!(!XmfAvif_SaveMemory(data, width, height, step, 75, &mut file, &mut size));
+        }
+        assert!(!XmfAvif_SaveMemory(data, 2, 2, 8, 101, &mut file, &mut size));
+        assert!(!XmfAvif_SaveMemory(ptr::null(), 2, 2, 8, 75, &mut file, &mut size));
+        assert!(!XmfAvif_SaveMemory(data, 2, 2, 8, 75, ptr::null_mut(), &mut size));
+        assert!(!XmfAvif_SaveMemory(data, 2, 2, 8, 75, &mut file, ptr::null_mut()));
+        assert!(!XmfAvif_SaveFile(name, ptr::null(), 2, 2, 8, 75));
+        assert!(!XmfAvif_SaveFile(ptr::null(), data, 2, 2, 8, 75));
+        // The largest width.
+        assert!(XmfAvif_SaveMemory(data, 16384, 1, 16384 * 4, 75, &mut file, &mut size));
+        XmfImage_FreeData(file);
+    }
     assert!(!path.exists());
 }
 

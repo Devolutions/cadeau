@@ -16,7 +16,7 @@ workspace = true
 
 [features]
 default = ["avif"]
-# Loads AVIF files, with the AV1 decoder. Without it, they are an error.
+# Loads and saves AVIF files, with the AV1 codec. Without it, they are an error.
 avif = ["dep:xmf-avif"]
 
 [dependencies]

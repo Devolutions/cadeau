@@ -23,7 +23,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 
 | | Formats |
 | --- | --- |
-| Images | BMP, PNG, JPEG, WebP, AVIF (only read) |
+| Images | BMP, PNG, JPEG, WebP, AVIF |
 | Video, to record and to play | VP8, VP9, AV1, H.264 |
 | Sound | Opus, and Vorbis to play |
 | Files | WebM (VP8, VP9, AV1, Opus and Vorbis), MP4 (H.264, without sound) |
@@ -54,7 +54,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | --- | --- |
 | `info` | Tells what a recording has, and what is wrong in it |
 | `events` | Gives the events and other texts, as text, JSON or CSV |
-| `picture`, `thumbnails` | Save what a recording shows at a time, or small pictures of all of it, as PNG, JPEG, WebP or BMP |
+| `picture`, `thumbnails` | Save what a recording shows at a time, or small pictures of all of it, as PNG, JPEG, WebP, AVIF or BMP |
 | `cut`, `join`, `split`, `shorten` | Edit WebM files without encoding them again |
 | `remux` | Makes a copy where players can seek, from a recording that was interrupted or that a browser made. Also copies Matroska files to WebM |
 | `convert` | Makes a copy with another video codec: VP8, VP9 or AV1 in WebM, or H.264 in MP4 |
