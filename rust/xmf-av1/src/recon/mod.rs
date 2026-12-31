@@ -6,15 +6,13 @@ mod dequant;
 mod inter;
 mod intra;
 
-use std::ops::Range;
-
 pub use dequant::Dequantizer;
 pub use inter::SCALE_BITS;
 
 use crate::block::{Block, BlockInfo, BlockMap, FrameInfo};
 use crate::header::{MotionType, REFS_PER_FRAME};
 use crate::memory::{filled, OutOfMemory};
-use crate::picture::{resize_planes, Plane};
+use crate::picture::Plane;
 use crate::predict::inter::{FilterMemory, Half, ReferencePlane, SourceBuffer};
 use crate::predict::intra::Edges;
 use crate::predict::warp::{Shear, WarpParams};
@@ -88,21 +86,6 @@ impl<S: Sample> Scratch<S> {
 }
 
 impl<'a, S: Sample> Reconstruction<'a, S> {
-    /// Starts a tile. The positions are in units of 4 samples, and `planes` give their memory.
-    pub fn new(
-        frame: &'a FrameInfo<'a>,
-        references: &'a ReferenceList<'a, S>,
-        rows: &Range<usize>,
-        columns: &Range<usize>,
-        mut planes: [Plane<S>; 3],
-    ) -> Result<Self, OutOfMemory> {
-        let (colour, side) = (&frame.sequence.colour, frame.superblock4());
-        resize_planes(&mut planes, colour, side, (rows.len(), columns.len()), 0)?;
-        let mut recon = Self::with_scratch(frame, references, (rows.start, columns.start), Scratch::new()?);
-        recon.planes = planes;
-        Ok(recon)
-    }
-
     /// Starts a tile at a row and a column, with the memory of another one. It needs [`Self::set_planes`] before the
     /// first block.
     pub fn with_scratch(

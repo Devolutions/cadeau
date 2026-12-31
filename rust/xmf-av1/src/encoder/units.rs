@@ -28,7 +28,7 @@ fn start_unit(kind: UnitKind, size: usize, packet: &mut Vec<u8>) {
 }
 
 /// Sets how many bytes the sizes of the tiles take. The header of the frame has this number.
-pub fn set_size_bytes(info: &mut TileInfo, tiles: &[Vec<u8>]) {
+pub fn set_size_bytes(info: &mut TileInfo, tiles: &[&[u8]]) {
     // The last tile has no size.
     let sized = tiles.split_last().map_or(tiles, |(_, sized)| sized);
     let longest = sized.iter().map(|tile| tile.len() - 1).max().unwrap_or(0) as u32;
@@ -39,7 +39,7 @@ pub fn set_size_bytes(info: &mut TileInfo, tiles: &[Vec<u8>]) {
 pub fn write_frame(
     header: BitWriter,
     info: &TileInfo,
-    tiles: &[Vec<u8>],
+    tiles: &[&[u8]],
     packet: &mut Vec<u8>,
 ) -> Result<(), OutOfMemory> {
     /// More than what the start of a unit takes.
@@ -49,7 +49,7 @@ pub fn write_frame(
     let header = header.finish();
     let has_flag = tiles.len() > 1; // tile_start_and_end_present_flag
     let sizes = tiles.len().saturating_sub(1) * info.size_bytes;
-    let size = header.len() + usize::from(has_flag) + sizes + tiles.iter().map(Vec::len).sum::<usize>();
+    let size = header.len() + usize::from(has_flag) + sizes + tiles.iter().map(|tile| tile.len()).sum::<usize>();
     reserve(packet, UNIT_START + size)?;
     start_unit(UnitKind::Frame, size, packet);
     packet.extend_from_slice(&header);
@@ -87,7 +87,7 @@ mod tests {
         let mut info = TileInfo::uniform(SIZE, false, 1, 0);
         for (length, bytes) in [(1, 1), (256, 1), (257, 2), (65536, 2), (65537, 3)] {
             // The size of the last tile does not count.
-            let tiles = [vec![7; length], vec![9; LAST]];
+            let tiles = [&vec![7; length][..], &[9; LAST]];
             set_size_bytes(&mut info, &tiles);
             assert_eq!(info.size_bytes, bytes, "{length}");
 

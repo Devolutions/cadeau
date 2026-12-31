@@ -222,7 +222,6 @@ impl Analysis {
         (self.moved_count, self.film_count, self.new_count) = (0, 0, 0);
         self.older_counts = [0; MAX_OLDER];
         resize(&mut self.motions, superblock_count, None)?;
-        self.films.clear();
         resize(&mut self.films, superblock_count, false)?;
         self.look_at_all(pictures, threads)?;
         let mut residuals = Residuals::default();
@@ -260,12 +259,14 @@ impl Analysis {
         if columns == 0 {
             return Ok(());
         }
+        let films = &self.films;
         let look_at_rows = |(first_row, squares): (usize, &mut [Square])| {
             for (index, square) in squares.iter_mut().enumerate() {
                 let (row, column) = (first_row + index / columns, index % columns);
                 let mask = pictures.changes.superblock(row / SUPERBLOCK, column / SUPERBLOCK);
                 if mask >> (row % SUPERBLOCK * SUPERBLOCK + column % SUPERBLOCK) & 1 == 1 {
-                    *square = look(pictures, (row, column), true);
+                    let was_film = films[row / SUPERBLOCK * columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK];
+                    *square = look(pictures, (row, column), true, was_film);
                 }
             }
         };
@@ -303,6 +304,8 @@ impl Analysis {
     fn find_motion(&mut self, pictures: &Pictures<'_>, (row, column): (usize, usize), mask: u64, film_count: usize) {
         const MIN_SQUARES: usize = 8;
         const FIRST_STEP: i32 = 16;
+        /// When there is already a motion from the previous frame.
+        const NEXT_STEP: i32 = 4;
 
         let superblock_columns = self.columns.div_ceil(SUPERBLOCK);
         let index = row * superblock_columns + column;
@@ -328,7 +331,8 @@ impl Analysis {
         {
             found = search.compare(motion).map_or(found, |other| found.or(other));
         }
-        let motion = search.refine(found, FIRST_STEP).motion;
+        let first_step = if last.is_some() { NEXT_STEP } else { FIRST_STEP };
+        let motion = search.refine(found, first_step).motion;
         self.motions[index] = Some(motion);
         for (row, column) in self.squares_of((row, column), mask) {
             let square = &mut self.squares[row * self.columns + column];
@@ -379,7 +383,7 @@ impl Analysis {
                     let index = row * self.columns + column;
                     let is_bad = qualities[index] > quantizer.saturating_add(MIN_GAIN);
                     if is_bad && self.squares[index].origin == Origin::Unchanged {
-                        let square = look(pictures, (row, column), false);
+                        let square = look(pictures, (row, column), false, false);
                         add_residual(&square, &mut chosen);
                         self.squares[index] = square;
                         chosen_count += 1;
@@ -480,7 +484,7 @@ fn difference(
 }
 
 /// Looks at a square, whose position is in squares.
-fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) -> Square {
+fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool, was_film: bool) -> Square {
     let (x, y) = (column * SQUARE, row * SQUARE);
     let mut square = Square {
         differences: [u32::MAX; MOTIONS],
@@ -518,8 +522,19 @@ fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) 
     // The other samples have the value of one before them in the square.
     const FIRST_COLUMN: u64 = 0x0101_0101_0101_0101;
     const FIRST_ROW: u64 = 0xFF;
+    /// A film has so many colours that it is enough to count those of some samples.
+    const FILM_SAMPLES: u32 = 16;
+    const MAX_FILM_COLOURS: usize = 12;
     let mut firsts = (not_left | FIRST_COLUMN) & (not_above | FIRST_ROW);
-    while firsts != 0 {
+    let limit = if was_film { FILM_SAMPLES } else { u32::MAX };
+    for count in 0.. {
+        if firsts == 0 {
+            break;
+        }
+        if count == limit && square.colours.count() > MAX_FILM_COLOURS {
+            square.colours = Colours::ALL;
+            break;
+        }
         let index = firsts.trailing_zeros() as usize;
         square.colours.insert(samples[index / SQUARE][index % SQUARE]);
         firsts &= firsts - 1;
@@ -537,7 +552,9 @@ fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) 
     if let Some((_, reference)) = pictures.previous {
         let end = (pictures.source.width, pictures.source.height);
         let motions = std::iter::once(Move::default()).chain(pictures.moves.iter().copied());
-        for (sum, motion) in square.differences[..LOCAL].iter_mut().zip(motions) {
+        // The superblocks of a film have their own motion.
+        let count = if was_film { 1 } else { LOCAL };
+        for (sum, motion) in square.differences[..count].iter_mut().zip(motions) {
             *sum = difference(pictures.source.planes[0], reference, (row, column), motion, end);
         }
     }
@@ -631,7 +648,7 @@ mod tests {
             });
             let sum: i32 = places.clone().map(|(x, y)| i32::from(sample(x, y))).sum();
 
-            let square = look(&pictures, (row, column), true);
+            let square = look(&pictures, (row, column), true, false);
             assert_eq!(square.edges, edges.sum::<u32>());
             assert_eq!(square.mean, (sum + 32) >> 6);
             assert_eq!(square.colours, places.map(|(x, y)| sample(x, y)).collect());

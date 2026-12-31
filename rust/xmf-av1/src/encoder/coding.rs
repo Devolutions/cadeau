@@ -3,18 +3,18 @@
 use std::ops::Range;
 
 use super::distortion::{absolute_sum, subtract};
-use super::memory::{boxed, filled, reserve, Boxed, OutOfMemory};
+use super::memory::{boxed, reserve, resize, Boxed, OutOfMemory};
 use super::quantize::{LevelRange, Quantized, Quantizer};
 use super::samples::Samples;
 use crate::block::coefficients::{code, code_all_zero, CoefBlock};
-use crate::block::{chroma_tx_size, Block, CoefContexts, FrameInfo, TileCoder};
+use crate::block::{self, chroma_tx_size, Block, BlockMap, CoefContexts, FrameInfo, TileCoder};
 use crate::entropy::{Cdfs, RangeEncoder};
 use crate::filter::{BlockGrids, EdgeCell};
-use crate::picture::Plane;
-use crate::recon::{Reconstruction, ReferenceList, Surroundings};
+use crate::picture::{resize_planes, Plane};
+use crate::recon::{self, Reconstruction, ReferenceList, Surroundings};
 use crate::transform::forward::{forward_transform, MAX_COEFS};
 use crate::transform::InverseTransform;
-use crate::types::{TxSize, TxType, INTRA_FRAME, LAST_FRAME};
+use crate::types::{BlockSize, MotionVector, TxSize, TxType, INTRA_FRAME, LAST_FRAME};
 
 /// Quantizer that has about the same error as chroma samples that were not corrected.
 const BAD_QUALITY: u8 = 180;
@@ -44,6 +44,38 @@ struct Scratch {
     residual: [i16; MAX_SAMPLES],
     coefs: [i16; MAX_COEFS],
     quantized: [Quantized; 2],
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        let quantized = || Quantized {
+            levels: [0; MAX_COEFS],
+            coefs: [0; MAX_COEFS],
+        };
+        Self {
+            residual: [0; MAX_SAMPLES],
+            coefs: [0; MAX_COEFS],
+            quantized: [quantized(), quantized()],
+        }
+    }
+}
+
+/// Whether the identity transform can be better than the DCT, from the coefficients of the DCT.
+///
+/// Those of the identity transform are the residual with a factor. Both have about the same sum of squares, so the one
+/// with the smaller sum of absolute values has more zeros.
+fn can_be_identity(size: TxSize, residual: &[i16], coefs: &[i16]) -> bool {
+    let factor = if size.width_log2() + size.height_log2() > 8 {
+        4
+    } else {
+        8
+    };
+    absolute_sum(residual) * factor <= absolute_sum(coefs) / 4 * 5
+}
+
+/// What says that a block has the same luma prediction. The candidates all use the last picture.
+fn predicted_luma(block: &Block) -> (usize, usize, BlockSize, MotionVector) {
+    (block.row, block.column, block.info.size, block.info.mvs[0])
 }
 
 /// Which part of the residual to code.
@@ -76,6 +108,10 @@ pub struct BlockWriter<'a> {
     origin: (usize, usize),
     /// Whether the chroma of the block is worse than what its quality says.
     has_chroma_error: bool,
+    /// Whether the superblock looks like a film.
+    pub is_film: bool,
+    /// Position and motion of the inter block whose luma samples are already predicted.
+    predicted: Option<(usize, usize, BlockSize, MotionVector)>,
     /// Transforms of the block.
     transforms: Vec<CodedTransform>,
     /// Levels of these transforms that have some.
@@ -85,12 +121,27 @@ pub struct BlockWriter<'a> {
     tx_types: [[TxType; CHUNK]; CHUNK],
 }
 
+/// Results of a tile, or of a whole frame.
+#[derive(Debug, Default)]
+pub struct Results {
+    pub planes: [Plane<u8>; 3],
+    pub grids: BlockGrids,
+    /// For each square of 8x8, the quantizer of its last residual.
+    pub qualities: Vec<u8>,
+}
+
 /// Memory of a tile, which the next frames use again.
 #[derive(Debug, Default)]
 pub struct TileMemory {
-    pub planes: [Plane<u8>; 3],
+    pub results: Results,
     /// The symbols.
     pub data: Vec<u8>,
+    map: BlockMap,
+    coder: Option<block::TileMemory>,
+    recon: Option<recon::Scratch<u8>>,
+    transforms: Vec<CodedTransform>,
+    levels: Vec<i32>,
+    scratch: Option<Boxed<Scratch>>,
 }
 
 /// What a tile gives to the frame.
@@ -100,12 +151,9 @@ pub struct WrittenTile {
     pub origin: (usize, usize),
     /// Width, in units of 4 samples.
     pub columns: usize,
-    pub data: Vec<u8>,
-    pub planes: [Plane<u8>; 3],
     pub cdfs: Cdfs,
-    pub grids: BlockGrids,
-    /// For each square of 8x8, the quantizer of its last residual.
-    pub qualities: Vec<u8>,
+    /// Has the results.
+    pub memory: TileMemory,
 }
 
 impl<'a> BlockWriter<'a> {
@@ -122,35 +170,59 @@ impl<'a> BlockWriter<'a> {
         /// Rounds levels down a little more than up: zeros and small levels take less bits.
         const ROUNDING: u32 = 28;
 
-        let quantized = || Quantized {
-            levels: [0; MAX_COEFS],
-            coefs: [0; MAX_COEFS],
-        };
         let quantizer = Quantizer::new(frame.header.quant.base_index, ROUNDING);
         let encoder = RangeEncoder::with_memory(memory.data, frame.header.updates_cdfs);
-        let mut levels = Vec::new();
+        let Results {
+            mut planes,
+            mut grids,
+            mut qualities,
+        } = memory.results;
+        let (colour, side) = (&frame.sequence.colour, frame.superblock4());
+        resize_planes(&mut planes, colour, side, (rows.len(), columns.len()), 0)?;
+        grids.reset(frame, rows.len(), columns.len())?;
+        qualities.clear();
+        resize(
+            &mut qualities,
+            rows.len() * columns.len() / 4,
+            frame.header.quant.base_index,
+        )?;
+        let mut levels = memory.levels;
+        levels.clear();
         reserve(&mut levels, MAX_SAMPLES * 3 / 2)?;
+        let scratch = match memory.scratch {
+            Some(scratch) => scratch,
+            None => boxed(Scratch::default())?,
+        };
+        let recon_memory = match memory.recon {
+            Some(memory) => memory,
+            None => recon::Scratch::new()?,
+        };
+        let coder_memory = match memory.coder {
+            Some(memory) => memory,
+            None => block::TileMemory::new()?,
+        };
+        let origin = (rows.start, columns.start);
+        let mut recon = Reconstruction::with_scratch(frame, references, origin, recon_memory);
+        recon.planes = planes;
         Ok(Self {
-            recon: Reconstruction::new(frame, references, &rows, &columns, memory.planes)?,
-            qualities: filled(frame.header.quant.base_index, rows.len() * columns.len() / 4)?,
-            grids: BlockGrids::new(frame, rows.len(), columns.len())?,
+            recon,
+            qualities,
+            grids,
             references,
             source,
             zero_limit: quantizer.zero_limit(),
             quantizer,
             rows: rows.len(),
             columns: columns.len(),
-            origin: (rows.start, columns.start),
+            origin,
             has_chroma_error: false,
-            transforms: Vec::new(),
+            is_film: false,
+            predicted: None,
+            transforms: memory.transforms,
             levels,
-            scratch: boxed(Scratch {
-                residual: [0; MAX_SAMPLES],
-                coefs: [0; MAX_COEFS],
-                quantized: [quantized(), quantized()],
-            })?,
+            scratch,
             tx_types: [[TxType::DctDct; CHUNK]; CHUNK],
-            coder: TileCoder::new(frame, rows, columns, encoder, cdfs)?,
+            coder: TileCoder::with_memory(frame, rows, columns, encoder, cdfs, memory.map, coder_memory)?,
         })
     }
 
@@ -162,16 +234,46 @@ impl<'a> BlockWriter<'a> {
         reserve(self.coder.coder.data_mut(), MAX_BYTES)
     }
 
-    pub fn finish(self) -> WrittenTile {
+    pub fn finish(mut self) -> WrittenTile {
+        let planes = std::mem::take(&mut self.recon.planes);
+        let encoder = std::mem::replace(&mut self.coder.coder, RangeEncoder::with_memory(Vec::new(), false));
+        let cdfs = self.coder.cdfs.clone();
+        let (map, coder) = self.coder.finish();
         WrittenTile {
             origin: self.origin,
             columns: self.columns,
-            data: self.coder.coder.finish(),
-            planes: self.recon.planes,
-            cdfs: self.coder.cdfs,
-            grids: self.grids,
-            qualities: self.qualities,
+            cdfs,
+            memory: TileMemory {
+                results: Results {
+                    planes,
+                    grids: self.grids,
+                    qualities: self.qualities,
+                },
+                data: encoder.finish(),
+                map,
+                coder: Some(coder),
+                recon: Some(self.recon.into_scratch()),
+                transforms: self.transforms,
+                levels: self.levels,
+                scratch: Some(self.scratch),
+            },
         }
+    }
+
+    /// Predicts the luma samples of a block with one of the previous pictures, to compare motions.
+    pub fn predict_luma(&mut self, block: &Block) {
+        let around = self.recon.surroundings(&self.coder.map, block);
+        self.recon.predict_inter_planes(&self.coder.map, block, &around, 0..1);
+        self.predicted = Some(predicted_luma(block));
+    }
+
+    /// Predicts the luma samples of an intra block that has one transform, to compare modes.
+    pub fn predict_intra_luma(&mut self, block: &Block, around: &Surroundings) {
+        let place = self.recon.place(block, 0);
+        let maps = &self.coder.colour_maps;
+        self.recon
+            .predict_intra(block, around, maps, 0, place, block.transforms.size);
+        self.predicted = None;
     }
 
     /// Writes a block whose modes are chosen. Whether it has a residual is only known here.
@@ -182,12 +284,16 @@ impl<'a> BlockWriter<'a> {
         block.quantizer_index = self.coder.frame.header.quant.base_index;
         block.transforms.size = size.largest_tx();
         if block.info.is_inter {
-            block.transforms = crate::block::TransformTree::largest(size);
+            block.transforms = block::TransformTree::largest(size);
             if !self.copy_block(block) {
-                self.recon.predict_inter(&self.coder.map, block, &around);
+                let first = usize::from(self.predicted == Some(predicted_luma(block)));
+                let end = if block.has_chroma { 3 } else { 1 };
+                self.recon
+                    .predict_inter_planes(&self.coder.map, block, &around, first..end);
             }
         }
 
+        self.predicted = None;
         self.transforms.clear();
         self.levels.clear();
         self.has_chroma_error = false;
@@ -391,7 +497,10 @@ impl<'a> BlockWriter<'a> {
         }
         // The basis functions of a transform are at most `2 / sqrt(count)`.
         let sum = sum >> ((size.width_log2() + size.height_log2()) / 2);
-        if sum <= self.zero_limit {
+        // With a few times the limit, there are almost never levels either, and this is much faster. In a film, losing a
+        // few of them does not make the colours worse.
+        let factor = if plane == 0 || self.is_film { 12 } else { 10 };
+        if sum * 4 <= self.zero_limit * factor {
             return;
         }
 
@@ -411,7 +520,7 @@ impl<'a> BlockWriter<'a> {
 
             let range = quantize(TxType::DctDct, coefs, first);
             let has_identity = size.largest_side() < 3 || (block.info.is_inter && size.largest_side() == 3);
-            let is_usual = !has_identity || range.count < 2 || {
+            let is_usual = !has_identity || range.count < 2 || !can_be_identity(size, residual, &coefs[..count]) || {
                 let cost = |bits: u32, error: u32| (bits * BIT_WORTH).saturating_add(error);
                 let first_error = self.quantizer.error(size, &coefs[..count], &first.coefs[..count]);
                 let first_cost = cost(level_bits(&first.levels[..count], range), first_error);

@@ -6,14 +6,13 @@ use std::time::Duration;
 
 use super::analysis::{Analysis, Pictures};
 use super::changes::Changes;
-use super::coding::TileMemory;
-use super::coding::WrittenTile;
+use super::coding::{Results, TileMemory, WrittenTile};
 use super::config::EncoderConfig;
 use super::error::{ConfigError, EncodeError};
 use super::headers::{frame_header, sequence_header, FrameSettings};
 use super::history::{History, Placement, StoredPicture, MAX_OLDER};
 use super::image::{Image, Source};
-use super::memory::{filled, OutOfMemory};
+use super::memory::{reserve, resize, OutOfMemory};
 use super::moves::MoveFinder;
 use super::rate::{RateControl, Residuals};
 use super::samples::Samples;
@@ -54,7 +53,7 @@ pub struct Encoder {
     analysis: Analysis,
     /// Memory for the next image and its picture.
     source: Option<Source>,
-    spare: [Plane<u8>; 3],
+    spare: Results,
     /// Memory for the tiles.
     tile_memory: Vec<TileMemory>,
 }
@@ -211,21 +210,29 @@ impl Encoder {
             let columns = tiles.column_starts.windows(2);
             columns.map(|columns| (rows[0]..rows[1], columns[0]..columns[1]))
         });
-        let mut memory = std::mem::take(&mut self.tile_memory);
-        memory.resize_with(tiles.count().max(memory.len()), Default::default);
-        let jobs: Vec<_> = areas.zip(memory).collect();
-        let tiles = run_jobs(self.config.threads, jobs, |(area, memory)| {
-            encode_tile(&info, &references, area, &input, cdfs.clone(), memory)
+        let count = tiles.count().max(self.tile_memory.len());
+        reserve(&mut self.tile_memory, count)?;
+        self.tile_memory.resize_with(count, Default::default);
+        let mut jobs = Vec::new();
+        reserve(&mut jobs, tiles.count())?;
+        jobs.extend(areas.zip(&mut self.tile_memory));
+        let written = run_jobs(self.config.threads, jobs, |(area, memory)| {
+            encode_tile(&info, &references, area, &input, cdfs.clone(), std::mem::take(memory))
         })?;
-        let mut tiles = tiles.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let mut tiles = Vec::new();
+        reserve(&mut tiles, written.len())?;
+        for tile in written {
+            tiles.push(tile?);
+        }
         let context_tile = (0..tiles.len())
-            .max_by_key(|index| tiles[*index].data.len())
+            .max_by_key(|index| tiles[*index].memory.data.len())
             .unwrap_or(0);
         let mut new_cdfs = tiles[context_tile].cdfs.clone();
         new_cdfs.reset_counts();
-        let data: Vec<_> = tiles.iter_mut().map(|tile| std::mem::take(&mut tile.data)).collect();
-        let (mut new_planes, grids, new_qualities) = join_tiles(&info, tiles, &mut self.spare, &mut self.tile_memory)?;
-        filter_frame(&info, &mut new_planes, &grids, &[], self.config.threads)?;
+        let mut results = std::mem::take(&mut self.spare);
+        join_tiles(&info, &mut tiles, &mut results)?;
+        filter_frame(&info, &mut results.planes, &results.grids, &[], self.config.threads)?;
+        let data: Vec<_> = tiles.iter().map(|tile| &tile.memory.data[..]).collect();
 
         let mut packet = Vec::new();
         if is_key {
@@ -237,20 +244,22 @@ impl Encoder {
         header.write(&mut w, &self.sequence, &self.history.headers());
         write_frame(w, &header.tiles, &data, &mut packet)?;
         self.rate.finish(packet.len());
-        for (memory, data) in self.tile_memory.iter_mut().zip(data) {
-            memory.data = data;
+        for (memory, tile) in self.tile_memory.iter_mut().zip(tiles) {
+            *memory = tile.memory;
         }
 
         self.cdfs = Some(new_cdfs);
         let picture = StoredPicture {
             source: image_copy,
-            planes: new_planes,
-            qualities: new_qualities,
+            planes: std::mem::take(&mut results.planes),
+            qualities: std::mem::take(&mut results.qualities),
             header: Arc::new(header),
         };
         if let Some(old) = self.history.store(placement, picture) {
-            (self.source, self.spare) = (Some(old.source), old.planes);
+            self.source = Some(old.source);
+            (results.planes, results.qualities) = (old.planes, old.qualities);
         }
+        self.spare = results;
         Ok(Packet { data: packet, is_key })
     }
 
@@ -286,47 +295,35 @@ impl Encoder {
     }
 }
 
-/// Puts the tiles together. The memory of the planes comes from `spare`, and the one of the tiles goes to `free`.
-fn join_tiles(
-    frame: &FrameInfo<'_>,
-    mut tiles: Vec<WrittenTile>,
-    spare: &mut [Plane<u8>; 3],
-    free: &mut Vec<TileMemory>,
-) -> Result<([Plane<u8>; 3], BlockGrids, Vec<u8>), OutOfMemory> {
-    if tiles.len() == 1 {
-        let tile = tiles.remove(0);
-        free.push(TileMemory {
-            planes: std::mem::take(spare),
-            ..TileMemory::default()
-        });
-        return Ok((tile.planes, tile.grids, tile.qualities));
+/// Puts the tiles together.
+fn join_tiles(frame: &FrameInfo<'_>, tiles: &mut [WrittenTile], results: &mut Results) -> Result<(), OutOfMemory> {
+    if let [tile] = tiles {
+        std::mem::swap(&mut tile.memory.results, results);
+        return Ok(());
     }
-    let mut planes = std::mem::take(spare);
-    for (index, plane) in planes.iter_mut().enumerate() {
+    for (index, plane) in results.planes.iter_mut().enumerate() {
         let shift = usize::from(index > 0);
         let size = ((frame.columns * 4) >> shift, (frame.rows * 4) >> shift);
         plane.resize(size, size)?;
     }
-    let mut grids = BlockGrids::new(frame, frame.rows, frame.columns)?;
+    results.grids.reset(frame, frame.rows, frame.columns)?;
     let columns = frame.columns / 2;
-    let mut qualities = filled(0, columns * frame.rows / 2)?;
+    results.qualities.clear();
+    resize(&mut results.qualities, columns * frame.rows / 2, 0)?;
     for tile in tiles {
         let (row, column) = tile.origin;
-        for (index, plane) in planes.iter_mut().enumerate() {
+        let part = &tile.memory.results;
+        for (index, plane) in results.planes.iter_mut().enumerate() {
             let shift = usize::from(index > 0);
-            plane.paste((row * 4) >> shift, (column * 4) >> shift, &tile.planes[index]);
+            plane.paste((row * 4) >> shift, (column * 4) >> shift, &part.planes[index]);
         }
-        grids.paste((row, column), &tile.grids);
-        let lines = qualities.chunks_exact_mut(columns).skip(row / 2);
-        for (line, values) in lines.zip(tile.qualities.chunks_exact(tile.columns / 2)) {
+        results.grids.paste((row, column), &part.grids);
+        let lines = results.qualities.chunks_exact_mut(columns).skip(row / 2);
+        for (line, values) in lines.zip(part.qualities.chunks_exact(tile.columns / 2)) {
             line[column / 2..][..values.len()].copy_from_slice(values);
         }
-        free.push(TileMemory {
-            planes: tile.planes,
-            ..TileMemory::default()
-        });
     }
-    Ok((planes, grids, qualities))
+    Ok(())
 }
 
 impl fmt::Debug for Encoder {

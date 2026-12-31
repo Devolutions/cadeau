@@ -121,19 +121,8 @@ pub struct TileCoder<'a, C> {
 }
 
 impl<'a, C> TileCoder<'a, C> {
-    /// Starts a tile. The positions are in units of 4 samples.
-    pub fn new(
-        frame: &'a FrameInfo<'a>,
-        rows: Range<usize>,
-        columns: Range<usize>,
-        coder: C,
-        cdfs: Cdfs,
-    ) -> Result<Self, OutOfMemory> {
-        let memory = TileMemory::new()?;
-        Self::with_memory(frame, rows, columns, coder, cdfs, BlockMap::default(), memory)
-    }
-
-    /// The same as [`Self::new`], with the memory of another tile. The blocks of `map` are removed.
+    /// Starts a tile, with the memory of another one. The positions are in units of 4 samples. The blocks of `map` are
+    /// removed.
     pub fn with_memory(
         frame: &'a FrameInfo<'a>,
         rows: Range<usize>,

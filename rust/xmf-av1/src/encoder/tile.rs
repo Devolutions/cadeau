@@ -109,6 +109,7 @@ pub fn encode_tile<'a>(
             tile.writer.start_superblock()?;
             tile.writer.coder.start_superblock()?;
             tile.writer.recon.start_superblock(&tile.writer.coder.map, row, column);
+            tile.writer.is_film = input.analysis.has_film_at(row / 2, column / 2);
             tile.choose(row, column);
             tile.encode_square((row, column), (0, 0), 3);
             let place = (row - rows.start, column - columns.start);
@@ -363,9 +364,11 @@ impl TileEncoder<'_> {
 
     fn encode_residual(&mut self, row: usize, column: usize, size: BlockSize, square: &Square) {
         let inter = self.best_inter(row, column, size);
-        let good_cost = self
-            .costs
-            .residual(square.detail / 4, size.width() * size.height() / 64);
+        let count = size.width() * size.height() / 64;
+        // Intra prediction is almost never better in a film, even when the motion is not good.
+        let is_film = square.is_film(count) && self.input.analysis.has_film_at(row / 2, column / 2);
+        let detail = if is_film { square.detail } else { square.detail / 4 };
+        let good_cost = self.costs.residual(detail, count);
         let mut plan = match inter {
             Some(inter) if inter.cost <= good_cost => inter,
             inter => {
@@ -427,7 +430,6 @@ impl TileEncoder<'_> {
         block.info.refs = [INTRA_FRAME, NO_REF];
         block.transforms.size = size.largest_tx();
         let around = self.writer.recon.surroundings(&self.writer.coder.map, &block);
-        let place = self.writer.recon.place(&block, 0);
         let mut best = (u32::MAX, IntraMode::Dc);
         for (mode, mode_cost) in MODES {
             // The next modes cost more, even with no residual.
@@ -435,11 +437,7 @@ impl TileEncoder<'_> {
                 break;
             }
             block.info.y_mode = mode;
-            let maps = &self.writer.coder.colour_maps;
-            let tx_size = size.largest_tx();
-            self.writer
-                .recon
-                .predict_intra(&block, &around, maps, 0, place, tx_size);
+            self.writer.predict_intra_luma(&block, &around);
             let cost = self.residual_cost(&block) + mode_cost;
             best = best.min((cost, mode));
         }
@@ -451,6 +449,11 @@ impl TileEncoder<'_> {
     fn best_inter(&mut self, row: usize, column: usize, size: BlockSize) -> Option<Plan> {
         /// Cost of a bit of the motion vector, in sums of absolute differences.
         const MOTION_BIT_COST: u32 = 8;
+        /// Mean difference of the samples that is worth a search, and its first step.
+        const SEARCH: (u32, i32) = (1, 8);
+        /// The same in films, where the superblock already has a motion. Blocks with the same one as those around take
+        /// fewer bits.
+        const FILM_SEARCH: (u32, i32) = (4, 1);
 
         let reference = self.reference?;
         let (x, y) = (column * 4, row * 4);
@@ -481,8 +484,9 @@ impl TileEncoder<'_> {
             };
             found = search.compare(motion).map_or(found, |other| found.or(other));
         }
-        if found.sad > (size.width() * size.height()) as u32 {
-            found = search.refine(found, 8);
+        let (min_difference, first_step) = if local.is_some() { FILM_SEARCH } else { SEARCH };
+        if found.sad > (size.width() * size.height()) as u32 * min_difference {
+            found = search.refine(found, first_step);
         }
 
         let samples = (size.width(), size.height());
@@ -524,9 +528,7 @@ impl TileEncoder<'_> {
                 continue;
             };
             let block = inter_block(row, column, size, mv);
-            let around = self.writer.recon.surroundings(&self.writer.coder.map, &block);
-            // Only luma, because the block does not say that it has chroma.
-            self.writer.recon.predict_inter(&self.writer.coder.map, &block, &around);
+            self.writer.predict_luma(&block);
             let cost = self.residual_cost(&block) + motion_cost(mv);
             if cost < plan.cost {
                 plan = Plan { block, cost };

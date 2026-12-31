@@ -1,5 +1,7 @@
 //! Inter prediction of a block: `compute_prediction()` and section 7.11.3 of the specification.
 
+use std::ops::Range;
+
 use super::intra::IntraPrediction;
 use super::{Reconstruction, Reference, Surroundings};
 use crate::block::{Block, BlockInfo, BlockMap, Compound, MotionMode};
@@ -157,9 +159,14 @@ impl<'a, S: Sample> Reconstruction<'a, S> {
 
     /// Predicts all planes of an inter block that is already in the map.
     pub fn predict_inter(&mut self, map: &BlockMap, block: &Block, around: &Surroundings) {
+        self.predict_inter_planes(map, block, around, 0..if block.has_chroma { 3 } else { 1 });
+    }
+
+    /// The same for some planes only.
+    pub fn predict_inter_planes(&mut self, map: &BlockMap, block: &Block, around: &Surroundings, planes: Range<usize>) {
         let local_warp = local_warp(block);
         let size = block.info.size;
-        for plane in 0..if block.has_chroma { 3 } else { 1 } {
+        for plane in planes {
             let (x, y) = self.shifts(plane);
             let (row, column) = self.place(block, plane);
             let mut area = Area {
