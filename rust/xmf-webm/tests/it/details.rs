@@ -271,6 +271,24 @@ fn details_are_only_kept_on_request() {
 }
 
 #[test]
+fn recordings_give_the_additional_data_when_all_is_kept() {
+    let mut header = SegmentHeader::new("test");
+    header.add_track(transparent_track()).unwrap();
+    let bytes = encode(&header, 15);
+    for (options, is_kept) in [(keep_all(), true), (RemuxOptions::default(), false)] {
+        let mut frames = Recording::parse_with(Cursor::new(&bytes), options)
+            .unwrap()
+            .into_frames();
+        for (_, _, data, additions) in read(&bytes).1 {
+            let packet = frames.next_packet().unwrap().unwrap();
+            assert_eq!(packet.frame.data, data);
+            assert_eq!(packet.additions, if is_kept { &additions[..] } else { &[] });
+        }
+        assert!(frames.next_packet().unwrap().is_none());
+    }
+}
+
+#[test]
 fn details_of_other_programs_are_read() {
     let bytes = detailed_recording().encode();
     let (header, packets) = read(&remux(&bytes, keep_all()));

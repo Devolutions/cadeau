@@ -409,7 +409,7 @@ impl<R: Read + Seek> Recording<R> {
             muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
         }
         let mut frames = self.into_frames();
-        while let Some(packet) = frames.next_packet(true)? {
+        while let Some(packet) = frames.read_packet(true)? {
             muxer.write_unless_empty(packet)?;
         }
         Ok(muxer.finalize()?)
@@ -560,13 +560,22 @@ impl<R: Read + Seek> Frames<R> {
     /// Fails when a cluster starts with an invalid block, when a timestamp is out of range, when a key is absent or wrong, or
     /// when the input fails. There are no more frames after an error.
     pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RemuxError> {
-        Ok(self.next_packet(false)?.map(|packet| packet.frame))
+        Ok(self.next_packet()?.map(|packet| packet.frame))
     }
 
-    /// Returns the next frame with the duration of its block, which only matters for text.
+    /// Returns the next frame, like [`next_frame`](Self::next_frame), with the duration of its block, which only matters for text.
     ///
+    /// Its [additional data](Packet::additions), such as the transparency of a video, is empty without [`RemuxOptions::keep_all`].
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`next_frame`](Self::next_frame).
+    pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, RemuxError> {
+        self.read_packet(false)
+    }
+
     /// Without its key, an encrypted frame is an error, or is returned as it is in the file.
-    fn next_packet(&mut self, accepts_encrypted: bool) -> Result<Option<Packet<'_>>, RemuxError> {
+    fn read_packet(&mut self, accepts_encrypted: bool) -> Result<Option<Packet<'_>>, RemuxError> {
         if self.is_finished {
             return Ok(None);
         }
