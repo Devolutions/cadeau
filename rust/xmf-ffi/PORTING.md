@@ -328,6 +328,10 @@ The functions that no library exported are gone from the headers: `XmfVpxFrame_C
   `xmf.dll` written in C ignores this field, and then refuses the images in 4:4:4.
 - `XmfVpxEncoder_EncodeBgra` is new. The C library could only encode the images of its decoder. For 4:2:0, the last
   column and row of an odd size are repeated before the conversion, which otherwise makes their colors pale (see `xmf-color`).
+- `transparency` and `alpha_quantizer` of `XmfVpxEncoderQuantizerRange`, and `XmfVpxFrame_GetAlpha`, are new. A second encoder makes the
+  frames of the alpha, always in 4:2:0. Its quantizer never changes, so that the edges do not flicker, and it never drops a frame. Both
+  encoders make their key frames together, and a picture that the first one drops is not given to the second one. Without this option,
+  the packets are the same as before.
 - The copies of `XmfVpxFrame_GetBuffer` and `XmfVpxEncoder_GetEncodedFrame` are released with `XmfVpxEncoder_FreeEncodedFrame`.
   The caller can only use its own `free` if it has the same C runtime as the library.
 

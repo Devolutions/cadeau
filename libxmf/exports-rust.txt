@@ -132,6 +132,7 @@ XmfVpxEncoder_GetLastCreateError
 XmfVpxEncoder_GetLastError
 XmfVpxEncoder_GetPacket
 XmfVpxFrame_Destroy
+XmfVpxFrame_GetAlpha
 XmfVpxFrame_GetBuffer
 XmfVpxFrame_GetDuration
 XmfVpxFrame_GetFlags

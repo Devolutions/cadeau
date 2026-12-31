@@ -32,6 +32,17 @@ extern "C"
      */
     XMF_EXPORT int XmfVpxFrame_GetBuffer(const XmfVpxFrame *frame, const uint8_t **buffer, size_t *size);
 
+    /**
+     * Copies the compressed transparency, for the alpha of XmfWebMFrame or of XmfVideoDecoder_DecodeWithAlpha.
+     *
+     * @param frame  Pointer to the frame instance.
+     * @param buffer Receives the copy, or NULL if the encoder has no XmfVpxTransparency. It must be freed with
+     *               XmfVpxEncoder_FreeEncodedFrame.
+     * @param size   Receives the size of the copy, in bytes, or 0.
+     * @return 0 on success, non-zero on failure.
+     */
+    XMF_EXPORT int XmfVpxFrame_GetAlpha(const XmfVpxFrame *frame, const uint8_t **buffer, size_t *size);
+
 #ifdef __cplusplus
 }
 #endif

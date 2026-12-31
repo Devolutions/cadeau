@@ -256,6 +256,8 @@ pub(crate) fn quantizer_range(min_quantizer: i32, max_quantizer: i32) -> XmfVpxE
         min_quantizer,
         max_quantizer,
         image_format: i32::MIN,
+        transparency: i32::MIN,
+        alpha_quantizer: i32::MIN,
     }
 }
 

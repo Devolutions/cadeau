@@ -1,12 +1,12 @@
 use core::ffi::{c_int, c_uint, c_ulong, c_void};
-use core::mem::{offset_of, size_of};
+use core::mem::offset_of;
 use core::{mem, ptr, slice};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use xmf_color::{Plane, Size};
 
 use crate::guard;
-use crate::vpx::converted::ConvertedImage;
+use crate::vpx::converted::{BgraImage, ConvertedImage};
 use crate::vpx::image::format;
 use crate::vpx::{codec_error, codec_type, memory, CodecResult, XmfVpxFrame, XmfVpxImage, XmfVpxPacket};
 
@@ -80,9 +80,23 @@ pub struct XmfVpxEncoderQuantizerRange {
     pub min_quantizer: i32,
     pub max_quantizer: i32,
     /// `VPX_IMG_FMT_I420`, `VPX_IMG_FMT_I444` for VP9, or `XMF_VPX_UNSET` for the first one. Callers can have an older version
-    /// without this field.
+    /// without this field, or without the next ones.
     pub image_format: i32,
+    /// `XmfVpxTransparency`, or `XMF_VPX_UNSET` for opaque images.
+    pub transparency: i32,
+    /// Quantizer of all the frames of the transparency, from 0 to 63, or `XMF_VPX_UNSET` for the usual one.
+    pub alpha_quantizer: i32,
 }
+
+/// `XmfVpxTransparency`.
+mod transparency {
+    pub(super) const OPAQUE: i32 = 0;
+    pub(super) const TRANSPARENT: i32 = 1;
+    pub(super) const FLAT: i32 = 2;
+}
+
+/// The usual quantizer of the transparency.
+const ALPHA_QUANTIZER: u8 = 12;
 
 /// Result of a call to an encoder.
 #[repr(C)]
@@ -131,7 +145,17 @@ pub struct XmfVpxEncoder {
     needs_key_frame: bool,
     /// Memory for the images that come in BGRA.
     converted: ConvertedImage,
+    /// Encoder of the transparency, unless the images are opaque.
+    alpha: Option<AlphaEncoder>,
     last_error: XmfVpxEncoderError,
+}
+
+/// Encodes the transparency of the images, as the luma of a second video that has the same frames.
+#[derive(Debug)]
+struct AlphaEncoder {
+    codec: Codec,
+    /// Whether the colors that are fully transparent are replaced.
+    is_flat: bool,
 }
 
 #[derive(Debug)]
@@ -211,6 +235,7 @@ macro_rules! codec {
                 } = packet.updated_references;
                 Ok(Some(XmfVpxFrame {
                     data,
+                    alpha: Vec::new(),
                     timestamp: packet.timestamp,
                     // It has the same type as the duration of the caller, and libvpx converts it like this too.
                     #[allow(clippy::cast_possible_truncation)]
@@ -291,6 +316,22 @@ struct Options {
     /// Lowest and highest one, if they are set.
     quantizers: (Option<u8>, Option<u8>),
     image_format: ImageFormat,
+    /// `None` for opaque images.
+    alpha: Option<AlphaOptions>,
+}
+
+#[derive(Clone, Copy)]
+struct AlphaOptions {
+    quantizer: u8,
+    is_flat: bool,
+}
+
+/// What an encoder makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Colors,
+    /// It has a constant quantizer, and never drops a frame.
+    Transparency,
 }
 
 /// Settings of both codecs.
@@ -334,7 +375,8 @@ impl Picture<'static> {
 }
 
 impl Codec {
-    fn new(config: &XmfVpxEncoderConfig, options: &Options) -> Result<Self, XmfVpxEncoderError> {
+    /// Creates the encoder of the colors or of the transparency.
+    fn new(config: &XmfVpxEncoderConfig, options: &Options, content: Content) -> Result<Self, XmfVpxEncoderError> {
         let &XmfVpxEncoderConfig { width, height, .. } = config;
         let settings = Settings {
             bitrate: config.bitrate,
@@ -344,6 +386,7 @@ impl Codec {
                 config.timebase_den.try_into().unwrap_or(0),
             ),
             drop_frame_threshold: match config.preset {
+                _ if content == Content::Transparency => 0,
                 preset::SANE => 5,
                 preset::BEST_PERFORMANCE => 10,
                 _ => 0,
@@ -361,6 +404,10 @@ impl Codec {
                 codec_config.threads = config.threads.clamp(1, 8);
                 (codec_config.speed, codec_config.screen_content) = match config.preset {
                     preset::SANE => (Speed::Automatic(8), ScreenContent::On),
+                    // `LimitOvershoot` can drop frames.
+                    preset::BEST_PERFORMANCE if content == Content::Transparency => {
+                        (Speed::Automatic(12), ScreenContent::On)
+                    }
                     preset::BEST_PERFORMANCE => (Speed::Automatic(12), ScreenContent::LimitOvershoot),
                     _ => (Speed::Automatic(6), ScreenContent::On),
                 };
@@ -439,10 +486,13 @@ fn tile_columns_log2(threads: u32, width: u32) -> u8 {
 ///
 /// `range` must be null, or readable for the size that its first field tells. It does not need to be aligned.
 unsafe fn read_options(range: *const XmfVpxEncoderQuantizerRange) -> Option<Options> {
+    const FIELD_SIZE: usize = size_of::<i32>();
+
     if range.is_null() {
         return Some(Options {
             quantizers: (None, None),
             image_format: ImageFormat::I420,
+            alpha: None,
         });
     }
     // SAFETY: The caller guarantees that at least the first field is readable.
@@ -454,20 +504,31 @@ unsafe fn read_options(range: *const XmfVpxEncoderQuantizerRange) -> Option<Opti
     let fields = range.cast::<i32>();
     // SAFETY: The caller guarantees that the structure is readable for this size, and these fields come first in all versions.
     let [_, min_quantizer, max_quantizer] = unsafe { fields.cast::<[i32; 3]>().read_unaligned() };
-    let image_format = if size < size_of::<XmfVpxEncoderQuantizerRange>() {
-        UNSET
-    } else {
-        // SAFETY: Same as above. The size includes this field.
-        let [_, _, _, image_format] = unsafe { fields.cast::<[i32; 4]>().read_unaligned() };
-        image_format
+    // The fields that came later, by their position.
+    let read = |offset: usize| {
+        if size < offset + FIELD_SIZE {
+            return UNSET;
+        }
+        // SAFETY: Same as above. The size includes this field, and `offset` is the position of an `i32`.
+        unsafe { range.wrapping_byte_add(offset).cast::<i32>().read_unaligned() }
     };
+    let image_format = read(offset_of!(XmfVpxEncoderQuantizerRange, image_format));
+    let alpha_quantizer = read(offset_of!(XmfVpxEncoderQuantizerRange, alpha_quantizer));
     let check = |quantizer: i32| match u8::try_from(quantizer) {
         Ok(quantizer @ 0..=63) => Some(Some(quantizer)),
         _ if quantizer == UNSET => Some(None),
         _ => None,
     };
+    let quantizer = check(alpha_quantizer)?.unwrap_or(ALPHA_QUANTIZER);
+    let alpha = |is_flat| Some(AlphaOptions { quantizer, is_flat });
     Some(Options {
         quantizers: (check(min_quantizer)?, check(max_quantizer)?),
+        alpha: match read(offset_of!(XmfVpxEncoderQuantizerRange, transparency)) {
+            transparency::OPAQUE | UNSET => None,
+            transparency::TRANSPARENT => alpha(false),
+            transparency::FLAT => alpha(true),
+            _ => return None,
+        },
         image_format: match image_format {
             UNSET => ImageFormat::I420,
             _ => ImageFormat::new(image_format)?,
@@ -475,14 +536,42 @@ unsafe fn read_options(range: *const XmfVpxEncoderQuantizerRange) -> Option<Opti
     })
 }
 
+impl AlphaEncoder {
+    fn new(config: &XmfVpxEncoderConfig, options: AlphaOptions) -> Result<Self, XmfVpxEncoderError> {
+        let codec_options = Options {
+            quantizers: (Some(options.quantizer), Some(options.quantizer)),
+            // Players only use the luma, whatever the format of the colors.
+            image_format: ImageFormat::I420,
+            alpha: None,
+        };
+        Ok(Self {
+            codec: Codec::new(config, &codec_options, Content::Transparency)?,
+            is_flat: options.is_flat,
+        })
+    }
+}
+
 impl XmfVpxEncoder {
+    fn new(config: &XmfVpxEncoderConfig, options: &Options) -> Result<Self, XmfVpxEncoderError> {
+        let alpha = options.alpha.map(|alpha| AlphaEncoder::new(config, alpha));
+        Ok(Self {
+            codec: Codec::new(config, options, Content::Colors)?,
+            output: None,
+            needs_key_frame: false,
+            converted: ConvertedImage::default(),
+            alpha: alpha.transpose()?,
+            last_error: XmfVpxEncoderError::NONE,
+        })
+    }
+
     /// Encodes an image. After an error, the previous output can still be available.
     ///
     /// # Safety
     ///
     /// The samples of the image must still be valid: see [`XmfVpxImage`].
     unsafe fn encode(&mut self, image: &XmfVpxImage, timestamp: i64, duration: c_ulong, flags: u32) -> CodecResult<()> {
-        if image.is_high_bit_depth() || duration == 0 {
+        // These images do not have the transparency that the encoder needs.
+        if image.is_high_bit_depth() || duration == 0 || self.alpha.is_some() {
             return Err(codec_error::INVALID_PARAM);
         }
         // SAFETY: Same contract.
@@ -493,7 +582,7 @@ impl XmfVpxEncoder {
             format,
             planes,
         });
-        self.encode_picture(picture, timestamp, duration, flags)
+        self.encode_picture(picture, None, timestamp, duration, flags)
     }
 
     /// Same as [`Self::encode`], with an image in BGRA that has the size of the encoder.
@@ -527,15 +616,21 @@ impl XmfVpxEncoder {
         let data = unsafe { slice::from_raw_parts(bgra, len) };
 
         let mut converted = mem::take(&mut self.converted);
-        let planes = converted.convert(Plane { data, stride }, size, format);
-        let result = planes.and_then(|planes| {
-            let picture = Picture {
+        let image = BgraImage {
+            pixels: Plane { data, stride },
+            size,
+            is_flat: self.alpha.as_ref().is_some_and(|alpha| alpha.is_flat),
+        };
+        let planes = converted.convert(image, format, self.alpha.is_some());
+        let result = planes.and_then(|(planes, alpha)| {
+            let picture = |format, planes| Picture {
                 width,
                 height,
                 format,
                 planes,
             };
-            self.encode_picture(Some(picture), timestamp, duration, flags)
+            let alpha = alpha.map(|planes| picture(ImageFormat::I420, planes));
+            self.encode_picture(Some(picture(format, planes)), alpha, timestamp, duration, flags)
         });
         self.converted = converted;
         result
@@ -544,6 +639,7 @@ impl XmfVpxEncoder {
     fn encode_picture(
         &mut self,
         picture: Option<Picture<'_>>,
+        alpha: Option<Picture<'_>>,
         timestamp: i64,
         duration: c_ulong,
         flags: u32,
@@ -560,7 +656,24 @@ impl XmfVpxEncoder {
             Err(codec_error::MEM_ERROR) => self.needs_key_frame = true,
             _ => {}
         }
-        self.output = result?.map(Arc::new);
+        let mut frame = result?;
+        if let (Some(frame), Some(encoder), Some(_)) = (&mut frame, &mut self.alpha, &alpha) {
+            // Key frames come together. Otherwise, there would be no transparency after a seek. The other flags are the same, so that a
+            // frame that players can leave out has no transparency that others need.
+            let is_key_frame = frame.flags & frame_flag::KEY != 0;
+            let alpha = encoder.codec.encode(&Input {
+                picture: alpha,
+                timestamp,
+                duration,
+                flags: flags | select(is_key_frame, encode_flag::FORCE_KEY_FRAME),
+            });
+            // Until this succeeds, the colors are lost too, and both need a key frame.
+            self.needs_key_frame = true;
+            // This encoder does not drop frames.
+            frame.alpha = alpha?.ok_or(codec_error::ERROR)?.data;
+            self.needs_key_frame = false;
+        }
+        self.output = frame.map(Arc::new);
         Ok(())
     }
 
@@ -568,13 +681,16 @@ impl XmfVpxEncoder {
     fn flush(&mut self) {
         self.output = None;
         // In libvpx, this sets the origin of the timestamps if no frame did. So does a frame that a codec refuses.
-        let refused = self.codec.encode(&Input {
-            picture: None,
-            timestamp: 0,
-            duration: 1,
-            flags: 0,
-        });
-        debug_assert!(!matches!(refused, Ok(Some(_))), "the picture has a wrong size");
+        let alpha = self.alpha.as_mut().map(|alpha| &mut alpha.codec);
+        for codec in [Some(&mut self.codec), alpha].into_iter().flatten() {
+            let refused = codec.encode(&Input {
+                picture: None,
+                timestamp: 0,
+                duration: 1,
+                flags: 0,
+            });
+            debug_assert!(!matches!(refused, Ok(Some(_))), "the picture has a wrong size");
+        }
     }
 
     /// Remembers an error, and gives what the C functions return.
@@ -620,21 +736,13 @@ pub unsafe extern "C" fn XmfVpxEncoder_CreateEx(
     quantizer_range: *const XmfVpxEncoderQuantizerRange,
 ) -> *mut XmfVpxEncoder {
     let panicked = Err(XmfVpxEncoderError::from_codec(codec_error::ERROR));
-    let codec = guard(panicked, || {
+    let encoder = guard(panicked, || {
         // SAFETY: Same contract.
         let options = unsafe { read_options(quantizer_range) };
-        Codec::new(&config, &options.ok_or(XmfVpxEncoderError::INVALID_PARAM)?)
+        XmfVpxEncoder::new(&config, &options.ok_or(XmfVpxEncoderError::INVALID_PARAM)?)
     });
-    set_last_create_error(codec.as_ref().err().copied().unwrap_or(XmfVpxEncoderError::NONE));
-    codec.map_or(ptr::null_mut(), |codec| {
-        Box::into_raw(Box::new(XmfVpxEncoder {
-            codec,
-            output: None,
-            needs_key_frame: false,
-            converted: ConvertedImage::default(),
-            last_error: XmfVpxEncoderError::NONE,
-        }))
-    })
+    set_last_create_error(encoder.as_ref().err().copied().unwrap_or(XmfVpxEncoderError::NONE));
+    encoder.map_or(ptr::null_mut(), |encoder| Box::into_raw(Box::new(encoder)))
 }
 
 /// Encodes an image. Returns 0, or -1 if it fails: see [`XmfVpxEncoder_GetLastError`].
@@ -668,9 +776,11 @@ pub unsafe extern "C" fn XmfVpxEncoder_EncodeFrame(
     unsafe { with(encoder, -1, body) }
 }
 
-/// Same as [`XmfVpxEncoder_EncodeFrame`], with an image in BGRA that has the size of the encoder. The alpha is ignored.
+/// Same as [`XmfVpxEncoder_EncodeFrame`], with an image in BGRA that has the size of the encoder.
 ///
-/// This converts it to the format of the encoder, with the colors of the recorder: BT.709 and the full range.
+/// This converts it to the format of the encoder, with the colors of the recorder: BT.709 and the full range. The alpha is
+/// ignored, unless the encoder has the option for transparency. [`XmfVpxFrame_GetAlpha`](crate::XmfVpxFrame_GetAlpha) then gives
+/// it.
 ///
 /// # Safety
 ///
@@ -884,6 +994,7 @@ mod tests {
     const OPTIONS: Options = Options {
         quantizers: (Some(7), Some(41)),
         image_format: ImageFormat::I420,
+        alpha: None,
     };
 
     const DEFAULT: c_int = 0;
@@ -925,7 +1036,11 @@ mod tests {
                 expected.screen_content = screen_content;
                 expected.drop_frame_threshold = drop_frame_threshold;
                 (expected.min_quantizer, expected.max_quantizer) = (7, 41);
-                let codec = Codec::new(&settings(codec_type::VP8, preset, threads, 64), &OPTIONS);
+                let codec = Codec::new(
+                    &settings(codec_type::VP8, preset, threads, 64),
+                    &OPTIONS,
+                    Content::Colors,
+                );
                 let Ok(Codec::Vp8(encoder)) = codec else {
                     panic!("{codec:?}")
                 };
@@ -956,7 +1071,11 @@ mod tests {
                 expected.speed = speed;
                 expected.drop_frame_threshold = drop_frame_threshold;
                 (expected.min_quantizer, expected.max_quantizer) = (7, 41);
-                let codec = Codec::new(&settings(codec_type::VP9, preset, threads, 2048), &OPTIONS);
+                let codec = Codec::new(
+                    &settings(codec_type::VP9, preset, threads, 2048),
+                    &OPTIONS,
+                    Content::Colors,
+                );
                 let Ok(Codec::Vp9(encoder)) = codec else {
                     panic!("{codec:?}")
                 };

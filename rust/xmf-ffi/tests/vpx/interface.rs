@@ -64,7 +64,7 @@ fn structures_have_the_layout_of_the_headers() {
     assert_eq!(size_of::<XmfVpxDecoderConfig>(), 16);
     assert_eq!(size_of::<XmfVpxDecoderError>(), 8);
     assert_eq!(size_of::<XmfVpxEncoderConfig>(), 32);
-    assert_eq!(size_of::<XmfVpxEncoderQuantizerRange>(), 16);
+    assert_eq!(size_of::<XmfVpxEncoderQuantizerRange>(), 24);
     assert_eq!(size_of::<XmfVpxEncoderError>(), 8);
     assert_eq!(align_of::<XmfVpxEncoderConfig>(), 4);
 }

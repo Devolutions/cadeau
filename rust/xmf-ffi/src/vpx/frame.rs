@@ -1,4 +1,5 @@
 use core::ffi::{c_int, c_ulong};
+use core::ptr;
 use std::sync::Arc;
 
 use crate::guard;
@@ -8,6 +9,8 @@ use crate::vpx::memory;
 #[derive(Debug)]
 pub struct XmfVpxFrame {
     pub(super) data: Vec<u8>,
+    /// The frame of its transparency. It is empty if the images are opaque.
+    pub(super) alpha: Vec<u8>,
     pub(super) timestamp: i64,
     pub(super) duration: c_ulong,
     pub(super) flags: u32,
@@ -143,19 +146,55 @@ pub unsafe extern "C" fn XmfVpxFrame_GetBuffer(
     size: *mut usize,
 ) -> c_int {
     let body = |frame: &XmfVpxFrame| {
-        if buffer.is_null() || size.is_null() {
-            return -1;
-        }
-        let copy = memory::copy_to_c(&frame.data);
-        // SAFETY: The pointer is not null, so the caller guarantees that it is writable.
-        unsafe { buffer.write(copy) };
-        if copy.is_null() {
-            return -1;
-        }
-        // SAFETY: Same as above.
-        unsafe { size.write(frame.data.len()) };
-        0
+        // SAFETY: Same contract.
+        unsafe { copy(&frame.data, buffer, size) }
     };
     // SAFETY: Same contract.
     unsafe { with(frame, -1, body) }
+}
+
+/// Same as [`XmfVpxFrame_GetBuffer`], with the frame of the transparency. This gives null and 0 if the images are opaque.
+///
+/// # Safety
+///
+/// `frame` must be null or a valid frame, and the other pointers must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfVpxFrame_GetAlpha(
+    frame: *const XmfVpxFrame,
+    buffer: *mut *const u8,
+    size: *mut usize,
+) -> c_int {
+    let body = |frame: &XmfVpxFrame| {
+        if frame.alpha.is_empty() && !buffer.is_null() && !size.is_null() {
+            // SAFETY: The pointer is not null, so the caller guarantees that it is writable.
+            unsafe { buffer.write(ptr::null()) };
+            // SAFETY: Same as above.
+            unsafe { size.write(0) };
+            return 0;
+        }
+        // SAFETY: Same contract.
+        unsafe { copy(&frame.alpha, buffer, size) }
+    };
+    // SAFETY: Same contract.
+    unsafe { with(frame, -1, body) }
+}
+
+/// Gives a copy of the data, which is not empty. Returns 0, or -1 if a pointer is null or if there is not enough memory.
+///
+/// # Safety
+///
+/// The pointers must be null or writable.
+unsafe fn copy(data: &[u8], buffer: *mut *const u8, size: *mut usize) -> c_int {
+    if buffer.is_null() || size.is_null() {
+        return -1;
+    }
+    let copy = memory::copy_to_c(data);
+    // SAFETY: The pointer is not null, so the caller guarantees that it is writable.
+    unsafe { buffer.write(copy) };
+    if copy.is_null() {
+        return -1;
+    }
+    // SAFETY: Same as above.
+    unsafe { size.write(data.len()) };
+    0
 }

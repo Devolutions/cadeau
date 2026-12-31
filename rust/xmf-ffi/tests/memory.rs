@@ -93,7 +93,7 @@ fn noise_packet() -> Vec<u8> {
 }
 
 /// Checks each large allocation of an encoder, for its creation and its first frame.
-fn check(codec: c_int) {
+fn check(codec: c_int, is_transparent: bool) {
     let packet = noise_packet();
     let config = XmfVpxEncoderConfig {
         codec,
@@ -110,7 +110,12 @@ fn check(codec: c_int) {
         min_quantizer: 0,
         max_quantizer: 10,
         image_format: i32::MIN,
+        transparency: is_transparent.into(),
+        alpha_quantizer: 0,
     };
+    let bgra: Vec<u8> = (0..WIDTH * HEIGHT * 4)
+        .map(|index| (index.wrapping_mul(0x9e37_79b9) >> 13).to_le_bytes()[0])
+        .collect();
     unsafe {
         let decoder = XmfVpxDecoder_Create(XmfVpxDecoderConfig {
             codec: 0,
@@ -124,6 +129,13 @@ fn check(codec: c_int) {
         );
         let image = XmfVpxDecoder_GetNextFrame(decoder);
         assert!(!image.is_null());
+        let encode = |encoder, pts| {
+            if is_transparent {
+                XmfVpxEncoder_EncodeBgra(encoder, bgra.as_ptr(), WIDTH * 4, pts, 1, 0)
+            } else {
+                XmfVpxEncoder_EncodeFrame(encoder, image, pts, 1, 0)
+            }
+        };
 
         for index in 0.. {
             let (encoder, has_failed) = with_failure(index, || XmfVpxEncoder_CreateEx(config, &range));
@@ -137,7 +149,7 @@ fn check(codec: c_int) {
 
         for index in 0.. {
             let encoder = XmfVpxEncoder_CreateEx(config, &range);
-            let (result, has_failed) = with_failure(index, || XmfVpxEncoder_EncodeFrame(encoder, image, 0, 1, 0));
+            let (result, has_failed) = with_failure(index, || encode(encoder, 0));
             assert_eq!(
                 result,
                 if has_failed { -1 } else { 0 },
@@ -150,7 +162,7 @@ fn check(codec: c_int) {
                     "codec {codec}, allocation {index}"
                 );
                 // The encoder can still be used, and starts again with a key frame.
-                assert_eq!(XmfVpxEncoder_EncodeFrame(encoder, image, 1, 1, 0), 0);
+                assert_eq!(encode(encoder, 1), 0);
                 let packet = XmfVpxEncoder_GetPacket(encoder, &mut ptr::null());
                 let frame = XmfVpxPacket_GetFrame(packet);
                 assert_eq!(XmfVpxFrame_GetFlags(frame) & 1, 1, "codec {codec}, allocation {index}");
@@ -171,12 +183,14 @@ fn check(codec: c_int) {
 
 #[test]
 fn vp8_encoder_without_enough_memory_gives_an_error() {
-    check(0);
+    check(0, false);
+    check(0, true);
 }
 
 #[test]
 fn vp9_encoder_without_enough_memory_gives_an_error() {
-    check(1);
+    check(1, false);
+    check(1, true);
 }
 
 #[test]

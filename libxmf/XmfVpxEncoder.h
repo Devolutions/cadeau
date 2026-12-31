@@ -57,6 +57,25 @@ typedef struct
     XmfVpxEncoderPreset preset;
 } XmfVpxEncoderConfig;
 
+typedef enum
+{
+    /** The alpha of the images is ignored. */
+    XMF_VPX_OPAQUE = 0,
+
+    /** Encodes the alpha too, and leaves the colors as they are. */
+    XMF_VPX_TRANSPARENT = 1,
+
+    /**
+     * Same as XMF_VPX_TRANSPARENT, but the colors of the areas where the alpha is 0 become black.
+     *
+     * This is for programs that have complex colors there, such as a part of a photo: the file can then be half as large, or the
+     * visible colors get a better quality if the bitrate is the limit. If the hidden colors are already simple, this gains
+     * nothing, and takes a little more time. Only blocks of 8x8 pixels that are fully transparent change, so the edges stay the
+     * same.
+     */
+    XMF_VPX_TRANSPARENT_FLAT = 2,
+} XmfVpxTransparency;
+
 /** Marks an XmfVpxEncoderQuantizerRange field as "keep the libvpx default". */
 #define XMF_VPX_UNSET ((int32_t)0x80000000)
 
@@ -90,6 +109,31 @@ typedef struct
      * XmfVpxEncoder_EncodeFrame refuses the images of the other format.
      */
     int32_t image_format;
+    /**
+     * An XmfVpxTransparency. Unset is XMF_VPX_OPAQUE, and so is a struct_size that ends before this field.
+     *
+     * With transparency, only XmfVpxEncoder_EncodeBgra can be used. Each frame then has a second one, which
+     * XmfVpxFrame_GetAlpha gives. XmfWebMWriter writes both in a track with the flag XMF_WEBM_TRACK_TRANSPARENT.
+     *
+     * The colors must not be multiplied by the alpha, which is also called "straight" alpha. The bitrate and the quantizers above
+     * are for the colors only.
+     *
+     * This costs a second encoder. For images of 1280x720, each one takes 1 to 5 ms more, or up to 10 ms with
+     * XMF_VPX_PRESET_DEFAULT. This is about twice the time for simple images, and a quarter to a half more for complex ones.
+     * The memory increases by 10 bytes per pixel for VP8, and by 20 for VP9. The transparency has no limit of bitrate: it is
+     * usually between a twentieth and three quarters of the size of the colors.
+     *
+     * Chrome, Edge and Firefox show the transparency. Safari shows the videos as opaque, with the hidden colors.
+     * WebKit only got the transparency in November 2026.
+     */
+    int32_t transparency;
+    /**
+     * Quantizer of the transparency, from 0 for the best quality to 63. It is the same for all the frames. Unset is 12.
+     *
+     * With 12, no difference is visible at the edges, on light and on dark backgrounds. Higher values give a smaller file: from
+     * about 30, some noise can be visible around the edges. 0 is lossless with VP9.
+     */
+    int32_t alpha_quantizer;
 } XmfVpxEncoderQuantizerRange;
 
 typedef enum
@@ -129,12 +173,12 @@ extern "C"
     XMF_EXPORT XmfVpxEncoder *XmfVpxEncoder_Create(XmfVpxEncoderConfig config);
 
     /**
-     * Same as XmfVpxEncoder_Create, with an optional quantizer range and image format.
+     * Same as XmfVpxEncoder_Create, with an optional quantizer range, image format and transparency.
      *
      * @param config          Encoder configuration.
      * @param quantizer_range Optional quantizer range, or NULL for XmfVpxEncoder_Create's behavior.
      * @return Pointer to the encoder instance, or NULL on failure.
-     *         An invalid quantizer range or image format fails with INVALID_PARAM (see XmfVpxEncoder_GetLastCreateError).
+     *         An invalid value in quantizer_range fails with INVALID_PARAM (see XmfVpxEncoder_GetLastCreateError).
      */
     XMF_EXPORT XmfVpxEncoder *XmfVpxEncoder_CreateEx(XmfVpxEncoderConfig config, const XmfVpxEncoderQuantizerRange *quantizer_range);
 
@@ -151,7 +195,8 @@ extern "C"
     XMF_EXPORT int XmfVpxEncoder_EncodeFrame(XmfVpxEncoder *encoder, const XmfVpxImage *image, vpx_codec_pts_t pts, unsigned long duration, unsigned int flags);
 
     /**
-     * Same as XmfVpxEncoder_EncodeFrame, with an image in BGRA. The alpha is ignored.
+     * Same as XmfVpxEncoder_EncodeFrame, with an image in BGRA. The alpha is ignored, unless the encoder has an
+     * XmfVpxTransparency.
      *
      * The image has the size of the encoder. It is converted to the image format of the encoder, with the colors of XmfRecorder:
      * BT.709 and the full range. The stream does not tell this. In a WebM file, set color_primaries, color_transfer and color_matrix

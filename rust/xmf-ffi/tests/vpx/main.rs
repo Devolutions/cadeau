@@ -9,3 +9,4 @@ mod functions;
 mod interface;
 mod reference;
 mod session;
+mod transparency;
