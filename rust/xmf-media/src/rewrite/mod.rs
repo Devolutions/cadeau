@@ -22,7 +22,7 @@ pub use buffer::{PictureBuffer, PictureFormat};
 pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
 pub(crate) use extras::{add_to_webm, Mp4Extras};
-pub(crate) use input::{Input, InputPacket};
+pub(crate) use input::{is_layer, Input, InputPacket, LAYER_ID};
 pub(crate) use plan::Plan;
 use run::Run;
 pub use writer::FileHeader;
@@ -86,6 +86,12 @@ pub trait Rewrite {
     /// Fails when there is no header for this packet. The copy then stops.
     fn header(&mut self, header: FileHeader, _packet: &[u8]) -> Result<FileHeader, RewriteError> {
         Ok(header)
+    }
+
+    /// Tells whether to leave out the transparency of the pictures that are copied, as the new pictures have none. The
+    /// [header](Self::header) must then not tell that the video is transparent.
+    fn drops_transparency(&self) -> bool {
+        false
     }
 
     /// Changes a packet of sound or text, or leaves it out with `None`.
@@ -190,7 +196,7 @@ impl Progress {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )] // It is only a display.
-    fn new(part: f64) -> Self {
+    pub(crate) fn new(part: f64) -> Self {
         Self {
             done: (part.clamp(0.0, 1.0) * Self::TOTAL as f64) as u64,
             total: Self::TOTAL,

@@ -18,7 +18,10 @@ use xmf_media::{
     RewriteError, VideoCodec, VideoDecoder, VideoFile,
 };
 use xmf_opus::{Application, Bitrate, Channels, SampleRate, StreamHeader};
-use xmf_webm::{Chapter, ChapterTitle, CodecId, Frame, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track};
+use xmf_webm::{
+    BlockAddition, Chapter, ChapterTitle, CodecId, Frame, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track,
+    TrackSettings,
+};
 use {xmf_color as _, xmf_vorbis as _};
 
 const MS: u64 = 1_000_000;
@@ -743,4 +746,163 @@ fn errors_tell_what_happened() {
         RedactError::NotHidden.to_string(),
         "an area or some sound is not hidden in the copy"
     );
+}
+
+/// Makes a recording that is said to be transparent. `alpha` gives the transparency of a pixel, as in `encode_with`.
+fn with_layer(codec: VideoCodec, alpha: impl Fn(u8, u32, u32) -> u8, has_layer: impl Fn(u8) -> bool) -> Vec<u8> {
+    let video = encode(codec);
+    let layers = encode_with(codec, alpha);
+    let (mut header, track) = webm_header(codec, &video[0].data);
+    header.tracks[0].video_settings_mut().unwrap().has_alpha = true;
+    header.tracks[0].max_block_addition_id = 4;
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for (index, (packet, layer)) in (0..PICTURES).zip(video.iter().zip(layers)) {
+        let layer = BlockAddition {
+            id: 1,
+            data: layer.data,
+        };
+        let other = BlockAddition {
+            id: 4,
+            data: b"other".to_vec(),
+        };
+        let additions = [other, layer];
+        let mut packet = xmf_webm::Packet::new(frame(track, packet));
+        packet.additions = &additions[..if has_layer(index) { 2 } else { 1 }];
+        muxer.write_packet(packet).unwrap();
+    }
+    muxer.finalize().unwrap().into_inner()
+}
+
+/// Returns whether a file says that it is transparent, and the IDs of the additional data of each picture.
+fn layers(path: &Path) -> (bool, Vec<Vec<u64>>) {
+    let mut reader = Reader::new(fs::File::open(path).unwrap()).unwrap();
+    let TrackSettings::Video(video) = &reader.header().tracks[0].settings else {
+        unreachable!()
+    };
+    let is_transparent = video.has_alpha;
+    let mut ids = Vec::new();
+    while let Some(packet) = reader.next_frame().unwrap() {
+        ids.push(packet.additions.iter().map(|addition| addition.id).collect());
+    }
+    (is_transparent, ids)
+}
+
+#[test]
+fn opaque_layers_are_dropped() {
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9] {
+        for (name, has_layer) in [("all", (|_| true) as fn(u8) -> bool), ("some", |index| index < 7)] {
+            let data = with_layer(codec, |_, _, _| 255, has_layer);
+            let input = TempFile::with(&format!("redact-opaque-{name}-{codec}"), &data);
+            let (output, encoded) = hide(&input, &[area(time(7) + 101 * MS, time(11) + 1)]);
+            assert_eq!(encoded, 10, "{codec}, {name}");
+            assert_hidden(
+                &output.0,
+                |index| (7..=11).contains(&index),
+                &format!("{codec}, {name}"),
+            );
+            let (is_transparent, ids) = layers(&output.0);
+            assert!(!is_transparent, "{codec}, {name}");
+            for (index, ids) in ids.iter().enumerate() {
+                // The groups that are not encoded again keep the rest.
+                let expected: &[u64] = if (5..15).contains(&index) { &[] } else { &[4] };
+                assert_eq!(ids, expected, "{codec}, {name}, picture {index}");
+            }
+        }
+    }
+}
+
+#[test]
+fn transparent_pictures_are_refused_unless_asked() {
+    let hidden = area(time(7) + 101 * MS, time(11) + 1);
+    // Far from the time of the area: the last picture, in one corner.
+    let hole = |index, x, y| {
+        if index == PICTURES - 1 && x < 8 && y < 8 {
+            0
+        } else {
+            255
+        }
+    };
+    for codec in [VideoCodec::Vp8, VideoCodec::Vp9] {
+        for (name, data) in [
+            ("hole", with_layer(codec, hole, |_| true)),
+            ("faint", with_layer(codec, |_, _, _| 240, |_| true)),
+        ] {
+            let input = TempFile::with(&format!("redact-transparent-{name}-{codec}"), &data);
+            let mut redactor = Redactor::open(&input.0).unwrap();
+            redactor.add_area(&hidden).unwrap();
+            let (_, result) = run(&redactor, &input.0);
+            assert!(
+                matches!(result, Err(RedactError::Transparent)),
+                "{codec}, {name}: {result:?}"
+            );
+
+            redactor.drop_transparency();
+            let (output, result) = run(&redactor, &input.0);
+            assert_eq!(result.unwrap().encoded_pictures, 10);
+            assert_hidden(
+                &output.0,
+                |index| (7..=11).contains(&index),
+                &format!("{codec}, {name}"),
+            );
+            let (is_transparent, ids) = layers(&output.0);
+            assert!(
+                !is_transparent && !ids.iter().flatten().any(|id| *id == 1),
+                "{codec}, {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn layers_that_cannot_be_read_count_as_transparent() {
+    let codec = VideoCodec::Vp8;
+    // The first layer needs one that is not there.
+    let data = with_layer(codec, |_, _, _| 255, |index| index > 0);
+    let input = TempFile::with("redact-damaged-layer", &data);
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.add_area(&area(0, time(2))).unwrap();
+    let (_, result) = run(&redactor, &input.0);
+    assert!(matches!(result, Err(RedactError::Transparent)), "{result:?}");
+}
+
+#[test]
+fn transparency_stays_without_an_area() {
+    let data = with_layer(VideoCodec::Vp8, |_, x, _| if x < 40 { 0 } else { 255 }, |_| true);
+    let input = TempFile::with("redact-still-transparent", &data);
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.remove_tags();
+    let (output, result) = run(&redactor, &input.0);
+    result.unwrap();
+    assert_eq!(layers(&output.0), layers(&input.0));
+    assert!(layers(&output.0).0);
+    assert_eq!(packets(&output.0), packets(&input.0));
+}
+
+#[test]
+fn progress_never_goes_back_with_layers() {
+    let data = with_layer(VideoCodec::Vp8, |_, _, _| 255, |_| true);
+    let input = TempFile::with("redact-layer-progress", &data);
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.add_area(&area(0, time(2))).unwrap();
+    let output = TempFile::new("redact-layer-progress-output");
+    let mut parts = Vec::new();
+    let result = redactor.run(&output.0, |progress| {
+        parts.push(progress.done);
+        assert!(progress.done <= progress.total);
+        ControlFlow::Continue(())
+    });
+    result.unwrap();
+    assert!(parts.windows(2).all(|pair| pair[0] <= pair[1]), "{parts:?}");
+    assert_eq!(parts.first(), Some(&0));
+    // It can be stopped while the layers are read.
+    let mut calls = 0;
+    let result = redactor.run(&output.0, |_| {
+        calls += 1;
+        if calls == 3 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(matches!(result, Err(RedactError::Rewrite(RewriteError::Cancelled))));
 }

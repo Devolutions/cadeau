@@ -159,6 +159,7 @@ pub mod raw {
             fn XmfRedactor_SilenceSound(redactor: *mut XmfRedactor, start: u64, end: u64) -> c_int,
             fn XmfRedactor_RemoveTexts(redactor: *mut XmfRedactor, start: u64, end: u64) -> c_int,
             fn XmfRedactor_RemoveTags(redactor: *mut XmfRedactor) -> (),
+            fn XmfRedactor_DropTransparency(redactor: *mut XmfRedactor) -> (),
             fn XmfRedactor_Run(redactor: *mut XmfRedactor, outputPath: *const c_char, progress: XmfRedactorProgress, context: *mut c_void) -> c_int,
             fn XmfRedactor_GetRemainingTexts(redactor: *const XmfRedactor) -> u64,
             fn XmfRedactor_GetLostPictures(redactor: *const XmfRedactor) -> u64,

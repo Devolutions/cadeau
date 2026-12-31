@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use xmf_media::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor};
+use xmf_media::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor, RewriteError};
 
 use crate::converter::{to_callback, XmfConverterProgress};
 use crate::media_error::rewrite_code;
@@ -50,6 +50,7 @@ fn error_code(error: &RedactError) -> c_int {
     match error {
         RedactError::InvalidArea | RedactError::InvalidTime => ERROR_ARGUMENT,
         RedactError::Nothing => ERROR_NOTHING,
+        RedactError::Transparent => rewrite_code(&RewriteError::Unsupported("transparency")),
         RedactError::NotHidden => ERROR_NOT_HIDDEN,
         RedactError::Rewrite(error) => rewrite_code(error),
         _ => ERROR_INTERNAL,
@@ -174,6 +175,19 @@ pub unsafe extern "C" fn XmfRedactor_RemoveTags(redactor: *mut XmfRedactor) {
     // SAFETY: Same contract.
     if let Some(redactor) = unsafe { redactor.as_mut() } {
         redactor.redactor.remove_tags();
+    }
+}
+
+/// Accepts to lose the transparency of the pictures.
+///
+/// # Safety
+///
+/// `redactor` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRedactor_DropTransparency(redactor: *mut XmfRedactor) {
+    // SAFETY: Same contract.
+    if let Some(redactor) = unsafe { redactor.as_mut() } {
+        redactor.redactor.drop_transparency();
     }
 }
 

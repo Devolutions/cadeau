@@ -11,6 +11,14 @@ use super::{FileHeader, Loss, Rewrite, RewriteError};
 use crate::file::check_is_other;
 use crate::{Colors, Container, Error, VideoCodec};
 
+/// ID of the data that has the transparency of a picture.
+pub(crate) const LAYER_ID: u64 = 1;
+
+/// Tells whether some data of a picture is its transparency.
+pub(crate) fn is_layer(addition: &BlockAddition) -> bool {
+    addition.id == LAYER_ID
+}
+
 /// Packet of a recording.
 pub(crate) enum InputPacket<'a> {
     Video(VideoPacket<'a>),
@@ -166,6 +174,17 @@ impl Input {
             Source::Mp4 { frames, .. } => frames.recording().colour().map_or(Colors::UNKNOWN, |colour| {
                 Colors::new(colour.matrix_coefficients.into(), colour.is_full_range)
             }),
+        }
+    }
+
+    /// Returns whether the file says that its first video is transparent.
+    pub(crate) fn is_transparent(&self) -> bool {
+        match &self.source {
+            Source::WebM { reader, video } => match reader.header().track(*video).map(|track| &track.settings) {
+                Some(TrackSettings::Video(settings)) => settings.has_alpha,
+                _ => false,
+            },
+            Source::Mp4 { .. } => false,
         }
     }
 

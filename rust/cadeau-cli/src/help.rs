@@ -313,7 +313,7 @@ pub(crate) const HIDE: &str = r#"Copies a recording with black areas, or without
 for instance when it shows a password.
 
 Usage: cadeau hide FILE -o OUTPUT [--area AREA ...] [--texts TIME ...]
-                   [--silence TIME ...] [--tags]
+                   [--silence TIME ...] [--tags] [--drop-transparency]
 
 Options:
       --area AREA      Makes a part of the pictures black: its size, then the
@@ -322,6 +322,9 @@ Options:
       --texts TIME     Removes the events, subtitles and chapters of a time
       --silence TIME   Replaces the sound of a time by silence
       --tags           Removes the title and the tags
+      --drop-transparency
+                       Makes transparent pictures opaque. The colors of their
+                       transparent pixels can then be seen
   -o, --output OUTPUT  The copy
       --force          Replaces this file if it exists
   -h, --help           Prints this text
@@ -334,6 +337,9 @@ An area starts 100 ms before its time, and lasts for whole pictures. If the
 size of the pictures changes, those that do not have the size of the file, as
 "cadeau info" tells it, become entirely black. Then the copy is decoded to
 check that the areas are black. If one is not, there is no copy.
+
+Transparent pictures cannot have an area without --drop-transparency. When a
+browser recorded an opaque canvas, this is not needed.
 
 The sound is silent for a little longer than its time, usually up to 40 ms on
 each side. This is only possible for sound in Opus with one or two channels.

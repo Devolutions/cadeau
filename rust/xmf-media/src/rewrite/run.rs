@@ -1,4 +1,5 @@
 use core::ops::Range;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use xmf_webm::{Track, TrackNumber};
@@ -6,7 +7,7 @@ use xmf_webm::{Track, TrackNumber};
 use super::input::{Input, InputPacket, VideoPacket};
 use super::plan::{Plan, PlannedGroup};
 use super::writer::Output;
-use super::{report, PictureBuffer, PictureEncoder, PictureFormat, Rewrite, RewriteError, Summary};
+use super::{is_layer, report, PictureBuffer, PictureEncoder, PictureFormat, Rewrite, RewriteError, Summary};
 use crate::checker::checking_threads;
 use crate::{Colors, DecodeError, EncodeError, Error, VideoCodec, VideoDecoder};
 
@@ -115,12 +116,24 @@ impl<'a, R: Rewrite> Run<'a, R> {
         if group.is_encoded {
             self.decode(packet)?;
         } else {
+            let additions = if self.rewrite.drops_transparency() {
+                Cow::Owned(
+                    packet
+                        .additions
+                        .iter()
+                        .filter(|data| !is_layer(data))
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(packet.additions)
+            };
             self.output.write_video(
                 self.rewrite,
                 packet.time_ns,
                 packet.is_key_frame,
                 packet.data,
-                packet.additions,
+                &additions,
             )?;
         }
 

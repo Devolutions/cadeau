@@ -7,14 +7,15 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::slice;
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use xmf_aes::Aes128;
 use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
 use xmf_webm::{
-    Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader, SegmentHeader, Tag, TagTarget,
-    TextCue, TextKind, Track,
+    BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader, SegmentHeader,
+    Tag, TagTarget, TextCue, TextKind, Track,
 };
 
 #[allow(dead_code)] // Each program that uses it needs a part of it.
@@ -1177,13 +1178,24 @@ fn some_recordings_must_be_copied_before() {
     let (mut header, track) = recordings::webm_header(VideoCodec::Vp8, &[]);
     header.tracks[0].video_settings_mut().unwrap().has_alpha = true;
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
-    for packet in &recordings::encode(VideoCodec::Vp8) {
-        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    let packets = recordings::encode(VideoCodec::Vp8);
+    let layers = recordings::encode_with(VideoCodec::Vp8, |_, _, _| 100);
+    for (packet, layer) in packets.iter().zip(layers) {
+        let addition = BlockAddition {
+            id: 1,
+            data: layer.data,
+        };
+        let mut packet = Packet::new(recordings::frame(track, packet));
+        packet.additions = slice::from_ref(&addition);
+        muxer.write_packet(packet).unwrap();
     }
     let transparent = folder.file("clear.webm", muxer.finalize().unwrap().get_ref());
-    let message = "clear.webm\": the recording cannot be encoded again: the pictures are transparent";
-    to_file("hide", &transparent, &output, &["--tags"]).check_failure(1, message);
+    let area = ["--area", "32x32+0+0"];
+    let message = "clear.webm\": the pictures are transparent: \"--drop-transparency\" makes them opaque";
+    to_file("hide", &transparent, &output, &area).check_failure(1, message);
     assert_eq!(folder.names(), ["a.mkv", "clear.webm", "encrypted.webm", "key"]);
+    let options = [&area[..], &["--drop-transparency"]].concat();
+    to_file("hide", &transparent, &output, &options).check_success();
 }
 
 #[test]

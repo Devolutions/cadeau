@@ -125,6 +125,9 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfRedactor_RemoveTags")]
             public static extern void RemoveTags(RedactorHandle redactor);
 
+            [DllImport(Lib, EntryPoint = "XmfRedactor_DropTransparency")]
+            public static extern void DropTransparency(RedactorHandle redactor);
+
             [DllImport(Lib, EntryPoint = "XmfRedactor_Run")]
             public static extern int Run(RedactorHandle redactor, byte[] outputPath, XmfProgress.Function progress, IntPtr context);
 
@@ -140,7 +143,7 @@ namespace Devolutions.Cadeau
         /// The file cannot be read, has no video, or is encrypted: <see cref="XmfWebMEncryption.ChangeKey"/> makes a copy without encryption.
         /// </exception>
         /// <exception cref="XmfDecodeException">
-        /// There is no decoder for the video, it has transparency, or there are several ones.
+        /// There is no decoder for the video, or there are several ones.
         /// </exception>
         public XmfRedactor(string inputPath)
         {
@@ -203,6 +206,19 @@ namespace Devolutions.Cadeau
         public void RemoveTags()
         {
             Ffi.RemoveTags(this.handle);
+        }
+
+        /// <summary>
+        /// Accepts to lose the transparency of the pictures. Without this, <see cref="Run"/> fails with an
+        /// <see cref="XmfDecodeException"/> if there is an area and the pictures are transparent.
+        /// </summary>
+        /// <remarks>
+        /// This is not needed for a file that only says that it is transparent, as when a browser records a canvas: <see cref="Run"/>
+        /// first looks at all the pictures. The colors of the transparent pixels can then be seen, if the recording has some.
+        /// </remarks>
+        public void DropTransparency()
+        {
+            Ffi.DropTransparency(this.handle);
         }
 
         /// <summary>

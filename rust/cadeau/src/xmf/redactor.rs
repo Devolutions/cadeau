@@ -7,9 +7,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfRedactArea, XmfRedactor, XmfRedactor_AddArea, XmfRedactor_Close, XmfRedactor_GetLostPictures,
-    XmfRedactor_GetRemainingTexts, XmfRedactor_Open, XmfRedactor_RemoveTags, XmfRedactor_RemoveTexts, XmfRedactor_Run,
-    XmfRedactor_SilenceSound, XMF_REDACT_BLACK, XMF_REDACT_BLUR_NOT_SAFE, XMF_REDACT_SQUARES_NOT_SAFE,
+    XmfRedactArea, XmfRedactor, XmfRedactor_AddArea, XmfRedactor_Close, XmfRedactor_DropTransparency,
+    XmfRedactor_GetLostPictures, XmfRedactor_GetRemainingTexts, XmfRedactor_Open, XmfRedactor_RemoveTags,
+    XmfRedactor_RemoveTexts, XmfRedactor_Run, XmfRedactor_SilenceSound, XMF_REDACT_BLACK, XMF_REDACT_BLUR_NOT_SAFE,
+    XMF_REDACT_SQUARES_NOT_SAFE,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -185,7 +186,7 @@ impl Redactor {
     /// # Errors
     ///
     /// Fails if the file cannot be read, or if something of it would be lost: when it is encrypted, and when it has several
-    /// videos or transparent pictures.
+    /// videos.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RedactorError> {
         let path = c_path(path.as_ref())?;
         let mut error = 0;
@@ -256,6 +257,18 @@ impl Redactor {
     pub fn remove_tags(&mut self) {
         // SAFETY: The redactor is valid.
         unsafe { XmfRedactor_RemoveTags(self.ptr) };
+    }
+
+    /// Accepts to lose the transparency of the pictures. Without this, [`run`](Self::run) fails if there is an area and the pictures are
+    /// transparent.
+    ///
+    /// This is not needed for a file that only says that it is transparent, as when a browser records a canvas: [`run`](Self::run) first
+    /// looks at all the pictures.
+    ///
+    /// The colors of the transparent pixels can then be seen, if the recording has some.
+    pub fn drop_transparency(&mut self) {
+        // SAFETY: The redactor is valid.
+        unsafe { XmfRedactor_DropTransparency(self.ptr) };
     }
 
     /// Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent. This can take minutes.

@@ -2,6 +2,7 @@
 
 mod area;
 mod check;
+mod layer;
 mod sound;
 mod style;
 
@@ -12,14 +13,15 @@ use std::{env, error};
 
 pub use area::RedactArea;
 use area::{is_during, regions, with_margin, HiddenArea, Region};
+use layer::{remove_layer, LayerReader};
 use sound::{SilentPacket, SoundFile};
 pub use style::RedactStyle;
 use xmf_webm::{Packet, SegmentHeader, TagTarget, Track};
 
-use crate::rewrite::Input;
+use crate::rewrite::{is_layer, Input, InputPacket};
 use crate::{
-    rewrite_file, CopyEncoder, EncodeError, EncoderSettings, Error, FileHeader, Group, PictureBuffer, PictureEncoder,
-    PictureFormat, Progress, Rewrite, RewriteError, VideoCodec,
+    rewrite_file, CopyEncoder, EncodeError, EncoderSettings, Error, FileHeader, Group, Loss, PictureBuffer,
+    PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, VideoCodec,
 };
 
 /// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags.
@@ -80,6 +82,9 @@ pub struct Redactor {
     /// When there is no sound.
     silent_times: Vec<Range<u64>>,
     has_unknown_sound: bool,
+    /// Whether the file says that the pictures are transparent.
+    is_transparent: bool,
+    drops_transparency: bool,
     removes_tags: bool,
 }
 
@@ -107,6 +112,9 @@ pub enum RedactError {
     InvalidTime,
     /// There is nothing to hide.
     Nothing,
+    /// There is an area, and some pictures are transparent, or their transparency cannot be read. The new ones would not be. See
+    /// [`Redactor::drop_transparency`].
+    Transparent,
     /// An area is not black in the copy, or some sound is not silent. The copy is removed.
     NotHidden,
     /// The copy cannot be made.
@@ -119,6 +127,7 @@ impl fmt::Display for RedactError {
             Self::InvalidArea => "the area is not in the pictures",
             Self::InvalidTime => "the time is not in the recording",
             Self::Nothing => "there is nothing to hide",
+            Self::Transparent => "the pictures are transparent",
             Self::NotHidden => "an area or some sound is not hidden in the copy",
             Self::Rewrite(_) => "failed to make the copy",
         })
@@ -145,8 +154,7 @@ impl Redactor {
     ///
     /// # Errors
     ///
-    /// Fails when the file cannot be read, when it is encrypted, and when its first video cannot be encoded again: it is transparent, or
-    /// there are others.
+    /// Fails when the file cannot be read, when it is encrypted, and when there are several videos.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RedactError> {
         // The current folder can change before the copy.
         let path = env::current_dir()
@@ -167,6 +175,8 @@ impl Redactor {
             has_unknown_sound: tracks
                 .values()
                 .any(|track| sound::is_sound(track) && !sound::can_be_silent(track)),
+            is_transparent: input.is_transparent(),
+            drops_transparency: false,
             removes_tags: false,
         };
         input.check_can_encode(&mut Hiding::new(&redactor, |_| ControlFlow::Continue(())))?;
@@ -239,6 +249,14 @@ impl Redactor {
         self.removes_tags = true;
     }
 
+    /// Accepts to lose the transparency of the pictures. Without this, [`run`](Self::run) fails if they are transparent and there is an
+    /// area to hide.
+    ///
+    /// The colors of the transparent pixels can then be seen, if the recording has some.
+    pub fn drop_transparency(&mut self) {
+        self.drops_transparency = true;
+    }
+
     fn check_time(&self, time: &Range<u64>) -> Result<(), RedactError> {
         let is_after_end = self.duration_ns.is_some_and(|duration_ns| time.start >= duration_ns);
         if time.is_empty() || is_after_end {
@@ -250,6 +268,9 @@ impl Redactor {
     /// Writes the copy, and checks that the areas are black and the sound silent in it.
     ///
     /// The copy only appears when it is complete and right, as with [`rewrite_file`]. It cannot be the recording.
+    ///
+    /// Browsers give a layer with the transparency to each picture that they record from a canvas, even if everything is opaque. With an
+    /// area, this first reads these layers, and drops them if they are.
     ///
     /// `progress` is called often. [`ControlFlow::Break`] stops with [`RewriteError::Cancelled`].
     ///
@@ -267,6 +288,7 @@ impl Redactor {
             return Err(RedactError::Nothing);
         }
         let mut hiding = Hiding::new(self, progress);
+        hiding.check_transparency()?;
         let result = rewrite_file(&self.path, output, &mut hiding);
         if let Some(error) = hiding.refusal {
             return Err(error);
@@ -299,6 +321,9 @@ struct Hiding<'a, P> {
     progress: P,
     remaining_texts: u64,
     silence: SilentPacket,
+    drops_layers: bool,
+    /// Progress when the copy starts.
+    start: f64,
     /// Why the copy is refused.
     refusal: Option<RedactError>,
 }
@@ -313,7 +338,67 @@ impl<'a, P: FnMut(Progress) -> ControlFlow<()>> Hiding<'a, P> {
             progress,
             remaining_texts: 0,
             silence: SilentPacket::default(),
+            drops_layers: false,
+            start: 0.0,
             refusal: None,
+        }
+    }
+
+    /// Decides what becomes of the transparency. Fails if some of it would be lost without a word.
+    fn check_transparency(&mut self) -> Result<(), RedactError> {
+        /// Part of the progress for reading the layers. They are small, but there are as many as pictures.
+        const LAYER_PART: f64 = 0.2;
+
+        // Without an area, the pictures are copied as they are.
+        let is_kept = self.redactor.areas.is_empty() && !self.redactor.drops_transparency;
+        if !self.redactor.is_transparent || is_kept {
+            return Ok(());
+        }
+        if !self.redactor.drops_transparency {
+            if !self.are_layers_opaque(LAYER_PART)? {
+                return Err(RedactError::Transparent);
+            }
+            self.start = LAYER_PART;
+        }
+        self.drops_layers = true;
+        Ok(())
+    }
+
+    fn are_layers_opaque(&mut self, part: f64) -> Result<bool, RewriteError> {
+        let mut input = Input::open(&self.redactor.path)?;
+        let mut layers = LayerReader::new(input.codec());
+        let mut are_opaque = true;
+        let duration_ns = input.duration_ns().unwrap_or(0);
+        let mut last_ns = 0;
+        #[allow(clippy::cast_precision_loss)] // It is only a display.
+        let mut report = |done_ns: u64| {
+            let done = done_ns as f64 / duration_ns.max(done_ns).max(1) as f64;
+            // Without a duration, the end is not known.
+            let done = if duration_ns == 0 { 0.0 } else { done };
+            match (self.progress)(Progress::new(done).scaled(0.0..part)) {
+                ControlFlow::Continue(()) => Ok(()),
+                ControlFlow::Break(()) => Err(RewriteError::Cancelled),
+            }
+        };
+        report(0)?;
+        let result = input.read(|packet| {
+            let InputPacket::Video(packet) = packet else {
+                return Ok(());
+            };
+            // A picture without a layer is opaque.
+            if let Some(layer) = packet.additions.iter().find(|data| is_layer(data)) {
+                are_opaque &= layers.is_opaque(layer, packet.time_ns);
+            }
+            if !are_opaque {
+                return Err(RewriteError::Refused);
+            }
+            // The times can go back in a damaged file.
+            last_ns = packet.time_ns.max(last_ns);
+            report(last_ns)
+        });
+        match result {
+            Err(RewriteError::Refused) => Ok(false),
+            result => result.map(|()| layers.is_end_opaque()),
         }
     }
 
@@ -327,6 +412,13 @@ impl<'a, P: FnMut(Progress) -> ControlFlow<()>> Hiding<'a, P> {
     }
 
     fn change_header(&mut self, header: &mut SegmentHeader) {
+        if self.drops_layers {
+            header
+                .tracks
+                .iter_mut()
+                .find(|track| track.is_video())
+                .map(remove_layer);
+        }
         if self.redactor.removes_tags {
             header.title = None;
             header.tags.clear();
@@ -401,6 +493,15 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         Ok(header)
     }
 
+    fn accepts(&mut self, loss: Loss) -> bool {
+        // `check_transparency` was called before.
+        loss == Loss::Transparency
+    }
+
+    fn drops_transparency(&self) -> bool {
+        self.drops_layers
+    }
+
     fn other_packet<'a>(&'a mut self, track: &Track, mut packet: Packet<'a>) -> Option<Packet<'a>> {
         let start_ns = packet.frame.timestamp_ns;
         if sound::is_sound(track) {
@@ -422,13 +523,14 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
     }
 
     fn progress(&mut self, progress: Progress) -> ControlFlow<()> {
-        (self.progress)(progress.scaled(0.0..Self::COPY_PART))
+        (self.progress)(progress.scaled(0.0..Self::COPY_PART).scaled(self.start..1.0))
     }
 
     fn check(&mut self, copy: &Path) -> Result<(), RewriteError> {
         let areas: Vec<_> = self.redactor.areas.iter().map(HiddenArea::to_check).collect();
         let silent_times = &self.redactor.silent_times;
-        let progress = |progress: Progress| (self.progress)(progress.scaled(Self::COPY_PART..1.0));
+        let progress =
+            |progress: Progress| (self.progress)(progress.scaled(Self::COPY_PART..1.0).scaled(self.start..1.0));
         self.refusal = check::check(copy, &areas, silent_times, progress)?;
         match self.refusal {
             Some(_) => Err(RewriteError::Refused),

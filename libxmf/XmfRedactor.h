@@ -96,8 +96,8 @@ extern "C"
 	 * Opens a WebM or MP4 file. Its content tells which one it is, and not its name.
 	 *
 	 * @param inputPath  Path in UTF-8. On Windows, it can also be in the ANSI code page.
-	 * @param error      Receives 0 or an error. It can be NULL. XMF_DECODE_ERROR_UNSUPPORTED is for another codec, for pictures with
-	 *                   transparency, and for a file with several videos. XMF_WEBM_ERROR_NO_VIDEO is for a file with only sound, and
+	 * @param error      Receives 0 or an error. It can be NULL. XMF_DECODE_ERROR_UNSUPPORTED is for another codec, and for a
+	 *                   file with several videos. XMF_WEBM_ERROR_NO_VIDEO is for a file with only sound, and
 	 *                   XMF_WEBM_ERROR_ENCODED for an encrypted one: XmfWebM_ChangeKey makes a copy without encryption.
 	 * @return The redactor, to give to XmfRedactor_Close, or NULL after an error.
 	 */
@@ -146,6 +146,17 @@ extern "C"
 	XMF_EXPORT void XmfRedactor_RemoveTags(XmfRedactor* redactor);
 
 	/**
+	 * Accepts to lose the transparency of the pictures. Without this, XmfRedactor_Run gives XMF_DECODE_ERROR_UNSUPPORTED if there is an
+	 * area and the pictures are transparent.
+	 *
+	 * This is not needed for a file that only says that it is transparent, as when a browser records a canvas: XmfRedactor_Run first
+	 * looks at all the pictures.
+	 *
+	 * The colors of the transparent pixels can then be seen, if the recording has some.
+	 */
+	XMF_EXPORT void XmfRedactor_DropTransparency(XmfRedactor* redactor);
+
+	/**
 	 * Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent.
 	 *
 	 * This can take minutes, so do not call it on the thread of a window. The copy appears when it is complete and right: until then, it
@@ -159,7 +170,7 @@ extern "C"
 	 * @return 0, or an error. XMF_WEBM_ERROR_NOTHING means that there is nothing to hide, XMF_WEBM_ERROR_CANCELLED that progress returned
 	 *         false, XMF_WEBM_ERROR_NOT_HIDDEN that the check failed, XMF_WEBM_ERROR_WRITE that the copy cannot be written,
 	 *         XMF_WEBM_ERROR_ARGUMENT that an area is after the end of a recording that does not tell its duration, and
-	 *         XMF_DECODE_ERROR_UNSUPPORTED that the pictures cannot be encoded again, for example if they have more than 8 bits.
+	 *         XMF_DECODE_ERROR_UNSUPPORTED that the pictures cannot be encoded again, for example if they have more than 8 bits, or are transparent.
 	 */
 	XMF_EXPORT int XmfRedactor_Run(XmfRedactor* redactor, const char* outputPath, XmfRedactorProgress progress, void* context);
 

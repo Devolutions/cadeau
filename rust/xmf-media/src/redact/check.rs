@@ -24,6 +24,9 @@ pub(super) fn check(
 ) -> Result<Option<RedactError>, RewriteError> {
     let mut touched = Touched { areas, progress };
     let mut input = Input::open(copy)?;
+    if input.is_transparent() && !areas.is_empty() {
+        return Ok(Some(RedactError::NotHidden));
+    }
     let plan = Plan::new(&mut input, &mut touched)?;
     let mut check = Check {
         areas,
@@ -62,6 +65,8 @@ pub(super) fn check(
         };
         if group.is_encoded {
             check.is_decoding = true;
+            // This could show the shape of what is hidden.
+            check.is_hidden &= packet.additions.is_empty();
             check.is_hidden &= check.decoder.decode(packet.data, packet.time_ns).is_ok();
             check.take_pictures();
         }

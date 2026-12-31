@@ -525,7 +525,11 @@ pictures are encoded again.
 - `SilenceSound` replaces Opus packets by silent ones with the same duration, without encoding anything. The packets of a time and one more on
   each side are silent, since a decoder mixes the end of a packet with the next one. In an experiment with speech, the 20 ms after the silence
   had the hidden words at -27 dB without this, and -81 dB with it. The check of the copy finds the packets again.
-- Files that are encrypted, have transparency or several videos are refused: something would be lost, or stay, without a warning.
+- Files that are encrypted or have several videos are refused: something would be lost, or stay, without a warning.
+- Transparent pictures are refused if there is an area, unless `XmfRedactor_DropTransparency` accepts to lose this. Chromium gives a layer
+  with the transparency to each picture that it records from a canvas, also when all is opaque, so `XmfRedactor_Run` first decodes these
+  layers. If they are opaque, none of them is in the copy. They are not always 255 after the encoder: the lowest sample was 246 in
+  recordings of opaque canvases, so a block of 8x8 is opaque from an average of 250, if no sample is below 239.
 
 ## WebM reader and writer
 

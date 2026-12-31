@@ -21,8 +21,9 @@ const AREA: Opt = Opt::values("--area");
 const TEXTS: Opt = Opt::values("--texts");
 const SILENCE: Opt = Opt::values("--silence");
 const TAGS: Opt = Opt::flag("--tags");
+const DROP_TRANSPARENCY: Opt = Opt::flag("--drop-transparency");
 
-pub(crate) const OPTIONS: &[Opt] = &[AREA, TEXTS, SILENCE, TAGS, OUTPUT, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[AREA, TEXTS, SILENCE, TAGS, DROP_TRANSPARENCY, OUTPUT, FORCE];
 
 /// Value of an option, and its text for the messages.
 struct Asked<T> {
@@ -69,6 +70,9 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     if hides_tags {
         redactor.remove_tags();
     }
+    if args.has(DROP_TRANSPARENCY.name) {
+        redactor.drop_transparency();
+    }
 
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     let mut meter = Meter::new();
@@ -76,6 +80,11 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     drop(meter);
     let summary = result.map_err(|error| match error {
         RedactError::Rewrite(error) => Failure::rewrite(&path, output.path(), &error),
+        RedactError::Transparent => Failure::Work(format!(
+            "cannot copy {}: {error}: \"{}\" makes them opaque",
+            quoted(&path),
+            DROP_TRANSPARENCY.name
+        )),
         error => Failure::Work(format!("cannot copy {}: {error}", quoted(&path))),
     })?;
     let rest = Rest::read(output.part()).map_err(|error| Failure::read(output.part(), &*error))?;
