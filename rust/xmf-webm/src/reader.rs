@@ -19,7 +19,7 @@ use crate::parse::{
     read_block, read_block_group, read_cues, read_header, valid, AdditionRange, Block, Cue, Detail, Element,
     FrameRange, InputHeader, ParseError, Result, Source,
 };
-use crate::remux::{map_all_tracks, TrackMapping};
+use crate::remux::{map_all_tracks, LeftOutTrack, TrackMapping};
 
 /// Reads the frames of a WebM file in order, from the start or from any time.
 ///
@@ -65,6 +65,7 @@ pub struct Reader<R> {
     disabled: BTreeSet<TrackNumber>,
     keys: Keys,
     zlib: Option<Zlib>,
+    is_matroska: bool,
     /// Whether to return the frames of the encrypted tracks as they are in the file.
     is_raw: bool,
     /// Whether an error prevents from going further.
@@ -262,6 +263,7 @@ impl<R: Read + Seek> Reader<R> {
             disabled: BTreeSet::new(),
             keys: Keys::default(),
             zlib: None,
+            is_matroska: input.is_matroska,
             is_raw: false,
             is_stopped: false,
         }
@@ -276,6 +278,14 @@ impl<R: Read + Seek> Reader<R> {
     /// the case for a live recording.
     pub fn header(&self) -> &SegmentHeader {
         &self.header
+    }
+
+    /// Returns whether the file says that it is a Matroska one, and not a WebM one.
+    ///
+    /// It can still have only what WebM allows. On the other hand, it can have tracks that are not in the
+    /// [header](Self::header).
+    pub fn is_matroska(&self) -> bool {
+        self.is_matroska
     }
 
     /// Returns the files that are inside this one. WebM files have none, but other Matroska files can.
@@ -455,9 +465,15 @@ impl<R: Read + Seek> Reader<R> {
         mapping.storage.prefix().err().filter(|_| !is_read)
     }
 
-    /// Number of tracks that are not in the header, since this crate does not know them.
-    pub(crate) fn other_track_count(&self) -> usize {
-        self.tracks.iter().filter(|mapping| mapping.output.is_none()).count()
+    /// Lists the tracks that are not copied, including those that are not in the header, since this crate does not know them.
+    pub(crate) fn tracks_without(&self, is_copied: impl Fn(TrackNumber) -> bool) -> Vec<LeftOutTrack> {
+        let is_left_out = |mapping: &&TrackMapping| !mapping.output.is_some_and(&is_copied);
+        let to_track = |mapping: &TrackMapping| LeftOutTrack {
+            number: mapping.input_number,
+            kind: mapping.kind,
+            codec_id: mapping.codec_id.clone(),
+        };
+        self.tracks.iter().filter(is_left_out).map(to_track).collect()
     }
 
     /// Returns whether a track is compressed with zlib, even if the reader can decompress it.

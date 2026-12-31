@@ -217,7 +217,8 @@ times again.
 ## From Matroska to WebM
 
 `convert_to_webm` copies the tracks that WebM allows. It fails when a video or audio track is not one of them, unless the caller
-agrees to leave it out, and always gives the number of tracks that are lost.
+agrees to leave it out, and always lists the tracks that are lost. The C function only
+gives their number. `Reader::is_matroska` tells what the file says that it is, whatever its tracks are.
 
 - An SRT text is almost WebVTT. `&`, `<` and `>` are escaped, except in the tags for bold, italic and underlined text, which are the
   same. `<br>` is a new line. `<font>`, `<s>` and settings such as `{\an8}` are removed. Any other `<...>` is text, as in FFmpeg.

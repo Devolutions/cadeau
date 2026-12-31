@@ -86,7 +86,8 @@ pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;
 pub use reader::{Packet, Reader};
 pub use remux::{
-    remux_file, remux_file_changed, remux_file_with, Frames, Mismatch, Recording, RemuxError, RemuxOptions,
+    remux_file, remux_file_changed, remux_file_with, Frames, LeftOutTrack, Mismatch, Recording, RemuxError,
+    RemuxOptions, TrackKind,
 };
 pub use text::{TextCue, TextKind};
 pub use vp9::Vp9Config;

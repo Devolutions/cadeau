@@ -35,13 +35,39 @@ pub enum RemuxError {
     NothingToCopy,
     /// A WebM file cannot have one of the video or audio tracks.
     Unsupported {
-        /// How many tracks would have to be left out, with those of text.
-        left_out: usize,
+        /// The tracks that would have to be left out, with those of text.
+        left_out: Vec<LeftOutTrack>,
     },
     /// A recording cannot follow the previous ones in the same file.
     Mismatch(Mismatch),
     /// The header of the other recording cannot be used for this one.
     WrongHeader(Mismatch),
+}
+
+/// Track that a copy does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LeftOutTrack {
+    /// Its number in the input. Other programs show this one, but [`TrackNumber`](crate::TrackNumber) can be different.
+    pub number: u64,
+    /// What it contains.
+    pub kind: TrackKind,
+    /// Its codec, such as `S_HDMV/PGS`. It is empty if the file does not tell it.
+    pub codec_id: Vec<u8>,
+}
+
+/// What a track of a Matroska file contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TrackKind {
+    /// Pictures.
+    Video,
+    /// Sound.
+    Audio,
+    /// Subtitles, which can also be pictures.
+    Text,
+    /// Something else, such as the buttons of a menu.
+    Other,
 }
 
 /// What prevents recordings from being joined.
@@ -143,6 +169,9 @@ pub struct Recording<R> {
 /// Where the frames of an input track go.
 #[derive(Debug)]
 pub(crate) struct TrackMapping {
+    pub(crate) kind: TrackKind,
+    /// As it is in the file.
+    pub(crate) codec_id: Vec<u8>,
     pub(crate) input_number: u64,
     pub(crate) output: Option<TrackNumber>,
     pub(crate) storage: Storage,
@@ -685,6 +714,8 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
         }
         are_video.push(is_video);
         mappings.push(TrackMapping {
+            kind: track.kind,
+            codec_id: track.codec_id,
             input_number: track.number,
             output: None,
             storage: track.storage,
@@ -705,6 +736,8 @@ fn map_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMa
 /// Adds the tracks that are described to `header`, each with its own frames.
 pub(crate) fn map_all_tracks(input: Vec<InputTrack>, header: &mut SegmentHeader) -> Vec<TrackMapping> {
     let to_mapping = |track: InputTrack| TrackMapping {
+        kind: track.kind,
+        codec_id: track.codec_id,
         input_number: track.number,
         // At most one track is lost, since track numbers are unique and go up to 127.
         output: track.description.and_then(|track| header.add_track(track).ok()),

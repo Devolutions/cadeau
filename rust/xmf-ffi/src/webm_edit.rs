@@ -183,9 +183,9 @@ pub unsafe extern "C" fn XmfWebM_ConvertContainer(
             return (ERROR_ARGUMENT, 0);
         }
         match convert_file_to_webm(input, output, unsupported, Inflate) {
-            Ok(left_out) => (0, left_out),
+            Ok(left_out) => (0, left_out.len()),
             Err(error) => match error {
-                RemuxError::Unsupported { left_out } => (ERROR_TRACK, left_out),
+                RemuxError::Unsupported { left_out } => (ERROR_TRACK, left_out.len()),
                 error => (to_edit_code(&error), 0),
             },
         }

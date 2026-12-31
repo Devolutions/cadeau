@@ -4,8 +4,8 @@ use std::fs;
 use std::io::Cursor;
 
 use xmf_webm::{
-    convert_file_to_webm, convert_to_webm, Chapter, CodecId, Dimensions, Frame, Muxer, Packet, Reader, RemuxError,
-    SegmentHeader, Tag, TagTarget, TextCue, TextKind, Track, UnsupportedTracks, ZlibDecoder,
+    convert_file_to_webm, convert_to_webm, Chapter, CodecId, Dimensions, Frame, LeftOutTrack, Muxer, Packet, Reader,
+    RemuxError, SegmentHeader, Tag, TagTarget, TextCue, TextKind, Track, TrackKind, UnsupportedTracks, ZlibDecoder,
 };
 
 use crate::ebml::{element, uint, CONTENT_COMPRESSION, CONTENT_COMP_ALGO, CONTENT_ENCODING, CONTENT_ENCODINGS, VIDEO};
@@ -24,14 +24,34 @@ impl ZlibDecoder for Twice {
 }
 
 fn is_webm(file: &[u8]) -> bool {
-    file.windows(4).any(|bytes| bytes == b"webm")
+    let is_webm = file.windows(4).any(|bytes| bytes == b"webm");
+    let reader = Reader::new(Cursor::new(file)).expect("the file is valid");
+    assert_eq!(reader.is_matroska(), !is_webm);
+    is_webm
 }
 
-fn convert(file: &[u8], unsupported: UnsupportedTracks) -> Result<(Vec<u8>, usize), RemuxError> {
+/// Number, type and codec of a track.
+type LeftOut = (u64, TrackKind, &'static str);
+
+fn describe(tracks: &[LeftOutTrack]) -> Vec<LeftOut> {
+    const CODECS: [&str; 5] = ["V_MPEG4/ISO/AVC", "A_AAC", "S_TEXT/ASS", "S_TEXT/UTF8", "V_VP8"];
+    let to_codec = |id: &[u8]| CODECS.into_iter().find(|codec| codec.as_bytes() == id);
+    let describe = |track: &LeftOutTrack| (track.number, track.kind, to_codec(&track.codec_id).expect("a codec"));
+    tracks.iter().map(describe).collect()
+}
+
+fn refused(error: RemuxError) -> Vec<LeftOut> {
+    match error {
+        RemuxError::Unsupported { left_out } => describe(&left_out),
+        error => panic!("another error: {error:?}"),
+    }
+}
+
+fn convert(file: &[u8], unsupported: UnsupportedTracks) -> Result<(Vec<u8>, Vec<LeftOut>), RemuxError> {
     let mut reader = Reader::new_matroska(Cursor::new(file)).expect("the file is valid");
     reader.set_zlib_decoder(Twice);
     let (output, left_out) = convert_to_webm(&mut reader, Cursor::new(Vec::new()), unsupported)?;
-    Ok((output.into_inner(), left_out))
+    Ok((output.into_inner(), describe(&left_out)))
 }
 
 /// Time in milliseconds, codec and data of each frame.
@@ -94,11 +114,12 @@ fn mixed_file() -> Vec<u8> {
 fn only_the_tracks_of_webm_are_copied() {
     let file = mixed_file();
     assert!(!is_webm(&file));
-    let refused = convert(&file, UnsupportedTracks::Refuse);
-    assert!(matches!(refused, Err(RemuxError::Unsupported { left_out: 2 })));
+    let lost = [(1, TrackKind::Video, "V_MPEG4/ISO/AVC"), (4, TrackKind::Audio, "A_AAC")];
+    let error = convert(&file, UnsupportedTracks::Refuse).expect_err("two tracks are not for WebM");
+    assert_eq!(refused(error), lost);
 
     let (copy, left_out) = convert(&file, UnsupportedTracks::LeaveOut).expect("a copy");
-    assert_eq!(left_out, 2);
+    assert_eq!(left_out, lost);
     assert!(is_webm(&copy));
     let subtitles = CodecId::WebVtt(TextKind::Subtitles);
     let expected: Vec<_> = (0..5)
@@ -153,7 +174,7 @@ fn only_the_tracks_of_webm_are_copied() {
 
     // A second conversion has nothing to do.
     let (again, left_out) = convert(&copy, UnsupportedTracks::Refuse).expect("a copy");
-    assert_eq!(left_out, 0);
+    assert_eq!(left_out, []);
     assert_eq!(frames(&again), frames(&copy));
 }
 
@@ -191,16 +212,18 @@ fn compressed_tracks_and_unknown_texts() {
     let texts = |file: &[u8]| -> Vec<String> { frames(file).into_iter().map(|(_, _, data)| data).collect() };
 
     let (copy, left_out) = convert(&file(0), UnsupportedTracks::Refuse).expect("a copy");
-    assert_eq!(left_out, 1);
+    let ass = (3, TrackKind::Text, "S_TEXT/ASS");
+    assert_eq!(left_out, [ass]);
     let mut found = texts(&copy);
     found.sort();
     assert_eq!(found, ["\n\n<b>x</b> <b>x</b> ", "abab", "cdcd", "sound"]);
 
     // bzlib. Losing the text is not an error, but losing the video is.
-    let refused = convert(&file(1), UnsupportedTracks::Refuse);
-    assert!(matches!(refused, Err(RemuxError::Unsupported { left_out: 3 })));
+    let lost = vec![(1, TrackKind::Video, "V_VP8"), ass, (4, TrackKind::Text, "S_TEXT/UTF8")];
+    let error = convert(&file(1), UnsupportedTracks::Refuse).expect_err("the video cannot be read");
+    assert_eq!(refused(error), lost);
     let (copy, left_out) = convert(&file(1), UnsupportedTracks::LeaveOut).expect("a copy");
-    assert_eq!((texts(&copy), left_out), (vec!["sound".to_owned()], 3));
+    assert_eq!((texts(&copy), left_out), (vec!["sound".to_owned()], lost));
 }
 
 #[test]
@@ -230,8 +253,8 @@ fn files_are_only_replaced_when_there_is_a_copy() {
     let content = mixed_file();
     fs::write(&input, &content).expect("the input");
     fs::write(&output, b"before").expect("the output");
-    let refused = convert_file_to_webm(&input, &output, UnsupportedTracks::Refuse, Twice);
-    assert!(matches!(refused, Err(RemuxError::Unsupported { left_out: 2 })));
+    let result = convert_file_to_webm(&input, &output, UnsupportedTracks::Refuse, Twice);
+    assert_eq!(refused(result.expect_err("two tracks are not for WebM")).len(), 2);
     assert_eq!(fs::read(&output).expect("the output"), b"before");
 
     let same = convert_file_to_webm(&input, &input, UnsupportedTracks::LeaveOut, Twice);
@@ -239,7 +262,7 @@ fn files_are_only_replaced_when_there_is_a_copy() {
     assert!(fs::read(&input).expect("the input") == content);
 
     let left_out = convert_file_to_webm(&input, &output, UnsupportedTracks::LeaveOut, Twice).expect("a copy");
-    assert_eq!(left_out, 2);
+    assert_eq!(left_out.len(), 2);
     let (expected, _) = convert(&content, UnsupportedTracks::LeaveOut).expect("a copy");
     assert_eq!(frames(&fs::read(&output).expect("the output")), frames(&expected));
 }

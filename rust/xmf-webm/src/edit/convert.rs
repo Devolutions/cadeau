@@ -7,7 +7,7 @@ use super::{copy_encrypted, enable_tracks, ignore_damage, keep_index_style, prep
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::metadata::TagTarget;
 use crate::reader::Reader;
-use crate::remux::RemuxError;
+use crate::remux::{LeftOutTrack, RemuxError};
 use crate::srt;
 use crate::text::{TextCue, TextKind};
 
@@ -21,15 +21,14 @@ pub enum UnsupportedTracks {
     LeaveOut,
 }
 
-/// Writes a recording again as a WebM file, without encoding it again. Returns the output, and the number of tracks that were
-/// left out.
+/// Writes a recording again as a WebM file, without encoding it again. Returns the output, and the tracks that were left out.
 ///
 /// This is for Matroska files that have the codecs of WebM. The reader should be [`Reader::new_matroska`], or else the SRT tracks
 /// are left out, and it can have a [`ZlibDecoder`](crate::ZlibDecoder).
 ///
 /// - SRT subtitles become WebVTT ones. They keep their times, and the tags for bold, italic and underlined text. Other tags, such
 ///   as those for colors and positions, are removed.
-/// - Text tracks in other formats and attachments are always left out. Only the tracks are counted.
+/// - Text tracks in other formats and attachments are always left out. Only the tracks are listed.
 /// - Chapters and tags are kept, except the tags that count what is in the file.
 /// - The frames of encrypted tracks are copied as they are.
 ///
@@ -45,7 +44,7 @@ pub fn convert_to_webm<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     output: W,
     unsupported: UnsupportedTracks,
-) -> Result<(W, usize), RemuxError> {
+) -> Result<(W, Vec<LeftOutTrack>), RemuxError> {
     Plan::new(reader, unsupported)?.write(reader, output)
 }
 
@@ -63,7 +62,7 @@ pub(super) struct Plan {
     header: SegmentHeader,
     /// What each track of the input becomes, or `None` if it is left out.
     targets: Vec<Option<Target>>,
-    left_out: usize,
+    left_out: Vec<LeftOutTrack>,
 }
 
 impl Plan {
@@ -102,7 +101,7 @@ impl Plan {
             };
             targets.push(target);
         }
-        let left_out = reader.other_track_count() + targets.iter().filter(|target| target.is_none()).count();
+        let left_out = reader.tracks_without(|track| targets.get(track.index()).is_some_and(|target| target.is_some()));
         if is_refused && unsupported == UnsupportedTracks::Refuse {
             return Err(RemuxError::Unsupported { left_out });
         }
@@ -147,7 +146,7 @@ impl Plan {
         self,
         reader: &mut Reader<R>,
         output: W,
-    ) -> Result<(W, usize), RemuxError> {
+    ) -> Result<(W, Vec<LeftOutTrack>), RemuxError> {
         let left_out = self.left_out;
         let mut output = Output::new(output, self.header)?;
         enable_tracks(reader, |_, index| self.targets[index].is_some());

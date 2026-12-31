@@ -31,7 +31,7 @@ use self::repair::Judge;
 use crate::header::{SegmentHeader, Track};
 use crate::metadata::{SimpleTag, Tag};
 use crate::reader::{Packet, Reader};
-use crate::remux::{open_input, RemuxError};
+use crate::remux::{open_input, LeftOutTrack, RemuxError};
 use crate::{ParseError, TrackEncoding, ZlibDecoder};
 
 /// Part of a recording that was copied, or removed. The times are those of the recording, in nanoseconds.
@@ -93,8 +93,8 @@ pub fn cut_file(
     plan.write(&mut reader, output).map(|(_, part)| part)
 }
 
-/// Writes the recording at `input` again as a WebM file at `output`, which is created or replaced. Returns the number of tracks that
-/// were left out.
+/// Writes the recording at `input` again as a WebM file at `output`, which is created or replaced. Returns the tracks that were
+/// left out.
 ///
 /// This is [`convert_to_webm`] for files. `zlib` reads tracks that are compressed. The input is never modified. The output is not
 /// touched when a track is refused, when there is nothing to copy, or when it is the same file. When the copy fails later, the
@@ -110,7 +110,7 @@ pub fn convert_file_to_webm(
     output: impl AsRef<Path>,
     unsupported: UnsupportedTracks,
     zlib: impl ZlibDecoder + Send + Sync + 'static,
-) -> Result<usize, RemuxError> {
+) -> Result<Vec<LeftOutTrack>, RemuxError> {
     let input = InputFile::open(input.as_ref())?;
     let mut reader = Reader::new_matroska(input.file)?;
     reader.set_zlib_decoder(zlib);

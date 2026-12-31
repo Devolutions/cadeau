@@ -16,6 +16,7 @@ use crate::header::{
 };
 use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
 use crate::mux::to_f32;
+use crate::remux::TrackKind;
 use crate::text::TextKind;
 
 /// The EBML header may be preceded by garbage, up to this many bytes.
@@ -405,6 +406,8 @@ pub(crate) struct InputHeader {
     pub(crate) segment_start: u64,
     /// Whether the size of the segment was not written, as in live recordings.
     pub(crate) is_unfinished: bool,
+    /// Whether the file says that it is Matroska, and not WebM.
+    pub(crate) is_matroska: bool,
     /// Where the cues are said to be. Only with [`Detail::All`].
     pub(crate) cues_position: Option<u64>,
     /// Where there may be tags, chapters and attachments after the first cluster. Only with [`Detail::All`].
@@ -470,6 +473,9 @@ pub(crate) struct InputInfo {
 #[derive(Debug)]
 pub(crate) struct InputTrack {
     pub(crate) number: u64,
+    pub(crate) kind: TrackKind,
+    /// As it is in the file, even without a description.
+    pub(crate) codec_id: Vec<u8>,
     pub(crate) description: Option<Track>,
     /// Only with [`Detail::All`].
     pub(crate) storage: Storage,
@@ -525,6 +531,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         start: segment_start,
         stop: segment_stop,
         is_unfinished,
+        is_matroska,
     } = find_segment(source)?;
     let mut position = segment_start;
 
@@ -605,6 +612,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         clusters: ClusterScanner { position, segment_stop },
         segment_start,
         is_unfinished,
+        is_matroska,
         cues_position: cues_position.or_else(|| positions_of(id::CUES).next()),
         later_positions,
     })
@@ -664,6 +672,8 @@ impl InputHeader {
             },
             segment_start: 0,
             is_unfinished: true,
+            // Only the damaged files that are repaired come here, where it does not matter.
+            is_matroska: false,
             cues_position: None,
             later_positions: Vec::new(),
         }
@@ -828,6 +838,8 @@ struct InputSegment {
     stop: Option<u64>,
     /// Whether the size was not written.
     is_unfinished: bool,
+    /// Whether the document type is the one of Matroska.
+    is_matroska: bool,
 }
 
 fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> {
@@ -858,7 +870,7 @@ fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> 
     if ebml.end > source.len {
         return Err(ParseError::Truncated { offset: position });
     }
-    check_ebml_header(source, ebml)?;
+    let doc_type = read_doc_type(source, ebml)?;
 
     position = ebml.end;
     loop {
@@ -872,6 +884,7 @@ fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> 
                 start: size.payload,
                 stop,
                 is_unfinished: size.is_unknown,
+                is_matroska: doc_type == b"matroska",
             });
         }
         if size.is_unknown {
@@ -881,8 +894,9 @@ fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> 
     }
 }
 
-fn check_ebml_header<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<()> {
-    let mut has_doc_type = false;
+/// Checks the EBML header, and returns the document type. It is empty when it is damaged, since it does not matter to read the file.
+fn read_doc_type<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<u8>> {
+    let mut doc_type = None;
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
@@ -894,14 +908,12 @@ fn check_ebml_header<R: Read + Seek>(source: &mut Source<R>, parent: Element) ->
         if !is_supported {
             return Err(ParseError::invalid(position, "the EBML header is not supported"));
         }
-        has_doc_type |= element.id == id::DOC_TYPE;
+        if element.id == id::DOC_TYPE {
+            doc_type = Some(valid(source.text(element))?.unwrap_or_default());
+        }
         position = element.end;
     }
-    if has_doc_type {
-        Ok(())
-    } else {
-        Err(ParseError::invalid(parent.start, "the document type is missing"))
-    }
+    doc_type.ok_or_else(|| ParseError::invalid(parent.start, "the document type is missing"))
 }
 
 fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<InputInfo> {
@@ -995,6 +1007,13 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
     }
 
     let number = number.ok_or_else(|| ParseError::invalid(parent.start, "a track has no valid number"))?;
+    let kind = match track_type {
+        Some(TRACK_TYPE_VIDEO) => TrackKind::Video,
+        Some(TRACK_TYPE_AUDIO) => TrackKind::Audio,
+        Some(TextKind::SUBTITLE_TYPE) => TrackKind::Text,
+        _ => TrackKind::Other,
+    };
+    let original_codec_id = codec_id.clone().unwrap_or_default();
     match storage.codec_private {
         Storage::WithoutPrefix(prefix) => {
             if let Some(data) = codec_private.as_mut() {
@@ -1050,6 +1069,8 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
     };
     Ok(InputTrack {
         number,
+        kind,
+        codec_id: original_codec_id,
         description,
         storage: storage.frames,
     })
