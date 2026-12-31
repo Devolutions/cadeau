@@ -309,6 +309,52 @@ fn colors_are_converted_both_ways() {
 }
 
 #[test]
+fn full_colors_are_converted_both_ways() {
+    // Red, green, blue and gray next to each other, where 4:2:0 would mix the colors.
+    let colors = [
+        [0, 0, 255, 255],
+        [0, 255, 0, 255],
+        [255, 0, 0, 255],
+        [200, 200, 200, 255],
+    ];
+    let bgra = colors.repeat(3).concat();
+    // Three bytes are left after each row.
+    const STEP: usize = 7;
+    let mut planes = [[9; 3 * STEP]; 3];
+    let [y, u, v] = &mut planes;
+    let addresses = [y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr()];
+    let steps = [u32::try_from(STEP).unwrap(); 3];
+    let to_planes = |addresses: [*mut u8; 3]| unsafe {
+        Xpp_RGBToYCbCr444_8u_P3AC4R(bgra.as_ptr(), 16, addresses.as_ptr(), steps.as_ptr(), 4, 3)
+    };
+    assert_eq!(to_planes(addresses), 0);
+    assert_eq!(to_planes([ptr::null_mut(); 3]), -1);
+    let expected = [
+        [53, 182, 17, 199, 9, 9, 9],
+        [99, 29, 255, 128, 9, 9, 9],
+        [255, 12, 116, 128, 9, 9, 9],
+    ];
+    for (plane, expected) in planes.iter().zip(expected) {
+        assert!(plane.chunks(STEP).all(|row| row == expected), "{plane:?}");
+    }
+
+    // The rows of the result go up in memory.
+    let mut back = [0; 16 * 3];
+    let addresses = [0, 1, 2].map(|i: usize| planes[i].as_ptr());
+    let last = unsafe { back.as_mut_ptr().add(32) };
+    let to_bgra = |last: *mut u8| unsafe {
+        let step = 16u32.wrapping_neg();
+        Xpp_YCbCr444ToRGB_8u_P3AC4R(addresses.as_ptr(), steps.as_ptr(), last, step, 4, 3)
+    };
+    assert_eq!(to_bgra(last), 0);
+    assert_eq!(to_bgra(ptr::null_mut()), -1);
+    assert!(
+        back.iter().zip(&bgra).all(|(back, byte)| back.abs_diff(*byte) <= 4),
+        "{back:?}"
+    );
+}
+
+#[test]
 fn negative_steps_flip_png_files() {
     let directory = TempDir::new("flip");
     // 2 rows of 2 pixels, with 4 bytes of padding.

@@ -6,6 +6,9 @@
 uses too. As in C, a step can be negative, for rows that go up in memory, or shorter than a row. Null pointers give
 `XppFailure`. The colors are computed by `xmf-color`, which has its own notes.
 
+`Xpp_RGBToYCbCr444_8u_P3AC4R` and `Xpp_YCbCr444ToRGB_8u_P3AC4R` are new, for images whose planes all have the same size, such as
+those of VP9 with the profile 1.
+
 `tests/color.rs` compares them with the C functions of another library:
 
 ```powershell

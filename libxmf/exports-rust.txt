@@ -142,4 +142,6 @@ XmfWebM_CutFile
 XmfWebM_JoinFiles
 XmfWebM_SplitFile
 Xpp_RGBToYCbCr420_8u_P3AC4R
+Xpp_RGBToYCbCr444_8u_P3AC4R
 Xpp_YCbCr420ToRGB_8u_P3AC4R
+Xpp_YCbCr444ToRGB_8u_P3AC4R

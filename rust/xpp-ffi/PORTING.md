@@ -152,7 +152,7 @@ Do not hide these errors with `/FORCE` or `--allow-multiple-definition`. Instead
 
 ### With `xmf`
 
-`xmf.dll` exports `Xpp_RGBToYCbCr420_8u_P3AC4R` and `Xpp_YCbCr420ToRGB_8u_P3AC4R` too, with the same results. A program that links
+`xmf.dll` exports `Xpp_RGBToYCbCr420_8u_P3AC4R` and `Xpp_YCbCr420ToRGB_8u_P3AC4R` too (and those for 4:4:4, which are new), with the same results. A program that links
 `xmf.lib` and `xpp.lib` takes them from the first one in the command line. This only works if the linker can leave out the
 others: it takes whole object files, and Rust makes a single one for each crate. This is why these two functions are in a crate
 of their own, and what they share with the others in a third one. With a single crate, the program did not link when `xmf.lib`

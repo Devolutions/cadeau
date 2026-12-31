@@ -111,6 +111,12 @@ static void test_colors(void)
 	CHECK(Xpp_RGBToYCbCr420_8u_P3AC4R(image, STEP, bytePlanes, byteSteps, WIDTH, HEIGHT) == XppSuccess);
 	CHECK(Xpp_YCbCr420ToRGB_8u_P3AC4R((const uint8_t**) bytePlanes, byteSteps, result, STEP, WIDTH, HEIGHT) == XppSuccess);
 	CHECK(is_color(result, 30, 120, 200, 255, 3));
+
+	byteSteps[1] = byteSteps[2] = WIDTH;
+	fill(30, 120, 200, 255);
+	CHECK(Xpp_RGBToYCbCr444_8u_P3AC4R(image, STEP, bytePlanes, byteSteps, WIDTH, HEIGHT) == XppSuccess);
+	CHECK(Xpp_YCbCr444ToRGB_8u_P3AC4R((const uint8_t**) bytePlanes, byteSteps, result, STEP, WIDTH, HEIGHT) == XppSuccess);
+	CHECK(is_color(result, 30, 120, 200, 255, 4));
 }
 
 static void test_alpha_and_math(void)

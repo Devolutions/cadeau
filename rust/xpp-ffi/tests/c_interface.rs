@@ -12,9 +12,17 @@ use support::{
 };
 use xpp_ffi::*;
 
-const SPLIT_BYTES: [SplitFn<u8>; 2] = [Xpp_RGBToYCbCr420_8u_P3AC4R, Xpp_RGBToYCoCgR420_8u_P3AC4R];
+const SPLIT_BYTES: [SplitFn<u8>; 3] = [
+    Xpp_RGBToYCbCr420_8u_P3AC4R,
+    Xpp_RGBToYCoCgR420_8u_P3AC4R,
+    Xpp_RGBToYCbCr444_8u_P3AC4R,
+];
 const SPLIT_WORDS: [SplitFn<i16>; 2] = [Xpp_RGBToA710_16s_P3AC4R, Xpp_RGBToYCoCgR_16s_P3AC4R];
-const JOIN_BYTES: [JoinFn<u8>; 2] = [Xpp_YCbCr420ToRGB_8u_P3AC4R, Xpp_YCoCgR420ToRGB_8u_P3AC4R];
+const JOIN_BYTES: [JoinFn<u8>; 3] = [
+    Xpp_YCbCr420ToRGB_8u_P3AC4R,
+    Xpp_YCoCgR420ToRGB_8u_P3AC4R,
+    Xpp_YCbCr444ToRGB_8u_P3AC4R,
+];
 const JOIN_WORDS: [JoinFn<i16>; 2] = [Xpp_A710ToRGB_16s_P3AC4R, Xpp_YCoCgRToRGB_16s_P3AC4R];
 const ALPHA: [PackedFn; 2] = [Xpp_MultiplyAlpha, Xpp_UnmultiplyAlpha];
 const COMPARE: [CompareFn; 2] = [Xpp_Compare32, Xpp_Compare8];
@@ -45,7 +53,7 @@ fn convert_all(address: *mut i16, step: u32, width: u32, height: u32) -> Vec<Xpp
 
 #[test]
 fn null_images_are_refused() {
-    assert_eq!(convert_all(ptr::null_mut(), 64, 2, 2), [XPP_FAILURE; 10]);
+    assert_eq!(convert_all(ptr::null_mut(), 64, 2, 2), [XPP_FAILURE; 12]);
 }
 
 #[test]
@@ -98,7 +106,7 @@ fn a_null_plane_is_refused() {
 #[test]
 fn empty_images_are_accepted() {
     for (width, height) in [(0, 0), (0, 5), (5, 0)] {
-        assert_eq!(convert_all(ptr::null_mut(), 0, width, height), [XPP_SUCCESS; 10]);
+        assert_eq!(convert_all(ptr::null_mut(), 0, width, height), [XPP_SUCCESS; 12]);
     }
     let null = ptr::null_mut::<u8>();
     for (width, height) in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, -1), (i32::MIN, i32::MIN)] {
@@ -129,7 +137,7 @@ fn impossible_sizes_are_refused() {
     let address = memory.at(0).cast();
     // The largest step is 2^31, and there are less than 2^32 rows.
     for step in [0x8000_0000, 0x7FFF_FFFE] {
-        assert_eq!(convert_all(address, step, u32::MAX, u32::MAX), [XPP_FAILURE; 10]);
+        assert_eq!(convert_all(address, step, u32::MAX, u32::MAX), [XPP_FAILURE; 12]);
     }
 }
 
@@ -392,14 +400,18 @@ fn odd_sizes_and_all_directions() {
         for direction in [Direction::Down, Direction::Up] {
             for (index, function) in JOIN_BYTES.into_iter().enumerate() {
                 // YCoCg does not write the last column and row.
-                let rounds_up = index == 0;
-                let half = |size: usize| if rounds_up { size.div_ceil(2) } else { size / 2 };
+                let rounds_up = index != 1;
+                let chroma = |size: usize| match index {
+                    0 => size.div_ceil(2),
+                    1 => size / 2,
+                    _ => size,
+                };
                 let mut layout = Layout::new();
                 let image = layout.place(width * 4, height, 3, direction);
                 let planes = [
                     layout.place(width, height, 1, direction),
-                    layout.place(half(width), half(height), 1, direction),
-                    layout.place(half(width), half(height), 2, direction),
+                    layout.place(chroma(width), chroma(height), 1, direction),
+                    layout.place(chroma(width), chroma(height), 2, direction),
                 ];
                 let mut memory = Memory::noise(noise, layout.len());
                 let before = memory.clone();
