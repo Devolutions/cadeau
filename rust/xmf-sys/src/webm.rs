@@ -20,6 +20,12 @@ pub const XMF_WEBM_ERROR_NO_FRAME: c_int = -1009;
 pub const XMF_WEBM_ERROR_TOO_MUCH_WAITING: c_int = -1010;
 /// The frame is compressed or encrypted.
 pub const XMF_WEBM_ERROR_ENCODED: c_int = -1011;
+/// There is nothing to copy.
+pub const XMF_WEBM_ERROR_NOTHING: c_int = -1012;
+/// The video tracks are too different to be joined.
+pub const XMF_WEBM_ERROR_DIFFERENT_VIDEO: c_int = -1013;
+/// The audio tracks are too different to be joined.
+pub const XMF_WEBM_ERROR_DIFFERENT_AUDIO: c_int = -1014;
 
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;

@@ -1,0 +1,66 @@
+#ifndef XMF_WEBM_EDIT_H
+#define XMF_WEBM_EDIT_H
+
+#include <xmf/xmf.h>
+
+#include "XmfWebMTypes.h"
+
+/**
+ * Cuts, joins and splits WebM files.
+ *
+ * The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters
+ * and tags are kept. Files whose frames are compressed or encrypted are refused. Times are in nanoseconds. Paths are in
+ * UTF-8. An output cannot be one of the inputs. After an error, it can be incomplete.
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+	/**
+	 * Copies what is between two times.
+	 *
+	 * The copy starts at the key frame at or before the start, or at the start of the file if there is none.
+	 *
+	 * Do not use this function to hide something. The copy has more than what is between the times: the pictures from the
+	 * key frame to the start, which players show, and about 100 ms of sound before the copy starts. The decoder needs this
+	 * sound, and players do not play it, but anyone can take it out of the file.
+	 *
+	 * @param end        0 for the end of the file.
+	 * @param realStart  Time of the input at which the copy starts. It can be null.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_NOTHING means that there is nothing between the times.
+	 */
+	XMF_EXPORT int XmfWebM_CutFile(const char* inputPath, const char* outputPath, uint64_t start, uint64_t end, uint64_t* realStart);
+
+	/**
+	 * Copies several files to one, one after the other.
+	 *
+	 * They must have the same video codec, depth, format and colors. The size can change, unless there is a display size.
+	 * Opus sound can be mono or stereo, and silence fills what is missing. Other sound codecs must be the same everywhere.
+	 *
+	 * @param starts       Time of the output at which each file starts: there must be room for "count" values. It can be null.
+	 * @param failedInput  After an error, index of the file that has it, from 0, or "count" if it is not about one of them.
+	 *                     It can be null.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_DIFFERENT_VIDEO and XMF_WEBM_ERROR_DIFFERENT_AUDIO mean that a file cannot
+	 *         follow the previous ones.
+	 */
+	XMF_EXPORT int XmfWebM_JoinFiles(const char* const* inputPaths, uint32_t count, const char* outputPath, uint64_t* starts, uint32_t* failedInput);
+
+	/**
+	 * Copies a file to several ones, which start at key frames.
+	 *
+	 * They are as long as the limits allow. One only goes over a limit when it has a single key frame.
+	 *
+	 * @param outputPath   Name of the files, where a number is added: "a.webm" gives "a-1.webm", "a-2.webm" and so on. Files
+	 *                     that exist are replaced.
+	 * @param maxDuration  Longest duration, or 0 for no limit.
+	 * @param maxSize      Largest size in bytes, or 0 for no limit. One of the limits is necessary.
+	 * @return Number of files, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebM_SplitFile(const char* inputPath, const char* outputPath, uint64_t maxDuration, uint64_t maxSize);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XMF_WEBM_EDIT_H */

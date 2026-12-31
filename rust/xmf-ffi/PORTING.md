@@ -311,6 +311,11 @@ a longer run:
 $env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-ffi --test video_decoder damaged
 ```
 
+## Editing WebM files
+
+`XmfWebM_CutFile`, `XmfWebM_JoinFiles` and `XmfWebM_SplitFile` are new. They call `cut_file`, `join_files` and `split_file` of `xmf-webm`,
+see its notes.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in

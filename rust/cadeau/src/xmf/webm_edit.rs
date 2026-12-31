@@ -1,0 +1,160 @@
+//! Cuts, joins and splits WebM files.
+//!
+//! The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters and tags
+//! are kept. An output cannot be one of the inputs. After an error, it can be incomplete.
+
+use core::fmt;
+use std::ffi::{c_char, CString};
+use std::path::Path;
+use std::ptr;
+use std::time::Duration;
+
+use xmf_sys::{XmfWebM_CutFile, XmfWebM_JoinFiles, XmfWebM_SplitFile};
+
+use crate::xmf::webm::{nanoseconds, WebmError};
+
+/// Copies what is between two times, and returns the time of the input at which the copy starts. Without `end`, this is until the
+/// end of the file.
+///
+/// The copy starts at the key frame at or before `start`, or at the start of the file if there is none. The sound just before is also in
+/// the file, since the decoder needs it, but players do not play it: do not use this function to hide something.
+///
+/// # Errors
+///
+/// [`WebmError::Nothing`] means that there is nothing between the times.
+pub fn webm_cut(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    start: Duration,
+    end: Option<Duration>,
+) -> Result<Duration, WebmError> {
+    let input = to_c_path(input.as_ref())?;
+    let output = to_c_path(output.as_ref())?;
+    let end = match end.map(nanoseconds) {
+        // This has another meaning for the native function.
+        Some(0) => return Err(WebmError::Nothing),
+        end => end.unwrap_or(0),
+    };
+    let mut real_start = 0;
+    // SAFETY: The paths are null-terminated, and `real_start` is writable.
+    let result = unsafe {
+        XmfWebM_CutFile(
+            input.as_ptr(),
+            output.as_ptr(),
+            nanoseconds(start),
+            end,
+            &mut real_start,
+        )
+    };
+    WebmError::check(result)?;
+    Ok(Duration::from_nanos(real_start))
+}
+
+/// Why files could not be joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebmJoinError {
+    /// Index of the input that has the error, if it is about one of them.
+    pub input: Option<usize>,
+    pub error: WebmError,
+}
+
+impl fmt::Display for WebmJoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.input {
+            Some(input) => write!(f, "failed to join the file at index {input}"),
+            None => f.write_str("failed to join the files"),
+        }
+    }
+}
+
+impl std::error::Error for WebmJoinError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Copies several files to one, one after the other, and returns the time of the output at which each of them starts.
+///
+/// They must have the same video codec, depth, format and colors. The size can change, unless there is a display size. Opus sound can be
+/// mono or stereo, and silence fills what is missing. Other sound codecs must be the same everywhere.
+///
+/// # Errors
+///
+/// [`WebmError::DifferentVideo`] and [`WebmError::DifferentAudio`] mean that a file cannot follow the previous ones.
+pub fn webm_join(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<Vec<Duration>, WebmJoinError> {
+    let general = |error| WebmJoinError { input: None, error };
+    let output = to_c_path(output.as_ref()).map_err(general)?;
+    let count = u32::try_from(inputs.len()).map_err(|_| general(WebmError::BadArgument))?;
+    let mut paths = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        paths.push(to_c_path(input.as_ref()).map_err(|error| WebmJoinError {
+            input: Some(index),
+            error,
+        })?);
+    }
+    let pointers: Vec<*const c_char> = paths.iter().map(|path| path.as_ptr()).collect();
+    let mut starts = vec![0; inputs.len()];
+    let mut failed = count;
+    // SAFETY: There are `count` null-terminated paths, as many writable times, and `failed` is writable.
+    let result = unsafe {
+        XmfWebM_JoinFiles(
+            pointers.as_ptr(),
+            count,
+            output.as_ptr(),
+            starts.as_mut_ptr(),
+            ptr::addr_of_mut!(failed),
+        )
+    };
+    WebmError::check(result).map_err(|error| WebmJoinError {
+        input: usize::try_from(failed).ok().filter(|index| *index < inputs.len()),
+        error,
+    })?;
+    Ok(starts.into_iter().map(Duration::from_nanos).collect())
+}
+
+/// When [`webm_split`] starts another file. One of the limits is necessary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebmSplitLimits {
+    /// Longest duration of a file.
+    pub max_duration: Option<Duration>,
+    /// Largest size of a file, in bytes.
+    pub max_size: Option<u64>,
+}
+
+/// Copies a file to several ones, which start at key frames, and returns their number.
+///
+/// They are as long as the limits allow. One only goes over a limit when it has a single key frame. A number is added to the name
+/// of the output: `a.webm` gives `a-1.webm`, `a-2.webm` and so on. Files that exist are replaced.
+///
+/// # Errors
+///
+/// Fails when a file cannot be read or written, or when there is no limit or one of them is 0.
+pub fn webm_split(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    limits: WebmSplitLimits,
+) -> Result<usize, WebmError> {
+    let input = to_c_path(input.as_ref())?;
+    let output = to_c_path(output.as_ref())?;
+    let max_duration = limits.max_duration.map(nanoseconds);
+    if max_duration == Some(0) || limits.max_size == Some(0) {
+        return Err(WebmError::BadArgument);
+    }
+    // SAFETY: The paths are null-terminated.
+    let result = unsafe {
+        XmfWebM_SplitFile(
+            input.as_ptr(),
+            output.as_ptr(),
+            max_duration.unwrap_or(0),
+            limits.max_size.unwrap_or(0),
+        )
+    };
+    let count = WebmError::check(result)?;
+    usize::try_from(count).map_err(|_| WebmError::Unexpected)
+}
+
+fn to_c_path(path: &Path) -> Result<CString, WebmError> {
+    let path = path.to_str().and_then(|path| CString::new(path).ok());
+    path.ok_or(WebmError::BadArgument)
+}

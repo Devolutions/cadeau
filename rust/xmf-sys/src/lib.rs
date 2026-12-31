@@ -143,6 +143,11 @@ pub mod raw {
             fn XmfVideoDecoder_Reset(decoder: *mut XmfVideoDecoder) -> c_int,
             fn XmfVideoDecoder_ToBgra(decoder: *mut XmfVideoDecoder, bgra: *mut u8, width: u32, height: u32, stride: u32) -> c_int,
 
+            // Editing
+            fn XmfWebM_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, realStart: *mut u64) -> c_int,
+            fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
+            fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
+
             // Image
             fn XmfImage_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,
             fn XmfImage_SaveFile(filename: *const c_char, data: *const u8, width: u32, height: u32, step: u32) -> bool,

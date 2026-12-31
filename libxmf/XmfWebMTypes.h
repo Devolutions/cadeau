@@ -28,6 +28,12 @@ typedef enum
 	XMF_WEBM_ERROR_TOO_MUCH_WAITING = -1010,
 	/** The frame is compressed or encrypted. See XmfWebMTrackInfo::encoding. */
 	XMF_WEBM_ERROR_ENCODED = -1011,
+	/** There is nothing to copy. */
+	XMF_WEBM_ERROR_NOTHING = -1012,
+	/** The video tracks are too different to be joined. */
+	XMF_WEBM_ERROR_DIFFERENT_VIDEO = -1013,
+	/** The audio tracks are too different to be joined. */
+	XMF_WEBM_ERROR_DIFFERENT_AUDIO = -1014,
 } XmfWebMError;
 
 typedef enum

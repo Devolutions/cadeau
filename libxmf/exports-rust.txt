@@ -123,5 +123,8 @@ XmfWebMWriter_SetCuesRoom
 XmfWebMWriter_SetFileName
 XmfWebMWriter_WriteFrame
 XmfWebMWriter_WriteText
+XmfWebM_CutFile
+XmfWebM_JoinFiles
+XmfWebM_SplitFile
 Xpp_RGBToYCbCr420_8u_P3AC4R
 Xpp_YCbCr420ToRGB_8u_P3AC4R

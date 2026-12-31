@@ -16,8 +16,9 @@ use xmf_sys::{
     XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1,
     XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_METADATA, XMF_WEBM_CODEC_OPUS,
     XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9,
-    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_ENCODED,
-    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_OPEN,
+    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_DIFFERENT_AUDIO,
+    XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE,
+    XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_OPEN,
     XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE,
     XMF_WEBM_KEY_FRAME, XMF_WEBM_TEXT, XMF_WEBM_VIDEO,
 };
@@ -45,6 +46,12 @@ pub enum WebmError {
     TooMuchWaiting,
     /// The frame is compressed or encrypted. See [`WebmTrack::encoding`].
     Encoded,
+    /// There is nothing to copy.
+    Nothing,
+    /// The video tracks are too different to be joined.
+    DifferentVideo,
+    /// The audio tracks are too different to be joined.
+    DifferentAudio,
     Unexpected,
 }
 
@@ -63,6 +70,9 @@ impl fmt::Display for WebmError {
             WebmError::NoFrame => "there is no frame to write",
             WebmError::TooMuchWaiting => "too many frames wait for another track",
             WebmError::Encoded => "the frame is compressed or encrypted",
+            WebmError::Nothing => "there is nothing to copy",
+            WebmError::DifferentVideo => "the video tracks are too different",
+            WebmError::DifferentAudio => "the audio tracks are too different",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -70,7 +80,7 @@ impl fmt::Display for WebmError {
 
 impl WebmError {
     /// Returns the value of a call that gives a negative number when it fails.
-    fn check(result: c_int) -> Result<c_int, Self> {
+    pub(super) fn check(result: c_int) -> Result<c_int, Self> {
         match result {
             0.. => Ok(result),
             XMF_WEBM_ERROR_ARGUMENT => Err(Self::BadArgument),
@@ -83,6 +93,9 @@ impl WebmError {
             XMF_WEBM_ERROR_NO_FRAME => Err(Self::NoFrame),
             XMF_WEBM_ERROR_TOO_MUCH_WAITING => Err(Self::TooMuchWaiting),
             XMF_WEBM_ERROR_ENCODED => Err(Self::Encoded),
+            XMF_WEBM_ERROR_NOTHING => Err(Self::Nothing),
+            XMF_WEBM_ERROR_DIFFERENT_VIDEO => Err(Self::DifferentVideo),
+            XMF_WEBM_ERROR_DIFFERENT_AUDIO => Err(Self::DifferentAudio),
             _ => Err(Self::Unexpected),
         }
     }

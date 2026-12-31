@@ -41,6 +41,15 @@ namespace Devolutions.Cadeau
 
         /// <summary>The frame is compressed or encrypted. See <see cref="XmfWebMTrack.Encoding"/>.</summary>
         Encoded = -1011,
+
+        /// <summary>There is nothing to copy.</summary>
+        Nothing = -1012,
+
+        /// <summary>The video tracks are too different to be joined.</summary>
+        DifferentVideo = -1013,
+
+        /// <summary>The audio tracks are too different to be joined.</summary>
+        DifferentAudio = -1014,
     }
 
     public class XmfWebMException : IOException

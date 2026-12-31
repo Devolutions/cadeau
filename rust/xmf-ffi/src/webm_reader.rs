@@ -130,7 +130,7 @@ impl TrackTexts {
     }
 }
 
-fn to_code(error: &ParseError) -> c_int {
+pub(crate) fn to_code(error: &ParseError) -> c_int {
     match error {
         ParseError::Io(_) => ERROR_READ,
         ParseError::Truncated { .. } => ERROR_INCOMPLETE_FILE,
