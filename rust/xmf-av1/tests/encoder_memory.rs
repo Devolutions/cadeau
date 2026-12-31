@@ -8,7 +8,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Duration;
 
-use xmf_av1::{ConfigError, Decoder, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet};
+use xmf_av1::{
+    encode_picture, ConfigError, Decoder, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet, PictureConfig,
+};
 
 /// Smallest size of the allocations that can fail. The smaller ones do not depend on the picture, or little.
 const MIN_SIZE: usize = 4 << 10;
@@ -171,4 +173,26 @@ fn frames_are_errors_without_memory() {
 #[test]
 fn frames_with_threads_are_errors_without_memory() {
     check_picture(0, 3);
+}
+
+#[test]
+fn single_pictures_are_errors_without_memory() {
+    let luma = picture(4);
+    let plane = ImagePlane {
+        data: &luma[..],
+        stride: WIDTH,
+    };
+    let image = Image::gray(WIDTH as u32, HEIGHT as u32, plane).unwrap();
+    for threads in [1, 3] {
+        let mut config = PictureConfig::new(75);
+        config.threads = threads;
+        for index in (0..).step_by(STEP) {
+            let (result, has_failed) = with_failure(index, || encode_picture(&image, &config));
+            if !has_failed {
+                assert!(result.is_ok() && index > 0);
+                break;
+            }
+            assert_eq!(result, Err(EncodeError::OutOfMemory), "allocation {index}");
+        }
+    }
 }

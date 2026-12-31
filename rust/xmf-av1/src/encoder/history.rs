@@ -194,7 +194,7 @@ mod tests {
             cuts: 0,
         };
         let picture = StoredPicture {
-            source: Source::new(64, 64).unwrap(),
+            source: Source::new(64, 64, 3).unwrap(),
             planes: Default::default(),
             qualities: Vec::new(),
             header: Arc::new(frame_header(&EncoderConfig::new(64, 64), settings)),

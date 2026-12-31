@@ -14,12 +14,26 @@ pub struct ImagePlane<'a> {
     pub stride: usize,
 }
 
-/// Picture in YCbCr 4:2:0.
+impl ImagePlane<'_> {
+    fn check(&self, (width, height): (usize, usize)) -> Result<(), EncodeError> {
+        let len = height
+            .checked_sub(1)
+            .and_then(|last_row| last_row.checked_mul(self.stride)?.checked_add(width));
+        if width == 0 || self.stride < width || len.is_none_or(|len| self.data.len() < len) {
+            return Err(EncodeError::PlaneTooSmall);
+        }
+        Ok(())
+    }
+}
+
+/// Picture in YCbCr 4:2:0, or gray.
 #[derive(Debug, Clone, Copy)]
 pub struct Image<'a> {
     width: u32,
     height: u32,
-    planes: [ImagePlane<'a>; 3],
+    luma: ImagePlane<'a>,
+    /// The U and V planes. `None` when the picture is gray.
+    chroma: Option<[ImagePlane<'a>; 2]>,
 }
 
 impl<'a> Image<'a> {
@@ -29,16 +43,28 @@ impl<'a> Image<'a> {
     ///
     /// Returns an error if a plane is too small.
     pub fn new(width: u32, height: u32, planes: [ImagePlane<'a>; 3]) -> Result<Self, EncodeError> {
-        for (p, plane) in planes.iter().enumerate() {
-            let (width, height) = plane_size((width as usize, height as usize), p);
-            let len = height
-                .checked_sub(1)
-                .and_then(|last_row| last_row.checked_mul(plane.stride)?.checked_add(width));
-            if width == 0 || plane.stride < width || len.is_none_or(|len| plane.data.len() < len) {
-                return Err(EncodeError::PlaneTooSmall);
-            }
-        }
-        Ok(Self { width, height, planes })
+        let [luma, chroma @ ..] = planes;
+        let size = plane_size((width as usize, height as usize), 1);
+        chroma.iter().try_for_each(|plane| plane.check(size))?;
+        Ok(Self {
+            chroma: Some(chroma),
+            ..Self::gray(width, height, luma)?
+        })
+    }
+
+    /// Creates an image that has only a Y plane.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plane is too small.
+    pub fn gray(width: u32, height: u32, luma: ImagePlane<'a>) -> Result<Self, EncodeError> {
+        luma.check((width as usize, height as usize))?;
+        Ok(Self {
+            width,
+            height,
+            luma,
+            chroma: None,
+        })
     }
 
     /// Width, in pixels.
@@ -49,6 +75,18 @@ impl<'a> Image<'a> {
     /// Height, in pixels.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Whether the image has only a Y plane.
+    pub fn is_gray(&self) -> bool {
+        self.chroma.is_none()
+    }
+
+    fn plane(&self, plane: usize) -> Option<ImagePlane<'a>> {
+        match plane.checked_sub(1) {
+            None => Some(self.luma),
+            Some(index) => self.chroma.map(|chroma| chroma[index]),
+        }
     }
 }
 
@@ -70,12 +108,13 @@ pub struct Source {
 impl Source {
     const SUPERBLOCK: usize = 64;
 
-    pub fn new(width: usize, height: usize) -> Result<Self, OutOfMemory> {
+    /// Without chroma, `plane_count` is 1 and the other planes are empty.
+    pub fn new(width: usize, height: usize, plane_count: usize) -> Result<Self, OutOfMemory> {
         let mut source = Self {
             planes: Default::default(),
             size: (width, height),
         };
-        for plane in 0..3 {
+        for plane in 0..plane_count {
             source.planes[plane] = filled(0, source.stride(plane) * source.allocated_rows(plane))?;
         }
         Ok(source)
@@ -89,13 +128,20 @@ impl Source {
         plane_size((0, self.size.1.next_multiple_of(Self::SUPERBLOCK)), plane).1
     }
 
-    /// Copies an image of the same size.
+    /// Copies an image of the same size. A gray image can also have chroma planes here.
     pub fn copy_from(&mut self, image: &Image<'_>) {
+        /// Chroma of gray samples.
+        const NO_COLOUR: u8 = 128;
+
         debug_assert_eq!(self.size, (image.width as usize, image.height as usize));
-        for (p, plane) in image.planes.iter().enumerate() {
+        for p in 0..self.planes.len() {
             let (width, height) = plane_size(self.size, p);
             let stride = self.stride(p);
             let copy = &mut self.planes[p];
+            let Some(plane) = image.plane(p).filter(|_| !copy.is_empty()) else {
+                copy.fill(NO_COLOUR);
+                continue;
+            };
             for (row, from) in copy
                 .chunks_exact_mut(stride)
                 .zip(plane.data.chunks(plane.stride))
@@ -135,7 +181,7 @@ mod tests {
         let chroma = [50, 51, 52, 0, 53, 54, 55];
         let planes = [(&luma[..], 7), (&chroma, 4), (&chroma, 4)].map(|(data, stride)| ImagePlane { data, stride });
         let image = Image::new(5, 3, planes).expect("the planes are large enough");
-        let mut source = Source::new(5, 3).unwrap();
+        let mut source = Source::new(5, 3, 3).unwrap();
         source.copy_from(&image);
 
         assert_eq!(source.plane(0).row(1, 8), [7, 8, 9, 10, 11, 11, 11, 11]);

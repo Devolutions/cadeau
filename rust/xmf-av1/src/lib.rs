@@ -1,6 +1,8 @@
 //! Decodes and encodes AV1 for XMF, without any C dependency.
 //!
 //! [`Decoder`] takes the packets of a stream and gives [`Frame`]s: 8 and 10 bits, 4:2:0, 4:4:4 and monochrome.
+//! [`Encoder`] records a screen, and [`encode_picture`] makes the data of an AVIF file: 8 bits, 4:2:0, and monochrome for
+//! single pictures.
 //!
 //! The code is our own, written from the AV1 specification. See `PORTING.md`.
 
@@ -49,6 +51,8 @@ mod types;
 mod vector;
 
 pub use decoder::{Decoder, DecoderConfig};
-pub use encoder::{ConfigError, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet};
+pub use encoder::{
+    encode_picture, ConfigError, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet, PictureConfig,
+};
 pub use error::DecodeError;
 pub use frame::{ChromaFormat, ColorRange, Frame, Plane};

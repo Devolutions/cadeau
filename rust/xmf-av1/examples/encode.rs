@@ -6,7 +6,8 @@
 //! A last argument is the file for the decoded pictures, as our decoder makes them.
 //!
 //! The names are `av1`, `av1-` with a number of threads, `av1-q` with the largest quantizer, and `vp9-4`, `vp9-6` and
-//! `vp9-9` for our VP9 encoder at each of its speeds.
+//! `vp9-9` for our VP9 encoder at each of its speeds. `picture-` with a quality from 0 to 100 encodes each frame as a
+//! single picture, in limited range like the clips.
 
 // A tool for developers: its input is trusted.
 #![allow(
@@ -20,7 +21,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 
-use xmf_av1::{Decoder, Encoder, EncoderConfig, Image, ImagePlane};
+use xmf_av1::{encode_picture, Decoder, Encoder, EncoderConfig, Image, ImagePlane, PictureConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -54,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         write_decoded(path, &packets)?;
     }
 
-    let is_av1 = matches!(encoder, AnyEncoder::Av1(..));
+    let is_av1 = !matches!(encoder, AnyEncoder::Vp9(..));
     let mut out = Vec::from(*b"DKIF\0\0\x20\0");
     out.extend(if is_av1 { b"AV01" } else { b"VP90" });
     out.extend((width as u16).to_le_bytes());
@@ -78,6 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// One of our encoders, with the number of frames in a second.
 enum AnyEncoder {
     Av1(Box<Encoder>, u32),
+    Picture(PictureConfig),
     Vp9(Box<xmf_vp9::Encoder>),
 }
 
@@ -94,6 +96,11 @@ impl AnyEncoder {
             config.timebase.denominator = rate;
             config.bitrate = kbps;
             return Ok(Self::Vp9(Box::new(xmf_vp9::Encoder::new(config)?)));
+        }
+        if let Some(quality) = name.strip_prefix("picture-") {
+            let mut config = PictureConfig::new(quality.parse()?);
+            config.is_full_range = false;
+            return Ok(Self::Picture(config));
         }
         let threads = name.strip_prefix("av1").ok_or("unknown encoder")?;
         let mut config = EncoderConfig::new(width, height);
@@ -119,6 +126,10 @@ impl AnyEncoder {
                 let time = Duration::from_secs(1) * index / *rate;
                 let packet = encoder.encode(&Image::new(width, height, planes)?, time, false)?;
                 Ok(packet.data)
+            }
+            Self::Picture(config) => {
+                let planes = planes.map(|(data, stride)| ImagePlane { data, stride });
+                Ok(encode_picture(&Image::new(width, height, planes)?, config)?)
             }
             Self::Vp9(encoder) => {
                 let planes = planes.map(|(data, stride)| xmf_vp9::ImagePlane { data, stride });

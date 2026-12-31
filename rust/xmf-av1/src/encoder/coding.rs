@@ -106,6 +106,8 @@ pub struct BlockWriter<'a> {
     rows: usize,
     columns: usize,
     origin: (usize, usize),
+    /// Whether the picture has chroma planes.
+    has_chroma: bool,
     /// Whether the chroma of the block is worse than what its quality says.
     has_chroma_error: bool,
     /// Whether the superblock looks like a film.
@@ -215,6 +217,7 @@ impl<'a> BlockWriter<'a> {
             rows: rows.len(),
             columns: columns.len(),
             origin,
+            has_chroma: !colour.is_monochrome,
             has_chroma_error: false,
             is_film: false,
             predicted: None,
@@ -280,7 +283,7 @@ impl<'a> BlockWriter<'a> {
     pub fn write_block(&mut self, block: &mut Block, residual: Residual) {
         let around = self.recon.surroundings(&self.coder.map, block);
         let size = block.info.size;
-        block.has_chroma = has_chroma(block);
+        block.has_chroma = self.has_chroma && has_chroma(block);
         block.quantizer_index = self.coder.frame.header.quant.base_index;
         block.transforms.size = size.largest_tx();
         if block.info.is_inter {

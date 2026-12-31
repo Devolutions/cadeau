@@ -6,27 +6,25 @@ use std::time::Duration;
 
 use super::analysis::{Analysis, Pictures};
 use super::changes::Changes;
-use super::coding::{Results, TileMemory, WrittenTile};
+use super::coding::{Results, TileMemory};
 use super::config::EncoderConfig;
 use super::error::{ConfigError, EncodeError};
+use super::frame::{encode_tiles, filter_level, finish_picture, tile_cuts};
 use super::headers::{frame_header, sequence_header, FrameSettings};
 use super::history::{History, Placement, StoredPicture, MAX_OLDER};
 use super::image::{Image, Source};
-use super::memory::{reserve, resize, OutOfMemory};
+use super::memory::OutOfMemory;
 use super::moves::MoveFinder;
-use super::rate::{RateControl, Residuals};
+use super::rate::RateControl;
 use super::samples::Samples;
-use super::tile::{encode_tile, FrameInput};
+use super::tile::FrameInput;
 use super::units::{set_size_bytes, write_frame, write_unit, UnitKind};
 use crate::bits::BitWriter;
 use crate::block::FrameInfo;
 use crate::entropy::Cdfs;
-use crate::filter::{filter_frame, BlockGrids};
 use crate::header::{SequenceHeader, REFS_PER_FRAME};
 use crate::picture::Plane;
 use crate::recon::{Reference, ReferenceList};
-use crate::tables::quantizer::ac_step;
-use crate::threads::run_jobs;
 
 /// A coded frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +121,7 @@ impl Encoder {
     fn encode_image(&mut self, image: &Image<'_>, time: Duration, needs_key: bool) -> Result<Packet, OutOfMemory> {
         let mut image_copy = match self.source.take() {
             Some(source) => source,
-            None => Source::new(self.config.width as usize, self.config.height as usize)?,
+            None => Source::new(self.config.width as usize, self.config.height as usize, 3)?,
         };
         image_copy.copy_from(image);
         let source = image_copy.view();
@@ -184,9 +182,9 @@ impl Encoder {
             quantizer,
             slot: placement.slot,
             ref_slots: if is_key { [0; REFS_PER_FRAME] } else { ref_slots },
-            filter_level: self.filter_level(quantizer, &residuals),
+            filter_level: filter_level(quantizer, &self.analysis, &residuals),
             has_whole_motions: !self.analysis.has_film(),
-            cuts: self.tile_cuts(),
+            cuts: tile_cuts(self.config.threads, self.changes.count()),
         };
         let mut header = frame_header(&self.config, settings);
         let last_cdfs = self.cdfs.take().filter(|_| !is_key);
@@ -205,33 +203,15 @@ impl Encoder {
             analysis: &self.analysis,
             qualities,
         };
-        let tiles = &header.tiles;
-        let areas = tiles.row_starts.windows(2).flat_map(|rows| {
-            let columns = tiles.column_starts.windows(2);
-            columns.map(|columns| (rows[0]..rows[1], columns[0]..columns[1]))
-        });
-        let count = tiles.count().max(self.tile_memory.len());
-        reserve(&mut self.tile_memory, count)?;
-        self.tile_memory.resize_with(count, Default::default);
-        let mut jobs = Vec::new();
-        reserve(&mut jobs, tiles.count())?;
-        jobs.extend(areas.zip(&mut self.tile_memory));
-        let written = run_jobs(self.config.threads, jobs, |(area, memory)| {
-            encode_tile(&info, &references, area, &input, cdfs.clone(), std::mem::take(memory))
-        })?;
-        let mut tiles = Vec::new();
-        reserve(&mut tiles, written.len())?;
-        for tile in written {
-            tiles.push(tile?);
-        }
+        let threads = self.config.threads;
+        let mut tiles = encode_tiles(&info, &references, &input, &cdfs, threads, &mut self.tile_memory)?;
         let context_tile = (0..tiles.len())
             .max_by_key(|index| tiles[*index].memory.data.len())
             .unwrap_or(0);
         let mut new_cdfs = tiles[context_tile].cdfs.clone();
         new_cdfs.reset_counts();
         let mut results = std::mem::take(&mut self.spare);
-        join_tiles(&info, &mut tiles, &mut results)?;
-        filter_frame(&info, &mut results.planes, &results.grids, &[], self.config.threads)?;
+        finish_picture(&info, &mut tiles, &mut results, threads)?;
         let data: Vec<_> = tiles.iter().map(|tile| &tile.memory.data[..]).collect();
 
         let mut packet = Vec::new();
@@ -263,67 +243,11 @@ impl Encoder {
         Ok(Packet { data: packet, is_key })
     }
 
-    /// Strength of the loop filter: the errors at the edges of the blocks are larger with a larger quantizer.
-    fn filter_level(&self, quantizer: u8, residuals: &Residuals) -> u8 {
-        // Not worth the time for a few squares. And what moves is already filtered.
-        let min = self.analysis.copied_count().max(self.analysis.square_count() / 64);
-        if residuals.count() < min as f32 {
-            return 0;
-        }
-        let step = u32::from(ac_step(quantizer.into(), 8));
-        (3 + step / 32).min(63) as u8
-    }
-
-    /// How many times to cut the frame in two, for the threads.
-    fn tile_cuts(&self) -> u32 {
-        /// Frames with less changes, in squares of 8x8, are fast enough with one thread.
-        const MIN_CHANGES: usize = 2000;
-        /// The lowest levels do not allow more tiles.
-        const MAX_CUTS: u32 = 3;
-
-        if self.config.threads == 1 || self.changes.count() < MIN_CHANGES {
-            return 0;
-        }
-        // The tiles do not need the same time, so there are more of them than threads.
-        (self.config.threads.ilog2() + 1).min(MAX_CUTS)
-    }
-
     /// The planes of the last frame, as a decoder shows it.
     #[cfg(test)]
     fn last_planes(&self) -> &[Plane<u8>; 3] {
         &self.history.last().expect("a frame is encoded").planes
     }
-}
-
-/// Puts the tiles together.
-fn join_tiles(frame: &FrameInfo<'_>, tiles: &mut [WrittenTile], results: &mut Results) -> Result<(), OutOfMemory> {
-    if let [tile] = tiles {
-        std::mem::swap(&mut tile.memory.results, results);
-        return Ok(());
-    }
-    for (index, plane) in results.planes.iter_mut().enumerate() {
-        let shift = usize::from(index > 0);
-        let size = ((frame.columns * 4) >> shift, (frame.rows * 4) >> shift);
-        plane.resize(size, size)?;
-    }
-    results.grids.reset(frame, frame.rows, frame.columns)?;
-    let columns = frame.columns / 2;
-    results.qualities.clear();
-    resize(&mut results.qualities, columns * frame.rows / 2, 0)?;
-    for tile in tiles {
-        let (row, column) = tile.origin;
-        let part = &tile.memory.results;
-        for (index, plane) in results.planes.iter_mut().enumerate() {
-            let shift = usize::from(index > 0);
-            plane.paste((row * 4) >> shift, (column * 4) >> shift, &part.planes[index]);
-        }
-        results.grids.paste((row, column), &part.grids);
-        let lines = results.qualities.chunks_exact_mut(columns).skip(row / 2);
-        for (line, values) in lines.zip(part.qualities.chunks_exact(tile.columns / 2)) {
-            line[column / 2..][..values.len()].copy_from_slice(values);
-        }
-    }
-    Ok(())
 }
 
 impl fmt::Debug for Encoder {
@@ -335,13 +259,9 @@ impl fmt::Debug for Encoder {
 }
 
 #[cfg(test)]
-#[path = "../../tests/screen/mod.rs"]
-mod screen;
-
-#[cfg(test)]
 mod tests {
     use super::super::image::ImagePlane;
-    use super::screen::{Scene, Screen};
+    use super::super::screen::{Scene, Screen};
     use super::*;
     use crate::{Decoder, DecoderConfig};
 

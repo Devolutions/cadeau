@@ -28,11 +28,11 @@ const LEVELS: [(u8, u32, u32, u32, u64, u32); 14] = [
 ];
 /// "Maximum parameters": no limit.
 const NO_LEVEL: u8 = 31;
-/// Frames per second that the level allows. The true rate is not known when the stream starts.
+/// Frames per second that the level of a recording allows. The true rate is not known when the stream starts.
 const MAX_FRAME_RATE: u64 = 60;
 
 /// Returns the lowest level that allows the frames.
-fn level(config: &EncoderConfig) -> u8 {
+fn level(config: &EncoderConfig, frame_rate: u64) -> u8 {
     let (width, height) = (config.width, config.height);
     let samples = width * height;
     LEVELS
@@ -41,7 +41,7 @@ fn level(config: &EncoderConfig) -> u8 {
             samples <= max_samples
                 && width <= max_width
                 && height <= max_height
-                && u64::from(samples) * MAX_FRAME_RATE <= max_rate
+                && u64::from(samples) * frame_rate <= max_rate
                 && config.bitrate <= max_bitrate
         })
         .map_or(NO_LEVEL, |(index, ..)| index)
@@ -57,7 +57,7 @@ pub fn sequence_header(config: &EncoderConfig) -> SequenceHeader {
         decoder_model: None,
         operating_points: vec![OperatingPoint {
             layers: 0,
-            level: level(config),
+            level: level(config, MAX_FRAME_RATE),
             tier: 0,
             has_decoder_model: false,
         }],
@@ -94,6 +94,33 @@ pub fn sequence_header(config: &EncoderConfig) -> SequenceHeader {
             has_separate_uv_delta_q: false,
         },
         has_film_grain: false,
+    }
+}
+
+/// The header of a single picture. The bitrate has no meaning there.
+pub fn picture_sequence_header(config: &EncoderConfig, is_gray: bool) -> SequenceHeader {
+    let mut sequence = sequence_header(config);
+    (sequence.is_still_picture, sequence.is_reduced) = (true, true);
+    sequence.operating_points[0].level = level(config, 1);
+    sequence.colour.is_monochrome = is_gray;
+    sequence
+}
+
+/// The header of the only frame of [`picture_sequence_header`].
+pub fn picture_header(config: &EncoderConfig, quantizer: u8, filter_level: u8, cuts: u32) -> FrameHeader {
+    let settings = FrameSettings {
+        is_key: true,
+        quantizer,
+        filter_level,
+        slot: 0,
+        ref_slots: [0; REFS_PER_FRAME],
+        has_whole_motions: true,
+        cuts,
+    };
+    FrameHeader {
+        // No frame needs its probabilities.
+        saves_adapted_cdfs: false,
+        ..frame_header(config, settings)
     }
 }
 
@@ -236,7 +263,7 @@ mod tests {
         ] {
             let mut config = EncoderConfig::new(width, height);
             config.bitrate = bitrate;
-            assert_eq!(level(&config), expected, "{width}x{height} {bitrate}");
+            assert_eq!(level(&config, MAX_FRAME_RATE), expected, "{width}x{height} {bitrate}");
         }
     }
 
@@ -278,6 +305,34 @@ mod tests {
                     other => panic!("{width}x{height}: {other:?}"),
                 }
                 references.fill(Some(Arc::new(header)));
+            }
+        }
+    }
+
+    #[test]
+    fn headers_of_pictures_can_be_read() {
+        for (width, height, is_gray) in [
+            (1, 1, true),
+            (300, 200, false),
+            (16384, 9000, false),
+            (5000, 16384, true),
+        ] {
+            let config = EncoderConfig::new(width, height);
+            let sequence = picture_sequence_header(&config, is_gray);
+            let mut w = BitWriter::new();
+            sequence.write(&mut w);
+            let read = SequenceHeader::parse(&w.finish_with_trailing_bits());
+            assert_eq!(read.as_ref(), Ok(&sequence));
+
+            let header = picture_header(&config, 112, 9, 0);
+            let references: [Option<Arc<FrameHeader>>; REF_SLOTS] = Default::default();
+            let mut w = BitWriter::new();
+            header.write(&mut w, &sequence, &references);
+            let data = w.finish();
+            match UncompressedHeader::parse(&mut BitReader::new(&data), &sequence, &references, (0, 0)) {
+                Ok(UncompressedHeader::Frame(read)) if is_gray => assert_eq!(read.tiles, header.tiles),
+                Ok(UncompressedHeader::Frame(read)) => assert_eq!(*read, header, "{width}x{height}"),
+                other => panic!("{width}x{height}: {other:?}"),
             }
         }
     }
