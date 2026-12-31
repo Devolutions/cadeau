@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use xmf_webm::{CodecId, FrameCipher, Packet, Track, TrackNumber};
 
 use crate::rewrite::{Input, InputPacket};
-use crate::{ActivityDetector, ChangeDetector, RewriteError, Silence};
+use crate::{ActivityDetector, ChangeDetector, FileSource, RewriteError, Silence};
 
 /// Part of a recording. The times are in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,8 +82,8 @@ impl StillFinder {
     ///
     /// Fails when the file cannot be read, when it has no video, when the codec of the video is not supported, and when a track is
     /// encrypted. Damaged parts are not an error.
-    pub fn find(&self, path: impl AsRef<Path>) -> Result<StillParts, RewriteError> {
-        self.find_in(&mut Input::open(path.as_ref())?)
+    pub fn find(&self, source: impl Into<FileSource>) -> Result<StillParts, RewriteError> {
+        self.find_in(&mut Input::open(&source.into())?)
     }
 
     /// Does the same as [`find`](Self::find) for a file that is encrypted, with its key. The key is not used if the file is not
@@ -95,10 +94,10 @@ impl StillFinder {
     /// Fails in the other cases of [`find`](Self::find), and when the key is wrong.
     pub fn find_with_cipher(
         &self,
-        path: impl AsRef<Path>,
+        source: impl Into<FileSource>,
         cipher: impl FrameCipher + Send + Sync + 'static,
     ) -> Result<StillParts, RewriteError> {
-        let mut input = Input::open(path.as_ref())?;
+        let mut input = Input::open(&source.into())?;
         input.add_cipher(cipher);
         self.find_in(&mut input)
     }

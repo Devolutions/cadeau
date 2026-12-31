@@ -1,11 +1,9 @@
-use std::path::Path;
-
 use xmf_color::{scale_bgra, Plane, PlaneMut};
 
 use crate::picture::to_size;
 use xmf_webm::FrameCipher;
 
-use crate::{DecodeError, Error, Picture, VideoDecoder, VideoFile};
+use crate::{DecodeError, Error, FileSource, Picture, VideoDecoder, VideoFile};
 
 const BYTES_PER_PIXEL: usize = Picture::BYTES_PER_PIXEL;
 
@@ -181,13 +179,13 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// Opens a WebM or MP4 file.
+    /// Opens a WebM or MP4 file, from its path or a [`FileSource`].
     ///
     /// # Errors
     ///
     /// Fails in the same cases as [`VideoFile::open`].
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Ok(Self::from_file(VideoFile::open(path)?))
+    pub fn open(source: impl Into<FileSource>) -> Result<Self, Error> {
+        Ok(Self::from_file(VideoFile::open(source)?))
     }
 
     /// Opens a file whose video is encrypted, with its key. The pictures are not encrypted.
@@ -196,10 +194,10 @@ impl Preview {
     ///
     /// Fails in the same cases as [`VideoFile::open_with_cipher`]. A wrong key gives an error with the first picture.
     pub fn open_with_cipher(
-        path: impl AsRef<Path>,
+        source: impl Into<FileSource>,
         cipher: impl FrameCipher + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        Ok(Self::from_file(VideoFile::open_with_cipher(path, cipher)?))
+        Ok(Self::from_file(VideoFile::open_with_cipher(source, cipher)?))
     }
 
     fn from_file(file: VideoFile) -> Self {

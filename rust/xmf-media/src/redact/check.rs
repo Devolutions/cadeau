@@ -1,6 +1,4 @@
 use core::ops::{ControlFlow, Range};
-use std::fs::File;
-use std::path::Path;
 
 use xmf_webm::{check_event_list, EventListCheck, Frame};
 
@@ -10,15 +8,15 @@ use super::RedactError;
 use crate::checker::checking_threads;
 use crate::rewrite::{report, Input, InputPacket, Plan};
 use crate::{
-    Colors, Container, EncodeError, Error, Group, PictureBuffer, PictureEncoder, PictureFormat, Progress, RedactStyle,
-    Rewrite, RewriteError, VideoDecoder,
+    Colors, Container, EncodeError, Error, FileSource, Group, PictureBuffer, PictureEncoder, PictureFormat, Progress,
+    RedactStyle, Rewrite, RewriteError, VideoDecoder,
 };
 
 /// Reads a copy and decodes the groups that the areas touch. Returns why it is not right.
 ///
 /// This finds the groups and the times again, from the file alone.
 pub(super) fn check(
-    copy: &Path,
+    copy: &FileSource,
     areas: &[HiddenArea],
     silent_times: &[Range<u64>],
     progress: impl FnMut(Progress) -> ControlFlow<()>,
@@ -90,8 +88,8 @@ pub(super) fn check(
 }
 
 /// Tells whether the list at the end of a WebM file has no other event than the file. A text that was removed must not stay there.
-fn has_right_list(copy: &Path) -> Result<bool, RewriteError> {
-    let mut file = File::open(copy).map_err(Error::Open)?;
+fn has_right_list(copy: &FileSource) -> Result<bool, RewriteError> {
+    let mut file = copy.open().map_err(Error::Open)?;
     if Container::detect(&mut file)? != Container::WebM {
         return Ok(true);
     }
@@ -177,7 +175,6 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Touched<'_, P> {
 #[allow(clippy::unwrap_used)] // A panic is how a test fails.
 mod tests {
     use std::io::Cursor;
-    use std::{env, fs, process};
 
     use xmf_webm::{CodecId, Dimensions, Muxer, SegmentHeader, TextCue, TextKind, Track};
 
@@ -204,12 +201,9 @@ mod tests {
         muxer.write_text(events, 0, None, &TextCue::new("an event")).unwrap();
         let mut file = muxer.finalize().unwrap().into_inner();
 
-        let path = env::temp_dir().join(format!("xmf-media-{}-list", process::id()));
         let check_file = |file: &[u8]| {
-            fs::write(&path, file).unwrap();
-            let result = check(&path, &[], &[], |_| ControlFlow::Continue(()));
-            fs::remove_file(&path).unwrap();
-            result.unwrap()
+            let copy = FileSource::from_reader(Cursor::new(file.to_vec()));
+            check(&copy, &[], &[], |_| ControlFlow::Continue(())).unwrap()
         };
         assert!(check_file(&file).is_none());
         // The first one is in the block of the event, and the last one in the list.

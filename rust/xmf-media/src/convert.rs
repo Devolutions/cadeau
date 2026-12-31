@@ -1,21 +1,23 @@
 use core::num::NonZeroUsize;
 use core::ops::{ControlFlow, Range};
 use std::collections::BTreeMap;
-use std::env;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use xmf_color::{ChromaFormat, Plane};
 use xmf_mp4::MovieHeader;
 use xmf_webm::{Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
 
+use crate::clock::{self, ProgressTimer};
 use crate::file::Source;
 use crate::picture::to_size;
 use crate::{
-    add_to_webm, rewrite_file, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncodedPicture, EncoderInput,
-    EncoderSettings, Error, FileHeader, Group, Loss, Mp4Extras, Part, PartEncoders, Parts, Picture, PictureBuffer,
-    PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, VideoCodec, VideoDecoder, VideoFile,
+    add_to_webm, rewrite_file, rewrite_to, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncodedPicture,
+    EncoderInput, EncoderSettings, Error, FileHeader, FileSource, Group, Loss, Mp4Extras, Part, PartEncoders, Parts,
+    Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec,
+    VideoDecoder, VideoFile,
 };
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -40,6 +42,11 @@ pub struct ConverterSettings {
     /// By default, it is half of the processors, and fewer for very large pictures, which need much memory. Long recordings with
     /// several key frames use them best: each thread converts a part of at least one minute.
     pub threads: Option<NonZeroUsize>,
+    /// Date for the new file if the recording has none, which is the case of MP4, in nanoseconds since the start of 2001. MP4 files do not get
+    /// one.
+    ///
+    /// By default, it is the time of the computer, which is not known in a browser.
+    pub date_utc_ns: Option<i64>,
 }
 
 impl ConverterSettings {
@@ -52,6 +59,7 @@ impl ConverterSettings {
             frame_rate: 24,
             key_frame_interval: 10_000,
             threads: None,
+            date_utc_ns: None,
         }
     }
 }
@@ -100,7 +108,7 @@ pub struct Losses {
 /// ```
 #[derive(Debug)]
 pub struct Converter {
-    path: PathBuf,
+    source: FileSource,
     file: VideoFile,
     /// Bits of a sample and format of the colors, if the first picture can be decoded.
     samples: Option<(u8, ChromaFormat)>,
@@ -108,18 +116,18 @@ pub struct Converter {
 }
 
 impl Converter {
-    /// Opens a WebM or MP4 file.
+    /// Opens a WebM or MP4 file, from its path or a [`FileSource`].
     ///
     /// # Errors
     ///
     /// Fails like [`VideoFile::open`].
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref();
-        let mut file = VideoFile::open(path)?;
+    pub fn open(source: impl Into<FileSource>) -> Result<Self, Error> {
+        // The current folder can change before the conversion.
+        let source = source.into().absolute().map_err(Error::Open)?;
+        let mut file = VideoFile::open(source.clone())?;
         let samples = first_samples(&mut file);
         Ok(Self {
-            // The current folder can change before the conversion.
-            path: env::current_dir().map_err(Error::Open)?.join(path),
+            source,
             file,
             samples,
             lost_pictures: 0,
@@ -195,6 +203,34 @@ impl Converter {
         settings: ConverterSettings,
         progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<(), RewriteError> {
+        self.convert(settings, progress, |source, conversion| {
+            rewrite_file(source, output, conversion).map(|summary| ((), summary))
+        })
+    }
+
+    /// Does the same as [`run`](Self::run), but writes the new file to `output`, which it returns. This is for browsers, which have no
+    /// paths.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the cases of [`run`](Self::run) and [`rewrite_to`].
+    pub fn run_to<W: Read + Write + Seek + Send + 'static>(
+        &mut self,
+        output: W,
+        settings: ConverterSettings,
+        progress: impl FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<W, RewriteError> {
+        self.convert(settings, progress, |source, conversion| {
+            rewrite_to(source, output, conversion)
+        })
+    }
+
+    fn convert<T, P: FnMut(Progress) -> ControlFlow<()>>(
+        &mut self,
+        settings: ConverterSettings,
+        progress: P,
+        rewrite: impl FnOnce(FileSource, &mut Conversion<P>) -> Result<(T, Summary), RewriteError>,
+    ) -> Result<T, RewriteError> {
         self.lost_pictures = 0;
         let mut conversion = Conversion {
             encoders: Arc::new(ConversionEncoders {
@@ -203,11 +239,11 @@ impl Converter {
             }),
             duration_ns: self.file.duration_ns(),
             progress,
-            last_progress: None,
+            last_progress: ProgressTimer::default(),
         };
-        let summary = rewrite_file(&self.path, output, &mut conversion)?;
+        let (output, summary) = rewrite(self.source.clone(), &mut conversion)?;
         self.lost_pictures = summary.lost_pictures;
-        Ok(())
+        Ok(output)
     }
 }
 
@@ -240,7 +276,7 @@ struct Conversion<F> {
     /// Duration of the recording, only to choose the room for the cues.
     duration_ns: Option<u64>,
     progress: F,
-    last_progress: Option<Instant>,
+    last_progress: ProgressTimer,
 }
 
 impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
@@ -315,7 +351,7 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
             }
             FileHeader::Mp4(movie) => {
                 let mut header = SegmentHeader::new("xmf");
-                header.date_utc_ns = date_utc_ns();
+                header.date_utc_ns = self.encoders.settings.date_utc_ns.or_else(clock::date_utc_ns);
                 header.add_track(new)?;
                 add_to_webm(&movie, &mut header)?;
                 Box::new(header)
@@ -330,15 +366,11 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
 
     fn progress(&mut self, progress: Progress) -> ControlFlow<()> {
         let is_end = progress.done == progress.total;
-        if !is_end
-            && self
-                .last_progress
-                .is_some_and(|last| last.elapsed() < PROGRESS_INTERVAL)
-        {
-            return ControlFlow::Continue(());
+        if self.last_progress.is_due(PROGRESS_INTERVAL) || is_end {
+            (self.progress)(progress)
+        } else {
+            ControlFlow::Continue(())
         }
-        self.last_progress = Some(Instant::now());
-        (self.progress)(progress)
     }
 }
 
@@ -489,14 +521,6 @@ fn change_track(track: &mut Track, new: Track) {
         old.colour = new.colour;
         old.has_alpha = false;
     }
-}
-
-/// Returns the date, in nanoseconds since the start of 2001.
-fn date_utc_ns() -> Option<i64> {
-    const START_OF_2001: i64 = 978_307_200;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let seconds = i64::try_from(now.as_secs()).ok()?;
-    (seconds - START_OF_2001).checked_mul(1_000_000_000)
 }
 
 /// Converts pictures that the encoder cannot take, such as those with 10 bits, to the colors of a recording.

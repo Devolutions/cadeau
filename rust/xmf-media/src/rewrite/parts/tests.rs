@@ -6,7 +6,8 @@ use std::{env, process};
 use xmf_webm::{Frame, Muxer, SegmentHeader};
 
 use super::*;
-use crate::{CopyEncoder, EncoderSettings, FileHeader, Progress};
+use crate::source::OutputFile;
+use crate::{CopyEncoder, EncoderSettings, FileHeader, FileSource, Progress};
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -95,12 +96,12 @@ fn the_limits_do_not_change_the_copy() {
     ];
     for (threads, input_limit, output_limit) in limits {
         let mut copy = Copy(0);
-        let mut input = Input::open(&paths[0]).unwrap();
+        let mut input = Input::open(&FileSource::from(&paths[0])).unwrap();
         let plan = Plan::new(&mut input, &mut copy).unwrap();
         assert_eq!(plan.parts().len(), 12);
         let header = input.header().unwrap();
-        let file = BufWriter::new(File::create(&paths[1]).unwrap());
-        let output = Output::new(file, header, input.extra_tracks());
+        let file = OutputFile::File(File::create(&paths[1]).unwrap());
+        let output = Output::new(BufWriter::new(file), header, input.extra_tracks());
         let parts = Parts {
             encoders: Arc::new(Encoders),
             threads: NonZeroUsize::new(threads),

@@ -15,7 +15,7 @@ mod writer;
 use core::ops::{ControlFlow, Range};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -32,7 +32,8 @@ pub use writer::FileHeader;
 use writer::Output;
 use xmf_webm::{Packet, Track};
 
-use crate::{EncodeError, EncodedPicture};
+use crate::source::{OutputFile, SharedFile};
+use crate::{EncodeError, EncodedPicture, FileSource};
 
 /// What to do with a recording. See [`rewrite_file`].
 pub trait Rewrite {
@@ -122,12 +123,13 @@ pub trait Rewrite {
         ControlFlow::Continue(())
     }
 
-    /// Checks the copy once it is complete, before it gets its name. `summary` is what [`rewrite_file`] returns if this succeeds.
+    /// Checks the copy once it is complete, before it gets its name. `summary` is what [`rewrite_file`] and [`rewrite_to`] return if this
+    /// succeeds.
     ///
     /// # Errors
     ///
     /// Fails when the copy is not right, for example with [`RewriteError::Refused`]. It is then removed.
-    fn check(&mut self, _copy: &Path, _summary: &Summary) -> Result<(), RewriteError> {
+    fn check(&mut self, _copy: &FileSource, _summary: &Summary) -> Result<(), RewriteError> {
         Ok(())
     }
 }
@@ -248,7 +250,7 @@ pub struct Summary {
     pub lost_pictures: u64,
 }
 
-/// Copies a recording to another file, with some of its pictures, or all of them, encoded again.
+/// Copies a recording, from its path or a [`FileSource`], to another file, with some of its pictures, or all of them, encoded again.
 ///
 /// Each group is either copied without a change, or decoded, [changed](Rewrite::change) and encoded. The packets of a group that is
 /// encoded are never copied. After one that cannot be decoded, the others are left out up to the next key frame, since they would give
@@ -264,29 +266,63 @@ pub struct Summary {
 /// a track is encrypted, when [`Rewrite`] stops the copy or [refuses](Rewrite::check) it, and when it does not
 /// [accept](Rewrite::accepts) a loss.
 pub fn rewrite_file(
-    input: impl AsRef<Path>,
+    input: impl Into<FileSource>,
     output: impl AsRef<Path>,
     rewrite: &mut impl Rewrite,
 ) -> Result<Summary, RewriteError> {
     let output = output.as_ref();
-    let mut input = Input::open(input.as_ref())?;
+    let mut input = Input::open(&input.into())?;
     let plan = Plan::new(&mut input, rewrite)?;
     input.check_is_other(output)?;
 
     // Until the end, the part is removed when this returns.
     let (file, mut part) = PartFile::create(output).map_err(RewriteError::Create)?;
-    let header = input.header()?;
-    let extra_tracks = input.extra_tracks();
-    let writer = Output::new(BufWriter::new(file), header, extra_tracks);
-    let parts = rewrite.parts();
-    let summary = match parts.filter(|_| plan.groups.iter().all(|planned| planned.is_encoded)) {
-        Some(parts) => parts::run(&parts, rewrite, &plan, &mut input, writer)?,
-        None => Run::new(rewrite, plan, &input, writer).run(&mut input)?,
-    };
-    rewrite.check(&part.path, &summary)?;
+    let summary = write_copy(&mut input, plan, OutputFile::File(file), rewrite)?;
+    rewrite.check(&FileSource::from(&part.path), &summary)?;
     replace(&part.path, output).map_err(RewriteError::Create)?;
     part.is_complete = true;
     Ok(summary)
+}
+
+/// Does the same as [`rewrite_file`], but writes the copy to `output`, which it returns. This is for browsers, which have no paths.
+///
+/// `output` must be empty, and must not be the recording. It is read once the copy is complete, to [check](Rewrite::check) it. It needs
+/// no buffer.
+///
+/// # Errors
+///
+/// Fails in the cases of [`rewrite_file`]. What was written then has no use, and `output` is dropped.
+pub fn rewrite_to<W: Read + Write + Seek + Send + 'static>(
+    input: impl Into<FileSource>,
+    output: W,
+    rewrite: &mut impl Rewrite,
+) -> Result<(W, Summary), RewriteError> {
+    let mut input = Input::open(&input.into())?;
+    let plan = Plan::new(&mut input, rewrite)?;
+    let output = SharedFile::new(output);
+    let summary = write_copy(&mut input, plan, OutputFile::from_shared(&output), rewrite)?;
+    rewrite.check(&FileSource::from_shared(&output), &summary)?;
+    let output = output.into_inner().ok_or_else(|| {
+        // `check` can keep the source.
+        RewriteError::Create(io::Error::other("the copy is still in use"))
+    })?;
+    Ok((output, summary))
+}
+
+fn write_copy<R: Rewrite>(
+    input: &mut Input,
+    plan: Plan,
+    output: OutputFile,
+    rewrite: &mut R,
+) -> Result<Summary, RewriteError> {
+    let header = input.header()?;
+    let extra_tracks = input.extra_tracks();
+    let writer = Output::new(BufWriter::new(output), header, extra_tracks);
+    let parts = rewrite.parts();
+    match parts.filter(|_| plan.groups.iter().all(|planned| planned.is_encoded)) {
+        Some(parts) => parts::run(&parts, rewrite, &plan, input, writer),
+        None => Run::new(rewrite, plan, input, writer).run(input),
+    }
 }
 
 /// Renames a file. On Windows, another program that has just opened the old one, such as a virus scanner, can prevent this for a

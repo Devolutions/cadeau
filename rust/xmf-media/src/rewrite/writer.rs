@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::BufWriter;
 use std::mem;
 
@@ -8,9 +7,10 @@ use xmf_webm::{BlockAddition, CopyWriter, Frame, Packet, SegmentHeader, Track, T
 use super::extras::ExtraTracks;
 use super::mp4_writer::Mp4Writer;
 use super::{Rewrite, RewriteError};
+use crate::source::OutputFile;
 use crate::Error;
 
-type Writer = BufWriter<File>;
+type Writer = BufWriter<OutputFile>;
 
 /// Header of a copy, which also tells its container.
 #[derive(Debug, Clone)]

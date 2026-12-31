@@ -1,11 +1,11 @@
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use xmf_mp4::{Codec, Frames, Recording};
 use xmf_webm::{FrameCipher, Reader, TrackSettings};
 
-use crate::{Colors, Error, VideoCodec};
+use crate::source::InputFile;
+use crate::{Colors, Error, FileSource, VideoCodec};
 
 /// Start of the files that have the same structure as WebM.
 const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
@@ -83,7 +83,7 @@ pub struct VideoPacket<'a> {
 #[derive(Debug)]
 pub struct VideoFile {
     /// The same file as the one of the source.
-    file: File,
+    file: InputFile,
     source: Source,
     track: VideoTrack,
     key_id: Option<Vec<u8>>,
@@ -91,19 +91,19 @@ pub struct VideoFile {
 
 #[derive(Debug)]
 pub(crate) enum Source {
-    WebM(Box<Reader<File>>),
-    Mp4(Box<Frames<File>>),
+    WebM(Box<Reader<InputFile>>),
+    Mp4(Box<Frames<InputFile>>),
 }
 
 impl VideoFile {
-    /// Opens a file. Its content tells its format, not its name.
+    /// Opens a file, from its path or a [`FileSource`]. Its content tells its format, not its name.
     ///
     /// # Errors
     ///
     /// Fails when the file cannot be read, when it has no video, when the codec of the video is not supported, and when the video
     /// is encrypted: see [`open_with_cipher`](Self::open_with_cipher).
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open_prepared(path.as_ref(), |_, _| {})
+    pub fn open(source: impl Into<FileSource>) -> Result<Self, Error> {
+        Self::open_prepared(&source.into(), |_, _| {})
     }
 
     /// Opens a file whose video is encrypted, with its key. The key is not used if the video is not encrypted, which
@@ -114,15 +114,15 @@ impl VideoFile {
     /// Fails in the other cases of [`open`](Self::open). A wrong key only gives an error with the first packet, since nothing
     /// before it tells whether a key is right.
     pub fn open_with_cipher(
-        path: impl AsRef<Path>,
+        source: impl Into<FileSource>,
         cipher: impl FrameCipher + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        Self::open_prepared(path.as_ref(), |reader, key_id| reader.add_cipher(key_id, cipher))
+        Self::open_prepared(&source.into(), |reader, key_id| reader.add_cipher(key_id, cipher))
     }
 
     /// `add_key` gets the ID of the key when the video of a WebM file is encrypted.
-    fn open_prepared(path: &Path, add_key: impl FnOnce(&mut Reader<File>, &[u8])) -> Result<Self, Error> {
-        let mut file = File::open(path).map_err(Error::Open)?;
+    fn open_prepared(source: &FileSource, add_key: impl FnOnce(&mut Reader<InputFile>, &[u8])) -> Result<Self, Error> {
+        let mut file = source.open().map_err(Error::Open)?;
         let container = Container::detect(&mut file)?;
         let copy = file.try_clone().map_err(Error::Open)?;
         match container {
@@ -131,7 +131,11 @@ impl VideoFile {
         }
     }
 
-    fn from_webm(file: File, copy: File, add_key: impl FnOnce(&mut Reader<File>, &[u8])) -> Result<Self, Error> {
+    fn from_webm(
+        file: InputFile,
+        copy: InputFile,
+        add_key: impl FnOnce(&mut Reader<InputFile>, &[u8]),
+    ) -> Result<Self, Error> {
         let mut reader = Reader::new(file)?;
         let mut tracks = reader.header().tracks.iter();
         let first = tracks.find(|track| matches!(track.settings, TrackSettings::Video(_)));
@@ -174,7 +178,7 @@ impl VideoFile {
         })
     }
 
-    fn from_mp4(file: File, copy: File) -> Result<Self, Error> {
+    fn from_mp4(file: InputFile, copy: InputFile) -> Result<Self, Error> {
         let recording = Recording::parse(file)?;
         let colors = recording.colour().map_or(Colors::UNKNOWN, |colour| {
             Colors::new(colour.matrix_coefficients.into(), colour.is_full_range)
@@ -203,12 +207,14 @@ impl VideoFile {
     /// # Errors
     ///
     /// Fails with [`Error::Open`] if the path leads to this file, since creating it again would erase it, or if it cannot be
-    /// written. A path without a file is right.
+    /// written. A path without a file is right. For a [reader](FileSource::from_reader), nothing can be told, and any path is right.
     pub fn check_is_other(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        check_is_other(&self.file, path.as_ref()).or_else(|error| match error.kind() {
-            io::ErrorKind::NotFound => Ok(()),
-            _ => Err(Error::Open(error)),
-        })
+        self.file
+            .check_is_other(path.as_ref())
+            .or_else(|error| match error.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(Error::Open(error)),
+            })
     }
 
     pub(crate) fn source(&self) -> &Source {
@@ -278,23 +284,4 @@ impl VideoFile {
             }),
         })
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
-    // Without sharing, this fails for a file that is open somewhere for reading, as this one is. It changes nothing.
-    let mut options = File::options();
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
-    options.write(true).open(path).map(drop)
-}
-
-#[cfg(unix)]
-pub(crate) fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let (this, other) = (file.metadata()?, std::fs::metadata(path)?);
-    if (this.dev(), this.ino()) == (other.dev(), other.ino()) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(())
 }

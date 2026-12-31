@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -10,8 +9,8 @@ use xmf_webm::{
 
 use super::extras::{add_to_webm, event_to_cue, ExtraTracks, Mp4Extras, EVENT_DURATION_NS};
 use super::{FileHeader, Loss, Rewrite, RewriteError};
-use crate::file::check_is_other;
-use crate::{Colors, Container, Error, VideoCodec};
+use crate::source::InputFile;
+use crate::{Colors, Container, Error, FileSource, VideoCodec};
 
 /// ID of the data that has the transparency of a picture.
 pub(crate) const LAYER_ID: u64 = 1;
@@ -47,7 +46,7 @@ pub(crate) struct VideoPacket<'a> {
 #[derive(Debug)]
 pub(crate) struct Input {
     /// The same file as the one of the source.
-    file: File,
+    file: InputFile,
     source: Source,
     codec: VideoCodec,
 }
@@ -55,11 +54,11 @@ pub(crate) struct Input {
 #[derive(Debug)]
 enum Source {
     WebM {
-        reader: Box<Reader<File>>,
+        reader: Box<Reader<InputFile>>,
         video: TrackNumber,
     },
     Mp4 {
-        frames: Box<Frames<File>>,
+        frames: Box<Frames<InputFile>>,
         header: Box<MovieHeader>,
         /// What the other tracks would be in a WebM file.
         extras: Box<SegmentHeader>,
@@ -68,8 +67,8 @@ enum Source {
 }
 
 impl Input {
-    pub(crate) fn open(path: &Path) -> Result<Self, RewriteError> {
-        let mut file = File::open(path).map_err(Error::Open)?;
+    pub(crate) fn open(source: &FileSource) -> Result<Self, RewriteError> {
+        let mut file = source.open().map_err(Error::Open)?;
         let container = Container::detect(&mut file)?;
         let copy = file.try_clone().map_err(Error::Open)?;
         let (codec, source) = match container {
@@ -122,7 +121,7 @@ impl Input {
 
     /// Fails if a path leads to this file. A path without a file is right.
     pub(crate) fn check_is_other(&self, path: &Path) -> Result<(), RewriteError> {
-        check_is_other(&self.file, path).or_else(|error| match error.kind() {
+        self.file.check_is_other(path).or_else(|error| match error.kind() {
             io::ErrorKind::NotFound => Ok(()),
             _ => Err(RewriteError::Create(error)),
         })
@@ -311,7 +310,7 @@ impl Input {
 }
 
 /// Returns the header of a copy of an MP4 file.
-fn movie_header(recording: &Recording<File>) -> MovieHeader {
+fn movie_header(recording: &Recording<InputFile>) -> MovieHeader {
     let mut video = xmf_mp4::VideoTrack::new(recording.codec());
     video.size = Some(recording.dimensions());
     video.colour = recording.colour();
@@ -323,7 +322,7 @@ fn movie_header(recording: &Recording<File>) -> MovieHeader {
 }
 
 /// Returns the first video track, and its codec.
-fn find_video(reader: &Reader<File>) -> Result<(TrackNumber, VideoCodec), Error> {
+fn find_video(reader: &Reader<InputFile>) -> Result<(TrackNumber, VideoCodec), Error> {
     let header = reader.header();
     let index = header.tracks.iter().position(Track::is_video).ok_or(Error::NoVideo)?;
     let track = header.track_number(index).ok_or(Error::NoVideo)?;

@@ -8,8 +8,9 @@ mod style;
 
 use core::fmt;
 use core::ops::{ControlFlow, Range};
-use std::path::{Path, PathBuf};
-use std::{env, error};
+use std::error;
+use std::io::{Read, Seek, Write};
+use std::path::Path;
 
 pub use area::RedactArea;
 use area::{is_during, regions, with_margin, HiddenArea, Region};
@@ -20,8 +21,8 @@ use xmf_webm::{Packet, SegmentHeader, TagTarget, Track};
 
 use crate::rewrite::{is_layer, Input, InputPacket};
 use crate::{
-    rewrite_file, CopyEncoder, EncodeError, EncoderSettings, Error, FileHeader, Group, Loss, PictureBuffer,
-    PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec,
+    rewrite_file, rewrite_to, CopyEncoder, EncodeError, EncoderSettings, Error, FileHeader, FileSource, Group, Loss,
+    PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec,
 };
 
 /// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags.
@@ -72,7 +73,7 @@ use crate::{
 /// ```
 #[derive(Debug, Clone)]
 pub struct Redactor {
-    path: PathBuf,
+    source: FileSource,
     codec: VideoCodec,
     size: (u32, u32),
     duration_ns: Option<u64>,
@@ -155,17 +156,16 @@ impl From<RewriteError> for RedactError {
 }
 
 impl Redactor {
-    /// Opens a WebM or MP4 file. Its content tells its format, not its name.
+    /// Opens a WebM or MP4 file, from its path or a [`FileSource`]. Its content tells its format, not its name.
     ///
     /// # Errors
     ///
     /// Fails when the file cannot be read, when it is encrypted, and when there are several videos.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, RedactError> {
+    pub fn open(source: impl Into<FileSource>) -> Result<Self, RedactError> {
         // The current folder can change before the copy.
-        let path = env::current_dir()
-            .map_err(|error| RewriteError::Input(Error::Open(error)))?
-            .join(path);
-        let mut input = Input::open(&path)?;
+        let source = source.into().absolute();
+        let source = source.map_err(|error| RewriteError::Input(Error::Open(error)))?;
+        let mut input = Input::open(&source)?;
         // This fails for the files that cannot be copied, such as encrypted ones.
         input.header()?;
         let tracks = input.tracks();
@@ -173,7 +173,7 @@ impl Redactor {
             codec: input.codec(),
             size: input.size(),
             duration_ns: input.duration_ns().filter(|duration_ns| *duration_ns > 0),
-            path,
+            source,
             areas: Vec::new(),
             text_times: Vec::new(),
             silent_times: Vec::new(),
@@ -289,23 +289,49 @@ impl Redactor {
         output: impl AsRef<Path>,
         progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<RedactSummary, RedactError> {
+        self.hide(progress, |source, hiding| {
+            rewrite_file(source, output, hiding).map(|summary| ((), summary))
+        })
+        .map(|((), summary)| summary)
+    }
+
+    /// Does the same as [`run`](Self::run), but writes the copy to `output`, which it returns. This is for browsers, which have no
+    /// paths.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the cases of [`run`](Self::run) and [`rewrite_to`]. **What was written can then show what should be hidden.**
+    pub fn run_to<W: Read + Write + Seek + Send + 'static>(
+        &self,
+        output: W,
+        progress: impl FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<(W, RedactSummary), RedactError> {
+        self.hide(progress, |source, hiding| rewrite_to(source, output, hiding))
+    }
+
+    fn hide<T, P: FnMut(Progress) -> ControlFlow<()>>(
+        &self,
+        progress: P,
+        rewrite: impl FnOnce(FileSource, &mut Hiding<'_, P>) -> Result<(T, Summary), RewriteError>,
+    ) -> Result<(T, RedactSummary), RedactError> {
         let has_times = !(self.areas.is_empty() && self.text_times.is_empty() && self.silent_times.is_empty());
         if !has_times && !self.removes_tags {
             return Err(RedactError::Nothing);
         }
         let mut hiding = Hiding::new(self, progress);
         hiding.check_transparency()?;
-        let result = rewrite_file(&self.path, output, &mut hiding);
+        let result = rewrite(self.source.clone(), &mut hiding);
         if let Some(error) = hiding.refusal {
             return Err(error);
         }
-        let summary = result?;
-        Ok(RedactSummary {
+        let (output, summary) = result?;
+        let summary = RedactSummary {
             encoded_pictures: summary.encoded_pictures,
             left_out_pictures: summary.left_out_pictures,
             lost_pictures: summary.lost_pictures,
             remaining_texts: hiding.remaining_texts,
-        })
+        };
+        Ok((output, summary))
     }
 }
 
@@ -371,7 +397,7 @@ impl<'a, P: FnMut(Progress) -> ControlFlow<()>> Hiding<'a, P> {
     }
 
     fn are_layers_opaque(&mut self, part: f64) -> Result<bool, RewriteError> {
-        let mut input = Input::open(&self.redactor.path)?;
+        let mut input = Input::open(&self.redactor.source)?;
         let mut layers = LayerReader::new(input.codec());
         let mut are_opaque = true;
         let duration_ns = input.duration_ns().unwrap_or(0);
@@ -532,7 +558,7 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         (self.progress)(progress.scaled(0.0..Self::COPY_PART).scaled(self.start..1.0))
     }
 
-    fn check(&mut self, copy: &Path, summary: &Summary) -> Result<(), RewriteError> {
+    fn check(&mut self, copy: &FileSource, summary: &Summary) -> Result<(), RewriteError> {
         let areas: Vec<_> = self.redactor.areas.iter().map(HiddenArea::to_check).collect();
         let silent_times = &self.redactor.silent_times;
         let progress =
