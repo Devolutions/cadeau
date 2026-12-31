@@ -9,7 +9,8 @@ use crate::boxes::{FourCc, BOX_HEADER_LEN, LARGE_BOX_HEADER_LEN};
 #[derive(Debug)]
 pub(crate) struct Source<R> {
     reader: BufReader<R>,
-    position: u64,
+    /// Absent after an error of the input: nothing tells how much of it was read.
+    position: Option<u64>,
     len: u64,
 }
 
@@ -48,7 +49,7 @@ impl<R: Read + Seek> Source<R> {
         }
         Ok(Self {
             reader: BufReader::with_capacity(64 * 1024, reader),
-            position: 0,
+            position: Some(0),
             len,
         })
     }
@@ -58,19 +59,24 @@ impl<R: Read + Seek> Source<R> {
         self.len
     }
 
-    /// Fills `buffer` with the bytes at `offset`.
+    /// Fills `buffer` with the bytes at `offset`. After an error, this can be called again.
     pub(crate) fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
         if offset > self.len || buffer.len() as u64 > self.len - offset {
             return Err(ParseError::Truncated { offset });
         }
-        // Keeps the content of the buffer when the target is in it, unlike an absolute seek.
-        match (i64::try_from(offset), i64::try_from(self.position)) {
-            (Ok(target), Ok(current)) => self.reader.seek_relative(target - current)?,
-            _ => return Err(ParseError::invalid(offset, "the offset is out of range")),
+        let distance = self.position.take().and_then(|position| {
+            let target = i64::try_from(offset).ok()?;
+            Some(target - i64::try_from(position).ok()?)
+        });
+        match distance {
+            // Keeps the content of the buffer when the target is in it, unlike an absolute seek.
+            Some(distance) => self.reader.seek_relative(distance)?,
+            None => {
+                self.reader.seek(SeekFrom::Start(offset))?;
+            }
         }
-        self.position = offset;
         self.reader.read_exact(buffer)?;
-        self.position += buffer.len() as u64;
+        self.position = Some(offset + buffer.len() as u64);
         Ok(())
     }
 

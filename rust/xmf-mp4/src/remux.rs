@@ -406,7 +406,9 @@ impl<R: Read + Seek> Frames<R> {
     ///
     /// # Errors
     ///
-    /// Fails when the frame is invalid, or when the input fails. The next call returns the frame that follows.
+    /// - When the frame is invalid. The next call returns the frame that follows.
+    /// - When the input fails. The next call tries to read the same frame again, so a program that ignores this error may
+    ///   never end.
     pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, ParseError> {
         let movie = &self.recording.movie;
         let positions = TRACKS.iter().zip(&mut self.positions);
@@ -417,7 +419,7 @@ impl<R: Read + Seek> Frames<R> {
         let Some((time_ns, track, samples, position)) = next.min_by_key(|(time_ns, ..)| *time_ns) else {
             return Ok(None);
         };
-        let Some((sample, _)) = position.next.take() else {
+        let Some((sample, _)) = position.next else {
             return Ok(None);
         };
         self.last_track = Some(track);
@@ -425,9 +427,15 @@ impl<R: Read + Seek> Frames<R> {
             offset: sample.offset,
             reason,
         };
-        self.recording
+        let read = self
+            .recording
             .source
-            .read_to(sample.offset, sample.len.into(), &mut self.sample)?;
+            .read_to(sample.offset, sample.len.into(), &mut self.sample);
+        // The frame is still the next one after an error of the input.
+        if !matches!(read, Err(ParseError::Io(_))) {
+            position.next = None;
+        }
+        read?;
         let mut frame = Frame {
             track,
             timestamp_ns: time_ns,

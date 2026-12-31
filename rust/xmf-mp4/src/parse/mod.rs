@@ -219,7 +219,10 @@ pub(crate) fn read_file<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie>
     if !scan.movie.as_ref().is_some_and(Movie::has_samples) {
         // A file that lost its index, or whose finalization was interrupted, still has its fragments in its media data.
         if let Some((start, end)) = scan.media_data {
-            let first = source.element(start, end).ok().flatten();
+            let first = match source.element(start, end) {
+                Err(error @ ParseError::Io(_)) => return Err(error),
+                element => element.ok().flatten(),
+            };
             if first.is_some_and(|element| element.kind == kind::MOOV) {
                 let nested = self::scan(source, start, end)?;
                 if nested.movie.is_some() {

@@ -751,7 +751,7 @@ impl WebmReader {
     /// frames, [disable](Self::set_track_enabled) their track.
     ///
     /// After [`WebmError::InvalidFile`], the next call continues after the damaged part if it can be found, and otherwise
-    /// returns `None`.
+    /// returns `None`. After [`WebmError::Read`], it tries to read the same frame again.
     pub fn next_frame(&mut self) -> Result<Option<WebmFrame<'_>>, WebmError> {
         let mut frame = XmfWebMFrame::default();
         // SAFETY: The reader is valid, and the structure has its size.

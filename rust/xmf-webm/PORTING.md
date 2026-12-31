@@ -105,6 +105,8 @@ order of the file, and moves to the keyframe before any time. It is based on the
 - Laced frames are spaced by the default duration of the track, or by the duration of the block divided by their number.
   Without either, a packet of Opus or Vorbis tells its own duration, unless it is encrypted. `mkvmerge` makes such files, with 8
   packets in each block. Frames of other codecs then all have the time of the block.
+- After an error of the input, such as one of a network disk, the same call can be made again: it goes on as if nothing had
+  happened. A caller that ignores such errors may thus never end.
 - The duration of a packet of Vorbis also depends on the previous one. After a seek, or a block with a single packet, the previous
   one is supposed to be short. The next packets of that block can thus be early by up to 10 ms. They are never late, since they could
   then come after the next block.

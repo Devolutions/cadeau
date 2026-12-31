@@ -124,7 +124,8 @@ impl Mp4Reader {
     /// For H.264, it has start codes. An event has the form that it has in WebM: its kind is the identifier of a WebVTT cue, and
     /// it always lasts one second.
     ///
-    /// After [`WebmError::InvalidFile`], the next call gives the frame after the damaged one.
+    /// After [`WebmError::InvalidFile`], the next call gives the frame after the damaged one. After [`WebmError::Read`], it tries
+    /// to read the same frame again.
     pub fn next_frame(&mut self) -> Result<Option<WebmFrame<'_>>, WebmError> {
         let mut frame = XmfWebMFrame::default();
         // SAFETY: The reader is valid, and the structure has its size.

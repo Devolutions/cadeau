@@ -137,7 +137,8 @@ namespace Devolutions.Cadeau
         /// WebM: its kind is the identifier of a WebVTT cue, and it always lasts one second.
         /// </summary>
         /// <exception cref="XmfWebMException">
-        /// The file is damaged, or cannot be read. In the first case, the next call gives the frame after the damaged one.
+        /// The file is damaged, or cannot be read. In the first case, the next call gives the frame after the damaged one. In the
+        /// second one, it tries to read the same frame again.
         /// </exception>
         public bool TryReadFrame(out XmfWebMFrame frame)
         {

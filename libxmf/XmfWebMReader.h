@@ -142,6 +142,8 @@ extern "C"
 	 * returns 0. After XMF_WEBM_ERROR_ENCODED, it continues after the frame that is compressed or encrypted. To ignore
 	 * such frames, disable the tracks whose encoding is not 0.
 	 *
+	 * After XMF_WEBM_ERROR_READ, the next call tries to read the same frame again, so stop after a few tries.
+	 *
 	 * @param frame  Receives the frame. Set its struct_size first. Its data is valid until the next call with this reader.
 	 * @return 1 if there is a frame, 0 at the end of the file, or an XmfWebMError.
 	 */

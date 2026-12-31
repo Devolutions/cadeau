@@ -81,7 +81,8 @@ extern "C"
 	 * For H.264, it has start codes, as XmfVideoDecoder needs. An event has the form of a WebVTT cue, as in WebM: see
 	 * XmfWebMFrame::data. Its kind is the identifier, and it always lasts one second.
 	 *
-	 * After XMF_WEBM_ERROR_INVALID_FILE, the next call gives the frame after the damaged one.
+	 * After XMF_WEBM_ERROR_INVALID_FILE, the next call gives the frame after the damaged one. After XMF_WEBM_ERROR_READ, it
+	 * tries to read the same frame again, so stop after a few tries.
 	 *
 	 * @param frame  Receives the frame. Set its struct_size first. Its data is valid until the next call with this reader.
 	 * @return 1 if there is a frame, 0 at the end of the file, or an XmfWebMError.

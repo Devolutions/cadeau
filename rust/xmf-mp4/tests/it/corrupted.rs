@@ -31,7 +31,7 @@ impl Random {
 }
 
 /// One file of each kind, small enough to try many changes.
-fn files() -> Vec<Vec<u8>> {
+pub(crate) fn files() -> Vec<Vec<u8>> {
     let frames = small_frames(8, 4);
     let finished = mux(header(), &frames, None);
     let recording = Recording::parse(Cursor::new(&finished)).expect("parse");

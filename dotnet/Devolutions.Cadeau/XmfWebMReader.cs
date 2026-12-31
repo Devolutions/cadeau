@@ -262,7 +262,7 @@ namespace Devolutions.Cadeau
         /// </summary>
         /// <exception cref="XmfWebMException">
         /// The file is damaged, or cannot be read. In the first case, the next call continues after the damaged part if it can
-        /// be found, and otherwise returns false.
+        /// be found, and otherwise returns false. In the second one, it tries to read the same frame again.
         /// </exception>
         public bool TryReadFrame(out XmfWebMFrame frame)
         {

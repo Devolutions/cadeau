@@ -234,7 +234,7 @@ fn srt_subtitles_are_only_for_who_asks() {
 }
 
 /// File with VP8 and the WebVTT that `mkvmerge` writes.
-fn file_with_matroska_webvtt() -> Input {
+pub(crate) fn file_with_matroska_webvtt() -> Input {
     let text = |timecode, data: &[u8], details: Option<&[u8]>| {
         let addition = |details| {
             let more = [uint(BLOCK_ADD_ID, 1), element(BLOCK_ADDITIONAL, details)];

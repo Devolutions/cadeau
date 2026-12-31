@@ -138,6 +138,7 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
   the first sound track if it is in Opus, the events and the tags, but not the subtitles. Edit lists only count for the time
   between the tracks.
 - Sound that comes before the first frame is copied, but `Frames` does not return it, since it has no time.
+- After an error of the input, `Frames::next_frame` tries the same frame again. After a damaged frame, it goes to the next one.
 - Reading untrusted files: sizes are checked before memory is reserved for them, and the frames cannot be larger than the
   file in total, so that time and memory are proportional to its size. What follows damaged data is ignored.
 

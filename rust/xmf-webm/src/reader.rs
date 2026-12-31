@@ -419,9 +419,11 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// Fails when the file is damaged, or when the input fails. After a damaged cluster whose size is known, this continues
-    /// with the next cluster. Otherwise, there are no more frames until the next [`seek`](Self::seek) or
-    /// [`refresh`](Self::refresh).
+    /// Fails when the file is damaged. After a damaged cluster whose size is known, this continues with the next cluster.
+    /// Otherwise, there are no more frames until the next [`seek`](Self::seek) or [`refresh`](Self::refresh).
+    ///
+    /// Also fails when the input does, with [`ParseError::Io`]. The next call tries to read the same frame again, so a program
+    /// that ignores this error may never end.
     ///
     /// Also fails with [`ParseError::Encoded`] at each block whose frames are [compressed or encrypted](Self::track_encoding),
     /// then continues with the next one. To ignore them, [disable](Self::set_track_enabled) their track. With a
@@ -435,7 +437,7 @@ impl<R: Read + Seek> Reader<R> {
         self.is_stopped = true;
         let (block, range) = loop {
             if let Some(block) = &mut self.block {
-                if let Some(range) = block.frames.next() {
+                if let Some(range) = block.frames.as_slice().first().copied() {
                     break (block, range);
                 }
                 self.block = None;
@@ -447,8 +449,17 @@ impl<R: Read + Seek> Reader<R> {
         };
         let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(block.track));
         let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
-        self.source
-            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
+        let read = self
+            .source
+            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)
+            .and_then(|()| self.source.read_additions(&block.additions, &mut self.additions));
+        if matches!(read, Err(ParseError::Io(_))) {
+            // The frame is still the next one.
+            self.is_stopped = false;
+        }
+        read?;
+        block.frames.next();
+        block.additions.clear();
         let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
         if let Some(encryption) = encryption.filter(|_| !self.is_raw) {
             if let Some(track) = self.header.track(block.track) {
@@ -480,8 +491,6 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
         }
-        self.source
-            .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
         if mapping.is_some_and(|mapping| mapping.is_matroska_webvtt) {
             self.data = webvtt::to_webm(&self.data, &self.additions, timestamp_ns);
@@ -622,6 +631,7 @@ impl<R: Read + Seek> Reader<R> {
                 self.is_stopped = false;
             }
             // Stays at the element, to read it again.
+            (Err(ParseError::Io(_)), _) => self.is_stopped = false,
             (Err(_), _) => {}
         }
         result
@@ -637,8 +647,8 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// Fails when the input fails. The position does not change then. Where the file is damaged, this ignores what cannot be
-    /// read.
+    /// Fails when the input fails. The position does not change then, and this can be tried again: what was found is kept. Where
+    /// the file is damaged, this ignores what cannot be read.
     pub fn seek(&mut self, time_ns: u64) -> Result<Option<u64>> {
         self.load_cues()?;
         let timecode = i64::try_from(time_ns / self.header.timecode_scale_ns).unwrap_or(i64::MAX);

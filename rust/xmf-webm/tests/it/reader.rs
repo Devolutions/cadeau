@@ -37,7 +37,7 @@ fn open(bytes: &[u8]) -> Reader<Cursor<&[u8]>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cues {
+pub(crate) enum Cues {
     None,
     /// Before the clusters, for one keyframe out of a few.
     First(usize),
@@ -48,14 +48,14 @@ enum Cues {
 }
 
 /// Recording with random frames.
-struct Generated {
-    bytes: Vec<u8>,
-    packets: Vec<Packet>,
+pub(crate) struct Generated {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) packets: Vec<Packet>,
     /// Track whose keyframes are sought.
     main_track: u8,
 }
 
-fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
+pub(crate) fn generate(random: &mut Random, cues: Cues, is_live: bool) -> Generated {
     let has_video = random.below(6) > 0;
     let main_track = if has_video { 2 } else { 1 };
     // Keyframes can be missing in many clusters, or be in the middle of one.
@@ -199,7 +199,7 @@ fn check_seek<R: Read + Seek>(reader: &mut Reader<R>, file: &Generated, count: u
     );
 }
 
-const ALL_CUES: [Cues; 6] = [
+pub(crate) const ALL_CUES: [Cues; 6] = [
     Cues::None,
     Cues::First(1),
     Cues::First(4),

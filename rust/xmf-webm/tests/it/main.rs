@@ -19,6 +19,7 @@ mod reader;
 mod reference;
 mod remux;
 mod repair;
+mod retry;
 mod shorten;
 mod signature;
 mod text;
