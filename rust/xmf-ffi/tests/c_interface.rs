@@ -155,7 +155,7 @@ fn exports_are_listed() {
 fn images_are_saved_and_loaded() {
     let directory = TempDir::new("images");
     let pixels = opaque_pixels(5 * 4 * 3);
-    for name in ["a.png", "a.bmp", "é 漢.PNG"] {
+    for name in ["a.png", "a.bmp", "é 漢.PNG", "a.webp"] {
         let (path, text) = directory.file(name);
         assert!(unsafe { XmfImage_SaveFile(text.as_ptr(), pixels.as_ptr(), 5, 3, 20) });
         assert!(path.exists(), "{name}");
@@ -176,6 +176,89 @@ fn images_are_saved_and_loaded() {
     assert!(!unsafe { XmfImage_SaveFile(png.as_ptr(), pixels.as_ptr(), 5, 3, 19) });
     assert!(!unsafe { XmfImage_SaveFile(png.as_ptr(), pixels.as_ptr(), u32::MAX, u32::MAX, u32::MAX) });
     assert!(load(&directory.file("missing.png").1).is_none());
+}
+
+#[test]
+fn webp_images_are_saved_and_loaded() {
+    let directory = TempDir::new("webp");
+    // 3 rows of 5 pixels, with 4 bytes of padding, and any transparency.
+    let pixels: Vec<u8> = (0..68).map(|value| value * 3).collect();
+    let packed = [&pixels[..20], &pixels[24..44], &pixels[48..68]].concat();
+    // The extension does not matter.
+    let (path, text) = directory.file("lossless.bin");
+    let (width, height, step) = (5, 3, 24);
+    for level in [0, 6, 9] {
+        assert!(unsafe { XmfWebP_SaveLosslessFile(text.as_ptr(), pixels.as_ptr(), width, height, step, level) });
+        let mut data = ptr::null_mut();
+        let mut size = (0, 0);
+        assert!(unsafe { XmfWebP_LoadFile(text.as_ptr(), &mut data, &mut size.0, &mut size.1, ptr::null_mut()) });
+        assert_eq!(size, (width, height));
+        assert!(unsafe { slice::from_raw_parts(data, 60) } == packed, "{level}");
+        unsafe { XmfImage_FreeData(data) };
+    }
+    let lossless = fs::read(path).unwrap();
+
+    // The lossy file is the same in memory. A better quality makes a larger file.
+    let (path, text) = directory.file("lossy.webp");
+    let mut last_size = 0;
+    for quality in [0, 75, 100] {
+        assert!(unsafe { XmfWebP_SaveFile(text.as_ptr(), pixels.as_ptr(), width, height, step, quality) });
+        let image = load(&text).unwrap();
+        assert_eq!(image.size, (width, height));
+        assert!(image.data.chunks(4).zip(packed.chunks(4)).all(|(a, b)| a[3] == b[3]));
+
+        let (mut file, mut size) = (ptr::null_mut(), 0);
+        assert!(unsafe { XmfWebP_SaveMemory(pixels.as_ptr(), width, height, step, quality, &mut file, &mut size) });
+        assert!(unsafe { slice::from_raw_parts(file, size) } == fs::read(&path).unwrap());
+        unsafe { XmfImage_FreeData(file) };
+        assert!(size > last_size, "{quality}");
+        last_size = size;
+    }
+    assert!(fs::read(&path).unwrap() != lossless);
+}
+
+#[test]
+fn bad_arguments_of_webp_are_errors() {
+    let directory = TempDir::new("webp-errors");
+    let (path, text) = directory.file("a.webp");
+    let row = vec![255; 16384 * 4];
+    let (name, data) = (text.as_ptr(), row.as_ptr());
+    let (mut file, mut size) = (ptr::null_mut(), 1);
+    unsafe {
+        assert!(!XmfWebP_SaveFile(name, data, 2, 2, 8, 101));
+        assert!(!XmfWebP_SaveFile(name, data, 2, 2, 8, 256 + 75));
+        assert!(!XmfWebP_SaveLosslessFile(name, data, 2, 2, 8, 10));
+        assert!(!XmfWebP_SaveLosslessFile(name, data, 2, 2, 8, 256));
+        for (width, height, step) in [
+            (0, 2, 8),
+            (2, 0, 8),
+            (2, 2, 0),
+            (2, 2, 7),
+            (2, 2, 8u32.wrapping_neg()),
+            (16384, 1, 65536),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert!(
+                !XmfWebP_SaveFile(name, data, width, height, step, 75),
+                "{width}x{height}, {step}"
+            );
+            assert!(
+                !XmfWebP_SaveLosslessFile(name, data, width, height, step, 0),
+                "{width}x{height}, {step}"
+            );
+            assert!(!XmfWebP_SaveMemory(data, width, height, step, 75, &mut file, &mut size));
+        }
+        assert!(!XmfWebP_SaveMemory(data, 2, 2, 8, 101, &mut file, &mut size));
+        assert!(!XmfWebP_SaveMemory(ptr::null(), 2, 2, 8, 75, &mut file, &mut size));
+        assert!(!XmfWebP_SaveMemory(data, 2, 2, 8, 75, ptr::null_mut(), &mut size));
+        assert!(!XmfWebP_SaveMemory(data, 2, 2, 8, 75, &mut file, ptr::null_mut()));
+        assert!(!XmfWebP_SaveFile(name, ptr::null(), 2, 2, 8, 75));
+        assert!(!XmfWebP_SaveFile(ptr::null(), data, 2, 2, 8, 75));
+        // The largest width.
+        assert!(XmfWebP_SaveMemory(data, 16383, 1, 65536, 75, &mut file, &mut size));
+        XmfImage_FreeData(file);
+    }
+    assert!(!path.exists());
 }
 
 #[test]

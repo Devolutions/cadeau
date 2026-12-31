@@ -145,3 +145,7 @@ Xpp_RGBToYCbCr420_8u_P3AC4R
 Xpp_RGBToYCbCr444_8u_P3AC4R
 Xpp_YCbCr420ToRGB_8u_P3AC4R
 Xpp_YCbCr444ToRGB_8u_P3AC4R
+XmfWebP_LoadFile
+XmfWebP_SaveFile
+XmfWebP_SaveLosslessFile
+XmfWebP_SaveMemory

@@ -3,7 +3,10 @@ use core::ptr::NonNull;
 use core::{mem, slice};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
-use xmf_image::{DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, PixelBuffer};
+use xmf_image::{
+    DecodeOptions, EncodeOptions, Image, ImageError, ImageFormat, ImageView, LosslessLevel, LossyQuality, PixelBuffer,
+    WebPCompression,
+};
 
 use crate::{guard, path};
 
@@ -93,7 +96,35 @@ pub unsafe extern "C" fn XmfBmp_LoadFile(
     }
 }
 
-/// Saves BGRA pixels to a PNG or BMP file, depending on its extension.
+/// Loads a WebP file. See [`XmfImage_LoadFile`].
+///
+/// # Safety
+///
+/// Same as [`XmfImage_LoadFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebP_LoadFile(
+    filename: *const c_char,
+    data: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    step: *mut u32,
+) -> bool {
+    // SAFETY: Same contract.
+    unsafe {
+        load(
+            filename,
+            Some(ImageFormat::WebP),
+            Output {
+                data,
+                width,
+                height,
+                step,
+            },
+        )
+    }
+}
+
+/// Saves BGRA pixels to a PNG, BMP or WebP file, depending on its extension. No pixel changes in any of them.
 ///
 /// # Safety
 ///
@@ -108,7 +139,7 @@ pub unsafe extern "C" fn XmfImage_SaveFile(
     step: u32,
 ) -> bool {
     // SAFETY: Same contract.
-    unsafe { save(filename, None, data, (width, height, step)) }
+    unsafe { save(filename, None, data, (width, height, step), &EncodeOptions::default()) }
 }
 
 /// Saves BGRA pixels to a PNG file. See [`XmfImage_SaveFile`]. A `step` of 0 means `width * 4`.
@@ -127,7 +158,15 @@ pub unsafe extern "C" fn XmfPng_SaveFile(
     step: u32,
 ) -> bool {
     // SAFETY: Same contract.
-    unsafe { save(filename, Some(ImageFormat::Png), data, (width, height, step)) }
+    unsafe {
+        save(
+            filename,
+            Some(ImageFormat::Png),
+            data,
+            (width, height, step),
+            &EncodeOptions::default(),
+        )
+    }
 }
 
 /// Saves BGRA pixels to a BMP file. See [`XmfImage_SaveFile`].
@@ -144,14 +183,126 @@ pub unsafe extern "C" fn XmfBmp_SaveFile(
     step: u32,
 ) -> bool {
     // SAFETY: Same contract.
-    unsafe { save(filename, Some(ImageFormat::Bmp), data, (width, height, step)) }
+    unsafe {
+        save(
+            filename,
+            Some(ImageFormat::Bmp),
+            data,
+            (width, height, step),
+            &EncodeOptions::default(),
+        )
+    }
 }
 
-/// Releases the pixels of a loaded image.
+/// Saves BGRA pixels to a WebP file with small differences. The transparency does not change.
+///
+/// `quality` is from 0 to 100.
 ///
 /// # Safety
 ///
-/// `data` must be null or come from one of the functions that load an image, and must not be used again.
+/// Same as [`XmfImage_SaveFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebP_SaveFile(
+    filename: *const c_char,
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    quality: u32,
+) -> bool {
+    let Some(options) = lossy(quality) else {
+        return false;
+    };
+    // SAFETY: Same contract.
+    unsafe { save(filename, Some(ImageFormat::WebP), data, (width, height, step), &options) }
+}
+
+/// Saves BGRA pixels to a WebP file. No pixel changes, even transparent ones.
+///
+/// `level` is from 0, the fastest, to 9, the smallest file.
+///
+/// # Safety
+///
+/// Same as [`XmfImage_SaveFile`].
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebP_SaveLosslessFile(
+    filename: *const c_char,
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    level: u32,
+) -> bool {
+    let Some(level) = u8::try_from(level).ok().and_then(LosslessLevel::new) else {
+        return false;
+    };
+    let options = webp(WebPCompression::Lossless(level));
+    // SAFETY: Same contract.
+    unsafe { save(filename, Some(ImageFormat::WebP), data, (width, height, step), &options) }
+}
+
+/// Same as [`XmfWebP_SaveFile`], with the file in memory.
+///
+/// On success, `file` must be released with [`XmfImage_FreeData`].
+///
+/// # Safety
+///
+/// `data` is the one of [`XmfImage_SaveFile`]. `file` and `file_size` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebP_SaveMemory(
+    data: *const u8,
+    width: u32,
+    height: u32,
+    step: u32,
+    quality: u32,
+    file: *mut *mut u8,
+    file_size: *mut usize,
+) -> bool {
+    guard(false, || {
+        let Some(options) = lossy(quality) else {
+            return false;
+        };
+        // As for files, a negative step is not a very large one.
+        if data.is_null() || file.is_null() || file_size.is_null() || i32::try_from(step).is_err() {
+            return false;
+        }
+        // SAFETY: Same contract.
+        let encoded = unsafe { borrow(data, (width, height, step)) }
+            .and_then(|pixels| ImageView::new(pixels, width, height, step))
+            .and_then(|view| view.encode_with(ImageFormat::WebP, &options));
+        let Ok(encoded) = encoded else {
+            return false;
+        };
+        let Some(mut copy) = Pixels::allocate(encoded.len()) else {
+            return false;
+        };
+        copy.prefix_mut(encoded.len()).copy_from_slice(&encoded);
+
+        // SAFETY: The pointer is not null, and the caller guarantees that it is writable.
+        unsafe { file_size.write(encoded.len()) };
+        // SAFETY: Same as above.
+        unsafe { file.write(copy.into_raw()) };
+        true
+    })
+}
+
+fn lossy(quality: u32) -> Option<EncodeOptions> {
+    let quality = u8::try_from(quality).ok().and_then(LossyQuality::new)?;
+    Some(webp(WebPCompression::Lossy(quality)))
+}
+
+fn webp(compression: WebPCompression) -> EncodeOptions {
+    let mut options = EncodeOptions::default();
+    options.webp_compression = compression;
+    options
+}
+
+/// Releases the pixels of a loaded image, or a file that is in memory.
+///
+/// # Safety
+///
+/// `data` must be null or come from one of the functions that load an image or from [`XmfWebP_SaveMemory`], and must not be
+/// used again.
 #[no_mangle]
 pub unsafe extern "C" fn XmfImage_FreeData(data: *mut u8) {
     guard((), || {
@@ -215,6 +366,7 @@ unsafe fn save(
     format: Option<ImageFormat>,
     data: *const u8,
     (width, height, step): (u32, u32, u32),
+    options: &EncodeOptions,
 ) -> bool {
     guard(false, || {
         // SAFETY: Same contract.
@@ -238,23 +390,32 @@ unsafe fn save(
                     return Err(ImageError::LimitExceeded);
                 }
                 let step = if is_bottom_up { step.wrapping_neg() } else { step };
-                let len = ImageView::required_len(width, height, step)?;
-                if isize::try_from(len).is_err() {
-                    return Err(ImageError::LimitExceeded);
-                }
                 // SAFETY: `data` is not null, and the caller guarantees that all the rows are readable.
-                let pixels = unsafe { slice::from_raw_parts(data, len) };
+                let pixels = unsafe { borrow(data, (width, height, step)) }?;
                 let view = ImageView::new(pixels, width, height, step)?;
-                let options = EncodeOptions::default();
                 if is_bottom_up {
                     let row_len = width.checked_mul(4).ok_or(ImageError::LimitExceeded)?;
                     let flipped = flip(pixels, step, row_len)?;
-                    return ImageView::new(&flipped, width, height, row_len)?.save_file_with(&path, format, &options);
+                    return ImageView::new(&flipped, width, height, row_len)?.save_file_with(&path, format, options);
                 }
-                view.save_file_with(&path, format, &options)
+                view.save_file_with(&path, format, options)
             });
         result.is_ok()
     })
+}
+
+/// Borrows the pixels of the caller.
+///
+/// # Safety
+///
+/// `data` must not be null, and must be readable for all the rows as long as the result is used.
+unsafe fn borrow<'a>(data: *const u8, (width, height, step): (u32, u32, u32)) -> Result<&'a [u8], ImageError> {
+    let len = ImageView::required_len(width, height, step)?;
+    if isize::try_from(len).is_err() {
+        return Err(ImageError::LimitExceeded);
+    }
+    // SAFETY: Same contract.
+    Ok(unsafe { slice::from_raw_parts(data, len) })
 }
 
 /// Copies the rows of an image in reverse order, without the padding between them.

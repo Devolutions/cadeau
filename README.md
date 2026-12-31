@@ -21,6 +21,7 @@ Media foundation library built on top of the core performance primitives that su
 
  * BMP: Rust code of this repository
  * PNG: the [png](https://crates.io/crates/png) crate, with a zlib implementation in Rust
+ * WebP: Rust code of this repository, derived from libwebp, with the VP8 code of the video
  * WebM: Rust code derived from libwebm for the files, and from libvpx for the VP8 and VP9 video
 
 libxmf is written in Rust too.

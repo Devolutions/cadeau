@@ -334,6 +334,11 @@ the recorder makes with H.264, can be added without new functions: the first byt
 
 `tests/opus_decoder.rs` has a test with damaged packets too, with the same two variables.
 
+## WebP
+
+`XmfWebP_*` are new. They call `xmf-image`, like the functions for PNG. The special cases of the step of PNG do not exist: 0 and negative
+steps are errors. `XmfWebP_SaveMemory` allocates the file like the pixels of a loaded image, so that `XmfImage_FreeData` can release both.
+
 ## MP4 reader
 
 `XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`, so that sound

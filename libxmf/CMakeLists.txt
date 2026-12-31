@@ -23,6 +23,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfWebMReader.h
     XmfWebMTypes.h
     XmfWebMWriter.h
+    XmfWebP.h
     )
 
 set(${MODULE_PREFIX}_RESOURCES "")

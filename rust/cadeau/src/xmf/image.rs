@@ -1,9 +1,12 @@
 use core::fmt;
-use std::ffi::CString;
+use std::ffi::{c_char, CString};
 use std::mem::MaybeUninit;
 use std::path::Path;
 
-use xmf_sys::{XmfImage_FreeData, XmfImage_LoadFile, XmfImage_SaveFile};
+use xmf_sys::{
+    XmfImage_FreeData, XmfImage_LoadFile, XmfImage_SaveFile, XmfWebP_SaveFile, XmfWebP_SaveLosslessFile,
+    XmfWebP_SaveMemory,
+};
 
 #[derive(Debug, Clone)]
 pub enum ImageError {
@@ -85,11 +88,39 @@ impl Image {
         })
     }
 
+    /// Saves a PNG, BMP or WebP file, depending on the extension. No pixel changes in any of them.
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), ImageError> {
-        self.save_file_impl(path.as_ref())
+        self.save_with(path.as_ref(), |path, data, width, height, step| {
+            // SAFETY: Per invariants, len(data) == height * step
+            unsafe { XmfImage_SaveFile(path, data, width, height, step) }
+        })
     }
 
-    fn save_file_impl(&self, path: &Path) -> Result<(), ImageError> {
+    /// Saves a WebP file with small differences. The transparency does not change.
+    ///
+    /// `quality` is from 0, for the smallest file, to 100, for the best image. 75 is usual.
+    pub fn save_webp(&self, path: impl AsRef<Path>, quality: u8) -> Result<(), ImageError> {
+        self.save_with(path.as_ref(), |path, data, width, height, step| {
+            // SAFETY: Per invariants, len(data) == height * step
+            unsafe { XmfWebP_SaveFile(path, data, width, height, step, u32::from(quality)) }
+        })
+    }
+
+    /// Saves a WebP file. No pixel changes, even transparent ones.
+    ///
+    /// `level` is from 0, the fastest, to 9, the smallest file. 6 is usual, and is what [`save_file`](Self::save_file) uses.
+    pub fn save_lossless_webp(&self, path: impl AsRef<Path>, level: u8) -> Result<(), ImageError> {
+        self.save_with(path.as_ref(), |path, data, width, height, step| {
+            // SAFETY: Per invariants, len(data) == height * step
+            unsafe { XmfWebP_SaveLosslessFile(path, data, width, height, step, u32::from(level)) }
+        })
+    }
+
+    fn save_with(
+        &self,
+        path: &Path,
+        save: impl FnOnce(*const c_char, *const u8, u32, u32, u32) -> bool,
+    ) -> Result<(), ImageError> {
         let path = path
             .to_str()
             .and_then(|s| CString::new(s).ok())
@@ -99,10 +130,7 @@ impl Image {
         let height = u32::try_from(self.height).map_err(|_| ImageError::BadArgument { name: "height" })?;
         let step = u32::try_from(self.step).map_err(|_| ImageError::BadArgument { name: "step" })?;
 
-        // SAFETY: Per invariants, len(data) == height * step
-        let ret = unsafe { XmfImage_SaveFile(path.as_ptr(), self.data, width, height, step) };
-
-        if ret {
+        if save(path.as_ptr(), self.data, width, height, step) {
             Ok(())
         } else {
             Err(ImageError::OperationFailed)
@@ -153,4 +181,41 @@ impl Drop for Image {
         // SAFETY: Data owned by this type, and we are not going to use it again after executing drop.
         unsafe { XmfImage_FreeData(self.data) };
     }
+}
+
+/// Compresses BGRA pixels to a WebP file in memory, for example to send it. The rows are `step` bytes apart.
+///
+/// `quality` is the one of [`Image::save_webp`].
+pub fn encode_webp(pixels: &[u8], width: u32, height: u32, step: u32, quality: u8) -> Result<Vec<u8>, ImageError> {
+    let required = u64::from(height)
+        .checked_mul(u64::from(step))
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(ImageError::BadArgument { name: "step" })?;
+    if pixels.len() < required {
+        return Err(ImageError::BadArgument { name: "pixels" });
+    }
+
+    let mut file = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: There are at least height * step bytes, and the results are live variables.
+    let ret = unsafe {
+        XmfWebP_SaveMemory(
+            pixels.as_ptr(),
+            width,
+            height,
+            step,
+            u32::from(quality),
+            &mut file,
+            &mut size,
+        )
+    };
+    if !ret {
+        return Err(ImageError::OperationFailed);
+    }
+
+    // SAFETY: XmfWebP_SaveMemory returned success status, so the file has this size.
+    let copy = unsafe { core::slice::from_raw_parts(file, size) }.to_vec();
+    // SAFETY: The file comes from XmfWebP_SaveMemory, and we are not going to use it again.
+    unsafe { XmfImage_FreeData(file) };
+    Ok(copy)
 }
