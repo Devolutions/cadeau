@@ -12,7 +12,7 @@ use crate::outputs::{Journal, Pipe};
 use crate::streams::{check_samples, header, mux, small_frame, small_frames, TestFrame, MS};
 
 /// Header of a stereo stream, with a delay of 312 samples.
-const HEAD: [u8; 19] = *b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0";
+pub(crate) const HEAD: [u8; 19] = *b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0";
 const DELAY: u64 = 312;
 
 /// Samples in a millisecond.
@@ -45,7 +45,7 @@ impl Packet {
 }
 
 /// Packets that follow each other.
-fn packets(start_ms: u64, count: u64) -> Vec<Packet> {
+pub(crate) fn packets(start_ms: u64, count: u64) -> Vec<Packet> {
     (0..count).map(|number| Packet::new(start_ms + 20 * number)).collect()
 }
 
@@ -56,10 +56,10 @@ pub(crate) fn sound_header() -> MovieHeader {
 }
 
 /// Frame of any track, with its time in nanoseconds, as a reader returns it.
-type AnyFrame = (Track, u64, bool, u64, Vec<u8>);
+pub(crate) type AnyFrame = (Track, u64, bool, u64, Vec<u8>);
 
 /// Returns the frames and the packets in the order of their times.
-fn merge(frames: &[TestFrame], packets: &[Packet]) -> Vec<AnyFrame> {
+pub(crate) fn merge(frames: &[TestFrame], packets: &[Packet]) -> Vec<AnyFrame> {
     let video = frames
         .iter()
         .map(|frame| (Track::Video, frame.time_ms * MS, frame.is_keyframe, 0, frame.encode()));
@@ -114,7 +114,7 @@ fn check_sound(file: &File<Vec<u8>>, samples: &[ReadSample], packets: &[Packet],
 }
 
 /// Reads all that is left.
-fn read_all<R: Read + Seek>(frames: &mut xmf_mp4::Frames<R>) -> Vec<AnyFrame> {
+pub(crate) fn read_all<R: Read + Seek>(frames: &mut xmf_mp4::Frames<R>) -> Vec<AnyFrame> {
     let mut all = Vec::new();
     while let Some(frame) = frames.next_frame().expect("valid frame") {
         let data = frame.data.to_vec();
@@ -129,7 +129,7 @@ fn read_all<R: Read + Seek>(frames: &mut xmf_mp4::Frames<R>) -> Vec<AnyFrame> {
     all
 }
 
-fn copy(input: &[u8]) -> Vec<u8> {
+pub(crate) fn copy(input: &[u8]) -> Vec<u8> {
     let recording = Recording::parse(Cursor::new(input)).expect("parse");
     recording.remux(Vec::new()).expect("remux")
 }
@@ -341,10 +341,10 @@ fn the_sound_does_not_wait_for_the_next_frame() {
     write_with_sound(&mut muxer, &frames[..1], &packets[..400]);
     let output = muxer.get_mut().bytes.clone();
     let written = File::read(output).fragments_of_tracks();
-    let sound_count: usize = written.iter().map(|[_, sound]| sound.len()).sum();
+    let sound_count: usize = written.iter().map(|[_, sound, _]| sound.len()).sum();
     // By default, a fragment has one second at most.
     assert!(sound_count >= 350, "{sound_count}");
-    assert!(written.iter().all(|[video, _]| video.is_empty()));
+    assert!(written.iter().all(|[video, ..]| video.is_empty()));
 
     // The rest is as usual, also when the frame is written before its end is known.
     muxer.flush_until(8000 * MS).expect("flush");

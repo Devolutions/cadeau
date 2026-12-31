@@ -11,23 +11,29 @@ pub(crate) mod kind {
     pub(crate) const CO64: FourCc = *b"co64";
     pub(crate) const COLR: FourCc = *b"colr";
     pub(crate) const CTTS: FourCc = *b"ctts";
+    pub(crate) const DATA: FourCc = *b"data";
     pub(crate) const DINF: FourCc = *b"dinf";
     pub(crate) const DOPS: FourCc = *b"dOps";
     pub(crate) const DREF: FourCc = *b"dref";
     pub(crate) const EDTS: FourCc = *b"edts";
     pub(crate) const ELST: FourCc = *b"elst";
     pub(crate) const FREE: FourCc = *b"free";
+    pub(crate) const FTAB: FourCc = *b"ftab";
     pub(crate) const FTYP: FourCc = *b"ftyp";
     pub(crate) const HDLR: FourCc = *b"hdlr";
+    pub(crate) const ILST: FourCc = *b"ilst";
+    pub(crate) const KEYS: FourCc = *b"keys";
     pub(crate) const MDAT: FourCc = *b"mdat";
     pub(crate) const MDHD: FourCc = *b"mdhd";
     pub(crate) const MDIA: FourCc = *b"mdia";
+    pub(crate) const META: FourCc = *b"meta";
     pub(crate) const MFHD: FourCc = *b"mfhd";
     pub(crate) const MINF: FourCc = *b"minf";
     pub(crate) const MOOF: FourCc = *b"moof";
     pub(crate) const MOOV: FourCc = *b"moov";
     pub(crate) const MVEX: FourCc = *b"mvex";
     pub(crate) const MVHD: FourCc = *b"mvhd";
+    pub(crate) const NMHD: FourCc = *b"nmhd";
     pub(crate) const SBGP: FourCc = *b"sbgp";
     pub(crate) const SGPD: FourCc = *b"sgpd";
     pub(crate) const SMHD: FourCc = *b"smhd";
@@ -45,6 +51,7 @@ pub(crate) mod kind {
     pub(crate) const TRAK: FourCc = *b"trak";
     pub(crate) const TREX: FourCc = *b"trex";
     pub(crate) const TRUN: FourCc = *b"trun";
+    pub(crate) const UDTA: FourCc = *b"udta";
     pub(crate) const URL: FourCc = *b"url ";
     pub(crate) const VMHD: FourCc = *b"vmhd";
 }

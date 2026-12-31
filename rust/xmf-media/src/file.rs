@@ -160,6 +160,7 @@ impl VideoFile {
         };
         let mut frames = recording.into_frames();
         frames.set_track_enabled(xmf_mp4::Track::Audio, false);
+        frames.set_track_enabled(xmf_mp4::Track::Events, false);
         Ok(Self {
             file: copy,
             track,

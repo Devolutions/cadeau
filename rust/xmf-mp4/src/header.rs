@@ -10,6 +10,9 @@ const DEFAULT_FRAGMENT_BYTES: usize = 1024 * 1024;
 /// Keeps the size of a fragment below 32 bits, whatever the last frame is.
 pub(crate) const MAX_FRAGMENT_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Limit on the size of all the tags of a file that is written, in bytes.
+const MAX_TAGS_LEN: usize = 8 * 1024 * 1024;
+
 /// Description of a recording: its tracks, and how it is cut into fragments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -18,6 +21,12 @@ pub struct MovieHeader {
     pub video: VideoTrack,
     /// The sound, if there is some.
     pub audio: Option<AudioTrack>,
+    /// Whether there is a track for [events](crate::Muxer::write_event).
+    pub events: bool,
+    /// Names and values, such as `TITLE`, that tell what the file is. An interrupted file has them too.
+    ///
+    /// Each name is there once. Programs know few of them: Windows only shows `TITLE` and `COMMENT`.
+    pub tags: Vec<(String, String)>,
     /// Duration after which a new fragment starts even without a key frame, in nanoseconds. Defaults to one second.
     ///
     /// An interrupted recording loses about as much.
@@ -36,6 +45,8 @@ impl MovieHeader {
         Self {
             video,
             audio: None,
+            events: false,
+            tags: Vec::new(),
             max_fragment_duration_ns: DEFAULT_FRAGMENT_DURATION_NS,
             max_fragment_bytes: DEFAULT_FRAGMENT_BYTES,
         }
@@ -47,6 +58,13 @@ impl MovieHeader {
         }
         if self.audio.as_ref().is_some_and(|audio| audio.opus_head().is_none()) {
             return Err(MuxError::InvalidHeader("the header of the sound is invalid"));
+        }
+        if self.tags.iter().any(|(name, _)| name.is_empty()) {
+            return Err(MuxError::InvalidHeader("a tag has no name"));
+        }
+        let tags_len: usize = self.tags.iter().map(|(name, value)| name.len() + value.len()).sum();
+        if tags_len > MAX_TAGS_LEN {
+            return Err(MuxError::InvalidHeader("the tags are too long"));
         }
         match self.video.size {
             Some(size) if !size.is_valid() => Err(MuxError::InvalidHeader(

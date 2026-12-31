@@ -1,4 +1,4 @@
-//! Writes and repairs MP4 files with a video and its sound, without any dependency.
+//! Writes and repairs MP4 files with a video, its sound, events and tags, without any dependency.
 //!
 //! - [`Muxer`] writes encoded frames to a seekable file, or to a live stream that cannot seek. An interrupted file can be
 //!   played up to its last fragment, and a finished one is a plain MP4 file.
@@ -39,6 +39,7 @@
 
 mod boxes;
 mod codec;
+mod event;
 mod fragment;
 mod h264;
 mod header;
@@ -48,6 +49,7 @@ mod mux;
 mod opus;
 mod parse;
 mod remux;
+mod tags;
 
 pub use codec::{AudioCodec, Codec};
 pub use h264::DecoderConfig;

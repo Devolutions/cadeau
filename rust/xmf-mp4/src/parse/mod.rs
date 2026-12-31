@@ -15,7 +15,7 @@ use crate::codec::Codec;
 use crate::h264;
 use crate::index::{SampleCursor, SampleIndex};
 use crate::movie::{rescale, TrackHeader};
-use crate::opus;
+use crate::mux::Track;
 use fragments::{read_fragment, FragmentDefaults};
 pub(crate) use source::Source;
 use tables::read_movie;
@@ -81,32 +81,57 @@ pub(crate) struct Movie {
     pub(crate) video: TrackSamples,
     /// The first sound track whose codec is supported.
     pub(crate) audio: Option<TrackSamples>,
+    pub(crate) events: Option<TrackSamples>,
+    /// Names and values.
+    pub(crate) tags: Vec<(String, String)>,
 }
 
 impl Movie {
     /// Returns the tracks that have samples. The video is the first one, and it is always there.
     pub(crate) fn tracks(&self) -> impl Iterator<Item = &TrackSamples> {
-        let audio = self.audio.as_ref().filter(|audio| !audio.index.is_empty());
-        [&self.video].into_iter().chain(audio)
+        let others = self.audio.iter().chain(&self.events);
+        let others = others.filter(|track| !track.index.is_empty());
+        [&self.video].into_iter().chain(others)
     }
 
     fn tracks_mut(&mut self) -> impl Iterator<Item = &mut TrackSamples> {
-        [&mut self.video].into_iter().chain(&mut self.audio)
+        [&mut self.video]
+            .into_iter()
+            .chain(&mut self.audio)
+            .chain(&mut self.events)
     }
 
     fn has_samples(&self) -> bool {
-        !self.video.index.is_empty() || self.audio.as_ref().is_some_and(|audio| !audio.index.is_empty())
+        self.tracks().any(|track| !track.index.is_empty())
     }
 
-    /// Makes the times of the sound relative to the first frame.
-    fn align_audio(&mut self) {
-        let video_start = self.video.start();
-        let to_audio = |time: i64| {
-            let magnitude = rescale(time.unsigned_abs(), self.video.header.timescale, opus::TIMESCALE);
-            i64::try_from(magnitude).unwrap_or(i64::MAX) * time.signum()
-        };
-        if let Some(audio) = &mut self.audio {
-            audio.header.start = audio.start().saturating_sub(to_audio(video_start));
+    /// Returns a track.
+    pub(crate) fn track(&self, track: Track) -> Option<&TrackSamples> {
+        match track {
+            Track::Video => Some(&self.video),
+            Track::Audio => self.audio.as_ref(),
+            Track::Events => self.events.as_ref(),
+        }
+    }
+
+    /// Makes the times of the other tracks relative to the first frame.
+    fn align_tracks(&mut self) {
+        let Self {
+            video, audio, events, ..
+        } = self;
+        let video_start = video.start();
+        for track in [&mut *audio, &mut *events].into_iter().flatten() {
+            let magnitude = video_start.unsigned_abs();
+            let magnitude = rescale(magnitude, video.header.timescale, track.header.timescale);
+            let video_start = i64::try_from(magnitude).unwrap_or(i64::MAX) * video_start.signum();
+            track.header.start = track.start().saturating_sub(video_start);
+        }
+        // Like in a finished file, the last event lasts until the end of the video.
+        if let Some(events) = events {
+            let video_end = rescale(video.index.duration(), video.header.timescale, events.header.timescale);
+            let end = i128::from(events.header.start) + i128::from(events.index.duration());
+            let missing = i128::from(video_end) - end;
+            events.index.extend_last_sample(u64::try_from(missing).unwrap_or(0));
         }
     }
 }
@@ -209,7 +234,7 @@ pub(crate) fn read_file<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie>
             None => ParseError::Truncated { offset: len },
         });
     };
-    movie.align_audio();
+    movie.align_tracks();
     if movie.video.has_fragments {
         detect_parameter_sets(source, &mut movie.video)?;
     }

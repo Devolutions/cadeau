@@ -5,6 +5,7 @@ use std::io::Cursor;
 use xmf_mp4::{Muxer, Recording};
 
 use crate::audio::{sound_header, write_with_sound, Packet};
+use crate::events::small_recordings;
 use crate::foreign::make_box;
 use crate::streams::{header, mux, mux_live, small_frames, MS};
 
@@ -45,6 +46,8 @@ fn files() -> Vec<Vec<u8>> {
     let mut muxer = Muxer::new_live(Vec::new(), sound_header()).expect("create muxer");
     write_with_sound(&mut muxer, &frames, &packets);
     files.push(muxer.finalize_at(120 * MS).expect("finalize"));
+
+    files.extend(small_recordings());
     files
 }
 

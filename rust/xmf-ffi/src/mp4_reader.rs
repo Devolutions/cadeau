@@ -43,6 +43,7 @@ pub unsafe extern "C" fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_in
         let recording = Recording::parse(file).map_err(|error| to_code(&error))?;
         let mut frames = recording.into_frames();
         frames.set_track_enabled(Track::Audio, false);
+        frames.set_track_enabled(Track::Events, false);
         Ok(Box::into_raw(Box::new(XmfMp4Reader { frames })))
     });
     let (reader, code) = match result {

@@ -2,9 +2,11 @@
 
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u32, FourCc};
 use crate::codec::{encode_opus_entry, entry_size, Codec};
+use crate::event;
 use crate::header::Dimensions;
 use crate::index::SampleIndex;
 use crate::opus;
+use crate::tags::put_tags;
 
 /// Flags of a sample that depends on others: a player cannot start there.
 pub(crate) const DELTA_SAMPLE_FLAGS: u32 = 0x0101_0000;
@@ -23,6 +25,7 @@ const UNDETERMINED_LANGUAGE: u16 = 0x55C4;
 pub(crate) enum TrackKind {
     Video(Codec),
     Audio,
+    Events,
 }
 
 impl TrackKind {
@@ -30,7 +33,7 @@ impl TrackKind {
     pub(crate) fn sample_flags(self) -> u32 {
         match self {
             Self::Video(_) => DELTA_SAMPLE_FLAGS,
-            Self::Audio => KEY_SAMPLE_FLAGS,
+            Self::Audio | Self::Events => KEY_SAMPLE_FLAGS,
         }
     }
 }
@@ -98,6 +101,18 @@ impl TrackHeader {
         }
     }
 
+    /// Creates the header of the events. They have the time scale of the video.
+    pub(crate) fn events(timescale: u32) -> Self {
+        Self {
+            kind: TrackKind::Events,
+            timescale,
+            display: Display::new(Dimensions::new(0, 0)),
+            descriptions: vec![event::encode_entry()],
+            start: 0,
+            delay: 0,
+        }
+    }
+
     /// Changes the type of the only sample entry.
     pub(crate) fn set_format(&mut self, format: FourCc) {
         if let [entry] = self.descriptions.as_mut_slice() {
@@ -160,7 +175,7 @@ pub(crate) fn track_id(position: usize) -> u32 {
 }
 
 /// Encodes a `moov` whose samples are in the fragments that follow it. The video is the first track.
-pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader]) -> Vec<u8> {
+pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, String)]) -> Vec<u8> {
     let empty = SampleIndex::default();
     let with_samples: Vec<_> = tracks.iter().map(|track| (*track, &empty)).collect();
     let mut bytes = Vec::new();
@@ -177,6 +192,7 @@ pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader]) -> Vec<u8> {
                 });
             }
         });
+        put_tags(out, tags);
     });
     bytes
 }
@@ -184,9 +200,12 @@ pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader]) -> Vec<u8> {
 /// Encodes a `moov` that has the position of all the samples. Returns `None` if it is 4 GiB or more.
 ///
 /// The video is the first track.
-pub(crate) fn encode_movie(tracks: &[(&TrackHeader, &SampleIndex)]) -> Option<Vec<u8>> {
+pub(crate) fn encode_movie(tracks: &[(&TrackHeader, &SampleIndex)], tags: &[(String, String)]) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    put_box(&mut bytes, kind::MOOV, |out| put_movie(out, tracks));
+    put_box(&mut bytes, kind::MOOV, |out| {
+        put_movie(out, tracks);
+        put_tags(out, tags);
+    });
     u32::try_from(bytes.len()).is_ok().then_some(bytes)
 }
 
@@ -234,10 +253,17 @@ fn put_movie(out: &mut Vec<u8>, tracks: &[(&TrackHeader, &SampleIndex)]) {
 }
 
 fn put_track(out: &mut Vec<u8>, track_id: u32, track: &TrackHeader, index: &SampleIndex, schedule: &Schedule) {
-    const ENABLED_AND_IN_MOVIE: u32 = 3;
+    const IS_ENABLED: u32 = 1;
+    const IS_IN_MOVIE: u32 = 2;
+
+    let flags = match track.kind {
+        // Players would show them as subtitles.
+        TrackKind::Events => IS_IN_MOVIE,
+        _ => IS_ENABLED | IS_IN_MOVIE,
+    };
     let is_audio = track.kind == TrackKind::Audio;
     let version = time_version(schedule.end());
-    put_full_box(out, kind::TKHD, version, ENABLED_AND_IN_MOVIE, |out| {
+    put_full_box(out, kind::TKHD, version, flags, |out| {
         put_unknown_dates(out, version);
         put_u32(out, track_id);
         put_u32(out, 0);
@@ -250,7 +276,7 @@ fn put_track(out: &mut Vec<u8>, track_id: u32, track: &TrackHeader, index: &Samp
         put_u32(out, track.display.height);
     });
     // The fragments of a track have their own times.
-    if is_audio && !index.is_empty() {
+    if (schedule.gap, schedule.first) != (0, 0) && !index.is_empty() {
         put_box(out, kind::EDTS, |out| put_edits(out, schedule));
     }
     put_box(out, kind::MDIA, |out| {
@@ -263,19 +289,22 @@ fn put_track(out: &mut Vec<u8>, track_id: u32, track: &TrackHeader, index: &Samp
             put_u16(out, 0);
         });
         let (handler, name): (_, &[u8]) = match track.kind {
-            TrackKind::Video(_) => (*b"vide", b"VideoHandler\0"),
-            TrackKind::Audio => (*b"soun", b"SoundHandler\0"),
+            TrackKind::Video(_) => (*b"vide", b"VideoHandler"),
+            TrackKind::Audio => (*b"soun", b"SoundHandler"),
+            TrackKind::Events => (*b"sbtl", event::TRACK_NAME),
         };
         put_full_box(out, kind::HDLR, 0, 0, |out| {
             put_u32(out, 0);
             out.extend_from_slice(&handler);
             out.extend_from_slice(&[0; 12]);
             out.extend_from_slice(name);
+            out.push(0);
         });
         put_box(out, kind::MINF, |out| {
             match track.kind {
                 TrackKind::Video(_) => put_full_box(out, kind::VMHD, 0, 1, |out| out.extend_from_slice(&[0; 8])),
                 TrackKind::Audio => put_full_box(out, kind::SMHD, 0, 0, |out| out.extend_from_slice(&[0; 4])),
+                TrackKind::Events => put_full_box(out, kind::NMHD, 0, 0, |_| {}),
             }
             put_box(out, kind::DINF, |out| {
                 put_full_box(out, kind::DREF, 0, 0, |out| {
@@ -358,7 +387,7 @@ fn put_sample_tables(out: &mut Vec<u8>, track: &TrackHeader, index: &SampleIndex
         }
     });
     // Without this box, all the samples are key frames.
-    if track.kind != TrackKind::Audio && index.keyframes().len() < index.sizes().len() {
+    if matches!(track.kind, TrackKind::Video(_)) && index.keyframes().len() < index.sizes().len() {
         put_full_box(out, kind::STSS, 0, 0, |out| {
             put_u32(out, to_u32(index.keyframes().len()));
             index.keyframes().iter().for_each(|number| put_u32(out, *number));

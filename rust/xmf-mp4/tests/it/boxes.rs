@@ -201,16 +201,16 @@ impl<B: Bytes> File<B> {
     pub(crate) fn fragments(&self) -> Vec<Vec<ReadSample>> {
         let fragments = self.fragments_of_tracks().into_iter();
         fragments
-            .map(|[video, sound]| {
-                assert!(!video.is_empty() && sound.is_empty());
+            .map(|[video, sound, events]| {
+                assert!(!video.is_empty() && sound.is_empty() && events.is_empty());
                 video
             })
             .collect()
     }
 
-    /// Reads the samples of the video and of the sound in each fragment, and checks that they are exactly the `mdat` that
+    /// Reads the samples of the video, of the sound and of the events in each fragment, and checks that they are exactly the `mdat` that
     /// follows.
-    pub(crate) fn fragments_of_tracks(&self) -> Vec<[Vec<ReadSample>; 2]> {
+    pub(crate) fn fragments_of_tracks(&self) -> Vec<[Vec<ReadSample>; 3]> {
         let mut fragments = Vec::new();
         for (number, pair) in self.root.windows(2).enumerate() {
             if pair[0].kind != "moof" {
@@ -223,7 +223,7 @@ impl<B: Bytes> File<B> {
             assert_eq!((fields.u32(), fields.u32()), (0, fragments.len() as u64 + 1));
             assert!(!tracks.is_empty());
 
-            let mut samples = [Vec::new(), Vec::new()];
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
             let mut offset = data.payload.start;
             for track in tracks {
                 let (track, track_samples, end) = self.track_fragment(moof, track, offset);
@@ -250,6 +250,7 @@ impl<B: Bytes> File<B> {
         let (track, default_flags) = match (fields.u32(), fields.u32()) {
             (1, flags @ OTHER_FRAME) => (0, flags),
             (2, flags @ KEY_FRAME) => (1, flags),
+            (3, flags @ KEY_FRAME) => (2, flags),
             other => panic!("unexpected track or flags: {other:?}"),
         };
         let mut fields = Fields::new(self.payload(start));

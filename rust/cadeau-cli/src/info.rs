@@ -131,6 +131,7 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
     let mut frames = Frames::default();
     let mut packets = recording.into_frames();
     packets.set_track_enabled(xmf_mp4::Track::Audio, false);
+    packets.set_track_enabled(xmf_mp4::Track::Events, false);
     while let Some(frame) = packets.next_frame().map_err(failure)? {
         frames.add(frame.timestamp_ns, 0, frame.is_keyframe, frame.data);
     }

@@ -1,7 +1,7 @@
 # MP4 files of XMF
 
-This crate writes MP4 files with an H.264 track, and an Opus track if there is sound. It also repairs the ones that were
-interrupted. It has no dependency and no `unsafe` code. Its API follows `xmf-webm`.
+This crate writes MP4 files with an H.264 track, an Opus track if there is sound, and events and tags. It also repairs the
+ones that were interrupted. It has no dependency and no `unsafe` code. Its API follows `xmf-webm`.
 
 ## Files
 
@@ -10,8 +10,8 @@ While recording to a seekable output, or for ever on an output that cannot seek:
 ```
 ftyp
 free            16 bytes, only in a seekable output
-moov            description of the video and of the sound, without any sample
-moof mdat       a fragment: a few consecutive frames and their sound, with their own index
+moov            tags, and description of the tracks, without any sample
+moof mdat       a fragment: a few consecutive frames, their sound and their events, with their own index
 moof mdat
 ...
 ```
@@ -46,6 +46,30 @@ The sound is a second track, whose times are in samples at 48 kHz.
 - Without a new frame, the sound still goes on. The fragments then only have sound, and the last frame waits, since its
   end is not known.
 - A file whose header has a sound track, but where no packet came, has no such track in its final index.
+
+## Events
+
+An event has a time, a kind and a text, such as `window` and the title of a window. They are in a text track, `tx3g`.
+
+- The first line of each text is the kind. The kind and the text have 65,534 bytes at most together, which is a limit of `tx3g`.
+  `wvtt` has none, and has a field for the kind, but FFmpeg cannot read it.
+- The track is named `Events`, and it is not enabled, so that players do not show it as subtitles. This name is also how
+  `Recording` knows it.
+- An event lasts until the next one, and the last one until the end of the video. In fragments, an event is written without
+  waiting for the next one, so its duration there is one unit.
+- Two samples cannot have the same time. The second event is then moved by 1/90000 of a second.
+- After 12 hours without an event, there is a sample without a text, which `Frames` does not return.
+- A file whose header has this track, but where no event came, has no such track in its final index.
+
+## Tags
+
+They are names and values, at the end of `moov`. They are written first, so that an interrupted recording has them.
+
+- `udta` has `TITLE` and `COMMENT`, in the form of iTunes: Windows only reads this one.
+- `meta`, with `keys` and `ilst`, has the others, with any name. No tag is in both forms, because FFmpeg would then show its
+  value twice.
+- When a file has both forms, `Recording::tags` returns the first one, and what only the other one has. Other names of the older
+  form, and values that are not texts, are not read or copied.
 
 ## Interrupted recordings
 
@@ -108,9 +132,10 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
 - Memory: the current fragment, and the index of a seekable output, which is 4 bytes per frame, 8 more when the duration
   changes, 4 more for a key frame, and 24 per fragment. 10 hours at 30 frames per second make an index of 4.5 MB.
 - 2^26 frames and packets of sound in a file (7 days at 60 frames per second), 1 GiB in a frame, 31 sequence and 255 picture parameter sets.
-- No reordered frames (B frames), encryption, dates or metadata, and no other sound than Opus.
+- No reordered frames (B frames), encryption or dates, and no other sound than Opus. The tags have 8 MiB at most.
 - The repair also reads plain and fragmented files from other writers, with these limits. It copies the first video track,
-  and the first sound track if it is in Opus. Edit lists only count for the time between both.
+  the first sound track if it is in Opus, the events and the tags, but not the subtitles. Edit lists only count for the time
+  between the tracks.
 - Sound that comes before the first frame is copied, but `Frames` does not return it, since it has no time.
 - Reading untrusted files: sizes are checked before memory is reserved for them, and the frames cannot be larger than the
   file in total, so that time and memory are proportional to its size. What follows damaged data is ignored.
@@ -144,6 +169,9 @@ The frame rate was irregular.
   exactly at their times when the file has its index, and 6.5 ms later in fragments. Media Foundation gives the same, except that
   it ignores the gap before a sound that starts late. Chrome plays and seeks in all of them, also with Media Source
   Extensions.
+- The same files with events and tags too (2026-12-31): FFmpeg exports each event at its time, and reads each tag once. Explorer
+  shows the title and the comment, also of a live stream. Chrome and Media Foundation play and seek as before, and show no
+  subtitles, also with Media Source Extensions, where the page names only the two codecs.
 - Files from FFmpeg (plain, fast start, fragmented, hybrid, QuickTime, with audio) were copied with the same frames.
 - **Not checked**: Safari, QuickTime and other Apple players, Firefox, VLC, Android, televisions, and Windows 10 or
   Windows Server. `avc3` is the most likely to be refused by some of them; it only appears when the video changes.

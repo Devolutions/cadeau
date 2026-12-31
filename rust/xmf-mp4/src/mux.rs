@@ -5,6 +5,7 @@ use std::{error, fmt};
 
 use crate::boxes::{kind, large_box_header, put_box, to_u32, BOX_HEADER_LEN, LARGE_BOX_HEADER_LEN};
 use crate::codec::{encode_entry, Packager};
+use crate::event;
 use crate::fragment::{encode_header, Part, TrackFragment};
 use crate::header::{MovieHeader, MAX_FRAGMENT_BYTES};
 use crate::index::{SampleIndex, MAX_SAMPLES, MAX_SAMPLE_DURATION};
@@ -101,6 +102,8 @@ pub enum Track {
     Video,
     /// The sound.
     Audio,
+    /// The events: see [`Muxer::write_event`].
+    Events,
 }
 
 /// Encoded frame.
@@ -118,7 +121,7 @@ pub struct Frame<'data> {
     /// Sound to drop at the end of the packet, in nanoseconds. Only the last packet of a sound has some.
     pub discard_padding_ns: u64,
     /// Encoded data, in the form that the documentation of its [`Codec`](crate::Codec) or
-    /// [`AudioCodec`](crate::AudioCodec) gives.
+    /// [`AudioCodec`](crate::AudioCodec) gives. For an event, it is what [`event`](Self::event) reads.
     pub data: &'data [u8],
 }
 
@@ -146,6 +149,12 @@ impl<'data> Frame<'data> {
             data,
         }
     }
+
+    /// Returns the kind and the text of an event, or `None` if this is another frame.
+    #[must_use]
+    pub fn event(&self) -> Option<(&'data str, &'data str)> {
+        event::split(self.data).filter(|_| self.track == Track::Events)
+    }
 }
 
 /// Writes an MP4 file or stream.
@@ -170,7 +179,8 @@ pub struct Muxer<W> {
     packager: Packager,
     /// Present once the start of the file is written.
     track: Option<TrackHeader>,
-    audio: Option<ExtraTrack>,
+    audio: Option<Box<ExtraTrack>>,
+    events: Option<Box<ExtraTrack>>,
     fragment: TrackFragment,
     /// When the current fragment starts, in units of the time scale.
     fragment_start: u64,
@@ -213,22 +223,22 @@ struct LastSample {
 }
 
 impl ExtraTrack {
-    fn new(header: TrackHeader, filler: Option<Vec<u8>>) -> Self {
-        Self {
+    fn new(header: TrackHeader, filler: Option<Vec<u8>>) -> Box<Self> {
+        Box::new(Self {
             header,
             fragment: TrackFragment::default(),
             index: SampleIndex::default(),
             last: None,
             filler,
-        }
+        })
     }
 
     /// Returns the start of a new sample, if it can be accepted. It is the end of the last one if they are close enough.
-    fn next_start(&self, timestamp_ns: u64, start: u64, max_jitter: u64) -> Result<u64, MuxError> {
+    fn next_start(&self, timestamp_ns: u64, start: u64, max_jitter: u64, can_be_equal: bool) -> Result<u64, MuxError> {
         let Some(last) = self.last else {
             return Ok(start);
         };
-        if timestamp_ns <= last.timestamp_ns {
+        if timestamp_ns < last.timestamp_ns || (timestamp_ns == last.timestamp_ns && !can_be_equal) {
             return Err(MuxError::NonMonotonicTimestamp {
                 previous_ns: last.timestamp_ns,
                 timestamp_ns,
@@ -269,6 +279,13 @@ impl ExtraTrack {
             }
         }
         Ok(())
+    }
+
+    /// Makes the last sample longer in the index, if it ends before `end`.
+    fn extend_until(&mut self, end: u64) {
+        if let Some(last) = &self.last {
+            self.index.extend_last_sample(end.saturating_sub(last.end));
+        }
     }
 
     fn push(&mut self, timestamp_ns: u64, start: u64, duration: u32, data: &[u8]) {
@@ -367,6 +384,10 @@ impl<W: Write> Muxer<W> {
         header.validate()?;
         let head = header.audio.as_ref().and_then(|audio| audio.opus_head());
         let audio = head.map(|head| ExtraTrack::new(TrackHeader::opus(&head), opus::silence(&head)));
+        let events = header.events.then(|| {
+            let filler = event::EMPTY_SAMPLE.to_vec();
+            ExtraTrack::new(TrackHeader::events(TIMESCALE), Some(filler))
+        });
         Ok(Self {
             writer,
             seekable,
@@ -375,6 +396,7 @@ impl<W: Write> Muxer<W> {
             header,
             track: None,
             audio,
+            events,
             fragment: TrackFragment::default(),
             fragment_start: 0,
             sequence_number: 1,
@@ -420,14 +442,78 @@ impl<W: Write> Muxer<W> {
         match frame.track {
             Track::Video => self.write_video(frame),
             Track::Audio => self.write_audio(frame),
+            Track::Events => {
+                let event = frame.event().ok_or(MuxError::InvalidFrame("the event is invalid"))?;
+                self.write_event(frame.timestamp_ns, event.0, event.1)
+            }
         }
+    }
+
+    /// Writes an event, such as a change of window. Players do not show it.
+    ///
+    /// The kind is one line. The events come with the frames, in the order of their times. Those that have the same time are
+    /// moved by a few microseconds, since the format does not allow this.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`write_frame`](Self::write_frame). [`MuxError::InvalidFrame`] is also for an event whose kind and text have more
+    /// than 65,534 bytes together, whose kind is not a line, or that comes before the first frame.
+    pub fn write_event(&mut self, timestamp_ns: u64, kind: &str, text: &str) -> Result<(), MuxError> {
+        if self.has_failed {
+            return Err(MuxError::AlreadyFailed);
+        }
+        if self.seekable.is_some() && self.sample_count() >= MAX_SAMPLES {
+            return Err(MuxError::TooManyFrames);
+        }
+        let Some(events) = &self.events else {
+            return Err(MuxError::InvalidFrame("there is no track for events"));
+        };
+        if kind.is_empty() || kind.contains(['\r', '\n']) {
+            return Err(MuxError::InvalidFrame("the kind of an event is not a line"));
+        }
+        let data = [kind, "\n", text].concat();
+        let sample = event::to_sample(data.as_bytes()).ok_or(MuxError::InvalidFrame("the event is too long"))?;
+        let Some(clock) = self.clock.filter(|clock| timestamp_ns >= clock.origin_ns) else {
+            return Err(MuxError::InvalidFrame("the event is before the first frame"));
+        };
+        let time = clock.convert(timestamp_ns);
+        let start = events.next_start(timestamp_ns, time, 0, true)?;
+
+        // Stays set when one of the next steps fails.
+        self.has_failed = true;
+        if self.is_fragment_empty() {
+            self.fragment_start = time;
+        }
+        if let Some(events) = &mut self.events {
+            events.finish_last_sample(start)?;
+        }
+        self.make_room(clock, time, sample.len())?;
+        if let Some(events) = &mut self.events {
+            // It lasts until the next one.
+            events.push(timestamp_ns, start, 1, &sample);
+        }
+        self.has_failed = false;
+        Ok(())
     }
 
     /// Number of samples of all the tracks, for a seekable output.
     fn sample_count(&self) -> usize {
         let video = self.seekable.as_ref().map_or(0, |state| state.index.sizes().len()) + self.fragment.samples.len();
-        let audio = self.audio.as_ref();
-        video + audio.map_or(0, |audio| audio.index.sizes().len() + audio.fragment.samples.len())
+        let others = self.extra_tracks();
+        let others = others.map(|track| track.index.sizes().len() + track.fragment.samples.len());
+        video + others.sum::<usize>()
+    }
+
+    /// The tracks besides the video, in the order of the file.
+    fn extra_tracks(&self) -> impl Iterator<Item = &ExtraTrack> {
+        [&self.audio, &self.events].into_iter().flatten().map(Box::as_ref)
+    }
+
+    /// Returns the description of the fragments that follow.
+    fn encode_description(&self, video: &TrackHeader) -> Vec<u8> {
+        let others = self.extra_tracks().map(|track| &track.header);
+        let tracks: Vec<_> = [video].into_iter().chain(others).collect();
+        encode_fragmented_movie(&tracks, &self.header.tags)
     }
 
     fn write_video(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
@@ -459,8 +545,7 @@ impl<W: Write> Muxer<W> {
                 self.write_start(track)?;
             } else if self.seekable.is_none() {
                 // Media Source Extensions expect a new description. Other players ignore it, and use the frames.
-                let audio = self.audio.as_ref().map(|audio| &audio.header);
-                let movie = encode_fragmented_movie(&[&track].into_iter().chain(audio).collect::<Vec<_>>());
+                let movie = self.encode_description(&track);
                 self.write(&movie)?;
             }
         }
@@ -483,7 +568,7 @@ impl<W: Write> Muxer<W> {
             return Err(MuxError::InvalidFrame("the sound is before the first frame"));
         };
         let start = from_ns(frame.timestamp_ns - clock.origin_ns, opus::TIMESCALE);
-        let start = audio.next_start(frame.timestamp_ns, start, MAX_AUDIO_JITTER)?;
+        let start = audio.next_start(frame.timestamp_ns, start, MAX_AUDIO_JITTER, false)?;
         let padding = u32::try_from(from_ns(frame.discard_padding_ns, opus::TIMESCALE)).unwrap_or(u32::MAX);
         let duration = len.saturating_sub(padding).max(1);
 
@@ -588,6 +673,10 @@ impl<W: Write> Muxer<W> {
             };
             self.write_last_fragment(duration)?;
         }
+        // The last event lasts until the end of the video.
+        if let (Some(events), Some(state)) = (&mut self.events, &self.seekable) {
+            events.extend_until(state.index.duration());
+        }
         self.write_index()?;
         self.writer.flush()?;
         Ok(self.writer)
@@ -640,17 +729,17 @@ impl<W: Write> Muxer<W> {
     }
 
     fn is_fragment_empty(&self) -> bool {
-        self.fragment.is_empty() && self.audio.as_ref().map_or(true, |audio| audio.fragment.is_empty())
+        self.fragment.is_empty() && self.extra_tracks().all(|track| track.fragment.is_empty())
     }
 
     /// Returns whether the current fragment reaches a limit, if a frame starts at `time`. `len` is the size of all the
-    /// data besides the sound that waits.
+    /// data besides the other tracks.
     fn is_fragment_full(&self, time: u64, len: usize) -> bool {
         let units_to_ns = |units: u64| u128::from(units) * 1_000_000_000 / u128::from(TIMESCALE);
         let duration = time.saturating_sub(self.fragment_start);
-        let audio_len = self.audio.as_ref().map_or(0, |audio| audio.fragment.data.len());
+        let others_len: usize = self.extra_tracks().map(|track| track.fragment.data.len()).sum();
         units_to_ns(duration) >= u128::from(self.header.max_fragment_duration_ns)
-            || len + audio_len > self.header.max_fragment_bytes
+            || len + others_len > self.header.max_fragment_bytes
     }
 
     /// Writes everything that goes before the first fragment.
@@ -661,10 +750,7 @@ impl<W: Write> Muxer<W> {
             let placeholder = [0; LARGE_BOX_HEADER_LEN - BOX_HEADER_LEN];
             put_box(&mut bytes, kind::FREE, |out| out.extend_from_slice(&placeholder));
         }
-        let audio = self.audio.as_ref().map(|audio| &audio.header);
-        bytes.extend_from_slice(&encode_fragmented_movie(
-            &[&track].into_iter().chain(audio).collect::<Vec<_>>(),
-        ));
+        bytes.extend_from_slice(&self.encode_description(&track));
         self.track = Some(track);
         self.write(&bytes)
     }
@@ -687,12 +773,12 @@ impl<W: Write> Muxer<W> {
             kind: TrackKind::Video(self.header.video.codec),
             samples: &self.fragment,
         };
-        let audio = self.audio.as_ref().map(|audio| Part {
-            track_id: track_id(1),
-            kind: TrackKind::Audio,
-            samples: &audio.fragment,
+        let others = (1..).zip(self.extra_tracks()).map(|(position, track)| Part {
+            track_id: track_id(position),
+            kind: track.header.kind,
+            samples: &track.fragment,
         });
-        let parts = [video].into_iter().chain(audio);
+        let parts = [video].into_iter().chain(others);
         let parts: Vec<_> = parts.filter(|part| !part.samples.is_empty()).collect();
         if parts.is_empty() {
             return Ok(());
@@ -703,10 +789,10 @@ impl<W: Write> Muxer<W> {
 
         let index = self.seekable.as_mut().map(|state| &mut state.index);
         self.position = write_samples(&mut self.writer, self.position, &self.fragment, index)?;
-        if let Some(audio) = &mut self.audio {
-            let index = self.seekable.is_some().then_some(&mut audio.index);
-            self.position = write_samples(&mut self.writer, self.position, &audio.fragment, index)?;
-            audio.fragment.clear(self.header.max_fragment_bytes);
+        for track in self.audio.iter_mut().chain(&mut self.events) {
+            let index = self.seekable.is_some().then_some(&mut track.index);
+            self.position = write_samples(&mut self.writer, self.position, &track.fragment, index)?;
+            track.fragment.clear(self.header.max_fragment_bytes);
         }
         self.writer.flush()?;
 
@@ -736,12 +822,13 @@ impl<W: Write> Muxer<W> {
             track.set_format(format);
         }
         let placeholder_offset = state.placeholder_offset;
-        let audio = self.audio.as_ref().filter(|audio| !audio.index.is_empty());
+        let others = [&self.audio, &self.events].into_iter().flatten().map(Box::as_ref);
+        let others = others.filter(|track| !track.index.is_empty());
         let tracks: Vec<_> = [(&*track, &state.index)]
             .into_iter()
-            .chain(audio.map(|audio| (&audio.header, &audio.index)))
+            .chain(others.map(|track| (&track.header, &track.index)))
             .collect();
-        let mut movie = encode_movie(&tracks).ok_or(MuxError::TooManyFrames)?;
+        let mut movie = encode_movie(&tracks, &self.header.tags).ok_or(MuxError::TooManyFrames)?;
         movie[4..8].copy_from_slice(&kind::FREE);
         let movie_offset = self.position;
         self.write(&movie)?;

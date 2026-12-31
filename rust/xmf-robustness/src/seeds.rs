@@ -669,7 +669,7 @@ pub(crate) fn media_pictures() -> Vec<Seed> {
 }
 
 /// Makes an MP4 file whose pictures have `max_len` bytes at most, except the key frames.
-fn mp4_file(is_live: bool, has_sound: bool, max_len: usize) -> Vec<u8> {
+fn mp4_file(is_live: bool, has_extras: bool, max_len: usize) -> Vec<u8> {
     use xmf_mp4::{AudioTrack, Codec, Colour, Frame, MovieHeader, Muxer, VideoTrack};
 
     let mut packets = h264_packets("xmf-mp4", "Static.264");
@@ -680,8 +680,12 @@ fn mp4_file(is_live: bool, has_sound: bool, max_len: usize) -> Vec<u8> {
     video.colour = Some(Colour::full_range_bt709());
     let writer = Cursor::new(Vec::new());
     let mut header = MovieHeader::new(video);
-    if has_sound {
+    if has_extras {
         header.audio = Some(AudioTrack::opus(*b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0"));
+        header.events = true;
+        header.tags = [("TITLE", "A title"), ("USER", "someone"), ("COMMENT", "")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .to_vec();
     }
     let muxer = if is_live {
         Muxer::new_live(writer, header)
@@ -693,11 +697,17 @@ fn mp4_file(is_live: bool, has_sound: bool, max_len: usize) -> Vec<u8> {
         let position = index % 5;
         let frame = Frame::video(index as u64 * 40 * MS, position == 0, &packets[position]);
         muxer.write_frame(frame).expect("the frame is valid");
-        for time in [10, 30].into_iter().filter(|_| has_sound) {
+        for time in [10, 30].into_iter().filter(|_| has_extras) {
             // Silence of 20 ms.
             let mut packet = Frame::audio((index as u64 * 40 + time) * MS, &[0xFC, 0xFF, 0xFE]);
             packet.discard_padding_ns = if index == 14 && time == 30 { 5 * MS } else { 0 };
             muxer.write_frame(packet).expect("the packet is valid");
+        }
+        if has_extras && index % 4 == 1 {
+            let time = (index as u64 * 40 + 35) * MS;
+            muxer
+                .write_event(time, "window", "A window")
+                .expect("the event is valid");
         }
     }
     muxer.finalize().expect("there are frames").into_inner()

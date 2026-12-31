@@ -23,7 +23,12 @@ pub(crate) fn mp4(data: &[u8]) {
         recording.colour(),
         recording.duration_ns(),
         recording.audio(),
+        recording.has_events(),
     );
+    let tags = recording.tags().iter();
+    let tags_len: usize = tags.map(|(name, value)| name.len() + value.len()).sum();
+    // The longest names that are not in the file are those of the older form.
+    assert!(tags_len <= file.len() + 12, "the tags are longer than the file");
     let mut frames = recording.into_frames();
     // Lengths can become start codes, and the parameter sets are added to key frames.
     let max_len = 64 * file.len();
@@ -49,6 +54,7 @@ pub(crate) fn mp4(data: &[u8]) {
         let kind = calls.byte();
         if kind % 2 == 0 {
             frames.set_track_enabled(Track::Audio, kind & 2 == 0);
+            frames.set_track_enabled(Track::Events, kind & 4 == 0);
             read(&mut frames, calls.u16().into());
         } else {
             let time = u64::from(calls.u16()) << (kind >> 2);

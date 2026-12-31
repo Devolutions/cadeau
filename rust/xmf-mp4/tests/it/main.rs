@@ -3,6 +3,7 @@
 mod audio;
 mod boxes;
 mod corrupted;
+mod events;
 mod finalize;
 mod foreign;
 mod large;
