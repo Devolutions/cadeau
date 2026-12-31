@@ -13,7 +13,8 @@ the absence of a panic:
 - a copy that the library makes of a damaged file is valid;
 - a picture that can be read is the same after it is written and read again;
 - the result does not depend on how a live stream is cut into pieces, or on where the reader was before;
-- a file without its damaged pictures has none left.
+- a file without its damaged pictures has none left;
+- a file whose writing fails still has what was flushed before.
 
 | Target                                  | What it tests                                                                     |
 | --------------------------------------- | --------------------------------------------------------------------------------- |
@@ -25,6 +26,7 @@ the absence of a panic:
 | `webm-live`                             | Joining a live stream                                                             |
 | `webm-encryption`                       | Reading and copying encrypted frames, with, without and with another key           |
 | `mp4`                                   | Reading, seeking and copying                                                      |
+| `mp4-writer`                            | Writing frames, sound and events in any order, to a file that can fail            |
 | `media-preview`                         | Pictures of a file at several times and sizes, for all the codecs                 |
 | `media-pictures`                        | Leaving out the damaged pictures of a file, or its still parts                    |
 

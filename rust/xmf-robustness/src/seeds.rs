@@ -737,3 +737,60 @@ pub(crate) fn mp4() -> Vec<Seed> {
     }
     seeds
 }
+
+/// Calls for the writer of MP4 files. The first byte of each one has its kind, and how much time goes by before it.
+pub(crate) fn mp4_writer() -> Vec<Seed> {
+    const LIVE: u8 = 1;
+    const EXTRAS: u8 = 2 | 4;
+    const CAN_FAIL: u8 = 8;
+    const CAN_FAIL_AT_THE_END: u8 = 16;
+    const TWO_TAGS: u8 = 2 << 6;
+    // A step is 5 ms.
+    const STEP: u8 = 1 << 3;
+
+    let mut packets = h264_packets("xmf-mp4", "Static.264");
+    for packet in &mut packets[1..] {
+        packet.truncate(30);
+    }
+    let mut seeds = Vec::new();
+    // The first frame takes most of a file. Then come about 1,000 bytes in each fragment, and the index.
+    for (options, end, limit) in [
+        (EXTRAS | TWO_TAGS, 0, 0u16),
+        (EXTRAS | CAN_FAIL | TWO_TAGS, 1, 8_500),
+        (EXTRAS | CAN_FAIL, 2, 7_500),
+        (LIVE | EXTRAS | TWO_TAGS, 1, 0),
+        (LIVE | EXTRAS | CAN_FAIL, 0, 8_000),
+        (CAN_FAIL, 1, 6_500),
+        // In one of the last three writes, which change the start and the index.
+        (EXTRAS | CAN_FAIL_AT_THE_END | TWO_TAGS, 1, 2_346),
+        (EXTRAS | CAN_FAIL_AT_THE_END, 1, 2_135),
+        (CAN_FAIL_AT_THE_END, 1, 727),
+        (0, 2, 0),
+    ] {
+        // Fragments of 200 ms.
+        let mut header = vec![options, end];
+        header.extend(limit.to_le_bytes());
+        header.extend([20, 0xFF, 0xFF]);
+        if options & TWO_TAGS != 0 {
+            header.extend(b"\x05\x07TITLEA title\x04\x07USERsomeone");
+        }
+        let mut writer = PacketWriter::new(&header);
+        for index in 0..15 {
+            let position = index % 5;
+            writer.add((4 * STEP) | u8::from(position == 0), &packets[position]);
+            for _ in 0..2 {
+                writer.add((2 * STEP) | 2, &[0xFC, 0xFF, 0xFE]);
+            }
+            match index % 6 {
+                1 => writer.add(3, b"window\nA window"),
+                3 => writer.add(4, &[]),
+                _ => {}
+            }
+        }
+        // Nothing can be lost after this.
+        writer.add((4 * STEP) | 4, &[]);
+        let PacketWriter { data, starts } = writer;
+        seeds.push(Seed { data, starts });
+    }
+    seeds
+}
