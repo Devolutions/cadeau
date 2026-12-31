@@ -2,15 +2,16 @@ use core::ffi::c_int;
 use core::{ptr, slice};
 
 use crate::guard;
+use crate::vpx::encoder::ImageFormat;
 
 /// `vpx_img_fmt_t`.
-mod format {
+pub(super) mod format {
     use core::ffi::c_int;
 
     pub(super) const NONE: c_int = 0;
-    pub(super) const I420: c_int = 0x102;
+    pub(in crate::vpx) const I420: c_int = 0x102;
     pub(super) const I422: c_int = 0x105;
-    pub(super) const I444: c_int = 0x106;
+    pub(in crate::vpx) const I444: c_int = 0x106;
     pub(super) const I440: c_int = 0x107;
     /// Added to the others if samples have two bytes.
     pub(super) const HIGH_BIT_DEPTH: c_int = 0x800;
@@ -112,18 +113,17 @@ impl XmfVpxImage {
         self.format & format::HIGH_BIT_DEPTH != 0
     }
 
-    /// The Y, U and V planes, or `None` if the image is not in 4:2:0 with 8 bits.
+    /// The Y, U and V planes, or `None` if no encoder accepts the format of the image.
     ///
     /// # Safety
     ///
     /// The samples must still be valid: see [`XmfVpxImage`].
-    pub(super) unsafe fn i420_planes(&self) -> Option<[PlaneData<'_>; 3]> {
-        (self.format == format::I420).then(|| {
-            self.planes.map(|LentPlane { data, len, stride }| {
-                // SAFETY: These are the parts of a slice of the decoder, which is still valid.
-                (unsafe { slice::from_raw_parts(data, len) }, stride)
-            })
-        })
+    pub(super) unsafe fn planes_to_encode(&self) -> Option<(ImageFormat, [PlaneData<'_>; 3])> {
+        let planes = |LentPlane { data, len, stride }| {
+            // SAFETY: These are the parts of a slice of the decoder, which is still valid.
+            (unsafe { slice::from_raw_parts(data, len) }, stride)
+        };
+        Some((ImageFormat::new(self.format)?, self.planes.map(planes)))
     }
 }
 

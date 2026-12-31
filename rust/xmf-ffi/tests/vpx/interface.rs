@@ -64,7 +64,7 @@ fn structures_have_the_layout_of_the_headers() {
     assert_eq!(size_of::<XmfVpxDecoderConfig>(), 16);
     assert_eq!(size_of::<XmfVpxDecoderError>(), 8);
     assert_eq!(size_of::<XmfVpxEncoderConfig>(), 32);
-    assert_eq!(size_of::<XmfVpxEncoderQuantizerRange>(), 12);
+    assert_eq!(size_of::<XmfVpxEncoderQuantizerRange>(), 16);
     assert_eq!(size_of::<XmfVpxEncoderError>(), 8);
     assert_eq!(align_of::<XmfVpxEncoderConfig>(), 4);
 }
@@ -284,6 +284,243 @@ fn encoder_refuses_invalid_settings() {
             assert_eq!(create(XmfVpxEncoderConfig { preset, ..config }, None), None);
         }
     }
+}
+
+/// `VPX_IMG_FMT_*`.
+const I420: i32 = 0x102;
+const I444: i32 = 0x106;
+
+fn with_image_format(image_format: i32) -> XmfVpxEncoderQuantizerRange {
+    XmfVpxEncoderQuantizerRange {
+        image_format,
+        ..quantizer_range(UNSET, 20)
+    }
+}
+
+#[test]
+fn image_formats_are_checked() {
+    let f = Functions::tested();
+    let create = |codec, range| Encoder::new(&f, encoder_config(codec, (16, 16)), Some(range)).err();
+    let invalid = Some(encoder_error(3, 0));
+    for codec in [VP8, VP9] {
+        for format in [UNSET, I420] {
+            assert_eq!(create(codec, with_image_format(format)), None);
+        }
+        // Among them, 4:2:2, 4:4:0 and 4:4:4 with 10 bits.
+        for format in [-1, 0, 0x105, 0x107, 0x906, i32::MAX] {
+            assert_eq!(create(codec, with_image_format(format)), invalid, "{format:#x}");
+        }
+        // The callers of older versions do not have this field. Nothing reads a part of it either.
+        for struct_size in [12, 15] {
+            let range = XmfVpxEncoderQuantizerRange {
+                struct_size,
+                ..with_image_format(1)
+            };
+            assert_eq!(create(codec, range), None);
+        }
+    }
+    assert_eq!(create(VP8, with_image_format(I444)), invalid);
+    assert_eq!(create(VP9, with_image_format(I444)), None);
+}
+
+/// The structure of older versions can be at the end of the readable memory.
+#[test]
+fn short_options_are_not_read_past_their_end() {
+    let f = Functions::tested();
+    let range = quantizer_range(1, 2);
+    let old: Box<[i32; 3]> = Box::new([12, range.min_quantizer, range.max_quantizer]);
+    let encoder = unsafe { (f.encoder_create_ex)(encoder_config(VP9, (16, 16)), old.as_ptr().cast()) };
+    assert!(!encoder.is_null());
+    assert_eq!(unsafe { (f.encoder_destroy)(encoder) }, 0);
+}
+
+#[test]
+fn vp9_encodes_images_in_444() {
+    let f = Functions::tested();
+    for preset in 0..3 {
+        for threads in [1, 4] {
+            let mut encoder = None;
+            let mut decoder = Decoder::new(&f, VP9, threads);
+            for_each_image(&f, VP9, "i444", |index, image| {
+                assert_eq!(image.format(), I444);
+                let encoder = encoder.get_or_insert_with(|| {
+                    let config = XmfVpxEncoderConfig {
+                        preset,
+                        threads,
+                        bitrate: 20_000,
+                        ..encoder_config(VP9, image.size())
+                    };
+                    Encoder::new(&f, config, Some(with_image_format(I444))).unwrap()
+                });
+                assert_eq!(encoder.encode(image, index * 100, 100, 0), 0);
+                let data = encoder.next_packet(&mut ptr::null()).unwrap().frame().data();
+                assert_eq!(decoder.decode(&data), 0);
+                let result = decoder.next_image().unwrap();
+                assert_eq!((result.format(), result.size()), (I444, image.size()));
+                let quality = quality(&result.samples(), &image.samples());
+                assert!(
+                    quality > 35.0,
+                    "preset {preset}, {threads} threads, picture {index}: {quality} dB"
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn encoders_refuse_images_of_the_other_format() {
+    let f = Functions::tested();
+    let refused = encoder_error(2, INVALID_PARAM);
+    for (name, wrong_format, format) in [("i444", I420, I444), ("cadeau", I444, I420)] {
+        let (_decoder, image) = first_image(&f, VP9, name);
+        let config = encoder_config(VP9, image.size());
+        let mut encoder = Encoder::new(&f, config, Some(with_image_format(wrong_format))).unwrap();
+        assert_eq!(encoder.encode(&image, 0, 1, 0), -1);
+        assert_eq!(encoder.error(), refused);
+        assert!(encoder.next_packet(&mut ptr::null()).is_none());
+        assert_eq!(encoder.flush(), 0);
+
+        let mut encoder = Encoder::new(&f, config, Some(with_image_format(format))).unwrap();
+        assert_eq!(encoder.flush(), 0);
+        assert_eq!(encoder.encode(&image, 0, 1, 0), 0);
+        assert!(encoder.next_packet(&mut ptr::null()).is_some());
+    }
+}
+
+/// Colored rectangles, with bytes between the rows. The alpha must be ignored.
+fn bgra_image((width, height): (u32, u32), stride: usize, index: u32) -> Vec<u8> {
+    let mut data = vec![0xa5; stride * (height as usize - 1) + width as usize * 4];
+    for (y, row) in (0..height).zip(data.chunks_mut(stride)) {
+        for (x, pixel) in (0..width).zip(row[..width as usize * 4].chunks_exact_mut(4)) {
+            let block = (x / 6 + index) * 3 + y / 6 * 5;
+            pixel.copy_from_slice(&[block * 37, block * 91, block * 53, x].map(|value| (value & 0xff) as u8));
+        }
+    }
+    data
+}
+
+/// Y, U and V without bytes between the rows, from the functions of `libxpp`. The last column and row are repeated for 4:2:0, since
+/// these functions give them pale colors when the size is odd.
+fn to_planes(bgra: &[u8], stride: usize, size: (u32, u32), is_444: bool) -> Vec<u8> {
+    let (width, height) = if is_444 {
+        size
+    } else {
+        (size.0.next_multiple_of(2), size.1.next_multiple_of(2))
+    };
+    let pixel = |x: u32, y: u32| {
+        let start = y.min(size.1 - 1) as usize * stride + x.min(size.0 - 1) as usize * 4;
+        &bgra[start..start + 4]
+    };
+    let whole = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    let bgra: Vec<u8> = whole.flat_map(|(x, y)| pixel(x, y)).copied().collect();
+    let (chroma_width, chroma_height) = if is_444 {
+        (width, height)
+    } else {
+        (width.div_ceil(2), height.div_ceil(2))
+    };
+    let (luma, chroma) = ((width * height) as usize, (chroma_width * chroma_height) as usize);
+    let mut samples = vec![0; luma + 2 * chroma];
+    let planes = [0, luma, luma + chroma].map(|start| samples[start..].as_mut_ptr());
+    let steps = [width, chroma_width, chroma_width];
+    let convert = if is_444 {
+        Xpp_RGBToYCbCr444_8u_P3AC4R
+    } else {
+        Xpp_RGBToYCbCr420_8u_P3AC4R
+    };
+    let status = unsafe { convert(bgra.as_ptr(), width * 4, planes.as_ptr(), steps.as_ptr(), width, height) };
+    assert_eq!(status, 0);
+
+    let chroma = samples.split_off(luma);
+    let rows = samples.chunks(width as usize).take(size.1 as usize);
+    let mut cropped = rows.map(|row| &row[..size.0 as usize]).collect::<Vec<_>>().concat();
+    cropped.extend(chroma);
+    cropped
+}
+
+#[test]
+fn bgra_images_are_converted_and_encoded() {
+    let f = Functions::tested();
+    for (codec, format) in [(VP8, I420), (VP9, I420), (VP9, I444)] {
+        for size in [(1, 1), (33, 19), (64, 48)] {
+            for padding in [0, 12] {
+                let stride = size.0 as usize * 4 + padding;
+                let config = XmfVpxEncoderConfig {
+                    bitrate: 20_000,
+                    ..encoder_config(codec, size)
+                };
+                let mut encoder = Encoder::new(&f, config, Some(with_image_format(format))).unwrap();
+                let mut decoder = Decoder::new(&f, codec, 1);
+                for index in 0..3 {
+                    let bgra = bgra_image(size, stride, index);
+                    let result = unsafe {
+                        let step = u32::try_from(stride).unwrap();
+                        XmfVpxEncoder_EncodeBgra(encoder.raw, bgra.as_ptr(), step, i64::from(index), 1, 0)
+                    };
+                    assert_eq!(result, 0);
+                    let packet = encoder.encoded_frame().unwrap().unwrap();
+                    assert_eq!(decoder.decode(&packet), 0);
+                    let image = decoder.next_image().unwrap();
+                    assert_eq!((image.format(), image.size()), (format, size));
+                    let quality = quality(&image.samples(), &to_planes(&bgra, stride, size, format == I444));
+                    assert!(
+                        quality > 30.0,
+                        "codec {codec}, {format:#x}, {size:?}, {index}: {quality} dB"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The conversion does not change the output: an image that is already in the format of the encoder gives the same packets.
+#[test]
+fn both_ways_to_encode_give_the_same_packets() {
+    let f = Functions::tested();
+    let size = (48, 32);
+    // A single color survives the way through a stream without a change.
+    let bgra: Vec<u8> = [0, 0, 0, 255].repeat(48 * 32);
+    for (codec, format) in [(VP8, I420), (VP9, I420), (VP9, I444)] {
+        let encoder = || Encoder::new(&f, encoder_config(codec, size), Some(with_image_format(format))).unwrap();
+        let (mut first, mut second) = (encoder(), encoder());
+        let encode = |encoder: &mut Encoder<'_>, pts| {
+            let result = unsafe { XmfVpxEncoder_EncodeBgra(encoder.raw, bgra.as_ptr(), 48 * 4, pts, 1, 0) };
+            assert_eq!(result, 0);
+            encoder.encoded_frame().unwrap().unwrap()
+        };
+        let packet = encode(&mut first, 0);
+        let mut decoder = Decoder::new(&f, codec, 1);
+        assert_eq!(decoder.decode(&packet), 0);
+        let image = decoder.next_image().unwrap();
+        assert_eq!(image.samples(), to_planes(&bgra, 48 * 4, size, format == I444));
+        assert_eq!(second.encode(&image, 0, 1, 0), 0);
+        assert!(second.encoded_frame().unwrap().unwrap() == packet);
+    }
+}
+
+#[test]
+fn wrong_bgra_images_are_refused() {
+    let f = Functions::tested();
+    let bgra = bgra_image((16, 16), 64, 0);
+    let mut encoder = Encoder::new(&f, encoder_config(VP9, (16, 16)), None).unwrap();
+    for (data, stride, duration) in [
+        (ptr::null(), 64, 1),
+        (bgra.as_ptr(), 63, 1),
+        (bgra.as_ptr(), 0, 1),
+        (bgra.as_ptr(), 64, 0),
+    ] {
+        let result = unsafe { XmfVpxEncoder_EncodeBgra(encoder.raw, data, stride, 0, duration, 0) };
+        assert_eq!(result, -1);
+        assert_eq!(encoder.error(), encoder_error(2, INVALID_PARAM));
+    }
+    assert_eq!(
+        unsafe { XmfVpxEncoder_EncodeBgra(ptr::null_mut(), bgra.as_ptr(), 64, 0, 1, 0) },
+        -1
+    );
+    assert_eq!(
+        unsafe { XmfVpxEncoder_EncodeBgra(encoder.raw, bgra.as_ptr(), 64, 0, 1, 0) },
+        0
+    );
+    assert!(encoder.encoded_frame().unwrap().is_some());
 }
 
 #[test]

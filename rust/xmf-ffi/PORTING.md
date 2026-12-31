@@ -310,6 +310,10 @@ The functions that no library exported are gone from the headers: `XmfVpxFrame_C
 - VP8 uses the threads too, and gives the same packets and samples as with one. The C library ignored them for VP8. The
   recorder uses one thread for VP8 and VP9.
 - The error of the last creation belongs to the whole process.
+- `image_format` of `XmfVpxEncoderQuantizerRange` is new, for VP9 in 4:4:4. A `struct_size` of 12 is still accepted, and gives 4:2:0.
+  `xmf.dll` written in C ignores this field, and then refuses the images in 4:4:4.
+- `XmfVpxEncoder_EncodeBgra` is new. The C library could only encode the images of its decoder. For 4:2:0, the last
+  column and row of an odd size are repeated before the conversion, which otherwise makes their colors pale (see `xmf-color`).
 - The copies of `XmfVpxFrame_GetBuffer` and `XmfVpxEncoder_GetEncodedFrame` are released with `XmfVpxEncoder_FreeEncodedFrame`.
   The caller can only use its own `free` if it has the same C runtime as the library.
 

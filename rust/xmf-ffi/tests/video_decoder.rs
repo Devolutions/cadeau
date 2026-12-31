@@ -274,6 +274,47 @@ fn all_formats_are_decoded() {
     }
 }
 
+/// There is a single result for 4:4:4, whichever function converts it.
+#[test]
+fn pictures_in_444_have_the_colors_of_the_other_conversions() {
+    const BT709: u32 = 1;
+    const FULL_RANGE: u32 = 2;
+
+    let decoder = Decoder::new(VP9, 1);
+    assert_eq!(decoder.set_colors(BT709, FULL_RANGE), 0);
+    for picture in decoder.decode_all(&packets("xmf-vp9/tests/data/i444.ivf")) {
+        let (width, height) = picture.size;
+        let (row, step) = (width as usize, [width; 3]);
+        let [y, u, v] = &picture.planes;
+        let size = xmf_color::Size {
+            width: row,
+            height: height as usize,
+        };
+        let [y, u, v] = [y, u, v].map(|data| xmf_color::Plane { data, stride: row });
+        let mut bgra = vec![0; picture.bgra.len()];
+        let mut output = xmf_color::PlaneMut {
+            data: &mut bgra,
+            stride: row * 4,
+        };
+        xmf_color::yuv444_to_bgra(xmf_color::Yuv444 { y, u, v }, &mut output, size).unwrap();
+        assert!(bgra == picture.bgra);
+
+        let mut bgra = vec![0; picture.bgra.len()];
+        let status = unsafe {
+            Xpp_YCbCr444ToRGB_8u_P3AC4R(
+                [y, u, v].map(|plane| plane.data.as_ptr()).as_ptr(),
+                step.as_ptr(),
+                bgra.as_mut_ptr(),
+                width * 4,
+                width,
+                height,
+            )
+        };
+        assert_eq!(status, 0);
+        assert!(bgra == picture.bgra);
+    }
+}
+
 /// Makes the private data of an MP4 file, and packets with sizes.
 fn to_mp4(packets: &[(u64, Vec<u8>)]) -> (Vec<u8>, Vec<(u64, Vec<u8>)>) {
     let (mut sequence, mut parameters) = (Vec::new(), Vec::new());

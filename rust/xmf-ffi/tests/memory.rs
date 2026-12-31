@@ -109,6 +109,7 @@ fn check(codec: c_int) {
         struct_size: size_of::<XmfVpxEncoderQuantizerRange>().try_into().unwrap(),
         min_quantizer: 0,
         max_quantizer: 10,
+        image_format: i32::MIN,
     };
     unsafe {
         let decoder = XmfVpxDecoder_Create(XmfVpxDecoderConfig {

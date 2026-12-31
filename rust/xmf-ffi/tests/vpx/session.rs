@@ -255,6 +255,7 @@ pub(crate) fn quantizer_range(min_quantizer: i32, max_quantizer: i32) -> XmfVpxE
         struct_size: size_of::<XmfVpxEncoderQuantizerRange>().try_into().unwrap(),
         min_quantizer,
         max_quantizer,
+        image_format: i32::MIN,
     }
 }
 

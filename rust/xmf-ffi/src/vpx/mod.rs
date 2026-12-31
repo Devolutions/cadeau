@@ -2,6 +2,7 @@
 //!
 //! The values are those of libvpx, which this code replaces. `libxmf/XmfVpxTypes.h` has the C names.
 
+mod converted;
 mod decoder;
 mod encoder;
 mod frame;

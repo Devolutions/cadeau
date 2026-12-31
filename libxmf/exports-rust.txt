@@ -115,6 +115,7 @@ XmfVpxDecoder_GetNextFrame
 XmfVpxEncoder_Create
 XmfVpxEncoder_CreateEx
 XmfVpxEncoder_Destroy
+XmfVpxEncoder_EncodeBgra
 XmfVpxEncoder_EncodeFrame
 XmfVpxEncoder_Flush
 XmfVpxEncoder_FreeEncodedFrame

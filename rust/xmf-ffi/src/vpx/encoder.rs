@@ -1,9 +1,13 @@
 use core::ffi::{c_int, c_uint, c_ulong, c_void};
-use core::mem::size_of;
-use core::ptr;
+use core::mem::{offset_of, size_of};
+use core::{mem, ptr, slice};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use xmf_color::{Plane, Size};
+
 use crate::guard;
+use crate::vpx::converted::ConvertedImage;
+use crate::vpx::image::format;
 use crate::vpx::{codec_error, codec_type, memory, CodecResult, XmfVpxFrame, XmfVpxImage, XmfVpxPacket};
 
 /// `XmfVpxEncoderErrorCode`.
@@ -67,7 +71,7 @@ pub struct XmfVpxEncoderConfig {
 /// `XMF_VPX_UNSET`: keeps the default value of the codec.
 const UNSET: i32 = i32::MIN;
 
-/// Quantizers that an encoder can use, from 0 to 63 or `XMF_VPX_UNSET`.
+/// Quantizers that an encoder can use, from 0 to 63 or `XMF_VPX_UNSET`, and the settings that came after them.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct XmfVpxEncoderQuantizerRange {
@@ -75,6 +79,9 @@ pub struct XmfVpxEncoderQuantizerRange {
     pub struct_size: u32,
     pub min_quantizer: i32,
     pub max_quantizer: i32,
+    /// `VPX_IMG_FMT_I420`, `VPX_IMG_FMT_I444` for VP9, or `XMF_VPX_UNSET` for the first one. Callers can have an older version
+    /// without this field.
+    pub image_format: i32,
 }
 
 /// Result of a call to an encoder.
@@ -122,6 +129,8 @@ pub struct XmfVpxEncoder {
     /// Whether an encoded frame may be lost, because there was not enough memory for its copy. The next one must then be a
     /// key frame, because it cannot be decoded without the lost one.
     needs_key_frame: bool,
+    /// Memory for the images that come in BGRA.
+    converted: ConvertedImage,
     last_error: XmfVpxEncoderError,
 }
 
@@ -133,11 +142,11 @@ enum Codec {
 
 /// Defines the functions for one of the codecs, whose crates have the same interface with other types.
 ///
-/// `$encode_error` gives the [`codec_error`] of an `EncodeError`.
+/// `$image` makes an image from a [`Picture`] and its planes. `$encode_error` gives the [`codec_error`] of an `EncodeError`.
 macro_rules! codec {
-    ($name:ident, $codec:ident, $encode_error:expr) => {
+    ($name:ident, $codec:ident, $image:expr, $encode_error:expr) => {
         mod $name {
-            use $codec::{ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, References};
+            use $codec::{ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, ImagePlane, References};
 
             use super::*;
 
@@ -186,7 +195,7 @@ macro_rules! codec {
 
                 let picture = input.picture.unwrap_or_else(|| Picture::unlike(width));
                 let planes = picture.planes.map(|(data, stride)| ImagePlane { data, stride });
-                let packet = Image::new(picture.width, picture.height, planes)
+                let packet = $image(&picture, planes)
                     .and_then(|image| encoder.encode(&image, input.timestamp, input.duration.into(), flags))
                     .map_err(|error: EncodeError| $encode_error(&error))?;
                 let Some(packet) = packet else { return Ok(None) };
@@ -218,15 +227,28 @@ macro_rules! codec {
     };
 }
 
-codec!(vp8, xmf_vp8, |error: &_| match error {
-    EncodeError::OutOfMemory => codec_error::MEM_ERROR,
-    EncodeError::TooManyModeBits => codec_error::ERROR,
-    _ => codec_error::INVALID_PARAM,
-});
-codec!(vp9, xmf_vp9, |error: &_| match error {
-    EncodeError::OutOfMemory => codec_error::MEM_ERROR,
-    _ => codec_error::INVALID_PARAM,
-});
+codec!(
+    vp8,
+    xmf_vp8,
+    |picture: &Picture<'_>, planes| xmf_vp8::Image::new(picture.width, picture.height, planes),
+    |error: &_| match error {
+        EncodeError::OutOfMemory => codec_error::MEM_ERROR,
+        EncodeError::TooManyModeBits => codec_error::ERROR,
+        _ => codec_error::INVALID_PARAM,
+    }
+);
+codec!(
+    vp9,
+    xmf_vp9,
+    |picture: &Picture<'_>, planes| {
+        let chroma_format = picture.format.into();
+        xmf_vp9::Image::with_chroma_format(picture.width, picture.height, chroma_format, planes)
+    },
+    |error: &_| match error {
+        EncodeError::OutOfMemory => codec_error::MEM_ERROR,
+        _ => codec_error::INVALID_PARAM,
+    }
+);
 
 fn select(condition: bool, flag: u32) -> u32 {
     if condition {
@@ -234,6 +256,41 @@ fn select(condition: bool, flag: u32) -> u32 {
     } else {
         0
     }
+}
+
+/// Formats that the encoders accept, with 8 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageFormat {
+    I420,
+    /// Only for VP9.
+    I444,
+}
+
+impl ImageFormat {
+    /// Reads a `vpx_img_fmt_t`.
+    pub(super) fn new(value: c_int) -> Option<Self> {
+        match value {
+            format::I420 => Some(Self::I420),
+            format::I444 => Some(Self::I444),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImageFormat> for xmf_vp9::ChromaFormat {
+    fn from(format: ImageFormat) -> Self {
+        match format {
+            ImageFormat::I420 => Self::I420,
+            ImageFormat::I444 => Self::I444,
+        }
+    }
+}
+
+/// What the caller chose in a [`XmfVpxEncoderQuantizerRange`].
+struct Options {
+    /// Lowest and highest one, if they are set.
+    quantizers: (Option<u8>, Option<u8>),
+    image_format: ImageFormat,
 }
 
 /// Settings of both codecs.
@@ -255,11 +312,12 @@ struct Input<'a> {
     flags: u32,
 }
 
-/// A picture in 4:2:0 with 8 bits.
+/// A picture with 8 bits.
 #[derive(Clone, Copy)]
 struct Picture<'a> {
     width: u32,
     height: u32,
+    format: ImageFormat,
     planes: [(&'a [u8], usize); 3],
 }
 
@@ -269,13 +327,14 @@ impl Picture<'static> {
         Self {
             width: if width == 1 { 2 } else { 1 },
             height: 1,
+            format: ImageFormat::I420,
             planes: [(&[0; 2], 2); 3],
         }
     }
 }
 
 impl Codec {
-    fn new(config: &XmfVpxEncoderConfig, quantizers: (Option<u8>, Option<u8>)) -> Result<Self, XmfVpxEncoderError> {
+    fn new(config: &XmfVpxEncoderConfig, options: &Options) -> Result<Self, XmfVpxEncoderError> {
         let &XmfVpxEncoderConfig { width, height, .. } = config;
         let settings = Settings {
             bitrate: config.bitrate,
@@ -289,9 +348,10 @@ impl Codec {
                 preset::BEST_PERFORMANCE => 10,
                 _ => 0,
             },
-            quantizers,
+            quantizers: options.quantizers,
         };
         match config.codec {
+            codec_type::VP8 if options.image_format != ImageFormat::I420 => Err(XmfVpxEncoderError::INVALID_PARAM),
             codec_type::VP8 => {
                 use xmf_vp8::{EncoderConfig, RateControlMode, ScreenContent, Speed};
 
@@ -311,6 +371,7 @@ impl Codec {
 
                 let mut codec_config = EncoderConfig::new(width, height);
                 codec_config.threads = config.threads.clamp(1, 8);
+                codec_config.chroma_format = options.image_format.into();
                 codec_config.tile_columns_log2 = tile_columns_log2(codec_config.threads, width);
                 codec_config.speed = match config.preset {
                     preset::SANE => Speed::Six,
@@ -323,9 +384,27 @@ impl Codec {
         }
     }
 
+    /// The size and the format of the images.
+    fn image(&self) -> (u32, u32, ImageFormat) {
+        match self {
+            Self::Vp8(encoder) => (encoder.config().width, encoder.config().height, ImageFormat::I420),
+            Self::Vp9(encoder) => {
+                let config = encoder.config();
+                let format = match config.chroma_format {
+                    xmf_vp9::ChromaFormat::I444 => ImageFormat::I444,
+                    _ => ImageFormat::I420,
+                };
+                (config.width, config.height, format)
+            }
+        }
+    }
+
     fn encode(&mut self, input: &Input<'_>) -> CodecResult<Option<XmfVpxFrame>> {
         match self {
-            Self::Vp8(encoder) => vp8::encode(encoder, input),
+            Self::Vp8(encoder) => {
+                let picture = input.picture.filter(|picture| picture.format == ImageFormat::I420);
+                vp8::encode(encoder, &Input { picture, ..*input })
+            }
             Self::Vp9(encoder) => {
                 let mut frame = vp9::encode(encoder, input)?;
                 if input.flags & encode_flag::NO_UPDATE_ENTROPY == 0 {
@@ -354,28 +433,46 @@ fn tile_columns_log2(threads: u32, width: u32) -> u8 {
     u8::try_from(log2).unwrap_or(0)
 }
 
-/// Reads the quantizers. `None` means that they are invalid.
+/// Reads the options. `None` means that they are invalid.
 ///
 /// # Safety
 ///
 /// `range` must be null, or readable for the size that its first field tells. It does not need to be aligned.
-unsafe fn read_quantizers(range: *const XmfVpxEncoderQuantizerRange) -> Option<(Option<u8>, Option<u8>)> {
+unsafe fn read_options(range: *const XmfVpxEncoderQuantizerRange) -> Option<Options> {
     if range.is_null() {
-        return Some((None, None));
+        return Some(Options {
+            quantizers: (None, None),
+            image_format: ImageFormat::I420,
+        });
     }
     // SAFETY: The caller guarantees that at least the first field is readable.
     let size = unsafe { range.cast::<u32>().read_unaligned() };
-    if usize::try_from(size).map_or(true, |size| size < size_of::<XmfVpxEncoderQuantizerRange>()) {
+    let size = usize::try_from(size).ok()?;
+    if size < offset_of!(XmfVpxEncoderQuantizerRange, image_format) {
         return None;
     }
-    // SAFETY: The caller guarantees that the structure is readable for this size.
-    let range = unsafe { range.read_unaligned() };
+    let fields = range.cast::<i32>();
+    // SAFETY: The caller guarantees that the structure is readable for this size, and these fields come first in all versions.
+    let [_, min_quantizer, max_quantizer] = unsafe { fields.cast::<[i32; 3]>().read_unaligned() };
+    let image_format = if size < size_of::<XmfVpxEncoderQuantizerRange>() {
+        UNSET
+    } else {
+        // SAFETY: Same as above. The size includes this field.
+        let [_, _, _, image_format] = unsafe { fields.cast::<[i32; 4]>().read_unaligned() };
+        image_format
+    };
     let check = |quantizer: i32| match u8::try_from(quantizer) {
         Ok(quantizer @ 0..=63) => Some(Some(quantizer)),
         _ if quantizer == UNSET => Some(None),
         _ => None,
     };
-    Some((check(range.min_quantizer)?, check(range.max_quantizer)?))
+    Some(Options {
+        quantizers: (check(min_quantizer)?, check(max_quantizer)?),
+        image_format: match image_format {
+            UNSET => ImageFormat::I420,
+            _ => ImageFormat::new(image_format)?,
+        },
+    })
 }
 
 impl XmfVpxEncoder {
@@ -389,14 +486,71 @@ impl XmfVpxEncoder {
             return Err(codec_error::INVALID_PARAM);
         }
         // SAFETY: Same contract.
-        let planes = unsafe { image.i420_planes() };
+        let planes = unsafe { image.planes_to_encode() };
+        let picture = planes.map(|(format, planes)| Picture {
+            width: image.width(),
+            height: image.height(),
+            format,
+            planes,
+        });
+        self.encode_picture(picture, timestamp, duration, flags)
+    }
+
+    /// Same as [`Self::encode`], with an image in BGRA that has the size of the encoder.
+    ///
+    /// # Safety
+    ///
+    /// `bgra` must be null, or readable for all the rows, which are `stride` bytes apart.
+    unsafe fn encode_bgra(
+        &mut self,
+        bgra: *const u8,
+        stride: usize,
+        timestamp: i64,
+        duration: c_ulong,
+        flags: u32,
+    ) -> CodecResult<()> {
+        let (width, height, format) = self.codec.image();
+        let to_usize = |value: u32| usize::try_from(value).map_err(|_| codec_error::INVALID_PARAM);
+        let size = Size {
+            width: to_usize(width)?,
+            height: to_usize(height)?,
+        };
+        let row_len = size.width.checked_mul(4).filter(|len| *len <= stride);
+        // The last row can end before the stride.
+        let len = row_len.and_then(|row_len| stride.checked_mul(size.height.checked_sub(1)?)?.checked_add(row_len));
+        let len = len.filter(|len| isize::try_from(*len).is_ok());
+        let len = len.ok_or(codec_error::INVALID_PARAM)?;
+        if bgra.is_null() || duration == 0 {
+            return Err(codec_error::INVALID_PARAM);
+        }
+        // SAFETY: The caller guarantees that the rows are readable, and nothing changes them during the call.
+        let data = unsafe { slice::from_raw_parts(bgra, len) };
+
+        let mut converted = mem::take(&mut self.converted);
+        let planes = converted.convert(Plane { data, stride }, size, format);
+        let result = planes.and_then(|planes| {
+            let picture = Picture {
+                width,
+                height,
+                format,
+                planes,
+            };
+            self.encode_picture(Some(picture), timestamp, duration, flags)
+        });
+        self.converted = converted;
+        result
+    }
+
+    fn encode_picture(
+        &mut self,
+        picture: Option<Picture<'_>>,
+        timestamp: i64,
+        duration: c_ulong,
+        flags: u32,
+    ) -> CodecResult<()> {
         self.output = None;
         let result = self.codec.encode(&Input {
-            picture: planes.map(|planes| Picture {
-                width: image.width(),
-                height: image.height(),
-                planes,
-            }),
+            picture,
             timestamp,
             duration,
             flags: flags | select(self.needs_key_frame, encode_flag::FORCE_KEY_FRAME),
@@ -423,8 +577,16 @@ impl XmfVpxEncoder {
         debug_assert!(!matches!(refused, Ok(Some(_))), "the picture has a wrong size");
     }
 
-    fn set_codec_error(&mut self, error: c_int) {
-        self.last_error = XmfVpxEncoderError::from_codec(error);
+    /// Remembers an error, and gives what the C functions return.
+    fn set_result(&mut self, result: CodecResult<()>) -> c_int {
+        match result {
+            // As in C, the last error does not change.
+            Ok(()) => 0,
+            Err(error) => {
+                self.last_error = XmfVpxEncoderError::from_codec(error);
+                -1
+            }
+        }
     }
 }
 
@@ -447,7 +609,7 @@ pub extern "C" fn XmfVpxEncoder_Create(config: XmfVpxEncoderConfig) -> *mut XmfV
     unsafe { XmfVpxEncoder_CreateEx(config, ptr::null()) }
 }
 
-/// Same as [`XmfVpxEncoder_Create`], with the quantizers that the encoder can use.
+/// Same as [`XmfVpxEncoder_Create`], with the quantizers that the encoder can use, and the format of the images.
 ///
 /// # Safety
 ///
@@ -460,8 +622,8 @@ pub unsafe extern "C" fn XmfVpxEncoder_CreateEx(
     let panicked = Err(XmfVpxEncoderError::from_codec(codec_error::ERROR));
     let codec = guard(panicked, || {
         // SAFETY: Same contract.
-        let quantizers = unsafe { read_quantizers(quantizer_range) };
-        Codec::new(&config, quantizers.ok_or(XmfVpxEncoderError::INVALID_PARAM)?)
+        let options = unsafe { read_options(quantizer_range) };
+        Codec::new(&config, &options.ok_or(XmfVpxEncoderError::INVALID_PARAM)?)
     });
     set_last_create_error(codec.as_ref().err().copied().unwrap_or(XmfVpxEncoderError::NONE));
     codec.map_or(ptr::null_mut(), |codec| {
@@ -469,6 +631,7 @@ pub unsafe extern "C" fn XmfVpxEncoder_CreateEx(
             codec,
             output: None,
             needs_key_frame: false,
+            converted: ConvertedImage::default(),
             last_error: XmfVpxEncoderError::NONE,
         }))
     })
@@ -499,14 +662,36 @@ pub unsafe extern "C" fn XmfVpxEncoder_EncodeFrame(
             // SAFETY: Same contract.
             unsafe { encoder.encode(image, pts, duration, flags) }
         });
-        match result {
-            // As in C, the last error does not change.
-            Ok(()) => 0,
-            Err(error) => {
-                encoder.set_codec_error(error);
-                -1
-            }
-        }
+        encoder.set_result(result)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(encoder, -1, body) }
+}
+
+/// Same as [`XmfVpxEncoder_EncodeFrame`], with an image in BGRA that has the size of the encoder. The alpha is ignored.
+///
+/// This converts it to the format of the encoder, with the colors of the recorder: BT.709 and the full range.
+///
+/// # Safety
+///
+/// `encoder` must be null or a valid encoder. `bgra` must be null, or readable for the rows of the image, which are
+/// `stride` bytes apart.
+#[no_mangle]
+pub unsafe extern "C" fn XmfVpxEncoder_EncodeBgra(
+    encoder: *mut XmfVpxEncoder,
+    bgra: *const u8,
+    stride: u32,
+    pts: i64,
+    duration: c_ulong,
+    flags: c_uint,
+) -> c_int {
+    let body = |encoder: &mut XmfVpxEncoder| {
+        let result = guard(Err(codec_error::ERROR), || {
+            let stride = usize::try_from(stride).map_err(|_| codec_error::INVALID_PARAM)?;
+            // SAFETY: Same contract.
+            unsafe { encoder.encode_bgra(bgra, stride, pts, duration, flags) }
+        });
+        encoder.set_result(result)
     };
     // SAFETY: Same contract.
     unsafe { with(encoder, -1, body) }
@@ -696,6 +881,11 @@ mod tests {
         }
     }
 
+    const OPTIONS: Options = Options {
+        quantizers: (Some(7), Some(41)),
+        image_format: ImageFormat::I420,
+    };
+
     const DEFAULT: c_int = 0;
 
     fn settings(codec: c_int, preset: c_int, threads: u32, width: u32) -> XmfVpxEncoderConfig {
@@ -735,7 +925,7 @@ mod tests {
                 expected.screen_content = screen_content;
                 expected.drop_frame_threshold = drop_frame_threshold;
                 (expected.min_quantizer, expected.max_quantizer) = (7, 41);
-                let codec = Codec::new(&settings(codec_type::VP8, preset, threads, 64), (Some(7), Some(41)));
+                let codec = Codec::new(&settings(codec_type::VP8, preset, threads, 64), &OPTIONS);
                 let Ok(Codec::Vp8(encoder)) = codec else {
                     panic!("{codec:?}")
                 };
@@ -766,7 +956,7 @@ mod tests {
                 expected.speed = speed;
                 expected.drop_frame_threshold = drop_frame_threshold;
                 (expected.min_quantizer, expected.max_quantizer) = (7, 41);
-                let codec = Codec::new(&settings(codec_type::VP9, preset, threads, 2048), (Some(7), Some(41)));
+                let codec = Codec::new(&settings(codec_type::VP9, preset, threads, 2048), &OPTIONS);
                 let Ok(Codec::Vp9(encoder)) = codec else {
                     panic!("{codec:?}")
                 };
