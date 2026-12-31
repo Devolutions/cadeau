@@ -1,6 +1,6 @@
 # Third-party notices
 
-The XMF library of Cadeau (`xmf.dll`, `libxmf.so` and `libxmf.dylib`) contains the third-party software below. The XPP library (`xpp.lib` and `libxpp.a`) contains only a part of it: the code from libjpeg-turbo, which is not in the XMF library, the crates `bytemuck`, `safe_arch` and `wide`, and the Rust standard library with the crates that it uses. Cadeau itself is distributed under the MIT license or the Apache License 2.0, at your option.
+The XMF library of Cadeau (`xmf.dll`, `libxmf.so` and `libxmf.dylib`) contains the third-party software below. The XPP library (`xpp.lib` and `libxpp.a`) contains only a part of it: the conversions from libjpeg-turbo, which are not in the XMF library, the crates `bytemuck`, `safe_arch` and `wide`, and the Rust standard library with the crates that it uses. Cadeau itself is distributed under the MIT license or the Apache License 2.0, at your option.
 
 <!--
 To list the crates again: `cargo tree -p xmf-ffi -p xpp-ffi -e normal --target all` in the `rust` directory.
@@ -395,11 +395,59 @@ Alliance for Open Media Patent License 1.0
 
 The VP9 decoder is derived from the crates [filmcraft-vp9](https://crates.io/crates/filmcraft-vp9/0.9.0) and [filmcraft-bitstream](https://crates.io/crates/filmcraft-bitstream/0.9.0) 0.9.0, which are distributed under the MIT license or the Apache License 2.0. They name no copyright holder. The text of the [MIT license](#mit-license) is below.
 
+## libjpeg
+
+The JPEG images are derived from [libjpeg-turbo](https://libjpeg-turbo.org) 3.2.2, which is derived from the libjpeg library of the Independent JPEG Group. The code has been altered: it is written in Rust, and only has a part of what the original library does. It is also partly derived from the SSE2 code of [libjpeg-turbo](#libjpeg-turbo), whose license is below.
+
+This software is based in part on the work of the Independent JPEG Group.
+
+```text
+The authors make NO WARRANTY or representation, either express or implied,
+with respect to this software, its quality, accuracy, merchantability, or
+fitness for a particular purpose.  This software is provided "AS IS", and you,
+its user, assume the entire risk as to its quality and accuracy.
+
+This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding.
+All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this
+software (or portions thereof) for any purpose, without fee, subject to these
+conditions:
+(1) If any part of the source code for this software is distributed, then this
+README file must be included, with this copyright and no-warranty notice
+unaltered; and any additions, deletions, or changes to the original files
+must be clearly indicated in accompanying documentation.
+(2) If only executable code is distributed, then the accompanying
+documentation must state that "this software is based in part on the work of
+the Independent JPEG Group".
+(3) Permission for use of this software is granted only if the user accepts
+full responsibility for any undesirable consequences; the authors accept
+NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code,
+not just to the unmodified library.  If you use our work, you ought to
+acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name
+in advertising or publicity relating to this software or products derived from
+it.  This software may be referred to only as "the Independent JPEG Group's
+software".
+
+We specifically permit and encourage the use of this software as the basis of
+commercial products, provided that all warranty or liability claims are
+assumed by the product vendor.
+```
+
 ## libjpeg-turbo
 
 The conversions between BGRA and 8-bit YCoCg 4:2:0 replace C code that was a port of the SSE2 color conversions of [libjpeg-turbo](https://libjpeg-turbo.org), and are partly derived from it. They have been altered: they are written in Rust, with other formulas.
 
 ```text
+Copyright 2009, 2012 Pierre Ossman <ossman@cendio.se> for Cendio AB
+Copyright (C) 2009, 2012, 2016, 2020, 2024-2025, D. R. Commander.
+Copyright (C) 2018, Matthias Räncker.
+Copyright (C) 2023, Aliaksiej Kandracienka.
+Based on the x86 SIMD extension for IJG JPEG library
 Copyright (C) 1999-2006, MIYASAKA Masaru.
 
 This software is provided 'as-is', without any express or implied

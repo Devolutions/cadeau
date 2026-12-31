@@ -731,6 +731,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-jpeg"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "libloading",
+ "md-5",
+ "safe_arch",
+ "wide",
+]
+
+[[package]]
 name = "xmf-media"
 version = "0.0.0"
 dependencies = [
