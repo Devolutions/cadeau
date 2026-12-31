@@ -13,6 +13,7 @@ mod color;
 #[allow(clippy::cast_possible_truncation)]
 mod container;
 mod decoder;
+mod encoder;
 mod error;
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::inline_always)]
 mod lossless;
@@ -23,7 +24,8 @@ mod simd;
 
 pub use container::Compression;
 pub use decoder::Decoder;
-pub use error::DecodeError;
+pub use encoder::{encode_lossless, LosslessLevel};
+pub use error::{DecodeError, EncodeError};
 pub use pixels::PixelBuffer;
 
 #[cfg(test)]

@@ -3,11 +3,13 @@
 mod bit_reader;
 mod color_cache;
 mod decoder;
+mod encoder;
 mod huffman;
 mod inverse;
 mod predict;
 
 pub(crate) use decoder::{decode_alpha, decode_picture};
+pub(crate) use encoder::{encode_picture, Effort};
 
 use crate::error::{DecodeError, Result};
 use bit_reader::BitReader;

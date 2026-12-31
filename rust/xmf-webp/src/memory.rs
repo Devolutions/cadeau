@@ -1,27 +1,25 @@
 //! Vectors as large as the pictures, whose creation can fail.
 
-use crate::error::{DecodeError, Result};
+use crate::error::OutOfMemory;
 
 /// Makes a vector longer. The memory that it may need is not touched before.
-pub(crate) fn grow<T: Copy + Default>(values: &mut Vec<T>, len: usize) -> Result<()> {
+pub(crate) fn grow<T: Copy + Default>(values: &mut Vec<T>, len: usize) -> Result<(), OutOfMemory> {
     if len > values.len() {
-        values
-            .try_reserve_exact(len - values.len())
-            .map_err(|_| DecodeError::OutOfMemory)?;
+        values.try_reserve_exact(len - values.len()).map_err(|_| OutOfMemory)?;
         values.resize(len, T::default());
     }
     Ok(())
 }
 
 /// Returns an empty vector with room for `len` values.
-pub(crate) fn with_room<T>(len: usize) -> Result<Vec<T>> {
+pub(crate) fn with_room<T>(len: usize) -> Result<Vec<T>, OutOfMemory> {
     let mut values = Vec::new();
-    values.try_reserve_exact(len).map_err(|_| DecodeError::OutOfMemory)?;
+    values.try_reserve_exact(len).map_err(|_| OutOfMemory)?;
     Ok(values)
 }
 
 /// Returns `len` zeros.
-pub(crate) fn zeros<T: Copy + Default>(len: usize) -> Result<Vec<T>> {
+pub(crate) fn zeros<T: Copy + Default>(len: usize) -> Result<Vec<T>, OutOfMemory> {
     let mut values = Vec::new();
     grow(&mut values, len)?;
     Ok(values)

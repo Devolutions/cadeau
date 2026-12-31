@@ -1,6 +1,6 @@
 //! The last colors, found from a hash.
 
-use crate::error::Result;
+use crate::error::OutOfMemory;
 use crate::memory;
 
 #[derive(Debug, Clone)]
@@ -11,7 +11,7 @@ pub(super) struct ColorCache {
 
 impl ColorCache {
     /// Creates a cache of `1 << bits` transparent black colors.
-    pub(super) fn new(bits: u32) -> Result<Self> {
+    pub(super) fn new(bits: u32) -> Result<Self, OutOfMemory> {
         Ok(Self {
             colors: memory::zeros(1 << bits)?,
             shift: 32 - bits,

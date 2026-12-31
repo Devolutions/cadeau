@@ -45,3 +45,46 @@ impl From<xmf_vp8::DecodeError> for DecodeError {
         }
     }
 }
+
+/// Reason why a picture could not be encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// The width or the height is not between 1 and 16383.
+    InvalidSize,
+    /// The buffer of the pixels is too short, or its rows are.
+    BufferTooShort,
+    /// The file would be larger than the format allows.
+    TooLarge,
+    /// There is not enough memory.
+    OutOfMemory,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidSize => "the size of the picture is not supported",
+            Self::BufferTooShort => "the buffer of the pixels is too short",
+            Self::TooLarge => "the file would be too large",
+            Self::OutOfMemory => "out of memory",
+        })
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// There is not enough memory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutOfMemory;
+
+impl From<OutOfMemory> for DecodeError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<OutOfMemory> for EncodeError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}

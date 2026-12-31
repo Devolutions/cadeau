@@ -1,6 +1,6 @@
 # Porting notes
 
-How this crate reads the same WebP files as libwebp 1.6.0, with the same pixels.
+How this crate reads the same WebP files as libwebp 1.6.0, with the same pixels, and writes the same files without loss.
 
 The C library `xmf.dll` never had WebP pictures, so there is no original function to replace. The code is derived from libwebp, and from the specification of the lossless format ([RFC 9649](https://www.rfc-editor.org/rfc/rfc9649)). The frames of lossy pictures are decoded by `xmf-vp8`, which is derived from libvpx. No other WebP implementation was used.
 
@@ -38,14 +38,46 @@ All are for damaged files, or for files that no encoder makes:
 
 Decoding to other formats than BGRA, cropping, scaling, dithering, incremental decoding, frames of animations after the first one, color profiles and metadata.
 
+## Lossless encoder
+
+`encode_lossless` gives the same files as `WebPEncode`, byte for byte, with `lossless` and `exact` set. `LosslessLevel` has the levels of `WebPConfigLosslessPreset` and of `cwebp -z`.
+
+| Part of libwebp | Module of `lossless::encoder` |
+| --- | --- |
+| `enc/vp8l_enc.c` | the module itself |
+| `enc/backward_references_enc.c` | `references` |
+| `enc/backward_references_cost_enc.c` | `cost` |
+| `enc/histogram_enc.c` | `histogram`, `entropy` |
+| `enc/predictor_enc.c`, `dsp/lossless_enc.c` | `transform`, `residual`, `log` |
+| `utils/palette.c` | `palette` |
+| `utils/huffman_encode_utils.c` | `huffman` |
+| `utils/bit_writer_utils.c` | `bit_writer` |
+
+What makes it faster than the C code, without changing the files:
+
+- The products of the counts and their logarithms are kept for the histograms of the previous tiles, so that only the values of the current tile are used for its entropy.
+- The factors of the colors are chosen from the different pixels of the tile, with the number of times each one is there. The same factors are not tried twice.
+- The costs of histograms are computed from the positions where the counts change, which are found with SIMD.
+- The table of the last positions is not cleared between the pictures of a file.
+
+### Differences
+
+- Colors under transparent pixels are always kept. This is `exact`, which is not the default of libwebp.
+- Logarithms of numbers from 65536 use the ones of the platform. The files could then be different on other platforms, but never the pixels.
+
+### Left out
+
+Near-lossless compression, a target size, threads, metadata, and progress reports.
+
 ## Tests
 
-`cargo test -p xmf-webp` decodes the pictures in `tests/data`, and changes them. These compare with libwebp:
+`cargo test -p xmf-webp` decodes the pictures in `tests/data`, and changes them. It also compresses drawings. These compare with libwebp:
 
 ```powershell
 $env:WEBP_REFERENCE_LIBRARY = "path of libwebp.dll"; $env:WEBP_TEST_FILES = "directory of WebP files"
 cargo test --release -p xmf-webp -- --include-ignored
 cargo run --release -p xmf-webp --example compare_speed -- picture.webp
+cargo run --release -p xmf-webp --example compare_speed -- --lossless=06 picture.webp
 ```
 
-The files of [libwebp-test-data](https://chromium.googlesource.com/webm/libwebp-test-data) all have the same pixels.
+The files of [libwebp-test-data](https://chromium.googlesource.com/webm/libwebp-test-data) all have the same pixels. The pictures of all of them give the same files at the ten levels.
