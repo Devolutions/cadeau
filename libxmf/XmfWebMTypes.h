@@ -134,6 +134,9 @@ typedef struct
 	/**
 	 * Colors, as codes of ITU-T H.273 where 2 means unknown. They are unknown too when all four values are 0.
 	 *
+	 * Set all four, or none. Without the primaries and the transfer function, Chrome and Edge can stop after the first picture of
+	 * a VP9 video with BT.709 and the full range, without an error.
+	 *
 	 * The recordings of XmfRecorder have 1, 13, 1 and the full range.
 	 */
 	uint32_t color_primaries;

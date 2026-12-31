@@ -580,6 +580,7 @@ namespace Devolutions.Cadeau.Test
             if (args.Length > 0 && args[0] == "vpx")
             {
                 VpxDecoderTests.Run();
+                VpxEncoderTests.Run();
                 return;
             }
 

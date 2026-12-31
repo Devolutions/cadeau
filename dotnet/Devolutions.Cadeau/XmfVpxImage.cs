@@ -160,6 +160,17 @@ namespace Devolutions.Cadeau
             }
         }
 
+        // Calls native code that reads the pixels, while nothing changes them.
+        internal T Read<T>(Func<XmfVpxImageHandle, T> body)
+        {
+            lock (this.owner.SyncRoot)
+            {
+                this.CheckUsable();
+
+                return body(this.h);
+            }
+        }
+
         public void Dispose()
         {
             lock (this.owner.SyncRoot)

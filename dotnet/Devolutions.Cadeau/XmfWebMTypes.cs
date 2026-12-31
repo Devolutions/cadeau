@@ -147,6 +147,7 @@ namespace Devolutions.Cadeau
     }
 
     /// <summary>Colors of a video track, as codes of ITU-T H.273 where 2 means unknown.</summary>
+    /// <remarks>Set all of them, or none: with only some, Chrome and Edge can stop after the first picture.</remarks>
     public struct XmfWebMColors
     {
         public uint Primaries;
