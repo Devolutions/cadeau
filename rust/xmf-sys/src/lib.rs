@@ -16,6 +16,8 @@ pub type XmfWebM = c_void;
 
 pub type XmfRecorder = c_void;
 
+pub type XmfMp4Reader = c_void;
+
 pub type XmfWebMMuxer = c_void;
 
 /// VP8 in WebM, the default codec of the recorder.
@@ -103,6 +105,15 @@ pub mod raw {
             fn XmfWebMMuxer_New() -> *mut XmfWebMMuxer,
             fn XmfWebMMuxer_Free(ctx: *mut XmfWebMMuxer) -> (),
             fn XmfMp4_Remux(inputPath: *const c_char, outputPath: *const c_char) -> c_int,
+
+            // MP4 reader
+            fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Reader,
+            fn XmfMp4Reader_Close(reader: *mut XmfMp4Reader) -> (),
+            fn XmfMp4Reader_GetTrackCount(reader: *const XmfMp4Reader) -> u32,
+            fn XmfMp4Reader_GetTrack(reader: *const XmfMp4Reader, track: u32, info: *mut XmfWebMTrackInfo) -> c_int,
+            fn XmfMp4Reader_GetDuration(reader: *const XmfMp4Reader) -> u64,
+            fn XmfMp4Reader_NextFrame(reader: *mut XmfMp4Reader, frame: *mut XmfWebMFrame) -> c_int,
+            fn XmfMp4Reader_Seek(reader: *mut XmfMp4Reader, time: u64, keyTime: *mut u64) -> c_int,
 
             // Reader
             fn XmfWebMReader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfWebMReader,

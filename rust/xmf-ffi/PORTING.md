@@ -326,6 +326,14 @@ see its notes.
 
 `tests/opus_decoder.rs` has a test with damaged packets too, with the same two variables.
 
+## MP4 reader
+
+`XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`, so that sound
+and events can come later without another interface. There is one track, and the frames have their parameter sets, so it has no private
+data. The index is only read when the file is opened, so there is no `Refresh`.
+
+`tests/mp4_reader.rs` has a test with damaged files, with the same two variables.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in

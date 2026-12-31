@@ -78,12 +78,13 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
-    /// Returns the codec of a WebM track, or `None` if there is no decoder for it.
+    /// Returns the codec of a WebM or MP4 track, or `None` if there is no decoder for it.
     pub fn from_webm(codec: &WebmCodec) -> Option<Self> {
         match codec {
             WebmCodec::Vp8 => Some(Self::Vp8),
             WebmCodec::Vp9 => Some(Self::Vp9),
             WebmCodec::Av1 => Some(Self::Av1),
+            WebmCodec::H264 => Some(Self::H264),
             _ => None,
         }
     }

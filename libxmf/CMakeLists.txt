@@ -8,6 +8,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfBipBuffer.h
     XmfDecodeError.h
     XmfRecorder.h
+    XmfMp4Reader.h
     XmfMuxer.h
     XmfOpusDecoder.h
     XmfVideoDecoder.h

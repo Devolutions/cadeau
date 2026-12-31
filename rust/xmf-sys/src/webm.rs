@@ -41,7 +41,7 @@ pub const XMF_WEBM_CODEC_SUBTITLES: u32 = 6;
 pub const XMF_WEBM_CODEC_CAPTIONS: u32 = 7;
 pub const XMF_WEBM_CODEC_DESCRIPTIONS: u32 = 8;
 pub const XMF_WEBM_CODEC_METADATA: u32 = 9;
-/// Reserved: the reader and the writer do not have it yet.
+/// Only `XmfMp4Reader` has it: it is not read from WebM files, nor written to them.
 pub const XMF_WEBM_CODEC_H264: u32 = 10;
 
 pub const XMF_WEBM_ENCODING_NONE: u32 = 0;

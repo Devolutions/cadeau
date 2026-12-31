@@ -3,12 +3,12 @@
 
 #include <xmf/xmf.h>
 
-/** Errors of the functions that read or write WebM files. */
+/** Errors of the functions that read or write WebM files, or that read MP4 files. */
 typedef enum
 {
 	/** The file cannot be opened. */
 	XMF_WEBM_ERROR_OPEN = -1001,
-	/** The file is not a WebM file, or it is damaged. */
+	/** The file does not have the right format, or it is damaged. */
 	XMF_WEBM_ERROR_INVALID_FILE = -1002,
 	/** The file cannot be written. */
 	XMF_WEBM_ERROR_WRITE = -1003,
@@ -61,7 +61,7 @@ typedef enum
 	XMF_WEBM_CODEC_DESCRIPTIONS = 8,
 	/** WebVTT text for programs, such as the events of a recording. Players do not show it. */
 	XMF_WEBM_CODEC_METADATA = 9,
-	/** Reserved: the reader and the writer do not have it yet. See XmfVideoDecoder. */
+	/** Only XmfMp4Reader has it: it is not read from WebM files, nor written to them. */
 	XMF_WEBM_CODEC_H264 = 10,
 } XmfWebMCodec;
 

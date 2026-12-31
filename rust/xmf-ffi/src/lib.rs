@@ -20,6 +20,7 @@ mod events;
 mod image;
 mod interleave;
 mod mp4;
+mod mp4_reader;
 mod mp4_remux;
 mod opus_decoder;
 mod path;
@@ -45,6 +46,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use buffer::*;
 pub use image::*;
+pub use mp4_reader::*;
 pub use mp4_remux::*;
 pub use opus_decoder::*;
 pub use recorder::*;

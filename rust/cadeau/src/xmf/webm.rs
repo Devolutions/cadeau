@@ -14,14 +14,15 @@ use xmf_sys::{
     XmfWebMWriter, XmfWebMWriter_AddChapter, XmfWebMWriter_AddTag, XmfWebMWriter_AddTrack, XmfWebMWriter_Finish,
     XmfWebMWriter_Free, XmfWebMWriter_New, XmfWebMWriter_SetBipBuffer, XmfWebMWriter_SetCuesRoom,
     XmfWebMWriter_SetFileName, XmfWebMWriter_WriteFrame, XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1,
-    XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_METADATA, XMF_WEBM_CODEC_OPUS,
-    XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9,
-    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_DIFFERENT_AUDIO,
-    XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE,
-    XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_OPEN,
-    XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE,
-    XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
-    XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
+    XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_H264, XMF_WEBM_CODEC_METADATA,
+    XMF_WEBM_CODEC_OPUS, XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8,
+    XMF_WEBM_CODEC_VP9, XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT,
+    XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED,
+    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME,
+    XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING,
+    XMF_WEBM_ERROR_WRITE, XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED,
+    XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT,
+    XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -32,7 +33,7 @@ pub enum WebmError {
     BadArgument,
     /// The file cannot be opened.
     Open,
-    /// The file is not a WebM file, or it is damaged.
+    /// The file does not have the right format, or it is damaged.
     InvalidFile,
     /// The file ends in the middle of its headers. If it is still being written, try again later.
     IncompleteFile,
@@ -118,6 +119,8 @@ pub enum WebmCodec {
     Descriptions,
     /// WebVTT text for programs, such as the events of a recording. Players do not show it.
     Metadata,
+    /// Only [`Mp4Reader`](crate::xmf::mp4::Mp4Reader) has it: it is not read from WebM files, nor written to them.
+    H264,
     /// Another codec, with its name in the file.
     Other(String),
 }
@@ -157,6 +160,70 @@ pub struct WebmTrack {
 }
 
 impl WebmTrack {
+    /// Copies what a reader gave.
+    ///
+    /// # Safety
+    ///
+    /// The texts and the data of `info` must be valid.
+    pub(super) unsafe fn from_info(info: &XmfWebMTrackInfo) -> Self {
+        // SAFETY: It is null, or a null-terminated string.
+        let codec_id = unsafe { text(info.codec_id) };
+        // SAFETY: Same as above.
+        let name = unsafe { text(info.name) };
+        // SAFETY: Same as above.
+        let language = unsafe { text(info.language) };
+        let codec_private = if info.codec_private.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: The data has this size.
+            unsafe { slice::from_raw_parts(info.codec_private, info.codec_private_size) }.to_vec()
+        };
+        Self {
+            codec: match info.codec {
+                XMF_WEBM_CODEC_VP8 => WebmCodec::Vp8,
+                XMF_WEBM_CODEC_VP9 => WebmCodec::Vp9,
+                XMF_WEBM_CODEC_AV1 => WebmCodec::Av1,
+                XMF_WEBM_CODEC_OPUS => WebmCodec::Opus,
+                XMF_WEBM_CODEC_VORBIS => WebmCodec::Vorbis,
+                XMF_WEBM_CODEC_SUBTITLES => WebmCodec::Subtitles,
+                XMF_WEBM_CODEC_CAPTIONS => WebmCodec::Captions,
+                XMF_WEBM_CODEC_DESCRIPTIONS => WebmCodec::Descriptions,
+                XMF_WEBM_CODEC_METADATA => WebmCodec::Metadata,
+                XMF_WEBM_CODEC_H264 => WebmCodec::H264,
+                _ => WebmCodec::Other(codec_id.unwrap_or_default()),
+            },
+            codec_private,
+            name,
+            language,
+            default_duration: known_duration(info.default_duration),
+            is_enabled: info.flags & XMF_WEBM_TRACK_DISABLED == 0,
+            is_default: info.flags & XMF_WEBM_TRACK_NOT_DEFAULT == 0,
+            is_forced: info.flags & XMF_WEBM_TRACK_FORCED != 0,
+            kind: match info.kind {
+                XMF_WEBM_VIDEO => WebmTrackKind::Video {
+                    width: info.width,
+                    height: info.height,
+                    display_size: (info.display_width > 0).then_some((info.display_width, info.display_height)),
+                    colors: colors(info),
+                    is_interlaced: info.flags & XMF_WEBM_TRACK_INTERLACED != 0,
+                    is_transparent: info.flags & XMF_WEBM_TRACK_TRANSPARENT != 0,
+                },
+                XMF_WEBM_TEXT => WebmTrackKind::Text,
+                _ => WebmTrackKind::Audio {
+                    sampling_frequency: info.sampling_frequency,
+                    channels: info.channels,
+                    codec_delay: Duration::from_nanos(info.codec_delay),
+                    seek_pre_roll: Duration::from_nanos(info.seek_pre_roll),
+                },
+            },
+            encoding: match info.encoding {
+                XMF_WEBM_ENCODING_NONE => None,
+                XMF_WEBM_ENCODING_ENCRYPTED => Some(WebmEncoding::Encrypted),
+                _ => Some(WebmEncoding::Compressed),
+            },
+        }
+    }
+
     /// Creates a video track.
     pub fn video(codec: WebmCodec, width: u32, height: u32) -> Self {
         let kind = WebmTrackKind::Video {
@@ -364,6 +431,21 @@ pub struct WebmFrame<'a> {
 }
 
 impl<'a> WebmFrame<'a> {
+    /// # Safety
+    ///
+    /// `frame` must come from a reader that does not change during `'a`.
+    pub(super) unsafe fn from_raw(frame: &XmfWebMFrame) -> Self {
+        Self {
+            track: frame.track as usize - 1,
+            time: Duration::from_nanos(frame.time),
+            duration: known_duration(frame.duration),
+            is_keyframe: frame.flags & XMF_WEBM_KEY_FRAME != 0,
+            discard_padding: frame.discard_padding,
+            // SAFETY: The data has this size, and the caller guarantees the rest.
+            data: unsafe { slice::from_raw_parts(frame.data, frame.size) },
+        }
+    }
+
     /// Creates a frame that is not a keyframe, for the track at a position in [`WebmReader::tracks`].
     pub fn new(track: usize, time: Duration, data: &'a [u8]) -> Self {
         Self {
@@ -433,61 +515,8 @@ impl WebmReader {
         // SAFETY: The reader is valid, and the structure has its size.
         WebmError::check(unsafe { XmfWebMReader_GetTrack(self.ptr, number, &mut info) })?;
 
-        // SAFETY: It is null, or a null-terminated string that lives as long as the reader.
-        let codec_id = unsafe { text(info.codec_id) };
-        // SAFETY: Same as above.
-        let name = unsafe { text(info.name) };
-        // SAFETY: Same as above.
-        let language = unsafe { text(info.language) };
-        let codec_private = if info.codec_private.is_null() {
-            Vec::new()
-        } else {
-            // SAFETY: The data has this size, and lives as long as the reader.
-            unsafe { slice::from_raw_parts(info.codec_private, info.codec_private_size) }.to_vec()
-        };
-        Ok(WebmTrack {
-            codec: match info.codec {
-                XMF_WEBM_CODEC_VP8 => WebmCodec::Vp8,
-                XMF_WEBM_CODEC_VP9 => WebmCodec::Vp9,
-                XMF_WEBM_CODEC_AV1 => WebmCodec::Av1,
-                XMF_WEBM_CODEC_OPUS => WebmCodec::Opus,
-                XMF_WEBM_CODEC_VORBIS => WebmCodec::Vorbis,
-                XMF_WEBM_CODEC_SUBTITLES => WebmCodec::Subtitles,
-                XMF_WEBM_CODEC_CAPTIONS => WebmCodec::Captions,
-                XMF_WEBM_CODEC_DESCRIPTIONS => WebmCodec::Descriptions,
-                XMF_WEBM_CODEC_METADATA => WebmCodec::Metadata,
-                _ => WebmCodec::Other(codec_id.unwrap_or_default()),
-            },
-            codec_private,
-            name,
-            language,
-            default_duration: known_duration(info.default_duration),
-            is_enabled: info.flags & XMF_WEBM_TRACK_DISABLED == 0,
-            is_default: info.flags & XMF_WEBM_TRACK_NOT_DEFAULT == 0,
-            is_forced: info.flags & XMF_WEBM_TRACK_FORCED != 0,
-            kind: match info.kind {
-                XMF_WEBM_VIDEO => WebmTrackKind::Video {
-                    width: info.width,
-                    height: info.height,
-                    display_size: (info.display_width > 0).then_some((info.display_width, info.display_height)),
-                    colors: colors(&info),
-                    is_interlaced: info.flags & XMF_WEBM_TRACK_INTERLACED != 0,
-                    is_transparent: info.flags & XMF_WEBM_TRACK_TRANSPARENT != 0,
-                },
-                XMF_WEBM_TEXT => WebmTrackKind::Text,
-                _ => WebmTrackKind::Audio {
-                    sampling_frequency: info.sampling_frequency,
-                    channels: info.channels,
-                    codec_delay: Duration::from_nanos(info.codec_delay),
-                    seek_pre_roll: Duration::from_nanos(info.seek_pre_roll),
-                },
-            },
-            encoding: match info.encoding {
-                XMF_WEBM_ENCODING_NONE => None,
-                XMF_WEBM_ENCODING_ENCRYPTED => Some(WebmEncoding::Encrypted),
-                _ => Some(WebmEncoding::Compressed),
-            },
-        })
+        // SAFETY: The reader is valid, so what the structure points to is too.
+        Ok(unsafe { WebmTrack::from_info(&info) })
     }
 
     /// Returns the video, audio and WebVTT tracks. Others are ignored.
@@ -574,16 +603,8 @@ impl WebmReader {
         if WebmError::check(unsafe { XmfWebMReader_NextFrame(self.ptr, &mut frame) })? == 0 {
             return Ok(None);
         }
-        // SAFETY: The data has this size. It is valid until the next call, which needs this borrow of the reader to end.
-        let data = unsafe { slice::from_raw_parts(frame.data, frame.size) };
-        Ok(Some(WebmFrame {
-            track: frame.track as usize - 1,
-            time: Duration::from_nanos(frame.time),
-            duration: known_duration(frame.duration),
-            is_keyframe: frame.flags & XMF_WEBM_KEY_FRAME != 0,
-            discard_padding: frame.discard_padding,
-            data,
-        }))
+        // SAFETY: The frame is valid until the next call, which needs this borrow of the reader to end.
+        Ok(Some(unsafe { WebmFrame::from_raw(&frame) }))
     }
 
     /// Moves to the last keyframe at or before `time`, or to the first one if they are all later, and returns its time.
@@ -689,6 +710,7 @@ impl WebmWriter {
                 WebmCodec::Captions => XMF_WEBM_CODEC_CAPTIONS,
                 WebmCodec::Descriptions => XMF_WEBM_CODEC_DESCRIPTIONS,
                 WebmCodec::Metadata => XMF_WEBM_CODEC_METADATA,
+                WebmCodec::H264 => XMF_WEBM_CODEC_H264,
                 WebmCodec::Other(_) => XMF_WEBM_CODEC_OTHER,
             },
             default_duration: track.default_duration.map_or(0, nanoseconds),

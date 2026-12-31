@@ -99,7 +99,7 @@ namespace Devolutions.Cadeau
         /// <summary>WebVTT text for programs, such as the events of a recording. Players do not show it.</summary>
         Metadata = 9,
 
-        /// <summary>Reserved: the reader and the writer do not have it yet. See <see cref="XmfVideoDecoder"/>.</summary>
+        /// <summary>Only <see cref="XmfMp4Reader"/> has it: it is not read from WebM files, nor written to them.</summary>
         H264 = 10,
     }
 
