@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use xmf_mp4::{Recording, Track};
+use xmf_mp4::{Codec, Recording, Track};
 
 use crate::input::Input;
 
@@ -25,13 +25,16 @@ pub(crate) fn mp4(data: &[u8]) {
         recording.audio(),
         recording.has_events(),
     );
+    let recording_codec = recording.codec();
     let tags = recording.tags().iter();
     let tags_len: usize = tags.map(|(name, value)| name.len() + value.len()).sum();
     // The longest names that are not in the file are those of the older form.
     assert!(tags_len <= file.len() + 12, "the tags are longer than the file");
     let mut frames = recording.into_frames();
     // Lengths can become start codes, and the parameter sets are added to key frames.
-    let max_len = 64 * file.len();
+    // For AV1, the sample entry can be added to each frame.
+    let is_av1 = recording_codec == Codec::Av1;
+    let max_len = file.len() * if is_av1 { 64.max(frame_count) } else { 64 };
     let read = |frames: &mut xmf_mp4::Frames<_>, max_count: usize| {
         let (mut total, mut steps, mut pictures) = (0, 0, 0);
         while steps < max_count {

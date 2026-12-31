@@ -15,3 +15,4 @@ keywords.workspace = true
 workspace = true
 
 [dependencies]
+xmf-bitstream = { path = "../xmf-bitstream" }

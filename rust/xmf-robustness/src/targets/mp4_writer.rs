@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
+use xmf_bitstream::av1::Packet;
 use xmf_mp4::{AudioTrack, Codec, Frame, MovieHeader, MuxError, Muxer, Recording, Track, VideoTrack};
 
 use crate::input::{Input, Packets};
@@ -107,7 +108,21 @@ fn read_all(file: &[u8]) -> Tracks {
     tracks
 }
 
-/// Returns the units of a picture, without those that the format moves or leaves out.
+/// Returns whether two pictures are the same, except for what the format moves or leaves out.
+fn is_same(codec: Codec, written: &[u8], read: &[u8]) -> bool {
+    match codec {
+        Codec::H264 => units(written) == units(read),
+        Codec::Av1 => {
+            let mut sample = Vec::new();
+            let packet = Packet::parse(written).expect("a damaged packet was accepted");
+            packet.write_sample(&mut sample);
+            sample == read
+        }
+        _ => written == read,
+    }
+}
+
+/// Returns the units of a picture in H.264, without those that the format moves or leaves out.
 fn units(data: &[u8]) -> Vec<&[u8]> {
     let codes = data.windows(3).enumerate().filter(|(_, bytes)| *bytes == [0, 0, 1]);
     let starts: Vec<_> = codes.map(|(position, _)| position).collect();
@@ -121,7 +136,7 @@ fn units(data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Checks that the file has the first samples that were written, and at least `counts` of them.
-fn check(written: &Tracks, read: &Tracks, counts: [usize; 3], is_exact: bool) {
+fn check(codec: Codec, written: &Tracks, read: &Tracks, counts: [usize; 3], is_exact: bool) {
     let [video, audio, events] = read;
     for track in read {
         let is_ordered = track.windows(2).all(|pair| pair[0].time_ns < pair[1].time_ns);
@@ -130,7 +145,7 @@ fn check(written: &Tracks, read: &Tracks, counts: [usize; 3], is_exact: bool) {
     assert!(video.len() <= written[0].len(), "more frames than were written");
     for (written, read) in written[0].iter().zip(video) {
         assert_eq!(written.is_keyframe, read.is_keyframe, "a key frame");
-        assert_eq!(units(&written.data), units(&read.data), "the data of a frame");
+        assert!(is_same(codec, &written.data, &read.data), "the data of a frame");
         assert!(read.time_ns + UNIT_NS > written.time_ns, "a frame comes too early");
         assert!(
             !is_exact || read.time_ns < written.time_ns + UNIT_NS,
@@ -159,7 +174,11 @@ fn check(written: &Tracks, read: &Tracks, counts: [usize; 3], is_exact: bool) {
 }
 
 fn read_header(input: &mut Input<'_>, options: u8) -> MovieHeader {
-    let mut header = MovieHeader::new(VideoTrack::new(Codec::H264));
+    let codec = match options & 32 {
+        0 => Codec::H264,
+        _ => [Codec::Av1, Codec::Vp9, Codec::Vp8][usize::from(input.byte() % 3)],
+    };
+    let mut header = MovieHeader::new(VideoTrack::new(codec));
     header.audio = (options & 2 != 0).then(|| AudioTrack::opus(OPUS_HEAD));
     header.events = options & 4 != 0;
     header.max_fragment_duration_ns = u64::from(input.byte()) * 10 * MS;
@@ -263,6 +282,7 @@ pub(crate) fn mp4_writer(data: &[u8]) {
     let can_fail_at_the_end = options & 16 != 0;
     let header = read_header(&mut input, options);
     let tags = header.tags.clone();
+    let codec = header.video.codec;
     let output = Output {
         data: Rc::new(RefCell::new(vec![0; ORIGIN])),
         position: ORIGIN,
@@ -307,7 +327,8 @@ pub(crate) fn mp4_writer(data: &[u8]) {
     };
     check_tags(&tags, recording.tags());
     let read = read_all(file);
-    check(&written.tracks, &read, written.safe, !written.has_moved);
+    assert_eq!(recording.codec(), codec);
+    check(codec, &written.tracks, &read, written.safe, !written.has_moved);
     match recording.remux(Vec::new()) {
         Ok(copy) => assert!(read_all(&copy) == read, "the copy has other samples"),
         Err(error) => assert!(read[0].is_empty(), "cannot copy: {error}"),

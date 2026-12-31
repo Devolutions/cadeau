@@ -19,6 +19,7 @@ xmf-av1 = { path = "../xmf-av1" }
 xmf-h264 = { path = "../xmf-h264" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
+xmf-bitstream = { path = "../xmf-bitstream" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus" }
 xmf-vorbis = { path = "../xmf-vorbis" }

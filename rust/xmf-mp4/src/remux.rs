@@ -6,9 +6,8 @@ use std::path::Path;
 use std::{error, fmt};
 
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
-use crate::codec::{entry_colour, entry_opus_head, entry_size, Codec};
+use crate::codec::{entry_colour, entry_opus_head, entry_size, Codec, Unpacker};
 use crate::event;
-use crate::h264::DecoderConfig;
 use crate::header::{AudioTrack, Colour, Dimensions};
 use crate::index::{Sample, SampleCursor, SampleIndex};
 use crate::movie::{encode_file_type, encode_movie, TrackHeader, TrackKind};
@@ -182,17 +181,17 @@ impl<R: Read + Seek> Recording<R> {
 
     /// Reads the frames, for instance to decode them.
     pub fn into_frames(self) -> Frames<R> {
-        let configs = self
+        let unpackers = self
             .movie
             .video
             .header
             .descriptions
             .iter()
-            .map(|entry| DecoderConfig::from_entry(entry))
+            .map(|entry| Unpacker::from_entry(self.movie.codec, entry))
             .collect();
         Frames {
             recording: self,
-            configs,
+            unpackers,
             positions: Default::default(),
             last_track: None,
             sample: Vec::new(),
@@ -296,8 +295,8 @@ fn from_ns(ns: u64, timescale: u32) -> u64 {
 #[derive(Debug)]
 pub struct Frames<R> {
     recording: Recording<R>,
-    /// Configuration in each description of the video.
-    configs: Vec<Option<DecoderConfig>>,
+    /// For each description of the video.
+    unpackers: Vec<Option<Unpacker>>,
     /// For each of [`TRACKS`].
     positions: [Position; TRACKS.len()],
     last_track: Option<Track>,
@@ -446,9 +445,9 @@ impl<R: Read + Seek> Frames<R> {
         match track {
             Track::Video => {
                 let description = usize::try_from(sample.description).unwrap_or(usize::MAX);
-                let config = self.configs.get(description).and_then(Option::as_ref);
-                config
-                    .and_then(|config| config.unpack(&self.sample, sample.is_keyframe, &mut self.data))
+                let unpacker = self.unpackers.get(description).and_then(Option::as_ref);
+                unpacker
+                    .and_then(|unpacker| unpacker.unpack(&self.sample, sample.is_keyframe, &mut self.data))
                     .ok_or_else(|| invalid("a frame is invalid"))?;
                 frame.is_keyframe = sample.is_keyframe;
                 frame.data = &self.data;

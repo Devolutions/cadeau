@@ -1636,6 +1636,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-bitstream"
+version = "0.0.0"
+
+[[package]]
 name = "xmf-color"
 version = "0.0.0"
 dependencies = [
@@ -1722,6 +1726,9 @@ dependencies = [
 [[package]]
 name = "xmf-mp4"
 version = "0.0.0"
+dependencies = [
+ "xmf-bitstream",
+]
 
 [[package]]
 name = "xmf-opus"
@@ -1740,6 +1747,7 @@ name = "xmf-robustness"
 version = "0.0.0"
 dependencies = [
  "xmf-av1",
+ "xmf-bitstream",
  "xmf-h264",
  "xmf-image",
  "xmf-media",

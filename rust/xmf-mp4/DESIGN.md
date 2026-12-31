@@ -1,7 +1,8 @@
 # MP4 files of XMF
 
-This crate writes MP4 files with an H.264 track, an Opus track if there is sound, and events and tags. It also repairs the
-ones that were interrupted. It has no dependency and no `unsafe` code. Its API follows `xmf-webm`.
+This crate writes MP4 files with a video track, an Opus track if there is sound, and events and tags. It also repairs the
+ones that were interrupted. It has no `unsafe` code, and only depends on `xmf-bitstream`, which reads the headers of the codecs.
+Its API follows `xmf-webm`.
 
 ## Files
 
@@ -27,6 +28,26 @@ moov            index of all the frames, which points into the fragments
 Players then see a plain MP4 file: this is the "hybrid MP4" of OBS. No frame is copied, and only the 16 bytes
 of the free box change at the start. `remux_file` and `Recording::remux` write `ftyp`, `moov` and `mdat`, in this order, so that a
 player can start before it has the whole file.
+
+## Video
+
+| Codec | Sample entry | Samples |
+|---|---|---|
+| H.264 | `avc1` or `avc3`, with `avcC` | NAL units with their lengths |
+| AV1 | `av01`, with `av1C` | The packets, without temporal delimiters, padding and repeated frame headers |
+| VP9 | `vp09`, with `vpcC` | The packets |
+| VP8 | `vp08`, with `vpcC` | The packets |
+
+- The settings come from the first key frame. All the codecs repeat them in each key frame, so when they change, nothing else is
+  needed: a finished file keeps a single sample entry, with the first settings. A live stream gets a new `moov`, as for H.264.
+- `vpcC` needs a level. It comes from the size, for 60 frames per second: a recorder does not know its frame rate, and a level that is
+  too high does no harm.
+- `vpcC` has colours too. They are the ones of the track, or else those that the key frame tells, which are only the matrix
+  and the range. `Recording::colour` reads them when there is no `colr` box, since other programs often only write `vpcC`.
+- VP8 has no profile or colours. FFmpeg writes `vp08` in the same way. Chrome plays it from a file, but not with Media Source
+  Extensions: WebM is better for VP8.
+- `Frames` gives the packets as they are in the file. Key frames of AV1 without a sequence header get the one of the sample
+  entry, which other programs may leave out of the samples.
 
 ## Sound
 
@@ -174,6 +195,9 @@ The frame rate was irregular.
 - The same files with events and tags too (2026-12-31): FFmpeg exports each event at its time, and reads each tag once. Explorer
   shows the title and the comment, also of a live stream. Chrome and Media Foundation play and seek as before, and show no
   subtitles, also with Media Source Extensions, where the page names only the two codecs.
+- AV1, VP9 and VP8 (2026-12-31): files of 640x360, and with changes to 320x240 and back, finished, live and repaired. FFmpeg decodes
+  the same pictures as from the streams, also after a seek. Chromium plays them to the end, seeks, and sees each change
+  of size, also with Media Source Extensions, except for VP8. **Not checked** in Media Foundation.
 - Files from FFmpeg (plain, fast start, fragmented, hybrid, QuickTime, with audio) were copied with the same frames.
 - **Not checked**: Safari, QuickTime and other Apple players, Firefox, VLC, Android, televisions, and Windows 10 or
   Windows Server. `avc3` is the most likely to be refused by some of them; it only appears when the video changes.

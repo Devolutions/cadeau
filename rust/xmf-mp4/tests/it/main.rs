@@ -2,6 +2,7 @@
 
 mod audio;
 mod boxes;
+mod codecs;
 mod corrupted;
 mod events;
 mod finalize;

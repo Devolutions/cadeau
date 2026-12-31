@@ -10,7 +10,7 @@
 use crate::boxes::{boxes, kind, put_box, put_u16, put_u32, FourCc, BOX_HEADER_LEN};
 use crate::h264;
 use crate::header::{Colour, Dimensions};
-use crate::opus;
+use crate::{av1, opus, vpx};
 
 /// Codec of a video track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,6 +20,17 @@ pub enum Codec {
     ///
     /// Frames are byte streams with start codes (Annex B), with the parameter sets in front of key frames.
     H264,
+    /// AV1, stored as `av01`.
+    ///
+    /// Frames are temporal units, with a sequence header in key frames. This is what encoders return. The units that files
+    /// should not have, such as temporal delimiters, are dropped.
+    Av1,
+    /// VP9, stored as `vp09`. Frames are what encoders return.
+    Vp9,
+    /// VP8, stored as `vp08`. Frames are what encoders return.
+    ///
+    /// Few players accept it in an MP4 file. WebM is better for it.
+    Vp8,
 }
 
 impl Codec {
@@ -27,14 +38,19 @@ impl Codec {
     pub(crate) fn from_format(format: FourCc) -> Option<Self> {
         match &format {
             b"avc1" | b"avc3" => Some(Self::H264),
+            &av1::FORMAT => Some(Self::Av1),
+            &vpx::VP9_FORMAT => Some(Self::Vp9),
+            &vpx::VP8_FORMAT => Some(Self::Vp8),
             _ => None,
         }
     }
 
-    /// Brand that tells players which codec a file needs.
-    pub(crate) fn brand(self) -> FourCc {
+    /// Brand that tells players which codec a file needs, if there is one.
+    pub(crate) fn brand(self) -> Option<FourCc> {
         match self {
-            Self::H264 => *b"avc1",
+            Self::H264 => Some(*b"avc1"),
+            Self::Av1 => Some(*b"av01"),
+            Self::Vp9 | Self::Vp8 => None,
         }
     }
 }
@@ -51,12 +67,18 @@ pub enum AudioCodec {
 #[derive(Debug)]
 pub(crate) enum Packager {
     H264(h264::Packager),
+    Av1(av1::Packager),
+    Vpx(vpx::Packager),
 }
 
 impl Packager {
-    pub(crate) fn new(codec: Codec) -> Self {
+    /// `colour` is what the track tells.
+    pub(crate) fn new(codec: Codec, colour: Option<Colour>) -> Self {
         match codec {
             Codec::H264 => Self::H264(h264::Packager::default()),
+            Codec::Av1 => Self::Av1(av1::Packager::default()),
+            Codec::Vp9 => Self::Vpx(vpx::Packager::new(vpx::VP9_FORMAT, colour)),
+            Codec::Vp8 => Self::Vpx(vpx::Packager::new(vpx::VP8_FORMAT, colour)),
         }
     }
 
@@ -73,6 +95,8 @@ impl Packager {
     ) -> Result<Option<Description>, &'static str> {
         match self {
             Self::H264(packager) => packager.package(data, is_keyframe, sample),
+            Self::Av1(packager) => packager.package(data, is_keyframe, sample),
+            Self::Vpx(packager) => packager.package(data, is_keyframe, sample),
         }
     }
 
@@ -80,7 +104,42 @@ impl Packager {
     pub(crate) fn final_format(&self) -> Option<FourCc> {
         match self {
             Self::H264(packager) => packager.final_format(),
+            Self::Av1(_) | Self::Vpx(_) => None,
         }
+    }
+}
+
+/// Converts samples back to frames, with what their sample entry has.
+#[derive(Debug)]
+pub(crate) enum Unpacker {
+    H264(h264::DecoderConfig),
+    /// Has the units to add in front of key frames that lack them.
+    Av1(Vec<u8>),
+    /// The samples are the frames.
+    Same,
+}
+
+impl Unpacker {
+    /// Returns `None` if the sample entry is not valid.
+    pub(crate) fn from_entry(codec: Codec, entry: &[u8]) -> Option<Self> {
+        Some(match codec {
+            Codec::H264 => Self::H264(h264::DecoderConfig::from_entry(entry)?),
+            Codec::Av1 => Self::Av1(av1::entry_units(entry).unwrap_or_default().to_vec()),
+            Codec::Vp9 | Codec::Vp8 => Self::Same,
+        })
+    }
+
+    /// Replaces the content of `frame` with a sample. Returns `None` if the sample is not valid.
+    pub(crate) fn unpack(&self, sample: &[u8], is_keyframe: bool, frame: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Self::H264(config) => return config.unpack(sample, is_keyframe, frame),
+            Self::Av1(units) => av1::unpack(units, sample, is_keyframe, frame),
+            Self::Same => {
+                frame.clear();
+                frame.extend_from_slice(sample);
+            }
+        }
+        Some(())
     }
 }
 
@@ -180,6 +239,7 @@ pub(crate) fn entry_colour(entry: &[u8]) -> Option<Colour> {
     descriptions
         .filter_map(|(_, description)| parse_colour(description))
         .next()
+        .or_else(|| vpx::entry_colour(entry))
 }
 
 /// Reads a `colr` box. Returns `None` when it is a colour profile.

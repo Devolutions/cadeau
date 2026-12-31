@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
 use xmf_av1 as _;
+use xmf_bitstream as _;
 use xmf_h264 as _;
 use xmf_image as _;
 use xmf_media as _;

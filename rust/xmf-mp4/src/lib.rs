@@ -1,12 +1,12 @@
-//! Writes and repairs MP4 files with a video, its sound, events and tags, without any dependency.
+//! Writes and repairs MP4 files with a video, its sound, events and tags.
 //!
 //! - [`Muxer`] writes encoded frames to a seekable file, or to a live stream that cannot seek. An interrupted file can be
 //!   played up to its last fragment, and a finished one is a plain MP4 file.
 //! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a plain MP4 file with its
 //!   index at the start. [`remux_file`] does the same from one path to another.
 //!
-//! H.264 is the only codec for the video, and Opus for the sound. `DESIGN.md` describes the files and the reasons behind
-//! them. FFmpeg, Chrome and Windows play this sound, but old Apple devices cannot.
+//! The video is in H.264, AV1, VP9 or VP8, and the sound in Opus. `DESIGN.md` describes the files and the reasons behind
+//! them. H.264 plays nearly everywhere. FFmpeg, Chrome and Windows play this sound, but old Apple devices cannot.
 //!
 //! # Examples
 //!
@@ -37,6 +37,7 @@
 
 #![forbid(unsafe_code)]
 
+mod av1;
 mod boxes;
 mod codec;
 mod event;
@@ -50,6 +51,7 @@ mod opus;
 mod parse;
 mod remux;
 mod tags;
+mod vpx;
 
 pub use codec::{AudioCodec, Codec};
 pub use h264::DecoderConfig;

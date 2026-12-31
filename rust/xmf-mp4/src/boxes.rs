@@ -7,6 +7,7 @@ pub(crate) type FourCc = [u8; 4];
 pub(crate) mod kind {
     use super::FourCc;
 
+    pub(crate) const AV1C: FourCc = *b"av1C";
     pub(crate) const AVCC: FourCc = *b"avcC";
     pub(crate) const CO64: FourCc = *b"co64";
     pub(crate) const COLR: FourCc = *b"colr";
@@ -54,6 +55,7 @@ pub(crate) mod kind {
     pub(crate) const UDTA: FourCc = *b"udta";
     pub(crate) const URL: FourCc = *b"url ";
     pub(crate) const VMHD: FourCc = *b"vmhd";
+    pub(crate) const VPCC: FourCc = *b"vpcC";
 }
 
 /// Size and type.

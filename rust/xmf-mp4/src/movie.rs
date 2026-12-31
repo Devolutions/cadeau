@@ -127,8 +127,8 @@ pub(crate) fn encode_file_type(codec: Codec) -> Vec<u8> {
         out.extend_from_slice(b"isom");
         put_u32(out, 0x200);
         // `iso6` covers what the fragments need.
-        for brand in [*b"isom", *b"iso6", codec.brand(), *b"mp41"] {
-            out.extend_from_slice(&brand);
+        for brand in [Some(*b"isom"), Some(*b"iso6"), codec.brand(), Some(*b"mp41")] {
+            brand.into_iter().for_each(|brand| out.extend_from_slice(&brand));
         }
     });
     bytes

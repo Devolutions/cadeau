@@ -392,7 +392,7 @@ impl<W: Write> Muxer<W> {
             writer,
             seekable,
             position: 0,
-            packager: Packager::new(header.video.codec),
+            packager: Packager::new(header.video.codec, header.video.colour),
             header,
             track: None,
             audio,

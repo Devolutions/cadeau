@@ -1066,9 +1066,10 @@ pub(crate) fn media_preview() -> Vec<Seed> {
             4, 200, 200, 255, 4, 200, 200, 7, 5, 200, 200, 8, 1, 200, 200, 99, 1, 200, 200, 120, 4, 200, 200, 130,
         ],
     ];
-    let files = videos()
-        .into_iter()
-        .chain([mp4_file(false, false, usize::MAX), mp4_file(true, true, usize::MAX)]);
+    let files = videos().into_iter().chain([
+        mp4_file(xmf_mp4::Codec::H264, false, false, usize::MAX),
+        mp4_file(xmf_mp4::Codec::H264, true, true, usize::MAX),
+    ]);
     files
         .flat_map(|file| calls.map(|calls| [&calls[..], &file].concat()))
         .map(|data| Seed {
@@ -1096,9 +1097,10 @@ pub(crate) fn media_rewrite() -> Vec<Seed> {
         [6, 0xFF, 0xFF, 0],
         [1, 0b110, 0, 220],
     ];
-    let files = videos()
-        .into_iter()
-        .chain([mp4_file(false, true, usize::MAX), mp4_file(true, false, usize::MAX)]);
+    let files = videos().into_iter().chain([
+        mp4_file(xmf_mp4::Codec::H264, false, true, usize::MAX),
+        mp4_file(xmf_mp4::Codec::H264, true, false, usize::MAX),
+    ]);
     files
         .flat_map(|file| options.map(|options| [&options[..], &file].concat()))
         .map(|data| Seed {
@@ -1110,7 +1112,9 @@ pub(crate) fn media_rewrite() -> Vec<Seed> {
 
 /// Files with pictures, after the options of a target: two of them for each file.
 fn videos_with(options: &[&[u8]]) -> Vec<Seed> {
-    let files = videos().into_iter().chain([mp4_file(false, false, usize::MAX)]);
+    let files = videos()
+        .into_iter()
+        .chain([mp4_file(xmf_mp4::Codec::H264, false, false, usize::MAX)]);
     let options = options.iter().cycle();
     files
         .flat_map(|file| [file.clone(), file])
@@ -1135,7 +1139,7 @@ pub(crate) fn media_redact() -> Vec<Seed> {
     }));
     let options = [40, 40, 200, 200, 20, 120, 4];
     seeds.push(Seed {
-        data: [&options[..], &mp4_file(false, true, usize::MAX)].concat(),
+        data: [&options[..], &mp4_file(xmf_mp4::Codec::H264, false, true, usize::MAX)].concat(),
         starts: vec![0, options.len()],
     });
     seeds
@@ -1211,15 +1215,34 @@ pub(crate) fn media_convert() -> Vec<Seed> {
     videos_with(&[&[0, 4, 200], &[1, 8, 20], &[2, 1, 60], &[3, 4, 30]])
 }
 
-/// Makes an MP4 file whose pictures have `max_len` bytes at most, except the key frames.
-fn mp4_file(is_live: bool, has_extras: bool, max_len: usize) -> Vec<u8> {
-    use xmf_mp4::{AudioTrack, Codec, Colour, Frame, MovieHeader, Muxer, VideoTrack};
+/// Returns a key frame, and four other packets of at most `max_len` bytes.
+fn mp4_packets(codec: xmf_mp4::Codec, max_len: usize) -> Vec<Vec<u8>> {
+    use xmf_mp4::Codec;
 
-    let mut packets = h264_packets("xmf-mp4", "Static.264");
+    let mut packets = match codec {
+        Codec::Av1 => ivf("xmf-av1", "screen.ivf"),
+        Codec::Vp9 => ivf("xmf-vp9", "cadeau.ivf"),
+        Codec::Vp8 => ivf("xmf-vp8", "cadeau.ivf"),
+        _ => h264_packets("xmf-mp4", "Static.264"),
+    };
+    packets.truncate(5);
     for packet in &mut packets[1..] {
-        packet.truncate(max_len);
+        if codec == Codec::Av1 {
+            // The last unit does not need a size. This is a frame, whose content is never read.
+            *packet = [&[0x12, 0, 0x30], &packet[..max_len.min(packet.len())]].concat();
+        } else {
+            packet.truncate(max_len);
+        }
     }
-    let mut video = VideoTrack::new(Codec::H264);
+    packets
+}
+
+/// Makes an MP4 file whose pictures have `max_len` bytes at most, except the key frames.
+fn mp4_file(codec: xmf_mp4::Codec, is_live: bool, has_extras: bool, max_len: usize) -> Vec<u8> {
+    use xmf_mp4::{AudioTrack, Colour, Frame, MovieHeader, Muxer, VideoTrack};
+
+    let packets = mp4_packets(codec, max_len);
+    let mut video = VideoTrack::new(codec);
     video.colour = Some(Colour::full_range_bt709());
     let writer = Cursor::new(Vec::new());
     let mut header = MovieHeader::new(video);
@@ -1257,17 +1280,20 @@ fn mp4_file(is_live: bool, has_extras: bool, max_len: usize) -> Vec<u8> {
 }
 
 pub(crate) fn mp4() -> Vec<Seed> {
-    use xmf_mp4::Recording;
+    use xmf_mp4::{Codec, Recording};
 
     // Small frames, so that the damage is often in the structure of the file.
-    let file = mp4_file(false, true, 30);
+    let file = mp4_file(Codec::H264, false, true, 30);
     let copy = Recording::parse(Cursor::new(&file)).expect("the file is valid");
     let copy = copy.remux(Vec::new()).expect("the file is valid");
     let mut seeds = Vec::new();
     for file in [
-        mp4_file(false, false, 30),
-        mp4_file(true, false, 30),
-        mp4_file(true, true, 30),
+        mp4_file(Codec::H264, false, false, 30),
+        mp4_file(Codec::H264, true, false, 30),
+        mp4_file(Codec::H264, true, true, 30),
+        mp4_file(Codec::Av1, false, false, 30),
+        mp4_file(Codec::Vp9, true, false, 30),
+        mp4_file(Codec::Vp8, false, true, 30),
         file,
         copy,
     ] {
@@ -1283,6 +1309,8 @@ pub(crate) fn mp4() -> Vec<Seed> {
 
 /// Calls for the writer of MP4 files. The first byte of each one has its kind, and how much time goes by before it.
 pub(crate) fn mp4_writer() -> Vec<Seed> {
+    use xmf_mp4::Codec;
+
     const LIVE: u8 = 1;
     const EXTRAS: u8 = 2 | 4;
     const CAN_FAIL: u8 = 8;
@@ -1291,10 +1319,9 @@ pub(crate) fn mp4_writer() -> Vec<Seed> {
     // A step is 5 ms.
     const STEP: u8 = 1 << 3;
 
-    let mut packets = h264_packets("xmf-mp4", "Static.264");
-    for packet in &mut packets[1..] {
-        packet.truncate(30);
-    }
+    const OTHER_CODEC: u8 = 32;
+    const CODECS: [Codec; 3] = [Codec::Av1, Codec::Vp9, Codec::Vp8];
+
     let mut seeds = Vec::new();
     // The first frame takes most of a file. Then come about 1,000 bytes in each fragment, and the index.
     for (options, end, limit) in [
@@ -1309,10 +1336,21 @@ pub(crate) fn mp4_writer() -> Vec<Seed> {
         (EXTRAS | CAN_FAIL_AT_THE_END, 1, 2_135),
         (CAN_FAIL_AT_THE_END, 1, 727),
         (0, 2, 0),
+        (OTHER_CODEC | TWO_TAGS, 0, 0),
+        (OTHER_CODEC | LIVE | EXTRAS, 1, 1),
+        (OTHER_CODEC | EXTRAS | CAN_FAIL_AT_THE_END, 1, 2),
+        (OTHER_CODEC | CAN_FAIL, 1, 2_000),
     ] {
+        let mut codec = Codec::H264;
         // Fragments of 200 ms.
         let mut header = vec![options, end];
         header.extend(limit.to_le_bytes());
+        if options & OTHER_CODEC != 0 {
+            let number = limit % 3;
+            codec = CODECS[usize::from(number)];
+            header.extend(&number.to_le_bytes()[..1]);
+        }
+        let packets = mp4_packets(codec, 30);
         header.extend([20, 0xFF, 0xFF]);
         if options & TWO_TAGS != 0 {
             header.extend(b"\x05\x07TITLEA title\x04\x07USERsomeone");

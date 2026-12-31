@@ -1,0 +1,17 @@
+[package]
+name = "xmf-bitstream"
+version = "0.0.0"
+description = "What the containers of XMF need to know about codecs"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
