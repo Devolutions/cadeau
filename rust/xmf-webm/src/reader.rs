@@ -448,6 +448,11 @@ impl<R: Read + Seek> Reader<R> {
         mapping.storage.prefix().err().filter(|_| !is_read)
     }
 
+    /// Number of tracks that are not in the header, since this crate does not know them.
+    pub(crate) fn other_track_count(&self) -> usize {
+        self.tracks.iter().filter(|mapping| mapping.output.is_none()).count()
+    }
+
     /// Returns whether a track is compressed with zlib, even if the reader can decompress it.
     pub(crate) fn is_zlib(&self, track: TrackNumber) -> bool {
         let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));

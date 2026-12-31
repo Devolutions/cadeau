@@ -5,14 +5,20 @@ use core::slice;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use xmf_webm::{cut_file, join_files, split_file, JoinError, Mismatch, RemuxError, SplitLimits};
+use xmf_webm::{
+    convert_file_to_webm, cut_file, join_files, split_file, JoinError, Mismatch, RemuxError, SplitLimits,
+    UnsupportedTracks,
+};
 
-use crate::webm_reader::to_code;
+use crate::webm_reader::{to_code, Inflate};
 use crate::webm_types::{
     ERROR_ARGUMENT, ERROR_DIFFERENT_AUDIO, ERROR_DIFFERENT_KEY, ERROR_DIFFERENT_VIDEO, ERROR_INTERNAL, ERROR_NOTHING,
-    ERROR_OPEN, ERROR_WRITE,
+    ERROR_OPEN, ERROR_TRACK, ERROR_WRITE,
 };
 use crate::{guard, path};
+
+const CONTAINER_WEBM: u32 = 1;
+const LEAVE_OUT_TRACKS: u32 = 1;
 
 pub(crate) fn to_edit_code(error: &RemuxError) -> c_int {
     match error {
@@ -20,6 +26,7 @@ pub(crate) fn to_edit_code(error: &RemuxError) -> c_int {
         RemuxError::Parse(error) => to_code(error),
         RemuxError::Mux(_) => ERROR_WRITE,
         RemuxError::NothingToCopy => ERROR_NOTHING,
+        RemuxError::Unsupported { .. } => ERROR_TRACK,
         RemuxError::Mismatch(Mismatch::Video(_)) | RemuxError::WrongHeader(Mismatch::Video(_)) => ERROR_DIFFERENT_VIDEO,
         RemuxError::Mismatch(Mismatch::Audio(_)) | RemuxError::WrongHeader(Mismatch::Audio(_)) => ERROR_DIFFERENT_AUDIO,
         RemuxError::Mismatch(Mismatch::Encryption(_)) | RemuxError::WrongHeader(Mismatch::Encryption(_)) => {
@@ -144,6 +151,50 @@ pub unsafe extern "C" fn XmfWebM_SplitFile(
             Err(error) => to_edit_code(&error),
         }
     })
+}
+
+/// Copies a Matroska file to a WebM file. Returns 0 or an error.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings. `left_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebM_ConvertContainer(
+    input_path: *const c_char,
+    output_path: *const c_char,
+    container: u32,
+    flags: u32,
+    left_out: *mut u32,
+) -> c_int {
+    let (code, count) = guard((ERROR_INTERNAL, 0), || {
+        // SAFETY: Same contract.
+        let input = unsafe { path::from_c(input_path) };
+        // SAFETY: Same contract.
+        let output = unsafe { path::from_c(output_path) };
+        let (Some(input), Some(output)) = (input, output) else {
+            return (ERROR_ARGUMENT, 0);
+        };
+        let unsupported = match flags {
+            0 => UnsupportedTracks::Refuse,
+            LEAVE_OUT_TRACKS => UnsupportedTracks::LeaveOut,
+            _ => return (ERROR_ARGUMENT, 0),
+        };
+        if container != CONTAINER_WEBM {
+            return (ERROR_ARGUMENT, 0);
+        }
+        match convert_file_to_webm(input, output, unsupported, Inflate) {
+            Ok(left_out) => (0, left_out),
+            Err(error) => match error {
+                RemuxError::Unsupported { left_out } => (ERROR_TRACK, left_out),
+                error => (to_edit_code(&error), 0),
+            },
+        }
+    });
+    if !left_out.is_null() {
+        // SAFETY: The caller guarantees that it is writable.
+        unsafe { left_out.write(u32::try_from(count).unwrap_or(u32::MAX)) };
+    }
+    code
 }
 
 /// Makes `a-1.webm` from `a.webm`.

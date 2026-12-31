@@ -26,6 +26,7 @@ const ERROR_NOTHING: i32 = -1012;
 const ERROR_DIFFERENT_VIDEO: i32 = -1013;
 const ERROR_DIFFERENT_AUDIO: i32 = -1014;
 const ERROR_DIFFERENT_KEY: i32 = -1017;
+const ERROR_TRACK: i32 = -1019;
 
 struct TempDir(PathBuf);
 
@@ -247,4 +248,39 @@ fn encrypted_files_are_copied_without_the_key() {
         (header(&first), header(&second), header(&clear)),
         (0, ERROR_DIFFERENT_KEY, ERROR_DIFFERENT_KEY)
     );
+}
+
+#[test]
+fn matroska_files_become_webm() {
+    let directory = TempDir::new("convert");
+    let other = CodecId::Other(b"V_MPEG4/ISO/AVC".to_vec());
+    let h264 = directory.write("h264.mkv", other, Some(b"vorbis"));
+    let vp8 = directory.write("vp8.mkv", CodecId::Vp8, Some(b"vorbis"));
+    let output = directory.path("copy.webm");
+    let convert = |input: *const c_char, container, flags| {
+        let mut left_out = 100;
+        let result = unsafe { XmfWebM_ConvertContainer(input, output.as_ptr(), container, flags, &mut left_out) };
+        (result, left_out)
+    };
+
+    assert_eq!(convert(h264.as_ptr(), 1, 0), (ERROR_TRACK, 1));
+    assert!(!directory.0.join("copy.webm").exists());
+    assert_eq!(convert(h264.as_ptr(), 1, 1), (0, 1));
+    let copy = Reader::new(File::open(directory.0.join("copy.webm")).unwrap()).unwrap();
+    assert_eq!(copy.header().tracks.len(), 1);
+    drop(copy);
+    assert_eq!(convert(vp8.as_ptr(), 1, 0), (0, 0));
+
+    assert_eq!(convert(directory.path("missing.mkv").as_ptr(), 1, 0), (ERROR_OPEN, 0));
+    assert_eq!(convert(output.as_ptr(), 1, 0), (ERROR_OPEN, 0));
+    for (input, container, flags) in [
+        (ptr::null(), 1, 0),
+        (vp8.as_ptr(), 0, 0),
+        (vp8.as_ptr(), 2, 0),
+        (vp8.as_ptr(), 1, 2),
+    ] {
+        assert_eq!(convert(input, container, flags), (ERROR_ARGUMENT, 0));
+    }
+    let result = unsafe { XmfWebM_ConvertContainer(vp8.as_ptr(), output.as_ptr(), 1, 0, ptr::null_mut()) };
+    assert_eq!(result, 0);
 }

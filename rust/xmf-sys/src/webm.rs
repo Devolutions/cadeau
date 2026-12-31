@@ -31,6 +31,10 @@ pub const XMF_WEBM_ERROR_WRONG_KEY: c_int = -1016;
 pub const XMF_WEBM_ERROR_DIFFERENT_KEY: c_int = -1017;
 /// The library was built without this function.
 pub const XMF_WEBM_ERROR_UNSUPPORTED: c_int = -1018;
+pub const XMF_WEBM_ERROR_TRACK: c_int = -1019;
+
+pub const XMF_WEBM_CONTAINER_WEBM: u32 = 1;
+pub const XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS: u32 = 1;
 
 pub const XMF_WEBM_PROBLEM_UNFINISHED: u32 = 1;
 pub const XMF_WEBM_PROBLEM_TRUNCATED: u32 = 2;

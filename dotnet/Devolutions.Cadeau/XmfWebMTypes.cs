@@ -62,6 +62,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>The native library was built without this function.</summary>
         Unsupported = -1018,
+
+        /// <summary>The output cannot have one of the video or audio tracks.</summary>
+        Track = -1019,
     }
 
     public class XmfWebMException : IOException

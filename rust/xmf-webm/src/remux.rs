@@ -33,6 +33,11 @@ pub enum RemuxError {
     Mux(MuxError),
     /// There is no frame between the times.
     NothingToCopy,
+    /// A WebM file cannot have one of the video or audio tracks.
+    Unsupported {
+        /// How many tracks would have to be left out, with those of text.
+        left_out: usize,
+    },
     /// A recording cannot follow the previous ones in the same file.
     Mismatch(Mismatch),
     /// The header of the other recording cannot be used for this one.
@@ -65,6 +70,7 @@ impl fmt::Display for RemuxError {
             Self::Parse(_) => write!(f, "failed to read the recording"),
             Self::Mux(_) => write!(f, "failed to write the recording"),
             Self::NothingToCopy => write!(f, "there is no frame to copy"),
+            Self::Unsupported { .. } => write!(f, "a WebM file cannot have one of the tracks"),
             Self::Mismatch(mismatch) => write!(f, "the recordings cannot be joined: {mismatch}"),
             Self::WrongHeader(mismatch) => write!(f, "the other recording has another header: {mismatch}"),
         }
@@ -77,7 +83,7 @@ impl error::Error for RemuxError {
             Self::Open(error) => Some(error),
             Self::Parse(error) => Some(error),
             Self::Mux(error) => Some(error),
-            Self::NothingToCopy | Self::Mismatch(_) | Self::WrongHeader(_) => None,
+            Self::NothingToCopy | Self::Unsupported { .. } | Self::Mismatch(_) | Self::WrongHeader(_) => None,
         }
     }
 }

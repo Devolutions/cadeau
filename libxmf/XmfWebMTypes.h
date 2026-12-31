@@ -42,6 +42,8 @@ typedef enum
 	XMF_WEBM_ERROR_DIFFERENT_KEY = -1017,
 	/** This library was built without this function. */
 	XMF_WEBM_ERROR_UNSUPPORTED = -1018,
+	/** The output cannot have one of the video or audio tracks. */
+	XMF_WEBM_ERROR_TRACK = -1019,
 } XmfWebMError;
 
 typedef enum

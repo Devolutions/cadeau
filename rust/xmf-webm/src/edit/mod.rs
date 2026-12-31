@@ -4,6 +4,7 @@
 //! played earlier than its timestamp by that much. "Played" times are those without the delay, and can be negative.
 
 mod clock;
+mod convert;
 mod copy;
 mod cut;
 mod join;
@@ -18,6 +19,7 @@ use std::io::{BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
+pub use convert::{convert_to_webm, UnsupportedTracks};
 pub use copy::{copy_header, CopyWriter};
 pub use cut::cut;
 pub use join::join;
@@ -30,7 +32,7 @@ use crate::header::{SegmentHeader, Track};
 use crate::metadata::{SimpleTag, Tag};
 use crate::reader::{Packet, Reader};
 use crate::remux::{open_input, RemuxError};
-use crate::{ParseError, TrackEncoding};
+use crate::{ParseError, TrackEncoding, ZlibDecoder};
 
 /// Part of a recording that was copied, or removed. The times are those of the recording, in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,32 @@ pub fn cut_file(
     let plan = cut::Plan::new(&mut reader, start_ns, end_ns)?;
     let output = input.id.create_other(output.as_ref())?;
     plan.write(&mut reader, output).map(|(_, part)| part)
+}
+
+/// Writes the recording at `input` again as a WebM file at `output`, which is created or replaced. Returns the number of tracks that
+/// were left out.
+///
+/// This is [`convert_to_webm`] for files. `zlib` reads tracks that are compressed. The input is never modified. The output is not
+/// touched when a track is refused, when there is nothing to copy, or when it is the same file. When the copy fails later, the
+/// output is left incomplete.
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when a file cannot be opened, or when both paths lead to the same file. On Windows, this
+///   includes an input that is open for writing elsewhere.
+/// - The cases listed by [`convert_to_webm`] and [`Reader::new`].
+pub fn convert_file_to_webm(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    unsupported: UnsupportedTracks,
+    zlib: impl ZlibDecoder + Send + Sync + 'static,
+) -> Result<usize, RemuxError> {
+    let input = InputFile::open(input.as_ref())?;
+    let mut reader = Reader::new_matroska(input.file)?;
+    reader.set_zlib_decoder(zlib);
+    let plan = convert::Plan::new(&mut reader, unsupported)?;
+    let output = input.id.create_other(output.as_ref())?;
+    plan.write(&mut reader, output).map(|(_, left_out)| left_out)
 }
 
 /// Writes recordings one after the other in a file at `output`, which is created or replaced.

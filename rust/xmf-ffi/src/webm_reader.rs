@@ -26,7 +26,7 @@ use crate::{guard, path, XmfWebMAttachment, XmfWebMChapter, XmfWebMFrame, XmfWeb
 /// Codec ID of H.264 frames that have lengths instead of start codes.
 const H264_ID: &[u8] = b"V_MPEG4/ISO/AVC";
 
-struct Inflate;
+pub(crate) struct Inflate;
 
 impl ZlibDecoder for Inflate {
     fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {

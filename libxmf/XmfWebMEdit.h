@@ -6,7 +6,7 @@
 #include "XmfWebMTypes.h"
 
 /**
- * Cuts, joins and splits WebM files.
+ * Cuts, joins, splits and converts WebM files.
  *
  * The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters
  * and tags are kept. Files whose frames are compressed are refused. Times are in nanoseconds. Paths are in UTF-8. An
@@ -23,6 +23,19 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+	/** Kinds of files that XmfWebM_ConvertContainer makes. */
+	typedef enum
+	{
+		XMF_WEBM_CONTAINER_WEBM = 1,
+	} XmfWebMContainer;
+
+	/** Flags of XmfWebM_ConvertContainer. */
+	typedef enum
+	{
+		/** Leaves out the video and audio tracks that the output cannot have, instead of failing. */
+		XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS = 1,
+	} XmfWebMConvertFlags;
 
 	/**
 	 * Copies what is between two times.
@@ -72,6 +85,22 @@ extern "C" {
 	 * @return Number of files, or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfWebM_SplitFile(const char* inputPath, const char* outputPath, uint64_t maxDuration, uint64_t maxSize);
+
+	/**
+	 * Copies a Matroska file (.mkv) to a WebM file, without encoding it again.
+	 *
+	 * The video must be in VP8, VP9 or AV1, and the sound in Opus or Vorbis. SRT subtitles become WebVTT ones: they keep their
+	 * times, and bold, italic and underlined text, but not their colors and positions. Other subtitles and attachments are left
+	 * out. Unlike with the other functions, the frames can be compressed with zlib.
+	 *
+	 * @param container  XMF_WEBM_CONTAINER_WEBM.
+	 * @param flags      XmfWebMConvertFlags, or 0.
+	 * @param leftOut    Number of tracks that are not in the output, or that would not be when the error is XMF_WEBM_ERROR_TRACK.
+	 *                   It is 0 after other errors. It can be null.
+	 * @return 0 or an XmfWebMError. After XMF_WEBM_ERROR_TRACK and XMF_WEBM_ERROR_NOTHING, which means that no video or sound is
+	 *         left, the output was not touched.
+	 */
+	XMF_EXPORT int XmfWebM_ConvertContainer(const char* inputPath, const char* outputPath, uint32_t container, uint32_t flags, uint32_t* leftOut);
 
 #ifdef __cplusplus
 }

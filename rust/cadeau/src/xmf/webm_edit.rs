@@ -1,4 +1,4 @@
-//! Cuts, joins and splits WebM files.
+//! Cuts, joins, splits and converts WebM files.
 //!
 //! The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters and tags
 //! are kept. An output cannot be one of the inputs. After an error, it can be incomplete.
@@ -12,7 +12,10 @@ use std::path::Path;
 use std::ptr;
 use std::time::Duration;
 
-use xmf_sys::{XmfWebM_CutFile, XmfWebM_JoinFiles, XmfWebM_SplitFile};
+use xmf_sys::{
+    XmfWebM_ConvertContainer, XmfWebM_CutFile, XmfWebM_JoinFiles, XmfWebM_SplitFile, XMF_WEBM_CONTAINER_WEBM,
+    XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
+};
 
 use crate::xmf::webm::{nanoseconds, WebmError};
 
@@ -160,6 +163,74 @@ pub fn webm_split(
     };
     let count = WebmError::check(result)?;
     usize::try_from(count).map_err(|_| WebmError::Unexpected)
+}
+
+/// What [`webm_from_matroska`] does with a video or audio track that a WebM file cannot have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebmUnsupportedTracks {
+    /// It fails, and does not touch the output.
+    #[default]
+    Refuse,
+    LeaveOut,
+}
+
+/// Why a file could not be converted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebmConvertError {
+    pub error: WebmError,
+    /// Number of tracks that would be left out, when the error is [`WebmError::Track`].
+    pub left_out: usize,
+}
+
+impl fmt::Display for WebmConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("failed to convert the file")
+    }
+}
+
+impl std::error::Error for WebmConvertError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Copies a Matroska file (.mkv) to a WebM file, without encoding it again, and returns the number of tracks that were left out.
+///
+/// The video must be in VP8, VP9 or AV1, and the sound in Opus or Vorbis. SRT subtitles become WebVTT ones: they keep their times,
+/// and bold, italic and underlined text, but not their colors and positions. Other subtitles and attachments are left out. The
+/// frames can be compressed with zlib.
+///
+/// # Errors
+///
+/// [`WebmError::Track`] means that a video or audio track has another codec. [`WebmError::Nothing`] means that no video or sound
+/// is left. The output is not touched in both cases.
+pub fn webm_from_matroska(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    unsupported: WebmUnsupportedTracks,
+) -> Result<usize, WebmConvertError> {
+    let general = |error| WebmConvertError { error, left_out: 0 };
+    let input = to_c_path(input.as_ref()).map_err(general)?;
+    let output = to_c_path(output.as_ref()).map_err(general)?;
+    let flags = match unsupported {
+        WebmUnsupportedTracks::Refuse => 0,
+        WebmUnsupportedTracks::LeaveOut => XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
+    };
+    let mut left_out = 0;
+    // SAFETY: The paths are null-terminated, and `left_out` is writable.
+    let result = unsafe {
+        XmfWebM_ConvertContainer(
+            input.as_ptr(),
+            output.as_ptr(),
+            XMF_WEBM_CONTAINER_WEBM,
+            flags,
+            &mut left_out,
+        )
+    };
+    let left_out = usize::try_from(left_out).unwrap_or(usize::MAX);
+    WebmError::check(result).map_err(|error| WebmConvertError { error, left_out })?;
+    Ok(left_out)
 }
 
 pub(super) fn to_c_path(path: &Path) -> Result<CString, WebmError> {

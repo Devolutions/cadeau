@@ -190,6 +190,7 @@ pub mod raw {
             fn XmfVideoDecoder_ToBgra(decoder: *mut XmfVideoDecoder, bgra: *mut u8, width: u32, height: u32, stride: u32) -> c_int,
 
             // Editing
+            fn XmfWebM_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,
             fn XmfWebM_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, realStart: *mut u64) -> c_int,
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,

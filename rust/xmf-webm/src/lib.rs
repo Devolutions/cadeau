@@ -62,15 +62,16 @@ mod order;
 mod parse;
 mod reader;
 mod remux;
+mod srt;
 mod text;
 mod vp9;
 
 pub use attachment::Attachment;
 pub use av1::Av1Config;
 pub use edit::{
-    check_file, copy_header, cut, cut_file, join, join_files, repair_file, repair_file_and_check_pictures,
-    repair_file_without_invalid_pictures, shorten, shorten_file, split, split_file, CopyWriter, JoinError, Part,
-    Problem, ProblemKind, Recovery, SplitLimits,
+    check_file, convert_file_to_webm, convert_to_webm, copy_header, cut, cut_file, join, join_files, repair_file,
+    repair_file_and_check_pictures, repair_file_without_invalid_pictures, shorten, shorten_file, split, split_file,
+    CopyWriter, JoinError, Part, Problem, ProblemKind, Recovery, SplitLimits, UnsupportedTracks,
 };
 pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};

@@ -365,6 +365,8 @@ $env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-
 `XmfWebM_CutFile`, `XmfWebM_JoinFiles` and `XmfWebM_SplitFile` are new. They call `cut_file`, `join_files` and `split_file` of `xmf-webm`,
 see its notes.
 
+`XmfWebM_ConvertContainer` is new too, and calls `convert_file_to_webm`. The kind of container is an argument, so that others can be added.
+
 ## Checking and repairing WebM files
 
 `XmfWebM_CheckFile` and `XmfWebM_RepairFile` are new. They call `Recovery` of `xmf-webm`, see its notes. With `XMF_WEBM_CHECK_PICTURES`, each

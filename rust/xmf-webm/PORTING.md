@@ -212,6 +212,17 @@ times again.
   - Recordings must have the same key IDs, for the same tracks. Using a key twice with the same IVs is not safe: this is not
     checked, and joining the two recordings does not change it.
 
+## From Matroska to WebM
+
+`convert_to_webm` copies the tracks that WebM allows. It fails when a video or audio track is not one of them, unless the caller
+agrees to leave it out, and always gives the number of tracks that are lost.
+
+- An SRT text is almost WebVTT. `&`, `<` and `>` are escaped, except in the tags for bold, italic and underlined text, which are the
+  same. `<br>` is a new line. `<font>`, `<s>` and settings such as `{\an8}` are removed. Any other `<...>` is text, as in FFmpeg.
+- Empty lines are removed, since they end a text in a WebVTT file. A text with nothing to show is not copied.
+- Matroska has its own way to store WebVTT, `S_TEXT/WEBVTT`. It is not read, so these tracks are left out, like ASS ones.
+- The file is not checked for the few other elements that WebM does not have: this crate never writes them.
+
 ## Checking and repairing
 
 `Recovery` is not in libxmf. It reads the headers of all the blocks, and does not trust the sizes of the clusters.

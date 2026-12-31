@@ -22,9 +22,10 @@ use xmf_sys::{
     XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED,
     XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME,
     XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
-    XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE, XMF_WEBM_ERROR_WRONG_KEY,
-    XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
-    XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
+    XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_TRACK, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE,
+    XMF_WEBM_ERROR_WRONG_KEY, XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED,
+    XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT,
+    XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -65,6 +66,8 @@ pub enum WebmError {
     DifferentKey,
     /// The library was built without this function.
     Unsupported,
+    /// The output cannot have one of the video or audio tracks.
+    Track,
     Unexpected,
 }
 
@@ -90,6 +93,7 @@ impl fmt::Display for WebmError {
             WebmError::WrongKey => "the key is not the one of the file",
             WebmError::DifferentKey => "the files are not encrypted with the same key",
             WebmError::Unsupported => "the library was built without this function",
+            WebmError::Track => "the output cannot have one of the tracks",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -117,6 +121,7 @@ impl WebmError {
             XMF_WEBM_ERROR_WRONG_KEY => Err(Self::WrongKey),
             XMF_WEBM_ERROR_DIFFERENT_KEY => Err(Self::DifferentKey),
             XMF_WEBM_ERROR_UNSUPPORTED => Err(Self::Unsupported),
+            XMF_WEBM_ERROR_TRACK => Err(Self::Track),
             _ => Err(Self::Unexpected),
         }
     }

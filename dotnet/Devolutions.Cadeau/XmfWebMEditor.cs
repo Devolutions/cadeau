@@ -6,7 +6,7 @@ using System.Text;
 namespace Devolutions.Cadeau
 {
     /// <summary>
-    /// Cuts, joins and splits WebM files. The frames are copied, and not encoded again: this is fast, and loses no quality.
+    /// Cuts, joins, splits and converts WebM files. The frames are copied, and not encoded again: this is fast, and loses no quality.
     /// Video, sound, text tracks, chapters and tags are kept. Times are in nanoseconds. An output cannot be one of the inputs.
     /// After an error, it can be incomplete.
     /// Encrypted files do not need their key: the copy has the same frames, which need the same key. If their packets of sound do
@@ -26,7 +26,14 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfWebM_SplitFile")]
             public static extern int SplitFile(byte[] inputPath, byte[] outputPath, ulong maxDuration, ulong maxSize);
+
+            [DllImport(Lib, EntryPoint = "XmfWebM_ConvertContainer")]
+            public static extern int ConvertContainer(byte[] inputPath, byte[] outputPath, uint container, uint flags, out uint leftOut);
         }
+
+        private const uint ContainerWebM = 1;
+
+        private const uint ConvertLeaveOutTracks = 1;
 
         /// <summary>
         /// Copies what is between two times. The copy starts at the key frame at or before the start, or at the start of the file
@@ -111,9 +118,46 @@ namespace Devolutions.Cadeau
             return XmfWebMException.Check(Ffi.SplitFile(input, output, maxDuration, maxSize));
         }
 
+        /// <summary>
+        /// Copies a Matroska file (.mkv) to a WebM file, without encoding it again. The video must be in VP8, VP9 or AV1, and the
+        /// sound in Opus or Vorbis. SRT subtitles become WebVTT ones: they keep their times, and bold, italic and underlined text,
+        /// but not their colors and positions. Other subtitles and attachments are left out. The frames can be compressed with zlib.
+        /// </summary>
+        /// <param name="leaveOutTracks">Leaves out the video and audio tracks that have other codecs, instead of failing.</param>
+        /// <returns>Number of tracks that were left out.</returns>
+        /// <exception cref="XmfWebMConvertException">
+        /// A file cannot be used, a <see cref="XmfWebMError.Track"/> has another codec, or there is
+        /// <see cref="XmfWebMError.Nothing"/> left. The output is not touched in the last two cases.
+        /// </exception>
+        public static int ConvertFromMatroska(string inputPath, string outputPath, bool leaveOutTracks = false)
+        {
+            byte[] input = ToUtf8(inputPath, nameof(inputPath));
+            byte[] output = ToUtf8(outputPath, nameof(outputPath));
+            uint flags = leaveOutTracks ? ConvertLeaveOutTracks : 0;
+            int result = Ffi.ConvertContainer(input, output, ContainerWebM, flags, out uint leftOut);
+            if (result < 0)
+            {
+                throw new XmfWebMConvertException((XmfWebMError)result, (int)leftOut);
+            }
+
+            return (int)leftOut;
+        }
+
         private static byte[] ToUtf8(string path, string name)
         {
             return path == null ? throw new ArgumentNullException(name) : Encoding.UTF8.GetBytes(path + "\0");
+        }
+    }
+
+    public class XmfWebMConvertException : XmfWebMException
+    {
+        /// <summary>Number of tracks that would be left out, when the error is <see cref="XmfWebMError.Track"/>.</summary>
+        public int LeftOutTracks { get; }
+
+        public XmfWebMConvertException(XmfWebMError error, int leftOutTracks)
+            : base(error)
+        {
+            this.LeftOutTracks = leftOutTracks;
         }
     }
 
