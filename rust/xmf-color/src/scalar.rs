@@ -49,7 +49,8 @@ pub fn yuv420_to_bgra(src: Yuv420<'_>, dst: &mut PlaneMut<'_>, size: Size) -> Re
 ///
 /// Fails without writing anything when a plane cannot hold a frame of this size.
 pub fn bgra_to_yuv444(src: Plane<'_>, dst: &mut Yuv444Mut<'_>, size: Size) -> Result<(), ConvertError> {
-    yuv444::forward(src, dst, size, luma_row, |bgra, u, v| {
+    yuv444::forward(src, dst, size, |bgra, y, u, v| {
+        luma_row(bgra, y);
         for ((pixel, u), v) in bgra.chunks_exact(BYTES_PER_PIXEL).zip(u).zip(v) {
             [*u, *v] = chroma([pixel[0], pixel[1], pixel[2]].map(i32::from));
         }

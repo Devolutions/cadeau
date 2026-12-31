@@ -5,7 +5,7 @@
 //! several times slower. What is left at the end of a row goes through the scalar version.
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, i32x8, u64x2, u8x16};
+use wide::{i16x8, i32x4, i32x8, u16x8, u64x2, u8x16};
 
 use crate::convert::Kernels;
 use crate::plane::BYTES_PER_PIXEL;
@@ -38,7 +38,7 @@ pub(crate) const PIXELS: usize = 16;
 pub(crate) const BYTES: usize = PIXELS * BYTES_PER_PIXEL;
 
 /// Selects the low byte of each 16-bit lane.
-const LOW_BYTES: i16x8 = i16x8::new([0xFF; 8]);
+pub(crate) const LOW_BYTES: i16x8 = i16x8::new([0xFF; 8]);
 
 /// Selects the low half of each 64-bit lane.
 const LOW_HALVES: u64x2 = u64x2::new([0xFFFF_FFFF; 2]);
@@ -49,11 +49,8 @@ fn luma_row(bgra: &[u8], y: &mut [u8]) {
     let mut y = y.chunks_exact_mut(PIXELS);
 
     for (bgra, y) in bgra.by_ref().zip(y.by_ref()) {
-        let luma = load(bgra).map(|pixels| {
-            let (br, ga) = split_channels(pixels);
-            weigh(br, ga, [18, 54], 183) >> 8
-        });
-        y.copy_from_slice(&narrow(luma).to_array());
+        let [low, high] = load_channels(bgra).map(luma);
+        y.copy_from_slice(&u8x16::narrow_i16x8(low, high).to_array());
     }
 
     let mut bgra = bgra.remainder().chunks_exact(BYTES / 4);
@@ -85,17 +82,17 @@ fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
     let chroma_rows = u.chunks_exact_mut(PIXELS / 2).zip(v.chunks_exact_mut(PIXELS / 2));
 
     for ((top, bottom), (u, v)) in rows.zip(chroma_rows) {
-        let (top, bottom) = (load(top), load(bottom));
-        let mut chroma = [i32x4::ZERO; 4];
-
-        for ((chroma, top), bottom) in chroma.iter_mut().zip(top).zip(bottom) {
-            *chroma = chroma_of_blocks(top, bottom);
-        }
-
-        // U and V alternate, so each 16-bit lane has a U in its low byte and a V in its high byte.
-        let pairs: i16x8 = cast(narrow(chroma));
-        let high_bytes: i16x8 = pairs >> 8;
-        let planes: [[u8; PIXELS / 2]; 2] = cast(u8x16::narrow_i16x8(pairs & LOW_BYTES, high_bytes & LOW_BYTES));
+        let (top, bottom) = (load_channels(top), load_channels(bottom));
+        // The average of each block, for B, G and R.
+        let [b, g, r] = [0, 1, 2].map(|channel| {
+            let [low, high] = [0, 1].map(|half| {
+                let sums: i32x4 = (top[half][channel] + bottom[half][channel]).dot(i16x8::splat(1));
+                sums >> 2
+            });
+            i16x8::from_i32x8_saturate(cast([low, high]))
+        });
+        let [new_u, new_v] = chroma([b, g, r]);
+        let planes: [[u8; PIXELS / 2]; 2] = cast(u8x16::narrow_i16x8(new_u, new_v));
         u.copy_from_slice(&planes[0]);
         v.copy_from_slice(&planes[1]);
     }
@@ -116,6 +113,62 @@ fn chroma_row(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
     }
 
     scalar::chroma_row(top_rest, bottom_rest, u_rest, v_rest);
+}
+
+/// Loads 16 pixels, as B, G and R of the first 8 ones and then of the others.
+#[inline]
+fn load_channels(bgra: &[u8]) -> [[i16x8; 3]; 2] {
+    let [first, second, third, fourth] = load(bgra).map(split_channels);
+    [[first, second], [third, fourth]].map(|[(br0, ga0), (br1, ga1)]| {
+        let br: i16x8 = cast(u8x16::narrow_i16x8(br0, br1));
+        let ga: i16x8 = cast(u8x16::narrow_i16x8(ga0, ga1));
+        let r: i16x8 = br >> 8;
+        [br & LOW_BYTES, ga & LOW_BYTES, r & LOW_BYTES]
+    })
+}
+
+/// Same formula as the scalar version. The sum fits in 16 bits without a sign.
+#[inline]
+fn luma([b, g, r]: [i16x8; 3]) -> i16x8 {
+    let sum: u16x8 = cast(weigh_channels([b, g, r], [18, 183, 54]));
+    cast(sum >> 8)
+}
+
+/// U and V, with the same formulas as the scalar version. The sums fit in 16 bits with a sign.
+#[inline]
+fn chroma(bgr: [i16x8; 3]) -> [i16x8; 2] {
+    [[128, -99, -29], [-12, -116, 128]].map(|weights| {
+        let difference: i16x8 = weigh_channels(bgr, weights) >> 8;
+        difference + i16x8::splat(128)
+    })
+}
+
+#[inline]
+fn weigh_channels([b, g, r]: [i16x8; 3], [b_weight, g_weight, r_weight]: [i16; 3]) -> i16x8 {
+    b * i16x8::splat(b_weight) + g * i16x8::splat(g_weight) + r * i16x8::splat(r_weight)
+}
+
+/// Y, U and V of 16 pixels.
+#[derive(Clone, Copy)]
+pub(crate) struct YuvBlock {
+    pub(crate) y: u8x16,
+    pub(crate) u: u8x16,
+    pub(crate) v: u8x16,
+}
+
+impl YuvBlock {
+    #[inline]
+    pub(crate) fn new(bgra: &[u8]) -> Self {
+        let [low, high] = load_channels(bgra).map(|bgr| {
+            let [u, v] = chroma(bgr);
+            [luma(bgr), u, v]
+        });
+        Self {
+            y: u8x16::narrow_i16x8(low[0], high[0]),
+            u: u8x16::narrow_i16x8(low[1], high[1]),
+            v: u8x16::narrow_i16x8(low[2], high[2]),
+        }
+    }
 }
 
 /// Computes U and V for two blocks of 2x2 pixels, in the order U0, V0, U1, V1.
@@ -252,26 +305,42 @@ fn bgra_block<const N: usize>(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
     // Even and odd pixels, so that each lane matches one sample of U and V.
     let shifted: i16x8 = luma >> 8;
     let (even, odd) = (luma & LOW_BYTES, shifted & LOW_BYTES);
-    let color = |offset: i16x8| {
-        let (even, odd) = (even + offset, odd + offset);
-        u8x16::unpack_low(u8x16::narrow_i16x8(even, even), u8x16::narrow_i16x8(odd, odd))
-    };
-    let b = color(u + ((u * i16x8::splat(219)) >> 8));
-    let g = color((u * i16x8::splat(-48) - v * i16x8::splat(120)) >> 8);
-    let r = color(v + ((v * i16x8::splat(147)) >> 8));
+    let [b, g, r] = color_offsets(u, v);
+    let color = |offset: i16x8| interleave(even + offset, odd + offset);
+    let pixels = pack_pixels(color(b), color(g), color(r));
+    let len = N * BYTES_PER_PIXEL;
+    bgra[..len].copy_from_slice(&pixels[..len]);
+}
 
+/// What to add to Y for B, G and R. 128 is already subtracted from U and V.
+#[inline]
+pub(crate) fn color_offsets(u: i16x8, v: i16x8) -> [i16x8; 3] {
+    [
+        u + ((u * i16x8::splat(219)) >> 8),
+        (u * i16x8::splat(-48) - v * i16x8::splat(120)) >> 8,
+        v + ((v * i16x8::splat(147)) >> 8),
+    ]
+}
+
+/// Limits the values of the even and odd pixels to bytes, and puts them in order.
+#[inline]
+pub(crate) fn interleave(even: i16x8, odd: i16x8) -> u8x16 {
+    u8x16::unpack_low(u8x16::narrow_i16x8(even, even), u8x16::narrow_i16x8(odd, odd))
+}
+
+/// Makes 16 opaque pixels.
+#[inline]
+pub(crate) fn pack_pixels(b: u8x16, g: u8x16, r: u8x16) -> [u8; BYTES] {
     let (br_low, br_high) = (u8x16::unpack_low(b, r), u8x16::unpack_high(b, r));
     let (g_low, g_high) = (u8x16::unpack_low(g, u8x16::ZERO), u8x16::unpack_high(g, u8x16::ZERO));
     // The alpha is set last, because the compiler makes slow code from an unpack with 255.
     let opaque: u8x16 = cast([[0u8, 0, 0, 0xFF]; 4]);
-    let pixels: [u8; BYTES] = cast([
+    cast([
         u8x16::unpack_low(br_low, g_low) | opaque,
         u8x16::unpack_high(br_low, g_low) | opaque,
         u8x16::unpack_low(br_high, g_high) | opaque,
         u8x16::unpack_high(br_high, g_high) | opaque,
-    ]);
-    let len = N * BYTES_PER_PIXEL;
-    bgra[..len].copy_from_slice(&pixels[..len]);
+    ])
 }
 
 /// Converts pixels two at a time.

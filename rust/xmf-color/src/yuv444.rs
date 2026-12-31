@@ -1,12 +1,12 @@
 //! YCbCr 4:4:4, where each pixel has its own chroma.
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, u8x16};
+use wide::{i16x8, u8x16};
 
-use crate::convert::{row_start, Kernels};
+use crate::convert::row_start;
 use crate::error::{ConvertError, PlaneName};
 use crate::plane::{check_planes, Chroma, Plane, PlaneMut, Size, Yuv444, Yuv444Mut, BYTES_PER_PIXEL};
-use crate::simd::{load, narrow, split_channels, weigh, Simd, BYTES, PIXELS};
+use crate::simd::{color_offsets, pack_pixels, YuvBlock, BYTES, PIXELS};
 
 /// Converts a BGRA frame to YCbCr 4:4:4.
 ///
@@ -17,7 +17,7 @@ use crate::simd::{load, narrow, split_channels, weigh, Simd, BYTES, PIXELS};
 ///
 /// Fails without writing anything when a plane cannot hold a frame of this size.
 pub fn bgra_to_yuv444(src: Plane<'_>, dst: &mut Yuv444Mut<'_>, size: Size) -> Result<(), ConvertError> {
-    forward(src, dst, size, Simd::luma_row, chroma_row)
+    forward(src, dst, size, yuv_row)
 }
 
 /// Converts a YCbCr 4:4:4 frame to BGRA, with an alpha of 255.
@@ -42,8 +42,7 @@ pub fn bgra_row_to_yuv444(bgra: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8])
     let bgra = row_start(PlaneName::Bgra, bgra, width.saturating_mul(BYTES_PER_PIXEL))?;
     row_start(PlaneName::U, u, width)?;
     row_start(PlaneName::V, v, width)?;
-    Simd::luma_row(bgra, y);
-    chroma_row(bgra, &mut u[..width], &mut v[..width]);
+    yuv_row(bgra, y, &mut u[..width], &mut v[..width]);
     Ok(())
 }
 
@@ -62,13 +61,12 @@ pub fn yuv444_row_to_bgra(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) -> Resu
     Ok(())
 }
 
-/// Converts with these functions for a row of luma, and for a row of U and V.
+/// Converts with this function for a row.
 pub(crate) fn forward(
     src: Plane<'_>,
     dst: &mut Yuv444Mut<'_>,
     size: Size,
-    luma_row: impl Fn(&[u8], &mut [u8]),
-    chroma_row: impl Fn(&[u8], &mut [u8], &mut [u8]),
+    yuv_row: impl Fn(&[u8], &mut [u8], &mut [u8], &mut [u8]),
 ) -> Result<(), ConvertError> {
     check_planes(
         size,
@@ -85,8 +83,7 @@ pub(crate) fn forward(
         let bgra = &src.data[line * src.stride..][..size.width * BYTES_PER_PIXEL];
         let [y, u, v] =
             [&mut dst.y, &mut dst.u, &mut dst.v].map(|plane| &mut plane.data[line * plane.stride..][..size.width]);
-        luma_row(bgra, y);
-        chroma_row(bgra, u, v);
+        yuv_row(bgra, y, u, v);
     }
     Ok(())
 }
@@ -121,38 +118,31 @@ pub(crate) fn backward(
     Ok(())
 }
 
-fn chroma_row(bgra: &[u8], u: &mut [u8], v: &mut [u8]) {
+/// Converts a row of BGRA to luma, U and V. The length of `y` is the width.
+pub(crate) fn yuv_row(bgra: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
     let mut bgra = bgra.chunks_exact(BYTES);
-    let mut u = u.chunks_exact_mut(PIXELS);
-    let mut v = v.chunks_exact_mut(PIXELS);
-    for ((bgra, u), v) in bgra.by_ref().zip(u.by_ref()).zip(v.by_ref()) {
-        let [new_u, new_v] = chroma_block(bgra);
-        u.copy_from_slice(&new_u);
-        v.copy_from_slice(&new_v);
+    let mut planes = [y, u, v].map(|plane| plane.chunks_exact_mut(PIXELS));
+    let [y, u, v] = &mut planes;
+    for (((bgra, y), u), v) in bgra.by_ref().zip(y).zip(u).zip(v) {
+        let block = YuvBlock::new(bgra);
+        y.copy_from_slice(block.y.as_array_ref());
+        u.copy_from_slice(block.u.as_array_ref());
+        v.copy_from_slice(block.v.as_array_ref());
     }
 
-    let (rest, u, v) = (bgra.remainder(), u.into_remainder(), v.into_remainder());
+    let rest = bgra.remainder();
     if !rest.is_empty() {
-        let mut block = [0; BYTES];
-        block[..rest.len()].copy_from_slice(rest);
-        let [new_u, new_v] = chroma_block(&block);
-        u.copy_from_slice(&new_u[..u.len()]);
-        v.copy_from_slice(&new_v[..v.len()]);
+        let mut pixels = [0; BYTES];
+        pixels[..rest.len()].copy_from_slice(rest);
+        let block = YuvBlock::new(&pixels);
+        for (plane, samples) in planes.into_iter().zip([block.y, block.u, block.v]) {
+            let plane = plane.into_remainder();
+            plane.copy_from_slice(&samples.as_array_ref()[..plane.len()]);
+        }
     }
 }
 
-/// Computes U and V for 16 pixels.
-#[inline]
-fn chroma_block(bgra: &[u8]) -> [[u8; PIXELS]; 2] {
-    // 128, scaled like the weights. Adding it before the shift is the same as adding 128 after.
-    let offset = i32x4::splat(128 << 8);
-    let pixels = load(bgra).map(split_channels);
-    [([128, -29], -99), ([-12, 128], -116)].map(|(br_weights, g_weight)| {
-        narrow(pixels.map(|(br, ga)| (weigh(br, ga, br_weights, g_weight) + offset) >> 8)).to_array()
-    })
-}
-
-fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
+pub(crate) fn bgra_row(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) {
     let mut planes = [y, u, v].map(|plane| plane.chunks_exact(PIXELS));
     let mut bgra = bgra.chunks_exact_mut(BYTES);
     let [y, u, v] = &mut planes;
@@ -186,25 +176,13 @@ fn bgra_block(planes: [&[u8]; 3]) -> [u8; BYTES] {
         .map(cast::<u8x16, i16x8>)
     });
     let half = |i: usize| {
-        let (y, u, v) = (y[i], u[i] - i16x8::splat(128), v[i] - i16x8::splat(128));
-        let b: i16x8 = y + u + ((u * i16x8::splat(219)) >> 8);
-        let g: i16x8 = y + ((u * i16x8::splat(-48) - v * i16x8::splat(120)) >> 8);
-        let r: i16x8 = y + v + ((v * i16x8::splat(147)) >> 8);
-        (b, g, r)
+        let middle = i16x8::splat(128);
+        color_offsets(u[i] - middle, v[i] - middle).map(|offset| y[i] + offset)
     };
-    let (low, high) = (half(0), half(1));
-    let b = u8x16::narrow_i16x8(low.0, high.0);
-    let g = u8x16::narrow_i16x8(low.1, high.1);
-    let r = u8x16::narrow_i16x8(low.2, high.2);
-
-    let (br_low, br_high) = (u8x16::unpack_low(b, r), u8x16::unpack_high(b, r));
-    let (g_low, g_high) = (u8x16::unpack_low(g, u8x16::ZERO), u8x16::unpack_high(g, u8x16::ZERO));
-    // As for 4:2:0, the alpha is set last.
-    let opaque: u8x16 = cast([[0u8, 0, 0, 0xFF]; 4]);
-    cast([
-        u8x16::unpack_low(br_low, g_low) | opaque,
-        u8x16::unpack_high(br_low, g_low) | opaque,
-        u8x16::unpack_low(br_high, g_high) | opaque,
-        u8x16::unpack_high(br_high, g_high) | opaque,
-    ])
+    let ([b_low, g_low, r_low], [b_high, g_high, r_high]) = (half(0), half(1));
+    pack_pixels(
+        u8x16::narrow_i16x8(b_low, b_high),
+        u8x16::narrow_i16x8(g_low, g_high),
+        u8x16::narrow_i16x8(r_low, r_high),
+    )
 }

@@ -73,6 +73,10 @@ YCbCr, on whole 1920x1200 frames:
 - `fearless_simd`, `archmage` and `wide` 0.8 or later were not tried, as they need Rust 1.89 or
   later. The workspace supports 1.74.
 
+From BGRA, the sums of all the formulas fit in 16 bits, although the products do not: those of U and V are between -32640 and 32640,
+and those of Y between 0 and 65025. So 8 values fit in a vector, instead of 4 with sums of 32 bits. This made BGRA to 4:2:0 1.2 to
+1.4 times as fast.
+
 Run `cargo run --release -p xmf-color --example color_speed` to time it again.
 
 ## Tests
