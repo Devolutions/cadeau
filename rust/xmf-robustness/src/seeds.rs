@@ -168,6 +168,43 @@ pub(crate) fn rdp() -> Vec<Seed> {
     seeds
 }
 
+/// Drawings for the server of RDP, for each codec with a fixed quality and with a bitrate.
+pub(crate) fn rdp_server() -> Vec<Seed> {
+    let area = |x: u8, y: u8, right: u8, bottom: u8| [x, 0, y, 0, right, 0, bottom, 0];
+    let mut seeds = Vec::new();
+    for codec in 0..3 {
+        for options in [2, 3, 12, 1] {
+            let mut data = vec![codec, 70, 0, 45, 0, options];
+            if options & 6 == 0 {
+                data.extend([40, 0]);
+            }
+            let mut starts = Vec::new();
+            let mut add = |action: &[u8]| {
+                starts.push(data.len());
+                data.push(33); // Milliseconds.
+                data.extend(action);
+            };
+            for i in 0..4 {
+                add(&[
+                    &[4][..],
+                    &area(5 * i, 9 * i, 30 + 8 * i, 20 + 4 * i),
+                    &[60 * i, 200, 17 * i, 0],
+                ]
+                .concat());
+                add(&[3]);
+                add(&[if i == 2 { 1 } else { 2 }]);
+            }
+            if options == 1 {
+                add(&[&[7][..], &area(3, 3, 60, 41), &[1, 2, 3, 4]].concat());
+                add(&[3]);
+                add(&[0]);
+            }
+            seeds.push(Seed { data, starts });
+        }
+    }
+    seeds
+}
+
 /// Makes inputs from the packets of streams: a whole one, its first packet, and its start with other options.
 fn streams(streams: &[Vec<Vec<u8>>]) -> Vec<Seed> {
     let mut seeds = Vec::new();

@@ -5,6 +5,8 @@
 //!
 //! - [`Message`] reads and writes the format: the regions that changed, and one or two H.264 pictures.
 //! - [`Client`] decodes the messages of a surface, and draws the regions in a BGRA image.
+//! - [`Server`] compares a BGRA image with the last one, and encodes the changes.
+//! - [`VideoDecoder`] reads the H.264 videos of the channels for videos and for cameras.
 //!
 //! The messages are the bitmap data of `RDPGFX_WIRE_TO_SURFACE_PDU_1`. The rest of the channel is not here.
 //!
@@ -16,10 +18,17 @@
 
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod client;
 mod message;
+mod server;
+mod split;
+mod video;
 mod views;
 
 pub use client::{Client, ClientConfig, ClientError, MainChroma, Surface};
 pub use message::{Codec, Message, ParseError, Region, Regions, View, WriteError};
+pub use server::{AuxiliaryView, Quality, Server, ServerConfig, ServerError, ServerMessage, Source};
+pub use video::{parameter_sets, VideoDecoder, VideoError, VideoFrame};
 pub use xmf_color::Rect;
+pub use xmf_h264::{ConfigError, DecodeError, EncodeError};

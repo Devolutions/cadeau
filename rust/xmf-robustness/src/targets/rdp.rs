@@ -1,6 +1,9 @@
 //! The graphics of RDP, with sequences of messages.
 
-use xmf_rdp::{Client, ClientConfig, Codec, MainChroma, Message, Region, Surface};
+use xmf_rdp::{
+    parameter_sets, AuxiliaryView, Client, ClientConfig, Codec, MainChroma, Message, Quality, Rect, Region, Server,
+    ServerConfig, ServerMessage, Source, Surface, VideoDecoder,
+};
 
 use crate::input::{Input, Packets};
 use crate::seeds;
@@ -15,7 +18,7 @@ const MAX_PIXELS: u64 = 1 << 16;
 const BYTES_PER_PIXEL: usize = 4;
 /// Bytes after each row.
 const PADDING: usize = 4;
-/// Alpha of the pixels that are not drawn. The client writes 255.
+/// What the surface has before the first message. The client writes 255 for alpha.
 const NOT_DRAWN: u8 = 3;
 
 struct Screen {
@@ -40,6 +43,7 @@ impl Screen {
     /// Returns whether the message is valid, and checks that only its regions are drawn.
     fn draw(&mut self, client: &mut Client, codec: Codec, message: &[u8]) -> bool {
         let stride = self.stride();
+        let before = self.data.clone();
         let surface = Surface {
             data: &mut self.data,
             stride,
@@ -54,12 +58,13 @@ impl Screen {
                 row[rect.x..rect.x + rect.width].fill(true);
             }
         }
-        for (row, expected) in self.data.chunks(stride).zip(expected.chunks(self.width)) {
-            let (pixels, padding) = row.split_at(self.width * BYTES_PER_PIXEL);
-            assert!(padding.iter().all(|&byte| byte == NOT_DRAWN));
-            for (pixel, &is_drawn) in pixels.chunks(BYTES_PER_PIXEL).zip(expected) {
-                assert_eq!(pixel[3] == 255, is_drawn);
-                assert!(is_drawn || pixel == [NOT_DRAWN; 4]);
+        let rows = self.data.chunks(stride).zip(before.chunks(stride));
+        for ((row, before), expected) in rows.zip(expected.chunks(self.width)) {
+            let end = self.width * BYTES_PER_PIXEL;
+            assert_eq!(row[end..], before[end..]);
+            let pixels = row[..end].chunks(BYTES_PER_PIXEL).zip(before.chunks(BYTES_PER_PIXEL));
+            for ((pixel, before), &is_drawn) in pixels.zip(expected) {
+                assert!(if is_drawn { pixel[3] == 255 } else { pixel == before });
             }
         }
         is_valid
@@ -100,6 +105,28 @@ fn check_format(codec: Codec, data: &[u8]) {
     assert_eq!(views(message), views(again));
 }
 
+/// Reads the bytes as a video in its own channel.
+fn check_video(data: &[u8]) {
+    let sets = parameter_sets(data);
+    assert_eq!(parameter_sets(&sets), sets);
+    let Ok(mut decoder) = VideoDecoder::new(&sets, MAX_PIXELS) else {
+        return;
+    };
+    if let Ok(Some(frame)) = decoder.decode(data) {
+        let (width, height) = (frame.width(), frame.height());
+        let stride = width * BYTES_PER_PIXEL;
+        let mut pixels = vec![0; stride * height];
+        let surface = Surface {
+            data: &mut pixels,
+            stride,
+            width,
+            height,
+        };
+        frame.draw(surface).expect("the surface has the size of the picture");
+        assert!(pixels.chunks(BYTES_PER_PIXEL).all(|pixel| pixel[3] == 255));
+    }
+}
+
 pub(super) fn client(data: &[u8]) {
     let mut input = Input(data);
     let mut config = ClientConfig::default();
@@ -110,6 +137,7 @@ pub(super) fn client(data: &[u8]) {
     for (kind, message) in Packets(input) {
         let codec = CODECS[usize::from(kind & CODEC) % CODECS.len()];
         check_format(codec, message);
+        check_video(message);
         let (width, height) = match kind & (SMALL | LARGE) {
             SMALL => (width - 21, height - 15),
             LARGE => (width + 40, height + 7),
@@ -131,4 +159,130 @@ pub(super) fn client(data: &[u8]) {
         screens.collect::<Vec<_>>()
     };
     assert!(show(&mut client) == show(&mut Client::new(config)));
+}
+
+/// Largest difference between a surface with large areas of one color and what the client shows.
+const MAX_ERROR: u8 = 20;
+/// Longest side of the surface of [`server`].
+const MAX_LEN: usize = 90;
+
+/// Draws in a surface, encodes the changes, and compares what a client shows.
+pub(super) fn server(data: &[u8]) {
+    let mut input = Input(data);
+    let codec = CODECS[usize::from(input.byte()) % CODECS.len()];
+    let (width, height) = (1 + input.below(MAX_LEN), 1 + input.below(MAX_LEN));
+    let mut config = ServerConfig::new(width, height, codec);
+    let options = input.byte();
+    if options & 1 != 0 {
+        config.auxiliary_view = AuxiliaryView::WhenStill;
+    }
+    // Without a fixed quality, or with details in the colors, only the regions are checked.
+    let mut is_exact = options & 6 != 0;
+    config.quality = if is_exact {
+        Quality::Quantizer(1)
+    } else {
+        Quality::Bitrate(50_000 + u32::from(input.u16()) * 16)
+    };
+    config.threads = 1 + u32::from(options >> 3 & 1);
+    let mut server = Server::new(config).expect("the settings are valid");
+
+    let stride = width * BYTES_PER_PIXEL + PADDING;
+    let mut pixels = vec![200; stride * height];
+    let (mut client, mut screen) = (Client::default(), Screen::new(width, height));
+    let show = |client: &mut Client, screen: &mut Screen, message: ServerMessage<'_>| {
+        assert!(screen.draw(client, codec, message.data));
+        let ServerMessage { bounds, .. } = message;
+        assert!(bounds.x + bounds.width <= width && bounds.y + bounds.height <= height);
+    };
+    let mut time = 0;
+    let mut changed = Vec::new();
+    for _ in 0..64 {
+        if input.0.is_empty() {
+            break;
+        }
+        time += i64::from(input.byte());
+        match input.byte() % 8 {
+            0 => server.request_key_frame(),
+            // Another client.
+            1 => {
+                server.request_key_frame();
+                (client, screen) = (Client::default(), Screen::new(width, height));
+            }
+            2 => {
+                if let Some(message) = server.refine(time).expect("there is enough memory") {
+                    show(&mut client, &mut screen, message);
+                }
+            }
+            3 => {
+                let source = Source {
+                    data: &pixels,
+                    stride,
+                    width,
+                    height,
+                };
+                let message = server.encode(source, &changed, time).expect("the source is valid");
+                if let Some(message) = message {
+                    show(&mut client, &mut screen, message);
+                }
+                changed.clear();
+            }
+            kind => {
+                let [x, y, right, bottom] = [width, height, width, height].map(|len| input.below(len + 1));
+                let is_rough = kind == 7;
+                is_exact &= !is_rough;
+                // The colors of 2x2 pixels are the same, except in rough areas.
+                let even = |value: usize| if is_rough { value } else { value & !1 };
+                let (x, y) = (even(x.min(right)), even(y.min(bottom)));
+                let rect = Rect {
+                    x,
+                    y,
+                    width: right.max(x) - x,
+                    height: bottom.max(y) - y,
+                };
+                let end = |end: usize, len: usize| if is_rough { end } else { end.next_multiple_of(2) }.min(len);
+                let rect = Rect {
+                    width: end(rect.x + rect.width, width) - rect.x,
+                    height: end(rect.y + rect.height, height) - rect.y,
+                    ..rect
+                };
+                let color = [input.byte(), input.byte(), input.byte(), input.byte()];
+                for (i, row) in pixels.chunks_mut(stride).skip(rect.y).take(rect.height).enumerate() {
+                    let row = &mut row[rect.x * BYTES_PER_PIXEL..][..rect.width * BYTES_PER_PIXEL];
+                    for (j, pixel) in row.chunks_mut(BYTES_PER_PIXEL).enumerate() {
+                        let noise = if is_rough {
+                            ((i * 7) ^ (j * 13)).to_le_bytes()[0]
+                        } else {
+                            0
+                        };
+                        pixel.copy_from_slice(&color.map(|value| value ^ noise));
+                    }
+                }
+                changed.push(rect);
+            }
+        }
+    }
+
+    let source = Source {
+        data: &pixels,
+        stride,
+        width,
+        height,
+    };
+    let message = server.encode(source, &changed, time + 40).expect("the source is valid");
+    if let Some(message) = message {
+        show(&mut client, &mut screen, message);
+    }
+    if let Some(message) = server.refine(time + 80).expect("there is enough memory") {
+        show(&mut client, &mut screen, message);
+    }
+    if is_exact {
+        assert!(!server.can_refine());
+        for (row, shown) in pixels.chunks(stride).zip(screen.data.chunks(stride)) {
+            let row = row[..width * BYTES_PER_PIXEL].chunks(BYTES_PER_PIXEL);
+            for (pixel, shown) in row.zip(shown.chunks(BYTES_PER_PIXEL)) {
+                let is_close = pixel[..3].iter().zip(shown).all(|(a, b)| a.abs_diff(*b) <= MAX_ERROR);
+                assert!(is_close, "{pixel:?} is shown as {shown:?}");
+            }
+        }
+    }
 }
