@@ -1,0 +1,23 @@
+[package]
+name = "xmf-aes"
+version = "0.0.0"
+description = "AES for the encrypted recordings of XMF"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+rust-version = "1.89" # For `aes`.
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# AES comes from `picky`. The other crates are those that it uses: `cipher` to call it, and `aes` to erase the keys.
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
+cipher = { version = "0.5", default-features = false, features = ["zeroize"] }
+getrandom = { version = "0.4", default-features = false }
+picky = { version = "7.0.1", default-features = false, features = ["ssh"] }
+xmf-webm = { path = "../xmf-webm" }

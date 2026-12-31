@@ -10,6 +10,7 @@ members = [
   "xmf-vp9-avx2",
   "xmf-h264",
   "xmf-mp4",
+  "xmf-aes",
   "xmf-av1",
   "xmf-opus",
   "xmf-vorbis",

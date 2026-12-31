@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "C interface of the pure Rust parts of XMF, linked into the native library"
 publish = false # Only built by CMake, as part of the native library.
 edition.workspace = true
-rust-version = "1.89" # For `aes`, and 1.84 for `xmf-av1`.
+rust-version = "1.89" # For `xmf-aes`, and 1.84 for `xmf-av1`.
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND BSD-2-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx, `xmf-opus` from libopus, `xmf-vorbis` from libvorbis. `xmf-av1` has tables of the AV1 specification, and `xmf-h264` is derived from openh264.
 homepage.workspace = true
 repository.workspace = true
@@ -20,15 +20,11 @@ workspace = true
 [features]
 default = ["encryption"]
 # Recordings that need a key. Without it, the functions are there, but fail.
-encryption = ["dep:aes", "dep:cipher", "dep:getrandom", "dep:picky"]
+encryption = ["dep:xmf-aes"]
 
 [dependencies]
-# AES comes from `picky`. The other crates are those that it uses: `cipher` to call it, and `aes` to erase the keys.
-aes = { version = "0.9", default-features = false, features = ["zeroize"], optional = true }
-cipher = { version = "0.5", default-features = false, features = ["zeroize"], optional = true }
-getrandom = { version = "0.4", default-features = false, optional = true }
 miniz_oxide = "0.8" # Decompresses the frames of old Matroska files. `png` uses this version too.
-picky = { version = "7.0.1", default-features = false, features = ["ssh"], optional = true }
+xmf-aes = { path = "../xmf-aes", optional = true }
 xmf-color = { path = "../xmf-color" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }

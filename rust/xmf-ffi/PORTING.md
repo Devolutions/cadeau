@@ -447,7 +447,8 @@ of an encrypted recording has the same key and key ID, and new IVs. If the key i
 
 ## Encryption
 
-`encryption/` has the keys, and `XmfWebM_ChangeKey`. AES-128 in counter mode comes from `picky`, and `cipher` is only there to call it.
+`encryption/` has the keys, and `XmfWebM_ChangeKey`. AES-128 in counter mode is in the crate `xmf-aes`, which the command-line tool uses
+too. It comes from `picky`, and `cipher` is only there to call it.
 This is all behind the feature `encryption`, which is on by default: without it, all the functions exist, but they fail.
 
 - The feature `zeroize` of `aes` erases the key when it is not needed any more. The key is in a box, since moving it would leave copies.
@@ -456,7 +457,7 @@ This is all behind the feature `encryption`, which is on by default: without it,
 - `XmfWebM_ChangeKey` refuses an old key for a file that is not encrypted: the caller is wrong about this file. It also refuses a file
   whose tracks have several keys.
 
-`tests/encryption.rs` makes recordings with all the codecs, and reads them. The tests of AES have the results of NIST (SP 800-38A).
+`tests/encryption.rs` makes recordings with all the codecs, and reads them. The tests of `xmf-aes` have the results of NIST (SP 800-38A).
 
 Chromium plays the files with Clear Key. OpenSSL decrypts the packets that FFmpeg takes out of them to the same bytes as this library.
 FFmpeg 9.1 cannot decrypt WebM itself. It also reads WebVTT in its demuxer: after an encrypted event, it skips the rest of the cluster.

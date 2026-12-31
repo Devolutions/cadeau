@@ -1588,6 +1588,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmf-aes"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "cipher",
+ "getrandom",
+ "picky",
+ "xmf-webm",
+]
+
+[[package]]
 name = "xmf-av1"
 version = "0.0.0"
 dependencies = [
@@ -1611,14 +1622,11 @@ dependencies = [
 name = "xmf-ffi"
 version = "0.0.0"
 dependencies = [
- "aes",
- "cipher",
- "getrandom",
  "libloading",
  "miniz_oxide 0.8.9",
- "picky",
  "rustix",
  "windows-sys",
+ "xmf-aes",
  "xmf-av1",
  "xmf-color",
  "xmf-h264",
