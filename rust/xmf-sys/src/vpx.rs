@@ -138,6 +138,12 @@ pub enum XmfVpxEncoderPreset {
 /// Marks an [`XmfVpxEncoderQuantizerRange`] field as "keep the libvpx default".
 pub const XMF_VPX_UNSET: i32 = i32::MIN;
 
+/// Encodes the alpha of the images too. See [`XmfVpxEncoderQuantizerRange::transparency`].
+pub const XMF_VPX_TRANSPARENT: i32 = 1;
+
+/// Same as [`XMF_VPX_TRANSPARENT`], and the colors of the areas where the alpha is 0 become black.
+pub const XMF_VPX_TRANSPARENT_FLAT: i32 = 2;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct XmfVpxEncoderQuantizerRange {
@@ -146,6 +152,10 @@ pub struct XmfVpxEncoderQuantizerRange {
     pub max_quantizer: i32,
     /// `VPX_IMG_FMT_I420`, or `VPX_IMG_FMT_I444` for VP9. Unset is the first one. Older libraries ignore it.
     pub image_format: i32,
+    /// `XMF_VPX_OPAQUE` (or unset), [`XMF_VPX_TRANSPARENT`] or [`XMF_VPX_TRANSPARENT_FLAT`]. Older libraries ignore it.
+    pub transparency: i32,
+    /// Quantizer of the transparency, from 0 to 63. Older libraries ignore it.
+    pub alpha_quantizer: i32,
 }
 
 impl Default for XmfVpxEncoderQuantizerRange {
@@ -156,6 +166,8 @@ impl Default for XmfVpxEncoderQuantizerRange {
             min_quantizer: XMF_VPX_UNSET,
             max_quantizer: XMF_VPX_UNSET,
             image_format: XMF_VPX_UNSET,
+            transparency: XMF_VPX_UNSET,
+            alpha_quantizer: XMF_VPX_UNSET,
         }
     }
 }

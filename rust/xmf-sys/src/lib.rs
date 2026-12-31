@@ -323,6 +323,7 @@ pub mod raw {
             fn XmfVpxFrame_GetHeight(frame: *const XmfVpxFrame, layer: c_int) -> u32,
             fn XmfVpxFrame_GetSpatialLayerEncoded(frame: *const XmfVpxFrame, layer: c_int) -> u8,
             fn XmfVpxFrame_GetBuffer(frame: *const XmfVpxFrame, buffer: *mut *const u8, size: *mut usize) -> c_int,
+            fn XmfVpxFrame_GetAlpha(frame: *const XmfVpxFrame, buffer: *mut *const u8, size: *mut usize) -> c_int,
 
     );
 }

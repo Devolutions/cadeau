@@ -280,6 +280,64 @@ fn encoder_converts_bgra_images() {
     }
 }
 
+/// From the pixels of a program to a file, and back.
+#[cfg(not(feature = "dlopen"))]
+#[test]
+fn transparency_survives_a_file() {
+    use std::time::Duration;
+
+    use super::{VpxCodec, VpxTransparency};
+    use crate::xmf::decoder::VideoDecoder;
+    use crate::xmf::webm::{WebmCodec, WebmColors, WebmFrame, WebmReader, WebmTrack, WebmWriter};
+
+    // A blue square, half transparent, on a transparent background.
+    let (width, height) = (33, 19);
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| [255, 0, 0, if x >= 8 && y >= 8 { 128 } else { 0 }]));
+    let bgra: Vec<u8> = pixels.flatten().collect();
+
+    for (codec, webm_codec) in [(VpxCodec::VP8, WebmCodec::Vp8), (VpxCodec::VP9, WebmCodec::Vp9)] {
+        let path = std::env::temp_dir().join(format!("cadeau-alpha-{}-{codec:?}.webm", std::process::id()));
+        let builder = test_encoder(width, height).codec(codec).alpha_quantizer(4);
+        let mut encoder = builder
+            .transparency(VpxTransparency::KeepColors)
+            .build()
+            .expect("create encoder");
+        let mut writer = WebmWriter::to_file(&path).expect("create file");
+        let track = WebmTrack::video(webm_codec, width, height).with_colors(WebmColors::RECORDER);
+        let track = writer.add_track(&track.with_transparency()).expect("add track");
+        for time in 0u8..3 {
+            encoder
+                .encode_bgra(&bgra, 33 * 4, time.into(), 1, 0)
+                .expect("encode image");
+            let packet = encoder.packet_iterator().next().expect("encoded packet");
+            let frame = packet.frame().expect("encoded frame");
+            assert_eq!(frame.is_key_frame(), time == 0);
+            let (data, alpha) = (frame.buffer().expect("data"), frame.alpha().expect("alpha"));
+            let frame = WebmFrame::new(track, Duration::from_secs(time.into()), &data).with_keyframe(time == 0);
+            writer
+                .write_frame(&frame.with_alpha(Some(&alpha)))
+                .expect("write frame");
+        }
+        writer.finish().expect("finish file");
+
+        let mut reader = WebmReader::open(&path).expect("open file");
+        let mut decoder = VideoDecoder::for_track(&reader.tracks()[0], 1).expect("create decoder");
+        let mut count = 0;
+        while let Some(frame) = reader.next_frame().expect("read frame") {
+            decoder
+                .decode_with_alpha(frame.data, frame.alpha, frame.time)
+                .expect("decode frame");
+            let picture = decoder.next_frame().expect("decode picture").expect("picture");
+            let result = picture.to_bgra().expect("convert picture");
+            assert!(result.iter().zip(&bgra).all(|(a, b)| a.abs_diff(*b) <= 8));
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        drop(reader);
+        std::fs::remove_file(path).expect("remove file");
+    }
+}
+
 #[cfg(not(feature = "dlopen"))]
 #[test]
 fn encoder_rejects_invalid_quantizer_range() {

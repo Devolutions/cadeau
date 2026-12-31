@@ -10,10 +10,12 @@
 #include "XmfRecorder.h"
 #include "XmfRedactor.h"
 #include "XmfVideoDecoder.h"
+#include "XmfVpxEncoder.h"
 #include "XmfWebMEdit.h"
 #include "XmfWebMEncryption.h"
 #include "XmfWebMReader.h"
 #include "XmfWebMSignature.h"
+#include "XmfWebMWriter.h"
 
 #define WIDTH 640
 #define HEIGHT 360
@@ -178,6 +180,67 @@ static bool cut(const char* path, const char* output_path)
 	return XmfWebM_CutFile(path, output_path, 5 * second, 8 * second, &real_start) == 0;
 }
 
+/** Same as draw, but the background is transparent. The last byte of a pixel is the alpha. */
+static void draw_transparent(uint8_t* pixels, int index)
+{
+	draw(pixels, index);
+
+	for (int i = 0; i < STEP * HEIGHT; i += 4)
+		pixels[i + 3] = pixels[i] == 40 ? 0 : 255;
+}
+
+static bool save_transparent(const char* path, uint8_t* pixels)
+{
+	XmfVpxEncoderConfig config = {
+		.codec = VP9, .width = WIDTH, .height = HEIGHT, .bitrate = 2000, // In kbit/s.
+		.timebase_num = 1, .timebase_den = 1000, .threads = 1, .preset = XMF_VPX_PRESET_SANE
+	};
+	XmfVpxEncoderQuantizerRange options = {
+		.struct_size = sizeof(options), .min_quantizer = XMF_VPX_UNSET, .max_quantizer = XMF_VPX_UNSET,
+		.image_format = XMF_VPX_UNSET, .transparency = XMF_VPX_TRANSPARENT, .alpha_quantizer = XMF_VPX_UNSET
+	};
+	XmfVpxEncoder* encoder = XmfVpxEncoder_CreateEx(config, &options);
+	if (!encoder)
+		return false;
+
+	XmfWebMTrackInfo track = {
+		.struct_size = sizeof(track), .type = XMF_WEBM_VIDEO, .codec = XMF_WEBM_CODEC_VP9, .width = WIDTH, .height = HEIGHT,
+		.color_primaries = 1, .color_transfer = 13, .color_matrix = 1, .color_range = 2, // Those of XmfVpxEncoder_EncodeBgra.
+		.flags = XMF_WEBM_TRACK_TRANSPARENT
+	};
+	XmfWebMWriter* writer = XmfWebMWriter_New();
+	XmfWebMWriter_SetFileName(writer, path);
+	bool success = XmfWebMWriter_AddTrack(writer, &track) == 1;
+
+	for (int i = 0; success && i < 50; i++)
+	{
+		draw_transparent(pixels, i);
+		success = XmfVpxEncoder_EncodeBgra(encoder, pixels, STEP, i * 40, 40, 0) == 0;
+
+		vpx_codec_iter_t position = NULL;
+		XmfVpxPacket* packet = XmfVpxEncoder_GetPacket(encoder, &position);
+		if (!packet)
+			continue; // The encoder dropped the picture, to stay under the bitrate.
+
+		XmfVpxFrame* encoded = XmfVpxPacket_GetFrame(packet);
+		XmfWebMFrame frame = { .struct_size = sizeof(frame), .track = 1, .time = i * 40000000ull };
+		frame.flags = XmfVpxFrame_GetFlags(encoded) & VPX_FRAME_IS_KEY ? XMF_WEBM_KEY_FRAME : 0;
+		XmfVpxFrame_GetBuffer(encoded, &frame.data, &frame.size);
+		XmfVpxFrame_GetAlpha(encoded, &frame.alpha, &frame.alpha_size);
+		success = success && XmfWebMWriter_WriteFrame(writer, &frame) == 0;
+
+		XmfVpxEncoder_FreeEncodedFrame((uint8_t*) frame.data);
+		XmfVpxEncoder_FreeEncodedFrame((uint8_t*) frame.alpha);
+		XmfVpxFrame_Destroy(encoded);
+		XmfVpxPacket_Destroy(packet);
+	}
+
+	success = XmfWebMWriter_Finish(writer) == 0 && success;
+	XmfWebMWriter_Free(writer);
+	XmfVpxEncoder_Destroy(encoder);
+	return success;
+}
+
 static bool convert_matroska(const char* path, const char* output_path)
 {
 	uint32_t left_out;
@@ -274,6 +337,7 @@ int main(void)
 	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm") &&
 	               convert("guide.webm", "guide.mp4") &&
 	               hide("guide.webm", "guide-hidden.webm") &&
+	               save_transparent("guide-transparent.webm", pixels) && decode("guide-transparent.webm") > 0 &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&
 	               record_signed("guide-signed.webm", pixels, signing_key) &&
 	               XmfWebM_GetPublicKey(signing_key, public_key) == 0 && is_unchanged("guide-signed.webm", public_key) &&

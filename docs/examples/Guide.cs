@@ -20,6 +20,8 @@ SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
 Convert("guide.webm", "guide.mp4");
 Hide("guide.webm", "guide-hidden.webm");
+SaveTransparent("guide-transparent.webm");
+int transparentCount = Decode("guide-transparent.webm");
 Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 byte[] signingKey = new byte[XmfWebMSignature.KeySize]; // A real key is random too.
@@ -27,7 +29,7 @@ RecordSigned("guide-signed.webm", signingKey);
 bool isUnchanged = IsUnchanged("guide-signed.webm", XmfWebMSignature.GetPublicKey(signingKey));
 
 pin.Free();
-bool success = count == 100 && isUnchanged;
+bool success = count == 100 && transparentCount > 0 && isUnchanged;
 Console.WriteLine(success ? "success" : "failure");
 return success ? 0 : 1;
 
@@ -39,6 +41,54 @@ void Draw(int index)
     {
         Array.Fill(pixels, (byte)200, y * Step + index * 8 % (Width - 100) * 4, 100 * 4);
     }
+}
+
+// Same as Draw, but the background is transparent. The last byte of a pixel is the alpha.
+void DrawTransparent(int index)
+{
+    Draw(index);
+    for (int i = 0; i < pixels.Length; i += 4)
+    {
+        pixels[i + 3] = pixels[i] == 40 ? (byte)0 : (byte)255;
+    }
+}
+
+void SaveTransparent(string path)
+{
+    var config = new XmfVpxEncoderConfig
+    {
+        Codec = XmfVpxCodec.VP9,
+        Width = Width,
+        Height = Height,
+        Bitrate = 2000, // In kbit/s.
+        TimebaseNumerator = 1,
+        TimebaseDenominator = 1000,
+        Threads = 1,
+        Preset = XmfVpxEncoderPreset.Sane,
+    };
+    using var encoder = new XmfVpxEncoder(config, new XmfVpxEncoderOptions { Transparency = XmfVpxTransparency.Transparent });
+    using var writer = new XmfWebMWriter(path);
+    uint track = writer.AddTrack(new XmfWebMTrack
+    {
+        Type = XmfWebMTrackType.Video,
+        Codec = XmfWebMCodec.VP9,
+        Width = Width,
+        Height = Height,
+        Colors = XmfWebMColors.Recorder,
+        IsTransparent = true,
+    });
+
+    for (int i = 0; i < 50; i++)
+    {
+        DrawTransparent(i);
+        XmfVpxEncodedFrame frame = encoder.Encode(picture, Step, i * 40, 40);
+        if (frame != null) // Otherwise the encoder dropped the picture, to stay under the bitrate.
+        {
+            writer.WriteFrame(track, frame, (ulong)i * 40_000_000);
+        }
+    }
+
+    writer.Finish();
 }
 
 void Record(string path)

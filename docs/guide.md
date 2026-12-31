@@ -8,8 +8,8 @@ The Rust and .NET packages have the same ones.
 - **Rust**: the crate `cadeau`. With its feature `dlopen`, first call `cadeau::xmf::init` with the path of the library.
 - **.NET**: the package `Devolutions.Cadeau`. [examples/Guide.cs](examples/Guide.cs) is a whole program.
 
-Pictures have 4 bytes per pixel: blue, green, red, and one that is ignored. The recorder counts time in milliseconds. All the other
-functions count in nanoseconds, and Rust has `Duration`.
+Pictures have 4 bytes per pixel: blue, green, red, and one that is ignored, except [for transparency](#save-pictures-with-transparency).
+The recorder counts time in milliseconds. All the other functions count in nanoseconds, and Rust has `Duration`.
 
 ## Record
 
@@ -528,6 +528,147 @@ return signature.HasEnd;
 - **Encryption.** A file can be signed and encrypted. Checking it does not need the key of the encryption.
 
 `XmfWebMSignature.h` has the details. MP4 files cannot be signed.
+
+## Save pictures with transparency
+
+`XmfVpxEncoder` encodes the pictures of a program with VP8 or VP9, and `XmfWebMWriter` saves them. The fourth byte of the pixels is
+then the alpha: 0 where the picture is transparent, and 255 where it is opaque.
+
+```c
+XmfVpxEncoderConfig config = {
+	.codec = VP9, .width = WIDTH, .height = HEIGHT, .bitrate = 2000, // In kbit/s.
+	.timebase_num = 1, .timebase_den = 1000, .threads = 1, .preset = XMF_VPX_PRESET_SANE
+};
+XmfVpxEncoderQuantizerRange options = {
+	.struct_size = sizeof(options), .min_quantizer = XMF_VPX_UNSET, .max_quantizer = XMF_VPX_UNSET,
+	.image_format = XMF_VPX_UNSET, .transparency = XMF_VPX_TRANSPARENT, .alpha_quantizer = XMF_VPX_UNSET
+};
+XmfVpxEncoder* encoder = XmfVpxEncoder_CreateEx(config, &options);
+if (!encoder)
+	return false;
+
+XmfWebMTrackInfo track = {
+	.struct_size = sizeof(track), .type = XMF_WEBM_VIDEO, .codec = XMF_WEBM_CODEC_VP9, .width = WIDTH, .height = HEIGHT,
+	.color_primaries = 1, .color_transfer = 13, .color_matrix = 1, .color_range = 2, // Those of XmfVpxEncoder_EncodeBgra.
+	.flags = XMF_WEBM_TRACK_TRANSPARENT
+};
+XmfWebMWriter* writer = XmfWebMWriter_New();
+XmfWebMWriter_SetFileName(writer, path);
+bool success = XmfWebMWriter_AddTrack(writer, &track) == 1;
+
+for (int i = 0; success && i < 50; i++)
+{
+	draw_transparent(pixels, i);
+	success = XmfVpxEncoder_EncodeBgra(encoder, pixels, STEP, i * 40, 40, 0) == 0;
+
+	vpx_codec_iter_t position = NULL;
+	XmfVpxPacket* packet = XmfVpxEncoder_GetPacket(encoder, &position);
+	if (!packet)
+		continue; // The encoder dropped the picture, to stay under the bitrate.
+
+	XmfVpxFrame* encoded = XmfVpxPacket_GetFrame(packet);
+	XmfWebMFrame frame = { .struct_size = sizeof(frame), .track = 1, .time = i * 40000000ull };
+	frame.flags = XmfVpxFrame_GetFlags(encoded) & VPX_FRAME_IS_KEY ? XMF_WEBM_KEY_FRAME : 0;
+	XmfVpxFrame_GetBuffer(encoded, &frame.data, &frame.size);
+	XmfVpxFrame_GetAlpha(encoded, &frame.alpha, &frame.alpha_size);
+	success = success && XmfWebMWriter_WriteFrame(writer, &frame) == 0;
+
+	XmfVpxEncoder_FreeEncodedFrame((uint8_t*) frame.data);
+	XmfVpxEncoder_FreeEncodedFrame((uint8_t*) frame.alpha);
+	XmfVpxFrame_Destroy(encoded);
+	XmfVpxPacket_Destroy(packet);
+}
+
+success = XmfWebMWriter_Finish(writer) == 0 && success;
+XmfWebMWriter_Free(writer);
+XmfVpxEncoder_Destroy(encoder);
+```
+
+```rust,no_run
+use cadeau::xmf::vpx::{VpxCodec, VpxEncoder, VpxEncoderPreset, VpxTransparency};
+use cadeau::xmf::webm::{WebmCodec, WebmColors, WebmFrame, WebmTrack, WebmWriter};
+use std::error::Error;
+use std::time::Duration;
+
+fn save_transparent(path: &str, pictures: &[Vec<u8>]) -> Result<(), Box<dyn Error>> {
+    let (width, height) = (640, 360);
+    let mut encoder = VpxEncoder::builder()
+        .codec(VpxCodec::VP9)
+        .width(width)
+        .height(height)
+        .bitrate(2000) // In kbit/s.
+        .timebase_num(1)
+        .timebase_den(1000)
+        .threads(1)
+        .preset(VpxEncoderPreset::Sane)
+        .transparency(VpxTransparency::KeepColors)
+        .build()?;
+    let mut writer = WebmWriter::to_file(path)?;
+    let track = WebmTrack::video(WebmCodec::Vp9, width, height)
+        .with_colors(WebmColors::RECORDER)
+        .with_transparency();
+    let track = writer.add_track(&track)?;
+
+    for (time, picture) in (0u32..).step_by(40).zip(pictures) {
+        encoder.encode_bgra(picture, 640 * 4, time.into(), 40, 0)?;
+        // There is no packet if the encoder dropped the picture, to stay under the bitrate.
+        for frame in encoder.packet_iterator().filter_map(|packet| packet.frame()) {
+            let (data, alpha) = (frame.buffer().ok_or("no data")?, frame.alpha());
+            let time = Duration::from_millis(time.into());
+            writer.write_frame(
+                &WebmFrame::new(track, time, &data)
+                    .with_alpha(alpha.as_deref())
+                    .with_keyframe(frame.is_key_frame()),
+            )?;
+        }
+    }
+    writer.finish()?;
+    Ok(())
+}
+```
+
+```csharp
+var config = new XmfVpxEncoderConfig
+{
+    Codec = XmfVpxCodec.VP9,
+    Width = Width,
+    Height = Height,
+    Bitrate = 2000, // In kbit/s.
+    TimebaseNumerator = 1,
+    TimebaseDenominator = 1000,
+    Threads = 1,
+    Preset = XmfVpxEncoderPreset.Sane,
+};
+using var encoder = new XmfVpxEncoder(config, new XmfVpxEncoderOptions { Transparency = XmfVpxTransparency.Transparent });
+using var writer = new XmfWebMWriter(path);
+uint track = writer.AddTrack(new XmfWebMTrack
+{
+    Type = XmfWebMTrackType.Video,
+    Codec = XmfWebMCodec.VP9,
+    Width = Width,
+    Height = Height,
+    Colors = XmfWebMColors.Recorder,
+    IsTransparent = true,
+});
+
+for (int i = 0; i < 50; i++)
+{
+    DrawTransparent(i);
+    XmfVpxEncodedFrame frame = encoder.Encode(picture, Step, i * 40, 40);
+    if (frame != null) // Otherwise the encoder dropped the picture, to stay under the bitrate.
+    {
+        writer.WriteFrame(track, frame, (ulong)i * 40_000_000);
+    }
+}
+
+writer.Finish();
+```
+
+- **Colors.** They must not be multiplied by the alpha: a half-transparent red pixel is `0, 0, 255, 128`.
+- **Hidden colors.** Those where the alpha is 0 are encoded too. If they are not simple, `XMF_VPX_TRANSPARENT_FLAT` makes the file smaller.
+- **Players.** Chrome, Edge and Firefox show the video over the page. Safari usually shows it as opaque, with the hidden colors: give
+  these a color that suits the page.
+- **Reading.** `XmfVideoDecoder` gives the alpha back: see [Decode](#decode).
 
 ## Matroska files
 

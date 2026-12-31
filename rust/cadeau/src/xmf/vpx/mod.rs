@@ -4,8 +4,8 @@ use std::ffi::c_int;
 
 use xmf_sys::{
     XmfVpxCodecType, XmfVpxDecoderError, XmfVpxEncoder, XmfVpxEncoderError, XmfVpxEncoder_FreeEncodedFrame,
-    XmfVpxFrame, XmfVpxFrame_Destroy, XmfVpxFrame_GetBuffer, XmfVpxFrame_GetDuration, XmfVpxFrame_GetFlags,
-    XmfVpxFrame_GetHeight, XmfVpxFrame_GetPartitionId, XmfVpxFrame_GetPts, XmfVpxFrame_GetSize,
+    XmfVpxFrame, XmfVpxFrame_Destroy, XmfVpxFrame_GetAlpha, XmfVpxFrame_GetBuffer, XmfVpxFrame_GetDuration,
+    XmfVpxFrame_GetFlags, XmfVpxFrame_GetHeight, XmfVpxFrame_GetPartitionId, XmfVpxFrame_GetPts, XmfVpxFrame_GetSize,
     XmfVpxFrame_GetSpatialLayerEncoded, XmfVpxFrame_GetWidth, XmfVpxImage, XmfVpxImage_Destroy,
     XmfVpxImage_GetColorRange, XmfVpxImage_GetColorSpace, XmfVpxImage_GetFormat, XmfVpxImage_GetHeight,
     XmfVpxImage_GetPlane, XmfVpxImage_GetStride, XmfVpxImage_GetWidth, XmfVpxPacket, XmfVpxPacketKind,
@@ -22,7 +22,7 @@ mod encoder;
 mod tests;
 
 pub use decoder::{VpxDecoder, VpxDecoderBuilder};
-pub use encoder::{PacketIterator, VpxEncoder, VpxEncoderBuilder, VpxEncoderPreset};
+pub use encoder::{PacketIterator, VpxEncoder, VpxEncoderBuilder, VpxEncoderPreset, VpxTransparency};
 
 #[derive(Debug, Clone, Copy)]
 pub enum VpxCodec {
@@ -453,11 +453,37 @@ impl VpxFrame {
     }
 
     pub fn buffer(&self) -> Option<Vec<u8>> {
+        self.copy(|frame, buffer, size| {
+            // SAFETY: `copy` gives valid pointers.
+            unsafe { XmfVpxFrame_GetBuffer(frame, buffer, size) }
+        })
+    }
+
+    /// The transparency, for [`WebmFrame::with_alpha`](crate::xmf::webm::WebmFrame::with_alpha), if the encoder has
+    /// [`VpxEncoderBuilder::transparency`].
+    ///
+    /// It requires the XMF library written in Rust.
+    pub fn alpha(&self) -> Option<Vec<u8>> {
+        self.copy(|frame, buffer, size| {
+            // SAFETY: `copy` gives valid pointers.
+            unsafe { XmfVpxFrame_GetAlpha(frame, buffer, size) }
+        })
+    }
+
+    /// Whether the frame can be decoded without the previous ones.
+    pub fn is_key_frame(&self) -> bool {
+        /// `VPX_FRAME_IS_KEY`.
+        const KEY: u32 = 1;
+
+        self.flags() & KEY != 0
+    }
+
+    /// Calls a function that gives a copy, or null. Its arguments are the frame, which is valid, and pointers that are writable.
+    fn copy(&self, get: impl FnOnce(*const XmfVpxFrame, *mut *const u8, *mut usize) -> c_int) -> Option<Vec<u8>> {
         let mut buffer: *const u8 = std::ptr::null();
         let mut size: usize = 0;
 
-        // SAFETY: FFI call with no outstanding precondition.
-        let result = unsafe { XmfVpxFrame_GetBuffer(self.ptr, &mut buffer, &mut size) };
+        let result = get(self.ptr, &mut buffer, &mut size);
 
         if result == 0 && !buffer.is_null() {
             let mut vec = vec![0u8; size];
@@ -467,7 +493,7 @@ impl VpxFrame {
                 std::ptr::copy_nonoverlapping(buffer, vec.as_mut_ptr(), size);
             }
 
-            // SAFETY: XmfVpxFrame_GetBuffer allocated this copy for us, and it is not used after this call.
+            // SAFETY: The function allocated this copy for us, and it is not used after this call.
             unsafe {
                 XmfVpxEncoder_FreeEncodedFrame(buffer.cast_mut());
             }

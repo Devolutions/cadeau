@@ -4,7 +4,8 @@ use xmf_sys::{
     XmfVpxEncoder, XmfVpxEncoderConfig, XmfVpxEncoderErrorCode, XmfVpxEncoderQuantizerRange, XmfVpxEncoder_Create,
     XmfVpxEncoder_CreateEx, XmfVpxEncoder_Destroy, XmfVpxEncoder_EncodeBgra, XmfVpxEncoder_EncodeFrame,
     XmfVpxEncoder_Flush, XmfVpxEncoder_FreeEncodedFrame, XmfVpxEncoder_GetEncodedFrame,
-    XmfVpxEncoder_GetLastCreateError, XmfVpxEncoder_GetLastError, XmfVpxEncoder_GetPacket, XMF_VPX_UNSET,
+    XmfVpxEncoder_GetLastCreateError, XmfVpxEncoder_GetLastError, XmfVpxEncoder_GetPacket, XMF_VPX_TRANSPARENT,
+    XMF_VPX_TRANSPARENT_FLAT, XMF_VPX_UNSET,
 };
 
 use crate::xmf::vpx::{VpxCodec, VpxError, VpxImage, VpxImageFormat, VpxPacket};
@@ -14,6 +15,17 @@ pub enum VpxEncoderPreset {
     Default,
     Sane,
     BestPerformance,
+}
+
+/// How an encoder uses the alpha of the images. It is ignored by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VpxTransparency {
+    /// Leaves the colors as they are, even where nobody sees them.
+    KeepColors,
+    /// Makes the colors of the areas where the alpha is 0 black. The output is smaller if these colors are complex, such as a part of
+    /// a photo. Otherwise this gains nothing.
+    FlatColors,
 }
 
 pub struct VpxEncoderBuilder {
@@ -28,6 +40,8 @@ pub struct VpxEncoderBuilder {
     min_quantizer: Option<u8>,
     max_quantizer: Option<u8>,
     image_format: Option<VpxImageFormat>,
+    transparency: Option<VpxTransparency>,
+    alpha_quantizer: Option<u8>,
 }
 
 pub struct VpxEncoder {
@@ -67,7 +81,9 @@ impl VpxEncoder {
         Ok(())
     }
 
-    /// Same as [`Self::encode_frame`], with an image in BGRA that has the size of the encoder. The alpha is ignored.
+    /// Same as [`Self::encode_frame`], with an image in BGRA that has the size of the encoder.
+    ///
+    /// The alpha is ignored, unless the encoder has [`VpxEncoderBuilder::transparency`].
     ///
     /// The rows are `stride` bytes apart. The image is converted to the format of the encoder, with the colors of
     /// [`Recorder`](crate::xmf::recorder::Recorder): BT.709 and the full range. The stream does not tell this: a WebM file must.
@@ -227,6 +243,8 @@ impl VpxEncoderBuilder {
             min_quantizer: None,
             max_quantizer: None,
             image_format: None,
+            transparency: None,
+            alpha_quantizer: None,
         }
     }
 
@@ -312,6 +330,30 @@ impl VpxEncoderBuilder {
         self
     }
 
+    /// Encodes the alpha of the images too, for [`VpxFrame::alpha`](crate::xmf::vpx::VpxFrame::alpha).
+    ///
+    /// Only [`VpxEncoder::encode_bgra`] can then be used, and the colors must not be multiplied by the alpha. The bitrate and the
+    /// other quantizers are for the colors only. This needs a second encoder: an image of 1280x720 usually takes 1 to 5 ms more, and the
+    /// memory increases by 10 bytes per pixel for VP8, and by 20 for VP9.
+    ///
+    /// Chrome, Edge and Firefox show the transparency. Safari shows the videos as opaque: WebKit only got the transparency in November 2026.
+    ///
+    /// Setting it requires the XMF library written in Rust: older ones ignore it.
+    #[must_use]
+    pub fn transparency(mut self, transparency: VpxTransparency) -> Self {
+        self.transparency = Some(transparency);
+        self
+    }
+
+    /// Sets the quantizer of the transparency, in `0..=63`. Lower values give a better quality.
+    ///
+    /// It is the same for all the frames. Unset is 12, where no difference is visible at the edges. 0 is lossless with VP9.
+    #[must_use]
+    pub fn alpha_quantizer(mut self, alpha_quantizer: u8) -> Self {
+        self.alpha_quantizer = Some(alpha_quantizer);
+        self
+    }
+
     pub fn build(self) -> Result<VpxEncoder, VpxError> {
         let preset = match self.preset {
             VpxEncoderPreset::Default => xmf_sys::XmfVpxEncoderPreset::Default,
@@ -330,7 +372,12 @@ impl VpxEncoderBuilder {
             preset,
         };
 
-        let ptr = if self.min_quantizer.is_none() && self.max_quantizer.is_none() && self.image_format.is_none() {
+        let is_usual = self.min_quantizer.is_none()
+            && self.max_quantizer.is_none()
+            && self.image_format.is_none()
+            && self.transparency.is_none()
+            && self.alpha_quantizer.is_none();
+        let ptr = if is_usual {
             // SAFETY: FFI call with no outstanding precondition.
             unsafe { XmfVpxEncoder_Create(config) }
         } else {
@@ -338,6 +385,12 @@ impl VpxEncoderBuilder {
                 min_quantizer: self.min_quantizer.map_or(XMF_VPX_UNSET, i32::from),
                 max_quantizer: self.max_quantizer.map_or(XMF_VPX_UNSET, i32::from),
                 image_format: self.image_format.map_or(XMF_VPX_UNSET, |format| format.0),
+                transparency: match self.transparency {
+                    None => XMF_VPX_UNSET,
+                    Some(VpxTransparency::KeepColors) => XMF_VPX_TRANSPARENT,
+                    Some(VpxTransparency::FlatColors) => XMF_VPX_TRANSPARENT_FLAT,
+                },
+                alpha_quantizer: self.alpha_quantizer.map_or(XMF_VPX_UNSET, i32::from),
                 ..XmfVpxEncoderQuantizerRange::default()
             };
             // SAFETY: `quantizer_range` is a valid, initialized struct that outlives the call.
