@@ -106,14 +106,16 @@ fn recordings_without_tags_are_the_same() {
     let record = || {
         recorder.record();
         let mut data = fs::read(&path).unwrap();
-        // The date of the recording, and the ID of its track, which is random.
-        for (id, len) in [([0x44, 0x61, 0x88], 8), ([0x73, 0xC5, 0x87], 7)] {
-            let start = data.windows(3).position(|bytes| bytes == id).unwrap() + 3;
-            data[start..start + len].fill(0);
+        // The date of the recording, and the ID of its track, which is random. Its first bytes can be zero, and are then left out.
+        for id in [[0x44, 0x61], [0x73, 0xC5]] {
+            let start = data.windows(2).position(|bytes| bytes == id).unwrap() + 2;
+            let len = usize::from(data[start] & 0x7F);
+            data[start + 1..][..len].fill(0);
         }
         data
     };
-    // The encoder can choose another speed when the computer is busy, which sometimes changes some bytes.
+    // The encoder can choose another speed when the computer is busy, which sometimes changes some bytes. The size of the ID can
+    // change too.
     let is_same = (0..10).any(|_| {
         let expected = record();
         assert!(recorder.set_tag("USER", Some("someone")));
