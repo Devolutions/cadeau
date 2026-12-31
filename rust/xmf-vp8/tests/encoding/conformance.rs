@@ -12,7 +12,7 @@ use xmf_vp8::{Decoder, DecoderConfig, Encoder};
 use crate::sequence::{Sequence, SEQUENCES};
 
 /// MD5 of the packets, each one with its size and its time. Dropped frames count as empty packets.
-fn encode(sequence: &Sequence) -> String {
+pub(crate) fn encode(sequence: &Sequence) -> String {
     // The clock moves by the time of the step between the two times that the encoder reads for a frame.
     let step_time = Arc::new(AtomicU64::new(0));
     let clock = {
@@ -70,7 +70,10 @@ fn packets_are_those_of_libvpx() {
                 let Some(expected) = usize::try_from(seed).ok().and_then(|seed| expected.get(seed)) else {
                     break;
                 };
-                assert_eq!(encode(&Sequence::new(seed)), *expected, "seed {seed}");
+                let mut sequence = Sequence::new(seed);
+                // Only the large pictures use them.
+                sequence.config.threads = 3;
+                assert_eq!(encode(&sequence), *expected, "seed {seed}");
             });
         }
     });

@@ -89,6 +89,7 @@ pub(crate) fn above_right(luma: &PlaneBuffer, position: usize) -> [u8; 4] {
 }
 
 /// Reads the samples around a 4x4 luma block. `mb_position` is the start of the macroblock.
+#[inline]
 pub(crate) fn block_neighborhood(
     luma: &PlaneBuffer,
     mb_position: usize,
@@ -127,9 +128,10 @@ pub(crate) fn copy_macroblocks(
     }
     for (p, (dst, src)) in frame.planes.iter_mut().zip(&reference.planes).enumerate() {
         let size = mb_size(p);
-        let (start, stride) = (dst.at(mb_cols.start * size, mb_row * size), dst.stride);
-        let dst = dst.data[start..].chunks_mut(stride);
-        for (dst, src) in dst.zip(src.data[start..].chunks(stride)).take(size) {
+        let (x, y) = (mb_cols.start * size, mb_row * size);
+        let (from, to, stride) = (src.at(x, y), dst.at(x, y), dst.stride);
+        let dst = dst.data[to..].chunks_mut(stride);
+        for (dst, src) in dst.zip(src.data[from..].chunks(stride)).take(size) {
             let len = mb_cols.len() * size;
             dst[..len].copy_from_slice(&src[..len]);
         }
@@ -293,7 +295,7 @@ fn predict_block<const W: usize, const H: usize>(
     config: MotionConfig,
 ) {
     let (position, stride) = (dst.at(x, y), dst.stride);
-    let at = SubPixel::new(position, stride, mv.row, mv.col);
+    let at = SubPixel::new(src.at(x, y), stride, mv.row, mv.col);
     config
         .interpolation
         .predict::<W, H>(&src.data, stride, at, &mut dst.data[position..], stride);

@@ -15,3 +15,8 @@ pub(crate) mod rows;
 pub(crate) mod simd128;
 pub(crate) mod tables;
 pub(crate) mod transform;
+pub(crate) mod wavefront;
+pub(crate) mod workers;
+
+/// Whether the target can have threads. Without them, as in a browser, the compiler leaves out their code.
+pub(crate) const HAS_THREADS: bool = cfg!(any(not(target_family = "wasm"), target_feature = "atomics"));

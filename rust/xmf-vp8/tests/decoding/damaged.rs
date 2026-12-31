@@ -105,7 +105,12 @@ fn key_frames_that_end_in_their_header_are_errors() {
 #[test]
 fn frames_above_the_limit_are_refused() {
     let packets = fixture("cadeau");
-    let decoder = |max_frame_pixels| Decoder::new(DecoderConfig { max_frame_pixels });
+    let decoder = |max_frame_pixels| {
+        Decoder::new(DecoderConfig {
+            max_frame_pixels,
+            ..DecoderConfig::default()
+        })
+    };
     assert_eq!(decoder(176 * 144).decode(&packets[0]), Ok(()));
     let mut small = decoder(176 * 144 - 1);
     let error = DecodeError::FrameTooLarge {
@@ -133,6 +138,7 @@ fn frames_above_the_limit_are_refused() {
 fn decode_all(packets: &[Vec<u8>]) {
     let mut decoder = Decoder::new(DecoderConfig {
         max_frame_pixels: 512 * 512,
+        ..DecoderConfig::default()
     });
     for packet in packets {
         // Whether there is an error does not matter here.

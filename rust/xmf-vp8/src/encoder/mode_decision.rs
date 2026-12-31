@@ -21,7 +21,7 @@ use crate::encoder::motion_search::{FullMv, MotionSearch, MvBounds, SAD_PER_BIT}
 use crate::encoder::motion_vectors::MvCosts;
 use crate::encoder::quantizer::Quantizer;
 use crate::encoder::source::SourceMb;
-use crate::encoder::speed::{ErrorHistogram, SpeedFeatures, SubPixelSearch};
+use crate::encoder::speed::{SpeedFeatures, SubPixelSearch};
 use crate::encoder::trees;
 
 /// Which modes can be chosen. Large and detailed frames may need less space for them.
@@ -221,6 +221,94 @@ impl ModeThresholds {
     fn lower(&mut self, mode: usize, step: i32) {
         self.set_multiplier(mode, (self.multipliers[mode] - step).max(Self::MIN_MULTIPLIER));
     }
+
+    /// Whether a mode was already tried often enough.
+    fn is_left_out(&self, mode: usize, period: u32, tested_mbs: u32) -> bool {
+        period > 1 && self.hits[mode] > 0 && tested_mbs <= period * self.hits[mode]
+    }
+
+    /// Tries the chosen mode of a macroblock more often.
+    fn end_macroblock(&mut self, best: usize) {
+        if matches!(self.baselines[best], Some(baseline) if baseline > 0 && baseline < i32::MAX >> 2) {
+            self.lower(best, self.multipliers[best] >> 3);
+        }
+    }
+
+    /// Guesses the thresholds after `mbs` macroblocks of the frame, from these ones.
+    pub(crate) fn guess_after(&mut self, mbs: u32) {
+        let tested_mbs = u64::from(self.tested_mbs.max(1));
+        for hits in &mut self.hits {
+            *hits = (u64::from(*hits) * u64::from(mbs) / tested_mbs) as u32;
+        }
+        self.tested_mbs = mbs;
+    }
+}
+
+/// The tests of the thresholds for a macroblock, to know later whether other thresholds give the same choice.
+///
+/// Except `costs`, the fields have a bit for each one of [`MODES`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Trace {
+    /// The modes whose threshold was compared with the best cost.
+    tested: u32,
+    /// The best cost when the threshold of each mode was compared.
+    costs: [i32; MODE_COUNT],
+    /// The modes whose threshold was high enough...
+    passed: u32,
+    /// ... but that were left out because of their period.
+    left_out: u32,
+    raised: u32,
+    lowered: u32,
+    /// The chosen mode.
+    best: usize,
+}
+
+impl Trace {
+    /// `best_cost` is the one before the first mode.
+    fn new(allowed_modes: AllowedModes, slot_count: usize, best_cost: i32) -> Self {
+        let is_tested = |slot: &ModeSlot| {
+            slot.ref_slot < slot_count && (allowed_modes == AllowedModes::All || slot.mode != MbMode::Blocks)
+        };
+        let bits = MODES
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| u32::from(is_tested(slot)) << i);
+        Self {
+            tested: bits.fold(0, |mask, bit| mask | bit),
+            costs: [best_cost; MODE_COUNT],
+            ..Self::default()
+        }
+    }
+
+    /// Updates the thresholds in the same way as the choice of the mode did with other ones.
+    ///
+    /// Returns `false`, without any change, if the mode has to be chosen again: some tests have another result.
+    pub(crate) fn replay(&self, thresholds: &mut ModeThresholds, features: &SpeedFeatures) -> bool {
+        let modes = |bits: u32| (0..MODE_COUNT).filter(move |mode| bits >> mode & 1 == 1);
+        let mut passed = 0;
+        for (mode, (cost, threshold)) in self.costs.iter().zip(&thresholds.current).enumerate() {
+            passed |= u32::from(cost > threshold) << mode;
+        }
+        let tested_mbs = thresholds.tested_mbs + 1;
+        let is_left_out = |mode: usize| thresholds.is_left_out(mode, features.periods[mode], tested_mbs);
+        if passed & self.tested != self.passed
+            || modes(self.passed).any(|mode| is_left_out(mode) != (self.left_out >> mode & 1 == 1))
+        {
+            return false;
+        }
+        thresholds.tested_mbs = tested_mbs;
+        for mode in modes(self.passed & !self.left_out) {
+            thresholds.hits[mode] += 1;
+        }
+        for mode in modes(self.raised) {
+            thresholds.raise(mode);
+        }
+        for mode in modes(self.lowered) {
+            thresholds.lower(mode, 2);
+        }
+        thresholds.end_macroblock(self.best);
+        true
+    }
 }
 
 /// Vectors of the last frame, surrounded by intra macroblocks.
@@ -326,15 +414,17 @@ pub(crate) fn ref_frame_costs(probs: RefFrameProbs) -> [i32; 4] {
 /// Chooses the mode of a macroblock of an inter frame. Leaves intermediate results in the area of the macroblock.
 ///
 /// The content of `wide_src` does not matter. It is an argument because clearing it for each macroblock takes time.
-pub(crate) fn choose_inter_frame_mode(
+/// Without `HAS_TRACE`, `trace` is ignored. This is a constant because its tests would slow down the encoder with one thread.
+pub(crate) fn choose_inter_frame_mode<const HAS_TRACE: bool>(
     settings: &FrameSettings<'_>,
     input: &MbInput<'_>,
     modes: &ModeGrid,
     frame: &mut FrameBuffer,
     thresholds: &mut ModeThresholds,
-    errors: &mut ErrorHistogram,
+    trace: Option<&mut Trace>,
     wide_src: &mut LazyWideMb,
 ) -> Decision {
+    let mut trace = trace.filter(|_| HAS_TRACE);
     let MbPosition { row, col } = input.position;
     let index = modes.index(row, col);
     let src = input.src;
@@ -389,6 +479,9 @@ pub(crate) fn choose_inter_frame_mode(
     wide_src.clear();
 
     thresholds.tested_mbs += 1;
+    if let Some(trace) = &mut trace {
+        **trace = Trace::new(settings.allowed_modes, slot_count, best_cost);
+    }
     for (mode_index, &ModeSlot { mode, ref_slot }) in MODES.iter().enumerate() {
         let is_forced = match settings.allowed_modes {
             AllowedModes::All => false,
@@ -398,14 +491,20 @@ pub(crate) fn choose_inter_frame_mode(
             AllowedModes::Cheapest if mode_index == usize::from(slot_count == 1) => true,
             AllowedModes::Cheapest => continue,
         };
+        let bit = 1u32 << mode_index;
+        // Most modes end here, so that this does not fill the trace.
         if (best_cost <= thresholds.current[mode_index] && !is_forced) || ref_slot >= slot_count {
             continue;
         }
         let period = if is_forced { 0 } else { features.periods[mode_index] };
-        if period > 1
-            && thresholds.hits[mode_index] > 0
-            && thresholds.tested_mbs <= period * thresholds.hits[mode_index]
-        {
+        let is_left_out = thresholds.is_left_out(mode_index, period, thresholds.tested_mbs);
+        if let Some(trace) = &mut trace {
+            trace.passed |= bit;
+            trace.left_out |= if is_left_out { bit } else { 0 };
+            // Unless the mode becomes the best one.
+            trace.raised |= bit;
+        }
+        if is_left_out {
             thresholds.raise(mode_index);
             continue;
         }
@@ -453,6 +552,9 @@ pub(crate) fn choose_inter_frame_mode(
                 _ => {}
             }
             if (mode != MbMode::ZeroMv && mv.is_zero()) || !bounds.contains(FullMv::from_mv(mv)) {
+                if let Some(trace) = &mut trace {
+                    trace.raised &= !bit;
+                }
                 continue;
             }
             rate += symbol_cost(trees::mv_mode(mode), &mv_mode_probs);
@@ -535,18 +637,27 @@ pub(crate) fn choose_inter_frame_mode(
                 ..decision
             };
             thresholds.lower(mode_index, 2);
+            if let Some(trace) = &mut trace {
+                trace.raised &= !bit;
+                trace.lowered |= bit;
+                trace.costs[mode_index + 1..].fill(best_cost);
+            }
         } else {
             thresholds.raise(mode_index);
         }
         if has_no_residual {
+            if let Some(trace) = &mut trace {
+                // The next modes are not tested.
+                trace.tested &= (bit << 1) - 1;
+            }
             break;
         }
     }
 
-    if matches!(thresholds.baselines[best_index], Some(baseline) if baseline > 0 && baseline < i32::MAX >> 2) {
-        thresholds.lower(best_index, thresholds.multipliers[best_index] >> 3);
+    thresholds.end_macroblock(best_index);
+    if let Some(trace) = &mut trace {
+        trace.best = best_index;
     }
-    errors[(decision.distortion as usize >> 7).min(errors.len() - 1)] += 1;
     if decision.ref_frame == RefFrame::Intra && settings.allowed_modes != AllowedModes::Cheapest {
         decision.uv_mode = choose_chroma_mode(src, frame, input.position);
     }
@@ -952,6 +1063,44 @@ pub(crate) fn choose_key_frame_mode(
 mod tests {
     use super::*;
     use crate::encoder::distortion::sse;
+
+    #[test]
+    fn traces_only_replay_the_same_choice() {
+        let features = SpeedFeatures::new(4, 3, 0, 100, &[0; 1024]);
+        let mut thresholds = ModeThresholds::new();
+        thresholds.start_frame(&features, &RateDistortion::new(30, 0));
+        thresholds.current[..3].copy_from_slice(&[10, 20, 30]);
+        let mut trace = Trace {
+            tested: 0b111,
+            passed: 0b011,
+            left_out: 0,
+            raised: 0b010,
+            lowered: 0b001,
+            best: 0,
+            ..Trace::default()
+        };
+        trace.costs[..3].copy_from_slice(&[i32::MAX, 25, 25]);
+
+        let mut replayed = thresholds.clone();
+        assert!(trace.replay(&mut replayed, &features));
+        let mut expected = thresholds.clone();
+        expected.tested_mbs += 1;
+        expected.hits[0] += 1;
+        expected.hits[1] += 1;
+        expected.raise(1);
+        expected.lower(0, 2);
+        expected.end_macroblock(0);
+        assert_eq!(replayed, expected);
+
+        // The second mode would not be tried, or the third one would be.
+        for (mode, threshold) in [(1, 25), (2, 24)] {
+            let mut other = thresholds.clone();
+            other.current[mode] = threshold;
+            let before = other.clone();
+            assert!(!trace.replay(&mut other, &features));
+            assert_eq!(other, before);
+        }
+    }
 
     #[test]
     fn chroma_modes_have_the_errors_of_their_predictions() {

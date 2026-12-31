@@ -1,9 +1,13 @@
 //! Deblocking filters, applied to a frame before it is shown and used as a reference.
 
+use core::ops::Range;
+use std::sync::Mutex;
+
 use crate::common::edge_filter::{EdgeFilter, Limits};
-use crate::common::frame::{FrameBuffer, PlaneBuffer};
+use crate::common::frame::{FrameBuffer, Part, PlaneBuffer, RowSamples};
 use crate::common::modes::{MbMode, ModeInfo, RefFrame};
 use crate::common::predict::MbPosition;
+use crate::common::wavefront::lock;
 
 /// Strongest filter level.
 pub(crate) const MAX_LEVEL: i32 = 63;
@@ -97,6 +101,20 @@ impl LoopFilter {
         first_mb_row: usize,
         infos: [&[ModeInfo]; ROWS],
     ) {
+        let first_mb = MbPosition {
+            row: first_mb_row,
+            col: 0,
+        };
+        self.filter_part(frame, first_mb, infos);
+    }
+
+    /// Same as [`filter_rows`](Self::filter_rows), for some macroblocks of each row. `infos` only has these ones.
+    fn filter_part<const ROWS: usize>(
+        &self,
+        frame: &mut FrameBuffer,
+        first_mb: MbPosition,
+        infos: [&[ModeInfo]; ROWS],
+    ) {
         /// How many macroblocks each row is behind the row above. The next macroblock above changes what is needed.
         const DELAY: usize = 2;
 
@@ -106,8 +124,11 @@ impl LoopFilter {
                 let mbs = || {
                     infos.iter().enumerate().filter_map(|(i, infos)| {
                         let col = step.checked_sub(DELAY * i)?;
-                        let row = first_mb_row + i;
-                        Some((MbPosition { row, col }, infos.get(col)?))
+                        let position = MbPosition {
+                            row: first_mb.row + i,
+                            col: first_mb.col + col,
+                        };
+                        Some((position, infos.get(col)?))
                     })
                 };
                 for (position, info) in mbs() {
@@ -118,6 +139,46 @@ impl LoopFilter {
                 }
             }
         }
+    }
+
+    /// Filters some macroblocks of a row of a frame that several threads share.
+    ///
+    /// `window` has the row, not filtered. The frame has the row above, filtered up to the macroblock after `cols`. This
+    /// gives it the samples that do not change any more.
+    pub(crate) fn filter_shared_row(
+        &self,
+        rows: &[Mutex<RowSamples<'_>>],
+        row: usize,
+        cols: Range<usize>,
+        infos: &[ModeInfo],
+        window: &mut FrameBuffer,
+    ) {
+        /// The filter of an edge changes less than this on each side.
+        const SIDE: usize = 8;
+
+        if cols.is_empty() {
+            return;
+        }
+        let all_lines = Part::of_mbs(&cols);
+        let last_lines = Part {
+            lines: 16 - SIDE..16,
+            ..all_lines.clone()
+        };
+        if row > 0 {
+            window.copy_from_row(row - 1, &last_lines, &lock(&rows[row - 1]));
+        }
+        let first_mb = MbPosition { row, col: cols.start };
+        self.filter_part(window, first_mb, [&infos[cols.clone()]]);
+        if row > 0 {
+            window.copy_to_row(row - 1, &last_lines, &mut lock(&rows[row - 1]));
+        }
+        // The next edge still changes the last columns.
+        let end = if cols.end == infos.len() { 0 } else { SIDE };
+        let part = Part {
+            xs: all_lines.xs.start.saturating_sub(SIDE)..all_lines.xs.end - end,
+            ..all_lines
+        };
+        window.copy_to_row(row, &part, &mut lock(&rows[row]));
     }
 
     /// Filters the edges of the luma of a macroblock in a direction: first the vertical ones, then the horizontal ones.
@@ -163,7 +224,8 @@ impl LoopFilter {
     }
 
     /// Same as [`filter_luma`](Self::filter_luma) for the chroma. The simple filter does nothing.
-    #[inline]
+    #[allow(clippy::inline_always)] // Several callers would make the compiler leave it out.
+    #[inline(always)]
     fn filter_chroma(
         &self,
         frame: &mut FrameBuffer,

@@ -28,6 +28,7 @@ impl Decoder {
         let max_frame_pixels = MAX_FRAME_PIXELS;
         Ok(match codec {
             VideoCodec::Vp8 => Self::Vp8(Box::new(xmf_vp8::Decoder::new(xmf_vp8::DecoderConfig {
+                threads: u32::try_from(threads).unwrap_or(u32::MAX),
                 max_frame_pixels,
             }))),
             VideoCodec::Vp9 => Self::Vp9(Box::new(xmf_vp9::Decoder::new(xmf_vp9::DecoderConfig {

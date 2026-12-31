@@ -6,6 +6,7 @@ mod config;
 mod distortion;
 mod error;
 mod filter_level;
+mod filter_threads;
 mod frame_encoder;
 mod image;
 mod key_frame;
@@ -14,6 +15,7 @@ mod known_answers;
 #[cfg(test)]
 mod large_partitions;
 mod macroblock;
+mod mb_encoder;
 mod mode_decision;
 mod motion_search;
 mod motion_vectors;

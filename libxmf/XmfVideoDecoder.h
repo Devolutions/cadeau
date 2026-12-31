@@ -88,7 +88,7 @@ extern "C"
 	 *
 	 * @param codec    XmfVideoCodec, or the codec of an XmfWebMTrackInfo.
 	 * @param threads  Largest number of threads, the one of the caller included. 0 is the same as 1. 2 is a good value for
-	 *                 AV1. VP9 only uses more than one for large pictures, and VP8 and H.264 never do.
+	 *                 AV1. VP8 and VP9 only use more than one for large pictures, and H.264 never does.
 	 * @return The decoder, to give to XmfVideoDecoder_Free, or NULL if it does not have this codec.
 	 */
 	XMF_EXPORT XmfVideoDecoder* XmfVideoDecoder_New(uint32_t codec, uint32_t threads);

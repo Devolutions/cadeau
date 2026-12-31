@@ -73,4 +73,13 @@ impl<'a> Image<'a> {
         let plane = &self.planes[p];
         &plane.data[y.min(height - 1) * plane.stride..][..width]
     }
+
+    /// Samples from the start of a block of `SIZE` x `SIZE` samples, and the stride. `None` if a part of the block is outside.
+    #[inline]
+    pub(crate) fn block<const SIZE: usize>(&self, p: usize, row: usize, col: usize) -> Option<(&'a [u8], usize)> {
+        let (width, height) = self.plane_size(p);
+        let ImagePlane { data, stride } = self.planes[p];
+        let is_inside = (row + 1) * SIZE <= height && (col + 1) * SIZE <= width;
+        is_inside.then(|| (&data[row * SIZE * stride + col * SIZE..], stride))
+    }
 }

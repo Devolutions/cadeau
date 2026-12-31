@@ -7,6 +7,7 @@ use crate::common::modes::{
 use crate::common::tables;
 use crate::decoder::bool_decoder::BoolDecoder;
 use crate::decoder::header::Persistent;
+use crate::decoder::tokens::BlockProbs;
 
 /// Reads the modes of a frame.
 pub(crate) struct ModeReader<'a, 'data> {
@@ -45,12 +46,12 @@ impl<'a, 'data> ModeReader<'a, 'data> {
         }
     }
 
-    pub(crate) fn read_frame(&mut self, grid: &mut ModeGrid, mb_rows: usize, mb_cols: usize) {
-        for mb_row in 0..mb_rows {
-            self.read_row(grid, mb_row, mb_rows, mb_cols);
-        }
+    /// The probabilities of the coefficients of the frame.
+    pub(crate) fn coef_probs(&self) -> &'a [BlockProbs; 4] {
+        &self.state.probs.coefs
     }
 
+    /// Reads the modes of a row, after the rows above. `grid` has the ones of the last frame at the same place.
     pub(crate) fn read_row(&mut self, grid: &mut ModeGrid, mb_row: usize, mb_rows: usize, mb_cols: usize) {
         for mb_col in 0..mb_cols {
             let index = grid.index(mb_row, mb_col);
@@ -82,11 +83,6 @@ impl<'a, 'data> ModeReader<'a, 'data> {
     /// Whether the modes depend on what is after the end of the data. The reader must be strict.
     pub(crate) fn is_starved(&self) -> bool {
         self.reader.is_starved()
-    }
-
-    /// Probabilities of the coefficients of the frame.
-    pub(crate) fn coef_probs(&self) -> &[[[[u8; 11]; 3]; 8]; 4] {
-        &self.state.probs.coefs
     }
 
     fn read_segment_id(&mut self, previous: u8) -> u8 {

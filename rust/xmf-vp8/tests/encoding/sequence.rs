@@ -280,6 +280,11 @@ pub(crate) struct Sequence {
 
 impl Sequence {
     pub(crate) fn new(seed: u64) -> Self {
+        Self::with_size(seed, None)
+    }
+
+    /// `size` replaces the one that the seed gives.
+    pub(crate) fn with_size(seed: u64, size: Option<(u32, u32)>) -> Self {
         let mut random = Random::new(seed);
         // Each speed comes with each scene, and one sequence in four has an automatic speed.
         let index = u32::try_from(seed).expect("small seed");
@@ -315,6 +320,7 @@ impl Sequence {
             1 if index < 64 => (353, 290),
             _ => (16 + random.below(80), 16 + random.below(80)),
         };
+        let (width, height) = size.unwrap_or((width, height));
         let mut config = EncoderConfig::new(width, height);
         config.timebase = random
             .pick(&[(1, 1000), (1, 1000), (1, 30), (1, 90000)])

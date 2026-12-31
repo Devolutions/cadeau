@@ -2,13 +2,36 @@
 
 use crate::common::frame::{FrameBuffer, PlaneBuffer};
 use crate::common::intra::BlockNeighborhood;
-use crate::common::modes::{BlockMode, MbMode, ModeInfo};
-use crate::common::predict::{self, MbPosition};
+use crate::common::modes::{BlockMode, MbEdges, MbMode, ModeInfo, RefFrame};
+use crate::common::predict::{self, MbPosition, MotionConfig};
 use crate::common::rows::{read_row, write_row};
 use crate::common::transform::{
     idct_add_pair, idct_dc_add_pair, idct_dc_sum, idct_sum, inverse_walsh, inverse_walsh_dc,
 };
 use crate::decoder::tokens::{Block, BlockContent, Residual};
+
+/// Decodes a macroblock, and empties `residual`.
+///
+/// `reference` is not used for an intra macroblock. `(mb_rows, mb_cols)` is the size of the frame.
+pub(crate) fn reconstruct(
+    frame: &mut FrameBuffer,
+    reference: &FrameBuffer,
+    position: MbPosition,
+    info: &ModeInfo,
+    motion_config: MotionConfig,
+    (mb_rows, mb_cols): (usize, usize),
+    mut residual: Option<&mut Residual>,
+) {
+    if info.ref_frame == RefFrame::Intra {
+        predict_intra(frame, position, info, residual.as_deref_mut());
+    } else {
+        let edges = MbEdges::new(position.row, position.col, mb_rows, mb_cols);
+        predict::predict_inter(frame, reference, position, info, motion_config, &edges);
+    }
+    if let Some(residual) = residual {
+        add_residual(frame, position, info.mode, residual);
+    }
+}
 
 /// Predicts an intra macroblock. Adds the luma residual of [`MbMode::Blocks`], because each block uses the ones before.
 /// These blocks become empty.

@@ -144,7 +144,7 @@ unsafe impl Send for VideoDecoder {}
 impl VideoDecoder {
     /// Creates a decoder with at most this number of threads. 2 is a good value for AV1.
     ///
-    /// VP9 only uses more than one for large pictures, and VP8 and H.264 never do.
+    /// VP8 and VP9 only use more than one for large pictures, and H.264 never does.
     pub fn new(codec: VideoCodec, threads: u32) -> Result<Self, DecodeError> {
         let codec = match codec {
             VideoCodec::Vp8 => XMF_VIDEO_CODEC_VP8,

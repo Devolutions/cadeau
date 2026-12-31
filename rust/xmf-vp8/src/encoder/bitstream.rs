@@ -59,6 +59,17 @@ impl RefFrameProbs {
     }
 }
 
+/// Writes the second partition, which has the coefficients, at the end of a buffer.
+pub(crate) fn write_coefficients(
+    tokens: &TokenList,
+    probs: &CoefProbs,
+    buffer: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    let mut writer = BoolEncoder::new(buffer);
+    tokens.write(probs, &mut writer);
+    writer.finish()
+}
+
 /// What a frame has beside its coefficients.
 pub(crate) struct FrameToWrite<'a> {
     pub(crate) width: u32,
@@ -91,13 +102,12 @@ pub(crate) struct Refreshes {
 }
 
 impl FrameToWrite<'_> {
-    /// Replaces the content of `packet` with the frame.
+    /// Replaces the content of `packet` with the frame, except its second partition.
     ///
     /// Returns `false` if the first partition has more than `max_first_partition_len` bytes. The packet is then not valid,
     /// like after an error.
-    pub(crate) fn write(
+    pub(crate) fn write_first_partition(
         &self,
-        tokens: &TokenList,
         coef_probs: &CoefProbs,
         mv_costs: &mut MvCosts,
         max_first_partition_len: usize,
@@ -126,10 +136,6 @@ impl FrameToWrite<'_> {
         }
         let tag = first_partition_len << 5 | SHOW_FRAME | usize::from(!self.is_key_frame);
         packet[..3].copy_from_slice(&tag.to_le_bytes()[..3]);
-
-        let mut writer = BoolEncoder::new(packet);
-        tokens.write(coef_probs, &mut writer);
-        writer.finish()?;
         Ok(true)
     }
 

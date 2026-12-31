@@ -84,6 +84,10 @@ pub struct EncoderConfig {
     pub screen_content: ScreenContent,
     /// Difference under which macroblocks are not updated. 0 lets the encoder decide.
     pub static_threshold: u32,
+    /// Largest number of threads. More than 8 count as 8, and 0 as 1. Small frames use fewer.
+    ///
+    /// The packets do not depend on it, except with [`Speed::Automatic`], which measures the time.
+    pub threads: u32,
 }
 
 impl EncoderConfig {
@@ -105,6 +109,7 @@ impl EncoderConfig {
             speed: Speed::Automatic(0),
             screen_content: ScreenContent::Off,
             static_threshold: 0,
+            threads: 1,
         }
     }
 

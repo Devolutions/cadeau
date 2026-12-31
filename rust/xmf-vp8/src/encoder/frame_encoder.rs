@@ -3,32 +3,35 @@
 use crate::common::context::EdgeContext;
 use crate::common::frame::FrameBuffer;
 use crate::common::inter::Interpolation;
-use crate::common::loop_filter::{LevelDeltas, LoopFilter};
-use crate::common::memory::{copied, filled};
-use crate::common::modes::{MbEdges, MbMode, ModeGrid, ModeInfo, RefFrame};
-use crate::common::predict::{self, MbPosition, MotionConfig};
+use crate::common::loop_filter::LevelDeltas;
+use crate::common::memory::{collected, copied, filled};
+#[cfg(test)]
+use crate::common::modes::MbMode;
+use crate::common::modes::ModeGrid;
+use crate::common::predict::MotionConfig;
 use crate::common::quant::QuantDeltas;
+use crate::common::workers::{Workers, MAX_THREADS};
+use crate::common::HAS_THREADS;
 use crate::encoder::bitstream::{
-    FrameToWrite, RefFrameCounts, RefFrameProbs, Refreshes, Segmentation, MAX_FIRST_PARTITION_LEN,
+    write_coefficients, FrameToWrite, RefFrameCounts, RefFrameProbs, Refreshes, Segmentation, MAX_FIRST_PARTITION_LEN,
 };
 use crate::encoder::config::{EncoderConfig, ScreenContent};
-use crate::encoder::distortion::LazyWideMb;
 use crate::encoder::error::EncodeError;
-use crate::encoder::filter_level::{FilterSearch, SearchBuffers};
-use crate::encoder::macroblock::{encode_chroma, encode_intra, encode_luma};
+use crate::encoder::filter_level::{FilterSearch, FilterSettings, LevelChoice, SearchBuffers};
+use crate::encoder::filter_threads::{run_a_job, FilterThreads, Job};
+use crate::encoder::mb_encoder::{FrameTotals, MbEncoder, MbStates, RowBuffers, Statistics};
 use crate::encoder::mode_decision::{
-    choose_inter_frame_mode, choose_key_frame_mode, ref_frame_costs, AllowedModes, FrameSettings, LastFrameMvs,
-    MbInput, ModeCosts, ModeThresholds, RateDistortion,
+    ref_frame_costs, AllowedModes, FrameSettings, LastFrameMvs, ModeCosts, ModeThresholds, RateDistortion,
 };
 use crate::encoder::motion_vectors::{MvCosts, MvCounts};
 use crate::encoder::quantizer::Quantizer;
 use crate::encoder::rate_control::{FrameCount, FrameKind, FrameQuantizer, RateControl};
-use crate::encoder::refresh::{BackgroundRefresh, RefreshInput, REFRESHED};
+use crate::encoder::refresh::{BackgroundRefresh, RefreshInput};
 use crate::encoder::skin;
-use crate::encoder::source::SourceMb;
 use crate::encoder::speed::{ErrorHistogram, SpeedFeatures};
-use crate::encoder::tokens::{QuantizedMb, TokenList};
+use crate::encoder::tokens::TokenList;
 use crate::encoder::{FrameFlags, Image, References};
+use core::iter::repeat_with;
 
 /// Differences between the filter levels of the macroblocks.
 const FILTER_DELTAS: LevelDeltas = LevelDeltas {
@@ -36,7 +39,8 @@ const FILTER_DELTAS: LevelDeltas = LevelDeltas {
     by_mode: [4, -12, 2, 4],
 };
 
-const MOTION: MotionConfig = MotionConfig {
+/// How the macroblocks use motion vectors.
+pub(crate) const MOTION: MotionConfig = MotionConfig {
     interpolation: Interpolation::SixTap,
     has_full_pixel_chroma: false,
 };
@@ -93,7 +97,15 @@ pub(crate) struct FrameEncoder {
     unchecked_frames: Vec<u8>,
     skin_map: Vec<bool>,
     background_refresh: BackgroundRefresh,
-    above: Vec<EdgeContext>,
+    /// For each macroblock with several threads, or for each column.
+    contexts: Vec<EdgeContext>,
+    workers: Workers,
+    /// Without any content if there is only one thread.
+    row_buffers: Vec<RowBuffers>,
+    /// `None` if there is only one thread.
+    filter_threads: Option<FilterThreads>,
+    /// The second partition, if it is written by another thread.
+    coefficients: Vec<u8>,
 
     mode_costs: ModeCosts,
     mv_costs: MvCosts,
@@ -134,22 +146,6 @@ enum Attempt {
     Dropped,
     /// The first partition is too large.
     TooLarge,
-}
-
-/// What is counted while a frame is encoded.
-#[derive(Clone, Default)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-struct Statistics {
-    y_modes: [u32; 5],
-    uv_modes: [u32; 4],
-    ref_frames: RefFrameCounts,
-    skipped_mbs: usize,
-    /// Number of macroblocks that are the same as in the last frame.
-    static_mbs: usize,
-    refreshed_mbs: usize,
-    /// Expected size of the modes, in 1/256 of a bit.
-    rate: i32,
-    prediction_error: i64,
 }
 
 /// Which buffers hold the reference frames.
@@ -248,6 +244,7 @@ impl FrameEncoder {
     fn with_frames(config: &EncoderConfig, frames: [FrameBuffer; 4], rate_control: RateControl) -> Option<Self> {
         let (mb_cols, mb_rows) = size_in_mbs(config);
         let macroblocks = mb_cols * mb_rows;
+        let threads = threads(config, macroblocks);
         let mut errors = Box::new([0; 1024]);
         errors[0] = macroblocks as u32;
         Some(Self {
@@ -279,7 +276,18 @@ impl FrameEncoder {
             unchecked_frames: filled(0, macroblocks)?,
             skin_map: filled(false, macroblocks)?,
             background_refresh: BackgroundRefresh::new(macroblocks)?,
-            above: filled(EdgeContext::default(), mb_cols)?,
+            contexts: filled(EdgeContext::default(), if threads > 1 { macroblocks } else { mb_cols })?,
+            row_buffers: collected(
+                if threads > 1 { threads + 2 } else { 0 },
+                repeat_with(|| RowBuffers::new(mb_cols)),
+            )?,
+            filter_threads: if threads > 1 && mb_rows > 1 {
+                Some(FilterThreads::new(mb_cols, mb_rows, threads + 2)?)
+            } else {
+                None
+            },
+            coefficients: Vec::new(),
+            workers: Workers::new(threads),
             mode_costs: ModeCosts::new(),
             mv_costs: MvCosts::new(),
             thresholds: ModeThresholds::new(),
@@ -577,8 +585,6 @@ impl FrameEncoder {
         }
         let estimated_size = estimated_size.saturating_sub(savings).max(0);
 
-        self.filter_frame(image, plan, frame);
-
         if !plan.is_key {
             self.ref_frame_probs = RefFrameProbs::from_counts(&self.statistics.ref_frames);
         }
@@ -589,13 +595,13 @@ impl FrameEncoder {
                 ((macroblocks - self.statistics.refreshed_mbs) * 255 / macroblocks).max(1) as u8,
             ],
         });
-        let frame_to_write = FrameToWrite {
+        let mut frame_to_write = FrameToWrite {
             width: config.width,
             height: config.height,
             is_key_frame: plan.is_key,
             segmentation,
             filter_kind: plan.features.filter_kind,
-            filter_level: self.filter_level,
+            filter_level: 0, // Not known yet.
             filter_deltas: &FILTER_DELTAS,
             q_index: plan.q.index,
             q_deltas: plan.q_deltas,
@@ -609,56 +615,83 @@ impl FrameEncoder {
             uv_mode_counts: &self.statistics.uv_modes,
             mv_counts: &self.mv_counts,
         };
-        if !frame_to_write.write(
-            &self.tokens,
-            &coef_probs,
-            &mut self.mv_costs,
-            self.max_first_partition_len,
-            packet,
-        )? {
-            return Ok(Attempt::TooLarge);
-        }
-        self.last_mvs.update(&self.modes, self.mb_rows);
-        self.rate_control
-            .end_frame(plan.kind, plan.q, estimated_size, packet.len(), self.frames_since_key);
-        Ok(Attempt::Encoded)
-    }
-
-    /// Chooses the level of the loop filter, and filters the frame.
-    fn filter_frame(&mut self, image: &Image<'_>, plan: &FramePlan, frame: &mut FrameBuffer) {
-        let mut search = FilterSearch {
+        let settings = FilterSettings {
             image,
-            frame,
-            buffers: &mut self.filter_search,
             modes: &self.modes,
             kind: plan.features.filter_kind,
             deltas: &FILTER_DELTAS,
             is_key_frame: plan.is_key,
             q_index: plan.q.index,
         };
-        self.filter_level = if plan.features.has_full_filter_search {
-            search.full(self.filter_level)
-        } else {
-            search.fast(self.filter_level)
-        };
+        let is_full = plan.features.has_full_filter_search;
+        let choice = LevelChoice::new(is_full, self.filter_level, settings.min_level(), self.mb_rows);
         let is_reference = self.refreshes.last || self.refreshes.golden || self.refreshes.alt_ref;
-        if self.filter_level > 0 && is_reference {
-            let filter = LoopFilter::new(
-                plan.features.filter_kind,
-                [self.filter_level; 4],
-                0,
-                Some(&FILTER_DELTAS),
-                plan.is_key,
-            );
-            let row = |mb_row: usize| self.modes.row(mb_row);
-            for mb_row in (1..self.mb_rows).step_by(2).map(|last| last - 1) {
-                filter.filter_rows(frame, mb_row, [row(mb_row), row(mb_row + 1)]);
+        let max_len = self.max_first_partition_len;
+        let mv_costs = &mut self.mv_costs;
+        let tokens = &self.tokens;
+        if let Some(threads) = self.filter_threads.as_mut().filter(|_| HAS_THREADS) {
+            let coefficients = &mut self.coefficients;
+            let mut coefficients_result = Ok(());
+            let coefficients_job = Job::new(|| {
+                coefficients.clear();
+                coefficients_result = write_coefficients(tokens, &coef_probs, coefficients);
+            });
+            // A choice on a part of the frame takes less time than this.
+            let (mut first_jobs, mut jobs) = (Vec::new(), Vec::new());
+            if is_full { &mut first_jobs } else { &mut jobs }.push(coefficients_job);
+
+            let workers = &self.workers;
+            self.filter_level = threads.choose(settings, choice, frame, workers, &first_jobs);
+            drop(first_jobs);
+            frame_to_write.filter_level = self.filter_level;
+            let mut modes_result = Ok(false);
+            jobs.push(Job::new(|| {
+                modes_result = frame_to_write.write_first_partition(&coef_probs, mv_costs, max_len, packet);
+            }));
+            if self.filter_level > 0 && is_reference {
+                let filter = settings.filter(i32::from(self.filter_level));
+                threads.filter(&filter, &self.modes, frame, workers, &jobs);
+            } else {
+                workers.run(jobs.len(), &|| while run_a_job(&jobs) {});
             }
-            if self.mb_rows % 2 == 1 {
-                filter.filter_rows(frame, self.mb_rows - 1, [row(self.mb_rows - 1)]);
+            drop(jobs);
+            frame.extend();
+            coefficients_result?;
+            if !modes_result? {
+                return Ok(Attempt::TooLarge);
             }
+            packet
+                .try_reserve(self.coefficients.len())
+                .map_err(|_| EncodeError::OutOfMemory)?;
+            packet.extend_from_slice(&self.coefficients);
+        } else {
+            let mut search = FilterSearch {
+                settings,
+                frame,
+                buffers: &mut self.filter_search,
+            };
+            self.filter_level = search.choose(choice);
+            if self.filter_level > 0 && is_reference {
+                let filter = settings.filter(i32::from(self.filter_level));
+                let row = |mb_row: usize| self.modes.row(mb_row);
+                for mb_row in (1..self.mb_rows).step_by(2).map(|last| last - 1) {
+                    filter.filter_rows(frame, mb_row, [row(mb_row), row(mb_row + 1)]);
+                }
+                if self.mb_rows % 2 == 1 {
+                    filter.filter_rows(frame, self.mb_rows - 1, [row(self.mb_rows - 1)]);
+                }
+            }
+            frame.extend();
+            frame_to_write.filter_level = self.filter_level;
+            if !frame_to_write.write_first_partition(&coef_probs, mv_costs, max_len, packet)? {
+                return Ok(Attempt::TooLarge);
+            }
+            write_coefficients(tokens, &coef_probs, packet)?;
         }
-        frame.extend();
+        self.last_mvs.update(&self.modes, self.mb_rows);
+        self.rate_control
+            .end_frame(plan.kind, plan.q, estimated_size, packet.len(), self.frames_since_key);
+        Ok(Attempt::Encoded)
     }
 
     fn encode_macroblocks(
@@ -677,7 +710,6 @@ impl FrameEncoder {
         self.mv_counts.clear();
         self.tokens.clear();
         self.errors.fill(0);
-        self.above.fill(EdgeContext::default());
 
         let enabled = self.references.enabled();
         let reference = |i: usize| enabled[i].then(|| &self.frames[self.references.slots[i]]);
@@ -707,126 +739,43 @@ impl FrameEncoder {
             is_last_frame_closest: self.references.is_last_frame_closest(self.frame_count),
             static_percents,
         };
-        // By segment.
-        let quantizers = [plan.q.index, plan.q.index / 2].map(|q| Quantizer::new(q, &plan.q_deltas));
-        let mut checked_mbs = 0;
-        let mut src = SourceMb::new();
-        let mut wide_src = LazyWideMb::new();
-        let mut quantized = QuantizedMb::default();
-
-        predict::fill_above_frame(frame);
-        for row in 0..self.mb_rows {
-            predict::fill_left_of_row(frame, row);
-            let mut left = EdgeContext::default();
-            for col in 0..self.mb_cols {
-                let position = MbPosition { row, col };
-                let mb = row * self.mb_cols + col;
-                let index = self.modes.index(row, col);
-                src.read(image, position);
-                let mut segment_id = if plan.has_background_refresh {
-                    self.background_refresh.segment(mb)
-                } else {
-                    0
-                };
-                let mut has_no_residual = false;
-                let info;
-                if plan.is_key {
-                    let input = MbInput {
-                        position,
-                        src: &src,
-                        quantizer: &quantizers[0],
-                        is_skin: false,
-                        is_static: false,
-                    };
-                    let (key_info, rate) = choose_key_frame_mode(&settings, &input, &self.modes, frame);
-                    info = key_info;
-                    self.statistics.rate = self.statistics.rate.wrapping_add(rate);
-                } else {
-                    let input = MbInput {
-                        position,
-                        src: &src,
-                        quantizer: &quantizers[usize::from(segment_id)],
-                        is_skin: !settings.is_screen && self.skin_map[mb],
-                        is_static: !settings.is_screen
-                            && self.unchecked_frames[mb] > 30
-                            && checked_mbs < macroblocks / 10,
-                    };
-                    let decision = choose_inter_frame_mode(
-                        &settings,
-                        &input,
-                        &self.modes,
-                        frame,
-                        &mut self.thresholds,
-                        &mut self.errors,
-                        &mut wide_src,
-                    );
-                    let is_static = decision.mode == MbMode::ZeroMv && decision.ref_frame == RefFrame::Last;
-                    if segment_id == REFRESHED && !is_static {
-                        segment_id = 0;
-                    }
-                    if decision.mode == MbMode::NewMv {
-                        self.mv_counts.add(decision.mv, decision.best_mv);
-                    }
-                    self.statistics.rate = self.statistics.rate.wrapping_add(decision.rate);
-                    self.statistics.prediction_error += i64::from(decision.distortion);
-                    self.statistics.ref_frames[decision.ref_frame as usize] += 1;
-                    checked_mbs += usize::from(decision.has_dot_artifact);
-                    for (frames, is_reset) in [
-                        (&mut self.static_frames[mb], false),
-                        (&mut self.unchecked_frames[mb], input.is_static),
-                    ] {
-                        *frames = if is_static && !is_reset {
-                            frames.saturating_add(1)
-                        } else {
-                            0
-                        };
-                    }
-                    self.statistics.static_mbs += usize::from(is_static);
-                    has_no_residual = decision.has_no_residual;
-                    info = ModeInfo {
-                        mode: decision.mode,
-                        uv_mode: decision.uv_mode,
-                        ref_frame: decision.ref_frame,
-                        segment_id,
-                        mv: decision.mv,
-                        block_modes: decision.block_modes,
-                        ..ModeInfo::default()
-                    };
-                }
-
-                let quantizer = &quantizers[usize::from(segment_id)];
-                if info.ref_frame == RefFrame::Intra {
-                    self.statistics.y_modes[info.mode as usize] += 1;
-                    self.statistics.uv_modes[info.uv_mode as usize] += 1;
-                    encode_intra(&src, frame, position, &info, quantizer, &mut quantized);
-                } else if let Some(reference) = settings.references[info.ref_frame as usize] {
-                    let edges = MbEdges::new(row, col, self.mb_rows, self.mb_cols);
-                    predict::predict_inter(frame, reference, position, &info, MOTION, &edges);
-                    if !has_no_residual {
-                        encode_luma(&src, &mut frame.planes[0], position, quantizer, &mut quantized);
-                        encode_chroma(&src, frame, position, quantizer, &mut quantized);
-                    }
-                }
-
-                let skip_coeff = has_no_residual || quantized.is_empty();
-                if skip_coeff {
-                    let has_y2 = !info.mode.is_4x4();
-                    self.above[col].reset(has_y2);
-                    left.reset(has_y2);
-                    self.statistics.skipped_mbs += 1;
-                } else {
-                    self.tokens.push_mb(&quantized, &mut self.above[col], &mut left)?;
-                }
-                let info = ModeInfo { skip_coeff, ..info };
-                self.statistics.refreshed_mbs += usize::from(segment_id == REFRESHED);
-                if plan.has_background_refresh && !plan.is_key {
-                    self.background_refresh.update(mb, &info);
-                }
-                *self.modes.get_mut(index) = info;
-            }
-            predict::extend_right_of_row(frame, row);
+        let (refreshed, refresh_states) = self.background_refresh.macroblocks();
+        let encoder = MbEncoder {
+            is_key: plan.is_key,
+            image,
+            settings,
+            quantizers: [plan.q.index, plan.q.index / 2].map(|q| Quantizer::new(q, &plan.q_deltas)),
+            refreshed: plan.has_background_refresh.then_some(refreshed),
+            skin_map: &self.skin_map,
+        };
+        let mut states = MbStates {
+            static_frames: &mut self.static_frames,
+            unchecked_frames: &mut self.unchecked_frames,
+            refresh: refresh_states,
+        };
+        let mut totals = FrameTotals {
+            thresholds: &mut self.thresholds,
+            checked_mbs: 0,
+            statistics: &mut self.statistics,
+            mv_counts: &mut self.mv_counts,
+            errors: &mut self.errors,
+            tokens: &mut self.tokens,
+        };
+        // The threads do not support the modes that are chosen without tests. They are very rare.
+        if HAS_THREADS && self.workers.threads() > 1 && allowed_modes != AllowedModes::Cheapest {
+            encoder.encode_frame_on_threads(
+                frame,
+                &mut self.modes,
+                states,
+                totals,
+                &mut self.contexts,
+                &self.workers,
+                &mut self.row_buffers,
+            )
+        } else {
+            let above = &mut self.contexts[..self.mb_cols];
+            encoder.encode_frame(frame, &mut self.modes, &mut states, &mut totals, above)
         }
-        Ok(())
     }
 }
 
@@ -834,6 +783,18 @@ impl FrameEncoder {
 fn size_in_mbs(config: &EncoderConfig) -> (usize, usize) {
     let mbs = |size: u32| (size as usize).div_ceil(16);
     (mbs(config.width), mbs(config.height))
+}
+
+/// Number of threads for a frame. With fewer macroblocks for each one, starting the threads takes longer than they save.
+fn threads(config: &EncoderConfig, macroblocks: usize) -> usize {
+    const MBS_PER_THREAD: usize = 300;
+
+    if !HAS_THREADS {
+        return 1;
+    }
+    (config.threads as usize)
+        .min(macroblocks / MBS_PER_THREAD)
+        .clamp(1, MAX_THREADS)
 }
 
 fn q_deltas(q: i32, is_screen: bool) -> QuantDeltas {

@@ -58,8 +58,9 @@ enum Codec {
 /// The default limit of the crates is lower than the size of the largest recordings.
 const MAX_FRAME_PIXELS: u64 = 1 << 28;
 
-fn vp8_config() -> xmf_vp8::DecoderConfig {
+fn vp8_config(config: XmfVpxDecoderConfig) -> xmf_vp8::DecoderConfig {
     xmf_vp8::DecoderConfig {
+        threads: config.threads,
         max_frame_pixels: MAX_FRAME_PIXELS,
     }
 }
@@ -74,7 +75,7 @@ fn vp9_config(config: XmfVpxDecoderConfig) -> xmf_vp9::DecoderConfig {
 impl Codec {
     fn new(config: XmfVpxDecoderConfig) -> Self {
         if config.codec == codec_type::VP8 {
-            Self::Vp8(Box::new(xmf_vp8::Decoder::new(vp8_config())))
+            Self::Vp8(Box::new(xmf_vp8::Decoder::new(vp8_config(config))))
         } else {
             Self::Vp9(Box::new(xmf_vp9::Decoder::new(vp9_config(config))))
         }
@@ -258,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vp9_decoders_have_the_threads_of_the_caller() {
+    fn decoders_have_the_threads_of_the_caller() {
         for (threads, expected) in [(0, 0), (1, 1), (4, 4), (100, 100)] {
             let config = XmfVpxDecoderConfig {
                 threads,
@@ -266,6 +267,7 @@ mod tests {
                 h: 0,
                 codec: 1,
             };
+            assert_eq!(vp8_config(config).threads, threads);
             assert_eq!(vp9_config(config).threads, expected);
         }
     }

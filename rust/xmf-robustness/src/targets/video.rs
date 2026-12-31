@@ -64,8 +64,11 @@ trait Decoder {
 }
 
 impl Decoder for xmf_vp8::Decoder {
-    fn new(_threads: usize, max_frame_pixels: u64) -> Self {
-        Self::new(xmf_vp8::DecoderConfig { max_frame_pixels })
+    fn new(threads: usize, max_frame_pixels: u64) -> Self {
+        Self::new(xmf_vp8::DecoderConfig {
+            threads: u32::try_from(threads).expect("there are few threads"),
+            max_frame_pixels,
+        })
     }
 
     fn decode(&mut self, packet: &[u8]) -> bool {

@@ -1,0 +1,5 @@
+# Instead of the file of the workspace, for a newer Rust. The rest is the same.
+msrv = "1.80"
+semicolon-outside-block-ignore-multiline = true
+accept-comment-above-statement = true
+accept-comment-above-attributes = true

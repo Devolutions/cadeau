@@ -189,8 +189,8 @@ namespace Devolutions.Cadeau
         /// <summary>Creates a decoder.</summary>
         /// <param name="codec">Codec of the packets.</param>
         /// <param name="threads">
-        /// Largest number of threads. 2 is a good value for AV1. VP9 only uses more than one for large pictures, and VP8 and H.264
-        /// never do.
+        /// Largest number of threads. 2 is a good value for AV1. VP8 and VP9 only use more than one for large pictures, and H.264
+        /// never does.
         /// </param>
         /// <exception cref="NotSupportedException">There is no decoder for this codec.</exception>
         public XmfVideoDecoder(XmfVideoCodec codec, uint threads = 1)

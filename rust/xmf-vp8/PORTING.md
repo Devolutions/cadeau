@@ -10,7 +10,7 @@ It is a translation of the C code of libvpx, without its assembly. No other VP8 
 
 | C | Rust |
 | --- | --- |
-| `XmfVpxDecoder_Create` | `Decoder::new`. It cannot fail. The `w`, `h` and `threads` of the configuration are not needed: libvpx ignores the first two for VP8, and `xmf.dll` has a libvpx without threads. |
+| `XmfVpxDecoder_Create` | `Decoder::new`. It cannot fail. The `w` and `h` of the configuration are not needed: libvpx ignores them for VP8. `threads` is `DecoderConfig::threads`, which `xmf.dll` ignores: its libvpx has no threads. |
 | `XmfVpxDecoder_Decode` | `Decoder::decode` |
 | `XmfVpxDecoder_GetNextFrame` | `Decoder::next_frame`. `None` is `NO_FRAME_AVAILABLE`. |
 | `XmfVpxDecoder_Destroy` | `Drop` |
@@ -56,7 +56,7 @@ A `Frame` is valid until the next call to `decode`, as with libvpx. Clone it to 
 
 ### Left out
 
-What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryption, input by fragments, access to the reference frames, several threads.
+What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryption, input by fragments, access to the reference frames.
 
 ## Encoder
 
@@ -87,6 +87,8 @@ What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryptio
 | `drop_frame_threshold` | 0 | 0 | 5 | 10 |
 | `speed` | `Automatic(0)` | `Automatic(6)` | `Automatic(8)` | `Automatic(12)` |
 | `screen_content` | `Off` | `On` | `On` | `LimitOvershoot` |
+
+`threads` is 1 for the recorder. For the presets, it is the one of the caller, between 1 and 8. `xmf.dll` ignores it for VP8.
 
 A positive `cpu_used` is `Speed::Automatic`, and a negative one is `Speed::Fixed` with the opposite value.
 
@@ -134,8 +136,40 @@ What no caller can reach:
 - the speeds from 1 to 3, with their rate-distortion search, split vectors, full search, regular quantizer and trellis;
 - frames kept for later: lag, automatic alternate frames and their temporal filter;
 - streams without error resilience, with their adaptive probabilities, automatic golden frames and second encoding of a frame;
-- temporal layers, internal resizing, regions of interest, active maps, noise reduction, several token partitions, several threads;
+- temporal layers, internal resizing, regions of interest, active maps, noise reduction, several token partitions;
 - changes of the configuration after the creation, and internal statistics.
+
+## Threads
+
+`EncoderConfig::threads` and `DecoderConfig::threads` are 1 by default. With more, the packets and the samples are the same as with one thread, so the packets are still those of libvpx. Only the speed that `Speed::Automatic` chooses can change, since it depends on the measured time. libvpx makes one more token partition for each thread, and its packets change. This crate always makes a single one.
+
+There is at most one thread for every 300 macroblocks, and at most 8. So pictures of fewer than 600 macroblocks, about 480 × 320 pixels, use one: starting the others would take longer than they save. The threads of a codec sleep between the frames, and stop with it. They are those of VP9 (`common/workers.rs`, a copy of the file of `xmf-vp9`, whose `PORTING.md` has the details). Without threads, as in a browser, the calling thread does everything.
+
+The threads process rows of macroblocks, each a little behind the row above (`common/wavefront.rs`). There is no `unsafe`: each row is processed in a small buffer, then copied to the frame.
+
+- **Modes and residuals in the encoder** (`encoder/mb_encoder.rs`). The choice of a mode depends on thresholds and counters that change after each macroblock, in the order of the frame. A row thus starts with a guess, and remembers the results of its tests. When the row above is complete, the real values are known. The few macroblocks for which a test has another result are encoded again, as well as those whose neighbors changed. The rest of the row does not need a guess.
+- **Loop filter in the encoder** (`encoder/filter_threads.rs`): the rows are filtered with each level to compare, then with the chosen one. Meanwhile, one thread writes the coefficients, and another one the modes.
+- **Decoder** (`decoder/threads.rs`). The modes are read in order, and so are the coefficients: at most one thread reads each of them. The other threads predict and filter the rows that are ready. With many coefficients, reading them takes most of the time, and more threads do not help.
+
+With a single thread, neither codec uses any of this.
+
+Speed compared with one thread, for the mean time of the frames, on performance cores of an Intel Core Ultra 9 285HX. The contents are those of the next section. The encoder has the settings of the presets for each speed:
+
+| | 2 threads | 4 threads | 8 threads |
+| --- | --- | --- | --- |
+| Encoder, recording, speed 4 | 1.23 | 1.65 | 1.75 |
+| Encoder, recording, speed 8 | 1.29 | 1.87 | 2.14 |
+| Encoder, synthetic desktop, speed 8 | 1.34 | 1.83 | 1.99 |
+| Encoder, film with noise, speed 4 | 1.56 | 2.47 | 3.03 |
+| Encoder, film with noise, speed 8 | 1.39 | 1.66 | 1.71 |
+| Encoder, whole screen changes, speed 8 | 1.33 | 1.42 | 1.40 |
+| Decoder, recording | 1.24 | 1.87 | 2.24 |
+| Decoder, synthetic desktop | 1.28 | 1.58 | 1.71 |
+| Decoder, film with noise, 2 Mbit/s | 1.55 | 2.58 | 2.71 |
+| Decoder, film with noise, 10 Mbit/s | 1.58 | 1.68 | 1.69 |
+| Decoder, whole screen changes, 10 Mbit/s | 1.46 | 1.41 | 1.25 |
+
+So more than 4 threads help little at these sizes. For pictures of 1920 × 1080 pixels, the encoder uses 17.5 MB with one thread, 19.2 MB with 2, 20.2 MB with 4 and 22.1 MB with 8. The decoder uses 14.5, 15.3, 15.8 and 16.6 MB. The stacks of the threads are not included.
 
 ## Speed
 

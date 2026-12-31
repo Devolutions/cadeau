@@ -159,6 +159,8 @@ pub(crate) type SignBias = [bool; 4];
 pub(crate) struct ModeGrid {
     infos: Vec<ModeInfo>,
     stride: usize,
+    /// Index of the first macroblock. In a [window](Self::new_window), it wraps around if it is before the start.
+    origin: usize,
 }
 
 impl ModeGrid {
@@ -166,12 +168,45 @@ impl ModeGrid {
     pub(crate) fn new(mb_cols: usize, mb_rows: usize) -> Option<Self> {
         let stride = mb_cols + 1;
         let infos = filled(ModeInfo::default(), stride * (mb_rows + 1))?;
-        Some(Self { infos, stride })
+        Some(Self {
+            infos,
+            stride,
+            origin: stride + 1,
+        })
+    }
+
+    /// Creates the modes for two rows of macroblocks of a frame: one that is processed, and the one above.
+    ///
+    /// The positions are the ones in the frame. Returns `None` if there is not enough memory.
+    pub(crate) fn new_window(mb_cols: usize) -> Option<Self> {
+        Self::new(mb_cols, 1)
+    }
+
+    /// Changes which rows of macroblocks a window has: `mb_row` and the one above. This does not move the modes.
+    pub(crate) fn move_window(&mut self, mb_row: usize) {
+        self.origin = (self.stride + 1).wrapping_sub(mb_row * self.stride);
+        if mb_row == 0 {
+            self.infos[..self.stride].fill(ModeInfo::default());
+        }
+    }
+
+    /// Same as [`move_window`](Self::move_window), from the row before. Its modes become those above.
+    pub(crate) fn move_to_next_row(&mut self, mb_row: usize) {
+        self.infos.copy_within(self.stride.., 0);
+        self.move_window(mb_row);
+    }
+
+    /// The macroblocks of all rows.
+    pub(crate) fn rows_mut(&mut self) -> impl Iterator<Item = &mut [ModeInfo]> {
+        self.infos
+            .chunks_exact_mut(self.stride)
+            .skip(1)
+            .map(|row| &mut row[1..])
     }
 
     /// Index of a macroblock. The one on its left is just before.
     pub(crate) fn index(&self, mb_row: usize, mb_col: usize) -> usize {
-        (mb_row + 1) * self.stride + mb_col + 1
+        self.origin.wrapping_add(mb_row * self.stride + mb_col)
     }
 
     pub(crate) fn get(&self, index: usize) -> &ModeInfo {
@@ -191,6 +226,17 @@ impl ModeGrid {
     /// The macroblocks of a row.
     pub(crate) fn row(&self, mb_row: usize) -> &[ModeInfo] {
         &self.infos[self.index(mb_row, 0)..][..self.stride - 1]
+    }
+
+    pub(crate) fn row_mut(&mut self, mb_row: usize) -> &mut [ModeInfo] {
+        let start = self.index(mb_row, 0);
+        &mut self.infos[start..][..self.stride - 1]
+    }
+
+    /// The macroblocks above a row, except above the first one.
+    pub(crate) fn row_above_mut(&mut self, mb_row: usize) -> &mut [ModeInfo] {
+        let start = self.index(mb_row, 0) - self.stride;
+        &mut self.infos[start..][..self.stride - 1]
     }
 
     /// Modes of the 4x4 blocks above and on the left of a block.

@@ -81,26 +81,22 @@ impl BackgroundRefresh {
         }
     }
 
-    pub(crate) fn segment(&self, mb: usize) -> u8 {
-        if self.is_refreshed[mb] {
-            REFRESHED
-        } else {
-            0
-        }
+    /// Which macroblocks to refresh, and the states to update with [`update_state`].
+    pub(crate) fn macroblocks(&mut self) -> (&[bool], &mut [i8]) {
+        (&self.is_refreshed, &mut self.states)
     }
+}
 
-    /// Updates a macroblock of an inter frame, once it is encoded.
-    pub(crate) fn update(&mut self, mb: usize, info: &ModeInfo) {
-        let state = &mut self.states[mb];
-        if info.segment_id == REFRESHED {
-            *state = -1;
-        } else if info.mode == MbMode::ZeroMv && info.ref_frame == RefFrame::Last {
-            if *state == 1 {
-                *state = 0;
-            }
-        } else {
-            *state = 1;
+/// Updates the state of a macroblock of an inter frame, once it is encoded.
+pub(crate) fn update_state(state: &mut i8, info: &ModeInfo) {
+    if info.segment_id == REFRESHED {
+        *state = -1;
+    } else if info.mode == MbMode::ZeroMv && info.ref_frame == RefFrame::Last {
+        if *state == 1 {
+            *state = 0;
         }
+    } else {
+        *state = 1;
     }
 }
 

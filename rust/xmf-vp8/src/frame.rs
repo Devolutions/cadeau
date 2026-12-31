@@ -110,7 +110,7 @@ impl Frame {
             let buffer = &self.buffer.planes[p];
             let len = (height as usize - 1) * buffer.stride + width as usize;
             Plane {
-                data: &buffer.data[buffer.origin..][..len],
+                data: &buffer.data[buffer.at(0, 0)..][..len],
                 stride: buffer.stride,
                 width,
                 height,

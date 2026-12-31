@@ -127,6 +127,7 @@ impl<'a> Decoder<'a> {
                 let config = xmf_vp8::DecoderConfig {
                     // The caller has accepted the size.
                     max_frame_pixels: u64::MAX,
+                    ..xmf_vp8::DecoderConfig::default()
                 };
                 xmf_vp8::decode_key_frame(picture.data, &config, |rows| {
                     converter.convert(&rows, &mut output);

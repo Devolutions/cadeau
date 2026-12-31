@@ -173,6 +173,7 @@ fn add_rows(residual: [Lanes; 4], samples: &mut [u8], position: usize, stride: u
 }
 
 /// Inverse Walsh-Hadamard transform: gives the first coefficient of each luma block.
+#[inline]
 pub(crate) fn inverse_walsh(input: &[i16; 16]) -> [i16; 16] {
     let butterfly = |i: [i16; 4], rounding: i16| {
         let a = i[0].wrapping_add(rounding).wrapping_add(i[3]);

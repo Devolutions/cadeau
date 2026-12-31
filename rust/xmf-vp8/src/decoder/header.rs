@@ -226,6 +226,16 @@ pub(crate) struct TokenPartitions<'a> {
 }
 
 impl<'a> TokenPartitions<'a> {
+    pub(crate) fn of_row(&mut self, mb_row: usize) -> &mut BoolDecoder<'a> {
+        &mut self.readers[mb_row % self.count]
+    }
+
+    /// Whether reading the first `mb_rows` rows went past the end of a partition.
+    pub(crate) fn is_past_end(&self, mb_rows: usize) -> bool {
+        let used = self.count.min(mb_rows);
+        self.readers[..used].iter().any(BoolDecoder::is_past_end)
+    }
+
     /// `data` starts with the sizes of the partitions, except the last one.
     fn parse(data: Option<&'a [u8]>, count: usize) -> Result<Self> {
         const SIZE_LEN: usize = 3;

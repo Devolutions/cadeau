@@ -298,6 +298,7 @@ impl Codec {
                 let mut codec_config = EncoderConfig::new(width, height);
                 codec_config.rate_control = RateControlMode::Cbr;
                 codec_config.max_key_frame_interval = 9999;
+                codec_config.threads = config.threads.clamp(1, 8);
                 (codec_config.speed, codec_config.screen_content) = match config.preset {
                     preset::SANE => (Speed::Automatic(8), ScreenContent::On),
                     preset::BEST_PERFORMANCE => (Speed::Automatic(12), ScreenContent::LimitOvershoot),
@@ -720,23 +721,26 @@ mod tests {
             (preset::BEST_PERFORMANCE, 12, ScreenContent::LimitOvershoot, 10),
             (3, 6, ScreenContent::On, 0),
         ] {
-            let mut expected = EncoderConfig::new(64, 16);
-            expected.bitrate = 500;
-            expected.timebase = Timebase {
-                numerator: 1,
-                denominator: 30,
-            };
-            expected.rate_control = RateControlMode::Cbr;
-            expected.max_key_frame_interval = 9999;
-            expected.speed = Speed::Automatic(speed);
-            expected.screen_content = screen_content;
-            expected.drop_frame_threshold = drop_frame_threshold;
-            (expected.min_quantizer, expected.max_quantizer) = (7, 41);
-            let codec = Codec::new(&settings(codec_type::VP8, preset, 4, 64), (Some(7), Some(41)));
-            let Ok(Codec::Vp8(encoder)) = codec else {
-                panic!("{codec:?}")
-            };
-            assert_eq!(encoder.config(), &expected, "preset {preset}");
+            for (threads, expected_threads) in [(0, 1), (1, 1), (4, 4), (9, 8)] {
+                let mut expected = EncoderConfig::new(64, 16);
+                expected.bitrate = 500;
+                expected.timebase = Timebase {
+                    numerator: 1,
+                    denominator: 30,
+                };
+                expected.rate_control = RateControlMode::Cbr;
+                expected.max_key_frame_interval = 9999;
+                expected.threads = expected_threads;
+                expected.speed = Speed::Automatic(speed);
+                expected.screen_content = screen_content;
+                expected.drop_frame_threshold = drop_frame_threshold;
+                (expected.min_quantizer, expected.max_quantizer) = (7, 41);
+                let codec = Codec::new(&settings(codec_type::VP8, preset, threads, 64), (Some(7), Some(41)));
+                let Ok(Codec::Vp8(encoder)) = codec else {
+                    panic!("{codec:?}")
+                };
+                assert_eq!(encoder.config(), &expected, "preset {preset}, {threads} threads");
+            }
         }
     }
 

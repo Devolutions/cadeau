@@ -33,7 +33,8 @@ mod decoder;
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::needless_range_loop,
-    clippy::similar_names
+    clippy::similar_names,
+    clippy::too_many_arguments
 )]
 mod encoder;
 mod error;

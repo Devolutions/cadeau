@@ -75,7 +75,10 @@ fn other_packets_give_errors() {
             "{len}"
         );
     }
-    let limit = DecoderConfig { max_frame_pixels: 10 };
+    let limit = DecoderConfig {
+        max_frame_pixels: 10,
+        ..DecoderConfig::default()
+    };
     assert!(matches!(
         decode_key_frame(&packets[0], &limit, |_| {}),
         Err(DecodeError::FrameTooLarge { .. })

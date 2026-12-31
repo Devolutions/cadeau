@@ -1,6 +1,7 @@
 //! Coefficients of the macroblocks.
 
 use crate::common::context::EdgeContext;
+use crate::common::modes::ModeInfo;
 use crate::common::quant::{Dequantizer, Steps};
 use crate::common::tables::{COEF_BANDS, ZIGZAG};
 use crate::decoder::bool_decoder::BoolDecoder;
@@ -40,7 +41,50 @@ impl Block {
 }
 
 /// Probabilities of a type of block, by band, context and node.
-type BlockProbs = [[[u8; 11]; 3]; 8];
+pub(crate) type BlockProbs = [[[u8; 11]; 3]; 8];
+
+/// Reads the coefficients of the macroblocks of a row, from the first one.
+pub(crate) struct RowReader<'a, 'data> {
+    reader: &'a mut BoolDecoder<'data>,
+    probs: &'a [BlockProbs; 4],
+    /// By segment.
+    dequantizers: &'a [Dequantizer; 4],
+    left_context: EdgeContext,
+}
+
+impl<'a, 'data> RowReader<'a, 'data> {
+    pub(crate) fn new(
+        reader: &'a mut BoolDecoder<'data>,
+        probs: &'a [BlockProbs; 4],
+        dequantizers: &'a [Dequantizer; 4],
+    ) -> Self {
+        Self {
+            reader,
+            probs,
+            dequantizers,
+            left_context: EdgeContext::default(),
+        }
+    }
+
+    /// Reads the coefficients of a macroblock to `residual`, which must be empty. Returns whether there is at least one.
+    #[inline]
+    pub(crate) fn read(&mut self, info: &mut ModeInfo, above: &mut EdgeContext, residual: &mut Residual) -> bool {
+        let has_y2 = !info.mode.is_4x4();
+        if info.skip_coeff {
+            above.reset(has_y2);
+            self.left_context.reset(has_y2);
+            return false;
+        }
+        if self.reader.is_past_end() {
+            return false;
+        }
+        let dequantizer = &self.dequantizers[usize::from(info.segment_id)];
+        let left = &mut self.left_context;
+        let has_residual = read_residual(self.reader, self.probs, dequantizer, has_y2, above, left, residual);
+        info.skip_coeff = !has_residual;
+        has_residual
+    }
+}
 
 /// Reads the coefficients of a macroblock. Returns whether there is at least one.
 ///

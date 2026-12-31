@@ -1,5 +1,7 @@
 //! Coefficients of the macroblocks, as symbols that are written after all macroblocks are encoded.
 
+use core::ops::Range;
+
 use crate::common::context::EdgeContext;
 use crate::common::tables::{COEF_BANDS, COEF_UPDATE_PROBS, DEFAULT_COEF_PROBS, ZIGZAG};
 use crate::encoder::bool_encoder::{
@@ -274,6 +276,24 @@ impl TokenList {
             }
         }
         self.len += count;
+        Ok(())
+    }
+
+    /// Number of tokens.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Adds some tokens of another list.
+    ///
+    /// Returns an error, without any change, if there is not enough memory.
+    pub(crate) fn append(&mut self, other: &Self, range: Range<usize>) -> Result<(), EncodeError> {
+        self.tokens.truncate(self.len);
+        self.tokens
+            .try_reserve(range.len())
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        self.tokens.extend_from_slice(&other.tokens[range]);
+        self.len = self.tokens.len();
         Ok(())
     }
 

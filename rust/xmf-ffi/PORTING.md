@@ -307,6 +307,8 @@ The functions that no library exported are gone from the headers: `XmfVpxFrame_C
   detail.
 - `XmfVpxEncoder_Flush` never gives a frame, because the encoders do not delay them. It removes the last one.
 - The number of threads is between 1 and 8, and chooses the number of tile columns of VP9.
+- VP8 uses the threads too, and gives the same packets and samples as with one. The C library ignored them for VP8. The
+  recorder uses one thread for VP8 and VP9.
 - The error of the last creation belongs to the whole process.
 - The copies of `XmfVpxFrame_GetBuffer` and `XmfVpxEncoder_GetEncodedFrame` are released with `XmfVpxEncoder_FreeEncodedFrame`.
   The caller can only use its own `free` if it has the same C runtime as the library.

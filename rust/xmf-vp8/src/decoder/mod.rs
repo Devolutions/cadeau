@@ -5,6 +5,7 @@ mod header;
 mod key_frame;
 mod modes;
 mod reconstruct;
+mod threads;
 mod tokens;
 
 use core::fmt;
@@ -13,12 +14,15 @@ use core::ops::Range;
 use crate::common::context::EdgeContext;
 use crate::common::frame::FrameBuffer;
 use crate::common::memory::filled;
-use crate::common::modes::{MbEdges, ModeGrid, RefFrame};
+use crate::common::modes::{ModeGrid, RefFrame};
 use crate::common::predict::{self, MbPosition, MotionConfig};
+use crate::common::workers::MAX_THREADS;
+use crate::common::HAS_THREADS;
 use crate::decoder::bool_decoder::BoolDecoder;
 use crate::decoder::header::{FrameHeader, FrameTag, Persistent, RefUpdate, TokenPartitions};
 use crate::decoder::modes::ModeReader;
-use crate::decoder::tokens::Residual;
+use crate::decoder::threads::{DecoderThreads, FrameInput};
+use crate::decoder::tokens::{Residual, RowReader};
 use crate::error::{DecodeError, Result};
 use crate::frame::Frame;
 
@@ -33,6 +37,10 @@ pub struct DecoderConfig {
     /// default is 35 651 584, enough for 8192x4352. Whatever the limit is, larger frames than this default are refused
     /// without using memory if their packet is too short to be complete.
     pub max_frame_pixels: u64,
+    /// Largest number of threads. More than 8 count as 8, and 0 as 1. Small frames use fewer. The default is 1.
+    ///
+    /// The frames do not depend on it.
+    pub threads: u32,
 }
 
 impl DecoderConfig {
@@ -44,6 +52,7 @@ impl Default for DecoderConfig {
     fn default() -> Self {
         Self {
             max_frame_pixels: Self::DEFAULT_MAX_FRAME_PIXELS,
+            threads: 1,
         }
     }
 }
@@ -135,7 +144,7 @@ impl Decoder {
         if pixels > DecoderConfig::DEFAULT_MAX_FRAME_PIXELS && packet_len < shortest_key_frame(width, height) {
             return Err(DecodeError::Corrupt("incomplete large key frame"));
         }
-        let buffers = Buffers::new(width, height).ok_or(DecodeError::OutOfMemory)?;
+        let buffers = Buffers::new(width, height, self.config.threads).ok_or(DecodeError::OutOfMemory)?;
         match &mut self.stream {
             Some(stream) => stream.buffers = buffers,
             None => self.stream = Some(Stream::new(buffers)),
@@ -176,13 +185,28 @@ struct Buffers {
     modes: ModeGrid,
     /// Above the current macroblock, by column.
     above_contexts: Vec<EdgeContext>,
+    /// `None` if there is only one thread.
+    threads: Option<DecoderThreads>,
+}
+
+/// Number of threads for a frame. With fewer macroblocks for each one, starting the threads takes longer than they save.
+fn threads(max_threads: u32, macroblocks: usize) -> usize {
+    const MBS_PER_THREAD: usize = 300;
+
+    if !HAS_THREADS {
+        return 1;
+    }
+    (max_threads as usize)
+        .min(macroblocks / MBS_PER_THREAD)
+        .clamp(1, MAX_THREADS)
 }
 
 impl Buffers {
     /// Returns `None` if there is not enough memory.
-    fn new(width: u32, height: u32) -> Option<Self> {
+    fn new(width: u32, height: u32, max_threads: u32) -> Option<Self> {
         let (mb_cols, mb_rows) = (width.div_ceil(16) as usize, height.div_ceil(16) as usize);
         let frame = || Frame::new(width, height);
+        let threads = threads(max_threads, mb_cols * mb_rows);
         Some(Self {
             mb_cols,
             mb_rows,
@@ -193,6 +217,11 @@ impl Buffers {
             shown: 0,
             modes: ModeGrid::new(mb_cols, mb_rows)?,
             above_contexts: filled(EdgeContext::default(), mb_cols)?,
+            threads: if threads > 1 {
+                Some(DecoderThreads::new(mb_cols, threads)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -228,6 +257,94 @@ impl Buffers {
         }
         self.shown = new;
         ![header.golden_update, header.alt_ref_update].contains(&RefUpdate::Invalid)
+    }
+
+    /// Decodes all macroblocks to `frame`.
+    fn decode_macroblocks<'data>(
+        &mut self,
+        frame: &mut FrameBuffer,
+        tag: FrameTag,
+        header: &FrameHeader,
+        mut mode_reader: ModeReader<'_, 'data>,
+        partitions: &mut TokenPartitions<'data>,
+    ) {
+        let (mb_rows, mb_cols) = (self.mb_rows, self.mb_cols);
+        let motion_config = MotionConfig {
+            interpolation: tag.interpolation(),
+            has_full_pixel_chroma: tag.has_full_pixel_chroma(),
+        };
+        // In the order of `RefFrame`. Intra macroblocks do not use the first one.
+        let references = [self.last, self.last, self.golden, self.alt_ref].map(|index| &self.frames[index].buffer);
+        self.above_contexts.fill(EdgeContext::default());
+        if let Some(threads) = self.threads.as_mut().filter(|_| HAS_THREADS) {
+            let input = FrameInput {
+                header,
+                motion_config,
+                references,
+                mode_reader,
+                partitions,
+                above_contexts: &mut self.above_contexts,
+            };
+            threads.decode(input, &mut self.modes, frame);
+            frame.extend();
+            return;
+        }
+
+        let coef_probs = mode_reader.coef_probs();
+        for row in 0..mb_rows {
+            mode_reader.read_row(&mut self.modes, row, mb_rows, mb_cols);
+        }
+        // Always empty between two macroblocks. Its size makes it slow to move.
+        let mut residual = Residual::default();
+        predict::fill_above_frame(frame);
+        for row in 0..mb_rows {
+            let mut reader = RowReader::new(partitions.of_row(row), coef_probs, &header.dequantizers);
+            predict::fill_left_of_row(frame, row);
+            // Macroblocks to copy from a reference frame, together because this is faster.
+            let mut copies = (RefFrame::Last, 0..0);
+            let copy = |frame: &mut FrameBuffer, (ref_frame, cols): &(RefFrame, Range<usize>)| {
+                predict::copy_macroblocks(frame, references[*ref_frame as usize], row, cols);
+            };
+            let infos = self.modes.row_mut(row).iter_mut();
+            for (col, (info, above_context)) in infos.zip(&mut self.above_contexts).enumerate() {
+                let has_residual = reader.read(info, above_context, &mut residual);
+                if info.is_copy() && !has_residual {
+                    if copies.0 != info.ref_frame || copies.1.end != col {
+                        copy(frame, &copies);
+                        copies = (info.ref_frame, col..col);
+                    }
+                    copies.1.end = col + 1;
+                    continue;
+                }
+                if info.ref_frame == RefFrame::Intra {
+                    // The prediction uses the macroblock on the left.
+                    copy(frame, &copies);
+                    copies.1 = 0..0;
+                }
+                reconstruct::reconstruct(
+                    frame,
+                    references[info.ref_frame as usize],
+                    MbPosition { row, col },
+                    info,
+                    motion_config,
+                    (mb_rows, mb_cols),
+                    has_residual.then_some(&mut residual),
+                );
+            }
+            copy(frame, &copies);
+            predict::extend_right_of_row(frame, row);
+
+            // The filter is one row late, because intra prediction uses samples that are not filtered.
+            if let Some(filter) = &header.loop_filter {
+                if row > 0 {
+                    filter.filter_rows(frame, row - 1, [self.modes.row(row - 1)]);
+                }
+                if row + 1 == mb_rows {
+                    filter.filter_rows(frame, row, [self.modes.row(row)]);
+                }
+            }
+        }
+        frame.extend();
     }
 }
 
@@ -297,21 +414,16 @@ impl Stream {
         let (header, mut partitions) =
             FrameHeader::parse(&mut reader, token_data, tag.is_key_frame, &mut self.persistent)?;
 
-        let Buffers {
-            mb_cols,
-            mb_rows,
-            modes,
-            ..
-        } = &mut self.buffers;
-        ModeReader::new(&mut reader, tag.is_key_frame, &mut self.persistent).read_frame(modes, *mb_rows, *mb_cols);
+        let modes = ModeReader::new(&mut reader, tag.is_key_frame, &mut self.persistent);
 
         let new = self.buffers.free_frame();
         let mut frame = core::mem::take(&mut self.buffers.frames[new]);
-        let is_complete = self.decode_macroblocks(&mut frame, tag, &header, &mut partitions);
+        self.buffers
+            .decode_macroblocks(&mut frame.buffer, tag, &header, modes, &mut partitions);
         self.buffers.frames[new] = frame;
 
         if !self.has_key_frame {
-            if !is_complete || reader.is_past_end() {
+            if partitions.is_past_end(self.buffers.mb_rows) || reader.is_past_end() {
                 return Err(DecodeError::Corrupt("incomplete first key frame"));
             }
             self.has_key_frame = true;
@@ -324,121 +436,4 @@ impl Stream {
         }
         Ok(())
     }
-
-    /// Decodes all macroblocks to `frame`. Returns whether the partitions had enough data.
-    fn decode_macroblocks(
-        &mut self,
-        frame: &mut Frame,
-        tag: FrameTag,
-        header: &FrameHeader,
-        partitions: &mut TokenPartitions<'_>,
-    ) -> bool {
-        let Buffers {
-            mb_cols,
-            mb_rows,
-            frames,
-            last,
-            golden,
-            alt_ref,
-            modes,
-            above_contexts,
-            ..
-        } = &mut self.buffers;
-        let (mb_cols, mb_rows) = (*mb_cols, *mb_rows);
-        let frame = &mut frame.buffer;
-        let motion_config = MotionConfig {
-            interpolation: tag.interpolation(),
-            has_full_pixel_chroma: tag.has_full_pixel_chroma(),
-        };
-        let mut is_complete = true;
-        // Always empty between two macroblocks. Its size makes it slow to move.
-        let mut residual = Residual::default();
-
-        above_contexts.fill(EdgeContext::default());
-        predict::fill_above_frame(frame);
-        for row in 0..mb_rows {
-            let reader = &mut partitions.readers[row % partitions.count];
-            let mut left_context = EdgeContext::default();
-            predict::fill_left_of_row(frame, row);
-            // Macroblocks to copy from a reference frame, together because this is faster.
-            let mut copies = (*last, 0..0);
-            for (col, above_context) in above_contexts.iter_mut().enumerate() {
-                let info = modes.get_mut(modes.index(row, col));
-                let has_y2 = !info.mode.is_4x4();
-                let mut has_residual = false;
-                if info.skip_coeff {
-                    above_context.reset(has_y2);
-                    left_context.reset(has_y2);
-                } else if !reader.is_past_end() {
-                    has_residual = tokens::read_residual(
-                        reader,
-                        &self.persistent.probs.coefs,
-                        &header.dequantizers[usize::from(info.segment_id)],
-                        has_y2,
-                        above_context,
-                        &mut left_context,
-                        &mut residual,
-                    );
-                    info.skip_coeff = !has_residual;
-                }
-
-                let position = MbPosition { row, col };
-                let reference = match info.ref_frame {
-                    RefFrame::Intra => None,
-                    RefFrame::Last => Some(*last),
-                    RefFrame::Golden => Some(*golden),
-                    RefFrame::AltRef => Some(*alt_ref),
-                };
-                if let (Some(reference), false, true) = (reference, has_residual, info.is_copy()) {
-                    if copies.0 != reference || copies.1.end != col {
-                        copy_macroblocks(frame, frames, row, &copies);
-                        copies = (reference, col..col);
-                    }
-                    copies.1.end = col + 1;
-                    is_complete &= !reader.is_past_end();
-                    continue;
-                }
-                match reference {
-                    None => {
-                        // The prediction uses the macroblock on the left.
-                        copy_macroblocks(frame, frames, row, &copies);
-                        copies.1 = 0..0;
-                        reconstruct::predict_intra(frame, position, info, has_residual.then_some(&mut residual));
-                    }
-                    Some(reference) => predict::predict_inter(
-                        frame,
-                        &frames[reference].buffer,
-                        position,
-                        info,
-                        motion_config,
-                        &MbEdges::new(row, col, mb_rows, mb_cols),
-                    ),
-                }
-                if has_residual {
-                    reconstruct::add_residual(frame, position, info.mode, &mut residual);
-                }
-                is_complete &= !reader.is_past_end();
-            }
-            copy_macroblocks(frame, frames, row, &copies);
-            predict::extend_right_of_row(frame, row);
-
-            // The filter is one row late, because intra prediction uses samples that are not filtered.
-            if let Some(filter) = &header.loop_filter {
-                if row > 0 {
-                    filter.filter_rows(frame, row - 1, [modes.row(row - 1)]);
-                }
-                if row + 1 == mb_rows {
-                    filter.filter_rows(frame, row, [modes.row(row)]);
-                }
-            }
-        }
-        frame.extend();
-        is_complete
-    }
-}
-
-/// Copies macroblocks of a row. `copies` has the index of the reference frame, and the columns.
-fn copy_macroblocks(frame: &mut FrameBuffer, frames: &[Frame; 4], row: usize, copies: &(usize, Range<usize>)) {
-    let (reference, cols) = copies;
-    predict::copy_macroblocks(frame, &frames[*reference].buffer, row, cols);
 }

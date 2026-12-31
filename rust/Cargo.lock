@@ -1768,6 +1768,7 @@ dependencies = [
  "bytemuck",
  "libloading",
  "md-5 0.10.6",
+ "rayon-core",
  "safe_arch",
  "wide",
 ]

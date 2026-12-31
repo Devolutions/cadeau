@@ -62,8 +62,8 @@ wrong.
 
 ## Threads
 
-This uses one thread. `xmf-vp9` can use several, but `std::thread` cannot start any on this target, and the work then stays on
-the calling thread. Threads would need:
+This uses one thread. `xmf-vp8` and `xmf-vp9` can use several, but `std::thread` cannot start any on this target, and the work
+then stays on the calling thread. Threads would need:
 
 - shared memory, which browsers only allow in isolated pages: the server must send the headers
   `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (`web/serve.mjs` does);
