@@ -107,12 +107,12 @@ pub trait Rewrite {
         ControlFlow::Continue(())
     }
 
-    /// Checks the copy once it is complete, before it gets its name.
+    /// Checks the copy once it is complete, before it gets its name. `summary` is what [`rewrite_file`] returns if this succeeds.
     ///
     /// # Errors
     ///
     /// Fails when the copy is not right, for example with [`RewriteError::Refused`]. It is then removed.
-    fn check(&mut self, _copy: &Path) -> Result<(), RewriteError> {
+    fn check(&mut self, _copy: &Path, _summary: &Summary) -> Result<(), RewriteError> {
         Ok(())
     }
 }
@@ -269,7 +269,7 @@ pub fn rewrite_file(
         Output::new(BufWriter::new(file), header, extra_tracks),
     )
     .run(&mut input)?;
-    rewrite.check(&part.path)?;
+    rewrite.check(&part.path, &summary)?;
     replace(&part.path, output).map_err(RewriteError::Create)?;
     part.is_complete = true;
     Ok(summary)

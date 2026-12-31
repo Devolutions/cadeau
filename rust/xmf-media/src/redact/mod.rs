@@ -21,7 +21,7 @@ use xmf_webm::{Packet, SegmentHeader, TagTarget, Track};
 use crate::rewrite::{is_layer, Input, InputPacket};
 use crate::{
     rewrite_file, CopyEncoder, EncodeError, EncoderSettings, Error, FileHeader, Group, Loss, PictureBuffer,
-    PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, VideoCodec,
+    PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec,
 };
 
 /// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags.
@@ -117,6 +117,9 @@ pub enum RedactError {
     Transparent,
     /// An area is not black in the copy, or some sound is not silent. The copy is removed.
     NotHidden,
+    /// Some pictures of the recording cannot be decoded, and without them, something is not hidden in the copy: the picture before stays on
+    /// the screen, or the times are not the same. The copy is removed.
+    LostPictures,
     /// The copy cannot be made.
     Rewrite(RewriteError),
 }
@@ -129,6 +132,7 @@ impl fmt::Display for RedactError {
             Self::Nothing => "there is nothing to hide",
             Self::Transparent => "the pictures are transparent",
             Self::NotHidden => "an area or some sound is not hidden in the copy",
+            Self::LostPictures => "the recording is damaged, and something would not be hidden in the copy",
             Self::Rewrite(_) => "failed to make the copy",
         })
     }
@@ -277,7 +281,7 @@ impl Redactor {
     /// # Errors
     ///
     /// Fails with [`RedactError::Nothing`] if there is no area, sound, text or tag to hide, with [`RedactError::InvalidTime`] if the file does
-    /// not tell its duration and an area is after its end, with [`RedactError::NotHidden`], and when the copy cannot be made.
+    /// not tell its duration and an area is after its end, with [`RedactError::NotHidden`] or [`RedactError::LostPictures`], and when the copy cannot be made.
     pub fn run(
         &self,
         output: impl AsRef<Path>,
@@ -526,12 +530,15 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         (self.progress)(progress.scaled(0.0..Self::COPY_PART).scaled(self.start..1.0))
     }
 
-    fn check(&mut self, copy: &Path) -> Result<(), RewriteError> {
+    fn check(&mut self, copy: &Path, summary: &Summary) -> Result<(), RewriteError> {
         let areas: Vec<_> = self.redactor.areas.iter().map(HiddenArea::to_check).collect();
         let silent_times = &self.redactor.silent_times;
         let progress =
             |progress: Progress| (self.progress)(progress.scaled(Self::COPY_PART..1.0).scaled(self.start..1.0));
-        self.refusal = check::check(copy, &areas, silent_times, progress)?;
+        self.refusal = check::check(copy, &areas, silent_times, progress)?.map(|error| match error {
+            RedactError::NotHidden if summary.lost_pictures > 0 => RedactError::LostPictures,
+            error => error,
+        });
         match self.refusal {
             Some(_) => Err(RewriteError::Refused),
             None => Ok(()),

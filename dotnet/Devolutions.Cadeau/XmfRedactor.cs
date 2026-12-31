@@ -251,7 +251,7 @@ namespace Devolutions.Cadeau
         /// <param name="cancellationToken">Stops the work.</param>
         /// <exception cref="OperationCanceledException">The token stopped the work.</exception>
         /// <exception cref="XmfWebMException">
-        /// The recording cannot be read, the copy cannot be written, there is nothing to hide (<see cref="XmfWebMError.Nothing"/>), or an
+        /// The recording cannot be read, too much of it is damaged (<see cref="XmfWebMError.InvalidFile"/>), the copy cannot be written, there is nothing to hide (<see cref="XmfWebMError.Nothing"/>), or an
         /// area is not black in the copy, or some sound is not silent (<see cref="XmfWebMError.NotHidden"/>).
         /// </exception>
         /// <exception cref="XmfDecodeException">

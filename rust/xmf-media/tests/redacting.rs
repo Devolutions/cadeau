@@ -738,6 +738,37 @@ fn areas_after_an_unknown_end_are_refused() {
     assert!(matches!(run(&redactor, &input.0).1, Err(RedactError::InvalidTime)));
 }
 
+/// The picture before lost ones stays on the screen, so it would be shown in the time of the area.
+#[test]
+fn lost_pictures_can_prevent_the_copy() {
+    for codec in CODECS {
+        let mut video = encode(codec);
+        // Only the start of a key frame, so the pictures up to the next one are lost.
+        let len = video[5].data.len();
+        video[5].data.truncate(len / 2);
+        let input = TempFile::with(&format!("redact-lost-{codec}"), &recording_of(codec, &video));
+        let mut redactor = Redactor::open(&input.0).unwrap();
+        redactor.add_area(&area(time(6), time(8))).unwrap();
+        let (output, result) = run(&redactor, &input.0);
+        if codec == VideoCodec::Av1 {
+            // This does not look like a key frame any more, so the group before goes on, and it is encoded again.
+            assert_eq!(result.unwrap().lost_pictures, 5);
+            let levels = levels(&output.0);
+            let (_, [inside, beside, _]) = levels.iter().find(|(time_ns, _)| *time_ns == time(4)).unwrap();
+            assert!(*inside <= 6 && beside.abs_diff(level(4)) <= 6);
+        } else {
+            assert!(matches!(result, Err(RedactError::LostPictures)), "{codec}: {result:?}");
+        }
+
+        // They do not matter elsewhere.
+        let mut redactor = Redactor::open(&input.0).unwrap();
+        redactor.add_area(&area(time(12), time(13))).unwrap();
+        let (output, result) = run(&redactor, &input.0);
+        assert!(result.is_ok(), "{codec}: {result:?}");
+        assert!(output.0.exists(), "{codec}");
+    }
+}
+
 #[test]
 fn errors_tell_what_happened() {
     let error = RedactError::Rewrite(RewriteError::Encode(EncodeError::Failed));

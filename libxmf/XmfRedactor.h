@@ -168,7 +168,8 @@ extern "C"
 	 * @param progress    Can be NULL.
 	 * @param context     Given to progress.
 	 * @return 0, or an error. XMF_WEBM_ERROR_NOTHING means that there is nothing to hide, XMF_WEBM_ERROR_CANCELLED that progress returned
-	 *         false, XMF_WEBM_ERROR_NOT_HIDDEN that the check failed, XMF_WEBM_ERROR_WRITE that the copy cannot be written,
+	 *         false, XMF_WEBM_ERROR_NOT_HIDDEN that the check failed, XMF_WEBM_ERROR_INVALID_FILE that the recording is
+	 *         damaged, for example when the check failed because pictures are lost, XMF_WEBM_ERROR_WRITE that the copy cannot be written,
 	 *         XMF_WEBM_ERROR_ARGUMENT that an area is after the end of a recording that does not tell its duration, and
 	 *         XMF_DECODE_ERROR_UNSUPPORTED that the pictures cannot be encoded again, for example if they have more than 8 bits, or are transparent.
 	 */

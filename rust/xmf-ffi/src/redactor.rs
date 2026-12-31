@@ -7,7 +7,9 @@ use xmf_media::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor, R
 
 use crate::converter::{to_callback, XmfConverterProgress};
 use crate::media_error::rewrite_code;
-use crate::webm_types::{checked_size, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NOTHING, ERROR_NOT_HIDDEN};
+use crate::webm_types::{
+    checked_size, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_NOTHING, ERROR_NOT_HIDDEN,
+};
 use crate::{guard, path};
 
 /// Returns the style of an `XmfRedactStyle`.
@@ -52,6 +54,7 @@ fn error_code(error: &RedactError) -> c_int {
         RedactError::Nothing => ERROR_NOTHING,
         RedactError::Transparent => rewrite_code(&RewriteError::Unsupported("transparency")),
         RedactError::NotHidden => ERROR_NOT_HIDDEN,
+        RedactError::LostPictures => ERROR_INVALID_FILE,
         RedactError::Rewrite(error) => rewrite_code(error),
         _ => ERROR_INTERNAL,
     }
