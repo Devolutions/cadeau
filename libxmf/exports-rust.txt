@@ -59,6 +59,7 @@ XmfRecorder_SetKeyFrameInterval
 XmfRecorder_SetMaxFrameInterval
 XmfRecorder_SetMinimumFrameRate
 XmfRecorder_SetResizeMode
+XmfRecorder_SetChromaFormat
 XmfRecorder_SetVideoQuality
 XmfRecorder_Timeout
 XmfRecorder_Uninit

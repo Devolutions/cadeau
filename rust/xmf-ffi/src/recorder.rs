@@ -10,6 +10,7 @@ use xmf_stream::BipBuffer;
 use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
 use crate::codec::Codec;
 use crate::events::Event;
+use crate::picture::Chroma;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::tags::Tags;
 use crate::time_source::TimeSource;
@@ -36,6 +37,7 @@ pub struct XmfRecorder {
     buffer: Option<BipBuffer>,
     time_source: TimeSource,
     codec: Codec,
+    chroma: Chroma,
     min_frame_rate: u32,
     frame_rate: u32,
     frame_width: u32,
@@ -70,6 +72,7 @@ impl XmfRecorder {
             buffer: None,
             time_source: TimeSource::System,
             codec: Codec::default(),
+            chroma: Chroma::default(),
             min_frame_rate: 5,
             frame_rate: 24,
             frame_width: 0,
@@ -92,6 +95,7 @@ impl XmfRecorder {
         if self.recording.is_none() {
             let config = RecordingConfig {
                 codec: self.codec,
+                chroma: self.chroma,
                 size: Size {
                     width: usize::try_from(self.frame_width).ok()?,
                     height: usize::try_from(self.frame_height).ok()?,
@@ -325,6 +329,25 @@ pub unsafe extern "C" fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32)
         let codec = Codec::from_c(codec);
         ctx.codec = codec.unwrap_or(ctx.codec);
         codec.is_some()
+    };
+    // SAFETY: Same contract.
+    unsafe { with(ctx, false, body) }
+}
+
+/// Changes how many samples the colors have, which is a value of `XmfRecorderChroma`. A recording in progress keeps its own.
+///
+/// Returns false if there is no such format. It then stays the same. A recording cannot start if its codec does not support the
+/// format.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetChromaFormat(ctx: *mut XmfRecorder, format: u32) -> bool {
+    let body = |ctx: &mut XmfRecorder| {
+        let chroma = Chroma::from_c(format);
+        ctx.chroma = chroma.unwrap_or(ctx.chroma);
+        chroma.is_some()
     };
     // SAFETY: Same contract.
     unsafe { with(ctx, false, body) }

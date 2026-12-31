@@ -32,6 +32,11 @@ pub const XMF_RECORDER_CODEC_AV1: u32 = 2;
 /// H.264 in MP4.
 pub const XMF_RECORDER_CODEC_H264: u32 = 3;
 
+/// One color for 2x2 pixels. This is the default.
+pub const XMF_RECORDER_CHROMA_420: u32 = 0;
+/// One color for each pixel, only for VP9.
+pub const XMF_RECORDER_CHROMA_444: u32 = 1;
+
 /// The size of a recording stays the same. This is the default.
 pub const XMF_RECORDER_RESIZE_KEEP: u32 = 0;
 /// A recording takes the size of the frames.
@@ -81,6 +86,7 @@ pub mod raw {
             fn XmfRecorder_Timeout(ctx: *mut XmfRecorder) -> (),
             fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32) -> bool,
             fn XmfRecorder_SetResizeMode(ctx: *mut XmfRecorder, mode: u32) -> bool,
+            fn XmfRecorder_SetChromaFormat(ctx: *mut XmfRecorder, format: u32) -> bool,
             fn XmfRecorder_SetMinimumFrameRate(ctx: *mut XmfRecorder, frameRate: u32) -> (),
             fn XmfRecorder_GetFrameRate(ctx: *mut XmfRecorder) -> u32,
             fn XmfRecorder_SetFrameRate(ctx: *mut XmfRecorder, frameRate: u32) -> (),

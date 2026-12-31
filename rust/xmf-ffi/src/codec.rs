@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use crate::picture::Picture;
+use crate::picture::{Chroma, Picture};
 
 /// Codec of a recording. It also chooses the format of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +34,11 @@ impl Codec {
     /// Whether an odd size would lose its last column or row.
     pub(crate) fn needs_even_size(self) -> bool {
         self == Self::H264
+    }
+
+    /// Whether each pixel can have its own color.
+    pub(crate) fn supports_444(self) -> bool {
+        self == Self::Vp9
     }
 
     /// Longest duration of a frame, in milliseconds. MP4 players support a little more than 6 hours.
@@ -84,11 +89,24 @@ pub(crate) trait FrameEncoder: Send {
     ) -> Result<Option<Packet<'_>>, EncodeError>;
 }
 
-/// Creates an encoder. Returns `None` if the codec does not support the size, or if there is not enough memory.
+/// Creates an encoder for 4:2:0 pictures. Returns `None` if the codec does not support the size, or if there is not enough
+/// memory.
 pub(crate) fn create_encoder(codec: Codec, settings: EncoderSettings) -> Option<Box<dyn FrameEncoder>> {
+    create_encoder_with_chroma(codec, settings, Chroma::I420)
+}
+
+/// Does the same as [`create_encoder`] for pictures of another format. Returns `None` if the codec does not support it.
+pub(crate) fn create_encoder_with_chroma(
+    codec: Codec,
+    settings: EncoderSettings,
+    chroma: Chroma,
+) -> Option<Box<dyn FrameEncoder>> {
+    if chroma == Chroma::I444 && !codec.supports_444() {
+        return None;
+    }
     Some(match codec {
         Codec::Vp8 => Box::new(vp8(settings)?),
-        Codec::Vp9 => Box::new(vp9(settings)?),
+        Codec::Vp9 => Box::new(vp9(settings, chroma)?),
         Codec::Av1 => Box::new(Av1Encoder::new(settings)?),
         Codec::H264 => Box::new(h264(settings)?),
     })
@@ -109,7 +127,7 @@ fn vp8(settings: EncoderSettings) -> Option<xmf_vp8::Encoder> {
 }
 
 /// `PORTING.md` has the measurements behind these settings.
-fn vp9(settings: EncoderSettings) -> Option<xmf_vp9::Encoder> {
+fn vp9(settings: EncoderSettings, chroma: Chroma) -> Option<xmf_vp9::Encoder> {
     let mut config = xmf_vp9::EncoderConfig::new(settings.width, settings.height);
     config.timebase = xmf_vp9::Timebase {
         numerator: 1,
@@ -117,6 +135,7 @@ fn vp9(settings: EncoderSettings) -> Option<xmf_vp9::Encoder> {
     };
     config.bitrate = settings.bitrate;
     config.speed = xmf_vp9::Speed::Six;
+    config.chroma_format = vp9_chroma(chroma);
     config.tile_columns_log2 = 0;
     // The container also has them, but FFmpeg only uses those of the stream.
     config.color_space = xmf_vp9::ColorSpace::Bt709;
@@ -126,6 +145,13 @@ fn vp9(settings: EncoderSettings) -> Option<xmf_vp9::Encoder> {
     let quality = u8::try_from(settings.quality).unwrap_or(u8::MAX).min(10);
     config.max_quantizer = 50 - 2 * quality;
     xmf_vp9::Encoder::new(config).ok()
+}
+
+fn vp9_chroma(chroma: Chroma) -> xmf_vp9::ChromaFormat {
+    match chroma {
+        Chroma::I420 => xmf_vp9::ChromaFormat::I420,
+        Chroma::I444 => xmf_vp9::ChromaFormat::I444,
+    }
 }
 
 /// Returns the start of a frame, or an error if its end is too far for the output, which has nanoseconds.
@@ -233,7 +259,7 @@ impl FrameEncoder for xmf_h264::Encoder {
 
 /// Implements [`FrameEncoder`] for the encoder of a crate. Both crates have the same interface with other types.
 macro_rules! impl_frame_encoder {
-    ($codec:ident) => {
+    ($codec:ident, $new_image:expr) => {
         impl FrameEncoder for $codec::Encoder {
             fn encode(
                 &mut self,
@@ -248,7 +274,7 @@ macro_rules! impl_frame_encoder {
                 };
                 let planes = picture.planes();
                 let planes = planes.map(|(data, stride)| $codec::ImagePlane { data, stride });
-                let image = $codec::Image::new(picture.width(), picture.height(), planes).map_err(convert)?;
+                let image = $new_image(picture, planes).map_err(convert)?;
                 let mut flags = $codec::FrameFlags::default();
                 flags.force_key_frame = force_key_frame;
                 let packet = self.encode(&image, timestamp, duration, flags).map_err(convert)?;
@@ -262,5 +288,10 @@ macro_rules! impl_frame_encoder {
     };
 }
 
-impl_frame_encoder!(xmf_vp8);
-impl_frame_encoder!(xmf_vp9);
+impl_frame_encoder!(xmf_vp8, |picture: &Picture, planes| {
+    xmf_vp8::Image::new(picture.width(), picture.height(), planes)
+});
+impl_frame_encoder!(xmf_vp9, |picture: &Picture, planes| {
+    let chroma = vp9_chroma(picture.chroma());
+    xmf_vp9::Image::with_chroma_format(picture.width(), picture.height(), chroma, planes)
+});

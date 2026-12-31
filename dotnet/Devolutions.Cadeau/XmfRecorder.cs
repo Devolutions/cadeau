@@ -58,6 +58,21 @@ namespace Devolutions.Cadeau
         H264 = 3,
     }
 
+    /// <summary>How many samples the colors of a recording have.</summary>
+    public enum XmfRecorderChroma : uint
+    {
+        /// <summary>4:2:0, which has one color for 2x2 pixels. All players support it. This is the default.</summary>
+        I420 = 0,
+
+        /// <summary>
+        /// 4:4:4, which has one color for each pixel: small colored text stays sharp and keeps its color. Only for
+        /// <see cref="XmfRecorderCodec.Vp9"/>. Players decode it in software, since hardware decoders do not support it.
+        /// Chromium and FFmpeg can play it, but Safari probably cannot. Recording takes about 35 to 70 % more processor time, and
+        /// the file is often 15 to 25 % larger.
+        /// </summary>
+        I444 = 1,
+    }
+
     /// <summary>What a recording does when the size of the frames changes.</summary>
     public enum XmfRecorderResizeMode : uint
     {
@@ -118,6 +133,10 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCodec")]
             [return: MarshalAs(UnmanagedType.U1)]
             public static extern bool SetCodec(XmfRecorderHandle ffh, uint codec);
+
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetChromaFormat")]
+            [return: MarshalAs(UnmanagedType.I1)]
+            public static extern bool SetChromaFormat(XmfRecorderHandle ffh, uint format);
 
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetResizeMode")]
             [return: MarshalAs(UnmanagedType.I1)]
@@ -287,6 +306,13 @@ namespace Devolutions.Cadeau
         /// </summary>
         /// <returns>False if the native library cannot record with this codec. The current one then stays.</returns>
         public bool SetCodec(XmfRecorderCodec codec) => Call(h => Ffi.SetCodec(h, (uint)codec));
+
+        /// <summary>
+        /// Changes how many samples the colors of the next recording have. A recording in progress keeps its own format.
+        /// <see cref="Init"/> fails if the codec does not support the format.
+        /// </summary>
+        /// <returns>False if the native library does not have this format. The current one then stays.</returns>
+        public bool SetChromaFormat(XmfRecorderChroma format) => Call(h => Ffi.SetChromaFormat(h, (uint)format));
 
         public uint GetFrameRate() => Call(Ffi.GetFrameRate);
 

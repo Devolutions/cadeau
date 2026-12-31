@@ -78,6 +78,7 @@ functions! {
 functions! {
     struct NewFunctions;
     set_codec: XmfRecorder_SetCodec(*mut XmfRecorder, u32) -> bool;
+    set_chroma_format: XmfRecorder_SetChromaFormat(*mut XmfRecorder, u32) -> bool;
     set_key_frame_interval: XmfRecorder_SetKeyFrameInterval(*mut XmfRecorder, u32);
     set_max_frame_interval: XmfRecorder_SetMaxFrameInterval(*mut XmfRecorder, u32);
     set_cues_first: XmfRecorder_SetCuesFirst(*mut XmfRecorder, bool);
@@ -471,7 +472,8 @@ impl Picture {
     /// Returns the Y, U and V samples of a pixel.
     fn color(&self, x: usize, y: usize) -> [u8; 3] {
         let [luma, u, v] = &self.0;
-        [luma[y][x], u[y / 2][x / 2], v[y / 2][x / 2]]
+        let scale = if u.len() == luma.len() { 1 } else { 2 };
+        [luma[y][x], u[y / scale][x / scale], v[y / scale][x / scale]]
     }
 
     /// Returns the mean difference between the samples, for each plane.
@@ -1327,6 +1329,80 @@ fn recordings_can_follow_the_size_of_the_frames() {
         assert_levels(&movie.levels(60, 40), &[40, 40]);
         assert_levels(&movie.levels(corner.0, corner.1), &[40, 40]);
     }
+}
+
+#[test]
+fn vp9_can_keep_the_color_of_each_pixel() {
+    const RED: [u8; 3] = [0, 0, 255];
+    const BLUE: [u8; 3] = [255, 0, 0];
+
+    /// Columns of one pixel, red and blue. The colors of 4:2:0 cannot have them.
+    fn columns(width: u32, height: u32) -> Bgra {
+        let mut frame = Bgra::plain(width, height, RED);
+        for pixel in frame.data.chunks_exact_mut(8) {
+            pixel[4..7].copy_from_slice(&BLUE);
+        }
+        frame
+    }
+
+    let functions = tested();
+    let new = tested_new();
+    let directory = TempDir::new("chroma");
+    let path = directory.join("a.webm");
+    let start = |codec, chroma| {
+        let recorder = recorder(functions, &path, 64, 48);
+        assert!(recorder.choose(new.set_chroma_format, chroma) && recorder.choose(new.set_codec, codec));
+        let is_started = recorder.call(functions.init);
+        (recorder, is_started)
+    };
+    // The other codecs do not record in 4:2:0 without a word.
+    for codec in [0, 2, 3] {
+        assert!(start(codec, 0).1);
+        assert!(!start(codec, 1).1, "{codec}");
+    }
+
+    let mut differences = Vec::new();
+    for chroma in [0, 1] {
+        let (recorder, is_started) = start(1, chroma);
+        assert!(is_started);
+        for format in [2, u32::MAX] {
+            assert!(!recorder.choose(new.set_chroma_format, format));
+        }
+        // A recording in progress keeps its format.
+        assert!(recorder.choose(new.set_chroma_format, 1 - chroma));
+        for time in [1000, 1100, 1200] {
+            recorder.set_time(time);
+            recorder.update(&columns(64, 48));
+        }
+        recorder.set_time(1300);
+        drop(recorder);
+        let picture = Movie::open(&path).decode().pop().unwrap();
+        let (red, blue) = (picture.color(30, 20), picture.color(31, 20));
+        differences.push(red[2].abs_diff(blue[2]));
+    }
+    assert!(differences[0] < 10 && differences[1] > 100, "{differences:?}");
+
+    // An odd size gets a copy of the last column and row in all the planes, and a new size keeps the format.
+    let recorder = recorder(functions, &path, 65, 47);
+    for function in [new.set_chroma_format, new.set_codec, new.set_resize_mode] {
+        assert!(recorder.choose(function, 1));
+    }
+    recorder.update(&Bgra::plain(65, 47, RED));
+    recorder.set_time(1100);
+    recorder.set_size(33, 31);
+    recorder.update(&Bgra::plain(33, 31, BLUE));
+    recorder.set_time(1200);
+    drop(recorder);
+    let pictures = Movie::open(&path).decode_any_size();
+    for (picture, (width, height)) in pictures.iter().zip([(66u8, 48u8), (34, 32)]) {
+        assert_eq!(picture.size(), (width.into(), height.into()));
+        assert_eq!(picture.0[1].len(), picture.0[0].len());
+        assert_levels(
+            &picture.color(usize::from(width) - 1, usize::from(height) - 1),
+            &picture.color(9, 9),
+        );
+    }
+    assert_eq!(pictures.len(), 2);
 }
 
 #[test]

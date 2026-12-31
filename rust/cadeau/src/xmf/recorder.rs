@@ -6,13 +6,14 @@ use std::time::Duration;
 use xmf_sys::{
     XmfRecorder, XmfRecorder_AddEvent, XmfRecorder_Free, XmfRecorder_GetCurrentTime, XmfRecorder_GetFrameRate,
     XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
-    XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime,
-    XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize,
-    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMaxFrameInterval, XmfRecorder_SetMinimumFrameRate,
-    XmfRecorder_SetResizeMode, XmfRecorder_SetTag, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
-    XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
-    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
-    XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder_SetBipBuffer, XmfRecorder_SetChromaFormat, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst,
+    XmfRecorder_SetCurrentTime, XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate,
+    XmfRecorder_SetFrameSize, XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMaxFrameInterval,
+    XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag, XmfRecorder_SetVideoQuality,
+    XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
+    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CHROMA_420, XMF_RECORDER_CHROMA_444, XMF_RECORDER_CODEC_AV1,
+    XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW,
+    XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -71,6 +72,29 @@ impl RecorderCodec {
             Self::Vp9 => XMF_RECORDER_CODEC_VP9,
             Self::Av1 => XMF_RECORDER_CODEC_AV1,
             Self::H264 => XMF_RECORDER_CODEC_H264,
+        }
+    }
+}
+
+/// How many samples the colors of a recording have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RecorderChroma {
+    /// One color for 2x2 pixels. All players support it.
+    #[default]
+    I420,
+    /// One color for each pixel: small colored text stays sharp and keeps its color. Only for [`RecorderCodec::Vp9`].
+    ///
+    /// Players decode it in software, since hardware decoders do not support it. Chromium and FFmpeg can play it, but Safari
+    /// probably cannot. Recording takes about 35 to 70 % more processor time, and the file is often 15 to 25 % larger.
+    I444,
+}
+
+impl RecorderChroma {
+    fn to_raw(self) -> u32 {
+        match self {
+            Self::I420 => XMF_RECORDER_CHROMA_420,
+            Self::I444 => XMF_RECORDER_CHROMA_444,
         }
     }
 }
@@ -140,6 +164,7 @@ pub struct RecorderBuilder {
     frame_width: usize,
     frame_height: usize,
     codec: RecorderCodec,
+    chroma: RecorderChroma,
     resize_mode: RecorderResizeMode,
     frame_rate: u32,
     video_quality: Option<u32>,
@@ -168,6 +193,7 @@ impl RecorderBuilder {
             frame_width,
             frame_height,
             codec: RecorderCodec::default(),
+            chroma: RecorderChroma::default(),
             resize_mode: RecorderResizeMode::default(),
             frame_rate: 10,
             video_quality: None,
@@ -191,6 +217,13 @@ impl RecorderBuilder {
     #[must_use]
     pub fn codec(mut self, codec: RecorderCodec) -> Self {
         self.codec = codec;
+        self
+    }
+
+    /// Chooses how many samples the colors have. [`init`](Self::init) fails if the codec does not support it.
+    #[must_use]
+    pub fn chroma(mut self, chroma: RecorderChroma) -> Self {
+        self.chroma = chroma;
         self
     }
 
@@ -325,6 +358,7 @@ impl RecorderBuilder {
         recorder.set_filename(filename)?;
         recorder.set_frame_size(self.frame_width, self.frame_height)?;
         recorder.set_codec(self.codec)?;
+        recorder.set_chroma(self.chroma)?;
         recorder.set_resize_mode(self.resize_mode)?;
         recorder.set_frame_rate(self.frame_rate);
 
@@ -593,6 +627,17 @@ impl Recorder {
             Ok(())
         } else {
             Err(RecorderError::BadArgument { name: "codec" })
+        }
+    }
+
+    fn set_chroma(&mut self, chroma: RecorderChroma) -> Result<(), RecorderError> {
+        // SAFETY: FFI call with no outstanding precondition.
+        let is_available = unsafe { XmfRecorder_SetChromaFormat(self.ptr, chroma.to_raw()) };
+
+        if is_available {
+            Ok(())
+        } else {
+            Err(RecorderError::BadArgument { name: "chroma" })
         }
     }
 

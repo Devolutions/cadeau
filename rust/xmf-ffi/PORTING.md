@@ -143,6 +143,19 @@ Size of the first recording above, in KB:
 
 10 seconds is a good choice for recordings where the user seeks.
 
+### Color of each pixel
+
+`XmfRecorder_SetChromaFormat` is new. With `XMF_RECORDER_CHROMA_444`, VP9 keeps the color of each pixel (4:4:4, profile 1). The default is
+4:2:0, like in the C recorder. `XmfRecorder_Init` refuses 4:4:4 for the other codecs, instead of recording in 4:2:0 without a word. The
+bitrate and the quantizer limit are the same for both formats.
+
+Measured on 2026-12-30 with quality 5 and a real recording of 1920x1200: the file is 24% larger (3810 KB instead of 3072), and recording takes
+36% more time. Other measurements of the encoder alone gave 37 to 69% more time. Small red, blue and purple text is dark in 4:2:0, and has its
+color in 4:4:4.
+
+Chromium 156 plays such files, and live streams with a new size, with `codecs="vp9"` or `codecs="vp09.01.10.08"` in Media Source. It decodes
+them in software. FFmpeg has the right format, `yuv444p`. Safari was not tested, and probably cannot play them.
+
 ### Cues at the start
 
 `XmfRecorder_SetCuesFirst` is new. It keeps 32 KB before the frames for the cues, which only have key frames. Without it, the cues are

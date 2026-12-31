@@ -6,10 +6,10 @@ use xmf_color::{Plane, Size};
 use xmf_webm::{Dimensions, Tag};
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
-use crate::codec::{create_encoder, Codec, EncodeError, EncoderSettings, FrameEncoder};
+use crate::codec::{create_encoder_with_chroma, Codec, EncodeError, EncoderSettings, FrameEncoder};
 use crate::events::Event;
 use crate::interleave::Interleaver;
-use crate::picture::Picture;
+use crate::picture::{Chroma, Picture};
 use crate::recorder::bitrate;
 use crate::time_source::TimeSource;
 use crate::writer::{Destination, EncodedFrame, RecordingWriter, WriterConfig};
@@ -82,6 +82,7 @@ impl ResizeMode {
 #[derive(Debug, Clone)]
 pub(crate) struct RecordingConfig {
     pub(crate) codec: Codec,
+    pub(crate) chroma: Chroma,
     /// Size at the start.
     pub(crate) size: Size,
     pub(crate) resize_mode: ResizeMode,
@@ -111,7 +112,7 @@ impl RecordingConfig {
             quality: self.quality,
             has_timed_key_frames: self.key_frame_interval.is_some() || self.max_frame_interval.is_some(),
         };
-        create_encoder(self.codec, settings)
+        create_encoder_with_chroma(self.codec, settings, self.chroma)
     }
 }
 
@@ -196,16 +197,16 @@ impl Timeline {
 }
 
 impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, or if the size, the sound, the
-    /// events or the tags are not supported.
+    /// Starts a recording. Returns `None` if the file cannot be created, or if the size, the colors, the
+    /// sound, the events or the tags are not supported.
     pub(crate) fn new(mut config: RecordingConfig, destination: Destination) -> Option<Self> {
         let has_timeline = config.audio.is_some() || config.has_events;
         if (has_timeline || config.tags.is_some()) && !config.codec.supports_extras() {
             return None;
         }
         let picture = match config.resize_mode {
-            ResizeMode::Keep if !config.codec.needs_even_size() => Picture::new(config.size)?,
-            ResizeMode::Keep | ResizeMode::Follow => Picture::even(config.size)?,
+            ResizeMode::Keep if !config.codec.needs_even_size() => Picture::with_chroma(config.size, config.chroma)?,
+            ResizeMode::Keep | ResizeMode::Follow => Picture::even(config.size, config.chroma)?,
         };
         let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
@@ -285,7 +286,7 @@ impl Recording {
             }
             ResizeMode::Follow if self.picture.is_even_size_of(size) => self.picture.update_all(frame, size),
             ResizeMode::Follow => {
-                let Some(mut picture) = Picture::even(size) else {
+                let Some(mut picture) = Picture::even(size, self.config.chroma) else {
                     return false;
                 };
                 let is_valid = picture.update_all(frame, size);

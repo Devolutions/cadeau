@@ -48,6 +48,21 @@ typedef enum
 	XMF_RECORDER_CODEC_H264 = 3,
 } XmfRecorderCodec;
 
+/** How many samples the colors of a recording have. */
+typedef enum
+{
+	/** 4:2:0, which has one color for 2x2 pixels. All players support it. This is the default. */
+	XMF_RECORDER_CHROMA_420 = 0,
+
+	/**
+	 * 4:4:4, which has one color for each pixel: small colored text stays sharp and keeps its color. Only for VP9.
+	 *
+	 * Players decode it in software, since hardware decoders do not support it. Chromium and FFmpeg can play it, but Safari
+	 * probably cannot. Recording takes about 35 to 70 % more processor time, and the file is often 15 to 25 % larger.
+	 */
+	XMF_RECORDER_CHROMA_444 = 1,
+} XmfRecorderChroma;
+
 /** What a recording does when the size of the frames changes. */
 typedef enum
 {
@@ -106,6 +121,17 @@ XMF_EXPORT void XmfRecorder_Timeout(XmfRecorder* ctx);
  * @return false if this library cannot record with this codec. The current one then stays.
  */
 XMF_EXPORT bool XmfRecorder_SetCodec(XmfRecorder* ctx, uint32_t codec);
+
+/**
+ * Changes how many samples the colors of the next recording have. A recording in progress keeps its own format.
+ *
+ * XmfRecorder_Init returns false if the codec does not support the format: only XMF_RECORDER_CODEC_VP9 supports
+ * XMF_RECORDER_CHROMA_444. The codec and the format can be set in any order.
+ *
+ * @param format  A value of XmfRecorderChroma.
+ * @return false if this format does not exist. The current one then stays.
+ */
+XMF_EXPORT bool XmfRecorder_SetChromaFormat(XmfRecorder* ctx, uint32_t format);
 
 XMF_EXPORT void XmfRecorder_SetMinimumFrameRate(XmfRecorder* ctx, uint32_t frameRate);
 XMF_EXPORT uint32_t XmfRecorder_GetFrameRate(XmfRecorder* ctx);
