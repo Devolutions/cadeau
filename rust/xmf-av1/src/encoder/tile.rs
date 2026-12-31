@@ -196,6 +196,9 @@ impl TileEncoder<'_> {
                         *sum += cost;
                     }
                 }
+                for part in parts {
+                    residuals[0] += self.costs.residual(part.square.step(square.mean, level - 1), 1);
+                }
                 let mut node = self.whole(square, residuals, place, level);
                 let is_inside = |size: usize| place.0 + size <= self.frame.rows && place.1 + size <= self.frame.columns;
                 // The stream cannot have a block whose second half is outside. And only blocks that are inside can have a

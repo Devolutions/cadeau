@@ -129,6 +129,17 @@ impl Square {
         self.origin == Origin::New && is_natural
     }
 
+    /// Sum of the transformed differences that a flat square adds to a larger one with this mean, because of the edges
+    /// between them. The parts of a gradient have other means too, but no edges: it can also be seen inside of them. The
+    /// square has `1 << (2 * level)` squares of 8x8.
+    pub fn step(&self, mean: i32, level: usize) -> u32 {
+        if self.origin == Origin::Outside {
+            return 0;
+        }
+        let gradient = 2 * (self.detail >> (2 * level));
+        (16 * self.mean.abs_diff(mean)).saturating_sub(gradient)
+    }
+
     /// Smallest sum of transformed differences with a prediction.
     pub fn residual(&self) -> u32 {
         self.differences.into_iter().fold(self.detail, u32::min)
