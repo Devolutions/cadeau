@@ -28,8 +28,6 @@ pub struct FrameInput<'a> {
     pub analysis: &'a Analysis,
     /// The quantizer of each square of 8x8 of the previous picture, then of the older ones.
     pub qualities: [&'a [u8]; 1 + MAX_OLDER],
-    /// Whether this is a single picture: it has more time than a frame of a recording.
-    pub is_single: bool,
 }
 
 /// Kinds of blocks.
@@ -96,8 +94,7 @@ pub fn encode_tile<'a>(
 ) -> Result<WrittenTile, OutOfMemory> {
     let source = input.pictures.source.planes;
     let costs = Costs::new(frame.header.quant.base_index);
-    let mut writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, memory)?;
-    writer.chroma_costs = input.is_single.then(|| costs.clone());
+    let writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, memory)?;
     let mut tile = TileEncoder {
         writer,
         frame,
@@ -479,7 +476,7 @@ impl TileEncoder<'_> {
         }
         block.info.y_mode = best.1;
         let mut plan = Plan { block, cost: best.0 };
-        if self.input.is_single {
+        if self.reference.is_none() {
             self.find_direction(&mut plan, &around);
         }
         plan.block.info.uv_mode = plan.block.info.y_mode;

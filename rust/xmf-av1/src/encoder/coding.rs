@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::costs::{Costs, BIT};
-use super::distortion::{absolute_sum, subtract, transformed_sum};
+use super::distortion::{absolute_sum, product, subtract, transformed_sum};
 use super::memory::{boxed, reserve, resize, Boxed, OutOfMemory};
 use super::quantize::{LevelRange, Quantized, Quantizer};
 use super::samples::Samples;
@@ -113,8 +113,8 @@ pub struct BlockWriter<'a> {
     has_chroma_error: bool,
     /// Whether the superblock looks like a film.
     pub is_film: bool,
-    /// To choose the modes of the chroma samples of intra blocks. Without it, they are those of luma.
-    pub chroma_costs: Option<Costs>,
+    /// To choose the modes of the chroma samples of intra blocks.
+    costs: Costs,
     /// Position and motion of the inter block whose luma samples are already predicted.
     predicted: Option<(usize, usize, BlockSize, MotionVector)>,
     /// Transforms of the block.
@@ -223,7 +223,7 @@ impl<'a> BlockWriter<'a> {
             has_chroma: !colour.is_monochrome,
             has_chroma_error: false,
             is_film: false,
-            chroma_costs: None,
+            costs: Costs::new(frame.header.quant.base_index),
             predicted: None,
             transforms: memory.transforms,
             levels,
@@ -444,9 +444,7 @@ impl<'a> BlockWriter<'a> {
         const ONE: i8 = 8;
         const MAX_SCALE: f64 = 16.0;
 
-        let Some(costs) = &self.chroma_costs else {
-            return;
-        };
+        let costs = &self.costs;
         let tx = chroma_tx_size(block.info.size.halved(), false);
         let size = (tx.width(), tx.height());
         let count = size.0 * size.1;
@@ -474,36 +472,34 @@ impl<'a> BlockWriter<'a> {
         };
 
         let mut best = (block.info.uv_mode, block.angle_deltas[1]);
-        let mut best_cost = 0;
-        for plane in [1, 2] {
-            predict(block, plane, first);
-            best_cost += cost(first);
-        }
+        predict(block, 1, first);
+        predict(block, 2, second);
+        let mut best_cost = cost(first) + cost(second);
         if best_cost <= DC_COST {
             return;
         }
+        if best.0 != IntraMode::Dc {
+            (block.info.uv_mode, block.angle_deltas[1]) = (IntraMode::Dc, 0);
+            predict(block, 1, first);
+            predict(block, 2, second);
+            let dc_cost = cost(first) + cost(second) + DC_COST;
+            if dc_cost < best_cost {
+                (best, best_cost) = ((IntraMode::Dc, 0), dc_cost);
+            }
+        }
+        if best_cost <= CFL_COST {
+            (block.info.uv_mode, block.angle_deltas[1]) = best;
+            return;
+        }
 
-        // What chroma from luma adds to the average, and what the average misses.
+        // What chroma from luma adds to the average, which misses `first` and `second`.
         block.info.uv_mode = IntraMode::Cfl;
-        block.angle_deltas[1] = 0;
         block.cfl_alphas = [ONE; 2];
         predict(block, 1, detail);
-        block.cfl_alphas = [0; 2];
-        predict(block, 1, first);
-        predict(block, 2, second);
         for (detail, missing) in detail.iter_mut().zip(&*first) {
             *detail = missing - *detail;
         }
-        let dc_cost = cost(first) + cost(second) + DC_COST;
-        if dc_cost < best_cost {
-            (best, best_cost) = ((IntraMode::Dc, 0), dc_cost);
-        }
-
         // The scales with the least squares of what stays.
-        let product = |a: &[i16], b: &[i16]| -> i32 {
-            let products = a.iter().zip(b).map(|(a, b)| i32::from(*a) * i32::from(*b));
-            products.sum()
-        };
         let energy = f64::from(product(detail, detail).max(1));
         block.cfl_alphas = [&*first, &*second].map(|missing| {
             let scale = f64::from(product(detail, missing)) * f64::from(ONE) / energy;
@@ -511,9 +507,12 @@ impl<'a> BlockWriter<'a> {
         });
         if block.cfl_alphas != [0; 2] {
             let mut cfl_cost = CFL_COST;
-            for plane in [1, 2] {
-                predict(block, plane, first);
-                cfl_cost += cost(first);
+            for (missing, scale) in [first, second].into_iter().zip(block.cfl_alphas) {
+                // Close to the real prediction, but faster.
+                for (missing, detail) in missing.iter_mut().zip(&*detail) {
+                    *missing -= (*detail * i16::from(scale) + i16::from(ONE) / 2) >> ONE.ilog2();
+                }
+                cfl_cost += cost(missing);
             }
             if cfl_cost < best_cost {
                 return;

@@ -128,6 +128,15 @@ pub fn absolute_sum(residual: &[i16]) -> u32 {
     sum.reduce_add() as u32
 }
 
+/// Sum of the products of two residuals, whose number of samples is a multiple of 8.
+pub fn product(a: &[i16], b: &[i16]) -> i32 {
+    let mut sums = i32x4::ZERO;
+    for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        sums += load(a).dot(load(b));
+    }
+    sums.reduce_add()
+}
+
 /// Estimates the squared error that a transform of 64x64 always leaves in a residual, whatever the quantizer is: the stream
 /// only has the quarter of the coefficients with the lowest frequencies.
 ///

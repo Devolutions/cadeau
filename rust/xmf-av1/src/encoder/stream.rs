@@ -202,7 +202,6 @@ impl Encoder {
             pictures,
             analysis: &self.analysis,
             qualities,
-            is_single: false,
         };
         let threads = self.config.threads;
         let mut tiles = encode_tiles(&info, &references, &input, &cdfs, threads, &mut self.tile_memory)?;
@@ -389,6 +388,41 @@ mod tests {
             let rows = frame[..LUMA].chunks_exact(SIZE.0).enumerate();
             let errors = rows.flat_map(|(y, row)| row.iter().zip(plane.row(y)).map(|(a, b)| a.abs_diff(*b)));
             assert!(errors.max() <= Some(16), "frame {index}");
+        }
+    }
+
+    /// Colours that follow the brightness take few bytes, in key frames and in the others.
+    #[test]
+    fn colours_come_from_the_brightness() {
+        const SIZE: (usize, usize) = (192, 128);
+
+        // Two pictures of blocks of 2x2 with random values.
+        let mut state = 1u32;
+        let mut noise = |_| {
+            state = state.wrapping_mul(0x915_F77F).wrapping_add(1);
+            64 + (state >> 25) as u8
+        };
+        let blocks = [0, 1].map(|_| (0..SIZE.0 * SIZE.1 / 4).map(&mut noise).collect::<Vec<u8>>());
+        let sizes = |colour: fn(u8) -> u8| {
+            let mut config = EncoderConfig::new(SIZE.0 as u32, SIZE.1 as u32);
+            (config.bitrate, config.max_quantizer) = (100, 60);
+            let mut encoder = Encoder::new(config).unwrap();
+            [0, 1].map(|index| {
+                let blocks = &blocks[index];
+                let luma = (0..SIZE.0 * SIZE.1).map(|i| blocks[i / SIZE.0 / 2 * (SIZE.0 / 2) + i % SIZE.0 / 2]);
+                let chroma = blocks.iter().chain(blocks).map(|luma| colour(*luma));
+                let frame: Vec<u8> = luma.chain(chroma).collect();
+                let time = FRAME * index as u32;
+                let packet = encoder.encode(&image(&frame, SIZE.0 as u32, SIZE.1 as u32), time, false);
+                packet.unwrap().data.len()
+            })
+        };
+        let (gray, coloured) = (sizes(|_| 128), sizes(|luma| luma / 2 + 64));
+        for (gray, coloured) in gray.into_iter().zip(coloured) {
+            assert!(
+                coloured < gray + gray / 4,
+                "{coloured} bytes with colours, {gray} without"
+            );
         }
     }
 
