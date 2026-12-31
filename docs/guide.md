@@ -369,6 +369,34 @@ XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
 
 `XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted.
 
+## Matroska files
+
+WebM is the part of Matroska that browsers play. This copies a Matroska file (`.mkv`) to a WebM one, without encoding it again:
+
+```c
+uint32_t left_out;
+return XmfWebM_ConvertContainer(path, output_path, XMF_WEBM_CONTAINER_WEBM, 0, &left_out) == 0;
+```
+
+```rust,no_run
+use cadeau::xmf::webm_edit::{webm_from_matroska, WebmConvertError, WebmUnsupportedTracks};
+
+fn convert(path: &str, output_path: &str) -> Result<usize, WebmConvertError> {
+    webm_from_matroska(path, output_path, WebmUnsupportedTracks::Refuse)
+}
+```
+
+```csharp
+int leftOut = XmfWebMEditor.ConvertFromMatroska(path, outputPath);
+```
+
+- **Video and sound.** They must be in VP8, VP9, AV1, Opus or Vorbis. With another codec, such as H.264, this fails with
+  `XMF_WEBM_ERROR_TRACK` and does not touch the output. `XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS` copies the other tracks instead.
+- **Subtitles.** SRT and WebVTT ones are kept, without their colors. The other ones are left out.
+- **Result.** It is the number of tracks that were left out. Attached files are lost too, but are not counted.
+
+`XmfWebMReader` reads `.mkv` files directly, also with H.264, SRT and attached files.
+
 ## Repair
 
 A recording that was cut short, for example by a crash, still plays, but has no index and no duration. `XmfWebM_RepairFile` and

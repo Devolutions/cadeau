@@ -19,6 +19,7 @@ int count = Decode("guide.webm");
 SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
 Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
+ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
 pin.Free();
 Console.WriteLine(count == 100 ? "success" : "failure");
@@ -149,4 +150,9 @@ void Encrypt(string path, string outputPath, byte[] key)
 {
     byte[] keyId = Encoding.UTF8.GetBytes("recording 1"); // Anyone can read it in the file.
     XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
+}
+
+void ConvertFile(string path, string outputPath)
+{
+    int leftOut = XmfWebMEditor.ConvertFromMatroska(path, outputPath);
 }
