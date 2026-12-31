@@ -1,19 +1,34 @@
+use std::rc::Rc;
+
 use xmf_sys::{
     XmfBipBuffer, XmfBipBuffer_BufferSize, XmfBipBuffer_Clear, XmfBipBuffer_Free, XmfBipBuffer_Grow, XmfBipBuffer_New,
     XmfBipBuffer_Read, XmfBipBuffer_UsedSize, XmfBipBuffer_Write,
 };
 
+/// Bytes between a recorder, which writes them, and the application, which reads them.
+///
+/// Cloning gives another handle to the same bytes. For a live recording, give a clone to
+/// [`RecorderBuilder::bip_buffer`](crate::xmf::recorder::RecorderBuilder::bip_buffer), and read from the other handle.
+#[derive(Clone)]
 pub struct BipBuffer {
+    // INVARIANT: The pointer of `_owner`.
     ptr: *mut XmfBipBuffer,
+    _owner: Rc<Owner>,
 }
+
+/// Releases the buffer after its last handle.
+struct Owner(*mut XmfBipBuffer);
 
 impl BipBuffer {
     #[inline]
     pub fn new(size: usize) -> Self {
         // SAFETY: FFI call with no outstanding precondition.
-        let inner = unsafe { XmfBipBuffer_New(size) };
+        let ptr = unsafe { XmfBipBuffer_New(size) };
 
-        Self { ptr: inner }
+        Self {
+            ptr,
+            _owner: Rc::new(Owner(ptr)),
+        }
     }
 
     #[inline]
@@ -61,10 +76,10 @@ impl BipBuffer {
     }
 }
 
-impl Drop for BipBuffer {
+impl Drop for Owner {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: Data owned by this type, and we are not going to use it again after executing drop.
-        unsafe { XmfBipBuffer_Free(self.ptr) };
+        unsafe { XmfBipBuffer_Free(self.0) };
     }
 }
