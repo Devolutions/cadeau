@@ -203,7 +203,6 @@ jobs:
           $CMakeArgs = @("-DCMAKE_BUILD_TYPE=Release")
           $CMakeArgs += @("-DCMAKE_INSTALL_PREFIX=$InstallPath")
           $CMakeArgs += @("-DWITH_XMF=ON")
-          $CMakeArgs += @("-DWITH_EXAMPLES=ON")
           $CMakeArgs += @("-DXMF_FEATURES=$Env:XMF_FEATURES")
 
           if ($DotNetOs -eq 'win') {
@@ -232,6 +231,12 @@ jobs:
             cmake --install $BuildDir
             Copy-Item "$BuildDir\lib\libxmf.so" "$NativeDir\libxmf.so" -Force
           }
+
+          # The example of the guide only uses what is installed
+          $CMakeArgs += "-Dcadeau_DIR=$((Resolve-Path $InstallPath).Path)/lib/cmake/xpp"
+          cmake -S docs/examples -G Ninja -B "$BuildDir-guide" $CMakeArgs
+          cmake --build "$BuildDir-guide"
+          if ($LASTEXITCODE -ne 0) { throw "The example does not build" }
 
       - name: Upload native components (${{matrix.os}}-${{matrix.arch}})
         uses: actions/upload-artifact@v7

@@ -10,14 +10,14 @@ libxpp is a static library with a C interface, whose headers are in `include/xpp
 
 ```cmake
 find_package(cadeau REQUIRED CONFIG) # Set cadeau_DIR to lib/cmake/xpp in the folder of `cmake --install`.
-target_link_libraries(program PRIVATE xpp)
+target_link_libraries(program PRIVATE xpp) # And xmf for libxmf.
 ```
 
 Without CMake, define `XPP_STATIC` on Windows, and link the system libraries that Rust needs: `kernel32 ntdll userenv ws2_32 dbghelp advapi32` on Windows, `pthread dl m` on Linux. [Its notes](rust/xpp-ffi/PORTING.md) tell what to do when a program contains other Rust static libraries.
 
 ## XMF: eXtreme Media Foundation
 
-libxmf reads and writes images, and records, plays and edits videos. It is a shared library with a C interface, whose headers are in `libxmf`, so that an application can also load it while it runs, only when it needs it. It is written in Rust, with its own codecs. The functions are also in the crate [cadeau](rust/cadeau/README.md) for Rust, and in the package `Devolutions.Cadeau` for .NET.
+libxmf reads and writes images, and records, plays and edits videos. It is a shared library with a C interface, whose headers are in `libxmf`, and in `include/xmf` once installed, so that an application can also load it while it runs, only when it needs it. It is written in Rust, with its own codecs. The functions are also in the crate [cadeau](rust/cadeau/README.md) for Rust, and in the package `Devolutions.Cadeau` for .NET.
 
 [The guide](docs/guide.md) has examples in C, Rust and C#: record, record live, decode, make a thumbnail, cut and repair.
 
@@ -55,7 +55,7 @@ cmake --build build
 cmake --install build --prefix install
 ```
 
-`-DWITH_XMF=OFF` only builds libxpp, and `-DWITH_EXAMPLES=ON` also builds the C program of the guide. When building for another platform, add its Rust target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
+`-DWITH_XMF=OFF` only builds libxpp. When building for another platform, add its Rust target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
 
 The code is in the `rust` directory, one crate for each codec and container. To work on it, Cargo is enough:
 

@@ -3,11 +3,10 @@
 How to record the screen, read a recording and cut it, in C, Rust and .NET. The [headers](../libxmf) describe all the functions.
 The Rust and .NET packages have the same ones.
 
-- **C**: use the headers of `include` and `libxmf`, and link with `xmf`. [examples/guide.c](examples/guide.c) is a whole program.
+- **C**: install the library with `cmake --install`, then use the CMake target `xmf`. [examples](examples) has a whole program and its
+  `CMakeLists.txt`.
 - **Rust**: the crate `cadeau`. With its feature `dlopen`, first call `cadeau::xmf::init` with the path of the library.
 - **.NET**: the package `Devolutions.Cadeau`. [examples/Guide.cs](examples/Guide.cs) is a whole program.
-
-`cmake -DWITH_EXAMPLES=ON` also builds the C program.
 
 Pictures have 4 bytes per pixel: blue, green, red, and one that is ignored. The recorder counts time in milliseconds. All the other
 functions count in nanoseconds, and Rust has `Duration`.
@@ -338,5 +337,5 @@ ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
 
 ## Repair
 
-A recording that was cut short, for example by a crash, still plays. `XmfWebMMuxer_Remux` and `XmfMp4_Remux` make a copy with an index
-and a duration. For a damaged WebM file, see `XmfWebM_CheckFile` and `XmfWebM_RepairFile`.
+A recording that was cut short, for example by a crash, still plays, but has no index and no duration. `XmfWebM_RepairFile` and
+`XmfMp4_Remux` make a copy that has them. `XmfWebM_CheckFile` tells what is wrong with a WebM file.

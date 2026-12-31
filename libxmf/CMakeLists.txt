@@ -65,6 +65,11 @@ add_rust_static_library(xmf-ffi CRATE xmf-ffi FEATURES ${XMF_FEATURES})
 
 target_link_libraries(${MODULE_NAME} PRIVATE xmf-ffi)
 
+target_include_directories(${MODULE_NAME}
+    INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include> $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<INSTALL_INTERFACE:include> $<INSTALL_INTERFACE:include/xmf>)
+
 export_static_functions(${MODULE_NAME}
     FILE "${CMAKE_CURRENT_SOURCE_DIR}/exports-rust.txt")
 
@@ -81,7 +86,10 @@ if(CADEAU_INSTALL)
     install(TARGETS ${MODULE_NAME}
         EXPORT cadeau-targets
         ARCHIVE DESTINATION lib
-        LIBRARY DESTINATION lib)
+        LIBRARY DESTINATION lib
+        RUNTIME DESTINATION bin)
+
+    install(FILES ${${MODULE_PREFIX}_HEADERS} DESTINATION include/xmf)
 
     export(TARGETS ${MODULE_NAME}
         APPEND FILE ${PROJECT_BINARY_DIR}/cadeau-targets.cmake)
