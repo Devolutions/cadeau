@@ -118,6 +118,14 @@ namespace Devolutions.Cadeau
 
         public UIntPtr StrideV;
 
+        /// <summary>
+        /// Alpha of each pixel, with the size and the bits of Y, or zero if the picture is opaque. 0 is transparent, and the largest
+        /// value is opaque. The colors are not multiplied by it.
+        /// </summary>
+        public IntPtr Alpha;
+
+        public UIntPtr StrideAlpha;
+
         /// <summary>Whether the samples use the full range, or null if it is unknown.</summary>
         public bool? IsFullRange => this.ColorRange == 0 ? (bool?)null : this.ColorRange == 2;
     }
@@ -167,8 +175,11 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfVideoDecoder_Decode")]
             public static extern int Decode(DecoderHandle decoder, byte[] data, UIntPtr size, ulong time);
 
-            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_Decode")]
-            public static extern int Decode(DecoderHandle decoder, IntPtr data, UIntPtr size, ulong time);
+            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_DecodeWithAlpha")]
+            public static extern int DecodeWithAlpha(DecoderHandle decoder, byte[] data, UIntPtr size, byte[] alpha, UIntPtr alphaSize, ulong time);
+
+            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_DecodeWithAlpha")]
+            public static extern int DecodeWithAlpha(DecoderHandle decoder, IntPtr data, UIntPtr size, IntPtr alpha, UIntPtr alphaSize, ulong time);
 
             [DllImport(Lib, EntryPoint = "XmfVideoDecoder_NextFrame")]
             public static extern int NextFrame(DecoderHandle decoder, ref XmfVideoFrame frame);
@@ -274,11 +285,31 @@ namespace Devolutions.Cadeau
             XmfDecodeException.Check(Ffi.Decode(this.handle, data, (UIntPtr)data.Length, time));
         }
 
-        /// <summary>Decodes a frame of <see cref="XmfWebMReader"/>, which must be of the right track.</summary>
+        /// <summary>
+        /// Same as <see cref="Decode(byte[], ulong)"/>, with the transparency of the picture. Only VP8 and VP9 have it.
+        /// </summary>
+        /// <param name="alpha">Another packet of the same codec, whose Y plane is the alpha. Null gives an opaque picture.</param>
+        /// <exception cref="XmfDecodeException">
+        /// A packet cannot be decoded, or the transparency has another size than the picture. There is no picture then.
+        /// </exception>
+        public void Decode(byte[] data, byte[] alpha, ulong time)
+        {
+            if (data == null)
+            {
+                throw new ArgumentNullException(nameof(data));
+            }
+
+            UIntPtr alphaSize = (UIntPtr)(alpha?.Length ?? 0);
+            XmfDecodeException.Check(Ffi.DecodeWithAlpha(this.handle, data, (UIntPtr)data.Length, alpha, alphaSize, time));
+        }
+
+        /// <summary>
+        /// Decodes a frame of <see cref="XmfWebMReader"/> with its transparency, if there is some. The frame must be of the right track.
+        /// </summary>
         /// <exception cref="XmfDecodeException">The frame cannot be decoded.</exception>
         public void Decode(in XmfWebMFrame frame)
         {
-            XmfDecodeException.Check(Ffi.Decode(this.handle, frame.Data, frame.Size, frame.Time));
+            XmfDecodeException.Check(Ffi.DecodeWithAlpha(this.handle, frame.Data, frame.Size, frame.Alpha, frame.AlphaSize, frame.Time));
         }
 
         /// <summary>
@@ -315,8 +346,8 @@ namespace Devolutions.Cadeau
         }
 
         /// <summary>
-        /// Converts the picture that <see cref="TryGetFrame"/> gave last to 4 bytes per pixel: blue, green, red, and 255. There is
-        /// nothing between the rows.
+        /// Converts the picture that <see cref="TryGetFrame"/> gave last to 4 bytes per pixel: blue, green, red, and alpha, which is
+        /// 255 for an opaque picture. There is nothing between the rows.
         /// </summary>
         /// <remarks>Videos with a high dynamic range look pale, since nothing adapts them to a usual screen.</remarks>
         /// <exception cref="XmfDecodeException">There is no picture, or it has an uncommon matrix.</exception>

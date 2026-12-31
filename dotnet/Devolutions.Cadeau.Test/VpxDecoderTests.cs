@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -26,6 +27,7 @@ namespace Devolutions.Cadeau.Test
                 OrphanedImageSurvivesGc,
                 EachDecodedFrameIsReturnedOnce,
                 EmptyFramesAreRejected,
+                TransparencyIsDecoded,
             })
             {
                 test();
@@ -214,6 +216,23 @@ namespace Devolutions.Cadeau.Test
             }
 
             throw new InvalidOperationException($"Expected {typeof(T).Name}");
+        }
+
+        // The transparency is another frame, whose Y plane is the alpha.
+        private static void TransparencyIsDecoded()
+        {
+            using XmfVideoDecoder decoder = new XmfVideoDecoder(XmfVideoCodec.VP8);
+            decoder.Decode(RedFrame, RedFrame, 5);
+            Assert(decoder.TryGetFrame(out XmfVideoFrame frame), "No picture");
+            Assert(frame.Alpha != IntPtr.Zero && frame.StrideAlpha.ToUInt64() >= frame.Width && frame.Time == 5, "No transparency");
+            Assert(Marshal.ReadByte(frame.Alpha) == 81, "Wrong transparency");
+            byte[] pixels = decoder.ToBgra();
+            Assert(Enumerable.Range(0, pixels.Length / 4).All(index => pixels[index * 4 + 3] == 81), "Wrong alpha");
+            Assert(!decoder.TryGetFrame(out _), "Second picture");
+
+            decoder.Decode(RedFrame, null, 6);
+            Assert(decoder.TryGetFrame(out frame) && frame.Alpha == IntPtr.Zero, "Transparent picture");
+            Assert(decoder.ToBgra()[3] == 255, "Wrong alpha of an opaque picture");
         }
 
         private static void Assert(bool condition, string message)

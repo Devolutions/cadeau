@@ -225,16 +225,15 @@ namespace Devolutions.Cadeau
 
         public bool IsInterlaced { get; set; }
 
-        /// <summary>
-        /// Whether the pictures have transparency. <see cref="XmfWebMReader.TryReadFrame"/> does not give it, only the opaque pictures.
-        /// </summary>
-        public bool IsTransparent { get; private set; }
+        /// <summary>Whether the pictures have transparency: see <see cref="XmfWebMFrame.Alpha"/>.</summary>
+        public bool IsTransparent { get; set; }
 
         internal XmfWebMTrackFlags Flags =>
             (this.IsEnabled ? 0 : XmfWebMTrackFlags.Disabled)
             | (this.IsDefault ? 0 : XmfWebMTrackFlags.NotDefault)
             | (this.IsForced ? XmfWebMTrackFlags.Forced : 0)
-            | (this.IsInterlaced ? XmfWebMTrackFlags.Interlaced : 0);
+            | (this.IsInterlaced ? XmfWebMTrackFlags.Interlaced : 0)
+            | (this.IsTransparent ? XmfWebMTrackFlags.Transparent : 0);
 
         internal static XmfWebMTrack From(in XmfWebMTrackInfo info)
         {
@@ -512,6 +511,14 @@ namespace Devolutions.Cadeau
         public IntPtr Data;
 
         public UIntPtr Size;
+
+        /// <summary>
+        /// Transparency of a VP8 or VP9 picture, which <see cref="XmfVideoDecoder"/> uses, or zero if there is none. This is another
+        /// packet of the same codec, whose Y plane is the alpha.
+        /// </summary>
+        public IntPtr Alpha;
+
+        public UIntPtr AlphaSize;
 
         /// <summary>Whether decoding can start at this frame.</summary>
         public bool IsKeyFrame => (this.Flags & 1) != 0;
