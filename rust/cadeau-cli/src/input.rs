@@ -19,14 +19,24 @@ pub(crate) fn open(path: &Path) -> Result<(File, Container), Failure> {
     Ok((file, container))
 }
 
+/// Fails if the file is MP4. Others can be WebM with a damaged start.
+pub(crate) fn check_not_mp4(path: &Path, action: &str) -> Result<(), Failure> {
+    let mut file = File::open(path).map_err(|error| Failure::read(path, &error))?;
+    match Container::detect(&mut file) {
+        Ok(Container::Mp4) => Err(not_webm(path, action)),
+        _ => Ok(()),
+    }
+}
+
 /// Fails if the file is not WebM. `action` is what cannot be done with other files.
 pub(crate) fn check_webm(path: &Path, action: &str) -> Result<(), Failure> {
     // On Windows, copies need a file that nothing else has open for writing, so this one is closed.
     match open(path)?.1 {
         Container::WebM => Ok(()),
-        _ => Err(Failure::Work(format!(
-            "{} cannot be {action}: it is not a WebM file",
-            quoted(path)
-        ))),
+        _ => Err(not_webm(path, action)),
     }
+}
+
+fn not_webm(path: &Path, action: &str) -> Failure {
+    Failure::Work(format!("{} cannot be {action}: it is not a WebM file", quoted(path)))
 }

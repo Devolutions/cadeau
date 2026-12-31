@@ -12,6 +12,8 @@ Commands:
   join     Copies several recordings to one file
   split    Copies a recording to several files
   remux    Copies a recording to a file where players can seek
+  check    Tells what is wrong in a recording
+  repair   Copies what can be read of a damaged recording
 
 "cadeau COMMAND --help" tells more about a command.
 
@@ -72,6 +74,47 @@ The exit code is 3 when a part of the recording cannot be read. "cadeau info"
 also finds a missing end.
 "#;
 
+pub(crate) const CHECK: &str = r#"Tells what is wrong in a WebM recording, without changing it.
+
+Usage: cadeau check FILE [--pictures] [--json]
+
+Options:
+      --pictures  Also decodes all the pictures, which is much slower
+      --json      Prints JSON, for programs
+  -h, --help      Prints this text
+
+The exit code is 3 when a part of the recording is lost or wrong. It is 0 when
+it is only not finished, has no index, has a gap in its sound, or has something
+after its end.
+
+For encrypted tracks, only the number of frames, their times and their sizes
+are checked. Compressed tracks are not checked.
+"#;
+
+pub(crate) const REPAIR: &str = r#"Copies what can be read of a WebM recording, and tells what is wrong in it.
+
+Usage: cadeau repair FILE -o OUTPUT [--header-of OTHER] [--json]
+                     [--pictures | --leave-out-pictures]
+
+Options:
+      --header-of OTHER     Recording made with the same settings, for a file
+                            whose own header is lost
+      --pictures            Also looks for damaged pictures, and copies them.
+                            This is much slower
+      --leave-out-pictures  Same, but does not copy them, nor those after them
+                            up to the next key frame, which can look wrong
+  -o, --output OUTPUT       The copy
+      --json                Prints JSON, for programs
+      --force               Replaces this file if it exists
+  -h, --help                Prints this text
+
+The recording does not change. Where something is lost or left out, the picture
+stays the same until the next key frame.
+
+The exit code is 3 when a part of the recording is lost or wrong: the copy is
+then made too.
+"#;
+
 pub(crate) const PICTURE: &str = r#"Saves the picture that a recording shows at a time.
 
 Usage: cadeau picture FILE --at TIME -o OUTPUT [--key-frame] [--quality NUMBER]
@@ -108,7 +151,7 @@ need it. This prints the real times.
 Do not cut a recording to hide something: the copy can have a little of what is
 before the start and after the end.
 
-What is damaged is left out without telling it: use "cadeau info" before.
+What is damaged is left out without telling it: use "cadeau check" before.
 "#;
 
 pub(crate) const JOIN: &str = r#"Copies several WebM recordings to one file, one after the other, without
@@ -127,7 +170,7 @@ starts.
 On Windows too, the last part of a path can have * and ?, as in "part-*.webm":
 the files are then in the order of their names.
 
-What is damaged is left out without telling it: use "cadeau info" before.
+What is damaged is left out without telling it: use "cadeau check" before.
 "#;
 
 pub(crate) const SPLIT: &str = r#"Copies a WebM recording to several files, without encoding it again.
@@ -146,7 +189,7 @@ Each file starts at a key frame. A file is over a limit when it has no other
 key frame before, and this tells it. "cadeau join" puts the files together
 again.
 
-What is damaged is left out without telling it: use "cadeau info" before.
+What is damaged is left out without telling it: use "cadeau check" before.
 "#;
 
 pub(crate) const REMUX: &str = r#"Copies a recording without encoding it again. The copy has a duration, and
@@ -163,5 +206,5 @@ This is for recordings that were interrupted, or that a browser made. The copy
 has everything: sound, events, tags and chapters. MP4 files only keep their
 first video track.
 
-What is damaged is left out without telling it: use "cadeau info" before.
+What is damaged is left out without telling it: use "cadeau check" before.
 "#;

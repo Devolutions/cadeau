@@ -7,6 +7,7 @@
 use {xmf_av1 as _, xmf_h264 as _, xmf_vp8 as _, xmf_vp9 as _};
 
 mod args;
+mod check;
 mod cut;
 mod events;
 mod failure;
@@ -20,6 +21,7 @@ mod pattern;
 mod picture;
 mod problem;
 mod remux;
+mod repair;
 mod split;
 mod text;
 mod units;
@@ -60,6 +62,8 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
         Some("--version" | "-V") => print(stdout, concat!("cadeau ", env!("CARGO_PKG_VERSION"), "\n")),
         Some("info") => command_with(stdout, "info", help::INFO, info::OPTIONS, rest, info::run),
         Some("events") => command_with(stdout, "events", help::EVENTS, events::OPTIONS, rest, events::run),
+        Some("check") => command_with(stdout, "check", help::CHECK, check::OPTIONS, rest, check::run),
+        Some("repair") => command_with(stdout, "repair", help::REPAIR, repair::OPTIONS, rest, repair::run),
         Some("picture") => command_with(stdout, "picture", help::PICTURE, picture::OPTIONS, rest, picture::run),
         Some("cut") => command_with(stdout, "cut", help::CUT, cut::OPTIONS, rest, cut::run),
         Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),

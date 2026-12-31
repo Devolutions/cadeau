@@ -1,16 +1,18 @@
 //! Tells what is wrong in a recording.
 
 use std::fmt;
+use std::io::{self, Write};
 
 use xmf_webm::{Problem, ProblemKind};
 
-use crate::json::Object;
+use crate::failure::Outcome;
+use crate::json::{Json, Object};
 use crate::text::{Count, Time};
 
 /// Tells whether a part of the recording is lost or wrong.
 ///
 /// The other problems are normal for some recordings, or only make players slower.
-pub(crate) fn has_damage(problems: &[Problem]) -> bool {
+fn has_damage(problems: &[Problem]) -> bool {
     let is_unfinished = problems.iter().any(|problem| problem.kind == ProblemKind::Unfinished);
     problems.iter().any(|problem| match problem.kind {
         ProblemKind::Unfinished | ProblemKind::NoIndex | ProblemKind::SoundGap | ProblemKind::ExtraBytes => false,
@@ -18,6 +20,31 @@ pub(crate) fn has_damage(problems: &[Problem]) -> bool {
         ProblemKind::Truncated => !is_unfinished,
         _ => true,
     })
+}
+
+pub(crate) fn outcome(problems: &[Problem]) -> Outcome {
+    if has_damage(problems) {
+        Outcome::Damaged
+    } else {
+        Outcome::Done
+    }
+}
+
+/// Writes the results of a check.
+pub(crate) fn write_all(problems: &[Problem], is_json: bool, output: &mut dyn Write) -> io::Result<()> {
+    if is_json {
+        let object = Object::default()
+            .with("version", 1)
+            .with("isDamaged", has_damage(problems))
+            .with("problems", problems.iter().map(to_json).collect::<Json>());
+        return write!(output, "{}", object.lines());
+    }
+    if problems.is_empty() {
+        return writeln!(output, "There is no problem.");
+    }
+    problems
+        .iter()
+        .try_for_each(|problem| writeln!(output, "{}", Text(problem)))
 }
 
 /// Name and description of a kind. The names are for programs, so they must stay the same.

@@ -383,6 +383,129 @@ fn remux_keeps_everything() {
         .contains("20 frames, 4 key frames"));
 }
 
+#[test]
+fn damaged_recordings_are_checked_and_repaired() {
+    let folder = Folder::new("repair");
+    let data = recordings::recording(VideoCodec::Vp8);
+    let good = folder.file("good.webm", &data);
+    let output = folder.path("out.webm");
+    for result in [
+        with_file("check", &good, &["--pictures"]),
+        to_file("repair", &good, &output, &[]),
+    ] {
+        result.check_success();
+        assert_eq!(result.stdout, "There is no problem.\n");
+    }
+
+    // The second cluster is lost.
+    let clusters: Vec<_> = (0..data.len())
+        .filter(|at| data[*at..].starts_with(b"\x1F\x43\xB6\x75\x01"))
+        .collect();
+    let mut damaged = data.clone();
+    damaged[clusters[1]..clusters[1] + 40].fill(0xFF);
+    let path = folder.file("damaged.webm", &damaged);
+    let check = with_file("check", &path, &[]);
+    assert_eq!((check.code, check.stderr.as_str()), (3, ""), "{check:?}");
+    assert!(check.stdout.contains("a part cannot be read, at 0:00:0"), "{check:?}");
+    let json = with_file("check", &path, &["--json"]);
+    assert_eq!(json.code, 3);
+    let start = "{\n  \"version\": 1,\n  \"isDamaged\": true,\n";
+    assert!(json.stdout.starts_with(start), "{json:?}");
+    assert!(
+        json.stdout.contains("{\"kind\": \"damagedData\", \"offset\": "),
+        "{json:?}"
+    );
+    assert_eq!(to_file("repair", &path, &output, &["--json", "--force"]), json);
+    with_file("check", &output, &["--pictures"]).check_success();
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(info.contains("3 key frames"), "{info}");
+
+    // The header is lost.
+    let mut damaged = data;
+    damaged[..clusters[0]].fill(0);
+    let path = folder.file("header.webm", &damaged);
+    let check = with_file("check", &path, &[]);
+    assert_eq!(check.code, 3, "{check:?}");
+    assert!(check.stdout.contains("the header is damaged"), "{check:?}");
+    to_file("repair", &path, &output, &["--force"]).check_failure(1, "header.webm\"");
+    let options = ["--force", "--header-of", good.to_str().unwrap()];
+    let result = to_file("repair", &path, &output, &options);
+    assert_eq!((result.code, result.stderr.as_str()), (3, ""), "{result:?}");
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(info.contains("20 frames, 4 key frames"), "{info}");
+    to_file("repair", &path, &good, &options).check_failure(1, "is also an input");
+
+    let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
+    with_file("check", &path, &[]).check_failure(1, "cannot be checked: it is not a WebM file");
+    to_file("repair", &path, &output, &["--force"]).check_failure(1, "cannot be repaired");
+    let path = folder.file("text", b"not a recording");
+    with_file("check", &path, &[]).check_failure(1, "cannot read");
+}
+
+#[test]
+fn damaged_pictures_are_found() {
+    let folder = Folder::new("pictures");
+    let path = folder.file("a.webm", &rich(None)); // Its frames are not pictures.
+    with_file("check", &path, &[]).check_success();
+    let output = folder.path("b.webm");
+    for result in [
+        with_file("check", &path, &["--pictures"]),
+        to_file("repair", &path, &output, &["--pictures"]),
+    ] {
+        assert_eq!(result.code, 3, "{result:?}");
+        let expected = "a picture is damaged, at 0:00:00.000";
+        assert!(result.stdout.contains(expected), "{result:?}");
+    }
+    assert!(output.exists());
+
+    // One picture is damaged: it is left out, with those after it up to the next key frame.
+    let mut packets = recordings::encode(VideoCodec::Vp8);
+    packets[6].data.truncate(4);
+    let (header, track) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &packets {
+        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    }
+    let path = folder.file("c.webm", muxer.finalize().unwrap().get_ref());
+    let options = ["--leave-out-pictures", "--force"];
+    let result = to_file("repair", &path, &output, &options);
+    assert_eq!(result.code, 3, "{result:?}");
+    assert!(
+        result.stdout.contains("a picture is damaged, at 0:00:01.200"),
+        "{result:?}"
+    );
+    with_file("check", &output, &["--pictures"]).check_success();
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(info.contains("16 frames, 4 key frames"), "{info}");
+}
+
+#[test]
+fn encrypted_recordings_can_be_copied() {
+    let folder = Folder::new("encrypted-copies");
+    let path = folder.file("a.webm", &rich(Some(Encryption::new(b"key"))));
+    with_file("check", &path, &["--pictures"]).check_success();
+    let output = folder.path("b.webm");
+    for (command, options) in [
+        ("remux", &["--force"][..]),
+        ("cut", &["--start", "1", "--force"]),
+        ("repair", &["--pictures", "--force"]),
+    ] {
+        to_file(command, &path, &output, options).check_success();
+        let info = with_file("info", &output, &[]).stdout;
+        assert!(
+            info.contains("encrypted: the frames cannot be read"),
+            "{command}: {info}"
+        );
+        assert!(with_file("events", &output, &[]).stdout.contains("dir\\nexit"));
+    }
+    to_file("split", &path, &folder.path("part.webm"), &["--max-time", "1"]).check_success();
+    let names = ["a.webm", "b.webm", "part-001.webm", "part-002.webm", "part-003.webm"];
+    assert_eq!(folder.names(), names);
+    // This needs the key.
+    let picture = folder.path("a.png");
+    to_file("picture", &path, &picture, &["--at", "0"]).check_failure(1, "encrypted");
+}
+
 /// Tells whether an image is the picture of this index of a recording.
 fn is_picture(path: &Path, index: u8) -> bool {
     let image = Image::load_file(path).unwrap();
@@ -655,11 +778,16 @@ fn wrong_command_lines_give_errors() {
             &["picture", "a", "-o", "b.jpg", "--at", "1", "--quality", "101"],
             "from 0 to 100",
         ),
+        (
+            &["repair", "a", "-o", "b", "--pictures", "--leave-out-pictures"],
+            "cannot be together",
+        ),
         (&["cut", "a", "-o", "b"], "\"--start\" or \"--end\" is needed"),
         (
             &["cut", "a", "-o", "b", "--start", "2", "--end", "1"],
             "the end must be after the start",
         ),
+        (&["repair", "a"], "the output is needed"),
         (&["join", "-o", "b", "a"], "two files or more are needed"),
         (&["join", "a", "b"], "the output is needed"),
         (&["split", "a", "-o", "b"], "\"--max-time\" or \"--max-size\" is needed"),
@@ -675,7 +803,9 @@ fn wrong_command_lines_give_errors() {
 
 #[test]
 fn help_is_for_each_command() {
-    for command in ["info", "events", "picture", "cut", "join", "split", "remux"] {
+    for command in [
+        "info", "events", "picture", "cut", "join", "split", "remux", "check", "repair",
+    ] {
         let help = run([command, "--help"]);
         help.check_success();
         assert!(help.stdout.contains(&format!("Usage: cadeau {command} FILE")));
@@ -759,7 +889,12 @@ fn damaged_files_are_harmless() {
             }
         }
         let path = folder.file("a", &data);
-        for (command, option) in [("info", "--json"), ("info", ""), ("events", "--csv")] {
+        for (command, option) in [
+            ("info", "--json"),
+            ("info", ""),
+            ("events", "--csv"),
+            ("check", "--pictures"),
+        ] {
             let options: &[&str] = if option.is_empty() { &[] } else { &[option] };
             let result = with_file(command, &path, options);
             assert!(matches!(result.code, 0 | 1 | 3), "{round} {command}: {result:?}");
@@ -779,9 +914,11 @@ fn damaged_files_are_harmless() {
             ("picture", &["--at", "1.5"]),
             ("cut", &["--start", "1", "--end", "2"]),
             ("split", &["--max-time", "1"]),
+            ("repair", &["--pictures"]),
         ] {
             let result = to_file(command, &path, &output, options);
-            assert!(matches!(result.code, 0 | 1), "{round} {command}: {result:?}");
+            let is_expected = matches!(result.code, 0 | 1) || (command == "repair" && result.code == 3);
+            assert!(is_expected, "{round} {command}: {result:?}");
             assert_eq!(
                 result.code == 1,
                 result.stderr.starts_with("cadeau: "),

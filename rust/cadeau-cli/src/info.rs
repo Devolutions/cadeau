@@ -6,15 +6,16 @@ use std::path::Path;
 
 use xmf_media::Container;
 use xmf_webm::{
-    CodecId, ParseError, Problem, ProblemKind, Reader, Recovery, RemuxError, SegmentHeader, SimpleTag, TagTarget,
-    Track, TrackEncoding, TrackSettings,
+    CodecId, ParseError, Problem, ProblemKind, Reader, SegmentHeader, SimpleTag, TagTarget, Track, TrackEncoding,
+    TrackSettings,
 };
 
 use crate::args::{Args, Opt, JSON};
+use crate::check::find_problems;
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::json::{Json, Object};
-use crate::problem::{self, has_damage};
+use crate::problem;
 use crate::text::{clean, quoted, Count, Time};
 
 pub(crate) const OPTIONS: &[Opt] = &[JSON];
@@ -33,7 +34,7 @@ struct Info {
     /// Start and title of each one.
     chapters: Vec<(u64, String)>,
     problems: Vec<Problem>,
-    has_damage: bool,
+    outcome: Outcome,
 }
 
 #[derive(Debug)]
@@ -109,11 +110,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         write_text(&info, stdout)
     };
     result.map_err(Failure::Stdout)?;
-    Ok(if info.has_damage {
-        Outcome::Damaged
-    } else {
-        Outcome::Done
-    })
+    Ok(info.outcome)
 }
 
 fn size_of(path: &Path, file: &File) -> Result<u64, Failure> {
@@ -155,7 +152,7 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
         tags: Vec::new(),
         chapters: Vec::new(),
         problems: Vec::new(),
-        has_damage: false,
+        outcome: Outcome::Done,
     })
 }
 
@@ -178,8 +175,8 @@ fn read_webm(path: &Path, file: File) -> Result<Info, Failure> {
         });
     }
 
-    let mut problems = check(path)?;
-    let has_damage = has_damage(&problems);
+    let mut problems = find_problems(path, None)?;
+    let outcome = problem::outcome(&problems);
     loop {
         match reader.next_frame() {
             Ok(None) => break,
@@ -213,18 +210,7 @@ fn read_webm(path: &Path, file: File) -> Result<Info, Failure> {
         chapters: read_chapters(header),
         tracks,
         problems,
-        has_damage,
-    })
-}
-
-/// Looks for problems without decoding the pictures.
-fn check(path: &Path) -> Result<Vec<Problem>, Failure> {
-    // Unlike `check_file`, this works for a recording that is still being made.
-    let file = File::open(path).map_err(|error| Failure::read(path, &error))?;
-    let problems = Recovery::new(file).and_then(|mut recovery| recovery.check());
-    problems.map_err(|error| match error {
-        RemuxError::Parse(error) => Failure::read(path, &error),
-        error => Failure::read(path, &error),
+        outcome,
     })
 }
 
