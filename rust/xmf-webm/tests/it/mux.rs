@@ -3,8 +3,8 @@
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
 use xmf_webm::{
-    CodecId, Colour, Dimensions, Frame, MuxError, Muxer, Projection, Reader, SegmentHeader, StereoMode, Tag, Track,
-    TrackNumber,
+    CodecId, Colour, Dimensions, Frame, MuxError, Muxer, Packet, Projection, Reader, SegmentHeader, StereoMode, Tag,
+    TextCue, TextKind, Track, TrackNumber,
 };
 
 use crate::ebml::{
@@ -356,6 +356,66 @@ fn invalid_frames_are_rejected_without_consequences() {
         data: data.to_vec(),
     };
     assert_eq!(file.frames(), [expected(true, b"a"), expected(false, b"c")]);
+}
+
+#[test]
+fn times_that_no_reader_accepts_are_rejected() {
+    const MAX: u64 = i64::MAX as u64;
+
+    // Without this scale, the times would be rounded.
+    let header = || {
+        let mut header = SegmentHeader::new("test");
+        header.timecode_scale_ns = 1;
+        let mut track = Track::video(CodecId::Vp8, Dimensions::new(64, 48));
+        track.codec_delay_ns = MAX;
+        track.seek_pre_roll_ns = MAX;
+        track.default_duration_ns = Some(MAX);
+        let video = header.add_track(track).expect("video");
+        let text = header.add_track(Track::text(TextKind::Subtitles)).expect("text");
+        (header, video, text)
+    };
+    for change in [
+        |track: &mut Track| track.codec_delay_ns += 1,
+        |track: &mut Track| track.seek_pre_roll_ns += 1,
+        |track: &mut Track| track.default_duration_ns = Some(MAX + 1),
+    ] {
+        let (mut header, ..) = header();
+        change(&mut header.tracks[0]);
+        let result = Muxer::new_live(Pipe::default(), header);
+        assert!(matches!(result, Err(MuxError::InvalidHeader(_))));
+    }
+
+    let (header, video, text) = header();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("header");
+    let frame = |timestamp_ns| Frame {
+        track: video,
+        timestamp_ns,
+        is_keyframe: true,
+        discard_padding_ns: None,
+        data: b"frame",
+    };
+    let cue = TextCue::new("text");
+    let is_refused = |result| matches!(result, Err(MuxError::InvalidFrame("the time is too large")));
+    assert!(is_refused(muxer.write_frame(frame(MAX + 1))));
+    assert!(is_refused(muxer.write_frame(frame(u64::MAX))));
+    assert!(is_refused(muxer.write_text(text, MAX - 5, Some(6), &cue)));
+    assert!(is_refused(muxer.write_text(text, MAX, Some(u64::MAX), &cue)));
+    let mut packet = Packet::new(frame(MAX - 5));
+    packet.duration_ns = Some(6);
+    assert!(is_refused(muxer.write_packet(packet)));
+
+    // The muxer can still be used, up to the largest time.
+    muxer.write_text(text, MAX - 5, Some(5), &cue).expect("text");
+    muxer.write_frame(frame(MAX)).expect("frame");
+    muxer.set_end(u64::MAX);
+    let file = muxer.finalize().expect("finalize");
+    let mut reader = Reader::new(file).expect("read");
+    assert!(reader.duration_ns().is_some_and(|duration| duration >= MAX));
+    let mut times = Vec::new();
+    while let Some(packet) = reader.next_frame().expect("frame") {
+        times.push(packet.frame.timestamp_ns);
+    }
+    assert_eq!(times, [MAX - 5, MAX]);
 }
 
 #[test]

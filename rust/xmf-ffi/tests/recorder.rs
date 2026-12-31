@@ -678,15 +678,7 @@ fn clock_can_jump_very_far() {
         drop(recorder);
         let movie = Movie::open(&path);
         assert_levels(&movie.levels(10, 10), &[20, 60, 100, 140, 180]);
-        if codec == 1 && jump == JUMP {
-            // The limit of VP9 is further, so the times are the real ones.
-            assert_eq!(
-                movie.times()[2..],
-                [JUMP - 900, JUMP - 700, JUMP - 500].map(|time| i64::try_from(time).unwrap())
-            );
-        } else {
-            assert_eq!(movie.times(), [1, 100, 101, 301, 501], "codec {codec}");
-        }
+        assert_eq!(movie.times(), [1, 100, 101, 301, 501], "codec {codec}");
 
         // The jump can also be at the end.
         let recorder = self::recorder(functions, &path, 32, 32);

@@ -65,7 +65,8 @@ The output is the one of libwebm unless one of these is used:
   and the cues index the keyframes of the video. The two details above are written when the input has them. These are still
   lost: other tracks, and all the lists of chapters but the first one. Invalid values are left out.
 
-In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter.
+In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter. Times of 2^63 ns and more are
+refused, where libwebm writes a file that nothing can read.
 
 ## Other elements of WebM
 

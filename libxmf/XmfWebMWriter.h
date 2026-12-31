@@ -79,6 +79,8 @@ extern "C"
 	 * XMF_WEBM_ERROR_ORDER. A picture can thus come after sound that is up to 30 seconds later, but not the reverse. The
 	 * writer puts them in order.
 	 *
+	 * A time of 2^63 ns or more, with the duration, gives XMF_WEBM_ERROR_ARGUMENT, since nothing could read the file.
+	 *
 	 * After XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_ORDER and XMF_WEBM_ERROR_TOO_MUCH_WAITING, only this
 	 * frame is lost, and the next ones can be written. After XMF_WEBM_ERROR_WRITE, all the next calls fail too.
 	 *

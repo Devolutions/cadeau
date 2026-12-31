@@ -688,7 +688,7 @@ fn wrong_calls_give_errors() {
     }
 
     type Change = fn(&mut XmfWebMTrackInfo);
-    let video_changes: [Change; 11] = [
+    let video_changes: [Change; 14] = [
         |info| info.struct_size -= 1,
         |info| info.kind = 0,
         |info| info.kind = 2,
@@ -699,6 +699,10 @@ fn wrong_calls_give_errors() {
         |info| info.color_range = 9,
         |info| info.codec_private_size = 5,
         |info| info.encoding = 1,
+        // Files cannot have these times.
+        |info| info.codec_delay = 1 << 63,
+        |info| info.seek_pre_roll = 1 << 63,
+        |info| info.default_duration = 1 << 63,
         |info| {
             const LATIN1: &[u8] = b"\xC9cran\0";
             info.name = LATIN1.as_ptr().cast();
@@ -735,6 +739,7 @@ fn wrong_calls_give_errors() {
     for (track, data) in [(0, &b"0"[..]), (2, b"0"), (1, b"")] {
         assert_eq!(writer.write_frame(track, 0, 1, data), ERROR_ARGUMENT);
     }
+    assert_eq!(writer.write_frame(1, 1 << 63, 1, b"0"), ERROR_ARGUMENT);
     assert!(!file.0.exists());
     assert_eq!(writer.write_frame(1, 0, 1, b"0"), 0);
     // It is too late for the settings.

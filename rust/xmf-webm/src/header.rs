@@ -10,6 +10,7 @@ use crate::ebml::{
 };
 use crate::encryption::Encryption;
 use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
+use crate::mux::MAX_TIME_NS;
 use crate::text::TextKind;
 use crate::vp9::Vp9Config;
 use crate::MuxError;
@@ -405,6 +406,11 @@ impl Track {
         let has_private_data = self.codec_private.as_ref().is_some_and(|data| !data.is_empty());
         if self.codec_id == CodecId::Av1 && !has_private_data {
             return Err(MuxError::InvalidHeader("an AV1 track needs codec private data"));
+        }
+        let default_duration_ns = self.default_duration_ns.unwrap_or(0);
+        let times = [self.codec_delay_ns, self.seek_pre_roll_ns, default_duration_ns];
+        if times.iter().any(|time| *time > MAX_TIME_NS) {
+            return Err(MuxError::InvalidHeader("a time of a track is too large"));
         }
         self.encryption.as_ref().map_or(Ok(()), Encryption::validate)?;
         match &self.settings {

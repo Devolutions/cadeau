@@ -329,6 +329,10 @@ impl WebmFile {
         if packet.data.is_empty() || (is_text && TextCue::parse(packet.data).is_none()) {
             return Err(FileError::Argument);
         }
+        let end_ns = packet.time_ns.checked_add(packet.duration_ns);
+        if !end_ns.is_some_and(|end_ns| i64::try_from(end_ns).is_ok()) {
+            return Err(FileError::Argument);
+        }
         if packet.time_ns < self.min_time_ns(index) {
             return Err(FileError::Order);
         }

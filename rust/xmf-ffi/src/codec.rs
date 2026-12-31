@@ -272,6 +272,7 @@ macro_rules! impl_frame_encoder {
                     $codec::EncodeError::TimeOutOfRange => EncodeError::TimeOutOfRange,
                     _ => EncodeError::Failed,
                 };
+                checked_time(timestamp, duration)?;
                 let planes = picture.planes();
                 let planes = planes.map(|(data, stride)| $codec::ImagePlane { data, stride });
                 let image = $new_image(picture, planes).map_err(convert)?;

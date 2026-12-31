@@ -37,6 +37,11 @@ const QUEUED_FRAME_OVERHEAD: usize = 64;
 
 const KEYFRAME_FLAG: u8 = 0x80;
 
+/// Largest time, about 292 years. Parsers, this one included, reject larger integers.
+pub(crate) const MAX_TIME_NS: u64 = i64::MAX as u64;
+
+const TIME_IS_TOO_LARGE: &str = "the time is too large";
+
 /// Error returned by a [`Muxer`].
 #[derive(Debug)]
 #[non_exhaustive]
@@ -341,9 +346,9 @@ impl<W: Write> Muxer<W> {
     }
 
     /// Tells when the last frame ends. [`finalize`](Self::finalize) then writes this as the duration of the file, instead of
-    /// the timestamp of the last frame, unless that one is later.
+    /// the timestamp of the last frame, unless that one is later. It is at most 2^63 - 1, like all the times.
     pub fn set_end(&mut self, end_ns: u64) {
-        self.end_ns = end_ns;
+        self.end_ns = end_ns.min(MAX_TIME_NS);
     }
 
     /// Adds a chapter after the last frame, for instance when an event happens during a recording.
@@ -385,8 +390,8 @@ impl<W: Write> Muxer<W> {
     ///
     /// # Errors
     ///
-    /// Fails in the same cases as [`write_frame`](Self::write_frame), and when the identifier or the settings of the cue have
-    /// several lines.
+    /// Fails in the same cases as [`write_frame`](Self::write_frame), when the text ends after 2^63 ns, and when the identifier or
+    /// the settings of the cue have several lines.
     pub fn write_text(
         &mut self,
         track: TrackNumber,
@@ -404,11 +409,10 @@ impl<W: Write> Muxer<W> {
             discard_padding_ns: None,
             data: &cue.encode()?,
         };
-        let packet = Packet {
+        self.write_packet(Packet {
             duration_ns,
             ..Packet::new(frame)
-        };
-        self.write_unless_empty(packet).map(|_| ())
+        })
     }
 
     /// Writes a frame with its [additional data](Packet::additions), for instance what a [`Reader`](crate::Reader) returned.
@@ -418,15 +422,19 @@ impl<W: Write> Muxer<W> {
     ///
     /// # Errors
     ///
-    /// Fails in the same cases as [`write_frame`](Self::write_frame).
+    /// Fails in the same cases as [`write_frame`](Self::write_frame), and when the frame ends after 2^63 ns.
     pub fn write_packet(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
+        let end_ns = packet.frame.timestamp_ns.checked_add(packet.duration_ns.unwrap_or(0));
+        if !end_ns.is_some_and(|end_ns| end_ns <= MAX_TIME_NS) {
+            return Err(MuxError::InvalidFrame(TIME_IS_TOO_LARGE));
+        }
         self.write_unless_empty(packet).map(|_| ())
     }
 
     /// Writes a frame.
     ///
     /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted. A video frame
-    /// can also be older than the audio frames that are held.
+    /// can also be older than the audio frames that are held. Those of 2^63 ns and more are refused.
     ///
     /// AV1 frames are temporal units. What a file should not have is removed: temporal delimiters, padding and repeated
     /// frame headers. They are only marked as keyframes if they are, since the format forbids it otherwise.
@@ -449,6 +457,8 @@ impl<W: Write> Muxer<W> {
     }
 
     /// Writes a frame of any track. Returns `false` if there is nothing to store.
+    ///
+    /// Copies use it directly: a damaged duration does not stop them.
     pub(crate) fn write_unless_empty(&mut self, packet: Packet<'_>) -> Result<bool, MuxError> {
         let frame = packet.frame;
         if self.has_failed {
@@ -492,6 +502,9 @@ impl<W: Write> Muxer<W> {
         }
         if packet.additions.iter().any(|addition| addition.id == 0) {
             return Err(MuxError::InvalidFrame("the ID of additional data is zero"));
+        }
+        if frame.timestamp_ns > MAX_TIME_NS {
+            return Err(MuxError::InvalidFrame(TIME_IS_TOO_LARGE));
         }
         if frame.timestamp_ns < self.last_timestamp_ns {
             return Err(MuxError::NonMonotonicTimestamp {
