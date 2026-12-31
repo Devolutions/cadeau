@@ -97,6 +97,9 @@ XMF_EXPORT void XmfRecorder_Timeout(XmfRecorder* ctx);
  * With VP9, prefer an even width and height: some hardware decoders refuse odd sizes, and players then use more processor
  * time, or cannot play the file.
  *
+ * With AV1, frames with many changes use up to 4 threads, but at most half of the processors. They only live while a
+ * frame is encoded. The other codecs use the calling thread.
+ *
  * @param codec  A value of XmfRecorderCodec.
  * @return false if this library cannot record with this codec. The current one then stays.
  */

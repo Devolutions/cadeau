@@ -148,6 +148,9 @@ impl Av1Encoder {
     fn new(settings: EncoderSettings) -> Option<Self> {
         let mut config = xmf_av1::EncoderConfig::new(settings.width, settings.height);
         config.bitrate = settings.bitrate;
+        // Half of the processors stay free. Only frames with many changes use the threads.
+        let processors = std::thread::available_parallelism().map_or(1, usize::from);
+        config.threads = (processors / 2).clamp(1, 4);
         // BT.709 and full range. The container also has them, but some players only use those of the stream.
         config.matrix_coefficients = 1;
         config.is_full_range = true;

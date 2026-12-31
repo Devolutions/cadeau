@@ -429,6 +429,31 @@ mod tests {
     }
 
     #[test]
+    fn packets_only_depend_on_the_number_of_tiles() {
+        const SIZE: (u32, u32) = (700, 420);
+
+        let packets = |threads: usize| -> Vec<_> {
+            let mut config = EncoderConfig::new(SIZE.0, SIZE.1);
+            config.threads = threads;
+            let mut encoder = Encoder::new(config).unwrap();
+            let mut screen = Screen::new(Scene::Dragging, SIZE.0 as usize, SIZE.1 as usize);
+            let packet = |index| {
+                let time = Duration::from_millis(100 * index as u64);
+                let frame = screen.next_frame();
+                encoder
+                    .encode(&image(&frame, SIZE.0, SIZE.1), time, index == 2)
+                    .unwrap()
+                    .data
+            };
+            (0..4).map(packet).collect()
+        };
+        let [one, two, four] = [1, 2, 4].map(packets);
+        assert!(one != two && two != four);
+        assert!(packets(3) == two);
+        assert!(packets(4) == four && packets(16) == four);
+    }
+
+    #[test]
     #[ignore = "slow without optimizations, and needs 1 GB"]
     fn huge_pictures_are_decoded() {
         let sizes = [(8192u32, 8192u32, 8), (8191, 8189, 1), (16384, 65, 1), (33, 16384, 4)];

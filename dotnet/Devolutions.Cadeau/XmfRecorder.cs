@@ -281,6 +281,7 @@ namespace Devolutions.Cadeau
         /// <summary>
         /// Changes the codec of the next recording. A recording in progress keeps its own. With VP9, prefer an even width and
         /// height: some hardware decoders refuse odd sizes, and players then use more processor time, or cannot play the file.
+        /// With AV1, frames with many changes use up to 4 threads, but at most half of the processors.
         /// </summary>
         /// <returns>False if the native library cannot record with this codec. The current one then stays.</returns>
         public bool SetCodec(XmfRecorderCodec codec) => Call(h => Ffi.SetCodec(h, (uint)codec));

@@ -73,7 +73,8 @@ Nothing used these, and no header declared them outside of `libxmf`:
 To add a codec: a value of `Codec`, an implementation of `FrameEncoder` in `codec.rs`, and its track in `writer.rs`. The header is
 made from the first packet, since AV1 needs it for its codec private data. `Container` chooses between WebM and MP4.
 
-AV1 has one thread, like VP9, and only the colors and the bitrate are set: `xmf-av1` is made for screens and has no speeds. A file has
+AV1 has up to 4 threads, but at most half of the processors. Only frames with many changes use them. A key frame then
+takes about half of the time, and has about 2% more bytes. The colors and the bitrate are the other settings: `xmf-av1` is made for screens and has no speeds. A file has
 the sequence header of its first picture. After a change of size, the next key frame has another one, which players use.
 
 H.264 is in MP4, with CABAC, the settings for screens and the rate control that keeps the quality. The muxer keeps a frame until the next

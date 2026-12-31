@@ -19,6 +19,9 @@ pub struct EncoderConfig {
     pub is_full_range: bool,
     /// Number of threads that encode a frame, the calling thread included, from 1 to 64. They only live during
     /// [`Encoder::encode`](crate::Encoder::encode). Frames with few changes use one.
+    ///
+    /// Several threads need several tiles, which make such frames a little larger. The packets are the same on any
+    /// computer, but they are not the same with 1 thread, with 2 or 3, and with more.
     pub threads: usize,
 }
 
