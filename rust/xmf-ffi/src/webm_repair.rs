@@ -63,15 +63,22 @@ struct Checkers(BTreeMap<u8, PictureChecker>);
 
 impl Checkers {
     fn is_right(&mut self, track: &Track, packet: &Packet<'_>) -> bool {
-        let codec = match track.codec_id {
-            CodecId::Vp8 => VideoCodec::Vp8,
-            CodecId::Vp9 => VideoCodec::Vp9,
-            CodecId::Av1 => VideoCodec::Av1,
-            _ => return true,
+        let Some(codec) = video_codec(track) else {
+            return true;
         };
         let checker = self.0.entry(packet.frame.track.get());
         let checker = checker.or_insert_with(|| PictureChecker::new(codec));
         checker.is_right(packet.frame.data)
+    }
+}
+
+/// Returns `None` if the library cannot decode the pictures of the track.
+pub(crate) fn video_codec(track: &Track) -> Option<VideoCodec> {
+    match track.codec_id {
+        CodecId::Vp8 => Some(VideoCodec::Vp8),
+        CodecId::Vp9 => Some(VideoCodec::Vp9),
+        CodecId::Av1 => Some(VideoCodec::Av1),
+        _ => None,
     }
 }
 

@@ -325,6 +325,17 @@ see its notes.
 track has a decoder of its own, with up to 4 threads. `XmfWebMMuxer_RemuxEx` does not change: like libxmf, it stops at a damaged part, and
 can still return 0.
 
+## Copies without the still parts
+
+`XmfWebM_ShortenFile` is new. It calls `shorten_file` of `xmf-webm`, see its notes, and decodes the packets to know what changes:
+
+- A picture is the same as the last one that changed when no block of 8x8 samples, in any plane, has a sum of differences above 320, that
+  is 5 levels per sample. An encoder improves a picture that is repeated. With VP8 at the lowest quality, some repeated pictures are above
+  this limit, and the part gets less short.
+- The largest sample of silence is 1, since the Opus decoder can give this forever after a sound. With `XMF_WEBM_SHORTEN_QUIET_SOUND`, it
+  is 32, about -60 dBFS.
+- What cannot be decoded, and pictures with transparency, count as changes.
+
 ## Live streams
 
 `XmfLiveStream_*` are new. They call `LiveStream` of `xmf-webm`, see its notes. The name has no format, so that streams of fragmented MP4, which

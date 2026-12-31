@@ -7,6 +7,7 @@ mod cut;
 mod join;
 mod repair;
 mod scan;
+mod shorten;
 mod sorter;
 mod split;
 
@@ -18,6 +19,7 @@ use std::{error, fmt};
 pub use cut::cut;
 pub use join::join;
 pub use repair::{Problem, ProblemKind, Recovery};
+pub use shorten::shorten;
 pub use split::{split, SplitLimits};
 
 use crate::header::{SegmentHeader, Track};
@@ -26,13 +28,13 @@ use crate::reader::{Packet, Reader};
 use crate::remux::{open_input, RemuxError};
 use crate::ParseError;
 
-/// Part of a recording that was copied. The times are those of the recording, in nanoseconds.
+/// Part of a recording that was copied, or removed. The times are those of the recording, in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Part {
-    /// Time of the first frame, which is the origin of the times of the copy.
+    /// Where it starts. For a copy, this is the time of its first frame, and the origin of its times.
     pub start_ns: u64,
-    /// Time at which the copy stops.
+    /// Where it ends.
     pub end_ns: u64,
 }
 
@@ -206,6 +208,30 @@ fn repair_file_with(
     }
     let output = input.id.create_other(output)?;
     recovery.write(output, judge).map(|(_, problems)| problems)
+}
+
+/// Copies the recording at `input` to a file at `output`, which is created or replaced, with still parts that last
+/// `max_pause_ns` at most. Returns the parts that were removed.
+///
+/// This is [`shorten`] for files, which tells what `is_active` does. The input is never modified. The output is not touched
+/// when there is nothing to copy, or when it is the same file. When the copy fails later, the output is left incomplete.
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when a file cannot be opened, or when both paths lead to the same file. On Windows, this
+///   includes an input that is open for writing elsewhere.
+/// - The cases listed by [`shorten`] and [`Reader::new`].
+pub fn shorten_file(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    max_pause_ns: u64,
+    mut is_active: impl FnMut(&Track, Packet<'_>) -> bool,
+) -> Result<Vec<Part>, RemuxError> {
+    let input = InputFile::open(input.as_ref())?;
+    let mut reader = Reader::new(input.file)?;
+    let plan = shorten::Plan::new(&mut reader, max_pause_ns, &mut is_active)?;
+    let output = input.id.create_other(output.as_ref())?;
+    plan.write(&mut reader, output).map(|(_, removed)| removed)
 }
 
 struct InputFile {

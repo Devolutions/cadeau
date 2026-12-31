@@ -15,5 +15,6 @@ mod reader;
 mod reference;
 mod remux;
 mod repair;
+mod shorten;
 mod text;
 mod vp9;

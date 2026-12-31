@@ -6,9 +6,9 @@ use std::fs;
 use std::io::Cursor;
 
 use xmf_webm::{
-    cut, cut_file, join, join_files, split, split_file, Chapter, CodecId, Colour, Dimensions, Frame, JoinError,
-    Mismatch, Muxer, ParseError, Part, Reader, RemuxError, SegmentHeader, SplitLimits, Tag, TagTarget, TextCue,
-    TextKind, Track, TrackNumber,
+    cut, cut_file, join, join_files, shorten, split, split_file, Chapter, CodecId, Colour, Dimensions, Frame,
+    JoinError, Mismatch, Muxer, Packet, ParseError, Part, Reader, RemuxError, SegmentHeader, SplitLimits, Tag,
+    TagTarget, TextCue, TextKind, Track, TrackNumber,
 };
 
 use crate::corrupted::Random;
@@ -841,6 +841,17 @@ fn edit(input: &[u8]) {
         assert!(number <= input.len());
         Ok(Cursor::new(Vec::new()))
     });
+    for pattern in [0, 1, 7] {
+        // Nothing, everything, or something changes.
+        let mut count = 0;
+        let is_active = |_: &Track, _: Packet<'_>| {
+            count += 1;
+            pattern != 0 && count % pattern == 0
+        };
+        if let Ok((output, _)) = shorten(&mut reader, Cursor::new(Vec::new()), 0, is_active) {
+            assert!(len(output) <= limit);
+        }
+    }
     let mut readers = [0; 3].map(|_| Reader::new(Cursor::new(input)).unwrap());
     if let Ok((output, _)) = join(&mut readers, Cursor::new(Vec::new())) {
         assert!(len(output) <= 40 << 20);

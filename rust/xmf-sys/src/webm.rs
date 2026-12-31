@@ -44,6 +44,9 @@ pub const XMF_WEBM_PROBLEM_EXTRA_BYTES: u32 = 12;
 /// Also decodes the pictures.
 pub const XMF_WEBM_CHECK_PICTURES: u32 = 1;
 
+/// Also counts sound below -60 dBFS as silence.
+pub const XMF_WEBM_SHORTEN_QUIET_SOUND: u32 = 1;
+
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;
 pub const XMF_WEBM_TEXT: u32 = 3;
@@ -229,6 +232,14 @@ pub struct XmfWebMTag {
     pub data: *const u8,
     pub data_size: usize,
     pub flags: u32,
+}
+
+/// Part of a recording.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMPart {
+    pub start: u64,
+    pub end: u64,
 }
 
 /// Something wrong in a file.

@@ -10,6 +10,7 @@ pub mod vpx;
 pub mod webm;
 pub mod webm_edit;
 pub mod webm_repair;
+pub mod webm_shorten;
 
 #[cfg(feature = "dlopen")]
 pub use xmf_sys::init;

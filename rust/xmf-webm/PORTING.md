@@ -199,6 +199,17 @@ times again.
   Otherwise the first keyframe must have the codec and the size of the other file. The sound is not checked in this case.
 - Tracks that are compressed or encrypted are not checked, and cannot be repaired.
 
+## Shortening still parts
+
+`shorten` is not in libxmf. The caller tells what changes or can be heard, so there is no decoder here.
+
+- The sound and the texts are read first. Only the pictures of the parts without sound are then decoded, from the keyframe before.
+- A pause keeps its start, and the 100 ms before its end. The same time is removed from all the tracks. It starts and ends at packets of the
+  first audio track, so that this one has no hole.
+- The repeated pictures from the last keyframe of a pause on are needed by the next ones. They are put at equal distances in the pause:
+  with others, Media Source in Chromium has a hole before the next keyframe. They are at least 5 ms apart.
+- Without sound, Media Source has small holes before some keyframes, as with the original files.
+
 ## Joining a live stream late
 
 `LiveStream` is not in libxmf. It receives a live stream in pieces of any size, and gives the header and what comes since the last

@@ -23,6 +23,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfWebMEdit.h
     XmfWebMRepair.h
     XmfWebMReader.h
+    XmfWebMShorten.h
     XmfWebMTypes.h
     XmfWebMWriter.h
     XmfWebP.h
