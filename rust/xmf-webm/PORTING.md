@@ -181,6 +181,9 @@ times again.
 - A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
 - Frames are sorted by time if they are less than a second away from their place.
 - Compressed tracks are refused, and damaged parts are left out.
+- Matroska files can have pictures that come after later ones that they need, such as the B-frames of H.264. Sorting them would make
+  them wrong, so these files are refused before anything is written, also by the repair, the remuxing and the shortening. Only the
+  codecs that are not those of WebM are checked: with VP8, VP9 and AV1, a picture that is late is damage.
 - Encrypted frames are copied as they are, with their IVs, even when the key is known: each part needs the key of the recording.
   - The first byte of an Opus packet tells how long it lasts, but it is encrypted. The time from one packet to the next is used
     instead, so the ends are only exact when all the packets last the same.

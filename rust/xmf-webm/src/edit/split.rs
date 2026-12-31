@@ -4,6 +4,7 @@ use std::io::{Read, Seek, Write};
 
 use super::{check_tracks, copy_encrypted, cut, enable_tracks, ignore_damage, Part};
 use crate::header::{CodecId, EncodedHeader, OutputKind, Track};
+use crate::order::PictureOrder;
 use crate::reader::Reader;
 use crate::remux::RemuxError;
 
@@ -96,6 +97,7 @@ fn find_points<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(Vec<Point>, Po
     const CLUSTER_OVERHEAD: u64 = 64;
     let main = reader.header().effective_cues_track();
     let has_video = reader.header().has_video();
+    let mut order = PictureOrder::new(reader.header());
     let mut points = Vec::new();
     let mut size = 0;
     let mut end_ns = reader.duration_ns().unwrap_or(0);
@@ -110,6 +112,10 @@ fn find_points<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(Vec<Point>, Po
                 continue;
             }
         };
+        if let (Some(order), Some(track)) = (&mut order, reader.header().track(block.track)) {
+            let offset = block.frames.first().map_or(0, |frame| frame.offset);
+            order.add(track, block.track, block.timestamp_ns, offset)?;
+        }
         if block.track == main && block.is_keyframe {
             if has_video {
                 size += CLUSTER_OVERHEAD;

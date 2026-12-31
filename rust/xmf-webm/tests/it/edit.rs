@@ -4,19 +4,27 @@
 
 use std::fs;
 use std::io::Cursor;
+use std::path::Path;
 
 use xmf_webm::{
-    cut, cut_file, join, join_files, shorten, split, split_file, Chapter, CodecId, Colour, Dimensions, Frame,
-    JoinError, Mismatch, Muxer, Packet, ParseError, Part, Reader, RemuxError, SegmentHeader, SplitLimits, Tag,
-    TagTarget, TextCue, TextKind, Track, TrackNumber,
+    check_file, cut, cut_file, join, join_files, remux_file, remux_file_with, repair_file, shorten, shorten_file,
+    split, split_file, Chapter, CodecId, Colour, Dimensions, Frame, JoinError, Mismatch, Muxer, Packet, ParseError,
+    Part, Reader, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Tag, TagTarget, TextCue, TextKind, Track,
+    TrackNumber,
 };
 
 use crate::corrupted::Random;
 use crate::encryption::{change_key, stored, TestCipher, KEY_ID, OTHER_ID};
-use crate::files::{comparable_recordings, TempDir};
+use crate::files::{self, block, cluster, comparable_recordings, TempDir, DELTA, KEYFRAME};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
+
+/// Codec whose pictures can be in another order than their times.
+const H264: &[u8] = b"V_MPEG4/ISO/AVC";
+
+/// Makes a copy of a file.
+type Edit<'a> = &'a dyn Fn(&Path) -> Result<(), RemuxError>;
 
 /// Time between two pictures. There is a keyframe each second.
 const PICTURE: u64 = 100 * MS;
@@ -775,6 +783,76 @@ fn other_audio_must_be_everywhere() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn pictures_that_come_after_later_ones_are_refused() {
+    let dir = TempDir::new("order");
+    let [input, sorted, output] = ["input.mkv", "sorted.mkv", "output.mkv"].map(|name| dir.join(name));
+    let encode = |codec: &[u8], times: [i16; 4]| {
+        // Two seconds are in order, then the pictures of each second have these times.
+        let to_cluster = |second: u64| {
+            let times = if second < 2 { [0, 100, 200, 300] } else { times };
+            let to_block = |(index, time): (usize, i16)| {
+                let flags = if index == 0 { KEYFRAME } else { DELTA };
+                block(1, time, flags, format!("{second}.{index}").as_bytes())
+            };
+            let blocks: Vec<_> = times.into_iter().enumerate().map(to_block).collect();
+            cluster(1_000 * second, &blocks)
+        };
+        let settings = [
+            crate::ebml::uint(crate::ebml::PIXEL_WIDTH, 64),
+            crate::ebml::uint(crate::ebml::PIXEL_HEIGHT, 48),
+        ];
+        let settings = crate::ebml::element(crate::ebml::VIDEO, &settings.concat());
+        let track = files::track(1, 1, codec, &settings);
+        files::Recording::new(&[track], (0..6).map(to_cluster).collect()).encode()
+    };
+    fs::write(&input, encode(H264, [0, 300, 100, 200])).unwrap();
+    fs::write(&sorted, encode(H264, [0, 100, 200, 300])).unwrap();
+    fs::write(&output, b"old").unwrap();
+
+    let mut all = RemuxOptions::default();
+    all.keep_all = true;
+    let long = SplitLimits {
+        max_duration_ns: Some(2 * SECOND),
+        max_size: None,
+    };
+    let edits: [Edit<'_>; 7] = [
+        &|input| cut_file(input, &output, 3 * SECOND, None).map(|_| ()),
+        &|input| {
+            join_files(&[sorted.as_path(), input], &output)
+                .map(|_| ())
+                .map_err(|error| error.error)
+        },
+        &|input| split_file(input, long, |_| output.clone()).map(|_| ()),
+        &|input| shorten_file(input, &output, SECOND, |_, _| true).map(|_| ()),
+        &|input| repair_file(input, &output, None).map(|_| ()),
+        &|input| remux_file(input, &output),
+        &|input| remux_file_with(input, &output, all.clone()),
+    ];
+    for (index, edit) in edits.iter().enumerate() {
+        let result = edit(&input);
+        assert!(
+            matches!(result, Err(RemuxError::Parse(ParseError::Invalid { .. }))),
+            "{index}: {result:?}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"old", "{index}");
+    }
+    for edit in edits {
+        edit(&sorted).unwrap();
+    }
+
+    // This is not a problem of the file, and a cut can still copy what is in order.
+    let kinds = |path| check_file(path).unwrap().into_iter().map(|problem| problem.kind);
+    assert!(kinds(&input).eq(kinds(&sorted)));
+    assert_eq!(cut_file(&input, &output, 0, Some(SECOND)).unwrap().end_ns, SECOND);
+    // One picture before the end needs one after it.
+    assert!(cut_file(&input, &output, 0, Some(2 * SECOND + 250 * MS)).is_err());
+
+    // The codecs of WebM have no such pictures: this is damage, and does not prevent a copy.
+    fs::write(&input, encode(b"V_VP9", [0, 300, 100, 200])).unwrap();
+    cut_file(&input, &output, 3 * SECOND, None).unwrap();
 }
 
 #[test]

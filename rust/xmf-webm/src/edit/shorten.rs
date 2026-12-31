@@ -8,6 +8,7 @@ use super::{check_is_clear, check_tracks, enable_tracks, ignore_damage, keep_ind
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::mux::Frame;
 use crate::opus;
+use crate::order::PictureOrder;
 use crate::parse::FrameRange;
 use crate::reader::{BlockInfo, Packet, Reader};
 use crate::remux::RemuxError;
@@ -52,7 +53,9 @@ type Judge<'a> = &'a mut dyn FnMut(&Track, Packet<'_>) -> bool;
 /// # Errors
 ///
 /// Fails with [`RemuxError::NothingToCopy`] when there is no frame, with [`ParseError::Encoded`](crate::ParseError::Encoded) when
-/// a track is compressed or encrypted, even if the reader has the key, and when the input or the output fails.
+/// a track is compressed or encrypted, even if the reader has the key, with
+/// [`ParseError::Invalid`](crate::ParseError::Invalid) when a file that is not WebM has pictures that come after later ones, and when the
+/// input or the output fails.
 pub fn shorten<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     output: W,
@@ -305,6 +308,7 @@ impl Survey {
             is_empty: true,
             ..Self::default()
         };
+        let mut order = PictureOrder::new(reader.header());
         let mut main_sound = None;
         let mut seen = BTreeSet::new();
         for_each_frame(reader, |reader, block, frame, time_ns| {
@@ -312,6 +316,9 @@ impl Survey {
                 return Ok(());
             };
             survey.is_empty = false;
+            if let Some(order) = &mut order {
+                order.add(track, block.track, time_ns, frame.offset)?;
+            }
             if track.is_video() {
                 survey.end_ns = survey.end_ns.max(time_ns);
                 survey.pictures.push(Picture {

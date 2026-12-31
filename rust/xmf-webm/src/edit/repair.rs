@@ -7,11 +7,12 @@ use std::mem;
 use super::clock::SoundClock;
 use super::scan::{is_block_at, scan, search, Layout, ScannedCluster};
 use super::sorter::{Output, OwnedFrame};
-use super::{check_tracks, prepare_header};
+use super::{check_tracks, enable_tracks, prepare_header};
 use crate::av1::Av1Config;
 use crate::encryption::has_frame_header;
 use crate::header::{CodecId, Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
 use crate::mux::Frame;
+use crate::order::{can_reorder, PictureOrder};
 use crate::parse::{read_cues, read_header, valid, Detail, FrameRange, InputHeader, InputTrack, ParseError, Source};
 use crate::reader::{BlockInfo, Cursor, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
@@ -349,7 +350,8 @@ impl<R: Read + Seek> Recovery<R> {
     /// # Errors
     ///
     /// Fails when the header cannot be read, with [`RemuxError::NothingToCopy`] when there are no frames, with
-    /// [`ParseError::Encoded`] when a track is compressed, and when the input or the output fails.
+    /// [`ParseError::Encoded`] when a track is compressed, when a file that
+    /// is not WebM has pictures that come after later ones, and when the input or the output fails.
     pub fn repair<W: Write + Seek>(&mut self, output: W) -> Result<(W, Vec<Problem>), RemuxError> {
         self.prepare()?;
         self.write(output, None)
@@ -394,6 +396,7 @@ impl<R: Read + Seek> Recovery<R> {
     pub(super) fn prepare(&mut self) -> Result<(), RemuxError> {
         let content = self.content()?;
         check_tracks(&content.reader)?;
+        content.check_order()?;
         let mut is_empty = true;
         content.walk(
             None,
@@ -545,6 +548,26 @@ impl<R: Read + Seek> Content<R> {
         Ok(walk)
     }
 
+    /// Fails if the pictures are not in the order of their times, except those whose time is wrong.
+    fn check_order(&mut self) -> Result<(), RemuxError> {
+        let Some(mut order) = PictureOrder::new(self.reader.header()) else {
+            return Ok(());
+        };
+        enable_tracks(&mut self.reader, |_, _| true);
+        for cluster in &self.clusters {
+            let cursor = Cursor::in_cluster(cluster.start, cluster.blocks, cluster.timecode);
+            self.reader.set_cursor(cursor);
+            while let Some(block) = next_block(&mut self.reader, cluster.stop)? {
+                let offset = block.frames.first().map_or(0, |frame| frame.offset);
+                let track = self.reader.header().track(block.track);
+                if let Some(track) = track.filter(|_| !self.wrong_times.contains(&offset)) {
+                    order.add(track, block.track, block.timestamp_ns, offset)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that the first keyframe of each video track is what its settings tell, and that the first frame of the encrypted
     /// tracks can be encrypted: the copy would tell that it is, and players would then fail.
     fn check_first_frames(&mut self) -> Result<(), RemuxError> {
@@ -693,11 +716,13 @@ impl Walk {
     /// Keeps the frames of a track in order: a wrong time becomes the one of the frame before.
     fn correct_time(&mut self, state: &mut TrackState, step: &mut Step<'_>) {
         let earliest_ns = self.latest_ns.saturating_sub(REPAIR_WINDOW_NS);
-        let min_ns = state.last_ns.unwrap_or(0).max(earliest_ns);
+        let last_ns = state.last_ns.unwrap_or(0).max(earliest_ns);
         let right_ns = if step.is_wrong {
-            min_ns
+            last_ns
+        } else if can_reorder(step.track) {
+            step.time_ns.max(earliest_ns)
         } else {
-            step.time_ns.max(min_ns)
+            step.time_ns.max(last_ns)
         };
         if right_ns == step.time_ns {
             self.problems.extend(state.wrong_time.take());

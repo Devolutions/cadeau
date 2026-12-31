@@ -11,6 +11,7 @@ use super::{
 use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
 use crate::metadata::{Chapter, TagTarget};
 use crate::opus::{self, Head};
+use crate::order::check_order;
 use crate::reader::{Cursor, Packet, Reader};
 use crate::remux::RemuxError;
 
@@ -28,6 +29,9 @@ const MAX_PRE_ROLL_NS: u64 = 500_000_000;
 /// - A text that is shown when the copy starts or ends is kept, for a shorter time.
 /// - Chapters and the date of the file move with the frames. Tags are kept, except those that count what is in the file.
 ///
+/// Files that are not WebM can have pictures that come after later ones, which they need, such as the B-frames of H.264. They are
+/// refused, like by the other functions that copy recordings.
+///
 /// Encrypted frames are copied as they are, so the key is not needed. How long their sound lasts is not known exactly then: the
 /// time from one packet to the next tells it, and the end can be wrong if the packets do not all have the same duration.
 ///
@@ -38,7 +42,9 @@ const MAX_PRE_ROLL_NS: u64 = 500_000_000;
 /// # Errors
 ///
 /// Fails with [`RemuxError::NothingToCopy`] when there is no frame between the times, with
-/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and when the input or the output fails.
+/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, with
+/// [`ParseError::Invalid`](crate::ParseError::Invalid) when the pictures are not in the order of their times, and when the input or
+/// the output fails.
 pub fn cut<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     start_ns: u64,
@@ -134,6 +140,8 @@ impl Plan {
             reader.rewind();
         }
         let lead = reader.cursor();
+        enable_tracks(reader, |_, _| true);
+        check_order(reader, lead, limit_ns(end_ns))?;
 
         let mut header = reader.header().clone();
         prepare_header(&mut header);
@@ -263,7 +271,7 @@ impl Plan {
         output: W,
     ) -> Result<(W, Part), RemuxError> {
         let main = self.header.effective_cues_track();
-        let limit_ns = self.end_ns.map_or(u64::MAX, |end_ns| end_ns.saturating_add(WINDOW_NS));
+        let limit_ns = limit_ns(self.end_ns);
         let mut output = Output::new(output, self.header.clone())?;
         for text in self.texts.drain(..) {
             output.push(text)?;
@@ -380,6 +388,11 @@ impl Plan {
             additions: packet.additions.to_vec(),
         })
     }
+}
+
+/// Time after which there is nothing to copy, although the frames are not exactly in order.
+fn limit_ns(end_ns: Option<u64>) -> u64 {
+    end_ns.map_or(u64::MAX, |end_ns| end_ns.saturating_add(WINDOW_NS))
 }
 
 fn has_opus_header(track: &Track) -> bool {

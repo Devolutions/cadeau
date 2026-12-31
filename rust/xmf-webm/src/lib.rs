@@ -57,6 +57,7 @@ mod live;
 mod metadata;
 mod mux;
 mod opus;
+mod order;
 mod parse;
 mod reader;
 mod remux;

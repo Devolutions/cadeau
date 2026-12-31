@@ -15,6 +15,7 @@ use crate::header::{
 use crate::metadata::{Tag, TagTarget};
 use crate::mux::MuxError;
 use crate::opus::{self, Head};
+use crate::order::PictureOrder;
 use crate::reader::{BlockInfo, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
 use crate::vp9::Vp9Config;
@@ -63,7 +64,8 @@ const ROUNDING_NS: i64 = 1_000_000;
 /// # Errors
 ///
 /// Fails with [`RemuxError::Mismatch`] when a recording cannot follow the previous ones, with [`RemuxError::NothingToCopy`]
-/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and when an input or
+/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, with
+/// [`ParseError::Invalid`](crate::ParseError::Invalid) when a file that is not WebM has pictures that come after later ones, and when an input or
 /// the output fails.
 pub fn join<R: Read + Seek, W: Write + Seek>(inputs: &mut [Reader<R>], output: W) -> Result<(W, Vec<u64>), JoinError> {
     let set_raw = |inputs: &mut [Reader<R>], is_raw| inputs.iter_mut().for_each(|input| input.set_raw(is_raw));
@@ -440,6 +442,7 @@ impl InputPlan {
         self.sounds = vec![None; sounds.len()];
         let mut ends = vec![TrackEnd::default(); self.outputs.len()];
         let mut clocks: Vec<_> = input.header().tracks.iter().map(SoundClock::new).collect();
+        let mut order = PictureOrder::new(input.header());
         let mut text_end_ns = 0;
         enable_tracks(input, |_, _| true);
         input.rewind();
@@ -474,6 +477,10 @@ impl InputPlan {
             if input.header().tracks[index].is_text() {
                 text_end_ns = text_end_ns.max(time_ns.saturating_add(block.duration_ns.unwrap_or(0)));
                 continue;
+            }
+            if let (Some(order), Some(track)) = (&mut order, input.header().track(block.track)) {
+                let offset = block.frames.first().map_or(0, |frame| frame.offset);
+                order.add(track, block.track, time_ns, offset)?;
             }
             let end = &mut ends[index];
             let last_step_ns = end.last_ns.map(|last_ns| time_ns.saturating_sub(last_ns));

@@ -40,7 +40,8 @@ extern "C" {
 	 *
 	 * The pictures of the silent parts are decoded and compared, which takes time. Very faint changes, of about 6 levels of 255,
 	 * are not seen. This is also true for a slow fade: it stays, but each step of about 6 levels takes "maxPause" at most.
-	 * Pictures that cannot be decoded count as changes.
+	 * Pictures that cannot be decoded count as changes. Matroska files (.mkv) whose pictures come after later ones, such as the
+	 * B-frames of H.264, are refused with XMF_WEBM_ERROR_INVALID_FILE.
 	 *
 	 * The list of the removed parts gives the time in the original file. For a time of the copy:
 	 *
