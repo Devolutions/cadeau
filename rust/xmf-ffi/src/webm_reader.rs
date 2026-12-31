@@ -7,7 +7,7 @@ use std::fs::File;
 
 use xmf_webm::{
     Chapter, CodecId, Interlacing, ParseError, Reader, SegmentHeader, SimpleTag, TagTarget, TextKind, Track,
-    TrackEncoding, TrackSettings,
+    TrackEncoding, TrackSettings, VideoSettings,
 };
 
 use crate::webm_types::{
@@ -258,6 +258,18 @@ pub unsafe extern "C" fn XmfWebMReader_GetTrack(
     })
 }
 
+/// Returns the matrix and the range of the colors, as in `XmfWebMTrackInfo`.
+pub(crate) fn matrix_and_range(video: &VideoSettings) -> (u32, u32) {
+    video.colour.as_ref().map_or((0, 0), |colour| {
+        let range = color_code(colour.range).filter(|range| matches!(range, 1 | 2));
+        (color_code(colour.matrix_coefficients).unwrap_or(2), range.unwrap_or(0))
+    })
+}
+
+fn color_code(value: Option<u64>) -> Option<u32> {
+    u32::try_from(value?).ok()
+}
+
 fn to_flags(track: &Track) -> u32 {
     let mut flags = 0;
     let mut set = |flag, is_set| {
@@ -324,12 +336,10 @@ fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
                 (info.display_width, info.display_height) = (size.width, size.height);
             }
             if let Some(colour) = &video.colour {
-                let code = |value: Option<u64>| value.and_then(|value| u32::try_from(value).ok());
-                info.color_primaries = code(colour.primaries).unwrap_or(2);
-                info.color_transfer = code(colour.transfer_characteristics).unwrap_or(2);
-                info.color_matrix = code(colour.matrix_coefficients).unwrap_or(2);
-                info.color_range = code(colour.range).filter(|range| matches!(range, 1 | 2)).unwrap_or(0);
+                info.color_primaries = color_code(colour.primaries).unwrap_or(2);
+                info.color_transfer = color_code(colour.transfer_characteristics).unwrap_or(2);
             }
+            (info.color_matrix, info.color_range) = matrix_and_range(video);
         }
         TrackSettings::Audio(audio) => {
             info.sampling_frequency = audio.sampling_frequency.into();

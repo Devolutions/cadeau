@@ -17,6 +17,7 @@ pub(crate) const ERROR_ENCODED: c_int = -1011;
 pub(crate) const ERROR_NOTHING: c_int = -1012;
 pub(crate) const ERROR_DIFFERENT_VIDEO: c_int = -1013;
 pub(crate) const ERROR_DIFFERENT_AUDIO: c_int = -1014;
+pub(crate) const ERROR_NO_VIDEO: c_int = -1015;
 
 pub(crate) const VIDEO: u32 = 1;
 pub(crate) const AUDIO: u32 = 2;

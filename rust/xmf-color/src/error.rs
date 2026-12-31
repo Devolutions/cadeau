@@ -61,6 +61,11 @@ pub enum ConvertError {
         /// The size of the frame.
         size: Size,
     },
+    /// There is no pixel to make the result from.
+    EmptySource {
+        /// The size of the source.
+        size: Size,
+    },
     /// No image can have this format, or it has too many bits.
     UnsupportedFormat {
         /// The format that was given.
@@ -85,6 +90,7 @@ impl fmt::Display for ConvertError {
                 rect.width, rect.height, rect.x, rect.y, size.width, size.height
             ),
             Self::SizeOverflow { size } => write!(f, "{}x{} frame is too large", size.width, size.height),
+            Self::EmptySource { size } => write!(f, "{}x{} source has no pixels", size.width, size.height),
             Self::UnsupportedFormat { format } => write!(f, "{format:?} is not supported"),
         }
     }

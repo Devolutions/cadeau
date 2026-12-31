@@ -26,6 +26,7 @@ pub const XMF_WEBM_ERROR_NOTHING: c_int = -1012;
 pub const XMF_WEBM_ERROR_DIFFERENT_VIDEO: c_int = -1013;
 /// The audio tracks are too different to be joined.
 pub const XMF_WEBM_ERROR_DIFFERENT_AUDIO: c_int = -1014;
+pub const XMF_WEBM_ERROR_NO_VIDEO: c_int = -1015;
 
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;

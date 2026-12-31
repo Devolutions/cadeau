@@ -5,6 +5,7 @@
 
 mod decoder;
 mod macros;
+mod preview;
 mod vpx;
 mod webm;
 
@@ -53,6 +54,7 @@ pub const XMF_MUXER_PARSER_ERROR: c_int = -1002;
 pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
 
 pub use decoder::*;
+pub use preview::*;
 #[doc(inline)]
 pub use raw::global::*;
 pub use vpx::*;
@@ -107,6 +109,13 @@ pub mod raw {
             fn XmfWebMMuxer_New() -> *mut XmfWebMMuxer,
             fn XmfWebMMuxer_Free(ctx: *mut XmfWebMMuxer) -> (),
             fn XmfMp4_Remux(inputPath: *const c_char, outputPath: *const c_char) -> c_int,
+
+            // Preview
+            fn XmfPreview_Open(path: *const c_char, error: *mut c_int) -> *mut XmfPreview,
+            fn XmfPreview_Close(preview: *mut XmfPreview) -> (),
+            fn XmfPreview_GetDuration(preview: *const XmfPreview) -> u64,
+            fn XmfPreview_GetPicture(preview: *mut XmfPreview, time: u64, mode: u32, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,
+            fn XmfPreview_GetFirstPicture(preview: *mut XmfPreview, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,
 
             // MP4 reader
             fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Reader,

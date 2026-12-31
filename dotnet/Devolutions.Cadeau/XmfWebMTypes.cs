@@ -50,6 +50,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>The audio tracks are too different to be joined.</summary>
         DifferentAudio = -1014,
+
+        /// <summary>The file has no video.</summary>
+        NoVideo = -1015,
     }
 
     public class XmfWebMException : IOException

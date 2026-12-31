@@ -12,6 +12,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfMp4Reader.h
     XmfMuxer.h
     XmfOpusDecoder.h
+    XmfPreview.h
     XmfVideoDecoder.h
     XmfVpxDecoder.h
     XmfVpxEncoder.h

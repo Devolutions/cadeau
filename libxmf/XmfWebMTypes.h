@@ -34,6 +34,8 @@ typedef enum
 	XMF_WEBM_ERROR_DIFFERENT_VIDEO = -1013,
 	/** The audio tracks are too different to be joined. */
 	XMF_WEBM_ERROR_DIFFERENT_AUDIO = -1014,
+	/** The file has no video. */
+	XMF_WEBM_ERROR_NO_VIDEO = -1015,
 } XmfWebMError;
 
 typedef enum

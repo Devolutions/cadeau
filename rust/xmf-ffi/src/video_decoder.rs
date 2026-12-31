@@ -364,6 +364,11 @@ pub struct XmfVideoDecoder {
 }
 
 impl XmfVideoDecoder {
+    /// Creates a decoder for a value of `XmfVideoCodec`.
+    pub(crate) fn from_codec(codec: u32, threads: u32) -> Result<Self, c_int> {
+        Self::new(VideoCodec::from_c(codec).ok_or(ERROR_UNSUPPORTED)?, threads)
+    }
+
     fn new(codec: VideoCodec, threads: u32) -> Result<Self, c_int> {
         let threads = usize::try_from(threads).unwrap_or(usize::MAX);
         Ok(Self {
@@ -387,13 +392,24 @@ impl XmfVideoDecoder {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), c_int> {
+    /// Gives the colors of the file, with the values of `XmfWebMTrackInfo`.
+    pub(crate) fn set_colors(&mut self, matrix: u32, range: u32) -> Result<(), c_int> {
+        self.colors = match (matrix, range) {
+            // This is what a file has when it does not tell the colors.
+            (0, 0) => Colors::UNKNOWN,
+            (_, 0..=2) => Colors { matrix, range },
+            _ => return Err(ERROR_ARGUMENT),
+        };
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) -> Result<(), c_int> {
         self.picture = None;
         self.decoder = Decoder::new(self.codec, self.threads, &self.codec_private)?;
         Ok(())
     }
 
-    fn decode(&mut self, packet: &[u8], time: u64) -> Result<(), c_int> {
+    pub(crate) fn decode(&mut self, packet: &[u8], time: u64) -> Result<(), c_int> {
         self.picture = None;
         self.time = time;
         self.decoder.decode(packet, time)
@@ -406,7 +422,7 @@ impl XmfVideoDecoder {
         }
     }
 
-    fn next_frame(&mut self, struct_size: u32) -> Option<XmfVideoFrame> {
+    pub(crate) fn next_frame(&mut self, struct_size: u32) -> Option<XmfVideoFrame> {
         let (picture, time) = self.decoder.next_picture()?;
         self.picture = Some(picture);
         let colors = picture.colors.or(self.colors);
@@ -440,7 +456,7 @@ impl XmfVideoDecoder {
     }
 
     /// Converts the last picture that the caller took.
-    fn to_bgra(&self, bgra: &mut [u8], stride: usize) -> Result<(), c_int> {
+    pub(crate) fn to_bgra(&self, bgra: &mut [u8], stride: usize) -> Result<(), c_int> {
         let picture = self.picture.as_ref().ok_or(ERROR_ARGUMENT)?;
         let colors = picture.colors.or(self.colors);
         let (matrix, range) = colors.for_conversion().ok_or(ERROR_UNSUPPORTED)?;
@@ -559,17 +575,8 @@ pub unsafe extern "C" fn XmfVideoDecoder_SetCodecPrivate(
 /// `decoder` must be null or valid, and not be in use elsewhere.
 #[no_mangle]
 pub unsafe extern "C" fn XmfVideoDecoder_SetColors(decoder: *mut XmfVideoDecoder, matrix: u32, range: u32) -> c_int {
-    let body = |decoder: &mut XmfVideoDecoder| {
-        decoder.colors = match (matrix, range) {
-            // This is what `XmfWebMTrackInfo` has when a file does not tell the colors.
-            (0, 0) => Colors::UNKNOWN,
-            (_, 0..=2) => Colors { matrix, range },
-            _ => return Err(ERROR_ARGUMENT),
-        };
-        Ok(0)
-    };
     // SAFETY: Same contract.
-    unsafe { with(decoder, body) }
+    unsafe { with(decoder, |decoder| decoder.set_colors(matrix, range).map(|()| 0)) }
 }
 
 /// Decodes a packet. Returns 0 or an error.

@@ -8,6 +8,7 @@
 //! half the frame size, rounded up. [`bgra_to_yuv444`] and [`yuv444_to_bgra`] keep a sample for each pixel instead.
 //!
 //! [`yuv_to_bgra`] also accepts the other formats of video decoders, with the exact colors.
+//! [`scale_bgra`] makes images smaller.
 //!
 //! # Examples
 //!
@@ -40,6 +41,7 @@ mod convert;
 mod error;
 mod plane;
 pub mod scalar;
+mod scale;
 mod simd;
 mod yuv;
 mod yuv444;
@@ -50,6 +52,7 @@ pub use convert::{
 };
 pub use error::{ConvertError, PlaneName};
 pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut};
+pub use scale::scale_bgra;
 pub use yuv::{yuv_to_bgra, ChromaFormat, Matrix, Range, YuvFormat, YuvImage};
 pub use yuv444::{bgra_row_to_yuv444, bgra_to_yuv444, yuv444_row_to_bgra, yuv444_to_bgra};
 

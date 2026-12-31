@@ -4,6 +4,7 @@ pub mod image;
 pub mod live_stream;
 pub mod mp4;
 pub mod muxer;
+pub mod preview;
 pub mod recorder;
 pub mod vpx;
 pub mod webm;

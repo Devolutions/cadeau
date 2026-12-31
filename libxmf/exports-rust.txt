@@ -33,6 +33,11 @@ XmfMp4Reader_Seek
 XmfMp4_Remux
 XmfPng_LoadFile
 XmfPng_SaveFile
+XmfPreview_Close
+XmfPreview_GetDuration
+XmfPreview_GetFirstPicture
+XmfPreview_GetPicture
+XmfPreview_Open
 XmfRecorder_CalculateBitRate
 XmfRecorder_Free
 XmfRecorder_GetCurrentTime

@@ -51,7 +51,7 @@ impl fmt::Display for DecodeError {
 
 impl DecodeError {
     /// Returns the value of a call that gives a negative number when it fails.
-    fn check(result: c_int) -> Result<c_int, Self> {
+    pub(super) fn check(result: c_int) -> Result<c_int, Self> {
         match result {
             0.. => Ok(result),
             XMF_DECODE_ERROR_ARGUMENT => Err(Self::BadArgument),

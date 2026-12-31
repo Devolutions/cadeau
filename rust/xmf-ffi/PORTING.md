@@ -347,6 +347,15 @@ data. The index is only read when the file is opened, so there is no `Refresh`.
 
 `tests/mp4_reader.rs` has a test with damaged files, with the same two variables.
 
+## Previews
+
+`XmfPreview_*` are new. `VideoFile` gives the packets of a WebM or MP4 file, `XmfVideoDecoder` decodes them, and `scale_bgra` of
+`xmf-color` makes the picture smaller. The last picture of the decoder is kept, so that several times with the same key frame are only
+decoded once. The first picture that is not empty is searched in a copy with a side of 160 pixels, so that it does not depend on the
+size that the caller wants.
+
+`tests/preview.rs` has a test with damaged files, with the same two variables.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in
