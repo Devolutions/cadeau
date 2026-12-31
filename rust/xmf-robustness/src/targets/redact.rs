@@ -10,7 +10,7 @@ use xmf_media::{
     Container, Converter, ConverterSettings, Error, RedactArea, RedactError, Redactor, RewriteError, VideoCodec,
     VideoDecoder, VideoFile,
 };
-use xmf_webm::{Reader, Track, TrackSettings};
+use xmf_webm::{check_event_list, EventListCheck, Reader, Track, TrackSettings};
 
 use super::media::TemporaryFile;
 use crate::input::Input;
@@ -193,6 +193,13 @@ fn check_packets(copy: &Path, has_area: bool, silent_time: Option<Range<u64>>) {
         }
         return;
     }
+    let list = file.try_clone().expect("the copy is open");
+    let list = check_event_list(list).expect("the copy is valid");
+    assert_ne!(
+        list,
+        EventListCheck::Wrong,
+        "the list has something else than the events"
+    );
     let mut reader = Reader::new(file).expect("the copy is valid");
     let header = reader.header().clone();
     let is_transparent = |track: &Track| matches!(&track.settings, TrackSettings::Video(video) if video.has_alpha);

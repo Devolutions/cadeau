@@ -15,13 +15,16 @@ use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
 use xmf_sign::SigningKey;
 use xmf_webm::{
-    BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader, SegmentHeader,
-    Tag, TagTarget, TextCue, TextKind, Track,
+    check_event_list, BlockAddition, Chapter, CodecId, Dimensions, Encryption, EventListCheck, Frame, FrameCipher,
+    Muxer, Packet, Reader, SegmentHeader, Tag, TagTarget, TextCue, TextKind, Track,
 };
 
 #[allow(dead_code)] // Each program that uses it needs a part of it.
 #[path = "../../xmf-media/tests/recordings/mod.rs"]
 mod recordings;
+
+#[path = "../../xmf-media/tests/event_lists/mod.rs"]
+mod event_lists;
 
 const MS: u64 = 1_000_000;
 
@@ -1140,6 +1143,68 @@ fn areas_texts_and_tags_can_be_hidden() {
         to_file("hide", &path, &output, &[option, value]).check_failure(1, message);
     }
     assert_eq!(folder.names(), ["a.mp4", "a.webm", "b.mp4", "b.webm"]);
+}
+
+/// An encrypted recording is decrypted before, and the copy can be encrypted again.
+#[test]
+fn removed_texts_of_encrypted_recordings_are_nowhere() {
+    let folder = Folder::new("hide-encrypted");
+    let key = folder.file("key", KEY.as_bytes());
+    let key = ["--key", key.to_str().unwrap()];
+    let cipher = Aes128::new(&u128::from_str_radix(KEY, 16).unwrap().to_be_bytes());
+    let check = |path: &Path| check_event_list(File::open(path).unwrap()).unwrap();
+    let listed = |path: &Path| {
+        let mut reader = Reader::new(File::open(path).unwrap()).unwrap();
+        let encryption = reader.header().tracks[0].encryption.clone().unwrap();
+        reader.add_cipher(&encryption.key_id, cipher.clone());
+        let mut events = reader.event_list().unwrap().unwrap();
+        let mut texts = Vec::new();
+        while let Some(packet) = reader.next_event(&mut events).unwrap() {
+            let text = String::from_utf8(packet.frame.data.to_vec()).unwrap();
+            texts.push(text.trim_start().to_owned());
+        }
+        texts
+    };
+    for list in event_lists::List::ALL {
+        let set_cipher = |muxer: &mut Muxer<Cursor<Vec<u8>>>| muxer.set_cipher(cipher.clone(), 1).unwrap();
+        let encrypted = folder.file("a.webm", &event_lists::recording(list, Some(&set_cipher)));
+        assert_eq!(
+            check(&encrypted) == EventListCheck::Right,
+            list == event_lists::List::Right
+        );
+        // A player shows this list, even if it is wrong.
+        let expected: &[&str] = match list {
+            event_lists::List::Right => &["event0", "event1", "event2", "event3"],
+            event_lists::List::OtherTexts => &["other0", "other1", "other2", "other3"],
+            event_lists::List::OneMore => &["event0", "event1", "event2", "missing", "event3"],
+        };
+        assert_eq!(listed(&encrypted), expected);
+        let [clear, hidden, output] = ["b.webm", "c.webm", "d.webm"].map(|name| folder.path(name));
+        let texts = ["--texts", "2.2-2.3"];
+        to_file("hide", &encrypted, &hidden, &texts).check_failure(1, "is encrypted: use \"cadeau decrypt\" before");
+        to_file("decrypt", &encrypted, &clear, &key).check_success();
+        to_file("hide", &clear, &hidden, &texts).check_success();
+        to_file("encrypt", &hidden, &output, &key).check_success();
+
+        let counts = |path: &Path| {
+            let data = fs::read(path).unwrap();
+            event_lists::TEXTS.map(|text| {
+                data.windows(text.len())
+                    .filter(|bytes| *bytes == text.as_bytes())
+                    .count()
+            })
+        };
+        // Each text is between the pictures and in the list. The wrong list does not come back.
+        assert_eq!(counts(&clear), [2, 2, 2, 2, 0, 0, 0, 0, 0], "{list:?}");
+        assert_eq!(counts(&hidden), [2, 2, 0, 2, 0, 0, 0, 0, 0], "{list:?}");
+        assert_eq!(counts(&output), [0; 9], "{list:?}");
+        assert_eq!([&hidden, &output].map(|path| check(path)), [EventListCheck::Right; 2]);
+
+        assert_eq!(listed(&output), ["event0", "event1", "event3"]);
+        for path in [&clear, &hidden, &output] {
+            fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 #[test]

@@ -48,7 +48,7 @@ impl fmt::Display for RedactorError {
             Self::File(_) => "failed to read the recording, or to write the copy",
             Self::Picture(_) => "failed to change the pictures or the sound",
             Self::Cancelled => "the work was cancelled",
-            Self::NotHidden => "an area or some sound is not hidden in the copy",
+            Self::NotHidden => "an area, some sound or a text is not hidden in the copy",
         })
     }
 }

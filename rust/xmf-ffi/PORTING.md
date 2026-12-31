@@ -579,6 +579,8 @@ pictures are encoded again.
   frames that are not shown, up to 250 pictures before: an encoder can put what comes next in them (`encode_what_shows_next`).
 - The finished file is read again before it gets its name, and the areas are measured. Inside of an area, 16 pixels from its sides, a
   sample can be 16 levels from black. Encoders make up to 6. The average of a smaller area can be 32 from it, and they make up to 13.
+- The list of the events at the end of the copy is compared with its events, with `check_event_list` of `xmf-webm`. The muxer makes it only from
+  what it writes, so this should never fail. It reads the events, and not the pictures.
 - During the time of an area, a picture that is like the last one that stayed is left out, unless it is a key frame or hides other areas. "Like"
   means that no block of 8x8 samples differs by more than 880 in total, and that the average is at most 2 (`PictureBuffer::is_like`). Encoders
   improve a still screen with each picture. With a quality of 3 or more, 11 of 7680 pictures had a larger difference from that. A grey text

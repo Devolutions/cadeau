@@ -157,7 +157,8 @@ extern "C"
 	XMF_EXPORT void XmfRedactor_DropTransparency(XmfRedactor* redactor);
 
 	/**
-	 * Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent.
+	 * Writes the copy, then reads it again to check that the black areas are black, that the sound is silent, and that the list of the
+	 * events at its end has no text that was removed.
 	 *
 	 * This can take minutes, so do not call it on the thread of a window. The copy appears when it is complete and right: until then, it
 	 * is in the same folder with ".part" after its name. After an error, or when the application cancels, there is no copy, and a file

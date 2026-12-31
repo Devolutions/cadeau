@@ -115,7 +115,8 @@ pub enum RedactError {
     /// There is an area, and some pictures are transparent, or their transparency cannot be read. The new ones would not be. See
     /// [`Redactor::drop_transparency`].
     Transparent,
-    /// An area is not black in the copy, or some sound is not silent. The copy is removed.
+    /// An area is not black in the copy, some sound is not silent, or the list of the events has a text that is not in the copy. The
+    /// copy is removed.
     NotHidden,
     /// Some pictures of the recording cannot be decoded, and without them, something is not hidden in the copy: the picture before stays on
     /// the screen, or the times are not the same. The copy is removed.
@@ -131,7 +132,7 @@ impl fmt::Display for RedactError {
             Self::InvalidTime => "the time is not in the recording",
             Self::Nothing => "there is nothing to hide",
             Self::Transparent => "the pictures are transparent",
-            Self::NotHidden => "an area or some sound is not hidden in the copy",
+            Self::NotHidden => "an area, some sound or a text is not hidden in the copy",
             Self::LostPictures => "the recording is damaged, and something would not be hidden in the copy",
             Self::Rewrite(_) => "failed to make the copy",
         })
@@ -269,7 +270,8 @@ impl Redactor {
         Ok(())
     }
 
-    /// Writes the copy, and checks that the areas are black and the sound silent in it.
+    /// Writes the copy, and checks that the areas are black and the sound silent in it, and that its
+    /// [list of the events](SegmentHeader::has_event_list) has nothing else than its events.
     ///
     /// The copy only appears when it is complete and right, as with [`rewrite_file`]. It cannot be the recording.
     ///

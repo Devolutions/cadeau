@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // A panic is how a test fails.
 
+mod event_lists;
 mod recordings;
 
 use std::fs;
@@ -9,6 +10,7 @@ use std::io::Cursor;
 use std::ops::ControlFlow;
 use std::path::Path;
 
+use event_lists::List;
 use recordings::{
     encode, encode_with, frame, level, recording, recording_of, webm_header, Packet, TempFile, CODECS, HEIGHT,
     KEY_FRAMES, PICTURES, STEP_NS, WIDTH,
@@ -19,8 +21,8 @@ use xmf_media::{
 };
 use xmf_opus::{Application, Bitrate, Channels, SampleRate, StreamHeader};
 use xmf_webm::{
-    BlockAddition, Chapter, ChapterTitle, CodecId, Frame, Muxer, Reader, Tag, TagTarget, TextCue, TextKind, Track,
-    TrackSettings,
+    check_event_list, BlockAddition, Chapter, ChapterTitle, CodecId, EventListCheck, Frame, Muxer, Reader, Tag,
+    TagTarget, TextCue, TextKind, Track, TrackSettings,
 };
 use {xmf_color as _, xmf_vorbis as _};
 
@@ -373,6 +375,45 @@ fn texts_are_counted_or_removed() {
             .collect::<Vec<_>>()
     };
     assert_eq!(titles(&reader.header().chapters[0]), [b"chapter0".to_vec()]);
+}
+
+#[test]
+fn removed_texts_are_not_in_the_list() {
+    let check = |file: &TempFile| check_event_list(fs::File::open(&file.0).unwrap()).unwrap();
+    let count = |file: &TempFile, text: &str| {
+        let data = fs::read(&file.0).unwrap();
+        data.windows(text.len())
+            .filter(|bytes| *bytes == text.as_bytes())
+            .count()
+    };
+    for list in List::ALL {
+        let input = TempFile::with("redact-list", &event_lists::recording(list, None));
+        let (expected, counts) = match list {
+            List::Right => (EventListCheck::Right, [2, 2, 2, 2, 0, 0, 0, 0, 0]),
+            List::OtherTexts => (EventListCheck::Wrong, [1, 1, 1, 1, 1, 1, 1, 1, 0]),
+            List::OneMore => (EventListCheck::Wrong, [2, 2, 2, 2, 0, 0, 0, 0, 1]),
+        };
+        assert_eq!(check(&input), expected);
+        assert_eq!(event_lists::TEXTS.map(|text| count(&input, text)), counts, "{list:?}");
+        // A player shows this list, even if it is wrong.
+        let mut reader = Reader::new(fs::File::open(&input.0).unwrap()).unwrap();
+        assert!(reader.event_list().unwrap().is_some());
+
+        // Only the third event has a part in this time.
+        for has_area in [false, true] {
+            let mut redactor = Redactor::open(&input.0).unwrap();
+            redactor.remove_texts(2_200 * MS..2_300 * MS).unwrap();
+            if has_area {
+                redactor.add_area(&area(2_200 * MS, 2_300 * MS)).unwrap();
+            }
+            let (output, result) = run(&redactor, &input.0);
+            assert_eq!(result.unwrap().remaining_texts, 0);
+            // Once between the pictures, and once in the new list.
+            let counts = event_lists::TEXTS.map(|text| count(&output, text));
+            assert_eq!(counts, [2, 2, 0, 2, 0, 0, 0, 0, 0], "{list:?}");
+            assert_eq!(check(&output), EventListCheck::Right);
+        }
+    }
 }
 
 #[test]
@@ -775,7 +816,7 @@ fn errors_tell_what_happened() {
     assert!(std::error::Error::source(&error).is_some());
     assert_eq!(
         RedactError::NotHidden.to_string(),
-        "an area or some sound is not hidden in the copy"
+        "an area, some sound or a text is not hidden in the copy"
     );
 }
 

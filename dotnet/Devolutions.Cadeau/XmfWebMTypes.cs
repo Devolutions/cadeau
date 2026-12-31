@@ -70,7 +70,8 @@ namespace Devolutions.Cadeau
         Cancelled = -1020,
 
         /// <summary>
-        /// An area is not black in the copy, or some sound is not silent. The copy was removed. See <see cref="XmfRedactor"/>.
+        /// An area is not black in the copy, some sound is not silent, or the list of the events has something else. The copy was removed.
+        /// See <see cref="XmfRedactor"/>.
         /// </summary>
         NotHidden = -1021,
 
