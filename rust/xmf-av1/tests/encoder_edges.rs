@@ -112,6 +112,39 @@ fn edges_of_recordings_are_sharp() {
     }
 }
 
+/// Small squares on a flat picture, alone in a block of 64x64 or at its border.
+fn spots() -> impl Iterator<Item = (String, Planes)> {
+    let sides = [8, 16, 24].into_iter();
+    let squares = sides.flat_map(|side| (0..=128 - side).step_by(8).map(move |start| (side, start)));
+    squares.flat_map(|(side, start)| {
+        [(start, 0), (0, start), (start, start)].map(|(left, top)| {
+            let is_in = move |x: usize, y: usize| (left..left + side).contains(&x) && (top..top + side).contains(&y);
+            let planes = draw(|x, y| if is_in(x, y) { 0 } else { 255 });
+            (format!("square of {side} at {left}, {top}"), planes)
+        })
+    })
+}
+
+/// Only checks luma: the error of such a small square in the chroma planes depends on the quality.
+#[test]
+fn small_squares_are_sharp() {
+    let flat = draw(|_, _| 255);
+    for (name, planes) in spots() {
+        for quality in [50, 90, 100] {
+            let [luma, _] = picture_differences(&planes, quality);
+            assert!(luma <= 2, "{name}, quality {quality}: {luma}");
+        }
+        let mut encoder = Encoder::new(EncoderConfig::new(WIDTH as u32, HEIGHT as u32)).unwrap();
+        let mut decoder = Decoder::default();
+        for (index, planes) in [&planes, &flat, &planes].into_iter().enumerate() {
+            let time = Duration::from_millis(100) * index as u32;
+            let packet = encoder.encode(&image(planes), time, false).unwrap();
+            let [luma, _] = differences(&mut decoder, &packet.data, planes);
+            assert!(luma <= 2, "{name}, frame {index}: {luma}");
+        }
+    }
+}
+
 /// Flat squares with many colours cannot have a palette.
 #[test]
 fn flat_squares_are_sharp() {

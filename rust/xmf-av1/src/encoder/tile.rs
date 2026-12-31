@@ -6,7 +6,7 @@ use super::analysis::{palette_bits, Analysis, Colours, Origin, Pictures, Square,
 use super::coding::{BlockWriter, Residual, TileMemory, WrittenTile};
 use super::costs::{Costs, BIT};
 use super::direction::Direction;
-use super::distortion::{subtract, transformed_sum};
+use super::distortion::{lost_energy, subtract, transformed_sum};
 use super::history::MAX_OLDER;
 use super::memory::{boxed, filled, Boxed, OutOfMemory};
 use super::motion::MotionSearch;
@@ -51,6 +51,8 @@ struct Node {
     square: Square,
     /// Costs of the residual: for intra prediction, then for each motion of [`Square::differences`].
     residuals: [u32; 1 + MOTIONS],
+    /// The largest cost that each of them has in a square of 8x8, or between two parts.
+    worst: [u32; 1 + MOTIONS],
     choice: Choice,
     cost: u32,
     /// The palette, when it was already needed for the choice.
@@ -130,6 +132,8 @@ impl TileEncoder<'_> {
     fn choose(&mut self, row: usize, column: usize) {
         /// Cost of cutting a square, without its parts.
         const SPLIT_COST: u32 = 2 * BIT;
+        /// Most bits for a square of 8x8 in a transform of 64x64, which only has a quarter of the coefficients.
+        const MAX_WORST_COST: u32 = 8 * BIT;
 
         let is_unchanged = self.input.pictures.previous.is_some()
             && self
@@ -179,6 +183,7 @@ impl TileEncoder<'_> {
                 Origin::Older(_) | Origin::Outside => {}
             }
             self.tree[0].levels[0][index] = self.whole(square, residuals, place, 0);
+            self.tree[0].levels[0][index].worst = residuals;
         }
         for level in 1..4 {
             let side = 8 >> level;
@@ -190,16 +195,28 @@ impl TileEncoder<'_> {
                 let cost = SPLIT_COST + parts.iter().map(|part| part.cost).sum::<u32>();
                 let square = Square::merge(parts.map(|part| &part.square));
                 let place = (row + (y << level) * 2, column + (x << level) * 2);
-                let mut residuals = [0; 1 + MOTIONS];
+                let (mut residuals, mut worst) = ([0; 1 + MOTIONS], [0; 1 + MOTIONS]);
                 for part in parts {
                     for (sum, cost) in residuals.iter_mut().zip(part.residuals) {
                         *sum += cost;
                     }
+                    let step = self.costs.residual(part.square.step(square.mean, level - 1), 1);
+                    residuals[0] += step;
+                    worst[0] = worst[0].max(step);
+                    for (worst, cost) in worst.iter_mut().zip(part.worst) {
+                        *worst = cost.max(*worst);
+                    }
                 }
-                for part in parts {
-                    residuals[0] += self.costs.residual(part.square.step(square.mean, level - 1), 1);
+                if level == 3 {
+                    // An edge is lost there, even when the rest of the block is flat.
+                    for (cost, worst) in residuals.iter_mut().zip(worst) {
+                        if worst > MAX_WORST_COST {
+                            *cost = u32::MAX;
+                        }
+                    }
                 }
                 let mut node = self.whole(square, residuals, place, level);
+                node.worst = worst;
                 let is_inside = |size: usize| place.0 + size <= self.frame.rows && place.1 + size <= self.frame.columns;
                 // The stream cannot have a block whose second half is outside. And only blocks that are inside can have a
                 // motion: the others would be coded again without the previous picture.
@@ -240,6 +257,7 @@ impl TileEncoder<'_> {
             choice,
             cost,
             palette: None,
+            ..Node::default()
         };
         match square.origin {
             Origin::New => {}
@@ -422,8 +440,18 @@ impl TileEncoder<'_> {
         let source = self.source.at(block.column * 4, block.row * 4);
         let residual = &mut self.residual[..size.0 * size.1];
         subtract(source, prediction, size, residual);
-        self.costs
-            .residual(transformed_sum(residual, size), size.0 * size.1 / 64)
+        let sum = transformed_sum(residual, size);
+        self.transform_cost(sum, size)
+    }
+
+    /// Returns the cost of the last residual, from its sum of transformed differences.
+    fn transform_cost(&self, sum: u32, size: (usize, usize)) -> u32 {
+        let cost = self.costs.residual(sum, size.0 * size.1 / 64);
+        if size == (64, 64) {
+            cost + self.costs.error(lost_energy(&self.residual))
+        } else {
+            cost
+        }
     }
 
     fn best_intra(&mut self, row: usize, column: usize, size: BlockSize) -> Plan {
@@ -560,7 +588,7 @@ impl TileEncoder<'_> {
         let whole = whole_vector(found.motion);
         let mut plan = Plan {
             block: inter_block(row, column, size, whole),
-            cost: self.costs.residual(sum, samples.0 * samples.1 / 64) + motion_cost(whole),
+            cost: self.transform_cost(sum, samples) + motion_cost(whole),
         };
         if self.frame.header.has_integer_mvs || sum < (samples.0 * samples.1) as u32 {
             return Some(plan);

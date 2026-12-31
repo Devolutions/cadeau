@@ -128,6 +128,32 @@ pub fn absolute_sum(residual: &[i16]) -> u32 {
     sum.reduce_add() as u32
 }
 
+/// Estimates the squared error that a transform of 64x64 always leaves in a residual, whatever the quantizer is: the stream
+/// only has the quarter of the coefficients with the lowest frequencies.
+///
+/// It comes from the differences between samples next to each other, with a factor that fits sharp edges.
+pub fn lost_energy(residual: &[i16]) -> u32 {
+    const SIDE: usize = 64;
+
+    let mut sums = i32x4::ZERO;
+    let mut add = |a: &[i16], b: &[i16]| {
+        for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+            let difference = load(a) - load(b);
+            sums += difference.dot(difference);
+        }
+    };
+    for (y, row) in residual.chunks_exact(SIDE).enumerate() {
+        add(&row[..SIDE - 8], &row[1..]);
+        // The last vector has no sample after it, so it overlaps the one before.
+        add(&row[SIDE - 9..SIDE - 1], &row[SIDE - 8..]);
+        if let Some(next) = residual.get((y + 1) * SIDE..(y + 2) * SIDE) {
+            add(row, next);
+        }
+    }
+    let sum: u64 = sums.to_array().into_iter().map(|sum| u64::from(sum as u32)).sum();
+    (sum * 5 / 32) as u32
+}
+
 /// Sum of the absolute values of a residual after Hadamard transforms of 8x8, or 4x4 when a side has 4 samples.
 ///
 /// It has the scale of [`sad`], and says better how many bits the residual takes.
