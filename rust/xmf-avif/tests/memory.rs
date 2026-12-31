@@ -1,13 +1,14 @@
-//! Tests of the decoder when there is not enough memory.
+//! Tests of the decoder and of the encoder when there is not enough memory.
 //!
 //! They are in their own program, because it replaces the allocator.
 
 #![allow(unused_crate_dependencies)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use xmf_avif::{DecodeError, Decoder};
+use xmf_avif::{encode, DecodeError, Decoder, EncodeError, Quality};
 
 /// Smallest size of the allocations that can fail. The smaller ones do not depend on the size of the picture.
 const MIN_SIZE: usize = 2 << 10;
@@ -64,13 +65,23 @@ unsafe impl GlobalAlloc for FailingAllocator {
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
 
-/// Decodes a file. The large allocation number `failure` fails. Also returns whether there was one.
-fn decode(file: &[u8], pixels: &mut [u8], failure: usize) -> (Result<(), DecodeError>, bool) {
-    REMAINING.store(failure, Ordering::SeqCst);
-    let result = Decoder::new(file).and_then(|decoder| decoder.decode(pixels, decoder.width() as usize * 4));
-    (result, REMAINING.swap(NEVER, Ordering::SeqCst) == NEVER)
+/// Runs an action many times. Each time, another large allocation fails. Returns how many there are.
+fn fail_everywhere<T: PartialEq + Debug, E: PartialEq + Debug>(action: impl Fn() -> Result<T, E>, error: E) -> usize {
+    let expected = action();
+    assert!(expected.is_ok());
+    for count in 0.. {
+        REMAINING.store(count, Ordering::SeqCst);
+        let result = action();
+        if REMAINING.swap(NEVER, Ordering::SeqCst) != NEVER {
+            assert_eq!(result, expected);
+            return count;
+        }
+        assert_eq!(result.as_ref(), Err(&error), "allocation {count}");
+    }
+    unreachable!()
 }
 
+/// All is in one test, because the others would also use the allocator.
 #[test]
 fn missing_memory_is_an_error() {
     let files: [&[u8]; 3] = [
@@ -78,18 +89,24 @@ fn missing_memory_is_an_error() {
         include_bytes!("data/i420.avif"),
         include_bytes!("data/i420-10bit.avif"),
     ];
-    let mut pixels = vec![0; 83 * 61 * 4];
+    let decode = |file| {
+        let mut pixels = Vec::new();
+        let len = 83 * 61 * 4;
+        pixels.try_reserve(len).map_err(|_| DecodeError::OutOfMemory)?;
+        pixels.resize(len, 0);
+        Decoder::new(file)?.decode(&mut pixels, 83 * 4)?;
+        Ok(pixels)
+    };
     for file in files {
-        let mut count = 0;
-        loop {
-            let (result, has_failed) = decode(file, &mut pixels, count);
-            if !has_failed {
-                assert_eq!(result, Ok(()));
-                break;
-            }
-            assert_eq!(result, Err(DecodeError::OutOfMemory), "allocation {count}");
-            count += 1;
-        }
+        let count = fail_everywhere(|| decode(file), DecodeError::OutOfMemory);
         assert!(count >= 15, "{count} allocations");
+    }
+
+    let transparent = decode(files[0]).expect("a good file");
+    let opaque = decode(files[1]).expect("a good file");
+    for (pixels, least) in [(transparent, 20), (opaque, 10)] {
+        let action = || encode(&pixels, 83 * 4, 83, 61, Quality::default());
+        let count = fail_everywhere(action, EncodeError::OutOfMemory);
+        assert!(count >= least, "{count} allocations");
     }
 }

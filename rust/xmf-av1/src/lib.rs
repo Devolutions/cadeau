@@ -30,6 +30,7 @@ use {md5 as _, xmf_vp9 as _}; // Used by the integration tests and by an example
 
 mod bits;
 mod block;
+mod configuration;
 mod decoder;
 #[allow(dead_code, unused_imports)] // Parts of it are still being written.
 mod encoder;
@@ -50,6 +51,7 @@ mod transform;
 mod types;
 mod vector;
 
+pub use configuration::configuration_record;
 pub use decoder::{Decoder, DecoderConfig};
 pub use encoder::{
     encode_picture, ConfigError, EncodeError, Encoder, EncoderConfig, Image, ImagePlane, Packet, PictureConfig,

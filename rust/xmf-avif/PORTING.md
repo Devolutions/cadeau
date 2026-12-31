@@ -6,7 +6,7 @@ The C library `xmf.dll` never had AVIF pictures, so there is no original functio
 - HEIF (ISO/IEC 23008-12), and the boxes of ISO/IEC 14496-12
 - The codes of the colors, in ITU-T H.273
 
-libavif 1.4.2, FFmpeg 9.1 and Chromium 156 were only used as programs, to make files and to compare the pixels. No table and no code comes from them.
+libavif 1.4.2, FFmpeg 9.1 and Chromium 156 were only used as programs, to make files, to read ours and to compare the pixels. No table and no code comes from them.
 
 | Part | Module |
 | --- | --- |
@@ -15,6 +15,9 @@ libavif 1.4.2, FFmpeg 9.1 and Chromium 156 were only used as programs, to make f
 | Crops, rotations and mirrors | `transform` |
 | Samples to BGRA pixels | `color` |
 | Frames to rows of pixels | `decoder` |
+| BGRA pixels to samples | `samples` |
+| Boxes of a new file | `writer` |
+| Pixels to a file | `encoder` |
 
 ## Pixels
 
@@ -22,6 +25,14 @@ libavif 1.4.2, FFmpeg 9.1 and Chromium 156 were only used as programs, to make f
 - Each tile of a grid is converted on its own, so that only one is in memory. With 4:2:0, the first pixels of a tile do not depend on the colors of the tile before. libavif interpolates between them.
 - The matrix and the range of the boxes have priority over those of the frames. A matrix that is not given is the one of BT.601, as in libavif.
 - Transparency with 10 bits is rounded to 8 bits. Colors that were multiplied by it are divided, because the pixels of XMF are not multiplied.
+
+## Saved files
+
+- 8 bits, 4:2:0, full range, with the matrix of BT.601 and the colors of sRGB, as most encoders do. The samples are the nearest ones to those computed with real numbers. `xmf-color` has a faster conversion for the recorder, which is less exact: its white is 254.
+- A sample of U or V is the mean of four pixels. libwebp takes the light of the pixels into account, which libavif does not do.
+- Pixels with an alpha of 0 get the mean color of the others in the same square of 8 pixels, or the color of the square before. Their own color, which is often black, would make the file larger and change the edges.
+- The transparency is a gray AV1 frame, with small differences: `xmf-av1` cannot encode without loss. It has a quality halfway between the one of the colors and 100. It is left out when all pixels are opaque.
+- The boxes are those that the format needs, and no more. The size of the picture is at most 16384 in each direction, because it is a single frame and not a grid.
 
 ## Differences with other readers
 
@@ -36,4 +47,4 @@ The size of a picture comes from its boxes, before anything as large is allocate
 
 ## Left out
 
-Pictures with 12 bits or 4:2:2, the matrices YCgCo, ICtCp and those that depend on the primaries, layers, gain maps, pictures derived in other ways than a grid, data in other files, and frames of animations after the main picture. Color profiles, EXIF, thumbnails and the information about HDR are ignored.
+Pictures with 12 bits or 4:2:2, the matrices YCgCo, ICtCp and those that depend on the primaries, layers, gain maps, pictures derived in other ways than a grid, data in other files, and frames of animations after the main picture. Saving 4:4:4, 10 bits, grids, animations and pictures without loss. Color profiles, EXIF, thumbnails and the information about HDR are ignored.
