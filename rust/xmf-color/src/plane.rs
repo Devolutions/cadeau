@@ -47,6 +47,37 @@ pub struct Yuv420Mut<'a> {
     pub v: PlaneMut<'a>,
 }
 
+/// A YCbCr 4:4:4 image to read.
+#[derive(Debug, Clone, Copy)]
+pub struct Yuv444<'a> {
+    /// Luma, one byte per pixel.
+    pub y: Plane<'a>,
+    /// Blue difference (Cb), one byte per pixel.
+    pub u: Plane<'a>,
+    /// Red difference (Cr), one byte per pixel.
+    pub v: Plane<'a>,
+}
+
+/// A YCbCr 4:4:4 image to write.
+#[derive(Debug)]
+pub struct Yuv444Mut<'a> {
+    /// Luma, one byte per pixel.
+    pub y: PlaneMut<'a>,
+    /// Blue difference (Cb), one byte per pixel.
+    pub u: PlaneMut<'a>,
+    /// Red difference (Cr), one byte per pixel.
+    pub v: PlaneMut<'a>,
+}
+
+/// How many pixels share a sample of U and V.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Chroma {
+    /// 2x2 pixels.
+    Subsampled,
+    /// None: each pixel has its own.
+    Full,
+}
+
 /// Size of a frame in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Size {
@@ -118,6 +149,7 @@ impl Rect {
 /// `bgra`, `y`, `u` and `v` are `(length, stride)` pairs.
 pub(crate) fn check_planes(
     size: Size,
+    chroma: Chroma,
     bgra: (usize, usize),
     y: (usize, usize),
     u: (usize, usize),
@@ -127,9 +159,12 @@ pub(crate) fn check_planes(
         return Ok(());
     }
 
-    let bgra_row = size.width.checked_mul(BYTES_PER_PIXEL);
-    let bgra_row = bgra_row.ok_or(ConvertError::SizeOverflow { size })?;
-    let (chroma_row, chroma_rows) = (size.width.div_ceil(2), size.height.div_ceil(2));
+    let overflow = ConvertError::SizeOverflow { size };
+    let bgra_row = size.width.checked_mul(BYTES_PER_PIXEL).ok_or(overflow)?;
+    let (chroma_row, chroma_rows) = match chroma {
+        Chroma::Subsampled => (size.width.div_ceil(2), size.height.div_ceil(2)),
+        Chroma::Full => (size.width, size.height),
+    };
 
     for (plane, buffer, row, rows) in [
         (PlaneName::Bgra, bgra, bgra_row, size.height),

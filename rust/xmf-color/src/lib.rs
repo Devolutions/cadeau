@@ -5,7 +5,7 @@
 //!
 //! Pixels are 4 bytes, in B, G, R, A order. The alpha byte is ignored on input and written as
 //! 255 on output. The U and V planes hold one sample per 2x2 block of pixels, so their size is
-//! half the frame size, rounded up.
+//! half the frame size, rounded up. [`bgra_to_yuv444`] and [`yuv444_to_bgra`] keep a sample for each pixel instead.
 //!
 //! [`yuv_to_bgra`] also accepts the other formats of video decoders, with the exact colors.
 //!
@@ -42,14 +42,16 @@ mod plane;
 pub mod scalar;
 mod simd;
 mod yuv;
+mod yuv444;
 
 pub use convert::{
     bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, bgra_to_yuv420_rect, yuv420_row_to_bgra, yuv420_to_bgra,
     yuv420_to_bgra_rect,
 };
 pub use error::{ConvertError, PlaneName};
-pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut};
+pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut};
 pub use yuv::{yuv_to_bgra, ChromaFormat, Matrix, Range, YuvFormat, YuvImage};
+pub use yuv444::{bgra_row_to_yuv444, bgra_to_yuv444, yuv444_row_to_bgra, yuv444_to_bgra};
 
 #[cfg(test)]
 use libloading as _; // Only used by the integration tests.

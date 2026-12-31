@@ -1,5 +1,5 @@
 use crate::error::{ConvertError, PlaneName};
-use crate::plane::{check_planes, Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, BYTES_PER_PIXEL};
+use crate::plane::{check_planes, Chroma, Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, BYTES_PER_PIXEL};
 use crate::simd::Simd;
 
 /// The row functions that do the work, so that both versions share the same loops.
@@ -126,7 +126,7 @@ pub fn yuv420_row_to_bgra(y: &[u8], u: &[u8], v: &[u8], bgra: &mut [u8]) -> Resu
     Ok(())
 }
 
-fn row_start(plane: PlaneName, row: &[u8], required: usize) -> Result<&[u8], ConvertError> {
+pub(crate) fn row_start(plane: PlaneName, row: &[u8], required: usize) -> Result<&[u8], ConvertError> {
     let len = row.len();
     row.get(..required)
         .ok_or(ConvertError::BufferTooSmall { plane, len, required })
@@ -140,6 +140,7 @@ pub(crate) fn forward<K: Kernels>(
 ) -> Result<(), ConvertError> {
     check_planes(
         size,
+        Chroma::Subsampled,
         (src.data.len(), src.stride),
         (dst.y.data.len(), dst.y.stride),
         (dst.u.data.len(), dst.u.stride),
@@ -179,6 +180,7 @@ pub(crate) fn backward<K: Kernels>(
 ) -> Result<(), ConvertError> {
     check_planes(
         size,
+        Chroma::Subsampled,
         (dst.data.len(), dst.stride),
         (src.y.data.len(), src.y.stride),
         (src.u.data.len(), src.u.stride),

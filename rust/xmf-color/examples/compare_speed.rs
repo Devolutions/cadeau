@@ -17,7 +17,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use support::{noise, Image, Reference};
-use xmf_color::{bgra_to_yuv420, scalar, yuv420_to_bgra, Plane, PlaneMut, Size};
+use xmf_color::{
+    bgra_to_yuv420, bgra_to_yuv444, scalar, yuv420_to_bgra, yuv444_to_bgra, Plane, PlaneMut, Size, Yuv444, Yuv444Mut,
+};
 
 const SIZE: Size = Size {
     width: 1920,
@@ -111,4 +113,51 @@ fn main() {
         }),
     ));
     compare("YCbCr to BGRA", &mut versions);
+
+    compare_yuv444(src);
+}
+
+fn compare_yuv444(src: Plane<'_>) {
+    const WIDTH: usize = SIZE.width;
+    let mut planes = [(); 6].map(|()| vec![0; WIDTH * SIZE.height]);
+    let [y0, u0, v0, y1, u1, v1] = &mut planes;
+    let [y0, u0, v0, y1, u1, v1] = [y0, u0, v0, y1, u1, v1].map(|data| PlaneMut { data, stride: WIDTH });
+    let mut for_scalar = Yuv444Mut { y: y0, u: u0, v: v0 };
+    let mut for_simd = Yuv444Mut { y: y1, u: u1, v: v1 };
+    let mut versions: Vec<Version<'_>> = vec![
+        (
+            "scalar",
+            Box::new(|| {
+                scalar::bgra_to_yuv444(black_box(src), black_box(&mut for_scalar), SIZE).expect("valid planes");
+            }),
+        ),
+        (
+            "fast",
+            Box::new(|| bgra_to_yuv444(black_box(src), black_box(&mut for_simd), SIZE).expect("valid planes")),
+        ),
+    ];
+    compare("BGRA to YCbCr 4:4:4", &mut versions);
+    drop(versions);
+
+    let [y, u, v] = [0, 1, 2].map(|i| Plane {
+        data: &planes[i],
+        stride: WIDTH,
+    });
+    let yuv = Yuv444 { y, u, v };
+    let mut frames = [(); 2].map(|()| vec![0; STRIDE * SIZE.height]);
+    let [for_scalar, for_simd] = &mut frames;
+    let [mut for_scalar, mut for_simd] = [for_scalar, for_simd].map(|data| PlaneMut { data, stride: STRIDE });
+    let mut versions: Vec<Version<'_>> = vec![
+        (
+            "scalar",
+            Box::new(|| {
+                scalar::yuv444_to_bgra(black_box(yuv), black_box(&mut for_scalar), SIZE).expect("valid planes");
+            }),
+        ),
+        (
+            "fast",
+            Box::new(|| yuv444_to_bgra(black_box(yuv), black_box(&mut for_simd), SIZE).expect("valid planes")),
+        ),
+    ];
+    compare("YCbCr 4:4:4 to BGRA", &mut versions);
 }

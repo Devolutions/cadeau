@@ -12,6 +12,7 @@ in `xpp-ffi-ycbcr`, for `xmf.dll` and the static library `xpp`.
 | `Xpp_YCbCr420ToRGB_8u_P3AC4R` | `yuv420_to_bgra`, `yuv420_to_bgra_rect` |
 | none | `scalar::bgra_to_yuv420`, `scalar::yuv420_to_bgra`: slow versions that define the results |
 | none | `yuv_to_bgra`: all the formats that the video decoders give |
+| none | `bgra_to_yuv444`, `yuv444_to_bgra`, `bgra_row_to_yuv444`, `yuv444_row_to_bgra`: see below |
 | `XppStatus`, always success | `Result<(), ConvertError>` |
 
 The C names say RGB, but the bytes are in B, G, R, A order.
@@ -38,6 +39,18 @@ formulas of ITU-T H.273, with factors of 16 bits. The result is at most 0.6 away
 for the factors. Each pixel has the U and V of its block, as in C.
 
 `tests/yuv.rs` compares all the formats with a version in floating point.
+
+## YCbCr 4:4:4
+
+`src/yuv444.rs` is new: C has no such conversion. The factors are the same, with a sample of U and V for each pixel. So the
+luma is the same as in 4:2:0, and so is the chroma of blocks of 2x2 pixels with a single color. To BGRA, the result is what
+4:2:0 gives for the same Y, U and V. The scalar versions define the results here too.
+
+`yuv_to_bgra` takes 4:4:4 images too, and gives the exact colors instead. The results differ by one level at most, since the
+factors of C are rounded.
+
+After both conversions, B, G and R are at most 4 levels away from the original, because of the rounding and of the luma
+factors.
 
 ## How the recorder uses it
 
@@ -69,6 +82,7 @@ The C code has no tests for these functions. The new ones are:
 - `tests/scalar_and_simd.rs`: the fast versions against the scalar ones, over sizes, strides,
   rectangles and colors. Two ignored tests try all 16 million colors, and take under a second
   with `cargo test --release -p xmf-color -- --include-ignored`.
+- `tests/yuv444.rs`: the same for 4:4:4, and what it has in common with 4:2:0.
 - `tests/reference_dll.rs`: both functions against the C ones, including the bytes between rows.
   Needs `XMF_REFERENCE_LIBRARY` (path of `xmf.dll`), or `build-deps/reference/xmf.dll` in the
   repository. Also compares real frames if `XMF_SAMPLE_FRAMES` is a folder of 32-bit BMP files.

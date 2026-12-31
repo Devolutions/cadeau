@@ -32,10 +32,10 @@ impl Kernels for Simd {
 }
 
 /// Pixels converted at once.
-const PIXELS: usize = 16;
+pub(crate) const PIXELS: usize = 16;
 
 /// Size of these pixels in bytes.
-const BYTES: usize = PIXELS * BYTES_PER_PIXEL;
+pub(crate) const BYTES: usize = PIXELS * BYTES_PER_PIXEL;
 
 /// Selects the low byte of each 16-bit lane.
 const LOW_BYTES: i16x8 = i16x8::new([0xFF; 8]);
@@ -136,7 +136,7 @@ fn load_vector(bgra: &[u8]) -> i16x8 {
 
 /// Loads 16 pixels, 4 per vector.
 #[inline]
-fn load(bgra: &[u8]) -> [i16x8; 4] {
+pub(crate) fn load(bgra: &[u8]) -> [i16x8; 4] {
     let mut bytes = [0; BYTES];
     bytes.copy_from_slice(bgra);
     cast(bytes)
@@ -144,14 +144,14 @@ fn load(bgra: &[u8]) -> [i16x8; 4] {
 
 /// Splits 4 pixels into 16-bit lanes of alternating B and R, and of alternating G and A.
 #[inline]
-fn split_channels(pixels: i16x8) -> (i16x8, i16x8) {
+pub(crate) fn split_channels(pixels: i16x8) -> (i16x8, i16x8) {
     let high_bytes: i16x8 = pixels >> 8;
     (pixels & LOW_BYTES, high_bytes & LOW_BYTES)
 }
 
 /// Computes a weighted sum of B, R and G for each pixel. A is ignored.
 #[inline]
-fn weigh(br: i16x8, ga: i16x8, [b, r]: [i16; 2], g: i16) -> i32x4 {
+pub(crate) fn weigh(br: i16x8, ga: i16x8, [b, r]: [i16; 2], g: i16) -> i32x4 {
     br.dot(i16x8::new([b, r, b, r, b, r, b, r])) + ga.dot(i16x8::new([g, 0, g, 0, g, 0, g, 0]))
 }
 
@@ -177,7 +177,7 @@ fn chroma_pairs(br: i16x8, ga: i16x8) -> i32x4 {
 
 /// Narrows 16 values to bytes. They are all between 0 and 255 already.
 #[inline]
-fn narrow(values: [i32x4; 4]) -> u8x16 {
+pub(crate) fn narrow(values: [i32x4; 4]) -> u8x16 {
     let [low, high]: [i32x8; 2] = cast(values);
     u8x16::narrow_i16x8(i16x8::from_i32x8_saturate(low), i16x8::from_i32x8_saturate(high))
 }
