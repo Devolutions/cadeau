@@ -1,0 +1,84 @@
+//! `cadeau`, a command-line tool for recordings. `cadeau --help` tells what it does.
+
+#![forbid(unsafe_code)]
+
+// Only the tests of the program use them.
+#[cfg(test)]
+use {xmf_av1 as _, xmf_h264 as _, xmf_vp8 as _, xmf_vp9 as _};
+
+mod args;
+mod events;
+mod failure;
+mod help;
+mod info;
+mod input;
+mod json;
+mod new_file;
+mod problem;
+mod remux;
+mod text;
+
+use std::ffi::OsString;
+use std::io::{self, BufWriter, Write};
+use std::process::ExitCode;
+
+use crate::args::Args;
+use crate::failure::{Failure, Outcome};
+
+fn main() -> ExitCode {
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    let result = run(std::env::args_os().skip(1), &mut stdout).and_then(|outcome| {
+        stdout.flush().map_err(Failure::Stdout)?;
+        Ok(outcome)
+    });
+    let code = match result {
+        Ok(Outcome::Done) => 0,
+        Ok(Outcome::Damaged) => 3,
+        // Whoever reads the results has enough of them.
+        Err(Failure::Stdout(error)) if error.kind() == io::ErrorKind::BrokenPipe => 0,
+        Err(failure) => {
+            // What was found before the failure goes first. If this fails too, there is nobody to tell it to.
+            let _ = stdout.flush();
+            let _ = writeln!(io::stderr(), "cadeau: {failure}");
+            failure.exit_code()
+        }
+    };
+    ExitCode::from(code)
+}
+
+fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
+    let command = args.next().ok_or_else(|| Failure::usage(None, "a command is needed"))?;
+    let rest = args.collect::<Vec<_>>();
+    match command.to_str() {
+        Some("--help" | "-h" | "help") => print(stdout, help::GENERAL),
+        Some("--version" | "-V") => print(stdout, concat!("cadeau ", env!("CARGO_PKG_VERSION"), "\n")),
+        Some("info") => command_with(stdout, "info", help::INFO, info::OPTIONS, rest, info::run),
+        Some("events") => command_with(stdout, "events", help::EVENTS, events::OPTIONS, rest, events::run),
+        Some("remux") => command_with(stdout, "remux", help::REMUX, remux::OPTIONS, rest, remux::run),
+        _ => {
+            let name = text::quoted(command.as_ref());
+            Err(Failure::usage(None, &format!("unknown command {name}")))
+        }
+    }
+}
+
+/// Runs a command, or prints its help.
+fn command_with(
+    stdout: &mut dyn Write,
+    name: &'static str,
+    help: &str,
+    options: &'static [args::Opt],
+    args: Vec<OsString>,
+    run: impl FnOnce(Args, &mut dyn Write) -> Result<Outcome, Failure>,
+) -> Result<Outcome, Failure> {
+    let args = Args::parse(name, options, args)?;
+    if args.has("--help") {
+        return print(stdout, help);
+    }
+    run(args, stdout)
+}
+
+fn print(stdout: &mut dyn Write, text: &str) -> Result<Outcome, Failure> {
+    stdout.write_all(text.as_bytes()).map_err(Failure::Stdout)?;
+    Ok(Outcome::Done)
+}

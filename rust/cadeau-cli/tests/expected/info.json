@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "container": "webm",
+  "size": 0,
+  "durationNs": 2900000000,
+  "isFinished": true,
+  "title": "\u00c9t\u00e9\u202e",
+  "tracks": [
+    {"number": 1, "type": "video", "codec": "vp8", "width": 640, "height": 480, "frames": 30, "bytes": 111, "keyFrames": 3, "maxKeyFrameGapNs": 1200000000},
+    {"number": 2, "type": "audio", "codec": "opus", "sampleRate": 48000, "channels": 2, "frames": 30, "bytes": 90},
+    {"number": 3, "type": "text", "codec": "webvtt", "name": "Events", "frames": 4, "bytes": 62}
+  ],
+  "tags": [
+    {"name": "USER", "value": "alice"},
+    {"name": "SESSION", "value": "42\u001b[31m red"},
+    {"name": "SOURCE", "value": "microphone", "track": 2}
+  ],
+  "chapters": [
+    {"startNs": 0, "title": "Start"},
+    {"startNs": 1500000000, "title": "Caf\u00e9\n"}
+  ],
+  "problems": []
+}

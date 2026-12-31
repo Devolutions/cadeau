@@ -1,0 +1,6 @@
+{"version": 1, "events": [
+{"timeNs": 500000000, "track": 3, "kind": "window", "text": "Notepad"},
+{"timeNs": 1500000000, "track": 3, "kind": "command", "text": "dir\nexit"},
+{"timeNs": 2500000000, "track": 3, "kind": "window", "text": "\u001b]0;owned\u0007, \"\u00e9\""},
+{"timeNs": 2600000000, "track": 3, "kind": "", "text": "=1+1"}
+]}

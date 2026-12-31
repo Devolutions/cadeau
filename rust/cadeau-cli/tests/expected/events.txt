@@ -1,0 +1,4 @@
+0:00:00.500  window   Notepad
+0:00:01.500  command  dir\nexit
+0:00:02.500  window   \u{1b}]0;owned\u{7}, "é"
+0:00:02.600           =1+1

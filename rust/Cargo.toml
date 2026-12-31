@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "cadeau",
+  "cadeau-cli",
   "xmf-sys",
   "xmf-image",
   "xmf-webm",
