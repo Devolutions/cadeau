@@ -37,6 +37,8 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 
 [cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM with VP8 and VP9 in a browser, as WebAssembly.
 
+[cadeau-player](rust/cadeau-player/README.md) plays a recording in a web page, with a timeline and a list of its events.
+
 ### Which codec?
 
 | Codec | When |

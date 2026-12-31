@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Recording player</title>
+  <!-- With this policy, no text of a recording could run, even with an error in the player. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="example.css">
+  <script type="module" src="example.js"></script>
+</head>
+<body>
+  <h1>Recording player</h1>
+  <form id="form">
+    <label>Recording <input type="file" id="file" accept="video/webm,video/mp4,.webm,.mp4"></label>
+    <label>Key, if it is encrypted <input id="key" autocomplete="off" spellcheck="false" placeholder="32 hexadecimal digits"></label>
+  </form>
+  <p>The file stays on this computer.</p>
+  <div id="player"></div>
+  <dl id="tags"></dl>
+</body>
+</html>

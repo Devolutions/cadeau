@@ -156,6 +156,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadeau-player"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "wasm-bindgen",
+ "xmf-aes",
+ "xmf-h264",
+ "xmf-mp4",
+ "xmf-vp8",
+ "xmf-webm",
+]
+
+[[package]]
 name = "cadeau-wasm"
 version = "0.0.0"
 dependencies = [

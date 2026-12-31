@@ -1,0 +1,33 @@
+[package]
+name = "cadeau-player"
+version = "0.0.0"
+description = "Plays the recordings of Cadeau in a web page, with their events"
+publish = false # Built with `web/build.mjs`.
+edition.workspace = true
+rust-version = "1.89" # For `aes`.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm.
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# The same version as `xmf-aes`, which cannot be used here: it also makes keys, and there is no random number on this target.
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
+xmf-mp4 = { path = "../xmf-mp4" }
+xmf-webm = { path = "../xmf-webm" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same version as the `wasm-bindgen` program. It needs Rust 1.81, but only for this target.
+wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+xmf-aes = { path = "../xmf-aes" }
+xmf-h264 = { path = "../xmf-h264" }
+xmf-vp8 = { path = "../xmf-vp8" }

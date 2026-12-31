@@ -1,0 +1,9 @@
+:root { color-scheme: light dark; }
+body { font: 1rem/1.5 system-ui, sans-serif; margin: 1.5rem auto; max-width: 72rem; padding: 0 1rem; }
+h1 { font-size: 1.5rem; }
+form { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
+#key { font-family: monospace; width: 20rem; }
+#player { border: 1px solid light-dark(#d9d9d9, #3d3d3d); }
+#player:empty { display: none; }
+dl { display: grid; gap: 0.25rem 1rem; grid-template-columns: max-content 1fr; }
+dd { margin: 0; overflow-wrap: anywhere; }

@@ -2,6 +2,7 @@
 members = [
   "cadeau",
   "cadeau-cli",
+  "cadeau-player",
   "xmf-sys",
   "xmf-image",
   "xmf-webm",
@@ -52,6 +53,12 @@ codegen-units = 1 # The video encoders are noticeably faster.
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# For the module that `cadeau-player` downloads: nothing in it needs to be fast.
+[profile.small]
+inherits = "release"
+opt-level = "s"
+lto = true
 
 [workspace.lints.rust]
 
