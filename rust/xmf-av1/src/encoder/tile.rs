@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::analysis::{palette_bits, Analysis, Origin, Pictures, Square, MOTIONS, SQUARE};
+use super::analysis::{palette_bits, Analysis, Colours, Origin, Pictures, Square, MOTIONS, SQUARE};
 use super::coding::{BlockWriter, Residual, WrittenTile};
 use super::costs::{Costs, BIT};
 use super::distortion::{subtract, transformed_sum};
@@ -252,7 +252,7 @@ impl TileEncoder<'_> {
         }
         // The other palettes have errors.
         if colours <= MAX_USED && level < 2 {
-            if let Some(found) = self.find_palette(row, column, SQUARE << level) {
+            if let Some(found) = self.find_palette(row, column, SQUARE << level, square.colours) {
                 let palette = palette + self.costs.error(found.error);
                 if palette < residual {
                     return Node {
@@ -266,9 +266,9 @@ impl TileEncoder<'_> {
     }
 
     /// Finds the colours of a square.
-    fn find_palette(&self, row: usize, column: usize, side: usize) -> Option<Palette> {
+    fn find_palette(&self, row: usize, column: usize, side: usize, colours: Colours) -> Option<Palette> {
         let source = self.source.at(column * 4, row * 4);
-        Histogram::new(source, (side, side)).palette(MAX_COLOURS)
+        Palette::exact(colours).or_else(|| Histogram::new(source, (side, side), colours).palette(MAX_COLOURS))
     }
 
     /// Codes a square, whole or cut in four. `origin` is the place of the superblock, and the other position is in
@@ -320,7 +320,10 @@ impl TileEncoder<'_> {
                 self.writer.keep_quality(&block, qualities, self.frame.columns / 2);
             }
             Choice::Palette => {
-                let palette = node.palette.or_else(|| self.find_palette(row, column, size.width()));
+                let colours = node.square.colours;
+                let palette = node
+                    .palette
+                    .or_else(|| self.find_palette(row, column, size.width(), colours));
                 if let Some(palette) = palette {
                     self.encode_palette(row, column, size, &palette);
                 } else {
@@ -420,6 +423,10 @@ impl TileEncoder<'_> {
         let place = self.writer.recon.place(&block, 0);
         let mut best = (u32::MAX, IntraMode::Dc);
         for (mode, mode_cost) in MODES {
+            // The next modes cost more, even with no residual.
+            if best.0 < mode_cost {
+                break;
+            }
             block.info.y_mode = mode;
             let maps = &self.writer.coder.colour_maps;
             let tx_size = size.largest_tx();

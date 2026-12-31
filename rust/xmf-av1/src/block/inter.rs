@@ -35,7 +35,10 @@ impl<C: Coder> TileCoder<'_, C> {
     /// `inter_block_mode_info()`
     pub(super) fn code_inter_modes(&mut self, block: &mut Block, around: &Neighbours) -> Result<()> {
         self.code_references(block, around);
-        self.find_mvs(block);
+        // The encoder already did it to choose the mode.
+        if C::IS_READER {
+            self.find_mvs(block);
+        }
         self.code_mv_modes(block);
         self.code_mv_index(block);
         self.code_mvs(block)?;

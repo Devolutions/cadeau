@@ -3,14 +3,18 @@
 //! The quantizer, the sizes of the blocks and their kinds are chosen from this. So the modes are only tried for the
 //! blocks that are coded.
 
+use bytemuck::cast;
+use wide::u8x16;
+
 use super::changes::{Changes, PictureView};
-use super::distortion::{is_equal, subtract, transformed_sum};
+use super::distortion::{is_equal, sad, subtract, transformed_sum};
 use super::history::{FrameChanges, MAX_OLDER};
 use super::motion::MotionSearch;
 use super::moves::Move;
 use super::rate::{RateControl, Residuals};
 use super::samples::Samples;
 use crate::block::MAX_COLOURS;
+use crate::threads::run_jobs;
 
 /// Motions that are compared for the squares.
 pub const MOTIONS: usize = 5;
@@ -44,6 +48,24 @@ impl Colours {
 
     pub fn count(self) -> usize {
         self.0.iter().map(|bits| bits.count_ones() as usize).sum()
+    }
+
+    /// The values, from the lowest one.
+    pub fn values(self) -> impl Iterator<Item = u8> {
+        self.0.into_iter().zip([0, 64, 128, 192]).flat_map(|(bits, first)| {
+            let bits = std::iter::successors(Some(bits), |bits| Some(bits & bits.wrapping_sub(1)));
+            bits.take_while(|bits| *bits != 0)
+                .map(move |bits| first + bits.trailing_zeros() as u8)
+        })
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<u8> for Colours {
+    fn from_iter<I: IntoIterator<Item = u8>>(values: I) -> Self {
+        let mut colours = Self::default();
+        values.into_iter().for_each(|value| colours.insert(value));
+        colours
     }
 }
 
@@ -184,7 +206,7 @@ pub struct Analysis {
 
 impl Analysis {
     /// Looks at the squares that changed, and returns what they need.
-    pub fn run(&mut self, pictures: &Pictures<'_>) -> Residuals {
+    pub fn run(&mut self, pictures: &Pictures<'_>, threads: usize) -> Residuals {
         (self.columns, self.rows) = (pictures.source.width / SQUARE, pictures.source.height / SQUARE);
         self.squares.clear();
         let unchanged = Square {
@@ -203,20 +225,20 @@ impl Analysis {
         self.motions.resize(self.refined.len(), None);
         self.films.clear();
         self.films.resize(self.refined.len(), false);
+        self.look_at_all(pictures, threads);
         let mut residuals = Residuals::default();
         for superblock_row in 0..pictures.changes.row_count() {
             for (superblock_column, mask) in pictures.changes.row(superblock_row).iter().enumerate() {
                 let superblock = (superblock_row, superblock_column);
                 let mut film_count = 0;
                 for (row, column) in self.squares_of(superblock, *mask) {
-                    let square = look(pictures, (row, column), true);
+                    let square = &self.squares[row * self.columns + column];
                     match square.origin {
                         Origin::Moved(_) => self.moved_count += 1,
                         Origin::Older(index) => self.older_counts[usize::from(index)] += 1,
                         _ => self.new_count += 1,
                     }
                     film_count += usize::from(square.is_film(1));
-                    self.squares[row * self.columns + column] = square;
                 }
                 self.film_count += film_count;
                 self.find_motion(pictures, superblock, *mask, film_count);
@@ -228,6 +250,34 @@ impl Analysis {
             }
         }
         residuals
+    }
+
+    /// Looks at each square that changed.
+    fn look_at_all(&mut self, pictures: &Pictures<'_>, threads: usize) {
+        /// Threads are only worth it for more squares.
+        const MIN_CHANGES: usize = 4000;
+
+        let columns = self.columns;
+        if columns == 0 {
+            return;
+        }
+        let look_at_rows = |(first_row, squares): (usize, &mut [Square])| {
+            for (index, square) in squares.iter_mut().enumerate() {
+                let (row, column) = (first_row + index / columns, index % columns);
+                let mask = pictures.changes.superblock(row / SUPERBLOCK, column / SUPERBLOCK);
+                if mask >> (row % SUPERBLOCK * SUPERBLOCK + column % SUPERBLOCK) & 1 == 1 {
+                    *square = look(pictures, (row, column), true);
+                }
+            }
+        };
+        let threads = if pictures.changes.count() < MIN_CHANGES {
+            1
+        } else {
+            threads
+        };
+        let rows = self.squares.chunks_mut(columns * SUPERBLOCK).enumerate();
+        let jobs = rows.map(|(index, squares)| (index * SUPERBLOCK, squares)).collect();
+        run_jobs(threads, jobs, look_at_rows);
     }
 
     /// The positions of the squares of a superblock that are in a mask, and in the picture.
@@ -282,9 +332,14 @@ impl Analysis {
         }
     }
 
-    /// Whether a superblock looks like a film. The position is in squares.
+    /// Whether a superblock looks like a film. The position is in superblocks.
+    pub fn is_film_superblock(&self, row: usize, column: usize) -> bool {
+        self.films[row * self.columns.div_ceil(SUPERBLOCK) + column]
+    }
+
+    /// Whether the superblock of a square looks like a film. The position is in squares.
     pub fn has_film_at(&self, row: usize, column: usize) -> bool {
-        self.films[row / SUPERBLOCK * self.columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK]
+        self.is_film_superblock(row / SUPERBLOCK, column / SUPERBLOCK)
     }
 
     /// The motion of a superblock that looks like a film. The position is in squares.
@@ -438,24 +493,31 @@ fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) 
     }
 
     let source = pictures.source.planes[0].at(x, y);
-    let mut sum = 0;
-    let left = pictures.source.planes[0].at(x.saturating_sub(1), y);
-    let above = pictures.source.planes[0].at(x, y.saturating_sub(1));
-    let mut rows = [[0; SQUARE]; SQUARE];
-    for (out, row) in rows.iter_mut().zip(source.rows::<SQUARE>()) {
-        *out = *row;
+    let samples = load(source);
+    let left = if x > 0 {
+        load(pictures.source.planes[0].at(x - 1, y))
+    } else {
+        samples.map(|row| std::array::from_fn(|index| row[index.saturating_sub(1)]))
+    };
+    let first_above: [u8; SQUARE] = *pictures.source.planes[0]
+        .at(x, y.saturating_sub(1))
+        .rows()
+        .next()
+        .expect("the plane has this row");
+    let above = std::array::from_fn(|row| if row > 0 { samples[row - 1] } else { first_above });
+    let not_left = different(samples, left);
+    let not_above = different(samples, above);
+    square.edges = not_left.count_ones() + not_above.count_ones();
+    // The other samples have the value of one before them in the square.
+    const FIRST_COLUMN: u64 = 0x0101_0101_0101_0101;
+    const FIRST_ROW: u64 = 0xFF;
+    let mut firsts = (not_left | FIRST_COLUMN) & (not_above | FIRST_ROW);
+    while firsts != 0 {
+        let index = firsts.trailing_zeros() as usize;
+        square.colours.insert(samples[index / SQUARE][index % SQUARE]);
+        firsts &= firsts - 1;
     }
-    let mut above_row: [u8; SQUARE] = *above.rows().next().expect("the plane has this row");
-    for (row, left) in rows.iter().zip(left.rows::<SQUARE>()) {
-        let mut edges = 0;
-        for index in 0..SQUARE {
-            square.colours.insert(row[index]);
-            sum += i32::from(row[index]);
-            edges += u8::from(row[index] != left[index]) + u8::from(row[index] != above_row[index]);
-        }
-        square.edges += u32::from(edges);
-        above_row = *row;
-    }
+    let sum = sad(source, Samples::new(&[0; SQUARE * SQUARE], SQUARE), (SQUARE, SQUARE)) as i32;
     square.mean = (sum + 32) >> 6;
 
     const SIZE: (usize, usize) = (SQUARE, SQUARE);
@@ -473,6 +535,27 @@ fn look(pictures: &Pictures<'_>, (row, column): (usize, usize), can_move: bool) 
         }
     }
     square
+}
+
+/// The samples of a square.
+type Rows = [[u8; SQUARE]; SQUARE];
+
+#[inline(always)]
+fn load(samples: Samples<'_>) -> Rows {
+    let mut rows = samples.rows();
+    std::array::from_fn(|_| *rows.next().expect("the plane has these rows"))
+}
+
+/// Returns a bit for each sample that is not the same in two squares.
+#[inline(always)]
+fn different(a: Rows, b: Rows) -> u64 {
+    let (a, b): ([u8x16; 4], [u8x16; 4]) = (cast(a), cast(b));
+    let same = a
+        .into_iter()
+        .zip(b)
+        .rev()
+        .fold(0, |bits, (a, b)| bits << 16 | u64::from(a.cmp_eq(b).move_mask() as u16));
+    !same
 }
 
 /// Finds the motion of a square that moved without any change.
@@ -497,4 +580,55 @@ fn moved(pictures: &Pictures<'_>, (x, y): (usize, usize)) -> Option<u8> {
         is_same(0, 0) && (!has_whole_chroma || is_same(1, 1) && is_same(2, 1))
     };
     pictures.moves.iter().position(is_same).map(|index| index as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_and_colours_are_those_of_the_samples() {
+        const SIDE: usize = 24;
+
+        let mut number = 0x1234_5678u32;
+        let samples: Vec<u8> = (0..SIDE * SIDE)
+            .map(|index| {
+                number ^= number << 13;
+                number ^= number >> 17;
+                number ^= number << 5;
+                // Squares with a few colours, or with many.
+                (number >> 9) as u8 & if index % SIDE < 12 { 0xC1 } else { 0xFF }
+            })
+            .collect();
+        let plane = Samples::new(&samples, SIDE);
+        let mut changes = Changes::default();
+        changes.set_all(SIDE, SIDE);
+        let pictures = Pictures {
+            source: PictureView {
+                planes: [plane; 3],
+                width: SIDE,
+                height: SIDE,
+            },
+            previous: None,
+            changes: &changes,
+            moves: &[],
+            older: &[],
+        };
+        for (row, column) in (0..9).map(|index| (index / 3, index % 3)) {
+            let places = (0..64).map(|index| (column * SQUARE + index % 8, row * SQUARE + index / 8));
+            let sample = |x: usize, y: usize| samples[y * SIDE + x];
+            let edges = places.clone().map(|(x, y)| {
+                let is_left = sample(x, y) != sample(x.saturating_sub(1), y);
+                let is_above = sample(x, y) != sample(x, y.saturating_sub(1));
+                u32::from(is_left) + u32::from(is_above)
+            });
+            let sum: i32 = places.clone().map(|(x, y)| i32::from(sample(x, y))).sum();
+
+            let square = look(&pictures, (row, column), true);
+            assert_eq!(square.edges, edges.sum::<u32>());
+            assert_eq!(square.mean, (sum + 32) >> 6);
+            assert_eq!(square.colours, places.map(|(x, y)| sample(x, y)).collect());
+            assert!(square.colours.values().collect::<Colours>() == square.colours);
+        }
+    }
 }

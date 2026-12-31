@@ -123,9 +123,14 @@ impl Encoder {
             let previous = last.source.view();
             self.changes.compare(&previous, &source);
             let size = (source.width, source.height);
-            moves = self
-                .move_finder
-                .find(previous.planes[0], source.planes[0], size, &self.changes);
+            let analysis = &self.analysis;
+            moves = self.move_finder.find(
+                previous.planes[0],
+                source.planes[0],
+                size,
+                &self.changes,
+                |row, column| analysis.is_film_superblock(row, column),
+            );
             older_slots = self.history.find_older(&source, &self.changes);
         } else {
             self.changes.set_all(source.width, source.height);
@@ -147,7 +152,7 @@ impl Encoder {
             older: &older_sources,
         };
         self.rate.start(time);
-        let mut residuals = self.analysis.run(&pictures);
+        let mut residuals = self.analysis.run(&pictures, self.config.threads);
         self.analysis
             .refine(&pictures, qualities[0], &self.rate, &mut residuals);
         let quantizer = self.rate.quantizer(&residuals, self.analysis.has_new_film());

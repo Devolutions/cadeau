@@ -74,12 +74,15 @@ struct Position {
 
 impl MoveFinder {
     /// Returns the most frequent motions in the parts that changed, from the first one.
+    ///
+    /// `is_film` says which superblocks to ignore: the squares of a film are never exactly somewhere else.
     pub fn find(
         &mut self,
         previous: Samples<'_>,
         current: Samples<'_>,
         (width, height): (usize, usize),
         changes: &Changes,
+        is_film: impl Fn(usize, usize) -> bool,
     ) -> Vec<Move> {
         self.squares.clear();
         self.votes.clear();
@@ -87,7 +90,7 @@ impl MoveFinder {
             return Vec::new();
         }
 
-        for (rows, columns) in changed_areas(changes, width, height) {
+        for (rows, columns) in changed_areas(changes, &is_film, width, height) {
             let squares = &mut self.squares;
             self.rows.choose(previous, rows, columns, |x, y| {
                 let position = Position {
@@ -101,7 +104,7 @@ impl MoveFinder {
             });
         }
         let mut repeated_count = 0;
-        for (rows, columns) in changed_areas(changes, width, height) {
+        for (rows, columns) in changed_areas(changes, &is_film, width, height) {
             let (squares, votes) = (&self.squares, &mut self.votes);
             self.rows.choose(current, rows, columns, |x, y| {
                 let Some(place) = squares.get(square_key(current.at(x, y))) else {
@@ -219,19 +222,21 @@ fn line_key(samples: &[u8]) -> Option<u64> {
 }
 
 /// Returns the rows and columns of each group of superblocks that changed. Squares can start there.
-fn changed_areas(
-    changes: &Changes,
+fn changed_areas<'a>(
+    changes: &'a Changes,
+    is_film: &'a impl Fn(usize, usize) -> bool,
     width: usize,
     height: usize,
-) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
+) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + 'a {
     let last_x = width - SIDE - LANES;
     let last_y = height - SIDE + 1;
     (0..changes.row_count()).flat_map(move |row| {
         let masks = changes.row(row);
+        let is_used = move |column: &usize| masks[*column] != 0 && !is_film(row, *column);
         let mut column = 0;
         std::iter::from_fn(move || {
-            let start = column + masks[column..].iter().position(|mask| *mask != 0)?;
-            column = start + masks[start..].iter().take_while(|mask| **mask != 0).count();
+            let start = (column..masks.len()).find(is_used)?;
+            column = start + (start..masks.len()).take_while(is_used).count();
             let rows = row * SUPERBLOCK..((row + 1) * SUPERBLOCK).min(last_y);
             Some((rows, start * SUPERBLOCK..(column * SUPERBLOCK).min(last_x)))
         })
@@ -344,12 +349,15 @@ impl HashRows {
 struct Table<T> {
     /// The key 0 is for the free cells.
     cells: Vec<(u64, T)>,
+    /// The other ones.
+    used: Vec<u16>,
 }
 
 impl<T: Copy + Default> Default for Table<T> {
     fn default() -> Self {
         Self {
             cells: vec![(0, T::default()); 1 << Self::BITS],
+            used: Vec::new(),
         }
     }
 }
@@ -360,7 +368,9 @@ impl<T: Copy + Default> Table<T> {
     const TRIES: usize = 8;
 
     fn clear(&mut self) {
-        self.cells.fill((0, T::default()));
+        for cell in self.used.drain(..) {
+            self.cells[usize::from(cell)] = (0, T::default());
+        }
     }
 
     /// Returns the cells where a key can be.
@@ -379,18 +389,19 @@ impl<T: Copy + Default> Table<T> {
     /// Adds a value, or returns the one that has the key.
     fn insert(&mut self, key: u64, value: T) -> Option<&mut T> {
         let (key, places) = Self::places(key);
-        let cell = self.cells[places]
-            .iter_mut()
-            .find(|cell| cell.0 == 0 || cell.0 == key)?;
+        let start = places.start;
+        let mut cells = self.cells[places].iter_mut().enumerate();
+        let (index, cell) = cells.find(|(_, cell)| cell.0 == 0 || cell.0 == key)?;
         if cell.0 == key {
             return Some(&mut cell.1);
         }
+        self.used.push((start + index) as u16);
         *cell = (key, value);
         None
     }
 
     fn iter(&self) -> impl Iterator<Item = (u64, T)> + '_ {
-        self.cells.iter().copied().filter(|cell| cell.0 != 0)
+        self.used.iter().map(|cell| self.cells[usize::from(*cell)])
     }
 }
 
@@ -433,7 +444,7 @@ mod tests {
         let mut changes = Changes::default();
         changes.compare(&view(previous), &view(current));
         let (previous, current) = (Samples::new(previous, WIDTH), Samples::new(current, WIDTH));
-        MoveFinder::default().find(previous, current, (WIDTH, HEIGHT), &changes)
+        MoveFinder::default().find(previous, current, (WIDTH, HEIGHT), &changes, |_, _| false)
     }
 
     /// Copies the samples of a rectangle from a place that is `x` and `y` away.
@@ -505,7 +516,7 @@ mod tests {
         let mut changes = Changes::default();
         for size in [(8, 8), (16, 8), (24, 8), (8, 64)] {
             changes.set_all(size.0, size.1);
-            assert_eq!(MoveFinder::default().find(view, view, size, &changes), []);
+            assert_eq!(MoveFinder::default().find(view, view, size, &changes, |_, _| false), []);
         }
     }
 }

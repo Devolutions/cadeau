@@ -108,8 +108,11 @@ pub fn subtract(source: Samples<'_>, prediction: Samples<'_>, (width, height): (
     fn differences<const W: usize>(source: Samples<'_>, prediction: Samples<'_>, height: usize, out: &mut [i16]) {
         let rows = source.rows::<W>().zip(prediction.rows::<W>()).take(height);
         for ((source, prediction), out) in rows.zip(out.chunks_exact_mut(W)) {
-            for ((out, source), prediction) in out.iter_mut().zip(source).zip(prediction) {
-                *out = i16::from(*source) - i16::from(*prediction);
+            for ((out, source), prediction) in out.chunks_mut(16).zip(vectors(source)).zip(vectors(prediction)) {
+                let low = i16x8::from_u8x16_low(source) - i16x8::from_u8x16_low(prediction);
+                let high = i16x8::from_u8x16_high(source) - i16x8::from_u8x16_high(prediction);
+                let count = out.len();
+                out.copy_from_slice(&cast::<_, [i16; 16]>([low, high])[..count]);
             }
         }
     }

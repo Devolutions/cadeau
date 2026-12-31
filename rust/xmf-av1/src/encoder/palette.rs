@@ -1,5 +1,6 @@
 //! Finds the few colours of a block.
 
+use super::analysis::Colours;
 use super::samples::Samples;
 
 /// Colours of a palette at most.
@@ -17,6 +18,22 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The palette that has all these colours. `None` when there are too many, or only one: a block with one colour does
+    /// not need a palette.
+    pub fn exact(colours: Colours) -> Option<Self> {
+        let count = colours.count();
+        (2..=MAX_COLOURS).contains(&count).then(|| {
+            let mut palette = Self {
+                count,
+                ..Self::default()
+            };
+            for (out, colour) in palette.colours.iter_mut().zip(colours.values()) {
+                *out = colour;
+            }
+            palette
+        })
+    }
+
     pub fn colours(&self) -> &[u8] {
         &self.colours[..self.count]
     }
@@ -24,13 +41,9 @@ impl Palette {
     /// Returns the index of the closest colour for all the samples.
     pub fn indices(&self) -> [u8; 256] {
         let mut indices = [0; 256];
-        let mut index = 0;
-        for (value, out) in indices.iter_mut().enumerate() {
-            let distance = |colour: u8| usize::from(colour).abs_diff(value);
-            while index + 1 < self.count && distance(self.colours[index + 1]) < distance(self.colours[index]) {
-                index += 1;
-            }
-            *out = index as u8;
+        for (index, pair) in (1..).zip(self.colours().windows(2)) {
+            let middle = (usize::from(pair[0]) + usize::from(pair[1])) / 2;
+            indices[middle + 1..].fill(index);
         }
         indices
     }
@@ -45,7 +58,8 @@ pub struct Histogram {
 }
 
 impl Histogram {
-    pub fn new(samples: Samples<'_>, (width, height): (usize, usize)) -> Self {
+    /// `colours` has all the values of the samples.
+    pub fn new(samples: Samples<'_>, (width, height): (usize, usize), colours: Colours) -> Self {
         debug_assert!(width <= MAX_SIDE && height <= MAX_SIDE);
         let mut counts = [0u16; 256];
         for y in 0..height {
@@ -55,10 +69,9 @@ impl Histogram {
         }
         let mut values = [(0, 0); 256];
         let mut count = 0;
-        for (value, samples) in (0..=u8::MAX).zip(counts) {
-            // The place is only kept when the value is used.
-            values[count % 256] = (value, samples);
-            count += usize::from(samples > 0);
+        for (out, value) in values.iter_mut().zip(colours.values()) {
+            *out = (value, counts[usize::from(value)]);
+            count += 1;
         }
         Self { values, count }
     }
@@ -75,16 +88,9 @@ impl Histogram {
         if used.len() < 2 {
             return None;
         }
-        if used.len() <= max_count {
-            for (out, (value, _)) in palette.colours.iter_mut().zip(used) {
-                *out = *value;
-            }
-            palette.count = used.len();
-            return Some(palette);
-        }
 
         // Gives each value to the closest colour, then moves the colours to the mean of their values.
-        const ROUNDS: usize = 4;
+        const ROUNDS: usize = 2;
         let mut colours = self.first_colours(max_count);
         for _ in 0..ROUNDS {
             let mut sums = [(0, 0); MAX_COLOURS];
@@ -189,7 +195,11 @@ mod tests {
     use super::*;
 
     fn palette(samples: &[u8], max_count: usize) -> Option<Palette> {
-        Histogram::new(Samples::new(samples, 8), (8, samples.len() / 8)).palette(max_count)
+        let colours: Colours = samples.iter().copied().collect();
+        if colours.count() <= max_count {
+            return Palette::exact(colours);
+        }
+        Histogram::new(Samples::new(samples, 8), (8, samples.len() / 8), colours).palette(max_count)
     }
 
     #[test]

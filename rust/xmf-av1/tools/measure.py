@@ -60,8 +60,21 @@ def run(command, processor):
     return output
 
 
+def frame_times(steps, frames, has_delay):
+    """Adds the steps of each frame: FFmpeg 9 has a line for each call of the encoder, so several for one frame.
+
+    With a delay, nothing says which steps are for which frame, so the only value is the mean.
+    """
+    if has_delay:
+        return [sum(steps) / frames]
+    count, rest = divmod(len(steps), frames)
+    if count == 0 or rest != 0:
+        raise SystemExit(f"FFmpeg has {len(steps)} times for {frames} frames")
+    return [sum(steps[start:start + count]) for start in range(0, len(steps), count)]
+
+
 def encode(name, args, out):
-    """Encodes the clip, and returns the milliseconds of each frame."""
+    """Encodes the clip, and returns the milliseconds of each frame, or only their mean."""
     if name in FFMPEG_ENCODERS:
         rate = ["-b:v", f"{args.kbps}k", "-bufsize", f"{args.kbps}k"]
         if name.startswith("rav1e"):
@@ -73,7 +86,10 @@ def encode(name, args, out):
                    "-s", args.size, "-r", args.rate, "-i", args.clip, *FFMPEG_ENCODERS[name], "-threads", "1", *rate,
                    "-g", "9999", out]
         output = run(command, args.processor)
-        return [int(real) / 1000 for real in re.findall(r"bench:.* (\d+) real encode_video", output)]
+        width, height = map(int, args.size.split("x"))
+        frames = pathlib.Path(args.clip).stat().st_size // (width * height * 3 // 2)
+        steps = [int(real) / 1000 for real in re.findall(r"bench:.* (\d+) real encode_video", output)]
+        return frame_times(steps, frames, name.startswith(("svt", "rav1e")))
     width, height = args.size.split("x")
     output = run([args.ours, name, args.clip, width, height, args.rate, args.kbps, out], args.processor)
     return [float(value) for value in re.findall(r"^frame ([\d.]+) ms", output, re.M)]
@@ -122,8 +138,9 @@ def main():
                         runs.append(encode(name, args, out))
                 times = sorted(min(frame) for frame in zip(*runs))
                 psnr, worst, ssim = quality(args, out)
-                times = [statistics.mean(times), statistics.median(times), times[len(times) * 95 // 100]]
-                print(f"| {clip} | {name} | {args.kbps} |", " | ".join(f"{value:.1f}" for value in times),
+                others = [statistics.median(times), times[len(times) * 95 // 100]] if len(times) > 1 else []
+                values = [f"{value:.1f}" for value in [statistics.mean(times), *others]] + ["-"] * (2 - len(others))
+                print(f"| {clip} | {name} | {args.kbps} |", " | ".join(values),
                       f"| {out.stat().st_size / 1000:.0f} | {psnr:.2f} | {worst:.2f} | {ssim:.4f} |", flush=True)
 
 
