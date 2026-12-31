@@ -87,6 +87,7 @@ pub mod raw {
             fn XmfRecorder_SetFrameSize(ctx: *mut XmfRecorder, frameWidth: u32, frameHeight: u32) -> (),
             fn XmfRecorder_SetVideoQuality(ctx: *mut XmfRecorder, videoQuality: u32) -> (),
             fn XmfRecorder_SetKeyFrameInterval(ctx: *mut XmfRecorder, interval: u32) -> (),
+            fn XmfRecorder_SetMaxFrameInterval(ctx: *mut XmfRecorder, interval: u32) -> (),
             fn XmfRecorder_SetCuesFirst(ctx: *mut XmfRecorder, enabled: bool) -> (),
             fn XmfRecorder_SetAudioFormat(ctx: *mut XmfRecorder, format: u32, sampleRate: u32, channels: u32) -> bool,
             fn XmfRecorder_SetAudioBitRate(ctx: *mut XmfRecorder, bitRate: u32) -> (),

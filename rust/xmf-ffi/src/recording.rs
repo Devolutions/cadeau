@@ -28,6 +28,16 @@ const MAX_REPEATS: u64 = 200;
 /// the last picture, even if there is sound after it.
 const REPEAT_INTERVAL: i64 = 1000;
 
+/// Highest value of the time after which a picture is encoded again, in milliseconds.
+const MAX_FRAME_INTERVAL: u64 = 10_000;
+
+/// The muxer starts a cluster after 30 seconds without a key frame. When a picture is encoded again after some time, a key frame
+/// comes before that, with one second to spare. In milliseconds.
+const MAX_CLUSTER_AGE: i64 = 29_000;
+
+/// Duration of the picture that ends a cluster, in milliseconds.
+const CLOSING_DURATION: u64 = 1;
+
 /// How long an event waits for a picture, in milliseconds. Then, the last picture is encoded again, because the muxer only
 /// writes the event with the next one.
 const MAX_EVENT_DELAY: i64 = 500;
@@ -81,6 +91,8 @@ pub(crate) struct RecordingConfig {
     pub(crate) frame_rate: u32,
     /// Longest time between key frames, in milliseconds.
     pub(crate) key_frame_interval: Option<NonZeroU32>,
+    /// How long a picture can stay before it is encoded again, in milliseconds.
+    pub(crate) max_frame_interval: Option<NonZeroU32>,
     pub(crate) has_cues_first: bool,
     pub(crate) audio: Option<AudioConfig>,
     pub(crate) has_events: bool,
@@ -97,7 +109,7 @@ impl RecordingConfig {
             bitrate: bitrate(width, height, self.frame_rate, self.quality),
             frame_rate: self.frame_rate,
             quality: self.quality,
-            has_timed_key_frames: self.key_frame_interval.is_some(),
+            has_timed_key_frames: self.key_frame_interval.is_some() || self.max_frame_interval.is_some(),
         };
         create_encoder(self.codec, settings)
     }
@@ -127,6 +139,8 @@ pub(crate) struct Recording {
     last_key_frame: Option<i64>,
     /// Time of the clock at the end of the last encoded frame.
     last_encode_time: u64,
+    /// How long a picture can stay before it is encoded again, in milliseconds.
+    max_frame_interval: Option<u64>,
     /// Timestamp in the output, once something was written.
     last_timestamp_ns: Option<u64>,
     /// If there is sound or events.
@@ -205,9 +219,15 @@ impl Recording {
             has_cues_first: config.has_cues_first,
         };
         let writer = RecordingWriter::new(writer, destination).ok()?;
+        let frame_duration = u64::from(1000 / config.frame_rate);
+        let max_frame_interval = config.max_frame_interval;
+        let max_frame_interval = max_frame_interval.map(|interval| {
+            let interval = u64::from(interval.get()).min(MAX_FRAME_INTERVAL);
+            interval.max(frame_duration)
+        });
 
         Some(Self {
-            frame_duration: u64::from(1000 / config.frame_rate),
+            frame_duration,
             key_frames: match config.key_frame_interval {
                 Some(interval) => KeyFrames::ByTime(interval.get()),
                 None => KeyFrames::ByCount(KEY_FRAME_INTERVAL * u64::from(config.frame_rate)),
@@ -222,6 +242,7 @@ impl Recording {
             timestamp: 0,
             last_key_frame: None,
             last_encode_time: 0,
+            max_frame_interval,
             last_timestamp_ns: None,
             timeline,
         })
@@ -237,7 +258,8 @@ impl Recording {
             return;
         }
         self.encode_pending(clock, self.frame_duration);
-        if !self.update_picture(frame, size) {
+        self.repeat_still(clock);
+        if !self.update_picture(frame, size, clock.now()) {
             return;
         }
         if self.frame_count == 0 {
@@ -252,7 +274,7 @@ impl Recording {
     }
 
     /// Changes the picture. Returns `false`, without any effect, if the frame must be ignored.
-    fn update_picture(&mut self, frame: Plane<'_>, size: Size) -> bool {
+    fn update_picture(&mut self, frame: Plane<'_>, size: Size, now: u64) -> bool {
         match self.config.resize_mode {
             // The picture can have a column or a row more than the recording.
             ResizeMode::Keep if size == self.config.size => self.picture.update_all(frame, size),
@@ -268,6 +290,7 @@ impl Recording {
                 };
                 let is_valid = picture.update_all(frame, size);
                 if is_valid {
+                    self.close_cluster(now);
                     self.picture = picture;
                 }
                 is_valid
@@ -283,6 +306,7 @@ impl Recording {
             self.keep_up(now);
         } else {
             self.encode_pending(clock, 1);
+            self.repeat_still(clock);
         }
         // The C interface cannot report that the output failed, and the next frames will fail too.
         let _ = self.writer.flush();
@@ -316,10 +340,46 @@ impl Recording {
         }
         let now = clock.now();
         let duration = self.elapsed(now);
-        if duration >= min_duration && self.encode_for(duration).is_ok() {
-            self.last_encode_time = now;
+        if duration >= min_duration && self.encode_until(now).is_ok() {
             self.is_pending = false;
         }
+    }
+
+    /// Encodes the picture for the time since the last one.
+    fn encode_until(&mut self, now: u64) -> Result<(), EncodeError> {
+        let duration = self.elapsed(now);
+        let start = self.timestamp;
+        self.encode_for(duration)?;
+        // A key frame can last 1 ms longer.
+        let excess = self.timestamp.saturating_sub_unsigned(duration).saturating_sub(start);
+        self.last_encode_time = now.saturating_add(u64::try_from(excess).unwrap_or(0));
+        Ok(())
+    }
+
+    /// Encodes the last picture again if it is there for too long, with the time that has passed.
+    fn repeat_still(&mut self, clock: TimeSource) {
+        let Some(interval) = self
+            .max_frame_interval
+            .filter(|_| !self.is_pending && self.frame_count > 0)
+        else {
+            return;
+        };
+        let now = clock.now();
+        if self.elapsed(now) >= interval {
+            // If this fails, the codec does not support the size.
+            let _ = self.encode_until(now);
+        }
+    }
+
+    /// Returns how long the application can wait before it calls [`Self::flush`], because of a still picture.
+    pub(crate) fn still_timeout(&self, clock: TimeSource) -> Option<u64> {
+        let interval = self.max_frame_interval.filter(|_| self.frame_count > 0)?;
+        let now = clock.now();
+        let elapsed = match &self.timeline {
+            Some(timeline) => timeline.relative(now).saturating_sub(timeline.last_picture_time),
+            None => return Some(interval.saturating_sub(self.elapsed(now))),
+        };
+        Some(interval.saturating_sub(u64::try_from(elapsed).unwrap_or(0)))
     }
 
     fn elapsed(&self, now: u64) -> u64 {
@@ -348,17 +408,51 @@ impl Recording {
     }
 
     /// Encodes the picture, and writes the result. `duration` is in milliseconds.
+    fn encode(&mut self, duration: u64) -> Result<(), EncodeError> {
+        let is_key_frame = self.needs_key_frame(self.timestamp.saturating_add_unsigned(duration));
+        // The cluster before another size has its end already.
+        let is_closed = self.frame_count == 0 || self.encoder_size != (self.picture.width(), self.picture.height());
+        if !is_key_frame || is_closed || !self.has_closed_clusters() {
+            return self.encode_frame(duration, is_key_frame);
+        }
+        self.encode_frame(CLOSING_DURATION, false)?;
+        self.encode_frame(duration.saturating_sub(CLOSING_DURATION).max(1), true)
+    }
+
+    /// Whether each cluster of WebM ends with a picture that is there just before the key frame of the next one.
+    ///
+    /// Media Source does not know how long the last picture of a cluster lasts. If it was there for long, there would be a hole
+    /// before the key frame.
+    fn has_closed_clusters(&self) -> bool {
+        self.max_frame_interval.is_some() && self.config.codec != Codec::H264
+    }
+
+    /// Encodes the picture for the end of a cluster, before another size starts a new one.
+    fn close_cluster(&mut self, now: u64) {
+        if self.frame_count == 0 || !self.has_closed_clusters() {
+            return;
+        }
+        if let Some(timeline) = &mut self.timeline {
+            let start = timeline.relative(now).max(self.timestamp);
+            timeline.last_picture_time = start;
+            self.timestamp = start;
+            let _ = self.encode_frame(CLOSING_DURATION, false);
+        } else if self.encode_frame(CLOSING_DURATION, false).is_ok() {
+            self.last_encode_time = self.last_encode_time.saturating_add(CLOSING_DURATION);
+        }
+    }
+
+    /// Encodes the picture once, and writes the result.
     ///
     /// The encoder changes here if the picture has another size, thus not for the sizes that no encoded frame has. If the
     /// codec does not support the size, the last encoded frame stays until the next size.
-    fn encode(&mut self, duration: u64) -> Result<(), EncodeError> {
+    fn encode_frame(&mut self, duration: u64, force_key_frame: bool) -> Result<(), EncodeError> {
         let size = (self.picture.width(), self.picture.height());
         if size != self.encoder_size {
             self.encoder = self.config.create_encoder(&self.picture).ok_or(EncodeError::Failed)?;
             self.encoder_size = size;
         }
         let end = self.timestamp.saturating_add_unsigned(duration);
-        let force_key_frame = self.needs_key_frame(end);
         let packet = self
             .encoder
             .encode(&self.picture, self.timestamp, duration, force_key_frame)?;
@@ -395,6 +489,15 @@ impl Recording {
 
     /// Whether the next frame, which stays until `end`, must be a key frame.
     fn needs_key_frame(&self, end: i64) -> bool {
+        if let (Some(interval), Some(last), true) =
+            (self.max_frame_interval, self.last_key_frame, self.has_closed_clusters())
+        {
+            // The next frame could be in a cluster that does not start with a key frame.
+            let end = end.saturating_add_unsigned(interval);
+            if end.saturating_sub(last) >= MAX_CLUSTER_AGE {
+                return true;
+            }
+        }
         match (self.key_frames, self.last_key_frame) {
             (KeyFrames::ByCount(interval), _) => self.frame_count % interval == 0,
             // The frame after this one would be too late.
@@ -512,7 +615,7 @@ impl Recording {
     fn update_at(&mut self, frame: Plane<'_>, size: Size, now: u64) {
         // The picture that waits is lost if it is too recent.
         self.encode_waiting(now, 1);
-        if self.update_picture(frame, size) {
+        if self.update_picture(frame, size, now) {
             let is_first = match &mut self.timeline {
                 Some(timeline) if timeline.origin.is_none() => {
                     timeline.origin = Some(now);
@@ -556,18 +659,26 @@ impl Recording {
         }
     }
 
-    /// Encodes the last picture again, if it was too long ago for the sound, or if an event waits.
+    /// Encodes the last picture again, if it was too long ago, or if an event waits.
     fn repeat_picture(&mut self, now: u64) {
         let (is_pending, timestamp) = (self.is_pending, self.timestamp);
+        let interval = self.max_frame_interval;
+        let interval = interval.map(|interval| i64::try_from(interval).unwrap_or(i64::MAX));
         let Some(timeline) = self.started().filter(|_| !is_pending) else {
             return;
         };
         let now = timeline.relative(now);
+        let interval = match (interval, &timeline.sound) {
+            (Some(interval), Some(_)) => interval.min(REPEAT_INTERVAL),
+            (None, Some(_)) => REPEAT_INTERVAL,
+            (Some(interval), None) => interval,
+            (None, None) => i64::MAX,
+        };
         let is_late = |since: i64| now < since || now.saturating_sub(since) >= MAX_EVENT_DELAY;
         let start = if timeline.waiting_event.is_some_and(is_late) {
             timeline.waiting_event = Some(now); // Not again too soon if this fails.
             now.max(timestamp).max(timeline.last_event_time)
-        } else if timeline.sound.is_some() && now >= timestamp && now - timeline.last_picture_time >= REPEAT_INTERVAL {
+        } else if now >= timestamp && now.saturating_sub(timeline.last_picture_time) >= interval {
             now
         } else {
             return;

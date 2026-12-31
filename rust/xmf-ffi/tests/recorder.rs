@@ -78,6 +78,7 @@ functions! {
     struct NewFunctions;
     set_codec: XmfRecorder_SetCodec(*mut XmfRecorder, u32) -> bool;
     set_key_frame_interval: XmfRecorder_SetKeyFrameInterval(*mut XmfRecorder, u32);
+    set_max_frame_interval: XmfRecorder_SetMaxFrameInterval(*mut XmfRecorder, u32);
     set_cues_first: XmfRecorder_SetCuesFirst(*mut XmfRecorder, bool);
     set_resize_mode: XmfRecorder_SetResizeMode(*mut XmfRecorder, u32) -> bool;
     set_audio_format: XmfRecorder_SetAudioFormat(*mut XmfRecorder, u32, u32, u32) -> bool;
@@ -113,6 +114,12 @@ impl Recorder {
         let ptr = unsafe { (functions.new)() };
         assert!(!ptr.is_null());
         Self { functions, ptr }
+    }
+
+    /// Changes a setting that the recorder can refuse.
+    fn choose(&self, function: unsafe extern "C" fn(*mut XmfRecorder, u32) -> bool, value: u32) -> bool {
+        // SAFETY: The recorder is valid, and only this thread uses it.
+        unsafe { function(self.ptr, value) }
     }
 
     /// Calls a function that only needs the recorder.
@@ -1009,6 +1016,92 @@ fn key_frames_can_depend_on_the_time() {
     }
 }
 
+/// Records for 80 seconds with long still parts, and a new size after the first one. The application calls every 50 ms.
+fn record_still_parts(codec: u32, max_interval: u32, key_interval: u32, has_events: bool) -> Movie {
+    let (functions, new) = (tested(), tested_new());
+    let directory = TempDir::new(&format!("still-{codec}-{max_interval}-{key_interval}-{has_events}"));
+    let path = directory.join("a.webm");
+    let recorder = recorder(functions, &path, 64, 64);
+    recorder.set(functions.set_frame_rate, 10);
+    recorder.set(new.set_key_frame_interval, key_interval);
+    recorder.set(new.set_max_frame_interval, max_interval);
+    recorder.set(new.set_events_enabled, has_events);
+    assert!(recorder.choose(new.set_codec, codec) && recorder.choose(new.set_resize_mode, 1));
+    let mut size = 64;
+    for time in (0..80_000).step_by(50) {
+        recorder.set_time(1000 + time);
+        if time == 9500 {
+            size = 48;
+            recorder.set_size(size, size);
+        }
+        let is_still = (2000..9500).contains(&time) || (28_000..60_000).contains(&time);
+        if time % 400 == 0 && !is_still || time == 9500 {
+            recorder.update(&Bgra::grey(size, size, u8::try_from(time / 400 % 200).unwrap()));
+        } else {
+            recorder.flush();
+        }
+    }
+    drop(recorder);
+    Movie::open(&path)
+}
+
+#[test]
+fn still_pictures_can_be_repeated() {
+    let max_gap = |movie: &Movie| movie.frames.windows(2).map(|pair| pair[1].time - pair[0].time).max();
+    for (codec, has_events) in [(0, false), (1, false), (2, false), (3, false), (0, true)] {
+        // By default, the picture stays for as long as the screen.
+        assert!(max_gap(&record_still_parts(codec, 0, 5000, has_events)) >= Some(7000));
+
+        for (max_interval, key_interval) in [(1000, 5000), (1000, 0), (3000, 1000), (10_000, 0), (u32::MAX, 60_000)] {
+            let movie = record_still_parts(codec, max_interval, key_interval, has_events);
+            let case = format!("{codec} {has_events} {max_interval} {key_interval}");
+            let limit = i64::from(max_interval.min(10_000));
+            assert!(max_gap(&movie) <= Some(limit + 50), "{case} {:?}", max_gap(&movie));
+            let end = movie.frames.last().unwrap().time;
+            assert!((79_000..=80_100).contains(&end), "{case} {end}");
+            if codec == 3 {
+                continue;
+            }
+            // Each cluster ends just before the next key frame, and none starts without one.
+            for pair in movie.frames.windows(2).filter(|pair| pair[1].is_key) {
+                assert_eq!(pair[1].time - pair[0].time, 1, "{case} at {}", pair[1].time);
+                assert!(!pair[0].is_key, "{case}");
+            }
+            let keys = movie.key_times();
+            assert!(
+                keys.windows(2).all(|pair| pair[1] - pair[0] < 30_000),
+                "{case} {keys:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn timeout_follows_the_longest_time_of_a_picture() {
+    for has_events in [false, true] {
+        let functions = tested();
+        let directory = TempDir::new(&format!("still-timeout-{has_events}"));
+        let recorder = recorder(functions, &directory.join("a.webm"), 32, 32);
+        recorder.set(functions.set_minimum_frame_rate, 1);
+        recorder.set(tested_new().set_max_frame_interval, 700);
+        recorder.set(tested_new().set_events_enabled, has_events);
+        recorder.set_time(1000);
+        recorder.update(&Bgra::grey(32, 32, 0));
+        assert_eq!(recorder.timeout(), 700);
+        recorder.set_time(1300);
+        recorder.flush();
+        assert_eq!(recorder.timeout(), 400);
+        recorder.set_time(1700);
+        assert_eq!(recorder.timeout(), 0);
+        recorder.flush();
+        assert_eq!(recorder.timeout(), 700);
+        // A clock that jumps gives one picture, not one for each interval.
+        recorder.set_time(100_000_000);
+        recorder.flush();
+        assert_eq!(recorder.timeout(), 700);
+    }
+}
+
 #[test]
 fn frame_size_can_change_during_a_recording() {
     let functions = tested();
@@ -1441,6 +1534,8 @@ fn null_pointers_are_ignored() {
     assert!(!unsafe { XmfRecorder_SetResizeMode(ptr::null_mut(), 0) });
     // SAFETY: Same reason.
     unsafe { XmfRecorder_SetKeyFrameInterval(ptr::null_mut(), 1) };
+    // SAFETY: Same reason.
+    unsafe { XmfRecorder_SetMaxFrameInterval(ptr::null_mut(), 1) };
     // SAFETY: Same reason.
     unsafe { XmfRecorder_SetCuesFirst(ptr::null_mut(), true) };
     // SAFETY: Same reason.

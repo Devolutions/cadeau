@@ -22,6 +22,8 @@
  * What to know:
  * - Use XmfRecorder_SetKeyFrameInterval with 2 to 5 seconds. A viewer starts that much in the past at most, and this is
  *   also how much is in memory: about 1.25 MB for 5 seconds at 2 Mbit/s, whatever the number of viewers.
+ * - Use XmfRecorder_SetMaxFrameInterval with one second, so that the viewers also receive something while the screen does not
+ *   change, and a web page with Media Source has no holes.
  * - The time does not start at 0: who joins after an hour sees 1:00:00, like the other viewers. A web page with Media Source
  *   can set "timestampOffset" to change this, and must seek to the start of what is buffered.
  * - Never skip a part of the stream for a viewer that is too slow. Close the connection, or forget what waits for this viewer and

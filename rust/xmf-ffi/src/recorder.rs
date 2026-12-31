@@ -44,6 +44,8 @@ pub struct XmfRecorder {
     video_quality: u32,
     /// In milliseconds. `None` is a number of frames.
     key_frame_interval: Option<NonZeroU32>,
+    /// How long a picture can stay before it is encoded again, in milliseconds.
+    max_frame_interval: Option<NonZeroU32>,
     has_cues_first: bool,
     audio_format: Option<AudioFormat>,
     /// In bits per second. Zero is the default.
@@ -75,6 +77,7 @@ impl XmfRecorder {
             resize_mode: ResizeMode::default(),
             video_quality: 5,
             key_frame_interval: None,
+            max_frame_interval: None,
             has_cues_first: false,
             audio_format: None,
             audio_bit_rate: 0,
@@ -97,6 +100,7 @@ impl XmfRecorder {
                 quality: self.video_quality,
                 frame_rate: self.frame_rate,
                 key_frame_interval: self.key_frame_interval,
+                max_frame_interval: self.max_frame_interval,
                 has_cues_first: self.has_cues_first,
                 audio: self.audio_format.map(|format| AudioConfig {
                     format,
@@ -141,7 +145,7 @@ impl XmfRecorder {
         }
     }
 
-    /// Time left before the minimum frame rate, or an event, requires another frame, in milliseconds.
+    /// Time left before the minimum frame rate, an event, or a still picture requires another frame, in milliseconds.
     fn timeout(&self) -> u32 {
         if self.last_update_time == 0 {
             return 0;
@@ -152,7 +156,11 @@ impl XmfRecorder {
         let deadline = self.last_update_time.saturating_add(interval);
         let recording = self.recording.as_ref();
         let events = recording.and_then(|recording| recording.event_timeout(self.time_source));
-        let timeout = deadline.saturating_sub(now).min(events.unwrap_or(u64::MAX));
+        let still = recording.and_then(|recording| recording.still_timeout(self.time_source));
+        let timeout = [events, still]
+            .into_iter()
+            .flatten()
+            .fold(deadline.saturating_sub(now), u64::min);
         u32::try_from(timeout).unwrap_or(u32::MAX)
     }
 
@@ -415,6 +423,19 @@ pub unsafe extern "C" fn XmfRecorder_SetVideoQuality(ctx: *mut XmfRecorder, qual
 pub unsafe extern "C" fn XmfRecorder_SetKeyFrameInterval(ctx: *mut XmfRecorder, interval: u32) {
     // SAFETY: Same contract.
     unsafe { with(ctx, (), |ctx| ctx.key_frame_interval = NonZeroU32::new(interval)) }
+}
+
+/// Changes how long a picture can stay before it is encoded again, in milliseconds. A recording in progress keeps its own time.
+///
+/// 0 is the default: without sound or events, nothing is encoded while the picture stays.
+///
+/// # Safety
+///
+/// `ctx` must be null or a valid recorder that no other thread uses meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRecorder_SetMaxFrameInterval(ctx: *mut XmfRecorder, interval: u32) {
+    // SAFETY: Same contract.
+    unsafe { with(ctx, (), |ctx| ctx.max_frame_interval = NonZeroU32::new(interval)) }
 }
 
 /// Chooses whether the index of the key frames is at the start of the file, instead of the end. A recording in progress

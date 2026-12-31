@@ -124,6 +124,13 @@ frames. A screen that changes little gets few frames, so key frames can be minut
 frame if the next one would come too late. Only a frame that stays longer than the interval exceeds it. The encoders no longer add key
 frames after a number of frames.
 
+`XmfRecorder_SetMaxFrameInterval` is new, and encodes the last picture again after some time without a change. This alone is not
+enough for Media Source: it does not know how long the last picture of a WebM cluster lasts, so there can still be a hole before each
+key frame, since it starts a cluster. The recorder then writes the picture twice there: as the last frame of the cluster, and 1 ms later
+as the key frame. The muxer also starts a cluster after 30 seconds without a key frame, hence there is always one before. MP4 fragments
+have exact durations, and need none of this. In Chromium 156, none of 750 random live streams had a hole. When the picture was only
+repeated, 35 of 200 had some.
+
 Size of the first recording above, in KB:
 
 | Interval | VP8 | VP9 |

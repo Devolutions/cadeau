@@ -141,6 +141,28 @@ XMF_EXPORT void XmfRecorder_SetVideoQuality(XmfRecorder* ctx, uint32_t videoQual
 XMF_EXPORT void XmfRecorder_SetKeyFrameInterval(XmfRecorder* ctx, uint32_t interval);
 
 /**
+ * Records the picture again when it stays longer than this, for the next recording. This is for live recordings.
+ *
+ * Without this, nothing is recorded while the screen does not change. A viewer then receives nothing, and a web page with Media
+ * Source has a hole when a key frame comes after that: the page must seek over it. With this, there is no hole. 1000 is a good
+ * value.
+ *
+ * The recorder has no thread, so it can only do this when the application calls it. While the screen does not change, call
+ * XmfRecorder_Timeout as often as XmfRecorder_GetTimeout tells. If the calls stop, for example while the computer sleeps, viewers
+ * receive nothing for this time.
+ *
+ * In WebM, there is then also a key frame every 30 seconds at least, and one more small frame before each key frame.
+ *
+ * A still screen is then not free anymore: at 1920x1200, about 0.05 to 1.2 MB each minute with an interval of one second, and 0.8 to
+ * 4 MB with key frames every 5 seconds.
+ *
+ * With sound, the picture is already recorded again each second. A shorter time works, and a longer one changes nothing to that.
+ *
+ * @param interval  Time in milliseconds. 0 is the default: never. More than 10000 is the same as 10000.
+ */
+XMF_EXPORT void XmfRecorder_SetMaxFrameInterval(XmfRecorder* ctx, uint32_t interval);
+
+/**
  * Chooses whether the next file has the index of its key frames at the start, instead of the end.
  *
  * Players can then seek as soon as they have the start of the file, for instance over HTTP. The file has 32 KB more. This is

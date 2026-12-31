@@ -134,6 +134,9 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetKeyFrameInterval")]
             public static extern void SetKeyFrameInterval(XmfRecorderHandle ffh, uint interval);
 
+            [DllImport(Lib, EntryPoint = "XmfRecorder_SetMaxFrameInterval")]
+            public static extern void SetMaxFrameInterval(XmfRecorderHandle ffh, uint interval);
+
             [DllImport(Lib, EntryPoint = "XmfRecorder_SetCuesFirst")]
             public static extern void SetCuesFirst(XmfRecorderHandle ffh, [MarshalAs(UnmanagedType.I1)] bool enabled);
 
@@ -295,6 +298,19 @@ namespace Devolutions.Cadeau
         /// </summary>
         /// <param name="interval">Time in milliseconds. 0 is the default, which depends on the number of frames.</param>
         public void SetKeyFrameInterval(uint interval) => Call(h => Ffi.SetKeyFrameInterval(h, interval));
+
+        /// <summary>
+        /// Records the picture again when it stays longer than this, for the next recording. This is for live recordings:
+        /// without it, viewers receive nothing while the screen does not change, and a web page with Media Source can have holes.
+        /// </summary>
+        /// <remarks>
+        /// The recorder can only do this when it is called. While the screen does not change, call <see cref="Timeout"/> as often
+        /// as <see cref="GetTimeout"/> tells. The file is larger. With sound, the picture is already recorded again each second.
+        /// </remarks>
+        /// <param name="interval">
+        /// Time in milliseconds, for example 1000. 0 is the default: never. More than 10000 is the same as 10000.
+        /// </param>
+        public void SetMaxFrameInterval(uint interval) => Call(h => Ffi.SetMaxFrameInterval(h, interval));
 
         /// <summary>
         /// Chooses whether the next file has the index of its key frames at the start, instead of the end. Players can then seek

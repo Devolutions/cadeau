@@ -8,11 +8,11 @@ use xmf_sys::{
     XmfRecorder_GetTimeout, XmfRecorder_Init, XmfRecorder_New, XmfRecorder_SetAudioBitRate, XmfRecorder_SetAudioFormat,
     XmfRecorder_SetBipBuffer, XmfRecorder_SetCodec, XmfRecorder_SetCuesFirst, XmfRecorder_SetCurrentTime,
     XmfRecorder_SetEventsEnabled, XmfRecorder_SetFileName, XmfRecorder_SetFrameRate, XmfRecorder_SetFrameSize,
-    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMinimumFrameRate, XmfRecorder_SetResizeMode, XmfRecorder_SetTag,
-    XmfRecorder_SetVideoQuality, XmfRecorder_Timeout, XmfRecorder_Uninit, XmfRecorder_UpdateAudio,
-    XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32, XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1,
-    XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8, XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW,
-    XMF_RECORDER_RESIZE_KEEP,
+    XmfRecorder_SetKeyFrameInterval, XmfRecorder_SetMaxFrameInterval, XmfRecorder_SetMinimumFrameRate,
+    XmfRecorder_SetResizeMode, XmfRecorder_SetTag, XmfRecorder_SetVideoQuality, XmfRecorder_Timeout,
+    XmfRecorder_Uninit, XmfRecorder_UpdateAudio, XmfRecorder_UpdateFrame, XMF_RECORDER_AUDIO_F32,
+    XMF_RECORDER_AUDIO_S16, XMF_RECORDER_CODEC_AV1, XMF_RECORDER_CODEC_H264, XMF_RECORDER_CODEC_VP8,
+    XMF_RECORDER_CODEC_VP9, XMF_RECORDER_RESIZE_FOLLOW, XMF_RECORDER_RESIZE_KEEP,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -143,6 +143,7 @@ pub struct RecorderBuilder {
     video_quality: Option<u32>,
     minimum_frame_rate: Option<u32>,
     key_frame_interval: Option<Duration>,
+    max_frame_interval: Option<Duration>,
     cues_first: bool,
     audio: Option<RecorderAudio>,
     audio_bit_rate: Option<u32>,
@@ -170,6 +171,7 @@ impl RecorderBuilder {
             video_quality: None,
             minimum_frame_rate: None,
             key_frame_interval: None,
+            max_frame_interval: None,
             cues_first: false,
             audio: None,
             audio_bit_rate: None,
@@ -224,6 +226,20 @@ impl RecorderBuilder {
     #[must_use]
     pub fn key_frame_interval(mut self, interval: Duration) -> Self {
         self.key_frame_interval = Some(interval);
+        self
+    }
+
+    /// Records the picture again when it stays longer than this, for live recordings. By default, nothing is recorded while the
+    /// picture stays.
+    ///
+    /// Without this, a viewer receives nothing for this time, and a web page with Media Source has a hole when a keyframe comes
+    /// after it: the page must seek over it. One second is a good value. The recorder can only do this when it is called: call
+    /// [`timeout`](Recorder::timeout) as often as [`get_timeout`](Recorder::get_timeout) tells. The precision is one millisecond,
+    /// and more than 10 seconds is the same as 10 seconds. The file is larger. With sound, the picture is recorded again each second
+    /// at least, whatever this value is.
+    #[must_use]
+    pub fn max_frame_interval(mut self, interval: Duration) -> Self {
+        self.max_frame_interval = Some(interval);
         self
     }
 
@@ -320,6 +336,10 @@ impl RecorderBuilder {
 
         if let Some(interval) = self.key_frame_interval {
             recorder.set_key_frame_interval(interval);
+        }
+
+        if let Some(interval) = self.max_frame_interval {
+            recorder.set_max_frame_interval(interval);
         }
 
         recorder.set_cues_first(self.cues_first);
@@ -600,6 +620,13 @@ impl Recorder {
         let interval = u32::try_from(interval.as_millis()).unwrap_or(u32::MAX).max(1);
         // SAFETY: FFI call with no outstanding precondition.
         unsafe { XmfRecorder_SetKeyFrameInterval(self.ptr, interval) }
+    }
+
+    fn set_max_frame_interval(&mut self, interval: Duration) {
+        // Zero would be the default.
+        let interval = u32::try_from(interval.as_millis()).unwrap_or(u32::MAX).max(1);
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { XmfRecorder_SetMaxFrameInterval(self.ptr, interval) }
     }
 
     fn set_cues_first(&mut self, enabled: bool) {
