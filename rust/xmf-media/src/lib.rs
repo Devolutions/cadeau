@@ -13,6 +13,7 @@
 //! - [`Redactor`] hides areas of the pictures, sound, texts and tags in a copy.
 //! - [`AudioDecoder`] decodes sound, and removes what the encoder added. [`OpusDecoder`] also converts it.
 //! - [`ActivityDetector`] also tells which sounds can be heard, to shorten a WebM file.
+//! - [`StillFinder`] finds the parts of a file where nothing happens, so that a player can skip them.
 //!
 //! # Examples
 //!
@@ -49,6 +50,7 @@ mod preview;
 mod redact;
 mod rewrite;
 mod sound_clock;
+mod still;
 mod vorbis_decoder;
 
 pub use activity::{ActivityDetector, Silence};
@@ -72,3 +74,4 @@ pub use rewrite::{
     rewrite_file, CopyEncoder, FileHeader, Group, Loss, Part, PartEncoders, Parts, PictureBuffer, PictureEncoder,
     PictureFormat, Progress, Rewrite, RewriteError, Summary,
 };
+pub use still::{StillFinder, StillPart, StillParts};

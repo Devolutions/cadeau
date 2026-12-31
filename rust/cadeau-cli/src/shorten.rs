@@ -13,7 +13,8 @@ use crate::new_file::{Existing, Output};
 use crate::text::Time;
 
 const MAX_PAUSE: Opt = Opt::value("--max-pause");
-const QUIET_SOUND: Opt = Opt::flag("--quiet-sound");
+/// Also counts very quiet sound as silence.
+pub(crate) const QUIET_SOUND: Opt = Opt::flag("--quiet-sound");
 
 pub(crate) const OPTIONS: &[Opt] = &[MAX_PAUSE, QUIET_SOUND, OUTPUT, JSON, FORCE];
 

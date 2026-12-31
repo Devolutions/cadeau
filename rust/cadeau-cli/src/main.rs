@@ -29,6 +29,7 @@ mod remux;
 mod repair;
 mod shorten;
 mod split;
+mod still;
 mod text;
 mod thumbnails;
 mod units;
@@ -78,6 +79,7 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
             command_with(stdout, "thumbnails", help, options, rest, thumbnails::run)
         }
         Some("shorten") => command_with(stdout, "shorten", help::SHORTEN, shorten::OPTIONS, rest, shorten::run),
+        Some("still") => command_with(stdout, "still", help::STILL, still::OPTIONS, rest, still::run),
         Some("cut") => command_with(stdout, "cut", help::CUT, cut::OPTIONS, rest, cut::run),
         Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),
         Some("split") => command_with(stdout, "split", help::SPLIT, split::OPTIONS, rest, split::run),

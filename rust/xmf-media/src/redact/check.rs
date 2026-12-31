@@ -54,7 +54,7 @@ pub(super) fn check(
                 }
                 return Ok(());
             }
-            InputPacket::Damage { .. } => return Ok(()),
+            InputPacket::Damage { .. } | InputPacket::OtherDamage => return Ok(()),
         };
         if packet.is_key_frame {
             check.finish_group(packet.time_ns)?;

@@ -4,7 +4,9 @@ use std::io;
 use std::path::Path;
 
 use xmf_mp4::{Frames, MovieHeader, Recording};
-use xmf_webm::{BlockAddition, CodecId, Dimensions, Packet, Reader, SegmentHeader, Track, TrackNumber, TrackSettings};
+use xmf_webm::{
+    BlockAddition, CodecId, Dimensions, FrameCipher, Packet, Reader, SegmentHeader, Track, TrackNumber, TrackSettings,
+};
 
 use super::extras::{add_to_webm, event_to_cue, ExtraTracks, Mp4Extras, EVENT_DURATION_NS};
 use super::{FileHeader, Loss, Rewrite, RewriteError};
@@ -29,6 +31,8 @@ pub(crate) enum InputPacket<'a> {
         /// Number of packets of the video, if it is known.
         lost_pictures: u64,
     },
+    /// Packet of an MP4 file that cannot be read, and that is not video. The pictures are not lost.
+    OtherDamage,
 }
 
 pub(crate) struct VideoPacket<'a> {
@@ -100,6 +104,20 @@ impl Input {
             source,
             codec,
         })
+    }
+
+    /// Gives the key of the tracks that are encrypted. All of them must have the same one.
+    pub(crate) fn add_cipher(&mut self, cipher: impl FrameCipher + Send + Sync + 'static) {
+        if let Source::WebM { reader, .. } = &mut self.source {
+            let mut encryptions = reader
+                .header()
+                .tracks
+                .iter()
+                .filter_map(|track| track.encryption.as_ref());
+            if let Some(key_id) = encryptions.next().map(|encryption| encryption.key_id.clone()) {
+                reader.add_cipher(&key_id, cipher);
+            }
+        }
     }
 
     /// Fails if a path leads to this file. A path without a file is right.
@@ -250,9 +268,11 @@ impl Input {
                         Ok(Some(frame)) => frame,
                         Ok(None) => return Ok(()),
                         Err(xmf_mp4::ParseError::Invalid { .. }) => {
-                            if frames.last_track() == Some(xmf_mp4::Track::Video) {
-                                take(InputPacket::Damage { lost_pictures: 1 })?;
-                            }
+                            take(if frames.last_track() == Some(xmf_mp4::Track::Video) {
+                                InputPacket::Damage { lost_pictures: 1 }
+                            } else {
+                                InputPacket::OtherDamage
+                            })?;
                             continue;
                         }
                         Err(error) => return Err(Error::Mp4(error).into()),

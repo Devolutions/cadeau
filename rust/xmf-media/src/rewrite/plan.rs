@@ -122,7 +122,7 @@ impl Plan {
                     }
                     return Ok(());
                 }
-                InputPacket::Damage { .. } => return Ok(()),
+                InputPacket::Damage { .. } | InputPacket::OtherDamage => return Ok(()),
             };
             let time_ns = packet.time_ns;
             end_ns = end_ns.max(time_ns);

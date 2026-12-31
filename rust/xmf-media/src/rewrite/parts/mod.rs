@@ -463,6 +463,7 @@ impl<R: Rewrite> Writer<'_, R> {
                     self.lost_pictures += lost_pictures;
                     follows_damage = true;
                 }
+                InputPacket::OtherDamage => {}
             }
             self.write(engine, false, &mut summary)
         })?;

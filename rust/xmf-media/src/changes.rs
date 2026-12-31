@@ -1,7 +1,7 @@
 use xmf_color::ChromaFormat;
 
 use crate::checker::checking_threads;
-use crate::{Picture, VideoCodec, VideoDecoder};
+use crate::{DecodeError, Picture, VideoCodec, VideoDecoder};
 
 /// Finds the pictures of a file that are not like the previous ones.
 #[derive(Debug)]
@@ -40,13 +40,26 @@ impl ChangeDetector {
 
     /// Decodes the next packet, and tells whether the picture changes. An error counts as a change.
     pub fn is_changed(&mut self, packet: &[u8]) -> bool {
+        let mut is_changed = false;
+        let result = self.check(packet, 0, |_, is_other| is_changed |= is_other);
+        is_changed || result.is_err()
+    }
+
+    /// Decodes the next packet. `take` gets the time of each picture that this gives, and whether the picture changes.
+    ///
+    /// After an error, the next picture is always another one.
+    pub(crate) fn check(
+        &mut self,
+        packet: &[u8],
+        time_ns: u64,
+        mut take: impl FnMut(u64, bool),
+    ) -> Result<(), DecodeError> {
         let decoder = &mut self.decoder;
-        if decoder.decode(packet, 0).is_err() {
+        if let Err(error) = decoder.decode(packet, time_ns) {
             while decoder.next_picture().is_some() {}
             self.last = None;
-            return true;
+            return Err(error);
         }
-        let mut is_changed = false;
         while let Some(picture) = decoder.next_picture() {
             let planes = [0, 1, 2].map(|index| {
                 let plane = picture.planes[index];
@@ -63,8 +76,8 @@ impl ChangeDetector {
                             is_same_plane(data, *stride, last, *width, picture.bit_depth, Self::MAX_DIFFERENCE)
                         })
             });
+            take(picture.time_ns, !is_same);
             if !is_same {
-                is_changed = true;
                 self.last = Some(KeptPicture {
                     width: picture.width,
                     height: picture.height,
@@ -77,7 +90,7 @@ impl ChangeDetector {
                 });
             }
         }
-        is_changed
+        Ok(())
     }
 }
 

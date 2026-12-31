@@ -834,6 +834,8 @@ fn wrong_keys_are_errors() {
         ),
         ("events", &path, &["--key", other], wrong),
         ("shorten", &path, &[], "encrypted"),
+        ("still", &path, &[], "its key is needed, with \"--key\""),
+        ("still", &path, &["--key", other], wrong),
     ] {
         to_file(command, input, &output, options).check_failure(1, message);
     }
@@ -1242,6 +1244,81 @@ fn pauses_get_shorter() {
 }
 
 #[test]
+fn still_parts_are_found() {
+    let folder = Folder::new("still-parts");
+    // Another picture at the start, at 1 second and at 5 seconds.
+    let packets = recordings::encode(VideoCodec::Vp8);
+    let (header, track) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for index in 0..30 {
+        let packet = &packets[match index {
+            0..=4 => 0,
+            5..=24 => 5,
+            _ => 10,
+        }];
+        let mut frame = recordings::frame(track, packet);
+        frame.timestamp_ns = index * 200 * MS;
+        muxer.write_frame(frame).unwrap();
+    }
+    let path = folder.file("a.webm", muxer.finalize().unwrap().get_ref());
+    let result = with_file("still", &path, &[]);
+    result.check_success();
+    let expected = "0:00:01.000 - 0:00:05.000  0:00:04.000\n1 still part, 0:00:04.000 in all\n";
+    assert_eq!(result.stdout, expected);
+
+    let json = with_file("still", &path, &["--json", "--min-time", "0.9"]);
+    json.check_success();
+    let expected = concat!(
+        "{\n  \"version\": 1,\n  \"stillNs\": 5000000000,\n  \"still\": [\n",
+        "    {\"startNs\": 0, \"endNs\": 1000000000},\n",
+        "    {\"startNs\": 1000000000, \"endNs\": 5000000000}\n  ],\n",
+        "  \"unknown\": []\n}\n",
+    );
+    assert_eq!(json.stdout, expected);
+    let output = folder.path("a.json");
+    let options = ["--json", "--min-time", "0.9"];
+    let result = to_file("still", &path, &output, &options);
+    result.check_success();
+    assert_eq!(
+        (result.stdout, fs::read_to_string(&output).unwrap()),
+        (String::new(), json.stdout)
+    );
+    to_file("still", &path, &output, &options).check_failure(1, "exists");
+    to_file("still", &path, &path, &["--force"]).check_failure(1, "is also an input");
+
+    let key = folder.file("key", KEY.as_bytes());
+    let key = key.to_str().unwrap();
+    let encrypted = folder.path("b.webm");
+    to_file("encrypt", &path, &encrypted, &["--key", key]).check_success();
+    let result = with_file("still", &encrypted, &["--key", key]);
+    result.check_success();
+    assert_eq!(result, with_file("still", &path, &[]));
+
+    let result = with_file("still", &path, &["--min-time", "10"]);
+    result.check_success();
+    assert_eq!(result.stdout, "There is no still part.\n");
+    // A key is not needed here, and MP4 files work too.
+    let path = folder.file("c.mp4", &recordings::recording(VideoCodec::H264));
+    let result = with_file("still", &path, &["--key", key]);
+    result.check_success();
+    assert_eq!(result.stdout, "There is no still part.\n");
+}
+
+#[test]
+fn what_cannot_be_decoded_is_not_still() {
+    let folder = Folder::new("still-unknown");
+    // Nothing happens for more than 2 seconds in these pictures, as far as the file tells.
+    let path = folder.file("a.webm", &rich(None));
+    let result = with_file("still", &path, &["--json", "--min-time", "0.2"]);
+    assert_eq!(result.code, 3, "{result:?}");
+    let expected =
+        "  \"stillNs\": 0,\n  \"still\": [],\n  \"unknown\": [\n    {\"startNs\": 0, \"endNs\": 2900000000}\n  ]\n}\n";
+    assert!(result.stdout.ends_with(expected), "{result:?}");
+    let message = "cannot be decoded from 0:00:00.000 to 0:00:02.900: this is not counted as still";
+    assert!(result.stderr.contains(message), "{result:?}");
+}
+
+#[test]
 fn thumbnails_are_small_pictures() {
     let folder = Folder::new("thumbnails");
     for codec in recordings::CODECS {
@@ -1626,6 +1703,7 @@ fn wrong_command_lines_give_errors() {
         ),
         (&["repair", "a"], "the output is needed"),
         (&["shorten", "a", "-o", "b", "--max-pause", "0"], "cannot be 0"),
+        (&["still", "a", "--min-time", "0"], "cannot be 0"),
         (
             &["thumbnails", "a", "-o", "b.png"],
             "\"--count\" or \"--every\" is needed",
@@ -1696,6 +1774,7 @@ fn help_is_for_each_command() {
         "check",
         "repair",
         "thumbnails",
+        "still",
         "shorten",
         "convert",
         "hide",

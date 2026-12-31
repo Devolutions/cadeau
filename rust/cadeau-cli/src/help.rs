@@ -10,6 +10,7 @@ Commands:
   picture     Saves what a recording shows at a time
   thumbnails  Saves small pictures of a recording
   cut         Copies a part of a recording
+  still       Tells when nothing happens in a recording
   shorten     Copies a recording without the time where nothing happens
   join        Copies several recordings to one file
   split       Copies a recording to several files
@@ -203,6 +204,36 @@ the picture.
 
 Damaged parts are left out: use "cadeau check" before. A recording that is
 encrypted cannot be shortened: use "cadeau decrypt" before.
+"#;
+
+pub(crate) const STILL: &str = r#"Tells when nothing happens in a recording, so that a player can skip it.
+
+Usage: cadeau still FILE [--min-time TIME] [--quiet-sound] [--key KEYFILE]
+                    [--json] [-o OUTPUT]
+
+Options:
+      --min-time TIME  Leaves out the parts that are shorter. The default is
+                       2 seconds
+      --quiet-sound    Also counts sound below -60 dB as silence, for
+                       microphones. A very quiet voice can be lost
+      --key KEYFILE    File with the key of an encrypted recording, or - for
+                       the standard input. "cadeau encrypt --help" tells more
+      --json           Prints JSON, for programs such as the web player
+  -o, --output OUTPUT  Writes to this file. In PowerShell, use this instead of
+                       ">", which can change the text
+      --force          Replaces this file if it exists
+  -h, --help           Prints this text
+
+In a still part, the picture does not change, there is no sound, and no event
+happens. The recording can be WebM or MP4. Finding the parts decodes most of
+the pictures, so a long recording takes time.
+
+What is damaged, or cannot be decoded, is never in a still part. The exit code
+is then 3, and "unknown" in the JSON has the times. After damage, this lasts
+until the next key frame. VP8 has no way to find each damaged picture.
+
+JSON: times are in nanoseconds. New versions can add fields, and "version"
+changes if the others do.
 "#;
 
 pub(crate) const CUT: &str = r#"Copies a part of a WebM recording, without encoding it again.

@@ -85,6 +85,7 @@ impl<'a, R: Rewrite> Run<'a, R> {
                 self.reencoder.lose_packets();
                 Ok(())
             }
+            InputPacket::OtherDamage => Ok(()),
         })?;
         if self.started != self.plan.groups.len() {
             return Err(RewriteError::InputChanged);
