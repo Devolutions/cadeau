@@ -46,6 +46,10 @@ XmfRecorder_Timeout
 XmfRecorder_Uninit
 XmfRecorder_UpdateAudio
 XmfRecorder_SetEventsEnabled
+XmfOpusDecoder_Decode
+XmfOpusDecoder_Free
+XmfOpusDecoder_New
+XmfOpusDecoder_Reset
 XmfRecorder_AddEvent
 XmfRecorder_SetTag
 XmfRecorder_UpdateFrame

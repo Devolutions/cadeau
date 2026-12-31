@@ -9,6 +9,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfDecodeError.h
     XmfRecorder.h
     XmfMuxer.h
+    XmfOpusDecoder.h
     XmfVideoDecoder.h
     XmfVpxDecoder.h
     XmfVpxEncoder.h

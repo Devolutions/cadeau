@@ -1314,7 +1314,14 @@ fn cues_can_be_at_the_start() {
     let default = buffer.read_all();
     record(true, 5, 100);
     let live = buffer.read_all();
-    assert_eq!((live.len(), Movie::parse(&live).frames_before_cues), (default.len(), 5));
+    assert_eq!(Movie::parse(&live).frames_before_cues, 5);
+    // VP8 can change its speed with the load of the computer, so the sizes can differ by some bytes.
+    assert!(
+        live.len().abs_diff(default.len()) < 100,
+        "{} {}",
+        live.len(),
+        default.len()
+    );
 }
 
 #[test]

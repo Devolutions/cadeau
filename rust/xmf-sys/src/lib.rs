@@ -148,6 +148,12 @@ pub mod raw {
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
 
+            // Opus decoder
+            fn XmfOpusDecoder_New(codecPrivate: *const u8, size: usize, sampleRate: u32, channels: u32) -> *mut XmfOpusDecoder,
+            fn XmfOpusDecoder_Free(decoder: *mut XmfOpusDecoder) -> (),
+            fn XmfOpusDecoder_Decode(decoder: *mut XmfOpusDecoder, data: *const u8, size: usize, time: u64, discardPadding: i64, samples: *mut i16, capacity: u32, start: *mut u64) -> c_int,
+            fn XmfOpusDecoder_Reset(decoder: *mut XmfOpusDecoder) -> c_int,
+
             // Image
             fn XmfImage_LoadFile(filename: *const c_char, data: *mut *mut u8, width: *mut u32, height: *mut u32, step: *mut u32) -> bool,
             fn XmfImage_SaveFile(filename: *const c_char, data: *const u8, width: u32, height: u32, step: u32) -> bool,

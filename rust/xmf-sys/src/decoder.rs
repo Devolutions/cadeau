@@ -4,6 +4,8 @@ use std::ptr;
 
 pub type XmfVideoDecoder = c_void;
 
+pub type XmfOpusDecoder = c_void;
+
 pub const XMF_DECODE_ERROR_ARGUMENT: c_int = -1101;
 /// The packet is damaged, or it is of another codec.
 pub const XMF_DECODE_ERROR_DAMAGED: c_int = -1102;

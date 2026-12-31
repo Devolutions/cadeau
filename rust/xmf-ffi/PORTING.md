@@ -316,6 +316,16 @@ $env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-
 `XmfWebM_CutFile`, `XmfWebM_JoinFiles` and `XmfWebM_SplitFile` are new. They call `cut_file`, `join_files` and `split_file` of `xmf-webm`,
 see its notes.
 
+## Opus decoder
+
+`XmfOpusDecoder_*` are new. They call the decoder of `xmf-opus`, and remove the delay of the encoder and the padding of WebM.
+
+- The times of WebM files are rounded to 1 ms. When the packets come from the start without a hole, the number of samples to remove comes
+  from the number of decoded samples instead, so it is exact.
+- An empty packet is an error. For `xmf-opus`, it is a lost packet.
+
+`tests/opus_decoder.rs` has a test with damaged packets too, with the same two variables.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in
