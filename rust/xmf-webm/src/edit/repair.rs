@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
 use std::mem;
 
+use super::clock::SoundClock;
 use super::scan::{is_block_at, scan, search, Layout, ScannedCluster};
 use super::sorter::{Output, OwnedFrame};
 use super::{check_tracks, prepare_header};
 use crate::av1::Av1Config;
+use crate::encryption::has_frame_header;
 use crate::header::{CodecId, Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
 use crate::mux::Frame;
-use crate::opus;
 use crate::parse::{read_cues, read_header, valid, Detail, FrameRange, InputHeader, InputTrack, ParseError, Source};
 use crate::reader::{BlockInfo, Cursor, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
@@ -244,7 +245,9 @@ impl<R: Read + Seek> Recovery<R> {
         }
         header.forget_end();
         let file_len = source.len();
-        let reader = Reader::with_input(source, header);
+        let mut reader = Reader::with_input(source, header);
+        // There is no key: the frames that are encrypted are copied as they are.
+        reader.set_raw(true);
         if let Some(duration_ns) = reader.duration_ns() {
             let is_end = |problem: &&mut Problem| {
                 matches!(problem.kind, ProblemKind::DamagedData | ProblemKind::Truncated)
@@ -261,7 +264,7 @@ impl<R: Read + Seek> Recovery<R> {
             wrong_times: scan.wrong_times,
         };
         if is_guess {
-            content.check_first_keyframes()?;
+            content.check_first_frames()?;
         }
         Ok(Self {
             content: Ok(content),
@@ -278,7 +281,7 @@ impl<R: Read + Seek> Recovery<R> {
     /// Returns what is wrong, in the order of the file. The pictures are not decoded.
     ///
     /// A long time between two pictures is not a problem: it is how a still screen is recorded. The frames of tracks that are
-    /// compressed or encrypted are not checked.
+    /// compressed are not checked. The time from one packet of sound to the next tells how long those that are encrypted last.
     ///
     /// # Errors
     ///
@@ -289,8 +292,8 @@ impl<R: Read + Seek> Recovery<R> {
 
     /// Same as [`check`](Self::check), with a function that decodes the pictures.
     ///
-    /// It receives the frames of the video tracks in order, except those that cannot be decoded since what they need is lost, and
-    /// returns whether the frame is right.
+    /// It receives the frames of the video tracks in order, except those that are encrypted, and those that cannot be decoded since
+    /// what they need is lost. It returns whether the frame is right.
     ///
     /// # Errors
     ///
@@ -317,12 +320,13 @@ impl<R: Read + Seek> Recovery<R> {
     ///   next
     ///   keyframe. The previous picture stays during that time.
     /// - Times do not change, except those that are wrong. The copy has a duration and an index.
+    /// - Frames that are encrypted are copied as they are, so the key is not needed.
     /// - All the tracks, chapters and tags that can be read are copied, except the tags that count what is in the file.
     ///
     /// # Errors
     ///
     /// Fails when the header cannot be read, with [`RemuxError::NothingToCopy`] when there are no frames, with
-    /// [`ParseError::Encoded`] when a track is compressed or encrypted, and when the input or the output fails.
+    /// [`ParseError::Encoded`] when a track is compressed, and when the input or the output fails.
     pub fn repair<W: Write + Seek>(&mut self, output: W) -> Result<(W, Vec<Problem>), RemuxError> {
         self.prepare()?;
         self.write(output, None)
@@ -416,6 +420,8 @@ struct TrackState {
     invalid: Option<Problem>,
     /// When the next packet of sound is expected.
     next_sound_ns: Option<u64>,
+    /// Only for Opus.
+    clock: Option<SoundClock>,
 }
 
 impl<R: Read + Seek> Content<R> {
@@ -437,6 +443,9 @@ impl<R: Read + Seek> Content<R> {
         let tracks = reader.header().tracks.clone();
         let to_state = |track: &Track| TrackState {
             is_waiting: track.is_video(),
+            clock: Some(track)
+                .filter(|track| track.codec_id == CodecId::Opus)
+                .map(SoundClock::new),
             ..TrackState::default()
         };
         let mut states: Vec<_> = tracks.iter().map(to_state).collect();
@@ -484,10 +493,12 @@ impl<R: Read + Seek> Content<R> {
         Ok(walk)
     }
 
-    /// Checks that the first keyframe of each video track is what its settings tell.
-    fn check_first_keyframes(&mut self) -> Result<(), RemuxError> {
+    /// Checks that the first keyframe of each video track is what its settings tell, and that the first frame of the encrypted
+    /// tracks can be encrypted: the copy would tell that it is, and players would then fail.
+    fn check_first_frames(&mut self) -> Result<(), RemuxError> {
         let tracks = self.reader.header().tracks.clone();
-        let mut is_checked: Vec<_> = tracks.iter().map(|track| !track.is_video()).collect();
+        let needs_check = |track: &Track| track.is_video() || track.encryption.is_some();
+        let mut is_checked: Vec<_> = tracks.iter().map(|track| !needs_check(track)).collect();
         for cluster in &self.clusters {
             let cursor = Cursor::in_cluster(cluster.start, cluster.blocks, cluster.timecode);
             self.reader.set_cursor(cursor);
@@ -496,9 +507,9 @@ impl<R: Read + Seek> Content<R> {
                 let Some(track) = tracks.get(index).filter(|_| block.is_keyframe && !is_checked[index]) else {
                     continue;
                 };
-                if let (Some(frame), TrackSettings::Video(settings)) = (block.frames.first(), &track.settings) {
+                if let Some(frame) = block.frames.first() {
                     let data = self.reader.read_start(block.track, *frame, usize::MAX)?;
-                    check_keyframe(track, settings, data).map_err(wrong_header)?;
+                    check_first_frame(track, data).map_err(wrong_header)?;
                 }
                 is_checked[index] = true;
             }
@@ -557,9 +568,9 @@ impl Walk {
                 .extend(state.lost.take().map(|problem| problem.until(time_ns)));
         }
         let padding_ns = block.discard_padding_ns;
-        if track.codec_id == CodecId::Opus {
+        if let Some(clock) = &mut state.clock {
             let start = reader.read_start(block.track, step.frame, OPUS_START_LEN)?;
-            let end_ns = time_ns.saturating_add(opus::packet_duration_ns(start).unwrap_or(0));
+            let end_ns = time_ns.saturating_add(clock.duration_ns(time_ns, start));
             if let Some(next_ns) = state.next_sound_ns.filter(|next| time_ns > next + MIN_SOUND_GAP_NS) {
                 let gap = Problem {
                     time_ns: next_ns,
@@ -575,7 +586,9 @@ impl Walk {
             self.end_ns = self.end_ns.max(time_ns);
         }
 
-        let judge = judge.as_mut().filter(|_| track.is_video());
+        let judge = judge
+            .as_mut()
+            .filter(|_| track.is_video() && track.encryption.is_none());
         if judge.is_none() && sink.is_none() {
             return Ok(true);
         }
@@ -664,10 +677,14 @@ fn complete_tracks(tracks: &mut [InputTrack], other: Vec<InputTrack>) -> Result<
         let track = track.ok_or_else(|| wrong_header(Mismatch::Video("the numbers of tracks are not the same")))?;
         match (&track.description, &other.description) {
             (Some(ours), Some(theirs)) => {
+                if track.storage != other.storage {
+                    return Err(wrong_header(Mismatch::Encryption(
+                        "the tracks are not encrypted in the same way",
+                    )));
+                }
                 let is_same = ours.codec_id == theirs.codec_id
                     && ours.codec_private == theirs.codec_private
-                    && ours.settings == theirs.settings
-                    && track.storage == other.storage;
+                    && ours.settings == theirs.settings;
                 if !is_same {
                     let reason = "the settings of the tracks are not the same";
                     return Err(wrong_header(if ours.is_video() || theirs.is_video() {
@@ -682,6 +699,19 @@ fn complete_tracks(tracks: &mut [InputTrack], other: Vec<InputTrack>) -> Result<
         }
     }
     Ok(())
+}
+
+fn check_first_frame(track: &Track, data: &[u8]) -> Result<(), Mismatch> {
+    if track.encryption.is_some() {
+        let is_right = has_frame_header(data);
+        return is_right
+            .then_some(())
+            .ok_or(Mismatch::Encryption("the frames are not encrypted"));
+    }
+    match &track.settings {
+        TrackSettings::Video(settings) => check_keyframe(track, settings, data),
+        _ => Ok(()),
+    }
 }
 
 /// Checks that a keyframe has the codec and the size of its track.

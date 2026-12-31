@@ -24,7 +24,7 @@ pub(super) struct OwnedFrame {
     pub(super) additions: Vec<BlockAddition>,
 }
 
-/// Muxer that sorts the frames.
+/// Muxer that sorts the frames. Those of the encrypted tracks must already be encrypted.
 pub(super) struct Output<W> {
     muxer: Muxer<W>,
     timecode_scale_ns: u64,
@@ -42,10 +42,16 @@ impl<W: Write + Seek> Output<W> {
     }
 
     pub(super) fn with_window(writer: W, header: SegmentHeader, window_ns: u64) -> Result<Self, MuxError> {
+        let timecode_scale_ns = header.timecode_scale_ns;
+        let is_encrypted = header.tracks.iter().any(|track| track.encryption.is_some());
+        let mut muxer = Muxer::new_seekable(writer, header)?;
+        if is_encrypted {
+            muxer.copy_encrypted();
+        }
         Ok(Self {
             window_ns,
-            timecode_scale_ns: header.timecode_scale_ns,
-            muxer: Muxer::new_seekable(writer, header)?,
+            timecode_scale_ns,
+            muxer,
             waiting: BTreeMap::new(),
             count: 0,
             latest_ns: 0,

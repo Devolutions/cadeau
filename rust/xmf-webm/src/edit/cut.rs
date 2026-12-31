@@ -2,9 +2,11 @@
 
 use std::io::{Read, Seek, Write};
 
+use super::clock::SoundClock;
 use super::sorter::{Output, OwnedFrame, WINDOW_NS};
 use super::{
-    check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed, unsigned, Part,
+    check_tracks, copy_encrypted, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed,
+    unsigned, Part,
 };
 use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
 use crate::metadata::{Chapter, TagTarget};
@@ -26,6 +28,9 @@ const MAX_PRE_ROLL_NS: u64 = 500_000_000;
 /// - A text that is shown when the copy starts or ends is kept, for a shorter time.
 /// - Chapters and the date of the file move with the frames. Tags are kept, except those that count what is in the file.
 ///
+/// Encrypted frames are copied as they are, so the key is not needed. How long their sound lasts is not known exactly then: the
+/// time from one packet to the next tells it, and the end can be wrong if the packets do not all have the same duration.
+///
 /// The copy still has a little of what is outside of the two times. It must thus not be used to hide something.
 ///
 /// This changes the position of the reader, and which of its tracks are enabled: all of them are copied.
@@ -33,14 +38,16 @@ const MAX_PRE_ROLL_NS: u64 = 500_000_000;
 /// # Errors
 ///
 /// Fails with [`RemuxError::NothingToCopy`] when there is no frame between the times, with
-/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed or encrypted, and when the input or the output fails.
+/// [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and when the input or the output fails.
 pub fn cut<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     start_ns: u64,
     end_ns: Option<u64>,
     output: W,
 ) -> Result<(W, Part), RemuxError> {
-    Plan::new(reader, start_ns, end_ns)?.write(reader, output)
+    copy_encrypted(reader, |reader| {
+        Plan::new(reader, start_ns, end_ns)?.write(reader, output)
+    })
 }
 
 /// What to copy, once the headers of the blocks are known.
@@ -68,6 +75,7 @@ enum TrackPlan {
         delay_ns: u64,
         /// Timestamp of the first packet to copy.
         first_ns: u64,
+        clock: SoundClock,
     },
     OtherAudio,
     Text,
@@ -139,6 +147,7 @@ impl Plan {
             (TrackSettings::Audio(_), CodecId::Opus) if has_opus_header(track) => TrackPlan::Opus {
                 delay_ns: track.codec_delay_ns,
                 first_ns: start_ns,
+                clock: SoundClock::new(track),
             },
             (TrackSettings::Audio(_), _) => TrackPlan::OtherAudio,
             (TrackSettings::Text, _) => TrackPlan::Text,
@@ -272,11 +281,12 @@ impl Plan {
                     continue;
                 }
             };
-            end_ns = end_ns.max(self.end_of(&packet));
+            let duration_ns = self.duration_ns(&packet);
+            end_ns = end_ns.max(self.end_of(&packet, duration_ns));
             if packet.frame.track == main && packet.frame.timestamp_ns >= limit_ns {
                 break;
             }
-            if let Some(frame) = self.take(&packet) {
+            if let Some(frame) = self.take(&packet, duration_ns) {
                 output.push(frame)?;
             }
         }
@@ -288,13 +298,20 @@ impl Plan {
         Ok((output, part))
     }
 
+    /// Returns the duration of a packet of Opus, or 0 for the other codecs.
+    fn duration_ns(&mut self, packet: &Packet<'_>) -> u64 {
+        match self.tracks.get_mut(packet.frame.track.index()) {
+            Some(TrackPlan::Opus { clock, .. }) => clock.duration_ns(packet.frame.timestamp_ns, packet.frame.data),
+            _ => 0,
+        }
+    }
+
     /// Returns the time at which a packet ends, or starts if its duration is not known.
-    fn end_of(&self, packet: &Packet<'_>) -> u64 {
+    fn end_of(&self, packet: &Packet<'_>, duration_ns: u64) -> u64 {
         let start_ns = packet.frame.timestamp_ns;
         match self.tracks.get(packet.frame.track.index()) {
             Some(TrackPlan::Opus { delay_ns, .. }) => {
                 let padding_ns = unsigned(packet.frame.discard_padding_ns.unwrap_or(0));
-                let duration_ns = opus::packet_duration_ns(packet.frame.data).unwrap_or(0);
                 start_ns
                     .saturating_add(duration_ns)
                     .saturating_sub(delay_ns.saturating_add(padding_ns))
@@ -306,7 +323,7 @@ impl Plan {
     }
 
     /// Returns a packet as the copy has it, or `None` if it is not between the times.
-    fn take(&mut self, packet: &Packet<'_>) -> Option<OwnedFrame> {
+    fn take(&mut self, packet: &Packet<'_>, packet_ns: u64) -> Option<OwnedFrame> {
         let start_ns = self.start_ns;
         let limit_ns = self.end_ns.unwrap_or(u64::MAX);
         let frame = packet.frame;
@@ -321,14 +338,14 @@ impl Plan {
                 }
                 time_ns - start_ns
             }
-            TrackPlan::Opus { delay_ns, first_ns } => {
+            TrackPlan::Opus { delay_ns, first_ns, .. } => {
                 let played_ns = time_ns.saturating_sub(*delay_ns);
                 if time_ns < *first_ns || played_ns >= limit_ns {
                     return None;
                 }
                 // The other packets keep their padding: there can be some in the middle of a joined file.
                 if let Some(end_ns) = self.end_ns {
-                    let packet_end_ns = time_ns.saturating_add(opus::packet_duration_ns(frame.data).unwrap_or(0));
+                    let packet_end_ns = time_ns.saturating_add(packet_ns);
                     let after_ns = signed(packet_end_ns) - signed(end_ns.saturating_add(*delay_ns));
                     if after_ns > discard_padding_ns.unwrap_or(0).max(0) {
                         discard_padding_ns = Some(after_ns);

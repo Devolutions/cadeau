@@ -53,6 +53,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>The file has no video.</summary>
         NoVideo = -1015,
+
+        /// <summary>The files do not have the same key, or only one of them is encrypted.</summary>
+        DifferentKey = -1017,
     }
 
     public class XmfWebMException : IOException

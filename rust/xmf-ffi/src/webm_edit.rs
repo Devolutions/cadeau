@@ -9,8 +9,8 @@ use xmf_webm::{cut_file, join_files, split_file, JoinError, Mismatch, RemuxError
 
 use crate::webm_reader::to_code;
 use crate::webm_types::{
-    ERROR_ARGUMENT, ERROR_DIFFERENT_AUDIO, ERROR_DIFFERENT_VIDEO, ERROR_INTERNAL, ERROR_NOTHING, ERROR_OPEN,
-    ERROR_WRITE,
+    ERROR_ARGUMENT, ERROR_DIFFERENT_AUDIO, ERROR_DIFFERENT_KEY, ERROR_DIFFERENT_VIDEO, ERROR_INTERNAL, ERROR_NOTHING,
+    ERROR_OPEN, ERROR_WRITE,
 };
 use crate::{guard, path};
 
@@ -22,6 +22,9 @@ pub(crate) fn to_edit_code(error: &RemuxError) -> c_int {
         RemuxError::NothingToCopy => ERROR_NOTHING,
         RemuxError::Mismatch(Mismatch::Video(_)) | RemuxError::WrongHeader(Mismatch::Video(_)) => ERROR_DIFFERENT_VIDEO,
         RemuxError::Mismatch(Mismatch::Audio(_)) | RemuxError::WrongHeader(Mismatch::Audio(_)) => ERROR_DIFFERENT_AUDIO,
+        RemuxError::Mismatch(Mismatch::Encryption(_)) | RemuxError::WrongHeader(Mismatch::Encryption(_)) => {
+            ERROR_DIFFERENT_KEY
+        }
         _ => ERROR_INTERNAL,
     }
 }

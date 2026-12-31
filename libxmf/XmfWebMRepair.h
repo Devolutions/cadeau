@@ -63,7 +63,7 @@ typedef enum
 	 * Also decodes the pictures. This takes much longer.
 	 *
 	 * With VP9 and AV1, almost any change in a picture is found. With VP8, most are not: a picture can look wrong without an
-	 * error.
+	 * error. Pictures that are encrypted are not decoded.
 	 */
 	XMF_WEBM_CHECK_PICTURES = 1,
 } XmfWebMCheckFlags;
@@ -76,7 +76,7 @@ extern "C" {
 	 * Finds what is wrong in a file, without changing it.
 	 *
 	 * A long time between two pictures is not a problem: it is how a still screen is recorded. The frames of a track that is
-	 * compressed or encrypted are not checked.
+	 * compressed are not checked. An encrypted file does not need its key: everything but the frames themselves is checked.
 	 *
 	 * @param flags     Values of XmfWebMCheckFlags, or 0.
 	 * @param problems  Receives the first problems, in the order of the file. It can be null when "capacity" is 0.
@@ -94,10 +94,13 @@ extern "C" {
 	 * picture stays during that time, and there is no sound. Times do not change, except those that are wrong. Pictures that are
 	 * damaged are copied, since the next ones need them. The input is never changed.
 	 *
+	 * Frames that are encrypted are copied as they are, without the key.
+	 *
 	 * @param outputPath  It cannot be one of the other files. After an error, it can be incomplete.
 	 * @param headerPath  Another recording, made with the same settings, in case the header of this one is lost. It can be null.
 	 *                    Only its tracks are used, not its title, date, tags and chapters. The codec and the size of the
-	 *                    picture are checked, but not everything can be: with other settings, the copy can be wrong.
+	 *                    picture are checked, but not everything can be: with other settings, the copy can be wrong. For an
+	 *                    encrypted file, this recording must have the same key. This cannot be checked, nor the codec.
 	 * @param flags       Values of XmfWebMCheckFlags, or 0.
 	 * @param problems    Same as for XmfWebM_CheckFile.
 	 * @param capacity    Same as for XmfWebM_CheckFile.
@@ -106,7 +109,8 @@ extern "C" {
 	 *           no "headerPath";
 	 *         - XMF_WEBM_ERROR_NOTHING: there is no frame that can be saved;
 	 *         - XMF_WEBM_ERROR_DIFFERENT_VIDEO or XMF_WEBM_ERROR_DIFFERENT_AUDIO: the file at "headerPath" has other settings;
-	 *         - XMF_WEBM_ERROR_ENCODED: a track is compressed or encrypted.
+	 *         - XMF_WEBM_ERROR_DIFFERENT_KEY: only one of them is encrypted, or they do not have the same key;
+	 *         - XMF_WEBM_ERROR_ENCODED: a track is compressed.
 	 */
 	XMF_EXPORT int XmfWebM_RepairFile(const char* inputPath, const char* outputPath, const char* headerPath, uint32_t flags, XmfWebMProblem* problems, uint32_t capacity);
 

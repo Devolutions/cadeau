@@ -9,6 +9,8 @@ namespace Devolutions.Cadeau
     /// Cuts, joins and splits WebM files. The frames are copied, and not encoded again: this is fast, and loses no quality.
     /// Video, sound, text tracks, chapters and tags are kept. Times are in nanoseconds. An output cannot be one of the inputs.
     /// After an error, it can be incomplete.
+    /// Encrypted files do not need their key: the copy has the same frames, which need the same key. If their packets of sound do
+    /// not all last the same, the sound can end a little too early or too late.
     /// </summary>
     public static class XmfWebMEditor
     {
@@ -48,6 +50,8 @@ namespace Devolutions.Cadeau
         /// Copies several files to one, one after the other. They must have the same video codec, depth, format and colors. The size
         /// can change, unless there is a display size. Opus sound can be mono or stereo, and silence fills what is missing. Other
         /// sound codecs must be the same everywhere.
+        /// Encrypted files must all have the same key ID. There is no silence for them, since it would not be encrypted: the sound
+        /// can have holes, and either all the files must have sound, or none.
         /// </summary>
         /// <returns>Time of the output at which each file starts.</returns>
         /// <exception cref="XmfWebMJoinException">A file cannot be used, or cannot follow the previous ones.</exception>

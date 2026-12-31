@@ -1,7 +1,9 @@
 //! Writes recordings one after the other.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
 
+use super::clock::SoundClock;
 use super::sorter::{Output, OwnedFrame};
 use super::{
     check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed, unsigned, JoinError,
@@ -45,6 +47,13 @@ const ROUNDING_NS: i64 = 1_000_000;
 ///   players do not support gaps. The sound can start up to one packet later than the end of the previous one.
 /// - Other audio codecs: the tracks must have the same codec private data, and all the recordings must have them.
 /// - Text: tracks that have the same kind, language and name become one. Others are added.
+/// - Encryption: all the recordings must have the same key IDs, for the same tracks. The frames are copied as they are, so the keys
+///   are not needed. Nothing can be added to an encrypted track: the sound has a hole where there would be silence, and all the
+///   recordings must have sound if one has it. As when [cutting](super::cut()), the time from one packet to the next tells how long
+///   it lasts. The format of VP9 is only compared when the headers have it.
+///
+/// A copy cannot repair recordings that were encrypted with the same key and the same IVs: their frames can be read without the
+/// key, before as after.
 ///
 /// All the chapters are kept, and move with the frames. The title, the date and the tags are those of the first recording,
 /// followed by the tags of the others that have other names.
@@ -54,10 +63,14 @@ const ROUNDING_NS: i64 = 1_000_000;
 /// # Errors
 ///
 /// Fails with [`RemuxError::Mismatch`] when a recording cannot follow the previous ones, with [`RemuxError::NothingToCopy`]
-/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed or encrypted, and when an input or
+/// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and when an input or
 /// the output fails.
 pub fn join<R: Read + Seek, W: Write + Seek>(inputs: &mut [Reader<R>], output: W) -> Result<(W, Vec<u64>), JoinError> {
-    Plan::new(inputs)?.write(inputs, output)
+    let set_raw = |inputs: &mut [Reader<R>], is_raw| inputs.iter_mut().for_each(|input| input.set_raw(is_raw));
+    set_raw(inputs, true);
+    let result = Plan::new(inputs).and_then(|plan| plan.write(inputs, output));
+    set_raw(inputs, false);
+    result
 }
 
 /// What to copy, once the headers of all the blocks are known.
@@ -96,8 +109,8 @@ struct Sound {
     track: TrackNumber,
     is_stereo: bool,
     delay_ns: u64,
-    /// Whether all the inputs can have any of the usual channels.
-    has_simple_channels: bool,
+    /// Whether silence can be added, which must be encrypted in some tracks, and is only known for the usual channels.
+    can_be_silent: bool,
     /// Time in the output at which the sound written so far ends. Absent when there is none.
     position_ns: Option<i64>,
     /// Gaps so far that were too short for silence.
@@ -134,7 +147,7 @@ impl Plan {
                 track: header.track_number(index)?,
                 is_stereo: head.is_stereo(),
                 delay_ns: track.codec_delay_ns,
-                has_simple_channels: head.has_simple_channels(),
+                can_be_silent: head.has_simple_channels() && track.encryption.is_none(),
                 position_ns: None,
                 small_gaps_ns: 0,
                 silence_ns: 0,
@@ -278,6 +291,7 @@ impl<W: Write + Seek> Writer<'_, W> {
                 sound.position_ns.get_or_insert(-signed(sound.delay_ns));
             }
         }
+        let mut clocks: Vec<_> = input.header().tracks.iter().map(SoundClock::new).collect();
         enable_tracks(input, |_, _| true);
         input.rewind();
         loop {
@@ -297,7 +311,11 @@ impl<W: Write + Seek> Writer<'_, W> {
             let delay_ns = sound_index.and_then(|_| plan.delays_ns.get(index)).copied();
             let played_ns = signed(packet.frame.timestamp_ns) - signed(delay_ns.unwrap_or(0));
             let time_ns = signed(plan.start_ns).saturating_add(played_ns);
-            let duration_ns = signed(opus::packet_duration_ns(packet.frame.data).unwrap_or(0));
+            let clock = clocks.get_mut(index).filter(|_| sound_index.is_some());
+            let duration_ns = clock.map_or(0, |clock| {
+                clock.duration_ns(packet.frame.timestamp_ns, packet.frame.data)
+            });
+            let duration_ns = signed(duration_ns);
             if sound_index.is_some() && !is_first && played_ns.saturating_add(duration_ns) <= 0 {
                 // Only the decoder needed it, and it now has the end of the previous recording.
                 continue;
@@ -355,7 +373,7 @@ impl<W: Write + Seek> Writer<'_, W> {
         const LONGEST_NS: i64 = opus::MAX_SILENT_FRAMES as i64 * opus::SILENT_FRAME_NS;
 
         let sound = &mut self.sounds[index];
-        let Some(mut position_ns) = sound.position_ns.filter(|_| sound.has_simple_channels) else {
+        let Some(mut position_ns) = sound.position_ns.filter(|_| sound.can_be_silent) else {
             return Ok(());
         };
         let is_too_much = sound.silence_ns.saturating_add(limit_ns.saturating_sub(position_ns)) > MAX_SILENCE_NS;
@@ -421,6 +439,7 @@ impl InputPlan {
 
         self.sounds = vec![None; sounds.len()];
         let mut ends = vec![TrackEnd::default(); self.outputs.len()];
+        let mut clocks: Vec<_> = input.header().tracks.iter().map(SoundClock::new).collect();
         let mut text_end_ns = 0;
         enable_tracks(input, |_, _| true);
         input.rewind();
@@ -440,7 +459,7 @@ impl InputPlan {
                 .position(|sound| self.outputs.get(index) == Some(&sound.track));
             if let Some(sound) = sound {
                 let played_ns = signed(time_ns) - signed(self.delays_ns[index]);
-                let duration_ns = sound_duration_ns(input, &block)?;
+                let duration_ns = sound_duration_ns(input, &block, &mut clocks[index])?;
                 let packets_end_ns = played_ns.saturating_add(duration_ns);
                 let end_ns = packets_end_ns.saturating_sub(block.discard_padding_ns.unwrap_or(0).max(0));
                 if packets_end_ns > 0 {
@@ -479,11 +498,15 @@ impl InputPlan {
 }
 
 /// Returns the duration of the packets of a block.
-fn sound_duration_ns<R: Read + Seek>(input: &mut Reader<R>, block: &BlockInfo) -> Result<i64, RemuxError> {
+fn sound_duration_ns<R: Read + Seek>(
+    input: &mut Reader<R>,
+    block: &BlockInfo,
+    clock: &mut SoundClock,
+) -> Result<i64, RemuxError> {
     let mut duration_ns = 0;
     for frame in &block.frames {
         let start = input.read_start(block.track, *frame, opus::START_LEN)?;
-        duration_ns += opus::packet_duration_ns(start).unwrap_or(0);
+        duration_ns += clock.duration_ns(block.timestamp_ns, start);
     }
     Ok(signed(duration_ns))
 }
@@ -495,6 +518,9 @@ fn add_input<R: Read + Seek>(
     input_index: usize,
 ) -> Result<InputPlan, RemuxError> {
     check_tracks(input)?;
+    if input_index > 0 && key_ids(header) != key_ids(input.header()) {
+        return Err(encryption_error("the recordings do not have the same key"));
+    }
     keep_index_style(header, input)?;
     header.timecode_scale_ns = header.timecode_scale_ns.min(input.header().timecode_scale_ns);
     let video_count = |header: &SegmentHeader| header.tracks.iter().filter(|track| track.is_video()).count();
@@ -505,7 +531,8 @@ fn add_input<R: Read + Seek>(
     let mut plan = InputPlan::default();
     let tracks = input.header().tracks.clone();
     for (index, mut track) in tracks.into_iter().enumerate() {
-        if track.codec_id == CodecId::Vp9 && track.codec_private.is_none() && input_index > 0 {
+        let has_unknown_format = track.codec_private.is_none() && track.encryption.is_none();
+        if track.codec_id == CodecId::Vp9 && has_unknown_format && input_index > 0 {
             track.codec_private = read_vp9_format(input, index)?;
         }
         plan.delays_ns.push(track.codec_delay_ns);
@@ -544,8 +571,17 @@ fn add_input<R: Read + Seek>(
     Ok(plan)
 }
 
+/// Returns the keys that a recording needs.
+fn key_ids(header: &SegmentHeader) -> BTreeSet<&[u8]> {
+    let encryptions = header.tracks.iter().filter_map(|track| track.encryption.as_ref());
+    encryptions.map(|encryption| encryption.key_id.as_slice()).collect()
+}
+
 /// Changes the settings of a track of the output so that they are also right for a track of another input.
 fn merge_track(output: &mut Track, input: &Track) -> Result<(), RemuxError> {
+    if output.encryption != input.encryption {
+        return Err(encryption_error("the same tracks are not encrypted everywhere"));
+    }
     let has_same_codec = output.codec_id == input.codec_id;
     if let TrackSettings::Video(_) = output.settings {
         if !has_same_codec {
@@ -667,15 +703,18 @@ fn read_vp9_format<R: Read + Seek>(input: &mut Reader<R>, index: usize) -> Resul
     Ok(config.map(|config| config.codec_private()))
 }
 
-/// Fails when an input has no sound for a track that is not in Opus, since there is no silence for it.
+/// Fails when an input has no sound for a track that is encrypted or not in Opus, since there is no silence for it.
 fn check_all_have_audio(header: &SegmentHeader, inputs: &[InputPlan]) -> Result<(), JoinError> {
     for (index, track) in header.tracks.iter().enumerate() {
-        let is_checked = matches!(track.settings, TrackSettings::Audio(_)) && track.codec_id != CodecId::Opus;
+        let can_be_silent = track.codec_id == CodecId::Opus && track.encryption.is_none();
+        let is_checked = matches!(track.settings, TrackSettings::Audio(_)) && !can_be_silent;
         let is_missing = |input: &InputPlan| !input.outputs.iter().any(|output| output.index() == index);
         if let Some(input) = inputs.iter().position(is_missing).filter(|_| is_checked) {
             return Err(JoinError {
                 input: Some(input),
-                error: audio_error("a recording has no sound, and silence can only be added in Opus"),
+                error: audio_error(
+                    "a recording has no sound, and silence can only be added in Opus that is not encrypted",
+                ),
             });
         }
     }
@@ -684,6 +723,10 @@ fn check_all_have_audio(header: &SegmentHeader, inputs: &[InputPlan]) -> Result<
 
 fn video_error(reason: &'static str) -> RemuxError {
     RemuxError::Mismatch(Mismatch::Video(reason))
+}
+
+fn encryption_error(reason: &'static str) -> RemuxError {
+    RemuxError::Mismatch(Mismatch::Encryption(reason))
 }
 
 fn audio_error(reason: &'static str) -> RemuxError {

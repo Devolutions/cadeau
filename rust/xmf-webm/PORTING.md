@@ -180,7 +180,14 @@ times again.
 - Text tracks with the same kind, language and name become one. Tags that the first recording does not have are added.
 - A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
 - Frames are sorted by time if they are less than a second away from their place.
-- Encrypted or compressed tracks are refused, even when the key is known, and damaged parts are left out.
+- Compressed tracks are refused, and damaged parts are left out.
+- Encrypted frames are copied as they are, with their IVs, even when the key is known: each part needs the key of the recording.
+  - The first byte of an Opus packet tells how long it lasts, but it is encrypted. The time from one packet to the next is used
+    instead, so the ends are only exact when all the packets last the same.
+  - Nothing is added to an encrypted track. Where there would be silence, a joined file has a hole, and a recording without sound
+    cannot be joined with one that has some.
+  - Recordings must have the same key IDs, for the same tracks. Using a key twice with the same IVs is not safe: this is not
+    checked, and joining the two recordings does not change it.
 
 ## Checking and repairing
 
@@ -197,7 +204,8 @@ times again.
   of silence.
 - With the header of another file, only its tracks and its time scale are used. A readable header must describe the same tracks.
   Otherwise the first keyframe must have the codec and the size of the other file. The sound is not checked in this case.
-- Tracks that are compressed or encrypted are not checked, and cannot be repaired.
+- Tracks that are compressed are not checked, and cannot be repaired. Encrypted frames are copied as they are. Only their number,
+  their times and their sizes are checked, and their pictures are not given to the decoder.
 
 ## Shortening still parts
 

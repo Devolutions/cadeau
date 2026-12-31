@@ -2,7 +2,7 @@
 
 use std::io::{Read, Seek, Write};
 
-use super::{check_tracks, cut, enable_tracks, ignore_damage, Part};
+use super::{check_tracks, copy_encrypted, cut, enable_tracks, ignore_damage, Part};
 use crate::header::{CodecId, EncodedHeader, OutputKind, Track};
 use crate::reader::Reader;
 use crate::remux::RemuxError;
@@ -32,17 +32,19 @@ pub fn split<R: Read + Seek, W: Write + Seek>(
     limits: SplitLimits,
     mut create: impl FnMut(usize) -> Result<W, RemuxError>,
 ) -> Result<Vec<Part>, RemuxError> {
-    check_tracks(reader)?;
-    let starts = find_starts(reader, limits)?;
-    let texts = cut::long_texts(reader, &starts, u64::MAX)?;
-    let ends = starts.iter().skip(1).copied().map(Some).chain([None]);
-    let mut parts = Vec::with_capacity(starts.len());
-    for (index, (start_ns, end_ns)) in starts.iter().zip(ends).enumerate() {
-        let mut plan = cut::Plan::without_texts(reader, *start_ns, end_ns)?;
-        plan.add_texts(&texts);
-        parts.push(plan.write(reader, create(index + 1)?)?.1);
-    }
-    Ok(parts)
+    copy_encrypted(reader, |reader| {
+        check_tracks(reader)?;
+        let starts = find_starts(reader, limits)?;
+        let texts = cut::long_texts(reader, &starts, u64::MAX)?;
+        let ends = starts.iter().skip(1).copied().map(Some).chain([None]);
+        let mut parts = Vec::with_capacity(starts.len());
+        for (index, (start_ns, end_ns)) in starts.iter().zip(ends).enumerate() {
+            let mut plan = cut::Plan::without_texts(reader, *start_ns, end_ns)?;
+            plan.add_texts(&texts);
+            parts.push(plan.write(reader, create(index + 1)?)?.1);
+        }
+        Ok(parts)
+    })
 }
 
 /// Place where a file can start.

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 
 use super::sorter::{Output, OwnedFrame, WINDOW_NS};
-use super::{check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, Part};
+use super::{check_is_clear, check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, Part};
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::mux::Frame;
 use crate::opus;
@@ -52,7 +52,7 @@ type Judge<'a> = &'a mut dyn FnMut(&Track, Packet<'_>) -> bool;
 /// # Errors
 ///
 /// Fails with [`RemuxError::NothingToCopy`] when there is no frame, with [`ParseError::Encoded`](crate::ParseError::Encoded) when
-/// a track is compressed or encrypted, and when the input or the output fails.
+/// a track is compressed or encrypted, even if the reader has the key, and when the input or the output fails.
 pub fn shorten<R: Read + Seek, W: Write + Seek>(
     reader: &mut Reader<R>,
     output: W,
@@ -127,6 +127,7 @@ impl Plan {
         max_pause_ns: u64,
         is_active: Judge<'_>,
     ) -> Result<Self, RemuxError> {
+        check_is_clear(reader)?;
         check_tracks(reader)?;
         enable_tracks(reader, |_, _| true);
         let max_pause_ns = max_pause_ns.max(MIN_PAUSE_NS);

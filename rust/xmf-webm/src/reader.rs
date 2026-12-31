@@ -61,6 +61,8 @@ pub struct Reader<R> {
     /// Tracks whose frames are skipped.
     disabled: BTreeSet<TrackNumber>,
     keys: Keys,
+    /// Whether to return the frames of the encrypted tracks as they are in the file.
+    is_raw: bool,
     /// Whether an error prevents from going further.
     is_stopped: bool,
 }
@@ -238,6 +240,7 @@ impl<R: Read + Seek> Reader<R> {
             additions: Vec::new(),
             disabled: BTreeSet::new(),
             keys: Keys::default(),
+            is_raw: false,
             is_stopped: false,
         }
     }
@@ -296,7 +299,8 @@ impl<R: Read + Seek> Reader<R> {
         let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
         self.source
             .read_frame(range, prefix.unwrap_or_default(), &mut self.data)?;
-        if let Some(encryption) = mapping.and_then(|mapping| mapping.storage.encryption()) {
+        let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
+        if let Some(encryption) = encryption.filter(|_| !self.is_raw) {
             if let Some(track) = self.header.track(block.track) {
                 let frame = EncryptedFrame {
                     track: block.track,
@@ -350,8 +354,14 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Returns how the frames are stored, if they cannot be read.
     fn unread_encoding(&self, mapping: &TrackMapping) -> Option<TrackEncoding> {
-        let has_key = mapping.storage.encryption().is_some_and(|key| self.keys.has(key));
-        mapping.storage.prefix().err().filter(|_| !has_key)
+        let encryption = mapping.storage.encryption();
+        let is_read = encryption.is_some_and(|key| self.is_raw || self.keys.has(key));
+        mapping.storage.prefix().err().filter(|_| !is_read)
+    }
+
+    /// Chooses whether to return the frames of the encrypted tracks as they are in the file, to copy them.
+    pub(crate) fn set_raw(&mut self, is_raw: bool) {
+        self.is_raw = is_raw;
     }
 
     /// Skips the frames of a track, or returns them again.

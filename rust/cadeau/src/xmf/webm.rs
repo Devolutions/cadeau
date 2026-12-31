@@ -17,9 +17,9 @@ use xmf_sys::{
     XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS, XMF_WEBM_CODEC_H264, XMF_WEBM_CODEC_METADATA,
     XMF_WEBM_CODEC_OPUS, XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8,
     XMF_WEBM_CODEC_VP9, XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT,
-    XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED,
-    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME,
-    XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
+    XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO,
+    XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING,
+    XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
     XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE, XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT,
     XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT,
     XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
@@ -56,6 +56,8 @@ pub enum WebmError {
     DifferentAudio,
     /// The file has no video.
     NoVideo,
+    /// The files do not have the same key, or only one of them is encrypted.
+    DifferentKey,
     Unexpected,
 }
 
@@ -78,6 +80,7 @@ impl fmt::Display for WebmError {
             WebmError::DifferentVideo => "the video tracks are too different",
             WebmError::DifferentAudio => "the audio tracks are too different",
             WebmError::NoVideo => "the file has no video",
+            WebmError::DifferentKey => "the files are not encrypted with the same key",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -102,6 +105,7 @@ impl WebmError {
             XMF_WEBM_ERROR_DIFFERENT_VIDEO => Err(Self::DifferentVideo),
             XMF_WEBM_ERROR_DIFFERENT_AUDIO => Err(Self::DifferentAudio),
             XMF_WEBM_ERROR_NO_VIDEO => Err(Self::NoVideo),
+            XMF_WEBM_ERROR_DIFFERENT_KEY => Err(Self::DifferentKey),
             _ => Err(Self::Unexpected),
         }
     }

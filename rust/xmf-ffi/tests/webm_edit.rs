@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::{env, process};
 
 use xmf_ffi::*;
-use xmf_webm::{CodecId, Dimensions, Frame, Muxer, Reader, SegmentHeader, Track};
+use xmf_webm::{
+    remux_file_changed, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Reader, RemuxOptions,
+    SegmentHeader, Track,
+};
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -22,6 +25,7 @@ const ERROR_ARGUMENT: i32 = -1006;
 const ERROR_NOTHING: i32 = -1012;
 const ERROR_DIFFERENT_VIDEO: i32 = -1013;
 const ERROR_DIFFERENT_AUDIO: i32 = -1014;
+const ERROR_DIFFERENT_KEY: i32 = -1017;
 
 struct TempDir(PathBuf);
 
@@ -181,4 +185,66 @@ fn files_are_split() {
     assert_eq!(split(ptr::null(), input.as_ptr()), ERROR_ARGUMENT);
     assert_eq!(split(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
     assert_eq!(split(input.as_ptr(), dir.path("..").as_ptr()), ERROR_ARGUMENT);
+}
+
+/// The real cipher is not needed to copy the frames.
+struct TestCipher;
+
+impl FrameCipher for TestCipher {
+    fn apply(&mut self, iv: [u8; 8], data: &mut [u8]) {
+        for byte in data {
+            *byte ^= iv[7] | 0x80;
+        }
+    }
+}
+
+#[test]
+fn encrypted_files_are_copied_without_the_key() {
+    let dir = TempDir::new("encrypted");
+    let clear = dir.write("clear.webm", CodecId::Vp8, None);
+    let encrypt = |name: &str, id: &[u8]| {
+        remux_file_changed(
+            dir.0.join("clear.webm"),
+            dir.0.join(name),
+            RemuxOptions::default(),
+            |recording| {
+                recording.encrypt(Encryption::new(id), TestCipher, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        dir.path(name)
+    };
+    let first = encrypt("first.webm", b"first");
+    let second = encrypt("second.webm", b"second");
+    let output = dir.path("output.webm");
+
+    let path = output.as_ptr();
+    let cut = unsafe { XmfWebM_CutFile(first.as_ptr(), path, SECOND, 3 * SECOND, ptr::null_mut()) };
+    assert_eq!(cut, 0);
+    let copy = fs::read(dir.0.join("output.webm")).unwrap();
+    assert!(!copy.windows(9).any(|data| data == [7; 9]));
+    let reader = Reader::new(File::open(dir.0.join("output.webm")).unwrap()).unwrap();
+    assert_eq!(reader.header().tracks[0].encryption, Some(Encryption::new(b"first")));
+    assert_eq!(unsafe { XmfWebM_SplitFile(first.as_ptr(), path, 4 * SECOND, 0) }, 3);
+    assert_eq!(unsafe { XmfWebM_CheckFile(first.as_ptr(), 1, ptr::null_mut(), 0) }, 0);
+    let repair = unsafe { XmfWebM_RepairFile(first.as_ptr(), path, ptr::null(), 1, ptr::null_mut(), 0) };
+    assert_eq!(repair, 0);
+
+    let join = |inputs: [&CString; 2]| {
+        let inputs = inputs.map(|input| input.as_ptr());
+        let mut failed = u32::MAX;
+        let result = unsafe { XmfWebM_JoinFiles(inputs.as_ptr(), 2, path, ptr::null_mut(), &mut failed) };
+        (result, failed)
+    };
+    assert_eq!(join([&first, &first]), (0, u32::MAX));
+    for inputs in [[&first, &second], [&first, &clear], [&clear, &first]] {
+        assert_eq!(join(inputs), (ERROR_DIFFERENT_KEY, 1));
+    }
+    let header =
+        |header: &CString| unsafe { XmfWebM_RepairFile(first.as_ptr(), path, header.as_ptr(), 0, ptr::null_mut(), 0) };
+    assert_eq!(
+        (header(&first), header(&second), header(&clear)),
+        (0, ERROR_DIFFERENT_KEY, ERROR_DIFFERENT_KEY)
+    );
 }

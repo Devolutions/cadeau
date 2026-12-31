@@ -26,7 +26,8 @@ namespace Devolutions.Cadeau
 
         /// <summary>
         /// Finds what is wrong in a file, without changing it. A long time between two pictures is not a problem: it is how a still
-        /// screen is recorded. The frames of a track that is compressed or encrypted are not checked.
+        /// screen is recorded. The frames of a track that is compressed are not checked. An encrypted file does not need its key:
+        /// everything but the frames themselves is checked.
         /// </summary>
         /// <param name="checkPictures">
         /// Also decodes the pictures. This takes much longer. Most changes in a picture of VP8 are not found: it can look wrong
@@ -46,21 +47,21 @@ namespace Devolutions.Cadeau
         /// Copies what can be read to a new file, which has an index. After a damaged part, the copy goes on at the next place that
         /// makes sense, which is usually the next key frame. The frame before that part is left out, since it can be damaged too, and
         /// so are the pictures that cannot be decoded. Times do not change, except those that are wrong. The input is never changed.
+        /// Frames that are encrypted are copied as they are.
         /// </summary>
         /// <param name="outputPath">It cannot be one of the other files. After an error, it can be incomplete.</param>
         /// <param name="headerPath">
         /// Another recording, made with the same settings, in case the header of this one is lost. It can be null.
         /// Only its tracks are used. The codec and the size of the picture are checked, but not everything can be: with other
-        /// settings, the copy can be wrong.
+        /// settings, the copy can be wrong. For an encrypted file, it must have the same key. This cannot be checked, nor the codec.
         /// </param>
         /// <param name="checkPictures">Same as for <see cref="Check"/>.</param>
         /// <returns>What is wrong in the input.</returns>
         /// <exception cref="XmfWebMException">
         /// A file cannot be used. <see cref="XmfWebMError.InvalidFile"/> means that nothing in the input looks like a recording, or
         /// that its header cannot be read and that there is no other one, <see cref="XmfWebMError.Nothing"/> that no frame can be
-        /// saved, and
-        /// <see cref="XmfWebMError.DifferentVideo"/> or <see cref="XmfWebMError.DifferentAudio"/> that the other recording has
-        /// other settings.
+        /// saved, and <see cref="XmfWebMError.DifferentVideo"/>, <see cref="XmfWebMError.DifferentAudio"/> or
+        /// <see cref="XmfWebMError.DifferentKey"/> that the other recording has other settings or another key.
         /// </exception>
         public static XmfWebMReport Repair(string inputPath, string outputPath, string headerPath = null, bool checkPictures = false)
         {

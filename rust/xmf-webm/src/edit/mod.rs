@@ -3,6 +3,7 @@
 //! The times of Opus need care. The first samples of a track are not played: its delay tells how many, and a block is thus
 //! played earlier than its timestamp by that much. "Played" times are those without the delay, and can be negative.
 
+mod clock;
 mod cut;
 mod join;
 mod repair;
@@ -26,7 +27,7 @@ use crate::header::{SegmentHeader, Track};
 use crate::metadata::{SimpleTag, Tag};
 use crate::reader::{Packet, Reader};
 use crate::remux::{open_input, RemuxError};
-use crate::ParseError;
+use crate::{ParseError, TrackEncoding};
 
 /// Part of a recording that was copied, or removed. The times are those of the recording, in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub fn cut_file(
 ) -> Result<Part, RemuxError> {
     let input = InputFile::open(input.as_ref())?;
     let mut reader = Reader::new(input.file)?;
+    reader.set_raw(true);
     let plan = cut::Plan::new(&mut reader, start_ns, end_ns)?;
     let output = input.id.create_other(output.as_ref())?;
     plan.write(&mut reader, output).map(|(_, part)| part)
@@ -103,7 +105,9 @@ pub fn join_files<P: AsRef<Path>>(inputs: &[P], output: impl AsRef<Path>) -> Res
     for (index, path) in inputs.iter().enumerate() {
         let open = || {
             let input = InputFile::open(path.as_ref())?;
-            Ok((Reader::new(input.file)?, input.id))
+            let mut reader = Reader::new(input.file)?;
+            reader.set_raw(true);
+            Ok((reader, input.id))
         };
         let (reader, id) = open().map_err(|error| JoinError {
             input: Some(index),
@@ -274,6 +278,28 @@ impl FileId {
 /// The muxer flushes the output when it finalizes the file.
 fn create(path: &Path) -> Result<BufWriter<File>, RemuxError> {
     File::create(path).map(BufWriter::new).map_err(RemuxError::Open)
+}
+
+/// Reads the encrypted frames as they are in the file during a copy.
+fn copy_encrypted<R: Read + Seek, T>(reader: &mut Reader<R>, copy: impl FnOnce(&mut Reader<R>) -> T) -> T {
+    reader.set_raw(true);
+    let result = copy(reader);
+    reader.set_raw(false);
+    result
+}
+
+/// Fails if a track is encrypted, even if the reader has the key.
+fn check_is_clear<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
+    let header = reader.header();
+    let is_encrypted = |track: &Track| track.encryption.is_some();
+    let track = header.tracks.iter().position(is_encrypted);
+    match track.and_then(|index| header.track_number(index)) {
+        Some(track) => Err(ParseError::Encoded {
+            track,
+            encoding: TrackEncoding::Encrypted,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Fails if a track cannot be read.

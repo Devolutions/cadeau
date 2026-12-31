@@ -126,7 +126,7 @@ impl WebmProblem {
 /// Finds what is wrong in a file, without changing it.
 ///
 /// A long time between two pictures is not a problem: it is how a still screen is recorded. The frames of a track that is
-/// compressed or encrypted are not checked.
+/// compressed are not checked. An encrypted file does not need its key: everything but the frames themselves is checked.
 ///
 /// # Errors
 ///
@@ -141,10 +141,11 @@ pub fn webm_check(path: impl AsRef<Path>, check: WebmCheck) -> Result<WebmReport
 ///
 /// After a damaged part, the copy goes on at the next place that makes sense, which is usually the next key frame. The frame
 /// before that part is left out, since it can be damaged too, and so are the pictures that cannot be decoded. Times do not
-/// change, except those that are wrong. The output cannot be one of the other files. After an error, it can be incomplete.
+/// change, except those that are wrong. Frames that are encrypted are copied as they are. The output cannot be one of the other files. After an error, it can be incomplete.
 ///
 /// `header` is another recording, made with the same settings, in case the header of this one is lost. Only its tracks are used.
 /// The codec and the size of the picture are checked, but not everything can be: with other settings, the copy can be wrong.
+/// For an encrypted file, it must have the same key. This cannot be checked, nor the codec.
 ///
 /// # Errors
 ///
@@ -152,7 +153,8 @@ pub fn webm_check(path: impl AsRef<Path>, check: WebmCheck) -> Result<WebmReport
 ///   one.
 /// - [`WebmError::Nothing`]: there is no frame that can be saved.
 /// - [`WebmError::DifferentVideo`] and [`WebmError::DifferentAudio`]: the other recording has other settings.
-/// - [`WebmError::Encoded`]: a track is compressed or encrypted.
+/// - [`WebmError::DifferentKey`]: only one of the two recordings is encrypted, or they do not have the same key.
+/// - [`WebmError::Encoded`]: a track is compressed.
 pub fn webm_repair(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,

@@ -9,8 +9,12 @@
  * Cuts, joins and splits WebM files.
  *
  * The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters
- * and tags are kept. Files whose frames are compressed or encrypted are refused. Times are in nanoseconds. Paths are in
- * UTF-8. An output cannot be one of the inputs. After an error, it can be incomplete.
+ * and tags are kept. Files whose frames are compressed are refused. Times are in nanoseconds. Paths are in UTF-8. An
+ * output cannot be one of the inputs. After an error, it can be incomplete.
+ *
+ * Encrypted files do not need their key: the copy has the same frames, which need the same key. The time from one packet of
+ * sound to the next then tells how long they last. If they do not all last the same, the sound can end a little too early or
+ * too late.
  */
 
 #ifdef __cplusplus
@@ -38,11 +42,16 @@ extern "C" {
 	 * They must have the same video codec, depth, format and colors. The size can change, unless there is a display size.
 	 * Opus sound can be mono or stereo, and silence fills what is missing. Other sound codecs must be the same everywhere.
 	 *
+	 * Encrypted files must all have the same key ID. There is no silence for them, since it would not be encrypted: the sound
+	 * can have holes, where some players stop, and either all the files must have sound, or none. Two files that were encrypted
+	 * with the same key must not have the same IVs, or what they have can be read without the key. Joining them does not change
+	 * this.
+	 *
 	 * @param starts       Time of the output at which each file starts: there must be room for "count" values. It can be null.
 	 * @param failedInput  After an error, index of the file that has it, from 0, or "count" if it is not about one of them.
 	 *                     It can be null.
-	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_DIFFERENT_VIDEO and XMF_WEBM_ERROR_DIFFERENT_AUDIO mean that a file cannot
-	 *         follow the previous ones.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_DIFFERENT_AUDIO and
+	 *         XMF_WEBM_ERROR_DIFFERENT_KEY mean that a file cannot follow the previous ones. The output is then not touched.
 	 */
 	XMF_EXPORT int XmfWebM_JoinFiles(const char* const* inputPaths, uint32_t count, const char* outputPath, uint64_t* starts, uint32_t* failedInput);
 

@@ -121,6 +121,17 @@ impl Protection {
     }
 }
 
+/// Whether a frame can be one of an encrypted track, which starts with flags, then with an IV if it is encrypted.
+///
+/// No frame of VP8, VP9 or AV1 that is not encrypted starts like this.
+pub(crate) fn has_frame_header(data: &[u8]) -> bool {
+    const KNOWN_FLAGS: u8 = 3;
+
+    let is_long_enough = |flags: u8| flags & IS_ENCRYPTED == 0 || data.len() >= FRAME_HEADER_LEN;
+    data.first()
+        .is_some_and(|flags| flags & !KNOWN_FLAGS == 0 && is_long_enough(*flags))
+}
+
 /// Keys to read a file with.
 #[derive(Debug, Default)]
 pub(crate) struct Keys(Vec<Key>);

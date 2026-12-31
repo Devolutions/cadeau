@@ -18,11 +18,11 @@ use crate::ebml::{
 };
 use crate::files::{self, block, cluster, track, DELTA, KEYFRAME};
 
-const KEY_ID: &[u8] = b"the id of the key";
-const OTHER_ID: &[u8] = b"another id";
+pub(crate) const KEY_ID: &[u8] = b"the id of the key";
+pub(crate) const OTHER_ID: &[u8] = b"another id";
 
 /// Stream that depends on the key and on the IV, like AES in counter mode.
-struct TestCipher(u64);
+pub(crate) struct TestCipher(pub(crate) u64);
 
 impl FrameCipher for TestCipher {
     fn apply(&mut self, iv: [u8; 8], data: &mut [u8]) {
@@ -86,7 +86,7 @@ fn plain_file() -> Vec<u8> {
     muxer.finalize().unwrap().into_inner()
 }
 
-fn encrypted_file(key: u64, first_iv: u64) -> Vec<u8> {
+pub(crate) fn encrypted_file(key: u64, first_iv: u64) -> Vec<u8> {
     let header = header(Some(&Encryption::new(KEY_ID)));
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header.clone()).unwrap();
     muxer.set_cipher(TestCipher(key), first_iv).unwrap();
@@ -125,8 +125,18 @@ fn contains(file: &[u8], text: &[u8]) -> bool {
     file.windows(text.len()).any(|window| window == text)
 }
 
+/// Copies a file and encrypts all its tracks, or decrypts them without a key ID.
+pub(crate) fn change_key(file: &[u8], key_id: Option<&[u8]>) -> Vec<u8> {
+    let mut recording = Recording::parse_with(Cursor::new(file), keep_all()).unwrap();
+    match key_id {
+        Some(key_id) => recording.encrypt(Encryption::new(key_id), TestCipher(7), 1 << 40),
+        None => recording.add_cipher(KEY_ID, TestCipher(7)),
+    }
+    recording.remux(Cursor::new(Vec::new())).unwrap().into_inner()
+}
+
 /// Reads the frames of an encrypted file as they are stored.
-fn stored(file: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn stored(file: &[u8]) -> Vec<Vec<u8>> {
     // The parser of the tests does not know about encryption.
     let frames = crate::ebml::File::read(file.to_vec()).frames();
     frames.into_iter().map(|frame| frame.data).collect()

@@ -36,6 +36,8 @@ typedef enum
 	XMF_WEBM_ERROR_DIFFERENT_AUDIO = -1014,
 	/** The file has no video. */
 	XMF_WEBM_ERROR_NO_VIDEO = -1015,
+	/** The files do not have the same key, or only one of them is encrypted. */
+	XMF_WEBM_ERROR_DIFFERENT_KEY = -1017,
 } XmfWebMError;
 
 typedef enum

@@ -6,11 +6,12 @@ use std::fs;
 use std::io::Cursor;
 
 use xmf_webm::{
-    shorten, shorten_file, Chapter, CodecId, Dimensions, Frame, Muxer, Packet, Part, Reader, RemuxError, SegmentHeader,
-    Tag, TextCue, TextKind, Track, TrackNumber,
+    shorten, shorten_file, Chapter, CodecId, Dimensions, Frame, Muxer, Packet, ParseError, Part, Reader, RemuxError,
+    SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber,
 };
 
 use crate::corrupted::Random;
+use crate::encryption::{encrypted_file, TestCipher, KEY_ID};
 use crate::files::TempDir;
 
 const MS: u64 = 1_000_000;
@@ -349,4 +350,20 @@ fn files_that_cannot_be_used_change_nothing() {
     assert_eq!(fs::read(&input).unwrap(), file);
     assert_eq!(shorten_file(&input, &output, SECOND, is_active).unwrap().len(), 1);
     assert_eq!(fs::read(&output).unwrap(), shorten_bytes(&file, 1000).0);
+}
+
+#[test]
+fn encrypted_recordings_are_refused_even_with_the_key() {
+    let file = encrypted_file(7, 0);
+    for has_key in [false, true] {
+        let mut reader = Reader::new(Cursor::new(&file)).unwrap();
+        if has_key {
+            reader.add_cipher(KEY_ID, TestCipher(7));
+        }
+        let error = shorten(&mut reader, Cursor::new(Vec::new()), SECOND, |_, _| true).unwrap_err();
+        assert!(
+            matches!(error, RemuxError::Parse(ParseError::Encoded { .. })),
+            "{error:?}"
+        );
+    }
 }

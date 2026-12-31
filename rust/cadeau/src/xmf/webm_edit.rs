@@ -2,6 +2,9 @@
 //!
 //! The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters and tags
 //! are kept. An output cannot be one of the inputs. After an error, it can be incomplete.
+//!
+//! Encrypted files do not need their key: the copy has the same frames, which need the same key. If their packets of sound do not
+//! all last the same, the sound can end a little too early or too late.
 
 use core::fmt;
 use std::ffi::{c_char, CString};
@@ -79,9 +82,13 @@ impl std::error::Error for WebmJoinError {
 /// They must have the same video codec, depth, format and colors. The size can change, unless there is a display size. Opus sound can be
 /// mono or stereo, and silence fills what is missing. Other sound codecs must be the same everywhere.
 ///
+/// Encrypted files must all have the same key ID. There is no silence for them, since it would not be encrypted: the sound can have
+/// holes, and either all the files must have sound, or none.
+///
 /// # Errors
 ///
-/// [`WebmError::DifferentVideo`] and [`WebmError::DifferentAudio`] mean that a file cannot follow the previous ones.
+/// [`WebmError::DifferentVideo`], [`WebmError::DifferentAudio`] and [`WebmError::DifferentKey`] mean that a file cannot follow the
+/// previous ones.
 pub fn webm_join(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<Vec<Duration>, WebmJoinError> {
     let general = |error| WebmJoinError { input: None, error };
     let output = to_c_path(output.as_ref()).map_err(general)?;

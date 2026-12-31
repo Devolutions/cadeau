@@ -12,6 +12,7 @@ use xmf_webm::{
 };
 
 use crate::corrupted::Random;
+use crate::encryption::{change_key, stored, TestCipher, KEY_ID, OTHER_ID};
 use crate::files::{comparable_recordings, TempDir};
 
 const MS: u64 = 1_000_000;
@@ -53,6 +54,12 @@ impl Source {
             tags: Vec::new(),
             is_sorted: true,
         }
+    }
+
+    /// Uses a codec whose frames are not known: those of these files would not be valid after decryption.
+    fn with_unknown_codec(mut self) -> Self {
+        self.video = Track::video(CodecId::Other("V_TEST".into()), Dimensions::new(64, 48));
+        self
     }
 
     fn silent(mut self) -> Self {
@@ -878,5 +885,141 @@ fn damaged_files_are_handled() {
             corrupted.truncate(corrupted.len() - random.below(40) * random.below(2));
             edit(&corrupted);
         }
+    }
+}
+
+/// Checks that a copy only has frames of an encrypted file as they are there, and decrypts it.
+fn decrypt_copy(copy: &[u8], encrypted: &[&[u8]]) -> Vec<u8> {
+    let originals: Vec<_> = encrypted.iter().flat_map(|file| stored(file)).collect();
+    assert!(stored(copy).iter().all(|frame| originals.contains(frame)));
+    let header = Reader::new(Cursor::new(copy)).unwrap().header().clone();
+    assert!(header.tracks.iter().all(|track| track.encryption.is_some()));
+    change_key(copy, None)
+}
+
+#[test]
+fn encrypted_recordings_are_cut_and_split_like_others() {
+    let mut source = Source::new(10 * SECOND).with_unknown_codec();
+    source.text_name = Some("events");
+    source.texts = vec![(1_500 * MS, Some(5 * SECOND), "long"), (4 * SECOND, None, "short")];
+    source.chapters = vec![Chapter::new(5 * SECOND, "chapter")];
+    let clear = source.encode();
+    let encrypted = change_key(&clear, Some(KEY_ID));
+
+    for (start_ms, end_ms) in [
+        (0, None),
+        (0, Some(3_333)),
+        (2_500, Some(6_010)),
+        (7_000, None),
+        (9_990, None),
+    ] {
+        let end = end_ms.map(|end| end * MS);
+        let (expected, expected_part) = cut_bytes(&clear, start_ms * MS, end);
+        let (copy, part) = cut_bytes(&encrypted, start_ms * MS, end);
+        assert_eq!(part, expected_part);
+        assert_eq!(read(&decrypt_copy(&copy, &[&encrypted])), read(&expected));
+
+        // The key changes nothing, and still works afterwards.
+        let mut reader = open(encrypted.clone());
+        reader.add_cipher(KEY_ID, TestCipher(7));
+        let (same, _) = cut(&mut reader, start_ms * MS, end, Cursor::new(Vec::new())).unwrap();
+        assert!(same.into_inner() == copy);
+        reader.seek(0).unwrap();
+        let first = reader.next_frame().unwrap().unwrap();
+        assert_eq!(first.frame.data, b"0");
+    }
+
+    let limits = SplitLimits {
+        max_duration_ns: Some(3 * SECOND),
+        max_size: None,
+    };
+    let mut files = Vec::new();
+    let split_all = |file: &[u8]| {
+        let dir = TempDir::new("split_encrypted");
+        let input = dir.join("input.webm");
+        fs::write(&input, file).unwrap();
+        let parts = split_file(&input, limits, |number| dir.join(&format!("{number}.webm"))).unwrap();
+        (1..=parts.len())
+            .map(|number| fs::read(dir.join(&format!("{number}.webm"))).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let expected = split_all(&clear);
+    assert_eq!(expected.len(), 4);
+    for (copy, expected) in split_all(&encrypted).into_iter().zip(&expected) {
+        assert_eq!(read(&decrypt_copy(&copy, &[&encrypted])), read(expected));
+        files.push(copy);
+    }
+
+    // The parts can be joined again.
+    let (joined, starts) = join_bytes(&files).unwrap();
+    let (expected, expected_starts) = join_bytes(&expected).unwrap();
+    assert_eq!(starts, expected_starts);
+    // Chapters that are in several parts get other IDs.
+    let read_without_ids = |file: &[u8]| {
+        let mut content = read(file);
+        for chapter in &mut content.0.chapters {
+            chapter.uid = None;
+        }
+        content
+    };
+    let joined = decrypt_copy(&joined, &[&encrypted]);
+    assert_eq!(read_without_ids(&joined), read_without_ids(&expected));
+}
+
+#[test]
+fn nothing_is_added_to_encrypted_tracks() {
+    // Half a second is missing.
+    let mut short = Source::new(2 * SECOND).with_unknown_codec();
+    short.sound = Some((0, 1_500 * MS));
+    let short = change_key(&short.encode(), Some(KEY_ID));
+    let normal = Source::new(2 * SECOND).with_unknown_codec();
+    let normal = change_key(&normal.encode(), Some(KEY_ID));
+    let (joined, starts) = join_bytes(&[short.clone(), normal.clone()]).unwrap();
+    assert_eq!(starts, [0, 2 * SECOND]);
+    let (_, duration, frames) = read(&decrypt_copy(&joined, &[&short, &normal]));
+    assert_eq!(duration, 4 * SECOND);
+    let sound = of_track(&frames, 2);
+    let hole = sound.windows(2).find(|pair| pair[1].time_us - pair[0].time_us > 30_000);
+    let hole = hole.map(|pair| (pair[0].number(), pair[1].number()));
+    assert!(matches!(hole, Some((Some(74), Some(0 | 1)))), "{hole:?}");
+}
+
+#[test]
+fn encrypted_recordings_with_other_keys_are_not_joined() {
+    let source = Source::new(2 * SECOND);
+    let clear = source.encode();
+    let encrypted = change_key(&clear, Some(KEY_ID));
+    let other_key = change_key(&clear, Some(OTHER_ID));
+    let silent = change_key(&source.silent().encode(), Some(KEY_ID));
+
+    let dir = TempDir::new("join_encrypted");
+    let output = dir.join("output.webm");
+    let paths = [dir.join("1.webm"), dir.join("2.webm")];
+    let join_paths = |first: &[u8], second: &[u8]| {
+        fs::write(&output, b"untouched").unwrap();
+        fs::write(&paths[0], first).unwrap();
+        fs::write(&paths[1], second).unwrap();
+        let error = join_files(&paths, &output).unwrap_err();
+        assert_eq!(fs::read(&output).unwrap(), b"untouched");
+        (error.input, error.error)
+    };
+    for (first, second) in [
+        (&encrypted, &other_key),
+        (&encrypted, &clear),
+        (&clear, &encrypted),
+        (&clear, &silent),
+    ] {
+        let error = join_paths(first, second);
+        assert!(
+            matches!(error, (Some(1), RemuxError::Mismatch(Mismatch::Encryption(_)))),
+            "{error:?}"
+        );
+    }
+    for (first, second, input) in [(&encrypted, &silent, 1), (&silent, &encrypted, 0)] {
+        let error = join_paths(first, second);
+        assert!(
+            matches!(error, (Some(index), RemuxError::Mismatch(Mismatch::Audio(_))) if index == input),
+            "{error:?}"
+        );
     }
 }

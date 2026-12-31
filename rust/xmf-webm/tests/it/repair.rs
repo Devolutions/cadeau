@@ -11,6 +11,7 @@ use xmf_webm::{
 };
 
 use crate::corrupted::Random;
+use crate::encryption::{change_key, stored, KEY_ID, OTHER_ID};
 use crate::files::{comparable_recordings, TempDir};
 
 const MS: u64 = 1_000_000;
@@ -637,5 +638,84 @@ fn any_damage_gives_a_good_copy() {
                 repair_with(recovery);
             }
         }
+    }
+}
+
+/// Checks that the copy only has frames of the original, and returns them without encryption.
+fn decrypted_frames(copy: &[u8], original: &[u8]) -> Vec<Content> {
+    let originals: std::collections::HashSet<_> = stored(original).into_iter().collect();
+    assert!(stored(copy).iter().all(|frame| originals.contains(frame)));
+    frames(&change_key(copy, None))
+}
+
+#[test]
+fn encrypted_recordings_are_repaired_without_the_key() {
+    let clear = FINISHED.encode();
+    let encrypted = change_key(&clear, Some(KEY_ID));
+    assert_eq!(Recovery::new(Cursor::new(&encrypted[..])).unwrap().check().unwrap(), []);
+
+    let start = clusters(&encrypted)[6];
+    let mut damaged = encrypted.clone();
+    damaged[start + 1_000..start + 3_000].fill(0);
+    for damaged in [&damaged[..], &encrypted[..encrypted.len() / 2]] {
+        let mut recovery = Recovery::new(Cursor::new(damaged)).unwrap();
+        let is_right = |_: &Track, _: xmf_webm::Packet<'_>| panic!("encrypted pictures cannot be checked");
+        let (copy, problems) = recovery
+            .repair_and_check_pictures(Cursor::new(Vec::new()), is_right)
+            .unwrap();
+        assert_eq!(problems, recovery.check().unwrap());
+        let problem = problems[0];
+        assert!(matches!(
+            problem.kind,
+            ProblemKind::DamagedData | ProblemKind::Truncated
+        ));
+        let copy = copy.into_inner();
+        let frames = decrypted_frames(&copy, &encrypted);
+        let time = problem.time_ns / MS;
+        assert_complete_except(&frames, &clear, time, time + problem.duration_ns.max(60 * SECOND) / MS);
+        assert!(frames.iter().any(|frame| frame.1 + 100 >= time));
+    }
+
+    // A hole in the sound.
+    let mut source = Reader::new(Cursor::new(&encrypted[..])).unwrap();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), SOURCE.header()).unwrap();
+    source.add_cipher(KEY_ID, crate::encryption::TestCipher(7));
+    while let Some(packet) = source.next_frame().unwrap() {
+        let is_missing = (10 * SECOND..11 * SECOND).contains(&packet.frame.timestamp_ns);
+        if packet.frame.track.get() != 3 && !(packet.frame.track.get() == 2 && is_missing) {
+            muxer.write_frame(packet.frame).unwrap();
+        }
+    }
+    let file = change_key(&muxer.finalize().unwrap().into_inner(), Some(KEY_ID));
+    let problems = Recovery::new(Cursor::new(&file[..])).unwrap().check().unwrap();
+    assert_eq!(kinds(&problems), [ProblemKind::SoundGap]);
+    assert_eq!((problems[0].time_ns, problems[0].duration_ns), (10 * SECOND, SECOND));
+}
+
+#[test]
+fn header_of_an_encrypted_recording_can_be_used() {
+    let clear = SOURCE.encode();
+    let encrypted = change_key(&clear, Some(KEY_ID));
+    let other_key = change_key(&clear, Some(OTHER_ID));
+    let open =
+        |file: &[u8], other: &[u8]| Recovery::with_header_of(Cursor::new(file.to_vec()), Cursor::new(other.to_vec()));
+    let is_refused = |result: Result<Recovery<_>, RemuxError>, is_encryption: bool| match result {
+        Err(RemuxError::WrongHeader(mismatch)) => {
+            assert_eq!(matches!(mismatch, Mismatch::Encryption(_)), is_encryption);
+        }
+        result => panic!("{result:?}"),
+    };
+
+    let damaged = &encrypted[500..];
+    let (copy, _) = open(damaged, &encrypted)
+        .unwrap()
+        .repair(Cursor::new(Vec::new()))
+        .unwrap();
+    assert!(decrypted_frames(&copy.into_inner(), &encrypted).len() > 3_000);
+    // Frames that are not encrypted must not be in a track that tells that they are, nor the other way around.
+    is_refused(open(&clear[500..], &encrypted), true);
+    is_refused(open(damaged, &clear), false);
+    for other in [&clear, &other_key] {
+        is_refused(open(&encrypted, other), true);
     }
 }

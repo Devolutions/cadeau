@@ -43,11 +43,13 @@ pub enum Mismatch {
     Video(&'static str),
     /// The audio tracks are too different.
     Audio(&'static str),
+    /// They are not encrypted with the same key.
+    Encryption(&'static str),
 }
 
 impl fmt::Display for Mismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Video(reason) | Self::Audio(reason)) = self;
+        let (Self::Video(reason) | Self::Audio(reason) | Self::Encryption(reason)) = self;
         f.write_str(reason)
     }
 }
