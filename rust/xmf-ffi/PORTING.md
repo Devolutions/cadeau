@@ -587,3 +587,11 @@ On a computer that other programs used at the same time, with `seconds=0.2`, whi
 
 A change of less than about 8% can be missed, because all three takes must be over the limit. A warning is a reason to
 look, not a proof.
+
+### On GitHub
+
+The workflow `speed` does this on Windows x64, Linux x64 and Linux ARM64, each Monday and by hand, and compares with the
+last release. The table is in the summary of the run, with a warning for each slower case. It never blocks anything.
+With `FAIL_WHEN_SLOWER`, the weekly run is shown as failed when something is slower.
+
+To find the commit that made something slower, start it by hand with commits in between.

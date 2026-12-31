@@ -1,0 +1,145 @@
+# Finds what became slower since the last release. See "Speed checks" in rust/xmf-ffi/PORTING.md.
+name: speed
+on:
+  workflow_dispatch:
+    inputs:
+      old:
+        description: 'commit or tag to compare with, "latest" for the last release, or "same" to measure the noise'
+        default: "latest"
+        required: true
+  schedule:
+    - cron: '23 4 * * 1'
+  # To try this before it is on the default branch: the end of the name is the same as the input "old"
+  push:
+    branches: [ 'speed-try/*' ]
+env:
+  # With true, the weekly run is shown as failed when something is slower, and GitHub sends e-mails
+  FAIL_WHEN_SLOWER: false
+permissions:
+  actions: read
+  contents: read
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    outputs:
+      old: ${{ steps.get-old.outputs.old }}
+
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Get the commit to compare with
+        id: get-old
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.old || 'latest' }}
+        run: |
+          if ('${{ github.event_name }}' -eq 'schedule') {
+            $LastCommit = gh run list -w 'speed' -e 'schedule' -s 'completed' -L 1 --json 'headSha' --jq '.[].headSha'
+            if ($LastCommit -eq '${{ github.sha }}') {
+              echo "::notice::Nothing changed since the last run."
+              exit 0
+            }
+          }
+
+          $Old = $Env:OLD -Replace '^speed-try/', ''
+          if ($Old -eq 'latest') {
+            $Old = gh release view --json 'tagName' --jq '.tagName'
+          }
+          if ($Old -eq 'same') {
+            $Commit = '${{ github.sha }}'
+          } else {
+            $Commit = git rev-parse --verify --end-of-options "$Old^{commit}"
+            if ($LASTEXITCODE -ne 0) {
+              throw "There is no commit $Old."
+            }
+          }
+          git cat-file -e "${Commit}:rust/xmf-ffi/Cargo.toml"
+          if ($LASTEXITCODE -ne 0) {
+            $Message = "$Old still has the C library, which this workflow cannot build. Start it with a commit that has rust/xmf-ffi."
+            if ('${{ github.event_name }}' -ne 'schedule') {
+              throw $Message
+            }
+            echo "::notice::$Message"
+            exit 0
+          }
+          echo "old=$Commit" >> $Env:GITHUB_OUTPUT
+          echo "Compared with ``$Old``, which is $Commit." >> $Env:GITHUB_STEP_SUMMARY
+
+  compare:
+    name: Speed (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    needs: [preflight]
+    if: needs.preflight.outputs.old != ''
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win, x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - name: linux, x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux, arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+
+    steps:
+      - name: Check out the new commit
+        uses: actions/checkout@v6
+        with:
+          path: new
+
+      - name: Check out the old commit
+        if: needs.preflight.outputs.old != github.sha
+        uses: actions/checkout@v6
+        with:
+          path: old
+          ref: ${{ needs.preflight.outputs.old }}
+
+      # Each side has its own Rust version and its own target folder, so that no build is used for the other one
+      - name: Build
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($IsWindows) {
+            # As CMake does
+            $Env:RUSTFLAGS = '-Ctarget-feature=+crt-static'
+          }
+          foreach ($Side in 'old', 'new' | Where-Object { Test-Path $_ }) {
+            Push-Location $Side/rust
+            $Channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+            rustup toolchain install $Channel --profile minimal --target ${{ matrix.target }}
+            foreach ($Crate in 'xmf-ffi', 'xpp-ffi') {
+              cargo "+$Channel" rustc --release --locked --target ${{ matrix.target }} -p $Crate --lib --crate-type cdylib
+            }
+            Pop-Location
+          }
+          cd new/rust
+          cargo "+$Channel" build --release --locked --target ${{ matrix.target }} -p xmf-ffi --example library_speed
+
+      - name: Compare
+        shell: pwsh
+        run: |
+          $Program = 'new/rust/target/${{ matrix.target }}/release/examples/library_speed'
+          # A list even if there is only one
+          $Libraries = @('old', 'new' | Where-Object { Test-Path $_ } | ForEach-Object { "$_/rust/target/${{ matrix.target }}/release" })
+          & $Program @Libraries | Tee-Object -Variable Report
+          $ExitCode = $LASTEXITCODE
+
+          echo '## ${{ matrix.name }}' '' $Report >> $Env:GITHUB_STEP_SUMMARY
+          if ($ExitCode -notin 0, 2) {
+            throw "The program failed with exit code $ExitCode."
+          }
+          foreach ($Row in $Report -match '\*\*slower') {
+            $Cells = $Row.Split('|').Trim()
+            echo "::warning title=${{ matrix.name }}::$($Cells[1]): $($Cells[7].Replace('*', ''))"
+          }
+          $IsWeekly = '${{ github.event_name }}' -eq 'schedule'
+          exit ($ExitCode -and $IsWeekly -and $Env:FAIL_WHEN_SLOWER -eq 'true' ? 1 : 0)
