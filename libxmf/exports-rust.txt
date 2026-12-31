@@ -90,6 +90,14 @@ XmfOpusDecoder_Reset
 XmfRecorder_AddEvent
 XmfRecorder_SetTag
 XmfRecorder_UpdateFrame
+XmfRedactor_AddArea
+XmfRedactor_Close
+XmfRedactor_GetLostPictures
+XmfRedactor_GetRemainingTexts
+XmfRedactor_Open
+XmfRedactor_RemoveTags
+XmfRedactor_RemoveTexts
+XmfRedactor_Run
 XmfVideoDecoder_Decode
 XmfVideoDecoder_Flush
 XmfVideoDecoder_Free

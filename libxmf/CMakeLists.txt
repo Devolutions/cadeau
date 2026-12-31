@@ -13,6 +13,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfJpeg.h
     XmfLiveStream.h
     XmfRecorder.h
+    XmfRedactor.h
     XmfMp4Reader.h
     XmfMuxer.h
     XmfOpusDecoder.h

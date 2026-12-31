@@ -387,6 +387,69 @@ if (converter.Losses.HasFlag(XmfConverterLosses.Sound))
 converter.Run(outputPath);
 ```
 
+## Hide
+
+`XmfRedactor` makes a copy where areas of the screen are black during a time, for example over a password. Only the parts around this time
+are encoded again. The copy is checked before it appears.
+
+```c
+XmfRedactor* redactor = XmfRedactor_Open(path, &error);
+if (!redactor)
+	return false;
+
+XmfRedactArea area = { sizeof(area) };
+area.x = 100;
+area.y = 200;
+area.width = 300;
+area.height = 40;
+area.start = 5 * second;
+area.end = 9 * second;
+success = XmfRedactor_AddArea(redactor, &area) == 0 && XmfRedactor_Run(redactor, output_path, NULL, NULL) == 0;
+if (success && XmfRedactor_GetRemainingTexts(redactor) > 0)
+	puts("Some texts of this time are still there.");
+XmfRedactor_Close(redactor);
+```
+
+```rust,no_run
+use cadeau::xmf::redactor::{RedactArea, Redactor, RedactorError};
+use std::ops::ControlFlow;
+use std::time::Duration;
+
+fn hide(path: &str, output_path: &str) -> Result<(), RedactorError> {
+    let mut redactor = Redactor::open(path)?;
+    redactor.add_area(&RedactArea {
+        x: 100,
+        y: 200,
+        width: 300,
+        height: 40,
+        time: Duration::from_secs(5)..Duration::from_secs(9),
+        picture_size: None,
+    })?;
+    let summary = redactor.run(output_path, |_| ControlFlow::Continue(()))?;
+    if summary.remaining_texts > 0 {
+        println!("Some texts of this time are still there.");
+    }
+    Ok(())
+}
+```
+
+```csharp
+using var redactor = new XmfRedactor(path);
+redactor.AddArea(new XmfRedactArea { X = 100, Y = 200, Width = 300, Height = 40, Start = 5 * Second, End = 9 * Second });
+
+// It can also have an IProgress<double> and a CancellationToken.
+redactor.Run(outputPath);
+if (redactor.RemainingTexts > 0)
+{
+    Console.WriteLine("Some texts of this time are still there.");
+}
+```
+
+- The original does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
+- Texts of this time stay unless you remove them with `XmfRedactor_RemoveTexts`. `XmfRedactor_RemoveTags` removes the title and the tags.
+- The sound stays, and so does the same content at another time or place on the screen.
+- The number of pictures stays. When somebody types a password, it tells the length.
+
 ## Encrypt
 
 A WebM file can be encrypted with AES-128. This makes an encrypted copy of a file, and deletes nothing:

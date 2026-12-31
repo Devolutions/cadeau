@@ -46,6 +46,8 @@ typedef enum
 	XMF_WEBM_ERROR_TRACK = -1019,
 	/** The application cancelled the work. */
 	XMF_WEBM_ERROR_CANCELLED = -1020,
+	/** An area is not black in the copy, which was removed. See XmfRedactor.h. */
+	XMF_WEBM_ERROR_NOT_HIDDEN = -1021,
 } XmfWebMError;
 
 typedef enum

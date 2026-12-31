@@ -1,10 +1,8 @@
 //! Encodes the video of recordings again, with another codec.
 
 use core::fmt;
-use std::any::Any;
-use std::ffi::{c_int, c_void, CString};
+use std::ffi::{c_int, CString};
 use std::ops::ControlFlow;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,6 +15,7 @@ use xmf_sys::{
 };
 
 use crate::xmf::decoder::DecodeError;
+use crate::xmf::progress::with_progress;
 use crate::xmf::recorder::RecorderCodec;
 use crate::xmf::webm::WebmError;
 
@@ -199,15 +198,10 @@ impl Converter {
         progress: impl FnMut(f64) -> ControlFlow<()>,
     ) -> Result<u64, ConverterError> {
         let path = c_path(path.as_ref())?;
-        let mut caller = Caller { progress, panic: None };
-        let context: *mut c_void = ptr_of(&mut caller).cast();
-        let function = function_for(&caller);
-        // SAFETY: The converter is valid, and the path is a null-terminated string. The function has the type of the context, which
-        // nothing else uses during the call.
-        let result = unsafe { XmfConverter_Run(self.ptr, path.as_ptr(), Some(function), context) };
-        if let Some(panic) = caller.panic {
-            resume_unwind(panic);
-        }
+        let result = with_progress(progress, |function, context| {
+            // SAFETY: The converter is valid, and the path is a null-terminated string. The function can be called with the context.
+            unsafe { XmfConverter_Run(self.ptr, path.as_ptr(), Some(function), context) }
+        });
         ConverterError::check(result)?;
         // SAFETY: The converter is valid.
         Ok(unsafe { XmfConverter_GetLostPictures(self.ptr) })
@@ -218,47 +212,6 @@ impl Drop for Converter {
     fn drop(&mut self) {
         // SAFETY: The converter is owned, and not used again.
         unsafe { XmfConverter_Close(self.ptr) };
-    }
-}
-
-/// What the library gives back to [`report`].
-struct Caller<F> {
-    progress: F,
-    /// Panic of the function, which must not go through the library.
-    panic: Option<Box<dyn Any + Send>>,
-}
-
-fn ptr_of<F>(caller: &mut Caller<F>) -> *mut Caller<F> {
-    caller
-}
-
-/// Returns [`report`] for the type of a caller, which has no name.
-fn function_for<F: FnMut(f64) -> ControlFlow<()>>(
-    _: &Caller<F>,
-) -> unsafe extern "C" fn(*mut c_void, u64, u64) -> bool {
-    report::<F>
-}
-
-/// # Safety
-///
-/// `context` must be a valid `Caller<F>` that nothing else uses.
-unsafe extern "C" fn report<F: FnMut(f64) -> ControlFlow<()>>(context: *mut c_void, done: u64, total: u64) -> bool {
-    // SAFETY: Same contract.
-    let caller = unsafe { &mut *context.cast::<Caller<F>>() };
-    if caller.panic.is_some() {
-        return false;
-    }
-    let progress = if total == 0 {
-        0.0
-    } else {
-        (done as f64 / total as f64).min(1.0)
-    };
-    match catch_unwind(AssertUnwindSafe(|| (caller.progress)(progress))) {
-        Ok(flow) => flow.is_continue(),
-        Err(panic) => {
-            caller.panic = Some(panic);
-            false
-        }
     }
 }
 

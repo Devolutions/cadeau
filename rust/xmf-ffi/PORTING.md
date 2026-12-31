@@ -485,6 +485,20 @@ FFmpeg 9.1 cannot decrypt WebM itself. It also reads WebVTT in its demuxer: afte
 - H.264 encoders add key frames when the whole screen changes, so there can be more than the interval asks for.
 - Encrypted recordings must be decrypted first. Copies of MP4 files only have the video for now, and `XmfConverter_GetLosses` tells it.
 
+## Redactor
+
+`XmfRedactor_*` are new. They are the C interface of `Redactor` in `xmf-media`, which is a `Rewrite` that fills the areas before the
+pictures are encoded again.
+
+- A part of the recording is a group: from a key frame to the next one. A group before an encoded one is encoded too when it can have
+  frames that are not shown, up to 250 pictures before: an encoder can put what comes next in them (`encode_what_shows_next`).
+- The finished file is read again before it gets its name, and the areas are measured. Inside of an area, 16 pixels from its sides, a
+  sample can be 16 levels from black. Encoders make up to 6. The average of a smaller area can be 32 from it, and they make up to 13.
+- An area that hides nothing is an error, since the application is wrong about the recording.
+- `style` has one value. Black is the only one that leaves nothing of the content.
+- Files that are encrypted, have transparency or several videos, and MP4 files with sound or events are refused: something would be lost,
+  or stay, without a warning. `rewrite_file` does not copy the other tracks of MP4 files yet.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in

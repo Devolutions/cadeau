@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ops::ControlFlow;
 use core::ptr;
 
-use xmf_media::{Converter, ConverterSettings, Losses, VideoCodec};
+use xmf_media::{Converter, ConverterSettings, Losses, Progress, VideoCodec};
 
 use crate::codec::Codec;
 use crate::media_error::{rewrite_code, to_code};
@@ -13,6 +13,26 @@ use crate::{guard, path};
 
 /// Function that receives the progress, and returns `false` to cancel.
 pub type XmfConverterProgress = Option<unsafe extern "C" fn(context: *mut c_void, done: u64, total: u64) -> bool>;
+
+/// Returns a function that calls the one of the application, if there is one.
+///
+/// # Safety
+///
+/// While the result is in use, it must be possible to call `progress` with `context` on this thread. It must not unwind.
+pub(crate) unsafe fn to_callback(
+    progress: XmfConverterProgress,
+    context: *mut c_void,
+) -> impl FnMut(Progress) -> ControlFlow<()> {
+    move |part| {
+        // SAFETY: The caller guarantees that this is possible.
+        let goes_on = progress.map_or(true, |progress| unsafe { progress(context, part.done, part.total) });
+        if goes_on {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+}
 
 /// Encodes the video of a recording again.
 #[derive(Debug)]
@@ -184,15 +204,9 @@ pub unsafe extern "C" fn XmfConverter_Run(
         let (Some(converter), Some(path)) = (converter, path) else {
             return ERROR_ARGUMENT;
         };
-        let result = converter.converter.run(path, converter.settings, |part| {
-            // SAFETY: The caller guarantees that this is possible.
-            let goes_on = progress.map_or(true, |progress| unsafe { progress(context, part.done, part.total) });
-            if goes_on {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(())
-            }
-        });
+        // SAFETY: Same contract.
+        let progress = unsafe { to_callback(progress, context) };
+        let result = converter.converter.run(path, converter.settings, progress);
         result.map_or_else(|error| rewrite_code(&error), |()| 0)
     })
 }

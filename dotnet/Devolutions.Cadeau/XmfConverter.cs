@@ -1,6 +1,5 @@
 using Microsoft.Win32.SafeHandles;
 using System;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -59,10 +58,6 @@ namespace Devolutions.Cadeau
             }
         }
 
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        [return: MarshalAs(UnmanagedType.U1)]
-        private delegate bool ProgressFunction(IntPtr context, ulong done, ulong total);
-
         private static class Ffi
         {
             private const string Lib = "xmf";
@@ -93,7 +88,7 @@ namespace Devolutions.Cadeau
             public static extern uint GetLosses(ConverterHandle converter);
 
             [DllImport(Lib, EntryPoint = "XmfConverter_Run")]
-            public static extern int Run(ConverterHandle converter, byte[] outputPath, ProgressFunction progress, IntPtr context);
+            public static extern int Run(ConverterHandle converter, byte[] outputPath, XmfProgress.Function progress, IntPtr context);
 
             [DllImport(Lib, EntryPoint = "XmfConverter_GetLostPictures")]
             public static extern ulong GetLostPictures(ConverterHandle converter);
@@ -112,7 +107,7 @@ namespace Devolutions.Cadeau
             this.handle = Ffi.Open(Encoding.UTF8.GetBytes(inputPath + "\0"), out int error);
             if (this.handle == null || this.handle.IsInvalid)
             {
-                throw ToException(error);
+                throw XmfProgress.ToException(error);
             }
         }
 
@@ -179,92 +174,20 @@ namespace Devolutions.Cadeau
                 throw new ArgumentNullException(nameof(outputPath));
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            var caller = new Caller(progress, cancellationToken);
-            GCHandle context = GCHandle.Alloc(caller);
-            int result;
-            try
-            {
-                result = Ffi.Run(this.handle, Encoding.UTF8.GetBytes(outputPath + "\0"), Report, GCHandle.ToIntPtr(context));
-            }
-            finally
-            {
-                context.Free();
-            }
-
-            caller.Error?.Throw();
-            if (result == (int)XmfWebMError.Cancelled)
-            {
-                throw new OperationCanceledException(cancellationToken);
-            }
-
+            byte[] path = Encoding.UTF8.GetBytes(outputPath + "\0");
+            int result = XmfProgress.Run(
+                (report, context) => Ffi.Run(this.handle, path, report, context),
+                progress,
+                cancellationToken);
             if (result < 0)
             {
-                throw ToException(result);
+                throw XmfProgress.ToException(result);
             }
         }
 
         public void Dispose()
         {
             this.handle.Dispose();
-        }
-
-        /// <summary>What the library gives back to <see cref="OnProgress"/>.</summary>
-        private sealed class Caller
-        {
-            private readonly IProgress<double> progress;
-            private readonly CancellationToken cancellationToken;
-
-            public Caller(IProgress<double> progress, CancellationToken cancellationToken)
-            {
-                this.progress = progress;
-                this.cancellationToken = cancellationToken;
-            }
-
-            /// <summary>Exception of the application, which must not go through the library.</summary>
-            public ExceptionDispatchInfo Error { get; private set; }
-
-            public bool Report(ulong done, ulong total)
-            {
-                try
-                {
-                    if (this.Error != null || this.cancellationToken.IsCancellationRequested)
-                    {
-                        return false;
-                    }
-
-                    this.progress?.Report(total == 0 ? 0 : Math.Min(1, (double)done / total));
-                    return true;
-                }
-                catch (Exception exception)
-                {
-                    this.Error = ExceptionDispatchInfo.Capture(exception);
-                    return false;
-                }
-            }
-        }
-
-        // The delegate stays alive, and its method is static, since iOS cannot call another one.
-        private static readonly ProgressFunction Report = OnProgress;
-
-        [MonoPInvokeCallback(typeof(ProgressFunction))]
-        private static bool OnProgress(IntPtr context, ulong done, ulong total)
-        {
-            return ((Caller)GCHandle.FromIntPtr(context).Target).Report(done, total);
-        }
-
-        /// <summary>The compiler for iOS finds this attribute by its name.</summary>
-        [AttributeUsage(AttributeTargets.Method)]
-        private sealed class MonoPInvokeCallbackAttribute : Attribute
-        {
-            public MonoPInvokeCallbackAttribute(Type type) { }
-        }
-
-        private static Exception ToException(int error)
-        {
-            return error <= (int)XmfDecodeError.Argument && error > (int)XmfDecodeError.Argument - 99
-                ? new XmfDecodeException((XmfDecodeError)error)
-                : (Exception)new XmfWebMException((XmfWebMError)error);
         }
     }
 }

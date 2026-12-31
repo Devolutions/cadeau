@@ -1,0 +1,239 @@
+using Microsoft.Win32.SafeHandles;
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace Devolutions.Cadeau
+{
+    /// <summary>What replaces the content of an area.</summary>
+    public enum XmfRedactStyle : uint
+    {
+        /// <summary>Nothing of the content stays.</summary>
+        Black = 0,
+    }
+
+    /// <summary>Area to hide during a time. See <see cref="XmfRedactor.AddArea"/>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XmfRedactArea
+    {
+        internal uint StructSize;
+
+        public XmfRedactStyle Style;
+
+        /// <summary>In pixels of the pictures, from the left.</summary>
+        public uint X;
+
+        /// <summary>In pixels of the pictures, from the top.</summary>
+        public uint Y;
+
+        public uint Width;
+
+        public uint Height;
+
+        /// <summary>
+        /// Width of the pictures that the area is for, or 0 for the size that the file tells, which is the first one.
+        /// </summary>
+        /// <remarks>
+        /// The size can change during a recording. Pictures of another size become entirely black during this time, since the area has
+        /// no meaning there. When the size changes in the middle, add an area for each part of the time.
+        /// </remarks>
+        public uint PictureWidth;
+
+        /// <summary>Height of the pictures that the area is for, or 0. See <see cref="PictureWidth"/>.</summary>
+        public uint PictureHeight;
+
+        /// <summary>In nanoseconds.</summary>
+        public ulong Start;
+
+        /// <summary>In nanoseconds. It can be <see cref="ulong.MaxValue"/>, for all the rest.</summary>
+        public ulong End;
+    }
+
+    /// <summary>
+    /// Hides parts of a finished recording in a copy: areas of the pictures, texts and tags. This is for example for a password that was
+    /// on the screen. A redactor can be used from any thread, but only by one at a time.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
+    /// copy does not have what was there. Only the parts around these times are encoded again, with a little loss. The rest is copied
+    /// without a change. The sound stays. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments
+    /// and SRT subtitles in Matroska files.
+    /// </para>
+    /// <para>
+    /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
+    /// from 100 ms before.
+    /// </para>
+    /// <para>
+    /// This does not hide the original file, which does not change: delete it if nobody must see it, with the thumbnails, clips and copies
+    /// made before. It does not hide the same content at another time or place on the screen, in the sound, and in the texts, unless they
+    /// are removed. The number of pictures stays: when somebody types a password, there is one for each key, which tells its length. The
+    /// rest of these pictures was encoded a little differently because of the hidden content, in a way that cannot be seen: somebody who
+    /// has the exact screen could try passwords until everything is the same.
+    /// </para>
+    /// </remarks>
+    public sealed class XmfRedactor : IDisposable
+    {
+        private readonly RedactorHandle handle;
+
+        private sealed class RedactorHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            private RedactorHandle() : base(ownsHandle: true) { }
+
+            protected override bool ReleaseHandle()
+            {
+                Ffi.Close(this.handle);
+                return true;
+            }
+        }
+
+        private static class Ffi
+        {
+            private const string Lib = "xmf";
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_Open")]
+            public static extern RedactorHandle Open(byte[] inputPath, out int error);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_Close")]
+            public static extern void Close(IntPtr redactor);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_AddArea")]
+            public static extern int AddArea(RedactorHandle redactor, in XmfRedactArea area);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_RemoveTexts")]
+            public static extern int RemoveTexts(RedactorHandle redactor, ulong start, ulong end);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_RemoveTags")]
+            public static extern void RemoveTags(RedactorHandle redactor);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_Run")]
+            public static extern int Run(RedactorHandle redactor, byte[] outputPath, XmfProgress.Function progress, IntPtr context);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_GetRemainingTexts")]
+            public static extern ulong GetRemainingTexts(RedactorHandle redactor);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_GetLostPictures")]
+            public static extern ulong GetLostPictures(RedactorHandle redactor);
+        }
+
+        /// <summary>Opens a WebM or MP4 file. Its content tells which one it is, and not its name.</summary>
+        /// <exception cref="XmfWebMException">
+        /// The file cannot be read, has no video, or is encrypted: <see cref="XmfWebMEncryption.ChangeKey"/> makes a copy without encryption.
+        /// </exception>
+        /// <exception cref="XmfDecodeException">
+        /// There is no decoder for the video, it has transparency, or there are several ones. This is also for an MP4 file with sound or
+        /// events, which cannot be copied yet.
+        /// </exception>
+        public XmfRedactor(string inputPath)
+        {
+            if (inputPath == null)
+            {
+                throw new ArgumentNullException(nameof(inputPath));
+            }
+
+            this.handle = Ffi.Open(Encoding.UTF8.GetBytes(inputPath + "\0"), out int error);
+            if (this.handle == null || this.handle.IsInvalid)
+            {
+                throw XmfProgress.ToException(error);
+            }
+        }
+
+        /// <summary>
+        /// Hides an area during a time. It grows to even positions, so it can be a little larger. There can be several ones, also at the
+        /// same time.
+        /// </summary>
+        /// <exception cref="XmfWebMException">
+        /// The area is empty or not entirely in the pictures, or the time is empty or starts after the end of the recording: nothing
+        /// would be hidden there.
+        /// </exception>
+        public void AddArea(XmfRedactArea area)
+        {
+            area.StructSize = (uint)Marshal.SizeOf<XmfRedactArea>();
+            Check(Ffi.AddArea(this.handle, in area));
+        }
+
+        /// <summary>
+        /// Removes the events, subtitles and chapters of a time, also those that only have a part in it, and from 100 ms before. Without
+        /// this, they stay: see <see cref="RemainingTexts"/>.
+        /// </summary>
+        /// <param name="start">In nanoseconds.</param>
+        /// <param name="end">In nanoseconds. It can be <see cref="ulong.MaxValue"/>, for all the rest.</param>
+        /// <exception cref="XmfWebMException">The time is empty or starts after the end of the recording.</exception>
+        public void RemoveTexts(ulong start, ulong end)
+        {
+            Check(Ffi.RemoveTexts(this.handle, start, end));
+        }
+
+        /// <summary>
+        /// Removes the title of the file and all its tags, which have no time. The names of the tracks stay.
+        /// </summary>
+        public void RemoveTags()
+        {
+            Ffi.RemoveTags(this.handle);
+        }
+
+        /// <summary>
+        /// After <see cref="Run"/>, how many events, subtitles and chapters of the time of an area are still in the copy. They can tell
+        /// what is hidden.
+        /// </summary>
+        public ulong RemainingTexts => Ffi.GetRemainingTexts(this.handle);
+
+        /// <summary>
+        /// After <see cref="Run"/>, how many pictures could not be decoded. They are not in the copy, and the one before stays on the
+        /// screen.
+        /// </summary>
+        public ulong LostPictures => Ffi.GetLostPictures(this.handle);
+
+        /// <summary>
+        /// Writes the copy, then reads it again to check that the areas are black. This can take minutes, so do not call it on the thread
+        /// of a window.
+        /// </summary>
+        /// <remarks>
+        /// The copy appears when it is complete and right: until then, it is in the same folder with ".part" after its name. After an
+        /// exception, there is no copy, and a file that was there before is the same.
+        /// </remarks>
+        /// <param name="outputPath">
+        /// Path of the copy. A file that is already there is replaced, but it cannot be the recording.
+        /// </param>
+        /// <param name="progress">
+        /// Receives a number from 0 to 1, several times per second. If it throws an exception, the work stops, and this method throws the
+        /// same one.
+        /// </param>
+        /// <param name="cancellationToken">Stops the work.</param>
+        /// <exception cref="OperationCanceledException">The token stopped the work.</exception>
+        /// <exception cref="XmfWebMException">
+        /// The recording cannot be read, the copy cannot be written, there is nothing to hide (<see cref="XmfWebMError.Nothing"/>), or an
+        /// area is not black in the copy (<see cref="XmfWebMError.NotHidden"/>).
+        /// </exception>
+        /// <exception cref="XmfDecodeException">
+        /// The pictures cannot be encoded again, for example if they have more than 8 bits.
+        /// </exception>
+        public void Run(string outputPath, IProgress<double> progress = null, CancellationToken cancellationToken = default)
+        {
+            if (outputPath == null)
+            {
+                throw new ArgumentNullException(nameof(outputPath));
+            }
+
+            byte[] path = Encoding.UTF8.GetBytes(outputPath + "\0");
+            Check(XmfProgress.Run(
+                (report, context) => Ffi.Run(this.handle, path, report, context),
+                progress,
+                cancellationToken));
+        }
+
+        public void Dispose()
+        {
+            this.handle.Dispose();
+        }
+
+        private static void Check(int result)
+        {
+            if (result < 0)
+            {
+                throw XmfProgress.ToException(result);
+            }
+        }
+    }
+}

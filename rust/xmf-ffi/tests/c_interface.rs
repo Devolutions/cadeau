@@ -135,6 +135,7 @@ fn exports_are_listed() {
         include_str!("../src/opus_decoder.rs"),
         include_str!("../src/preview.rs"),
         include_str!("../src/recorder.rs"),
+        include_str!("../src/redactor.rs"),
         include_str!("../src/video_decoder.rs"),
         include_str!("../src/vpx/decoder.rs"),
         include_str!("../src/vpx/encoder.rs"),

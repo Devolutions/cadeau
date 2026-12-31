@@ -7,6 +7,7 @@ mod converter;
 mod decoder;
 mod macros;
 mod preview;
+mod redactor;
 mod vpx;
 mod webm;
 
@@ -73,6 +74,7 @@ pub use decoder::*;
 pub use preview::*;
 #[doc(inline)]
 pub use raw::global::*;
+pub use redactor::*;
 pub use vpx::*;
 pub use webm::*;
 
@@ -149,6 +151,16 @@ pub mod raw {
             fn XmfConverter_GetLosses(converter: *const XmfConverter) -> u32,
             fn XmfConverter_Run(converter: *mut XmfConverter, outputPath: *const c_char, progress: XmfConverterProgress, context: *mut c_void) -> c_int,
             fn XmfConverter_GetLostPictures(converter: *const XmfConverter) -> u64,
+
+            // Redactor
+            fn XmfRedactor_Open(inputPath: *const c_char, error: *mut c_int) -> *mut XmfRedactor,
+            fn XmfRedactor_Close(redactor: *mut XmfRedactor) -> (),
+            fn XmfRedactor_AddArea(redactor: *mut XmfRedactor, area: *const XmfRedactArea) -> c_int,
+            fn XmfRedactor_RemoveTexts(redactor: *mut XmfRedactor, start: u64, end: u64) -> c_int,
+            fn XmfRedactor_RemoveTags(redactor: *mut XmfRedactor) -> (),
+            fn XmfRedactor_Run(redactor: *mut XmfRedactor, outputPath: *const c_char, progress: XmfRedactorProgress, context: *mut c_void) -> c_int,
+            fn XmfRedactor_GetRemainingTexts(redactor: *const XmfRedactor) -> u64,
+            fn XmfRedactor_GetLostPictures(redactor: *const XmfRedactor) -> u64,
 
             // MP4 reader
             fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Reader,

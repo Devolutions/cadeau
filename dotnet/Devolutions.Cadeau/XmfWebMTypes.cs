@@ -68,6 +68,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>The application cancelled the work.</summary>
         Cancelled = -1020,
+
+        /// <summary>An area is not black in the copy, which was removed. See <see cref="XmfRedactor"/>.</summary>
+        NotHidden = -1021,
     }
 
     public class XmfWebMException : IOException

@@ -33,6 +33,7 @@ pub const XMF_WEBM_ERROR_DIFFERENT_KEY: c_int = -1017;
 pub const XMF_WEBM_ERROR_UNSUPPORTED: c_int = -1018;
 pub const XMF_WEBM_ERROR_TRACK: c_int = -1019;
 pub const XMF_WEBM_ERROR_CANCELLED: c_int = -1020;
+pub const XMF_WEBM_ERROR_NOT_HIDDEN: c_int = -1021;
 
 pub const XMF_WEBM_CONTAINER_WEBM: u32 = 1;
 pub const XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS: u32 = 1;

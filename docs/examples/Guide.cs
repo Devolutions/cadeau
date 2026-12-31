@@ -19,6 +19,7 @@ int count = Decode("guide.webm");
 SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
 Convert("guide.webm", "guide.mp4");
+Hide("guide.webm", "guide-hidden.webm");
 Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
@@ -158,6 +159,21 @@ void Convert(string path, string outputPath)
 
     // It can also have an IProgress<double> and a CancellationToken.
     converter.Run(outputPath);
+}
+
+void Hide(string path, string outputPath)
+{
+    const ulong Second = 1_000_000_000;
+
+    using var redactor = new XmfRedactor(path);
+    redactor.AddArea(new XmfRedactArea { X = 100, Y = 200, Width = 300, Height = 40, Start = 5 * Second, End = 9 * Second });
+
+    // It can also have an IProgress<double> and a CancellationToken.
+    redactor.Run(outputPath);
+    if (redactor.RemainingTexts > 0)
+    {
+        Console.WriteLine("Some texts of this time are still there.");
+    }
 }
 
 void Encrypt(string path, string outputPath, byte[] key)

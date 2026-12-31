@@ -8,6 +8,7 @@
 #include "XmfLiveStream.h"
 #include "XmfPreview.h"
 #include "XmfRecorder.h"
+#include "XmfRedactor.h"
 #include "XmfVideoDecoder.h"
 #include "XmfWebMEdit.h"
 #include "XmfWebMEncryption.h"
@@ -201,6 +202,30 @@ static bool convert(const char* path, const char* output_path)
 	return success;
 }
 
+static bool hide(const char* path, const char* output_path)
+{
+	const uint64_t second = 1000000000;
+	int error;
+	bool success;
+
+	XmfRedactor* redactor = XmfRedactor_Open(path, &error);
+	if (!redactor)
+		return false;
+
+	XmfRedactArea area = { sizeof(area) };
+	area.x = 100;
+	area.y = 200;
+	area.width = 300;
+	area.height = 40;
+	area.start = 5 * second;
+	area.end = 9 * second;
+	success = XmfRedactor_AddArea(redactor, &area) == 0 && XmfRedactor_Run(redactor, output_path, NULL, NULL) == 0;
+	if (success && XmfRedactor_GetRemainingTexts(redactor) > 0)
+		puts("Some texts of this time are still there.");
+	XmfRedactor_Close(redactor);
+	return success;
+}
+
 static bool encrypt(const char* path, const char* output_path, const uint8_t* key)
 {
 	const char* key_id = "recording 1"; // Anyone can read it in the file.
@@ -215,6 +240,7 @@ int main(void)
 	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
 	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm") &&
 	               convert("guide.webm", "guide.mp4") &&
+	               hide("guide.webm", "guide-hidden.webm") &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&
 	               convert_matroska("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
