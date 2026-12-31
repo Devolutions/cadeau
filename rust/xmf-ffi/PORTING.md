@@ -316,6 +316,11 @@ $env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-
 `XmfWebM_CutFile`, `XmfWebM_JoinFiles` and `XmfWebM_SplitFile` are new. They call `cut_file`, `join_files` and `split_file` of `xmf-webm`,
 see its notes.
 
+## Live streams
+
+`XmfLiveStream_*` are new. They call `LiveStream` of `xmf-webm`, see its notes. The name has no format, so that streams of fragmented MP4, which
+the recorder makes with H.264, can be added without new functions: the first bytes tell the format.
+
 ## Opus decoder
 
 `XmfOpusDecoder_*` are new. They call the decoder of `xmf-opus`, and remove the delay of the encoder and the padding of WebM.

@@ -162,6 +162,23 @@ times again.
 - Frames are sorted by time if they are less than a second away from their place.
 - Encrypted or compressed tracks are refused, and damaged parts are left out.
 
+## Joining a live stream late
+
+`LiveStream` is not in libxmf. It receives a live stream in pieces of any size, and gives the header and what comes since the last
+keyframe.
+
+- The main track is the first video track, or the first audio track if there is no video.
+- A start is a copy of the header without what depends on positions (seek head, cues, padding, checksums), a new cluster with the
+  timecode of the original one, and the bytes from the keyframe on, as they are. A keyframe only counts once it is complete.
+- Only the structure and the flags of the blocks are read, so frames can be encrypted. A `BlockGroup` is a keyframe when it has no
+  reference.
+- An unknown element after the header is an error, since this is how missing bytes are found. A missing piece that ends between two
+  elements is not found.
+- The segment and the first cluster of a start have an unknown size, whatever they had.
+- Sound starts with the keyframe. Opus is only exact after 80 ms.
+- Tested with streams of the recorder and of FFmpeg, in Chromium 156 and FFmpeg. Media Source in Chromium refuses those that FFmpeg
+  makes with sound, also from their beginning, since their blocks are not sorted by time.
+
 ## VP9
 
 libwebm leaves the codec private data to its caller, and libxmf never wrote any for VP9. It is optional, so nothing changes

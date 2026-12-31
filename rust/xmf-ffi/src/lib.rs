@@ -19,6 +19,7 @@ mod decode_error;
 mod events;
 mod image;
 mod interleave;
+mod live_stream;
 mod mp4;
 mod mp4_reader;
 mod mp4_remux;
@@ -46,6 +47,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use buffer::*;
 pub use image::*;
+pub use live_stream::*;
 pub use mp4_reader::*;
 pub use mp4_remux::*;
 pub use opus_decoder::*;

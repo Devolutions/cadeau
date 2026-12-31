@@ -4,6 +4,7 @@
 //! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a seekable file.
 //!   [`remux_file`] does the same from one path to another.
 //! - [`Reader`] returns the frames of a file, from the start or from any time, even while the file is being written.
+//! - [`LiveStream`] lets a player join a live stream after its start.
 //! - [`Track::text`], [`Chapter`] and [`Tag`] add subtitles or events, marks and information.
 //! - [`Av1Config`] reads the settings that the track of an AV1 stream needs, and [`Vp9Config`] those of a VP9 stream.
 //!
@@ -51,6 +52,7 @@ mod ebml;
 mod edit;
 mod encoding;
 mod header;
+mod live;
 mod metadata;
 mod mux;
 mod opus;
@@ -68,6 +70,7 @@ pub use header::{
     Dimensions, DisplayUnit, Interlacing, MasteringMetadata, Projection, SegmentHeader, StereoMode, Track, TrackNumber,
     TrackSettings, VideoSettings,
 };
+pub use live::{LiveStart, LiveStream};
 pub use metadata::{Chapter, ChapterTitle, SimpleTag, Tag, TagTarget};
 pub use mux::{Frame, MuxError, Muxer};
 pub use parse::ParseError;

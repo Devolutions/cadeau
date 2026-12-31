@@ -1,6 +1,7 @@
 pub mod bip_buffer;
 pub mod decoder;
 pub mod image;
+pub mod live_stream;
 pub mod mp4;
 pub mod muxer;
 pub mod recorder;

@@ -19,6 +19,10 @@ XmfBmp_SaveFile
 XmfImage_FreeData
 XmfImage_LoadFile
 XmfImage_SaveFile
+XmfLiveStream_Free
+XmfLiveStream_GetStart
+XmfLiveStream_New
+XmfLiveStream_Write
 XmfMp4Reader_Close
 XmfMp4Reader_GetDuration
 XmfMp4Reader_GetTrack

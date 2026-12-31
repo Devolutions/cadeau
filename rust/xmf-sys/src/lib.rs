@@ -18,6 +18,8 @@ pub type XmfRecorder = c_void;
 
 pub type XmfMp4Reader = c_void;
 
+pub type XmfLiveStream = c_void;
+
 pub type XmfWebMMuxer = c_void;
 
 /// VP8 in WebM, the default codec of the recorder.
@@ -158,6 +160,12 @@ pub mod raw {
             fn XmfWebM_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, realStart: *mut u64) -> c_int,
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
+
+            // Live stream
+            fn XmfLiveStream_New(maxSize: usize) -> *mut XmfLiveStream,
+            fn XmfLiveStream_Free(stream: *mut XmfLiveStream) -> (),
+            fn XmfLiveStream_Write(stream: *mut XmfLiveStream, data: *const u8, size: usize) -> c_int,
+            fn XmfLiveStream_GetStart(stream: *const XmfLiveStream, data: *mut *const u8, size: *mut usize, time: *mut u64) -> c_int,
 
             // Opus decoder
             fn XmfOpusDecoder_New(codecPrivate: *const u8, size: usize, sampleRate: u32, channels: u32) -> *mut XmfOpusDecoder,

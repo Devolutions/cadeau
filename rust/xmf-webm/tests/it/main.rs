@@ -7,6 +7,7 @@ mod ebml;
 mod edit;
 mod encoding;
 mod files;
+mod live;
 mod mux;
 mod options;
 mod reader;
