@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::failure::Failure;
 use crate::text::quoted;
+use crate::units::parse_time;
 
 /// Option of a command.
 #[derive(Debug)]
@@ -16,6 +17,15 @@ pub(crate) struct Opt {
 }
 
 impl Opt {
+    /// Option that is followed by its value.
+    pub(crate) const fn value(name: &'static str) -> Self {
+        Self {
+            name,
+            short: None,
+            has_value: true,
+        }
+    }
+
     /// Option that is there or not.
     pub(crate) const fn flag(name: &'static str) -> Self {
         Self {
@@ -118,6 +128,23 @@ impl Args {
                 Err(Failure::usage(Some(self.command), &message))
             }
         }
+    }
+
+    /// Returns all the files.
+    pub(crate) fn take_files(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.files)
+    }
+
+    /// Returns the time that an option gives, in nanoseconds.
+    pub(crate) fn take_time(&mut self, name: &str) -> Result<Option<u64>, Failure> {
+        let Some(text) = self.take(name) else {
+            return Ok(None);
+        };
+        let time_ns = text.to_str().and_then(parse_time).ok_or_else(|| {
+            let text = quoted(text.as_ref());
+            self.usage(&format!("{text} is not a time such as 90, 1:30 or 1:02:03.5"))
+        })?;
+        Ok(Some(time_ns))
     }
 
     /// Returns the output, when the command always needs one.

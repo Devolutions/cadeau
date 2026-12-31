@@ -8,6 +8,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
 use xmf_webm::{
     Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Reader, SegmentHeader, Tag, TagTarget,
@@ -382,6 +383,192 @@ fn remux_keeps_everything() {
         .contains("20 frames, 4 key frames"));
 }
 
+/// Tells whether an image is the picture of this index of a recording.
+fn is_picture(path: &Path, index: u8) -> bool {
+    let image = Image::load_file(path).unwrap();
+    assert_eq!((image.width(), image.height()), (recordings::WIDTH, recordings::HEIGHT));
+    let level = recordings::level(index);
+    image.data().iter().step_by(4).all(|blue| blue.abs_diff(level) <= 3)
+}
+
+#[test]
+fn pictures_are_those_of_the_time() {
+    let folder = Folder::new("picture");
+    for codec in recordings::CODECS {
+        let path = folder.file("a", &recordings::recording(codec));
+        for (time, options, index, printed) in [
+            ("0", &[][..], 0, "0:00:00.000"),
+            ("0:02.3", &[], 11, "0:00:02.200"),
+            ("2.3", &["--key-frame"], 10, "0:00:02.000"),
+            ("1:00:00", &[], 19, "0:00:03.800"),
+        ] {
+            let output = folder.path("a.png");
+            let options = [&["--at", time, "--force"], options].concat();
+            let result = to_file("picture", &path, &output, &options);
+            result.check_success();
+            assert_eq!(result.stdout, format!("Saved the picture at {printed}, 160x96\n"));
+            assert!(is_picture(&output, index), "{codec} {time}");
+        }
+    }
+    let path = folder.path("a");
+    for name in ["b.bmp", "b.WebP", "b.png"] {
+        let output = folder.path(name);
+        to_file("picture", &path, &output, &["--at", "1"]).check_success();
+        assert!(is_picture(&output, 5));
+        let format = ImageFormat::from_path(&output).unwrap();
+        assert!(Image::decode(&fs::read(&output).unwrap(), format).is_ok());
+    }
+    let output = folder.path("c.webp");
+    to_file("picture", &path, &output, &["--at", "1", "--quality", "50"]).check_success();
+    assert!(is_picture(&output, 5));
+
+    // The frames of this file are not pictures.
+    let path = folder.file("bad.webm", &rich(None));
+    let output = folder.path("d.png");
+    to_file("picture", &path, &output, &["--at", "0"]).check_failure(1, "cannot read");
+    assert!(!folder.names().iter().any(|name| name.starts_with("d.png")));
+}
+
+#[test]
+fn cuts_start_at_key_frames() {
+    let folder = Folder::new("cut");
+    let path = folder.file("a.webm", &rich(None));
+    let output = folder.path("b.webm");
+    let result = to_file("cut", &path, &output, &["--start", "1", "--end", "0:02"]);
+    result.check_success();
+    let expected = "Copied 0:00:00.800 to 0:00:02.000. It starts at the key frame before 0:00:01.000.\n";
+    assert_eq!(result.stdout, expected);
+    let info = with_file("info", &output, &["--json"]).stdout;
+    assert!(info.contains("\"height\": 480, \"frames\": 12, "), "{info}");
+    let events = with_file("events", &output, &[]).stdout;
+    assert_eq!(events, "0:00:00.700  command  dir\\nexit\n");
+
+    let result = to_file("cut", &path, &output, &["--end", "0.5", "--json", "--force"]);
+    assert_eq!(
+        result.stdout,
+        "{\"version\": 1, \"startNs\": 0, \"endNs\": 500000000}\n"
+    );
+    let result = to_file("cut", &path, &output, &["--start", "2", "--force"]);
+    assert_eq!(result.stdout, "Copied 0:00:02.000 to 0:00:02.900.\n");
+}
+
+#[test]
+fn split_files_can_be_joined() {
+    let folder = Folder::new("split");
+    let path = folder.file("a.webm", &recordings::recording(VideoCodec::Vp8));
+    let output = folder.path("part.webm");
+    let result = to_file("split", &path, &output, &["--max-time", "1.5"]);
+    result.check_success();
+    let names = [
+        "a.webm",
+        "part-001.webm",
+        "part-002.webm",
+        "part-003.webm",
+        "part-004.webm",
+    ];
+    assert_eq!(folder.names(), names);
+    let lines: Vec<_> = result.stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{result:?}");
+    assert!(
+        lines[1].ends_with("part-002.webm  0:00:01.000 to 0:00:02.000"),
+        "{result:?}"
+    );
+
+    let parts = names[1..].iter().map(|name| folder.path(name));
+    let joined = folder.path("joined.webm");
+    let mut args = vec!["join".into(), "-o".into(), joined.clone().into_os_string()];
+    args.extend(parts.map(PathBuf::into_os_string));
+    let result = run(&args);
+    result.check_success();
+    let starts: Vec<_> = result
+        .stdout
+        .lines()
+        .map(|line| line.split("  ").next().unwrap())
+        .collect();
+    assert_eq!(starts, ["0:00:00.000", "0:00:01.000", "0:00:02.000", "0:00:03.000"]);
+    assert!(with_file("info", &joined, &[])
+        .stdout
+        .contains("20 frames, 4 key frames"));
+
+    args.extend(["--json", "--force"].map(Into::into));
+    let result = run(&args);
+    result.check_success();
+    check_expected("join.json", &result.stdout);
+
+    // A key frame every second is not enough.
+    let result = to_file("split", &path, &output, &["--max-time", "0.5", "--force"]);
+    assert_eq!(
+        result
+            .stdout
+            .matches("  longer than asked: no key frame before\n")
+            .count(),
+        4,
+        "{result:?}"
+    );
+    let options = ["--max-size", "1KB", "--max-time", "0.5", "--force", "--json"];
+    let result = to_file("split", &path, &output, &options);
+    assert_eq!(result.stdout.matches("\"isOverLimit\": true}").count(), 4, "{result:?}");
+    let result = to_file("split", &path, &output, &["--max-size", "1GiB", "--force"]);
+    assert_eq!(result.stdout.lines().count(), 1);
+}
+
+#[test]
+fn split_leaves_nothing_after_an_error() {
+    let folder = Folder::new("split-error");
+    let path = folder.file("a.webm", &recordings::recording(VideoCodec::Vp8));
+    folder.file("part-003.webm", b"old");
+    let result = to_file("split", &path, &folder.path("part.webm"), &["--max-time", "1.5"]);
+    result.check_failure(1, "part-003.webm\" exists");
+    assert_eq!(folder.names(), ["a.webm", "part-003.webm"]);
+    assert_eq!(fs::read(folder.path("part-003.webm")).unwrap(), b"old");
+}
+
+#[test]
+fn wrong_recordings_are_not_joined() {
+    let folder = Folder::new("join");
+    folder.file("a.webm", &recordings::recording(VideoCodec::Vp8));
+    folder.file("b.webm", &recordings::recording(VideoCodec::Vp9));
+    folder.file("c.mp4", &recordings::recording(VideoCodec::H264));
+    folder.file("d.webm", b"\x1A\x45\xDF\xA3 nothing");
+    for (names, message) in [
+        (
+            ["a.webm", "b.webm"],
+            "b.webm\" to those before: the video codec is not the same",
+        ),
+        (["a.webm", "c.mp4"], "c.mp4\" cannot be joined: it is not a WebM file"),
+        (["a.webm", "d.webm"], "cannot read \""),
+        (["a.webm", "e.webm"], "e.webm\": "),
+    ] {
+        let output = folder.path("out.webm");
+        let mut args = vec!["join".into(), "-o".into(), output.into_os_string()];
+        args.extend(names.map(|name| folder.path(name).into_os_string()));
+        run(args).check_failure(1, message);
+    }
+    for (command, option) in [("cut", "--start"), ("split", "--max-time")] {
+        let result = to_file(command, &folder.path("c.mp4"), &folder.path("out"), &[option, "1"]);
+        result.check_failure(1, "it is not a WebM file");
+    }
+    assert_eq!(folder.names(), ["a.webm", "b.webm", "c.mp4", "d.webm"]);
+}
+
+/// On the other systems, the shell does it.
+#[cfg(windows)]
+#[test]
+fn patterns_are_expanded() {
+    let folder = Folder::new("pattern");
+    let data = recordings::recording(VideoCodec::Vp8);
+    folder.file("Part-2.webm", &data);
+    folder.file("part-1.webm", &data);
+    let output = folder.path("out.webm");
+    let result = to_file("join", &folder.path("part-*.webm"), &output, &[]);
+    result.check_success();
+    let names: Vec<_> = result.stdout.lines().map(|line| &line[line.len() - 11..]).collect();
+    assert_eq!(names, ["part-1.webm", "Part-2.webm"]);
+    to_file("join", &folder.path("*.avi"), &output, &["--force"]).check_failure(1, "there is no file");
+    // The output of the last time matches too.
+    to_file("join", &folder.path("*.webm"), &output, &["--force"]).check_failure(1, "is also an input");
+}
+
 #[test]
 fn files_are_not_lost() {
     let folder = Folder::new("outputs");
@@ -441,6 +628,36 @@ fn wrong_command_lines_give_errors() {
         (&["events", "a", "-o"], "option \"-o\" needs a value"),
         (&["remux", "a"], "the output is needed, with \"-o\""),
         (&["remux", "a", "b"], "one file too many"),
+        (&["picture", "a", "-o", "b.png"], "the time is needed"),
+        (
+            &["picture", "a", "-o", "b.png", "--at", "1:60"],
+            "\"1:60\" is not a time such as",
+        ),
+        (
+            &["picture", "a", "-o", "b.jpg", "--at", "1"],
+            "must end with .png, .webp or .bmp",
+        ),
+        (
+            &["picture", "a", "-o", "b.png", "--at", "1", "--quality", "5"],
+            "only WebP has a quality",
+        ),
+        (
+            &["picture", "a", "-o", "b.webp", "--at", "1", "--quality", "101"],
+            "from 0 to 100",
+        ),
+        (&["cut", "a", "-o", "b"], "\"--start\" or \"--end\" is needed"),
+        (
+            &["cut", "a", "-o", "b", "--start", "2", "--end", "1"],
+            "the end must be after the start",
+        ),
+        (&["join", "-o", "b", "a"], "two files or more are needed"),
+        (&["join", "a", "b"], "the output is needed"),
+        (&["split", "a", "-o", "b"], "\"--max-time\" or \"--max-size\" is needed"),
+        (
+            &["split", "a", "-o", "b", "--max-size", "500"],
+            "a size is a number and its unit",
+        ),
+        (&["split", "a", "-o", "b", "--max-time", "0"], "a limit cannot be 0"),
     ] {
         run(args).check_failure(2, message);
     }
@@ -448,7 +665,7 @@ fn wrong_command_lines_give_errors() {
 
 #[test]
 fn help_is_for_each_command() {
-    for command in ["info", "events", "remux"] {
+    for command in ["info", "events", "picture", "cut", "join", "split", "remux"] {
         let help = run([command, "--help"]);
         help.check_success();
         assert!(help.stdout.contains(&format!("Usage: cadeau {command} FILE")));
@@ -546,11 +763,27 @@ fn damaged_files_are_harmless() {
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\r' | '\n')));
         }
-        let output = folder.path("b");
-        let result = to_file("remux", &path, &output, &[]);
-        assert!(matches!(result.code, 0 | 1), "{round}: {result:?}");
-        assert_eq!(output.exists(), result.code == 0);
-        let _ = fs::remove_file(&output);
+        let output = folder.path("b.bmp");
+        for (command, options) in [
+            ("remux", &[][..]),
+            ("picture", &["--at", "1.5"]),
+            ("cut", &["--start", "1", "--end", "2"]),
+            ("split", &["--max-time", "1"]),
+        ] {
+            let result = to_file(command, &path, &output, options);
+            assert!(matches!(result.code, 0 | 1), "{round} {command}: {result:?}");
+            assert_eq!(
+                result.code == 1,
+                result.stderr.starts_with("cadeau: "),
+                "{round} {command}: {result:?}"
+            );
+            let made: Vec<_> = folder.names().into_iter().filter(|name| name != "a").collect();
+            assert_eq!(made.is_empty(), result.code == 1, "{round} {command}: {made:?}");
+            for name in made {
+                assert!(!name.ends_with(".part"));
+                fs::remove_file(folder.path(name)).unwrap();
+            }
+        }
         assert_eq!(folder.names(), ["a"]);
     }
 }

@@ -7,16 +7,22 @@
 use {xmf_av1 as _, xmf_h264 as _, xmf_vp8 as _, xmf_vp9 as _};
 
 mod args;
+mod cut;
 mod events;
 mod failure;
 mod help;
 mod info;
 mod input;
+mod join;
 mod json;
 mod new_file;
+mod pattern;
+mod picture;
 mod problem;
 mod remux;
+mod split;
 mod text;
+mod units;
 
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
@@ -54,6 +60,10 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
         Some("--version" | "-V") => print(stdout, concat!("cadeau ", env!("CARGO_PKG_VERSION"), "\n")),
         Some("info") => command_with(stdout, "info", help::INFO, info::OPTIONS, rest, info::run),
         Some("events") => command_with(stdout, "events", help::EVENTS, events::OPTIONS, rest, events::run),
+        Some("picture") => command_with(stdout, "picture", help::PICTURE, picture::OPTIONS, rest, picture::run),
+        Some("cut") => command_with(stdout, "cut", help::CUT, cut::OPTIONS, rest, cut::run),
+        Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),
+        Some("split") => command_with(stdout, "split", help::SPLIT, split::OPTIONS, rest, split::run),
         Some("remux") => command_with(stdout, "remux", help::REMUX, remux::OPTIONS, rest, remux::run),
         _ => {
             let name = text::quoted(command.as_ref());

@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::{error, fmt, io};
 
+use xmf_webm::RemuxError;
+
 use crate::text::{clean, quoted};
 
 /// How a command that did its work ended.
@@ -37,6 +39,16 @@ impl Failure {
 
     pub(crate) fn write(path: &Path, error: &(dyn error::Error + 'static)) -> Self {
         Self::Work(format!("cannot write {}: {}", quoted(path), causes(error)))
+    }
+
+    /// Error of a function of `xmf-webm` that copies `input` to `output`, which was just created.
+    pub(crate) fn copy(input: &Path, output: &Path, error: &RemuxError) -> Self {
+        match error {
+            RemuxError::Open(error) => Self::read(input, error),
+            RemuxError::Parse(error) => Self::read(input, error),
+            RemuxError::Mux(error) => Self::write(output, error),
+            error => Self::Work(format!("cannot copy {}: {}", quoted(input), causes(error))),
+        }
     }
 
     pub(crate) fn exit_code(&self) -> u8 {

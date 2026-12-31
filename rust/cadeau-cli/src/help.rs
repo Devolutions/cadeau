@@ -7,6 +7,10 @@ Usage: cadeau COMMAND ...
 Commands:
   info     Tells what a recording has, and what is wrong in it
   events   Gives the events and other texts of a recording
+  picture  Saves what a recording shows at a time
+  cut      Copies a part of a recording
+  join     Copies several recordings to one file
+  split    Copies a recording to several files
   remux    Copies a recording to a file where players can seek
 
 "cadeau COMMAND --help" tells more about a command.
@@ -66,6 +70,81 @@ results to a file with ">". Use -o there.
 
 The exit code is 3 when a part of the recording cannot be read. "cadeau info"
 also finds a missing end.
+"#;
+
+pub(crate) const PICTURE: &str = r#"Saves the picture that a recording shows at a time.
+
+Usage: cadeau picture FILE --at TIME -o OUTPUT [--key-frame] [--quality NUMBER]
+
+Options:
+      --at TIME         Time in the recording, such as 90, 1:30 or 1:02:03.5
+      --key-frame       Takes the key frame before, which is faster
+      --quality NUMBER  From 0 to 100, for a smaller WebP that is not exact
+  -o, --output OUTPUT   The picture: its name ends with .png, .webp or .bmp
+      --force           Replaces this file if it exists
+  -h, --help            Prints this text
+
+This prints the real time of the picture. After the end, it is the last one.
+MP4 files: the picture comes from the first video track.
+"#;
+
+pub(crate) const CUT: &str = r#"Copies a part of a WebM recording, without encoding it again.
+
+Usage: cadeau cut FILE [--start TIME] [--end TIME] -o OUTPUT [--json]
+
+Options:
+      --start TIME     Such as 90, 1:30 or 1:02:03.5. The default is the start
+      --end TIME       The default is the end of the recording
+  -o, --output OUTPUT  The copy
+      --json           Prints the real times as JSON, for programs
+      --force          Replaces this file if it exists
+  -h, --help           Prints this text
+
+The copy starts at the key frame before the start, since the pictures after it
+need it. This prints the real times.
+
+Do not cut a recording to hide something: the copy can have a little of what is
+before the start and after the end.
+
+What is damaged is left out without telling it: use "cadeau info" before.
+"#;
+
+pub(crate) const JOIN: &str = r#"Copies several WebM recordings to one file, one after the other, without
+encoding them again.
+
+Usage: cadeau join FILE FILE... -o OUTPUT [--json]
+
+Options:
+  -o, --output OUTPUT  The new recording
+      --json           Prints the start of each recording as JSON, for programs
+      --force          Replaces this file if it exists
+  -h, --help           Prints this text
+
+The recordings must have the same video codec. This prints when each one
+starts.
+On Windows too, the last part of a path can have * and ?, as in "part-*.webm":
+the files are then in the order of their names.
+
+What is damaged is left out without telling it: use "cadeau info" before.
+"#;
+
+pub(crate) const SPLIT: &str = r#"Copies a WebM recording to several files, without encoding it again.
+
+Usage: cadeau split FILE [--max-time TIME] [--max-size SIZE] -o OUTPUT [--json]
+
+Options:
+      --max-time TIME  Longest file, such as 90, 1:30 or 1:02:03.5
+      --max-size SIZE  Largest file, such as 500MB or 500MiB
+  -o, --output OUTPUT  Name of the files: part.webm gives part-001.webm...
+      --json           Prints the files as JSON, for programs
+      --force          Replaces the files that exist
+  -h, --help           Prints this text
+
+Each file starts at a key frame. A file is over a limit when it has no other
+key frame before, and this tells it. "cadeau join" puts the files together
+again.
+
+What is damaged is left out without telling it: use "cadeau info" before.
 "#;
 
 pub(crate) const REMUX: &str = r#"Copies a recording without encoding it again. The copy has a duration, and

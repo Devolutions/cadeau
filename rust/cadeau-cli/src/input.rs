@@ -6,6 +6,7 @@ use std::path::Path;
 use xmf_media::{Container, Error};
 
 use crate::failure::Failure;
+use crate::text::quoted;
 
 /// Opens a file and tells its format, from its content.
 pub(crate) fn open(path: &Path) -> Result<(File, Container), Failure> {
@@ -16,4 +17,16 @@ pub(crate) fn open(path: &Path) -> Result<(File, Container), Failure> {
         error => Failure::read(path, &error),
     })?;
     Ok((file, container))
+}
+
+/// Fails if the file is not WebM. `action` is what cannot be done with other files.
+pub(crate) fn check_webm(path: &Path, action: &str) -> Result<(), Failure> {
+    // On Windows, copies need a file that nothing else has open for writing, so this one is closed.
+    match open(path)?.1 {
+        Container::WebM => Ok(()),
+        _ => Err(Failure::Work(format!(
+            "{} cannot be {action}: it is not a WebM file",
+            quoted(path)
+        ))),
+    }
 }

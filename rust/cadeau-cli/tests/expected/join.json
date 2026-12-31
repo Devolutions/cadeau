@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "inputs": [
+    {"startNs": 0},
+    {"startNs": 1000000000},
+    {"startNs": 2000000000},
+    {"startNs": 3000000000}
+  ]
+}

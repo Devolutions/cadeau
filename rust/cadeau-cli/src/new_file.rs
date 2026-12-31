@@ -99,6 +99,24 @@ impl Output {
     }
 }
 
+/// Gives their names to several files. If one fails, those before are deleted, except if they could have replaced others.
+pub(crate) fn finish_all(outputs: Vec<Output>) -> Result<(), Failure> {
+    let mut finished = Vec::new();
+    for output in outputs {
+        let (path, existing) = (output.path.clone(), output.existing);
+        if let Err(failure) = output.finish() {
+            for path in finished {
+                let _ = fs::remove_file(path);
+            }
+            return Err(failure);
+        }
+        if existing == Existing::Keep {
+            finished.push(path);
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Output {
     fn drop(&mut self) {
         // After a success, it is no longer there.
@@ -208,6 +226,19 @@ mod tests {
         assert!(output.finish().is_err());
         assert_eq!(read(&path), "other");
         assert_eq!(folder.names(), ["a"]);
+    }
+
+    #[test]
+    fn several_files_are_all_there_or_none() {
+        let folder = Folder::new("several");
+        let create =
+            |name: &str| Output::create(folder.0.join(name), Existing::Keep, &[]).expect("there is no such file");
+        let outputs = vec![create("a"), create("b"), create("c")];
+        folder.file("b", "other");
+        assert!(finish_all(outputs).is_err());
+        assert_eq!(folder.names(), ["b"]);
+        finish_all(vec![create("a"), create("c")]).expect("there are no such files");
+        assert_eq!(folder.names(), ["a", "b", "c"]);
     }
 
     #[test]

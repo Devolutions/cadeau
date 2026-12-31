@@ -30,12 +30,8 @@ pub(crate) fn run(mut args: Args, _stdout: &mut dyn Write) -> Result<Outcome, Fa
         let mut options = RemuxOptions::default();
         options.keep_all = true;
         options.cues_first = true;
-        xmf_webm::remux_file_with(&path, output.part(), options).map_err(|error| match error {
-            // The output was just created.
-            xmf_webm::RemuxError::Open(error) => Failure::read(&path, &error),
-            xmf_webm::RemuxError::Parse(error) => Failure::read(&path, &error),
-            error => Failure::write(output.path(), &error),
-        })?;
+        xmf_webm::remux_file_with(&path, output.part(), options)
+            .map_err(|error| Failure::copy(&path, output.path(), &error))?;
     }
     output.finish()?;
     Ok(Outcome::Done)

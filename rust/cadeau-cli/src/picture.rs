@@ -1,0 +1,60 @@
+//! `cadeau picture`
+
+use std::fs;
+use std::io::Write;
+
+use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
+use xmf_media::{MaxSize, Preview, PreviewMode};
+
+use crate::args::{Args, Opt, FORCE, OUTPUT};
+use crate::failure::{Failure, Outcome};
+use crate::input;
+use crate::new_file::{Existing, Output};
+use crate::text::Time;
+
+const AT: Opt = Opt::value("--at");
+const KEY_FRAME: Opt = Opt::flag("--key-frame");
+const QUALITY: Opt = Opt::value("--quality");
+
+pub(crate) const OPTIONS: &[Opt] = &[AT, KEY_FRAME, QUALITY, OUTPUT, FORCE];
+
+pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
+    let path = args.take_file()?;
+    let time_ns = args.take_time(AT.name)?;
+    let time_ns = time_ns.ok_or_else(|| args.usage("the time is needed, with \"--at\""))?;
+    let output = args.take_output()?;
+    let format = ImageFormat::from_path(&output)
+        .map_err(|_| args.usage("the name of the output must end with .png, .webp or .bmp"))?;
+    let mut options = EncodeOptions::default();
+    if let Some(quality) = args.take(QUALITY.name) {
+        let quality = quality.to_str().and_then(|quality| quality.parse().ok());
+        let quality = quality
+            .and_then(LossyQuality::new)
+            .ok_or_else(|| args.usage("the quality is a number from 0 to 100"))?;
+        if format != ImageFormat::WebP {
+            return Err(args.usage("only WebP has a quality"));
+        }
+        options.webp_compression = WebPCompression::Lossy(quality);
+    }
+    let mode = if args.has(KEY_FRAME.name) {
+        PreviewMode::KeyFrame
+    } else {
+        PreviewMode::Exact
+    };
+
+    // This tells sooner that the file is not a recording.
+    input::open(&path)?;
+    let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
+    let mut preview = Preview::open(&path).map_err(|error| Failure::read(&path, &error))?;
+    let picture = preview
+        .picture(time_ns, mode, MaxSize::default())
+        .map_err(|error| Failure::read(&path, &error))?;
+    let encoded = ImageView::new(picture.data, picture.width, picture.height, picture.step)
+        .and_then(|view| view.encode_with(format, &options))
+        .map_err(|error| Failure::write(output.path(), &error))?;
+    fs::write(output.part(), encoded).map_err(|error| Failure::write(output.path(), &error))?;
+    output.finish()?;
+    let (time, width, height) = (Time(picture.time_ns), picture.width, picture.height);
+    writeln!(stdout, "Saved the picture at {time}, {width}x{height}").map_err(Failure::Stdout)?;
+    Ok(Outcome::Done)
+}

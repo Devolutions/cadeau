@@ -62,6 +62,7 @@ version = "0.0.0"
 dependencies = [
  "xmf-av1",
  "xmf-h264",
+ "xmf-image",
  "xmf-media",
  "xmf-mp4",
  "xmf-vp8",

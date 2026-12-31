@@ -20,6 +20,7 @@ doc = false # The library `cadeau` has the same name.
 workspace = true
 
 [dependencies]
+xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-webm = { path = "../xmf-webm" }
