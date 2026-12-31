@@ -206,6 +206,8 @@ impl Input {
     }
 
     /// Gives all the packets, in the order of the file. Damaged parts are left out.
+    ///
+    /// A time of the video that goes back, which only damaged files have, becomes the one before: the pictures must stay in order.
     pub(crate) fn read(
         &mut self,
         mut take: impl FnMut(InputPacket<'_>) -> Result<(), RewriteError>,
@@ -214,6 +216,7 @@ impl Input {
         match &mut self.source {
             Source::WebM { reader, video } => {
                 reader.rewind();
+                let mut last_ns = 0;
                 loop {
                     let packet = match reader.next_frame() {
                         Ok(Some(packet)) => packet,
@@ -226,9 +229,10 @@ impl Input {
                     };
                     let frame = packet.frame;
                     take(if frame.track == *video {
+                        last_ns = frame.timestamp_ns.max(last_ns);
                         InputPacket::Video(VideoPacket {
                             data: frame.data,
-                            time_ns: frame.timestamp_ns,
+                            time_ns: last_ns,
                             is_key_frame: frame.is_keyframe && codec.is_key_frame(frame.data),
                             additions: packet.additions,
                         })

@@ -1,4 +1,4 @@
-//! Finds pictures that are not stored in the order of their times.
+//! Pictures that are not stored in the order of their times.
 
 use std::io::{Read, Seek};
 
@@ -35,6 +35,32 @@ impl PictureOrder {
         }
         *last_ns = Some(time_ns);
         Ok(())
+    }
+}
+
+/// Corrects the times of the pictures that go back, which only happens in a damaged file.
+///
+/// Pictures can need those that are stored before them, so a copy keeps their order. A time that goes back becomes the one before.
+#[derive(Debug)]
+pub(crate) struct PictureTimes(Vec<Option<u64>>);
+
+impl PictureTimes {
+    pub(crate) fn new(header: &SegmentHeader) -> Self {
+        // For the others, `PictureOrder` must see the times of the file.
+        let is_corrected = |track: &Track| track.is_video() && !can_reorder(track);
+        let to_last = |track: &Track| is_corrected(track).then_some(0);
+        Self(header.tracks.iter().map(to_last).collect())
+    }
+
+    /// Returns the right time of the next frame of a track. Only those of pictures change.
+    pub(crate) fn correct(&mut self, number: TrackNumber, time_ns: u64) -> u64 {
+        match self.0.get_mut(number.index()) {
+            Some(Some(last_ns)) => {
+                *last_ns = time_ns.max(*last_ns);
+                *last_ns
+            }
+            _ => time_ns,
+        }
     }
 }
 

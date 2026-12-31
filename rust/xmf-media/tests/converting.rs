@@ -732,6 +732,49 @@ fn damaged_pictures_are_left_out() {
     }
 }
 
+/// Each picture needs the one before it, so the order in the file is the right one.
+#[test]
+fn a_time_that_goes_back_does_not_change_the_order() {
+    for codec in CODECS.into_iter().filter(|codec| *codec != VideoCodec::H264) {
+        let mut data = recording(codec);
+        let whole = TempFile::with(&format!("times-{codec}-good"), &data);
+        let mut good = pictures(&whole.0);
+        // The 8th picture gets the time of the 6th one, which starts a cluster: it is then at 0 from it.
+        let mut file = VideoFile::open(&whole.0).unwrap();
+        let mut at = 0;
+        for index in 0..8 {
+            let packet = file.next_packet().unwrap().unwrap().data;
+            at += data[at..]
+                .windows(packet.len())
+                .position(|part| part == packet)
+                .unwrap();
+            if index == 7 {
+                // The time comes before the flags and the data.
+                data[at - 3..at - 1].fill(0);
+            }
+            at += packet.len();
+        }
+        let input = TempFile::with(&format!("times-{codec}"), &data);
+        // It replaces the 7th one.
+        good[7].time_ns = good[6].time_ns;
+        good.remove(6);
+        for to in CODECS {
+            let output = TempFile::new(&format!("times-{codec}-{to}"));
+            let converter = convert(&input.0, &output.0, to).unwrap();
+            assert_eq!(converter.lost_pictures(), 0, "{codec} to {to}");
+            let copy = pictures(&output.0);
+            assert_eq!(copy.len(), good.len(), "{codec} to {to}");
+            for (copy, good) in copy.iter().zip(&good) {
+                assert_eq!(copy.time_ns, good.time_ns, "{codec} to {to}");
+                assert!(
+                    is_near(copy.average, good.average, 6),
+                    "{codec} to {to}: {copy:?}, {good:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn random_damage_gives_a_right_file_or_nothing() {
     let mut state = 0x9e37_79b9u32;

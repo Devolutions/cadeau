@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
-use crate::header::{BlockAddition, SegmentHeader, TrackNumber};
+use crate::header::{BlockAddition, SegmentHeader, Track, TrackNumber};
 use crate::mux::{ratio, Frame, MuxError, Muxer};
 use crate::reader::Packet;
 
@@ -11,6 +11,10 @@ use crate::reader::Packet;
 ///
 /// Files are often not sorted, and cutting also moves sound by about 100 ms.
 pub(super) const WINDOW_NS: u64 = 1_000_000_000;
+
+/// How much can wait when the time of a picture is wrong. If the time before it is one that is much too late, all the next
+/// pictures wait until the end of the file.
+const MAX_WAITING_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct OwnedFrame {
@@ -25,6 +29,9 @@ pub(super) struct OwnedFrame {
 }
 
 /// Muxer that sorts the frames. Those of the encrypted tracks must already be encrypted.
+///
+/// The pictures of a track stay in the order in which they come, since each can need those before it. A time that goes back, which
+/// only damaged files have, becomes the one before.
 #[derive(Debug)]
 pub(super) struct Output<W> {
     muxer: Muxer<W>,
@@ -35,8 +42,11 @@ pub(super) struct Output<W> {
     held_from_ns: Option<u64>,
     /// By time, then in the order in which they came.
     waiting: BTreeMap<(u64, u64), OwnedFrame>,
+    waiting_bytes: usize,
     count: u64,
     latest_ns: u64,
+    /// Time of the last picture of each track, or `None` for the tracks that are not videos.
+    last_pictures_ns: Vec<Option<u64>>,
 }
 
 impl<W: Write + Seek> Output<W> {
@@ -47,6 +57,8 @@ impl<W: Write + Seek> Output<W> {
     pub(super) fn with_window(writer: W, header: SegmentHeader, window_ns: u64) -> Result<Self, MuxError> {
         let timecode_scale_ns = header.timecode_scale_ns;
         let is_encrypted = header.tracks.iter().any(|track| track.encryption.is_some());
+        let to_last_picture = |track: &Track| track.is_video().then_some(0);
+        let last_pictures_ns = header.tracks.iter().map(to_last_picture).collect();
         let mut muxer = Muxer::new_seekable(writer, header)?;
         if is_encrypted {
             muxer.copy_encrypted();
@@ -57,13 +69,23 @@ impl<W: Write + Seek> Output<W> {
             timecode_scale_ns,
             muxer,
             waiting: BTreeMap::new(),
+            waiting_bytes: 0,
             count: 0,
             latest_ns: 0,
+            last_pictures_ns,
         })
     }
 
-    pub(super) fn push(&mut self, frame: OwnedFrame) -> Result<(), MuxError> {
+    pub(super) fn push(&mut self, mut frame: OwnedFrame) -> Result<(), MuxError> {
+        if let Some(Some(last_ns)) = self.last_pictures_ns.get_mut(frame.track.index()) {
+            if frame.timestamp_ns < *last_ns && self.waiting_bytes > MAX_WAITING_BYTES {
+                return Err(MuxError::InvalidFrame("too many pictures have a wrong time"));
+            }
+            *last_ns = frame.timestamp_ns.max(*last_ns);
+            frame.timestamp_ns = *last_ns;
+        }
         self.latest_ns = self.latest_ns.max(frame.timestamp_ns);
+        self.waiting_bytes += frame.data.len();
         self.waiting.insert((frame.timestamp_ns, self.count), frame);
         self.count += 1;
         let limit_ns = self.latest_ns.saturating_sub(self.window_ns);
@@ -85,6 +107,7 @@ impl<W: Write + Seek> Output<W> {
                 break;
             }
             let frame = entry.remove();
+            self.waiting_bytes -= frame.data.len();
             self.muxer.write_unless_empty(Packet {
                 duration_ns: frame.duration_ns,
                 additions: &frame.additions,
@@ -106,5 +129,40 @@ impl<W: Write + Seek> Output<W> {
         // The timestamps of sound can be later than this, since they include its delay.
         self.muxer.set_duration(ratio(duration_ns, self.timecode_scale_ns));
         self.muxer.finalize()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // A panic is how a test fails.
+
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::header::{CodecId, Dimensions};
+
+    #[test]
+    fn a_wrong_time_does_not_keep_the_whole_file_in_memory() {
+        const LEN: usize = 32 * 1024 * 1024;
+
+        let mut header = SegmentHeader::new("test");
+        let track = header
+            .add_track(Track::video(CodecId::Vp8, Dimensions::new(64, 48)))
+            .unwrap();
+        let mut output = Output::new(Cursor::new(Vec::new()), header).unwrap();
+        let mut push = |time: u64| {
+            output.push(OwnedFrame {
+                track,
+                timestamp_ns: time * WINDOW_NS,
+                duration_ns: None,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data: vec![0; LEN],
+                additions: Vec::new(),
+            })
+        };
+        push(1_000_000).unwrap();
+        let count = (1..100).take_while(|time| push(*time).is_ok()).count();
+        assert_eq!(count, MAX_WAITING_BYTES / LEN);
     }
 }

@@ -109,17 +109,6 @@ fn decode(path: &Path, mut take: impl FnMut(Shown)) -> bool {
     }
 }
 
-/// Tells whether each picture is later than the one before.
-fn is_sorted(path: &Path) -> bool {
-    let mut last_ns = None;
-    let mut is_sorted = true;
-    decode(path, |shown| {
-        is_sorted &= last_ns < Some(shown.time_ns);
-        last_ns = Some(shown.time_ns);
-    });
-    is_sorted
-}
-
 /// Checks that an area is black in all the pictures that are shown in its time.
 fn check_hidden(copy: &Path, area: &RedactArea, size: (u32, u32)) {
     let mut last: Option<Shown> = None;
@@ -286,8 +275,7 @@ pub(crate) fn convert(data: &[u8]) {
         }
         let mut count = 0;
         let is_right = decode(copy, |_| count += 1);
-        // The writer sorts the frames by time, which is wrong where the times of a damaged file go back.
-        assert!(is_right || !is_sorted(original), "the copy is damaged");
+        assert!(is_right, "the copy is damaged");
         assert!(count > 0);
     });
 }

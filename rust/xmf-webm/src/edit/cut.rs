@@ -110,6 +110,8 @@ enum TrackPlan {
         is_waiting: bool,
         /// The pictures before this time are not copied, or already were.
         first_ns: u64,
+        /// Time of the last picture that was copied. The next ones can need it, so they are not earlier.
+        last_ns: u64,
     },
     Opus {
         delay_ns: u64,
@@ -196,6 +198,7 @@ impl Plan {
             (TrackSettings::Video(_), _) => TrackPlan::Video {
                 is_waiting: keyframe_ns.is_some() && early.is_none(),
                 first_ns: early.map_or(start_ns, |early| early.end_ns),
+                last_ns: 0,
             },
             (TrackSettings::Audio(_), CodecId::Opus) if has_opus_header(track) => TrackPlan::Opus {
                 delay_ns: track.codec_delay_ns,
@@ -388,11 +391,22 @@ impl Plan {
         let mut discard_padding_ns = frame.discard_padding_ns;
         let mut duration_ns = None;
         let time_ns = match self.tracks.get_mut(frame.track.index())? {
-            TrackPlan::Video { is_waiting, first_ns } => {
+            TrackPlan::Video {
+                is_waiting,
+                first_ns,
+                last_ns,
+            } => {
+                let time_ns = time_ns.max(*last_ns);
                 *is_waiting &= !frame.is_keyframe || time_ns < *first_ns;
-                if *is_waiting || time_ns < *first_ns || time_ns >= limit_ns {
+                if *is_waiting || time_ns < *first_ns {
                     return None;
                 }
+                if time_ns >= limit_ns {
+                    // If the time of the next one goes back, it can need this one.
+                    *is_waiting = true;
+                    return None;
+                }
+                *last_ns = time_ns;
                 time_ns - start_ns
             }
             TrackPlan::Opus { delay_ns, first_ns, .. } => {
@@ -456,13 +470,17 @@ fn find_early_pictures<R: Read + Seek>(
     enable_tracks(reader, |_, index| index == main.index());
     reader.set_cursor(keyframe);
     let mut count = 0;
+    let mut last_ns = 0;
     loop {
         match reader.next_block() {
             Ok(Some(block)) if block.timestamp_ns < start_ns => {
                 count += block.frames.len() as u64;
-                if start_ns - block.timestamp_ns < MIN_STILL_NS || count > MAX_LEAD_PICTURES {
+                let is_too_late = start_ns - block.timestamp_ns < MIN_STILL_NS;
+                // When the times go back, they do not tell which pictures come before the start.
+                if is_too_late || count > MAX_LEAD_PICTURES || block.timestamp_ns < last_ns {
                     return Ok(None);
                 }
+                last_ns = block.timestamp_ns;
             }
             Ok(_) => break,
             Err(error) => ignore_damage(error)?,

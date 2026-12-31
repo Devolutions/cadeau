@@ -414,6 +414,8 @@ fn read_attachments<R: Read + Seek>(reader: &mut Reader<R>, len: usize) {
 }
 
 /// Reads the pictures and sounds that a WebM file can have. Returns whether nothing is damaged too.
+///
+/// The time of a picture that goes back becomes the one before, as in a copy.
 fn webm_frames<R: Read + Seek>(reader: &mut Reader<R>) -> (Vec<(Vec<u8>, u64)>, bool) {
     let tracks = reader.header().tracks.clone();
     for index in 0..tracks.len() {
@@ -423,11 +425,18 @@ fn webm_frames<R: Read + Seek>(reader: &mut Reader<R>) -> (Vec<(Vec<u8>, u64)>, 
     }
     reader.rewind();
     let (mut frames, mut is_whole) = (Vec::new(), true);
+    let mut last_ns = vec![0; tracks.len()];
     loop {
         match reader.next_frame() {
             Ok(Some(packet)) => {
                 let frame = packet.frame;
-                let track = &tracks[usize::from(frame.track.get()) - 1];
+                let index = usize::from(frame.track.get()) - 1;
+                let track = &tracks[index];
+                let mut time_ns = frame.timestamp_ns;
+                if track.is_video() {
+                    time_ns = time_ns.max(last_ns[index]);
+                    last_ns[index] = time_ns;
+                }
                 if track.is_text() || matches!(track.codec_id, CodecId::Other(_)) {
                     continue;
                 }
@@ -436,7 +445,7 @@ fn webm_frames<R: Read + Seek>(reader: &mut Reader<R>) -> (Vec<(Vec<u8>, u64)>, 
                 let data = Some(frame.data).filter(|_| is_av1).and_then(without_useless_units);
                 let data = data.unwrap_or_else(|| frame.data.to_vec());
                 if !data.is_empty() {
-                    frames.push((data, frame.timestamp_ns));
+                    frames.push((data, time_ns));
                 }
             }
             Ok(None) => return (frames, is_whole),

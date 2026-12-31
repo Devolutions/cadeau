@@ -14,6 +14,7 @@ mod live;
 mod matroska;
 mod mux;
 mod options;
+mod picture_order;
 mod reader;
 mod reference;
 mod remux;

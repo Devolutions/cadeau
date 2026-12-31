@@ -8,7 +8,7 @@ use super::{check_is_clear, check_tracks, enable_tracks, ignore_damage, keep_ind
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::mux::Frame;
 use crate::opus;
-use crate::order::PictureOrder;
+use crate::order::{PictureOrder, PictureTimes};
 use crate::parse::FrameRange;
 use crate::reader::{BlockInfo, Packet, Reader};
 use crate::remux::RemuxError;
@@ -451,6 +451,7 @@ fn for_each_frame<R: Read + Seek>(
     reader: &mut Reader<R>,
     mut take: impl FnMut(&mut Reader<R>, &BlockInfo, FrameRange, u64) -> Result<(), RemuxError>,
 ) -> Result<(), RemuxError> {
+    let mut picture_times = PictureTimes::new(reader.header());
     reader.rewind();
     loop {
         let block = match reader.next_block() {
@@ -463,7 +464,7 @@ fn for_each_frame<R: Read + Seek>(
         };
         let times = reader.frame_times(&block)?;
         for (frame, time_ns) in block.frames.iter().zip(times) {
-            take(reader, &block, *frame, time_ns)?;
+            take(reader, &block, *frame, picture_times.correct(block.track, time_ns))?;
         }
     }
 }

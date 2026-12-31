@@ -1,7 +1,6 @@
 //! Copies with some groups of pictures encoded again.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
 use std::fs;
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
@@ -363,20 +362,6 @@ fn check(original: &Path, copy: &Path, options: u8, encoded: u16, last_progress:
     assert_eq!(marked.len() as u64, choices.packets.get());
     // A picture that stays for hours has several packets.
     assert!(choices.packets.get() >= summary.encoded_pictures);
-    if !original.is_sorted() {
-        // The copy is sorted by time.
-        let groups = choices.groups.iter().zip(&packets);
-        let allowed: HashSet<_> = groups
-            .filter(|((_, is_encoded), _)| !is_encoded)
-            .flat_map(|(_, packets)| packets)
-            .collect();
-        assert!(
-            others.iter().all(|packet| allowed.contains(packet)),
-            "a packet of a changed group"
-        );
-        return;
-    }
-
     let mut rest = &others[..];
     let last_encoded = choices.groups.iter().rposition(|(_, is_encoded)| *is_encoded);
     // From the end, since only a group before an encoded one can be encoded too.

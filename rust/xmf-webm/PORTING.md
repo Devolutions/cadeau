@@ -225,7 +225,9 @@ times again.
   default value.
 - Text tracks with the same kind, language and name become one. Tags that the first recording does not have are added.
 - A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
-- Frames are sorted by time if they are less than a second away from their place.
+- Frames are sorted by time if they are less than a second away from their place, except the pictures of a track, since each can
+  need those before it. A time that goes back, which only damaged files have, becomes the one before. This is the same in all the
+  copies. A picture that a cut leaves out, because its time is after the end, takes the next ones with it, up to a keyframe.
 - Compressed tracks are refused, and damaged parts are left out.
 - Matroska files can have pictures that come after later ones that they need, such as the B-frames of H.264. Sorting them would make
   them wrong, so these files are refused before anything is written, also by the repair, the remuxing and the shortening. Only the
