@@ -136,7 +136,8 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// # Errors
     ///
-    /// Fails when the input fails, or when it is not a valid WebM file up to the point where it is cut short.
+    /// Fails when the input fails, or when it is not a valid WebM file up to the point where it is cut short. Also fails
+    /// with [`ParseError::Encoded`] when the frames of a track to copy are compressed or encrypted.
     pub fn parse(reader: R) -> Result<Self, ParseError> {
         Self::parse_with(reader, RemuxOptions::default())
     }
@@ -145,8 +146,7 @@ impl<R: Read + Seek> Recording<R> {
     ///
     /// # Errors
     ///
-    /// Fails in the same cases as [`parse`](Self::parse). With [`RemuxOptions::keep_all`], this also fails when the frames of
-    /// a track are compressed or encrypted, with [`ParseError::Encoded`]. By default, they are copied as they are.
+    /// Fails in the same cases as [`parse`](Self::parse).
     pub fn parse_with(reader: R, options: RemuxOptions) -> Result<Self, ParseError> {
         let mut source = Source::new(reader)?;
         let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
@@ -177,6 +177,7 @@ impl<R: Read + Seek> Recording<R> {
         } else {
             map_tracks(input.tracks, &mut header)
         };
+        // The header of the copy does not tell how frames are stored, so players could not read them.
         for mapping in &input_tracks {
             if let (Some(track), Err(encoding)) = (mapping.output, mapping.storage.prefix()) {
                 return Err(ParseError::Encoded { track, encoding });
@@ -289,10 +290,11 @@ impl<R: Read + Seek> Recording<R> {
     /// Returns `None` if the track of the block is not copied.
     fn open_block(&self, block: Block) -> Result<Option<OpenBlock>, RemuxError> {
         let first_offset = block.frames.first().map_or(0, |frame| frame.offset);
-        let mapping = self
+        let (input, mapping) = self
             .input_tracks
             .iter()
-            .find(|track| track.input_number == block.track)
+            .enumerate()
+            .find(|(_, track)| track.input_number == block.track)
             .ok_or(ParseError::Invalid {
                 offset: first_offset,
                 reason: "a block refers to an unknown track",
@@ -309,6 +311,7 @@ impl<R: Read + Seek> Recording<R> {
             .duration
             .and_then(|duration| duration.checked_mul(self.timecode_scale_ns));
         Ok(Some(OpenBlock {
+            input,
             track,
             timestamp_ns,
             duration_ns,
@@ -353,6 +356,8 @@ struct OpenCluster {
 /// Block whose first frames may have been read.
 #[derive(Debug)]
 struct OpenBlock {
+    /// Index of its track in `input_tracks`. Several input tracks can go to the same output track.
+    input: usize,
     track: TrackNumber,
     timestamp_ns: u64,
     /// Duration of all the frames together.
@@ -393,8 +398,7 @@ impl<R: Read + Seek> Frames<R> {
                 return Ok(None);
             }
         };
-        let mut mappings = self.recording.input_tracks.iter();
-        let mapping = mappings.find(|mapping| mapping.output == Some(block.track));
+        let mapping = self.recording.input_tracks.get(block.input);
         let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
         self.recording
             .source

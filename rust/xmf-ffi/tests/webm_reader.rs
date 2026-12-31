@@ -300,9 +300,10 @@ fn encrypted_tracks_are_reported() {
 
         let copy = TempFile::new("encrypted-copy.webm");
         let remux = |flags| XmfWebMMuxer_RemuxEx(ptr::null_mut(), path.text().as_ptr(), copy.text().as_ptr(), flags);
-        assert_eq!(remux(2), -1011);
-        assert!(!copy.0.exists());
-        assert_eq!(remux(0), 0);
+        for flags in 0..4 {
+            assert_eq!(remux(flags), -1011);
+            assert!(!copy.0.exists());
+        }
     }
 }
 

@@ -104,9 +104,9 @@ order of the file, and moves to the keyframe before any time. It is based on the
 - Frames of other tracks are skipped.
 
 Frames that are encrypted, or compressed as Matroska files allow, give an error, and `Reader::track_encoding` tells which tracks
-have them. Only the removal of the same first bytes from each frame ("header stripping") is undone. `RemuxOptions::keep_all` does
-the same, and refuses the other files. By default, remuxing copies such frames as they are, like libxmf, and players then
-cannot read them.
+have them. Only the removal of the same first bytes from each frame ("header stripping") is undone. Remuxing does the same, and
+refuses the other files. libxmf copied such frames as they are, without the element that tells how to read them, so no player
+could read the copy.
 
 ## Text, chapters and tags
 

@@ -20,9 +20,6 @@ typedef enum
 	 * Otherwise, the frames of all the tracks of a type go to the last one, and these are lost: display size, cropping,
 	 * stereo mode, language, default duration, flags and IDs of the tracks, title and date of the file, text tracks,
 	 * chapters, and the tags that are after the frames.
-	 *
-	 * This refuses a file whose frames are compressed or encrypted. Otherwise, they are copied as they are, and players
-	 * cannot read them.
 	 */
 	XMF_WEBM_REMUX_KEEP_ALL = 2,
 } XmfWebMRemuxFlags;
@@ -33,6 +30,13 @@ extern "C" {
 
 	XMF_EXPORT XmfWebMMuxer* XmfWebMMuxer_New();
 
+	/**
+	 * Copies a WebM recording, which may not have been finished, to a new file that players can seek in.
+	 *
+	 * A file whose frames are compressed or encrypted is refused, and the output is not touched.
+	 *
+	 * @return The same values as XmfWebMMuxer_RemuxEx.
+	 */
 	XMF_EXPORT int XmfWebMMuxer_Remux(XmfWebMMuxer* muxer, const char* inputPath, const char* outputPath);
 
 	/**

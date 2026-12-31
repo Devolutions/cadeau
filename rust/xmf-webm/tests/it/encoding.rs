@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 
-use xmf_webm::{ParseError, Reader, Recording, RemuxError, RemuxOptions, SegmentHeader, TrackEncoding};
+use xmf_webm::{ParseError, Reader, Recording, RemuxOptions, SegmentHeader, TrackEncoding};
 
 use crate::ebml::{
     element, uint, CODEC_PRIVATE, CONTENT_COMPRESSION, CONTENT_COMP_ALGO, CONTENT_COMP_SETTINGS, CONTENT_ENCODING,
@@ -108,10 +108,12 @@ fn stripped_bytes_are_put_back() {
         assert_eq!(read(&file), expected);
 
         // The copy has complete frames, thus no encoding.
-        let recording = Recording::parse_with(Cursor::new(&file), keep_all()).unwrap();
-        let copy = recording.remux(Cursor::new(Vec::new())).unwrap().into_inner();
-        assert_eq!(read(&copy).len(), expected.len());
-        assert!(expected.iter().all(|frame| read(&copy).contains(frame)));
+        for options in [RemuxOptions::default(), keep_all()] {
+            let recording = Recording::parse_with(Cursor::new(&file), options).unwrap();
+            let copy = recording.remux(Cursor::new(Vec::new())).unwrap().into_inner();
+            assert_eq!(read(&copy).len(), expected.len());
+            assert!(expected.iter().all(|frame| read(&copy).contains(frame)));
+        }
         file
     };
     expect(&[], "");
@@ -157,11 +159,27 @@ fn frames_that_cannot_be_read_are_errors() {
         assert!(reader.next_frame().unwrap().is_none());
 
         // A copy would not tell how to read them.
-        let error = Recording::parse_with(Cursor::new(&file), keep_all()).unwrap_err();
-        assert!(matches!(error, ParseError::Encoded { .. }), "{error}");
-        // libxmf does not look at this.
-        let recording = Recording::parse(Cursor::new(&file)).unwrap();
-        let copy: Result<_, RemuxError> = recording.remux(Cursor::new(Vec::new()));
-        assert_eq!(read(&copy.unwrap().into_inner()).len(), 6);
+        for options in [RemuxOptions::default(), keep_all()] {
+            let error = Recording::parse_with(Cursor::new(&file), options).unwrap_err();
+            assert!(matches!(error, ParseError::Encoded { .. }), "{error}");
+        }
     }
+}
+
+/// By default, the frames of all the video tracks go to the last one.
+#[test]
+fn each_track_has_its_own_stripped_bytes() {
+    let size = element(VIDEO, &[uint(PIXEL_WIDTH, 640), uint(PIXEL_HEIGHT, 480)].concat());
+    let video_track = |number, prefix: &[u8]| {
+        let encodings = element(CONTENT_ENCODINGS, &stripping(0, FRAMES, prefix));
+        track(number, 1, b"V_VP8", &[size.clone(), encodings].concat())
+    };
+    let blocks = [block(1, 0, KEYFRAME, b"first"), block(2, 1, KEYFRAME, b"second")];
+    let tracks = [video_track(1, b"1:"), video_track(2, b"2:")];
+    let file = files::Recording::new(&tracks, vec![cluster(0, &blocks)]).encode();
+
+    let recording = Recording::parse(Cursor::new(&file)).unwrap();
+    let copy = recording.remux(Cursor::new(Vec::new())).unwrap().into_inner();
+    let expected = [&b"1:first"[..], b"2:second"].map(|data| Ok(data.to_vec()));
+    assert_eq!(read(&copy), expected);
 }

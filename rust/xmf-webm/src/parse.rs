@@ -889,7 +889,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
             id::SEEK_PRE_ROLL => seek_pre_roll_ns = source.uint(element)?,
             id::VIDEO => video = Some(element),
             id::AUDIO => audio = Some(element),
-            id::CONTENT_ENCODINGS if detail == Detail::All => storage = read_storage(source, element)?,
+            id::CONTENT_ENCODINGS => storage = read_storage(source, element)?,
             _ => {}
         }
         position = element.end;

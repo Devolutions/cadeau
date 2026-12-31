@@ -47,7 +47,7 @@ pub unsafe extern "C" fn XmfWebMMuxer_Remux(
 /// Does the same as [`XmfWebMMuxer_Remux`], with options: 1 to put the index before the frames, so that players can seek as
 /// soon as they have the start of the file, and 2 to copy all the video and audio tracks with all their settings.
 ///
-/// Also returns 1 if `flags` has other bits, and -1011 if frames are compressed or encrypted and `flags` has 2.
+/// Also returns 1 if `flags` has other bits, and -1011 if frames are compressed or encrypted.
 ///
 /// # Safety
 ///
