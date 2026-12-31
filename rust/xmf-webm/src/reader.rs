@@ -127,6 +127,9 @@ impl Segment {
     }
 }
 
+/// How many cues can lead nowhere. With more of them, the cues belong to another file, or to one that was changed.
+const MAX_WRONG_CUES: usize = 100;
+
 /// Where clusters are.
 #[derive(Debug, Default)]
 struct Index {
@@ -136,11 +139,25 @@ struct Index {
     clusters: BTreeMap<u64, KnownCluster>,
     /// Sorted by position, with one per cluster. Absent when they were not read yet.
     cues: Option<Vec<Cue>>,
+    /// Number of cues that were removed since they are wrong.
+    wrong_cues: usize,
     /// Positions of blocks from the cues, from the start of the payload of their cluster. The key is the position of the
     /// cluster and the timecode of the block.
     blocks: BTreeMap<(u64, i64), u64>,
     /// Whether the cues have such positions, or durations.
     are_cues_detailed: bool,
+}
+
+impl Index {
+    /// Adds a cluster, if its timecode is known.
+    fn add(&mut self, cluster: OpenCluster) -> Option<KnownCluster> {
+        let known = KnownCluster {
+            timecode: i64::try_from(cluster.timecode?).ok()?,
+            next: cluster.stop,
+        };
+        self.clusters.insert(cluster.start, known);
+        Some(known)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -832,6 +849,7 @@ impl<R: Read + Seek> Reader<R> {
             cues.sort_unstable_by_key(|cue| (cue.cluster_position, cue.timecode));
             cues.dedup_by_key(|cue| cue.cluster_position);
             self.index.cues = Some(cues);
+            self.index.wrong_cues = 0;
         }
         Ok(())
     }
@@ -926,14 +944,16 @@ impl<R: Read + Seek> Reader<R> {
                 break;
             }
             if cue.cluster_position < limit && cue.timecode <= timecode {
-                match self.next_cluster(Cursor::at(cue.cluster_position), None)? {
-                    Some((position, cluster)) if position == cue.cluster_position => {
-                        if cluster.timecode <= timecode {
-                            return Ok(Some(position));
+                match self.cluster_at(cue.cluster_position)? {
+                    Some(cluster) if cluster.timecode <= timecode => return Ok(Some(cue.cluster_position)),
+                    Some(_) => {}
+                    None if self.index.wrong_cues < MAX_WRONG_CUES => {
+                        self.index.wrong_cues += 1;
+                        if let Some(cues) = &mut self.index.cues {
+                            cues.remove(last);
                         }
                     }
-                    // The cues belong to another file, or to a file that was changed.
-                    _ => {
+                    None => {
                         self.index.cues = Some(Vec::new());
                         self.index.blocks.clear();
                         // Some may be after damage, where only the cues lead. The next search must give the same result.
@@ -958,6 +978,26 @@ impl<R: Read + Seek> Reader<R> {
         Ok(next_cluster)
     }
 
+    /// Returns the cluster at a position, or `None` if there is none.
+    ///
+    /// The ones after it are not kept: they may be after damage, where a search that does not start here would not go.
+    fn cluster_at(&mut self, position: u64) -> Result<Option<KnownCluster>> {
+        if let Some(cluster) = self.index.clusters.get(&position) {
+            return Ok(Some(*cluster));
+        }
+        let mut cursor = Cursor::at(position);
+        loop {
+            let step = valid(cursor.step(&mut self.source, self.segment.stop))?;
+            let cluster = cursor.cluster.filter(|cluster| cluster.start == position);
+            let (Some(Step::Cluster | Step::Other(_)), Some(cluster)) = (step, cluster) else {
+                return Ok(None);
+            };
+            if cluster.timecode.is_some() {
+                return Ok(self.index.add(cluster));
+            }
+        }
+    }
+
     /// Finds the next cluster that has a timecode, except the one at `skipped`. The end of the search is the end of the
     /// file, or where it is damaged.
     fn next_cluster(&mut self, mut cursor: Cursor, skipped: Option<u64>) -> Result<Option<(u64, KnownCluster)>> {
@@ -974,12 +1014,7 @@ impl<R: Read + Seek> Reader<R> {
             let Some(cluster) = cursor.cluster.filter(|cluster| Some(cluster.start) != skipped) else {
                 continue;
             };
-            if let Some(timecode) = cluster.timecode.and_then(|timecode| i64::try_from(timecode).ok()) {
-                let known = KnownCluster {
-                    timecode,
-                    next: cluster.stop,
-                };
-                self.index.clusters.insert(cluster.start, known);
+            if let Some(known) = self.index.add(cluster) {
                 return Ok(Some((cluster.start, known)));
             }
         }

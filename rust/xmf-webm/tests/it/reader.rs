@@ -501,6 +501,71 @@ fn seeking_again_in_a_damaged_file_gives_the_same_keyframe() {
     }
 }
 
+/// Cues of the clusters of a file, with their times and their distances from the first one.
+fn cues_at(first: u64, places: &[(u64, u64)]) -> Vec<u8> {
+    let to_point = |(time, distance): &(u64, u64)| {
+        // The size of the cues must not depend on the positions.
+        let position = element(CUE_CLUSTER_POSITION, &(first + distance).to_be_bytes());
+        let positions = [uint(CUE_TRACK, 1), position].concat();
+        element(
+            CUE_POINT,
+            &[uint(CUE_TIME, *time), element(CUE_TRACK_POSITIONS, &positions)].concat(),
+        )
+    };
+    element(CUES, &places.iter().flat_map(to_point).collect::<Vec<_>>())
+}
+
+/// The other cues still lead to what is after damage.
+#[test]
+fn only_wrong_cues_are_dropped() {
+    let clusters = [0, 100, 200, 300].map(|time| cluster(time, &[block(1, 0, KEYFRAME, b"key")]));
+    let len = element(CLUSTER, &clusters[1]).len() as u64;
+    let start = element(CLUSTER, &clusters[0]).len() as u64;
+    let damage = [0; 8];
+    let mut recording = files::Recording::new(&[video_track(1, &[])], clusters[..2].to_vec());
+    let after = start + len + damage.len() as u64;
+    // The third one leads to the damage.
+    let places = [
+        (0, 0),
+        (100, start),
+        (150, start + len),
+        (200, after),
+        (300, after + len),
+    ];
+    let encode = |recording: &mut files::Recording, places: &[(u64, u64)]| {
+        recording.tags = cues_at(0, places);
+        recording.tags = cues_at(File::read(recording.encode()).cluster_positions()[0], places);
+        recording.trailer = [
+            &damage[..],
+            &element(CLUSTER, &clusters[2]),
+            &element(CLUSTER, &clusters[3]),
+        ]
+        .concat();
+        let bytes = recording.encode();
+        recording.trailer.clear();
+        bytes
+    };
+    let bytes = encode(&mut recording, &places);
+    let expected = [(50, 0), (150, 100), (190, 100), (250, 200), (350, 300)];
+    for first in 0..expected.len() {
+        let mut reader = Reader::new(Cursor::new(&bytes)).expect("open the file");
+        // The result does not depend on the seeks before.
+        for (time, keyframe) in expected.iter().cycle().skip(first).take(2 * expected.len()) {
+            assert_eq!(reader.seek(time * MS).expect("seek"), Some(keyframe * MS), "{time} ms");
+        }
+    }
+
+    // With too many wrong ones, none is used. The clusters are then found from the first one.
+    let mut places = vec![(0, 0), (200, after)];
+    places.extend((0..200).map(|index| (201 + index, after + 1 + index)));
+    let bytes = encode(&mut recording, &places);
+    let mut reader = Reader::new(Cursor::new(&bytes)).expect("open the file");
+    for _ in 0..2 {
+        assert_eq!(reader.seek(1_000 * MS).expect("seek"), Some(100 * MS));
+        assert_eq!(reader.seek(50 * MS).expect("seek"), Some(0));
+    }
+}
+
 /// Neither the cues nor the clusters found before may be searched one by one from the end.
 #[test]
 fn seeking_back_through_many_clusters_is_fast() {

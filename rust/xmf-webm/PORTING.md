@@ -99,8 +99,8 @@ order of the file, and moves to the keyframe before any time. It is based on the
 - The remuxer copies a file from start to end, and refuses most damage as libwebm does. The reader gives an error for a
   damaged cluster, then goes on with the next one if the size of the damaged one is known. Without a known size, it stops.
 - It only reads complete elements. It stops before one that is cut short, and `refresh` lets it go on once the file is longer.
-- The cues are only hints. The reader checks that they lead to a keyframe at the right time, and no longer uses them if one
-  is wrong. Without cues, a seek goes through the headers of the clusters and blocks, and the positions of the clusters are
+- The cues are only hints. The reader checks that they lead to a keyframe at the right time, and no longer uses one that does
+  not lead to a cluster. After 100 of these, it uses none. Without cues, a seek goes through the headers of the clusters and blocks, and the positions of the clusters are
   kept for the next one.
 - Laced frames are spaced by the default duration of the track, or by the duration of the block divided by their number.
   Without either, a packet of Opus or Vorbis tells its own duration, unless it is encrypted. `mkvmerge` makes such files, with 8
