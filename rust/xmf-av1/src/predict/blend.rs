@@ -2,10 +2,13 @@
 
 use std::sync::OnceLock;
 
+use wide::{i16x8, i32x4};
+
 use super::inter::Half;
 use super::{round2, MAX_BLOCK};
 use crate::sample::Sample;
 use crate::types::BlockSize;
+use crate::vector::{interleave, pack};
 
 /// The two predictions of a block with two references. The rows have no space between them.
 #[derive(Debug, Clone, Copy)]
@@ -18,45 +21,66 @@ pub struct Halves<'a> {
 const HALF_BITS: u32 = 4;
 
 impl Halves<'_> {
-    /// Fills a block with `combine(row, column, first, second)`, whose result has `extra_bits` more than [`Half`].
+    /// Fills a block with the average of the predictions. `weights(row, column)` gives the weights of the first one for
+    /// eight samples, from 0 to 64.
     #[inline(always)]
     fn write<S: Sample>(
         &self,
         (width, height): (usize, usize),
         bit_depth: u8,
-        extra_bits: u32,
         out: &mut [S],
         stride: usize,
-        combine: impl Fn(usize, usize, i32, i32) -> i32,
+        weights: impl Fn(usize, usize) -> i16x8,
     ) {
-        let offset = S::PAIR_OFFSET << extra_bits;
+        const BITS: u32 = 6 + HALF_BITS;
+        let offset = i32x4::splat((S::PAIR_OFFSET << 6) + (1 << BITS >> 1));
         let lines = self.first.chunks_exact(width).zip(self.second.chunks_exact(width));
         for ((row, out), (first, second)) in out.chunks_mut(stride).take(height).enumerate().zip(lines) {
-            for ((column, out), (first, second)) in out[..width].iter_mut().enumerate().zip(first.iter().zip(second)) {
-                let value = combine(row, column, first.0.into(), second.0.into()) + offset;
-                *out = S::clip(round2(value, extra_bits + HALF_BITS), bit_depth);
+            let parts = first.chunks(LANES).zip(second.chunks(LANES));
+            for ((index, out), (first, second)) in out[..width].chunks_mut(LANES).enumerate().zip(parts) {
+                let weights = weights(row, index * LANES);
+                let samples = interleave(load_halves(first), load_halves(second));
+                let factors = interleave(weights, i16x8::splat(64) - weights);
+                let sum = |index: usize| (samples[index].dot(factors[index]) + offset) >> BITS as i32;
+                let values = pack([sum(0), sum(1)]);
+                if out.len() == LANES {
+                    S::store_clipped::<8>(values, bit_depth, out);
+                } else {
+                    let mut samples = [S::default(); LANES];
+                    S::store_clipped::<8>(values, bit_depth, &mut samples);
+                    out.iter_mut().zip(samples).for_each(|(out, sample)| *out = sample);
+                }
             }
         }
     }
 
     /// The average of the predictions.
     pub fn average<S: Sample>(&self, size: (usize, usize), bit_depth: u8, out: &mut [S], stride: usize) {
-        self.write(size, bit_depth, 1, out, stride, |_, _, first, second| first + second);
+        self.weighted(8, size, bit_depth, out, stride);
     }
 
     /// The average with weights whose sum is 16. `weight` is the one of the first prediction.
     pub fn weighted<S: Sample>(&self, weight: i32, size: (usize, usize), bit_depth: u8, out: &mut [S], stride: usize) {
-        self.write(size, bit_depth, 4, out, stride, |_, _, first, second| {
-            weight * first + (16 - weight) * second
-        });
+        let weights = i16x8::splat(4 * weight as i16);
+        self.write(size, bit_depth, out, stride, |_, _| weights);
     }
 
     /// The average with the weights of a mask, which are those of the first prediction.
     pub fn masked<S: Sample>(&self, mask: Mask<'_>, size: (usize, usize), bit_depth: u8, out: &mut [S], stride: usize) {
-        self.write(size, bit_depth, 6, out, stride, |row, column, first, second| {
-            let weight = mask.at(row, column);
-            weight * first + (64 - weight) * second
-        });
+        self.write(size, bit_depth, out, stride, |row, column| mask.load(row, column));
+    }
+}
+
+const LANES: usize = 8;
+
+/// Up to eight values. The other lanes are zeros.
+#[inline(always)]
+fn load_halves(values: &[Half]) -> i16x8 {
+    match values.first_chunk::<LANES>() {
+        Some(values) => i16x8::new(values.map(|value| value.0)),
+        None => i16x8::new(std::array::from_fn(|index| {
+            values.get(index).map_or(0, |value| value.0)
+        })),
     }
 }
 
@@ -70,6 +94,21 @@ pub struct Mask<'a> {
 }
 
 impl Mask<'_> {
+    /// [`Self::at`] for eight samples.
+    #[inline(always)]
+    fn load(&self, row: usize, column: usize) -> i16x8 {
+        if self.is_halved {
+            let start = 2 * (row * self.stride + column);
+            let line = |start: usize| u8::load(&self.weights[start..]);
+            // The sums of the two rows, then those of the pairs of columns.
+            let sums = [start, start + 8].map(|start| line(start) + line(start + self.stride));
+            let pairs = sums.map(|sums| sums.dot(i16x8::splat(1)));
+            (pack(pairs) + i16x8::splat(2)) >> 2
+        } else {
+            u8::load(&self.weights[row * self.stride + column..])
+        }
+    }
+
     #[inline(always)]
     fn at(&self, row: usize, column: usize) -> i32 {
         let weight = |position: usize| i32::from(self.weights[position]);
@@ -353,6 +392,49 @@ mod tests {
                 };
                 assert!(first.weights.iter().zip(second.weights).all(|(a, b)| a + b == 64));
                 assert!(first.weights.iter().min() != first.weights.iter().max());
+            }
+        }
+    }
+
+    #[test]
+    fn blends_are_those_of_the_specification() {
+        let mut value = 1u32;
+        let mut next = |limit: u32| {
+            value = value.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (value >> 16) % limit
+        };
+        // The values can be a little out of the range of the samples.
+        let mut half = || Half(next(17000) as i16 - 9000);
+        let (first, second): (Vec<_>, Vec<_>) = (0..32 * 8).map(|_| (half(), half())).unzip();
+        let mut weights: Vec<u8> = (0..64 * 16).map(|index| (index * 37 % 65) as u8).collect();
+        weights[..128].fill(64);
+        for width in [4, 8, 16, 32] {
+            let count = width * 8;
+            let halves = Halves {
+                first: &first[..count],
+                second: &second[..count],
+            };
+            for is_halved in [false, true] {
+                let mask_stride = width << usize::from(is_halved);
+                let mask = Mask {
+                    weights: &weights[..mask_stride * (8 << usize::from(is_halved))],
+                    stride: mask_stride,
+                    is_halved,
+                };
+                let expected = |weight: &dyn Fn(usize) -> i32| -> Vec<u16> {
+                    let blend = |index: usize| {
+                        let [a, b] = [first[index], second[index]].map(|half| i32::from(half.0) + u16::PAIR_OFFSET);
+                        u16::clip(round2(weight(index) * a + (64 - weight(index)) * b, 10), 10)
+                    };
+                    (0..count).map(blend).collect()
+                };
+                let mut out = vec![0u16; count];
+                halves.masked(mask, (width, 8), 10, &mut out, width);
+                assert_eq!(out, expected(&|index| mask.at(index / width, index % width)));
+                halves.weighted(13, (width, 8), 10, &mut out, width);
+                assert_eq!(out, expected(&|_| 52));
+                halves.average((width, 8), 10, &mut out, width);
+                assert_eq!(out, expected(&|_| 32));
             }
         }
     }

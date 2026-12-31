@@ -204,13 +204,14 @@ impl Search<'_> {
             _ => 1,
         };
         self.has_match = false;
+        let map = self.map;
         let mut index = 0;
         while index < end {
-            let Some(block) = self.map.get(row, start + index).copied() else {
+            let Some(block) = map.get(row, start + index) else {
                 break;
             };
             let step = width4.min(block.size.width4()).max(min_step);
-            self.add_block(&block, 2 * step as u32);
+            self.add_block(block, 2 * step as u32);
             index += step;
         }
         self.has_match
@@ -229,13 +230,14 @@ impl Search<'_> {
             _ => 1,
         };
         self.has_match = false;
+        let map = self.map;
         let mut index = 0;
         while index < end {
-            let Some(block) = self.map.get(start + index, column).copied() else {
+            let Some(block) = map.get(start + index, column) else {
                 break;
             };
             let step = height4.min(block.size.height4()).max(min_step);
-            self.add_block(&block, 2 * step as u32);
+            self.add_block(block, 2 * step as u32);
             index += step;
         }
         self.has_match
@@ -244,8 +246,8 @@ impl Search<'_> {
     /// Looks at one block.
     fn scan_point(&mut self, row: usize, column: usize) -> bool {
         self.has_match = false;
-        if let Some(block) = self.map.get(row, column).copied() {
-            self.add_block(&block, 4);
+        if let Some(block) = self.map.get(row, column) {
+            self.add_block(block, 4);
         }
         self.has_match
     }
@@ -319,8 +321,8 @@ impl Search<'_> {
                 } else {
                     self.map.get(self.row.wrapping_sub(1), self.column + index)
                 };
-                let Some(block) = block.copied() else { break };
-                self.add_other_references(&block, &mut same, &mut different);
+                let Some(block) = block else { break };
+                self.add_other_references(block, &mut same, &mut different);
                 index += if is_left {
                     block.size.height4()
                 } else {

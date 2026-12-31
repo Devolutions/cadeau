@@ -72,11 +72,17 @@ impl EdgeCell {
     /// The first 16 cells. When there are fewer, the last lanes are zeros.
     #[inline(always)]
     fn load(cells: &[Self]) -> u8x16 {
-        let lanes = match cells.first_chunk::<16>() {
-            Some(cells) => cells.map(|cell| cell.0),
-            None => std::array::from_fn(|index| cells.get(index).map_or(0, |cell| cell.0)),
-        };
-        u8x16::new(lanes)
+        // Each case makes its own vector. With one array for both, the compiler builds it byte by byte.
+        match cells.first_chunk::<16>() {
+            Some(cells) => u8x16::new(cells.map(|cell| cell.0)),
+            None => Self::load_last(cells),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_last(cells: &[Self]) -> u8x16 {
+        u8x16::new(std::array::from_fn(|index| cells.get(index).map_or(0, |cell| cell.0)))
     }
 }
 
