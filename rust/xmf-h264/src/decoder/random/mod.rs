@@ -108,7 +108,7 @@ impl Maker {
         Self {
             random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
             features,
-            decoder: StreamDecoder::new(1 << 20),
+            decoder: StreamDecoder::new(1 << 20, false),
             gain: 1,
             order_kind: 0,
             has_weights_p: false,

@@ -73,6 +73,10 @@ pub(crate) mod clean {
     pub(crate) fn h264() -> Vec<Vec<u8>> {
         start(h264_packets("xmf-h264", "test_vd_1d.264"))
     }
+
+    pub(crate) fn h264_low_delay() -> Vec<Vec<u8>> {
+        h264()
+    }
 }
 
 /// Makes inputs from the packets of streams: a whole one, its first packet, and its start with other options.

@@ -116,7 +116,10 @@ impl Decoder for xmf_av1::Decoder {
 
 impl Decoder for xmf_h264::Decoder {
     fn new(_threads: usize, max_frame_pixels: u64) -> Self {
-        Self::new(xmf_h264::DecoderConfig { max_frame_pixels })
+        Self::new(xmf_h264::DecoderConfig {
+            max_frame_pixels,
+            ..xmf_h264::DecoderConfig::default()
+        })
     }
 
     fn decode(&mut self, packet: &[u8]) -> bool {
@@ -133,6 +136,34 @@ impl Decoder for xmf_h264::Decoder {
 
     fn configure(&mut self, settings: &[u8]) -> bool {
         self.configure(settings).is_ok()
+    }
+}
+
+/// The H.264 decoder that gives each picture at once.
+struct H264LowDelay(xmf_h264::Decoder);
+
+impl Decoder for H264LowDelay {
+    fn new(_threads: usize, max_frame_pixels: u64) -> Self {
+        Self(xmf_h264::Decoder::new(xmf_h264::DecoderConfig {
+            max_frame_pixels,
+            low_delay: true,
+        }))
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> bool {
+        self.0.decode(packet).is_ok()
+    }
+
+    fn next_picture(&mut self) -> Option<Picture> {
+        self.0.next_frame().map(|frame| picture!(&frame))
+    }
+
+    fn flush(&mut self) {
+        self.0.flush();
+    }
+
+    fn configure(&mut self, settings: &[u8]) -> bool {
+        self.0.configure(settings).is_ok()
     }
 }
 
@@ -218,3 +249,4 @@ target!(vp8, xmf_vp8::Decoder);
 target!(vp9, xmf_vp9::Decoder);
 target!(av1, xmf_av1::Decoder);
 target!(h264, xmf_h264::Decoder);
+target!(h264_low_delay, H264LowDelay);

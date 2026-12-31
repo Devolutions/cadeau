@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use xmf_h264::{access_units, Decoder, Frame};
+use xmf_h264::{access_units, Decoder, DecoderConfig, Frame};
 
 use crate::media::{decode_packets, fixture, Decoded, FIXTURES};
 
@@ -37,6 +37,47 @@ fn baseline_streams_have_no_delay() {
         decoder.decode(packet).expect("the packet is valid");
         assert!(decoder.next_frame().is_some());
         assert!(decoder.next_frame().is_none());
+    }
+}
+
+/// Each packet gives its frame, and those that come too late say so. Without them, the order is right.
+#[test]
+fn low_delay_gives_each_frame_at_once() {
+    for stream in FIXTURES {
+        let data = fixture(stream);
+        let mut decoder = Decoder::default();
+        let mut in_order = Vec::new();
+        for packet in access_units(&data) {
+            decoder.decode(packet).expect("the packet is valid");
+            in_order.extend(core::iter::from_fn(|| decoder.next_frame()));
+        }
+        decoder.flush();
+        in_order.extend(core::iter::from_fn(|| decoder.next_frame()));
+        assert!(in_order.iter().all(|frame| !frame.is_late()));
+
+        let mut decoder = Decoder::new(DecoderConfig {
+            low_delay: true,
+            ..DecoderConfig::default()
+        });
+        // Position in output order of the last frame that is not late.
+        let mut last = None;
+        let mut late = 0;
+        for packet in access_units(&data) {
+            decoder.decode(packet).expect("the packet is valid");
+            let frame = decoder.next_frame().expect("the frame is ready");
+            assert!(decoder.next_frame().is_none());
+            let position = in_order.iter().position(|other| *other == frame);
+            assert!(position.is_some());
+            // Two frames can be the same.
+            if position != last {
+                assert_eq!(frame.is_late(), position < last);
+            }
+            late += usize::from(frame.is_late());
+            last = last.max(position);
+        }
+        decoder.flush();
+        assert!(decoder.next_frame().is_none());
+        assert_eq!(late > 0, stream.name.contains("Bframe"), "{}", stream.name);
     }
 }
 

@@ -10,7 +10,7 @@ use super::direct::Direct;
 use super::factors::Factors;
 use super::macroblock::MacroblockInfo;
 use super::nal::{Configuration, Framing, Unit, UnitKind, Units};
-use super::order::{OrderCounter, OutputOrder};
+use super::order::{OrderCounter, Output, OutputOrder};
 use super::picture::{Picture, Pool};
 use super::references::References;
 use super::sets::{PictureSet, SequenceSet, WeightsB};
@@ -104,6 +104,8 @@ struct CurrentPicture {
 #[derive(Debug)]
 pub struct StreamDecoder {
     max_frame_pixels: u64,
+    /// Whether the pictures are ready in decoding order.
+    low_delay: bool,
     framing: Framing,
     sets: ParameterSets,
     /// The sequence parameter set of the last IDR picture, or `None` if the next picture must be one.
@@ -113,7 +115,7 @@ pub struct StreamDecoder {
     references: References,
     counter: OrderCounter,
     output: OutputOrder,
-    ready: VecDeque<Arc<Picture>>,
+    ready: VecDeque<Output>,
     current: Option<CurrentPicture>,
     infos: Vec<MacroblockInfo>,
     /// Number of the next slice.
@@ -124,9 +126,10 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
-    pub fn new(max_frame_pixels: u64) -> Self {
+    pub fn new(max_frame_pixels: u64, low_delay: bool) -> Self {
         Self {
             max_frame_pixels,
+            low_delay,
             framing: Framing::StartCodes,
             sets: ParameterSets::default(),
             active: None,
@@ -173,7 +176,7 @@ impl StreamDecoder {
         self.output.flush(&mut self.ready);
     }
 
-    pub fn next_picture(&mut self) -> Option<Arc<Picture>> {
+    pub fn next_picture(&mut self) -> Option<Output> {
         self.ready.pop_front()
     }
 
@@ -375,8 +378,8 @@ impl StreamDecoder {
             picture.order = 0;
         }
         let picture = self.pool.share(picture);
-        self.output
-            .add(Arc::clone(&picture), sequence.reordered, &mut self.ready);
+        let reordered = if self.low_delay { 0 } else { sequence.reordered };
+        self.output.add(Arc::clone(&picture), reordered, &mut self.ready);
         if identity.is_reference {
             self.references
                 .add(picture, identity.frame_number, &marking, &sequence)?;

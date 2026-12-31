@@ -86,6 +86,7 @@ The others, where what is said about openh264 comes from its source:
 
 - There is no error concealment. After a damaged picture, the decoder returns `KeyFrameRequired` until the next IDR picture. Pictures without all their macroblocks are errors.
 - Frames are always in output order. The number of frames that wait comes from the stream (`max_num_reorder_frames`), or from its level if it does not say. openh264 guesses when a frame is ready, so it can show frames earlier. As in openh264, there is no delay for the baseline profile.
+- With `DecoderConfig::low_delay`, each frame is ready as soon as its packet is decoded, for remote desktops. The frames then come in decoding order, and `Frame::is_late` tells which ones should have been shown before another one that was already given. It is false for all the frames of a stream that does not reorder them.
 - openh264 only accepts the slice group maps of types 0 and 1. This decoder accepts the 7 types.
 - When the stream skips frame numbers and says that it can, the skipped frames take places among the references, as the specification says. openh264 does not add them.
 - When both lists of a B slice are the same and have several pictures, the first two of the second list are swapped, as the specification says. openh264 does not swap them.

@@ -48,7 +48,13 @@ fn decoder_recovers_at_the_next_idr_picture() {
 #[test]
 fn frames_above_the_limit_are_refused() {
     let packet = &packets(0)[0];
-    let decode = |max_frame_pixels| Decoder::new(DecoderConfig { max_frame_pixels }).decode(packet);
+    let decode = |max_frame_pixels| {
+        let config = DecoderConfig {
+            max_frame_pixels,
+            ..DecoderConfig::default()
+        };
+        Decoder::new(config).decode(packet)
+    };
     let error = DecodeError::FrameTooLarge {
         width: 320,
         height: 192,

@@ -40,7 +40,10 @@ impl Decoder {
                 max_frame_pixels,
             }))),
             VideoCodec::H264 => Self::H264(Box::new(H264Decoder::new(
-                xmf_h264::DecoderConfig { max_frame_pixels },
+                xmf_h264::DecoderConfig {
+                    max_frame_pixels,
+                    ..xmf_h264::DecoderConfig::default()
+                },
                 codec_private,
             )?)),
         })

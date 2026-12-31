@@ -34,6 +34,7 @@ mod weight;
 use core::fmt;
 
 pub use access_units::{access_units, AccessUnits};
+pub(crate) use order::Output;
 pub(crate) use picture::Picture;
 pub use sets::ColorInfo;
 
@@ -49,6 +50,13 @@ pub struct DecoderConfig {
     /// This bounds memory use, since a damaged header can ask for 65536 × 65536 pixels. The decoder keeps up to 16
     /// reference pictures and up to 16 pictures that wait to be shown. It needs about 2 bytes per pixel for each of them.
     pub max_frame_pixels: u64,
+    /// Whether each frame is ready as soon as its packet is decoded, as remote desktops and calls need.
+    ///
+    /// Many encoders never reorder their frames, but do not say so in the stream. The decoder then has to wait for up to
+    /// 16 other frames, unless this is set. The frames come in decoding order. If the stream does reorder them, those
+    /// that should have been shown before another one that is already given have [`Frame::is_late`]. A player that keeps
+    /// the latest picture on the screen can ignore them.
+    pub low_delay: bool,
 }
 
 impl DecoderConfig {
@@ -62,6 +70,7 @@ impl Default for DecoderConfig {
     fn default() -> Self {
         Self {
             max_frame_pixels: Self::DEFAULT_MAX_FRAME_PIXELS,
+            low_delay: false,
         }
     }
 }
@@ -107,7 +116,7 @@ impl Decoder {
     /// Creates a decoder. It allocates memory for frames only when it decodes.
     pub fn new(config: DecoderConfig) -> Self {
         Self {
-            stream: StreamDecoder::new(config.max_frame_pixels),
+            stream: StreamDecoder::new(config.max_frame_pixels, config.low_delay),
         }
     }
 
@@ -145,7 +154,8 @@ impl Decoder {
     /// Returns the next frame that is ready, in output order.
     ///
     /// If the stream can have B slices, a frame is only ready when no other one can come before it. So
-    /// [`decode`](Self::decode) can give no frame, or several.
+    /// [`decode`](Self::decode) can give no frame, or several. With [`DecoderConfig::low_delay`], each picture is ready
+    /// at once.
     pub fn next_frame(&mut self) -> Option<Frame> {
         self.stream.next_picture().map(Frame::new)
     }

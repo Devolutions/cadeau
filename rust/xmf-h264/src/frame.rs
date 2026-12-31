@@ -1,7 +1,7 @@
 use core::fmt;
 use std::sync::Arc;
 
-use crate::decoder::{ColorInfo, Picture};
+use crate::decoder::{ColorInfo, Output, Picture};
 
 /// One plane of a [`Frame`].
 ///
@@ -71,6 +71,7 @@ impl fmt::Debug for Plane<'_> {
 #[derive(Clone)]
 pub struct Frame {
     picture: Arc<Picture>,
+    is_late: bool,
 }
 
 impl Frame {
@@ -87,6 +88,16 @@ impl Frame {
     /// Color description written in the stream.
     pub fn color(&self) -> ColorInfo {
         self.picture.color
+    }
+
+    /// Whether the decoder already gave a frame that should be shown after this one.
+    ///
+    /// This only happens with [`DecoderConfig::low_delay`] in streams that reorder their frames, and in streams that
+    /// reorder more of them than they announce.
+    ///
+    /// [`DecoderConfig::low_delay`]: crate::DecoderConfig::low_delay
+    pub fn is_late(&self) -> bool {
+        self.is_late
     }
 
     /// The Y, U and V planes.
@@ -107,8 +118,8 @@ impl Frame {
         [plane(0, 1), plane(1, 2), plane(2, 2)]
     }
 
-    pub(crate) fn new(picture: Arc<Picture>) -> Self {
-        Self { picture }
+    pub(crate) fn new(Output { picture, is_late }: Output) -> Self {
+        Self { picture, is_late }
     }
 }
 

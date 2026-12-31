@@ -90,18 +90,28 @@ impl OrderCounter {
     }
 }
 
+/// A picture to show.
+#[derive(Debug)]
+pub struct Output {
+    pub picture: Arc<Picture>,
+    /// Whether a picture that follows it in output order was already given.
+    pub is_late: bool,
+}
+
 /// Puts the pictures in output order.
 #[derive(Debug, Default)]
 pub struct OutputOrder {
     /// The pictures that can still follow one that is not decoded.
     waiting: Vec<Arc<Picture>>,
+    /// Largest order of the pictures given since the last [`flush`](Self::flush).
+    last: Option<i32>,
 }
 
 impl OutputOrder {
     /// Adds a decoded picture. `ready` gets the pictures to show now.
     ///
     /// `reordered` is how many pictures can precede another one in decoding order and follow it in output order.
-    pub fn add(&mut self, picture: Arc<Picture>, reordered: u32, ready: &mut impl Extend<Arc<Picture>>) {
+    pub fn add(&mut self, picture: Arc<Picture>, reordered: u32, ready: &mut impl Extend<Output>) {
         self.waiting.push(picture);
         while self.waiting.len() > reordered as usize {
             ready.extend(self.take_first());
@@ -109,18 +119,24 @@ impl OutputOrder {
     }
 
     /// Ends a part of the stream: the next pictures follow all those before them.
-    pub fn flush(&mut self, ready: &mut impl Extend<Arc<Picture>>) {
-        while let Some(picture) = self.take_first() {
-            ready.extend(Some(picture));
+    pub fn flush(&mut self, ready: &mut impl Extend<Output>) {
+        while let Some(output) = self.take_first() {
+            ready.extend(Some(output));
         }
+        self.last = None;
     }
 
-    fn take_first(&mut self) -> Option<Arc<Picture>> {
+    fn take_first(&mut self) -> Option<Output> {
         let (first, _) = self
             .waiting
             .iter()
             .enumerate()
             .min_by_key(|(_, picture)| picture.order)?;
-        Some(self.waiting.remove(first))
+        let picture = self.waiting.remove(first);
+        let is_late = self.last.is_some_and(|last| picture.order < last);
+        if !is_late {
+            self.last = Some(picture.order);
+        }
+        Some(Output { picture, is_late })
     }
 }

@@ -19,6 +19,7 @@ pub static TARGETS: [Target; 27] = [
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
     Target::new("h264", seeds::h264, video::h264),
+    Target::new("h264-low-delay", seeds::h264, video::h264_low_delay),
     Target::new("opus", seeds::opus, sound::opus),
     Target::new("vorbis", seeds::vorbis, sound::vorbis),
     Target::new("png", seeds::png, images::png),
