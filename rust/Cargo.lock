@@ -1615,6 +1615,7 @@ dependencies = [
  "cipher",
  "getrandom",
  "libloading",
+ "miniz_oxide 0.8.9",
  "picky",
  "rustix",
  "windows-sys",

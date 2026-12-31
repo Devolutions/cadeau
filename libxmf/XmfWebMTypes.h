@@ -83,7 +83,10 @@ typedef enum
 {
 	/** They can be read. */
 	XMF_WEBM_ENCODING_NONE = 0,
-	/** They are compressed, or stored in an unknown way. This is only possible in Matroska files. */
+	/**
+	 * They are compressed, or stored in an unknown way. This is only possible in Matroska files. XmfWebMReader reads those that
+	 * are compressed with zlib, so they do not count.
+	 */
 	XMF_WEBM_ENCODING_COMPRESSED = 1,
 	/** They are encrypted. XmfWebMReader_AddKey can give their key, and the encoding is then XMF_WEBM_ENCODING_NONE. */
 	XMF_WEBM_ENCODING_ENCRYPTED = 2,

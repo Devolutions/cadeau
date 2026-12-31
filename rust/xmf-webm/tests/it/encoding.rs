@@ -4,7 +4,9 @@
 
 use std::io::Cursor;
 
-use xmf_webm::{ParseError, Reader, Recording, RemuxOptions, SegmentHeader, TrackEncoding};
+use xmf_webm::{
+    cut, ParseError, Reader, Recording, RemuxError, RemuxOptions, SegmentHeader, TrackEncoding, ZlibDecoder,
+};
 
 use crate::ebml::{
     element, uint, CODEC_PRIVATE, CONTENT_COMPRESSION, CONTENT_COMP_ALGO, CONTENT_COMP_SETTINGS, CONTENT_ENCODING,
@@ -127,6 +129,103 @@ fn stripped_bytes_are_put_back() {
     assert_eq!(private(&expect(&[stripping(0, FRAMES, b"a")], "a")), b"private");
     assert_eq!(private(&expect(&[stripping(0, PRIVATE, b"a")], "")), b"aprivate");
     assert_eq!(private(&expect(&[stripping(0, 3, b"a")], "a")), b"aprivate");
+}
+
+/// Repeats the data twice, and refuses what begins with `f`.
+struct Twice;
+
+impl ZlibDecoder for Twice {
+    fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {
+        assert!(max_len >= 1024 * 1024);
+        (!data.starts_with(b"f")).then(|| data.repeat(2))
+    }
+}
+
+/// Returns the encoding of the video, its private data and its frames, which are empty where they are damaged.
+type Decompressed = (Option<TrackEncoding>, Option<Vec<u8>>, Vec<Vec<u8>>);
+
+fn decompress(encodings: &[Vec<u8>]) -> Decompressed {
+    let mut reader = Reader::new(Cursor::new(file(encodings))).unwrap();
+    reader.set_zlib_decoder(Twice);
+    let track = reader.header().track_number(0).unwrap();
+    let mut frames = Vec::new();
+    loop {
+        match reader.next_frame() {
+            Ok(Some(packet)) if packet.frame.track == track => frames.push(packet.frame.data.to_vec()),
+            Ok(Some(packet)) => assert!(packet.frame.data == b"sound" || packet.frame.data == b"noise"),
+            Ok(None) => break,
+            Err(ParseError::Invalid { .. } | ParseError::Encoded { .. }) => frames.push(Vec::new()),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let private = reader.header().tracks[0].codec_private.clone();
+    (reader.track_encoding(track), private, frames)
+}
+
+#[test]
+fn compressed_frames_need_a_decoder() {
+    let frames = |frames: [&str; 4]| frames.map(|frame| frame.as_bytes().to_vec()).to_vec();
+    let plain = frames(["first", "two", "three", "last"]);
+    // The other frames are read after the one that is damaged.
+    let twice = frames(["", "twotwo", "threethree", "lastlast"]);
+    let private = |data: &[u8]| Some(data.to_vec());
+    assert_eq!(decompress(&[zlib(FRAMES)]), (None, private(b"private"), twice.clone()));
+    assert_eq!(
+        decompress(&[zlib(PRIVATE)]),
+        (None, private(b"privateprivate"), plain.clone())
+    );
+    assert_eq!(
+        decompress(&[zlib(FRAMES | PRIVATE)]),
+        (None, private(b"privateprivate"), twice.clone())
+    );
+    assert_eq!(
+        decompress(&[zlib(FRAMES), zlib(PRIVATE)]),
+        (None, private(b"privateprivate"), twice)
+    );
+    assert_eq!(decompress(&[]), (None, private(b"private"), plain));
+
+    // Two steps, and another algorithm.
+    let compressed = Some(TrackEncoding::Compressed);
+    let bzlib = element(
+        CONTENT_ENCODING,
+        &element(CONTENT_COMPRESSION, &uint(CONTENT_COMP_ALGO, 1)),
+    );
+    for encodings in [
+        vec![zlib(FRAMES), zlib(FRAMES)],
+        vec![stripping(0, FRAMES, b"a"), zlib(FRAMES)],
+        vec![stripping(1, FRAMES, b"a"), zlib(FRAMES)],
+        vec![stripping(0, FRAMES, b"a"), zlib(PRIVATE)],
+        vec![bzlib],
+    ] {
+        let (encoding, _, frames) = decompress(&encodings);
+        assert_eq!(encoding, compressed);
+        assert!(frames.iter().all(Vec::is_empty));
+    }
+}
+
+#[test]
+fn damaged_private_data_makes_a_track_unreadable() {
+    struct Nothing;
+    impl ZlibDecoder for Nothing {
+        fn decompress(&self, _: &[u8], _: usize) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    let mut reader = Reader::new(Cursor::new(file(&[zlib(PRIVATE)]))).unwrap();
+    reader.set_zlib_decoder(Nothing);
+    let track = reader.header().track_number(0).unwrap();
+    assert_eq!(reader.track_encoding(track), Some(TrackEncoding::Compressed));
+    assert_eq!(reader.header().tracks[0].codec_private, None);
+    assert!(matches!(reader.next_frame(), Err(ParseError::Encoded { .. })));
+}
+
+#[test]
+fn compressed_files_are_not_copied_even_with_a_decoder() {
+    let mut reader = Reader::new(Cursor::new(file(&[zlib(FRAMES)]))).unwrap();
+    reader.set_zlib_decoder(Twice);
+    let result = cut(&mut reader, 0, None, Cursor::new(Vec::new()));
+    let encoding = TrackEncoding::Compressed;
+    assert!(matches!(result, Err(RemuxError::Parse(ParseError::Encoded { encoding: found, .. })) if found == encoding));
 }
 
 #[test]

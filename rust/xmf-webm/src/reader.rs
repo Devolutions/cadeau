@@ -9,7 +9,7 @@ use std::{mem, vec};
 
 use crate::attachment::Attachment;
 use crate::ebml::id;
-use crate::encoding::TrackEncoding;
+use crate::encoding::{Storage, TrackEncoding, Zlib, ZlibDecoder};
 use crate::encryption::{Cipher, EncryptedFrame, FrameCipher, Keys};
 use crate::header::{BlockAddition, SegmentHeader, TrackNumber};
 use crate::metadata::resolve_tags;
@@ -63,6 +63,7 @@ pub struct Reader<R> {
     /// Tracks whose frames are skipped.
     disabled: BTreeSet<TrackNumber>,
     keys: Keys,
+    zlib: Option<Zlib>,
     /// Whether to return the frames of the encrypted tracks as they are in the file.
     is_raw: bool,
     /// Whether an error prevents from going further.
@@ -259,6 +260,7 @@ impl<R: Read + Seek> Reader<R> {
             additions: Vec::new(),
             disabled: BTreeSet::new(),
             keys: Keys::default(),
+            zlib: None,
             is_raw: false,
             is_stopped: false,
         }
@@ -362,6 +364,21 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
         }
+        if let (Some(Storage::Zlib { are_frames: true, .. }), Some(zlib)) =
+            (mapping.map(|mapping| &mapping.storage), &self.zlib)
+        {
+            match zlib.decompress_frame(&self.data) {
+                Some(content) => self.data = content,
+                None => {
+                    // Only this frame is lost.
+                    self.is_stopped = false;
+                    return Err(ParseError::invalid(
+                        range.offset,
+                        "a compressed frame is damaged or too large",
+                    ));
+                }
+            }
+        }
         self.source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
@@ -388,9 +405,32 @@ impl<R: Read + Seek> Reader<R> {
         self.keys.add(key_id, Cipher::new(cipher));
     }
 
+    /// Allows to read the frames that are compressed with zlib. Only old Matroska files, or unusual ones, have some.
+    ///
+    /// Frames of more than 256 MiB are refused. The functions that copy files still refuse such tracks.
+    pub fn set_zlib_decoder(&mut self, decoder: impl ZlibDecoder + Send + Sync + 'static) {
+        let decoder = Zlib::new(decoder);
+        for mapping in &mut self.tracks {
+            let Storage::Zlib { codec_private, .. } = &mut mapping.storage else {
+                continue;
+            };
+            let track = mapping
+                .output
+                .and_then(|track| self.header.tracks.get_mut(track.index()));
+            if let (Some(data), Some(track)) = (codec_private.take(), track) {
+                match decoder.decompress_private(&data) {
+                    Some(content) => track.codec_private = Some(content),
+                    None => mapping.storage = Storage::Unreadable(TrackEncoding::Compressed),
+                }
+            }
+        }
+        self.zlib = Some(decoder);
+    }
+
     /// Tells whether the frames of a track are compressed or encrypted. They cannot be read then.
     ///
-    /// It is `None` once the reader has the [key](Self::add_cipher) of the track.
+    /// It is `None` once the reader has the [key](Self::add_cipher) of the track, or what
+    /// [decompresses it](Self::set_zlib_decoder).
     ///
     /// Frames that only lost their first bytes ("header stripping") are complete when this returns `None`: the reader puts
     /// these bytes back.
@@ -402,8 +442,16 @@ impl<R: Read + Seek> Reader<R> {
     /// Returns how the frames are stored, if they cannot be read.
     fn unread_encoding(&self, mapping: &TrackMapping) -> Option<TrackEncoding> {
         let encryption = mapping.storage.encryption();
-        let is_read = encryption.is_some_and(|key| self.is_raw || self.keys.has(key));
+        let is_zlib = matches!(mapping.storage, Storage::Zlib { .. });
+        let is_read =
+            encryption.is_some_and(|key| self.is_raw || self.keys.has(key)) || (is_zlib && self.zlib.is_some());
         mapping.storage.prefix().err().filter(|_| !is_read)
+    }
+
+    /// Returns whether a track is compressed with zlib, even if the reader can decompress it.
+    pub(crate) fn is_zlib(&self, track: TrackNumber) -> bool {
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
+        mapping.is_some_and(|mapping| matches!(mapping.storage, Storage::Zlib { .. }))
     }
 
     /// Chooses whether to return the frames of the encrypted tracks as they are in the file, to copy them.

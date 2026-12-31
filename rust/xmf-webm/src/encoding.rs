@@ -1,5 +1,6 @@
 //! Tracks whose frames are compressed or encrypted in the file.
 
+use std::fmt;
 use std::io::{Read, Seek};
 
 use crate::ebml::id;
@@ -12,10 +13,47 @@ use crate::parse::{valid, Element, ParseError, Result, Source};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TrackEncoding {
-    /// They are compressed, or stored in a way that this crate does not know.
+    /// They are compressed, or stored in a way that this crate does not know. A [`ZlibDecoder`] allows to read the most usual one.
     Compressed,
     /// They are encrypted.
     Encrypted,
+}
+
+/// Decompresses data in the zlib format.
+pub trait ZlibDecoder {
+    /// Returns the content of `data`, or `None` if it is damaged or if there are more than `max_len` bytes.
+    ///
+    /// The content can be 1000 times larger than the data, so this must stop at the limit.
+    fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>>;
+}
+
+/// Largest content of a compressed frame. A picture without compression has this size in 8K with 16 bits per color.
+const MAX_CONTENT_LEN: usize = 256 * 1024 * 1024;
+
+/// Same for codec private data, which usually has a few hundred bytes. It is kept for each track.
+const MAX_PRIVATE_LEN: usize = 1024 * 1024;
+
+/// Decoder that the caller gave.
+pub(crate) struct Zlib(Box<dyn ZlibDecoder + Send + Sync>);
+
+impl Zlib {
+    pub(crate) fn new(decoder: impl ZlibDecoder + Send + Sync + 'static) -> Self {
+        Self(Box::new(decoder))
+    }
+
+    pub(crate) fn decompress_frame(&self, data: &[u8]) -> Option<Vec<u8>> {
+        self.0.decompress(data, MAX_CONTENT_LEN)
+    }
+
+    pub(crate) fn decompress_private(&self, data: &[u8]) -> Option<Vec<u8>> {
+        self.0.decompress(data, MAX_PRIVATE_LEN)
+    }
+}
+
+impl fmt::Debug for Zlib {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Zlib")
+    }
 }
 
 /// How data is stored in the file.
@@ -25,6 +63,13 @@ pub(crate) enum Storage {
     WithoutPrefix(Vec<u8>),
     /// Encrypted as WebM allows it, which can be read with the key.
     Encrypted(Encryption),
+    /// Compressed with zlib, which can be read with a [`ZlibDecoder`].
+    Zlib {
+        /// Whether the frames are compressed.
+        are_frames: bool,
+        /// The codec private data, if it is compressed too.
+        codec_private: Option<Vec<u8>>,
+    },
     Unreadable(TrackEncoding),
 }
 
@@ -40,6 +85,7 @@ impl Storage {
         match self {
             Self::WithoutPrefix(prefix) => Ok(prefix),
             Self::Encrypted(_) => Err(TrackEncoding::Encrypted),
+            Self::Zlib { .. } => Err(TrackEncoding::Compressed),
             Self::Unreadable(encoding) => Err(*encoding),
         }
     }
@@ -48,8 +94,21 @@ impl Storage {
     pub(crate) fn encryption(&self) -> Option<&Encryption> {
         match self {
             Self::Encrypted(encryption) => Some(encryption),
-            Self::WithoutPrefix(_) | Self::Unreadable(_) => None,
+            Self::WithoutPrefix(_) | Self::Zlib { .. } | Self::Unreadable(_) => None,
         }
+    }
+
+    /// Moves codec private data that is compressed here, since the frames cannot be decoded without it.
+    pub(crate) fn add_compressed_private(&mut self, data: Vec<u8>) {
+        let are_frames = matches!(self, Self::Zlib { are_frames: true, .. });
+        *self = if are_frames || *self == Self::default() {
+            Self::Zlib {
+                are_frames,
+                codec_private: Some(data),
+            }
+        } else {
+            Self::Unreadable(self.prefix().err().unwrap_or(TrackEncoding::Compressed))
+        };
     }
 
     /// Undoes one more step. The steps come in the order in which the file was made, reversed.
@@ -59,6 +118,9 @@ impl Storage {
             (_, Self::Unreadable(encoding)) => Self::Unreadable(*encoding),
             // Only a file that is not WebM has other steps.
             (_, Self::Encrypted(_)) => Self::Unreadable(TrackEncoding::Encrypted),
+            (Self::WithoutPrefix(done), Self::Zlib { .. }) if done.is_empty() => step.clone(),
+            // No known program compresses twice.
+            (Self::Zlib { .. }, _) | (_, Self::Zlib { .. }) => Self::Unreadable(TrackEncoding::Compressed),
             (Self::WithoutPrefix(done), Self::WithoutPrefix(prefix)) => {
                 Self::WithoutPrefix([prefix.as_slice(), done].concat())
             }
@@ -144,7 +206,7 @@ fn read_step<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<
     let mut order = 0;
     let mut scope = SCOPE_FRAMES;
     let mut kind = TYPE_COMPRESSION;
-    let mut prefix = None;
+    let mut compression = Storage::Unreadable(TrackEncoding::Compressed);
     let mut encryption = None;
     let mut position = parent.start;
     while position < parent.end {
@@ -153,15 +215,15 @@ fn read_step<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<
             id::CONTENT_ENCODING_ORDER => order = source.uint(element)?,
             id::CONTENT_ENCODING_SCOPE => scope = source.uint(element)?,
             id::CONTENT_ENCODING_TYPE => kind = source.uint(element)?,
-            id::CONTENT_COMPRESSION => prefix = read_stripped_prefix(source, element)?,
+            id::CONTENT_COMPRESSION => compression = read_compression(source, element)?,
             id::CONTENT_ENCRYPTION => encryption = read_encryption(source, element)?,
             _ => {}
         }
         position = element.end;
     }
-    let storage = match (kind, prefix) {
-        (TYPE_COMPRESSION, Some(prefix)) => Storage::WithoutPrefix(prefix),
-        (TYPE_ENCRYPTION, _) => encryption.map_or(Storage::Unreadable(TrackEncoding::Encrypted), Storage::Encrypted),
+    let storage = match kind {
+        TYPE_COMPRESSION => compression,
+        TYPE_ENCRYPTION => encryption.map_or(Storage::Unreadable(TrackEncoding::Encrypted), Storage::Encrypted),
         _ => Storage::Unreadable(TrackEncoding::Compressed),
     };
     Ok(Step { order, scope, storage })
@@ -200,11 +262,11 @@ fn read_cipher_mode<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> 
     Ok(mode)
 }
 
-/// Returns the bytes that were removed from the start of the frames, or `None` if they are really compressed.
-fn read_stripped_prefix<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<Vec<u8>>> {
+fn read_compression<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Storage> {
+    const ZLIB: u64 = 0;
     const HEADER_STRIPPING: u64 = 3;
 
-    let mut algorithm = 0;
+    let mut algorithm = ZLIB;
     let mut prefix = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -222,5 +284,12 @@ fn read_stripped_prefix<R: Read + Seek>(source: &mut Source<R>, parent: Element)
         }
         position = element.end;
     }
-    Ok((algorithm == HEADER_STRIPPING).then_some(prefix))
+    Ok(match algorithm {
+        ZLIB => Storage::Zlib {
+            are_frames: true,
+            codec_private: None,
+        },
+        HEADER_STRIPPING => Storage::WithoutPrefix(prefix),
+        _ => Storage::Unreadable(TrackEncoding::Compressed),
+    })
 }

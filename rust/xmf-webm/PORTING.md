@@ -118,7 +118,9 @@ It also reads Matroska files that are not WebM:
 
 Frames that are compressed as Matroska files allow, or encrypted when the key is absent, give an error, and
 `Reader::track_encoding` tells which tracks have them. Only the removal of the same first bytes from each frame ("header
-stripping") is undone. Remuxing does the same, and refuses compressed files. libxmf copied such frames as they are, without the
+stripping") is undone, and zlib if the caller implements `ZlibDecoder`, since this crate has no dependency. A frame above 256 MiB is
+refused then, since a few bytes can give a lot of memory. The older bzlib and lzo are not read. The functions that copy files always
+refuse compressed ones. libxmf copied such frames as they are, without the
 element that tells how to read them, so no player could read the copy.
 
 ## Encryption

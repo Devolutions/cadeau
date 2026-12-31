@@ -27,6 +27,7 @@ encryption = ["dep:aes", "dep:cipher", "dep:getrandom", "dep:picky"]
 aes = { version = "0.9", default-features = false, features = ["zeroize"], optional = true }
 cipher = { version = "0.5", default-features = false, features = ["zeroize"], optional = true }
 getrandom = { version = "0.4", default-features = false, optional = true }
+miniz_oxide = "0.8" # Decompresses the frames of old Matroska files. `png` uses this version too.
 picky = { version = "7.0.1", default-features = false, features = ["ssh"], optional = true }
 xmf-color = { path = "../xmf-color" }
 xmf-image = { path = "../xmf-image" }

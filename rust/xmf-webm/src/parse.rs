@@ -1001,6 +1001,11 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
                 data.splice(..0, prefix);
             }
         }
+        Storage::Zlib { .. } => {
+            if let Some(data) = codec_private.take() {
+                storage.frames.add_compressed_private(data);
+            }
+        }
         // The frames cannot be decoded without it.
         Storage::Encrypted(_) => {}
         Storage::Unreadable(encoding) if codec_private.is_some() => {

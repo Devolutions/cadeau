@@ -14,6 +14,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::{env, process};
 
+use miniz_oxide::deflate::compress_to_vec_zlib;
 use xmf_ffi::*;
 use xmf_webm::{CodecId, Colour, Dimensions, Frame, Muxer, Packet, SegmentHeader, Track};
 
@@ -314,6 +315,7 @@ fn write_h264(path: &TempFile, codec_private: &[u8], frames: &[&[u8]]) {
     let mut header = SegmentHeader::new("tests");
     let mut track = Track::video(CodecId::Other(b"V_MPEG4/ISO/AVC".to_vec()), Dimensions::new(16, 16));
     track.codec_private = Some(codec_private.to_vec());
+    track.name = Some("0123456789".into());
     let track = header.add_track(track).unwrap();
     let mut muxer = Muxer::new_seekable(File::create(&path.0).unwrap(), header).unwrap();
     for (index, data) in (0..).zip(frames) {
@@ -376,6 +378,35 @@ fn h264_frames_have_start_codes() {
     assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, 1, &mut info) }, 0);
     assert_eq!((info.codec, info.codec_private_size), (0, 10));
     assert_eq!(read_all(reader), frames.map(|frame| Ok(frame.to_vec())));
+    unsafe { XmfWebMReader_Close(reader) };
+}
+
+#[test]
+fn frames_compressed_with_zlib_are_read() {
+    let text = "the same text ".repeat(100);
+    let compressed = compress_to_vec_zlib(text.as_bytes(), 6);
+    assert!(compressed.len() < 100);
+    // Far more than the limit.
+    let too_large = compress_to_vec_zlib(&vec![0; 300 << 20], 1);
+    let mut damaged = compressed.clone();
+    damaged[20] ^= 0x55;
+
+    let path = TempFile::new("zlib.mkv");
+    write_h264(&path, b"", &[&compressed, &damaged, &too_large, &compressed]);
+    // Replaces the name of the track with an element of the same size, which tells that the frames are compressed.
+    let mut file = fs::read(&path.0).unwrap();
+    let name = b"\x53\x6E\x8A0123456789";
+    let start = file.windows(name.len()).position(|bytes| bytes == name).unwrap();
+    file[start..start + name.len()].copy_from_slice(b"\x6D\x80\x8A\x62\x40\x87\x50\x34\x84\x42\x54\x81\0");
+    fs::write(&path.0, &file).unwrap();
+
+    let (reader, error) = open(&path.text());
+    assert_eq!(error, 0);
+    let mut info = new_info();
+    assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, 1, &mut info) }, 0);
+    assert_eq!(info.encoding, 0);
+    let expected = Ok(text.into_bytes());
+    assert_eq!(read_all(reader), [expected.clone(), Err(-1002), Err(-1002), expected]);
     unsafe { XmfWebMReader_Close(reader) };
 }
 

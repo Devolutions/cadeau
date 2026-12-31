@@ -72,7 +72,7 @@ pub use edit::{
     repair_file_without_invalid_pictures, shorten, shorten_file, split, split_file, CopyWriter, JoinError, Part,
     Problem, ProblemKind, Recovery, SplitLimits,
 };
-pub use encoding::TrackEncoding;
+pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,

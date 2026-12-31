@@ -6,11 +6,12 @@ use std::ffi::CString;
 use std::fs::File;
 use std::slice;
 
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use xmf_media::Colors;
 use xmf_mp4::DecoderConfig;
 use xmf_webm::{
     Attachment, Chapter, CodecId, Interlacing, ParseError, Reader, SegmentHeader, SimpleTag, TagTarget, TextKind,
-    Track, TrackEncoding, TrackSettings, VideoSettings,
+    Track, TrackEncoding, TrackSettings, VideoSettings, ZlibDecoder,
 };
 
 use crate::encryption::Key;
@@ -24,6 +25,14 @@ use crate::{guard, path, XmfWebMAttachment, XmfWebMChapter, XmfWebMFrame, XmfWeb
 
 /// Codec ID of H.264 frames that have lengths instead of start codes.
 const H264_ID: &[u8] = b"V_MPEG4/ISO/AVC";
+
+struct Inflate;
+
+impl ZlibDecoder for Inflate {
+    fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {
+        decompress_to_vec_zlib_with_limit(data, max_len).ok()
+    }
+}
 
 /// Reads a WebM file.
 #[derive(Debug)]
@@ -213,7 +222,8 @@ pub unsafe extern "C" fn XmfWebMReader_Open(path: *const c_char, error: *mut c_i
         // SAFETY: Same contract.
         let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
         let file = File::open(path).map_err(|_| ERROR_OPEN)?;
-        let reader = Reader::new_matroska(file).map_err(|error| to_code(&error))?;
+        let mut reader = Reader::new_matroska(file).map_err(|error| to_code(&error))?;
+        reader.set_zlib_decoder(Inflate);
         Ok(Box::into_raw(Box::new(XmfWebMReader::new(reader))))
     });
     let (reader, code) = match result {

@@ -327,7 +327,9 @@ fn check_tracks<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
     let header = reader.header();
     let tracks = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
     for track in tracks {
-        if let Some(encoding) = reader.track_encoding(track) {
+        // Some of the functions need the size or the first bytes of a frame without the rest.
+        let zlib = Some(TrackEncoding::Compressed).filter(|_| reader.is_zlib(track));
+        if let Some(encoding) = reader.track_encoding(track).or(zlib) {
             return Err(ParseError::Encoded { track, encoding });
         }
     }
