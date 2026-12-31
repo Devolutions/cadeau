@@ -8,9 +8,9 @@ use xmf_webm::{CodecId, Dimensions, Frame, Muxer, ParseError, Reader, Recording,
 
 use crate::corrupted::Random;
 use crate::ebml::{
-    element, uint, File, BLOCK_DURATION, CUES, CUE_CLUSTER_POSITION, CUE_POINT, CUE_RELATIVE_POSITION, CUE_TIME,
-    CUE_TRACK, CUE_TRACK_POSITIONS, DEFAULT_DURATION, DURATION, INFO, PIXEL_HEIGHT, PIXEL_WIDTH, REFERENCE_BLOCK, SEEK,
-    SEEK_HEAD, SEEK_ID, SEEK_POSITION, TIMECODE, TIMECODE_SCALE, TRACKS, VIDEO, VOID,
+    element, uint, File, BLOCK_DURATION, CLUSTER, CUES, CUE_CLUSTER_POSITION, CUE_POINT, CUE_RELATIVE_POSITION,
+    CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, DEFAULT_DURATION, DURATION, INFO, PIXEL_HEIGHT, PIXEL_WIDTH,
+    REFERENCE_BLOCK, SEEK, SEEK_HEAD, SEEK_ID, SEEK_POSITION, TIMECODE, TIMECODE_SCALE, TRACKS, VIDEO, VOID,
 };
 use crate::files::{
     self, audio_track, audio_video_recording, block, block_group, cluster, comparable_recordings, track,
@@ -477,6 +477,28 @@ fn blocks_are_found_from_the_cues() {
     );
     // A wrong position is ignored.
     assert!(seek(Some(position + 1)) >= without_position);
+}
+
+/// A cue can lead to a cluster that reading does not reach.
+#[test]
+fn seeking_again_in_a_damaged_file_gives_the_same_keyframe() {
+    let [first, second] = [0, 100].map(|time| cluster(time, &[block(1, 0, KEYFRAME, b"key")]));
+    let damage = [0; 8];
+    let mut recording = files::Recording::new(&[video_track(1, &[])], vec![first.clone()]);
+    // The position of what is before the second cluster.
+    let distance = element(CLUSTER, &first).len() + damage.len();
+    let mut start = 100;
+    for _ in 0..2 {
+        let position = [uint(CUE_TRACK, 1), uint(CUE_CLUSTER_POSITION, start + distance as u64)];
+        let point = [uint(CUE_TIME, 100), element(CUE_TRACK_POSITIONS, &position.concat())];
+        recording.tags = element(CUES, &element(CUE_POINT, &point.concat()));
+        start = File::read(recording.encode()).cluster_positions()[0];
+    }
+    recording.trailer = [&damage[..], &element(VOID, b"empty"), &element(CLUSTER, &second)].concat();
+    let mut reader = Reader::new(Cursor::new(recording.encode())).expect("open the file");
+    for _ in 0..2 {
+        assert_eq!(reader.seek(100 * MS).expect("seek"), Some(0));
+    }
 }
 
 /// Neither the cues nor the clusters found before may be searched one by one from the end.

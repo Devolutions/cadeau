@@ -679,7 +679,10 @@ impl<R: Read + Seek> Reader<R> {
                     _ => {
                         self.index.cues = Some(Vec::new());
                         self.index.blocks.clear();
-                        break;
+                        // Some may be after damage, where only the cues lead. The next search must give the same result.
+                        self.index.clusters.clear();
+                        let first = self.next_cluster(Cursor::at(self.index.start), None)?;
+                        return Ok(first.map(|(position, _)| position));
                     }
                 }
             }
