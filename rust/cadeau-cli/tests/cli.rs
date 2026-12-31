@@ -931,7 +931,8 @@ fn full(codec: VideoCodec) -> Vec<u8> {
     for (packet, index) in packets.iter().zip(0..) {
         muxer.write_frame(recordings::frame(video, packet)).unwrap();
         let mut frame = recordings::frame(sound, packet);
-        (frame.is_keyframe, frame.data) = (true, b"\xFC\xFF\xFE");
+        let data = [0xFC, b'S', index];
+        (frame.is_keyframe, frame.data) = (true, &data);
         muxer.write_frame(frame).unwrap();
         let text = format!("text {index}");
         muxer
@@ -1050,7 +1051,7 @@ fn areas_texts_and_tags_can_be_hidden() {
             "  22 texts (events, subtitles and chapters), 4 at the time of an area: \"--texts\" removes those of a time\n",
             "  the title and the tags: \"--tags\" removes them\n",
             "  the names of the tracks\n",
-            "  the sound\n",
+            "  the sound: \"--silence\" makes a time silent\n",
         );
         assert_eq!(result.stdout, expected, "{codec}");
         check_picture(&folder, &output, "0.6", |_, _| recordings::level(3));
@@ -1106,7 +1107,7 @@ fn areas_texts_and_tags_can_be_hidden() {
         "  the pictures where something else changed\n",
         "  20 texts (events, subtitles and chapters), 8 at the time of an area: \"--texts\" removes those of a time\n",
         "  the title and the tags: \"--tags\" removes them\n",
-        "  the sound\n",
+        "  the sound: \"--silence\" makes a time silent\n",
     );
     assert_eq!(result.stdout, expected);
     let options = ["--area", area, "--texts", "all", "--tags", "--force"];
@@ -1116,7 +1117,7 @@ fn areas_texts_and_tags_can_be_hidden() {
         "Hid 1 area, and checked the copy. Encoded again: 4 pictures.\n",
         "The copy still has:\n",
         "  the pictures where something else changed\n",
-        "  the sound\n",
+        "  the sound: \"--silence\" makes a time silent\n",
     );
     assert_eq!(result.stdout, expected);
 
@@ -1126,10 +1127,37 @@ fn areas_texts_and_tags_can_be_hidden() {
         ("--area", "0x20+0+0", "\"0x20+0+0\" is not an area of the pictures"),
         ("--area", "4x2+0+0@5-6", "is after the end of the recording"),
         ("--texts", "9-", "\"9-\" is after the end of the recording"),
+        ("--silence", "9-", "\"9-\" is after the end of the recording"),
     ] {
         to_file("hide", &path, &output, &[option, value]).check_failure(1, message);
     }
     assert_eq!(folder.names(), ["a.mp4", "a.webm", "b.mp4", "b.webm"]);
+}
+
+#[test]
+fn a_time_can_be_silent() {
+    let folder = Folder::new("silence");
+    let webm = folder.file("a.webm", &full(VideoCodec::Vp8));
+    let mp4 = folder.path("a.mp4");
+    to_file("convert", &webm, &mp4, &[]).check_success();
+    // There is a packet each 200 ms.
+    let packets = |path: &Path| {
+        let file = fs::read(path).unwrap();
+        let has = |index: u8| file.windows(3).any(|bytes| bytes == [0xFC, b'S', index]);
+        (0..20).filter(|index| has(*index)).collect::<Vec<_>>()
+    };
+    for input in [&webm, &mp4] {
+        assert_eq!(packets(input), Vec::from_iter(0..20));
+        let output = folder.path("b").with_extension(input.extension().unwrap());
+        let options = ["--silence", "1-1.5", "--silence", "3-", "--tags"];
+        let result = to_file("hide", input, &output, &options);
+        result.check_success();
+        let copy = "The copy still has:\n  all the pictures\n";
+        assert!(result.stdout.starts_with(copy), "{result:?}");
+        let sound = "  the sound of the times that are not silent\n";
+        assert!(result.stdout.ends_with(sound), "{result:?}");
+        assert_eq!(packets(&output), [0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14]);
+    }
 }
 
 #[test]
@@ -1615,13 +1643,17 @@ fn wrong_command_lines_give_errors() {
         (&["convert", "a", "-o", "b.mp4", "--quality", "11"], "from 1 to 10"),
         (
             &["hide", "a", "-o", "b"],
-            "\"--area\", \"--texts\" or \"--tags\" is needed",
+            "\"--area\", \"--texts\", \"--silence\" or \"--tags\" is needed",
         ),
         (
             &["hide", "a", "-o", "b", "--area", "1x2+3+4", "--area", "1,2"],
             "\"1,2\" is not an area such as",
         ),
         (&["hide", "a", "-o", "b", "--texts", "5"], "\"5\" is not a time such as"),
+        (
+            &["hide", "a", "-o", "b", "--silence", "5"],
+            "\"5\" is not a time such as",
+        ),
         (&["encrypt", "a", "-o", "b"], "the key is needed, with \"--key\""),
         (&["decrypt", "a", "-o", "b"], "the key is needed, with \"--key\""),
         (&["encrypt", "a", "-o", "b", "--key-id", "123"], "two for each byte"),
@@ -1778,7 +1810,18 @@ fn damaged_files_are_harmless() {
             ("decrypt", &["--key", key]),
             ("convert", &["--codec", "vp8"]),
             ("convert", &["--codec", "h264"]),
-            ("hide", &["--area", "32x16+8+8@1-2", "--texts", "1-2", "--tags"]),
+            (
+                "hide",
+                &[
+                    "--area",
+                    "32x16+8+8@1-2",
+                    "--texts",
+                    "1-2",
+                    "--silence",
+                    "1-2",
+                    "--tags",
+                ],
+            ),
         ] {
             // Only the name tells to make a WebM file from a Matroska one.
             let output = folder.path(if command == "remux" { "b.webm" } else { "b.bmp" });

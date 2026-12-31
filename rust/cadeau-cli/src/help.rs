@@ -309,29 +309,34 @@ Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
 need "cadeau remux".
 "#;
 
-pub(crate) const HIDE: &str = r#"Copies a recording with black areas, or without some of its texts, for instance
-when it shows a password.
+pub(crate) const HIDE: &str = r#"Copies a recording with black areas, or without some of its texts or its sound,
+for instance when it shows a password.
 
-Usage: cadeau hide FILE -o OUTPUT [--area AREA ...] [--texts TIME ...] [--tags]
+Usage: cadeau hide FILE -o OUTPUT [--area AREA ...] [--texts TIME ...]
+                   [--silence TIME ...] [--tags]
 
 Options:
       --area AREA      Makes a part of the pictures black: its size, then the
                        position of its top left corner, in pixels, then its
                        time, such as 300x40+100+200@1:30-2:00
       --texts TIME     Removes the events, subtitles and chapters of a time
+      --silence TIME   Replaces the sound of a time by silence
       --tags           Removes the title and the tags
   -o, --output OUTPUT  The copy
       --force          Replaces this file if it exists
   -h, --help           Prints this text
 
 A time is 1:30-2:00, 1:30- for the rest of the recording, -2:00 for its start,
-or all. An area without a time is for the whole recording. --area and --texts
-can be there several times.
+or all. An area without a time is for the whole recording. --area, --texts and
+--silence can be there several times.
 
 An area starts 100 ms before its time, and lasts for whole pictures. If the
 size of the pictures changes, those that do not have the size of the file, as
 "cadeau info" tells it, become entirely black. Then the copy is decoded to
 check that the areas are black. If one is not, there is no copy.
+
+The sound is silent for a little longer than its time, usually up to 40 ms on
+each side. This is only possible for sound in Opus with one or two channels.
 
 WHAT STAYS: this tells what the copy still has. Check it before you give the
 copy to someone. In particular:

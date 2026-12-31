@@ -19,9 +19,10 @@ use crate::units::parse_time_range;
 
 const AREA: Opt = Opt::values("--area");
 const TEXTS: Opt = Opt::values("--texts");
+const SILENCE: Opt = Opt::values("--silence");
 const TAGS: Opt = Opt::flag("--tags");
 
-pub(crate) const OPTIONS: &[Opt] = &[AREA, TEXTS, TAGS, OUTPUT, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[AREA, TEXTS, SILENCE, TAGS, OUTPUT, FORCE];
 
 /// Value of an option, and its text for the messages.
 struct Asked<T> {
@@ -38,15 +39,14 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         parse_area,
         "an area such as 300x40+100+200@1:30-2:00",
     )?;
-    let texts = take_all(
-        &mut args,
-        TEXTS.name,
-        parse_time_range,
-        "a time such as 1:30-2:00, 1:30-, -2:00 or all",
-    )?;
+    let mut take_times = |name| {
+        let example = "a time such as 1:30-2:00, 1:30-, -2:00 or all";
+        take_all(&mut args, name, parse_time_range, example)
+    };
+    let (texts, silent_times) = (take_times(TEXTS.name)?, take_times(SILENCE.name)?);
     let hides_tags = args.has(TAGS.name);
-    if areas.is_empty() && texts.is_empty() && !hides_tags {
-        return Err(args.usage("\"--area\", \"--texts\" or \"--tags\" is needed"));
+    if areas.is_empty() && texts.is_empty() && silent_times.is_empty() && !hides_tags {
+        return Err(args.usage("\"--area\", \"--texts\", \"--silence\" or \"--tags\" is needed"));
     }
 
     input::check_not_matroska(&path, "copied")?;
@@ -60,6 +60,10 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     }
     for time in &texts {
         let result = redactor.remove_texts(time.value.clone());
+        result.map_err(|error| wrong_place(&path, &redactor, &time.text, &error))?;
+    }
+    for time in &silent_times {
+        let result = redactor.silence_sound(time.value.clone());
         result.map_err(|error| wrong_place(&path, &redactor, &time.text, &error))?;
     }
     if hides_tags {
@@ -76,7 +80,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     })?;
     let rest = Rest::read(output.part()).map_err(|error| Failure::read(output.part(), &*error))?;
     output.finish()?;
-    write_result(areas.len(), &summary, &rest, stdout).map_err(Failure::Stdout)?;
+    write_result(areas.len(), silent_times.len(), &summary, &rest, stdout).map_err(Failure::Stdout)?;
     write_lost_pictures(summary.lost_pictures, stdout)
 }
 
@@ -209,7 +213,13 @@ impl Rest {
 }
 
 /// Tells what was done, and above all what somebody can still find in the copy.
-fn write_result(areas: usize, summary: &RedactSummary, rest: &Rest, stdout: &mut dyn Write) -> io::Result<()> {
+fn write_result(
+    areas: usize,
+    silent_times: usize,
+    summary: &RedactSummary,
+    rest: &Rest,
+    stdout: &mut dyn Write,
+) -> io::Result<()> {
     if areas > 0 {
         let (areas, pictures) = (areas as u64, summary.encoded_pictures);
         let areas = Count(areas, "area");
@@ -242,7 +252,12 @@ fn write_result(areas: usize, summary: &RedactSummary, rest: &Rest, stdout: &mut
         writeln!(stdout, "  the names of the tracks")?;
     }
     if rest.has_sound {
-        writeln!(stdout, "  the sound")?;
+        let sound = if silent_times > 0 {
+            "the sound of the times that are not silent"
+        } else {
+            "the sound: \"--silence\" makes a time silent"
+        };
+        writeln!(stdout, "  {sound}")?;
     }
     Ok(())
 }
