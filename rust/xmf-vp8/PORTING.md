@@ -60,6 +60,10 @@ What `XmfVpxDecoder` cannot reach: post-processing, error concealment, decryptio
 
 ## Encoder
 
+### Pictures
+
+`encode_key_frame` is for WebP pictures (`xmf-webp`). It makes the first frame of an `Encoder` at speed 4 with a fixed quantizer, which can be any of the 128 of the format, and with one frame buffer instead of four. It does not write the segments that only the background refresh of the next frames needs.
+
 ### API
 
 | C | Rust |

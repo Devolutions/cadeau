@@ -167,6 +167,17 @@ pub(crate) fn initial_framerate(timebase: Timebase) -> f64 {
 }
 
 impl RateControl {
+    /// For a single key frame with a fixed quantizer.
+    pub(crate) fn with_quantizer(config: &EncoderConfig, macroblocks: usize, q_index: u8) -> Self {
+        let q_index = i32::from(q_index);
+        Self {
+            best_q: q_index,
+            worst_q: q_index,
+            forces_worst_q: true,
+            ..Self::new(config, macroblocks)
+        }
+    }
+
     pub(crate) fn new(config: &EncoderConfig, macroblocks: usize) -> Self {
         let initial_framerate = initial_framerate(config.timebase);
         // libvpx applies the configuration several times. The initial level is from the first time.

@@ -8,6 +8,7 @@ mod error;
 mod filter_level;
 mod frame_encoder;
 mod image;
+mod key_frame;
 #[cfg(test)]
 mod known_answers;
 #[cfg(test)]
@@ -37,6 +38,7 @@ use crate::encoder::speed::AutomaticSpeed;
 pub use config::{EncoderConfig, RateControlMode, ScreenContent, Speed, Timebase};
 pub use error::{ConfigError, EncodeError};
 pub use image::{Image, ImagePlane};
+pub use key_frame::encode_key_frame;
 
 /// Units of the internal timestamps in a second.
 const TICKS_PER_SECOND: u64 = 10_000_000;

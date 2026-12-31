@@ -227,18 +227,35 @@ struct FramePlan {
 impl FrameEncoder {
     /// Returns `None` if there is not enough memory.
     pub(crate) fn new(config: &EncoderConfig) -> Option<Self> {
-        let mbs = |size: u32| (size as usize + 15) / 16;
-        let (mb_cols, mb_rows) = (mbs(config.width), mbs(config.height));
-        let macroblocks = mb_cols * mb_rows;
+        let (mb_cols, mb_rows) = size_in_mbs(config);
         let new_frame = || FrameBuffer::new(mb_cols, mb_rows);
+        let frames = [new_frame()?, new_frame()?, new_frame()?, new_frame()?];
+        Self::with_frames(config, frames, RateControl::new(config, mb_cols * mb_rows))
+    }
+
+    /// For a single key frame with a fixed quantizer, without memory for reference frames.
+    ///
+    /// Returns `None` if there is not enough memory.
+    pub(crate) fn for_key_frame(config: &EncoderConfig, q_index: u8) -> Option<Self> {
+        let (mb_cols, mb_rows) = size_in_mbs(config);
+        let mut frames: [FrameBuffer; 4] = Default::default();
+        // The first frame goes to the first buffer.
+        frames[0] = FrameBuffer::new(mb_cols, mb_rows)?;
+        let rate_control = RateControl::with_quantizer(config, mb_cols * mb_rows, q_index);
+        Self::with_frames(config, frames, rate_control)
+    }
+
+    fn with_frames(config: &EncoderConfig, frames: [FrameBuffer; 4], rate_control: RateControl) -> Option<Self> {
+        let (mb_cols, mb_rows) = size_in_mbs(config);
+        let macroblocks = mb_cols * mb_rows;
         let mut errors = Box::new([0; 1024]);
         errors[0] = macroblocks as u32;
         Some(Self {
             mb_rows,
             mb_cols,
-            rate_control: RateControl::new(config, macroblocks),
+            rate_control,
             filter_search: SearchBuffers::new(mb_cols, mb_rows)?,
-            frames: [new_frame()?, new_frame()?, new_frame()?, new_frame()?],
+            frames,
             references: ReferenceSlots {
                 slots: [1, 2, 3],
                 updated_at: [0; 3],
@@ -811,6 +828,12 @@ impl FrameEncoder {
         }
         Ok(())
     }
+}
+
+/// Number of columns and of rows of macroblocks.
+fn size_in_mbs(config: &EncoderConfig) -> (usize, usize) {
+    let mbs = |size: u32| (size as usize + 15) / 16;
+    (mbs(config.width), mbs(config.height))
 }
 
 fn q_deltas(q: i32, is_screen: bool) -> QuantDeltas {

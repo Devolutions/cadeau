@@ -27,7 +27,7 @@ impl std::error::Error for ConfigError {}
 pub enum EncodeError {
     /// A plane has not enough samples for the size of the image.
     PlaneTooSmall,
-    /// The image does not have the size of the configuration.
+    /// The image does not have the size of the configuration, or a size that the format allows.
     WrongSize,
     /// The duration of the frame is zero.
     ZeroDuration,
@@ -37,6 +37,8 @@ pub enum EncodeError {
     ConflictingFlags,
     /// The modes and the vectors of the frame do not fit in the format, even with the ones that take the least space.
     TooManyModeBits,
+    /// The quantizer is more than 127.
+    QuantizerOutOfRange,
     /// There is not enough memory.
     OutOfMemory,
 }
@@ -50,6 +52,7 @@ impl fmt::Display for EncodeError {
             EncodeError::TimeOutOfRange => "time out of range",
             EncodeError::ConflictingFlags => "conflicting flags",
             EncodeError::TooManyModeBits => "the modes of the frame are too large for the format",
+            EncodeError::QuantizerOutOfRange => "quantizer out of range",
             EncodeError::OutOfMemory => "out of memory",
         })
     }

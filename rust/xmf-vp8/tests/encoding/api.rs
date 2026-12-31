@@ -1,8 +1,8 @@
 //! Behavior of the encoder that does not depend on libvpx.
 
 use xmf_vp8::{
-    ConfigError, Decoder, DecoderConfig, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane,
-    RateControlMode, References, Speed, Timebase,
+    encode_key_frame, ConfigError, Decoder, DecoderConfig, EncodeError, Encoder, EncoderConfig, FrameFlags, Image,
+    ImagePlane, RateControlMode, References, Speed, Timebase,
 };
 
 use crate::sequence::{Picture, Sequence};
@@ -45,6 +45,43 @@ fn decoded_frames_look_like_the_source() {
         let error = luma_error(decoder.next_frame().expect("the frame is shown"), picture);
         assert!(error < 30.0, "frame {timestamp}: {error}");
     }
+}
+
+#[test]
+fn single_pictures_are_key_frames() {
+    let (_, pictures) = pictures();
+    let mut errors = Vec::new();
+    for q_index in [0, 1, 40, 80, 127] {
+        let image = pictures[0].as_image().expect("the planes are complete");
+        let packet = encode_key_frame(&image, q_index).expect("the picture is valid");
+        let mut decoder = Decoder::new(DecoderConfig::default());
+        decoder.decode(&packet).expect("the packet is valid");
+        errors.push(luma_error(
+            decoder.next_frame().expect("the frame is shown"),
+            &pictures[0],
+        ));
+    }
+    assert!(errors[0] < 1.0, "{errors:?}");
+    assert!(errors.windows(2).all(|errors| errors[0] < errors[1]), "{errors:?}");
+}
+
+#[test]
+fn single_pictures_that_are_not_valid_give_errors() {
+    let image = |data, width| {
+        let plane = ImagePlane { data, stride: 16384 };
+        Image::new(width, 1, [plane; 3]).expect("the planes are complete")
+    };
+    let samples = vec![128; 16384];
+    assert_eq!(
+        encode_key_frame(&image(&samples, 16384), 0),
+        Err(EncodeError::WrongSize)
+    );
+    assert_eq!(
+        encode_key_frame(&image(&samples, 1), 128),
+        Err(EncodeError::QuantizerOutOfRange)
+    );
+    assert!(encode_key_frame(&image(&samples, 1), 127).is_ok());
+    assert!(encode_key_frame(&image(&samples, 16383), 127).is_ok());
 }
 
 #[test]

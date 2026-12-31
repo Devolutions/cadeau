@@ -7,6 +7,8 @@
 //!
 //! [`Encoder`] takes [`Image`]s and gives [`Packet`]s, in real time. At a fixed speed, its packets are those of libvpx.
 //!
+//! [`encode_key_frame`] encodes a single picture, with less memory.
+//!
 //! This is a port of libvpx. See `PORTING.md` and `LICENSE-libvpx`.
 
 #![forbid(unsafe_code)]
@@ -39,8 +41,8 @@ mod frame;
 
 pub use decoder::{decode_key_frame, Decoder, DecoderConfig, PictureRows};
 pub use encoder::{
-    ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Packet, RateControlMode,
-    References, ScreenContent, Speed, Timebase,
+    encode_key_frame, ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Packet,
+    RateControlMode, References, ScreenContent, Speed, Timebase,
 };
 pub use error::DecodeError;
 pub use frame::{Frame, Plane};

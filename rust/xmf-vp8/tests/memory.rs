@@ -5,7 +5,9 @@
 use core::cell::Cell;
 use std::alloc::{GlobalAlloc, Layout, System};
 
-use xmf_vp8::{ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
+use xmf_vp8::{
+    encode_key_frame, ConfigError, EncodeError, Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed,
+};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;
@@ -145,6 +147,31 @@ impl Sequence {
         }
         unreachable!()
     }
+}
+
+#[test]
+fn single_pictures_that_do_not_fit_are_errors() {
+    let (width, height) = (2048u32, 1040u32);
+    let (row_len, rows) = (width as usize, height as usize);
+    let (luma, chroma) = (vec![128; row_len * rows], vec![128; row_len * rows / 4]);
+    let plane = |data, stride| ImagePlane { data, stride };
+    let planes = [
+        plane(&luma[..], row_len),
+        plane(&chroma[..], row_len / 2),
+        plane(&chroma[..], row_len / 2),
+    ];
+    let image = Image::new(width, height, planes).expect("valid picture");
+    let failures = (0..)
+        .map(|index| (index, with_failure(index, || encode_key_frame(&image, 20))))
+        .find(|(index, (result, has_failed))| {
+            assert_eq!(result.is_err(), *has_failed, "allocation {index}");
+            assert!(
+                !has_failed || *result == Err(EncodeError::OutOfMemory),
+                "allocation {index}"
+            );
+            !has_failed
+        });
+    assert!(failures.is_some_and(|(count, _)| count >= 15));
 }
 
 type Encoded = Result<Option<Vec<u8>>, EncodeError>;
