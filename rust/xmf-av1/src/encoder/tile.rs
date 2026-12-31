@@ -93,14 +93,16 @@ pub fn encode_tile<'a>(
     memory: TileMemory,
 ) -> Result<WrittenTile, OutOfMemory> {
     let source = input.pictures.source.planes;
-    let writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, memory)?;
+    let costs = Costs::new(frame.header.quant.base_index);
+    let mut writer = BlockWriter::new(frame, references, (rows.clone(), columns.clone()), source, cdfs, memory)?;
+    writer.chroma_costs = input.is_single.then(|| costs.clone());
     let mut tile = TileEncoder {
         writer,
         frame,
         input: *input,
         source: source[0],
         reference: input.pictures.previous.map(|(_, decoded)| decoded),
-        costs: Costs::new(frame.header.quant.base_index),
+        costs,
         tree: boxed(Tree {
             levels: [[Node::default(); 64]; 4],
         })?,

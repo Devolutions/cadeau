@@ -45,6 +45,7 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 - `EncoderConfig::max_quantizer` gives a lowest quality, whatever the bitrate, for example to encode a recording again with little loss.
 - A single picture (`picture.rs`) is a key frame with the short headers of still pictures, without rate control. Its quality goes from 0 to 100, and has about the errors of WebP and JPEG with the same quality: this comes from measurements on photos, screens, text and gradients. A gray picture, for the transparency of AVIF, has only luma.
 - Single pictures also continue the edges of the samples around a block (`direction.rs`). The differences between the samples of the block give the angle, then the angles next to it are tried. This is faster than trying all the modes, and the files are smaller. Recordings do not have it.
+- In single pictures, the chroma of a block is predicted like its luma, from its average, or from its luma samples once these are done (`choose_chroma` in `coding.rs`).
 - A frame has the loop filter and CDEF when enough of it is new. Their strengths follow the quantizer. They do not change the blocks that are only copied.
 - Films are found from their colours and their edges (`Square::is_film`). They have larger blocks than text, motions of parts of a sample, and a lower best quality: a better one mostly codes noise.
 - The colours of blocks that moved by an odd number of samples are only corrected when the error is easy to see. When the motion stops, they are coded again.
