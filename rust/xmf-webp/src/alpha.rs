@@ -7,7 +7,7 @@ use crate::{lossless, memory};
 
 /// How a value is predicted from its neighbors. The rest is what is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Filter {
+pub(crate) enum Filter {
     None,
     Horizontal,
     Vertical,

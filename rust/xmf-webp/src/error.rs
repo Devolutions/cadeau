@@ -73,6 +73,17 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+impl From<xmf_vp8::EncodeError> for EncodeError {
+    fn from(error: xmf_vp8::EncodeError) -> Self {
+        match error {
+            xmf_vp8::EncodeError::OutOfMemory => Self::OutOfMemory,
+            xmf_vp8::EncodeError::TooManyModeBits => Self::TooLarge,
+            // The size and the planes are checked before.
+            _ => Self::InvalidSize,
+        }
+    }
+}
+
 /// There is not enough memory.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OutOfMemory;

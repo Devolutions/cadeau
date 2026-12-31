@@ -1,6 +1,6 @@
 # Porting notes
 
-How this crate reads the same WebP files as libwebp 1.6.0, with the same pixels, and writes the same files without loss.
+How this crate reads the same WebP files as libwebp 1.6.0, with the same pixels, and writes the same files without loss. Its files with loss are its own.
 
 The C library `xmf.dll` never had WebP pictures, so there is no original function to replace. The code is derived from libwebp, and from the specification of the lossless format ([RFC 9649](https://www.rfc-editor.org/rfc/rfc9649)). The frames of lossy pictures are decoded by `xmf-vp8`, which is derived from libvpx. No other WebP implementation was used.
 
@@ -69,6 +69,28 @@ What makes it faster than the C code, without changing the files:
 
 Near-lossless compression, a target size, threads, metadata, and progress reports.
 
+## Lossy encoder
+
+`encode_lossy` converts the picture as libwebp does, and compresses its transparency in the same way, so that this part of the files is identical. The frame is encoded by `xmf_vp8::encode_key_frame`, which is derived from libvpx. The encoder of libwebp is not ported.
+
+| libwebp | Rust |
+| --- | --- |
+| `enc/picture_csp_enc.c` | `lossy::planes` |
+| `WebPCleanupTransparentArea` in `enc/picture_tools_enc.c` | `lossy::planes` |
+| `enc/alpha_enc.c`, `utils/filters_utils.c`, `dsp/filters.c` | `lossy::alpha`, with the settings of the method 4 |
+| `quality`, in `enc/quant_enc.c` | `LossyQuality`, for a picture whose parts are all alike |
+
+For the same quality of the pictures, the frames are 2 to 17% larger than those of the default method of libwebp, and take about a third of its time. They are smaller than those of its method 0, which takes the same time. The main reasons are that the video encoder has no segments with their own quantizers in a key frame, and does not search the best coefficients for their size.
+
+### Differences
+
+- The quantizer only depends on the quality, not on the picture.
+- The level of the loop filter is the one that gives the smallest error. libwebp computes it from the quantizer.
+
+### Left out
+
+The other methods, a target size or error, less precise transparency, sharp chroma conversion, dithering, and what the lossless encoder leaves out.
+
 ## Tests
 
 `cargo test -p xmf-webp` decodes the pictures in `tests/data`, and changes them. It also compresses drawings. These compare with libwebp:
@@ -78,6 +100,7 @@ $env:WEBP_REFERENCE_LIBRARY = "path of libwebp.dll"; $env:WEBP_TEST_FILES = "dir
 cargo test --release -p xmf-webp -- --include-ignored
 cargo run --release -p xmf-webp --example compare_speed -- picture.webp
 cargo run --release -p xmf-webp --example compare_speed -- --lossless=06 picture.webp
+cargo run --release -p xmf-webp --example compare_speed -- --lossy=50,75 picture.webp
 ```
 
-The files of [libwebp-test-data](https://chromium.googlesource.com/webm/libwebp-test-data) all have the same pixels. The pictures of all of them give the same files at the ten levels.
+The files of [libwebp-test-data](https://chromium.googlesource.com/webm/libwebp-test-data) all have the same pixels. The pictures of all of them give the same files at the ten levels. With loss, at the quality 75, they take 1.6% more space than those of libwebp in total, with an error that is 0.65 dB higher.

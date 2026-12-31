@@ -1,6 +1,8 @@
 //! WebP pictures, in safe Rust.
 //!
 //! [`Decoder`] gives the same pixels as libwebp, for lossy and lossless pictures, with their transparency.
+//!
+//! [`encode_lossless`] and [`encode_lossy`] make files.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +19,13 @@ mod encoder;
 mod error;
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::inline_always)]
 mod lossless;
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::inline_always
+)]
+mod lossy;
 mod memory;
 mod pixels;
 #[allow(clippy::inline_always)]
@@ -24,7 +33,7 @@ mod simd;
 
 pub use container::Compression;
 pub use decoder::Decoder;
-pub use encoder::{encode_lossless, LosslessLevel};
+pub use encoder::{encode_lossless, encode_lossy, LosslessLevel, LossyQuality};
 pub use error::{DecodeError, EncodeError};
 pub use pixels::PixelBuffer;
 

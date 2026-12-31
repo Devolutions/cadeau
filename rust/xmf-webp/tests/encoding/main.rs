@@ -3,9 +3,10 @@
 //! The tests of `reference` compare the encoder with libwebp. They are ignored by default, for the same reason as those
 //! of the decoder.
 
-#![allow(clippy::cast_possible_truncation)]
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 mod lossless;
+mod lossy;
 mod pictures;
 mod reference;
 #[path = "../support/mod.rs"]

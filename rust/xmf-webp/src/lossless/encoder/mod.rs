@@ -508,6 +508,14 @@ pub(crate) fn encode_picture(argb: Vec<u32>, width: usize, effort: Effort) -> Re
     Ok(encode(argb, width, effort, writer)?.into_bytes())
 }
 
+/// Compresses the transparency of a lossy picture.
+pub(crate) fn encode_alpha(values: &[u8], width: usize) -> Result<Vec<u8>, OutOfMemory> {
+    let mut argb = memory::with_room(values.len())?;
+    argb.extend(values.iter().map(|&value| u32::from(value) << 8));
+    let effort = Effort { method: 4, quality: 32 };
+    Ok(encode(argb, width, effort, BitWriter::default())?.into_bytes())
+}
+
 /// Compresses the pixels, after what `writer` already has.
 fn encode(mut argb: Vec<u32>, width: usize, effort: Effort, writer: BitWriter) -> Result<BitWriter, OutOfMemory> {
     let plan = Plan::new(&argb, width, argb.len() / width, effort);

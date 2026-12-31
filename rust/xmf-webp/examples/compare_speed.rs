@@ -4,7 +4,10 @@
 //! $env:WEBP_REFERENCE_LIBRARY = 'C:\path\to\libwebp.dll'
 //! cargo run --release -p xmf-webp --example compare_speed -- picture.webp
 //! cargo run --release -p xmf-webp --example compare_speed -- --lossless=06 picture.webp
+//! cargo run --release -p xmf-webp --example compare_speed -- --lossy=50,75 picture.webp
 //! ```
+//!
+//! Lossy files are compared with the default method of libwebp and with its fastest one.
 //!
 //! The versions take turns, so that other work on the computer slows them all equally.
 
@@ -20,7 +23,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use support::{Config, Reference};
-use xmf_webp::{encode_lossless, Decoder, LosslessLevel};
+use xmf_webp::{encode_lossless, encode_lossy, Decoder, LosslessLevel, LossyQuality};
 
 /// Time for each picture.
 const DURATION: Duration = Duration::from_millis(600);
@@ -83,11 +86,17 @@ fn main() {
         "{:<24} {:>10}   {:>17}   {:>17}   ratio",
         "", "size", "libwebp, ms", "ours, ms"
     );
-    // The levels for which files are compressed. Without them, files are decoded.
+    // The levels and the qualities for which files are compressed. Without them, files are decoded.
     let mut levels = Vec::new();
+    let mut qualities = Vec::new();
     for argument in env::args().skip(1) {
         if let Some(argument) = argument.strip_prefix("--lossless=") {
             levels = argument.bytes().map(|level| level - b'0').collect();
+            continue;
+        }
+        if let Some(argument) = argument.strip_prefix("--lossy=") {
+            let numbers = argument.split(',').map(str::parse);
+            qualities = numbers.collect::<Result<_, _>>().expect("the qualities are numbers");
             continue;
         }
         let file = fs::read(&argument).expect("the file can be read");
@@ -98,7 +107,7 @@ fn main() {
         let row_len = size.0 * 4;
         let mut pixels = [vec![0; row_len * size.1], vec![0; row_len * size.1]];
         let [ours, theirs] = &mut pixels;
-        if levels.is_empty() {
+        if levels.is_empty() && qualities.is_empty() {
             let times = time(&mut [
                 &mut || assert!(reference.decode_into(black_box(&file), theirs, row_len)),
                 &mut || decoder.decode(black_box(ours), row_len).expect("the file is valid"),
@@ -119,6 +128,23 @@ fn main() {
             ]);
             assert_eq!(len, len_of_ours);
             print(&format!("{name}, level {level}"), size, times);
+        }
+        for &quality in &qualities {
+            for method in [4, 0] {
+                let config = Config {
+                    method,
+                    ..reference.config(f32::from(quality))
+                };
+                let quality_of_ours = LossyQuality::new(quality).expect("qualities are at most 100");
+                let times = time(&mut [
+                    &mut || drop(black_box(reference.encode(black_box(ours), width, height, &config))),
+                    &mut || {
+                        let file = encode_lossy(black_box(ours), row_len, width, height, quality_of_ours);
+                        drop(black_box(file.expect("the picture is valid")));
+                    },
+                ]);
+                print(&format!("{name}, quality {quality}, {method}"), size, times);
+            }
         }
     }
 }

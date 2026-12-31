@@ -9,7 +9,7 @@ mod inverse;
 mod predict;
 
 pub(crate) use decoder::{decode_alpha, decode_picture};
-pub(crate) use encoder::{encode_picture, Effort};
+pub(crate) use encoder::{encode_alpha, encode_picture, Effort};
 
 use crate::error::{DecodeError, Result};
 use bit_reader::BitReader;
