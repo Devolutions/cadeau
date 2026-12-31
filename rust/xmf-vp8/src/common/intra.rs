@@ -1,5 +1,8 @@
 //! Prediction from the neighbors in the same frame.
 
+use bytemuck::cast;
+use wide::{i16x8, u8x16};
+
 use crate::common::modes::{BlockMode, MbMode};
 use crate::common::rows::read_row;
 
@@ -123,12 +126,16 @@ impl BlockNeighborhood {
                 [[((sum + 4) >> 3) as u8; 4]; 4]
             }
             BlockMode::TrueMotion => {
-                let sample = |i: usize| (edge >> (8 * i)) as i32 & 0xff;
-                let above = [5, 6, 7, 8].map(sample);
-                [3, 2, 1, 0].map(|i| {
-                    let base = sample(i) - sample(4);
-                    above.map(|above| (base + above).clamp(0, 255) as u8)
-                })
+                // In vector registers, because the compiler may call `map` as a function, through the memory.
+                let above = i16x8::from_u8x16_low(cast([(edge >> 40) as u32; 4]));
+                // The left sample of a row minus the corner, four times.
+                let difference = |row: u32| {
+                    let left = (edge as u32 >> (24 - 8 * row)) as u8;
+                    let corner = (edge >> 32) as u8;
+                    u64::from((i16::from(left) - i16::from(corner)) as u16) * 0x0001_0001_0001_0001
+                };
+                let rows = |first: u32| above + cast::<_, i16x8>([difference(first), difference(first + 1)]);
+                cast(u8x16::narrow_i16x8(rows(0), rows(2)))
             }
             BlockMode::Vertical => [row(average3(), 5); 4],
             BlockMode::Horizontal => [3, 2, 1, 0].map(|i| [row(average3(), i)[0]; 4]),
@@ -308,7 +315,7 @@ mod tests {
             let above: [[u8; 4]; 2] = core::array::from_fn(|_| core::array::from_fn(|_| random()));
             let neighbors = BlockNeighborhood::new(u32::from_be_bytes(left), above_left, above.map(u32::from_le_bytes));
             for mode in MODES {
-                let expected = simple_prediction(left, above_left, bytemuck::cast(above), mode);
+                let expected = simple_prediction(left, above_left, cast(above), mode);
                 assert_eq!(neighbors.predict(mode), expected, "{mode:?} {neighbors:x?}");
             }
         }
