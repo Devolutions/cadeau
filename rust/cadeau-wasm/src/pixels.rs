@@ -1,6 +1,8 @@
 //! Pictures without bytes between their rows, as a canvas has them.
 
-use xmf_color::{bgra_row_to_luma, bgra_rows_to_chroma, yuv420_to_bgra, Plane, PlaneMut, Yuv420};
+use xmf_color::{
+    bgra_row_to_luma, bgra_rows_to_chroma, yuv420_to_bgra, yuv444_to_bgra, Plane, PlaneMut, Yuv420, Yuv444,
+};
 use xmf_xpp::{PlaneError, Rect, Size};
 
 use crate::Error;
@@ -168,9 +170,19 @@ impl YuvPicture {
     }
 }
 
-/// Converts full range BT.709 YCbCr 4:2:0 to `pixels`, which is replaced.
+/// How many pixels share a sample of U and V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chroma {
+    /// 2x2 pixels (4:2:0).
+    Subsampled,
+    /// None: each pixel has its own (4:4:4).
+    Full,
+}
+
+/// Converts full range BT.709 YCbCr to `pixels`, which is replaced.
 pub(crate) fn to_pixels(
     planes: [(&[u8], usize); 3],
+    chroma: Chroma,
     (width, height): (u32, u32),
     format: PixelFormat,
     pixels: &mut Vec<u8>,
@@ -187,8 +199,12 @@ pub(crate) fn to_pixels(
         .map_err(|_| too_large())?;
     pixels.resize(len, 0);
     let [y, u, v] = planes.map(|(data, stride)| Plane { data, stride });
-    yuv420_to_bgra(Yuv420 { y, u, v }, &mut PlaneMut { data: pixels, stride }, size)
-        .map_err(Error::failed("convert the picture"))?;
+    let mut target = PlaneMut { data: pixels, stride };
+    match chroma {
+        Chroma::Subsampled => yuv420_to_bgra(Yuv420 { y, u, v }, &mut target, size),
+        Chroma::Full => yuv444_to_bgra(Yuv444 { y, u, v }, &mut target, size),
+    }
+    .map_err(Error::failed("convert the picture"))?;
     if format == PixelFormat::Rgba {
         swap_red_blue(pixels);
     }
@@ -235,8 +251,22 @@ mod tests {
             assert_eq!(first.planes, expected.planes);
 
             let (mut bgra, mut rgba) = (Vec::new(), Vec::new());
-            to_pixels(first.planes(), (width, height), PixelFormat::Bgra, &mut bgra).expect("the size is right");
-            to_pixels(first.planes(), (width, height), PixelFormat::Rgba, &mut rgba).expect("the size is right");
+            to_pixels(
+                first.planes(),
+                Chroma::Subsampled,
+                (width, height),
+                PixelFormat::Bgra,
+                &mut bgra,
+            )
+            .expect("the size is right");
+            to_pixels(
+                first.planes(),
+                Chroma::Subsampled,
+                (width, height),
+                PixelFormat::Rgba,
+                &mut rgba,
+            )
+            .expect("the size is right");
             swap_red_blue(&mut rgba);
             assert_eq!(bgra, rgba);
         }

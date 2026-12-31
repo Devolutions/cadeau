@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use xmf_webm::{CodecId, Frames, Recording, TrackSettings};
 
-use crate::pixels::{to_pixels, PixelFormat};
+use crate::pixels::{to_pixels, Chroma, PixelFormat};
 use crate::{Codec, Error};
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
@@ -96,12 +96,13 @@ impl WebmDecoder {
                 continue;
             }
             macro_rules! show {
-                ($shown:expr) => {{
+                ($shown:expr, $chroma:expr) => {{
                     (picture.width, picture.height) = ($shown.width(), $shown.height());
                     let planes = $shown.planes();
                     let planes = [0, 1, 2].map(|p: usize| (planes[p].data(), planes[p].stride()));
                     to_pixels(
                         planes,
+                        $chroma,
                         (picture.width, picture.height),
                         format,
                         &mut picture.pixels,
@@ -112,15 +113,17 @@ impl WebmDecoder {
                 VideoDecoder::Vp8(decoder) => {
                     decoder.decode(frame.data).map_err(Error::failed("decode a picture"))?;
                     let Some(shown) = decoder.next_frame() else { continue };
-                    show!(shown);
+                    show!(shown, Chroma::Subsampled);
                 }
                 VideoDecoder::Vp9(decoder) => {
                     decoder.decode(frame.data).map_err(Error::failed("decode a picture"))?;
                     let Some(shown) = decoder.next_frame() else { continue };
-                    if shown.bit_depth() != 8 || shown.chroma_format() != xmf_vp9::ChromaFormat::I420 {
-                        return Err(Error::Unsupported("only 8 bits and 4:2:0 can be converted"));
-                    }
-                    show!(shown);
+                    let chroma = match (shown.bit_depth(), shown.chroma_format()) {
+                        (8, xmf_vp9::ChromaFormat::I420) => Chroma::Subsampled,
+                        (8, xmf_vp9::ChromaFormat::I444) => Chroma::Full,
+                        _ => return Err(Error::Unsupported("only 8 bits, 4:2:0 and 4:4:4 can be converted")),
+                    };
+                    show!(shown, chroma);
                 }
             }
             picture.timestamp = frame.timestamp_ns / NANOSECONDS_PER_MILLISECOND;

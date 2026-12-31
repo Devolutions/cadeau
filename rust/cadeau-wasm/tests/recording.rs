@@ -72,6 +72,60 @@ fn files_and_streams_have_the_same_pictures() {
     }
 }
 
+/// Other programs can write such files. Small colored details keep their colors, which 4:2:0 would mix.
+#[test]
+fn full_color_is_played() {
+    use xmf_vp9::{ChromaFormat, EncoderConfig, FrameFlags, Image, ImagePlane};
+    use xmf_webm::{CodecId, Dimensions, Frame, Muxer, SegmentHeader, Track};
+
+    // Columns of red, green and blue, with their Y, U and V.
+    const COLORS: [[u8; 4]; 3] = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]];
+    const SAMPLES: [[u8; 3]; 3] = [[53, 182, 17], [99, 29, 255], [255, 12, 116]];
+    let planes = SAMPLES.map(|plane| {
+        let row: Vec<_> = plane.into_iter().cycle().take(WIDTH as usize).collect();
+        row.repeat(HEIGHT as usize)
+    });
+    let planes = [0, 1, 2].map(|i: usize| ImagePlane {
+        data: &planes[i],
+        stride: WIDTH as usize,
+    });
+
+    let mut config = EncoderConfig::new(WIDTH, HEIGHT);
+    config.chroma_format = ChromaFormat::I444;
+    (config.bitrate, config.max_quantizer) = (100_000, 0);
+    let mut encoder = xmf_vp9::Encoder::new(config).expect("the settings are valid");
+    let image = Image::with_chroma_format(WIDTH, HEIGHT, ChromaFormat::I444, planes).expect("the planes are complete");
+    let packet = encoder.encode(&image, 0, 1, FrameFlags::default());
+    let packet = packet
+        .expect("the image is valid")
+        .expect("the first frame is not dropped");
+
+    let mut header = SegmentHeader::new("test");
+    let track = Track::video(CodecId::Vp9, Dimensions::new(WIDTH, HEIGHT));
+    let track = header.add_track(track).expect("the track is valid");
+    let mut muxer = Muxer::new_live(Vec::new(), header).expect("the header is valid");
+    let frame = Frame {
+        track,
+        timestamp_ns: 0,
+        is_keyframe: true,
+        discard_padding_ns: None,
+        data: packet.data,
+    };
+    muxer.write_frame(frame).expect("the frame is valid");
+    let file = muxer.finalize().expect("there is a frame");
+
+    let mut decoder = WebmDecoder::new(file).expect("the file is valid");
+    let mut picture = Picture::default();
+    let is_shown = decoder.next_picture(PixelFormat::Bgra, &mut picture);
+    assert!(is_shown.expect("the picture can be converted"));
+    assert_eq!((picture.width, picture.height), (WIDTH, HEIGHT));
+    for (i, pixel) in picture.pixels.chunks_exact(4).enumerate() {
+        let color = COLORS[i % WIDTH as usize % 3];
+        let error = pixel.iter().zip(color).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(error <= Some(4), "pixel {i}: {pixel:?} instead of {color:?}");
+    }
+}
+
 #[test]
 fn wrong_arguments_are_refused() {
     let mut encoder = encoder(Codec::Vp8, false);
