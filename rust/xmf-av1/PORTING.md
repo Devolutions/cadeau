@@ -45,8 +45,11 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 - A frame has the loop filter and CDEF when enough of it is new. Their strengths follow the quantizer. They do not change the blocks that are only copied.
 - Films are found from their colours and their edges (`Square::is_film`). They have larger blocks than text, motions of parts of a sample, and a lower best quality: a better one mostly codes noise.
 - The colours of blocks that moved by an odd number of samples are only corrected when the error is easy to see. When the motion stops, they are coded again.
+- The decoder has no branches where the stream makes them random: for signs, for symbols with up to 4 values, and for coefficients that are zero.
 - Predictions to blend (`Half`) are 16 times the samples. With 10 bits, an offset keeps them in 16 bits.
 
 # Tests of the decoder
 
 `tests/data` has small streams with the MD5 of their frames from dav1d. The libaom test vectors are not in the repository, see `tests/decoding/main.rs`. During the development, the decoder also gave the same frames as dav1d for about 200 streams of libaom, SVT-AV1 and rav1e, which used all the tools that the options of these encoders can turn on.
+
+It also gave the right frames for the Argon streams of the profiles 0 and 1, except for 5 that change to 12 bits, and refused all of those that have errors: see <https://aomedia.org/av1-video-decoder-verification-tool/>. These streams are not in the repository.
