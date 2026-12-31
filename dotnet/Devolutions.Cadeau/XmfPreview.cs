@@ -114,6 +114,9 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfPreview_GetFirstPicture")]
             public static extern int GetFirstPicture(PreviewHandle preview, uint maxWidth, uint maxHeight, ref XmfPreviewPicture picture);
+
+            [DllImport(Lib, EntryPoint = "XmfPreview_SaveClip")]
+            public static extern int SaveClip(PreviewHandle preview, byte[] path, uint count, ulong pictureDuration, uint maxWidth, uint maxHeight);
         }
 
         /// <summary>
@@ -185,6 +188,37 @@ namespace Devolutions.Cadeau
             XmfPreviewPicture picture = NewPicture();
             Check(Ffi.GetFirstPicture(this.handle, maxWidth, maxHeight, ref picture));
             return picture;
+        }
+
+        /// <summary>
+        /// Makes a short silent video of pictures that are spread over the recording, for example to show when the mouse is over
+        /// an item of a list. It is a WebM file with VP9.
+        /// </summary>
+        /// <remarks>
+        /// It starts with the picture of <see cref="GetFirstPicture"/>. The others are key frames, or exact pictures where there are
+        /// not enough key frames. They all have the size of the first one, rounded down to an even one: those of another shape are
+        /// in the middle, on black. Where a picture is damaged, the one before stays.
+        /// </remarks>
+        /// <param name="path">
+        /// Path of the clip. A file that is already there is replaced, but it cannot be the recording. After an error in the
+        /// middle, there is no file.
+        /// </param>
+        /// <param name="count">Number of pictures, from 1 to 1000.</param>
+        /// <param name="pictureDuration">
+        /// How long each one is shown, in nanoseconds: from 20 milliseconds to 1 minute.
+        /// </param>
+        /// <param name="maxWidth">Largest width, or 0 for no limit.</param>
+        /// <param name="maxHeight">Largest height, or 0 for no limit.</param>
+        /// <exception cref="XmfWebMException">The recording cannot be read, or the clip cannot be written.</exception>
+        /// <exception cref="XmfDecodeException">No picture can be decoded.</exception>
+        public void SaveClip(string path, uint count, ulong pictureDuration, uint maxWidth, uint maxHeight)
+        {
+            if (path == null)
+            {
+                throw new ArgumentNullException(nameof(path));
+            }
+
+            Check(Ffi.SaveClip(this.handle, Encoding.UTF8.GetBytes(path + "\0"), count, pictureDuration, maxWidth, maxHeight));
         }
 
         public void Dispose()

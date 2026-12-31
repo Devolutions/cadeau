@@ -6,7 +6,7 @@
 #include "XmfWebMTypes.h"
 
 /**
- * Makes small pictures of a recording: a thumbnail, or several pictures spread over its duration.
+ * Makes small pictures of a recording: a thumbnail, several pictures spread over its duration, or a short video of them.
  *
  * It reads the first video track of a WebM file (VP8, VP9 or AV1) or of an MP4 file (H.264). The file can be a recording that is
  * still being written: the preview then has what was there when it was opened.
@@ -92,6 +92,27 @@ extern "C"
 	 * The other arguments and the result are those of XmfPreview_GetPicture.
 	 */
 	XMF_EXPORT int XmfPreview_GetFirstPicture(XmfPreview* preview, uint32_t maxWidth, uint32_t maxHeight, XmfPreviewPicture* picture);
+
+	/**
+	 * Makes a short silent video of pictures that are spread over the recording, for example to show when the mouse is over an
+	 * item of a list. It is a WebM file with VP9.
+	 *
+	 * It starts with the picture of XmfPreview_GetFirstPicture. The others are key frames, or exact pictures where there are not
+	 * enough key frames. They all have the size of the first one, rounded down to an even one: those of another shape are in the
+	 * middle, on black. Where a picture is damaged, the one before stays.
+	 *
+	 * This takes about as long as making the pictures.
+	 *
+	 * @param path             Path of the clip, in UTF-8. On Windows, it can also be in the ANSI code page. A file that is already
+	 *                         there is replaced, but it cannot be the recording, or a file that is in use: this gives
+	 *                         XMF_WEBM_ERROR_OPEN. After an error in the middle, there is no file.
+	 * @param count            Number of pictures, from 1 to 1000.
+	 * @param pictureDuration  How long each one is shown, in nanoseconds: from 20 milliseconds to 1 minute.
+	 * @param maxWidth         Largest width, or 0 for no limit.
+	 * @param maxHeight        Largest height, or 0 for no limit.
+	 * @return 0, or an error. XMF_WEBM_ERROR_WRITE means that the clip cannot be written.
+	 */
+	XMF_EXPORT int XmfPreview_SaveClip(XmfPreview* preview, const char* path, uint32_t count, uint64_t pictureDuration, uint32_t maxWidth, uint32_t maxHeight);
 
 #ifdef __cplusplus
 }

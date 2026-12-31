@@ -6,13 +6,14 @@ use std::path::Path;
 
 use xmf_color::{scale_bgra, ConvertError, Plane, PlaneMut, Size};
 
+use crate::clip::ClipSettings;
 use crate::decode_error::{ERROR_NO_MEMORY, ERROR_TOO_LARGE};
 use crate::video_decoder::{XmfVideoDecoder, XmfVideoFrame};
 use crate::video_file::VideoFile;
 use crate::webm_types::{checked_size, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_VIDEO};
 use crate::{guard, path};
 
-const BYTES_PER_PIXEL: usize = 4;
+pub(crate) const BYTES_PER_PIXEL: usize = 4;
 
 /// Threads that decode, the one of the caller included.
 const THREADS: u32 = 2;
@@ -60,15 +61,15 @@ impl Mode {
 
 /// Rows of BGRA pixels, without bytes between them.
 #[derive(Debug, Default)]
-struct Pixels {
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
+pub(crate) struct Pixels {
+    pub(crate) data: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 impl Pixels {
     /// Changes the size. The pixels are then of any color.
-    fn resize(&mut self, width: u32, height: u32) -> Result<(), c_int> {
+    pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), c_int> {
         let size = to_size(width, height)?;
         let row = size.width.checked_mul(BYTES_PER_PIXEL);
         let len = row
@@ -103,6 +104,23 @@ impl Pixels {
         })
     }
 
+    /// Puts other pixels, which are not larger, in the middle of a black picture.
+    pub(crate) fn draw(&mut self, other: &Self) -> Result<(), c_int> {
+        let (size, inner) = (to_size(self.width, self.height)?, to_size(other.width, other.height)?);
+        let (Some(left), Some(top)) = (
+            size.width.checked_sub(inner.width),
+            size.height.checked_sub(inner.height),
+        ) else {
+            return Err(ERROR_INTERNAL);
+        };
+        self.data.fill(0);
+        let rows = self.data.chunks_exact_mut(size.width * BYTES_PER_PIXEL).skip(top / 2);
+        for (row, source) in rows.zip(other.data.chunks_exact(inner.width * BYTES_PER_PIXEL)) {
+            row[left / 2 * BYTES_PER_PIXEL..][..source.len()].copy_from_slice(source);
+        }
+        Ok(())
+    }
+
     /// Tells whether 99 % of the pixels have the same color, or one that is very close.
     fn is_plain(&self) -> bool {
         // If there is such a color, the middle value of each channel is close to it.
@@ -129,7 +147,7 @@ impl Pixels {
     }
 }
 
-fn to_size(width: u32, height: u32) -> Result<Size, c_int> {
+pub(crate) fn to_size(width: u32, height: u32) -> Result<Size, c_int> {
     let size = |size: u32| usize::try_from(size).map_err(|_| ERROR_TOO_LARGE);
     Ok(Size {
         width: size(width)?,
@@ -168,7 +186,7 @@ struct Position {
 /// Makes pictures of a recording.
 #[derive(Debug)]
 pub struct XmfPreview {
-    file: VideoFile,
+    pub(crate) file: VideoFile,
     decoder: XmfVideoDecoder,
     /// `None` after an error.
     position: Option<Position>,
@@ -259,7 +277,7 @@ impl XmfPreview {
     }
 
     /// Converts the picture of the decoder.
-    fn convert(&mut self) -> Result<XmfVideoFrame, c_int> {
+    pub(crate) fn convert(&mut self) -> Result<XmfVideoFrame, c_int> {
         let frame = self
             .position
             .and_then(|position| position.frame)
@@ -273,29 +291,42 @@ impl XmfPreview {
         Ok(frame)
     }
 
-    /// Makes the picture for the caller, which is valid until the next change. A limit of 0 is none.
-    fn render(&mut self, (max_width, max_height): (u32, u32), struct_size: u32) -> Result<XmfPreviewPicture, c_int> {
+    /// Decodes a picture that is close to a time, and after the last one if there is any.
+    pub(crate) fn show_next(&mut self, time_ns: u64) -> Result<(), c_int> {
+        let last = self.position.and_then(|position| position.frame);
+        let key_ns = self.file.seek(time_ns)?;
+        let is_new = last.is_none() || key_ns > last.map(|frame| frame.time);
+        self.show(time_ns, if is_new { Mode::KeyFrame } else { Mode::Exact })
+    }
+
+    /// Makes the picture for the caller, which is valid until the next change.
+    fn render(&mut self, limits: (u32, u32), struct_size: u32) -> Result<XmfPreviewPicture, c_int> {
+        let time = self.convert()?.time;
+        let pixels = self.scaled(limits)?;
+        Ok(XmfPreviewPicture {
+            struct_size,
+            width: pixels.width,
+            height: pixels.height,
+            step: pixels.step()?,
+            time,
+            data: pixels.data.as_ptr(),
+        })
+    }
+
+    /// Returns the picture of the decoder, with a size that fits in the limits. 0 is no limit.
+    pub(crate) fn scaled(&mut self, (max_width, max_height): (u32, u32)) -> Result<&Pixels, c_int> {
         let frame = self.convert()?;
         let limit = |max: u32, side: u32| if max == 0 { side } else { max.min(side) };
         let limits = (limit(max_width, frame.width), limit(max_height, frame.height));
         let shape = self.file.track().display_size;
         let shape = shape.filter(|(width, height)| *width > 0 && *height > 0);
         let (width, height) = fit(shape.unwrap_or((frame.width, frame.height)), limits);
-        let pixels = if (width, height) == (frame.width, frame.height) {
-            &self.full
-        } else {
-            self.small.resize(width, height)?;
-            self.full.scale_to(&mut self.small)?;
-            &self.small
-        };
-        Ok(XmfPreviewPicture {
-            struct_size,
-            width,
-            height,
-            step: pixels.step()?,
-            time: frame.time,
-            data: pixels.data.as_ptr(),
-        })
+        if (width, height) == (frame.width, frame.height) {
+            return Ok(&self.full);
+        }
+        self.small.resize(width, height)?;
+        self.full.scale_to(&mut self.small)?;
+        Ok(&self.small)
     }
 
     /// Tells whether the picture of the decoder shows something.
@@ -309,7 +340,7 @@ impl XmfPreview {
     }
 
     /// Decodes the first picture that shows something, or the first one if there is none in the part where this looks.
-    fn show_first(&mut self) -> Result<(), c_int> {
+    pub(crate) fn show_first(&mut self) -> Result<(), c_int> {
         let mut first = None;
         let mut error = None;
         let mut last_key = None;
@@ -475,6 +506,39 @@ pub unsafe extern "C" fn XmfPreview_GetFirstPicture(
     };
     // SAFETY: Same contract.
     unsafe { with(preview, picture, body) }
+}
+
+/// Makes a short video of pictures that are spread over the recording. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `preview` must be null or valid, and not be in use elsewhere. `path` must be null or a null-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn XmfPreview_SaveClip(
+    preview: *mut XmfPreview,
+    path: *const c_char,
+    pictures: u32,
+    picture_duration: u64,
+    max_width: u32,
+    max_height: u32,
+) -> c_int {
+    // SAFETY: Same contract.
+    let preview = unsafe { preview.as_mut() };
+    // SAFETY: Same contract.
+    let path = guard(None, || unsafe { path::from_c(path) });
+    let (Some(preview), Some(path)) = (preview, path) else {
+        return ERROR_ARGUMENT;
+    };
+    let settings = ClipSettings {
+        pictures,
+        duration_ns: picture_duration,
+        limits: (max_width, max_height),
+    };
+    let result = guard(None, || Some(preview.save_clip(&path, settings))).unwrap_or_else(|| {
+        preview.position = None;
+        Err(ERROR_INTERNAL)
+    });
+    result.map_or_else(|error| error, |()| 0)
 }
 
 #[cfg(test)]

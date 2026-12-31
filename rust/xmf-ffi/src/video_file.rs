@@ -43,6 +43,8 @@ pub(crate) struct VideoPacket<'a> {
 /// Gives the packets of the first video track of a file.
 #[derive(Debug)]
 pub(crate) struct VideoFile {
+    /// The same file as the one of the source.
+    file: File,
     source: Source,
     track: VideoTrack,
 }
@@ -60,10 +62,11 @@ impl VideoFile {
     pub(crate) fn open(path: &Path) -> Result<Self, c_int> {
         let mut file = File::open(path).map_err(|_| ERROR_OPEN)?;
         let start = read_start(&mut file).map_err(|_| ERROR_READ)?;
+        let copy = file.try_clone().map_err(|_| ERROR_OPEN)?;
         if start.starts_with(&EBML_MAGIC) {
-            Self::from_webm(file)
+            Self::from_webm(file, copy)
         } else if start.ends_with(&MP4_MAGIC) {
-            Self::from_mp4(file)
+            Self::from_mp4(file, copy)
         } else if start.len() < START_LEN {
             Err(ERROR_INCOMPLETE_FILE)
         } else {
@@ -71,7 +74,7 @@ impl VideoFile {
         }
     }
 
-    fn from_webm(file: File) -> Result<Self, c_int> {
+    fn from_webm(file: File, copy: File) -> Result<Self, c_int> {
         let mut reader = Reader::new(file).map_err(|error| webm_reader::to_code(&error))?;
         let mut video = None;
         for index in 0..reader.header().tracks.len() {
@@ -101,12 +104,13 @@ impl VideoFile {
             }
         }
         Ok(Self {
+            file: copy,
             track: video.ok_or(ERROR_NO_VIDEO)?,
             source: Source::Webm(Box::new(reader)),
         })
     }
 
-    fn from_mp4(file: File) -> Result<Self, c_int> {
+    fn from_mp4(file: File, copy: File) -> Result<Self, c_int> {
         let recording = Recording::parse(file).map_err(|error| mp4_reader::to_code(&error))?;
         let track = VideoTrack {
             codec: match recording.codec() {
@@ -120,8 +124,17 @@ impl VideoFile {
             }),
         };
         Ok(Self {
+            file: copy,
             track,
             source: Source::Mp4(Box::new(recording.into_frames())),
+        })
+    }
+
+    /// Fails if a path leads to this file, since creating it again would erase it, or if it cannot be written.
+    pub(crate) fn check_is_other(&self, path: &Path) -> Result<(), c_int> {
+        check_is_other(&self.file, path).or_else(|error| match error.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(ERROR_OPEN),
         })
     }
 
@@ -172,4 +185,23 @@ fn read_start(file: &mut File) -> io::Result<Vec<u8>> {
     file.take(START_LEN as u64).read_to_end(&mut start)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(start)
+}
+
+#[cfg(windows)]
+fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
+    // Without sharing, this fails for a file that is open somewhere for reading, as this one is. It changes nothing.
+    let mut options = File::options();
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.write(true).open(path).map(drop)
+}
+
+#[cfg(unix)]
+fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let (this, other) = (file.metadata()?, std::fs::metadata(path)?);
+    if (this.dev(), this.ino()) == (other.dev(), other.ino()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use xmf_sys::{
     XmfImage_SaveFile, XmfPreview, XmfPreviewPicture, XmfPreview_Close, XmfPreview_GetDuration,
-    XmfPreview_GetFirstPicture, XmfPreview_GetPicture, XmfPreview_Open, XMF_PREVIEW_EXACT, XMF_PREVIEW_KEY_FRAME,
+    XmfPreview_GetFirstPicture, XmfPreview_GetPicture, XmfPreview_Open, XmfPreview_SaveClip, XMF_PREVIEW_EXACT,
+    XMF_PREVIEW_KEY_FRAME,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -151,6 +152,8 @@ impl PreviewPicture<'_> {
 /// # Examples
 ///
 /// ```no_run
+/// use std::time::Duration;
+///
 /// use cadeau::xmf::preview::{Preview, PreviewLimits, PreviewMode};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -164,6 +167,9 @@ impl PreviewPicture<'_> {
 ///     let picture = preview.picture(time, PreviewMode::KeyFrame, limits)?;
 ///     picture.save_file(format!("{index}.png"))?;
 /// }
+///
+/// // The same as a video of 6 seconds.
+/// preview.save_clip("preview.webm", 12, Duration::from_millis(500), limits)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -234,6 +240,30 @@ impl Preview {
         PreviewError::check(unsafe { XmfPreview_GetFirstPicture(self.ptr, width, height, &mut picture) })?;
         // SAFETY: The call gave this picture, and the next one needs this borrow to end.
         Ok(unsafe { PreviewPicture::from_raw(&picture) })
+    }
+
+    /// Makes a short silent video of pictures that are spread over the recording, for example to show when the mouse is over an
+    /// item of a list. It is a WebM file with VP9.
+    ///
+    /// It starts with the picture of [`first_picture`](Self::first_picture). The others are keyframes, or exact pictures where
+    /// there are not enough keyframes. They all have the size of the first one, rounded down to an even one: those of another
+    /// shape are in the middle, on black. Where a picture is damaged, the one before stays.
+    ///
+    /// There can be 1 to 1000 pictures, and each one is shown from 20 milliseconds to 1 minute. A file that is already at `path` is
+    /// replaced, but it cannot be the recording. After an error in the middle, there is no file.
+    pub fn save_clip(
+        &mut self,
+        path: impl AsRef<Path>,
+        count: u32,
+        picture_duration: Duration,
+        limits: PreviewLimits,
+    ) -> Result<(), PreviewError> {
+        let path = path.as_ref().to_str().and_then(|path| CString::new(path).ok());
+        let path = path.ok_or(PreviewError::File(WebmError::BadArgument))?;
+        let (width, height) = limits.to_raw()?;
+        let duration = nanoseconds(picture_duration);
+        // SAFETY: The preview is valid, and the path is a null-terminated string.
+        PreviewError::check(unsafe { XmfPreview_SaveClip(self.ptr, path.as_ptr(), count, duration, width, height) })
     }
 }
 

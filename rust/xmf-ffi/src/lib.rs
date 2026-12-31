@@ -14,6 +14,7 @@
 
 mod audio;
 mod buffer;
+mod clip;
 mod codec;
 mod decode_error;
 mod events;

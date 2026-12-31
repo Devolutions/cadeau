@@ -116,6 +116,7 @@ pub mod raw {
             fn XmfPreview_GetDuration(preview: *const XmfPreview) -> u64,
             fn XmfPreview_GetPicture(preview: *mut XmfPreview, time: u64, mode: u32, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,
             fn XmfPreview_GetFirstPicture(preview: *mut XmfPreview, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,
+            fn XmfPreview_SaveClip(preview: *mut XmfPreview, path: *const c_char, count: u32, pictureDuration: u64, maxWidth: u32, maxHeight: u32) -> c_int,
 
             // MP4 reader
             fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Reader,

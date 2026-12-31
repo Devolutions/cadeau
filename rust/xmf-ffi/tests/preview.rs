@@ -27,6 +27,7 @@ const EXACT: u32 = 1;
 const ERROR_OPEN: c_int = -1001;
 const ERROR_INVALID_FILE: c_int = -1002;
 const ERROR_INCOMPLETE_FILE: c_int = -1004;
+const ERROR_WRITE: c_int = -1003;
 const ERROR_ARGUMENT: c_int = -1006;
 const ERROR_INTERNAL: c_int = -1007;
 const ERROR_NO_VIDEO: c_int = -1015;
@@ -565,12 +566,123 @@ fn other_times_work_after_an_error() {
     }
 }
 
+impl Preview {
+    fn clip(&self, path: &TempFile, count: u32, duration: u64, max: (u32, u32)) -> c_int {
+        unsafe { XmfPreview_SaveClip(self.0, path.text().as_ptr(), count, duration, max.0, max.1) }
+    }
+}
+
+/// Largest difference of the first pixel on the left, and of the one on the right.
+fn difference(a: &Picture, b: &Picture) -> u8 {
+    let (x, y) = (a.width - 2, a.height / 2);
+    let pairs = [(a.pixel(1, y), b.pixel(1, y)), (a.pixel(x, y), b.pixel(x, y))];
+    pairs.iter().map(|(a, b)| a[1].abs_diff(b[1])).max().unwrap()
+}
+
+#[test]
+fn clips_have_pictures_of_the_whole_recording() {
+    // With one key frame, the pictures are those of the exact times.
+    for (codec, key_interval) in [(VP8, 1000), (H264, 1000), (AV1, 1)] {
+        let path = TempFile::for_codec("clip", codec);
+        record(&path, codec, 100, key_interval, &changing(60));
+        let preview = Preview::open(&path).unwrap();
+        let clip = TempFile::new(&format!("clip-{codec}.webm"));
+        fs::write(&clip.0, vec![1; 1_000_000]).unwrap(); // It is replaced.
+        assert_eq!(preview.clip(&clip, 10, 250 * MS, (48, 48)), 0);
+
+        let result = Preview::open(&clip).unwrap();
+        let end = unsafe { XmfPreview_GetDuration(result.0) };
+        assert_eq!(end, 2500 * MS);
+        let mut pictures = decode(&clip, VP9);
+        let end = pictures.pop().unwrap().1; // The last one again.
+        assert!(end.time == 2500 * MS && difference(&end, &pictures[9].1) <= 8);
+        assert_eq!(pictures.len(), 10);
+        let (start, end) = (preview.first((0, 0)).unwrap().time, unsafe {
+            XmfPreview_GetDuration(preview.0)
+        });
+        for (index, (_, picture)) in (0..).zip(&pictures) {
+            assert_eq!((picture.width, picture.height), (48, 36));
+            assert_eq!(picture.time, index * 250 * MS);
+            if key_interval == 1000 {
+                let time = start + (end - start) * index / 10;
+                let expected = preview.get(time, EXACT, (48, 48)).unwrap();
+                assert!(difference(picture, &expected) <= 8, "{codec} {index}");
+            }
+        }
+        let first = preview.first((48, 48)).unwrap();
+        assert!(difference(&pictures[0].1, &first) <= 8, "{codec}");
+        assert!(
+            pictures
+                .windows(2)
+                .filter(|pair| difference(&pair[0].1, &pair[1].1) > 8)
+                .count()
+                >= 4
+        );
+    }
+}
+
+#[test]
+fn clips_have_one_size() {
+    let path = TempFile::new("clip-sizes.video");
+    let mut pictures = vec![(98, 42, halves(98, 42, 90, 210)); 10];
+    pictures.extend(vec![(40, 80, halves(40, 80, 90, 210)); 10]);
+    record(&path, VP8, 100, 1, &pictures);
+    let clip = TempFile::new("clip-sizes.webm");
+    assert_eq!(Preview::open(&path).unwrap().clip(&clip, 4, 100 * MS, (97, 41)), 0);
+    let result = decode(&clip, VP9);
+    let sizes: Vec<_> = result
+        .iter()
+        .map(|(_, picture)| (picture.width, picture.height))
+        .collect();
+    assert_eq!(sizes, [(96, 40); 5]);
+    let last = &result.last().unwrap().1; // 20x40, in the middle.
+    let greys = [10, 41, 54, 85].map(|x| last.pixel(x, 20)[0]);
+    for (grey, expected) in greys.iter().zip([0, 90, 210, 0]) {
+        assert!(grey.abs_diff(expected) <= 12, "{greys:?}");
+    }
+}
+
+#[test]
+fn wrong_clips_give_errors() {
+    let path = TempFile::new("clip-errors.webm");
+    record(&path, VP8, 100, 1, &changing(5));
+    let before = fs::read(&path.0).unwrap();
+    let preview = Preview::open(&path).unwrap();
+    let clip = TempFile::new("clip-errors-out.webm");
+    fs::write(&clip.0, b"old").unwrap();
+    for (count, duration) in [(0, 100 * MS), (1001, 100 * MS), (1, 0), (1, 19 * MS), (1, u64::MAX)] {
+        assert_eq!(preview.clip(&clip, count, duration, (0, 0)), ERROR_ARGUMENT);
+    }
+    assert_eq!(fs::read(&clip.0).unwrap(), b"old");
+    // The recording, with its path or with another one.
+    assert_eq!(preview.clip(&path, 2, 100 * MS, (0, 0)), ERROR_OPEN);
+    let link = TempFile::new("clip-errors-link.webm");
+    fs::hard_link(&path.0, &link.0).unwrap();
+    assert_eq!(preview.clip(&link, 2, 100 * MS, (0, 0)), ERROR_OPEN);
+    assert!(fs::read(&path.0).unwrap() == before);
+    let nowhere = TempFile(env::temp_dir().join("xmf-ffi-no-such-folder").join("clip.webm"));
+    assert_eq!(preview.clip(&nowhere, 2, 100 * MS, (0, 0)), ERROR_WRITE);
+    unsafe {
+        let text = clip.text();
+        assert_eq!(
+            XmfPreview_SaveClip(ptr::null_mut(), text.as_ptr(), 2, 100 * MS, 0, 0),
+            ERROR_ARGUMENT
+        );
+        assert_eq!(
+            XmfPreview_SaveClip(preview.0, ptr::null(), 2, 100 * MS, 0, 0),
+            ERROR_ARGUMENT
+        );
+    }
+    assert_eq!(preview.clip(&clip, 2, 100 * MS, (0, 0)), 0);
+}
+
 /// Changes files in many ways. The preview must give errors or wrong pictures, and nothing else.
 #[test]
 fn damaged_files_are_harmless() {
     let count: u32 = env::var("XMF_FUZZ_COUNT").map_or(200, |count| count.parse().unwrap());
     let mut random = numbers(env::var("XMF_FUZZ_SEED").map_or(1, |seed| seed.parse().unwrap()));
     let copy = TempFile::new("damaged-copy");
+    let clip = TempFile::new("damaged-clip.webm");
     let files = [VP8, VP9, AV1, H264].map(|codec| {
         let path = TempFile::for_codec("damaged", codec);
         let mut pictures = changing(16);
@@ -607,6 +719,12 @@ fn damaged_files_are_harmless() {
                     check(preview.get(random(2600) as u64 * MS, u32::from(random(3) > 0), (30, 30)));
                 }
                 check(preview.first((0, 0)));
+                if random(4) == 0 {
+                    let error = preview.clip(&clip, 5, 100 * MS, (30, 30));
+                    assert!(error != ERROR_INTERNAL && error != ERROR_DECODE_INTERNAL, "{round}");
+                    assert_eq!(clip.0.exists(), error == 0, "{round}");
+                    let _ = fs::remove_file(&clip.0);
+                }
             }
             Err(error) => {
                 assert_ne!(error, ERROR_INTERNAL, "{round}");

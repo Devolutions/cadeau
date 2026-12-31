@@ -360,6 +360,9 @@ data. The index is only read when the file is opened, so there is no `Refresh`.
 decoded once. The first picture that is not empty is searched in a copy with a side of 160 pixels, so that it does not depend on the
 size that the caller wants.
 
+`XmfPreview_SaveClip` encodes such pictures with VP9, and writes them with the writer of the recorder. For 12 pictures of a screen with
+the same quality, VP8 was faster, but made files that are 12 to 25 % larger. The output cannot be the recording: on Windows, a try to open it without sharing tells this, and elsewhere its device and inode.
+
 `tests/preview.rs` has a test with damaged files, with the same two variables.
 
 ## WebM reader and writer
