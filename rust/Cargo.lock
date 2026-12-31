@@ -142,6 +142,7 @@ dependencies = [
 name = "cadeau-cli"
 version = "0.0.0"
 dependencies = [
+ "miniz_oxide 0.8.9",
  "xmf-aes",
  "xmf-av1",
  "xmf-h264",

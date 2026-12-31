@@ -8,6 +8,7 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use miniz_oxide::deflate::compress_to_vec_zlib;
 use xmf_aes::Aes128;
 use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
@@ -386,19 +387,21 @@ fn remux_keeps_everything() {
         .contains("20 frames, 4 key frames"));
 }
 
-/// Matroska file with these codecs, and an attached file.
+/// Matroska file with these codecs, and an attached file. Tracks are compressed if `+zlib` follows the codec.
 fn matroska(codecs: &[&str]) -> Vec<u8> {
     let other = |id: &str| CodecId::Other(id.into());
     let mut header = SegmentHeader::new("test");
-    for id in codecs {
-        header
-            .add_track(match *id {
-                "V_VP8" => Track::video(CodecId::Vp8, Dimensions::new(640, 480)),
-                "S_TEXT/UTF8" => Track::srt(),
-                _ if id.starts_with('V') => Track::video(other(id), Dimensions::new(640, 480)),
-                _ => Track::audio(other(id), 48_000.0, 2),
-            })
-            .unwrap();
+    for (id, uid) in codecs.iter().zip(1..) {
+        let codec = id.trim_end_matches("+zlib");
+        let mut track = match codec {
+            "V_VP8" => Track::video(CodecId::Vp8, Dimensions::new(640, 480)),
+            "S_TEXT/UTF8" => Track::srt(),
+            _ if id.starts_with('V') => Track::video(other(codec), Dimensions::new(640, 480)),
+            _ => Track::audio(other(codec), 48_000.0, 2),
+        };
+        track.uid = Some(uid);
+        track.name = Some(b"0123456789".to_vec()).filter(|_| codec != *id);
+        header.add_track(track).unwrap();
     }
     let tracks: Vec<_> = (0..codecs.len())
         .map(|index| header.track_number(index).unwrap())
@@ -406,22 +409,30 @@ fn matroska(codecs: &[&str]) -> Vec<u8> {
     let mut muxer = Muxer::new_live(Vec::new(), header).unwrap();
     for index in 0..5 {
         for (track, codec) in tracks.iter().zip(codecs) {
+            let data: &[u8] = if codec.starts_with("V_VP8") {
+                b"\x10\0\0\x9D\x01\x2A\x80\x02\xE0\x01"
+            } else {
+                b"<b>text</b>"
+            };
+            let is_compressed = codec.ends_with("+zlib");
+            let compressed = compress_to_vec_zlib(data, 6);
             let mut packet = Packet::new(Frame {
                 track: *track,
                 timestamp_ns: index * 40 * MS,
                 is_keyframe: true,
                 discard_padding_ns: None,
-                data: if *codec == "V_VP8" {
-                    b"\x10\0\0\x9D\x01\x2A\x80\x02\xE0\x01"
-                } else {
-                    b"<b>text</b>"
-                },
+                data: if is_compressed { &compressed } else { data },
             });
             packet.duration_ns = Some(30 * MS).filter(|_| codec.starts_with('S'));
             muxer.write_packet(packet).unwrap();
         }
     }
     let mut data = muxer.finalize().unwrap();
+    // The names become elements of the same size, which tell that the frames are compressed.
+    let name = b"\x53\x6E\x8A0123456789";
+    while let Some(start) = data.windows(name.len()).position(|bytes| bytes == name) {
+        data[start..start + name.len()].copy_from_slice(b"\x6D\x80\x8A\x62\x40\x87\x50\x34\x84\x42\x54\x81\0");
+    }
     let element = |id: &[u8], content: &[u8]| {
         let size = 0x80 | u8::try_from(content.len()).unwrap();
         [id, &[size], content].concat()
@@ -497,6 +508,24 @@ fn matroska_files_become_webm() {
         folder.names(),
         ["a.WebM", "a.mkv", "b.mkv", "b.webm", "c.mkv", "copy.mkv"]
     );
+}
+
+#[test]
+fn compressed_matroska_files_become_the_same_webm() {
+    let folder = Folder::new("zlib");
+    let copies = [["V_VP8", "S_TEXT/UTF8"], ["V_VP8+zlib", "S_TEXT/UTF8+zlib"]].map(|codecs| {
+        let path = folder.file("a.mkv", &matroska(&codecs));
+        let output = folder.path("a.webm");
+        let result = to_file("remux", &path, &output, &["--force"]);
+        result.check_success();
+        assert_eq!(
+            result.stdout.lines().count(),
+            1,
+            "only the attached file is lost: {result:?}"
+        );
+        fs::read(output).unwrap()
+    });
+    assert!(copies[0] == copies[1]);
 }
 
 #[test]
@@ -1373,6 +1402,7 @@ fn damaged_files_are_harmless() {
         encrypt(&rich(None)),
         encrypt(&recordings::recording(VideoCodec::Vp8)),
         matroska(&["V_VP8", "S_TEXT/UTF8", "A_AAC"]),
+        matroska(&["V_VP8+zlib", "S_TEXT/UTF8+zlib"]),
     ];
     let mut state = 1u64;
     let mut random = |end: usize| {

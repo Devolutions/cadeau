@@ -20,6 +20,7 @@ doc = false # The library `cadeau` has the same name.
 workspace = true
 
 [dependencies]
+miniz_oxide = "0.8" # Decompresses the tracks of some Matroska files. `png` uses this version too.
 xmf-aes = { path = "../xmf-aes" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }

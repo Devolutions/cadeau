@@ -4,9 +4,11 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use xmf_media::Container;
 use xmf_webm::{
     convert_to_webm, CodecId, LeftOutTrack, Reader, RemuxError, RemuxOptions, Track, TrackKind, UnsupportedTracks,
+    ZlibDecoder,
 };
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
@@ -18,6 +20,14 @@ use crate::text::{clean, quoted};
 const LEAVE_OUT_TRACKS: Opt = Opt::flag("--leave-out-tracks");
 
 pub(crate) const OPTIONS: &[Opt] = &[LEAVE_OUT_TRACKS, OUTPUT, FORCE];
+
+struct Inflate;
+
+impl ZlibDecoder for Inflate {
+    fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {
+        decompress_to_vec_zlib_with_limit(data, max_len).ok()
+    }
+}
 
 pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
     let path = args.take_file()?;
@@ -73,6 +83,7 @@ fn convert(
     output: &Output,
     unsupported: UnsupportedTracks,
 ) -> Result<Vec<String>, Failure> {
+    reader.set_zlib_decoder(Inflate);
     let part = File::create(output.part()).map_err(|error| Failure::write(output.path(), &error))?;
     let (_, tracks) = convert_to_webm(&mut reader, BufWriter::new(part), unsupported).map_err(|error| match error {
         RemuxError::Unsupported { left_out } => refused(path, &reader.header().tracks, &left_out),
