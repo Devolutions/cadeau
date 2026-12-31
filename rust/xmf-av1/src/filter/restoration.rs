@@ -189,7 +189,7 @@ pub(super) mod tests {
 
     /// Samples that look random. Many of them are at the ends of the range.
     pub fn noise<S: Sample>(count: usize, bit_depth: u8) -> Vec<S> {
-        let mut state = 0x1234_5678_u32;
+        let mut state = 0x1234_5678u32;
         let mut sample = || {
             state ^= state << 13;
             state ^= state >> 17;
