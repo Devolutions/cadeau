@@ -194,7 +194,9 @@ Options:
   -h, --help           Prints this text
 
 The copy starts at the key frame before the start, since the pictures after it
-need it. This prints the real times.
+need it. When nothing changes for more than 10 seconds before the start, it
+starts less than a second before instead, with a few quick pictures. This
+prints the real times.
 
 Do not cut a recording to hide something: the copy can have a little of what is
 before the start and after the end.

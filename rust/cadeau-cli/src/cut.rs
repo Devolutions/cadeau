@@ -40,7 +40,10 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         writeln!(stdout, "{object}")
     } else {
         let note = if part.start_ns < start_ns {
-            format!(" It starts at the key frame before {}.", Time(start_ns))
+            format!(
+                " What comes before {} is needed to show the next pictures.",
+                Time(start_ns)
+            )
         } else {
             String::new()
         };

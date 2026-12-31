@@ -685,7 +685,8 @@ fn cuts_start_at_key_frames() {
     let output = folder.path("b.webm");
     let result = to_file("cut", &path, &output, &["--start", "1", "--end", "0:02"]);
     result.check_success();
-    let expected = "Copied 0:00:00.800 to 0:00:02.000. It starts at the key frame before 0:00:01.000.\n";
+    let expected =
+        "Copied 0:00:00.800 to 0:00:02.000. What comes before 0:00:01.000 is needed to show the next pictures.\n";
     assert_eq!(result.stdout, expected);
     let info = with_file("info", &output, &["--json"]).stdout;
     assert!(info.contains("\"height\": 480, \"frames\": 12, "), "{info}");
@@ -701,6 +702,35 @@ fn cuts_start_at_key_frames() {
     let result = to_file("cut", &path, &output, &["--start", "2", "--force"]);
     result.check_success();
     assert_eq!(result.stdout, "Copied 0:00:02.000 to 0:00:02.900.\n");
+}
+
+#[test]
+fn cuts_can_start_in_a_long_still_part() {
+    let folder = Folder::new("still");
+    // Nothing changes from 1.2 to 30 seconds.
+    let packets = recordings::encode(VideoCodec::Vp8);
+    let (header, track) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for (index, packet) in packets.iter().enumerate() {
+        let mut frame = recordings::frame(track, packet);
+        if index > 6 {
+            frame.timestamp_ns += 28_600 * MS;
+        }
+        muxer.write_frame(frame).unwrap();
+    }
+    let path = folder.file("a.webm", muxer.finalize().unwrap().get_ref());
+    let output = folder.path("b.webm");
+    let result = to_file("cut", &path, &output, &["--start", "20"]);
+    result.check_success();
+    // Two pictures are needed: the key frame and the next one.
+    let expected =
+        "Copied 0:00:19.980 to 0:00:32.400. What comes before 0:00:20.000 is needed to show the next pictures.\n";
+    assert_eq!(result.stdout, expected);
+    for (time, index) in [("0", 5), ("0.02", 6), ("10", 6), ("10.1", 7)] {
+        let picture = folder.path("a.png");
+        to_file("picture", &output, &picture, &["--at", time, "--force"]).check_success();
+        assert!(is_picture(&picture, index), "{time}");
+    }
 }
 
 #[test]
