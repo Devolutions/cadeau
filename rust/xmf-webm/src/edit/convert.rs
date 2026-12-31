@@ -23,11 +23,12 @@ pub enum UnsupportedTracks {
 
 /// Writes a recording again as a WebM file, without encoding it again. Returns the output, and the tracks that were left out.
 ///
-/// This is for Matroska files that have the codecs of WebM. The reader should be [`Reader::new_matroska`], or else the SRT tracks
-/// are left out, and it can have a [`ZlibDecoder`](crate::ZlibDecoder).
+/// This is for Matroska files that have the codecs of WebM. The reader should be [`Reader::new_matroska`], or else the texts in
+/// SRT and in the WebVTT of Matroska are left out, and it can have a [`ZlibDecoder`](crate::ZlibDecoder).
 ///
 /// - SRT subtitles become WebVTT ones. They keep their times, and the tags for bold, italic and underlined text. Other tags, such
 ///   as those for colors and positions, are removed.
+/// - The WebVTT of Matroska is stored as in WebM files. Its styles are lost.
 /// - Text tracks in other formats and attachments are always left out. Only the tracks are listed.
 /// - Chapters and tags are kept, except the tags that count what is in the file.
 /// - The frames of encrypted tracks are copied as they are.
@@ -203,6 +204,11 @@ fn to_webm(mut track: Track) -> Option<Track> {
         CodecId::Other(_) => None,
         // The text cannot be converted without the key.
         CodecId::Srt if track.encryption.is_some() => None,
+        // Only Matroska files tell the styles there.
+        CodecId::WebVtt(_) => {
+            track.codec_private = None;
+            Some(track)
+        }
         CodecId::Srt => {
             track.codec_id = CodecId::WebVtt(TextKind::Subtitles);
             track.codec_private = None;

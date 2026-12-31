@@ -198,8 +198,8 @@ impl std::error::Error for WebmConvertError {
 /// Copies a Matroska file (.mkv) to a WebM file, without encoding it again, and returns the number of tracks that were left out.
 ///
 /// The video must be in VP8, VP9 or AV1, and the sound in Opus or Vorbis. SRT subtitles become WebVTT ones: they keep their times,
-/// and bold, italic and underlined text, but not their colors and positions. Other subtitles and attachments are left out. The
-/// frames can be compressed with zlib.
+/// and bold, italic and underlined text, but not their colors and positions. WebVTT ones only lose their styles. Other
+/// subtitles and attachments are left out. The frames can be compressed with zlib.
 ///
 /// # Errors
 ///

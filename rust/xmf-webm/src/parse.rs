@@ -18,6 +18,7 @@ use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
 use crate::mux::to_f32;
 use crate::remux::TrackKind;
 use crate::text::TextKind;
+use crate::webvtt;
 
 /// The EBML header may be preceded by garbage, up to this many bytes.
 const MAX_LEADING_BYTES: u64 = 1024;
@@ -428,10 +429,12 @@ impl InputHeader {
         self.clusters.segment_stop
     }
 
-    /// Ignores the SRT tracks, like the other ones that WebM does not have.
-    pub(crate) fn leave_out_srt(&mut self) {
+    /// Ignores the texts that are stored as only Matroska allows, like the other tracks that WebM does not have.
+    pub(crate) fn leave_out_matroska_texts(&mut self) {
         for track in &mut self.tracks {
-            track.description = track.description.take().filter(|track| track.codec_id != CodecId::Srt);
+            let is_webm = !track.is_matroska_webvtt;
+            let description = track.description.take();
+            track.description = description.filter(|track| is_webm && track.codec_id != CodecId::Srt);
         }
     }
 
@@ -479,6 +482,8 @@ pub(crate) struct InputTrack {
     pub(crate) description: Option<Track>,
     /// Only with [`Detail::All`].
     pub(crate) storage: Storage,
+    /// Whether the texts are in WebVTT, but stored as in Matroska files. The description is then the one of a WebM track.
+    pub(crate) is_matroska_webvtt: bool,
 }
 
 /// Position in the sequence of clusters.
@@ -1033,6 +1038,9 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
         }
         Storage::Unreadable(_) => {}
     }
+    // Without the key, the frames could not be converted when they are copied.
+    let is_encrypted = storage.frames.encryption().is_some();
+    let is_matroska_webvtt = original_codec_id == webvtt::CODEC_ID && !is_encrypted;
     let description = match (track_type, video, audio) {
         (None, _, _) => return Err(ParseError::invalid(parent.start, "a track has no type")),
         (Some(TRACK_TYPE_VIDEO), Some(video), None) => Some(read_video(source, video, codec_id, detail)?),
@@ -1047,6 +1055,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
             match codec_id.map(CodecId::from) {
                 Some(CodecId::WebVtt(kind)) => Some(Track::text(kind)),
                 Some(CodecId::Srt) => Some(Track::srt()),
+                Some(_) if is_matroska_webvtt => Some(Track::text(TextKind::Subtitles)),
                 _ => None,
             }
         }
@@ -1063,16 +1072,22 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
         }
         track
     });
-    let description = match description {
+    let mut description = match description {
         Some(track) if detail == Detail::All => Some(read_other_track_settings(source, parent, track)?),
         description => description,
     };
+    if let Some(track) = description.as_mut().filter(|_| is_matroska_webvtt) {
+        // The additional data becomes a part of the text.
+        track.max_block_addition_id = 0;
+        track.block_addition_mappings.clear();
+    }
     Ok(InputTrack {
         number,
         kind,
         codec_id: original_codec_id,
         description,
         storage: storage.frames,
+        is_matroska_webvtt,
     })
 }
 

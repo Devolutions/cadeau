@@ -146,7 +146,7 @@ typedef struct
 	uint64_t seek_pre_roll;
 	/** Nanoseconds between two frames, or 0 if this is not constant or unknown. */
 	uint64_t default_duration;
-	/** Data that the decoder needs before the first frame. */
+	/** Data that the decoder needs before the first frame. The WebVTT text of a Matroska file (.mkv) can have its styles there. */
 	const uint8_t* codec_private;
 	size_t codec_private_size;
 	/** Name of the codec in the file, such as "V_VP8". */

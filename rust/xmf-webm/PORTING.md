@@ -115,8 +115,11 @@ order of the file, and moves to the keyframe before any time. It is based on the
 It also reads Matroska files that are not WebM:
 
 - The frames of other video and audio codecs are given as they are. `xmf-ffi` puts start codes in those of H.264.
+- `Reader::new_matroska` also gives the WebVTT that `mkvmerge` writes, `S_TEXT/WEBVTT`, as if it was stored like in WebM. Its times inside
+  the text become those of the whole file, comments are lost, and the styles are in the private data of the track. It has no purpose, so
+  it is given as subtitles. It is skipped when it is encrypted.
 - `Reader::new_matroska` also gives the subtitles of SRT files, as `CodecId::Srt`. `Reader::new` and the functions that copy
-  files still leave them out: with them, the copy could not be a WebM file. The time and the duration are those of the frame, and the data is only the text.
+  files still leave both out: with SRT, the copy could not be a WebM file. The time and the duration are those of the frame, and the data is only the text.
   Other formats of subtitles are skipped.
 - `Reader::attachments` lists the files that are inside, and `Reader::read_attachment` reads them in pieces, whatever their size. The
   name comes from the file and can be a path, so nothing here writes them to a folder.
@@ -226,7 +229,8 @@ gives their number. `Reader::is_matroska` tells what the file says that it is, w
 - An SRT text is almost WebVTT. `&`, `<` and `>` are escaped, except in the tags for bold, italic and underlined text, which are the
   same. `<br>` is a new line. `<font>`, `<s>` and settings such as `{\an8}` are removed. Any other `<...>` is text, as in FFmpeg.
 - Empty lines are removed, since they end a text in a WebVTT file. A text with nothing to show is not copied.
-- Matroska has its own way to store WebVTT, `S_TEXT/WEBVTT`. It is not read, so these tracks are left out, like ASS ones.
+- Matroska has its own way to store WebVTT, `S_TEXT/WEBVTT`. It becomes the one of WebM, which has no place for its styles. FFmpeg 9.1
+  reads the result, but not the original.
 - The file is not checked for the few other elements that WebM does not have: this crate never writes them.
 
 ## Checking and repairing

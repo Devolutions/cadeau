@@ -273,16 +273,14 @@ impl Plan {
             let duration_ns = block.duration_ns.filter(|_| track.is_text());
             let end_ns = duration_ns.map(|duration| self.to_copy(time_ns.saturating_add(duration)));
             let mut additions = Vec::new();
-            if is_first(block, frame) {
-                reader.read_additions(&block.additions, &mut additions)?;
-            }
+            let data = reader.read_packet(block, frame, &mut additions)?.to_vec();
             output.push(OwnedFrame {
                 track: block.track,
                 timestamp_ns,
                 duration_ns: end_ns.map(|end_ns| end_ns.saturating_sub(timestamp_ns)),
                 is_keyframe: block.is_keyframe || block.discard_padding_ns.is_some(),
                 discard_padding_ns: block.discard_padding_ns,
-                data: reader.read_start(block.track, frame, usize::MAX)?.to_vec(),
+                data,
                 additions,
             })?;
             Ok(())
@@ -421,10 +419,7 @@ fn find_changes<R: Read + Seek>(
             return Ok(());
         };
         let mut additions = Vec::new();
-        if is_first(block, frame) {
-            reader.read_additions(&block.additions, &mut additions)?;
-        }
-        let data = reader.read_start(block.track, frame, usize::MAX)?;
+        let data = reader.read_packet(block, frame, &mut additions)?;
         let packet = Packet {
             additions: &additions,
             ..packet(block, time_ns, data)
@@ -471,10 +466,6 @@ fn for_each_frame<R: Read + Seek>(
             take(reader, &block, *frame, time_ns)?;
         }
     }
-}
-
-fn is_first(block: &BlockInfo, frame: FrameRange) -> bool {
-    block.frames.first().is_some_and(|first| first.offset == frame.offset)
 }
 
 fn packet<'a>(block: &BlockInfo, time_ns: u64, data: &'a [u8]) -> Packet<'a> {

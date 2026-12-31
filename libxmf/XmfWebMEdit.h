@@ -90,8 +90,8 @@ extern "C" {
 	 * Copies a Matroska file (.mkv) to a WebM file, without encoding it again.
 	 *
 	 * The video must be in VP8, VP9 or AV1, and the sound in Opus or Vorbis. SRT subtitles become WebVTT ones: they keep their
-	 * times, and bold, italic and underlined text, but not their colors and positions. Other subtitles and attachments are left
-	 * out. Unlike with the other functions, the frames can be compressed with zlib.
+	 * times, and bold, italic and underlined text, but not their colors and positions. WebVTT subtitles only lose their
+	 * styles. Other subtitles and attachments are left out. Unlike with the other functions, the frames can be compressed with zlib.
 	 *
 	 * @param container  XMF_WEBM_CONTAINER_WEBM.
 	 * @param flags      XmfWebMConvertFlags, or 0.

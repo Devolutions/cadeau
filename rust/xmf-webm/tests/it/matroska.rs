@@ -3,12 +3,15 @@
 use std::io::Cursor;
 
 use xmf_webm::{
-    cut, CodecId, Dimensions, Frame, MuxError, Muxer, Packet, Reader, Recording, RemuxOptions, SegmentHeader, TextCue,
-    Track,
+    convert_to_webm, cut, shorten, CodecId, Dimensions, Frame, MuxError, Muxer, Packet, Reader, Recording,
+    RemuxOptions, SegmentHeader, TextCue, TextKind, Track, UnsupportedTracks,
 };
 
-use crate::ebml::{element, CLUSTER, SEEK, SEEK_HEAD, SEEK_ID, SEEK_POSITION};
-use crate::files::{video_recording, Recording as Input};
+use crate::ebml::{
+    element, uint, BLOCK_ADDITIONAL, BLOCK_ADDITIONS, BLOCK_ADD_ID, BLOCK_DURATION, BLOCK_MORE, CLUSTER, CODEC_PRIVATE,
+    MAX_BLOCK_ADDITION_ID, SEEK, SEEK_HEAD, SEEK_ID, SEEK_POSITION,
+};
+use crate::files::{block, block_group, cluster, track, video_recording, video_track, Recording as Input, KEYFRAME};
 
 const ATTACHMENTS: u32 = 0x1941_A469;
 const ATTACHED_FILE: u32 = 0x61A7;
@@ -228,4 +231,94 @@ fn srt_subtitles_are_only_for_who_asks() {
         let copy = Reader::new_matroska(copy).expect("the copy is valid");
         assert_eq!(copy.header().tracks.len(), 1);
     }
+}
+
+/// File with VP8 and the WebVTT that `mkvmerge` writes.
+fn file_with_matroska_webvtt() -> Input {
+    let text = |timecode, data: &[u8], details: Option<&[u8]>| {
+        let addition = |details| {
+            let more = [uint(BLOCK_ADD_ID, 1), element(BLOCK_ADDITIONAL, details)];
+            element(BLOCK_ADDITIONS, &element(BLOCK_MORE, &more.concat()))
+        };
+        let others = [uint(BLOCK_DURATION, 250), details.map(addition).unwrap_or_default()];
+        block_group(2, timecode, data, &others)
+    };
+    let settings = [
+        element(CODEC_PRIVATE, b"WEBVTT\n\nSTYLE\n::cue { color: red }"),
+        uint(MAX_BLOCK_ADDITION_ID, 1),
+    ];
+    let first = text(
+        100,
+        b"one <00:00:00.050><b>two</b>\nthree",
+        Some(b"line:0\nintro\nNOTE x"),
+    );
+    Input::new(
+        &[video_track(1, &[]), track(2, 17, b"S_TEXT/WEBVTT", &settings.concat())],
+        vec![cluster(
+            500,
+            &[
+                block(1, 0, KEYFRAME, b"picture"),
+                first,
+                text(400, b"four", None),
+                block(1, 500, KEYFRAME, b"picture"),
+            ],
+        )],
+    )
+}
+
+#[test]
+fn matroska_webvtt_is_read_as_in_webm() {
+    let file = file_with_matroska_webvtt().encode();
+    let mut expected = vec![
+        (
+            600,
+            Some(250),
+            "intro\nline:0\none <00:00:00.650><b>two</b>\nthree".to_owned(),
+        ),
+        (900, Some(250), "\n\nfour".to_owned()),
+    ];
+    let texts = |file: &[u8]| {
+        let mut reader = Reader::new_matroska(Cursor::new(file)).expect("the file is valid");
+        let text = reader.header().track_number(1).expect("two tracks");
+        assert_eq!(reader.header().tracks[1].codec_id, CodecId::WebVtt(TextKind::Subtitles));
+        let mut texts = Vec::new();
+        while let Some(packet) = reader.next_frame().expect("a frame") {
+            if packet.frame.track == text {
+                assert!(packet.additions.is_empty());
+                let data = String::from_utf8(packet.frame.data.to_vec()).expect("a text");
+                texts.push((
+                    packet.frame.timestamp_ns / MS,
+                    packet.duration_ns.map(|ns| ns / MS),
+                    data,
+                ));
+            }
+        }
+        texts
+    };
+    assert_eq!(texts(&file), expected);
+    // Only a reader that asks for it has this track.
+    assert_eq!(Reader::new(Cursor::new(&file)).expect("valid").header().tracks.len(), 1);
+
+    let mut reader = Reader::new_matroska(Cursor::new(&file)).expect("the file is valid");
+    let styles = reader.header().tracks[1].codec_private.as_deref();
+    assert_eq!(styles, Some(&b"WEBVTT\n\nSTYLE\n::cue { color: red }"[..]));
+
+    let output = || Cursor::new(Vec::new());
+    let (copy, left_out) = convert_to_webm(&mut reader, output(), UnsupportedTracks::Refuse).expect("a copy");
+    assert!(left_out.is_empty());
+    assert_eq!(texts(copy.get_ref()), expected);
+    let copy = Reader::new(copy).expect("the copy is valid");
+    assert!(!copy.is_matroska());
+    assert_eq!(copy.header().tracks[1].codec_private, None);
+    assert_eq!(copy.header().tracks[1].max_block_addition_id, 0);
+
+    let (short, _) = shorten(&mut reader, output(), 1000 * MS, |_, _| true).expect("a copy");
+    assert_eq!(texts(short.get_ref()), expected);
+    let (part, _) = cut(&mut reader, 0, None, output()).expect("a copy");
+    // The file starts at its first keyframe.
+    let start = texts(part.get_ref())[0].0;
+    for text in &mut expected {
+        text.0 -= 600 - start;
+    }
+    assert_eq!(texts(part.get_ref()), expected);
 }

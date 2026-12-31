@@ -20,7 +20,7 @@ use crate::parse::{
     FrameRange, InputHeader, ParseError, Result, Source,
 };
 use crate::remux::{map_all_tracks, LeftOutTrack, TrackMapping};
-use crate::vorbis;
+use crate::{vorbis, webvtt};
 
 /// Reads the frames of a WebM file in order, from the start or from any time.
 ///
@@ -282,9 +282,15 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Self::with_input(source, input))
     }
 
-    /// Does the same as [`new`](Self::new), and also gives the [SRT](crate::CodecId::Srt) tracks, which WebM does not allow.
+    /// Does the same as [`new`](Self::new), and also gives the texts that only Matroska files have.
     ///
-    /// The other functions of this crate leave these tracks out, unless they get such a reader. Their copy is then a Matroska file.
+    /// - Tracks of [SRT](crate::CodecId::Srt), which WebM does not allow.
+    /// - WebVTT that is not stored as in WebM files (`S_TEXT/WEBVTT`). The reader gives it as if it was: these tracks have
+    ///   [`CodecId::WebVtt`], and [`TextCue::parse`](crate::TextCue::parse) reads their frames. Their styles are in
+    ///   [`Track::codec_private`]. They are left out when they are encrypted.
+    ///
+    /// The other functions of this crate leave these tracks out, unless they get such a reader. Their copy is then a Matroska file if there is
+    /// SRT.
     ///
     /// # Errors
     ///
@@ -295,9 +301,9 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Self::with_all_tracks(source, input))
     }
 
-    /// Reads a file whose headers were read, without its SRT tracks.
+    /// Reads a file whose headers were read, without the texts that WebM does not have.
     pub(crate) fn with_input(source: Source<R>, mut input: InputHeader) -> Self {
-        input.leave_out_srt();
+        input.leave_out_matroska_texts();
         Self::with_all_tracks(source, input)
     }
 
@@ -338,7 +344,7 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Returns the tracks and the general information of the file.
     ///
-    /// This has only video, audio and WebVTT tracks, and SRT ones with [`new_matroska`](Self::new_matroska). The frames refer to them by their position here, which is not always
+    /// This has only video, audio and WebVTT tracks, and other texts with [`new_matroska`](Self::new_matroska). The frames refer to them by their position here, which is not always
     /// their number in the file. The name of the application that wrote the file is not kept.
     ///
     /// Chapters and tags can be after the frames. This has them if the start of the file tells where they are, which is not
@@ -460,6 +466,10 @@ impl<R: Read + Seek> Reader<R> {
         self.source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
+        if mapping.is_some_and(|mapping| mapping.is_matroska_webvtt) {
+            self.data = webvtt::to_webm(&self.data, &self.additions, timestamp_ns);
+            self.additions.clear();
+        }
         let duration_ns = if block.are_packets_timed {
             let codec_id = self.header.track(block.track).map(|track| &track.codec_id);
             self.clock.next_ns(block.track, codec_id, &self.data)
@@ -709,6 +719,25 @@ impl<R: Read + Seek> Reader<R> {
         };
         self.source
             .read_frame(start, prefix.unwrap_or_default(), &mut self.data)?;
+        Ok(&self.data)
+    }
+
+    /// Reads a frame of a block, and its additional data in `additions`, which is replaced.
+    pub(crate) fn read_packet(
+        &mut self,
+        block: &BlockInfo,
+        frame: FrameRange,
+        additions: &mut Vec<BlockAddition>,
+    ) -> Result<&[u8]> {
+        self.read_start(block.track, frame, usize::MAX)?;
+        let is_first = block.frames.first().is_some_and(|first| first.offset == frame.offset);
+        self.source
+            .read_additions(if is_first { &block.additions } else { &[] }, additions)?;
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(block.track));
+        if mapping.is_some_and(|mapping| mapping.is_matroska_webvtt) {
+            self.data = webvtt::to_webm(&self.data, additions, block.timestamp_ns);
+            additions.clear();
+        }
         Ok(&self.data)
     }
 

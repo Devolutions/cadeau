@@ -66,6 +66,7 @@ mod srt;
 mod text;
 mod vorbis;
 mod vp9;
+mod webvtt;
 
 pub use attachment::Attachment;
 pub use av1::Av1Config;
