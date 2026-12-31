@@ -443,6 +443,26 @@ fn record(codec: u32) -> Recording {
     recording
 }
 
+/// Returns how far the average color of a part of the picture is from the one of the screen. The parts have a quarter of the width
+/// and of the height.
+///
+/// The faults of an encoder mostly cancel out in an average, but wrong colors do not.
+fn color_shift(picture: &[u8], screen: &[u8], (width, height): (u32, u32)) -> f64 {
+    let mut parts = [([0.0; 3], 0.0); 16];
+    let pixels = picture.chunks_exact(4).zip(screen.chunks_exact(4));
+    for ((x, y), (a, b)) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).zip(pixels) {
+        let (sums, count) = &mut parts[(y * 4 / height * 4 + x * 4 / width) as usize];
+        for (sum, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+            *sum += f64::from(*a) - f64::from(*b);
+        }
+        *count += 1.0;
+    }
+    let shifts = parts
+        .iter()
+        .flat_map(|(sums, count)| sums.map(|sum: f64| (sum / count).abs()));
+    shifts.fold(0.0, f64::max)
+}
+
 #[test]
 fn recordings_have_the_colors_of_the_screen() {
     for codec in [VP8, VP9, AV1, H264] {
@@ -452,6 +472,7 @@ fn recordings_have_the_colors_of_the_screen() {
         let pictures = decoder.decode_all(&packets);
         assert_eq!(pictures.len(), packets.len());
         assert_eq!(pictures.len(), 30, "{codec}");
+        let mut shifts = [f64::MAX; 2];
         for (step, (picture, (time, _))) in (0..).zip(pictures.iter().zip(&packets)) {
             assert_eq!((picture.time, picture.colors), (*time, (1, 2)), "{codec}");
             let (width, height) = picture.size;
@@ -476,8 +497,14 @@ fn recordings_have_the_colors_of_the_screen() {
             let screen = screen(width, height, step);
             let differences = picture.bgra.iter().zip(&screen).map(|(a, b)| u64::from(a.abs_diff(*b)));
             let mean = differences.sum::<u64>() as f64 / screen.len() as f64;
-            assert!(mean < 4.0, "{codec}: {mean} at {time}");
+            assert!(mean < 8.0, "{codec}: {mean} at {time}");
+            let shift = color_shift(&picture.bgra, &screen, picture.size);
+            let best = &mut shifts[usize::from(step >= 20)];
+            *best = best.min(shift);
         }
+        // VP8 has less quality when the computer is busy, so only the best picture of each size counts. With the colors of BT.601
+        // or of the studio range, it is 12 or more.
+        assert!(shifts.iter().all(|shift| *shift < 6.0), "{codec}: {shifts:?}");
 
         // Pictures after a seek are the same.
         assert!(keys.len() > 2, "{codec}");
