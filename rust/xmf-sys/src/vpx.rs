@@ -6,6 +6,7 @@ pub const VPX_EFLAG_FORCE_KF: u32 = 0x00000001;
 
 /// libvpx `vpx_img_fmt_t` value for 8-bit planar YUV 4:2:0.
 pub const VPX_IMG_FMT_I420: c_int = 0x102;
+pub const VPX_IMG_FMT_I444: c_int = 0x106;
 
 // libvpx plane indices.
 pub const VPX_PLANE_Y: c_int = 0;

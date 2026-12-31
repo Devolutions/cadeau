@@ -11,7 +11,8 @@ use xmf_sys::{
     XmfVpxImage_GetPlane, XmfVpxImage_GetStride, XmfVpxImage_GetWidth, XmfVpxPacket, XmfVpxPacketKind,
     XmfVpxPacket_Destroy, XmfVpxPacket_GetFrame, XmfVpxPacket_GetKind, XmfVpxPacket_IsEmpty, VPX_CR_FULL_RANGE,
     VPX_CR_STUDIO_RANGE, VPX_CS_BT_2020, VPX_CS_BT_601, VPX_CS_BT_709, VPX_CS_RESERVED, VPX_CS_SMPTE_170,
-    VPX_CS_SMPTE_240, VPX_CS_SRGB, VPX_CS_UNKNOWN, VPX_IMG_FMT_I420, VPX_PLANE_U, VPX_PLANE_V, VPX_PLANE_Y,
+    VPX_CS_SMPTE_240, VPX_CS_SRGB, VPX_CS_UNKNOWN, VPX_IMG_FMT_I420, VPX_IMG_FMT_I444, VPX_PLANE_U, VPX_PLANE_V,
+    VPX_PLANE_Y,
 };
 
 mod decoder;
@@ -36,6 +37,8 @@ pub struct VpxImageFormat(pub i32);
 impl VpxImageFormat {
     /// 8-bit planar YUV 4:2:0.
     pub const I420: Self = Self(VPX_IMG_FMT_I420);
+    /// 8-bit planar YUV 4:4:4.
+    pub const I444: Self = Self(VPX_IMG_FMT_I444);
 }
 
 /// libvpx `vpx_color_space_t` reported by the decoder.
@@ -157,6 +160,14 @@ pub struct VpxI420Planes<'image> {
     pub v: VpxPlane<'image>,
 }
 
+/// The three planes of an 8-bit I444 image, borrowed until the next decoder call. They all have the size of the image.
+#[derive(Debug, Clone, Copy)]
+pub struct VpxI444Planes<'image> {
+    pub y: VpxPlane<'image>,
+    pub u: VpxPlane<'image>,
+    pub v: VpxPlane<'image>,
+}
+
 pub struct VpxImage<'decoder> {
     // INVARIANT: A valid pointer to a properly initialized XmfVpxImage.
     // INVARIANT: The pointer is owned.
@@ -228,6 +239,30 @@ impl VpxImage<'_> {
         let v = unsafe { self.plane(VPX_PLANE_V, chroma_width, chroma_height) }?;
 
         Some(VpxI420Planes { y, u, v })
+    }
+
+    /// Borrows the Y, U and V planes, or returns `None` when the image is not 8-bit I444.
+    ///
+    /// VP9 streams of profile 1 can have such images.
+    pub fn i444_planes(&self) -> Option<VpxI444Planes<'_>> {
+        if self.format() != VpxImageFormat::I444 {
+            return None;
+        }
+
+        let width = usize::try_from(self.width()).ok()?;
+        let height = usize::try_from(self.height()).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        // SAFETY: The image is 8-bit I444, so each plane has `height` rows of at least `width` bytes.
+        let y = unsafe { self.plane(VPX_PLANE_Y, width, height) }?;
+        // SAFETY: Same as for the Y plane.
+        let u = unsafe { self.plane(VPX_PLANE_U, width, height) }?;
+        // SAFETY: Same as for the Y plane.
+        let v = unsafe { self.plane(VPX_PLANE_V, width, height) }?;
+
+        Some(VpxI444Planes { y, u, v })
     }
 
     /// Borrows `rows` rows of `columns` bytes from a plane, or returns `None` when the plane is unavailable.

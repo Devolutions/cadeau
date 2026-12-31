@@ -8,6 +8,7 @@ See [xmf-sys](https://crates.io/crates/xmf-sys) to learn more about this.
 ## Read decoded VPX pixels
 
 `VpxImage::i420_planes()` borrows the Y, U and V planes of an 8-bit I420 image without copying.
+`VpxImage::i444_planes()` does the same for 4:4:4 images, which VP9 streams of profile 1 have.
 Use each plane's `rows()` iterator to read its visible pixels safely; the row slices keep the image borrowed, so the decoder cannot decode again while they are in use.
 The plane does not expose a single byte slice, because libvpx may leave the padding between rows uninitialized.
 

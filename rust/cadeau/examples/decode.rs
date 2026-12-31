@@ -91,20 +91,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// The decoder cannot tell: VP8 streams are always reported as studio range.
 fn to_bgra(image: &VpxImage<'_>) -> Result<Vec<u8>, &'static str> {
-    let planes = image.i420_planes().ok_or("only 8-bit I420 images are supported")?;
+    // The number of columns, and of rows, that share a sample of U and V.
+    let ([y_plane, u_plane, v_plane], shared) = if let Some(planes) = image.i420_planes() {
+        ([planes.y, planes.u, planes.v], 2)
+    } else if let Some(planes) = image.i444_planes() {
+        ([planes.y, planes.u, planes.v], 1)
+    } else {
+        return Err("only 8-bit I420 and I444 images are supported");
+    };
 
-    let mut bgra = Vec::with_capacity(planes.y.width() * planes.y.height() * 4);
+    let mut bgra = Vec::with_capacity(y_plane.width() * y_plane.height() * 4);
 
-    // Each chroma row covers two luma rows.
-    let chroma_rows = planes.u.rows().zip(planes.v.rows()).flat_map(|row| [row, row]);
+    let chroma_rows = u_plane.rows().zip(v_plane.rows());
+    let chroma_rows = chroma_rows.flat_map(|row| std::iter::repeat(row).take(shared));
 
-    for (y_row, (u_row, v_row)) in planes.y.rows().zip(chroma_rows) {
+    for (y_row, (u_row, v_row)) in y_plane.rows().zip(chroma_rows) {
         for (x, &y) in y_row.iter().enumerate() {
             let y = i32::from(y) << 8;
-            let u = i32::from(u_row[x / 2]) - 128;
-            let v = i32::from(v_row[x / 2]) - 128;
+            let u = i32::from(u_row[x / shared]) - 128;
+            let v = i32::from(v_row[x / shared]) - 128;
 
-            // Same coefficients as Xpp_YCbCr420ToRGB_8u_P3AC4R.
+            // Same coefficients as Xpp_YCbCr420ToRGB_8u_P3AC4R and Xpp_YCbCr444ToRGB_8u_P3AC4R.
             let b = to_u8((y + 475 * u) >> 8);
             let g = to_u8((y - 48 * u - 120 * v) >> 8);
             let r = to_u8((y + 403 * v) >> 8);

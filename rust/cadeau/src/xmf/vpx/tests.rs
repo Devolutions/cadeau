@@ -119,6 +119,7 @@ fn decoded_odd_sized_vp8_rows_contain_only_pixels() {
     assert_eq!(image.color_space(), VpxColorSpace::UNKNOWN);
     assert_eq!(image.color_range(), VpxColorRange::STUDIO);
 
+    assert!(image.i444_planes().is_none());
     let planes = image.i420_planes().expect("I420 planes");
     assert!(planes.y.stride() > 321);
     for (plane, width, height, value) in [
@@ -142,6 +143,36 @@ fn decoded_odd_sized_vp8_rows_contain_only_pixels() {
             let pixels = unsafe { core::slice::from_raw_parts(start, plane.width()) };
             assert_eq!(pixels, row);
         }
+    }
+}
+
+/// A VP9 key frame of a flat red 33x19 image, in 4:4:4.
+#[cfg(not(feature = "dlopen"))]
+const RED_33X19_VP9_444_KEY_FRAME: &[u8] = &[
+    0xa3, 0x49, 0x83, 0x42, 0x00, 0x00, 0x40, 0x00, 0x24, 0x00, 0x1c, 0x12, 0x0e, 0x0c, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x00, 0x73, 0x21, 0xff, 0xff, 0xfe, 0x0f, 0x9c, 0x03, 0x7f, 0xff, 0xff, 0xfe, 0x27, 0x48, 0x6d, 0xff, 0xff, 0xff,
+    0xf7, 0x4f, 0x4c, 0x15, 0x22, 0x7b, 0xfb, 0xe0,
+];
+
+#[cfg(not(feature = "dlopen"))]
+#[test]
+fn planes_of_444_images_have_the_size_of_the_image() {
+    use super::{VpxCodec, VpxDecoder, VpxImageFormat};
+
+    let builder = VpxDecoder::builder().codec(VpxCodec::VP9).threads(1);
+    let mut decoder = builder.build().expect("create decoder");
+    decoder
+        .decode(RED_33X19_VP9_444_KEY_FRAME)
+        .expect("decode synthetic red frame");
+    let image = decoder.next_frame().expect("decoded image");
+    assert_eq!((image.width(), image.height()), (33, 19));
+    assert_eq!(image.format(), VpxImageFormat::I444);
+    assert!(image.i420_planes().is_none());
+
+    let planes = image.i444_planes().expect("I444 planes");
+    for (plane, value) in [(planes.y, 53), (planes.u, 99), (planes.v, 255)] {
+        assert_eq!((plane.width(), plane.height()), (33, 19));
+        assert!(plane.rows().all(|row| row == [value; 33]));
     }
 }
 
