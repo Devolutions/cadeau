@@ -1,6 +1,7 @@
 //! Copies of recordings with other pictures.
 
 mod buffer;
+mod copy_encoder;
 mod error;
 mod input;
 mod plan;
@@ -16,13 +17,16 @@ use std::thread;
 use std::time::Duration;
 
 pub use buffer::{PictureBuffer, PictureFormat};
-pub use error::{EncodeError, RewriteError};
+pub use copy_encoder::CopyEncoder;
+pub use error::RewriteError;
 use input::Input;
 use plan::Plan;
 use run::Run;
 pub use writer::FileHeader;
 use writer::Output;
 use xmf_webm::{Packet, Track};
+
+use crate::{EncodeError, EncodedPicture};
 
 /// What to do with a recording. See [`rewrite_file`].
 pub trait Rewrite {
@@ -95,15 +99,6 @@ pub trait PictureEncoder {
     fn encode(&mut self, picture: &PictureBuffer, shown: Range<u64>) -> Result<EncodedPicture<'_>, EncodeError>;
 }
 
-/// Packet of an encoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EncodedPicture<'a> {
-    /// Data for the decoder.
-    pub data: &'a [u8],
-    /// Whether decoding can start here.
-    pub is_key_frame: bool,
-}
-
 /// A key frame and the pictures up to the next one, which can be decoded without the rest of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -116,6 +111,27 @@ pub struct Group {
     pub packets: u64,
     /// Size of the packets.
     pub bytes: u64,
+}
+
+impl Group {
+    /// Returns the average bitrate, in kbit/s.
+    #[must_use]
+    pub fn bitrate(&self) -> u32 {
+        const NS_PER_MS: u128 = 1_000_000;
+        self.average(u128::from(self.bytes) * 8 * NS_PER_MS)
+    }
+
+    /// Returns the average number of pictures per second.
+    #[must_use]
+    pub fn frame_rate(&self) -> u32 {
+        const NS_PER_S: u128 = 1_000_000_000;
+        self.average(u128::from(self.packets) * NS_PER_S)
+    }
+
+    fn average(&self, amount: u128) -> u32 {
+        let duration_ns = self.end_ns.saturating_sub(self.start_ns).max(1);
+        u32::try_from(amount.div_ceil(duration_ns.into())).unwrap_or(u32::MAX)
+    }
 }
 
 /// What a copy can lose when pictures are encoded again. See [`Rewrite::accepts`].

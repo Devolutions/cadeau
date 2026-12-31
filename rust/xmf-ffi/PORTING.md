@@ -80,7 +80,7 @@ The tests use `/dev/full` on Linux, and a lock on the file on Windows.
 
 `XmfRecorder_SetCodec` is new. VP8 stays the default, with the settings and the output of the C recorder.
 
-To add a codec: a value of `Codec`, an implementation of `FrameEncoder` in `codec.rs`, and its track in `writer.rs`. The header is
+To add a codec: a value of `Codec`, an implementation of `FrameEncoder` and its track in `xmf-media/src/encoder.rs`. The header is
 made from the first packet, since AV1 needs it for its codec private data. `Container` chooses between WebM and MP4.
 
 AV1 has up to 4 threads, but at most half of the processors. Only frames with many changes use them. A key frame then

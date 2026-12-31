@@ -6,11 +6,11 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xmf_media::{webm_track, Colors};
 use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
 use xmf_webm::{
-    Av1Config, CodecId, Colour, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Tag, TextCue, TextKind, Track,
-    TrackNumber, Vp9Config,
+    CodecId, Dimensions, Frame, MuxError, Muxer, SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber,
 };
 
 use crate::audio::SoundPacket;
@@ -425,22 +425,8 @@ impl<W: Write> WebmWriter<W> {
     }
 
     fn track(&self, first: &EncodedFrame<'_>) -> Result<Track, MuxError> {
-        let mut track = match self.config.codec {
-            Codec::Vp8 => Track::video(CodecId::Vp8, first.size),
-            Codec::Vp9 => match Vp9Config::from_packet(first.data) {
-                Some(config) => Track::vp9(&config),
-                None => Track::video(CodecId::Vp9, first.size),
-            },
-            Codec::Av1 => {
-                let config = Av1Config::from_packet(first.data);
-                Track::av1(&config.ok_or(MuxError::InvalidFrame("no sequence header"))?)
-            }
-            Codec::H264 => return Err(MuxError::InvalidHeader("H.264 is in MP4 files")),
-        };
-        if let Some(video) = track.video_settings_mut() {
-            video.colour = Some(Colour::full_range_bt709());
-        }
-        Ok(track)
+        let track = webm_track(self.config.codec.video(), first.size, first.data, Colors::SCREEN);
+        track.ok_or(MuxError::InvalidFrame("no track for this codec"))
     }
 
     /// Returns the output, which is complete.

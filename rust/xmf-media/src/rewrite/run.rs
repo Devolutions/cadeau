@@ -5,11 +5,9 @@ use xmf_webm::{Track, TrackNumber};
 use super::input::{Input, InputPacket, VideoPacket};
 use super::plan::{Plan, PlannedGroup, READING_PART};
 use super::writer::Output;
-use super::{
-    report, EncodeError, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary,
-};
+use super::{report, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary};
 use crate::checker::checking_threads;
-use crate::{Colors, DecodeError, Error, VideoCodec, VideoDecoder};
+use crate::{Colors, DecodeError, EncodeError, Error, VideoCodec, VideoDecoder};
 
 /// Second reading of the recording, which writes the copy.
 pub(super) struct Run<'a, R> {

@@ -63,6 +63,22 @@ impl PictureBuffer {
         buffer
     }
 
+    /// Returns the picture with the [colors](PictureFormat::known_colors) that are known, to convert it.
+    ///
+    /// `time_ns` is the time that it gets.
+    #[must_use]
+    pub fn picture(&self, time_ns: u64) -> Picture<'_> {
+        Picture {
+            width: self.format.width,
+            height: self.format.height,
+            bit_depth: self.format.bit_depth,
+            chroma: self.format.chroma,
+            colors: self.format.known_colors(),
+            time_ns,
+            planes: self.planes(),
+        }
+    }
+
     /// Returns the format of the picture.
     #[must_use]
     pub fn format(&self) -> &PictureFormat {

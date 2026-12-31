@@ -1,5 +1,5 @@
 use xmf_color::{Matrix, Range};
-use xmf_webm::VideoSettings;
+use xmf_webm::{Colour, VideoSettings};
 
 /// Meaning of the samples of a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,6 +20,12 @@ impl Colors {
         range: None,
     };
 
+    /// Colors that the recorder writes: BT.709 with the full range.
+    pub const SCREEN: Self = Self {
+        matrix: 1,
+        range: Some(Range::Full),
+    };
+
     /// Returns what a WebM file tells about the colors of a track, or `None` if it tells nothing.
     ///
     /// A matrix of 0 without a range counts as nothing: it is what a program writes when it did not set the colors.
@@ -36,6 +42,56 @@ impl Colors {
             },
         };
         (colors.matrix != 0 || colors.range.is_some()).then_some(colors)
+    }
+
+    /// Returns the description for a WebM file, or `None` if nothing is known.
+    ///
+    /// It always has the four values that players use. Some show wrong colors when only a part of them is there.
+    #[must_use]
+    pub fn to_webm(self) -> Option<Colour> {
+        if self == Self::UNKNOWN {
+            return None;
+        }
+        let (primaries, transfer) = self.primaries_and_transfer();
+        Some(Colour {
+            matrix_coefficients: Some(self.matrix.into()),
+            range: Some(match self.range {
+                None => 0,
+                Some(Range::Studio) => 1,
+                Some(Range::Full) => 2,
+            }),
+            transfer_characteristics: Some(transfer.into()),
+            primaries: Some(primaries.into()),
+            ..Colour::default()
+        })
+    }
+
+    /// Returns the description for an MP4 file, or `None` if nothing is known, or if MP4 has no such matrix.
+    #[must_use]
+    pub fn to_mp4(self) -> Option<xmf_mp4::Colour> {
+        if self == Self::UNKNOWN {
+            return None;
+        }
+        let (primaries, transfer) = self.primaries_and_transfer();
+        Some(xmf_mp4::Colour {
+            primaries: primaries.into(),
+            transfer_characteristics: transfer.into(),
+            matrix_coefficients: self.matrix.try_into().ok()?,
+            is_full_range: self.range != Some(Range::Studio),
+        })
+    }
+
+    /// Returns the other codes of H.273. They are only known for the recorder.
+    pub(crate) fn primaries_and_transfer(self) -> (u8, u8) {
+        const BT709: u8 = 1;
+        const SRGB: u8 = 13;
+        const UNKNOWN: u8 = 2;
+
+        if self == Self::SCREEN {
+            (BT709, SRGB)
+        } else {
+            (UNKNOWN, UNKNOWN)
+        }
     }
 
     pub(crate) fn new(matrix: u32, is_full_range: bool) -> Self {

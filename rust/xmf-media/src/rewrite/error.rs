@@ -1,31 +1,7 @@
 use core::fmt;
 use std::{error, io};
 
-use crate::Error;
-
-/// Error returned when a picture cannot be encoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EncodeError {
-    /// There is no encoder for the format of the pictures.
-    Unsupported(&'static str),
-    /// The encoder cannot use a time so far from the first picture.
-    TimeOutOfRange,
-    /// The encoder failed, or left out the picture.
-    Failed,
-}
-
-impl fmt::Display for EncodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unsupported(reason) => write!(f, "the format of the pictures cannot be encoded: {reason}"),
-            Self::TimeOutOfRange => f.write_str("the time of a picture is too far from the first one"),
-            Self::Failed => f.write_str("the encoder failed"),
-        }
-    }
-}
-
-impl error::Error for EncodeError {}
+use crate::{EncodeError, Error};
 
 /// Error returned when a recording cannot be [rewritten](crate::rewrite_file).
 #[derive(Debug)]

@@ -5,13 +5,13 @@ use std::ffi::CStr;
 use std::path::PathBuf;
 
 use xmf_color::{Plane, Size};
+use xmf_media::{screen_bitrate, Chroma};
 use xmf_stream::BipBuffer;
 
 use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
 use crate::codec::Codec;
 use crate::encryption::Key;
 use crate::events::Event;
-use crate::picture::Chroma;
 use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::tags::Tags;
 use crate::time_source::TimeSource;
@@ -23,10 +23,6 @@ const MAX_QUALITY: u32 = 10;
 
 const MIN_FRAME_RATE: u32 = 1;
 const MAX_FRAME_RATE: u32 = 30;
-
-/// Limits of the bitrate, in kbit/s.
-const MIN_BITRATE: f64 = 32.0;
-const MAX_BITRATE: f64 = 2048.0;
 
 /// Whether the next recordings are encrypted.
 #[derive(Debug, Default)]
@@ -210,24 +206,6 @@ fn frame_rate_in_range(frame_rate: u32) -> u32 {
     frame_rate.clamp(MIN_FRAME_RATE, MAX_FRAME_RATE)
 }
 
-/// Returns the bitrate for a quality, in kbit/s. It is proportional to the quality and to the number of pixels.
-pub(crate) fn bitrate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
-    const BITS_PER_KBIT: f64 = 1024.0;
-    /// Pixels per bit at the best quality.
-    const PIXELS_PER_BIT: f64 = 18.75;
-
-    let bitrate = f64::from(quality.clamp(MIN_QUALITY, MAX_QUALITY))
-        * f64::from(width)
-        * f64::from(height)
-        * f64::from(frame_rate_in_range(frame_rate))
-        / f64::from(MAX_QUALITY)
-        / BITS_PER_KBIT
-        / PIXELS_PER_BIT;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It is in the range.
-    let bitrate = bitrate.clamp(MIN_BITRATE, MAX_BITRATE) as u32;
-    bitrate
-}
-
 /// Runs `body` with the recorder, or returns `error` if `ctx` is null.
 ///
 /// # Safety
@@ -389,7 +367,11 @@ pub unsafe extern "C" fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32)
 #[no_mangle]
 pub unsafe extern "C" fn XmfRecorder_SetChromaFormat(ctx: *mut XmfRecorder, format: u32) -> bool {
     let body = |ctx: &mut XmfRecorder| {
-        let chroma = Chroma::from_c(format);
+        let chroma = match format {
+            0 => Some(Chroma::I420),
+            1 => Some(Chroma::I444),
+            _ => None,
+        };
         ctx.chroma = chroma.unwrap_or(ctx.chroma);
         chroma.is_some()
     };
@@ -777,7 +759,7 @@ pub unsafe extern "C" fn XmfRecorder_SetBipBuffer(ctx: *mut XmfRecorder, buffer:
 /// Returns the bitrate that a recording would have, in kbit/s, from 32 to 2048.
 #[no_mangle]
 pub extern "C" fn XmfRecorder_CalculateBitRate(width: u32, height: u32, frame_rate: u32, quality: u32) -> u32 {
-    bitrate(width, height, frame_rate, quality)
+    screen_bitrate(width, height, frame_rate, quality)
 }
 
 /// # Safety

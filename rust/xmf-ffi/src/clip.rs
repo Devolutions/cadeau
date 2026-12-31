@@ -5,13 +5,12 @@ use std::fs;
 use std::path::Path;
 
 use xmf_color::{Plane, Size};
-use xmf_media::{Error, MaxSize, Preview, PreviewPicture};
+use xmf_media::{EncoderInput, EncoderSettings, Error, MaxSize, Preview, PreviewPicture, VideoEncoder};
 use xmf_webm::Dimensions;
 
-use crate::codec::{create_encoder, Codec, EncoderSettings, FrameEncoder};
+use crate::codec::Codec;
 use crate::decode_error::{ERROR_NO_MEMORY, ERROR_TOO_LARGE};
 use crate::media_error::to_code;
-use crate::picture::Picture;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_WRITE};
 use crate::writer::{Destination, EncodedFrame, RecordingWriter, WriterConfig};
 
@@ -97,12 +96,12 @@ fn to_size(width: u32, height: u32) -> Result<Size, c_int> {
 
 /// Encodes the pictures and writes them to a file.
 struct ClipWriter {
-    encoder: Box<dyn FrameEncoder>,
+    encoder: VideoEncoder,
     writer: RecordingWriter,
     /// All the pictures have its size.
     canvas: Canvas,
     size: Dimensions,
-    picture: Picture,
+    picture: EncoderInput,
     duration_ns: u64,
     /// Time of the next picture.
     time_ns: u64,
@@ -113,16 +112,13 @@ impl ClipWriter {
         let bits_per_picture = u64::from(width) * u64::from(height) / PIXELS_PER_BIT;
         let bitrate = (bits_per_picture * NS_PER_MS / duration_ns).clamp(10, 100_000);
         let settings = EncoderSettings {
-            width,
-            height,
             bitrate: u32::try_from(bitrate).unwrap_or(u32::MAX),
-            frame_rate: FRAME_RATE,
-            quality: 10,
             has_timed_key_frames: true,
+            ..EncoderSettings::screen(width, height, FRAME_RATE, 10)
         };
-        let encoder = create_encoder(CODEC, settings).ok_or(ERROR_NO_MEMORY)?;
+        let encoder = VideoEncoder::new(CODEC.video(), settings).map_err(|_| ERROR_NO_MEMORY)?;
         let canvas = Canvas::new(width, height)?;
-        let picture = Picture::new(canvas.size).ok_or(ERROR_NO_MEMORY)?;
+        let picture = EncoderInput::new(canvas.size).ok_or(ERROR_NO_MEMORY)?;
         let config = WriterConfig {
             codec: CODEC,
             sound: None,

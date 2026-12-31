@@ -28,9 +28,7 @@ aes = { version = "0.9", default-features = false, features = ["zeroize"], optio
 cipher = { version = "0.5", default-features = false, features = ["zeroize"], optional = true }
 getrandom = { version = "0.4", default-features = false, optional = true }
 picky = { version = "7.0.1", default-features = false, features = ["ssh"], optional = true }
-xmf-av1 = { path = "../xmf-av1" }
 xmf-color = { path = "../xmf-color" }
-xmf-h264 = { path = "../xmf-h264" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
@@ -49,4 +47,6 @@ rustix = { version = "1", features = ["time"] } # Reads the clock of the recorde
 
 [dev-dependencies]
 libloading = "0.8" # Loads the reference native library.
+xmf-av1 = { path = "../xmf-av1" }
+xmf-h264 = { path = "../xmf-h264" }
 xmf-vorbis = { path = "../xmf-vorbis" }

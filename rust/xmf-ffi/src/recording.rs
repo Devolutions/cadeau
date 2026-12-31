@@ -3,15 +3,14 @@
 use core::num::NonZeroU32;
 
 use xmf_color::{Plane, Size};
+use xmf_media::{Chroma, EncodeError, EncoderInput, EncoderSettings, VideoEncoder};
 use xmf_webm::{Dimensions, Tag};
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
-use crate::codec::{create_encoder_with_chroma, Codec, EncodeError, EncoderSettings, FrameEncoder};
+use crate::codec::Codec;
 use crate::encryption::Key;
 use crate::events::Event;
 use crate::interleave::Interleaver;
-use crate::picture::{Chroma, Picture};
-use crate::recorder::bitrate;
 use crate::time_source::TimeSource;
 use crate::writer::{Destination, EncodedFrame, RecordingError, RecordingWriter, WriteError, WriterConfig};
 
@@ -104,17 +103,14 @@ pub(crate) struct RecordingConfig {
 
 impl RecordingConfig {
     /// Creates an encoder for the size of the picture, which also chooses the bitrate.
-    fn create_encoder(&self, picture: &Picture) -> Option<Box<dyn FrameEncoder>> {
+    fn create_encoder(&self, picture: &EncoderInput) -> Option<VideoEncoder> {
         let (width, height) = (picture.width(), picture.height());
         let settings = EncoderSettings {
-            width,
-            height,
-            bitrate: bitrate(width, height, self.frame_rate, self.quality),
-            frame_rate: self.frame_rate,
-            quality: self.quality,
             has_timed_key_frames: self.key_frame_interval.is_some() || self.max_frame_interval.is_some(),
+            chroma: self.chroma,
+            ..EncoderSettings::screen(width, height, self.frame_rate, self.quality)
         };
-        create_encoder_with_chroma(self.codec, settings, self.chroma)
+        VideoEncoder::new(self.codec.video(), settings).ok()
     }
 }
 
@@ -127,12 +123,12 @@ pub(crate) struct Recording {
     frame_duration: u64,
     key_frames: KeyFrames,
     config: RecordingConfig,
-    encoder: Box<dyn FrameEncoder>,
+    encoder: VideoEncoder,
     /// Width and height of the pictures that the encoder accepts.
     encoder_size: (u32, u32),
     writer: RecordingWriter,
     /// The last frame received.
-    picture: Picture,
+    picture: EncoderInput,
     /// Whether the picture has changed since it was encoded.
     is_pending: bool,
     frame_count: u64,
@@ -215,8 +211,10 @@ impl Recording {
             audio.has_constant_size = encryption.is_some();
         }
         let picture = match config.resize_mode {
-            ResizeMode::Keep if !config.codec.needs_even_size() => Picture::with_chroma(config.size, config.chroma)?,
-            ResizeMode::Keep | ResizeMode::Follow => Picture::even(config.size, config.chroma)?,
+            ResizeMode::Keep if !config.codec.needs_even_size() => {
+                EncoderInput::with_chroma(config.size, config.chroma)?
+            }
+            ResizeMode::Keep | ResizeMode::Follow => EncoderInput::even(config.size, config.chroma)?,
         };
         let encoder = config.create_encoder(&picture)?;
         // This replaces the previous file, hence it comes last.
@@ -305,7 +303,7 @@ impl Recording {
             }
             ResizeMode::Follow if self.picture.is_even_size_of(size) => self.picture.update_all(frame, size),
             ResizeMode::Follow => {
-                let Some(mut picture) = Picture::even(size, self.config.chroma) else {
+                let Some(mut picture) = EncoderInput::even(size, self.config.chroma) else {
                     return false;
                 };
                 let is_valid = picture.update_all(frame, size);
@@ -497,7 +495,7 @@ impl Recording {
                 None if self.timeline.is_some() => 0,
                 None => NANOSECONDS_PER_MILLISECOND,
             };
-            let timestamp_ns = to_ns(packet.timestamp).max(min_timestamp_ns);
+            let timestamp_ns = to_ns(self.timestamp).max(min_timestamp_ns);
             self.last_timestamp_ns = Some(timestamp_ns);
             let frame = EncodedFrame {
                 data: packet.data,

@@ -29,7 +29,6 @@ mod mp4_reader;
 mod mp4_remux;
 mod opus_decoder;
 mod path;
-mod picture;
 mod preview;
 mod recorder;
 mod recording;
@@ -48,7 +47,7 @@ mod webm_writer;
 mod writer;
 
 #[cfg(test)]
-use {libloading as _, xmf_vorbis as _}; // Used by the integration tests.
+use {libloading as _, xmf_av1 as _, xmf_h264 as _, xmf_vorbis as _}; // Used by the integration tests.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
