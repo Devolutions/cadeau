@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use xmf_h264::access_units;
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
 use xmf_opus::{Channels, SampleRate, StreamHeader};
+use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
 use xmf_webm::{
     Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet,
     SegmentHeader, Tag, TextCue, TextKind, Track, Vp9Config,
@@ -102,7 +103,49 @@ impl PacketWriter {
 
 pub(crate) fn vp8() -> Vec<Seed> {
     let names = ["cadeau.ivf", "altref.ivf", "partitions.ivf", "profile3.ivf"];
-    streams(&names.map(|name| ivf("xmf-vp8", name)))
+    let mut seeds = streams(&names.map(|name| ivf("xmf-vp8", name)));
+    // The pictures of these files are too small for the threads.
+    let packets = large_vp8();
+    for options in 1..=3 {
+        let mut writer = PacketWriter::new(&[options]);
+        packets.iter().for_each(|packet| writer.add(0, packet));
+        seeds.push(writer.into_seed());
+    }
+    seeds
+}
+
+/// Encodes pictures with blocks that move and some noise. They are large enough for three threads.
+fn large_vp8() -> Vec<Vec<u8>> {
+    const WIDTH: usize = 640;
+    const HEIGHT: usize = 400;
+
+    let mut config = EncoderConfig::new(640, 400);
+    config.speed = Speed::Fixed(4); // The automatic one depends on the time.
+    let mut encoder = Encoder::new(config).expect("the settings are valid");
+    let mut random = Random::new(3);
+    let chroma: Vec<u8> = (0..WIDTH * HEIGHT / 4)
+        .map(|index| (index / 9000).to_le_bytes()[0] * 8 + 100)
+        .collect();
+    (0..5)
+        .filter_map(|time| {
+            let luma: Vec<u8> = (0..WIDTH * HEIGHT)
+                .map(|index| {
+                    let (x, y) = (index % WIDTH + 3 * time, index / WIDTH + time);
+                    let noise = if x < 200 { random.byte() / 16 } else { 0 };
+                    ((x / 24 * 7 + y / 40 * 29) % 160).to_le_bytes()[0] + 40 + noise
+                })
+                .collect();
+            let plane = |data, stride| ImagePlane { data, stride };
+            let planes = [
+                plane(&luma[..], WIDTH),
+                plane(&chroma, WIDTH / 2),
+                plane(&chroma, WIDTH / 2),
+            ];
+            let image = Image::new(640, 400, planes).expect("the planes are complete");
+            let packet = encoder.encode(&image, i64::try_from(time).unwrap_or(0), 1, FrameFlags::default());
+            Some(packet.expect("the picture is valid")?.data.to_vec())
+        })
+        .collect()
 }
 
 pub(crate) fn vp9() -> Vec<Seed> {
