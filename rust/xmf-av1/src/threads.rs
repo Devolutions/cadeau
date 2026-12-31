@@ -10,7 +10,7 @@ fn builder() -> thread::Builder {
     let builder = thread::Builder::new();
     #[cfg(test)]
     if tests::HAS_NO_THREADS.get() {
-        return builder.stack_size(usize::MAX / 4);
+        return builder.stack_size(usize::MAX / 2); // With 32 bits, a quarter can be available.
     }
     builder
 }

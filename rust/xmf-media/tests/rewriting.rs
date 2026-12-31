@@ -18,6 +18,8 @@ use xmf_media::{
     rewrite_file, Colors, EncodeError, EncodedPicture, FileHeader, Group, Loss, PictureBuffer, PictureEncoder,
     PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec, VideoDecoder, VideoFile,
 };
+use xmf_opus as _;
+use xmf_vorbis as _;
 use xmf_webm::{Chapter, CodecId, Frame, Muxer, Reader, SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber};
 
 const MS: u64 = 1_000_000;
