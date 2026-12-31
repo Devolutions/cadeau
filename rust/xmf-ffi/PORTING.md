@@ -467,6 +467,24 @@ This is all behind the feature `encryption`, which is on by default: without it,
 Chromium plays the files with Clear Key. OpenSSL decrypts the packets that FFmpeg takes out of them to the same bytes as this library.
 FFmpeg 9.1 cannot decrypt WebM itself. It also reads WebVTT in its demuxer: after an encrypted event, it skips the rest of the cluster.
 
+## Converter
+
+`XmfConverter_*` are new. They are the C interface of `Converter` in `xmf-media`, which is a `Rewrite` that encodes every group with one encoder.
+
+- The settings of the encoders are those of the recorder, but VP8 has a fixed speed, so that the same recording always gives the same file.
+- The samples go from the decoder to the encoder without a conversion, and the new file tells the same colors. When a recording tells
+  nothing, the new file tells BT.709 with the full range, which is what older versions of the recorder wrote without telling it.
+- The primaries and the transfer function stay too. When a recording does not tell them, an AV1 file tells the usual ones of its matrix:
+  without them, Chromium shows it as BT.709.
+- Times that go back in a damaged recording are `XMF_WEBM_ERROR_INVALID_FILE`, and not a write error.
+- Pictures with more than 8 bits, 4:4:4 for another codec than VP9, and colors that the codec cannot tell are converted to those of the recorder.
+- The first size of a WebM file stays as it is. Later ones, and all those of H.264, are rounded up to even ones, as in the recorder.
+- The bitrate depends on the size of the pictures and on the settings, and not on the recording.
+- `XmfConverter_Run` has the first callback of the library. It is called on the same thread. `cadeau` and .NET keep a panic or an exception of the application, stop the
+  conversion, and raise it again after it.
+- H.264 encoders add key frames when the whole screen changes, so there can be more than the interval asks for.
+- Encrypted recordings must be decrypted first. Copies of MP4 files only have the video for now, and `XmfConverter_GetLosses` tells it.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in

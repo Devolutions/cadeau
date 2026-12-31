@@ -337,6 +337,56 @@ fn cut(path: &str, output_path: &str) -> Result<Duration, WebmError> {
 ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
 ```
 
+## Convert
+
+`XmfConverter` encodes the video again with another codec: for example VP8 in WebM to H.264 in MP4, which more devices can play. The pictures
+lose some quality, and a long recording takes minutes. MP4 files cannot have sound, events, chapters and tags yet, so ask before it is
+too late. An encrypted recording must be decrypted first.
+
+```c
+XmfConverter* converter = XmfConverter_Open(path, &error);
+if (!converter)
+	return false;
+
+XmfConverter_SetCodec(converter, XMF_RECORDER_CODEC_H264);
+if (XmfConverter_GetLosses(converter) & XMF_CONVERTER_LOSS_SOUND)
+	puts("The new file will have no sound.");
+
+// The third argument is a function that gets the progress, and can cancel.
+success = XmfConverter_Run(converter, output_path, NULL, NULL) == 0;
+XmfConverter_Close(converter);
+```
+
+```rust,no_run
+use cadeau::xmf::{converter::Converter, recorder::RecorderCodec};
+use std::ops::ControlFlow;
+
+fn convert(path: &str, output_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut converter = Converter::open(path)?;
+    converter.set_codec(RecorderCodec::H264)?;
+    if converter.losses().sound {
+        println!("The new file will have no sound.");
+    }
+    converter.run(output_path, |progress| {
+        println!("{:.0} %", progress * 100.0);
+        ControlFlow::Continue(()) // Or `Break` to cancel.
+    })?;
+    Ok(())
+}
+```
+
+```csharp
+using var converter = new XmfConverter(path);
+converter.SetCodec(XmfRecorderCodec.H264);
+if (converter.Losses.HasFlag(XmfConverterLosses.Sound))
+{
+    Console.WriteLine("The new file will have no sound.");
+}
+
+// It can also have an IProgress<double> and a CancellationToken.
+converter.Run(outputPath);
+```
+
 ## Encrypt
 
 A WebM file can be encrypted with AES-128. This makes an encrypted copy of a file, and deletes nothing:

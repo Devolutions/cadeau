@@ -8,6 +8,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfPng.h
     XmfAvif.h
     XmfBipBuffer.h
+    XmfConverter.h
     XmfDecodeError.h
     XmfJpeg.h
     XmfLiveStream.h

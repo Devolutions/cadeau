@@ -3,6 +3,7 @@
  */
 
 #include "XmfBipBuffer.h"
+#include "XmfConverter.h"
 #include "XmfImage.h"
 #include "XmfLiveStream.h"
 #include "XmfPreview.h"
@@ -175,10 +176,29 @@ static bool cut(const char* path, const char* output_path)
 	return XmfWebM_CutFile(path, output_path, 5 * second, 8 * second, &real_start) == 0;
 }
 
-static bool convert(const char* path, const char* output_path)
+static bool convert_matroska(const char* path, const char* output_path)
 {
 	uint32_t left_out;
 	return XmfWebM_ConvertContainer(path, output_path, XMF_WEBM_CONTAINER_WEBM, 0, &left_out) == 0;
+}
+
+static bool convert(const char* path, const char* output_path)
+{
+	int error;
+	bool success;
+
+	XmfConverter* converter = XmfConverter_Open(path, &error);
+	if (!converter)
+		return false;
+
+	XmfConverter_SetCodec(converter, XMF_RECORDER_CODEC_H264);
+	if (XmfConverter_GetLosses(converter) & XMF_CONVERTER_LOSS_SOUND)
+		puts("The new file will have no sound.");
+
+	// The third argument is a function that gets the progress, and can cancel.
+	success = XmfConverter_Run(converter, output_path, NULL, NULL) == 0;
+	XmfConverter_Close(converter);
+	return success;
 }
 
 static bool encrypt(const char* path, const char* output_path, const uint8_t* key)
@@ -194,8 +214,9 @@ int main(void)
 
 	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
 	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm") &&
+	               convert("guide.webm", "guide.mp4") &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&
-	               convert("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
+	               convert_matroska("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
 	puts(success ? "success" : "failure");
 	return success ? 0 : 1;

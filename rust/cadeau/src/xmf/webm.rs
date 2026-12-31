@@ -18,10 +18,10 @@ use xmf_sys::{
     XmfWebMWriter_WriteText, XMF_WEBM_AUDIO, XMF_WEBM_CODEC_AV1, XMF_WEBM_CODEC_CAPTIONS, XMF_WEBM_CODEC_DESCRIPTIONS,
     XMF_WEBM_CODEC_H264, XMF_WEBM_CODEC_METADATA, XMF_WEBM_CODEC_OPUS, XMF_WEBM_CODEC_OTHER, XMF_WEBM_CODEC_SRT,
     XMF_WEBM_CODEC_SUBTITLES, XMF_WEBM_CODEC_VORBIS, XMF_WEBM_CODEC_VP8, XMF_WEBM_CODEC_VP9,
-    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_DIFFERENT_AUDIO,
-    XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED,
-    XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME,
-    XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
+    XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_CANCELLED,
+    XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO,
+    XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING,
+    XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ,
     XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_TRACK, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE,
     XMF_WEBM_ERROR_WRONG_KEY, XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED,
     XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT,
@@ -68,6 +68,8 @@ pub enum WebmError {
     Unsupported,
     /// The output cannot have one of the video or audio tracks.
     Track,
+    /// The application cancelled the work.
+    Cancelled,
     Unexpected,
 }
 
@@ -94,6 +96,7 @@ impl fmt::Display for WebmError {
             WebmError::DifferentKey => "the files are not encrypted with the same key",
             WebmError::Unsupported => "the library was built without this function",
             WebmError::Track => "the output cannot have one of the tracks",
+            WebmError::Cancelled => "the work was cancelled",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -122,6 +125,7 @@ impl WebmError {
             XMF_WEBM_ERROR_DIFFERENT_KEY => Err(Self::DifferentKey),
             XMF_WEBM_ERROR_UNSUPPORTED => Err(Self::Unsupported),
             XMF_WEBM_ERROR_TRACK => Err(Self::Track),
+            XMF_WEBM_ERROR_CANCELLED => Err(Self::Cancelled),
             _ => Err(Self::Unexpected),
         }
     }

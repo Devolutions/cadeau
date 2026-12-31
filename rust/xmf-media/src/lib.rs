@@ -3,6 +3,7 @@
 //! The other crates only have one part each. This one puts them together, without `unsafe`:
 //!
 //! - [`Preview`] makes pictures of a file, at any time and of any size.
+//! - [`Converter`] encodes the video of a file again, with another codec.
 //! - [`VideoFile`] gives the encoded pictures of a WebM or MP4 file.
 //! - [`VideoDecoder`] decodes them, and [`Picture::to_bgra`] converts the result.
 //! - [`VideoEncoder`] encodes the pictures of an [`EncoderInput`], and [`CopyEncoder`] those of a file that is copied.
@@ -35,6 +36,7 @@ mod changes;
 mod checker;
 mod codec;
 mod colors;
+mod convert;
 mod decoder;
 mod encoder;
 mod encoder_input;
@@ -55,6 +57,7 @@ pub use changes::ChangeDetector;
 pub use checker::PictureChecker;
 pub use codec::VideoCodec;
 pub use colors::Colors;
+pub use convert::{Converter, ConverterSettings, Losses};
 pub use decoder::VideoDecoder;
 pub use encoder::{screen_bitrate, webm_track, EncodeError, EncodedPicture, EncoderSettings, VideoEncoder};
 pub use encoder_input::{Chroma, EncoderInput};

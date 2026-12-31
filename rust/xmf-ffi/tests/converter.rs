@@ -1,0 +1,241 @@
+//! Converts recordings through the C interface. `xmf-media` has the tests of the files.
+
+#![allow(unused_crate_dependencies)]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::undocumented_unsafe_blocks)] // The pointers all come from live variables of the same test.
+#![allow(clippy::multiple_unsafe_ops_per_block)]
+
+use core::ffi::{c_int, c_void};
+use core::ptr;
+use std::ffi::CString;
+use std::path::PathBuf;
+use std::{env, fs, process};
+
+use xmf_ffi::*;
+
+const CODECS: [u32; 4] = [0, 1, 2, 3];
+const H264: u32 = 3;
+
+const ERROR_OPEN: c_int = -1001;
+const ERROR_INVALID_FILE: c_int = -1002;
+const ERROR_ARGUMENT: c_int = -1006;
+#[cfg(feature = "encryption")]
+const ERROR_ENCODED: c_int = -1011;
+const ERROR_CANCELLED: c_int = -1020;
+const ERROR_UNSUPPORTED: c_int = -1103;
+
+const LOSS_TEXT: u32 = 2;
+const LOSS_TAGS: u32 = 8;
+
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        Self(env::temp_dir().join(format!("xmf-ffi-converter-{}-{name}", process::id())))
+    }
+
+    fn text(&self) -> CString {
+        CString::new(self.0.to_str().unwrap()).unwrap()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Records 2 seconds. WebM files also have events and a tag.
+fn record(name: &str, codec: u32, (width, height): (u32, u32)) -> TempFile {
+    let file = TempFile::new(name);
+    unsafe {
+        let recorder = XmfRecorder_New();
+        assert!(XmfRecorder_SetCodec(recorder, codec));
+        XmfRecorder_SetFrameSize(recorder, width, height);
+        XmfRecorder_SetFrameRate(recorder, 10);
+        XmfRecorder_SetFileName(recorder, file.text().as_ptr());
+        if codec != H264 {
+            XmfRecorder_SetEventsEnabled(recorder, true);
+            assert!(XmfRecorder_SetTag(recorder, c"USER".as_ptr(), c"somebody".as_ptr()));
+        }
+        XmfRecorder_SetCurrentTime(recorder, 1000);
+        assert!(XmfRecorder_Init(recorder));
+        for index in 0..20u8 {
+            XmfRecorder_SetCurrentTime(recorder, 1000 + u64::from(index) * 100);
+            let pixels = vec![index * 10; (width * height * 4) as usize];
+            XmfRecorder_UpdateFrame(recorder, pixels.as_ptr(), 0, 0, width, height, width * 4);
+        }
+        if codec != H264 {
+            assert!(XmfRecorder_AddEvent(recorder, c"test".as_ptr(), c"text".as_ptr(), 2000));
+        }
+        XmfRecorder_Uninit(recorder);
+        XmfRecorder_Free(recorder);
+    }
+    file
+}
+
+struct Converter(*mut XmfConverter);
+
+impl Converter {
+    fn open(path: &TempFile) -> Result<Self, c_int> {
+        let mut error = 1;
+        let converter = unsafe { XmfConverter_Open(path.text().as_ptr(), &mut error) };
+        assert_eq!(converter.is_null(), error != 0);
+        if converter.is_null() {
+            Err(error)
+        } else {
+            Ok(Self(converter))
+        }
+    }
+
+    /// Runs with a function that receives the parts that are done, from 0 to 1, and returns whether to go on.
+    fn run(&self, path: &TempFile, mut progress: impl FnMut(f64) -> bool) -> c_int {
+        let mut progress: &mut dyn FnMut(f64) -> bool = &mut progress;
+        let context = ptr::from_mut(&mut progress).cast();
+        unsafe { XmfConverter_Run(self.0, path.text().as_ptr(), Some(report), context) }
+    }
+}
+
+impl Drop for Converter {
+    fn drop(&mut self) {
+        unsafe { XmfConverter_Close(self.0) };
+    }
+}
+
+unsafe extern "C" fn report(context: *mut c_void, done: u64, total: u64) -> bool {
+    assert!(done <= total && total > 0);
+    let progress = unsafe { &mut *context.cast::<&mut dyn FnMut(f64) -> bool>() };
+    #[allow(clippy::cast_precision_loss)]
+    progress(done as f64 / total as f64)
+}
+
+/// Returns the number of pictures of a file, and its codec.
+fn count(path: &TempFile, codec: u32) -> usize {
+    let mut file = xmf_media::VideoFile::open(&path.0).unwrap();
+    assert_eq!(file.track().codec as u32, codec);
+    let mut count = 0;
+    while file.next_packet().unwrap().is_some() {
+        count += 1;
+    }
+    count
+}
+
+#[test]
+fn recordings_are_converted() {
+    for from in CODECS {
+        let input = record(&format!("{from}"), from, (64, 48));
+        let converter = Converter::open(&input).unwrap();
+        let before = count(&input, from);
+        for to in CODECS {
+            let output = TempFile::new(&format!("{from}-{to}"));
+            unsafe {
+                assert!(XmfConverter_SetCodec(converter.0, to));
+                assert!(XmfConverter_SetQuality(converter.0, 10));
+                assert!(XmfConverter_SetFrameRate(converter.0, 10));
+                assert!(XmfConverter_SetKeyFrameInterval(converter.0, 1000));
+                let losses = if from != H264 && to == H264 {
+                    LOSS_TEXT | LOSS_TAGS
+                } else {
+                    0
+                };
+                assert_eq!(XmfConverter_GetLosses(converter.0), losses);
+            }
+            let mut parts = Vec::new();
+            let result = converter.run(&output, |part| {
+                parts.push(part);
+                true
+            });
+            assert_eq!(result, 0, "{from} to {to}");
+            assert_eq!((parts[0], parts[parts.len() - 1]), (0.0, 1.0));
+            assert_eq!(unsafe { XmfConverter_GetLostPictures(converter.0) }, 0);
+            assert_eq!(count(&output, to), before, "{from} to {to}");
+
+            // It also works without a function.
+            let path = output.text();
+            let result = unsafe { XmfConverter_Run(converter.0, path.as_ptr(), None, ptr::null_mut()) };
+            assert_eq!(result, 0);
+            assert_eq!(count(&output, to), before);
+        }
+    }
+}
+
+#[test]
+fn cancelling_is_an_error() {
+    let input = record("cancel", 0, (64, 48));
+    let output = TempFile::new("cancel-out");
+    let converter = Converter::open(&input).unwrap();
+    for last in [0.0, 1.0] {
+        assert_eq!(converter.run(&output, |part| part < last), ERROR_CANCELLED);
+        assert!(!output.0.exists());
+    }
+    assert_eq!(converter.run(&output, |_| true), 0);
+    assert!(output.0.exists());
+}
+
+#[test]
+fn wrong_arguments_are_refused() {
+    let input = record("arguments", 1, (8, 8));
+    let output = TempFile::new("arguments-out");
+    unsafe {
+        let null = ptr::null_mut();
+        assert!(XmfConverter_Open(ptr::null(), ptr::null_mut()).is_null());
+        let mut error = 0;
+        assert!(XmfConverter_Open(ptr::null(), &mut error).is_null());
+        assert_eq!(error, ERROR_ARGUMENT);
+        XmfConverter_Close(null);
+        assert!(!XmfConverter_SetCodec(null, 0));
+        assert!(!XmfConverter_SetQuality(null, 5));
+        assert!(!XmfConverter_SetFrameRate(null, 5));
+        assert!(!XmfConverter_SetKeyFrameInterval(null, 5));
+        assert_eq!(XmfConverter_GetLosses(null), 0);
+        assert_eq!(XmfConverter_GetLostPictures(null), 0);
+        let path = output.text();
+        assert_eq!(XmfConverter_Run(null, path.as_ptr(), None, null.cast()), ERROR_ARGUMENT);
+
+        let converter = Converter::open(&input).unwrap();
+        assert!(!XmfConverter_SetCodec(converter.0, 4));
+        assert!(!XmfConverter_SetQuality(converter.0, 0));
+        assert!(!XmfConverter_SetQuality(converter.0, 11));
+        assert!(!XmfConverter_SetFrameRate(converter.0, 0));
+        assert!(!XmfConverter_SetKeyFrameInterval(converter.0, 0));
+        assert_eq!(
+            XmfConverter_Run(converter.0, ptr::null(), None, ptr::null_mut()),
+            ERROR_ARGUMENT
+        );
+        assert_eq!(converter.run(&input, |_| true), ERROR_OPEN);
+        assert_eq!(converter.run(&TempFile::new("no/folder"), |_| true), ERROR_OPEN);
+        // H.264 has no pictures of 8x8.
+        assert!(XmfConverter_SetCodec(converter.0, H264));
+        assert_eq!(converter.run(&output, |_| true), ERROR_UNSUPPORTED);
+        assert!(!output.0.exists());
+    }
+    assert_eq!(Converter::open(&TempFile::new("missing")).err(), Some(ERROR_OPEN));
+    let other = TempFile::new("other");
+    fs::write(&other.0, [7; 1000]).unwrap();
+    assert_eq!(Converter::open(&other).err(), Some(ERROR_INVALID_FILE));
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_recordings_are_decrypted_first() {
+    let input = record("clear", 0, (64, 48));
+    let encrypted = TempFile::new("encrypted");
+    let decrypted = TempFile::new("decrypted");
+    let key = [7; 16];
+    let change = |from: &TempFile, to: &TempFile, old, new, id: &[u8]| unsafe {
+        XmfWebM_ChangeKey(
+            from.text().as_ptr(),
+            to.text().as_ptr(),
+            old,
+            new,
+            id.as_ptr(),
+            id.len().try_into().unwrap(),
+        )
+    };
+    assert_eq!(change(&input, &encrypted, ptr::null(), key.as_ptr(), b"id"), 0);
+    assert_eq!(Converter::open(&encrypted).err(), Some(ERROR_ENCODED));
+
+    assert_eq!(change(&encrypted, &decrypted, key.as_ptr(), ptr::null(), b""), 0);
+    let output = TempFile::new("converted");
+    assert_eq!(Converter::open(&decrypted).unwrap().run(&output, |_| true), 0);
+}

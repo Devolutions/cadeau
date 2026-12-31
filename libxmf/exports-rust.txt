@@ -22,6 +22,15 @@ XmfBipBuffer_WriteReserve
 XmfBipBuffer_WriteTryReserve
 XmfBmp_LoadFile
 XmfBmp_SaveFile
+XmfConverter_Close
+XmfConverter_GetLosses
+XmfConverter_GetLostPictures
+XmfConverter_Open
+XmfConverter_Run
+XmfConverter_SetCodec
+XmfConverter_SetFrameRate
+XmfConverter_SetKeyFrameInterval
+XmfConverter_SetQuality
 XmfImage_FreeData
 XmfImage_LoadFile
 XmfImage_SaveFile

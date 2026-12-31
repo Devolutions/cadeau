@@ -22,6 +22,7 @@ pub(crate) const ERROR_WRONG_KEY: c_int = -1016;
 pub(crate) const ERROR_DIFFERENT_KEY: c_int = -1017;
 pub(crate) const ERROR_UNSUPPORTED: c_int = -1018;
 pub(crate) const ERROR_TRACK: c_int = -1019;
+pub(crate) const ERROR_CANCELLED: c_int = -1020;
 
 pub(crate) const VIDEO: u32 = 1;
 pub(crate) const AUDIO: u32 = 2;

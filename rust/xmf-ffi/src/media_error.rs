@@ -3,13 +3,14 @@
 use core::ffi::c_int;
 
 use xmf_color::ConvertError;
-use xmf_media::{DecodeError, Error};
+use xmf_media::{DecodeError, EncodeError, Error, RewriteError};
 
 use crate::decode_error::{
     ERROR_ARGUMENT, ERROR_DAMAGED, ERROR_KEY_FRAME_NEEDED, ERROR_NO_MEMORY, ERROR_TOO_LARGE, ERROR_UNSUPPORTED,
 };
 use crate::webm_types::{
-    ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_NO_VIDEO, ERROR_OPEN, ERROR_READ,
+    ERROR_CANCELLED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_NO_VIDEO, ERROR_OPEN, ERROR_READ,
+    ERROR_WRITE,
 };
 use crate::{mp4_reader, webm_reader};
 
@@ -41,6 +42,22 @@ pub(crate) fn to_code(error: &Error) -> c_int {
         }
         Error::Convert(ConvertError::SizeOverflow { .. }) => ERROR_TOO_LARGE,
         Error::OutOfMemory => ERROR_NO_MEMORY,
+        _ => ERROR_INTERNAL,
+    }
+}
+
+/// Does the same as [`to_code`] for a new file that is made from another one.
+pub(crate) fn rewrite_code(error: &RewriteError) -> c_int {
+    match error {
+        RewriteError::Input(error) => to_code(error),
+        RewriteError::Create(_) => ERROR_OPEN,
+        RewriteError::Webm(xmf_webm::MuxError::Io(_)) | RewriteError::Mp4(xmf_mp4::MuxError::Io(_)) => ERROR_WRITE,
+        // For example, the times go back in a damaged recording.
+        RewriteError::Webm(_) | RewriteError::Mp4(_) => ERROR_INVALID_FILE,
+        RewriteError::Unsupported(_) | RewriteError::Encode(EncodeError::Unsupported(_)) => ERROR_UNSUPPORTED,
+        RewriteError::Encode(EncodeError::OutOfMemory) => ERROR_NO_MEMORY,
+        RewriteError::InputChanged => ERROR_READ,
+        RewriteError::Cancelled => ERROR_CANCELLED,
         _ => ERROR_INTERNAL,
     }
 }

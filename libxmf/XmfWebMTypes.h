@@ -44,6 +44,8 @@ typedef enum
 	XMF_WEBM_ERROR_UNSUPPORTED = -1018,
 	/** The output cannot have one of the video or audio tracks. */
 	XMF_WEBM_ERROR_TRACK = -1019,
+	/** The application cancelled the work. */
+	XMF_WEBM_ERROR_CANCELLED = -1020,
 } XmfWebMError;
 
 typedef enum

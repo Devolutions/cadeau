@@ -92,7 +92,7 @@ pub enum RecorderCodec {
 }
 
 impl RecorderCodec {
-    fn to_raw(self) -> u32 {
+    pub(super) fn to_raw(self) -> u32 {
         match self {
             Self::Vp8 => XMF_RECORDER_CODEC_VP8,
             Self::Vp9 => XMF_RECORDER_CODEC_VP9,

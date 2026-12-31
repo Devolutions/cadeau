@@ -3,6 +3,7 @@
 #![allow(non_snake_case)]
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
 
+mod converter;
 mod decoder;
 mod macros;
 mod preview;
@@ -67,6 +68,7 @@ pub const XMF_MUXER_FILE_OPEN_ERROR: c_int = -1001;
 pub const XMF_MUXER_PARSER_ERROR: c_int = -1002;
 pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
 
+pub use converter::*;
 pub use decoder::*;
 pub use preview::*;
 #[doc(inline)]
@@ -136,6 +138,17 @@ pub mod raw {
             fn XmfPreview_GetPicture(preview: *mut XmfPreview, time: u64, mode: u32, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,
             fn XmfPreview_GetFirstPicture(preview: *mut XmfPreview, maxWidth: u32, maxHeight: u32, picture: *mut XmfPreviewPicture) -> c_int,
             fn XmfPreview_SaveClip(preview: *mut XmfPreview, path: *const c_char, count: u32, pictureDuration: u64, maxWidth: u32, maxHeight: u32) -> c_int,
+
+            // Converter
+            fn XmfConverter_Open(inputPath: *const c_char, error: *mut c_int) -> *mut XmfConverter,
+            fn XmfConverter_Close(converter: *mut XmfConverter) -> (),
+            fn XmfConverter_SetCodec(converter: *mut XmfConverter, codec: u32) -> bool,
+            fn XmfConverter_SetQuality(converter: *mut XmfConverter, quality: u32) -> bool,
+            fn XmfConverter_SetFrameRate(converter: *mut XmfConverter, frameRate: u32) -> bool,
+            fn XmfConverter_SetKeyFrameInterval(converter: *mut XmfConverter, interval: u32) -> bool,
+            fn XmfConverter_GetLosses(converter: *const XmfConverter) -> u32,
+            fn XmfConverter_Run(converter: *mut XmfConverter, outputPath: *const c_char, progress: XmfConverterProgress, context: *mut c_void) -> c_int,
+            fn XmfConverter_GetLostPictures(converter: *const XmfConverter) -> u64,
 
             // MP4 reader
             fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Reader,

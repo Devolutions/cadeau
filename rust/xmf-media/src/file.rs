@@ -90,7 +90,7 @@ pub struct VideoFile {
 }
 
 #[derive(Debug)]
-enum Source {
+pub(crate) enum Source {
     WebM(Box<Reader<File>>),
     Mp4(Box<Frames<File>>),
 }
@@ -209,6 +209,10 @@ impl VideoFile {
             io::ErrorKind::NotFound => Ok(()),
             _ => Err(Error::Open(error)),
         })
+    }
+
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
     }
 
     /// Returns what the file tells about its video.

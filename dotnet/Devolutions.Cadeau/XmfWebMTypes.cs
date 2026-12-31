@@ -65,6 +65,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>The output cannot have one of the video or audio tracks.</summary>
         Track = -1019,
+
+        /// <summary>The application cancelled the work.</summary>
+        Cancelled = -1020,
     }
 
     public class XmfWebMException : IOException

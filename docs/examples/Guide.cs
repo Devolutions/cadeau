@@ -18,6 +18,7 @@ RecordLive();
 int count = Decode("guide.webm");
 SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
+Convert("guide.webm", "guide.mp4");
 Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
@@ -144,6 +145,19 @@ void Cut(string path, string outputPath)
 
     // From 5 to 8 seconds.
     ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
+}
+
+void Convert(string path, string outputPath)
+{
+    using var converter = new XmfConverter(path);
+    converter.SetCodec(XmfRecorderCodec.H264);
+    if (converter.Losses.HasFlag(XmfConverterLosses.Sound))
+    {
+        Console.WriteLine("The new file will have no sound.");
+    }
+
+    // It can also have an IProgress<double> and a CancellationToken.
+    converter.Run(outputPath);
 }
 
 void Encrypt(string path, string outputPath, byte[] key)

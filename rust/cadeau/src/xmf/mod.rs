@@ -1,4 +1,5 @@
 pub mod bip_buffer;
+pub mod converter;
 pub mod decoder;
 pub mod encryption;
 pub mod image;
