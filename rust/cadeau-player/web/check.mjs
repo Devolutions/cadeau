@@ -320,6 +320,25 @@ const tests = {
     assert.equal(pixels, 5, "each row has its color");
   },
 
+  async "many seeks as soon as the page is open"() {
+    // Without the care of the player, Chrome sometimes never ends the last one. Only some of the tries show it.
+    for (let i = 0; i < 6; i++) {
+      await open({ file: "clear.webm" });
+      await ready();
+      const last = i % 2 === 0 ? 0 : 20;
+      await run(async (last) => {
+        for (const time of [5, 10, 5, 5.5, 6, 5.5, last, last]) {
+          window.player.currentTime = time;
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        window.player.playbackRate = 4;
+      }, last);
+      same(await time(), last);
+      await run(() => void window.player.play());
+      await until("playing", (last) => window.player.video.currentTime > last + 0.5 && window.player.video.currentTime < last + 15, last);
+    }
+  },
+
   async "searching and filtering"() {
     await open({ file: "clear.webm" });
     await eventsRead();
@@ -612,7 +631,9 @@ const tests = {
     const count = requests.length;
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal(await run(() => document.getElementById("player").childElementCount), 0);
-    assert.ok(requests.length <= count + 1, "it goes on downloading");
+    // Those that were on their way can still arrive: the first ones of the video and of the events, or the one after them.
+    const next = requests.slice(count).filter(({ range }) => !range?.startsWith("bytes=0-"));
+    assert.ok(next.length <= 1, `it goes on downloading: ${JSON.stringify(requests)}`);
     assert.deepEqual(await run(() => window.log.errors), []);
   },
 };

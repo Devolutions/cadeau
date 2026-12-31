@@ -48,6 +48,9 @@ const MAX_AUTOMATIC_LENGTH = 100 * 1024 * 1024;
 /** Kinds with their own color and row. The next ones share the last row. */
 const OWN_KIND_COUNT = 8;
 
+/** How long a seek can take before the next one stops waiting for it, in milliseconds. */
+const MAX_SEEK_WAIT = 300;
+
 /** What stays of a still part, in seconds: its start shows what just changed, and its end is just before the next change. */
 const STILL_START = 1;
 const STILL_END = 0.5;
@@ -89,6 +92,9 @@ export class CadeauPlayer extends EventTarget {
   #isSkipping = false;
   /** The last position that someone chose, since skipping must not leave it at once. */
   #chosenTime = 0;
+  /** Where to go after the seek that has not ended. */
+  #nextTime;
+  #seekTimer;
   #kinds = new Map();
   #hidden = new Set();
   #texts = new WeakMap();
@@ -139,12 +145,26 @@ export class CadeauPlayer extends EventTarget {
     return this.#video.paused;
   }
   get currentTime() {
-    return this.#video.currentTime;
+    return this.#nextTime ?? this.#video.currentTime;
   }
   set currentTime(time) {
     this.#chosenTime = time;
-    this.#video.currentTime = Math.min(Math.max(0, time), this.duration || Infinity);
+    this.#nextTime = Math.min(Math.max(0, time), this.duration || Infinity);
+    // With many seeks at once, such as while dragging, Chrome sometimes never ends the last one. So only the newest position waits.
+    if (this.#video.seeking) {
+      this.#seekTimer ??= setTimeout(() => this.#seek(), MAX_SEEK_WAIT);
+    } else {
+      this.#seek();
+    }
     this.#update();
+  }
+  #seek() {
+    clearTimeout(this.#seekTimer);
+    this.#seekTimer = undefined;
+    if (this.#nextTime !== undefined) {
+      this.#video.currentTime = this.#nextTime;
+      this.#nextTime = undefined;
+    }
   }
   get playbackRate() {
     return this.#video.playbackRate;
@@ -273,6 +293,7 @@ export class CadeauPlayer extends EventTarget {
     this.#abort.abort();
     cancelAnimationFrame(this.#frame);
     clearTimeout(this.#searchTimer);
+    clearTimeout(this.#seekTimer);
     this.#timeline.destroy();
     this.#list.destroy();
     if (!this.#reading) {
@@ -436,6 +457,7 @@ export class CadeauPlayer extends EventTarget {
     const video = element("video", { preload: "metadata", playsInline: true, "aria-label": labels.player });
     this.#video = video;
     const update = () => this.#update();
+    video.addEventListener("seeked", () => this.#seek());
     for (const name of ["timeupdate", "seeking", "seeked", "durationchange", "progress", "play", "pause", "ended"]) {
       video.addEventListener(name, update);
     }
@@ -544,8 +566,7 @@ export class CadeauPlayer extends EventTarget {
 
   #update() {
     this.#skipStillPart();
-    const { video, duration } = this;
-    const time = video.currentTime;
+    const { video, duration, currentTime: time } = this;
     let buffered = 0;
     for (let i = 0; i < video.buffered.length; i++) {
       if (video.buffered.start(i) <= time) {
