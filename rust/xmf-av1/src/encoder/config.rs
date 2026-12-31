@@ -23,6 +23,13 @@ pub struct EncoderConfig {
     /// Several threads need several tiles, which make such frames a little larger. The packets are the same on any
     /// computer, but they are not the same with 1 thread, with 2 or 3, and with more.
     pub threads: usize,
+    /// The largest quantizer, from 1 to 255: the lowest quality that is accepted, whatever the bitrate. 255 by default,
+    /// so that the frames keep the bitrate.
+    ///
+    /// It is `base_q_idx` of the specification. Without this limit, the encoder never uses less than 90, because better
+    /// pictures only make the recordings larger. A smaller limit also allows them, for example to encode a recording
+    /// again with little loss: then all frames have this quantizer.
+    pub max_quantizer: u8,
 }
 
 impl EncoderConfig {
@@ -30,7 +37,8 @@ impl EncoderConfig {
     const MAX_THREADS: usize = 64;
     const MAX_BITRATE: u32 = 1_000_000;
 
-    /// Settings for frames of this size: 1000 kbit/s, BT.601, limited range and one thread.
+    /// Settings for frames of this size: 1000 kbit/s, BT.601, limited range and one thread, without a lowest
+    /// quality.
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -39,6 +47,7 @@ impl EncoderConfig {
             matrix_coefficients: 6,
             is_full_range: false,
             threads: 1,
+            max_quantizer: u8::MAX,
         }
     }
 
@@ -49,6 +58,8 @@ impl EncoderConfig {
             ((1..=Self::MAX_BITRATE).contains(&self.bitrate), "bitrate"),
             (self.matrix_coefficients != 0, "matrix coefficients"),
             ((1..=Self::MAX_THREADS).contains(&self.threads), "threads"),
+            // 0 is for frames without loss, which are coded in another way.
+            (self.max_quantizer != 0, "quantizer"),
         ];
         match checks.into_iter().find(|&(is_valid, _)| !is_valid) {
             Some((_, setting)) => Err(ConfigError::OutOfRange(setting)),

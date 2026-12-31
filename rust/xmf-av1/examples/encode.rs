@@ -5,8 +5,8 @@
 //!
 //! A last argument is the file for the decoded pictures, as our decoder makes them.
 //!
-//! The names are `av1`, `av1-` with a number of threads, and `vp9-4`, `vp9-6` and `vp9-9` for our VP9 encoder at each
-//! of its speeds.
+//! The names are `av1`, `av1-` with a number of threads, `av1-q` with the largest quantizer, and `vp9-4`, `vp9-6` and
+//! `vp9-9` for our VP9 encoder at each of its speeds.
 
 // A tool for developers: its input is trusted.
 #![allow(
@@ -98,7 +98,9 @@ impl AnyEncoder {
         let threads = name.strip_prefix("av1").ok_or("unknown encoder")?;
         let mut config = EncoderConfig::new(width, height);
         config.bitrate = kbps;
-        if let Some(threads) = threads.strip_prefix('-') {
+        if let Some(quantizer) = threads.strip_prefix("-q") {
+            config.max_quantizer = quantizer.parse()?;
+        } else if let Some(threads) = threads.strip_prefix('-') {
             config.threads = threads.parse()?;
         }
         Ok(Self::Av1(Box::new(Encoder::new(config)?), rate))

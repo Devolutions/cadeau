@@ -69,7 +69,7 @@ impl Encoder {
         config.check()?;
         Ok(Self {
             sequence: sequence_header(&config),
-            rate: RateControl::new(config.bitrate),
+            rate: RateControl::new(config.bitrate, config.max_quantizer),
             history: History::new(config.width, config.height),
             cdfs: None,
             changes: Changes::default(),
@@ -412,6 +412,34 @@ mod tests {
         switching_is_decoded: Scene::Switching,
         film_is_decoded: Scene::Film,
         terminal_is_decoded: Scene::Terminal,
+    }
+
+    #[test]
+    fn small_quantizers_are_decoded() {
+        const SIZE: (usize, usize) = (150, 90);
+
+        for max_quantizer in [1, 2, 20, 60] {
+            let mut config = EncoderConfig::new(SIZE.0 as u32, SIZE.1 as u32);
+            (config.bitrate, config.max_quantizer) = (100, max_quantizer);
+            for scene in [Scene::Typing, Scene::Film, Scene::Scrolling] {
+                let mut screen = Screen::new(scene, SIZE.0, SIZE.1);
+                let frames = std::iter::repeat_with(|| screen.next_frame()).take(7);
+                check(&format!("{} {max_quantizer}", scene.name()), &config, frames);
+            }
+            // Noise with the largest differences, for the largest coefficients.
+            let mut state = 1u32;
+            let mut noise = || {
+                state = state.wrapping_mul(0x915_F77F).wrapping_add(1);
+                if state >> 31 == 0 {
+                    0
+                } else {
+                    255
+                }
+            };
+            let length = SIZE.0 * SIZE.1 * 3 / 2;
+            let frames = (0..4).map(|_| (0..length).map(|_| noise()).collect());
+            check(&format!("noise {max_quantizer}"), &config, frames);
+        }
     }
 
     #[test]

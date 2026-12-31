@@ -127,6 +127,8 @@ pub fn square_cost(ratio: f64) -> (f64, f64) {
 #[derive(Debug, Clone)]
 pub struct RateControl {
     bits_per_second: f64,
+    /// The largest quantizer that is accepted.
+    max_quantizer: u8,
     /// Bits that were not used yet. Negative when too many were.
     credit: f64,
     last_time: Option<Duration>,
@@ -147,9 +149,10 @@ impl RateControl {
     const WORST: u8 = 200;
 
     /// `bitrate` is in kbit/s.
-    pub fn new(bitrate: u32) -> Self {
+    pub fn new(bitrate: u32, max_quantizer: u8) -> Self {
         Self {
             bits_per_second: f64::from(bitrate) * 1000.0,
+            max_quantizer,
             credit: 0.0,
             last_time: None,
             memory: Residuals::default(),
@@ -189,7 +192,8 @@ impl RateControl {
         } else {
             u8::MAX
         };
-        let (mut low, mut high) = (best, worst.max(best));
+        let best = best.min(self.max_quantizer);
+        let (mut low, mut high) = (best, worst.min(self.max_quantizer).max(best));
         while low < high {
             let middle = low + (high - low) / 2;
             if residuals.bits(middle) * self.correction <= bits {
@@ -273,7 +277,7 @@ mod tests {
     fn bitrate_is_kept() {
         for bitrate in [300, 1000, 5000] {
             for error in [0.4, 1.0, 2.5] {
-                let mut rate = RateControl::new(bitrate);
+                let mut rate = RateControl::new(bitrate, u8::MAX);
                 let (mut all_bytes, mut bytes) = (0, 0);
                 for frame in 0..1200 {
                     let residuals = residuals(1500, 6000);
@@ -300,7 +304,7 @@ mod tests {
 
     #[test]
     fn small_changes_have_the_best_quality_and_time_can_go_back() {
-        let mut rate = RateControl::new(1000);
+        let mut rate = RateControl::new(1000, u8::MAX);
         rate.start(FRAME * 5);
         assert_eq!(rate.quantizer(&residuals(500, 100), false), BEST);
         rate.finish(2000);
@@ -310,5 +314,23 @@ mod tests {
         rate.start(Duration::MAX);
         let worst = rate.quantizer(&residuals(u32::MAX, 100_000), false);
         assert!(worst > BEST);
+    }
+
+    #[test]
+    fn quantizer_has_a_limit() {
+        for limit in [1, 60, 100, 150] {
+            for is_film in [false, true] {
+                let mut rate = RateControl::new(100, limit);
+                rate.start(FRAME);
+                // The first frame is small, then there is a large debt.
+                assert!(rate.quantizer(&residuals(500, 10), is_film) <= limit);
+                for frame in 2..20 {
+                    rate.finish(1 << 20);
+                    rate.start(FRAME * frame);
+                    assert_eq!(rate.quantizer(&residuals(5000, 100_000), is_film), limit);
+                    assert!(rate.steady_quantizer() <= limit);
+                }
+            }
+        }
     }
 }
