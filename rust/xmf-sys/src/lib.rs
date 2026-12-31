@@ -170,6 +170,10 @@ pub mod raw {
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
 
+            // Repair
+            fn XmfWebM_CheckFile(path: *const c_char, flags: u32, problems: *mut XmfWebMProblem, capacity: u32) -> c_int,
+            fn XmfWebM_RepairFile(inputPath: *const c_char, outputPath: *const c_char, headerPath: *const c_char, flags: u32, problems: *mut XmfWebMProblem, capacity: u32) -> c_int,
+
             // Live stream
             fn XmfLiveStream_New(maxSize: usize) -> *mut XmfLiveStream,
             fn XmfLiveStream_Free(stream: *mut XmfLiveStream) -> (),

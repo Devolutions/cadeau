@@ -206,6 +206,11 @@ impl<R: Read + Seek> Reader<R> {
     pub fn new(input: R) -> Result<Self> {
         let mut source = Source::new(input)?;
         let input = read_whole_header(&mut source)?;
+        Ok(Self::with_input(source, input))
+    }
+
+    /// Reads a file whose headers were read.
+    pub(crate) fn with_input(source: Source<R>, input: InputHeader) -> Self {
         let segment = Segment::new(&input);
         let start = input.clusters_position();
 
@@ -216,7 +221,7 @@ impl<R: Read + Seek> Reader<R> {
         header.chapters = input.chapters;
         let tracks = map_all_tracks(input.tracks, &mut header);
         header.tags = resolve_tags(input.tags, &header);
-        Ok(Self {
+        Self {
             source,
             header,
             tracks,
@@ -231,7 +236,7 @@ impl<R: Read + Seek> Reader<R> {
             additions: Vec::new(),
             disabled: BTreeSet::new(),
             is_stopped: false,
-        })
+        }
     }
 
     /// Returns the tracks and the general information of the file.
@@ -439,6 +444,15 @@ impl<R: Read + Seek> Reader<R> {
         self.source
             .read_frame(start, prefix.unwrap_or_default(), &mut self.data)?;
         Ok(&self.data)
+    }
+
+    /// Reads the additional data of a block in `additions`, which is replaced.
+    pub(crate) fn read_additions(
+        &mut self,
+        ranges: &[AdditionRange],
+        additions: &mut Vec<BlockAddition>,
+    ) -> Result<()> {
+        self.source.read_additions(ranges, additions)
     }
 
     /// Returns where the next frame is looked for.
@@ -795,6 +809,18 @@ impl Cursor {
         Self {
             position,
             cluster: None,
+        }
+    }
+
+    /// Goes to `position`, after the timecode of the cluster that starts at `start`. The size of this cluster is ignored.
+    pub(crate) fn in_cluster(start: u64, position: u64, timecode: u64) -> Self {
+        Self {
+            position,
+            cluster: Some(OpenCluster {
+                start,
+                timecode: Some(timecode),
+                stop: None,
+            }),
         }
     }
 

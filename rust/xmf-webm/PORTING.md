@@ -162,6 +162,23 @@ times again.
 - Frames are sorted by time if they are less than a second away from their place.
 - Encrypted or compressed tracks are refused, and damaged parts are left out.
 
+## Checking and repairing
+
+`Recovery` is not in libxmf. It reads the headers of all the blocks, and does not trust the sizes of the clusters.
+
+- After something that makes no sense, it looks for the next cluster. Its first block must make sense too. The block before the damage is
+  dropped, unless its cluster ends there, since it can have the wrong length.
+- Only the structure is read. Changed bytes inside a frame are only found by a decoder, which the caller gives. With one changed bit, the
+  decoders of VP9 and AV1 fail almost always, but the one of VP8 in 6 cases of 100.
+- Pictures after a hole wait for a keyframe. The sound does not.
+- A single wrong time is replaced with the one of the previous frame. When the clock starts again, this is another recording, and the
+  copy stops.
+- Sound that is missing stays missing: silence is not written. Gaps of less than 500 ms are not problems, as Opus leaves out up to 400 ms
+  of silence.
+- With the header of another file, only its tracks and its time scale are used. A readable header must describe the same tracks.
+  Otherwise the first keyframe must have the codec and the size of the other file. The sound is not checked in this case.
+- Tracks that are compressed or encrypted are not checked, and cannot be repaired.
+
 ## Joining a live stream late
 
 `LiveStream` is not in libxmf. It receives a live stream in pieces of any size, and gives the header and what comes since the last

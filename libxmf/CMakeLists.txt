@@ -21,6 +21,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfVpxFrame.h
     XmfVpxTypes.h
     XmfWebMEdit.h
+    XmfWebMRepair.h
     XmfWebMReader.h
     XmfWebMTypes.h
     XmfWebMWriter.h

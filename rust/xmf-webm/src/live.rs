@@ -3,16 +3,8 @@
 use std::io::Cursor;
 use std::{fmt, mem};
 
-use crate::ebml::{id, put_id, put_uint, UNKNOWN_SIZE};
+use crate::ebml::{id, other_id, put_id, put_uint, UNKNOWN_SIZE};
 use crate::parse::{read_header, Detail, InputHeader, ParseError, Source};
-
-/// Elements of the segment and of its clusters that this crate does not read otherwise.
-mod other_id {
-    pub(super) const CRC_32: u32 = 0xBF;
-    pub(super) const SILENT_TRACKS: u32 = 0x5854;
-    pub(super) const POSITION: u32 = 0xA7;
-    pub(super) const ENCRYPTED_BLOCK: u32 = 0xAF;
-}
 
 /// What a new player of a live stream needs first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

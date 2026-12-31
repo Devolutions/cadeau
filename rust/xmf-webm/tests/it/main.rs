@@ -13,5 +13,6 @@ mod options;
 mod reader;
 mod reference;
 mod remux;
+mod repair;
 mod text;
 mod vp9;

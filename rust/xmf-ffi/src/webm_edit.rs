@@ -14,14 +14,14 @@ use crate::webm_types::{
 };
 use crate::{guard, path};
 
-fn to_edit_code(error: &RemuxError) -> c_int {
+pub(crate) fn to_edit_code(error: &RemuxError) -> c_int {
     match error {
         RemuxError::Open(_) => ERROR_OPEN,
         RemuxError::Parse(error) => to_code(error),
         RemuxError::Mux(_) => ERROR_WRITE,
         RemuxError::NothingToCopy => ERROR_NOTHING,
-        RemuxError::Mismatch(Mismatch::Video(_)) => ERROR_DIFFERENT_VIDEO,
-        RemuxError::Mismatch(Mismatch::Audio(_)) => ERROR_DIFFERENT_AUDIO,
+        RemuxError::Mismatch(Mismatch::Video(_)) | RemuxError::WrongHeader(Mismatch::Video(_)) => ERROR_DIFFERENT_VIDEO,
+        RemuxError::Mismatch(Mismatch::Audio(_)) | RemuxError::WrongHeader(Mismatch::Audio(_)) => ERROR_DIFFERENT_AUDIO,
         _ => ERROR_INTERNAL,
     }
 }

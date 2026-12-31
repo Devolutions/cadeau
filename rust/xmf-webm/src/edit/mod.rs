@@ -5,6 +5,8 @@
 
 mod cut;
 mod join;
+mod repair;
+mod scan;
 mod sorter;
 mod split;
 
@@ -15,11 +17,12 @@ use std::{error, fmt};
 
 pub use cut::cut;
 pub use join::join;
+pub use repair::{Problem, ProblemKind, Recovery};
 pub use split::{split, SplitLimits};
 
-use crate::header::SegmentHeader;
+use crate::header::{SegmentHeader, Track};
 use crate::metadata::{SimpleTag, Tag};
-use crate::reader::Reader;
+use crate::reader::{Packet, Reader};
 use crate::remux::{open_input, RemuxError};
 use crate::ParseError;
 
@@ -134,6 +137,75 @@ pub fn split_file(
     let input = InputFile::open(input.as_ref())?;
     let mut reader = Reader::new(input.file)?;
     split(&mut reader, limits, |number| input.id.create_other(&path(number)))
+}
+
+/// Tells what is wrong in the recording at `path`, without changing it.
+///
+/// This is [`Recovery::check`] for files. An empty list means that nothing is wrong.
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when the file cannot be opened. On Windows, this includes a file that is open for writing elsewhere.
+/// - The cases listed by [`Recovery::new`].
+pub fn check_file(path: impl AsRef<Path>) -> Result<Vec<Problem>, RemuxError> {
+    Recovery::new(InputFile::open(path.as_ref())?.file)?.check()
+}
+
+/// Copies what can be read of the recording at `input` to a file at `output`, which is created or replaced. Returns what is wrong
+/// in the input.
+///
+/// This is [`Recovery::repair`] for files. The input is never modified. The output is not touched when there is nothing to copy,
+/// or when it is one of the other files. When the copy fails later, the output is left incomplete.
+///
+/// `header` is another recording with the same settings, in case the header of this one is lost: see
+/// [`Recovery::with_header_of`].
+///
+/// # Errors
+///
+/// - [`RemuxError::Open`] when a file cannot be opened, or when the output is also an input. On Windows, this includes an
+///   input that is open for writing elsewhere.
+/// - The cases listed by [`Recovery::with_header_of`] and [`Recovery::repair`].
+pub fn repair_file(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    header: Option<&Path>,
+) -> Result<Vec<Problem>, RemuxError> {
+    repair_file_with(input.as_ref(), output.as_ref(), header, None)
+}
+
+/// Same as [`repair_file`], with a function that decodes the pictures, like for [`Recovery::check_pictures`].
+///
+/// # Errors
+///
+/// Fails in the same cases as [`repair_file`].
+pub fn repair_file_and_check_pictures(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    header: Option<&Path>,
+    mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
+) -> Result<Vec<Problem>, RemuxError> {
+    repair_file_with(input.as_ref(), output.as_ref(), header, Some(&mut is_right))
+}
+
+fn repair_file_with(
+    input: &Path,
+    output: &Path,
+    header: Option<&Path>,
+    judge: Option<repair::Judge<'_>>,
+) -> Result<Vec<Problem>, RemuxError> {
+    let input = InputFile::open(input)?;
+    // On Windows, creating the output only fails for the files that are still open.
+    let header = header.map(InputFile::open).transpose()?;
+    let mut recovery = match &header {
+        Some(header) => Recovery::with_header_of(input.file, &header.file)?,
+        None => Recovery::new(input.file)?,
+    };
+    recovery.prepare()?;
+    if let Some(header) = &header {
+        header.id.check_is_other(output)?;
+    }
+    let output = input.id.create_other(output)?;
+    recovery.write(output, judge).map(|(_, problems)| problems)
 }
 
 struct InputFile {

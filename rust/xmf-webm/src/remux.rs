@@ -30,6 +30,8 @@ pub enum RemuxError {
     NothingToCopy,
     /// A recording cannot follow the previous ones in the same file.
     Mismatch(Mismatch),
+    /// The header of the other recording cannot be used for this one.
+    WrongHeader(Mismatch),
 }
 
 /// What prevents recordings from being joined.
@@ -55,8 +57,9 @@ impl fmt::Display for RemuxError {
             Self::Open(_) => write!(f, "failed to open a file"),
             Self::Parse(_) => write!(f, "failed to read the recording"),
             Self::Mux(_) => write!(f, "failed to write the recording"),
-            Self::NothingToCopy => write!(f, "there is no frame between these times"),
+            Self::NothingToCopy => write!(f, "there is no frame to copy"),
             Self::Mismatch(mismatch) => write!(f, "the recordings cannot be joined: {mismatch}"),
+            Self::WrongHeader(mismatch) => write!(f, "the other recording has another header: {mismatch}"),
         }
     }
 }
@@ -67,7 +70,7 @@ impl error::Error for RemuxError {
             Self::Open(error) => Some(error),
             Self::Parse(error) => Some(error),
             Self::Mux(error) => Some(error),
-            Self::NothingToCopy | Self::Mismatch(_) => None,
+            Self::NothingToCopy | Self::Mismatch(_) | Self::WrongHeader(_) => None,
         }
     }
 }

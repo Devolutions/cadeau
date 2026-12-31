@@ -24,7 +24,7 @@ const UNKNOWN_MATRIX: u32 = 2;
 
 /// Codecs that the library can decode, with the numbers of `XmfVideoCodec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoCodec {
+pub(crate) enum VideoCodec {
     Vp8,
     Vp9,
     Av1,
@@ -345,6 +345,48 @@ impl Decoder {
             Self::H264(decoder) => return decoder.next_picture().map(|(picture, time)| (picture, Some(time))),
         };
         picture.map(|picture| (picture, None))
+    }
+}
+
+/// Tells whether the pictures of a file can be decoded, without using them.
+#[derive(Debug)]
+pub(crate) struct PictureChecker {
+    /// Absent when it could not be created.
+    decoder: Option<Decoder>,
+    /// Whether a packet could be decoded, so that the format is known to be supported.
+    is_supported: bool,
+}
+
+impl PictureChecker {
+    const MAX_THREADS: usize = 4;
+
+    pub(crate) fn new(codec: VideoCodec) -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        Self {
+            decoder: Decoder::new(codec, threads.min(Self::MAX_THREADS), &[]).ok(),
+            is_supported: false,
+        }
+    }
+
+    /// Decodes the next packet.
+    ///
+    /// A format that the decoder does not have is not an error of the file. But when the packets before have a format that it has, this
+    /// error comes from damaged data.
+    pub(crate) fn is_right(&mut self, packet: &[u8]) -> bool {
+        let Some(decoder) = &mut self.decoder else {
+            return true;
+        };
+        let result = decoder.decode(packet, 0);
+        while decoder.next_picture().is_some() {}
+        match result {
+            Ok(()) => {
+                self.is_supported = true;
+                true
+            }
+            Err(ERROR_DAMAGED | ERROR_ARGUMENT) => false,
+            Err(ERROR_UNSUPPORTED | ERROR_TOO_LARGE | ERROR_KEY_FRAME_NEEDED) => !self.is_supported,
+            Err(_) => true,
+        }
     }
 }
 

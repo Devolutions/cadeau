@@ -28,6 +28,22 @@ pub const XMF_WEBM_ERROR_DIFFERENT_VIDEO: c_int = -1013;
 pub const XMF_WEBM_ERROR_DIFFERENT_AUDIO: c_int = -1014;
 pub const XMF_WEBM_ERROR_NO_VIDEO: c_int = -1015;
 
+pub const XMF_WEBM_PROBLEM_UNFINISHED: u32 = 1;
+pub const XMF_WEBM_PROBLEM_TRUNCATED: u32 = 2;
+pub const XMF_WEBM_PROBLEM_NO_INDEX: u32 = 3;
+pub const XMF_WEBM_PROBLEM_WRONG_INDEX: u32 = 4;
+pub const XMF_WEBM_PROBLEM_DAMAGED_HEADER: u32 = 5;
+pub const XMF_WEBM_PROBLEM_DAMAGED_DATA: u32 = 6;
+pub const XMF_WEBM_PROBLEM_MISSING_KEY_FRAME: u32 = 7;
+pub const XMF_WEBM_PROBLEM_WRONG_TIME: u32 = 8;
+pub const XMF_WEBM_PROBLEM_ANOTHER_RECORDING: u32 = 9;
+pub const XMF_WEBM_PROBLEM_SOUND_GAP: u32 = 10;
+pub const XMF_WEBM_PROBLEM_INVALID_PICTURE: u32 = 11;
+pub const XMF_WEBM_PROBLEM_EXTRA_BYTES: u32 = 12;
+
+/// Also decodes the pictures.
+pub const XMF_WEBM_CHECK_PICTURES: u32 = 1;
+
 pub const XMF_WEBM_VIDEO: u32 = 1;
 pub const XMF_WEBM_AUDIO: u32 = 2;
 pub const XMF_WEBM_TEXT: u32 = 3;
@@ -213,6 +229,18 @@ pub struct XmfWebMTag {
     pub data: *const u8,
     pub data_size: usize,
     pub flags: u32,
+}
+
+/// Something wrong in a file.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfWebMProblem {
+    pub kind: u32,
+    pub reserved: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub time: u64,
+    pub duration: u64,
 }
 
 impl Default for XmfWebMTag {

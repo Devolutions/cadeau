@@ -30,9 +30,9 @@ typedef enum
 	XMF_WEBM_ERROR_ENCODED = -1011,
 	/** There is nothing to copy. */
 	XMF_WEBM_ERROR_NOTHING = -1012,
-	/** The video tracks are too different to be joined. */
+	/** The video tracks are too different, to be joined for instance. */
 	XMF_WEBM_ERROR_DIFFERENT_VIDEO = -1013,
-	/** The audio tracks are too different to be joined. */
+	/** The audio tracks are too different, to be joined for instance. */
 	XMF_WEBM_ERROR_DIFFERENT_AUDIO = -1014,
 	/** The file has no video. */
 	XMF_WEBM_ERROR_NO_VIDEO = -1015,

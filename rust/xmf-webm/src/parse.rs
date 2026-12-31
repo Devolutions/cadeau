@@ -23,6 +23,9 @@ const MAX_LEADING_BYTES: u64 = 1024;
 /// Limit on the memory used by names, tags and codec private data, all together.
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
+/// How much of a damaged file to search for its header.
+const MAX_SEARCHED_HEADER: u64 = 1024 * 1024;
+
 /// What an entry of a seek head costs in memory, to count it against [`MAX_METADATA_BYTES`].
 const SEEK_ENTRY_LEN: u64 = 16;
 
@@ -578,6 +581,68 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
 }
 
 impl InputHeader {
+    /// Looks for the information and the tracks of a file whose header is damaged, before `stop`.
+    pub(crate) fn find<R: Read + Seek>(source: &mut Source<R>, stop: u64) -> Result<Option<Self>> {
+        const ID_LEN: usize = 4;
+
+        let len = usize::try_from(stop.min(MAX_SEARCHED_HEADER)).unwrap_or(0);
+        let mut bytes = vec![0; len];
+        source.read_at(0, &mut bytes)?;
+        let mut info = None;
+        let mut tracks = None;
+        for (position, id) in (0..).zip(bytes.windows(ID_LEN)) {
+            if info.is_none() && id == id::INFO.to_be_bytes() {
+                let element = valid(source.child(position, stop))?;
+                info = match element {
+                    Some(element) => valid(read_info(source, element, Detail::All))?,
+                    None => None,
+                };
+            }
+            if tracks.is_none() && id == id::TRACKS.to_be_bytes() {
+                let element = valid(source.child(position, stop))?;
+                tracks = match element {
+                    Some(element) => valid(read_tracks(source, element, Detail::All))?,
+                    None => None,
+                };
+            }
+        }
+        let to_header = |(info, tracks)| Self::without_clusters(info, tracks);
+        Ok(info.zip(tracks).map(to_header))
+    }
+
+    /// Keeps only what another recording with the same settings also has.
+    pub(crate) fn with_only_tracks(self) -> Self {
+        let info = InputInfo {
+            timecode_scale_ns: self.info.timecode_scale_ns,
+            duration: None,
+            title: None,
+            date_utc_ns: None,
+        };
+        Self::without_clusters(info, self.tracks)
+    }
+
+    fn without_clusters(info: InputInfo, tracks: Vec<InputTrack>) -> Self {
+        Self {
+            info,
+            tracks,
+            tags: Vec::new(),
+            chapters: Vec::new(),
+            clusters: ClusterScanner {
+                position: 0,
+                segment_stop: None,
+            },
+            segment_start: 0,
+            is_unfinished: true,
+            cues_position: None,
+            later_positions: Vec::new(),
+        }
+    }
+
+    /// Forgets where the segment ends, for a file where this can be wrong.
+    pub(crate) fn forget_end(&mut self) {
+        self.clusters.segment_stop = None;
+    }
+
     /// Adds the tags and chapters at `position`, if there are some there.
     pub(crate) fn read_later<R: Read + Seek>(&mut self, source: &mut Source<R>, position: u64) -> Result<()> {
         let Some(element) = valid(source.child(position, source.len))? else {

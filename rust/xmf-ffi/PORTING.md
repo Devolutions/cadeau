@@ -319,6 +319,12 @@ $env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-
 `XmfWebM_CutFile`, `XmfWebM_JoinFiles` and `XmfWebM_SplitFile` are new. They call `cut_file`, `join_files` and `split_file` of `xmf-webm`,
 see its notes.
 
+## Checking and repairing WebM files
+
+`XmfWebM_CheckFile` and `XmfWebM_RepairFile` are new. They call `Recovery` of `xmf-webm`, see its notes. With `XMF_WEBM_CHECK_PICTURES`, each
+track has a decoder of its own, with up to 4 threads. `XmfWebMMuxer_RemuxEx` does not change: like libxmf, it stops at a damaged part, and
+can still return 0.
+
 ## Live streams
 
 `XmfLiveStream_*` are new. They call `LiveStream` of `xmf-webm`, see its notes. The name has no format, so that streams of fragmented MP4, which

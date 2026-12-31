@@ -42,6 +42,9 @@ extern "C" {
 	/**
 	 * Same as XmfWebMMuxer_Remux, with options.
 	 *
+	 * This is for a recording that was only interrupted. When something in the middle of the file is damaged or missing, this can
+	 * return 0 although the copy stops there. XmfWebM_CheckFile finds this, and XmfWebM_RepairFile also copies the rest.
+	 *
 	 * @param flags  Values of XmfWebMRemuxFlags, or 0 for the same file as XmfWebMMuxer_Remux.
 	 * @return 0, or -1001 if a file cannot be opened, -1002 if the input is invalid, -1003 if the output cannot be written,
 	 *         -1011 if frames are compressed or encrypted, or 1 for another error, such as an unknown flag.

@@ -141,6 +141,7 @@ fn exports_are_listed() {
         include_str!("../src/webm.rs"),
         include_str!("../src/webm_edit.rs"),
         include_str!("../src/webm_reader.rs"),
+        include_str!("../src/webm_repair.rs"),
         include_str!("../src/webm_writer.rs"),
         include_str!("../../xpp-ffi-ycbcr/src/lib.rs"),
     ];

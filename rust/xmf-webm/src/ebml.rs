@@ -6,6 +6,14 @@ pub(crate) const UNKNOWN_SIZE: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x
 /// Size of the smallest Void element.
 pub(crate) const SMALLEST_VOID: usize = 2;
 
+/// IDs of elements that can be in the segment or its clusters, and that this crate ignores.
+pub(crate) mod other_id {
+    pub(crate) const CRC_32: u32 = 0xBF;
+    pub(crate) const SILENT_TRACKS: u32 = 0x5854;
+    pub(crate) const POSITION: u32 = 0xA7;
+    pub(crate) const ENCRYPTED_BLOCK: u32 = 0xAF;
+}
+
 /// Element IDs, including their length marker.
 pub(crate) mod id {
     pub(crate) const EBML: u32 = 0x1A45_DFA3;

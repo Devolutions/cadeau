@@ -28,6 +28,8 @@ pub(super) struct OwnedFrame {
 pub(super) struct Output<W> {
     muxer: Muxer<W>,
     timecode_scale_ns: u64,
+    /// How late a frame can be.
+    window_ns: u64,
     /// By time, then in the order in which they came.
     waiting: BTreeMap<(u64, u64), OwnedFrame>,
     count: u64,
@@ -36,7 +38,12 @@ pub(super) struct Output<W> {
 
 impl<W: Write + Seek> Output<W> {
     pub(super) fn new(writer: W, header: SegmentHeader) -> Result<Self, MuxError> {
+        Self::with_window(writer, header, WINDOW_NS)
+    }
+
+    pub(super) fn with_window(writer: W, header: SegmentHeader, window_ns: u64) -> Result<Self, MuxError> {
         Ok(Self {
+            window_ns,
             timecode_scale_ns: header.timecode_scale_ns,
             muxer: Muxer::new_seekable(writer, header)?,
             waiting: BTreeMap::new(),
@@ -49,7 +56,7 @@ impl<W: Write + Seek> Output<W> {
         self.latest_ns = self.latest_ns.max(frame.timestamp_ns);
         self.waiting.insert((frame.timestamp_ns, self.count), frame);
         self.count += 1;
-        self.write_until(self.latest_ns.saturating_sub(WINDOW_NS))
+        self.write_until(self.latest_ns.saturating_sub(self.window_ns))
     }
 
     fn write_until(&mut self, limit_ns: u64) -> Result<(), MuxError> {

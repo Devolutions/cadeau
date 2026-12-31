@@ -154,7 +154,7 @@ pub fn webm_split(
     usize::try_from(count).map_err(|_| WebmError::Unexpected)
 }
 
-fn to_c_path(path: &Path) -> Result<CString, WebmError> {
+pub(super) fn to_c_path(path: &Path) -> Result<CString, WebmError> {
     let path = path.to_str().and_then(|path| CString::new(path).ok());
     path.ok_or(WebmError::BadArgument)
 }

@@ -63,7 +63,10 @@ mod text;
 mod vp9;
 
 pub use av1::Av1Config;
-pub use edit::{cut, cut_file, join, join_files, split, split_file, JoinError, Part, SplitLimits};
+pub use edit::{
+    check_file, cut, cut_file, join, join_files, repair_file, repair_file_and_check_pictures, split, split_file,
+    JoinError, Part, Problem, ProblemKind, Recovery, SplitLimits,
+};
 pub use encoding::TrackEncoding;
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
