@@ -23,6 +23,7 @@ use xmf_vorbis as _;
 use xmf_webm::{Chapter, CodecId, Frame, Muxer, Reader, SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber};
 
 const MS: u64 = 1_000_000;
+const HOUR: u64 = 3_600_000 * MS;
 /// Width and height of the box that the tests make black, from the corner of the picture.
 const BOX: usize = 64;
 
@@ -729,4 +730,46 @@ fn another_codec_and_container_can_be_used() {
             }
         }
     }
+}
+
+/// Converts a recording whose first picture stays for some hours. Returns the times of the new pictures.
+fn times_after_a_long_picture(hours: u64, to: VideoCodec) -> Result<Vec<u64>, RewriteError> {
+    let mut video = encode(VideoCodec::Vp8);
+    video.truncate(3);
+    for (packet, time_ns) in video.iter_mut().skip(1).zip([hours * HOUR, hours * HOUR + STEP_NS]) {
+        packet.time_ns = time_ns;
+    }
+    let input = TempFile::with(&format!("rewrite-{hours}-hours-{to}"), &webm(VideoCodec::Vp8, &video));
+    let (output, result) = rewrite(&input.0, &mut Converter(to));
+    assert_eq!(result?.encoded_pictures, 3);
+    let levels = levels(&output.0);
+    for (time_ns, _, outside) in &levels {
+        let index = match time_ns.checked_sub(hours * HOUR) {
+            None => 0,
+            Some(0) => 1,
+            Some(_) => 2,
+        };
+        assert!(is_near(*outside, level(index)), "{to}: {outside} at {time_ns}");
+    }
+    Ok(levels.iter().map(|level| level.0).collect())
+}
+
+#[test]
+fn long_pictures_are_encoded_every_5_hours() {
+    for to in CODECS {
+        for (hours, repeated) in [(4, 1), (6, 2), (14, 3)] {
+            let mut expected: Vec<_> = (0..repeated).map(|index| index * 5 * HOUR).collect();
+            expected.extend([hours * HOUR, hours * HOUR + STEP_NS]);
+            assert_eq!(
+                times_after_a_long_picture(hours, to).unwrap(),
+                expected,
+                "{to}, {hours} hours"
+            );
+        }
+    }
+    // Such a time comes from damage.
+    let years = 100 * 365 * 24;
+    assert_eq!(times_after_a_long_picture(years, VideoCodec::Vp9).unwrap().len(), 3);
+    let error = times_after_a_long_picture(years, VideoCodec::H264).unwrap_err();
+    assert!(matches!(error, RewriteError::Mp4(_)), "{error:?}");
 }

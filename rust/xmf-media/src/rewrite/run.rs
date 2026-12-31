@@ -9,6 +9,13 @@ use super::{report, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewr
 use crate::checker::checking_threads;
 use crate::{Colors, DecodeError, EncodeError, Error, VideoCodec, VideoDecoder};
 
+/// Longest time of an encoded picture, in nanoseconds: 5 hours. A longer one is encoded several times, since MP4 players do not
+/// support more than 6 hours between two pictures.
+const MAX_SHOWN_NS: u64 = 5 * 3600 * 1_000_000_000;
+
+/// Longest time that is divided, in nanoseconds: 100 days. Above, it comes from damage, and would take too long.
+const MAX_DIVIDED_NS: u64 = 100 * 24 * 3600 * 1_000_000_000;
+
 /// Second reading of the recording, which writes the copy.
 pub(super) struct Run<'a, R> {
     rewrite: &'a mut R,
@@ -206,13 +213,24 @@ impl<'a, R: Rewrite> Run<'a, R> {
         });
         let start_ns = shown.start.saturating_sub(current.start_ns);
         let end_ns = start_ns.saturating_add(shown.end - shown.start);
-        let packet = current.encoder.encode(&picture, start_ns..end_ns)?;
-        if is_first && !packet.is_key_frame {
-            // Players would need pictures from before.
-            return Err(EncodeError::Failed.into());
+        let max_shown_ns = if end_ns - start_ns > MAX_DIVIDED_NS {
+            u64::MAX
+        } else {
+            MAX_SHOWN_NS
+        };
+        let mut part = 0;
+        while part < end_ns - start_ns {
+            let part_start = start_ns + part;
+            let part_end = end_ns.min(part_start.saturating_add(max_shown_ns));
+            let packet = current.encoder.encode(&picture, part_start..part_end)?;
+            if is_first && part == 0 && !packet.is_key_frame {
+                // Players would need pictures from before.
+                return Err(EncodeError::Failed.into());
+            }
+            self.output
+                .write_video(self.rewrite, time_ns + part, packet.is_key_frame, packet.data, &[])?;
+            part = part_end - start_ns;
         }
-        self.output
-            .write_video(self.rewrite, time_ns, packet.is_key_frame, packet.data, &[])?;
         self.summary.encoded_pictures += 1;
         Ok(())
     }
