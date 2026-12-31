@@ -12,7 +12,7 @@ use xmf_aes::Aes128;
 use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
 use xmf_webm::{
-    Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Reader, SegmentHeader, Tag, TagTarget,
+    Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader, SegmentHeader, Tag, TagTarget,
     TextCue, TextKind, Track,
 };
 
@@ -384,6 +384,119 @@ fn remux_keeps_everything() {
     assert!(with_file("info", &output, &[])
         .stdout
         .contains("20 frames, 4 key frames"));
+}
+
+/// Matroska file with these codecs, and an attached file.
+fn matroska(codecs: &[&str]) -> Vec<u8> {
+    let other = |id: &str| CodecId::Other(id.into());
+    let mut header = SegmentHeader::new("test");
+    for id in codecs {
+        header
+            .add_track(match *id {
+                "V_VP8" => Track::video(CodecId::Vp8, Dimensions::new(640, 480)),
+                "S_TEXT/UTF8" => Track::srt(),
+                _ if id.starts_with('V') => Track::video(other(id), Dimensions::new(640, 480)),
+                _ => Track::audio(other(id), 48_000.0, 2),
+            })
+            .unwrap();
+    }
+    let tracks: Vec<_> = (0..codecs.len())
+        .map(|index| header.track_number(index).unwrap())
+        .collect();
+    let mut muxer = Muxer::new_live(Vec::new(), header).unwrap();
+    for index in 0..5 {
+        for (track, codec) in tracks.iter().zip(codecs) {
+            let mut packet = Packet::new(Frame {
+                track: *track,
+                timestamp_ns: index * 40 * MS,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data: if *codec == "V_VP8" {
+                    b"\x10\0\0\x9D\x01\x2A\x80\x02\xE0\x01"
+                } else {
+                    b"<b>text</b>"
+                },
+            });
+            packet.duration_ns = Some(30 * MS).filter(|_| codec.starts_with('S'));
+            muxer.write_packet(packet).unwrap();
+        }
+    }
+    let mut data = muxer.finalize().unwrap();
+    let element = |id: &[u8], content: &[u8]| {
+        let size = 0x80 | u8::try_from(content.len()).unwrap();
+        [id, &[size], content].concat()
+    };
+    let attached = [
+        element(b"\x46\x6E", b"a\x1Bb.ttf"),
+        element(b"\x46\x60", b"font/ttf"),
+        element(b"\x46\xAE", b"\x01"),
+        element(b"\x46\x5C", b"font"),
+    ]
+    .concat();
+    let attached = element(b"\x19\x41\xA4\x69", &element(b"\x61\xA7", &attached));
+    // The first thing in the segment, after its size of 8 bytes.
+    let segment = data.windows(4).position(|bytes| bytes == b"\x18\x53\x80\x67").unwrap();
+    data.splice(segment + 12..segment + 12, attached);
+    data
+}
+
+#[test]
+fn matroska_files_become_webm() {
+    const LOST_FILE: &str = "Left out the attached file \"a\\u{1b}b.ttf\"\n";
+    let folder = Folder::new("matroska");
+    let doc_type = |path: &Path| {
+        let data = fs::read(path).unwrap();
+        let has = |name: &[u8]| data[..64].windows(name.len()).any(|bytes| bytes == name);
+        (has(b"webm"), has(b"matroska"))
+    };
+    let path = folder.file("a.mkv", &matroska(&["V_VP8", "S_TEXT/UTF8"]));
+    assert_eq!(doc_type(&path), (false, true));
+    let output = folder.path("a.WebM");
+    let result = to_file("remux", &path, &output, &[]);
+    result.check_success();
+    assert_eq!(result.stdout, LOST_FILE);
+    assert_eq!(doc_type(&output), (true, false));
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(
+        info.contains("5 frames") && info.contains("WebVTT") && info.contains("5 texts"),
+        "{info}"
+    );
+    with_file("check", &output, &[]).check_success();
+
+    // Another name keeps the format, and all the tracks.
+    let path = folder.file("b.mkv", &matroska(&["V_MPEG4/ISO/AVC", "V_VP8", "A_AAC"]));
+    let output = folder.path("copy.mkv");
+    let result = to_file("remux", &path, &output, &[]);
+    result.check_success();
+    assert_eq!(result.stdout, "");
+    assert_eq!(doc_type(&output), (false, true));
+    let reader = Reader::new(File::open(&output).unwrap()).unwrap();
+    assert_eq!(reader.header().tracks.len(), 3);
+
+    let output = folder.path("b.webm");
+    to_file("remux", &path, &output, &[]).check_failure(
+        1,
+        "track 1 (video, V_MPEG4/ISO/AVC), track 3 (audio, A_AAC): use \"--leave-out-tracks\"",
+    );
+    assert!(!output.exists());
+    let result = to_file("remux", &path, &output, &["--leave-out-tracks"]);
+    result.check_success();
+    let lost = "Left out track 1 (video, V_MPEG4/ISO/AVC)\nLeft out track 3 (audio, A_AAC)\n";
+    assert_eq!(result.stdout, format!("{lost}{LOST_FILE}"));
+    let reader = Reader::new(File::open(&output).unwrap()).unwrap();
+    assert_eq!(reader.header().tracks.len(), 1);
+
+    // No option helps when nothing would be left.
+    let path = folder.file("c.mkv", &matroska(&["V_MPEG4/ISO/AVC", "A_AAC"]));
+    let output = folder.path("c.webm");
+    let result = to_file("remux", &path, &output, &[]);
+    result.check_failure(1, "track 1 (video, V_MPEG4/ISO/AVC), track 2 (audio, A_AAC)");
+    assert!(!result.stderr.contains("--leave-out-tracks"), "{result:?}");
+    to_file("remux", &path, &output, &["--leave-out-tracks"]).check_failure(1, "there is no frame to copy");
+    assert_eq!(
+        folder.names(),
+        ["a.WebM", "a.mkv", "b.mkv", "b.webm", "c.mkv", "copy.mkv"]
+    );
 }
 
 #[test]
@@ -1259,6 +1372,7 @@ fn damaged_files_are_harmless() {
         recordings::recording(VideoCodec::H264),
         encrypt(&rich(None)),
         encrypt(&recordings::recording(VideoCodec::Vp8)),
+        matroska(&["V_VP8", "S_TEXT/UTF8", "A_AAC"]),
     ];
     let mut state = 1u64;
     let mut random = |end: usize| {
@@ -1301,9 +1415,9 @@ fn damaged_files_are_harmless() {
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\r' | '\n')));
         }
-        let output = folder.path("b.bmp");
         for (command, options) in [
             ("remux", &[][..]),
+            ("remux", &["--leave-out-tracks"]),
             ("picture", &["--at", "1.5", "--key", key]),
             ("cut", &["--start", "1", "--end", "2"]),
             ("split", &["--max-time", "1"]),
@@ -1314,6 +1428,8 @@ fn damaged_files_are_harmless() {
             ("encrypt", &["--key", key, "--old-key", key]),
             ("decrypt", &["--key", key]),
         ] {
+            // Only the name tells to make a WebM file from a Matroska one.
+            let output = folder.path(if command == "remux" { "b.webm" } else { "b.bmp" });
             let result = to_file(command, &path, &output, options);
             let is_expected =
                 matches!(result.code, 0 | 1) || (matches!(command, "repair" | "thumbnails") && result.code == 3);

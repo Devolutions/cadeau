@@ -258,16 +258,23 @@ What is damaged is left out without telling it: use "cadeau check" before.
 pub(crate) const REMUX: &str = r#"Copies a recording without encoding it again. The copy has a duration, and
 its index is at the start, so that players can seek in it.
 
-Usage: cadeau remux FILE -o OUTPUT
+Usage: cadeau remux FILE -o OUTPUT [--leave-out-tracks]
 
 Options:
-  -o, --output OUTPUT  The copy
-      --force          Replaces this file if it exists
-  -h, --help           Prints this text
+  -o, --output OUTPUT     The copy
+      --leave-out-tracks  Makes a WebM file without the video and audio that it
+                          cannot have. This is an error by default
+      --force             Replaces this file if it exists
+  -h, --help              Prints this text
 
 This is for recordings that were interrupted, or that a browser made. The copy
 has everything: sound, events, tags and chapters. MP4 files only keep their
 first video track.
+
+A Matroska file (.mkv) becomes a WebM file if the name of the output ends with
+.webm. This works for VP8, VP9, AV1, Opus and Vorbis. SRT subtitles become
+WebVTT ones, without their colors. Other subtitles and attached files are left
+out, and this tells which ones. The index of such a copy is at its end.
 
 What is damaged is left out without telling it: use "cadeau check" before.
 "#;

@@ -1,31 +1,46 @@
 //! `cadeau remux`
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 
 use xmf_media::Container;
-use xmf_webm::RemuxOptions;
+use xmf_webm::{
+    convert_to_webm, CodecId, LeftOutTrack, Reader, RemuxError, RemuxOptions, Track, TrackKind, UnsupportedTracks,
+};
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::new_file::{Existing, Output};
+use crate::text::{clean, quoted};
 
-pub(crate) const OPTIONS: &[Opt] = &[OUTPUT, FORCE];
+const LEAVE_OUT_TRACKS: Opt = Opt::flag("--leave-out-tracks");
 
-pub(crate) fn run(mut args: Args, _stdout: &mut dyn Write) -> Result<Outcome, Failure> {
+pub(crate) const OPTIONS: &[Opt] = &[LEAVE_OUT_TRACKS, OUTPUT, FORCE];
+
+pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
     let path = args.take_file()?;
     let output = args.take_output()?;
     let existing = Existing::from_force(args.has(FORCE.name));
+    let unsupported = if args.has(LEAVE_OUT_TRACKS.name) {
+        UnsupportedTracks::LeaveOut
+    } else {
+        UnsupportedTracks::Refuse
+    };
     let (file, container) = input::open(&path)?;
     // On Windows, the copy needs a file that nothing else has open for writing.
     drop(file);
     let output = Output::create(output, existing, &[&path])?;
+    let mut left_out = Vec::new();
     if container == Container::Mp4 {
         xmf_mp4::remux_file(&path, output.part()).map_err(|error| match error {
             xmf_mp4::RemuxError::Open(error) => Failure::read(&path, &error),
             xmf_mp4::RemuxError::Parse(error) => Failure::read(&path, &error),
             error => Failure::write(output.path(), &error),
         })?;
+    } else if let Some(reader) = open_matroska(&path, output.path())? {
+        left_out = convert(reader, &path, &output, unsupported)?;
     } else {
         let mut options = RemuxOptions::default();
         options.keep_all = true;
@@ -34,5 +49,74 @@ pub(crate) fn run(mut args: Args, _stdout: &mut dyn Write) -> Result<Outcome, Fa
             .map_err(|error| Failure::copy(&path, output.path(), &error))?;
     }
     output.finish()?;
+    for what in left_out {
+        writeln!(stdout, "Left out {what}").map_err(Failure::Stdout)?;
+    }
     Ok(Outcome::Done)
+}
+
+/// Opens a Matroska file that must become a WebM one, from the name of the output. Returns `None` for other copies.
+fn open_matroska(path: &Path, output: &Path) -> Result<Option<Reader<File>>, Failure> {
+    let is_webm = |extension: &std::ffi::OsStr| extension.eq_ignore_ascii_case("webm");
+    if !output.extension().is_some_and(is_webm) {
+        return Ok(None);
+    }
+    let file = File::open(path).map_err(|error| Failure::read(path, &error))?;
+    let reader = Reader::new_matroska(file).map_err(|error| Failure::read(path, &error))?;
+    Ok(Some(reader).filter(Reader::is_matroska))
+}
+
+/// Copies a Matroska file to a WebM one. Returns what was left out.
+fn convert(
+    mut reader: Reader<File>,
+    path: &Path,
+    output: &Output,
+    unsupported: UnsupportedTracks,
+) -> Result<Vec<String>, Failure> {
+    let part = File::create(output.part()).map_err(|error| Failure::write(output.path(), &error))?;
+    let (_, tracks) = convert_to_webm(&mut reader, BufWriter::new(part), unsupported).map_err(|error| match error {
+        RemuxError::Unsupported { left_out } => refused(path, &reader.header().tracks, &left_out),
+        error => Failure::copy(path, output.path(), &error),
+    })?;
+    let files = reader.attachments().iter().map(|attachment| {
+        let name = String::from_utf8_lossy(&attachment.name);
+        format!("the attached file \"{}\"", clean(&name))
+    });
+    let tracks = tracks.iter().map(|track| format!("track {}", describe(track)));
+    Ok(tracks.chain(files).collect())
+}
+
+/// Error for video or audio that a WebM file cannot have.
+fn refused(path: &Path, tracks: &[Track], left_out: &[LeftOutTrack]) -> Failure {
+    // Texts are left out without the option.
+    let is_refused = |track: &&LeftOutTrack| matches!(track.kind, TrackKind::Video | TrackKind::Audio);
+    let refused: Vec<_> = left_out.iter().filter(is_refused).map(describe).collect();
+    let is_other = |track: &Track| track.is_text() || matches!(track.codec_id, CodecId::Other(_));
+    let advice = if tracks.iter().all(is_other) {
+        ""
+    } else {
+        ": use \"--leave-out-tracks\" to copy the others"
+    };
+    Failure::Work(format!(
+        "{} has video or audio that cannot be copied to a WebM file, track {}{advice}",
+        quoted(path),
+        refused.join(", track ")
+    ))
+}
+
+/// Returns the number of a track, and what it is.
+fn describe(track: &LeftOutTrack) -> String {
+    let kind = match track.kind {
+        TrackKind::Video => "video",
+        TrackKind::Audio => "audio",
+        TrackKind::Text => "text",
+        _ => "other",
+    };
+    let codec = String::from_utf8_lossy(&track.codec_id);
+    let codec = if codec.is_empty() {
+        "unknown codec".into()
+    } else {
+        clean(&codec)
+    };
+    format!("{} ({kind}, {codec})", track.number)
 }
