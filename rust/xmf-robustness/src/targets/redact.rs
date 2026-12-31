@@ -17,8 +17,12 @@ use crate::input::Input;
 /// Largest value of a color where it is black, after the loss of the encoder.
 const MAX_BLACK: u8 = 40;
 
-/// What is around an area leaves traces up to this number of pixels inside. Smaller areas are only black on average.
+/// What is around an area leaves traces up to this number of pixels inside. Smaller areas are only dark on average.
 const EDGE: u32 = 16;
+
+/// Largest average of the values of a color in an area that only has edges. The library allows 32 for the brightness and for the
+/// colors, which can be this in RGB. There is much less from 8 pixels.
+const MAX_DARK: u64 = 105;
 
 /// Pictures up to this number of pixels are checked.
 const MAX_PIXELS: u32 = 1 << 20;
@@ -127,6 +131,9 @@ fn check_hidden(copy: &Path, area: &RedactArea, size: (u32, u32)) {
         } else {
             (0..shown.size.0, 0..shown.size.1)
         };
+        // The areas of the library have even sides.
+        let even = |side: Range<u32>, end: u32| side.start & !1..side.end.next_multiple_of(2).min(end);
+        let (columns, rows) = (even(columns, shown.size.0), even(rows, shown.size.1));
         let inside = |side: &Range<u32>| side.start + EDGE..side.end.saturating_sub(EDGE);
         let has_inside = !inside(&columns).is_empty() && !inside(&rows).is_empty();
         let (columns, rows) = if has_inside {
@@ -145,7 +152,11 @@ fn check_hidden(copy: &Path, area: &RedactArea, size: (u32, u32)) {
         }
         let average = sum / (columns.len() as u64 * rows.len() as u64);
         assert!(
-            average <= u64::from(MAX_BLACK) && (max <= MAX_BLACK || !has_inside),
+            if has_inside {
+                max <= MAX_BLACK
+            } else {
+                average <= MAX_DARK
+            },
             "the picture at {} ns shows something: up to {max}, {average} on average",
             shown.time_ns
         );
