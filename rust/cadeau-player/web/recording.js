@@ -3,7 +3,7 @@
 // The file is an address or a Blob. Only the needed parts are downloaded, with range requests.
 
 // The module takes blocks of 64 KiB, and asks for them by their start.
-const FIRST_LENGTH = 64 * 1024;
+const BLOCK_LENGTH = 64 * 1024;
 const NEXT_LENGTH = 4 * 1024 * 1024;
 const EVENTS_PER_CALL = 5000;
 
@@ -174,13 +174,13 @@ export class Recording {
     const recording = new Recording();
     recording.#signal = signal;
     recording.#file = source instanceof Blob ? new LocalFile(source) : new RemoteFile(source, signal);
-    const [module, start] = await Promise.all([loadModule(), readAgain(recording.#file, 0, FIRST_LENGTH, signal)]);
+    const [module, start] = await Promise.all([loadModule(), readAgain(recording.#file, 0, BLOCK_LENGTH, signal)]);
     signal.throwIfAborted();
     const reader = new module.EventReader(recording.#file.length);
     recording.#reader = reader;
     reader.push(0, new Uint8Array(start));
     try {
-      await recording.#call(() => reader.open(), FIRST_LENGTH);
+      await recording.#call(() => reader.open(), BLOCK_LENGTH);
     } catch (error) {
       recording.close();
       throw error;
@@ -196,6 +196,22 @@ export class Recording {
     return recording;
   }
 
+  /** Where the list of the events is, or the whole file without one. */
+  get #eventsRange() {
+    return this.#reader.eventList ?? [0, this.length];
+  }
+
+  /** Whether the events are in a list, so that the rest of the file is not needed. */
+  get hasEventList() {
+    return this.#reader.eventList !== undefined;
+  }
+
+  /** How many bytes reading the events downloads, or nearly. */
+  get eventsLength() {
+    const [start, end] = this.#eventsRange;
+    return end - start;
+  }
+
   /** Calls a function of the module until it has all the parts of the file that it needs, which are larger and larger. */
   async #call(call, length) {
     for (;;) {
@@ -207,6 +223,11 @@ export class Recording {
       }
       if (missing === undefined) {
         return;
+      }
+      const [start, end] = this.#reader.eventList ?? [];
+      if (missing + BLOCK_LENGTH > start && missing < end) {
+        // The whole list is needed, and nothing after it.
+        length = Math.min(Math.ceil((end - missing) / BLOCK_LENGTH) * BLOCK_LENGTH, NEXT_LENGTH);
       }
       const bytes = new Uint8Array(await readAgain(this.#file, missing, length, this.#signal));
       this.#signal.throwIfAborted();
@@ -224,13 +245,16 @@ export class Recording {
   }
 
   /**
-   * Reads the events, by groups. The whole file is downloaded.
+   * Reads the events, by groups. Without a list, the whole file is downloaded.
+   *
+   * This stops when the list is damaged. `hasEventList` is then false, and the next call downloads the whole file.
    *
    * @returns {AsyncGenerator<{ events: RecordingEvent[], progress: number }>}
    */
   async *events() {
-    while (!this.#reader.isDone) {
-      await this.#call(() => this.#reader.readEvents(EVENTS_PER_CALL), NEXT_LENGTH);
+    const { hasEventList } = this;
+    while (!this.#reader.isDone && hasEventList === this.hasEventList) {
+      await this.#call(() => this.#reader.readEvents(EVENTS_PER_CALL), hasEventList ? BLOCK_LENGTH : NEXT_LENGTH);
       const taken = this.#reader.takeEvents();
       const texts = taken.takeTexts();
       const events = Array.from(taken.takeTimes(), (time, i) => ({
@@ -239,7 +263,8 @@ export class Recording {
         text: texts[2 * i + 1],
       }));
       taken.free();
-      yield { events, progress: Math.min(this.#position / this.length, 1) };
+      const [start, end] = this.#eventsRange;
+      yield { events, progress: Math.min(Math.max(0, (this.#position - start) / (end - start)), 1) };
     }
   }
 

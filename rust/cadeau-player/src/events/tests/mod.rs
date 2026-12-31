@@ -33,12 +33,23 @@ fn pictures() -> impl Iterator<Item = (u64, bool, Vec<u8>)> {
     (0..200u64).map(|number| {
         let is_key = number % 10 == 0;
         let len = if is_key { 100_000 } else { 500 };
-        (number * 100 * MS, is_key, vec![number.to_le_bytes()[0]; len])
+        let mut data = vec![number.to_le_bytes()[0]; len];
+        if is_key {
+            // The start of a key frame of VP8, which tells whether a key is right.
+            data[..10].copy_from_slice(b"\x10\0\0\x9D\x01\x2A\x40\0\x40\0");
+        }
+        (number * 100 * MS, is_key, data)
     })
 }
 
 fn webm(is_encrypted: bool, is_live: bool) -> Vec<u8> {
+    webm_with(is_encrypted, is_live, false)
+}
+
+/// Makes a file with a list of its events, or with another text next to them.
+fn webm_with(is_encrypted: bool, is_live: bool, has_event_list: bool) -> Vec<u8> {
     let mut header = SegmentHeader::new("test");
+    header.has_event_list = has_event_list;
     header.title = Some(b"My title".to_vec());
     header.tags = vec![Tag::new("USER", "José")];
     if !is_live {
@@ -54,7 +65,7 @@ fn webm(is_encrypted: bool, is_live: bool) -> Vec<u8> {
     let mut other = Track::text(TextKind::Metadata);
     other.name = Some(b"Cadeau signatures".to_vec());
     let video = header.add_track(video).expect("add the video");
-    let other = header.add_track(other).expect("add another text");
+    let other = (!has_event_list).then(|| header.add_track(other).expect("add another text"));
     let text = header.add_track(text).expect("add the events");
 
     let output = Cursor::new(Vec::new());
@@ -81,10 +92,12 @@ fn webm(is_encrypted: bool, is_live: bool) -> Vec<u8> {
             let mut cue = TextCue::new(&event.text);
             cue.identifier = &event.kind;
             muxer.write_text(text, time_ns, Some(0), &cue).expect("write an event");
-            let cue = TextCue::new("signature");
-            muxer
-                .write_text(other, time_ns, Some(0), &cue)
-                .expect("write another text");
+            if let Some(other) = other {
+                let cue = TextCue::new("signature");
+                muxer
+                    .write_text(other, time_ns, Some(0), &cue)
+                    .expect("write another text");
+            }
         }
     }
     muxer.finalize().expect("finish the file").into_inner()
@@ -235,11 +248,68 @@ fn it_reads_the_events_of_mp4_files_piece_by_piece() {
 #[test]
 fn a_wrong_key_gives_no_event() {
     let file = webm(true, false);
-    for key in [None, Some(&[8; 16])] {
-        let (reader, found, _) = read(&file, key, 1).expect("read");
-        assert!(found.len() < 5, "{found:?}");
-        assert!(reader.unreadable_count() > 40);
+    let with_list = webm_with(true, false, true);
+    for file in [&file, &with_list] {
+        let (reader, found, _) = read(file, None, 1).expect("read");
+        assert_eq!((found, reader.unreadable_count()), (Vec::new(), 50));
+        // The events alone would not tell it: with some of these keys, one of them becomes another text.
+        for value in 8..100 {
+            let (reader, found, _) = read(file, Some(&[value; 16]), 1).expect("read");
+            assert_eq!((found, reader.unreadable_count()), (Vec::new(), 1), "{value}");
+        }
     }
+}
+
+#[test]
+fn a_list_avoids_reading_the_whole_file() {
+    for is_encrypted in [false, true] {
+        let key = is_encrypted.then_some(&KEY);
+        let file = webm_with(is_encrypted, false, true);
+        let (reader, found, request_count) = read(&file, key, 1).expect("read");
+        assert_eq!(found, events());
+        assert_eq!(reader.unreadable_count(), 0);
+        check_details(reader.details(), true, false);
+        let range = reader.details().event_list.clone().expect("a list");
+        assert!(
+            range.end - range.start < 5000 && range.end <= file.len() as u64,
+            "{range:?}"
+        );
+        // The start, where the video tells whether the key is right, and the end.
+        assert!(request_count <= 5, "{request_count} of {} blocks", file.len() / 65536);
+
+        // Without its end, the file has no list, but the events before it.
+        let short = &file[..file.len() / 2];
+        let (reader, found, _) = read(short, key, 1).expect("read");
+        assert_eq!(reader.details().event_list, None);
+        assert_eq!(found, events()[..found.len()]);
+        assert!((20..30).contains(&found.len()), "{}", found.len());
+    }
+}
+
+#[test]
+fn a_damaged_list_is_not_used() {
+    let mut file = webm_with(false, false, true);
+    let (reader, ..) = read(&file, None, 1).expect("read");
+    let range = reader.details().event_list.clone().expect("a list");
+    let middle = usize::try_from(range.start.midpoint(range.end)).expect("small file");
+    file[middle..middle + 40].fill(0xFF);
+
+    let mut reader = EventReader::new(file.len() as u64);
+    let mut request_count = 0;
+    call(&file, &mut reader, &mut request_count, 1, EventReader::open).expect("open");
+    assert_eq!(reader.details().event_list, Some(range));
+    let read_some = |reader: &mut EventReader| reader.read_events(1000);
+    let progress = call(&file, &mut reader, &mut request_count, 1, read_some);
+    assert_eq!(progress, Ok(Progress::More));
+    assert_eq!(
+        (reader.take_events(), &reader.details().event_list),
+        (Vec::new(), &None)
+    );
+    // Nothing else was read until now, so that the page can ask before.
+    assert!(request_count <= 5);
+    let progress = call(&file, &mut reader, &mut request_count, 1, read_some);
+    assert_eq!(progress, Ok(Progress::Done));
+    assert_eq!(reader.take_events(), events());
 }
 
 #[test]
@@ -253,7 +323,14 @@ fn other_files_are_refused() {
 
 #[test]
 fn damaged_files_end() {
-    let files = [webm(false, false), webm(true, false), mp4(false), mp4(true)];
+    let files = [
+        webm(false, false),
+        webm(true, false),
+        webm_with(false, false, true),
+        webm_with(true, false, true),
+        mp4(false),
+        mp4(true),
+    ];
     let mut random = 1u32;
     for file in &files {
         for _ in 0..60 {

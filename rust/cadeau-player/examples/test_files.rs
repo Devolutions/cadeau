@@ -125,6 +125,7 @@ fn events() -> impl Iterator<Item = (u64, String, String)> {
 
 fn write_webm(path: &Path, pictures: &[Picture], is_encrypted: bool, is_live: bool) -> Result<()> {
     let mut header = SegmentHeader::new("cadeau-player");
+    header.has_event_list = !is_live;
     header.tags = vec![Tag::new("USER", "<b>José</b>")];
     if !is_live {
         header.chapters = vec![

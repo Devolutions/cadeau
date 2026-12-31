@@ -76,8 +76,8 @@ export interface PlayerOptions {
   /** The events, or the address of a file that `cadeau events FILE --json` made. By default, they come from the recording. */
   events?: string | URL | EventFile | RecordingEvent[];
   /**
-   * Whether to read the events of the recording, which downloads all of it. By default, this happens up to 100 MB. Above, the
-   * player shows a button. The events of a `Blob` are always read by default.
+   * Whether to read the events of the recording. If it has a list of them, only this is downloaded. Otherwise, all of it is: by
+   * default, this happens up to 100 MB, and the player shows a button above. The events of a `Blob` are always read by default.
    */
   readEvents?: boolean;
   /** Finds the key of an encrypted recording, which has 16 bytes. It is called once for each ID. */

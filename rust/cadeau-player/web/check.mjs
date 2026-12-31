@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,6 +30,13 @@ const browserPath =
 
 const KEY = "0123456789abcdef";
 const EVENT_COUNT = 120;
+
+/** Makes the list of the events of a file wrong. It is between two marks, near the end. */
+function damageList(file) {
+  const [first, last] = [file.indexOf("CADEAU_EVENTS"), file.lastIndexOf("CADEAU_EVENTS")];
+  assert.ok(first > 0 && last > first);
+  return file.fill(0xff, first + 100, first + 140);
+}
 
 /** What the server does instead of giving a file, for one test. */
 let intercept = () => false;
@@ -186,6 +193,12 @@ async function open(options) {
 const ready = () => run(() => window.player.ready);
 const eventsRead = () => until("the events", () => window.log.isRead);
 const time = () => run(() => window.player.currentTime);
+
+/** How many bytes the player asked for. The browser asks for the video itself without an end. */
+const askedLength = () =>
+  requests
+    .map(({ range }) => /^bytes=(\d+)-(\d+)$/.exec(range ?? ""))
+    .reduce((sum, range) => sum + (range ? range[2] - range[1] + 1 : 0), 0);
 
 /** Waits for the picture of the position, and checks the second that its color tells. */
 async function checkSecond(expected) {
@@ -375,6 +388,32 @@ const tests = {
     await open({ file: "encrypted.webm" });
     await until("the errors", () => window.log.errors.length === 2);
     assert.deepEqual((await run(() => window.log.errors)).sort(), [["encrypted", false], ["encrypted", true]]);
+  },
+
+  async "a list of the events"() {
+    const { length } = readFileSync(join(files, "clear.webm"));
+    for (const [file, key] of [["clear.webm"], ["encrypted.webm", KEY]]) {
+      await open({ file, key });
+      await eventsRead();
+      assert.equal(await run(() => window.player.events.length), EVENT_COUNT);
+      assert.ok(askedLength() < 6 * 65536 && askedLength() < length / 2, `${askedLength()} of ${length} bytes`);
+    }
+    // The other files are read whole.
+    await open({ file: "live.webm" });
+    await eventsRead();
+    assert.ok(askedLength() > 0.9 * length);
+    // So is a file whose list is damaged.
+    writeFileSync(join(files, "damaged-list.webm"), damageList(readFileSync(join(files, "clear.webm"))));
+    for (const readEvents of [undefined, false]) {
+      await open({ file: "damaged-list.webm", readEvents });
+      if (readEvents === false) {
+        await until("the button", () => window.find(".read") && !window.find(".read").hidden);
+        await click(...(await centerOf(".read")));
+      }
+      await eventsRead();
+      assert.equal(await run(() => window.player.events.length), EVENT_COUNT);
+      assert.deepEqual(await run(() => window.log.errors), []);
+    }
   },
 
   async "a file that was not finished"() {

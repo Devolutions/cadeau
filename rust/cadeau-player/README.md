@@ -23,9 +23,11 @@ and the chapters in the file.
 the computer.
 
 - **Files**: WebM with VP8, VP9 or AV1, and MP4 with H.264, if the browser plays them.
-- **Events**: they come from the file, or from the option `events`, with what `cadeau events FILE --json` writes. WebM and MP4 files have
-  their events between the pictures, so the player downloads the whole file to find them. It does this by itself up to 100 MB, which
-  takes about 1.3 seconds without counting the network. Above, it shows a button. Give `events` for long recordings.
+- **Events**: they come from the file, or from the option `events`, with what `cadeau events FILE --json` writes. A WebM recording that was
+  finished has a list of them at its end, and the player only downloads this. Other files have their events between the pictures: MP4,
+  signed recordings, those that were interrupted, and those of older versions. The player then downloads the whole file. It does this by
+  itself up to 100 MB, which takes about 1.3 seconds without counting the network. Above, it shows a button. `cadeau remux` makes a copy
+  with a list, and the option `events` avoids the download too.
 - **Keyboard**, when the player has the focus: Space, the arrows (5 seconds), Page Up and Page Down (1 minute), Home, End, `<` and `>` (speed),
   N and P (next and previous event), F (full screen), M (sound), and `/` (search). `keyboard: false` turns these off.
 - **Texts** are in English. The option `labels` replaces them.
@@ -76,8 +78,8 @@ node web/build.mjs
 node web/serve.mjs      # The example, at http://localhost:8124/
 ```
 
-The folder `pkg` then has all the files for a site, without a bundler: 429 KB of WebAssembly (115 KB
-with gzip) and 8 scripts (22 KB with gzip).
+The folder `pkg` then has all the files for a site, without a bundler: 440 KB of WebAssembly (119 KB
+with gzip) and 8 scripts (24 KB with gzip).
 
 ## Tests
 

@@ -129,7 +129,15 @@ impl EventReader {
         Ok(())
     }
 
-    /// How many damaged events were skipped. With a wrong key, they all are.
+    /// Where the list of the events starts and ends, if the file has one. It is `undefined` again if `readEvents` finds that it is
+    /// damaged: the next call then starts to read the whole file.
+    #[wasm_bindgen(getter, js_name = eventList)]
+    pub fn event_list(&self) -> Option<Vec<f64>> {
+        let range = self.reader.details().event_list.as_ref()?;
+        Some(vec![to_number(range.start), to_number(range.end)])
+    }
+
+    /// How many damaged events were skipped. With a wrong key, this is not 0, and there is no event.
     #[wasm_bindgen(getter, js_name = unreadableCount)]
     pub fn unreadable_count(&self) -> u32 {
         self.reader.unreadable_count()

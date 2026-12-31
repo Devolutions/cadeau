@@ -40,7 +40,7 @@ const LABELS = {
 
 const SPEEDS = [0.5, 1, 1.5, 2, 4, 8];
 
-/** Larger files are only read whole when the user asks. */
+/** More than this is only downloaded for the events when the user asks. */
 const MAX_AUTOMATIC_LENGTH = 100 * 1024 * 1024;
 
 /** Kinds with their own color and row. The next ones share the last row. */
@@ -68,6 +68,8 @@ export class CadeauPlayer extends EventTarget {
   #opening;
   /** Ends when the events were read. They are only read once. */
   #reading;
+  /** Whether the user or the application asked for the events, however large the file is. */
+  #mayReadAll = false;
 
   /** All the events, in order of time, then those that the filters keep. */
   #events = [];
@@ -167,30 +169,52 @@ export class CadeauPlayer extends EventTarget {
 
   /** Reads the events of the file, if this was not done because the file is large. */
   readEvents() {
+    this.#mayReadAll = true;
     if (this.#recording?.hasEvents) {
       this.#reading ??= this.#readEvents(this.#recording);
     }
     return this.#reading ?? Promise.resolve();
   }
 
+  /** Whether the player can read the events without asking. */
+  #isSmall(recording) {
+    return this.#options.source instanceof Blob || recording.eventsLength <= MAX_AUTOMATIC_LENGTH;
+  }
+
   async #readEvents(recording) {
     this.#controls.read.hidden = true;
+    let isDone = true;
     try {
       if (recording.keyId) {
         recording.setKey(await this.#keys.get(recording.keyId));
       }
       const events = [];
       let next = 0;
-      for await (const { events: some, progress } of recording.events()) {
-        for (const event of some) {
-          events.push(event);
+      const read = async () => {
+        for await (const { events: some, progress } of recording.events()) {
+          for (const event of some) {
+            events.push(event);
+          }
+          // Showing them takes longer than reading them, so they are not shown each time.
+          if (events.length >= next && events.length > 0) {
+            this.#setEvents(events);
+            next = 4 * events.length;
+          }
+          this.#setStatus(this.#labels.reading(Math.floor(100 * progress)));
         }
-        // Showing them takes longer than reading them, so they are not shown each time.
-        if (events.length >= next && events.length > 0) {
-          this.#setEvents(events);
-          next = 4 * events.length;
+      };
+      const { hasEventList } = recording;
+      await read();
+      if (hasEventList && !recording.hasEventList) {
+        // The list is damaged, and the whole file can be much larger.
+        if (!this.#mayReadAll && !this.#isSmall(recording)) {
+          isDone = false;
+          this.#reading = undefined;
+          this.#setStatus("");
+          this.#offerEvents(recording);
+          return;
         }
-        this.#setStatus(this.#labels.reading(Math.floor(100 * progress)));
+        await read();
       }
       const { unreadableCount } = recording;
       if (recording.keyId && events.length === 0 && unreadableCount > 0) {
@@ -202,8 +226,18 @@ export class CadeauPlayer extends EventTarget {
     } catch (error) {
       this.#failEvents(error);
     } finally {
-      recording.close();
+      if (isDone || this.#abort.signal.aborted) {
+        recording.close();
+      }
     }
+  }
+
+  /** Shows a button that reads the events. */
+  #offerEvents(recording) {
+    const megabytes = Math.ceil(recording.eventsLength / 1e6);
+    this.#controls.read.textContent = this.#labels.readEvents(megabytes.toLocaleString());
+    this.#controls.read.hidden = false;
+    this.#showSide();
   }
 
   destroy() {
@@ -272,14 +306,11 @@ export class CadeauPlayer extends EventTarget {
       recording.close();
       return;
     }
-    const isSmall = this.#options.source instanceof Blob || recording.length <= MAX_AUTOMATIC_LENGTH;
-    if (this.#options.readEvents ?? isSmall) {
-      this.readEvents();
+    if (this.#options.readEvents ?? this.#isSmall(recording)) {
+      this.#mayReadAll ||= this.#options.readEvents === true;
+      this.#reading ??= this.#readEvents(recording);
     } else {
-      const megabytes = Math.ceil(recording.length / 1e6);
-      this.#controls.read.textContent = this.#labels.readEvents(megabytes.toLocaleString());
-      this.#controls.read.hidden = false;
-      this.#showSide();
+      this.#offerEvents(recording);
     }
   }
 
