@@ -210,6 +210,47 @@ namespace Devolutions.Cadeau
             }
         }
 
+        /// <summary>
+        /// Writes a frame of <see cref="XmfVpxEncoder"/>. If it has transparency, the track must have
+        /// <see cref="XmfWebMTrack.IsTransparent"/>.
+        /// </summary>
+        /// <param name="track">Number of the track.</param>
+        /// <param name="encoded">Frame to write.</param>
+        /// <param name="time">In nanoseconds, unlike the times of the encoder.</param>
+        /// <param name="duration">In nanoseconds, or 0. See the other method.</param>
+        /// <exception cref="XmfWebMException">The frame cannot be written.</exception>
+        public void WriteFrame(uint track, XmfVpxEncodedFrame encoded, ulong time, ulong duration = 0)
+        {
+            if (encoded == null)
+            {
+                throw new ArgumentNullException(nameof(encoded));
+            }
+
+            // The memory of a null array has no address.
+            GCHandle data = GCHandle.Alloc(encoded.Data, GCHandleType.Pinned);
+            GCHandle alpha = GCHandle.Alloc(encoded.Alpha, GCHandleType.Pinned);
+            try
+            {
+                XmfWebMFrame frame = new XmfWebMFrame
+                {
+                    Track = track,
+                    Flags = encoded.IsKeyFrame ? 1u : 0u,
+                    Time = time,
+                    Duration = duration,
+                    Data = data.AddrOfPinnedObject(),
+                    Size = (UIntPtr)encoded.Data.Length,
+                    Alpha = alpha.AddrOfPinnedObject(),
+                    AlphaSize = (UIntPtr)(encoded.Alpha?.Length ?? 0),
+                };
+                this.WriteFrame(frame);
+            }
+            finally
+            {
+                data.Free();
+                alpha.Free();
+            }
+        }
+
         /// <summary>Writes a frame, such as one from <see cref="XmfWebMReader.TryReadFrame"/>. Its data is copied.</summary>
         /// <exception cref="XmfWebMException">The frame cannot be written.</exception>
         public void WriteFrame(XmfWebMFrame frame)

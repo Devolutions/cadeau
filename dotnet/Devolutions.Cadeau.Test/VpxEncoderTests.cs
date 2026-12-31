@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 
@@ -20,6 +21,7 @@ namespace Devolutions.Cadeau.Test
             {
                 EncodesImagesIn444,
                 EncodesBgra,
+                EncodesTransparency,
                 RefusesWrongFormats,
                 RefusesOldImages,
                 ConvertsBothWays,
@@ -42,9 +44,9 @@ namespace Devolutions.Cadeau.Test
             for (int time = 0; time < 3; time++)
             {
                 XmfVpxEncodeFlags flags = time == 2 ? XmfVpxEncodeFlags.ForceKeyFrame : XmfVpxEncodeFlags.None;
-                byte[] frame = encoder.Encode(image, time * 100, 100, flags);
-                Assert(frame != null && frame.Length > 0, "No encoded frame");
-                using XmfVpxImage decoded = Decode(decoder, frame);
+                XmfVpxEncodedFrame frame = encoder.Encode(image, time * 100, 100, flags);
+                Assert(frame != null && frame.Data.Length > 0 && frame.Alpha == null, "No encoded frame");
+                using XmfVpxImage decoded = Decode(decoder, frame.Data);
                 AssertRed(decoded);
             }
         }
@@ -57,10 +59,10 @@ namespace Devolutions.Cadeau.Test
             GCHandle pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
             try
             {
-                byte[] frame = encoder.Encode(pinned.AddrOfPinnedObject(), Width * 4, 0, 100);
-                Assert(frame != null && frame.Length > 0, "No encoded frame");
+                XmfVpxEncodedFrame frame = encoder.Encode(pinned.AddrOfPinnedObject(), Width * 4, 0, 100);
+                Assert(frame != null && frame.Data.Length > 0 && frame.Alpha == null, "No encoded frame");
                 using XmfVpxDecoder decoder = NewDecoder();
-                using XmfVpxImage decoded = Decode(decoder, frame);
+                using XmfVpxImage decoded = Decode(decoder, frame.Data);
                 AssertRed(decoded);
                 AssertFails(XmfVpxEncoderErrorCode.VpxError, () => encoder.Encode(pinned.AddrOfPinnedObject(), Width * 4 - 1, 100, 100));
                 AssertFails(XmfVpxEncoderErrorCode.VpxError, () => encoder.Encode(IntPtr.Zero, Width * 4, 100, 100));
@@ -68,6 +70,73 @@ namespace Devolutions.Cadeau.Test
             finally
             {
                 pinned.Free();
+            }
+        }
+
+        // From the pixels of a program to a file, and back.
+        private static void EncodesTransparency()
+        {
+            byte[] pixels = new byte[Width * Height * 4];
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                // A blue square, half transparent, on a transparent background.
+                bool isInside = i / 4 % Width >= 8 && i / 4 / Width >= 8;
+                (pixels[i], pixels[i + 3]) = (255, isInside ? (byte)128 : (byte)0);
+            }
+
+            string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".webm");
+            GCHandle pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+            try
+            {
+                foreach ((XmfVpxCodec codec, XmfWebMCodec webmCodec) in new[] { (XmfVpxCodec.VP8, XmfWebMCodec.VP8), (XmfVpxCodec.VP9, XmfWebMCodec.VP9) })
+                {
+                    XmfVpxEncoderOptions options = new XmfVpxEncoderOptions { Transparency = XmfVpxTransparency.Transparent, AlphaQuantizer = 4 };
+                    using (XmfVpxEncoder encoder = new XmfVpxEncoder(NewConfig(codec), options))
+                    using (XmfWebMWriter writer = new XmfWebMWriter(path))
+                    {
+                        XmfWebMTrack track = new XmfWebMTrack
+                        {
+                            Type = XmfWebMTrackType.Video,
+                            Codec = webmCodec,
+                            Width = Width,
+                            Height = Height,
+                            Colors = XmfWebMColors.Recorder,
+                            IsTransparent = true,
+                        };
+                        uint number = writer.AddTrack(track);
+                        for (int time = 0; time < 3; time++)
+                        {
+                            XmfVpxEncodedFrame frame = encoder.Encode(pinned.AddrOfPinnedObject(), Width * 4, time * 100, 100);
+                            Assert(frame.Alpha.Length > 0 && frame.IsKeyFrame == (time == 0), "Wrong frame");
+                            writer.WriteFrame(number, frame, (ulong)time * 100_000_000);
+                        }
+
+                        writer.Finish();
+                    }
+
+                    using XmfWebMReader reader = new XmfWebMReader(path);
+                    Assert(reader.Tracks[0].IsTransparent, "Opaque track");
+                    using XmfVideoDecoder decoder = new XmfVideoDecoder(reader.Tracks[0]);
+                    int count = 0;
+                    while (reader.TryReadFrame(out XmfWebMFrame frame))
+                    {
+                        decoder.Decode(frame);
+                        Assert(decoder.TryGetFrame(out _), "No picture");
+                        byte[] decoded = decoder.ToBgra();
+                        Assert(decoded.Zip(pixels, (a, b) => Math.Abs(a - b)).Max() <= 8, "Wrong pixels");
+                        count++;
+                    }
+
+                    Assert(count == 3, "Wrong number of pictures");
+                }
+
+                XmfVpxEncoderOptions wrong = new XmfVpxEncoderOptions { AlphaQuantizer = 64 };
+                AssertFails(XmfVpxEncoderErrorCode.InvalidParam, () => new XmfVpxEncoder(NewConfig(XmfVpxCodec.VP9), wrong));
+            }
+            finally
+            {
+                pinned.Free();
+                File.Delete(path);
             }
         }
 
