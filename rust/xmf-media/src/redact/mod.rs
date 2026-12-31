@@ -75,6 +75,8 @@ pub struct Redactor {
 pub struct RedactSummary {
     /// Pictures that were encoded again.
     pub encoded_pictures: u64,
+    /// Pictures that are not in the copy, because only the hidden areas changed.
+    pub left_out_pictures: u64,
     /// Pictures that are not in the copy, because they cannot be decoded. The one before stays on the screen.
     pub lost_pictures: u64,
     /// Events, subtitles and chapters of the time of an area that are still in the copy. They can tell what is hidden.
@@ -234,6 +236,7 @@ impl Redactor {
         let summary = result?;
         Ok(RedactSummary {
             encoded_pictures: summary.encoded_pictures,
+            left_out_pictures: summary.left_out_pictures,
             lost_pictures: summary.lost_pictures,
             remaining_texts: hiding.remaining_texts,
         })
@@ -318,6 +321,19 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
         for region in regions(&self.redactor.areas, &shown, (format.width, format.height)) {
             region.fill(&format, picture.planes_mut());
         }
+    }
+
+    fn is_left_out(
+        &mut self,
+        (picture, shown): (&PictureBuffer, Range<u64>),
+        (last, last_shown): (&PictureBuffer, Range<u64>),
+    ) -> bool {
+        let size = (picture.format().width, picture.format().height);
+        let mut regions_now = regions(&self.redactor.areas, &shown, size).peekable();
+        // The last picture would stay on the screen, so it must hide the same areas.
+        regions_now.peek().is_some()
+            && regions_now.eq(regions(&self.redactor.areas, &last_shown, size))
+            && picture.is_like(last)
     }
 
     fn header(&mut self, mut header: FileHeader, _packet: &[u8]) -> Result<FileHeader, RewriteError> {

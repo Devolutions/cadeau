@@ -10,8 +10,8 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use recordings::{
-    encode, frame, level, recording, webm_header, Packet, TempFile, CODECS, HEIGHT, KEY_FRAMES, PICTURES, STEP_NS,
-    WIDTH,
+    encode, encode_with, frame, level, recording, recording_of, webm_header, Packet, TempFile, CODECS, HEIGHT,
+    KEY_FRAMES, PICTURES, STEP_NS, WIDTH,
 };
 use xmf_media::{
     EncodeError, Error, RedactArea, RedactError, RedactSummary, Redactor, RewriteError, VideoCodec, VideoDecoder,
@@ -228,9 +228,75 @@ fn pictures_of_another_size_are_entirely_black() {
     let mut other = area(time(5) + 101 * MS, time(7));
     other.picture_size = Some((WIDTH * 2, HEIGHT));
     let (output, _) = hide(&input, &[other]);
-    for (index, (_, levels)) in (0..PICTURES).zip(levels(&output.0)) {
+    let levels = levels(&output.0);
+    for (time_ns, levels) in &levels {
         let is_black = levels.iter().all(|level| *level <= 6);
-        assert_eq!(is_black, matches!(index, 5 | 6), "picture {index}: {levels:?}");
+        assert_eq!(is_black, *time_ns == time(5), "{time_ns}: {levels:?}");
+    }
+    // The second black picture is the same as the first one.
+    assert_eq!(levels.len(), usize::from(PICTURES) - 1);
+    assert!(levels.iter().all(|(time_ns, _)| *time_ns != time(6)));
+}
+
+/// Recording where somebody types in the area: `text` chooses the letters. Somewhere else, something appears in picture 12.
+fn typing(codec: VideoCodec, text: u32) -> Vec<u8> {
+    let packets = encode_with(codec, |index, x, y| {
+        let is_letter = (LEFT + 2..LEFT + 2 + u32::from(index) * 2).contains(&x) && (TOP + 20..TOP + 32).contains(&y);
+        if is_letter && (x * 7 + y * text) % 5 < 2 {
+            20
+        } else if index >= 12 && (120..122).contains(&x) && (70..82).contains(&y) {
+            250
+        } else {
+            // Edges and slopes, which an encoder improves with each picture.
+            let line = if (x / 5 + y / 9) % 3 == 0 { 60 } else { 0 };
+            u8::try_from(90 + (x + y) / 4 + line).unwrap()
+        }
+    });
+    recording_of(codec, &packets)
+}
+
+#[test]
+fn pictures_where_only_the_area_changes_are_left_out() {
+    for codec in CODECS {
+        for text in [3, 4] {
+            let input = TempFile::with(&format!("redact-typing-{codec}-{text}"), &typing(codec, text));
+            let duration_ns = Redactor::open(&input.0).unwrap().duration_ns();
+            // From picture 1 to 17, with the margin.
+            let typed = area(time(2), time(18));
+            // This one is from picture 7 to 8.
+            let other = RedactArea {
+                x: 0,
+                y: 0,
+                ..area(time(7) + 101 * MS, time(9))
+            };
+            let cases = [
+                // Key frames stay, and the change.
+                (&[typed][..], &[0, 1, 5, 10, 12, 15, 18, 19][..]),
+                // A picture that hides less or more than the last one stays.
+                (&[typed, other][..], &[0, 1, 5, 7, 9, 10, 12, 15, 18, 19][..]),
+            ];
+            for (areas, kept) in cases {
+                let message = format!("{codec}, text {text}, {} areas", areas.len());
+                let mut redactor = Redactor::open(&input.0).unwrap();
+                areas.iter().for_each(|area| redactor.add_area(area).unwrap());
+                let (output, summary) = run(&redactor, &input.0);
+                let summary = summary.unwrap();
+                let times: Vec<u64> = levels(&output.0).iter().map(|(time_ns, _)| *time_ns).collect();
+                let expected: Vec<u64> = kept.iter().map(|index| time(*index)).collect();
+                assert_eq!(times, expected, "{message}");
+                assert_eq!(summary.encoded_pictures, kept.len() as u64, "{message}");
+                assert_eq!(
+                    summary.left_out_pictures,
+                    u64::from(PICTURES) - kept.len() as u64,
+                    "{message}"
+                );
+                assert_eq!(
+                    Redactor::open(&output.0).unwrap().duration_ns(),
+                    duration_ns,
+                    "{message}"
+                );
+            }
+        }
     }
 }
 

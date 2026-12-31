@@ -82,7 +82,16 @@ impl ChangeDetector {
 }
 
 /// Compares a plane with one whose rows of `width` bytes have no distance between them.
-fn is_same_plane(data: &[u8], stride: usize, last: &[u8], width: usize, bit_depth: u8, max_difference: u32) -> bool {
+///
+/// `max_difference` is for a block of 8x8 samples, for 8 bits.
+pub(crate) fn is_same_plane(
+    data: &[u8],
+    stride: usize,
+    last: &[u8],
+    width: usize,
+    bit_depth: u8,
+    max_difference: u32,
+) -> bool {
     if width == 0 {
         return true;
     }

@@ -55,11 +55,17 @@ pub(crate) fn level(index: u8) -> u8 {
 
 /// Encodes the pictures.
 pub(crate) fn encode(codec: VideoCodec) -> Vec<Packet> {
+    encode_with(codec, |index, _, _| level(index))
+}
+
+/// Encodes grey pictures. `pixel` gets the number of the picture, and the column and the row.
+pub(crate) fn encode_with(codec: VideoCodec, pixel: impl Fn(u8, u32, u32) -> u8) -> Vec<Packet> {
     let chroma = vec![128; (WIDTH / 2 * HEIGHT / 2) as usize];
     let mut encoder = Encoder::new(codec);
     (0..PICTURES)
         .map(|index| {
-            let luma = vec![level(index); (WIDTH * HEIGHT) as usize];
+            let pixel = |position| pixel(index, position % WIDTH, position / WIDTH);
+            let luma: Vec<u8> = (0..WIDTH * HEIGHT).map(pixel).collect();
             let is_key_frame = index % KEY_FRAMES == 0;
             Packet {
                 time_ns: u64::from(index) * STEP_NS,
@@ -86,14 +92,18 @@ pub(crate) fn webm_header(codec: VideoCodec, first: &[u8]) -> (SegmentHeader, Tr
 
 /// Makes a recording: MP4 for H.264, and WebM for the other codecs.
 pub(crate) fn recording(codec: VideoCodec) -> Vec<u8> {
-    let packets = encode(codec);
+    recording_of(codec, &encode(codec))
+}
+
+/// Makes a recording of these packets, as [`recording`] does.
+pub(crate) fn recording_of(codec: VideoCodec, packets: &[Packet]) -> Vec<u8> {
     let end_ns = u64::from(PICTURES) * STEP_NS;
     if codec == VideoCodec::H264 {
         let mut video = xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264);
         video.colour = Some(xmf_mp4::Colour::full_range_bt709());
         let header = xmf_mp4::MovieHeader::new(video);
         let mut muxer = xmf_mp4::Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
-        for packet in &packets {
+        for packet in packets {
             let frame = xmf_mp4::Frame::video(packet.time_ns, packet.is_key_frame, &packet.data);
             muxer.write_frame(frame).unwrap();
         }
@@ -101,7 +111,7 @@ pub(crate) fn recording(codec: VideoCodec) -> Vec<u8> {
     }
     let (header, track) = webm_header(codec, &packets[0].data);
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
-    for packet in &packets {
+    for packet in packets {
         muxer.write_frame(frame(track, packet)).unwrap();
     }
     muxer.finalize().unwrap().into_inner()

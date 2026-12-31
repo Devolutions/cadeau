@@ -67,6 +67,14 @@ pub trait Rewrite {
     /// `shown` is when the picture is on the screen, in nanoseconds: until the next picture that can be decoded.
     fn change(&mut self, _picture: &mut PictureBuffer, _shown: Range<u64>) {}
 
+    /// Tells whether to leave out a picture, after [`change`](Self::change). The last one that was not left out then stays on the screen.
+    ///
+    /// Each picture comes with the time when it is on the screen, which for `last` is until the start of the other one. The first
+    /// picture of a group always stays.
+    fn is_left_out(&mut self, _picture: (&PictureBuffer, Range<u64>), _last: (&PictureBuffer, Range<u64>)) -> bool {
+        false
+    }
+
     /// Changes the header of the copy, or replaces it for another codec or container.
     ///
     /// `header` is the one of the recording. `packet` is the first one of the video, for the settings that some codecs need. The
@@ -211,6 +219,8 @@ pub(crate) fn report(rewrite: &mut impl Rewrite, progress: Progress) -> Result<(
 pub struct Summary {
     /// Pictures that were encoded again.
     pub encoded_pictures: u64,
+    /// Pictures that [`Rewrite::is_left_out`] left out.
+    pub left_out_pictures: u64,
     /// Packets of the video that are not in the copy, because they cannot be decoded: they are damaged, or need another one that
     /// is, or come before the first key frame. In the groups that are copied, only those that the container cannot read are counted.
     /// The number of packets in a damaged part of a WebM file is not known, so they are not counted.

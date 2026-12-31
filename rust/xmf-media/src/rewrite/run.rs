@@ -1,3 +1,4 @@
+use core::ops::Range;
 use std::collections::BTreeMap;
 
 use xmf_webm::{Track, TrackNumber};
@@ -33,6 +34,8 @@ pub(super) struct Run<'a, R> {
     encoder: Option<CurrentEncoder>,
     /// The last picture, with its time. The next one tells how long it is shown.
     pending: Option<(PictureBuffer, u64)>,
+    /// The picture before it, which is changed, with the time when it is shown. It stays longer if the next ones are left out.
+    changed: Option<(PictureBuffer, Range<u64>)>,
     done_work: u64,
     summary: Summary,
 }
@@ -58,6 +61,7 @@ impl<'a, R: Rewrite> Run<'a, R> {
             needs_key_frame: false,
             encoder: None,
             pending: None,
+            changed: None,
             done_work: 0,
             summary: Summary::default(),
         }
@@ -157,8 +161,9 @@ impl<'a, R: Rewrite> Run<'a, R> {
             self.restart_decoder()?;
             match next_ns {
                 Some(next_ns) => self.replace_pending(next_ns)?,
-                None => self.encode_pending(self.plan.end_ns)?,
+                None => self.change_pending(self.plan.end_ns)?,
             }
+            self.encode_changed()?;
             self.output.hold_from(None);
             if !self.rewrite.keeps_encoder() {
                 self.encoder = None;
@@ -175,29 +180,52 @@ impl<'a, R: Rewrite> Run<'a, R> {
             let picture = PictureBuffer::new(&picture, self.file_colors);
             self.replace_pending(time_ns)?;
             self.pending = Some((picture, time_ns));
-            self.output.hold_from(Some(time_ns));
+            let changed_ns = self.changed.as_ref().map(|(_, shown)| shown.start);
+            self.output.hold_from(Some(changed_ns.unwrap_or(time_ns)));
         }
         Ok(())
     }
 
-    /// Encodes the picture that waits, unless another one has the same time: it is then never shown, and MP4 cannot have both.
+    /// Changes the picture that waits, unless another one has the same time: it is then never shown, and MP4 cannot have both.
     fn replace_pending(&mut self, next_ns: u64) -> Result<(), RewriteError> {
         self.pending = self.pending.take().filter(|(_, time_ns)| *time_ns != next_ns);
-        self.encode_pending(next_ns)
+        self.change_pending(next_ns)
     }
 
-    /// Encodes the picture that waits. It is shown until `end_ns`.
-    fn encode_pending(&mut self, end_ns: u64) -> Result<(), RewriteError> {
+    /// Changes the picture that waits, and encodes the one before it, unless it is left out. It is shown until `end_ns`.
+    fn change_pending(&mut self, end_ns: u64) -> Result<(), RewriteError> {
         let Some((mut picture, time_ns)) = self.pending.take() else {
-            return Ok(());
-        };
-        let Some(PlannedGroup { group, .. }) = self.group() else {
             return Ok(());
         };
         // Times can go back in a damaged file.
         let shown = time_ns..end_ns.max(time_ns.saturating_add(1));
         self.rewrite.change(&mut picture, shown.clone());
 
+        if let Some((last, last_shown)) = &mut self.changed {
+            if self
+                .rewrite
+                .is_left_out((&picture, shown.clone()), (last, last_shown.clone()))
+            {
+                // Times can go back in a damaged file.
+                last_shown.end = last_shown.end.max(shown.end);
+                self.summary.left_out_pictures += 1;
+                return Ok(());
+            }
+        }
+        self.encode_changed()?;
+        self.changed = Some((picture, shown));
+        Ok(())
+    }
+
+    /// Encodes the picture that is changed.
+    fn encode_changed(&mut self) -> Result<(), RewriteError> {
+        let Some((picture, shown)) = self.changed.take() else {
+            return Ok(());
+        };
+        let Some(PlannedGroup { group, .. }) = self.group() else {
+            return Ok(());
+        };
+        let time_ns = shown.start;
         let format = *picture.format();
         let current = self.encoder.take().filter(|current| current.format == format);
         let is_first = current.is_none();

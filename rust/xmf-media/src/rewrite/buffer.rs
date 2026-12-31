@@ -1,5 +1,6 @@
 use xmf_color::{ChromaFormat, Plane, PlaneMut};
 
+use crate::changes::is_same_plane;
 use crate::{Colors, Picture};
 
 /// Format of a [`PictureBuffer`].
@@ -102,6 +103,32 @@ impl PictureBuffer {
         [(y, strides[0]), (u, strides[1]), (v, strides[2])].map(|(data, stride)| PlaneMut { data, stride })
     }
 
+    /// Tells whether two pictures of 8 bits are the same for a viewer. An encoder improves a part of what does not change with each
+    /// picture, so they are not exactly the same.
+    pub(crate) fn is_like(&self, other: &Self) -> bool {
+        /// Largest difference of a block of 8x8 samples.
+        ///
+        /// Encoders rarely make more, except VP8 with the lowest quality. A text cursor makes at least 897, even when it is grey, and
+        /// a letter 1208.
+        const MAX_BLOCK_DIFFERENCE: u32 = 880;
+        /// Largest average difference of the samples of a plane. Encoders make up to 2, and a screen that becomes darker more.
+        const MAX_AVERAGE_DIFFERENCE: u64 = 2;
+
+        if self.format != other.format || self.format.bit_depth != 8 {
+            return false;
+        }
+        self.planes
+            .iter()
+            .zip(&other.planes)
+            .enumerate()
+            .all(|(index, (plane, other))| {
+                let differences = plane.iter().zip(other).map(|(a, b)| u64::from(a.abs_diff(*b)));
+                let row_len = self.plane_size(index).0;
+                differences.sum::<u64>() <= MAX_AVERAGE_DIFFERENCE * plane.len() as u64
+                    && is_same_plane(plane, row_len, other, row_len, 8, MAX_BLOCK_DIFFERENCE)
+            })
+    }
+
     /// Returns the number of bytes of a row, and the number of rows.
     fn plane_size(&self, index: usize) -> (usize, usize) {
         // The picture was in memory, so its size fits.
@@ -114,5 +141,58 @@ impl PictureBuffer {
             (_, ChromaFormat::I440) => (width, height.div_ceil(2)),
         };
         (width * if self.format.bit_depth > 8 { 2 } else { 1 }, height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 48;
+
+    fn grey(level: u8, width: u32) -> PictureBuffer {
+        let luma = vec![level; (width * HEIGHT) as usize];
+        let chroma = vec![128; (width / 2 * HEIGHT / 2) as usize];
+        let plane = |data, stride: u32| Plane {
+            data,
+            stride: stride as usize,
+        };
+        let picture = Picture {
+            width,
+            height: HEIGHT,
+            bit_depth: 8,
+            chroma: ChromaFormat::I420,
+            colors: Colors::SCREEN,
+            time_ns: 0,
+            planes: [
+                plane(&luma, width),
+                plane(&chroma, width / 2),
+                plane(&chroma, width / 2),
+            ],
+        };
+        PictureBuffer::new(&picture, Colors::SCREEN)
+    }
+
+    #[test]
+    fn small_differences_are_not_seen() {
+        let picture = grey(100, WIDTH);
+        assert!(picture.is_like(&picture.clone()));
+        assert!(picture.is_like(&grey(102, WIDTH)));
+        // The whole screen becomes brighter.
+        assert!(!picture.is_like(&grey(103, WIDTH)));
+        assert!(!picture.is_like(&grey(100, WIDTH / 2)));
+        for index in 0..3 {
+            // Eight samples of a block, which are not in the first one.
+            for (level, is_like) in [(110, true), (111, false)] {
+                let mut other = picture.clone();
+                let stride = other.plane_size(index).0;
+                let start = other.planes[index][0];
+                let level = start + level;
+                other.planes[index][stride * 9 + 16..][..8].fill(level);
+                assert_eq!(picture.is_like(&other), is_like, "plane {index}, {level}");
+                assert_eq!(other.is_like(&picture), is_like, "plane {index}, {level}");
+            }
+        }
     }
 }
