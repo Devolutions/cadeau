@@ -188,8 +188,15 @@ impl Region {
     /// What is around the region leaves traces in it, up to [`EDGE`](Self::EDGE) pixels inside. A region without more than its edges
     /// only has to be black on average.
     pub(super) fn is_black(&self, format: &PictureFormat, planes: [Plane<'_>; 3]) -> bool {
-        /// Largest difference with black inside of the region. Encoders make up to 6, and usually 2.
-        const MAX_DIFFERENCE: u8 = 16;
+        /// Largest difference with black inside of the region. Encoders usually make 2, and up to 16 next to strong colors.
+        const MAX_DIFFERENCE: u16 = 16;
+
+        /// Largest difference of the few samples that can have more. VP8 and AV1 make up to 20 for one or two of them.
+        const MAX_RARE_DIFFERENCE: u16 = 24;
+
+        /// Most samples of a plane that can have more, and one in how many. They are too few and too dark to show anything.
+        const MAX_RARE: usize = 4;
+        const RARE: usize = 100;
 
         let inside = Self {
             left: self.left.saturating_add(Self::EDGE),
@@ -210,11 +217,19 @@ impl Region {
                 let mut differences = rows
                     .flat_map(|row| &row[part.bytes.clone()])
                     .map(|sample| u16::from(*sample).abs_diff(black));
+                let count = part.rows.len() * part.bytes.len();
                 if has_inside {
-                    return differences.all(|difference| difference <= MAX_DIFFERENCE.into());
+                    let mut remaining = (count / RARE).min(MAX_RARE);
+                    return differences.all(|difference| {
+                        if difference <= MAX_DIFFERENCE {
+                            return true;
+                        }
+                        let is_accepted = difference <= MAX_RARE_DIFFERENCE && remaining > 0;
+                        remaining = remaining.saturating_sub(1);
+                        is_accepted
+                    });
                 }
-                let count = (part.rows.len() * part.bytes.len()) as u64;
-                differences.map(u64::from).sum::<u64>() <= count * Self::MAX_AVERAGE_DIFFERENCE
+                differences.map(u64::from).sum::<u64>() <= count as u64 * Self::MAX_AVERAGE_DIFFERENCE
             })
     }
 
@@ -414,6 +429,28 @@ mod tests {
             picture[plane][y * stride + x] ^= 32;
             assert!(!is_black(whole, &picture), "plane {plane}");
         }
+
+        // A few samples can be a little further, but not all of a tiny place.
+        let with = |plane: usize, difference: u8, count: usize| {
+            let mut picture = picture.clone();
+            for index in 0..count {
+                picture[plane][(18 + index / 3) * stride + 20 + index % 3] ^= difference;
+            }
+            picture
+        };
+        for (difference, count, expected) in [
+            (16, 9, true),
+            (17, 4, true),
+            (24, 4, true),
+            (17, 5, false),
+            (25, 1, false),
+        ] {
+            let picture = with(0, difference, count);
+            assert_eq!(is_black(whole, &picture), expected, "{count} samples with {difference}");
+        }
+        let narrow = region(4, 2, 34, 34);
+        assert!(is_black(narrow, &with(0, 16, 9)));
+        assert!(!is_black(narrow, &with(0, 17, 1)));
 
         let small = region(20, 20, 4, 4);
         assert!(is_black(small, &picture));

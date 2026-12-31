@@ -18,6 +18,11 @@ use crate::input::Input;
 /// Largest value of a color where it is black, after the loss of the encoder.
 const MAX_BLACK: u8 = 40;
 
+/// Largest value of the few pixels that can have more, and their largest number. The library allows it for 4 samples of each plane, and
+/// one of a color can be for 4 pixels.
+const MAX_RARE: u8 = 80;
+const MAX_RARE_COUNT: usize = 3 * 4 * 4;
+
 /// What is around an area leaves traces up to this number of pixels inside. Smaller areas are only dark on average.
 const EDGE: u32 = 16;
 
@@ -142,19 +147,20 @@ fn check_hidden(copy: &Path, area: &RedactArea, size: (u32, u32)) {
         } else {
             (columns, rows)
         };
-        let (mut sum, mut max) = (0, 0);
+        let (mut sum, mut max, mut rare_count) = (0, 0, 0);
         for y in rows.clone() {
             let start = |x: u32| 4 * (y as usize * shown.size.0 as usize + x as usize);
             for pixel in bgra[start(columns.start)..start(columns.end)].chunks_exact(4) {
                 let brightest = pixel[..3].iter().copied().max().unwrap_or(0);
                 max = max.max(brightest);
+                rare_count += usize::from(brightest > MAX_BLACK);
                 sum += u64::from(brightest);
             }
         }
         let average = sum / (columns.len() as u64 * rows.len() as u64);
         assert!(
             if has_inside {
-                max <= MAX_BLACK
+                max <= MAX_RARE && rare_count <= MAX_RARE_COUNT
             } else {
                 average <= MAX_DARK
             },

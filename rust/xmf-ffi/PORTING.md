@@ -578,7 +578,8 @@ pictures are encoded again.
 - A part of the recording is a group: from a key frame to the next one. A group before an encoded one is encoded too when it can have
   frames that are not shown, up to 250 pictures before: an encoder can put what comes next in them (`encode_what_shows_next`).
 - The finished file is read again before it gets its name, and the areas are measured. Inside of an area, 16 pixels from its sides, a
-  sample can be 16 levels from black. Encoders make up to 6. The average of a smaller area can be 32 from it, and they make up to 13.
+  sample can be 16 levels from black. Encoders usually make 2. After strong colors, VP8 and AV1 make up to 20 for one or two samples, so 4
+  samples of a plane can be 24 levels from it, if they are not more than 1 in 100. The average of a smaller area can be 32 from it, and encoders make up to 13.
 - The list of the events at the end of the copy is compared with its events, with `check_event_list` of `xmf-webm`. The muxer makes it only from
   what it writes, so this should never fail. It reads the events, and not the pictures.
 - During the time of an area, a picture that is like the last one that stayed is left out, unless it is a key frame or hides other areas. "Like"
