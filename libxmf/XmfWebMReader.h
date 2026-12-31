@@ -66,7 +66,7 @@ extern "C"
 	XMF_EXPORT uint32_t XmfWebMReader_GetTagCount(const XmfWebMReader* reader);
 
 	/**
-	 * Gets a tag. Those about a chapter or about another tag are left out, and so are those without a text.
+	 * Gets a tag. Those about a chapter or about another tag are left out, and so are those without a value.
 	 *
 	 * @param index  From 0 to XmfWebMReader_GetTagCount, excluded.
 	 * @param tag    Receives the tag. Set its struct_size first. Its texts are valid until XmfWebMReader_Refresh, or until the

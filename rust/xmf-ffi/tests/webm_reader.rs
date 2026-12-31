@@ -317,6 +317,7 @@ fn layout_of_the_structures() {
     assert_eq!(offset(ptr::addr_of!(info.sampling_frequency).cast(), start), 48);
     assert_eq!(offset(ptr::addr_of!(info.language).cast(), start), 112);
     assert_eq!(offset(ptr::addr_of!(info.encoding).cast(), start), 120);
+    assert_eq!(offset(ptr::addr_of!(info.flags).cast(), start), 124);
     assert_eq!(
         offset(ptr::addr_of!(frame.data).cast(), ptr::addr_of!(frame).cast()),
         40

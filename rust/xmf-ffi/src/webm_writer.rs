@@ -3,12 +3,13 @@
 use core::ffi::{c_char, c_int, CStr};
 use core::{ptr, slice};
 
-use xmf_webm::{Chapter, ChapterTitle, CodecId, Colour, Dimensions, SimpleTag, Tag, TextKind, Track};
+use xmf_webm::{Chapter, ChapterTitle, CodecId, Colour, Dimensions, Interlacing, SimpleTag, Tag, TextKind, Track};
 
 use crate::webm_file::{FileError, Packet, WebmFile};
 use crate::webm_types::{
     checked_size, AUDIO, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_FRAME, ERROR_OPEN, ERROR_ORDER,
-    ERROR_TOO_MUCH_WAITING, ERROR_WRITE, KEY_FRAME, TEXT, VIDEO,
+    ERROR_TOO_MUCH_WAITING, ERROR_WRITE, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED,
+    TRACK_INTERLACED, TRACK_NOT_DEFAULT, VIDEO,
 };
 use crate::writer::Destination;
 use crate::{guard, path, XmfBipBuffer, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
@@ -180,6 +181,9 @@ unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
                 video.display_size =
                     has_display_size.then_some(Dimensions::new(info.display_width, info.display_height));
                 video.colour = to_colour(info);
+                if info.flags & TRACK_INTERLACED != 0 {
+                    video.interlacing = Interlacing::Interlaced;
+                }
             }
             track
         }
@@ -188,6 +192,9 @@ unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
         (TEXT, CodecId::WebVtt(kind)) => Track::text(kind),
         _ => return None,
     };
+    track.is_enabled = info.flags & TRACK_DISABLED == 0;
+    track.is_default = info.flags & TRACK_NOT_DEFAULT == 0;
+    track.is_forced = info.flags & TRACK_FORCED != 0;
     track.codec_delay_ns = info.codec_delay;
     track.seek_pre_roll_ns = info.seek_pre_roll;
     track.default_duration_ns = Some(info.default_duration).filter(|duration| *duration > 0);
@@ -330,7 +337,10 @@ pub unsafe extern "C" fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, ch
         let title = unsafe { text(info.title) }.ok_or(FileError::Argument)?;
         // SAFETY: Same contract.
         let language = unsafe { text(info.language) }.ok_or(FileError::Argument)?;
+        // SAFETY: Same contract.
+        let string_uid = unsafe { text(info.id) }.ok_or(FileError::Argument)?;
         let mut chapter = Chapter::default();
+        chapter.string_uid = string_uid;
         chapter.start_ns = info.start;
         chapter.end_ns = Some(info.end).filter(|end_ns| *end_ns > 0);
         chapter.titles.extend(title.map(|text| {
@@ -354,7 +364,7 @@ pub unsafe extern "C" fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, ch
 /// # Safety
 ///
 /// `writer` must be null or valid, and not be in use elsewhere. `tag` must be null or readable for the size at its start,
-/// and its texts must be null or null-terminated strings.
+/// its texts must be null or null-terminated strings, and its data must be readable.
 #[no_mangle]
 pub unsafe extern "C" fn XmfWebMWriter_AddTag(writer: *mut XmfWebMWriter, tag: *const XmfWebMTag) -> c_int {
     let body = |writer: &mut WebmFile| {
@@ -365,16 +375,23 @@ pub unsafe extern "C" fn XmfWebMWriter_AddTag(writer: *mut XmfWebMWriter, tag: *
         // SAFETY: Same contract.
         let name = unsafe { text(info.name) }.flatten().ok_or(FileError::Argument)?;
         // SAFETY: Same contract. libxmf cannot remux a file that has an empty value.
-        let value = unsafe { text(info.value) }.flatten().ok_or(FileError::Argument)?;
+        let value = unsafe { text(info.value) }.ok_or(FileError::Argument)?;
+        // SAFETY: Same contract.
+        let binary = unsafe { bytes(info.data, info.data_size) }.map(<[u8]>::to_vec);
+        if value.is_some() == binary.is_some() {
+            return Err(FileError::Argument);
+        }
         // SAFETY: Same contract.
         let language = unsafe { text(info.language) }.ok_or(FileError::Argument)?;
         let (language, language_bcp47) = split_language(language);
         let tag = Tag {
             simple_tags: vec![SimpleTag {
                 name,
-                value,
+                value: value.unwrap_or_default(),
+                binary,
                 language,
                 language_bcp47,
+                is_default: info.flags & TAG_NOT_DEFAULT == 0,
                 ..SimpleTag::default()
             }],
             ..Tag::default()

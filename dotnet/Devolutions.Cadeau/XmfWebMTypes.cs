@@ -181,6 +181,28 @@ namespace Devolutions.Cadeau
         /// <summary>When this is not None, the frames of the track cannot be read, nor such a track written.</summary>
         public XmfWebMEncoding Encoding { get; set; }
 
+        /// <summary>Whether the track is meant to be used.</summary>
+        public bool IsEnabled { get; set; } = true;
+
+        /// <summary>Whether players can choose this track by themselves.</summary>
+        public bool IsDefault { get; set; } = true;
+
+        /// <summary>Whether these are subtitles to show even when the user did not ask for them.</summary>
+        public bool IsForced { get; set; }
+
+        public bool IsInterlaced { get; set; }
+
+        /// <summary>
+        /// Whether the pictures have transparency. <see cref="XmfWebMReader.TryReadFrame"/> does not give it, only the opaque pictures.
+        /// </summary>
+        public bool IsTransparent { get; private set; }
+
+        internal XmfWebMTrackFlags Flags =>
+            (this.IsEnabled ? 0 : XmfWebMTrackFlags.Disabled)
+            | (this.IsDefault ? 0 : XmfWebMTrackFlags.NotDefault)
+            | (this.IsForced ? XmfWebMTrackFlags.Forced : 0)
+            | (this.IsInterlaced ? XmfWebMTrackFlags.Interlaced : 0);
+
         internal static XmfWebMTrack From(in XmfWebMTrackInfo info)
         {
             bool hasColors = (info.ColorPrimaries | info.ColorTransfer | info.ColorMatrix | info.ColorRange) != 0;
@@ -209,6 +231,11 @@ namespace Devolutions.Cadeau
                 SeekPreRoll = info.SeekPreRoll,
                 DefaultDuration = info.DefaultDuration,
                 Encoding = (XmfWebMEncoding)info.Encoding,
+                IsEnabled = (info.Flags & XmfWebMTrackFlags.Disabled) == 0,
+                IsDefault = (info.Flags & XmfWebMTrackFlags.NotDefault) == 0,
+                IsForced = (info.Flags & XmfWebMTrackFlags.Forced) != 0,
+                IsInterlaced = (info.Flags & XmfWebMTrackFlags.Interlaced) != 0,
+                IsTransparent = (info.Flags & XmfWebMTrackFlags.Transparent) != 0,
             };
         }
     }
@@ -263,6 +290,9 @@ namespace Devolutions.Cadeau
 
         /// <summary>Language of the title, such as "fr-CA" or "fre". Null means English.</summary>
         public string Language { get; set; }
+
+        /// <summary>Name for programs, such as the identifier of an <see cref="XmfWebMCue"/>, or null.</summary>
+        public string Id { get; set; }
     }
 
     /// <summary>Name and value about a file or a track.</summary>
@@ -276,11 +306,17 @@ namespace Devolutions.Cadeau
         /// </summary>
         public string Name { get; set; }
 
-        /// <summary>Value, which cannot be empty.</summary>
+        /// <summary>Value, or null if it is not a text.</summary>
         public string Value { get; set; }
+
+        /// <summary>Value that is not a text, or null. A tag has either this or a text, and neither can be empty.</summary>
+        public byte[] Data { get; set; }
 
         /// <summary>Language of the value, such as "fr-CA" or "fre", or null if it is unknown.</summary>
         public string Language { get; set; }
+
+        /// <summary>Whether this is the original one of the tags with this name, and not a translation for example.</summary>
+        public bool IsDefault { get; set; } = true;
     }
 
     internal static class XmfWebMText
@@ -319,6 +355,7 @@ namespace Devolutions.Cadeau
         public ulong End;
         public IntPtr Title;
         public IntPtr Language;
+        public IntPtr Id;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -329,6 +366,19 @@ namespace Devolutions.Cadeau
         public IntPtr Name;
         public IntPtr Value;
         public IntPtr Language;
+        public IntPtr Data;
+        public UIntPtr DataSize;
+        public uint Flags;
+    }
+
+    [Flags]
+    internal enum XmfWebMTrackFlags : uint
+    {
+        Disabled = 1,
+        NotDefault = 2,
+        Forced = 4,
+        Interlaced = 8,
+        Transparent = 16,
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -356,6 +406,7 @@ namespace Devolutions.Cadeau
         public IntPtr Name;
         public IntPtr Language;
         public uint Encoding;
+        public XmfWebMTrackFlags Flags;
     }
 
     /// <summary>

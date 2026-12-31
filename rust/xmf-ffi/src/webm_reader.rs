@@ -6,12 +6,14 @@ use std::ffi::CString;
 use std::fs::File;
 
 use xmf_webm::{
-    Chapter, CodecId, ParseError, Reader, SegmentHeader, TagTarget, TextKind, Track, TrackEncoding, TrackSettings,
+    Chapter, CodecId, Interlacing, ParseError, Reader, SegmentHeader, SimpleTag, TagTarget, TextKind, Track,
+    TrackEncoding, TrackSettings,
 };
 
 use crate::webm_types::{
     checked_size, AUDIO, ERROR_ARGUMENT, ERROR_ENCODED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE,
-    ERROR_OPEN, ERROR_READ, KEY_FRAME, TEXT, VIDEO,
+    ERROR_OPEN, ERROR_READ, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED, TRACK_INTERLACED,
+    TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
 };
 use crate::{guard, path, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
@@ -39,6 +41,7 @@ struct ChapterTexts {
     end_ns: Option<u64>,
     title: Option<CString>,
     language: Option<CString>,
+    id: Option<CString>,
 }
 
 /// Tag of the file, or of one track.
@@ -47,8 +50,25 @@ struct FlatTag {
     /// 0 for the whole file.
     track: u32,
     name: CString,
-    value: CString,
+    value: TagValue,
     language: Option<CString>,
+    is_default: bool,
+}
+
+#[derive(Debug)]
+enum TagValue {
+    Text(CString),
+    Binary(Vec<u8>),
+}
+
+impl TagValue {
+    /// Returns `None` for a value that is empty or damaged.
+    fn new(tag: &SimpleTag) -> Option<Self> {
+        match &tag.binary {
+            Some(data) => (!data.is_empty()).then(|| Self::Binary(data.clone())),
+            None => to_text(&tag.value).map(Self::Text),
+        }
+    }
 }
 
 /// The parser of the files stops the texts at their first null byte.
@@ -69,6 +89,7 @@ impl ChapterTexts {
             end_ns: chapter.end_ns,
             title: title.and_then(|title| to_text(&title.text)),
             language: language.and_then(to_text),
+            id: chapter.string_uid.as_ref().and_then(to_text),
         }
     }
 }
@@ -87,13 +108,13 @@ fn flatten_tags(header: &SegmentHeader) -> Vec<FlatTag> {
             tag.targets.iter().filter_map(to_track).collect()
         };
         for track in tracks {
-            let with_text = tag.simple_tags.iter().filter(|tag| tag.binary.is_none());
-            flat.extend(with_text.filter_map(|tag| {
+            flat.extend(tag.simple_tags.iter().filter_map(|tag| {
                 Some(FlatTag {
                     track,
                     name: to_text(&tag.name)?,
-                    value: to_text(&tag.value)?,
+                    value: TagValue::new(tag)?,
                     language: tag.language_bcp47.as_ref().or(tag.language.as_ref()).and_then(to_text),
+                    is_default: tag.is_default,
                 })
             }));
         }
@@ -237,6 +258,23 @@ pub unsafe extern "C" fn XmfWebMReader_GetTrack(
     })
 }
 
+fn to_flags(track: &Track) -> u32 {
+    let mut flags = 0;
+    let mut set = |flag, is_set| {
+        if is_set {
+            flags |= flag;
+        }
+    };
+    set(TRACK_DISABLED, !track.is_enabled);
+    set(TRACK_NOT_DEFAULT, !track.is_default);
+    set(TRACK_FORCED, track.is_forced);
+    if let TrackSettings::Video(video) = &track.settings {
+        set(TRACK_INTERLACED, video.interlacing == Interlacing::Interlaced);
+        set(TRACK_TRANSPARENT, video.has_alpha);
+    }
+    flags
+}
+
 fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
     let codec_private = track.codec_private.as_deref().filter(|data| !data.is_empty());
     let mut info = XmfWebMTrackInfo {
@@ -277,6 +315,7 @@ fn to_info(track: &Track, texts: &TrackTexts) -> XmfWebMTrackInfo {
         name: or_null(texts.name.as_ref()),
         language: or_null(texts.language.as_ref()),
         encoding: 0,
+        flags: to_flags(track),
     };
     match &track.settings {
         TrackSettings::Video(video) => {
@@ -354,6 +393,7 @@ pub unsafe extern "C" fn XmfWebMReader_GetChapter(
             end: found.end_ns.unwrap_or(0),
             title: or_null(found.title.as_ref()),
             language: or_null(found.language.as_ref()),
+            id: or_null(found.id.as_ref()),
         });
     }
     0
@@ -387,14 +427,21 @@ pub unsafe extern "C" fn XmfWebMReader_GetTag(reader: *const XmfWebMReader, inde
     let Some(found) = usize::try_from(index).ok().and_then(|index| tags.get(index)) else {
         return ERROR_ARGUMENT;
     };
+    let (value, data) = match &found.value {
+        TagValue::Text(value) => (value.as_ptr(), None),
+        TagValue::Binary(data) => (ptr::null(), Some(data)),
+    };
     // SAFETY: It has room for the structure.
     unsafe {
         tag.write(XmfWebMTag {
             struct_size,
             track: found.track,
             name: found.name.as_ptr(),
-            value: found.value.as_ptr(),
+            value,
             language: or_null(found.language.as_ref()),
+            data: data.map_or(ptr::null(), |data| data.as_ptr()),
+            data_size: data.map_or(0, Vec::len),
+            flags: if found.is_default { 0 } else { TAG_NOT_DEFAULT },
         });
     }
     0

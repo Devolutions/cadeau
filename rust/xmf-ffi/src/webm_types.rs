@@ -24,6 +24,14 @@ pub(crate) const TEXT: u32 = 3;
 
 pub(crate) const KEY_FRAME: u32 = 1;
 
+pub(crate) const TRACK_DISABLED: u32 = 1;
+pub(crate) const TRACK_NOT_DEFAULT: u32 = 2;
+pub(crate) const TRACK_FORCED: u32 = 4;
+pub(crate) const TRACK_INTERLACED: u32 = 8;
+pub(crate) const TRACK_TRANSPARENT: u32 = 16;
+
+pub(crate) const TAG_NOT_DEFAULT: u32 = 1;
+
 /// Settings of a track.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +58,7 @@ pub struct XmfWebMTrackInfo {
     pub name: *const c_char,
     pub language: *const c_char,
     pub encoding: u32,
+    pub flags: u32,
 }
 
 /// Encoded frame.
@@ -77,6 +86,7 @@ pub struct XmfWebMChapter {
     pub end: u64,
     pub title: *const c_char,
     pub language: *const c_char,
+    pub id: *const c_char,
 }
 
 /// Name and value about a file or a track.
@@ -88,6 +98,9 @@ pub struct XmfWebMTag {
     pub name: *const c_char,
     pub value: *const c_char,
     pub language: *const c_char,
+    pub data: *const u8,
+    pub data_size: usize,
+    pub flags: u32,
 }
 
 /// Reads the size that the caller set at the start of a structure. Returns `None` if it has no room for `T`.

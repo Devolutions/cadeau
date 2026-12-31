@@ -51,6 +51,16 @@ pub const XMF_WEBM_ENCODING_ENCRYPTED: u32 = 2;
 /// Flag of [`XmfWebMFrame`]: decoding can start there.
 pub const XMF_WEBM_KEY_FRAME: u32 = 1;
 
+/// Flags of [`XmfWebMTrackInfo`].
+pub const XMF_WEBM_TRACK_DISABLED: u32 = 1;
+pub const XMF_WEBM_TRACK_NOT_DEFAULT: u32 = 2;
+pub const XMF_WEBM_TRACK_FORCED: u32 = 4;
+pub const XMF_WEBM_TRACK_INTERLACED: u32 = 8;
+pub const XMF_WEBM_TRACK_TRANSPARENT: u32 = 16;
+
+/// Flag of [`XmfWebMTag`]: another tag with the same name is the original one.
+pub const XMF_WEBM_TAG_NOT_DEFAULT: u32 = 1;
+
 #[allow(clippy::cast_possible_truncation)] // The structures are small.
 const fn struct_size<T>() -> u32 {
     size_of::<T>() as u32
@@ -86,6 +96,7 @@ pub struct XmfWebMTrackInfo {
     pub language: *const c_char,
     /// `XMF_WEBM_ENCODING_NONE`, unless the frames of this track cannot be read.
     pub encoding: u32,
+    pub flags: u32,
 }
 
 impl Default for XmfWebMTrackInfo {
@@ -113,6 +124,7 @@ impl Default for XmfWebMTrackInfo {
             name: ptr::null(),
             language: ptr::null(),
             encoding: 0,
+            flags: 0,
         }
     }
 }
@@ -165,6 +177,8 @@ pub struct XmfWebMChapter {
     pub end: u64,
     pub title: *const c_char,
     pub language: *const c_char,
+    /// Name for programs.
+    pub id: *const c_char,
 }
 
 impl Default for XmfWebMChapter {
@@ -176,6 +190,7 @@ impl Default for XmfWebMChapter {
             end: 0,
             title: ptr::null(),
             language: ptr::null(),
+            id: ptr::null(),
         }
     }
 }
@@ -190,8 +205,13 @@ pub struct XmfWebMTag {
     /// 0 for the whole file, 1 for the first track.
     pub track: u32,
     pub name: *const c_char,
+    /// Null if the value is not a text.
     pub value: *const c_char,
     pub language: *const c_char,
+    /// Value that is not a text, or null.
+    pub data: *const u8,
+    pub data_size: usize,
+    pub flags: u32,
 }
 
 impl Default for XmfWebMTag {
@@ -202,6 +222,9 @@ impl Default for XmfWebMTag {
             name: ptr::null(),
             value: ptr::null(),
             language: ptr::null(),
+            data: ptr::null(),
+            data_size: 0,
+            flags: 0,
         }
     }
 }

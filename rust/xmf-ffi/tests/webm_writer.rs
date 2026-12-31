@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::{env, process};
 
 use xmf_ffi::*;
-use xmf_webm::{Reader, RemuxOptions, TextCue, TrackSettings};
+use xmf_webm::{CodecId, Dimensions, Frame, Muxer, Reader, RemuxOptions, SegmentHeader, TextCue, Track, TrackSettings};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1000 * MS;
@@ -361,6 +361,10 @@ fn late_tracks_do_not_break_the_file() {
     }
 }
 
+fn c_text(text: &str) -> CString {
+    CString::new(text).unwrap()
+}
+
 fn to_string(text: *const c_char) -> Option<String> {
     (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned())
 }
@@ -470,6 +474,107 @@ fn texts_chapters_and_tags_are_in_the_file() {
             assert_eq!(texts, expected);
         }
     }
+}
+
+#[test]
+fn the_flags_ids_and_binary_tags_are_in_the_file() {
+    let (first, second) = (TempFile::new("details.webm"), TempFile::new("details-copy.webm"));
+    let mut picture = video(VP8);
+    // Disabled, not the default one, interlaced and transparent.
+    picture.flags = 1 | 2 | 8 | 16;
+    let mut subtitles = text(SUBTITLES);
+    subtitles.flags = 4;
+    let (name, title, value) = (c_text("PICTURE"), c_text("TITLE"), c_text("Titre"));
+    let (id, start) = (c_text("intro"), c_text("Start"));
+    let mut tag: XmfWebMTag = unsafe { mem::zeroed() };
+    tag.struct_size = u32::try_from(size_of_val(&tag)).unwrap();
+    let mut binary = tag;
+    (binary.name, binary.data, binary.data_size) = (name.as_ptr(), [0, 255, 0].as_ptr(), 3);
+    let mut translated = tag;
+    (translated.name, translated.value, translated.flags) = (title.as_ptr(), value.as_ptr(), 1);
+    let mut chapter: XmfWebMChapter = unsafe { mem::zeroed() };
+    chapter.struct_size = u32::try_from(size_of_val(&chapter)).unwrap();
+    (chapter.title, chapter.id) = (start.as_ptr(), id.as_ptr());
+
+    let writer = Writer::to_file(&first);
+    assert_eq!((writer.add(&picture), writer.add(&subtitles)), (1, 2));
+    unsafe {
+        assert_eq!(XmfWebMWriter_AddTag(writer.0, &binary), 0);
+        assert_eq!(XmfWebMWriter_AddTag(writer.0, &translated), 0);
+        // Both values, then none.
+        let mut wrong = binary;
+        wrong.value = value.as_ptr();
+        assert_eq!(XmfWebMWriter_AddTag(writer.0, &wrong), ERROR_ARGUMENT);
+        wrong = translated;
+        wrong.value = ptr::null();
+        assert_eq!(XmfWebMWriter_AddTag(writer.0, &wrong), ERROR_ARGUMENT);
+        assert_eq!(XmfWebMWriter_AddChapter(writer.0, &chapter), 0);
+    }
+    assert_eq!(writer.write_frame(1, 0, 1, b"key"), 0);
+    assert_eq!(writer.finish(), 0);
+
+    // The second file is a copy made with what is read from the first one.
+    let writer = Writer::to_file(&second);
+    for (file, copy) in [(&first, Some(&writer)), (&second, None)] {
+        let mut error = 0;
+        let reader = unsafe { XmfWebMReader_Open(file.text().as_ptr(), &mut error) };
+        assert_eq!(error, 0);
+        for (track, flags) in [(1, 1 | 2 | 8), (2, 4)] {
+            let mut info = new_info();
+            assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, track, &mut info) }, 0);
+            assert_eq!(info.flags, flags);
+            if let Some(writer) = copy {
+                assert_eq!(writer.add(&info), c_int::try_from(track).unwrap());
+            }
+        }
+        assert_eq!(unsafe { XmfWebMReader_GetTagCount(reader) }, 2);
+        let (mut binary, mut translated, mut chapter) = (tag, tag, chapter);
+        unsafe {
+            assert_eq!(XmfWebMReader_GetTag(reader, 0, &mut binary), 0);
+            assert_eq!(XmfWebMReader_GetTag(reader, 1, &mut translated), 0);
+            assert_eq!(XmfWebMReader_GetChapter(reader, 0, &mut chapter), 0);
+            assert!(binary.value.is_null() && binary.flags == 0);
+            assert_eq!(core::slice::from_raw_parts(binary.data, binary.data_size), [0, 255, 0]);
+        }
+        assert_eq!(to_string(binary.name).as_deref(), Some("PICTURE"));
+        assert!(translated.data.is_null() && translated.data_size == 0);
+        assert_eq!(translated.flags, 1);
+        assert_eq!(to_string(translated.value).as_deref(), Some("Titre"));
+        assert_eq!(to_string(chapter.id).as_deref(), Some("intro"));
+        if let Some(writer) = copy {
+            unsafe {
+                assert_eq!(XmfWebMWriter_AddTag(writer.0, &binary), 0);
+                assert_eq!(XmfWebMWriter_AddTag(writer.0, &translated), 0);
+                assert_eq!(XmfWebMWriter_AddChapter(writer.0, &chapter), 0);
+            }
+            assert_eq!(writer.write_frame(1, 0, 1, b"key"), 0);
+            assert_eq!(writer.finish(), 0);
+        }
+        unsafe { XmfWebMReader_Close(reader) };
+    }
+
+    // The transparency of a file is told.
+    let mut header = SegmentHeader::new("test");
+    let mut track = Track::video(CodecId::Vp8, Dimensions::new(64, 48));
+    track.video_settings_mut().unwrap().has_alpha = true;
+    let track = header.add_track(track).unwrap();
+    let mut muxer = Muxer::new_seekable(File::create(&first.0).unwrap(), header).unwrap();
+    let frame = Frame {
+        track,
+        timestamp_ns: 0,
+        is_keyframe: true,
+        discard_padding_ns: None,
+        data: b"key",
+    };
+    muxer.write_frame(frame).unwrap();
+    drop(muxer.finalize().unwrap());
+    let mut info = new_info();
+    unsafe {
+        let reader = XmfWebMReader_Open(first.text().as_ptr(), ptr::null_mut());
+        assert_eq!(XmfWebMReader_GetTrack(reader, 1, &mut info), 0);
+        XmfWebMReader_Close(reader);
+    }
+    assert_eq!(info.flags, 16);
 }
 
 #[test]

@@ -122,6 +122,7 @@ namespace Devolutions.Cadeau
                     End = info.End,
                     Title = XmfWebMText.Read(info.Title),
                     Language = XmfWebMText.Read(info.Language),
+                    Id = XmfWebMText.Read(info.Id),
                 };
             }
 
@@ -143,7 +144,9 @@ namespace Devolutions.Cadeau
                     Track = info.Track,
                     Name = XmfWebMText.Read(info.Name),
                     Value = XmfWebMText.Read(info.Value),
+                    Data = info.Data == IntPtr.Zero ? null : XmfWebMText.ReadBytes(info.Data, checked((int)info.DataSize)),
                     Language = XmfWebMText.Read(info.Language),
+                    IsDefault = (info.Flags & 1) == 0,
                 };
             }
 

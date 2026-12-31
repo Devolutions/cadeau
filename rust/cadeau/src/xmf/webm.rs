@@ -20,7 +20,8 @@ use xmf_sys::{
     XMF_WEBM_ERROR_DIFFERENT_VIDEO, XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE,
     XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_OPEN,
     XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_WRITE,
-    XMF_WEBM_KEY_FRAME, XMF_WEBM_TEXT, XMF_WEBM_VIDEO,
+    XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
+    XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -144,6 +145,12 @@ pub struct WebmTrack {
     pub language: Option<String>,
     /// Time between two frames, when it is constant and known.
     pub default_duration: Option<Duration>,
+    /// Whether the track is meant to be used.
+    pub is_enabled: bool,
+    /// Whether players can choose this track by themselves.
+    pub is_default: bool,
+    /// Whether these are subtitles to show even when the user did not ask for them.
+    pub is_forced: bool,
     pub kind: WebmTrackKind,
     /// When this is set, the frames of the track cannot be read, nor such a track written.
     pub encoding: Option<WebmEncoding>,
@@ -157,6 +164,8 @@ impl WebmTrack {
             height,
             display_size: None,
             colors: None,
+            is_interlaced: false,
+            is_transparent: false,
         };
         Self::new(codec, kind)
     }
@@ -184,6 +193,9 @@ impl WebmTrack {
             name: None,
             language: None,
             default_duration: None,
+            is_enabled: true,
+            is_default: true,
+            is_forced: false,
             kind,
             encoding: None,
         }
@@ -230,6 +242,10 @@ pub enum WebmTrackKind {
         display_size: Option<(u32, u32)>,
         /// Colors, when they are known.
         colors: Option<WebmColors>,
+        is_interlaced: bool,
+        /// Whether the pictures have transparency. [`WebmReader::next_frame`] does not give it, only the opaque pictures, and
+        /// [`WebmWriter::add_track`] ignores this.
+        is_transparent: bool,
     },
     #[non_exhaustive]
     Audio {
@@ -283,6 +299,8 @@ pub struct WebmChapter {
     pub title: Option<String>,
     /// Language of the title, such as `fr-CA` or `fre`. It is English when it is absent.
     pub language: Option<String>,
+    /// Name for programs, such as the identifier of a [cue](WebmCue).
+    pub id: Option<String>,
 }
 
 impl WebmChapter {
@@ -292,6 +310,7 @@ impl WebmChapter {
             end: None,
             title: Some(title.to_owned()),
             language: None,
+            id: None,
         }
     }
 }
@@ -304,10 +323,14 @@ pub struct WebmTag {
     pub track: Option<usize>,
     /// Name, usually in capitals. Matroska defines some of them, such as `TITLE` and `COMMENT`.
     pub name: String,
-    /// Value, which cannot be empty.
+    /// Value, which is empty when there is `data`, and only then.
     pub value: String,
+    /// Value that is not a text.
+    pub data: Vec<u8>,
     /// Language of the value, such as `fr-CA` or `fre`, when it is known.
     pub language: Option<String>,
+    /// Whether this is the original one of the tags with this name, and not a translation for example.
+    pub is_default: bool,
 }
 
 impl WebmTag {
@@ -317,7 +340,9 @@ impl WebmTag {
             track: None,
             name: name.to_owned(),
             value: value.to_owned(),
+            data: Vec::new(),
             language: None,
+            is_default: true,
         }
     }
 }
@@ -437,12 +462,17 @@ impl WebmReader {
             name,
             language,
             default_duration: known_duration(info.default_duration),
+            is_enabled: info.flags & XMF_WEBM_TRACK_DISABLED == 0,
+            is_default: info.flags & XMF_WEBM_TRACK_NOT_DEFAULT == 0,
+            is_forced: info.flags & XMF_WEBM_TRACK_FORCED != 0,
             kind: match info.kind {
                 XMF_WEBM_VIDEO => WebmTrackKind::Video {
                     width: info.width,
                     height: info.height,
                     display_size: (info.display_width > 0).then_some((info.display_width, info.display_height)),
                     colors: colors(&info),
+                    is_interlaced: info.flags & XMF_WEBM_TRACK_INTERLACED != 0,
+                    is_transparent: info.flags & XMF_WEBM_TRACK_TRANSPARENT != 0,
                 },
                 XMF_WEBM_TEXT => WebmTrackKind::Text,
                 _ => WebmTrackKind::Audio {
@@ -486,6 +516,8 @@ impl WebmReader {
                 title: unsafe { text(chapter.title) },
                 // SAFETY: Same as above.
                 language: unsafe { text(chapter.language) },
+                // SAFETY: Same as above.
+                id: unsafe { text(chapter.id) },
             })
         };
         (0..count).map(get).collect()
@@ -499,14 +531,22 @@ impl WebmReader {
             let mut tag = XmfWebMTag::default();
             // SAFETY: The reader is valid, and the structure has its size.
             WebmError::check(unsafe { XmfWebMReader_GetTag(self.ptr, index, &mut tag) })?;
+            let data = if tag.data.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: The data has this size, and lives until the reader changes.
+                unsafe { slice::from_raw_parts(tag.data, tag.data_size) }.to_vec()
+            };
             Ok(WebmTag {
                 track: (tag.track as usize).checked_sub(1),
                 // SAFETY: It is null, or a null-terminated string that lives until the reader changes.
                 name: unsafe { text(tag.name) }.unwrap_or_default(),
                 // SAFETY: Same as above.
                 value: unsafe { text(tag.value) }.unwrap_or_default(),
+                data,
                 // SAFETY: Same as above.
                 language: unsafe { text(tag.language) },
+                is_default: tag.flags & XMF_WEBM_TAG_NOT_DEFAULT == 0,
             })
         };
         (0..count).map(get).collect()
@@ -659,13 +699,24 @@ impl WebmWriter {
             language: or_null(&language),
             ..XmfWebMTrackInfo::default()
         };
+        let mut set = |flag, is_set| {
+            if is_set {
+                info.flags |= flag;
+            }
+        };
+        set(XMF_WEBM_TRACK_DISABLED, !track.is_enabled);
+        set(XMF_WEBM_TRACK_NOT_DEFAULT, !track.is_default);
+        set(XMF_WEBM_TRACK_FORCED, track.is_forced);
         match &track.kind {
             WebmTrackKind::Video {
                 width,
                 height,
                 display_size,
                 colors,
+                is_interlaced,
+                is_transparent: _,
             } => {
+                set(XMF_WEBM_TRACK_INTERLACED, *is_interlaced);
                 info.kind = XMF_WEBM_VIDEO;
                 (info.width, info.height) = (*width, *height);
                 (info.display_width, info.display_height) = display_size.unwrap_or_default();
@@ -740,11 +791,13 @@ impl WebmWriter {
     pub fn add_chapter(&mut self, chapter: &WebmChapter) -> Result<(), WebmError> {
         let title = chapter.title.as_deref().map(to_text).transpose()?;
         let language = chapter.language.as_deref().map(to_text).transpose()?;
+        let id = chapter.id.as_deref().map(to_text).transpose()?;
         let raw = XmfWebMChapter {
             start: nanoseconds(chapter.start),
             end: chapter.end.map_or(0, nanoseconds),
             title: or_null(&title),
             language: or_null(&language),
+            id: or_null(&id),
             ..XmfWebMChapter::default()
         };
         // SAFETY: The writer is valid. The structure has its size, and its texts live until the end of the call.
@@ -761,9 +814,12 @@ impl WebmWriter {
             name: name.as_ptr(),
             value: value.as_ptr(),
             language: or_null(&language),
+            data: tag.data.as_ptr(),
+            data_size: tag.data.len(),
+            flags: if tag.is_default { 0 } else { XMF_WEBM_TAG_NOT_DEFAULT },
             ..XmfWebMTag::default()
         };
-        // SAFETY: The writer is valid. The structure has its size, and its texts live until the end of the call.
+        // SAFETY: The writer is valid. The structure has its size, and its values live until the end of the call.
         WebmError::check(unsafe { XmfWebMWriter_AddTag(self.ptr, &raw) })?;
         Ok(())
     }

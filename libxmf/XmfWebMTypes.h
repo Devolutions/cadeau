@@ -75,6 +75,24 @@ typedef enum
 	XMF_WEBM_ENCODING_ENCRYPTED = 2,
 } XmfWebMEncoding;
 
+/** Flags of XmfWebMTrackInfo. */
+typedef enum
+{
+	/** The track is not meant to be used. */
+	XMF_WEBM_TRACK_DISABLED = 1,
+	/** Players do not choose this track by themselves. */
+	XMF_WEBM_TRACK_NOT_DEFAULT = 2,
+	/** Subtitles to show even when the user did not ask for them, such as those of a foreign sentence. */
+	XMF_WEBM_TRACK_FORCED = 4,
+	/** The pictures of a video track are interlaced. */
+	XMF_WEBM_TRACK_INTERLACED = 8,
+	/**
+	 * The pictures of a video track have transparency. XmfWebMReader_NextFrame does not give it, only the opaque pictures.
+	 * XmfWebMWriter_AddTrack ignores this flag.
+	 */
+	XMF_WEBM_TRACK_TRANSPARENT = 16,
+} XmfWebMTrackFlags;
+
 /** Settings of a track. Those that do not apply to it are 0 or NULL. */
 typedef struct
 {
@@ -120,6 +138,8 @@ typedef struct
 	const char* language;
 	/** XmfWebMEncoding. When it is not 0, reading a frame of this track gives XMF_WEBM_ERROR_ENCODED. */
 	uint32_t encoding;
+	/** Values of XmfWebMTrackFlags. */
+	uint32_t flags;
 } XmfWebMTrackInfo;
 
 /** Flags of XmfWebMFrame. */
@@ -170,7 +190,16 @@ typedef struct
 	const char* title;
 	/** Language of the title, such as "fr-CA" or "fre". NULL means English. */
 	const char* language;
+	/** Name for programs in UTF-8, such as the identifier of a WebVTT cue, or NULL. */
+	const char* id;
 } XmfWebMChapter;
+
+/** Flags of XmfWebMTag. */
+typedef enum
+{
+	/** Another tag with the same name is the original one. This one is a translation, for example. */
+	XMF_WEBM_TAG_NOT_DEFAULT = 1,
+} XmfWebMTagFlags;
 
 /** Name and value about a file or a track. */
 typedef struct
@@ -181,10 +210,15 @@ typedef struct
 	uint32_t track;
 	/** Name in UTF-8, usually in capitals. Matroska defines some of them, such as "TITLE", "COMMENT" and "DATE_RECORDED". */
 	const char* name;
-	/** Value in UTF-8, which cannot be empty. */
+	/** Value in UTF-8, or NULL if it is not a text. */
 	const char* value;
 	/** Language of the value, such as "fr-CA" or "fre", or NULL if it is unknown. */
 	const char* language;
+	/** Value that is not a text, or NULL. A tag has either a value or data, and neither can be empty. */
+	const uint8_t* data;
+	size_t data_size;
+	/** Values of XmfWebMTagFlags. */
+	uint32_t flags;
 } XmfWebMTag;
 
 #endif /* XMF_WEBM_TYPES_H */

@@ -142,6 +142,7 @@ namespace Devolutions.Cadeau
                 SeekPreRoll = track.SeekPreRoll,
                 DefaultDuration = track.DefaultDuration,
                 Encoding = (uint)track.Encoding,
+                Flags = track.Flags,
                 CodecPrivateSize = (UIntPtr)(track.CodecPrivate?.Length ?? 0),
             };
 
@@ -249,16 +250,19 @@ namespace Devolutions.Cadeau
             };
             GCHandle title = GCHandle.Alloc(ToText(chapter.Title), GCHandleType.Pinned);
             GCHandle language = GCHandle.Alloc(ToText(chapter.Language), GCHandleType.Pinned);
+            GCHandle id = GCHandle.Alloc(ToText(chapter.Id), GCHandleType.Pinned);
             try
             {
                 info.Title = title.AddrOfPinnedObject();
                 info.Language = language.AddrOfPinnedObject();
+                info.Id = id.AddrOfPinnedObject();
                 XmfWebMException.Check(Ffi.AddChapter(this.handle, ref info));
             }
             finally
             {
                 title.Free();
                 language.Free();
+                id.Free();
             }
         }
 
@@ -277,15 +281,19 @@ namespace Devolutions.Cadeau
             {
                 StructSize = (uint)Marshal.SizeOf<XmfWebMTagInfo>(),
                 Track = tag.Track,
+                DataSize = (UIntPtr)(tag.Data?.Length ?? 0),
+                Flags = tag.IsDefault ? 0u : 1u,
             };
             GCHandle name = GCHandle.Alloc(ToText(tag.Name), GCHandleType.Pinned);
             GCHandle value = GCHandle.Alloc(ToText(tag.Value), GCHandleType.Pinned);
             GCHandle language = GCHandle.Alloc(ToText(tag.Language), GCHandleType.Pinned);
+            GCHandle data = GCHandle.Alloc(tag.Data, GCHandleType.Pinned);
             try
             {
                 info.Name = name.AddrOfPinnedObject();
                 info.Value = value.AddrOfPinnedObject();
                 info.Language = language.AddrOfPinnedObject();
+                info.Data = data.AddrOfPinnedObject();
                 XmfWebMException.Check(Ffi.AddTag(this.handle, ref info));
             }
             finally
@@ -293,6 +301,7 @@ namespace Devolutions.Cadeau
                 name.Free();
                 value.Free();
                 language.Free();
+                data.Free();
             }
         }
 
