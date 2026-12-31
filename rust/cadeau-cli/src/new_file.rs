@@ -100,6 +100,17 @@ impl Output {
     }
 }
 
+/// Returns a name such as `part-001.webm`. With its zeros, `part-*.webm` gives the files in their order.
+pub(crate) fn numbered(output: &Path, number: usize) -> PathBuf {
+    let mut name = OsString::from(output.file_stem().unwrap_or_default());
+    name.push(format!("-{number:03}"));
+    if let Some(extension) = output.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    output.with_file_name(name)
+}
+
 /// Gives their names to several files. If one fails, those before are deleted, except if they could have replaced others.
 pub(crate) fn finish_all(outputs: Vec<Output>) -> Result<(), Failure> {
     let mut finished = Vec::new();
@@ -319,5 +330,17 @@ mod tests {
         let message = result.expect_err("the file has the name of an input").to_string();
         assert!(message.ends_with("choose another name"), "{message}");
         assert_eq!(folder.names(), ["a", "b.part"]);
+    }
+
+    #[test]
+    fn files_have_numbers() {
+        for (output, number, expected) in [
+            ("part.webm", 1, "part-001.webm"),
+            ("a/b.c.webm", 12, "a/b.c-012.webm"),
+            ("a", 1000, "a-1000"),
+            (".webm", 1, ".webm-001"),
+        ] {
+            assert_eq!(numbered(Path::new(output), number), Path::new(expected));
+        }
     }
 }

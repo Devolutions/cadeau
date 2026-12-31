@@ -5,15 +5,17 @@ pub(crate) const GENERAL: &str = r#"Works with the recordings that XMF makes, in
 Usage: cadeau COMMAND ...
 
 Commands:
-  info     Tells what a recording has, and what is wrong in it
-  events   Gives the events and other texts of a recording
-  picture  Saves what a recording shows at a time
-  cut      Copies a part of a recording
-  join     Copies several recordings to one file
-  split    Copies a recording to several files
-  remux    Copies a recording to a file where players can seek
-  check    Tells what is wrong in a recording
-  repair   Copies what can be read of a damaged recording
+  info        Tells what a recording has, and what is wrong in it
+  events      Gives the events and other texts of a recording
+  picture     Saves what a recording shows at a time
+  thumbnails  Saves small pictures of a recording
+  cut         Copies a part of a recording
+  shorten     Copies a recording without the time where nothing happens
+  join        Copies several recordings to one file
+  split       Copies a recording to several files
+  remux       Copies a recording to a file where players can seek
+  check       Tells what is wrong in a recording
+  repair      Copies what can be read of a damaged recording
 
 "cadeau COMMAND --help" tells more about a command.
 
@@ -131,6 +133,52 @@ Options:
 
 This prints the real time of the picture. After the end, it is the last one.
 MP4 files: the picture comes from the first video track.
+"#;
+
+pub(crate) const THUMBNAILS: &str = r#"Saves small pictures of a recording.
+
+Usage: cadeau thumbnails FILE -o OUTPUT (--count NUMBER | --every TIME)
+                         [--max-side PIXELS] [--quality NUMBER] [--json]
+
+Options:
+      --count NUMBER     How many pictures, at equal distances: 999 at most
+      --every TIME       Time between two pictures, such as 90 or 1:30
+      --max-side PIXELS  Largest width and height. The default is 320
+      --quality NUMBER   From 0 to 100, for JPEG and WebP. Without this option,
+                         it is 90 for JPEG, and WebP is exact
+  -o, --output OUTPUT    With "a.jpg", the files are a-001.jpg, a-002.jpg...
+                         The names end with .png, .jpg, .webp or .bmp
+      --json             Prints JSON, for programs
+      --force            Replaces these files if they exist
+  -h, --help             Prints this text
+
+A picture can be from the key frame before the time, which is faster. This
+prints the real times.
+
+The exit code is 3 when some of the pictures cannot be made.
+"#;
+
+pub(crate) const SHORTEN: &str = r#"Copies a WebM recording without the time where nothing happens.
+
+Usage: cadeau shorten FILE -o OUTPUT [--max-pause TIME] [--quiet-sound]
+                      [--json]
+
+Options:
+      --max-pause TIME  How much stays of each pause: 0.1 second at least.
+                        The default is 1 second
+      --quiet-sound     Also counts sound below -60 dB as silence, for
+                        microphones. A very quiet voice can lose words
+  -o, --output OUTPUT   The copy
+      --json            Prints JSON with the parts that were removed
+      --force           Replaces this file if it exists
+  -h, --help            Prints this text
+
+In a pause, the picture does not change, there is no sound, and no event
+happens. The frames are copied as they are, and the sound stays together with
+the picture.
+
+Damaged parts are left out: use "cadeau check" before. A recording that is
+encrypted cannot be shortened.
 "#;
 
 pub(crate) const CUT: &str = r#"Copies a part of a WebM recording, without encoding it again.

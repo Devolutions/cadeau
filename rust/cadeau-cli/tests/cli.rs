@@ -501,9 +501,131 @@ fn encrypted_recordings_can_be_copied() {
     to_file("split", &path, &folder.path("part.webm"), &["--max-time", "1"]).check_success();
     let names = ["a.webm", "b.webm", "part-001.webm", "part-002.webm", "part-003.webm"];
     assert_eq!(folder.names(), names);
+    let join = |files: &[&str]| {
+        let mut args = vec!["join".into(), "--force".into(), "-o".into(), output.clone().into()];
+        args.extend(files.iter().map(|name| folder.path(name).into_os_string()));
+        run(&args)
+    };
+    join(&names[2..]).check_success();
+    let frames = |path: &Path| {
+        let info = with_file("info", path, &[]).stdout;
+        let line = info.lines().find(|line| line.contains(" frames, "));
+        line.unwrap_or_else(|| panic!("{info}")).to_owned()
+    };
+    assert_eq!(frames(&output), frames(&path));
+    with_file("check", &output, &[]).check_success();
+    folder.file("other.webm", &rich(Some(Encryption::new(b"other"))));
+    join(&["a.webm", "other.webm"]).check_failure(1, "do not have the same key");
+
     // This needs the key.
     let picture = folder.path("a.png");
     to_file("picture", &path, &picture, &["--at", "0"]).check_failure(1, "encrypted");
+}
+
+#[test]
+fn pauses_get_shorter() {
+    let folder = Folder::new("shorten");
+    // The same picture for 5 seconds, then another one.
+    let packets = recordings::encode(VideoCodec::Vp8);
+    let (header, track) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for index in 0..30 {
+        let mut frame = recordings::frame(track, &packets[if index < 25 { 0 } else { 5 }]);
+        frame.timestamp_ns = index * 200 * MS;
+        muxer.write_frame(frame).unwrap();
+    }
+    let path = folder.file("a.webm", muxer.finalize().unwrap().get_ref());
+    let output = folder.path("b.webm");
+    let result = to_file("shorten", &path, &output, &["--max-pause", "2"]);
+    result.check_success();
+    assert_eq!(result.stdout, "Removed 0:00:03.000 from 1 pause.\n");
+    let picture = folder.path("a.png");
+    to_file("picture", &output, &picture, &["--at", "2.1"]).check_success();
+    assert!(is_picture(&picture, 5));
+
+    let result = to_file("shorten", &path, &output, &["--json", "--force", "--quiet-sound"]);
+    result.check_success();
+    let start = "{\n  \"version\": 1,\n  \"removedNs\": 4000000000,\n  \"removed\": [\n    {\"startNs\": ";
+    assert!(result.stdout.starts_with(start), "{result:?}");
+
+    // All its pictures change.
+    let path = folder.file("c.webm", &recordings::recording(VideoCodec::Vp9));
+    let result = to_file("shorten", &path, &output, &["--force"]);
+    result.check_success();
+    assert_eq!(result.stdout, "Copied everything: there is no pause to shorten.\n");
+
+    let path = folder.file("d.webm", &rich(Some(Encryption::new(b"key"))));
+    to_file("shorten", &path, &output, &["--force"]).check_failure(1, "encrypted");
+    let path = folder.file("e.mp4", &recordings::recording(VideoCodec::H264));
+    to_file("shorten", &path, &output, &["--force"]).check_failure(1, "it is not a WebM file");
+}
+
+#[test]
+fn thumbnails_are_small_pictures() {
+    let folder = Folder::new("thumbnails");
+    for codec in recordings::CODECS {
+        let path = folder.file("a", &recordings::recording(codec));
+        let output = folder.path("b.png");
+        // There is a key frame each second.
+        let result = to_file("thumbnails", &path, &output, &["--every", "1", "--force"]);
+        result.check_success();
+        assert_eq!(result.stdout.lines().count(), 4, "{result:?}");
+        assert!(result
+            .stdout
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("b-002.png  0:00:01.000  160x96"));
+        for number in 1..=4 {
+            let picture = folder.path(format!("b-00{number}.png"));
+            assert!(is_picture(&picture, (number - 1) * 5), "{codec} {number}");
+        }
+    }
+    let path = folder.path("a");
+    let output = folder.path("c.jpg");
+    let options = ["--count", "2", "--max-side", "80", "--json"];
+    let result = to_file("thumbnails", &path, &output, &options);
+    result.check_success();
+    let expected = concat!(
+        "    {\"number\": 1, \"askedNs\": 1000000000, \"timeNs\": 1000000000, \"width\": 80, \"height\": 48},\n",
+        "    {\"number\": 2, \"askedNs\": 3000000000, \"timeNs\": 3000000000, \"width\": 80, \"height\": 48}\n",
+    );
+    assert!(result.stdout.contains(expected), "{result:?}");
+    let image = Image::load_file(folder.path("c-002.jpg")).unwrap();
+    assert_eq!((image.width(), image.height()), (80, 48));
+
+    // One of the names exists: nothing is made.
+    fs::remove_file(folder.path("c-001.jpg")).unwrap();
+    to_file("thumbnails", &path, &output, &options).check_failure(1, "c-002.jpg");
+    assert!(!folder
+        .names()
+        .iter()
+        .any(|name| name == "c-001.jpg" || name.ends_with(".part")));
+    let options = ["--every", "0.001"];
+    to_file("thumbnails", &path, &output, &options).check_failure(2, "more than 999 pictures");
+
+    // The second key frame is damaged.
+    let mut packets = recordings::encode(VideoCodec::Vp8);
+    packets[5].data.truncate(4);
+    let (header, track) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &packets {
+        muxer.write_frame(recordings::frame(track, packet)).unwrap();
+    }
+    let path = folder.file("d", muxer.finalize().unwrap().get_ref());
+    let output = folder.path("d.bmp");
+    let result = to_file("thumbnails", &path, &output, &["--every", "1"]);
+    assert_eq!((result.code, result.stderr.as_str()), (3, ""), "{result:?}");
+    assert!(
+        result.stdout.contains("No picture at 0:00:01.000: failed to decode"),
+        "{result:?}"
+    );
+    assert!(is_picture(&folder.path("d-003.bmp"), 10));
+    assert!(!folder.path("d-002.bmp").exists());
+
+    let path = folder.file("bad.webm", &rich(None)); // Its frames are not pictures.
+    let output = folder.path("e.png");
+    to_file("thumbnails", &path, &output, &["--count", "3"]).check_failure(1, "cannot read");
 }
 
 /// Tells whether an image is the picture of this index of a recording.
@@ -788,6 +910,14 @@ fn wrong_command_lines_give_errors() {
             "the end must be after the start",
         ),
         (&["repair", "a"], "the output is needed"),
+        (&["shorten", "a", "-o", "b", "--max-pause", "0"], "cannot be 0"),
+        (
+            &["thumbnails", "a", "-o", "b.png"],
+            "\"--count\" or \"--every\" is needed",
+        ),
+        (&["thumbnails", "a", "-o", "b.png", "--count", "1000"], "from 1 to 999"),
+        (&["thumbnails", "a", "-o", "b.png", "--every", "0"], "cannot be 0"),
+        (&["thumbnails", "a", "-o", "b", "--count", "3"], "must end with"),
         (&["join", "-o", "b", "a"], "two files or more are needed"),
         (&["join", "a", "b"], "the output is needed"),
         (&["split", "a", "-o", "b"], "\"--max-time\" or \"--max-size\" is needed"),
@@ -804,7 +934,17 @@ fn wrong_command_lines_give_errors() {
 #[test]
 fn help_is_for_each_command() {
     for command in [
-        "info", "events", "picture", "cut", "join", "split", "remux", "check", "repair",
+        "info",
+        "events",
+        "picture",
+        "cut",
+        "join",
+        "split",
+        "remux",
+        "check",
+        "repair",
+        "thumbnails",
+        "shorten",
     ] {
         let help = run([command, "--help"]);
         help.check_success();
@@ -915,9 +1055,12 @@ fn damaged_files_are_harmless() {
             ("cut", &["--start", "1", "--end", "2"]),
             ("split", &["--max-time", "1"]),
             ("repair", &["--pictures"]),
+            ("shorten", &[]),
+            ("thumbnails", &["--count", "3"]),
         ] {
             let result = to_file(command, &path, &output, options);
-            let is_expected = matches!(result.code, 0 | 1) || (command == "repair" && result.code == 3);
+            let is_expected =
+                matches!(result.code, 0 | 1) || (matches!(command, "repair" | "thumbnails") && result.code == 3);
             assert!(is_expected, "{round} {command}: {result:?}");
             assert_eq!(
                 result.code == 1,

@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, JpegQuality, LossyQuality, WebPCompression};
-use xmf_media::{MaxSize, Preview, PreviewMode};
+use xmf_media::{MaxSize, Preview, PreviewMode, PreviewPicture};
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
 use crate::failure::{Failure, Outcome};
@@ -14,7 +15,7 @@ use crate::text::Time;
 
 const AT: Opt = Opt::value("--at");
 const KEY_FRAME: Opt = Opt::flag("--key-frame");
-const QUALITY: Opt = Opt::value("--quality");
+pub(crate) const QUALITY: Opt = Opt::value("--quality");
 
 pub(crate) const OPTIONS: &[Opt] = &[AT, KEY_FRAME, QUALITY, OUTPUT, FORCE];
 
@@ -23,22 +24,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let time_ns = args.take_time(AT.name)?;
     let time_ns = time_ns.ok_or_else(|| args.usage("the time is needed, with \"--at\""))?;
     let output = args.take_output()?;
-    let format = ImageFormat::from_path(&output)
-        .map_err(|_| args.usage("the name of the output must end with .png, .jpg, .webp or .bmp"))?;
-    let mut options = EncodeOptions::default();
-    if let Some(quality) = args.take(QUALITY.name) {
-        let wrong = || args.usage("the quality is a number from 0 to 100");
-        let quality = quality.to_str().and_then(|quality| quality.parse().ok());
-        let quality = quality.ok_or_else(wrong)?;
-        match format {
-            ImageFormat::WebP => {
-                let quality = LossyQuality::new(quality).ok_or_else(wrong)?;
-                options.webp_compression = WebPCompression::Lossy(quality);
-            }
-            ImageFormat::Jpeg => options.jpeg_quality = JpegQuality::new(quality).ok_or_else(wrong)?,
-            _ => return Err(args.usage("only JPEG and WebP have a quality")),
-        }
-    }
+    let encoding = Encoding::take(&mut args, &output)?;
     let mode = if args.has(KEY_FRAME.name) {
         PreviewMode::KeyFrame
     } else {
@@ -52,12 +38,46 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let picture = preview
         .picture(time_ns, mode, MaxSize::default())
         .map_err(|error| Failure::read(&path, &error))?;
-    let encoded = ImageView::new(picture.data, picture.width, picture.height, picture.step)
-        .and_then(|view| view.encode_with(format, &options))
-        .map_err(|error| Failure::write(output.path(), &error))?;
-    fs::write(output.part(), encoded).map_err(|error| Failure::write(output.path(), &error))?;
+    encoding.save(&picture, &output)?;
     output.finish()?;
     let (time, width, height) = (Time(picture.time_ns), picture.width, picture.height);
     writeln!(stdout, "Saved the picture at {time}, {width}x{height}").map_err(Failure::Stdout)?;
     Ok(Outcome::Done)
+}
+
+/// How to save pictures.
+pub(crate) struct Encoding {
+    format: ImageFormat,
+    options: EncodeOptions,
+}
+
+impl Encoding {
+    /// Reads the format from the name of the output, and the quality from [`QUALITY`].
+    pub(crate) fn take(args: &mut Args, output: &Path) -> Result<Self, Failure> {
+        let format = ImageFormat::from_path(output)
+            .map_err(|_| args.usage("the name of the output must end with .png, .jpg, .webp or .bmp"))?;
+        let mut options = EncodeOptions::default();
+        if let Some(quality) = args.take(QUALITY.name) {
+            let wrong = || args.usage("the quality is a number from 0 to 100");
+            let quality = quality.to_str().and_then(|quality| quality.parse().ok());
+            let quality = quality.ok_or_else(wrong)?;
+            match format {
+                ImageFormat::WebP => {
+                    let quality = LossyQuality::new(quality).ok_or_else(wrong)?;
+                    options.webp_compression = WebPCompression::Lossy(quality);
+                }
+                ImageFormat::Jpeg => options.jpeg_quality = JpegQuality::new(quality).ok_or_else(wrong)?,
+                _ => return Err(args.usage("only JPEG and WebP have a quality")),
+            }
+        }
+        Ok(Self { format, options })
+    }
+
+    /// Writes a picture to an output that is not finished.
+    pub(crate) fn save(&self, picture: &PreviewPicture<'_>, output: &Output) -> Result<(), Failure> {
+        let encoded = ImageView::new(picture.data, picture.width, picture.height, picture.step)
+            .and_then(|view| view.encode_with(self.format, &self.options))
+            .map_err(|error| Failure::write(output.path(), &error))?;
+        fs::write(output.part(), encoded).map_err(|error| Failure::write(output.path(), &error))
+    }
 }

@@ -22,8 +22,10 @@ mod picture;
 mod problem;
 mod remux;
 mod repair;
+mod shorten;
 mod split;
 mod text;
+mod thumbnails;
 mod units;
 
 use std::ffi::OsString;
@@ -65,6 +67,11 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
         Some("check") => command_with(stdout, "check", help::CHECK, check::OPTIONS, rest, check::run),
         Some("repair") => command_with(stdout, "repair", help::REPAIR, repair::OPTIONS, rest, repair::run),
         Some("picture") => command_with(stdout, "picture", help::PICTURE, picture::OPTIONS, rest, picture::run),
+        Some("thumbnails") => {
+            let (help, options) = (help::THUMBNAILS, thumbnails::OPTIONS);
+            command_with(stdout, "thumbnails", help, options, rest, thumbnails::run)
+        }
+        Some("shorten") => command_with(stdout, "shorten", help::SHORTEN, shorten::OPTIONS, rest, shorten::run),
         Some("cut") => command_with(stdout, "cut", help::CUT, cut::OPTIONS, rest, cut::run),
         Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),
         Some("split") => command_with(stdout, "split", help::SPLIT, split::OPTIONS, rest, split::run),

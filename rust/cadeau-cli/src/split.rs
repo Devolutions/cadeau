@@ -1,9 +1,8 @@
 //! `cadeau split`
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use xmf_webm::{Part, SplitLimits};
 
@@ -11,7 +10,7 @@ use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::json::{Json, Object};
-use crate::new_file::{finish_all, Existing, Output};
+use crate::new_file::{finish_all, numbered, Existing, Output};
 use crate::text::{clean, Time};
 use crate::units::parse_size;
 
@@ -100,17 +99,6 @@ fn read_limits(args: &mut Args) -> Result<SplitLimits, Failure> {
     }
 }
 
-/// Returns a name such as `part-001.webm`. With its zeros, `part-*.webm` gives the files in their order.
-fn numbered(output: &Path, number: usize) -> PathBuf {
-    let mut name = OsString::from(output.file_stem().unwrap_or_default());
-    name.push(format!("-{number:03}"));
-    if let Some(extension) = output.extension() {
-        name.push(".");
-        name.push(extension);
-    }
-    output.with_file_name(name)
-}
-
 fn to_json(files: &[File]) -> Object {
     let parts = files.iter().map(|file| {
         Object::default()
@@ -134,21 +122,4 @@ fn write_text(file: &File, output: &mut dyn Write) -> io::Result<()> {
     let name = clean(&file.path.to_string_lossy());
     let (start, end) = (Time(file.part.start_ns), Time(file.part.end_ns));
     writeln!(output, "{name}  {start} to {end}{note}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn files_have_numbers() {
-        for (output, number, expected) in [
-            ("part.webm", 1, "part-001.webm"),
-            ("a/b.c.webm", 12, "a/b.c-012.webm"),
-            ("a", 1000, "a-1000"),
-            (".webm", 1, ".webm-001"),
-        ] {
-            assert_eq!(numbered(Path::new(output), number), Path::new(expected));
-        }
-    }
 }
