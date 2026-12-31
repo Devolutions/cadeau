@@ -478,7 +478,8 @@ XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
 - **Read.** Call `XmfWebMReader_AddKey` before the first frame. `XmfWebMReader_GetKeyId` tells which key the file needs.
 - **Pictures and clips.** `XmfPreview_OpenWithKey` opens an encrypted file. Its clips are encrypted with the same key, but its pictures
   are not.
-- **Play in a web page.** See [player.html](../rust/cadeau/examples/encrypt/player.html).
+- **Play in a web page.** See [player.html](../rust/cadeau/examples/encrypt/player.html). Files that the first versions encrypted can
+  lose sound or pictures there. `XmfWebM_ChangeKey` repairs them, also with the same key and the same ID.
 
 `XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted.
 

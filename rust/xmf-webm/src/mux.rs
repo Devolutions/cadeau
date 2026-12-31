@@ -8,7 +8,7 @@ use crate::av1;
 use crate::ebml::{
     encode_in_room, fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
-use crate::encryption::{Cipher, FrameCipher, Protection, FRAME_HEADER_LEN};
+use crate::encryption::{Cipher, FrameCipher, Protection, MAX_OVERHEAD};
 use crate::header::{
     encode_seek_head, random_uid, BlockAddition, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track,
     TrackNumber,
@@ -497,7 +497,7 @@ impl<W: Write> Muxer<W> {
         }
         let additions_len = packet.additions.iter().map(|addition| addition.data.len());
         let len = additions_len.fold(frame.data.len(), usize::saturating_add);
-        let header_len = if is_encrypted { FRAME_HEADER_LEN } else { 0 };
+        let header_len = if is_encrypted { MAX_OVERHEAD } else { 0 };
         if len > MAX_FRAME_LEN - header_len {
             return Err(MuxError::InvalidFrame("the frame is too large"));
         }
@@ -838,13 +838,11 @@ impl<W: Write> Muxer<W> {
     /// A frame that is not a keyframe depends on the last one of its track.
     fn write_block(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
         let mut frame = packet.frame;
-        let is_encrypted = self
+        let encrypted = self
             .header
             .track(frame.track)
-            .is_some_and(|track| track.encryption.is_some());
-        let encrypted = Some(frame.data)
-            .filter(|_| is_encrypted)
-            .and_then(|data| self.protection.encrypt(data));
+            .filter(|track| track.encryption.is_some())
+            .and_then(|track| self.protection.encrypt(track, frame.data));
         if let Some(data) = &encrypted {
             frame.data = data;
         }

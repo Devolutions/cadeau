@@ -466,8 +466,12 @@ This is all behind the feature `encryption`, which is on by default: without it,
 
 `tests/encryption.rs` makes recordings with all the codecs, and reads them. The tests of `xmf-aes` have the results of NIST (SP 800-38A).
 
-Chromium plays the files with Clear Key. OpenSSL decrypts the packets that FFmpeg takes out of them to the same bytes as this library.
-FFmpeg 9.1 cannot decrypt WebM itself. It also reads WebVTT in its demuxer: after an encrypted event, it skips the rest of the cluster.
+Chromium 156 plays the files with Clear Key, from `src` and through Media Source, with all their pictures and sound. OpenSSL decrypts
+the packets that FFmpeg takes out of them to the same bytes as this library. FFmpeg 9.1 cannot decrypt WebM itself.
+
+Until 2026-12-31, encrypted files lost data when they were not played through Media Source: all the sound with a bitrate such as
+30000, most of it after `XmfWebM_ChangeKey` on a normal recording, and the pictures after an event, up to the next cluster. The notes of
+`xmf-webm` tell why. `XmfWebM_ChangeKey` repairs these files, also with the same key and the same ID.
 
 ## Converter
 

@@ -5,9 +5,9 @@
 use std::fmt;
 
 use crate::ebml::{id, put_bytes, put_master, put_uint};
-use crate::header::{CodecId, TrackNumber};
+use crate::header::{CodecId, Track, TrackNumber};
 use crate::parse::{ParseError, Result};
-use crate::{av1, MuxError, Vp9Config};
+use crate::{av1, opus, MuxError, Vp9Config};
 
 /// Longest key ID that players accept.
 const MAX_KEY_ID_LEN: usize = 512;
@@ -18,8 +18,14 @@ const HAS_PARTITIONS: u8 = 2;
 
 const IV_LEN: usize = 8;
 
-/// What the muxer puts before each frame.
-pub(crate) const FRAME_HEADER_LEN: usize = 1 + IV_LEN;
+/// What is before each encrypted frame.
+const FRAME_HEADER_LEN: usize = 1 + IV_LEN;
+
+/// How many partitions the muxer makes of a text. See [`put_text_partitions`].
+const TEXT_PARTITIONS: u8 = b'\n';
+
+/// Most bytes that encryption adds to a frame.
+pub(crate) const MAX_OVERHEAD: usize = FRAME_HEADER_LEN + 1 + 4 * TEXT_PARTITIONS as usize;
 
 /// How the frames of a track are encrypted: with AES-128 in counter mode.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -105,20 +111,74 @@ pub(crate) enum Protection {
 
 impl Protection {
     /// Returns what to store for a frame, or `None` for the frame itself.
-    pub(crate) fn encrypt(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+    ///
+    /// FFmpeg, and Chromium with it, look into the frames before they are decrypted, and drop what does not look right. The
+    /// sound and the texts are written so that it does.
+    pub(crate) fn encrypt(&mut self, track: &Track, frame: &[u8]) -> Option<Vec<u8>> {
         let Self::Encrypt { cipher, next_iv } = self else {
             return None;
         };
+        // The flags are taken for the start of an Opus packet with two frames of the same size.
+        let needs_even_size = track.codec_id == CodecId::Opus && opus::has_one_stream(track.codec_private.as_deref());
+        let even = Some(frame)
+            .filter(|frame| needs_even_size && frame.len() % 2 == 1)
+            .and_then(opus::lengthen);
+        let frame = even.as_deref().unwrap_or(frame);
+        let is_text = matches!(track.codec_id, CodecId::WebVtt(_));
+        if is_text {
+            *next_iv = iv_for_text(*next_iv);
+        }
         let iv = next_iv.to_be_bytes();
         // No two frames of the file have the same value.
         *next_iv = next_iv.wrapping_add(1);
-        let mut data = Vec::with_capacity(FRAME_HEADER_LEN + frame.len());
-        data.push(IS_ENCRYPTED);
+        let mut data = Vec::with_capacity(MAX_OVERHEAD + frame.len());
+        data.push(if is_text {
+            IS_ENCRYPTED | HAS_PARTITIONS
+        } else {
+            IS_ENCRYPTED
+        });
         data.extend_from_slice(&iv);
+        if is_text {
+            put_text_partitions(&mut data, frame.len());
+        }
+        let start = data.len();
         data.extend_from_slice(frame);
-        cipher.0.apply(iv, &mut data[FRAME_HEADER_LEN..]);
+        cipher.0.apply(iv, &mut data[start..]);
         Some(data)
     }
+}
+
+/// Returns the first IV from `iv` on that ends with a line feed, and has no carriage return.
+///
+/// FFmpeg looks for the first two lines of a WebVTT cue, and drops the rest of the cluster if there is a carriage return alone
+/// in them. The IV has the end of the first line, and [`put_text_partitions`] that of the second one.
+fn iv_for_text(iv: u64) -> u64 {
+    let last = u64::from(b'\n');
+    let mut iv = if iv & 0xFF > last {
+        (iv | 0xFF).wrapping_add(1)
+    } else {
+        iv
+    };
+    iv = iv & !0xFF | last;
+    for shift in (8..64).step_by(8) {
+        if iv >> shift & 0xFF == u64::from(b'\r') {
+            // The other bytes stay as they are, so that files with the same key do not get the same IV.
+            iv += 1 << shift;
+        }
+    }
+    iv
+}
+
+/// Writes the partitions of a text that is encrypted as a whole.
+///
+/// Their number is the end of a line. All of them are empty but one, which is the text.
+fn put_text_partitions(out: &mut Vec<u8>, len: usize) {
+    out.push(TEXT_PARTITIONS);
+    // The parts are clear and encrypted in turn, and the first one is clear.
+    out.resize(out.len() + 4 * (usize::from(TEXT_PARTITIONS) - 1), 0);
+    // The muxer refuses frames whose size needs more bytes.
+    let [.., a, b, c, d] = (len as u64).to_be_bytes();
+    out.extend([a, b, c, d]);
 }
 
 /// Whether a frame can be one of an encrypted track, which starts with flags, then with an IV if it is encrypted.

@@ -718,7 +718,12 @@ fn recordings_can_be_encrypted_and_decrypted() {
     // The library reads it, and nothing is in clear.
     let bytes = u128::from_str_radix(KEY, 16).unwrap().to_be_bytes();
     let cipher = Aes128::new(&bytes);
-    let frames = frames_of(&path, None);
+    let mut frames = frames_of(&path, None);
+    // Encrypted packets of sound have an even size: another byte tells that there is one frame.
+    for (.., data) in frames.iter_mut().filter(|(track, ..)| *track == 2) {
+        assert_eq!(*data, [252, 255, 254]);
+        *data = vec![255, 1, 255, 254];
+    }
     assert_eq!(frames_of(&encrypted, Some((&[0, 0xFF], cipher))), frames);
     let data = fs::read(&encrypted).unwrap();
     assert!(!data.windows(7).any(|part| part == b"Notepad"));
@@ -742,7 +747,8 @@ fn recordings_can_be_encrypted_and_decrypted() {
     assert_eq!(frames_of(&decrypted, None), frames);
     let info = |path: &Path| with_file("info", path, &[]).stdout;
     let without_size = |info: String| info.lines().skip(1).map(str::to_owned).collect::<Vec<_>>();
-    assert_eq!(without_size(info(&decrypted)), without_size(info(&path)));
+    let expected = info(&path).replace("30 frames, 90 bytes", "30 frames, 120 bytes");
+    assert_eq!(without_size(info(&decrypted)), without_size(expected));
 
     // A key that is not needed changes nothing.
     assert_eq!(with_file("info", &path, &["--key", key]).stdout, info(&path));

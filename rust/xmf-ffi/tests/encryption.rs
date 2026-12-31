@@ -181,6 +181,28 @@ fn contains(data: &[u8], part: &[u8]) -> bool {
     data.windows(part.len()).any(|window| window == part)
 }
 
+/// Replaces the sound, in the second track, with what a decoder gives for it. Encryption adds a byte to some packets.
+#[cfg(feature = "encryption")]
+fn with_decoded_sound(mut packets: Packets) -> Packets {
+    let mut decoder = xmf_opus::Decoder::new(xmf_opus::SampleRate::Hz48000, xmf_opus::Channels::Stereo);
+    let mut samples = vec![0.0f32; 2 * 5760];
+    for (_, _, data) in packets.iter_mut().filter(|(track, ..)| *track == 2) {
+        let len = decoder.decode(data, &mut samples).unwrap();
+        *data = samples[..2 * len]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+    }
+    packets
+}
+
+/// Returns the sizes of the packets of the second track.
+#[cfg(feature = "encryption")]
+fn sound_sizes(packets: &Packets) -> Vec<usize> {
+    let sound = packets.iter().filter(|(track, ..)| *track == 2);
+    sound.map(|(.., data)| data.len()).collect()
+}
+
 /// Records 3 seconds of pictures, with sound that stops after one second, and an event.
 #[cfg(feature = "encryption")]
 fn record(recorder: &Recorder, path: &CString) {
@@ -295,6 +317,44 @@ fn packets_of_sound_all_have_the_same_size() {
     let (sizes, count) = sizes(Some(&KEY));
     assert_eq!(sizes, [80]); // 32 kbit/s.
     assert!(count > 290);
+}
+
+/// Chromium and FFmpeg lose encrypted sound when its packets have an odd size.
+#[cfg(feature = "encryption")]
+#[test]
+fn sound_can_be_played_with_any_bitrate() {
+    let directory = TempDir::new("bitrate");
+    let path = directory.path("a.webm");
+    let all_sizes = (3..=40).chain((75..=1_275).step_by(150)).map(|size| size * 400);
+    let others = [0, 1, 500, 6_000, 30_000, 41_000, 44_100, 510_000, 1_000_000, u32::MAX];
+    let mut different = std::collections::HashSet::new();
+    for (index, bit_rate) in all_sizes.chain(others).enumerate() {
+        let recorder = Recorder::new(0);
+        let channels = 1 + index as u32 % 2;
+        unsafe {
+            assert!(XmfRecorder_SetAudioFormat(recorder.0, 1, 48_000, channels));
+            XmfRecorder_SetAudioBitRate(recorder.0, bit_rate);
+        }
+        assert!(recorder.set_key(Some(&KEY), ID));
+        assert!(recorder.start(&path));
+        for index in 0..3 {
+            recorder.frame(index);
+            let samples: Vec<i16> = (0..4800 * channels).map(|x| ((x * x) % 9001) as i16).collect();
+            let time = 1 + u64::from(index) * 100;
+            assert!(unsafe { XmfRecorder_UpdateAudio(recorder.0, samples.as_ptr().cast(), 4800, time) });
+        }
+        recorder.stop();
+        let packets = read(&path, Some(&KEY), ID).unwrap();
+        let sizes = sound_sizes(&packets);
+        assert!(sizes.len() >= 14, "{bit_rate}: {sizes:?}");
+        assert!(
+            sizes[0] % 2 == 0 && sizes.iter().all(|size| *size == sizes[0]),
+            "{bit_rate}: {sizes:?}"
+        );
+        different.insert(sizes[0]);
+        with_decoded_sound(packets);
+    }
+    assert!(different.len() > 20, "{different:?}");
 }
 
 #[test]
@@ -424,13 +484,23 @@ fn the_key_of_a_file_can_change() {
     let recorder = Recorder::new(2);
     record(&recorder, &path("clear"));
     let expected = read(&path("clear"), None, ID).unwrap();
+    assert!(sound_sizes(&expected).iter().any(|size| size % 2 == 1));
+    let expected = with_decoded_sound(expected);
+    let read = |path: &CString, key: Option<&[u8; 16]>, id: &[u8]| {
+        let packets = read(path, key, id).unwrap();
+        assert!(sound_sizes(&packets).iter().all(|size| size % 2 == 0));
+        with_decoded_sound(packets)
+    };
 
     assert_eq!(change(&path("clear"), &path("a"), None, Some((&KEY, ID))), 0);
     assert_eq!(change(&path("a"), &path("b"), Some(&KEY), Some((&OTHER, b"other"))), 0);
     assert_eq!(change(&path("b"), &path("c"), Some(&OTHER), None), 0);
-    assert!(read(&path("a"), Some(&KEY), ID).unwrap() == expected);
-    assert!(read(&path("b"), Some(&OTHER), b"other").unwrap() == expected);
-    assert!(read(&path("c"), None, ID).unwrap() == expected);
+    assert!(read(&path("a"), Some(&KEY), ID) == expected);
+    assert!(read(&path("b"), Some(&OTHER), b"other") == expected);
+    assert!(read(&path("c"), None, ID) == expected);
+    assert_eq!(change(&path("a"), &path("e"), Some(&KEY), Some((&KEY, ID))), 0);
+    assert!(read(&path("e"), Some(&KEY), ID) == expected);
+    assert_ne!(directory.read("e"), directory.read("a"));
     assert!(!contains(&directory.read("b"), EVENT) && !contains(&directory.read("b"), ID));
     assert!(contains(&directory.read("c"), EVENT) && !contains(&directory.read("c"), b"other"));
 
@@ -470,10 +540,12 @@ fn encrypted_recordings_are_cut_split_and_joined_without_the_key() {
     let path = |name: &str| directory.path(name);
     let recorder = Recorder::new(1);
     unsafe { XmfRecorder_SetKeyFrameInterval(recorder.0, 1000) };
-    record(&recorder, &path("clear.webm"));
+    record(&recorder, &path("source.webm"));
     for (name, id) in [("a.webm", ID), ("b.webm", ID), ("other.webm", b"other")] {
-        assert_eq!(change(&path("clear.webm"), &path(name), None, Some((&KEY, id))), 0);
+        assert_eq!(change(&path("source.webm"), &path(name), None, Some((&KEY, id))), 0);
     }
+    // Encryption makes some packets of sound longer.
+    assert_eq!(change(&path("a.webm"), &path("clear.webm"), Some(&KEY), None), 0);
     let decrypted = |name: &str| {
         assert_eq!(read(&path(name), None, ID), Err(ERROR_ENCODED), "{name}");
         read(&path(name), Some(&KEY), ID).unwrap()

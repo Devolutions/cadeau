@@ -3,6 +3,9 @@
 //! The times and sizes of the frames, the tags, the chapters, the title and the ID of the key are not hidden. Nor does this tell
 //! whether somebody changed the file.
 //!
+//! Files that the first versions encrypted can lose sound or pictures in browsers. [`webm_change_key`] makes a right copy, also with
+//! the same key.
+//!
 //! [`RecorderBuilder::encryption`](crate::xmf::recorder::RecorderBuilder::encryption) makes such recordings, and
 //! [`WebmReader::add_key`](crate::xmf::webm::WebmReader::add_key) reads them.
 

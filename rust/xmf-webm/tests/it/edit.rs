@@ -1058,7 +1058,8 @@ fn encrypted_recordings_are_cut_and_split_like_others() {
     source.text_name = Some("events");
     source.texts = vec![(1_500 * MS, Some(5 * SECOND), "long"), (4 * SECOND, None, "short")];
     source.chapters = vec![Chapter::new(5 * SECOND, "chapter")];
-    let clear = source.encode();
+    // Encryption makes some packets of sound longer, but only once.
+    let clear = change_key(&change_key(&source.encode(), Some(KEY_ID)), None);
     let encrypted = change_key(&clear, Some(KEY_ID));
 
     for (start_ms, end_ms) in [
@@ -1135,8 +1136,8 @@ fn nothing_is_added_to_encrypted_tracks() {
     assert_eq!(duration, 4 * SECOND);
     let sound = of_track(&frames, 2);
     let hole = sound.windows(2).find(|pair| pair[1].time_us - pair[0].time_us > 30_000);
-    let hole = hole.map(|pair| (pair[0].number(), pair[1].number()));
-    assert!(matches!(hole, Some((Some(74), Some(0 | 1)))), "{hole:?}");
+    let hole = hole.map(|pair| (pair[0].time_us / 1_000, pair[1].time_us / 1_000));
+    assert!(matches!(hole, Some((1_460..=1_500, 1_980..=2_020))), "{hole:?}");
 }
 
 #[test]

@@ -139,7 +139,7 @@ cipher: the caller implements `FrameCipher`. The code is in `encryption.rs`.
 - `Track::encryption` has the ID of the key. `Muxer` refuses the frames of such a track until `set_cipher` is called, so that
   nothing is written in clear by mistake. All the encrypted tracks of a file have the same key.
 - A block has one byte of flags, the 8 bytes of the IV, then the frame. The IVs start at the value that the caller gives, and grow
-  by one for each frame of any track, in the order of the file. After the largest one comes 0.
+  by one for each frame of any track, in the order of the file. After the largest one comes 0. Texts skip some, see below.
 - Frames are encrypted last. The changes to AV1 packets, the order of the blocks and the cues are the same as without encryption.
 - Video, sound and text can be encrypted. Times, sizes, chapters, tags and the title cannot. Additional data, such as the
   transparency of VP8, cannot either, so a frame that has some is refused.
@@ -152,6 +152,24 @@ cipher: the caller implements `FrameCipher`. The code is in `encryption.rs`.
   `Recording::encrypt` encrypts the copy. By default, when all the videos go to one track, they must have the same key.
 - `LiveStream` does not read the frames, so it works with encrypted ones.
 - Another algorithm or mode, or a key without an ID, is refused, and so are tracks that are compressed and encrypted.
+
+FFmpeg 9.1 looks into the frames before they are decrypted. So does Chromium when it plays a file from `src`, since it reads it with
+FFmpeg, but not with Media Source. They drop what does not look right, so the muxer writes the frames in a way that does:
+
+- **Opus.** The flags are taken for the first byte of a packet, of the kind with two frames of the same size. The rest of the block
+  must then have an even size, and at most 2550 bytes. The muxer adds a byte to the packets of an odd size before it encrypts
+  them: the number of frames, or padding. The sound is the same, and the byte stays when the packet is decrypted.
+  - Longer packets are still dropped. This takes 340 kbit/s with packets of 60 ms, and 170 kbit/s with 120 ms.
+  - Sound with several streams, which has more than two channels, is not changed. FFmpeg takes the first byte of the IV for a size,
+    so it drops all the packets that are too short for it, or none.
+- **WebVTT.** FFmpeg looks for the ends of the first two lines, and drops **the rest of the cluster** when it finds none, or a
+  carriage return alone. Two line feeds are thus before what is encrypted: the last byte of the IV, and the number of partitions, which
+  is 10. All of them are empty but one, which is the whole text. An IV that has a carriage return is not used either. To leave the
+  line ends of the cue in clear is not enough: there can be carriage returns in the IV, in the offsets of the partitions and in
+  the encrypted bytes before them.
+- **Vorbis, VP8, VP9 and AV1.** FFmpeg gives errors, but keeps all the packets.
+
+Files from before this change are read as before. A copy with `Recording::add_cipher` and `Recording::encrypt` repairs them.
 
 ## Text, chapters and tags
 

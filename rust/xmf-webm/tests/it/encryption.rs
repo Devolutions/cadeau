@@ -70,7 +70,7 @@ fn write_all(muxer: &mut Muxer<Cursor<Vec<u8>>>, header: &SegmentHeader) -> Resu
             data,
         };
         muxer.write_frame(frame(video, is_keyframe, &picture))?;
-        muxer.write_frame(frame(audio, true, format!("secret sound {index}").as_bytes()))?;
+        muxer.write_frame(frame(audio, true, format!("secret sound {index:03}").as_bytes()))?;
         if index % 7 == 0 {
             let text = format!("secret event {index}");
             muxer.write_text(events, timestamp_ns, Some(1_000_000), &TextCue::new(&text))?;
@@ -159,14 +159,150 @@ fn frames_are_encrypted_and_read_back() {
 
         let stored = stored(&file);
         assert_eq!(stored.len(), 65);
-        let mut iv = first_iv;
+        let mut last = first_iv.wrapping_sub(1);
         for frame in &stored {
-            assert_eq!(frame[0], 1);
-            assert_eq!(frame[1..9], iv.to_be_bytes());
-            iv = iv.wrapping_add(1);
+            let iv = u64::from_be_bytes(frame[1..9].try_into().unwrap());
+            // The IV of a text ends with a line feed.
+            let limit = if frame[0] == 3 { 256 } else { 1 };
+            assert!((1..=limit).contains(&iv.wrapping_sub(last)), "{last:x} {iv:x}");
+            last = iv;
         }
+        assert_eq!(stored.iter().filter(|frame| frame[0] == 3).count(), 5);
         let ivs: HashSet<_> = stored.iter().map(|frame| frame[1..9].to_vec()).collect();
         assert_eq!(ivs.len(), stored.len());
+    }
+}
+
+/// Returns the number of bytes before the text of a cue, as FFmpeg finds it in the bytes of a block. Returns `None` if FFmpeg
+/// drops the block, and the rest of the cluster with it.
+fn text_offset_in_ffmpeg(block: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for _ in 0..2 {
+        offset += block[offset..].iter().position(|byte| b"\r\n".contains(byte))?;
+        offset += usize::from(block[offset] == b'\r');
+        if block.get(offset) != Some(&b'\n') {
+            return None;
+        }
+        offset += 1;
+    }
+    Some(offset)
+}
+
+/// A program that has no key must find two lines in each text, or it loses the frames after it.
+#[test]
+fn encrypted_texts_look_like_texts() {
+    let first_ivs = [
+        0x0123_4567_89AB_CDEF,
+        0x0D0D_0D0D_0D0D_0D0D,
+        0x0A0D_000D_0D0A_0D0B,
+        0x0D0C_FFFF_FFFF_FFF0,
+        u64::MAX - 300,
+    ];
+    let lens = [0, 1, 2, 7, 9, 10, 11, 12, 13, 14, 255, 256, 257, 3_328, 3_338, 65_536];
+    let mut events = Track::text(TextKind::Metadata);
+    events.encryption = Some(Encryption::new(KEY_ID));
+    let mut header = SegmentHeader::new("test");
+    let track = header.add_track(events).unwrap();
+    let mut count = 0;
+    for first_iv in first_ivs {
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header.clone()).unwrap();
+        muxer.set_cipher(TestCipher(7), first_iv).unwrap();
+        let mut expected = Vec::new();
+        for kind_len in lens {
+            for text_len in lens {
+                let (kind, text) = ("k".repeat(kind_len), "t".repeat(text_len));
+                let cue = TextCue {
+                    identifier: &kind,
+                    ..TextCue::new(&text)
+                };
+                muxer
+                    .write_text(track, expected.len() as u64 * 1_000_000, Some(1_000_000), &cue)
+                    .unwrap();
+                expected.push(format!("{kind}\n\n{text}").into_bytes());
+            }
+        }
+        let file = muxer.finalize().unwrap().into_inner();
+        let read = read(&file, Some(7)).unwrap();
+        assert!(read.into_iter().map(|(.., data)| data).eq(expected));
+
+        let mut ivs = HashSet::new();
+        for block in stored(&file) {
+            assert!(ivs.insert(block[1..9].to_vec()));
+            // Nothing of the text is needed for this, not even its size.
+            let offset = text_offset_in_ffmpeg(&block).unwrap();
+            assert!(offset <= 10, "{offset}");
+            count += 1;
+        }
+    }
+    assert_eq!(count, first_ivs.len() * lens.len() * lens.len());
+}
+
+/// A program that has no key takes the flags for the start of an Opus packet, which must then have an even size.
+#[test]
+fn encrypted_sound_has_an_even_size() {
+    let sound: Vec<Vec<u8>> = (0..300usize)
+        .map(|len| [vec![31 << 3], vec![9; len]].concat())
+        .collect();
+    let mut plain_header = SegmentHeader::new("test");
+    let track = plain_header
+        .add_track(Track::audio(CodecId::Opus, 48_000.0, 1))
+        .unwrap();
+    let write = |codec: CodecId, codec_private: Option<&[u8]>, is_encrypted: bool| {
+        let mut header = plain_header.clone();
+        header.tracks[0].codec_id = codec;
+        header.tracks[0].codec_private = codec_private.map(<[u8]>::to_vec);
+        header.tracks[0].encryption = is_encrypted.then(|| Encryption::new(KEY_ID));
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+        if is_encrypted {
+            muxer.set_cipher(TestCipher(7), 1).unwrap();
+        }
+        for (index, data) in sound.iter().enumerate() {
+            let frame = Frame {
+                track,
+                timestamp_ns: index as u64 * 20_000_000,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data,
+            };
+            muxer.write_frame(frame).unwrap();
+        }
+        muxer.finalize().unwrap().into_inner()
+    };
+    let packets = |file: &[u8], key| -> Vec<Vec<u8>> {
+        let frames = read(file, key).unwrap();
+        frames.into_iter().map(|(.., data)| data).collect()
+    };
+    // Padding is only for Opus with a key, and packets with several streams are made in another way.
+    let surround = b"OpusHead\x01\x06\x38\x01\x80\xBB\0\0\0\0\x01\x04\x02\0\x04\x01\x02\x03\x05";
+    assert_eq!(packets(&write(CodecId::Opus, None, false), None), sound);
+    assert_eq!(packets(&write(CodecId::Vorbis, None, true), Some(7)), sound);
+    assert_eq!(packets(&write(CodecId::Opus, Some(surround), true), Some(7)), sound);
+
+    let is_right = |file: &[u8]| {
+        assert!(stored(file).iter().all(|block| block.len() % 2 == 1));
+        for (packet, original) in packets(file, Some(7)).iter().zip(&sound) {
+            if original.len() % 2 == 0 {
+                assert_eq!(packet, original);
+            } else {
+                // One frame, and a byte that tells it.
+                assert_eq!(*packet, [&[31 << 3 | 3, 1], &original[1..]].concat());
+            }
+        }
+    };
+    is_right(&write(CodecId::Opus, None, true));
+
+    // A copy with a key repairs what older versions encrypted.
+    let clear = Recording::parse_with(Cursor::new(write(CodecId::Opus, None, false)), keep_all()).unwrap();
+    let mut old = write(CodecId::Vorbis, None, true);
+    let codec = old.windows(8).position(|bytes| bytes == b"A_VORBIS").unwrap();
+    old[codec..][..8].copy_from_slice(b"A_OPUS\0\0");
+    assert!(stored(&old).iter().any(|block| block.len() % 2 == 0));
+    assert_eq!(packets(&old, Some(7)), sound);
+    let mut old = Recording::parse_with(Cursor::new(old), keep_all()).unwrap();
+    old.add_cipher(KEY_ID, TestCipher(7));
+    for mut recording in [old, clear] {
+        recording.encrypt(Encryption::new(KEY_ID), TestCipher(7), 1 << 40);
+        is_right(&recording.remux(Cursor::new(Vec::new())).unwrap().into_inner());
     }
 }
 
@@ -533,7 +669,7 @@ fn a_damaged_keyframe_does_not_make_the_key_wrong() {
         let mut file = encrypted_file(7, 0);
         let keyframes = stored(&file)
             .into_iter()
-            .filter(|data| data.len() >= 9 + keyframe("secret picture 0").len());
+            .filter(|data| data[0] == 1 && data.len() >= 9 + keyframe("secret picture 0").len());
         let keyframes: Vec<_> = keyframes.take(count).collect();
         for data in keyframes {
             let mut windows = file.windows(data.len());

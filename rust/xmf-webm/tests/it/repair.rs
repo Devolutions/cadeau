@@ -721,7 +721,8 @@ fn decrypted_frames(copy: &[u8], original: &[u8]) -> Vec<Content> {
 
 #[test]
 fn encrypted_recordings_are_repaired_without_the_key() {
-    let clear = FINISHED.encode();
+    // Encryption makes some packets of sound longer, but only once.
+    let clear = change_key(&change_key(&FINISHED.encode(), Some(KEY_ID)), None);
     let encrypted = change_key(&clear, Some(KEY_ID));
     assert_eq!(Recovery::new(Cursor::new(&encrypted[..])).unwrap().check().unwrap(), []);
 
