@@ -524,3 +524,66 @@ pictures are encoded again.
   `XmfMp4Reader`. When the private data of the track is not valid, the codec is "other" and the frames stay as they are.
 - Nothing writes an attachment to a folder, since its name can be a path that the maker of the file chose. The caller reads it in
   pieces, and chooses a name.
+
+## Speed checks
+
+`examples/library_speed` finds what became slower between two builds of `xmf` and `xpp`. It loads both and calls the
+same C functions in each, with the same made-up pictures and sound. It needs no saved times, which would be from another
+computer.
+
+From the root of the repository, build each side in its own folder. When both use the same one, Cargo can take the first
+build for the second commit:
+
+```powershell
+git worktree add ../old <old commit>
+cd ../old/rust
+cargo rustc --release -p xmf-ffi --lib --crate-type cdylib --target-dir target-old
+cargo rustc --release -p xpp-ffi --lib --crate-type cdylib --target-dir target-old
+```
+
+Then, in the `rust` folder of the new commit, after the same two builds in `target`:
+
+```powershell
+cargo run --release -p xmf-ffi --example library_speed -- ../../old/rust/target-old/release target/release
+```
+
+- With only one library, it is compared with a copy of itself. All differences are then noise.
+- `case=VP9` only measures the cases with this in their names, and `seconds=3` measures each one longer.
+- Any `xmf.dll` works, such as a released one. What a library lacks is shown as "not in both libraries".
+- The exit code is 2 when something is slower.
+
+### How it decides
+
+- Both sides take turns at each step, for example at each picture, and are first equally often. A step counts with its
+  best time.
+- Everything is measured in two takes. What differs by more than its limit in both, in the same direction, gets a third
+  one. Something is only reported when **all three takes agree**, with the smallest of the three differences.
+- The limits are 5% for the codecs, and 10% for WebM and the pixels. The images of 64x64 pixels and the cases with 4
+  threads have none: they are only in the table.
+- **Each take is a process of its own**, with a new copy of the libraries. Where the code and the memory are changes the
+  times by a few percent, and this stays the same as long as the process. With all takes in one process, a library was
+  once reported as 5% slower than itself.
+- The sides change places in the second take. If the first one always had an advantage, the takes would not agree.
+- What the decoders and the encoders receive comes from the crate itself, linked into the program. So it is the same for
+  both sides, and an old library does not need functions to read files.
+
+### What to know
+
+- The encoders of VP8 and VP9 only accept pictures of `XmfVpxDecoder`. The ones of AV1, H.264 and Opus are only
+  available through the recorder, so their times include the conversion of the colors and the file.
+- The AV1 encoder of the recorder uses up to 4 threads for large changes, and nothing can change this.
+- The VP8 encoder chooses its settings from the time that it takes, so the same library can write other bytes. The table
+  tells when the sizes differ in all takes, since the times are then not for the same work.
+- The functions of `xpp` use one thread.
+- PNG, WebP, JPEG, AVIF and Vorbis are not measured.
+
+### Results
+
+On a computer that other programs used at the same time, with `seconds=0.2`, which is shorter than the default of 1:
+
+- A library compared with itself: nothing was reported, in three runs of 90 cases. Single takes differed by up to 13%.
+- Two commits where only the VP9 decoder changed, in both directions: its two cases with one thread were reported, as 6%
+  to 10%, and none of the other 88 cases.
+
+A change of less than about 8% can be missed, because all three takes must be over the limit. A warning is a reason to
+look, not a proof.
