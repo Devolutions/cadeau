@@ -494,6 +494,7 @@ impl PictureEncoder for ConvertingEncoder {
             colors: Colors::SCREEN,
             time_ns: 0,
             planes: self.input.planes().map(|(data, stride)| Plane { data, stride }),
+            alpha: None,
         };
         self.encoder
             .encode(&PictureBuffer::new(&converted, Colors::SCREEN), shown)

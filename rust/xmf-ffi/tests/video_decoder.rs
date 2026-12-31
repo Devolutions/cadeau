@@ -40,6 +40,7 @@ struct Picture {
     time: u64,
     /// Without what is between the rows.
     planes: [Vec<u8>; 3],
+    alpha: Option<Vec<u8>>,
     bgra: Vec<u8>,
 }
 
@@ -68,6 +69,12 @@ impl Decoder {
 
     fn decode(&self, packet: &[u8], time: u64) -> c_int {
         unsafe { XmfVideoDecoder_Decode(self.0, packet.as_ptr(), packet.len(), time) }
+    }
+
+    fn decode_with_alpha(&self, packet: &[u8], alpha: &[u8], time: u64) -> c_int {
+        unsafe {
+            XmfVideoDecoder_DecodeWithAlpha(self.0, packet.as_ptr(), packet.len(), alpha.as_ptr(), alpha.len(), time)
+        }
     }
 
     fn flush(&self) {
@@ -144,20 +151,22 @@ fn copy(frame: &XmfVideoFrame, bgra: Vec<u8>) -> Picture {
         format => panic!("{format}"),
     };
     assert_eq!(frame.reserved, 0);
+    let copy_plane = |data: *const u8, stride: usize, (width, height): (u32, u32)| {
+        let row = width as usize * if frame.bit_depth > 8 { 2 } else { 1 };
+        let rows = (0..height as usize).map(|y| unsafe { slice::from_raw_parts(data.add(y * stride), row) });
+        rows.collect::<Vec<_>>().concat()
+    };
     let plane = |index: usize| {
         if index > 0 && frame.chroma_format == 0 {
             assert!(frame.planes[index].is_null());
             return Vec::new();
         }
         let steps = if index == 0 { (1, 1) } else { (step_x, step_y) };
-        let row = frame.width.div_ceil(steps.0) as usize * if frame.bit_depth > 8 { 2 } else { 1 };
-        let row_at =
-            |y: usize| unsafe { slice::from_raw_parts(frame.planes[index].add(y * frame.strides[index]), row) };
-        (0..frame.height.div_ceil(steps.1) as usize)
-            .flat_map(row_at)
-            .copied()
-            .collect()
+        let size = (frame.width.div_ceil(steps.0), frame.height.div_ceil(steps.1));
+        copy_plane(frame.planes[index], frame.strides[index], size)
     };
+    let alpha =
+        (!frame.alpha.is_null()).then(|| copy_plane(frame.alpha, frame.alpha_stride, (frame.width, frame.height)));
     Picture {
         size: (frame.width, frame.height),
         bit_depth: frame.bit_depth,
@@ -165,6 +174,7 @@ fn copy(frame: &XmfVideoFrame, bgra: Vec<u8>) -> Picture {
         colors: (frame.color_matrix, frame.color_range),
         time: frame.time,
         planes: [plane(0), plane(1), plane(2)],
+        alpha,
         bgra,
     }
 }
@@ -788,4 +798,111 @@ fn huge_pictures_are_refused() {
     let decoder = Decoder::new(VP9, 1);
     assert_eq!(decoder.decode(&packet, 0), ERROR_TOO_LARGE);
     assert!(decoder.next().is_none());
+}
+
+/// The transparency is a stream like the others. With the packets of the pictures, it is their Y plane.
+#[test]
+fn transparency_is_the_y_plane_of_other_packets() {
+    let files = [
+        (VP8, "xmf-vp8/tests/data/altref.ivf"),
+        (VP9, "xmf-vp9/tests/data/altref.ivf"),
+        (VP9, "xmf-vp9/tests/data/i420-12bit.ivf"),
+        (VP9, "xmf-vp9/tests/data/i422-10bit.ivf"),
+        (VP9, "xmf-vp9/tests/data/i444.ivf"),
+    ];
+    for (codec, path) in files {
+        let packets = packets(path);
+        for threads in [1, 4] {
+            let decoder = Decoder::new(codec, threads);
+            // The second time is after a seek.
+            for _ in 0..2 {
+                let mut pictures = Vec::new();
+                for (time, packet) in &packets {
+                    assert_eq!(decoder.decode_with_alpha(packet, packet, *time), 0, "{path}");
+                    pictures.extend(decoder.pictures());
+                }
+                let opaque = Decoder::new(codec, threads).decode_all(&packets);
+                assert_eq!(pictures.len(), opaque.len(), "{path}");
+                for (picture, mut expected) in pictures.into_iter().zip(opaque) {
+                    assert_eq!(expected.alpha, None);
+                    assert!(expected.bgra.chunks(4).all(|pixel| pixel[3] == 255));
+                    let y = expected.planes[0].clone();
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // At most 255.
+                    let samples: Vec<u8> = if expected.bit_depth > 8 {
+                        let max = f64::from((1u32 << expected.bit_depth) - 1);
+                        let samples = y
+                            .chunks(2)
+                            .map(|sample| f64::from(u16::from_ne_bytes([sample[0], sample[1]])));
+                        samples.map(|sample| (sample * 255.0 / max).round() as u8).collect()
+                    } else {
+                        y.clone()
+                    };
+                    for (pixel, alpha) in expected.bgra.chunks_mut(4).zip(samples) {
+                        pixel[3] = alpha;
+                    }
+                    expected.alpha = Some(y);
+                    assert!(picture == expected, "{path}, {} ms", expected.time / MS);
+                }
+                decoder.reset();
+            }
+        }
+    }
+}
+
+#[test]
+fn pictures_without_transparency_are_opaque() {
+    let packets = packets("xmf-vp9/tests/data/cadeau.ivf");
+    let expected = Decoder::new(VP9, 1).decode_all(&packets);
+    let decoder = Decoder::new(VP9, 1);
+    let mut pictures = Vec::new();
+    for (index, (time, packet)) in packets.iter().enumerate() {
+        let alpha: &[u8] = if index < 2 { packet } else { &[] };
+        assert_eq!(decoder.decode_with_alpha(packet, alpha, *time), 0);
+        pictures.extend(decoder.pictures());
+    }
+    assert!(pictures[..2].iter().all(|picture| picture.alpha.is_some()));
+    assert!(pictures.len() > 2 && pictures[2..] == expected[2..]);
+
+    // The transparency that comes later needs a key frame.
+    let decoder = Decoder::new(VP9, 1);
+    assert_eq!(decoder.decode(&packets[0].1, 0), 0);
+    assert_eq!(
+        decoder.decode_with_alpha(&packets[1].1, &packets[1].1, 1),
+        ERROR_KEY_FRAME_NEEDED
+    );
+    assert!(decoder.pictures().is_empty());
+}
+
+#[test]
+fn wrong_transparency_gives_errors() {
+    let packets = packets("xmf-vp9/tests/data/cadeau.ivf");
+    let packet = packets[0].1.as_slice();
+    let others = [
+        ("xmf-vp9/tests/data/i444.ivf", ERROR_DAMAGED),
+        ("xmf-vp9/tests/data/i420-12bit.ivf", ERROR_DAMAGED),
+    ];
+    let decoder = Decoder::new(VP9, 1);
+    for (path, error) in others {
+        let other = &self::packets(path)[0].1;
+        assert_eq!(decoder.decode_with_alpha(packet, other, 0), error, "{path}");
+        assert!(decoder.pictures().is_empty());
+    }
+    assert!(decoder.decode_with_alpha(packet, &packet[..packet.len() / 2], 0) < 0);
+    assert!(decoder.pictures().is_empty());
+    assert!(decoder.decode_with_alpha(&packet[..packet.len() / 2], packet, 0) < 0);
+    assert!(decoder.pictures().is_empty());
+    let null = unsafe { XmfVideoDecoder_DecodeWithAlpha(decoder.0, packet.as_ptr(), packet.len(), ptr::null(), 5, 0) };
+    assert_eq!(null, ERROR_ARGUMENT);
+    assert_eq!(decoder.decode_with_alpha(&[], packet, 0), ERROR_ARGUMENT);
+
+    // It still works after all this.
+    assert_eq!(decoder.decode_with_alpha(packet, packet, 0), 0);
+    assert_eq!(decoder.pictures().len(), 1);
+
+    for codec in [AV1, H264] {
+        assert_eq!(
+            Decoder::new(codec, 1).decode_with_alpha(packet, packet, 0),
+            ERROR_UNSUPPORTED
+        );
+    }
 }

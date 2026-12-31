@@ -330,6 +330,8 @@ pub unsafe extern "C" fn XmfMp4Reader_NextFrame(reader: *mut XmfMp4Reader, frame
                 discard_padding: i64::try_from(packet.discard_padding_ns).unwrap_or(0),
                 data: data.as_ptr(),
                 size: data.len(),
+                alpha: ptr::null(),
+                alpha_size: 0,
             });
         }
         1

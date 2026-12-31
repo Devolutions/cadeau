@@ -102,6 +102,7 @@ XmfRedactor_RemoveTags
 XmfRedactor_RemoveTexts
 XmfRedactor_Run
 XmfVideoDecoder_Decode
+XmfVideoDecoder_DecodeWithAlpha
 XmfVideoDecoder_Flush
 XmfVideoDecoder_Free
 XmfVideoDecoder_New

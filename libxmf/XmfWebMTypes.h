@@ -110,8 +110,7 @@ typedef enum
 	/** The pictures of a video track are interlaced. */
 	XMF_WEBM_TRACK_INTERLACED = 8,
 	/**
-	 * The pictures of a video track have transparency. XmfWebMReader_NextFrame does not give it, only the opaque pictures.
-	 * XmfWebMWriter_AddTrack ignores this flag.
+	 * The pictures of a video track have transparency: see the alpha of XmfWebMFrame. Only VP8 and VP9 have it.
 	 */
 	XMF_WEBM_TRACK_TRANSPARENT = 16,
 } XmfWebMTrackFlags;
@@ -201,6 +200,12 @@ typedef struct
 	 */
 	const uint8_t* data;
 	size_t size;
+	/**
+	 * Transparency of a VP8 or VP9 picture, for XmfVideoDecoder_DecodeWithAlpha, or NULL if there is none. This is another
+	 * packet of the same codec, whose Y plane is the alpha. The track has the flag XMF_WEBM_TRACK_TRANSPARENT.
+	 */
+	const uint8_t* alpha;
+	size_t alpha_size;
 } XmfWebMFrame;
 
 /** Named moment, that players show as a mark to seek to. */

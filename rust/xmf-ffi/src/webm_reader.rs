@@ -17,9 +17,9 @@ use xmf_webm::{
 use crate::encryption::Key;
 use crate::video_decoder::range_to_c;
 use crate::webm_types::{
-    checked_size, AUDIO, ERROR_ARGUMENT, ERROR_ENCODED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE,
-    ERROR_OPEN, ERROR_READ, ERROR_WRONG_KEY, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED,
-    TRACK_INTERLACED, TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
+    checked_size, ALPHA_ID, AUDIO, ERROR_ARGUMENT, ERROR_ENCODED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL,
+    ERROR_INVALID_FILE, ERROR_OPEN, ERROR_READ, ERROR_WRONG_KEY, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED,
+    TRACK_FORCED, TRACK_INTERLACED, TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
 };
 use crate::{guard, path, XmfWebMAttachment, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
@@ -707,6 +707,9 @@ pub unsafe extern "C" fn XmfWebMReader_NextFrame(reader: *mut XmfWebMReader, fra
             Ok(None) => return 0,
             Err(error) => return to_code(&error),
         };
+        // The other additions depend on the file.
+        let alpha = packet.additions.iter().find(|addition| addition.id == ALPHA_ID);
+        let alpha = alpha.map(|addition| &addition.data).filter(|data| !data.is_empty());
         let texts = reader.texts.get(usize::from(packet.frame.track.get()) - 1);
         let data = match texts.and_then(|texts| texts.h264.as_ref()) {
             None => packet.frame.data,
@@ -730,6 +733,8 @@ pub unsafe extern "C" fn XmfWebMReader_NextFrame(reader: *mut XmfWebMReader, fra
                 discard_padding: packet.frame.discard_padding_ns.unwrap_or(0),
                 data: data.as_ptr(),
                 size: data.len(),
+                alpha: alpha.map_or(ptr::null(), |data| data.as_ptr()),
+                alpha_size: alpha.map_or(0, Vec::len),
             });
         }
         1

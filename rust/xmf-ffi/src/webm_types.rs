@@ -39,6 +39,9 @@ pub(crate) const TRACK_TRANSPARENT: u32 = 16;
 
 pub(crate) const TAG_NOT_DEFAULT: u32 = 1;
 
+/// ID of the transparency, among the data that goes with a frame.
+pub(crate) const ALPHA_ID: u64 = 1;
+
 /// Settings of a track.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +84,8 @@ pub struct XmfWebMFrame {
     pub discard_padding: i64,
     pub data: *const u8,
     pub size: usize,
+    pub alpha: *const u8,
+    pub alpha_size: usize,
 }
 
 /// Chapter of a file.

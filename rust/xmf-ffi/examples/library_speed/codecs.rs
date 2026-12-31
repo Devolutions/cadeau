@@ -318,6 +318,8 @@ impl Work for Decode<'_> {
             time: 0,
             planes: [ptr::null(); 3],
             strides: [0; 3],
+            alpha: ptr::null(),
+            alpha_stride: 0,
         };
         let Packet { data, time } = &self.packets[step];
         unsafe {

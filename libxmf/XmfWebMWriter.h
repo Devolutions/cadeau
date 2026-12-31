@@ -92,7 +92,9 @@ extern "C"
 	 *               - duration: optional. It is stored for text. For the other frames, it is only used for the duration of the
 	 *                 file. Without it, the file ends when its last frame starts;
 	 *               - flags: XMF_WEBM_KEY_FRAME for the key frames of video. It is not needed for sound. The first frame of
-	 *                 a VP9 or AV1 track without codec_private must be a key frame.
+	 *                 a VP9 or AV1 track without codec_private must be a key frame;
+	 *               - alpha: optional, and only for a track with the flag XMF_WEBM_TRACK_TRANSPARENT. A key frame must have the
+	 *                 transparency of a key frame.
 	 * @return 0, or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfWebMWriter_WriteFrame(XmfWebMWriter* writer, const XmfWebMFrame* frame);

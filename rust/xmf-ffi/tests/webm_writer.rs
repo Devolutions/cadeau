@@ -7,7 +7,7 @@
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
 use core::mem::{self, size_of_val};
-use core::ptr;
+use core::{ptr, slice};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs::{self, File};
 use std::io::Cursor;
@@ -453,7 +453,7 @@ fn texts_chapters_and_tags_are_in_the_file() {
                 let mut frame: XmfWebMFrame = mem::zeroed();
                 frame.struct_size = u32::try_from(size_of_val(&frame)).unwrap();
                 while XmfWebMReader_NextFrame(reader, &mut frame) == 1 {
-                    let data = core::slice::from_raw_parts(frame.data, frame.size);
+                    let data = slice::from_raw_parts(frame.data, frame.size);
                     let cue = TextCue::parse(data).unwrap();
                     texts.push((
                         frame.track,
@@ -519,7 +519,7 @@ fn the_flags_ids_and_binary_tags_are_in_the_file() {
         let mut error = 0;
         let reader = unsafe { XmfWebMReader_Open(file.text().as_ptr(), &mut error) };
         assert_eq!(error, 0);
-        for (track, flags) in [(1, 1 | 2 | 8), (2, 4)] {
+        for (track, flags) in [(1, 1 | 2 | 8 | 16), (2, 4)] {
             let mut info = new_info();
             assert_eq!(unsafe { XmfWebMReader_GetTrack(reader, track, &mut info) }, 0);
             assert_eq!(info.flags, flags);
@@ -534,7 +534,7 @@ fn the_flags_ids_and_binary_tags_are_in_the_file() {
             assert_eq!(XmfWebMReader_GetTag(reader, 1, &mut translated), 0);
             assert_eq!(XmfWebMReader_GetChapter(reader, 0, &mut chapter), 0);
             assert!(binary.value.is_null() && binary.flags == 0);
-            assert_eq!(core::slice::from_raw_parts(binary.data, binary.data_size), [0, 255, 0]);
+            assert_eq!(slice::from_raw_parts(binary.data, binary.data_size), [0, 255, 0]);
         }
         assert_eq!(to_string(binary.name).as_deref(), Some("PICTURE"));
         assert!(translated.data.is_null() && translated.data_size == 0);
@@ -755,4 +755,63 @@ fn wrong_calls_give_errors() {
     assert_eq!(writer.write_frame(1, SECOND, 1, b"1"), ERROR_ARGUMENT);
     assert_eq!(writer.finish(), ERROR_ARGUMENT);
     assert_eq!(read(&fs::read(&file.0).unwrap()).len(), 1);
+}
+
+#[test]
+fn the_transparency_is_in_the_file() {
+    const TRANSPARENT: u32 = 16;
+    let file = TempFile::new("transparency.webm");
+    let writer = Writer::to_file(&file);
+    let mut transparent = video(VP9);
+    transparent.flags = TRANSPARENT;
+    assert_eq!(writer.add(&transparent), 1);
+    assert_eq!(writer.add(&video(VP8)), 2);
+
+    let write = |track: u32, time: u64, alpha: *const u8, alpha_size: usize| {
+        let mut frame: XmfWebMFrame = unsafe { mem::zeroed() };
+        frame.struct_size = u32::try_from(size_of_val(&frame)).unwrap();
+        (frame.track, frame.time, frame.flags) = (track, time * MS, 1);
+        (frame.data, frame.size) = (VP9_KEY_FRAME.as_ptr(), VP9_KEY_FRAME.len());
+        (frame.alpha, frame.alpha_size) = (alpha, alpha_size);
+        unsafe { XmfWebMWriter_WriteFrame(writer.0, &frame) }
+    };
+    let alphas: [&[u8]; 3] = [b"first", b"", b"third"];
+    // The first frame waits in the writer, since the header needs what is in it.
+    for (time, alpha) in (0..).zip(alphas) {
+        assert_eq!(write(1, time, alpha.as_ptr(), alpha.len()), 0);
+    }
+    assert_eq!(write(1, 3, ptr::null(), 5), ERROR_ARGUMENT);
+    assert_eq!(write(2, 3, b"other".as_ptr(), 5), ERROR_ARGUMENT);
+    assert_eq!(write(2, 3, ptr::null(), 0), 0);
+    assert_eq!(writer.finish(), 0);
+
+    let mut found = Vec::new();
+    unsafe {
+        let mut result = 0;
+        let reader = XmfWebMReader_Open(file.text().as_ptr(), &mut result);
+        assert_eq!(result, 0);
+        let mut info = new_info();
+        assert_eq!(XmfWebMReader_GetTrack(reader, 1, &mut info), 0);
+        assert_eq!(info.flags, TRANSPARENT);
+        assert_eq!(XmfWebMReader_GetTrack(reader, 2, &mut info), 0);
+        assert_eq!(info.flags, 0);
+        let mut frame: XmfWebMFrame = mem::zeroed();
+        frame.struct_size = u32::try_from(size_of_val(&frame)).unwrap();
+        while XmfWebMReader_NextFrame(reader, &mut frame) == 1 {
+            assert_eq!(slice::from_raw_parts(frame.data, frame.size), VP9_KEY_FRAME);
+            assert_eq!(frame.alpha.is_null(), frame.alpha_size == 0);
+            let alpha = if frame.alpha.is_null() {
+                Vec::new()
+            } else {
+                slice::from_raw_parts(frame.alpha, frame.alpha_size).to_vec()
+            };
+            found.push((frame.track, frame.time / MS, alpha));
+        }
+        XmfWebMReader_Close(reader);
+    }
+    let expected = [(1, 0, alphas[0]), (1, 1, alphas[1]), (1, 2, alphas[2]), (2, 3, b"")];
+    assert_eq!(
+        found,
+        expected.map(|(track, time, alpha)| (track, time, alpha.to_vec()))
+    );
 }

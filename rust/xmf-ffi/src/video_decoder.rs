@@ -59,6 +59,8 @@ pub struct XmfVideoFrame {
     pub time: u64,
     pub planes: [*const u8; 3],
     pub strides: [usize; 3],
+    pub alpha: *const u8,
+    pub alpha_stride: usize,
 }
 
 impl XmfVideoFrame {
@@ -88,6 +90,8 @@ impl XmfVideoFrame {
             time: picture.time_ns,
             planes,
             strides,
+            alpha: picture.alpha.map_or(ptr::null(), |plane| plane.data.as_ptr()),
+            alpha_stride: picture.alpha.map_or(0, |plane| plane.stride),
         }
     }
 }
@@ -210,6 +214,40 @@ pub unsafe extern "C" fn XmfVideoDecoder_Decode(
         let packet = unsafe { bytes_from_c(data, size) }.filter(|packet| !packet.is_empty());
         let packet = packet.ok_or(ERROR_ARGUMENT)?;
         decoder.decode(packet, time).map(|()| 0).map_err(decode_code)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(decoder, body) }
+}
+
+/// Decodes a packet with its transparency, which can be null for an opaque picture. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `decoder` must be null or valid, and not be in use elsewhere. `data` must be null or readable for `size` bytes, and `alpha`
+/// must be null or readable for `alpha_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn XmfVideoDecoder_DecodeWithAlpha(
+    decoder: *mut XmfVideoDecoder,
+    data: *const u8,
+    size: usize,
+    alpha: *const u8,
+    alpha_size: usize,
+    time: u64,
+) -> c_int {
+    if alpha_size == 0 {
+        // SAFETY: Same contract.
+        return unsafe { XmfVideoDecoder_Decode(decoder, data, size, time) };
+    }
+    let body = |decoder: &mut VideoDecoder| {
+        // SAFETY: Same contract.
+        let packet = unsafe { bytes_from_c(data, size) }.filter(|packet| !packet.is_empty());
+        // SAFETY: Same contract.
+        let alpha = unsafe { bytes_from_c(alpha, alpha_size) };
+        let (packet, alpha) = packet.zip(alpha).ok_or(ERROR_ARGUMENT)?;
+        decoder
+            .decode_with_alpha(packet, alpha, time)
+            .map(|()| 0)
+            .map_err(decode_code)
     };
     // SAFETY: Same contract.
     unsafe { with(decoder, body) }

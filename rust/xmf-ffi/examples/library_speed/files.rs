@@ -108,6 +108,8 @@ const EMPTY_FRAME: XmfWebMFrame = XmfWebMFrame {
     discard_padding: 0,
     data: ptr::null(),
     size: 0,
+    alpha: ptr::null(),
+    alpha_size: 0,
 };
 
 fn empty_frame() -> XmfWebMFrame {

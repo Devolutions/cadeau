@@ -361,6 +361,9 @@ Its test of the tile columns fails with a library that has the C code, for the r
   the pictures before the damaged one get their times, and the others are forgotten.
 - The colors of the file only count when the stream does not tell its matrix. The range of such a stream does not count either when
   the file tells one: encoders write the studio range when nobody told them the colors.
+- `XmfVideoDecoder_DecodeWithAlpha` has a second decoder for the transparency of VP8 and VP9, which WebM stores as another packet
+  (`BlockAdditions`, with the ID 1). As in Chrome, a frame without this packet is opaque, and there is no picture when only one of the two
+  packets has one, or when their sizes differ. The previews stay opaque.
 - After a panic, the decoder starts again with a new state, and the call gives `XMF_DECODE_ERROR_INTERNAL`.
 
 `tests/video_decoder.rs` uses the test files of the codec crates, and recordings of all codecs. One test damages packets in many ways. For

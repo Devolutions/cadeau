@@ -54,6 +54,13 @@ typedef struct
 	const uint8_t* planes[3];
 	/** Bytes between the starts of two rows, for each plane. */
 	size_t strides[3];
+	/**
+	 * Alpha of each pixel, with the size and the bits of Y, or NULL if the picture is opaque. 0 is transparent, and the largest
+	 * value is opaque. The colors are not multiplied by it.
+	 */
+	const uint8_t* alpha;
+	/** Bytes between the starts of two rows of alpha. */
+	size_t alpha_stride;
 } XmfVideoFrame;
 
 /**
@@ -132,6 +139,18 @@ extern "C"
 	XMF_EXPORT int XmfVideoDecoder_Decode(XmfVideoDecoder* decoder, const uint8_t* data, size_t size, uint64_t time);
 
 	/**
+	 * Same as XmfVideoDecoder_Decode, with the transparency of the picture. Only VP8 and VP9 have it. To use it,
+	 * give the alpha of XmfWebMFrame, for each frame.
+	 *
+	 * @param alpha       Another packet of the same codec, whose Y plane is the alpha. NULL gives an opaque picture.
+	 * @param alpha_size  Size of alpha, or 0.
+	 * @return 0, or an XmfDecodeError. There is no picture after an error, even if only the transparency is damaged. It is also an
+	 *         error if the transparency has another size than the picture.
+	 */
+	XMF_EXPORT int XmfVideoDecoder_DecodeWithAlpha(XmfVideoDecoder* decoder, const uint8_t* data, size_t size,
+	                                               const uint8_t* alpha, size_t alpha_size, uint64_t time);
+
+	/**
 	 * Gets the next picture. A packet usually gives one, but it can also give none, or several with H.264.
 	 *
 	 * @param frame  Receives the picture. Set its struct_size first. Its samples are valid until the next call with this
@@ -157,7 +176,8 @@ extern "C"
 	XMF_EXPORT int XmfVideoDecoder_Reset(XmfVideoDecoder* decoder);
 
 	/**
-	 * Converts the picture that XmfVideoDecoder_NextFrame gave last to 4 bytes per pixel: blue, green, red, and 255.
+	 * Converts the picture that XmfVideoDecoder_NextFrame gave last to 4 bytes per pixel: blue, green, red, and alpha, which is
+	 * 255 for an opaque picture. The colors are not multiplied by the alpha.
 	 *
 	 * For the recordings of XmfRecorder, the result is the same as with Xpp_YCbCr420ToRGB_8u_P3AC4R. Videos with a high
 	 * dynamic range look pale, since nothing adapts them to a usual screen.

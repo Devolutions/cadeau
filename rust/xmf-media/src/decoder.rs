@@ -117,9 +117,21 @@ pub struct VideoDecoder {
     decoder: Decoder,
     /// Time of the last packet.
     time_ns: u64,
-    /// The last picture that the caller took, with its time. It must be dropped before the decoder does anything else, so that
-    /// its memory can be used again.
-    taken: Option<(Frame, u64)>,
+    /// Decoder of the transparency, once there was some. It has the same codec.
+    alpha: Option<Decoder>,
+    /// The picture of the last packet with its transparency, until the caller takes it.
+    waiting: Option<(Frame, Frame)>,
+    /// The last picture that the caller took. Like the one that waits, it must be dropped before the decoder does anything else,
+    /// so that its memory can be used again.
+    taken: Option<Taken>,
+}
+
+#[derive(Debug)]
+struct Taken {
+    frame: Frame,
+    /// Its Y plane is the transparency.
+    alpha: Option<Frame>,
+    time_ns: u64,
 }
 
 impl VideoDecoder {
@@ -137,6 +149,8 @@ impl VideoDecoder {
             colors: Colors::UNKNOWN,
             decoder: Decoder::new(codec, threads, &[]).expect("only a configuration can be wrong"),
             time_ns: 0,
+            alpha: None,
+            waiting: None,
             taken: None,
         }
     }
@@ -149,7 +163,7 @@ impl VideoDecoder {
     pub fn set_codec_private(&mut self, data: &[u8]) -> Result<(), DecodeError> {
         if self.codec == VideoCodec::H264 {
             let decoder = Decoder::new(self.codec, self.threads, data)?;
-            self.taken = None;
+            self.drop_pictures();
             self.decoder = decoder;
             self.codec_private = data.to_vec();
         }
@@ -167,7 +181,8 @@ impl VideoDecoder {
     ///
     /// Fails when the decoder cannot be created again.
     pub fn reset(&mut self) -> Result<(), DecodeError> {
-        self.taken = None;
+        self.drop_pictures();
+        self.alpha = None;
         self.decoder = Decoder::new(self.codec, self.threads, &self.codec_private)?;
         Ok(())
     }
@@ -178,14 +193,63 @@ impl VideoDecoder {
     ///
     /// Fails when the packet cannot be decoded. The next ones may also fail until a key frame.
     pub fn decode(&mut self, packet: &[u8], time_ns: u64) -> Result<(), DecodeError> {
-        self.taken = None;
+        self.drop_pictures();
         self.time_ns = time_ns;
         self.decoder.decode(packet, time_ns)
     }
 
+    /// Same as [`decode`](Self::decode), with the transparency of the picture, for VP8 and VP9.
+    ///
+    /// The transparency is the data that a WebM file has next to the packet: another packet of the same codec, whose Y plane is
+    /// the alpha. [`decode`](Self::decode) gives opaque pictures. If only one of the two packets shows a picture, there is none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when one of the packets cannot be decoded, when they do not have the same size or number of bits, and for the other
+    /// codecs. There is no picture then. The next ones may also fail until a key frame.
+    pub fn decode_with_alpha(&mut self, packet: &[u8], alpha: &[u8], time_ns: u64) -> Result<(), DecodeError> {
+        if !matches!(self.codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
+            return Err(DecodeError::Unsupported("transparency with this codec"));
+        }
+        let color = self.decode(packet, time_ns);
+        // Even without a picture, the next transparency may need this one.
+        let result = color.and(self.decode_alpha(alpha));
+        if result.is_err() {
+            self.waiting = None;
+        }
+        // The picture is useless without its transparency.
+        if self.waiting.is_none() {
+            while self.decoder.next_frame().is_some() {}
+        }
+        result
+    }
+
+    fn decode_alpha(&mut self, packet: &[u8]) -> Result<(), DecodeError> {
+        let decoder = match &mut self.alpha {
+            Some(decoder) => decoder,
+            alpha => alpha.insert(Decoder::new(self.codec, self.threads, &[])?),
+        };
+        decoder.decode(packet, 0)?;
+        let alpha = decoder.next_frame();
+        let (Some((frame, _)), Some((alpha, _))) = (self.decoder.next_frame(), alpha) else {
+            return Ok(());
+        };
+        let shape = |picture: Option<Picture<'_>>| picture.map(|it| (it.width, it.height, it.bit_depth));
+        if shape(self.decoder.picture(&frame)) != shape(decoder.picture(&alpha)) {
+            return Err(DecodeError::Damaged("the transparency has another size"));
+        }
+        self.waiting = Some((frame, alpha));
+        Ok(())
+    }
+
+    fn drop_pictures(&mut self) {
+        self.waiting = None;
+        self.taken = None;
+    }
+
     /// Makes the last pictures ready, at the end of a file.
     pub fn flush(&mut self) {
-        self.taken = None;
+        self.drop_pictures();
         if let Decoder::H264(decoder) = &mut self.decoder {
             decoder.flush();
         }
@@ -193,19 +257,34 @@ impl VideoDecoder {
 
     /// Returns the next picture, or `None` if a packet is needed.
     pub fn next_picture(&mut self) -> Option<Picture<'_>> {
-        let (frame, time_ns) = self.decoder.next_frame()?;
-        self.taken = Some((frame, time_ns.unwrap_or(self.time_ns)));
+        self.taken = Some(if let Some((frame, alpha)) = self.waiting.take() {
+            Taken {
+                frame,
+                alpha: Some(alpha),
+                time_ns: self.time_ns,
+            }
+        } else {
+            let (frame, time_ns) = self.decoder.next_frame()?;
+            Taken {
+                frame,
+                alpha: None,
+                time_ns: time_ns.unwrap_or(self.time_ns),
+            }
+        });
         self.picture()
     }
 
     /// Returns the picture that [`next_picture`](Self::next_picture) gave last, until the decoder does something else.
     #[must_use]
     pub fn picture(&self) -> Option<Picture<'_>> {
-        let (frame, time_ns) = self.taken.as_ref()?;
-        let picture = self.decoder.picture(frame)?;
+        let taken = self.taken.as_ref()?;
+        let picture = self.decoder.picture(&taken.frame)?;
+        let alpha = taken.alpha.as_ref().zip(self.alpha.as_ref());
+        let alpha = alpha.and_then(|(frame, decoder)| decoder.picture(frame));
         Some(Picture {
             colors: picture.colors.or(self.colors),
-            time_ns: *time_ns,
+            time_ns: taken.time_ns,
+            alpha: alpha.map(|picture| picture.planes[0]),
             ..picture
         })
     }

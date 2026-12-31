@@ -7,9 +7,9 @@ use xmf_webm::{Chapter, ChapterTitle, CodecId, Colour, Dimensions, Interlacing, 
 
 use crate::webm_file::{FileError, Packet, WebmFile};
 use crate::webm_types::{
-    checked_size, AUDIO, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_FRAME, ERROR_OPEN, ERROR_ORDER,
+    checked_size, ALPHA_ID, AUDIO, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_FRAME, ERROR_OPEN, ERROR_ORDER,
     ERROR_TOO_MUCH_WAITING, ERROR_WRITE, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED,
-    TRACK_INTERLACED, TRACK_NOT_DEFAULT, VIDEO,
+    TRACK_INTERLACED, TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
 };
 use crate::writer::Destination;
 use crate::{guard, path, XmfBipBuffer, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
@@ -182,9 +182,13 @@ unsafe fn to_track(info: &XmfWebMTrackInfo) -> Option<Track> {
                 video.display_size =
                     has_display_size.then_some(Dimensions::new(info.display_width, info.display_height));
                 video.colour = to_colour(info);
+                video.has_alpha = info.flags & TRACK_TRANSPARENT != 0;
                 if info.flags & TRACK_INTERLACED != 0 {
                     video.interlacing = Interlacing::Interlaced;
                 }
+            }
+            if info.flags & TRACK_TRANSPARENT != 0 {
+                track.max_block_addition_id = ALPHA_ID;
             }
             track
         }
@@ -288,6 +292,12 @@ pub unsafe extern "C" fn XmfWebMWriter_WriteFrame(writer: *mut XmfWebMWriter, fr
             discard_padding_ns: frame.discard_padding,
             // SAFETY: Same contract.
             data: unsafe { bytes(frame.data, frame.size) }.ok_or(FileError::Argument)?,
+            alpha: if frame.alpha_size == 0 {
+                &[]
+            } else {
+                // SAFETY: Same contract.
+                unsafe { bytes(frame.alpha, frame.alpha_size) }.ok_or(FileError::Argument)?
+            },
         })?;
         Ok(0)
     };

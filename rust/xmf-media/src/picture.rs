@@ -21,6 +21,10 @@ pub struct Picture<'a> {
     /// Y, U and V. Above 8 bits, a sample has two bytes, in the order of the processor. The last two have no meaning if the
     /// picture is monochrome.
     pub planes: [Plane<'a>; 3],
+    /// Alpha, with the size and the bits of Y: 0 is transparent, and the largest value is opaque. `None` for an opaque picture.
+    ///
+    /// The colors are not multiplied by it.
+    pub alpha: Option<Plane<'a>>,
 }
 
 /// Makes a [`Picture`] from the frame of any codec, as they all have the same functions.
@@ -37,6 +41,7 @@ macro_rules! picture {
                 data: plane.data(),
                 stride: plane.stride(),
             }),
+            alpha: None,
         }
     };
 }
@@ -90,7 +95,7 @@ impl<'a> Picture<'a> {
         picture!(frame, 8, ChromaFormat::I420, colors)
     }
 
-    /// Converts the picture to BGRA, with an alpha of 255.
+    /// Converts the picture to BGRA, with an alpha of 255 if the picture is opaque.
     ///
     /// `bgra` has a row every `stride` bytes, from top to bottom.
     ///
@@ -111,8 +116,31 @@ impl<'a> Picture<'a> {
         };
         let size = to_size(self.width, self.height)?;
         yuv_to_bgra(&image, &mut PlaneMut { data: bgra, stride }, size)?;
+        if let Some(alpha) = self.alpha {
+            let rows = bgra.chunks_mut(stride).zip(alpha.data.chunks(alpha.stride));
+            for (pixels, alpha) in rows.take(size.height) {
+                let pixels = pixels[..size.width * Self::BYTES_PER_PIXEL].chunks_exact_mut(Self::BYTES_PER_PIXEL);
+                if self.bit_depth == 8 {
+                    pixels.zip(alpha).for_each(|(pixel, alpha)| pixel[3] = *alpha);
+                } else {
+                    let alpha = alpha
+                        .chunks_exact(2)
+                        .map(|sample| u16::from_ne_bytes([sample[0], sample[1]]));
+                    pixels
+                        .zip(alpha)
+                        .for_each(|(pixel, alpha)| pixel[3] = to_8_bits(alpha, self.bit_depth));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// Reduces a sample, so that the largest one gives 255.
+#[allow(clippy::cast_possible_truncation)] // The result is at most 255.
+fn to_8_bits(sample: u16, bit_depth: u8) -> u8 {
+    let max = (1u32 << bit_depth) - 1;
+    ((u32::from(sample).min(max) * 255 + max / 2) / max) as u8
 }
 
 /// Fails on a processor that cannot have such a picture in memory.

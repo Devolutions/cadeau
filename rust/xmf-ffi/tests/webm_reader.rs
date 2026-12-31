@@ -499,7 +499,7 @@ fn subtitles_and_attachments_of_matroska_files_are_read() {
 #[cfg(target_pointer_width = "64")]
 fn layout_of_the_structures() {
     let (info, frame) = (new_info(), new_frame());
-    assert_eq!((info.struct_size, frame.struct_size), (128, 56));
+    assert_eq!((info.struct_size, frame.struct_size), (128, 72));
     let offset = |field: *const u8, start: *const u8| field as usize - start as usize;
     let start = ptr::addr_of!(info).cast();
     assert_eq!(offset(ptr::addr_of!(info.sampling_frequency).cast(), start), 48);
@@ -509,6 +509,10 @@ fn layout_of_the_structures() {
     assert_eq!(
         offset(ptr::addr_of!(frame.data).cast(), ptr::addr_of!(frame).cast()),
         40
+    );
+    assert_eq!(
+        offset(ptr::addr_of!(frame.alpha).cast(), ptr::addr_of!(frame).cast()),
+        56
     );
     let attachment = new_attachment();
     assert_eq!(size_of_val(&attachment), 40);

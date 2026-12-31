@@ -77,6 +77,7 @@ impl PictureBuffer {
             colors: self.format.known_colors(),
             time_ns,
             planes: self.planes(),
+            alpha: None,
         }
     }
 
@@ -170,6 +171,7 @@ mod tests {
                 plane(&chroma, width / 2),
                 plane(&chroma, width / 2),
             ],
+            alpha: None,
         };
         PictureBuffer::new(&picture, Colors::SCREEN)
     }

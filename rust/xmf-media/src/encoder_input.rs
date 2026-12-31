@@ -250,6 +250,7 @@ mod tests {
             },
             time_ns: 0,
             planes: [plane(y, 7), plane(u, 4), plane(v, 3)],
+            alpha: None,
         }
     }
 

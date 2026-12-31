@@ -7,10 +7,11 @@ use std::{fmt, mem};
 
 use xmf_stream::BufferWriter;
 use xmf_webm::{
-    Av1Config, Chapter, CodecId, Frame, MuxError, Muxer, SegmentHeader, Tag, TagTarget, TextCue, Track, TrackNumber,
-    TrackSettings, Vp9Config,
+    Av1Config, BlockAddition, Chapter, CodecId, Frame, MuxError, Muxer, SegmentHeader, Tag, TagTarget, TextCue, Track,
+    TrackNumber, TrackSettings, Vp9Config,
 };
 
+use crate::webm_types::ALPHA_ID;
 use crate::writer::{self, Destination};
 
 /// Size of the writes to the file. Other programs can read the file meanwhile.
@@ -68,6 +69,8 @@ pub(crate) struct Packet<'a> {
     pub(crate) is_key_frame: bool,
     pub(crate) discard_padding_ns: i64,
     pub(crate) data: &'a [u8],
+    /// Transparency of a picture, or nothing. Its track must tell that it has some.
+    pub(crate) alpha: &'a [u8],
 }
 
 /// Writes a file or a live stream.
@@ -131,6 +134,7 @@ struct WaitingFrame {
     discard_padding_ns: Option<i64>,
     duration_ns: u64,
     data: Vec<u8>,
+    additions: Vec<BlockAddition>,
 }
 
 enum OutputMuxer {
@@ -147,10 +151,16 @@ impl OutputMuxer {
     }
 
     /// Only text keeps its duration, where 0 means that it is unknown.
-    fn write(&mut self, frame: Frame<'_>, duration_ns: u64, is_text: bool) -> Result<(), MuxError> {
+    fn write(
+        &mut self,
+        frame: Frame<'_>,
+        additions: &[BlockAddition],
+        duration_ns: u64,
+        is_text: bool,
+    ) -> Result<(), MuxError> {
         match self {
-            Self::File(muxer) => write_to(muxer, frame, duration_ns, is_text),
-            Self::Buffer(muxer) => write_to(muxer, frame, duration_ns, is_text),
+            Self::File(muxer) => write_to(muxer, frame, additions, duration_ns, is_text),
+            Self::Buffer(muxer) => write_to(muxer, frame, additions, duration_ns, is_text),
         }
     }
 
@@ -185,11 +195,14 @@ impl OutputMuxer {
 fn write_to<W: io::Write>(
     muxer: &mut Muxer<W>,
     frame: Frame<'_>,
+    additions: &[BlockAddition],
     duration_ns: u64,
     is_text: bool,
 ) -> Result<(), MuxError> {
     if !is_text {
-        return muxer.write_frame(frame);
+        let mut packet = xmf_webm::Packet::new(frame);
+        packet.additions = additions;
+        return muxer.write_packet(packet);
     }
     let cue = TextCue::parse(frame.data).ok_or(MuxError::InvalidFrame("the text is not a cue"))?;
     let duration_ns = Some(duration_ns).filter(|duration| *duration > 0);
@@ -315,6 +328,7 @@ impl WebmFile {
             is_key_frame: true,
             discard_padding_ns: 0,
             data: format!("\n\n{text}").as_bytes(),
+            alpha: &[],
         })
     }
 
@@ -331,6 +345,10 @@ impl WebmFile {
         }
         let end_ns = packet.time_ns.checked_add(packet.duration_ns);
         if !end_ns.is_some_and(|end_ns| i64::try_from(end_ns).is_ok()) {
+            return Err(FileError::Argument);
+        }
+        let has_alpha = matches!(&track.settings, TrackSettings::Video(video) if video.has_alpha);
+        if !packet.alpha.is_empty() && !has_alpha {
             return Err(FileError::Argument);
         }
         if packet.time_ns < self.min_time_ns(index) {
@@ -363,7 +381,12 @@ impl WebmFile {
             }
             self.incomplete.remove(&index);
         }
-        self.write_or_wait(frame, packet.duration_ns, is_text)?;
+        let additions = Some(packet.alpha).filter(|alpha| !alpha.is_empty());
+        let additions = additions.map(|alpha| BlockAddition {
+            id: ALPHA_ID,
+            data: alpha.to_vec(),
+        });
+        self.write_or_wait(frame, additions.as_slice(), packet.duration_ns, is_text)?;
 
         if let Some(last) = self.last_times_ns.get_mut(index) {
             *last = packet.time_ns;
@@ -385,18 +408,26 @@ impl WebmFile {
         times.map(|(_, (_, time_ns))| *time_ns).max().unwrap_or(0)
     }
 
-    fn write_or_wait(&mut self, frame: Frame<'_>, duration_ns: u64, is_text: bool) -> Result<(), FileError> {
+    fn write_or_wait(
+        &mut self,
+        frame: Frame<'_>,
+        additions: &[BlockAddition],
+        duration_ns: u64,
+        is_text: bool,
+    ) -> Result<(), FileError> {
         let must_wait = self.must_wait(frame.timestamp_ns);
         if let State::Waiting(_, waiting) = &mut self.state {
             if must_wait {
-                return waiting.push(frame, duration_ns);
+                return waiting.push(frame, additions, duration_ns);
             }
             self.start()?;
         }
         let State::Writing(muxer) = &mut self.state else {
             return Err(FileError::Argument);
         };
-        let result = muxer.write(frame, duration_ns, is_text).map_err(FileError::from);
+        let result = muxer
+            .write(frame, additions, duration_ns, is_text)
+            .map_err(FileError::from);
         if matches!(result, Err(FileError::Write)) {
             self.state = State::Failed;
         }
@@ -436,7 +467,7 @@ impl WebmFile {
         waiting.frames.sort_by_key(|frame| frame.timestamp_ns);
         for frame in waiting.frames {
             let is_text = self.header.track(frame.track).is_some_and(Track::is_text);
-            match muxer.write(frame.as_frame(), frame.duration_ns, is_text) {
+            match muxer.write(frame.as_frame(), &frame.additions, frame.duration_ns, is_text) {
                 // There is nothing to store, such as an AV1 packet with only a delimiter.
                 Ok(()) | Err(MuxError::InvalidFrame(_)) => {}
                 Err(error) => return Err(error.into()),
@@ -469,10 +500,11 @@ impl WebmFile {
 }
 
 impl WaitingFrames {
-    fn push(&mut self, frame: Frame<'_>, duration_ns: u64) -> Result<(), FileError> {
+    fn push(&mut self, frame: Frame<'_>, additions: &[BlockAddition], duration_ns: u64) -> Result<(), FileError> {
         let bytes = self
             .bytes
             .saturating_add(frame.data.len())
+            .saturating_add(additions.iter().map(|addition| addition.data.len()).sum())
             .saturating_add(WAITING_FRAME_OVERHEAD);
         if bytes > MAX_WAITING_BYTES {
             return Err(FileError::TooMuchWaiting);
@@ -485,6 +517,7 @@ impl WaitingFrames {
             discard_padding_ns: frame.discard_padding_ns,
             duration_ns,
             data: frame.data.to_vec(),
+            additions: additions.to_vec(),
         });
         Ok(())
     }
