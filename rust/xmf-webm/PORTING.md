@@ -102,7 +102,8 @@ order of the file, and moves to the keyframe before any time. It is based on the
   is wrong. Without cues, a seek goes through the headers of the clusters and blocks, and the positions of the clusters are
   kept for the next one.
 - Laced frames are spaced by the default duration of the track, or by the duration of the block divided by their number.
-  Without either, they all have the time of the block.
+  Without either, a packet of Opus tells its own duration, unless it is encrypted. `mkvmerge` makes such files, with 8 packets in
+  each block. Frames of other codecs, such as Vorbis, then all have the time of the block.
 - Negative times become 0.
 - The duration is unknown when it is the placeholder of a recording that is not finished.
 - Frames of other tracks are skipped.

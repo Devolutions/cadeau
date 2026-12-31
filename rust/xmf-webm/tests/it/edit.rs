@@ -9,13 +9,14 @@ use std::path::Path;
 use xmf_webm::{
     check_file, cut, cut_file, join, join_files, remux_file, remux_file_with, repair_file, shorten, shorten_file,
     split, split_file, Chapter, CodecId, Colour, Dimensions, Frame, JoinError, Mismatch, Muxer, Packet, ParseError,
-    Part, Reader, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Tag, TagTarget, TextCue, TextKind, Track,
-    TrackNumber,
+    Part, Problem, ProblemKind, Reader, Recovery, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Tag, TagTarget,
+    TextCue, TextKind, Track, TrackNumber,
 };
 
 use crate::corrupted::Random;
+use crate::ebml::{element, uint, AUDIO, CHANNELS, CODEC_PRIVATE};
 use crate::encryption::{change_key, stored, TestCipher, KEY_ID, OTHER_ID};
-use crate::files::{self, block, cluster, comparable_recordings, TempDir, DELTA, KEYFRAME};
+use crate::files::{self, block, cluster, comparable_recordings, track, TempDir, DELTA, KEYFRAME};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
@@ -879,12 +880,9 @@ fn pictures_that_come_after_later_ones_are_refused() {
             let blocks: Vec<_> = times.into_iter().enumerate().map(to_block).collect();
             cluster(1_000 * second, &blocks)
         };
-        let settings = [
-            crate::ebml::uint(crate::ebml::PIXEL_WIDTH, 64),
-            crate::ebml::uint(crate::ebml::PIXEL_HEIGHT, 48),
-        ];
-        let settings = crate::ebml::element(crate::ebml::VIDEO, &settings.concat());
-        let track = files::track(1, 1, codec, &settings);
+        let settings = [uint(crate::ebml::PIXEL_WIDTH, 64), uint(crate::ebml::PIXEL_HEIGHT, 48)];
+        let settings = element(crate::ebml::VIDEO, &settings.concat());
+        let track = track(1, 1, codec, &settings);
         files::Recording::new(&[track], (0..6).map(to_cluster).collect()).encode()
     };
     fs::write(&input, encode(H264, [0, 300, 100, 200])).unwrap();
@@ -1179,4 +1177,55 @@ fn encrypted_recordings_with_other_keys_are_not_joined() {
             "{error:?}"
         );
     }
+}
+
+/// Two blocks of three packets that each last 20 ms, as `mkvmerge` makes them.
+#[test]
+fn packets_of_a_block_have_their_own_times() {
+    let packets = |text: &str| -> Vec<u8> {
+        // Two packets of 4 bytes, then the last one. The first byte tells how long they last.
+        let mut data = vec![2, 4, 4];
+        for index in 0..3 {
+            data.extend_from_slice(format!("\u{8}{text}{index} ").as_bytes());
+        }
+        data
+    };
+    let xiph_lacing = 2;
+    let laced = |timecode, text| block(1, timecode, KEYFRAME | xiph_lacing, &packets(text));
+    let sound = [
+        element(CODEC_PRIVATE, &opus(1).codec_private.unwrap()),
+        element(AUDIO, &uint(CHANNELS, 1)),
+    ]
+    .concat();
+    let file = files::Recording::new(
+        &[track(1, 2, b"A_OPUS", &sound)],
+        vec![cluster(0, &[laced(0, "a"), laced(60, "b")])],
+    )
+    .encode();
+    let times = |file: &[u8]| -> Vec<(u64, String)> {
+        let mut reader = Reader::new(Cursor::new(file)).unwrap();
+        let mut times = Vec::new();
+        while let Some(packet) = reader.next_frame().unwrap() {
+            assert_eq!(packet.duration_ns, None);
+            let text = String::from_utf8_lossy(&packet.frame.data[1..3]).into_owned();
+            times.push((packet.frame.timestamp_ns / MS, text));
+        }
+        times
+    };
+    let expected = [(0, "a0"), (20, "a1"), (40, "a2"), (60, "b0"), (80, "b1"), (100, "b2")];
+    let expected: Vec<_> = expected.map(|(time, text)| (time, text.to_owned())).to_vec();
+    assert_eq!(times(&file), expected);
+
+    let mut reader = Reader::new(Cursor::new(&file)).unwrap();
+    let (part, _) = cut(&mut reader, 0, None, Cursor::new(Vec::new())).unwrap();
+    assert_eq!(times(part.get_ref()), expected);
+    let (short, _) = shorten(&mut reader, Cursor::new(Vec::new()), SECOND, |_, _| true).unwrap();
+    assert_eq!(times(short.get_ref()), expected);
+
+    // This was a hole in the sound.
+    let mut recovery = Recovery::new(Cursor::new(&file)).unwrap();
+    let sound_gap = |problem: &Problem| problem.kind == ProblemKind::SoundGap;
+    assert!(!recovery.check().unwrap().iter().any(sound_gap));
+    let (copy, _) = recovery.repair(Cursor::new(Vec::new())).unwrap();
+    assert_eq!(times(copy.get_ref()), expected);
 }

@@ -521,7 +521,7 @@ impl<R: Read + Seek> Content<R> {
                         is_first: index == 0,
                         is_wrong,
                     };
-                    time_ns = time_ns.saturating_add(block.duration_ns.unwrap_or(0));
+                    time_ns = time_ns.saturating_add(reader.step_ns(&block, *frame)?);
                     if !walk.take(reader, state, step, &mut judge, &mut sink)? {
                         return Ok(walk);
                     }

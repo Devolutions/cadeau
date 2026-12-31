@@ -469,7 +469,7 @@ fn for_each_frame<R: Read + Seek>(
         let mut time_ns = block.timestamp_ns;
         for frame in &block.frames {
             take(reader, &block, *frame, time_ns)?;
-            time_ns = time_ns.saturating_add(block.duration_ns.unwrap_or(0));
+            time_ns = time_ns.saturating_add(reader.step_ns(&block, *frame)?);
         }
     }
 }

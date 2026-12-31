@@ -11,9 +11,10 @@ use crate::attachment::Attachment;
 use crate::ebml::id;
 use crate::encoding::{Storage, TrackEncoding, Zlib, ZlibDecoder};
 use crate::encryption::{Cipher, EncryptedFrame, FrameCipher, Keys};
-use crate::header::{BlockAddition, SegmentHeader, TrackNumber};
+use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber};
 use crate::metadata::resolve_tags;
 use crate::mux::Frame;
+use crate::opus;
 use crate::parse::{
     read_block, read_block_group, read_cues, read_header, valid, AdditionRange, Block, Cue, Detail, Element,
     FrameRange, InputHeader, ParseError, Result, Source,
@@ -382,7 +383,13 @@ impl<R: Read + Seek> Reader<R> {
         self.source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         let timestamp_ns = block.timestamp_ns;
-        block.timestamp_ns = timestamp_ns.saturating_add(block.duration_ns.unwrap_or(0));
+        let track = self.header.track(block.track);
+        let is_opus =
+            track.is_some_and(|track| track.codec_id == CodecId::Opus && (track.encryption.is_none() || !self.is_raw));
+        // A block with several packets often has no duration, but each packet tells its own.
+        let packet_ns = || opus::packet_duration_ns(&self.data).filter(|_| is_opus);
+        let duration_ns = block.duration_ns.or_else(packet_ns).unwrap_or(0);
+        block.timestamp_ns = timestamp_ns.saturating_add(duration_ns);
         self.is_stopped = false;
         Ok(Some(Packet {
             frame: Frame {
@@ -577,6 +584,18 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         Ok(None)
+    }
+
+    /// Returns the time from a frame to the next one of the same block.
+    pub(crate) fn step_ns(&mut self, block: &BlockInfo, frame: FrameRange) -> Result<u64> {
+        let is_clear_opus = |track: &Track| track.codec_id == CodecId::Opus && track.encryption.is_none();
+        let duration_ns = match block.duration_ns {
+            None if block.frames.len() > 1 && self.header.track(block.track).is_some_and(is_clear_opus) => {
+                opus::packet_duration_ns(self.read_start(block.track, frame, opus::START_LEN)?)
+            }
+            duration_ns => duration_ns,
+        };
+        Ok(duration_ns.unwrap_or(0))
     }
 
     /// Reads the first bytes of a frame, at most `len`.
