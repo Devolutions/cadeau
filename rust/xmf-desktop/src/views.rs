@@ -2,7 +2,7 @@
 
 use xmf_color::{Avc444Layout, Rect};
 
-use crate::picture::Picture;
+use crate::picture::{ChromaRow, Picture};
 
 /// A sample of the main view is only replaced by the exact one if they are at least this far apart. Otherwise the
 /// difference can come from the compression.
@@ -47,12 +47,12 @@ impl Views<'_> {
             let rows = (rect.y.next_multiple_of(2)..rect.y + rect.height).step_by(2);
             for y in rows {
                 let columns = rect.x.next_multiple_of(2) + 2 * skipped..rect.x + rect.width;
+                let channels = CHANNELS.map(|channel| self.rows(channel, y));
                 let mut checked = 0;
-                for x in columns.clone().step_by(2 * step) {
+                for x in columns.step_by(2 * step) {
                     checked += 1;
-                    for channel in CHANNELS {
-                        let average = self.average(channel, x, y);
-                        let exact = self.exact(channel, x, y);
+                    for rows in &channels {
+                        let [average, exact] = rows.average_and_exact(x);
                         fit.changed += u32::from((exact - average).abs() >= THRESHOLD);
                         fit.impossible += u32::from(!(-IMPOSSIBLE..=255 + IMPOSSIBLE).contains(&exact));
                     }
@@ -64,36 +64,66 @@ impl Views<'_> {
         fit
     }
 
-    /// U or V of the main view.
-    fn average(&self, channel: usize, x: usize, y: usize) -> i32 {
-        i32::from(self.main.chroma(channel, x / 2, y / 2))
-    }
-
-    /// U or V of the first pixel of a block: the main view has the average of the four pixels, and the auxiliary view the
-    /// three others.
-    fn exact(&self, channel: usize, x: usize, y: usize) -> i32 {
-        let others = [(1, 0), (0, 1), (1, 1)];
-        let others = others.map(|(right, down)| i32::from(self.sent(channel, x + right, y + down)));
-        4 * self.average(channel, x, y) - others.iter().sum::<i32>()
-    }
-
-    /// U or V of a pixel with an odd coordinate, which the auxiliary view has.
-    fn sent(&self, channel: usize, x: usize, y: usize) -> u8 {
-        let luma = |x: usize, y: usize| {
+    /// The samples of U or V for the row `y` of the image, which is even, and the next one.
+    fn rows(&self, channel: usize, y: usize) -> Rows<'_> {
+        let luma = |y: usize, x: usize| {
             let plane = self.auxiliary.luma();
-            plane.data[y * plane.stride + x]
+            &plane.data[y * plane.stride + x..]
         };
-        let half = channel * self.auxiliary.width / 2;
-        match self.layout {
-            Avc444Layout::V1 if y % 2 == 1 => {
-                let first = y / MACROBLOCK * MACROBLOCK + channel * MACROBLOCK / 2;
-                luma(x, first + y % MACROBLOCK / 2)
-            }
-            Avc444Layout::V1 => self.auxiliary.chroma(channel, x / 2, y / 2),
-            Avc444Layout::V2 if x % 2 == 1 => luma(half + x / 2, y),
-            // The first plane has the columns 0, 4, 8 and so on, and the second one the columns 2, 6, 10.
-            Avc444Layout::V2 => self.auxiliary.chroma(x % 4 / 2, half / 2 + x / 4, y / 2),
+        let (row, half) = (y / 2, channel * self.auxiliary.width / 2);
+        Rows {
+            averages: self.main.chroma_row(channel, 0, row),
+            sent: match self.layout {
+                Avc444Layout::V1 => {
+                    let first = y / MACROBLOCK * MACROBLOCK + channel * MACROBLOCK / 2;
+                    Sent::V1 {
+                        odd_column: self.auxiliary.chroma_row(channel, 0, row),
+                        odd_row: luma(first + y % MACROBLOCK / 2, 0),
+                    }
+                }
+                Avc444Layout::V2 => Sent::V2 {
+                    odd_columns: [y, y + 1].map(|y| luma(y, half)),
+                    // The first plane has the columns 0, 4, 8 and so on, and the second one the columns 2, 6, 10.
+                    odd_row: CHANNELS.map(|plane| self.auxiliary.chroma_row(plane, half / 2, row)),
+                },
+            },
         }
+    }
+}
+
+/// U or V of two rows of the image.
+struct Rows<'a> {
+    /// What the main view has.
+    averages: ChromaRow<'a>,
+    sent: Sent<'a>,
+}
+
+/// What the auxiliary view has of two rows: the pixels with an odd coordinate.
+enum Sent<'a> {
+    V1 {
+        odd_column: ChromaRow<'a>,
+        odd_row: &'a [u8],
+    },
+    V2 {
+        odd_columns: [&'a [u8]; 2],
+        odd_row: [ChromaRow<'a>; 2],
+    },
+}
+
+impl Rows<'_> {
+    /// The average of the 2x2 pixels at the column `x`, which is even, and the value of the first one: the main view has the
+    /// average of the four pixels, and the auxiliary view the three others.
+    #[inline]
+    fn average_and_exact(&self, x: usize) -> [i32; 2] {
+        let average = i32::from(self.averages.at(x / 2));
+        let others = match &self.sent {
+            Sent::V1 { odd_column, odd_row } => [odd_column.at(x / 2), odd_row[x], odd_row[x + 1]],
+            Sent::V2 { odd_columns, odd_row } => {
+                let [top, bottom] = odd_columns.map(|row| row[x / 2]);
+                [top, bottom, odd_row[x % 4 / 2].at(x / 4)]
+            }
+        };
+        [average, 4 * average - others.map(i32::from).iter().sum::<i32>()]
     }
 }
 
@@ -110,6 +140,55 @@ mod tests {
     use crate::picture::Planes;
 
     const LAYOUTS: [Avc444Layout; 2] = [Avc444Layout::V1, Avc444Layout::V2];
+
+    impl Views<'_> {
+        /// U or V of the main view.
+        fn average(&self, channel: usize, x: usize, y: usize) -> i32 {
+            i32::from(self.main.chroma_row(channel, x / 2, y / 2).at(0))
+        }
+
+        /// U or V of the first pixel of a block: the main view has the average of the four pixels, and the auxiliary view the
+        /// three others.
+        fn exact(&self, channel: usize, x: usize, y: usize) -> i32 {
+            let others = [(1, 0), (0, 1), (1, 1)];
+            let others = others.map(|(right, down)| i32::from(self.sent(channel, x + right, y + down)));
+            4 * self.average(channel, x, y) - others.iter().sum::<i32>()
+        }
+
+        /// U or V of a pixel with an odd coordinate, which the auxiliary view has.
+        fn sent(&self, channel: usize, x: usize, y: usize) -> u8 {
+            let luma = |x: usize, y: usize| {
+                let plane = self.auxiliary.luma();
+                plane.data[y * plane.stride + x]
+            };
+            let half = channel * self.auxiliary.width / 2;
+            match self.layout {
+                Avc444Layout::V1 if y % 2 == 1 => {
+                    let first = y / MACROBLOCK * MACROBLOCK + channel * MACROBLOCK / 2;
+                    luma(x, first + y % MACROBLOCK / 2)
+                }
+                Avc444Layout::V1 => self.auxiliary.chroma_row(channel, x / 2, y / 2).at(0),
+                Avc444Layout::V2 if x % 2 == 1 => luma(half + x / 2, y),
+                // The first plane has the columns 0, 4, 8 and so on, and the second one the columns 2, 6, 10.
+                Avc444Layout::V2 => self.auxiliary.chroma_row(x % 4 / 2, half / 2 + x / 4, y / 2).at(0),
+            }
+        }
+    }
+
+    /// The same as [`Views::fit`], for one rectangle and all of its blocks.
+    fn slow_fit(views: &Views<'_>, rect: Rect) -> Fit {
+        let mut fit = Fit::default();
+        for y in (rect.y.next_multiple_of(2)..rect.y + rect.height).step_by(2) {
+            for x in (rect.x.next_multiple_of(2)..rect.x + rect.width).step_by(2) {
+                for channel in CHANNELS {
+                    let (average, exact) = (views.average(channel, x, y), views.exact(channel, x, y));
+                    fit.changed += u32::from((exact - average).abs() >= THRESHOLD);
+                    fit.impossible += u32::from(!(-IMPOSSIBLE..=255 + IMPOSSIBLE).contains(&exact));
+                }
+            }
+        }
+        fit
+    }
 
     /// U or V of a pixel, if the main view has averages.
     fn full(views: &Views<'_>, channel: usize, x: usize, y: usize) -> u8 {
@@ -138,6 +217,11 @@ mod tests {
             (state >> 16).to_le_bytes()[0]
         });
         bytes.take(len).collect()
+    }
+
+    /// U and V in turn.
+    fn interleave([_, u, v]: [Plane<'_>; 3]) -> Vec<u8> {
+        u.data.iter().zip(v.data).flat_map(|(&u, &v)| [u, v]).collect()
     }
 
     #[test]
@@ -178,6 +262,33 @@ mod tests {
                 size,
                 layout,
             };
+            let part = Rect {
+                x: 17,
+                y: 5,
+                width: 66,
+                height: 39,
+            };
+            for rect in [Rect::whole(size), part] {
+                assert_eq!(views.fit(&[rect]), slow_fit(&views, rect), "{layout:?}");
+                let nv12 = [main, auxiliary].map(interleave);
+                let [main, auxiliary] = [0, 1].map(|view| Picture {
+                    planes: Planes::Nv12([
+                        [main, auxiliary][view][0],
+                        Plane {
+                            data: &nv12[view],
+                            stride: width,
+                        },
+                    ]),
+                    ..views.main
+                });
+                let nv12 = Views {
+                    main,
+                    auxiliary,
+                    layout,
+                };
+                assert_eq!(nv12.fit(&[rect]), views.fit(&[rect]), "{layout:?}");
+            }
+
             let mut drawn = vec![0; width * height * 4];
             let mut target = PlaneMut {
                 data: &mut drawn,

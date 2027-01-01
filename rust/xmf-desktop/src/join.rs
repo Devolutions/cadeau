@@ -1,12 +1,14 @@
 //! Draws decoded pictures in an image.
 
 use core::fmt;
+use std::sync::Arc;
 
 use xmf_color::{
     avc444_to_bgra, nv12_to_bgra_rects, yuv420_to_bgra_rects, Avc444, Avc444Layout, ChromaFilter, ConvertError, Nv12,
     Plane, PlaneMut, Rect, Size, Threads, Yuv420,
 };
 use xmf_h264::{Frame, View};
+use xmf_threads::Workers;
 
 use crate::picture::{Picture, PictureBuffer, PictureFormat, Planes};
 use crate::views::{Fit, Views};
@@ -150,6 +152,8 @@ pub struct Joiner {
     fit: Fit,
     /// The visible parts of the areas.
     visible: Vec<Rect>,
+    /// Without them, the calling thread does everything. Copies of the joiner share them.
+    workers: Option<Arc<Workers>>,
 }
 
 impl Joiner {
@@ -164,7 +168,18 @@ impl Joiner {
 
     /// Forgets the pictures, for a new stream.
     pub fn reset(&mut self) {
-        *self = Self::new(self.colors, self.main_chroma);
+        let workers = self.workers.take();
+        *self = Self {
+            workers,
+            ..Self::new(self.colors, self.main_chroma)
+        };
+    }
+
+    /// Sets the largest number of threads that draw, with the one that calls [`draw`](Self::draw). It is 1 at first.
+    ///
+    /// The others start with the first large area, and stay until the joiner is dropped. The pixels are the same.
+    pub fn set_threads(&mut self, threads: u32) {
+        self.workers = (threads > 1).then(|| Arc::new(Workers::new(threads as usize)));
     }
 
     /// Keeps a picture of our decoder, without copying its samples.
@@ -272,8 +287,14 @@ impl Joiner {
             data: surface.data,
             stride: surface.stride,
         };
+        let workers = self.workers.as_deref();
+        let run = |work: &(dyn Fn() + Sync)| match workers {
+            Some(workers) => workers.run(workers.threads(), work),
+            None => work(),
+        };
+        let threads = workers.map_or(Threads::NONE, |_| Threads::new(&run));
         let Some(views) = views else {
-            return draw_main(&main, &mut target, size, &self.visible).map_err(|_| JoinError::InvalidPicture);
+            return draw_main(&main, &mut target, size, &self.visible, threads).map_err(|_| JoinError::InvalidPicture);
         };
         let filter = match self.main_chroma {
             MainChroma::Average => ChromaFilter::Threshold,
@@ -290,7 +311,7 @@ impl Joiner {
                 }
             }
         };
-        draw_both(&views, filter, &mut target, size, &self.visible).map_err(|_| JoinError::InvalidPicture)
+        draw_both(&views, filter, &mut target, size, &self.visible, threads).map_err(|_| JoinError::InvalidPicture)
     }
 }
 
@@ -318,10 +339,16 @@ fn views<'a>(colors: Colors, main: Picture<'a>, auxiliary: &'a Stored) -> Result
     })
 }
 
-fn draw_main(picture: &Picture<'_>, target: &mut PlaneMut<'_>, size: Size, rects: &[Rect]) -> Result<(), ConvertError> {
+fn draw_main(
+    picture: &Picture<'_>,
+    target: &mut PlaneMut<'_>,
+    size: Size,
+    rects: &[Rect],
+    threads: Threads<'_>,
+) -> Result<(), ConvertError> {
     match picture.planes {
-        Planes::I420([y, u, v]) => yuv420_to_bgra_rects(Yuv420 { y, u, v }, target, size, rects, Threads::NONE),
-        Planes::Nv12([y, uv]) => nv12_to_bgra_rects(Nv12 { y, uv }, target, size, rects, Threads::NONE),
+        Planes::I420([y, u, v]) => yuv420_to_bgra_rects(Yuv420 { y, u, v }, target, size, rects, threads),
+        Planes::Nv12([y, uv]) => nv12_to_bgra_rects(Nv12 { y, uv }, target, size, rects, threads),
     }
 }
 
@@ -331,6 +358,7 @@ fn draw_both(
     target: &mut PlaneMut<'_>,
     size: Size,
     rects: &[Rect],
+    threads: Threads<'_>,
 ) -> Result<(), ConvertError> {
     let layout = views.layout;
     let view_size = Size {
@@ -346,7 +374,7 @@ fn draw_both(
                 size: view_size,
                 layout,
             };
-            avc444_to_bgra(&views, filter, target, size, rects, Threads::NONE)
+            avc444_to_bgra(&views, filter, target, size, rects, threads)
         }
         (Planes::Nv12(main), Planes::Nv12(auxiliary)) => {
             let [main, auxiliary] = [main, auxiliary].map(|[y, uv]| Nv12 { y, uv });
@@ -356,7 +384,7 @@ fn draw_both(
                 size: view_size,
                 layout,
             };
-            avc444_to_bgra(&views, filter, target, size, rects, Threads::NONE)
+            avc444_to_bgra(&views, filter, target, size, rects, threads)
         }
         // The formats were compared before.
         _ => Ok(()),

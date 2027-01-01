@@ -77,6 +77,38 @@ fn another_decoder_gives_the_same() {
 }
 
 #[test]
+fn threads_draw_the_same() {
+    // Enough pixels to share them.
+    let size = [700, 420];
+    for colors in COLORS {
+        let mut encoder = new_encoder(colors, size, |_| {});
+        let mut desktop = Desktop::new(Scene::Video, size);
+        let mut decoder = Decoder::default();
+        let mut joiners = [1, 3, 8].map(|threads| {
+            let mut joiner = Joiner::new(colors, MainChroma::Detect);
+            joiner.set_threads(threads);
+            joiner.reset();
+            joiner
+        });
+        let mut images = [(); 3].map(|()| vec![0; desktop.data.len()]);
+        for time in 0..3 {
+            desktop.step();
+            let options = EncodeOptions::default();
+            encoder.encode(desktop.source(), time * 33, &options).unwrap();
+            while let Some(packet) = encoder.next_packet() {
+                decoder.decode(packet.data).unwrap();
+                let frame = decoder.next_frame().unwrap();
+                for (joiner, image) in joiners.iter_mut().zip(&mut images) {
+                    joiner.take_frame(packet.view, &frame);
+                    joiner.draw(packet.view, surface(image, size), packet.areas).unwrap();
+                }
+            }
+            assert!(images.iter().all(|image| *image == images[0]), "{colors:?}");
+        }
+    }
+}
+
+#[test]
 fn wrong_pictures_draw_nothing() {
     let samples = [90; 96 * 80];
     let plane = |len: usize, stride| Plane {

@@ -45,12 +45,36 @@ impl Picture<'_> {
         }
     }
 
-    /// The sample of U (0) or V (1) at this column and row of the plane.
-    pub(crate) fn chroma(&self, channel: usize, x: usize, y: usize) -> u8 {
+    /// The samples of U (0) or V (1) from this column and row of the plane.
+    pub(crate) fn chroma_row(&self, channel: usize, x: usize, y: usize) -> ChromaRow<'_> {
         match &self.planes {
-            Planes::I420(planes) => planes[1 + channel].data[y * planes[1 + channel].stride + x],
-            Planes::Nv12([_, uv]) => uv.data[y * uv.stride + 2 * x + channel],
+            Planes::I420(planes) => {
+                let plane = &planes[1 + channel];
+                ChromaRow {
+                    data: &plane.data[y * plane.stride + x..],
+                    step: 1,
+                }
+            }
+            Planes::Nv12([_, uv]) => ChromaRow {
+                data: &uv.data[y * uv.stride + 2 * x + channel..],
+                step: 2,
+            },
         }
+    }
+}
+
+/// A row of U or V.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChromaRow<'a> {
+    data: &'a [u8],
+    /// 2 if the samples of U and V are in turn.
+    step: usize,
+}
+
+impl ChromaRow<'_> {
+    #[inline]
+    pub(crate) fn at(&self, x: usize) -> u8 {
+        self.data[x * self.step]
     }
 }
 
