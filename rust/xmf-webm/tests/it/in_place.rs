@@ -382,6 +382,53 @@ fn files_that_cannot_be_changed_are_refused() {
     assert!(before == same);
 }
 
+/// Only the seek head tells where such an element is, and the new one would not have it.
+#[test]
+fn files_with_an_element_inside_another_one_are_refused() {
+    // A long title is after the frames, where only the seek head tells where it is.
+    let mut damaged = film();
+    apply(&mut damaged, |changes| changes.set_title(&"a".repeat(5000))).unwrap();
+    let file = File::read(damaged.clone());
+    let info = file.all(&[INFO])[0];
+    let information = damaged[info.offset..info.payload.end].to_vec();
+    // The old element gets an unknown type, and a copy goes in a `Void` element.
+    damaged[info.offset + 3] ^= 1;
+    damaged.extend(element(VOID, &information));
+    let inside = damaged.len() - information.len();
+
+    let origin = file.segment().payload.start;
+    let size = (1u64 << 56) | (damaged.len() - origin) as u64;
+    damaged[origin - 8..origin].copy_from_slice(&size.to_be_bytes());
+    let entries = file.all(&[SEEK_HEAD, SEEK]);
+    let value = |entry: &crate::ebml::Element, id| {
+        entry
+            .children
+            .iter()
+            .find(|child| child.id == id)
+            .unwrap()
+            .payload
+            .clone()
+    };
+    let entry = entries
+        .iter()
+        .find(|entry| file.bytes[value(entry, SEEK_ID)] == INFO.to_be_bytes())
+        .unwrap();
+    let position = value(entry, SEEK_POSITION);
+    let bytes = (inside - origin).to_be_bytes();
+    let first = bytes.len() - position.len();
+    damaged[position].copy_from_slice(&bytes[first..]);
+
+    assert_eq!(open(&damaged).header().title.as_ref().map(Vec::len), Some(5000));
+    for change in [
+        &(|changes: &mut Changes<'_>| changes.set_chapters(Vec::new())) as &dyn Fn(&mut Changes<'_>),
+        &|changes| changes.set_tags(vec![Tag::new("A", "B")]),
+    ] {
+        let mut file = damaged.clone();
+        let error = apply(&mut file, change).unwrap_err();
+        assert!(matches!(error, ChangeError::Parse(_)), "{error}");
+    }
+}
+
 #[test]
 fn checksums_that_would_be_wrong_are_removed() {
     let mut info = element(CRC_32, &[1, 2, 3, 4]);

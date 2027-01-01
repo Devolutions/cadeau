@@ -18,7 +18,7 @@ use crate::event_list::{FoundList, MARK};
 use crate::header::SegmentHeader;
 use crate::journal::{self, MARK_OFFSET, MAX_ENTRIES};
 use crate::metadata::{put_tags, TagTarget};
-use crate::parse::{find_finished_segment, valid, AnySource, Detail, Element, Source};
+use crate::parse::{find_finished_segment, read_seek_head, valid, AnySource, Detail, Element, Source};
 use crate::{Attachment, ChapterList, MuxError, ParseError, Reader, Tag};
 
 /// Largest element that is made in memory. Attachments that take more are always written at the end of the file.
@@ -519,6 +519,7 @@ impl Layout {
             });
             position = element.end;
         }
+        check_listed(source, &items, start)?;
         let first_cluster = items.iter().find(|item| item.id == id::CLUSTER);
         Ok(Self {
             head_end: first_cluster.map_or(end, |cluster| cluster.start),
@@ -531,6 +532,35 @@ impl Layout {
             last_list: FoundList::before(source, end, start)?,
         })
     }
+}
+
+/// Refuses a file whose seek heads list an element that is inside another one, or after the segment. Readers find it there, but it
+/// would be lost: the new seek head only has the elements of the segment, and something could be written over it.
+fn check_listed(source: &mut AnySource<'_>, items: &[Item], segment_start: u64) -> Result<()> {
+    const IDS: [u32; 7] = [
+        id::SEEK_HEAD,
+        id::INFO,
+        id::TRACKS,
+        id::CUES,
+        id::TAGS,
+        id::CHAPTERS,
+        id::ATTACHMENTS,
+    ];
+
+    for item in items.iter().filter(|item| item.id == id::SEEK_HEAD) {
+        for (listed_id, offset) in valid(read_seek_head(source, item.element()))?.unwrap_or_default() {
+            let position = segment_start.saturating_add(offset);
+            let is_known = items.binary_search_by_key(&position, |item| item.start).is_ok();
+            if is_known || position >= source.len() || !IDS.iter().any(|id| u64::from(*id) == listed_id) {
+                continue;
+            }
+            let element = valid(source.child(position, source.len()))?;
+            if element.is_some_and(|element| u64::from(element.id) == listed_id) {
+                return Err(ParseError::invalid(position, "an element is inside another one").into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_event_list(source: &mut AnySource<'_>, element: Element) -> Result<bool> {

@@ -990,7 +990,7 @@ fn read_all_chapters(source: &mut AnySource<'_>, element: Element, detail: Detai
 }
 
 /// Reads the IDs of the elements in the segment, and their positions from its start, up to where this is damaged.
-fn read_seek_head(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<(u64, u64)>> {
+pub(crate) fn read_seek_head(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<(u64, u64)>> {
     let mut entries = Vec::new();
     let mut position = parent.start;
     while position < parent.end {

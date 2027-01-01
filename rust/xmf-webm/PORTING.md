@@ -435,6 +435,7 @@ of `xmf-mp4`. Like FFmpeg, it keeps the packets as they are. It differs in this:
 - **Room for the journal.** With `apply_to_file`, the file loses it after the change. With `apply`, it becomes a free place for the next one.
 - **Large files.** Attachments of more than 16 MB always go at the end, in pieces, and never in memory.
 - **What is removed is erased.** The file becomes shorter if the free place is at its end, only with `apply_to_file`.
+- **Damaged files.** A file whose seek head lists an element that is inside another one is refused. The new seek head would not have it.
 - **Refused.** Signed files, files that are not finished, and files that have something after the segment and no room before it. Checksums of
   the segment and of the changed elements are removed. The list of the events stays
   where it is, but when it is the last element, a copy of it follows what is added, since readers look for it at the end.
