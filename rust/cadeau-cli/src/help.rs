@@ -314,8 +314,8 @@ Usage: cadeau remux FILE -o OUTPUT [--leave-out-tracks] [--tracks LIST]
 
 Options:
   -o, --output OUTPUT     The copy
-      --leave-out-tracks  Makes a WebM file without the video and audio that it
-                          cannot have. This is an error by default
+      --leave-out-tracks  Makes a file without the video and audio that its
+                          format cannot have. This is an error by default
       --tracks LIST       Copies only these tracks of an MP4 file, such as 1,3.
                           "cadeau info" shows their numbers
       --fragments         Makes an MP4 file in fragments, for programs that
@@ -336,6 +336,12 @@ A Matroska file becomes a WebM file if the name of the output ends with
 .webm. This works for VP8, VP9, AV1, Opus and Vorbis. SRT subtitles become
 WebVTT ones, without their colors. Other subtitles and attached files are left
 out, and this tells which ones. The index of such a copy is at its end.
+
+A WebM or Matroska file becomes an MP4 file if the name of the output ends with
+.mp4, .m4v, .m4a or .mov, and an MP4 file becomes a WebM or Matroska file in
+the same way. The video and the sound are the same, and languages, chapters,
+tags and events are kept, as the covers in a Matroska file. Subtitles change to
+those of the other format. This tells what is left out.
 
 What is damaged is left out without telling it: use "cadeau check" before.
 "#;

@@ -263,7 +263,7 @@ impl<T: Seek + ?Sized> Seek for SharedFile<T> {
 }
 
 #[cfg(windows)]
-fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
     // Without sharing, this fails for a file that is open somewhere for reading, as this one is. It changes nothing.
     let mut options = File::options();
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
@@ -271,7 +271,7 @@ fn check_is_other(_: &File, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let (this, other) = (file.metadata()?, std::fs::metadata(path)?);
@@ -282,7 +282,7 @@ fn check_is_other(file: &File, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn check_is_other(_: &File, _: &Path) -> io::Result<()> {
+pub(crate) fn check_is_other(_: &File, _: &Path) -> io::Result<()> {
     // Browsers have no files.
     Err(io::ErrorKind::Unsupported.into())
 }

@@ -13,7 +13,7 @@ use crate::FileSource;
 
 /// How long an event of an MP4 file lasts in a WebM file, as in those of the recorder. It is only a moment, but programs can
 /// ignore a text without a duration.
-pub(super) const EVENT_DURATION_NS: u64 = 1_000_000_000;
+pub(crate) const EVENT_DURATION_NS: u64 = 1_000_000_000;
 
 /// What an MP4 file of another program has, and that copies do not keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -185,12 +185,12 @@ fn sound_track(audio: &AudioTrack) -> Track {
 }
 
 /// Returns the packet of a WebM file for an event.
-pub(super) fn event_to_cue(kind: &str, text: &str) -> Vec<u8> {
+pub(crate) fn event_to_cue(kind: &str, text: &str) -> Vec<u8> {
     [kind, "\n\n", text].concat().into_bytes()
 }
 
 /// Returns the kind and the text of an event of a WebM file. The end of a very long text is cut.
-pub(super) fn cue_to_event(data: &[u8]) -> Option<(&str, &str)> {
+pub(crate) fn cue_to_event(data: &[u8]) -> Option<(&str, &str)> {
     let cue = TextCue::parse(data)?;
     let kind = match cue.identifier {
         "" => UNKNOWN_KIND,

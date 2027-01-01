@@ -77,6 +77,13 @@ pub const XMF_MP4_LAYOUT_FRAGMENTS: u32 = 3;
 /// Starts at the exact time instead of the key frame before.
 pub const XMF_MP4_CUT_EXACT: u32 = 1;
 
+pub const XMF_MP4_CONTAINER_WEBM: u32 = 1;
+/// Matroska (.mkv).
+pub const XMF_MP4_CONTAINER_MATROSKA: u32 = 2;
+pub const XMF_MP4_CONTAINER_MP4: u32 = 3;
+/// Leaves out the video and audio tracks that the output cannot have, instead of failing.
+pub const XMF_MP4_CONVERT_LEAVE_OUT_TRACKS: u32 = 1;
+
 pub const XMF_MUXER_FILE_OPEN_ERROR: c_int = -1001;
 pub const XMF_MUXER_PARSER_ERROR: c_int = -1002;
 pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
@@ -268,6 +275,7 @@ pub mod raw {
             fn XmfMp4_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, flags: u32, realStart: *mut u64) -> c_int,
             fn XmfMp4_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfMp4_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
+            fn XmfMp4_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,
 
             // Encryption
             fn XmfWebM_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKey: *const u8, newKey: *const u8, newKeyId: *const u8, newKeyIdSize: u32) -> c_int,

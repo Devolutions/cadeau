@@ -5,7 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
-use xmf_media::Container;
+use xmf_media::{repackage_file, Container, LeftOut, LeftOutReason, RepackageError, RepackageFormat};
 use xmf_mp4::file::{copy_file, CopyOptions, Layout};
 use xmf_webm::{
     convert_to_webm, CodecId, FileOptions, LeftOutTrack, Reader, RemuxError, RemuxOptions, Track, TrackKind,
@@ -52,10 +52,20 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     if options.is_some() && container != Container::Mp4 {
         return Err(args.usage("\"--tracks\" and \"--fragments\" are only for MP4 files"));
     }
+    // The name of the output tells when to change the format.
+    let format = RepackageFormat::from_path(Path::new(&output));
+    let format = format.filter(|format| (*format == RepackageFormat::Mp4) != (container == Container::Mp4));
+    if options.is_some() && format.is_some() {
+        return Err(args.usage("\"--tracks\" and \"--fragments\" are only for copies from MP4 to MP4"));
+    }
     let output = Output::create(output, existing, &[&path])?;
     input::tell_lost_signatures(&path);
     let mut left_out = Vec::new();
-    if let Some(options) = options {
+    if let Some(format) = format {
+        let tracks = repackage_file(&path, output.part(), format, unsupported, Inflate)
+            .map_err(|error| repackage_failure(&path, output.path(), &error))?;
+        left_out = tracks.iter().map(describe_left_out).collect();
+    } else if let Some(options) = options {
         copy_file(&path, output.part(), &options).map_err(|error| mp4_failure(&path, output.path(), &error))?;
     } else if container == Container::Mp4 {
         xmf_mp4::remux_file(&path, output.part()).map_err(|error| match error {
@@ -147,14 +157,67 @@ fn refused(path: &Path, tracks: &[Track], left_out: &[LeftOutTrack]) -> Failure 
     ))
 }
 
-/// Returns the number of a track, and what it is.
-fn describe(track: &LeftOutTrack) -> String {
-    let kind = match track.kind {
+/// Error of a copy to another format.
+fn repackage_failure(input: &Path, output: &Path, error: &RepackageError) -> Failure {
+    match error {
+        RepackageError::Open(error) => Failure::read(input, error),
+        RepackageError::ReadMatroska(error) => Failure::read(input, error),
+        RepackageError::ReadMp4(error) => Failure::read(input, error),
+        RepackageError::Write(error) => Failure::write(output, error),
+        RepackageError::WriteMp4(error) => Failure::write(output, error),
+        RepackageError::Unsupported(left_out) => {
+            let is_refused = |what: &&LeftOut| {
+                let kinds = [TrackKind::Video, TrackKind::Audio];
+                matches!(what, LeftOut::Track { kind, .. } if kinds.contains(kind))
+            };
+            let refused: Vec<_> = left_out.iter().filter(is_refused).map(describe_left_out).collect();
+            Failure::Work(format!(
+                "{} cannot be copied to this format with {}: use \"--leave-out-tracks\" to copy the others",
+                quoted(input),
+                refused.join(", ")
+            ))
+        }
+        error => Failure::Work(format!("cannot copy {}: {error}", quoted(input))),
+    }
+}
+
+fn describe_left_out(what: &LeftOut) -> String {
+    match what {
+        LeftOut::Track {
+            number,
+            kind,
+            codec,
+            reason,
+        } => {
+            let reason = match reason {
+                LeftOutReason::Settings => ", with invalid settings",
+                LeftOutReason::Encrypted => ", encrypted",
+                LeftOutReason::Compressed => ", compressed",
+                LeftOutReason::External => ", in another file",
+                LeftOutReason::Changes => ", with settings that change",
+                _ => "",
+            };
+            format!("track {number} ({}, {}{reason})", name_of(*kind), clean(codec))
+        }
+        LeftOut::Additions(number) => format!("the transparency or other additions of track {number}"),
+        LeftOut::Attachment(name) => format!("the attached file \"{}\"", clean(name)),
+        LeftOut::Covers => "the cover pictures".to_owned(),
+        _ => "something else".to_owned(),
+    }
+}
+
+fn name_of(kind: TrackKind) -> &'static str {
+    match kind {
         TrackKind::Video => "video",
         TrackKind::Audio => "audio",
         TrackKind::Text => "text",
         _ => "other",
-    };
+    }
+}
+
+/// Returns the number of a track, and what it is.
+fn describe(track: &LeftOutTrack) -> String {
+    let kind = name_of(track.kind);
     let codec = String::from_utf8_lossy(&track.codec_id);
     let codec = if codec.is_empty() {
         "unknown codec".into()

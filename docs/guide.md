@@ -877,6 +877,44 @@ The functions that cut, join, split, shorten and repair do the same in C, Rust a
 
 `XmfWebMReader` reads `.mkv` files directly, also with H.264, SRT and attached files.
 
+## Change the container
+
+An MP4 file can become a Matroska or WebM one, and a Matroska or WebM file an MP4 one, without encoding them again:
+
+```c
+uint32_t left_out;
+return XmfMp4_ConvertContainer(path, output_path, XMF_MP4_CONTAINER_MATROSKA, 0, &left_out) == 0;
+```
+
+```rust,no_run
+use cadeau::xmf::mp4_edit::{convert_container, VideoContainer};
+use cadeau::xmf::webm_edit::{WebmConvertError, WebmUnsupportedTracks};
+
+fn to_matroska(path: &str, output_path: &str) -> Result<usize, WebmConvertError> {
+    convert_container(path, output_path, VideoContainer::Matroska, WebmUnsupportedTracks::Refuse)
+}
+```
+
+```csharp
+int leftOut = XmfMp4Editor.ConvertContainer(path, outputPath, XmfMp4Container.Matroska);
+```
+
+The command line tool does it when the name of the output asks for it:
+
+```sh
+cadeau remux film.mkv -o film.mp4
+```
+
+- **Video and sound.** MP4 and Matroska files can have most codecs, including H.264, HEVC and AAC. A track that the output cannot have is an error, as
+  for the copy to WebM above, and `XMF_MP4_CONVERT_LEAVE_OUT_TRACKS` copies the others instead. In a Matroska file, a codec without a name there,
+  such as DNxHD, keeps its description from the MP4 file. FFmpeg and MKVToolNix know this, but few players do.
+- **Subtitles.** SRT ones become the timed text of MP4, and the other way around. They keep bold, italic and underlined text. WebVTT ones are kept.
+  The other ones are left out.
+- **What is kept.** Languages, names, chapters, tags, rotation, colors and the events of a recording. The covers of an MP4 file become
+  pictures that are attached to the Matroska file, and the other way around. Other attached files are left out. Chapters that are inside others come after
+  them in an MP4 file.
+- **Times.** Those of Matroska files are in milliseconds. For a usual frame rate, the MP4 file gets the exact ones.
+
 ## Repair
 
 A recording that was cut short, for example by a crash, still plays, but has no index and no duration. `XmfWebM_RepairFile` and

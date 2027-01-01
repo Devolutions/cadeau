@@ -2,7 +2,10 @@
 
 use std::io::Cursor;
 
-use xmf_mp4::file::{CodecName, MediaKind, Reader, SampleEntry, Track};
+use xmf_mp4::file::{
+    language_code, AudioSettings, CodecName, Layout, MediaKind, MovieBuilder, NewPacket, NewTrack, PcmFormat, Reader,
+    SampleEntry, Track, TrackFormat,
+};
 use xmf_mp4::ParseError;
 
 use crate::foreign::{ints, make_box};
@@ -428,6 +431,44 @@ fn tracks_tell_their_names_and_languages() {
     assert_eq!(make(0x55C4, Vec::new()).language, None);
     let precise = make_box(b"elng", &[&[0; 4], b"fr-CA\0"]);
     assert_eq!(make(1, precise).language.as_deref(), Some("fr-CA"));
+}
+
+#[test]
+fn languages_have_codes_of_three_letters() {
+    for (tag, code) in [
+        ("eng", Some("eng")),
+        ("fr", Some("fra")),
+        ("pt-BR", Some("por")),
+        ("yue-HK", Some("yue")),
+        ("zu", Some("zul")),
+        ("xx", None),
+        ("x-other", None),
+        ("é", None),
+        ("", None),
+    ] {
+        assert_eq!(language_code(tag), code, "{tag}");
+    }
+    // Old programs only read the code, and the others read the tag.
+    let mut builder = MovieBuilder::new();
+    let codec = CodecName::Pcm(PcmFormat::new_integer(16, false));
+    let mut track = NewTrack::new(TrackFormat::audio(codec, None, AudioSettings::new(1, 48_000.0)), 48_000);
+    track.language = Some("pt-BR".to_owned());
+    let track = builder.add_track(track).expect("the track is valid");
+    builder
+        .push(track, &NewPacket::new(0, &[0; 4]))
+        .expect("the packet is valid");
+    let file = builder
+        .finish(Cursor::new(Vec::new()))
+        .expect("valid")
+        .write(Vec::new(), Layout::IndexFirst)
+        .expect("valid");
+    let header = file.windows(4).position(|bytes| bytes == b"mdhd").expect("valid");
+    // `por` in letters of 5 bits.
+    assert_eq!(
+        file[header + 24..header + 26],
+        (16u16 << 10 | 15 << 5 | 18).to_be_bytes()
+    );
+    assert_eq!(read(file).tracks()[0].language.as_deref(), Some("pt-BR"));
 }
 
 #[test]

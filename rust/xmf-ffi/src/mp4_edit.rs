@@ -4,13 +4,16 @@ use core::ffi::{c_char, c_int};
 use core::slice;
 use std::path::{Path, PathBuf};
 
+use xmf_media::{repackage_file, LeftOut, RepackageError, RepackageFormat};
 use xmf_mp4::file::{
     copy_file, cut_file, join_files, split_file, CopyOptions, CutStart, FileError, JoinError, Layout, Mismatch,
     SplitLimits, WriteError,
 };
+use xmf_webm::UnsupportedTracks;
 
 use crate::mp4_reader::to_code;
 use crate::webm_edit::{join_paths, numbered, split_path};
+use crate::webm_reader::{to_code as webm_to_code, Inflate};
 use crate::webm_types::{
     ERROR_ARGUMENT, ERROR_DIFFERENT_AUDIO, ERROR_DIFFERENT_VIDEO, ERROR_ENCODED, ERROR_INTERNAL, ERROR_NOTHING,
     ERROR_OPEN, ERROR_TRACK, ERROR_WRITE,
@@ -22,6 +25,12 @@ const LAYOUT_INDEX_LAST: u32 = 2;
 const LAYOUT_FRAGMENTS: u32 = 3;
 
 const CUT_EXACT: u32 = 1;
+
+const CONTAINER_WEBM: u32 = 1;
+const CONTAINER_MATROSKA: u32 = 2;
+const CONTAINER_MP4: u32 = 3;
+
+const LEAVE_OUT_TRACKS: u32 = 1;
 
 fn to_edit_code(error: &FileError) -> c_int {
     match error {
@@ -169,4 +178,74 @@ pub unsafe extern "C" fn XmfMp4_SplitFile(
     };
     // SAFETY: Same contract.
     unsafe { split_path(input_path, output_path, max_duration > 0 || max_size > 0, split) }
+}
+
+fn to_repackage_code(error: &RepackageError) -> c_int {
+    match error {
+        RepackageError::Open(_) => ERROR_OPEN,
+        RepackageError::SameFormat => ERROR_ARGUMENT,
+        RepackageError::ReadMatroska(error) => webm_to_code(error),
+        RepackageError::ReadMp4(error) => to_code(error),
+        RepackageError::Unsupported(_) => ERROR_TRACK,
+        RepackageError::NothingToCopy => ERROR_NOTHING,
+        RepackageError::Build(_)
+        | RepackageError::Write(_)
+        | RepackageError::WriteMp4(_)
+        | RepackageError::TooLarge => ERROR_WRITE,
+        _ => ERROR_INTERNAL,
+    }
+}
+
+/// Copies an MP4 file to a WebM or Matroska one, or one of these to an MP4 file. Returns 0 or an error.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings. `left_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfMp4_ConvertContainer(
+    input_path: *const c_char,
+    output_path: *const c_char,
+    container: u32,
+    flags: u32,
+    left_out: *mut u32,
+) -> c_int {
+    let count = |left_out: &[LeftOut]| {
+        let tracks = left_out.iter().filter(|what| matches!(what, LeftOut::Track { .. }));
+        tracks.count()
+    };
+    let (code, count) = guard((ERROR_INTERNAL, 0), || {
+        // SAFETY: Same contract.
+        let input = unsafe { path::from_c(input_path) };
+        // SAFETY: Same contract.
+        let output = unsafe { path::from_c(output_path) };
+        let (Some(input), Some(output)) = (input, output) else {
+            return (ERROR_ARGUMENT, 0);
+        };
+        let format = match container {
+            CONTAINER_WEBM => RepackageFormat::WebM,
+            CONTAINER_MATROSKA => RepackageFormat::Matroska,
+            CONTAINER_MP4 => RepackageFormat::Mp4,
+            _ => return (ERROR_ARGUMENT, 0),
+        };
+        let unsupported = match flags {
+            0 => UnsupportedTracks::Refuse,
+            LEAVE_OUT_TRACKS => UnsupportedTracks::LeaveOut,
+            _ => return (ERROR_ARGUMENT, 0),
+        };
+        match repackage_file(input, output, format, unsupported, Inflate) {
+            Ok(left_out) => (0, count(&left_out)),
+            Err(error) => {
+                let count = match &error {
+                    RepackageError::Unsupported(left_out) => count(left_out),
+                    _ => 0,
+                };
+                (to_repackage_code(&error), count)
+            }
+        }
+    });
+    if !left_out.is_null() {
+        // SAFETY: The caller guarantees that it is writable.
+        unsafe { left_out.write(u32::try_from(count).unwrap_or(u32::MAX)) };
+    }
+    code
 }

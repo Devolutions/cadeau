@@ -75,6 +75,14 @@ pub struct PcmFormat {
 }
 
 impl PcmFormat {
+    /// The format of unsigned numbers of 8 bits, as in WAV files. MP4 files only have them in the way of QuickTime.
+    pub const UNSIGNED_BYTES: Self = Self {
+        bits: 8,
+        is_float: false,
+        is_signed: false,
+        is_big_endian: true,
+    };
+
     /// Returns the format of signed integers.
     #[must_use]
     pub const fn new_integer(bits: u32, is_big_endian: bool) -> Self {

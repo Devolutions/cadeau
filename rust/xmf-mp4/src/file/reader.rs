@@ -7,6 +7,7 @@ use super::parse::{FullMovie, FullTrack};
 use super::timeline::Timeline;
 use super::{chapters, metadata, Chapter, Cover, MediaKind, Movie, MovieInfo, Track};
 use crate::boxes::kind;
+use crate::index::{Run, SampleCursor};
 use crate::movie::rescale;
 use crate::parse::{read_file, ParseError, Source, TrackSamples};
 
@@ -187,27 +188,63 @@ impl<R: Read + Seek> Reader<R> {
         self.damage.as_ref()
     }
 
+    /// Returns the size of the input, in bytes.
+    #[must_use]
+    pub fn input_len(&self) -> u64 {
+        self.source.len()
+    }
+
     /// Returns when the last track ends, in nanoseconds.
     ///
     /// This is where the last packet ends, or where the edit list stops before.
     #[must_use]
     pub fn duration_ns(&self) -> u64 {
-        let end = |((track, samples), position): ((&Track, &TrackSamples), &Position)| {
-            let end = i64::try_from(samples.index.presentation_end()).unwrap_or(i64::MAX);
-            let end = track.to_ns(position.timeline.played_at(end));
-            let edits = track
-                .edits
-                .iter()
-                .fold(0u64, |sum, edit| sum.saturating_add(edit.duration));
-            // Fragments come after the edit list, whose durations are then zero or too small.
-            if edits == 0 || self.info.is_fragmented || self.info.timescale == 0 {
-                return end;
-            }
-            let edits = rescale(edits, self.info.timescale, 1_000_000_000);
-            end.min(i64::try_from(edits).unwrap_or(i64::MAX))
-        };
-        let ends = self.tracks.iter().zip(&self.samples).zip(&self.positions).map(end);
+        let ends = (0..self.tracks.len()).filter_map(|track| self.end_ns(track));
         ends.max().and_then(|end| u64::try_from(end).ok()).unwrap_or(0)
+    }
+
+    /// Returns when a track ends, in nanoseconds, or `None` if there is no such track. Its last packet can last longer: the rest is not played.
+    #[must_use]
+    pub fn end_ns(&self, track: usize) -> Option<i64> {
+        let (track, position) = (self.tracks.get(track)?, track);
+        let end = i64::try_from(self.samples.get(position)?.index.presentation_end()).unwrap_or(i64::MAX);
+        let end = track.to_ns(self.positions.get(position)?.timeline.played_at(end));
+        let edits = track
+            .edits
+            .iter()
+            .fold(0u64, |sum, edit| sum.saturating_add(edit.duration));
+        // Fragments come after the edit list, whose durations are then zero or too small.
+        if edits == 0 || self.info.is_fragmented || self.info.timescale == 0 {
+            return Some(end);
+        }
+        let edits = rescale(edits, self.info.timescale, 1_000_000_000);
+        Some(end.min(i64::try_from(edits).unwrap_or(i64::MAX)))
+    }
+
+    /// Returns how long each packet of a track lasts, in units of the track, if they all last as long, except the last one. Returns `None` otherwise, or
+    /// if there are less than two packets.
+    #[must_use]
+    pub fn packet_duration(&self, track: usize) -> Option<u32> {
+        let index = &self.samples.get(track)?.index;
+        let (first, rest) = index.runs().split_first()?;
+        let is_last = |run: &Run| run.count == 1;
+        let is_same = match rest {
+            [] => first.count > 1,
+            [last] => is_last(last),
+            _ => false,
+        };
+        Some(first.duration).filter(|duration| is_same && *duration > 0)
+    }
+
+    /// Returns when the first packets of a track are played, in units of the track, in the order in which they are decoded. This is the
+    /// [time](Packet::presentation_time) that [`next_packet`](Self::next_packet) gives, whatever the next packet is.
+    pub fn first_times(&self, track: usize) -> impl Iterator<Item = i64> + '_ {
+        let track = self.samples.get(track).zip(self.positions.get(track));
+        let times = track.map(|(samples, position)| {
+            let mut cursor = SampleCursor::default();
+            std::iter::from_fn(move || cursor.next(&samples.index)).map(|sample| position.presentation_time(&sample))
+        });
+        times.into_iter().flatten()
     }
 
     /// Chooses whether [`next_packet`](Self::next_packet) returns the packets of a track. By default, it returns all of them.

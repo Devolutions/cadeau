@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use recordings::{codecs, TempFile};
+use xmf_bitstream as _;
 use xmf_color::{ChromaFormat, Plane, Range as ColorRange, Size};
 use xmf_media::{
     rewrite_file, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncoderInput, EncoderSettings, FileHeader,

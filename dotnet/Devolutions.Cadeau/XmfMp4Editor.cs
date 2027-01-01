@@ -18,6 +18,19 @@ namespace Devolutions.Cadeau
         Fragments = 3,
     }
 
+    /// <summary>Kind of file that <see cref="XmfMp4Editor.ConvertContainer"/> makes.</summary>
+    public enum XmfMp4Container : uint
+    {
+        /// <summary>WebM, which can only have VP8, VP9, AV1, Opus and Vorbis, and WebVTT for the texts.</summary>
+        WebM = 1,
+
+        /// <summary>Matroska (.mkv).</summary>
+        Matroska = 2,
+
+        /// <summary>MP4.</summary>
+        Mp4 = 3,
+    }
+
     /// <summary>
     /// Copies, cuts, joins and splits MP4 files, and QuickTime ones (.mov). The files can come from any program. All their tracks are
     /// copied with any codec, and with their names, languages, chapters and tags. The frames are not encoded again: this is fast, and
@@ -41,9 +54,14 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfMp4_SplitFile")]
             public static extern int SplitFile(byte[] inputPath, byte[] outputPath, ulong maxDuration, ulong maxSize);
+
+            [DllImport(Lib, EntryPoint = "XmfMp4_ConvertContainer")]
+            public static extern int ConvertContainer(byte[] inputPath, byte[] outputPath, uint container, uint flags, out uint leftOut);
         }
 
         private const uint CutExact = 1;
+
+        private const uint ConvertLeaveOutTracks = 1;
 
         /// <summary>Copies a file, or some of its tracks.</summary>
         /// <param name="tracks">Numbers of the tracks to copy, as "cadeau info" shows them, or null for all of them.</param>
@@ -149,6 +167,32 @@ namespace Devolutions.Cadeau
             byte[] input = ToUtf8(inputPath, nameof(inputPath));
             byte[] output = ToUtf8(outputPath, nameof(outputPath));
             return XmfWebMException.Check(Ffi.SplitFile(input, output, maxDuration, maxSize));
+        }
+
+        /// <summary>
+        /// Copies an MP4 file to a WebM or Matroska one, or a file of these two kinds to an MP4 one. Languages, names, chapters, tags,
+        /// colors and the events of a recording are kept. Subtitles in SRT become timed text in an MP4 file, and the other way around, or
+        /// WebVTT in a WebM file. Other subtitles are left out. The covers of an MP4 file are attached to the Matroska one, and the pictures
+        /// that are attached to a Matroska file become covers. Other attached files are left out. WebM files have neither. <see cref="XmfWebMEditor.ConvertFromMatroska"/> copies a Matroska file to a WebM one.
+        /// </summary>
+        /// <param name="leaveOutTracks">Leaves out the video and audio tracks that the output cannot have, instead of failing.</param>
+        /// <returns>Number of tracks that were left out.</returns>
+        /// <exception cref="XmfWebMConvertException">
+        /// A file cannot be used, the output cannot have a <see cref="XmfWebMError.Track"/>, or there is
+        /// <see cref="XmfWebMError.Nothing"/> left. The output is not touched in the last two cases.
+        /// </exception>
+        public static int ConvertContainer(string inputPath, string outputPath, XmfMp4Container container, bool leaveOutTracks = false)
+        {
+            byte[] input = ToUtf8(inputPath, nameof(inputPath));
+            byte[] output = ToUtf8(outputPath, nameof(outputPath));
+            uint flags = leaveOutTracks ? ConvertLeaveOutTracks : 0;
+            int result = Ffi.ConvertContainer(input, output, (uint)container, flags, out uint leftOut);
+            if (result < 0)
+            {
+                throw new XmfWebMConvertException((XmfWebMError)result, (int)leftOut);
+            }
+
+            return (int)leftOut;
         }
 
         private static byte[] ToUtf8(string path, string name)

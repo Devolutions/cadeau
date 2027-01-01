@@ -13,6 +13,7 @@
 //! - [`Redactor`] hides areas of the pictures, sound, texts and tags in a copy.
 //! - [`AudioDecoder`] decodes sound, and removes what the encoder added. `OpusDecoder` also converts it.
 //! - [`ActivityDetector`] also tells which sounds can be heard, to shorten a WebM file.
+//! - [`matroska_to_movie`] and [`movie_to_matroska`] copy a file to the other container, without encoding it again.
 //! - [`StillFinder`] finds the parts of a file where nothing happens, so that a player can skip them.
 //! - [`FileSource`] opens recordings that are not files, as in a browser.
 //!
@@ -60,6 +61,7 @@ mod opus_decoder;
 mod picture;
 mod preview;
 mod redact;
+mod repackage;
 mod rewrite;
 #[cfg(any(feature = "opus", feature = "vorbis"))]
 mod sound_clock;
@@ -87,6 +89,10 @@ pub use opus_decoder::OpusDecoder;
 pub use picture::Picture;
 pub use preview::{MaxSize, Preview, PreviewMode, PreviewPicture};
 pub use redact::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor};
+pub use repackage::{
+    matroska_to_movie, movie_to_matroska, repackage_file, LeftOut, LeftOutReason, MatroskaOptions, RepackageError,
+    RepackageFormat,
+};
 pub(crate) use rewrite::{add_to_webm, ForeignTracks, Mp4Extras};
 pub use rewrite::{
     rewrite_file, rewrite_to, CopyEncoder, FileHeader, Group, Loss, Part, PartEncoders, Parts, PictureBuffer,

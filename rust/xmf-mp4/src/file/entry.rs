@@ -164,6 +164,12 @@ impl SampleEntry {
         self.array(4).unwrap_or_default()
     }
 
+    /// Returns what the track has.
+    #[must_use]
+    pub fn kind(&self) -> MediaKind {
+        self.kind
+    }
+
     /// Returns the number of the file that has the samples, among those of the track.
     pub(super) fn data_reference(&self) -> u16 {
         self.array(14).map_or(0, u16::from_be_bytes)

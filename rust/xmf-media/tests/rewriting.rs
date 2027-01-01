@@ -13,6 +13,7 @@ use recordings::{
     codecs, encode, frame, level, recording, webm_header, Encoder, Packet, TempFile, HEIGHT, KEY_FRAMES, PICTURES,
     STEP_NS, WIDTH,
 };
+use xmf_bitstream as _;
 use xmf_color as _;
 use xmf_media::{
     rewrite_file, Colors, EncodeError, EncodedPicture, FileHeader, Group, Loss, PictureBuffer, PictureEncoder,

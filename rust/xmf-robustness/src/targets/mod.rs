@@ -10,6 +10,7 @@ mod mp4_metadata;
 mod mp4_writer;
 mod redact;
 mod remote;
+mod repackage;
 mod rewrite;
 mod signature;
 mod sound;
@@ -23,7 +24,7 @@ use crate::{seeds, Target};
 pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
 
 /// All the targets.
-pub static TARGETS: [Target; 39] = [
+pub static TARGETS: [Target; 40] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -63,4 +64,5 @@ pub static TARGETS: [Target; 39] = [
     Target::new("media-redact", seeds::media_redact, redact::redact),
     Target::new("media-convert", seeds::media_convert, redact::convert),
     Target::new("media-still", seeds::media_still, still::still),
+    Target::new("media-repackage", seeds::media_repackage, repackage::repackage),
 ];

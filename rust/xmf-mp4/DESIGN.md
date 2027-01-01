@@ -166,6 +166,8 @@ and written like the others.
 - **Data.** A packet is copied in memory, or is a part of the input. A whole Matroska file is then converted without having its data in memory.
 - **Times.** The caller gives the time at which a packet is shown, in the order of decoding. The times of decoding are the same ones, sorted,
   and early enough for the frames that come after a later one. The edit list hides this delay, and what is before zero.
+- **Rounded times** can be replaced once all packets are known, with `change_times`. `xmf-media` finds the exact frame rate of a Matroska
+  file in this way.
 - **Texts** can overlap. `tx3g` and `wvtt` have one packet at a time, so a text that lasts longer than another one is in several packets.
   `CueDecoder` does the opposite.
 

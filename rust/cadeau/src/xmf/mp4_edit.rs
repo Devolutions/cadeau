@@ -10,12 +10,15 @@ use std::ptr;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfMp4_CopyFile, XmfMp4_CutFile, XmfMp4_JoinFiles, XmfMp4_SplitFile, XMF_MP4_CUT_EXACT, XMF_MP4_LAYOUT_FRAGMENTS,
-    XMF_MP4_LAYOUT_INDEX_FIRST, XMF_MP4_LAYOUT_INDEX_LAST,
+    XmfMp4_ConvertContainer, XmfMp4_CopyFile, XmfMp4_CutFile, XmfMp4_JoinFiles, XmfMp4_SplitFile,
+    XMF_MP4_CONTAINER_MATROSKA, XMF_MP4_CONTAINER_MP4, XMF_MP4_CONTAINER_WEBM, XMF_MP4_CONVERT_LEAVE_OUT_TRACKS,
+    XMF_MP4_CUT_EXACT, XMF_MP4_LAYOUT_FRAGMENTS, XMF_MP4_LAYOUT_INDEX_FIRST, XMF_MP4_LAYOUT_INDEX_LAST,
 };
 
 use crate::xmf::webm::{nanoseconds, WebmError};
-use crate::xmf::webm_edit::{join_with, to_c_path, WebmJoinError, WebmSplitLimits};
+use crate::xmf::webm_edit::{
+    join_with, to_c_path, WebmConvertError, WebmJoinError, WebmSplitLimits, WebmUnsupportedTracks,
+};
 
 /// How [`mp4_copy`] organizes a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -171,4 +174,54 @@ pub fn mp4_split(
     };
     let count = WebmError::check(result)?;
     usize::try_from(count).map_err(|_| WebmError::Unexpected)
+}
+
+/// Kind of file that [`convert_container`] makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoContainer {
+    /// It can only have VP8, VP9, AV1, Opus and Vorbis, and WebVTT for the texts.
+    WebM,
+    /// Matroska (.mkv).
+    Matroska,
+    Mp4,
+}
+
+/// Copies an MP4 file to a WebM or Matroska one, or a file of these two kinds to an MP4 one, without encoding it again. Returns the
+/// number of tracks that were left out.
+///
+/// Languages, names, chapters, tags, colors and the events of a recording are kept. Subtitles in SRT become timed text in an MP4 file, and
+/// the other way around, or WebVTT in a WebM file. Other subtitles are left out. The covers of an MP4 file are attached to the Matroska one,
+/// and the pictures that are attached to a Matroska file become covers. Other attached files are left out. WebM files have neither.
+///
+/// [`webm_from_matroska`](crate::xmf::webm_edit::webm_from_matroska) copies a Matroska file to a WebM one.
+///
+/// # Errors
+///
+/// [`WebmError::Track`] means that the output cannot have a video or audio track. [`WebmError::Nothing`] means that there is nothing to
+/// copy. The output is not touched in both cases.
+pub fn convert_container(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    container: VideoContainer,
+    unsupported: WebmUnsupportedTracks,
+) -> Result<usize, WebmConvertError> {
+    let general = |error| WebmConvertError { error, left_out: 0 };
+    let input = to_c_path(input.as_ref()).map_err(general)?;
+    let output = to_c_path(output.as_ref()).map_err(general)?;
+    let container = match container {
+        VideoContainer::WebM => XMF_MP4_CONTAINER_WEBM,
+        VideoContainer::Matroska => XMF_MP4_CONTAINER_MATROSKA,
+        VideoContainer::Mp4 => XMF_MP4_CONTAINER_MP4,
+    };
+    let flags = match unsupported {
+        WebmUnsupportedTracks::Refuse => 0,
+        WebmUnsupportedTracks::LeaveOut => XMF_MP4_CONVERT_LEAVE_OUT_TRACKS,
+    };
+    let mut left_out = 0;
+    // SAFETY: The paths are null-terminated, and `left_out` is writable.
+    let result = unsafe { XmfMp4_ConvertContainer(input.as_ptr(), output.as_ptr(), container, flags, &mut left_out) };
+    let left_out = usize::try_from(left_out).unwrap_or(usize::MAX);
+    WebmError::check(result).map_err(|error| WebmConvertError { error, left_out })?;
+    Ok(left_out)
 }

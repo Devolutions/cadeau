@@ -1,7 +1,7 @@
 //! Writes the boxes that describe any file.
 
 use super::parse::EPOCH_DIFFERENCE;
-use super::track::pack_language;
+use super::track::{language_code, pack_language};
 use super::{Edit, MediaKind, MovieInfo, Track};
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u32, FourCc, BOX_HEADER_LEN};
 use crate::index::{Chunk, NewSample, SampleIndex};
@@ -254,7 +254,11 @@ fn put_media_header(out: &mut Vec<u8>, track: &Track, duration: u64, is_quicktim
         put_dates(out, version, date);
         put_u32(out, track.timescale);
         put_time(out, version, duration);
-        let language = track.language.as_deref().and_then(pack_language);
+        let language = track
+            .language
+            .as_deref()
+            .and_then(language_code)
+            .and_then(pack_language);
         put_u16(
             out,
             language.unwrap_or(if is_quicktime {

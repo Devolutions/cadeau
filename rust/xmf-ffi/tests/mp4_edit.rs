@@ -23,11 +23,14 @@ const ERROR_ARGUMENT: i32 = -1006;
 const ERROR_NOTHING: i32 = -1012;
 const ERROR_DIFFERENT_VIDEO: i32 = -1013;
 const ERROR_DIFFERENT_AUDIO: i32 = -1014;
+const ERROR_TRACK: i32 = -1019;
 
 const OPUS: [u8; 19] = *b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
 const OTHER_OPUS: [u8; 19] = *b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
 /// Key frame of 16x16.
 const VP8: [u8; 10] = [0x10, 0, 0, 0x9D, 0x01, 0x2A, 16, 0, 16, 0];
+/// Key frame of 16x16 in H.264.
+const H264: &[u8] = b"\0\0\0\x01\x67\x42\0\x0A\xDD\xE4\0\0\0\x01\x68\xCE\x38\x80\0\0\0\x01\x65\x88\x84\x21\x80";
 
 struct TempDir(PathBuf);
 
@@ -208,4 +211,52 @@ fn files_are_split() {
     let split = |input: *const c_char, output: *const c_char| unsafe { XmfMp4_SplitFile(input, output, 1, 0) };
     assert_eq!(split(ptr::null(), input.as_ptr()), ERROR_ARGUMENT);
     assert_eq!(split(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
+}
+
+#[test]
+fn files_change_container() {
+    const WEBM: u32 = 1;
+    const MATROSKA: u32 = 2;
+    const MP4: u32 = 3;
+    let dir = TempDir::new("container");
+    let input = dir.write("é.mp4", Some(OPUS));
+    let convert = |input: &CString, output: &str, container, flags| {
+        let mut left_out = u32::MAX;
+        let output = dir.path(output);
+        let result =
+            unsafe { XmfMp4_ConvertContainer(input.as_ptr(), output.as_ptr(), container, flags, &mut left_out) };
+        (result, left_out)
+    };
+    assert_eq!(convert(&input, "a.webm", WEBM, 0), (0, 0));
+    assert_eq!(convert(&dir.path("a.webm"), "b.mp4", MP4, 0), (0, 0));
+    assert_eq!(dir.read("b.mp4"), (10_000, vec![100, 100]));
+    assert_eq!(convert(&input, "c.mkv", MATROSKA, 1), (0, 0));
+    assert_eq!(convert(&dir.path("c.mkv"), "b.mp4", MP4, 1), (0, 0));
+    assert_eq!(dir.read("b.mp4"), (10_000, vec![100, 100]));
+
+    // H.264 cannot be in a WebM file.
+    let mut header = MovieHeader::new(VideoTrack::new(Codec::H264));
+    header.audio = Some(AudioTrack::opus(OPUS));
+    let mut muxer = Muxer::new_seekable(File::create(dir.0.join("h264.mp4")).unwrap(), header).unwrap();
+    muxer.write_frame(Frame::video(0, true, H264)).unwrap();
+    muxer.write_frame(Frame::audio(0, &[0xFC, 1, 2])).unwrap();
+    muxer.finalize_at(SECOND).unwrap();
+    let h264 = dir.path("h264.mp4");
+    assert_eq!(convert(&h264, "d.webm", WEBM, 0), (ERROR_TRACK, 1));
+    assert!(!dir.0.join("d.webm").exists());
+    assert_eq!(convert(&h264, "d.webm", WEBM, 1), (0, 1));
+    assert_eq!(convert(&h264, "d.mkv", MATROSKA, 0), (0, 0));
+
+    assert_eq!(convert(&input, "a.mp4", MP4, 0), (ERROR_ARGUMENT, 0));
+    assert_eq!(convert(&input, "a.webm", 0, 0), (ERROR_ARGUMENT, 0));
+    assert_eq!(convert(&input, "a.webm", 4, 0), (ERROR_ARGUMENT, 0));
+    assert_eq!(convert(&input, "a.webm", WEBM, 2), (ERROR_ARGUMENT, 0));
+    assert_eq!(convert(&dir.path("missing.mp4"), "a.webm", WEBM, 0), (ERROR_OPEN, 0));
+    assert_eq!(convert(&input, "é.mp4", WEBM, 0), (ERROR_OPEN, 0));
+    let convert = |input: *const c_char, output: *const c_char| unsafe {
+        XmfMp4_ConvertContainer(input, output, WEBM, 0, ptr::null_mut())
+    };
+    assert_eq!(convert(input.as_ptr(), dir.path("a.webm").as_ptr()), 0);
+    assert_eq!(convert(ptr::null(), input.as_ptr()), ERROR_ARGUMENT);
+    assert_eq!(convert(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
 }

@@ -1746,6 +1746,7 @@ name = "xmf-media"
 version = "0.0.0"
 dependencies = [
  "xmf-av1",
+ "xmf-bitstream",
  "xmf-color",
  "xmf-h264",
  "xmf-mp4",

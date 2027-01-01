@@ -458,7 +458,7 @@ pub(crate) fn encryption(data: &[u8]) {
 }
 
 /// Replaces zlib: `xmf-webm` does not know what decompresses.
-struct Twice;
+pub(super) struct Twice;
 
 impl ZlibDecoder for Twice {
     fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {

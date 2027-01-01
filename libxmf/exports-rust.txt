@@ -50,6 +50,7 @@ XmfMp4Reader_NextFrame
 XmfMp4Reader_Open
 XmfMp4Reader_Seek
 XmfMp4Reader_SetTrackEnabled
+XmfMp4_ConvertContainer
 XmfMp4_CopyFile
 XmfMp4_CutFile
 XmfMp4_JoinFiles

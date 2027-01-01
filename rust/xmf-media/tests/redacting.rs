@@ -15,6 +15,7 @@ use recordings::{
     codecs, encode, encode_with, frame, level, recording, recording_of, webm_header, Packet, TempFile, HEIGHT,
     KEY_FRAMES, PICTURES, STEP_NS, WIDTH,
 };
+use xmf_bitstream as _;
 use xmf_media::{
     AudioCodec, AudioDecoder, EncodeError, Error, RedactArea, RedactError, RedactStyle, RedactSummary, Redactor,
     RewriteError, VideoCodec, VideoDecoder, VideoFile,

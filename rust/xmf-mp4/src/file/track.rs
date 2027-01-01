@@ -204,6 +204,33 @@ pub(super) fn pack_language(name: &str) -> Option<u16> {
     })
 }
 
+/// The languages that have a code of two letters, each followed by its code of three letters.
+const SHORT_CODES: &str = "\
+    aaaar ababk aeave afafr akaka amamh anarg arara asasm avava ayaym azaze babak bebel bgbul bibis bmbam bnben \
+    bobod brbre bsbos cacat ceche chcha cocos crcre csces cuchu cvchv cycym dadan dedeu dvdiv dzdzo eeewe elell \
+    eneng eoepo esspa etest eueus fafas ffful fifin fjfij fofao frfra fyfry gagle gdgla glglg gngrn guguj gvglv \
+    hahau heheb hihin hohmo hrhrv hthat huhun hyhye hzher iaina idind ieile igibo iiiii ioido isisl itita iuiku \
+    jajpn jvjav kakat kgkon kikik kjkua kkkaz klkal kmkhm knkan kokor krkau kskas kukur kvkom kwcor kykir lalat \
+    lbltz lglug lilim lnlin lolao ltlit lulub lvlav mgmlg mhmah mimri mkmkd mlmal mnmon mrmar msmsa mtmlt mymya \
+    nanau nbnob ndnde nenep ngndo nlnld nnnno nonor nrnbl nvnav nynya ococi ojoji omorm orori ososs papan pipli \
+    plpol pspus ptpor quque rmroh rnrun roron rurus rwkin sasan scsrd sdsnd sesme sgsag sisin skslk slslv smsmo \
+    snsna sosom sqsqi srsrp ssssw stsot susun svswe swswa tatam tetel tgtgk ththa titir tktuk tltgl tntsn toton \
+    trtur tstso tttat twtwi tytah uguig ukukr ururd uzuzb veven vivie vovol wowol xhxho yiyid yoyor zazha zhzho \
+    zuzul";
+
+/// Returns the code of three letters, of ISO 639-2, of a language given as a tag such as `pt` or `pt-BR`.
+///
+/// Most programs only know these codes. They are those of the languages themselves, such as `fra`, and not `fre`. Returns `None` when there is no such code.
+#[must_use]
+pub fn language_code(tag: &str) -> Option<&str> {
+    let language = tag.split('-').next()?;
+    if pack_language(language).is_some() {
+        return Some(language);
+    }
+    let mut codes = SHORT_CODES.split(' ').map(|codes| codes.split_at(2));
+    codes.find(|(short, _)| *short == language).map(|(_, code)| code)
+}
+
 /// Returns the name of a language of old QuickTime files.
 pub(super) fn macintosh_language(code: u16) -> Option<&'static str> {
     const LANGUAGES: [&str; 34] = [

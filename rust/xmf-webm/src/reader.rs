@@ -65,6 +65,8 @@ pub struct Reader<R: ?Sized> {
     block: Option<OpenBlock>,
     /// The last frame.
     data: Vec<u8>,
+    /// Where it is in the file, if it is there as it is.
+    data_range: Option<Range<u64>>,
     /// What goes with the last frame.
     additions: Vec<BlockAddition>,
     clock: PacketClock,
@@ -406,6 +408,7 @@ impl<R: Read + Seek> Reader<R> {
             cursor: Cursor::at(start),
             block: None,
             data: Vec::new(),
+            data_range: None,
             additions: Vec::new(),
             disabled: BTreeSet::new(),
             keys: Keys::default(),
@@ -513,6 +516,34 @@ impl<R: Read + Seek> Reader<R> {
 }
 
 impl<R: ?Sized> Reader<R> {
+    /// Returns the data of the last frame of [`next_frame`](Self::next_frame) again, and where it is in the file.
+    ///
+    /// The place is `None` if the data is not in the file as it was returned: encrypted, compressed, or without its first bytes. Programs can use it to
+    /// refer to the frames without keeping them in memory.
+    #[must_use]
+    pub fn last_frame(&self) -> (&[u8], Option<Range<u64>>) {
+        (&self.data, self.data_range.clone())
+    }
+
+    /// Returns the number that a track has in the file, which other programs show. It can be different from the one in the header.
+    #[must_use]
+    pub fn input_number(&self, track: TrackNumber) -> Option<u64> {
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
+        mapping.map(|mapping| mapping.input_number)
+    }
+
+    /// Lists the tracks that are not copied, including those that are not in the header, since this crate does not know them.
+    #[must_use]
+    pub fn tracks_without(&self, is_copied: impl Fn(TrackNumber) -> bool) -> Vec<LeftOutTrack> {
+        let is_left_out = |mapping: &&TrackMapping| !mapping.output.is_some_and(&is_copied);
+        let to_track = |mapping: &TrackMapping| LeftOutTrack {
+            number: mapping.input_number,
+            kind: mapping.kind,
+            codec_id: mapping.codec_id.clone(),
+        };
+        self.tracks.iter().filter(is_left_out).map(to_track).collect()
+    }
+
     /// Returns the tracks and the general information of the file.
     ///
     /// This has only video, audio and WebVTT tracks, and other texts with [`new_matroska`](Self::new_matroska). The frames refer to them by their position here, which is not always
@@ -775,6 +806,12 @@ impl AnyReader<'_> {
         read?;
         block.frames.next();
         block.additions.clear();
+        let is_stored = |mapping: &TrackMapping| {
+            mapping.storage.prefix().is_ok_and(<[u8]>::is_empty) && !mapping.is_matroska_webvtt
+        };
+        self.data_range = mapping
+            .filter(|mapping| is_stored(mapping))
+            .map(|_| range.offset..range.offset + self.data.len() as u64);
         let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
         if let Some(encryption) = encryption.filter(|_| !self.is_raw) {
             if let Some(track) = self.header.track(block.track) {
@@ -859,17 +896,6 @@ impl AnyReader<'_> {
         Ok(track
             .filter(|track| self.header.listed_track() == Some(*track))
             .map(|track| (list, track)))
-    }
-
-    /// Lists the tracks that are not copied, including those that are not in the header, since this crate does not know them.
-    pub(crate) fn tracks_without(&self, is_copied: impl Fn(TrackNumber) -> bool) -> Vec<LeftOutTrack> {
-        let is_left_out = |mapping: &&TrackMapping| !mapping.output.is_some_and(&is_copied);
-        let to_track = |mapping: &TrackMapping| LeftOutTrack {
-            number: mapping.input_number,
-            kind: mapping.kind,
-            codec_id: mapping.codec_id.clone(),
-        };
-        self.tracks.iter().filter(is_left_out).map(to_track).collect()
     }
 
     /// Returns whether a track is compressed with zlib, even if the reader can decompress it.

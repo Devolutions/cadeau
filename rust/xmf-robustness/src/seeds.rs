@@ -1779,6 +1779,62 @@ pub(crate) fn mp4_edits() -> Vec<Seed> {
     ])
 }
 
+/// Makes an MP4 file with codecs that Matroska files have in another way, and with a cover.
+fn mp4_with_rare_codecs() -> Vec<u8> {
+    use xmf_mp4::file::{Cover, CoverFormat, Layout, MediaKind, MovieBuilder, NewPacket, NewTrack, TrackFormat};
+
+    const TRACKS: [(MediaKind, &[u8; 4], &[u8]); 7] = [
+        (MediaKind::Video, b"AVdn", &[1, 2, 3]),
+        (MediaKind::Audio, b"QDM2", &[4, 5]),
+        (MediaKind::Video, b"apcn", b"\0\0\0\x0Aicpf\x06\x07"),
+        (MediaKind::Audio, b"fl32", &[1, 2, 3, 4, 5, 6, 7, 8]),
+        (MediaKind::Audio, b"twos", &[1, 2, 3, 4]),
+        (MediaKind::Audio, b"ulaw", &[8, 9]),
+        (MediaKind::Audio, b".mp1", &[0xFF, 0xFF, 0xA4, 0]),
+    ];
+
+    let mut builder = MovieBuilder::new();
+    for (kind, format, packet) in TRACKS {
+        let fields = match kind {
+            MediaKind::Video => [&[0; 24][..], &[0, 64, 0, 48], &[0; 50]].concat(),
+            _ => [&[0; 16][..], &[0, 2, 0, 16, 0, 0, 0, 0, 0xAC, 0x44, 0, 0]].concat(),
+        };
+        let len = u32::try_from(8 + fields.len()).unwrap_or(0);
+        let entry = [&len.to_be_bytes()[..], format, &fields].concat();
+        let format = TrackFormat::from_entry(kind, entry).expect("the entry is valid");
+        let track = builder
+            .add_track(NewTrack::new(format, 1000))
+            .expect("the track is valid");
+        for time in [0, 20] {
+            let packet = NewPacket::new(time, packet).with_duration(20);
+            builder.push(track, &packet).expect("the packet is valid");
+        }
+    }
+    let mut movie = builder.finish(Cursor::new(Vec::new())).expect("the movie is valid");
+    movie.set_covers(&[Cover {
+        format: CoverFormat::Jpeg,
+        data: &[0xFF, 0xD8, 0xFF, 1],
+    }]);
+    movie.write(Vec::new(), Layout::IndexFirst).expect("the movie is valid")
+}
+
+/// Files of both formats. The first byte has the options.
+pub(crate) fn media_repackage() -> Vec<Seed> {
+    let mut seeds = mp4_with_options(&[&[0], &[2], &[4], &[8]]);
+    seeds.extend(webm(&[&[0], &[8]]));
+    for file in [
+        matroska_with_codecs(),
+        matroska_with_attachments(),
+        mp4_with_rare_codecs(),
+    ] {
+        seeds.extend([0, 2, 8].map(|options| Seed {
+            data: [&[options], file.as_slice()].concat(),
+            starts: vec![0, 1],
+        }));
+    }
+    seeds
+}
+
 /// Tags, covers and chapters, which are read and replaced.
 pub(crate) fn mp4_metadata() -> Vec<Seed> {
     use xmf_mp4::file::{Chapter, Cover, CoverFormat, Layout, Reader};

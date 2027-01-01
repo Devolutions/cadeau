@@ -38,6 +38,21 @@ extern "C" {
 		XMF_MP4_CUT_EXACT = 1,
 	} XmfMp4CutFlags;
 
+	/** Kinds of files that XmfMp4_ConvertContainer makes. */
+	typedef enum
+	{
+		XMF_MP4_CONTAINER_WEBM = 1,
+		XMF_MP4_CONTAINER_MATROSKA = 2,
+		XMF_MP4_CONTAINER_MP4 = 3,
+	} XmfMp4Container;
+
+	/** Flags of XmfMp4_ConvertContainer. */
+	typedef enum
+	{
+		/** Leaves out the video and audio tracks that the output cannot have, instead of failing. */
+		XMF_MP4_CONVERT_LEAVE_OUT_TRACKS = 1,
+	} XmfMp4ConvertFlags;
+
 	/**
 	 * Copies a file, or some of its tracks.
 	 *
@@ -94,6 +109,23 @@ extern "C" {
 	 * @return Number of files, or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfMp4_SplitFile(const char* inputPath, const char* outputPath, uint64_t maxDuration, uint64_t maxSize);
+
+	/**
+	 * Copies an MP4 file to a WebM or Matroska one (.mkv), or a file of these two kinds to an MP4 one.
+	 *
+	 * MP4 and Matroska files can have most codecs. WebM files can only have VP8, VP9, AV1, Opus and Vorbis. Languages, names,
+	 * chapters, tags, colors and the events of a recording are kept. Subtitles in SRT become timed text in an MP4 file, and the other way
+	 * around, or WebVTT in a WebM file. Other subtitles are left out. The covers of an MP4 file are attached to the Matroska one, and the
+	 * pictures that are attached to a Matroska file become covers. Other attached files are left out. WebM files have neither.
+	 *
+	 * @param container  XmfMp4Container. XmfWebM_ConvertContainer copies a Matroska file to a WebM one.
+	 * @param flags      XmfMp4ConvertFlags, or 0.
+	 * @param leftOut    Number of tracks that are not in the output, or that would not be when the error is XMF_WEBM_ERROR_TRACK.
+	 *                   It is 0 after other errors. It can be null.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_NOTHING means that there is nothing to copy. The output is not touched after this error
+	 *         and after XMF_WEBM_ERROR_TRACK.
+	 */
+	XMF_EXPORT int XmfMp4_ConvertContainer(const char* inputPath, const char* outputPath, uint32_t container, uint32_t flags, uint32_t* leftOut);
 
 #ifdef __cplusplus
 }

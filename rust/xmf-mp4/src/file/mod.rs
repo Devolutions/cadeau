@@ -37,4 +37,4 @@ pub use metadata::{Cover, CoverFormat};
 pub use movie::{Layout, Movie, WriteError};
 pub use parse::MovieInfo;
 pub use reader::{Packet, Reader};
-pub use track::{Display, Edit, MediaKind, Track};
+pub use track::{language_code, Display, Edit, MediaKind, Track};

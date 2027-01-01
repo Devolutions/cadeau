@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use buffer::{PictureBuffer, PictureFormat};
 pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
-pub(crate) use extras::{add_to_webm, ForeignTracks, Mp4Extras};
+pub(crate) use extras::{add_to_webm, cue_to_event, event_to_cue, ForeignTracks, Mp4Extras, EVENT_DURATION_NS};
 pub(crate) use input::{is_layer, Input, InputPacket, LAYER_ID};
 pub use parts::{Part, PartEncoders, Parts};
 pub(crate) use plan::Plan;

@@ -19,6 +19,7 @@ int count = Decode("guide.webm");
 SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
 Convert("guide.webm", "guide.mp4");
+ConvertContainer("guide.mp4", "guide.mkv");
 Hide("guide.webm", "guide-hidden.webm");
 SaveTransparent("guide-transparent.webm");
 int transparentCount = Decode("guide-transparent.webm");
@@ -320,6 +321,11 @@ bool IsUnchanged(string path, byte[] publicKey)
 {
     XmfWebMSignature signature = XmfWebMSignature.Check(path, publicKey); // Throws an exception if the file was changed.
     return signature.HasEnd;
+}
+
+void ConvertContainer(string path, string outputPath)
+{
+    int leftOut = XmfMp4Editor.ConvertContainer(path, outputPath, XmfMp4Container.Matroska);
 }
 
 void ConvertFile(string path, string outputPath)

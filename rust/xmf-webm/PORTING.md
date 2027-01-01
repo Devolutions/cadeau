@@ -401,6 +401,18 @@ below in a WebM file, even when the header has it.
 
 Still lost: the elements of a block other than its duration, additions and padding, and what is between the clusters.
 
+## Between Matroska and MP4
+
+`xmf_media::repackage_file` copies a WebM or Matroska file to MP4, or the other way around. It uses the reader and the muxer of this crate, and those
+of `xmf-mp4`. Like FFmpeg, it keeps the packets as they are. It differs in this:
+
+- **Times.** Those of Matroska are usually rounded to a millisecond. When all the pictures fit a usual frame rate, the MP4 file has the exact times.
+  Those of the sound come from the length of its packets.
+- **Sound.** What a decoder drops at the start and at the end is in the edit list of the MP4 file, and in `CodecDelay` and `DiscardPadding` here.
+- **What an edit list hides** has the "invisible" flag in Matroska, as in a cut.
+- **Events** of a recording are in a track of metadata in both.
+- **What is lost** is told: tracks with a codec that the other container does not have, and attached files that are not covers.
+
 ## From Matroska to WebM
 
 `convert_to_webm` copies the tracks that WebM allows. It fails when a video or audio track is not one of them, unless the caller

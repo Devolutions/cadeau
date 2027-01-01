@@ -77,6 +77,9 @@ pub struct NewTrack {
     pub language: Option<String>,
     /// Name of the track, for people.
     pub name: Option<String>,
+    /// Name of what handles the track, which few programs look at. Without it, it is a usual one. The [events](crate::Muxer::write_event)
+    /// of a recording are a track of [`CodecName::TimedText`] for which this is `Events`.
+    pub handler_name: Option<String>,
     /// Whether players should use this track by default.
     pub is_enabled: bool,
     /// Tracks of the same group, other than 0, are alternatives, such as languages.
@@ -155,6 +158,7 @@ impl NewTrack {
             timescale,
             language: None,
             name: None,
+            handler_name: None,
             is_enabled: true,
             alternate_group: 0,
             rotation: 0,
@@ -256,9 +260,7 @@ impl MovieBuilder {
     /// Fails for a codec that an MP4 file cannot have, or when its settings are not valid. For some codecs, this is only known with
     /// the first packet.
     pub fn add_track(&mut self, track: NewTrack) -> Result<usize, BuildError> {
-        if track.timescale == 0 || i32::try_from(track.timescale).is_err() {
-            return Err(BuildError::Invalid("the time scale of a track is not valid"));
-        }
+        check_timescale(track.timescale)?;
         if self.tracks.len() == MAX_TRACKS {
             return Err(BuildError::Invalid("there are too many tracks"));
         }
@@ -289,7 +291,7 @@ impl MovieBuilder {
             return Err(BuildError::Invalid("a packet is empty or too large"));
         };
         if !(-MAX_TIME..=MAX_TIME).contains(&packet.time) {
-            return Err(BuildError::Invalid("the time of a packet is too large"));
+            return Err(TIME_TOO_LARGE);
         }
         if pending.packets.len() == MAX_SAMPLES {
             return Err(BuildError::Invalid("there are too many packets"));
@@ -342,7 +344,7 @@ impl MovieBuilder {
         Ok(())
     }
 
-    /// Tells when a track ends, in units of the track, when the end of its last packets must not be played.
+    /// Tells when a track ends, in units of the track, when the end of its last packets must not be played, or when the last one has no duration.
     ///
     /// # Errors
     ///
@@ -350,6 +352,58 @@ impl MovieBuilder {
     pub fn set_end(&mut self, track: usize, time: i64) -> Result<(), BuildError> {
         let pending = self.tracks.get_mut(track).ok_or(NO_TRACK)?;
         pending.end = Some(time.clamp(0, MAX_TIME));
+        Ok(())
+    }
+
+    /// Changes the time scale of a track, and all the times that were given for it.
+    ///
+    /// This allows to choose them once the times of all the packets are known. `change` gets each time in the old units, and returns it in the new
+    /// ones. It must keep their order.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no such track, or if the new time scale or a new time is not valid. The track is then as before.
+    pub fn change_times(
+        &mut self,
+        track: usize,
+        timescale: u32,
+        mut change: impl FnMut(i64) -> i64,
+    ) -> Result<(), BuildError> {
+        check_timescale(timescale)?;
+        let pending = self.tracks.get_mut(track).ok_or(NO_TRACK)?;
+        let mut change = |time: i64| {
+            let time = change(time);
+            let is_valid = (-MAX_TIME..=MAX_TIME).contains(&time);
+            is_valid.then_some(time).ok_or(TIME_TOO_LARGE)
+        };
+        let change_all = |times: &mut dyn Iterator<Item = i64>,
+                          change: &mut dyn FnMut(i64) -> Result<i64, BuildError>| {
+            times.map(change).collect::<Result<Vec<_>, _>>()
+        };
+        let times = change_all(&mut pending.packets.iter().map(|packet| packet.time), &mut change)?;
+        let cues = pending.cues.iter().flat_map(|cue| [cue.start, cue.end]);
+        let cue_times = change_all(&mut cues.into_iter(), &mut change)?;
+        let last = match pending.last {
+            Some((time, duration)) => {
+                let (start, end) = (
+                    change(time)?,
+                    change(time.saturating_add(duration.unwrap_or(0).into()))?,
+                );
+                let duration = duration.map(|_| u32::try_from(end - start).map_err(|_| TIMES_TOO_FAR));
+                Some((start, duration.transpose()?))
+            }
+            None => None,
+        };
+        let end = pending.end.map(change).transpose()?;
+
+        for (packet, time) in pending.packets.iter_mut().zip(times) {
+            packet.time = time;
+        }
+        for (cue, times) in pending.cues.iter_mut().zip(cue_times.chunks_exact(2)) {
+            (cue.start, cue.end) = (times[0].max(0), times[1].max(0));
+        }
+        (pending.last, pending.end) = (last, end);
+        pending.settings.timescale = timescale;
         Ok(())
     }
 
@@ -404,6 +458,15 @@ impl MovieBuilder {
         })
     }
 }
+
+fn check_timescale(timescale: u32) -> Result<(), BuildError> {
+    if timescale == 0 || i32::try_from(timescale).is_err() {
+        return Err(BuildError::Invalid("the time scale of a track is not valid"));
+    }
+    Ok(())
+}
+
+const TIME_TOO_LARGE: BuildError = BuildError::Invalid("the time of a packet is too large");
 
 const NO_TRACK: BuildError = BuildError::Invalid("there is no such track");
 
@@ -511,7 +574,7 @@ impl PendingTrack {
             display: self.display(screen),
             layer: 0,
             volume: u16::from(kind == MediaKind::Audio) << 8,
-            handler_name: handler_name.to_owned(),
+            handler_name: self.settings.handler_name.unwrap_or_else(|| handler_name.to_owned()),
             references: Vec::new(),
             created: None,
             packet_count: index.len(),
@@ -554,6 +617,7 @@ impl PendingTrack {
         let previous = sorted.iter().rev().find(|time| **time < last);
         let last_duration = match self.last {
             Some((_, Some(duration))) => i64::from(duration),
+            _ if self.end > Some(last) => self.end.map_or(1, |end| (end - last).min(i32::MAX.into())),
             _ => previous.map_or(1, |previous| last - previous),
         };
         let ends = sorted.iter().skip(1).copied().chain([last + last_duration]);

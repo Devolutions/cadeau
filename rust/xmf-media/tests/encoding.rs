@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // Tests can panic.
 
+use xmf_bitstream as _;
 use xmf_color::{Plane, Size};
 use xmf_media::{Chroma, EncoderInput, EncoderSettings, VideoCodec, VideoDecoder, VideoEncoder};
 use {

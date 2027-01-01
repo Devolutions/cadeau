@@ -491,6 +491,32 @@ fn remux_keeps_everything() {
         .contains("20 frames, 4 key frames"));
 }
 
+#[test]
+fn remux_changes_the_container() {
+    let folder = Folder::new("remux-container");
+    let path = folder.file("rich.webm", &rich(None));
+    let [mp4, mkv, webm] = ["copy.mp4", "copy.mkv", "copy.webm"].map(|name| folder.path(name));
+    to_file("remux", &path, &mp4, &[]).check_success();
+    to_file("remux", &mp4, &mkv, &[]).check_success();
+    to_file("remux", &mkv, &webm, &[]).check_success();
+    let events = |path| with_file("events", path, &["--json"]).stdout;
+    // MP4 files always have a kind.
+    let expected = events(&path).replace(r#""kind": """#, r#""kind": "text""#);
+    assert!(expected.contains("Notepad"));
+    for copy in [&mp4, &mkv, &webm] {
+        assert_eq!(events(copy), expected);
+    }
+
+    let path = folder.file("theora.mkv", &matroska(&["V_VP8", "V_THEORA", "S_TEXT/UTF8"]));
+    let refused = to_file("remux", &path, &mp4, &["--force"]);
+    assert!(refused.code != 0 && refused.stderr.contains("V_THEORA"), "{refused:?}");
+    let result = to_file("remux", &path, &mp4, &["--leave-out-tracks", "--force"]);
+    result.check_success();
+    assert!(result.stdout.contains("V_THEORA"), "{result:?}");
+    let result = to_file("remux", &path, &mp4, &["--force", "--leave-out-tracks", "--fragments"]);
+    assert!(result.code != 0, "{result:?}");
+}
+
 /// Matroska file with these codecs, and an attached file. Tracks are compressed if `+zlib` follows the codec.
 fn matroska(codecs: &[&str]) -> Vec<u8> {
     let other = |id: &str| CodecId::Other(id.into());

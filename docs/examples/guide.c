@@ -7,6 +7,7 @@
 #include "XmfH264.h"
 #include "XmfImage.h"
 #include "XmfLiveStream.h"
+#include "XmfMp4Edit.h"
 #include "XmfPreview.h"
 #include "XmfRecorder.h"
 #include "XmfRedactor.h"
@@ -248,6 +249,12 @@ static bool convert_matroska(const char* path, const char* output_path)
 	return XmfWebM_ConvertContainer(path, output_path, XMF_WEBM_CONTAINER_WEBM, 0, &left_out) == 0;
 }
 
+static bool convert_container(const char* path, const char* output_path)
+{
+	uint32_t left_out;
+	return XmfMp4_ConvertContainer(path, output_path, XMF_MP4_CONTAINER_MATROSKA, 0, &left_out) == 0;
+}
+
 static bool convert(const char* path, const char* output_path)
 {
 	int error;
@@ -399,7 +406,7 @@ int main(void)
 
 	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
 	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm") &&
-	               convert("guide.webm", "guide.mp4") &&
+	               convert("guide.webm", "guide.mp4") && convert_container("guide.mp4", "guide.mkv") &&
 	               hide("guide.webm", "guide-hidden.webm") &&
 	               save_transparent("guide-transparent.webm", pixels) && decode("guide-transparent.webm") > 0 &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&

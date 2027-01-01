@@ -8,7 +8,7 @@ use super::dolby;
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, to_u32, FourCc};
 use crate::codec::{encode_entry, Description};
 use crate::file::{
-    AudioSettings, CleanAperture, CodecName, ContentLight, MasteringDisplay, MediaKind, Ratio, SampleEntry,
+    AudioSettings, CleanAperture, CodecName, ContentLight, MasteringDisplay, MediaKind, PcmFormat, Ratio, SampleEntry,
 };
 use crate::header::{Colour, Dimensions};
 use crate::{opus, vpx};
@@ -26,6 +26,8 @@ pub struct TrackFormat {
     pub config: Option<Vec<u8>>,
     /// The size of the pictures, or the channels of the sound.
     pub settings: MediaSettings,
+    /// What the file has as it is, for a format made by [`from_entry`](TrackFormat::from_entry).
+    pub(super) entry: Option<SampleEntry>,
 }
 
 /// What depends on the type of a track.
@@ -105,6 +107,7 @@ impl TrackFormat {
             codec,
             config,
             settings: MediaSettings::Video(settings),
+            entry: None,
         }
     }
 
@@ -115,6 +118,7 @@ impl TrackFormat {
             codec,
             config,
             settings: MediaSettings::Audio(settings),
+            entry: None,
         }
     }
 
@@ -126,7 +130,48 @@ impl TrackFormat {
             codec,
             config,
             settings: MediaSettings::Text,
+            entry: None,
         }
+    }
+
+    /// Creates the format that a sample entry of another file describes, which is the value of [`SampleEntry::as_bytes`]. This works for any
+    /// codec: the file has the entry as it is. Matroska files keep such entries for the codecs that have no name there.
+    ///
+    /// # Errors
+    ///
+    /// Fails if this is not the entry of a video or a sound, or if it is encrypted.
+    pub fn from_entry(kind: MediaKind, mut entry: Vec<u8>) -> Result<Self, FormatError> {
+        const THIS_FILE: [u8; 2] = [0, 1];
+
+        let invalid = |codec| FormatError::InvalidSettings(codec);
+        if let Some(reference) = entry.get_mut(14..16) {
+            reference.copy_from_slice(&THIS_FILE);
+        }
+        let entry = SampleEntry::parse(kind, entry, false).ok_or_else(|| invalid(CodecName::Unknown))?;
+        let codec = entry.codec();
+        let settings = match kind {
+            MediaKind::Video => {
+                let size = entry.dimensions().filter(|size| size.width > 0 && size.height > 0);
+                let mut settings = VideoSettings::new(size.ok_or_else(|| invalid(codec))?);
+                settings.pixel_aspect_ratio = entry.pixel_aspect_ratio();
+                settings.clean_aperture = entry.clean_aperture();
+                settings.colour = entry.colour();
+                settings.mastering_display = entry.mastering_display();
+                settings.content_light = entry.content_light();
+                MediaSettings::Video(settings)
+            }
+            MediaKind::Audio => MediaSettings::Audio(entry.audio().ok_or_else(|| invalid(codec))?),
+            _ => return Err(FormatError::Unsupported(codec)),
+        };
+        if entry.is_encrypted() {
+            return Err(invalid(codec));
+        }
+        Ok(Self {
+            codec,
+            config: entry.decoder_config(),
+            settings,
+            entry: Some(entry),
+        })
     }
 
     /// Returns what the track has.
@@ -141,12 +186,13 @@ impl TrackFormat {
 
     /// Returns whether key frames can have other settings than the first one, which the entry must tell.
     pub(super) fn follows_key_frames(&self) -> bool {
-        matches!(self.codec, CodecName::Vp8 | CodecName::Vp9)
+        self.entry.is_none() && matches!(self.codec, CodecName::Vp8 | CodecName::Vp9)
     }
 
     /// Returns whether [`entry`](Self::entry) reads the packet.
     pub(super) fn needs_packet(&self) -> bool {
         match self.codec {
+            _ if self.entry.is_some() => false,
             CodecName::Vp8 | CodecName::Vp9 | CodecName::Ac3 | CodecName::Eac3 | CodecName::TrueHd => true,
             CodecName::Av1 => self.config.is_none(),
             _ => false,
@@ -155,6 +201,9 @@ impl TrackFormat {
 
     /// Makes the sample entry. `packet` is the first one, or a key frame.
     pub(super) fn entry(&self, packet: &[u8]) -> Result<SampleEntry, FormatError> {
+        if let Some(entry) = &self.entry {
+            return Ok(entry.clone());
+        }
         let bytes = match &self.settings {
             MediaSettings::Video(settings) => self.video_entry(settings, packet)?,
             MediaSettings::Audio(settings) => self.audio_entry(settings, packet)?,
@@ -166,7 +215,7 @@ impl TrackFormat {
     /// Returns the version of the list of entries.
     pub(super) fn entries_version(&self) -> u8 {
         match &self.settings {
-            MediaSettings::Audio(settings) => u8::from(has_rate_box(self.codec, settings)),
+            MediaSettings::Audio(settings) if self.entry.is_none() => u8::from(has_rate_box(self.codec, settings)),
             _ => 0,
         }
     }
@@ -335,6 +384,13 @@ impl TrackFormat {
                 settings.channels = head.channels.into();
                 settings.sample_rate = opus::TIMESCALE.into();
                 *b"Opus"
+            }
+            // Only QuickTime has these, which players also know in other files.
+            CodecName::ALaw => *b"alaw",
+            CodecName::MuLaw => *b"ulaw",
+            CodecName::Pcm(PcmFormat::UNSIGNED_BYTES) => {
+                settings.bits_per_sample = 8;
+                *b"raw "
             }
             CodecName::Pcm(format) => {
                 let is_allowed = match (format.is_float, format.bits) {
