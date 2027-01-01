@@ -30,7 +30,7 @@ After this, `git diff` must show nothing. With `--check` instead of `src`, the s
 
 # Choices
 
-- `forbid(unsafe_code)`. Vectors come from the crate `wide`, and have 128 bits. `vector.rs` has what `wide` misses.
+- `forbid(unsafe_code)`. Vectors come from the crate `wide`, and have 128 bits. `vector.rs` has what `wide` misses. `simd128.rs` has the instructions of WebAssembly that `wide` 0.7 does not use: without them, it takes the lanes one by one. All targets give the same bytes.
 - A frame with one tile is decoded one row of superblocks after the other, in a small memory that stays in the cache (`filter/rows.rs`). The filters write the rows that are done to the frame. With more than one thread, they run on their own one, at the same time (`pipeline` in `threads.rs`). The tiles of a frame with several of them are decoded at the same time, and then the whole frame is filtered.
 - The decoder keeps the memory of old frames and tiles for the next ones. An allocation that is large, or whose size comes from the stream, goes through `memory.rs`: when it fails, the packet gives `OutOfMemory`, and the decoder starts again at the next key frame.
 - Screens have large areas with one colour. The filters look for them first, because they do not change them.

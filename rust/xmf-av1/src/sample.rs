@@ -4,6 +4,7 @@ use bytemuck::{cast, Pod};
 use wide::{i16x8, u8x16};
 
 use crate::transform::{add_inverse_transform, InverseTransform};
+use crate::vector::widen_first;
 
 /// Type of the samples of a frame.
 pub trait Sample: Pod + Default + PartialEq + Into<i32> + Send + Sync {
@@ -42,7 +43,7 @@ impl Sample for u8 {
 
     #[inline(always)]
     fn load(samples: &[Self]) -> i16x8 {
-        i16x8::from_u8x16_low(cast([first_eight(samples), [0; 8]]))
+        widen_first(cast([first_eight(samples), [0; 8]]))
     }
 
     #[inline(always)]

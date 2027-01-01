@@ -7,6 +7,7 @@ use crate::tables::quantizer::{ac_step, dc_step};
 use crate::tables::scan::scan;
 use crate::transform::forward::MAX_COEFS;
 use crate::types::{TxClass, TxSize, TxType};
+use crate::vector::{interleave, widen_signed};
 
 const LANES: usize = 8;
 
@@ -79,7 +80,7 @@ impl Quantizer {
         for (coefs, quantized) in coefs.chunks_exact(LANES).zip(quantized.chunks_exact(LANES)) {
             let coefs = i16x8::new(coefs.try_into().expect("the group has 8 coefficients"));
             let quantized = i32x8::new(quantized.try_into().expect("the group has 8 coefficients"));
-            let error = (i32x8::from_i16x8(coefs) - quantized).round_float();
+            let error = (cast::<_, i32x8>(widen_signed(coefs)) - quantized).round_float();
             sums += error * error;
         }
         (sums.reduce_add() * (256.0 / (step * step))) as u32
@@ -234,15 +235,7 @@ fn high_product(a: i16x8, b: i16x8) -> i16x8 {
 /// Makes values of 32 bits from their halves.
 #[inline(always)]
 fn widen(low: i16x8, high: i16x8) -> [i32x4; 2] {
-    // The compiler sees that this only interleaves.
-    let unsigned = |values: i16x8| -> [i32x4; 2] { cast(i32x8::from_u16x8(cast(values))) };
-    let ([a0, a1], [b0, b1]) = (unsigned(low), unsigned(high));
-    [a0 | b0 << 16, a1 | b1 << 16]
-}
-
-#[inline(always)]
-fn widen_signed(values: i16x8) -> [i32x4; 2] {
-    cast(i32x8::from_i16x8(values))
+    interleave(low, high).map(cast)
 }
 
 #[cfg(test)]

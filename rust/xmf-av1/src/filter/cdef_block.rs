@@ -6,7 +6,7 @@ use bytemuck::{cast, cast_slice, cast_slice_mut};
 use wide::{i16x8, i32x4, u16x8, u8x16, CmpEq};
 
 use crate::sample::Sample;
-use crate::vector::{clamp, interleave, load, move_up};
+use crate::vector::{self, clamp, interleave, load, move_up};
 
 /// Rows that the filter reads above and below a block, and samples on each side.
 const MARGIN: usize = 2;
@@ -87,7 +87,7 @@ pub fn find_direction<S: Sample>(samples: &[S], stride: usize, scale: u8) -> (us
     }
 
     let square = |sums: i16x8| sums.dot(sums);
-    let total = |values: i32x4| values.reduce_add();
+    let total = vector::total;
     // Sums along the columns, and along lines that move by one column each two rows, to the left and to the right.
     let straight = |rows: &[i16x8; 8]| -> [i32; 3] {
         let pairs: [i16x8; 4] = std::array::from_fn(|index| rows[2 * index] + rows[2 * index + 1]);
@@ -319,6 +319,8 @@ impl<S: Sample> Block<'_, S> {
         };
         let main = offsets(strengths.direction);
         let sides = [offsets(strengths.direction + 2), offsets(strengths.direction + 6)];
+        // With a condition instead, the compiler shifts each lane on its own for WebAssembly.
+        let doubled = u8x16::splat(if strengths.taps[0] == 4 { u8::MAX } else { 0 });
         for row in (0..self.height).step_by(16 / W) {
             let start = Near::START + row * Near::STRIDE;
             let samples = near.lines::<W>(start);
@@ -340,9 +342,7 @@ impl<S: Sample> Block<'_, S> {
             let (mut main_sum, mut side_sum) = (u8x16::ZERO, u8x16::ZERO);
             if HAS_PRIMARY {
                 main_sum = pair(&primary, main[0]);
-                if strengths.taps[0] == 4 {
-                    main_sum += main_sum;
-                }
+                main_sum += main_sum & doubled;
                 main_sum += pair(&primary, main[1]);
             }
             if HAS_SECONDARY {
@@ -363,13 +363,9 @@ impl<S: Sample> Block<'_, S> {
                 half(
                     widen_first(main_sum),
                     widen_first(side_sum),
-                    i16x8::from_u8x16_low(samples),
+                    vector::widen_first(samples),
                 ),
-                half(
-                    widen_last(main_sum),
-                    widen_last(side_sum),
-                    i16x8::from_u8x16_high(samples),
-                ),
+                half(widen_last(main_sum), widen_last(side_sum), vector::widen_last(samples)),
             );
             if HAS_PRIMARY && HAS_SECONDARY {
                 values = values.max(least).min(most);

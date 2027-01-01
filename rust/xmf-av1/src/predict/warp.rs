@@ -8,7 +8,7 @@ use super::round2;
 use crate::sample::Sample;
 use crate::tables::filters::WARP;
 use crate::types::MotionVector;
-use crate::vector::{load, pack, round};
+use crate::vector::{load, pack, round, transpose4};
 
 /// Fraction bits of the parameters.
 const PARAM_BITS: u32 = 16;
@@ -129,7 +129,7 @@ pub fn predict<S: Sample, O: Output<S>>(
 fn add_each(sums: [i32x4; 8]) -> [i32x4; 2] {
     let [a, b, c, d, e, f, g, h] = sums;
     [[a, b, c, d], [e, f, g, h]].map(|sums| {
-        let [a, b, c, d] = i32x4::transpose(sums);
+        let [a, b, c, d] = transpose4(sums);
         a + b + c + d
     })
 }

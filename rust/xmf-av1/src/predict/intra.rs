@@ -1,10 +1,11 @@
 //! Prediction from the samples around a block: sections 7.11.2, 7.11.4 and 7.11.5 of the specification.
 
-use wide::i16x8;
+use wide::{i16x8, i32x4, CmpGt};
 
 use super::{round2, round2_signed};
 use crate::sample::Sample;
 use crate::types::{FilterIntraMode, IntraMode};
+use crate::vector::{difference, dot, interleave, pack};
 
 /// The longest side of a transform.
 const MAX_SIDE: usize = 64;
@@ -258,70 +259,95 @@ fn smooth_weights(side: usize) -> &'static [u8] {
     &SMOOTH_WEIGHTS[side - 4..][..side]
 }
 
+/// How a row of a smooth block is made: `above * by_above + column * by_column + rest`, with the weights of the columns.
+struct SmoothRow {
+    by_above: i32,
+    by_column: i32,
+    rest: i32,
+}
+
 fn smooth<S: Sample>(edges: &Edges<S>, out: &mut Target<'_, S>) {
-    let (width, height, bit_depth) = (out.width, out.height, out.bit_depth);
-    let right = edges.above.at(width as isize - 1);
-    let bottom = edges.left.at(height as isize - 1);
-    let above = edges.above.samples(width);
-    let columns = smooth_weights(width);
-    for ((row, weight), left) in out.rows().zip(smooth_weights(height)).zip(edges.left.samples(height)) {
-        let (weight, left) = (i32::from(*weight), (*left).into());
-        let vertical = (256 - weight) * bottom;
-        for ((out, above), column) in row.iter_mut().zip(above).zip(columns) {
-            let column = i32::from(*column);
-            let sum = weight * (*above).into() + vertical + column * left + (256 - column) * right;
-            *out = S::clip(round2(sum, 9), bit_depth);
-        }
-    }
+    let right = edges.above.at(out.width as isize - 1);
+    let bottom = edges.left.at(out.height as isize - 1);
+    smooth_rows::<S, 9>(edges, out, |weight, left| SmoothRow {
+        by_above: weight,
+        by_column: left - right,
+        rest: (256 - weight) * bottom + 256 * right,
+    });
 }
 
 fn smooth_vertical<S: Sample>(edges: &Edges<S>, out: &mut Target<'_, S>) {
-    let bit_depth = out.bit_depth;
     let bottom = edges.left.at(out.height as isize - 1);
-    let above = edges.above.samples(out.width);
-    let weights = smooth_weights(out.height);
-    for (row, weight) in out.rows().zip(weights) {
-        let weight = i32::from(*weight);
-        for (out, above) in row.iter_mut().zip(above) {
-            *out = S::clip(round2(weight * (*above).into() + (256 - weight) * bottom, 8), bit_depth);
+    smooth_rows::<S, 8>(edges, out, |weight, _| SmoothRow {
+        by_above: weight,
+        by_column: 0,
+        rest: (256 - weight) * bottom,
+    });
+}
+
+fn smooth_horizontal<S: Sample>(edges: &Edges<S>, out: &mut Target<'_, S>) {
+    let right = edges.above.at(out.width as isize - 1);
+    smooth_rows::<S, 8>(edges, out, |_, left| SmoothRow {
+        by_above: 0,
+        by_column: left - right,
+        rest: 256 * right,
+    });
+}
+
+/// `row` takes the weight of a row, and the sample at its left.
+#[inline(always)]
+fn smooth_rows<S: Sample, const SHIFT: i32>(
+    edges: &Edges<S>,
+    out: &mut Target<'_, S>,
+    row: impl Fn(i32, i32) -> SmoothRow,
+) {
+    let (width, height) = (out.width, out.height);
+    let weights = smooth_weights(height).iter().zip(edges.left.samples(height));
+    for column in (0..width).step_by(8) {
+        let columns: i16x8 = u8::load(&smooth_weights(width)[column..]);
+        let pairs = interleave(S::load(edges.above.from(column as isize)), columns);
+        let rows = out.samples[column..].chunks_mut(out.stride);
+        for (out, (weight, left)) in rows.zip(weights.clone()) {
+            let SmoothRow {
+                by_above,
+                by_column,
+                rest,
+            } = row((*weight).into(), (*left).into());
+            let rest = i32x4::splat(rest + (1 << (SHIFT - 1)));
+            let values = pack(dot(pairs, by_above, by_column).map(|sums| (sums + rest) >> SHIFT));
+            store_columns(values, width, out);
         }
     }
 }
 
-fn smooth_horizontal<S: Sample>(edges: &Edges<S>, out: &mut Target<'_, S>) {
-    let bit_depth = out.bit_depth;
-    let right = edges.above.at(out.width as isize - 1);
-    let weights = smooth_weights(out.width);
-    let left = edges.left.samples(out.height);
-    for (row, left) in out.rows().zip(left) {
-        let left: i32 = (*left).into();
-        for (out, weight) in row.iter_mut().zip(weights) {
-            let weight = i32::from(*weight);
-            *out = S::clip(round2(weight * left + (256 - weight) * right, 8), bit_depth);
-        }
+/// Writes eight samples, or only four for a narrow block.
+#[inline(always)]
+fn store_columns<S: Sample>(values: i16x8, width: usize, out: &mut [S]) {
+    if width < 8 {
+        S::store::<4>(values, out);
+    } else {
+        S::store::<8>(values, out);
     }
 }
 
 fn paeth<S: Sample>(edges: &Edges<S>, out: &mut Target<'_, S>) {
-    let corner_sample = edges.above.from(-1)[0];
-    let corner: i32 = corner_sample.into();
-    let above = edges.above.samples(out.width);
-    let left = edges.left.samples(out.height);
-    for (row, left_sample) in out.rows().zip(left) {
-        let left: i32 = (*left_sample).into();
-        for (out, above_sample) in row.iter_mut().zip(above) {
-            let above: i32 = (*above_sample).into();
-            // The distances from `above + left - corner`.
-            let from_left = (above - corner).abs();
-            let from_above = (left - corner).abs();
-            let from_corner = (above + left - 2 * corner).abs();
-            *out = if from_left <= from_above && from_left <= from_corner {
-                *left_sample
-            } else if from_above <= from_corner {
-                *above_sample
-            } else {
-                corner_sample
-            };
+    let (width, height) = (out.width, out.height);
+    let splat = |value: i32| i16x8::splat(value as i16);
+    let corner = edges.above.at(-1);
+    let corners = splat(corner);
+    for column in (0..width).step_by(8) {
+        let above = S::load(edges.above.from(column as isize));
+        // The distances from `above + left - corner`.
+        let from_left = difference(above, corners);
+        let rows = out.samples[column..].chunks_mut(out.stride);
+        for (out, left) in rows.zip(edges.left.samples(height)) {
+            let left: i32 = (*left).into();
+            let from_above = splat((left - corner).abs());
+            let from_corner = (above + splat(left - 2 * corner)).abs();
+            let not_left = from_left.cmp_gt(from_above) | from_left.cmp_gt(from_corner);
+            let is_corner = from_above.cmp_gt(from_corner);
+            let others = is_corner.blend(corners, above);
+            store_columns(not_left.blend(others, splat(left)), width, out);
         }
     }
 }
@@ -514,11 +540,7 @@ fn from_left<S: Sample>(left: &Edge<S>, step: i32, shift: u32, out: &mut Target<
             }
             let rows = out.samples[row * out.stride + column..].chunks_mut(out.stride);
             for (line, out) in i16x8::transpose(lines).into_iter().zip(rows).take(height - row) {
-                if width < 8 {
-                    S::store::<4>(line, out);
-                } else {
-                    S::store::<8>(line, out);
-                }
+                store_columns(line, width, out);
             }
         }
     }
@@ -754,5 +776,86 @@ mod tests {
             (edges.above.at(-1), edges.above.at(0), edges.left.at(0)),
             (128, 127, 129)
         );
+    }
+
+    /// The formulas of the specification, for a sample.
+    fn smooth_or_paeth<S: Sample>(
+        mode: IntraMode,
+        edges: &Edges<S>,
+        size: (usize, usize),
+        place: (usize, usize),
+    ) -> i32 {
+        let ((width, height), (x, y)) = (size, place);
+        let (above, left) = (edges.above.at(x as isize), edges.left.at(y as isize));
+        let (right, bottom) = (edges.above.at(width as isize - 1), edges.left.at(height as isize - 1));
+        let (by_x, by_y) = (
+            i32::from(smooth_weights(width)[x]),
+            i32::from(smooth_weights(height)[y]),
+        );
+        let vertical = by_y * above + (256 - by_y) * bottom;
+        let horizontal = by_x * left + (256 - by_x) * right;
+        match mode {
+            IntraMode::Smooth => round2(vertical + horizontal, 9),
+            IntraMode::SmoothVertical => round2(vertical, 8),
+            IntraMode::SmoothHorizontal => round2(horizontal, 8),
+            _ => {
+                let corner = edges.above.at(-1);
+                let base = above + left - corner;
+                // The first one of the closest.
+                [left, above, corner]
+                    .into_iter()
+                    .min_by_key(|sample| (base - sample).abs())
+                    .unwrap()
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_and_paeth_blocks_have_the_values_of_the_specification() {
+        fn check<S: Sample>(bit_depth: u8) {
+            let most = (1 << bit_depth) - 1;
+            let mut number = 0x1234_5678u32;
+            // Random samples, and only the smallest and the largest ones.
+            for is_extreme in [false, true] {
+                let samples: Vec<S> = (0..STRIDE * 80)
+                    .map(|_| {
+                        number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let value = (number >> 12) as i32 & most;
+                        S::clip(if is_extreme { value % 2 * most } else { value }, bit_depth)
+                    })
+                    .collect();
+                let position = STRIDE + 8;
+                for (width, height) in (2..7).flat_map(|x| (2..7).map(move |y| (1 << x, 1 << y))) {
+                    let edges = Edges::new(&samples, STRIDE, position, (width, height), (width, height), bit_depth);
+                    for mode in [
+                        IntraMode::Smooth,
+                        IntraMode::SmoothVertical,
+                        IntraMode::SmoothHorizontal,
+                        IntraMode::Paeth,
+                    ] {
+                        let mut out = samples.clone();
+                        let mut target = Target {
+                            samples: &mut out[position..],
+                            stride: STRIDE,
+                            width,
+                            height,
+                            bit_depth,
+                        };
+                        predict(mode, &edges, &mut target);
+                        for (index, (out, sample)) in out.iter().zip(&samples).enumerate().skip(position) {
+                            let (x, y) = ((index - position) % STRIDE, (index - position) / STRIDE);
+                            let expected = if x < width && y < height {
+                                smooth_or_paeth(mode, &edges, (width, height), (x, y))
+                            } else {
+                                (*sample).into()
+                            };
+                            assert_eq!((*out).into(), expected, "{mode:?} {width}x{height} {x} {y}");
+                        }
+                    }
+                }
+            }
+        }
+        check::<u8>(8);
+        check::<u16>(10);
     }
 }

@@ -1,9 +1,14 @@
 //! Differences between blocks of samples.
 
 use bytemuck::cast;
-use wide::{i16x8, i32x4, u64x2, u8x16};
+#[cfg(any(test, not(target_feature = "simd128")))]
+use wide::u64x2;
+use wide::{i16x8, i32x4, u8x16};
 
 use super::samples::Samples;
+#[cfg(target_feature = "simd128")]
+use crate::simd128;
+use crate::vector::{self, widen_first, widen_last};
 
 /// Calls a function with the width as a constant. Blocks have these widths only.
 macro_rules! with_width {
@@ -42,7 +47,7 @@ pub(super) use with_width;
 pub fn sad(a: Samples<'_>, b: Samples<'_>, (width, height): (usize, usize)) -> u32 {
     #[inline(always)]
     fn sum<const W: usize>(a: Samples<'_>, b: Samples<'_>, height: usize) -> u32 {
-        let mut sums = u64x2::ZERO;
+        let mut sums = AbsoluteSums::ZERO;
         for (a, b) in a.rows::<W>().zip(b.rows::<W>()).take(height) {
             for (a, b) in vectors(a).zip(vectors(b)) {
                 sums += absolute_differences(a, b);
@@ -58,7 +63,7 @@ pub fn four_sads(source: Samples<'_>, others: [Samples<'_>; 4], (width, height):
     #[inline(always)]
     fn sums<const W: usize>(source: Samples<'_>, others: [Samples<'_>; 4], height: usize) -> [u32; 4] {
         let [a, b, c, d] = others.map(|other| other.rows::<W>());
-        let mut sums = [u64x2::ZERO; 4];
+        let mut sums = [AbsoluteSums::ZERO; 4];
         for ((((source, a), b), c), d) in source.rows::<W>().zip(a).zip(b).zip(c).zip(d).take(height) {
             for (sum, other) in sums.iter_mut().zip([a, b, c, d]) {
                 for (source, other) in vectors(source).zip(vectors(other)) {
@@ -89,14 +94,14 @@ pub fn squared_error(a: Samples<'_>, b: Samples<'_>, (width, height): (usize, us
             // The sum of a row fits in 32 bits.
             let mut sums = i32x4::ZERO;
             for (a, b) in vectors(a).zip(vectors(b)) {
-                let low = i16x8::from_u8x16_low(a) - i16x8::from_u8x16_low(b);
+                let low = widen_first(a) - widen_first(b);
                 sums += low.dot(low);
                 if W >= 16 {
-                    let high = i16x8::from_u8x16_high(a) - i16x8::from_u8x16_high(b);
+                    let high = widen_last(a) - widen_last(b);
                     sums += high.dot(high);
                 }
             }
-            total += sums.reduce_add() as u64;
+            total += vector::total(sums) as u64;
         }
         total
     }
@@ -110,8 +115,8 @@ pub fn subtract(source: Samples<'_>, prediction: Samples<'_>, (width, height): (
         let rows = source.rows::<W>().zip(prediction.rows::<W>()).take(height);
         for ((source, prediction), out) in rows.zip(out.chunks_exact_mut(W)) {
             for ((out, source), prediction) in out.chunks_mut(16).zip(vectors(source)).zip(vectors(prediction)) {
-                let low = i16x8::from_u8x16_low(source) - i16x8::from_u8x16_low(prediction);
-                let high = i16x8::from_u8x16_high(source) - i16x8::from_u8x16_high(prediction);
+                let low = widen_first(source) - widen_first(prediction);
+                let high = widen_last(source) - widen_last(prediction);
                 let count = out.len();
                 out.copy_from_slice(&cast::<_, [i16; 16]>([low, high])[..count]);
             }
@@ -126,7 +131,7 @@ pub fn absolute_sum(residual: &[i16]) -> u32 {
     for values in residual.chunks_exact(8) {
         sum += load(values).abs().dot(i16x8::ONE);
     }
-    sum.reduce_add() as u32
+    vector::total(sum) as u32
 }
 
 /// Sum of the products of two residuals, whose number of samples is a multiple of 8.
@@ -135,7 +140,7 @@ pub fn product(a: &[i16], b: &[i16]) -> i32 {
     for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
         sums += load(a).dot(load(b));
     }
-    sums.reduce_add()
+    vector::total(sums)
 }
 
 /// Estimates the squared error that a transform of 64x64 always leaves in a residual, whatever the quantizer is: the stream
@@ -228,7 +233,7 @@ fn hadamard8(rows: [i16x8; 8]) -> u32 {
     let sum = lines
         .iter()
         .fold(i32x4::ZERO, |sum, line| sum + line.abs().dot(i16x8::ONE));
-    sum.reduce_add() as u32
+    vector::total(sum) as u32
 }
 
 fn hadamard4(rows: [[i32; 4]; 4]) -> u32 {
@@ -267,27 +272,42 @@ pub fn vectors<const W: usize>(row: &[u8; W]) -> impl Iterator<Item = u8x16> + '
 
 /// Absolute differences, whose sum is the sum of the lanes.
 #[inline(always)]
-fn absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
+fn absolute_differences(a: u8x16, b: u8x16) -> AbsoluteSums {
     #[cfg(target_feature = "sse2")]
     let sums = cast(safe_arch::sum_of_u8_abs_diff_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let sums = simd128::absolute_differences(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let sums = portable_absolute_differences(a, b);
     sums
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_absolute_differences(a: u8x16, b: u8x16) -> u64x2 {
     let differences = a.saturating_sub(b) | b.saturating_sub(a);
-    let sums = (i16x8::from_u8x16_low(differences) + i16x8::from_u8x16_high(differences)).dot(i16x8::ONE);
+    let sums = (widen_first(differences) + widen_last(differences)).dot(i16x8::ONE);
     let [a, b, c, d]: [u32; 4] = cast(sums);
     u64x2::new([u64::from(a + b), u64::from(c + d)])
 }
 
+/// Sums of absolute differences. The instructions of the processors do not give the same lanes.
+#[cfg(not(target_feature = "simd128"))]
+type AbsoluteSums = u64x2;
+#[cfg(target_feature = "simd128")]
+type AbsoluteSums = i32x4;
+
+/// Sum of the lanes, which has 32 bits.
 #[inline(always)]
-fn total(sums: u64x2) -> u32 {
-    let [a, b] = sums.to_array();
-    (a + b) as u32
+fn total(sums: AbsoluteSums) -> u32 {
+    #[cfg(not(target_feature = "simd128"))]
+    let total = {
+        let [a, b] = sums.to_array();
+        (a + b) as u32
+    };
+    #[cfg(target_feature = "simd128")]
+    let total = vector::total(sums) as u32;
+    total
 }
 
 #[cfg(test)]
@@ -364,7 +384,7 @@ mod tests {
             let [a, b] = [a, b].map(|part| u8x16::new(part.try_into().unwrap()));
             assert_eq!(
                 total(absolute_differences(a, b)),
-                total(portable_absolute_differences(a, b))
+                portable_absolute_differences(a, b).to_array().iter().sum::<u64>() as u32
             );
         }
     }

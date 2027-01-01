@@ -45,6 +45,8 @@ mod picture;
 mod predict;
 mod recon;
 mod sample;
+#[cfg(target_feature = "simd128")]
+mod simd128;
 mod tables;
 mod threads;
 mod transform;

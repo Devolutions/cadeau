@@ -2,7 +2,7 @@
 
 use wide::{i16x8, i32x4, i32x8};
 
-use crate::vector::{dot, interleave, pack};
+use crate::vector::{dot, interleave, pack, transpose8};
 
 /// Scale of the factors.
 const FACTOR_BITS: i32 = 12;
@@ -106,7 +106,7 @@ impl Lanes for i32x8 {
 
     #[inline(always)]
     fn transpose(rows: [Self; 8]) -> [Self; 8] {
-        Self::transpose(rows)
+        transpose8(rows)
     }
 }
 
