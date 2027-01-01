@@ -3,7 +3,7 @@
 use super::{bgra_pixel, chroma, luma_row};
 use crate::avc444::{Avc444, Avc444Layout, Avc444Mut, ChromaFilter};
 use crate::error::{ConvertError, PlaneName};
-use crate::plane::{check_plane, Plane, PlaneMut, Size, BYTES_PER_PIXEL};
+use crate::plane::{check_plane, Plane, PlaneMut, Size, Yuv420, BYTES_PER_PIXEL};
 
 /// Does the same as [`avc444_to_bgra`](crate::avc444_to_bgra) for a whole frame, one pixel at a time.
 ///
@@ -11,7 +11,7 @@ use crate::plane::{check_plane, Plane, PlaneMut, Size, BYTES_PER_PIXEL};
 ///
 /// Fails without writing anything when a plane cannot hold its picture, or when the size of the views is not possible.
 pub fn avc444_to_bgra(
-    src: &Avc444<'_>,
+    src: &Avc444<Yuv420<'_>>,
     filter: ChromaFilter,
     dst: &mut PlaneMut<'_>,
     size: Size,
@@ -134,7 +134,7 @@ fn sample(plane: Plane<'_>, x: usize, y: usize) -> u8 {
 }
 
 /// U or V of a pixel.
-fn joined(src: &Avc444<'_>, filter: ChromaFilter, component: Component, x: usize, y: usize) -> u8 {
+fn joined(src: &Avc444<Yuv420<'_>>, filter: ChromaFilter, component: Component, x: usize, y: usize) -> u8 {
     let auxiliary = [src.auxiliary.y, src.auxiliary.u, src.auxiliary.v];
     let find = |x: usize, y: usize| {
         let place = place(src.layout, src.size.width, component, x, y)?;
@@ -149,7 +149,7 @@ fn joined(src: &Avc444<'_>, filter: ChromaFilter, component: Component, x: usize
         let others = [(x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| find(x, y).map_or(0, i32::from));
         let restored = (4 * i32::from(average) - others.iter().sum::<i32>()).clamp(0, 255);
         let is_used = match filter {
-            ChromaFilter::Threshold => (restored - i32::from(average)).abs() > 30,
+            ChromaFilter::Threshold => (restored - i32::from(average)).abs() >= 30,
             ChromaFilter::Always => true,
             ChromaFilter::Off => false,
         };

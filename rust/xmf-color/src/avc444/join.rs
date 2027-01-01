@@ -3,11 +3,12 @@
 use core::ops::Range;
 
 use bytemuck::cast;
-use wide::{i16x8, u8x16, CmpGt};
+use wide::{i16x8, CmpGt};
 
 use super::{Avc444, Avc444Layout, ChromaFilter};
 use crate::error::{ConvertError, PlaneName};
-use crate::plane::{check_plane, Plane, PlaneMut, Rect, Size, Yuv420, Yuv444Mut, BYTES_PER_PIXEL};
+use crate::picture::{load_half, split_pairs, Picture420};
+use crate::plane::{check_plane, PlaneMut, Rect, Size, Yuv444Mut, BYTES_PER_PIXEL};
 use crate::regions::{Rows, Threads, Work};
 use crate::simd::{color_offsets, interleave, pack_pixels, LOW_BYTES, PIXELS};
 
@@ -16,15 +17,18 @@ use crate::simd::{color_offsets, interleave, pack_pixels, LOW_BYTES, PIXELS};
 /// `size` is the one of `dst`. The views and `dst` start at the top left corner of the frame. Only the pixels of the
 /// rectangles are written, also when their edges are odd. The rectangles can overlap.
 ///
+/// The views are [`Yuv420`](crate::Yuv420) or [`Nv12`](crate::Nv12).
+///
 /// A client calls this for the rectangles of an auxiliary view, with the last main view that it received. For those of a
-/// main view alone, it calls [`yuv420_to_bgra_rects`](crate::yuv420_to_bgra_rects).
+/// main view alone, it calls [`yuv420_to_bgra_rects`](crate::yuv420_to_bgra_rects)
+/// or [`nv12_to_bgra_rects`](crate::nv12_to_bgra_rects).
 ///
 /// # Errors
 ///
 /// Fails without writing anything when a plane cannot hold its picture, when the size of the views is not possible, or when
 /// a rectangle is not inside the frame.
-pub fn avc444_to_bgra(
-    src: &Avc444<'_>,
+pub fn avc444_to_bgra<P: Picture420>(
+    src: &Avc444<P>,
     filter: ChromaFilter,
     dst: &mut PlaneMut<'_>,
     size: Size,
@@ -46,7 +50,7 @@ pub fn avc444_to_bgra(
         for part in work.rects.iter().filter_map(|rect| rect.rows_in(&band)) {
             let columns = part.x..part.x + part.width;
             for line in row_pairs(part) {
-                let luma = [0, 1].map(|row| src.main.y.row(line + row));
+                let luma = [0, 1].map(|row| src.main.luma().row(line + row));
                 let mut rows = pair_mut(&mut dst, line, part, band.start);
                 join_rows(src, filter, line, &columns, |x, u, v| {
                     for (row, out) in rows.iter_mut().enumerate() {
@@ -70,8 +74,8 @@ pub fn avc444_to_bgra(
 ///
 /// Fails without writing anything when a plane cannot hold its picture, when the size of the views is not possible, or when
 /// a rectangle is not inside the frame.
-pub fn avc444_to_yuv444(
-    src: &Avc444<'_>,
+pub fn avc444_to_yuv444<P: Picture420>(
+    src: &Avc444<P>,
     filter: ChromaFilter,
     dst: &mut Yuv444Mut<'_>,
     size: Size,
@@ -99,7 +103,7 @@ pub fn avc444_to_yuv444(
         for part in work.rects.iter().filter_map(|rect| rect.rows_in(&band)) {
             let columns = part.x..part.x + part.width;
             for line in part.rows() {
-                let luma = &src.main.y.row(line)[columns.clone()];
+                let luma = &src.main.luma().row(line)[columns.clone()];
                 y.row_mut(line - band.start)[columns.clone()].copy_from_slice(luma);
             }
             for line in row_pairs(part) {
@@ -163,12 +167,8 @@ impl Samples {
     fn from_bytes(bytes: &[u8]) -> Self {
         let mut samples = [0; PIXELS];
         samples.copy_from_slice(&bytes[..PIXELS]);
-        let samples: i16x8 = cast(samples);
-        let high_bytes: i16x8 = samples >> 8;
-        Self {
-            even: samples & LOW_BYTES,
-            odd: high_bytes & LOW_BYTES,
-        }
+        let [even, odd] = split_pairs(samples);
+        Self { even, odd }
     }
 
     #[inline]
@@ -176,15 +176,6 @@ impl Samples {
         let odd: i16x8 = self.odd << 8;
         cast(self.even | odd)
     }
-}
-
-/// Loads 8 bytes, one for each lane.
-#[inline]
-fn load_half(bytes: &[u8]) -> i16x8 {
-    let mut samples = [0; PIXELS / 2];
-    samples.copy_from_slice(&bytes[..PIXELS / 2]);
-    // An integer, because the compiler can then load it at once.
-    cast(u8x16::unpack_low(cast([u64::from_ne_bytes(samples), 0]), u8x16::ZERO))
 }
 
 /// Converts 16 pixels to BGRA.
@@ -204,113 +195,101 @@ struct Rest {
     bottom: Samples,
 }
 
-/// Two rows of U or V in an auxiliary view.
+/// Two rows of an auxiliary view.
 trait AuxiliaryRows {
-    /// The samples of 16 columns, from a multiple of 16.
-    fn rest(&self, x: usize) -> Rest;
+    /// The samples of U and V for 16 columns, from a multiple of 16.
+    fn rest(&self, x: usize) -> [Rest; 2];
 }
 
-struct RowsV1<'a> {
-    top_odd: &'a [u8],
-    bottom: &'a [u8],
+struct RowsV1<'a, P: Picture420> {
+    top_odd: P::Row,
+    /// U and V.
+    bottom: [&'a [u8]; 2],
 }
 
-impl<'a> RowsV1<'a> {
-    fn new(view: Yuv420<'a>, line: usize) -> [Self; 2] {
-        let luma_row = line / 16 * 16 + line % 16 / 2;
-        [(view.u, luma_row), (view.v, luma_row + 8)].map(|(chroma, luma_row)| Self {
-            top_odd: chroma.row(line / 2),
-            bottom: view.y.row(luma_row),
+impl<P: Picture420> AuxiliaryRows for RowsV1<'_, P> {
+    #[inline]
+    fn rest(&self, x: usize) -> [Rest; 2] {
+        let [u, v] = P::load(self.top_odd, x / 2);
+        let [u_row, v_row] = self.bottom;
+        [(u, u_row), (v, v_row)].map(|(top_odd, bottom)| Rest {
+            top_odd,
+            bottom: Samples::from_bytes(&bottom[x..]),
         })
     }
 }
 
-impl AuxiliaryRows for RowsV1<'_> {
-    #[inline]
-    fn rest(&self, x: usize) -> Rest {
-        Rest {
-            top_odd: load_half(&self.top_odd[x / 2..]),
-            bottom: Samples::from_bytes(&self.bottom[x..]),
-        }
-    }
-}
-
-struct RowsV2<'a> {
+struct RowsV2<'a, P: Picture420> {
     top_odd: &'a [u8],
     bottom_odd: &'a [u8],
-    /// Columns 0, 4, 8... of the bottom row, and then columns 2, 6, 10...
-    bottom_even: [&'a [u8]; 2],
+    /// Columns 0, 4, 8... in the first plane, and columns 2, 6, 10... in the second one.
+    bottom_even: P::Row,
+    width: usize,
 }
 
-impl<'a> RowsV2<'a> {
-    fn new(view: Yuv420<'a>, width: usize, line: usize) -> [Self; 2] {
-        [0, width / 2].map(|start| {
-            let row = |plane: Plane<'a>, line: usize, start: usize| &plane.row(line)[start..];
-            Self {
-                top_odd: row(view.y, line, start),
-                bottom_odd: row(view.y, line + 1, start),
-                bottom_even: [view.u, view.v].map(|plane| row(plane, line / 2, start / 2)),
-            }
-        })
-    }
-}
-
-impl AuxiliaryRows for RowsV2<'_> {
+impl<P: Picture420> AuxiliaryRows for RowsV2<'_, P> {
     #[inline]
-    fn rest(&self, x: usize) -> Rest {
-        let [first, second] = self.bottom_even.map(|row| {
-            let mut samples = [0; PIXELS / 4];
-            samples.copy_from_slice(&row[x / 4..][..PIXELS / 4]);
-            cast::<_, u8x16>([u32::from_ne_bytes(samples), 0, 0, 0])
-        });
-        Rest {
-            top_odd: load_half(&self.top_odd[x / 2..]),
+    fn rest(&self, x: usize) -> [Rest; 2] {
+        [0, self.width / 2].map(|start| Rest {
+            top_odd: load_half(&self.top_odd[start + x / 2..]),
             bottom: Samples {
-                even: cast(u8x16::unpack_low(u8x16::unpack_low(first, second), u8x16::ZERO)),
-                odd: load_half(&self.bottom_odd[x / 2..]),
+                even: P::load_pairs(self.bottom_even, start / 2 + x / 4),
+                odd: load_half(&self.bottom_odd[start + x / 2..]),
             },
-        }
+        })
     }
 }
 
 /// Calls `write` with each column that is a multiple of 16, and the U and V of 16 columns and 2 rows from there.
 #[inline]
-fn join_rows(
-    src: &Avc444<'_>,
+fn join_rows<P: Picture420>(
+    src: &Avc444<P>,
     filter: ChromaFilter,
     line: usize,
     columns: &Range<usize>,
     write: impl FnMut(usize, [Samples; 2], [Samples; 2]),
 ) {
-    let averages = [src.main.u, src.main.v].map(|plane| plane.row(line / 2));
-    let threshold = i16x8::splat(filter.threshold());
+    let averages = src.main.chroma(line / 2);
+    let least = i16x8::splat(filter.least_difference());
+    let (luma, chroma) = (src.auxiliary.luma(), src.auxiliary.chroma(line / 2));
     match src.layout {
-        Avc444Layout::V1 => join_blocks(averages, &RowsV1::new(src.auxiliary, line), threshold, columns, write),
+        Avc444Layout::V1 => {
+            let u_row = line / 16 * 16 + line % 16 / 2;
+            let rows = RowsV1::<P> {
+                top_odd: chroma,
+                bottom: [luma.row(u_row), luma.row(u_row + 8)],
+            };
+            join_blocks::<P, _>(averages, &rows, least, columns, write);
+        }
         Avc444Layout::V2 => {
-            let rows = RowsV2::new(src.auxiliary, src.size.width, line);
-            join_blocks(averages, &rows, threshold, columns, write);
+            let rows = RowsV2::<P> {
+                top_odd: luma.row(line),
+                bottom_odd: luma.row(line + 1),
+                bottom_even: chroma,
+                width: src.size.width,
+            };
+            join_blocks::<P, _>(averages, &rows, least, columns, write);
         }
     }
 }
 
 #[inline]
-fn join_blocks<R: AuxiliaryRows>(
-    averages: [&[u8]; 2],
-    rows: &[R; 2],
-    threshold: i16x8,
+fn join_blocks<P: Picture420, R: AuxiliaryRows>(
+    averages: P::Row,
+    rows: &R,
+    least: i16x8,
     columns: &Range<usize>,
     mut write: impl FnMut(usize, [Samples; 2], [Samples; 2]),
 ) {
     for x in (columns.start / PIXELS * PIXELS..columns.end).step_by(PIXELS) {
-        let [u, v] = [0, 1].map(|i| {
-            let Rest { top_odd, bottom } = rows[i].rest(x);
-            let average = load_half(&averages[i][x / 2..]);
+        let ([u_average, v_average], [u_rest, v_rest]) = (P::load(averages, x / 2), rows.rest(x));
+        let [u, v] = [(u_average, u_rest), (v_average, v_rest)].map(|(average, Rest { top_odd, bottom })| {
             let others = top_odd + bottom.even + bottom.odd;
             let quadruple: i16x8 = average << 2;
             let restored = (quadruple - others).max(i16x8::ZERO).min(LOW_BYTES);
-            let is_far = (restored - average).abs().cmp_gt(threshold);
+            let is_close = least.cmp_gt((restored - average).abs());
             let top = Samples {
-                even: is_far.blend(restored, average),
+                even: is_close.blend(average, restored),
                 odd: top_odd,
             };
             [top, bottom]

@@ -14,12 +14,16 @@ pub enum PlaneName {
     U,
     /// The red difference plane.
     V,
+    /// The plane of both differences in NV12.
+    Uv,
     /// The luma plane of the auxiliary view of AVC444.
     AuxiliaryY,
     /// The first chroma plane of the auxiliary view of AVC444.
     AuxiliaryU,
     /// The second chroma plane of the auxiliary view of AVC444.
     AuxiliaryV,
+    /// The plane of chroma of the auxiliary view of AVC444, in NV12.
+    AuxiliaryUv,
 }
 
 impl fmt::Display for PlaneName {
@@ -29,9 +33,11 @@ impl fmt::Display for PlaneName {
             Self::Y => "Y",
             Self::U => "U",
             Self::V => "V",
+            Self::Uv => "UV",
             Self::AuxiliaryY => "auxiliary Y",
             Self::AuxiliaryU => "auxiliary U",
             Self::AuxiliaryV => "auxiliary V",
+            Self::AuxiliaryUv => "auxiliary UV",
         })
     }
 }
@@ -70,7 +76,7 @@ pub enum ConvertError {
         /// The size of the frame.
         size: Size,
     },
-    /// The views of AVC444 have a size that is not a multiple of 16, or that is smaller than the frame.
+    /// The views of AVC444 have a size that their layout cannot have, or that is smaller than the frame.
     InvalidViewSize {
         /// The size of the views.
         view: Size,
@@ -108,7 +114,7 @@ impl fmt::Display for ConvertError {
             Self::SizeOverflow { size } => write!(f, "{}x{} frame is too large", size.width, size.height),
             Self::InvalidViewSize { view, size } => write!(
                 f,
-                "views of {}x{} are not whole macroblocks that hold a {}x{} frame",
+                "views of {}x{} cannot hold a {}x{} frame in this layout",
                 view.width, view.height, size.width, size.height
             ),
             Self::EmptySource { size } => write!(f, "{}x{} source has no pixels", size.width, size.height),

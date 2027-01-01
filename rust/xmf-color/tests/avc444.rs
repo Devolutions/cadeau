@@ -9,8 +9,8 @@ use std::thread;
 use support::{noise, read_yuv444, write_yuv444, Image};
 use xmf_color::{
     avc444_to_bgra, avc444_to_yuv444, bgra_to_avc444, bgra_to_avc444_changes, bgra_to_yuv420, bgra_to_yuv444, scalar,
-    yuv444_to_bgra, Avc444, Avc444Changes, Avc444Layout, Avc444Mut, ChromaFilter, ConvertError, Plane, PlaneMut,
-    PlaneName, Rect, Size, Threads,
+    yuv444_to_bgra, Avc444, Avc444Changes, Avc444Layout, Avc444Mut, ChromaFilter, ConvertError, Nv12, Plane, PlaneMut,
+    PlaneName, Rect, Size, Threads, Yuv420,
 };
 
 const FILL: u8 = 0xA5;
@@ -47,7 +47,7 @@ impl Views {
         views
     }
 
-    fn read(&self, layout: Avc444Layout) -> Avc444<'_> {
+    fn read(&self, layout: Avc444Layout) -> Avc444<Yuv420<'_>> {
         Avc444 {
             main: self.main.as_yuv(),
             auxiliary: self.auxiliary.as_yuv(),
@@ -153,6 +153,100 @@ fn joining_matches_scalar_for_all_sizes() {
                 yuv444_to_bgra(read_yuv444(&planes, size.width), &mut dst, size).expect("valid planes");
                 assert!(actual == expected, "{size:?}, {layout:?}, {filter:?}, 4:4:4");
             }
+        }
+    }
+}
+
+/// Some decoders only give the rows that are visible.
+#[test]
+fn the_second_layout_does_not_need_the_cropped_rows() {
+    for size in sizes() {
+        let views = Views::with_noise(size, 0);
+        let whole = views.read(Avc444Layout::V2);
+        let mut cropped = whole;
+        cropped.size.height = size.height.next_multiple_of(2);
+        for view in [&mut cropped.main, &mut cropped.auxiliary] {
+            view.y.data = &view.y.data[..view.y.stride * cropped.size.height];
+            view.u.data = &view.u.data[..view.u.stride * cropped.size.height / 2];
+            view.v.data = &view.v.data[..view.v.stride * cropped.size.height / 2];
+        }
+        let stride = size.width * 4;
+        let [expected, actual] = [whole, cropped].map(|src| {
+            let mut bgra = vec![FILL; stride * size.height];
+            let mut dst = PlaneMut {
+                data: &mut bgra,
+                stride,
+            };
+            let rects = [Rect::whole(size)];
+            avc444_to_bgra(&src, ChromaFilter::Threshold, &mut dst, size, &rects, Threads::NONE).expect("valid planes");
+            bgra
+        });
+        assert!(actual == expected, "{size:?}");
+    }
+}
+
+#[test]
+fn joining_nv12_gives_the_same_pictures() {
+    for size in sizes() {
+        let views = Views::with_noise(size, 5);
+        let interleaved = [&views.main, &views.auxiliary].map(|image| image.interleave_chroma(3));
+        let stride = size.width * 4;
+        // Whole and with odd edges.
+        let inner = Rect {
+            x: size.width / 3,
+            y: size.height / 3,
+            width: size.width.div_ceil(2),
+            height: size.height.div_ceil(2),
+        };
+        for (layout, rect) in LAYOUTS
+            .into_iter()
+            .flat_map(|layout| [Rect::whole(size), inner].map(|rect| (layout, rect)))
+        {
+            let nv12 = [0, 1].map(|i| {
+                let image = [&views.main, &views.auxiliary][i];
+                Nv12 {
+                    y: image.as_yuv().y,
+                    uv: Plane {
+                        data: &interleaved[i],
+                        stride: image.strides[1] * 2 + 3,
+                    },
+                }
+            });
+            let from_nv12 = Avc444 {
+                main: nv12[0],
+                auxiliary: nv12[1],
+                size: views.size,
+                layout,
+            };
+            let mut expected = vec![FILL; stride * size.height];
+            let mut actual = expected.clone();
+            let filter = ChromaFilter::Threshold;
+            let mut dst = PlaneMut {
+                data: &mut expected,
+                stride,
+            };
+            avc444_to_bgra(&views.read(layout), filter, &mut dst, size, &[rect], Threads::NONE).expect("valid planes");
+            let mut dst = PlaneMut {
+                data: &mut actual,
+                stride,
+            };
+            avc444_to_bgra(&from_nv12, filter, &mut dst, size, &[rect], Threads::NONE).expect("valid planes");
+            assert!(actual == expected, "{layout:?}, {size:?}");
+
+            let mut short = from_nv12;
+            short.auxiliary.uv.data = &short.auxiliary.uv.data[..views.size.width - 1];
+            let mut dst = PlaneMut {
+                data: &mut actual,
+                stride,
+            };
+            let error = avc444_to_bgra(&short, filter, &mut dst, size, &[rect], Threads::NONE);
+            assert!(matches!(
+                error,
+                Err(ConvertError::BufferTooSmall {
+                    plane: PlaneName::AuxiliaryUv,
+                    ..
+                })
+            ));
         }
     }
 }
@@ -418,7 +512,7 @@ fn both_ways_keep_the_chroma() {
     for layout in LAYOUTS {
         let mut views = Views::new(size, 0);
         bgra_to_avc444(src, size, &mut views.write(layout), &whole, Threads::NONE).expect("valid planes");
-        for (filter, largest_error) in [(ChromaFilter::Always, 2), (ChromaFilter::Threshold, 32)] {
+        for (filter, largest_error) in [(ChromaFilter::Always, 2), (ChromaFilter::Threshold, 31)] {
             let mut actual = [(); 3].map(|()| vec![FILL; size.width * size.height]);
             let mut dst = write_yuv444(&mut actual, size.width);
             avc444_to_yuv444(&views.read(layout), filter, &mut dst, size, &whole, Threads::NONE).expect("valid planes");
@@ -488,7 +582,7 @@ fn places_of_the_samples() {
 fn the_filter_ignores_small_differences() {
     let size = Size { width: 16, height: 16 };
     // The main view has 128. The three other samples of each block have less by a third of the difference.
-    for (others, expected) in [(118, 128), (117, 161), (138, 128), (139, 95), (255, 0), (0, 255)] {
+    for (others, expected) in [(119, 128), (118, 158), (137, 128), (138, 98), (255, 0), (0, 255)] {
         let mut views = Views::new(size, 0);
         views.main.planes.iter_mut().for_each(|plane| plane.fill(128));
         views.auxiliary.planes.iter_mut().for_each(|plane| plane.fill(others));
@@ -514,7 +608,7 @@ fn bad_images_are_refused() {
     let views = Views::with_noise(size, 0);
     let whole = [Rect::whole(size)];
     let mut bgra = vec![FILL; 80 * 20];
-    let mut join = |src: &Avc444<'_>, size: Size, rects: &[Rect]| {
+    let mut join = |src: &Avc444<Yuv420<'_>>, size: Size, rects: &[Rect]| {
         let mut dst = PlaneMut {
             data: &mut bgra,
             stride: 80,
@@ -525,7 +619,8 @@ fn bad_images_are_refused() {
     };
     for layout in LAYOUTS {
         let good = views.read(layout);
-        for view in [(24, 32), (32, 24), (16, 32), (32, 16)] {
+        let height = if layout == Avc444Layout::V1 { 24 } else { 21 };
+        for view in [(24, 32), (32, height), (16, 32), (32, 16)] {
             let view = Size {
                 width: view.0,
                 height: view.1,

@@ -9,16 +9,19 @@ use std::thread;
 
 use support::{noise, read_yuv444, write_yuv444, Image};
 use xmf_color::{
-    bgra_to_yuv420, bgra_to_yuv420_rects, bgra_to_yuv444, bgra_to_yuv444_rects, yuv420_to_bgra, yuv420_to_bgra_rects,
-    yuv444_to_bgra, yuv444_to_bgra_rects, ConvertError, Plane, PlaneMut, Rect, Size, Threads,
+    bgra_to_yuv420, bgra_to_yuv420_rects, bgra_to_yuv444, bgra_to_yuv444_rects, nv12_to_bgra_rects, yuv420_to_bgra,
+    yuv420_to_bgra_rects, yuv444_to_bgra, yuv444_to_bgra_rects, ConvertError, Nv12, Plane, PlaneMut, Rect, Size,
+    Threads,
 };
 
 const FILL: u8 = 0xA5;
 
-/// The results of the four conversions, for bytes that say nothing about the format.
+/// The results of the conversions, for bytes that say nothing about the format.
 #[derive(PartialEq, Eq)]
 struct Results {
     bgra_from_yuv420: Vec<u8>,
+    /// The same picture with U and V in one plane.
+    bgra_from_nv12: Vec<u8>,
     bgra_from_yuv444: Vec<u8>,
     yuv420: Image,
     yuv444: [Vec<u8>; 3],
@@ -31,6 +34,7 @@ fn convert(size: Size, rects: Option<&[Rect]>, threads: Threads<'_>) -> Results 
     let stride = size.width * 4 + PADDING;
     let mut results = Results {
         bgra_from_yuv420: vec![FILL; stride * size.height],
+        bgra_from_nv12: vec![FILL; stride * size.height],
         bgra_from_yuv444: vec![FILL; stride * size.height],
         yuv420: Image::new(size, PADDING, FILL),
         yuv444: [(); 3].map(|()| vec![FILL; stride * size.height]),
@@ -69,6 +73,25 @@ fn convert(size: Size, rects: Option<&[Rect]>, threads: Threads<'_>) -> Results 
         ]
     };
     assert_eq!(done, [Ok(()); 4]);
+
+    let interleaved = image.interleave_chroma(1);
+    let nv12 = Nv12 {
+        y: image.as_yuv().y,
+        uv: Plane {
+            data: &interleaved,
+            stride: image.strides[1] * 2 + 1,
+        },
+    };
+    let mut from_nv12 = PlaneMut {
+        data: &mut results.bgra_from_nv12,
+        stride,
+    };
+    let whole = [Rect::whole(size)];
+    nv12_to_bgra_rects(nv12, &mut from_nv12, size, rects.unwrap_or(&whole), threads).expect("valid planes");
+    assert!(
+        results.bgra_from_nv12 == results.bgra_from_yuv420,
+        "{size:?}, {rects:?}"
+    );
     results
 }
 
@@ -153,11 +176,11 @@ fn many_rectangles_make_the_whole_image() {
         });
     };
     assert!(convert(size, Some(&rects), Threads::new(&run)) == whole);
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
 
     // It is not worth it for a small part.
     convert(size, Some(&rects[..5]), Threads::new(&run));
-    assert_eq!(calls.into_inner(), 4);
+    assert_eq!(calls.into_inner(), 5);
 }
 
 #[test]

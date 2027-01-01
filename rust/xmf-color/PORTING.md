@@ -13,7 +13,7 @@ in `xpp-ffi-ycbcr`, for `xmf.dll` and the static library `xpp`.
 | none | `scalar::bgra_to_yuv420`, `scalar::yuv420_to_bgra`: slow versions that define the results |
 | none | `yuv_to_bgra`: all the formats that the video decoders give |
 | none | `bgra_to_yuv444`, `yuv444_to_bgra`, `bgra_row_to_yuv444`, `yuv444_row_to_bgra`: see below |
-| none | `yuv420_to_bgra_rects`, `bgra_to_yuv420_rects`, `yuv444_to_bgra_rects`, `bgra_to_yuv444_rects`: see "Regions" |
+| none | `yuv420_to_bgra_rects`, `nv12_to_bgra_rects`, `bgra_to_yuv420_rects`, `yuv444_to_bgra_rects`, `bgra_to_yuv444_rects`: see "Regions" |
 | none | `avc444_to_bgra`, `avc444_to_yuv444`, `bgra_to_avc444`: see "The two views of AVC444" |
 | `XppStatus`, always success | `Result<(), ConvertError>` |
 
@@ -75,12 +75,14 @@ the fast versions with it.
 What the specification leaves open:
 
 - The filter computes the one sample of each block that no view has, from the average in the main view. The result is
-  limited to 0 to 255 before it is compared with the average. A difference of exactly 30 keeps the average, as in the formula.
+  limited to 0 to 255 before it is compared with the average. The computed sample is used from a difference of 30 on, as in the
+  text of the specification. Its formula says more than 30.
 - The average is rounded to the nearest value. The computed sample is then at most 2 away from the original one before compression,
   and it would be 3 with a rounding down.
 - The main view has the average of U and V, and not the U and V of the average color as in `bgra_to_yuv420`. The filter needs it.
 - The views have the coded size, which is a multiple of 16. With 1080 visible rows, the rows of V for the end of the picture are
-  in the 8 rows that a decoder usually hides.
+  in the 8 rows that a decoder usually hides. The second layout has nothing there, so any even height is accepted for it.
+- `Nv12` works as well as `Yuv420` to join, since browsers and hardware decoders give it.
 - Around a frame that is smaller than the views, the last column and the last row are repeated.
 
 ## How the recorder uses it
@@ -107,6 +109,12 @@ YCbCr, on whole 1920x1200 frames:
 From BGRA, the sums of all the formulas fit in 16 bits, although the products do not: those of U and V are between -32640 and 32640,
 and those of Y between 0 and 65025. So 8 values fit in a vector, instead of 4 with sums of 32 bits. This made BGRA to 4:2:0 1.2 to
 1.4 times as fast.
+
+To join the views of AVC444 at 3840x2160 takes 5 ms on one thread, half of which is the time to copy a picture of this size. So AVX2
+would not gain much.
+
+In WebAssembly with `simd128`, a 1920x1080 picture takes 1 ms from 4:2:0 to BGRA, 1.3 to 2 ms to join, and 1.5 ms to split. Without
+`simd128`, this takes 4 to 10 times as long. The results are the same.
 
 Run `cargo run --release -p xmf-color --example color_speed` to time it again.
 

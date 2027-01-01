@@ -5,12 +5,16 @@ use core::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
 use crate::convert::{forward_part, Kernels};
-use crate::error::ConvertError;
+use wide::i16x8;
+
+use crate::error::{ConvertError, PlaneName};
+use crate::picture::{split_pairs, Nv12};
 use crate::plane::{
-    check_planes, Chroma, Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut, BYTES_PER_PIXEL,
+    check_plane, check_planes, Chroma, Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut,
+    BYTES_PER_PIXEL,
 };
 use crate::scalar;
-use crate::simd::Simd;
+use crate::simd::{color_offsets, interleave, pack_pixels, Simd, BYTES, PIXELS};
 use crate::yuv444;
 
 /// The threads that a conversion can use.
@@ -92,6 +96,40 @@ pub fn yuv420_to_bgra_rects(
     work.write_bgra(dst, |rect, line, out| {
         let (y, chroma) = (src.y.row(line), line / 2);
         yuv420_part_to_bgra(y, src.u.row(chroma), src.v.row(chroma), rect.x, out);
+    });
+    Ok(())
+}
+
+/// Converts parts of a YCbCr 4:2:0 image in NV12 to BGRA, with an alpha of 255.
+///
+/// Does the same as [`yuv420_to_bgra_rects`] otherwise. At an odd width, the last pair of U and V is for the last column.
+///
+/// # Errors
+///
+/// Fails without writing anything when a plane cannot hold an image of this size, or when a rectangle is not inside it.
+pub fn nv12_to_bgra_rects(
+    src: Nv12<'_>,
+    dst: &mut PlaneMut<'_>,
+    size: Size,
+    rects: &[Rect],
+    threads: Threads<'_>,
+) -> Result<(), ConvertError> {
+    if !size.is_empty() {
+        let overflow = ConvertError::SizeOverflow { size };
+        let bgra_row = size.width.checked_mul(BYTES_PER_PIXEL).ok_or(overflow)?;
+        let (uv_row, uv_rows) = (size.width.div_ceil(2) * 2, size.height.div_ceil(2));
+        for (name, buffer, row, rows) in [
+            (PlaneName::Bgra, (dst.data.len(), dst.stride), bgra_row, size.height),
+            (PlaneName::Y, (src.y.data.len(), src.y.stride), size.width, size.height),
+            (PlaneName::Uv, (src.uv.data.len(), src.uv.stride), uv_row, uv_rows),
+        ] {
+            check_plane(name, buffer, row, rows, size)?;
+        }
+    }
+    let work = Work::new(rects, size, threads)?;
+    work.write_bgra(dst, |rect, line, out| {
+        let (y, uv) = (src.y.row(line), src.uv.row(line / 2));
+        nv12_part_to_bgra(&y[..rect.x + rect.width], uv, rect.x, out);
     });
     Ok(())
 }
@@ -244,6 +282,51 @@ fn yuv420_part_to_bgra(y: &[u8], u: &[u8], v: &[u8], x: usize, bgra: &mut [u8]) 
     scalar::bgra_row(first, &u[chroma..], &v[chroma..], first_bgra);
     let chroma = (chroma + first.len())..(chroma + first.len() + y.len().div_ceil(2));
     Simd::bgra_row(y, &u[chroma.clone()], &v[chroma], bgra);
+}
+
+/// Converts the pixels of a row from `x`, up to the end of `y`. The rows start at the left edge of the image.
+fn nv12_part_to_bgra(y: &[u8], uv: &[u8], x: usize, bgra: &mut [u8]) {
+    // An odd column is the second one of its block.
+    let first = (x % 2).min(y.len() - x);
+    let (first_pixels, bgra) = bgra.split_at_mut(first * BYTES_PER_PIXEL);
+    if first > 0 {
+        let pixels = nv12_short_block(&y[x - 1..=x], &uv[x - 1..=x]);
+        first_pixels.copy_from_slice(&pixels[BYTES_PER_PIXEL..2 * BYTES_PER_PIXEL]);
+    }
+
+    let y = &y[x + first..];
+    let (y, last_y) = y.split_at(y.len() / PIXELS * PIXELS);
+    let (uv, last_uv) = uv[x + first..].split_at(y.len());
+    let (bgra, last_bgra) = bgra.split_at_mut(y.len() * BYTES_PER_PIXEL);
+    let blocks = y.chunks_exact(PIXELS).zip(uv.chunks_exact(PIXELS));
+    for ((y, uv), bgra) in blocks.zip(bgra.chunks_exact_mut(BYTES)) {
+        bgra.copy_from_slice(&nv12_block(y, uv));
+    }
+    if !last_y.is_empty() {
+        let pixels = nv12_short_block(last_y, &last_uv[..last_y.len().next_multiple_of(2)]);
+        last_bgra.copy_from_slice(&pixels[..last_bgra.len()]);
+    }
+}
+
+/// Converts less than 16 pixels. The rest of the result has no meaning.
+fn nv12_short_block(y: &[u8], uv: &[u8]) -> [u8; BYTES] {
+    let (mut luma, mut chroma) = ([0; PIXELS], [0; PIXELS]);
+    luma[..y.len()].copy_from_slice(y);
+    chroma[..uv.len()].copy_from_slice(uv);
+    nv12_block(&luma, &chroma)
+}
+
+/// Converts 16 pixels.
+#[inline]
+fn nv12_block(y: &[u8], uv: &[u8]) -> [u8; BYTES] {
+    let [[even, odd], [u, v]] = [y, uv].map(|row| {
+        let mut samples = [0; PIXELS];
+        samples.copy_from_slice(row);
+        split_pairs(samples)
+    });
+    let middle = i16x8::splat(128);
+    let [b, g, r] = color_offsets(u - middle, v - middle).map(|offset| interleave(even + offset, odd + offset));
+    pack_pixels(b, g, r)
 }
 
 /// Rows that go to a thread at once. The views of AVC444 need a multiple of 16.

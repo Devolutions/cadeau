@@ -50,6 +50,17 @@ impl Image {
         }
     }
 
+    /// U and V in a single plane, with `padding` extra bytes after twice the stride.
+    pub(crate) fn interleave_chroma(&self, padding: usize) -> Vec<u8> {
+        let [_, u, v] = &self.planes;
+        let rows = u.chunks(self.strides[1]).zip(v.chunks(self.strides[2]));
+        let bytes = rows.flat_map(|(u, v)| {
+            let pairs = u.iter().zip(v).flat_map(|(u, v)| [*u, *v]);
+            pairs.chain(vec![0; padding])
+        });
+        bytes.collect()
+    }
+
     pub(crate) fn as_yuv(&self) -> Yuv420<'_> {
         let [y, u, v] = &self.planes;
         Yuv420 {

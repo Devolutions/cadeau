@@ -11,6 +11,7 @@
 //! [`scale_bgra`] makes images smaller.
 //!
 //! The functions that end with `_rects` convert the parts of a large image that changed, on one or more [`Threads`].
+//! Those that read 4:2:0 images also accept [`Nv12`], which browsers and hardware decoders give.
 //! [`avc444_to_bgra`] and [`bgra_to_avc444`] are for the two views that the Remote Desktop Protocol makes of a 4:4:4 image.
 //!
 //! # Examples
@@ -43,6 +44,7 @@
 mod avc444;
 mod convert;
 mod error;
+mod picture;
 mod plane;
 mod regions;
 pub mod scalar;
@@ -60,8 +62,11 @@ pub use convert::{
     yuv420_to_bgra_rect,
 };
 pub use error::{ConvertError, PlaneName};
+pub use picture::{Nv12, Picture420};
 pub use plane::{Plane, PlaneMut, Rect, Size, Yuv420, Yuv420Mut, Yuv444, Yuv444Mut};
-pub use regions::{bgra_to_yuv420_rects, bgra_to_yuv444_rects, yuv420_to_bgra_rects, yuv444_to_bgra_rects, Threads};
+pub use regions::{
+    bgra_to_yuv420_rects, bgra_to_yuv444_rects, nv12_to_bgra_rects, yuv420_to_bgra_rects, yuv444_to_bgra_rects, Threads,
+};
 pub use scale::scale_bgra;
 pub use yuv::{yuv_to_bgra, ChromaFormat, Matrix, Range, YuvFormat, YuvImage};
 pub use yuv444::{bgra_row_to_yuv444, bgra_to_yuv444, yuv444_row_to_bgra, yuv444_to_bgra};
