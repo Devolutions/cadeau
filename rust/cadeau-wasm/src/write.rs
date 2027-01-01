@@ -218,6 +218,9 @@ pub struct FileWriter<F> {
     start_ns: Option<u64>,
     last_picture_ns: u64,
     last_sound_ns: Option<u64>,
+    /// Time of the last picture and of the last sound in an MP4 file.
+    mp4_picture_ns: Option<u64>,
+    mp4_sound_ns: Option<u64>,
     /// Time of the last frame in the file.
     written_ns: u64,
     chapters: Vec<Chapter>,
@@ -242,6 +245,8 @@ impl<F: Write + Seek> FileWriter<F> {
             start_ns: None,
             last_picture_ns: 0,
             last_sound_ns: None,
+            mp4_picture_ns: None,
+            mp4_sound_ns: None,
             written_ns: 0,
             chapters: Vec::new(),
         })
@@ -523,9 +528,12 @@ impl<F: Write + Seek> FileWriter<F> {
                 packet.additions = &additions;
                 muxer.write_packet(packet).map_err(Error::failed(failed))
             }
-            State::Mp4(muxer) => muxer
-                .write_frame(xmf_mp4::Frame::video(time_ns, picture.is_key_frame, &picture.data))
-                .map_err(Error::failed(failed)),
+            State::Mp4(muxer) => {
+                let time_ns = later(&mut self.mp4_picture_ns, time_ns);
+                muxer
+                    .write_frame(xmf_mp4::Frame::video(time_ns, picture.is_key_frame, &picture.data))
+                    .map_err(Error::failed(failed))
+            }
             State::Empty(_) | State::Failed => Err(Error::InvalidArgument("the file could not be started")),
         }
     }
@@ -546,9 +554,12 @@ impl<F: Write + Seek> FileWriter<F> {
                     data: &packet.data,
                 })
                 .map_err(Error::failed(failed)),
-            State::Mp4(muxer) => muxer
-                .write_frame(xmf_mp4::Frame::audio(time_ns, &packet.data))
-                .map_err(Error::failed(failed)),
+            State::Mp4(muxer) => {
+                let time_ns = later(&mut self.mp4_sound_ns, time_ns);
+                muxer
+                    .write_frame(xmf_mp4::Frame::audio(time_ns, &packet.data))
+                    .map_err(Error::failed(failed))
+            }
             _ => Ok(()),
         }
     }
@@ -674,4 +685,11 @@ fn sound_track(sound: &SoundTrack) -> Result<Track, Error> {
     };
     track.codec_private = Some(sound.header.clone());
     Ok(track)
+}
+
+/// Returns a time that is after the last one, which MP4 needs: a page can give the same time twice. `last_ns` is then this time.
+fn later(last_ns: &mut Option<u64>, time_ns: u64) -> u64 {
+    let time_ns = last_ns.map_or(time_ns, |last| time_ns.max(last.saturating_add(1)));
+    *last_ns = Some(time_ns);
+    time_ns
 }

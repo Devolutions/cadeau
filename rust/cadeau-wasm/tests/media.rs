@@ -574,6 +574,36 @@ mod write {
     }
 
     #[test]
+    fn times_can_repeat_but_not_go_back() {
+        let (header, sound) = encode_sound(&tone(4_800));
+        let pictures = recordings::encode(VideoCodec::Vp8);
+        for container in [Container::WebM, Container::Mp4] {
+            let options = with_sound(options(container, VideoCodec::Vp8), header.clone());
+            let mut writer = FileWriter::new(options, None, Some(File::default())).unwrap();
+            let start = 1_000 * MS;
+            writer.add_picture(pictures[0].data.clone(), None, start).unwrap();
+            writer.add_sound(sound[0].clone(), start).unwrap();
+            writer.add_picture(pictures[1].data.clone(), None, start).unwrap();
+            writer.add_sound(sound[1].clone(), start).unwrap();
+            assert!(writer.add_picture(pictures[2].data.clone(), None, start - 1).is_err());
+            assert!(writer.add_sound(sound[2].clone(), start - 1).is_err());
+            // What was refused is not in the file, and the writer still works.
+            writer
+                .add_picture(pictures[2].data.clone(), None, start + 40 * MS)
+                .unwrap();
+            let mut reader = open(finish(writer, Vec::new(), None));
+            let (mut count, mut last) = ([0; 2], [0; 2]);
+            while let Some(frame) = reader.next_frame().unwrap() {
+                assert!(frame.time_ns >= last[frame.track]);
+                last[frame.track] = frame.time_ns;
+                count[frame.track] += 1;
+            }
+            assert_eq!(count, [3, 2], "{container:?}");
+            assert_eq!(last[0], 40 * MS, "{container:?}");
+        }
+    }
+
+    #[test]
     fn a_sound_that_stops_does_not_stop_the_file() {
         let (header, sound) = encode_sound(&tone(4_800));
         let pictures = recordings::encode(VideoCodec::Vp8);
