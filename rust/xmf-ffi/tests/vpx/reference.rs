@@ -3,11 +3,13 @@
 //! Set `XMF_LIBRARY` to test another library than this crate, like the one that CMake builds.
 //!
 //! VP8 has an automatic speed that depends on the measured time. The frames are small and long, so that both libraries
-//! always choose the slowest speed.
+//! choose the slowest speed. On a busy computer, one can still take long enough to change the speed of the next ones, so
+//! these runs are made again.
 
 use core::ffi::{c_int, c_ulong};
 use core::ptr;
 use std::thread;
+use std::time::Duration;
 
 use xmf_ffi::*;
 
@@ -38,16 +40,38 @@ impl Random {
     }
 }
 
+/// Time under which a VP8 frame does not change the speed of the next ones.
+///
+/// The fastest preset gives a quarter of the duration of a frame to the encoder. The others give more, which is enough for
+/// the frames of 0.7 seconds of [`log_errors`].
+const MAX_VP8_TIME: Duration = Duration::from_millis(250);
+/// Number of runs of each library to have one without a slow VP8 frame.
+const MAX_RUNS: usize = 20;
+
 /// Compares what `body` writes with each library.
+///
+/// The speed of the computer decides which runs to compare, and never their results: a difference between two runs without
+/// slow frames is an error at once.
 #[track_caller]
 fn compare(context: &str, body: impl Fn(&Functions, &mut Log)) {
     let [tested, reference] = [Functions::tested(), Functions::reference()].map(|functions| {
-        let mut log = Log::default();
-        body(&functions, &mut log);
+        let run = || {
+            let mut log = Log::default();
+            body(&functions, &mut log);
+            log
+        };
+        let mut log = run();
+        for _ in 1..MAX_RUNS {
+            if log.slowest_vp8_frame < MAX_VP8_TIME {
+                break;
+            }
+            log = run();
+        }
         log
     });
-    assert!(!reference.0.is_empty());
-    tested.assert_same(&reference, context);
+    assert!(!reference.lines.is_empty());
+    let times = [&tested, &reference].map(|log| log.slowest_vp8_frame);
+    tested.assert_same(&reference, format!("{context}, slowest VP8 frames: {times:?}"));
 }
 
 /// Calls `body` with each decoded picture of a stream.
@@ -437,8 +461,8 @@ fn timestamps_are_those_of_the_reference() {
                         if let Some(packet) = encoder.next_packet(&mut ptr::null()) {
                             let mut frame = Log::default();
                             packet.frame().log(&mut frame);
-                            frame.0.retain(|line| !line.starts_with("data"));
-                            log.0.append(&mut frame.0);
+                            frame.lines.retain(|line| !line.starts_with("data"));
+                            log.lines.append(&mut frame.lines);
                         }
                     }
                 });

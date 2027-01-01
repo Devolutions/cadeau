@@ -1,7 +1,8 @@
 //! Compares the encoder with `XmfVpxEncoder` of the native library, packet by packet.
 //!
-//! The presets of the library all have an automatic speed. The frames are small and long, so that libvpx always chooses
-//! the slowest speed. The pictures come from the decoder of the library, which is the only way to give it some.
+//! The presets of the library all have an automatic speed. The frames are small and long, so that libvpx chooses the
+//! slowest speed. On a busy computer, one can still take long enough to change the speed of the next ones, so these runs
+//! are made again. The pictures come from the decoder of the library, which is the only way to give it some.
 
 use core::ffi::{c_int, c_ulong, c_void};
 use core::mem::size_of;
@@ -11,6 +12,7 @@ use core::time::Duration;
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use libloading::Library;
 use xmf_vp8::{
@@ -67,6 +69,12 @@ const PRESETS: c_int = 3;
 /// Duration of a frame, in milliseconds.
 const DURATION: u32 = 1000;
 
+/// Time under which a frame does not change the speed of the next ones: the fastest preset gives a quarter of the duration
+/// of a frame to the encoder, and the others give more.
+const MAX_TIME: Duration = Duration::from_millis(DURATION as u64 / 4);
+/// Number of runs of the library to have one without a slow frame.
+const MAX_RUNS: usize = 20;
+
 /// The functions of the native library.
 struct Reference {
     decoder_create: unsafe extern "C" fn(NativeDecoderConfig) -> *mut c_void,
@@ -110,7 +118,23 @@ impl Reference {
     }
 
     /// Decodes the packets and encodes the pictures again. `None` is a dropped frame.
-    fn transcode(&self, packets: &[Vec<u8>], (width, height): (u32, u32), settings: Settings) -> Vec<Option<Vec<u8>>> {
+    fn transcode(&self, packets: &[Vec<u8>], size: (u32, u32), settings: Settings) -> Vec<Option<Vec<u8>>> {
+        for _ in 0..MAX_RUNS {
+            let (output, slowest_frame) = self.transcode_once(packets, size, settings);
+            if slowest_frame < MAX_TIME {
+                return output;
+            }
+        }
+        panic!("the computer is too busy: in {MAX_RUNS} runs, a frame took more than {MAX_TIME:?}");
+    }
+
+    /// Same as [`transcode`](Self::transcode), with the longest time to encode a frame.
+    fn transcode_once(
+        &self,
+        packets: &[Vec<u8>],
+        (width, height): (u32, u32),
+        settings: Settings,
+    ) -> (Vec<Option<Vec<u8>>>, Duration) {
         let decoder_config = NativeDecoderConfig {
             threads: 1,
             width: 0,
@@ -142,6 +166,7 @@ impl Reference {
         );
 
         let mut output = Vec::new();
+        let mut slowest_frame = Duration::ZERO;
         for packet in packets {
             let len = u32::try_from(packet.len()).expect("small packet");
             // SAFETY: The decoder is valid, and the packet is valid for `len` bytes.
@@ -155,8 +180,10 @@ impl Reference {
             let index = u32::try_from(output.len()).expect("few packets");
             let flags = settings.native_flags(index);
             let timestamp = i64::from(index * DURATION);
+            let start = Instant::now();
             // SAFETY: The encoder is valid, and the image is until the next call to `decode`.
             let result = unsafe { (self.encode)(encoder, image, timestamp, c_ulong::from(DURATION), flags) };
+            slowest_frame = slowest_frame.max(start.elapsed());
             assert_eq!(result, 0);
             // SAFETY: The image comes from `next_frame` and is not used anymore.
             unsafe { (self.image_destroy)(image) };
@@ -177,7 +204,7 @@ impl Reference {
         unsafe { (self.encoder_destroy)(encoder) };
         // SAFETY: The decoder is valid, and is not used anymore.
         unsafe { (self.decoder_destroy)(decoder) };
-        output
+        (output, slowest_frame)
     }
 }
 

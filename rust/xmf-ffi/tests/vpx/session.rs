@@ -9,6 +9,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use xmf_ffi::*;
 
@@ -89,24 +90,28 @@ fn hash(value: &impl Hash) -> u64 {
 }
 
 /// What the functions returned, one call after the other.
-#[derive(Default, PartialEq)]
-pub(crate) struct Log(pub(crate) Vec<String>);
+#[derive(Default)]
+pub(crate) struct Log {
+    pub(crate) lines: Vec<String>,
+    /// Longest time to encode a VP8 frame, which can change the speed of the next ones.
+    pub(crate) slowest_vp8_frame: Duration,
+}
 
 impl Log {
     pub(crate) fn add(&mut self, name: &str, value: impl Debug) {
-        self.0.push(format!("{name}: {value:?}"));
+        self.lines.push(format!("{name}: {value:?}"));
     }
 
     #[track_caller]
     pub(crate) fn assert_same(&self, expected: &Self, context: impl Debug) {
-        for (index, (line, expected)) in self.0.iter().zip(&expected.0).enumerate() {
-            let before = &self.0[index.saturating_sub(12)..index];
+        for (index, (line, expected)) in self.lines.iter().zip(&expected.lines).enumerate() {
+            let before = &self.lines[index.saturating_sub(12)..index];
             assert!(
                 line == expected,
                 "{context:?}\n{before:#?}\n{line}\nexpected {expected}"
             );
         }
-        assert_eq!(self.0.len(), expected.0.len(), "{context:?}");
+        assert_eq!(self.lines.len(), expected.lines.len(), "{context:?}");
     }
 }
 
@@ -311,6 +316,9 @@ pub(crate) fn for_each_generated_image(
 pub(crate) struct Encoder<'a> {
     functions: &'a Functions,
     pub(crate) raw: *mut XmfVpxEncoder,
+    codec: c_int,
+    /// Longest time to encode a frame.
+    slowest_frame: Duration,
 }
 
 impl<'a> Encoder<'a> {
@@ -335,11 +343,19 @@ impl<'a> Encoder<'a> {
             return Err(error);
         }
         assert_eq!((error.code, error.vpx_error_code), (0, 0));
-        Ok(Self { functions, raw })
+        Ok(Self {
+            functions,
+            raw,
+            codec: config.codec,
+            slowest_frame: Duration::ZERO,
+        })
     }
 
     pub(crate) fn encode(&mut self, image: &DecodedImage<'_>, pts: i64, duration: c_ulong, flags: u32) -> c_int {
-        unsafe { (self.functions.encode)(self.raw, image.raw, pts, duration, flags) }
+        let start = Instant::now();
+        let result = unsafe { (self.functions.encode)(self.raw, image.raw, pts, duration, flags) };
+        self.slowest_frame = self.slowest_frame.max(start.elapsed());
+        result
     }
 
     pub(crate) fn flush(&mut self) -> c_int {
@@ -388,6 +404,9 @@ impl<'a> Encoder<'a> {
 
     /// Reads the output in all possible ways.
     pub(crate) fn log(&mut self, log: &mut Log) {
+        if self.codec == VP8 {
+            log.slowest_vp8_frame = log.slowest_vp8_frame.max(self.slowest_frame);
+        }
         self.log_error(log);
         let mut position = ptr::null();
         while let Some(packet) = self.next_packet(&mut position) {
