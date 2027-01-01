@@ -11,6 +11,19 @@ use super::encoder::{max_error, mean_error, noise_error};
 use crate::input::{Input, Packets};
 use crate::Random;
 
+/// Kind of drawing, modulo 16, that the strong filter changes a lot.
+const EDGES: u8 = 9;
+
+/// Largest difference in a good picture of `EDGES` with up to the quantizer 24, next to something that was rough. It is up to about 16
+/// with a correct encoder, and 32 to 35 if it does not repair what the filter did.
+const MAX_DIFFERENCE: u8 = 24;
+
+/// Kind of drawing with gentle changes, modulo 16.
+const GRADIENT: u8 = 5;
+
+/// The encoder does not repair what the filter does with quantizers up to this much above the best one.
+const FILTER_RANGE: u8 = 5;
+
 // Bits of the first byte.
 const THREADS: u8 = 3;
 const CABAC: u8 = 1 << 2;
@@ -75,17 +88,49 @@ impl Screen {
     }
 
     /// Returns the mean of the squares of the differences with a frame, in the plane where it is the largest.
-    fn error(&self, frame: &Frame) -> u64 {
+    ///
+    /// `quantizer` is the best one.
+    fn error(&self, frame: &Frame, quantizer: u8) -> u64 {
         let errors = frame
             .planes()
             .into_iter()
             .zip(&self.planes)
             .enumerate()
             .map(|(p, (plane, samples))| {
-                let stride = if p == 0 { self.width } else { self.width.div_ceil(2) };
-                mean_error(plane.rows().zip(samples.chunks(stride)), false)
+                if p == 0 {
+                    return self.luma_error(frame, quantizer);
+                }
+                mean_error(plane.rows().zip(samples.chunks(self.width.div_ceil(2))), false)
             });
         errors.max().unwrap_or(0)
+    }
+
+    /// Returns the mean of the squares of the differences with the luma of a frame.
+    ///
+    /// The strong deblocking filter of H.264 changes the third samples from the edges of the macroblocks by a quarter of the difference
+    /// with the next ones, whatever it is. They can thus also be what it makes of the original, or between both. This is only right
+    /// where a good quantizer is enough for the filter: the encoder must repair what a rough one did.
+    fn luma_error(&self, frame: &Frame, quantizer: u8) -> u64 {
+        let sample = |x: usize, y: usize| i32::from(self.planes[0][y * self.width + x]);
+        let (mut sum, mut count) = (0, 0);
+        let limits = FilterLimits::new(quantizer.saturating_add(FILTER_RANGE));
+        for (y, row) in frame.planes()[0].rows().enumerate() {
+            for (x, shown) in row.iter().enumerate() {
+                let original = sample(x, y);
+                let filtered = [
+                    limits.strong_filter(x, self.width, |x| sample(x, y)),
+                    limits.strong_filter(y, self.height, |y| sample(x, y)),
+                ];
+                let (mut lowest, mut highest) = (original, original);
+                for filtered in filtered.into_iter().flatten() {
+                    (lowest, highest) = (lowest.min(filtered), highest.max(filtered));
+                }
+                let shown = i32::from(*shown);
+                sum += u64::from(shown.abs_diff(shown.clamp(lowest, highest))).pow(2);
+                count += 1;
+            }
+        }
+        sum / count
     }
 
     /// Changes an area: with one color, stripes, noise, or a copy of another part.
@@ -107,6 +152,7 @@ impl Screen {
                     let seed = (x * 7919 + y * 104_729 + usize::from(kind) * 31) as u64;
                     let noise = (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & 0xFF;
                     let sample = match kind % 4 {
+                        _ if kind % 16 == EDGES => edges(p, x, y),
                         0 => usize::from(kind),
                         1 => usize::from(kind) * (x / 3 + y / 5),
                         2 => noise,
@@ -121,6 +167,70 @@ impl Screen {
                 }
             }
         }
+    }
+}
+
+/// A picture that the strong deblocking filter changes a lot, but only with a rough quantizer: small steps at the edges of the
+/// macroblocks, and a large one next to them.
+fn edges(plane: usize, x: usize, y: usize) -> usize {
+    match (x % 16, y / 4 % 2) {
+        _ if plane > 0 => 128,
+        (1 | 14, _) => 90,
+        (2 | 13, _) => 95,
+        (3..=7, 0) => 220,
+        (3..=7, _) => 10,
+        _ => 100,
+    }
+}
+
+/// The differences that the deblocking filter of H.264 changes.
+#[derive(Debug, Clone, Copy)]
+struct FilterLimits {
+    across: i32,
+    inside: i32,
+}
+
+impl FilterLimits {
+    /// What a good quantizer changes of the original, which the filter does not see.
+    const MARGIN: i32 = 3;
+
+    fn new(quantizer: u8) -> Self {
+        const ALPHA: [u8; 36] = [
+            4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113,
+            127, 144, 162, 182, 203, 226, 255, 255,
+        ];
+        const BETA: [u8; 36] = [
+            2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16,
+            16, 17, 17, 18, 18,
+        ];
+        let limit = |limits: [u8; 36]| {
+            let position = usize::from(quantizer.clamp(16, 51)) - 16;
+            i32::from(limits[position])
+        };
+        Self {
+            across: limit(ALPHA) / 4 + 2 + Self::MARGIN,
+            inside: limit(BETA) + Self::MARGIN,
+        }
+    }
+
+    /// Returns what the strong filter makes of the sample at a position in a row or a column, if it is the third one from an edge
+    /// between two macroblocks, and if the filter works there. `len` is the length of the row or of the column.
+    fn strong_filter(&self, position: usize, len: usize, sample: impl Fn(usize) -> i32) -> Option<i32> {
+        // The fourth sample, then those up to the edge, and the two after it.
+        let others = match position % 16 {
+            13 if position + 4 < len => [position - 1, position + 1, position + 2, position + 3, position + 4],
+            2 if position > 3 && position + 1 < len => {
+                [position + 1, position - 1, position - 2, position - 3, position - 4]
+            }
+            _ => return None,
+        };
+        let third = sample(position);
+        let [fourth, second, first, first_across, second_across] = others.map(sample);
+        let is_filtered = (first - first_across).abs() < self.across
+            && [(second, first), (third, first), (second_across, first_across)]
+                .into_iter()
+                .all(|(a, b)| (a - b).abs() < self.inside);
+        is_filtered.then_some((2 * fourth + 3 * third + second + first + first_across + 4) >> 3)
     }
 }
 
@@ -268,6 +378,21 @@ impl Session {
             !self.encode(screen, &options) && self.encoder.is_complete(view)
         })
     }
+
+    /// Returns the largest difference between the luma of an image and of the main view, in the first columns.
+    fn largest_difference(&self, screen: &Screen, columns: usize) -> u8 {
+        let frame = self.shown[0].as_ref().expect("the view has a frame");
+        let rows = frame.planes()[0].rows().zip(screen.planes[0].chunks(screen.width));
+        let differences =
+            rows.flat_map(|(shown, row)| shown.iter().zip(row).take(columns).map(|(a, b)| a.abs_diff(*b)));
+        differences.max().unwrap_or(0)
+    }
+
+    /// Returns the error of what the decoder shows of a view.
+    fn error(&self, screen: &Screen, view: View, best_quantizer: u8) -> u64 {
+        let frame = self.shown[usize::from(view == View::Auxiliary)].as_ref();
+        screen.error(frame.expect("the view has a frame"), best_quantizer)
+    }
 }
 
 /// Checks that settings are only refused for the reasons that the documentation gives.
@@ -410,8 +535,7 @@ pub(crate) fn desktop(data: &[u8]) {
     // What stays becomes good, whatever came before.
     for (i, view) in [View::Main, View::Auxiliary].into_iter().enumerate() {
         if (i == 0 || options & TWO_VIEWS != 0) && session.complete(&screens[i], view) {
-            let frame = session.shown[i].as_ref().expect("the view has a frame");
-            let error = screens[i].error(frame);
+            let error = session.error(&screens[i], view, best_quantizer);
             assert!(
                 error <= max_error(best_quantizer),
                 "{error} in {view:?} with the quantizer {best_quantizer}"
@@ -435,12 +559,87 @@ pub(crate) fn desktop(data: &[u8]) {
             .flatten()
             .for_each(|sample| *sample = random.byte());
         if session.complete(screen, View::Main) {
-            let error = screen.error(session.shown[0].as_ref().expect("the view has a frame"));
+            let error = session.error(screen, View::Main, best_quantizer);
             let max = *noise_error(best_quantizer).end();
             assert!(
                 error <= max,
                 "{error} in the noise with the quantizer {best_quantizer}, not {max}"
             );
         }
+
+        // The same for what the filter does between rough macroblocks and good ones.
+        let screen = &mut screens[0];
+        let whole = Area {
+            left: 0,
+            top: 0,
+            width: as_u32(size[0]),
+            height: as_u32(size[1]),
+        };
+        screen.draw(&whole, EDGES, [0; 2]);
+        if session.complete(screen, View::Main) {
+            let error = session.error(screen, View::Main, best_quantizer);
+            let max = max_error(best_quantizer);
+            assert!(
+                error <= max,
+                "{error} at the edges with the quantizer {best_quantizer}, not {max}"
+            );
+
+            // A rough change next to good macroblocks must not stay visible in them.
+            let (middle, height) = (whole.width / 32 * 16, whole.height);
+            let right = Area {
+                left: middle,
+                top: 0,
+                width: whole.width - middle,
+                height,
+            };
+            screen.draw(&right, GRADIENT, [0; 2]);
+            for encoder in [&mut session.encoder, &mut session.same] {
+                encoder.set_quality(51, 51).expect("the quality is valid");
+            }
+            session.encode(screen, &FrameOptions::default());
+            for encoder in [&mut session.encoder, &mut session.same] {
+                encoder.set_quality(best_quantizer, 51).expect("the quality is valid");
+            }
+            if best_quantizer <= 24 && session.complete(screen, View::Main) {
+                let largest = session.largest_difference(screen, middle as usize);
+                assert!(
+                    largest <= MAX_DIFFERENCE,
+                    "a difference of {largest} next to what was rough, with the quantizer {best_quantizer}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strong_filter_is_the_one_of_the_standard() {
+        let limits = FilterLimits::new(27);
+        // A hard edge three samples after the one of the macroblocks, then three samples before it.
+        let after: Vec<i32> = (0..20).map(|x| if x < 19 { 90 } else { 242 }).collect();
+        let before: Vec<i32> = (0..20).map(|x| if x < 13 { 242 } else { 90 }).collect();
+        for (row, changed) in [(after, 18), (before, 13)] {
+            for x in 0..row.len() {
+                let expected = match x {
+                    _ if x == changed => Some(128),
+                    13 | 18 => Some(90),
+                    _ => None,
+                };
+                assert_eq!(limits.strong_filter(x, row.len(), |x| row[x]), expected, "{x}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_rough_quantizers_filter_the_edges() {
+        let filter = |quantizer| {
+            let limits = FilterLimits::new(quantizer);
+            limits.strong_filter(18, 32, |x| i32::try_from(edges(0, x, 0)).expect("a sample"))
+        };
+        assert_eq!(filter(27), None);
+        assert_eq!(filter(37), Some(127));
     }
 }
