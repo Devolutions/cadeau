@@ -2,7 +2,7 @@
 //
 //   node web/build.mjs
 //
-// The variables RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
+// This uses the version of Rust of `cadeau-wasm`. The variables RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
 
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, rmSync, statSync } from "node:fs";
@@ -18,7 +18,7 @@ const out = join(crate, "pkg");
 
 execFileSync(
   "rustup",
-  ["run", process.env.RUST_TOOLCHAIN ?? "stable", "cargo", "build", "--profile", "small", "--locked", "--lib"].concat(
+  ["run", process.env.RUST_TOOLCHAIN ?? "1.94.1", "cargo", "build", "--profile", "small", "--locked", "--lib"].concat(
     ["--target", target, "-p", "cadeau-player"],
   ),
   { cwd: workspace, stdio: "inherit", env: { ...process.env, CARGO_TARGET_DIR: targetDir, RUSTFLAGS: "" } },

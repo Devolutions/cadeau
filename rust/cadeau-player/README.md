@@ -74,7 +74,7 @@ and not from the people who may see them. The function `key` should thus ask a s
 
 ## Building
 
-This needs Rust with the target `wasm32-unknown-unknown`, `wasm-bindgen` 0.2.130 and Node 22. There is no other dependency.
+This needs Rust 1.94.1 with the target `wasm32-unknown-unknown`, `wasm-bindgen` 0.2.130 and Node 22. There is no other dependency.
 
 ```sh
 node web/build.mjs

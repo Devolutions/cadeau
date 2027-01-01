@@ -5,8 +5,11 @@ and reads and writes images.
 
 ## Build
 
-This needs Rust 1.94.1 or later with the target `wasm32-unknown-unknown`, `wasm-bindgen` 0.2.130 and Node. The toolchain of the
-workspace is too old for the vectors of WebAssembly, and it does not need this target.
+This needs Rust 1.94.1 with the target `wasm32-unknown-unknown`, `wasm-bindgen` 0.2.130 and Node. The toolchain of the workspace is too old
+for the vectors of WebAssembly, and it does not need this target.
+
+Do not use Rust 1.100.0 or 1.100.1: they make wrong code for some loops with vectors. Before you change the version, compare all the modules
+with the native build.
 
 ```shell
 node web/build.mjs                          # pkg/simd
@@ -101,6 +104,7 @@ const clip = new RecordingPreview(file).clip(12, 500, 320).takeData(); // 12 pic
 const redactor = new RecordingRedactor(file);
 redactor.addArea(x, y, width, height, start, end);
 redactor.removeTexts(start, end);
+redactor.dropTracks(); // the copy of an MP4 file can lose its sound in AAC, a second sound, subtitles and chapters; without this, it is an error
 const hidden = redactor.run().takeData(); // look at it before you give it to somebody
 
 checkSignatures(file, publicKey).result === "complete";               // module sign

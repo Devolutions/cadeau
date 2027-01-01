@@ -10,7 +10,8 @@
 // A recording with such a codec gives an error when it is decoded.
 //
 // `simd` (the default) uses 128-bit vectors, which all browsers have since 2023, and `scalar` does not. `--measure` adds what
-// the checks and the measurements of the page need, and keeps the names of the functions, which a stack shows. The variables RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
+// the checks and the measurements of the page need, and keeps the names of the functions, which a stack shows. The variables
+// RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -36,6 +37,8 @@ for (const name of without) {
     throw new Error(`unknown codec ${name}`);
   }
 }
+/** Rust 1.100.0 and 1.100.1 make wrong code for some loops with vectors. Check a newer version before you use it: see the README. */
+const TOOLCHAIN = "1.94.1";
 const target = "wasm32-unknown-unknown";
 // Without a name, it has the default features.
 const modules = (values.module ?? [""]).flatMap((name) => (name === "all" ? MODULES : name)).map((name) => name.split(",").filter(Boolean));
@@ -62,7 +65,7 @@ for (const { variant, features } of builds) {
     const all = codecs.length === CODECS.length ? ["codecs"] : codecs;
     cargoArgs.push("--features", [...features, ...all, ...(measure ? ["measure"] : [])].join(","));
   }
-  execFileSync("rustup", ["run", process.env.RUST_TOOLCHAIN ?? "stable", "cargo", ...cargoArgs], {
+  execFileSync("rustup", ["run", process.env.RUST_TOOLCHAIN ?? TOOLCHAIN, "cargo", ...cargoArgs], {
     cwd: workspace,
     stdio: "inherit",
     env: {
