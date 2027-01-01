@@ -91,7 +91,12 @@ async function checkInBrowser(program) {
   await stopped;
   server.closeAllConnections();
   server.close();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch (error) {
+    // Other processes of the browser can still write there for a while. This says nothing about the modules.
+    console.warn(`The profile ${profile} is not deleted: ${error.message}`);
+  }
 }
 
 await (values.browser ? checkInBrowser(values.browser) : checkInNode());
