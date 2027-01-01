@@ -4,6 +4,7 @@
 //! that memory and time stay proportional to the length of the file.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::{error, fmt};
 
 use crate::attachment::{read_attachments, Attachment};
@@ -659,6 +660,7 @@ pub(crate) fn read_header(source: &mut AnySource<'_>, detail: Detail) -> Result<
         stop: segment_stop,
         is_unfinished,
         is_matroska,
+        ..
     } = find_segment(source)?;
     // A WebM file has nothing more.
     let detail = if is_matroska { detail } else { detail.min(Detail::All) };
@@ -716,6 +718,28 @@ pub(crate) fn read_header(source: &mut AnySource<'_>, detail: Detail) -> Result<
         position = element.end;
     }
 
+    if detail >= Detail::All {
+        // A seek head without enough room can have the rest of its entries in another one, after the clusters.
+        let is_later = |entry: &&(u64, u64), id: u32| {
+            entry.0 == u64::from(id) && segment_start.saturating_add(entry.1) >= position
+        };
+        let other = seek_entries.iter().find(|entry| is_later(entry, id::SEEK_HEAD));
+        if let Some(element) = other.and_then(|entry| later_child(source, entry.1, segment_start)) {
+            let element = valid(element)?.filter(|element| element.id == id::SEEK_HEAD);
+            if let Some(element) = element {
+                seek_entries.extend(valid(read_seek_head(source, element))?.unwrap_or_default());
+            }
+        }
+        // `mkvpropedit` moves the information there when a longer title does not fit.
+        let other = seek_entries.iter().find(|entry| is_later(entry, id::INFO));
+        if let Some(element) = other.and_then(|entry| later_child(source, entry.1, segment_start)) {
+            let element = valid(element)?.filter(|element| element.id == id::INFO && info.is_none());
+            if let Some(element) = element {
+                info = Some(read_info(source, element, detail)?);
+            }
+        }
+    }
+
     let missing = |reason| {
         if segment_stop.is_none() && position >= source.len {
             ParseError::Truncated { offset: position }
@@ -746,6 +770,12 @@ pub(crate) fn read_header(source: &mut AnySource<'_>, detail: Detail) -> Result<
         cues_position: cues_position.or_else(|| positions_of(id::CUES).next()),
         later_positions,
     })
+}
+
+/// Returns the header of an element that a seek head lists, or `None` if it is after the end of the file.
+fn later_child(source: &mut AnySource<'_>, offset: u64, segment_start: u64) -> Option<Result<Element>> {
+    let position = segment_start.checked_add(offset)?;
+    (position < source.len).then(|| source.child(position, source.len))
 }
 
 impl InputHeader {
@@ -1001,10 +1031,18 @@ struct InputSegment {
     start: u64,
     /// End of the payload, when it is known and within the file.
     stop: Option<u64>,
+    /// Start of the size field, which ends where the payload starts.
+    size_start: u64,
     /// Whether the size was not written.
     is_unfinished: bool,
     /// Whether the document type is the one of Matroska.
     is_matroska: bool,
+}
+
+/// Returns where the size of the segment is, and its end. Returns `None` if the size was not written, or is wrong.
+pub(crate) fn find_finished_segment(source: &mut AnySource<'_>) -> Result<Option<(Range<u64>, u64)>> {
+    let segment = find_segment(source)?;
+    Ok(segment.stop.map(|stop| (segment.size_start..segment.start, stop)))
 }
 
 fn find_segment(source: &mut AnySource<'_>) -> Result<InputSegment> {
@@ -1048,6 +1086,7 @@ fn find_segment(source: &mut AnySource<'_>) -> Result<InputSegment> {
             return Ok(InputSegment {
                 start: size.payload,
                 stop,
+                size_start: size_offset,
                 is_unfinished: size.is_unknown,
                 is_matroska: doc_type == b"matroska",
             });

@@ -1,5 +1,8 @@
 //! Tests of the public API, with files generated on the fly.
 
+#[cfg(feature = "matroska")]
+use xmf_bitstream as _; // Only used by the library.
+
 mod av1;
 mod complete;
 mod contents;
@@ -13,6 +16,7 @@ mod encoding;
 mod encryption;
 mod event_list;
 mod files;
+mod in_place;
 mod live;
 mod matroska;
 mod mux;

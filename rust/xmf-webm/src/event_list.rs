@@ -15,7 +15,7 @@ use crate::reader::{Cursor, Step};
 use crate::text::TextKind;
 
 /// What a list starts and ends with.
-const MARK: &[u8; 13] = b"CADEAU_EVENTS";
+pub(crate) const MARK: &[u8; 13] = b"CADEAU_EVENTS";
 
 const VERSION: u8 = 1;
 

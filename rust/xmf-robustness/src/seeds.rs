@@ -1023,6 +1023,12 @@ pub(crate) fn webm_edit() -> Vec<Seed> {
     seeds
 }
 
+pub(crate) fn webm_in_place() -> Vec<Seed> {
+    let mut seeds = webm(&[&[1, 20, 3, 9], &[2, 200, 1, 0], &[4, 60, 2, 1], &[7, 255, 0, 2]]);
+    seeds.extend(complete_matroska(&[&[15, 40, 2, 1], &[24, 90, 1, 0], &[31, 255, 5, 7]]));
+    seeds
+}
+
 pub(crate) fn webm_repair() -> Vec<Seed> {
     let mut seeds = webm(&[&[0], &[1], &[2], &[4]]);
     seeds.extend(complete_matroska(&[&[8], &[12]]));

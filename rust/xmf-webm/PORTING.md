@@ -413,6 +413,22 @@ of `xmf-mp4`. Like FFmpeg, it keeps the packets as they are. It differs in this:
 - **Events** of a recording are in a track of metadata in both.
 - **What is lost** is told: tracks with a codec that the other container does not have, and attached files that are not covers.
 
+## Changes in place
+
+`Changes` replaces the title, the tags and the chapters of a WebM or Matroska file, and adds or removes attached files, without a copy.
+
+- **Places.** Clusters and the index never move. A new element goes where the old one was if it fits, else in another free place, else at the
+  end. If the elements before the frames have no room, they are all written again without the free places between them. In a Matroska file,
+  the general information can also go after the frames, as with `mkvpropedit`, and the reader looks for it there. WebM files refuse it with
+  `ChangeError::NoRoom`, since browsers would not find it: the muxer leaves room for a title of about 50 bytes.
+- **Seek head.** It is written again with the new places. Without enough room, it leaves out the first cluster, and then what players find
+  before the frames anyway.
+- **Order of the writes.** What goes after the old end is written first, then the size of the segment, then the rest. Until the last step,
+  the old elements are still there. Attachments of more than 16 MB always go at the end, in pieces, and never in memory.
+- **What is removed is erased.** The file becomes shorter if the free place is at its end, only with `apply_to_file`.
+- **Refused.** Signed files, files that are not finished, and files that have something after the segment and no room before it. Checksums of
+  the segment and of the changed elements are removed. The list of the events stays where it is.
+
 ## From Matroska to WebM
 
 `convert_to_webm` copies the tracks that WebM allows. It fails when a video or audio track is not one of them, unless the caller

@@ -80,8 +80,8 @@ pub use edit::{
     check_file, convert_file_to_webm, convert_to_webm, copy_header, cut, cut_file, cut_file_with, join, join_files,
     join_files_with, repair_file, repair_file_and_check_pictures, repair_file_with,
     repair_file_without_invalid_pictures, shorten, shorten_file, shorten_file_with, split, split_file, split_file_with,
-    CopyWriter, FileOptions, InvalidPictures, JoinError, Part, Problem, ProblemKind, Recovery, SplitLimits,
-    UnsupportedTracks,
+    ChangeError, Changes, CopyWriter, FileOptions, InvalidPictures, JoinError, Part, Problem, ProblemKind, Recovery,
+    SplitLimits, UnsupportedTracks,
 };
 pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};

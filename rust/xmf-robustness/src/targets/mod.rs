@@ -30,7 +30,7 @@ pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
 pub(crate) use mp4_encrypted::Toy as ToyCipher;
 
 /// All the targets.
-pub static TARGETS: [Target; 45] = [
+pub static TARGETS: [Target; 46] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -53,6 +53,7 @@ pub static TARGETS: [Target; 45] = [
     Target::new("webm-reader", seeds::webm_reader, webm::reader),
     Target::new("webm-copy", seeds::webm_copy, webm::copy),
     Target::new("webm-edit", seeds::webm_edit, webm::edit),
+    Target::new("webm-in-place", seeds::webm_in_place, webm::in_place),
     Target::new("webm-repair", seeds::webm_repair, webm::repair),
     Target::new("webm-live", seeds::webm_live, webm::live),
     Target::new("webm-encryption", seeds::webm_encryption, webm::encryption),

@@ -661,6 +661,72 @@ fn matroska(codecs: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn files_are_changed_in_place() {
+    let folder = Folder::new("edit");
+    let live = folder.file("live.mkv", &matroska(&["V_VP8", "S_TEXT/UTF8"]));
+    with_file("edit", &live, &["--title", "a"]).check_failure(1, "make a copy with \"cadeau remux\" first");
+    let path = folder.path("a.mkv");
+    to_file("remux", &live, &path, &[]).check_success();
+    let notes = folder.file("notes.txt", b"some text");
+    let notes = notes.to_str().unwrap();
+    let options = [
+        "--title",
+        "A title",
+        "--tag",
+        "ARTIST=A=B",
+        "--chapter",
+        "0=Start",
+        "--chapter",
+        "1.5=End",
+    ];
+    let result = with_file("edit", &path, &options);
+    result.check_success();
+    assert_eq!(result.stdout, "");
+    with_file("edit", &path, &["--attach", notes, "--tag", "PLACE=Here"]).check_success();
+    let info = with_file("info", &path, &[]).stdout;
+    for expected in [
+        "A title",
+        "ARTIST",
+        "A=B",
+        "PLACE",
+        "Start",
+        "End",
+        "notes.txt (text/plain, 9 bytes)",
+        "b.ttf",
+    ] {
+        assert!(info.contains(expected), "{expected}: {info}");
+    }
+    with_file("check", &path, &[]).check_success();
+
+    let options = [
+        "--title=",
+        "--remove-tag",
+        "ARTIST",
+        "--remove-chapters",
+        "--detach",
+        "notes.txt",
+    ];
+    with_file("edit", &path, &options).check_success();
+    let info = with_file("info", &path, &[]).stdout;
+    for removed in ["A title", "ARTIST", "Start", "notes.txt"] {
+        assert!(!info.contains(removed), "{removed}: {info}");
+    }
+    assert!(info.contains("PLACE") && info.contains("b.ttf"), "{info}");
+    with_file("check", &path, &[]).check_success();
+
+    let before = fs::read(&path).unwrap();
+    with_file("edit", &path, &["--detach", "notes.txt"]).check_failure(1, "has no attached file \"notes.txt\"");
+    with_file("edit", &path, &[]).check_failure(2, "nothing tells what to change");
+    with_file("edit", &path, &["--tag", "=a"]).check_failure(2, "is not a tag such as ARTIST=Someone");
+    with_file("edit", &path, &["--tag", "A="]).check_failure(2, "a tag needs a text");
+    with_file("edit", &path, &["--chapter", "a=b"]).check_failure(2, "is not a chapter such as 1:30=Title");
+    assert!(fs::read(&path).unwrap() == before);
+
+    let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
+    with_file("edit", &path, &["--title", "a"]).check_failure(1, "it is not a WebM file");
+}
+
+#[test]
 fn matroska_files_become_webm() {
     const LINE: &str = "Attached     a\\u{1b}b.ttf (font/ttf, 4 bytes)\n";
     const LOST_FILE: &str = "Left out the attached file \"a\\u{1b}b.ttf\"\n";
@@ -2229,6 +2295,7 @@ fn help_is_for_each_command() {
         "encrypt",
         "decrypt",
         "verify",
+        "edit",
     ] {
         let help = run([command, "--help"]);
         help.check_success();

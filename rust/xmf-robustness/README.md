@@ -32,6 +32,7 @@ the absence of a panic:
 | `png`, `bmp`, `webp`, `jpeg`, `avif`    | Reading a picture, then writing it in all the formats                             |
 | `webm-reader`                           | Reading, seeking and choosing tracks, in a file that can grow                     |
 | `webm-copy`, `webm-edit`, `webm-repair` | Copying, cutting, joining, splitting, shortening, checking and repairing          |
+| `webm-in-place`                         | Changing titles, tags, chapters and attached files without a copy                 |
 | `webm-live`                             | Joining a live stream                                                             |
 | `webm-encryption`                       | Reading and copying encrypted frames, with, without and with another key           |
 | `webm-signature`                        | Signed recordings: what is proven must be exactly what was signed                 |

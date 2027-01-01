@@ -4,9 +4,10 @@ use std::io::{Cursor, Read, Seek};
 
 use xmf_mp4::DecoderConfig;
 use xmf_webm::{
-    check_event_list, convert_to_webm, cut, join, shorten, split, Av1Config, CodecId, Encryption, EventListCheck,
-    LiveStream, ParseError, ProblemKind, Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits, TextCue,
-    TrackEncoding, UnsupportedTracks, Vp9Config, ZlibDecoder,
+    check_event_list, convert_to_webm, cut, join, shorten, split, Attachment, Av1Config, ChangeError, Changes, Chapter,
+    ChapterList, CodecId, Edition, Encryption, EventListCheck, LiveStream, ParseError, ProblemKind, Reader, Recording,
+    Recovery, RemuxError, RemuxOptions, SplitLimits, Tag, TextCue, TrackEncoding, UnsupportedTracks, Vp9Config,
+    ZlibDecoder,
 };
 
 use super::rewrite::without_useless_units;
@@ -171,6 +172,80 @@ fn read_complete(file: &[u8]) {
     while !matches!(reader.next_frame(), Ok(None)) {
         steps += 1;
         assert!(steps <= file.len(), "more frames than bytes");
+    }
+}
+
+/// Changes what is not frames without a copy. All the rest must stay.
+pub(crate) fn in_place(data: &[u8]) {
+    let mut input = Input(data);
+    let (kind, len) = (input.byte(), usize::from(input.byte()));
+    let (count, index) = (u64::from(input.byte() % 8), usize::from(input.byte() % 8));
+    let original = input.0;
+    let text = "x".repeat(len);
+    let Ok(mut before) = Reader::new_complete(Cursor::new(original)) else {
+        return;
+    };
+    // Readers leave out the tags without a text.
+    let value = format!("-{text}");
+    let tags: Vec<_> = (0..count).map(|_| Tag::new("TEXT", &value)).collect();
+    let chapters = (0..count).map(|index| Chapter::new(index * 1_000_000, &text)).collect();
+    let mut changes = Changes::new();
+    if kind & 1 != 0 {
+        changes.set_title(&text);
+    }
+    if kind & 2 != 0 {
+        changes.set_tags(tags.clone());
+    }
+    if kind & 4 != 0 {
+        changes.set_chapters(vec![ChapterList::new(Edition::default(), chapters)]);
+    }
+    if kind & 8 != 0 {
+        changes.add_attachment(Attachment::new("a", "b", len as u64), text.as_bytes());
+    }
+    if kind & 16 != 0 {
+        changes.remove_attachment(index);
+    }
+    let mut file = Cursor::new(original.to_vec());
+    let result = changes.apply(&mut file);
+    let file = file.into_inner();
+    match result {
+        Ok(()) => {}
+        Err(ChangeError::Io(error)) => panic!("{error}"),
+        Err(_) => {
+            assert!(file == original, "a file that cannot be changed is not the same");
+            return;
+        }
+    }
+    assert!(
+        file.len() <= original.len() * 2 + 4096 + 2 * usize::from(u8::MAX) * 10,
+        "the file is too large"
+    );
+    let mut after = Reader::new_complete(Cursor::new(&file[..])).expect("the changed file is valid");
+    if kind & 1 != 0 {
+        assert_eq!(after.header().title.as_deref().unwrap_or_default(), text.as_bytes());
+    }
+    if kind & 2 != 0 {
+        assert_eq!(after.header().tags, tags);
+    }
+    if kind & 4 != 0 {
+        assert_eq!(after.header().chapters.len() as u64, count);
+    }
+    if kind & 24 != 0 {
+        // The reader only tells those of the first list, but the changes keep all of them.
+        let count = before.attachments().len() + usize::from(kind & 8 != 0);
+        assert!(after.attachments().len() + usize::from(kind & 16 != 0) >= count);
+    }
+    assert_eq!(after.header().tracks, before.header().tracks);
+    for _ in 0..=original.len() {
+        let (old, new) = (before.next_frame(), after.next_frame());
+        match (old, new) {
+            (Ok(Some(old)), Ok(Some(new))) => assert_eq!(old, new),
+            (Ok(None), Ok(None)) => break,
+            (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),
+            // An element that is broken at the end of the file looks like a file that was cut, until something follows it.
+            (Ok(None), Err(ParseError::Invalid { offset, .. })) if offset + 8 >= original.len() as u64 => break,
+            (old, new) => panic!("{old:?} became {new:?}"),
+        }
     }
 }
 

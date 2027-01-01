@@ -188,7 +188,7 @@ impl SegmentHeader {
         })
     }
 
-    fn validate(&self) -> Result<(), MuxError> {
+    pub(crate) fn validate(&self) -> Result<(), MuxError> {
         if self.timecode_scale_ns == 0 {
             return Err(MuxError::InvalidHeader("the timecode scale is zero"));
         }

@@ -60,7 +60,7 @@ impl Attachment {
     }
 
     /// Encodes everything up to the content, which comes last.
-    fn encode_start(&self) -> Vec<u8> {
+    pub(crate) fn encode_start(&self) -> Vec<u8> {
         let mut payload = Vec::new();
         if let Some(description) = &self.description {
             put_bytes(&mut payload, id::FILE_DESCRIPTION, description);
@@ -170,7 +170,11 @@ pub(crate) fn read_attachments(source: &mut AnySource<'_>, parent: Element, deta
 }
 
 /// Returns `None` for an attachment without content.
-fn read_attachment(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<Option<Attachment>> {
+pub(crate) fn read_attachment(
+    source: &mut AnySource<'_>,
+    parent: Element,
+    detail: Detail,
+) -> Result<Option<Attachment>> {
     let mut attachment = Attachment::new("", "", 0);
     let mut has_content = false;
     let mut position = parent.start;
