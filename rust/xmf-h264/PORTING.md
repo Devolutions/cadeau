@@ -156,10 +156,75 @@ The recording is a real one of 1920 × 1200 pixels. The synthetic desktop has 19
 
 | Decoder | First version | SSE2 | AVX2 |
 | --- | --- | --- | --- |
-| Recording | 1.31, 1.03, 1.16 | 0.92, 0.92, 0.87 | 0.94, 0.96, 0.88 |
-| Recording, CABAC | 1.03, 0.74, 0.95 | 0.79, 0.71, 0.76 | 0.81, 0.72, 0.76 |
-| Desktop | 1.34, 1.07, 1.19 | 0.93, 1.04, 0.92 | 0.97, 1.04, 0.93 |
-| Film | 1.55, 0.74, 1.38 | 1.12, 0.63, 1.01 | 1.03, 0.64, 0.93 |
-| Film, CABAC, 8 Mbit/s | 0.93, 0.65, 0.90 | 0.76, 0.60, 0.75 | 0.73, 0.59, 0.72 |
+| Recording | 1.31, 1.03, 1.16 | 0.92, 0.92, 0.87 | 0.97, 0.98, 0.92 |
+| Recording, CABAC | 1.03, 0.74, 0.95 | 0.79, 0.71, 0.76 | 0.81, 0.73, 0.79 |
+| Desktop | 1.34, 1.07, 1.19 | 0.93, 1.04, 0.92 | 0.95, 1.29, 0.98 |
+| Film | 1.55, 0.74, 1.38 | 1.12, 0.63, 1.01 | 1.04, 1.03, 1.00 |
+| Film, CABAC, 8 Mbit/s | 0.93, 0.65, 0.90 | 0.76, 0.60, 0.75 | 0.75, 0.75, 0.75 |
 
-With AVX2, all contents take less time in total than with openh264, except the film with medium and high complexity, which takes 2 to 3% more. The median frame of the film takes 6 to 11% more to encode.
+The last column of the decoder is newer than the others: it was measured with 60 frames of each content instead of 20, and after the other formats came. The start of the film, where this decoder is faster, counts less then.
+
+With AVX2, all contents take less time in total than with openh264, except the film: 2 to 3% more to encode with medium and high complexity, and up to 3% more to decode, if it has 100 frames or more. The median frame of the film takes 6 to 11% more to encode.
+
+## Encoder for remote desktops
+
+These are times in milliseconds for each frame after the first one: the median, the 95th percentile and the longest. openh264 is in its mode for screens, with the same bitrate, one slice for each thread, and a low complexity. The contents are synthetic. The last two columns have openh264 first, then this encoder without hints. The quality is higher here because the encoder uses what is left of the bitrate to make a still picture better.
+
+1920 × 1088, 10 Mbit/s, one thread:
+
+| Content | openh264 | Here | With hints | Bytes per frame | PSNR of the luma |
+| --- | --- | --- | --- | --- | --- |
+| Typing | 9.4, 9.6, 11.2 | 0.47, 0.69, 1.0 | 0.09, 0.14, 0.75 | 97, 183 | 45.5, 48.8 |
+| Scrolling | 11.5, 12.8, 13.0 | 6.3, 9.2, 9.5 | 7.8, 8.5, 8.6 | 5201, 7774 | 46.3, 49.1 |
+| Moving window | 17.0, 17.9, 25.6 | 2.0, 3.1, 7.4 | 1.4, 1.8, 2.4 | 2215, 2800 | 44.6, 47.9 |
+| Video in a part | 15.4, 15.6, 33.8 | 3.0, 3.1, 6.7 | 2.7, 2.8, 9.4 | 1885, 3648 | 43.9, 46.9 |
+| New screens | 48.9, 53.2, 53.2 | 16.6, 17.3, 17.4 | 17.5, 18.2, 18.3 | 39925, 36546 | 41.7, 49.6 |
+
+1920 × 1088, 10 Mbit/s, four threads:
+
+| Content | openh264 | Here | With hints | Bytes per frame | PSNR of the luma |
+| --- | --- | --- | --- | --- | --- |
+| Typing | 8.9, 9.2, 9.8 | 0.28, 0.34, 0.77 | 0.09, 0.14, 0.76 | 147, 183 | 45.5, 48.9 |
+| Scrolling | 10.2, 11.2, 11.7 | 3.6, 4.4, 4.4 | 3.2, 3.8, 4.0 | 5359, 7859 | 46.3, 49.2 |
+| Moving window | 9.4, 12.4, 16.9 | 1.1, 1.4, 2.4 | 0.67, 0.91, 1.1 | 3200, 2906 | 44.8, 48.1 |
+| Video in a part | 8.7, 9.2, 17.2 | 1.2, 1.3, 3.8 | 1.1, 1.2, 3.8 | 2246, 3802 | 44.1, 46.9 |
+| New screens | 16.4, 22.5, 22.7 | 5.5, 6.9, 7.0 | 5.5, 7.1, 7.3 | 39625, 36643 | 42.0, 49.6 |
+
+3840 × 2160, 20 Mbit/s, one thread:
+
+| Content | openh264 | Here | With hints | Bytes per frame | PSNR of the luma |
+| --- | --- | --- | --- | --- | --- |
+| Typing | 41.5, 49.2, 49.2 | 1.9, 4.6, 4.6 | 0.31, 3.2, 3.2 | 1016, 149 | 45.8, 51.2 |
+| Scrolling | 63.0, 76.5, 76.5 | 10.1, 35.3, 35.3 | 8.3, 10.2, 10.2 | 8118, 15168 | 46.4, 53.2 |
+| Moving window | 74.7, 104, 104 | 6.3, 10.7, 10.7 | 3.9, 8.2, 8.2 | 8989, 5230 | 45.0, 50.5 |
+| Video in a part | 62.8, 135, 135 | 12.1, 42.8, 42.8 | 10.1, 39.3, 39.3 | 9676, 16163 | 44.2, 48.2 |
+| New screens | 148, 158, 158 | 51.2, 57.3, 57.3 | 53.6, 56.9, 56.9 | 77460, 71786 | 42.9, 52.9 |
+
+3840 × 2160, 20 Mbit/s, four threads:
+
+| Content | openh264 | Here | With hints | Bytes per frame | PSNR of the luma |
+| --- | --- | --- | --- | --- | --- |
+| Typing | 39.6, 45.9, 45.9 | 1.0, 3.0, 3.0 | 0.34, 3.1, 3.1 | 1826, 165 | 46.6, 51.1 |
+| Scrolling | 43.6, 49.3, 49.3 | 4.7, 16.2, 16.2 | 4.0, 4.8, 4.8 | 8916, 15255 | 47.5, 53.1 |
+| Moving window | 53.4, 66.6, 66.6 | 2.5, 3.9, 3.9 | 2.0, 4.0, 4.0 | 10443, 5328 | 46.0, 50.3 |
+| Video in a part | 43.2, 89.9, 89.9 | 4.2, 16.7, 16.7 | 3.4, 15.0, 15.0 | 11165, 16445 | 44.8, 48.2 |
+| New screens | 80.3, 102, 102 | 19.2, 21.6, 21.6 | 18.1, 20.6, 20.6 | 76065, 73581 | 43.0, 52.8 |
+
+The next table has new screens of a real recording, with text, where every frame is another screen. The quantizer is fixed: 26 for openh264, and 24 here, which gives a better quality with about the same size. 4:4:4 is two views for each screen, and openh264 then has an encoder for each view. Its time for both is the sum of the two medians.
+
+| Content | openh264 | Here | Bytes per screen | PSNR of the luma |
+| --- | --- | --- | --- | --- |
+| 1920 × 1088, 4:2:0, one thread | 30.1, 38.7, 48.3 | 13.4, 18.9, 19.4 | 69862, 67742 | 43.2, 44.6 |
+| 1920 × 1088, 4:4:4, one thread | 47.2 | 25.2, 43.2, 45.5 | 99111, 100357 | 43.2 and 48.3, 44.6 and 49.7 |
+| 1920 × 1088, 4:2:0, four threads | 19.0, 24.8, 26.8 | 7.1, 9.7, 9.8 | 73500, 68221 | 43.2, 44.6 |
+| 1920 × 1088, 4:4:4, four threads | | 14.0, 20.6, 20.8 | 101112 | 44.6 and 49.7 |
+| 3840 × 2176, 4:2:0, four threads | 93.8, 122, 122 | 35.6, 56.4, 56.4 | 353123, 334793 | 43.0, 44.5 |
+
+**The longest frame.** A key frame costs about as much as a new screen, and its size has the limit of the other frames. With `FrameOptions::refresh`, the whole picture is new after 30 frames, and no frame takes long. These are the longest frames of a stream after its first one, with four threads, for typing and for a video in a part of the screen:
+
+| Size | Key frame | Refresh in 30 frames | Refresh in 10 frames |
+| --- | --- | --- | --- |
+| 1920 × 1088 | 5.0, 4.5 | 0.75, 3.5 | 0.81, 3.0 |
+| 3840 × 2160 | 11.6, 15.2 | 2.9, 13.4 | 2.9, 10.4 |
+
+A new screen is the worst case. With four threads and real screens, the longest one took 9.8 ms at 1920 × 1088, and 56 ms at 3840 × 2176, where the median is 30 to 36 ms.
