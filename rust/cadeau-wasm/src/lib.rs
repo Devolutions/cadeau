@@ -19,6 +19,8 @@ mod decode;
 mod decoder;
 #[cfg(feature = "encode")]
 mod encode;
+#[cfg(all(feature = "encode", feature = "opus"))]
+mod encode_sound;
 mod encoder;
 mod error;
 #[cfg(any(feature = "measure", not(target_arch = "wasm32")))]
@@ -35,7 +37,9 @@ pub mod speed;
 pub use decode::{DecodedSound, PictureDecoder, PictureInfo, SoundDecoder};
 pub use decoder::{Picture, WebmDecoder};
 #[cfg(feature = "encode")]
-pub use encode::{EncodedPicture, PictureEncoder, PictureEncoderOptions, SoundEncoder};
+pub use encode::{EncodedPicture, PictureEncoder, PictureEncoderOptions};
+#[cfg(all(feature = "encode", feature = "opus"))]
+pub use encode_sound::SoundEncoder;
 pub use encoder::{default_bitrate, Codec, EncoderOptions, Transparency, WebmEncoder};
 pub use error::Error;
 #[cfg(feature = "record")]

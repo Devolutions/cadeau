@@ -5,7 +5,7 @@ use core::time::Duration;
 use super::{milliseconds, Measure, HEIGHT, ROUNDS_OF_CODECS, WIDTH};
 use crate::pictures::Content;
 
-#[cfg(feature = "encode")]
+#[cfg(all(feature = "encode", feature = "codecs"))]
 const PICTURES: u32 = 10;
 
 /// Times of several steps, each of them in rounds of the same length.
@@ -66,14 +66,14 @@ pub(super) fn groups() -> Vec<String> {
     let mut groups = Vec::new();
     for content in [Content::Desktop, Content::Film] {
         let name = content.name();
-        if cfg!(feature = "encode") {
+        if cfg!(all(feature = "encode", feature = "codecs")) {
             groups.extend(["av1", "h264"].map(|codec| format!("media {codec} {name}")));
         }
         if cfg!(feature = "images") {
             groups.extend(["webp", "webp-lossless", "jpeg", "avif"].map(|format| format!("image {format} {name}")));
         }
     }
-    if cfg!(feature = "encode") {
+    if cfg!(all(feature = "encode", feature = "codecs")) {
         groups.push("media opus sound".to_owned());
     }
     groups
@@ -84,9 +84,9 @@ pub(super) fn groups() -> Vec<String> {
 pub(super) fn run([kind, what, content]: [&str; 3], clock: fn() -> Duration) -> Option<Vec<Measure>> {
     let content = Content::ALL.into_iter().find(|other| other.name() == content);
     match (kind, what, content) {
-        #[cfg(feature = "encode")]
+        #[cfg(all(feature = "encode", feature = "codecs"))]
         ("media", "opus", None) => Some(measure_opus(clock)),
-        #[cfg(feature = "encode")]
+        #[cfg(all(feature = "encode", feature = "codecs"))]
         ("media", codec, Some(content)) => Some(measure_video(crate::video_codec(codec).ok()?, content, clock)),
         #[cfg(feature = "images")]
         ("image", format, Some(content)) => measure_image(format, content, clock),
@@ -98,7 +98,7 @@ fn picture(content: Content, time: usize) -> Vec<u8> {
     content.picture(WIDTH as usize, HEIGHT as usize, time)
 }
 
-#[cfg(feature = "encode")]
+#[cfg(all(feature = "encode", feature = "codecs"))]
 fn measure_video(codec: xmf_media::VideoCodec, content: Content, clock: fn() -> Duration) -> Vec<Measure> {
     use crate::pixels::PixelFormat;
     use crate::{PictureDecoder, PictureEncoder, PictureEncoderOptions};
@@ -134,7 +134,7 @@ fn measure_video(codec: xmf_media::VideoCodec, content: Content, clock: fn() -> 
 }
 
 /// Measures the time for a second of sound.
-#[cfg(feature = "encode")]
+#[cfg(all(feature = "encode", feature = "codecs"))]
 fn measure_opus(clock: fn() -> Duration) -> Vec<Measure> {
     use crate::{SoundDecoder, SoundEncoder};
     use xmf_media::AudioCodec;

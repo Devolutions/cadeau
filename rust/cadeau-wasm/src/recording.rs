@@ -215,6 +215,7 @@ impl TrackInfo {
             let rate = audio.sample_rate as f32;
             info.sample_rate = rate;
         }
+        #[cfg(feature = "opus")]
         if let TrackCodec::Audio(_) = info.codec {
             let header = xmf_opus::StreamHeader::parse(&info.codec_private);
             info.codec_delay_ns = header.map_or(0, |header| header.codec_delay_ns());

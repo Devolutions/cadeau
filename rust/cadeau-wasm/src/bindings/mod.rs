@@ -12,6 +12,8 @@ mod copy;
 mod edit;
 #[cfg(feature = "encode")]
 mod encode;
+#[cfg(all(feature = "encode", feature = "opus"))]
+mod encode_sound;
 #[cfg(any(
     feature = "edit",
     feature = "encode",

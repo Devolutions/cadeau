@@ -1,6 +1,6 @@
 //! Measurements on made-up pictures. The native program `examples/speed.rs` and the page run the same code.
 
-#[cfg(any(feature = "encode", feature = "images"))]
+#[cfg(any(all(feature = "encode", feature = "codecs"), feature = "images"))]
 mod media;
 
 use core::time::Duration;
@@ -48,7 +48,7 @@ pub fn groups() -> Vec<String> {
             }
         }
     }
-    #[cfg(any(feature = "encode", feature = "images"))]
+    #[cfg(any(all(feature = "encode", feature = "codecs"), feature = "images"))]
     groups.extend(media::groups());
     groups
 }
@@ -70,9 +70,9 @@ pub fn run(group: &str, clock: fn() -> Duration) -> Vec<Measure> {
             let codec = match codec {
                 "vp8" => Codec::Vp8,
                 "vp9" => Codec::Vp9,
-                #[cfg(any(feature = "encode", feature = "images"))]
+                #[cfg(any(all(feature = "encode", feature = "codecs"), feature = "images"))]
                 kind => return media::run([kind, speed, content], clock).unwrap_or_default(),
-                #[cfg(not(any(feature = "encode", feature = "images")))]
+                #[cfg(not(any(all(feature = "encode", feature = "codecs"), feature = "images")))]
                 _ => return Vec::new(),
             };
             match Content::ALL.into_iter().find(|other| other.name() == content) {

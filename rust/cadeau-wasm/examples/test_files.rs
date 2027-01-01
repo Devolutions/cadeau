@@ -1,7 +1,7 @@
 //! Makes recordings, and what the native build makes of them, for `web/check-modules.mjs`. The modules must make the same bytes.
 //!
 //! ```sh
-//! cargo run --release -p cadeau-wasm --example test_files --features play,edit,convert,encode,images,record,sign -- FOLDER
+//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign -- FOLDER
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::similar_names)] // As in a test.

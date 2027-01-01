@@ -20,12 +20,18 @@ default = ["image", "webm"]
 webm = [] # Records and plays WebM with VP8 and VP9 only.
 image = ["dep:xmf-image"] # PNG and BMP.
 images = ["image", "xmf-image/avif", "xmf-image/jpeg", "xmf-image/webp"] # WebP, JPEG and AVIF.
-play = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4", "dep:xmf-opus"] # Reads recordings, and decodes all their codecs.
+play = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Reads recordings, and decodes them.
 edit = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Cuts, joins and repairs recordings without decoding them, and changes their key.
 convert = ["play"] # Encodes with other codecs, makes previews, hides areas, and finds still parts.
-encode = ["play"] # Encodes pictures and sound with all the codecs, for something else than a file.
-record = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-record", "dep:xmf-sign"] # Records with all the codecs, sound and events.
+encode = ["play"] # Encodes pictures and sound, for something else than a file.
+record = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-record", "dep:xmf-sign"] # Records pictures, sound and events.
 sign = ["dep:xmf-sign"] # Checks signatures.
+# Codecs of these modules. VP8 and VP9 are always there. Without its feature, a codec is an error, and files can still be copied.
+av1 = ["xmf-media?/av1", "xmf-record?/av1"]
+h264 = ["xmf-media?/h264", "xmf-record?/h264"]
+opus = ["dep:xmf-opus", "xmf-media?/opus", "xmf-record?/opus"]
+vorbis = ["xmf-media?/vorbis"]
+codecs = ["av1", "h264", "opus", "vorbis"]
 measure = ["webm"] # Exports the checksums and the measurements to JavaScript. They always exist in native builds.
 
 [lints]
@@ -35,10 +41,10 @@ workspace = true
 xmf-aes = { path = "../xmf-aes", optional = true }
 xmf-color = { path = "../xmf-color" }
 xmf-image = { path = "../xmf-image", default-features = false, optional = true }
-xmf-media = { path = "../xmf-media", optional = true }
+xmf-media = { path = "../xmf-media", default-features = false, optional = true }
 xmf-mp4 = { path = "../xmf-mp4", optional = true }
 xmf-opus = { path = "../xmf-opus", optional = true }
-xmf-record = { path = "../xmf-record", optional = true }
+xmf-record = { path = "../xmf-record", default-features = false, optional = true }
 xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }
@@ -56,8 +62,8 @@ xmf-opus = { path = "../xmf-opus" }
 
 [[example]]
 name = "test_files"
-required-features = ["edit", "convert", "encode", "images", "record", "sign"]
+required-features = ["codecs", "edit", "convert", "encode", "images", "record", "sign"]
 
 [[test]]
 name = "media"
-required-features = ["encode", "record"]
+required-features = ["codecs", "encode", "record"]

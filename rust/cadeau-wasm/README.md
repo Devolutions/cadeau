@@ -33,6 +33,25 @@ A page downloads what its package has, so choose the modules that it needs. They
 | `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.79 MB | 0.57 MB |
 | `sign` | Checks signatures | 1.17 MB | 0.35 MB |
 
+`--without` leaves out codecs, which is most of the size. VP8 and VP9 are always there:
+
+```
+node web/build.mjs --module play --without av1,vorbis
+```
+
+| Package | Size | gzip |
+| --- | ---: | ---: |
+| `play` | 3.14 MB | 1.03 MB |
+| `play` without AV1 | 2.08 MB | 0.69 MB |
+| `play` without AV1 and Vorbis | 1.94 MB | 0.64 MB |
+| `play` without AV1, H.264 and Vorbis | 1.58 MB | 0.53 MB |
+| `play` with VP8 and VP9 only | 1.39 MB | 0.45 MB |
+| `record` | 4.00 MB | 1.31 MB |
+| `record` without AV1 | 3.25 MB | 1.05 MB |
+| `record` without AV1 and H.264 | 2.88 MB | 0.93 MB |
+| `convert` without AV1 | 4.05 MB | 1.35 MB |
+| `encode` without AV1 | 3.31 MB | 1.13 MB |
+
 Without `--module`, a package has `image` and `webm`. Two modules in a package share their common parts.
 
 ## Recordings
