@@ -24,6 +24,7 @@ play = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4", "dep:xmf-opus"] # Reads r
 edit = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Cuts, joins and repairs recordings without decoding them, and changes their key.
 convert = ["play"] # Encodes with other codecs, makes previews, hides areas, and finds still parts.
 encode = ["play"] # Encodes pictures and sound with all the codecs, for something else than a file.
+record = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-record", "dep:xmf-sign"] # Records with all the codecs, sound and events.
 sign = ["dep:xmf-sign"] # Checks signatures.
 measure = ["webm"] # Exports the checksums and the measurements to JavaScript. They always exist in native builds.
 
@@ -37,6 +38,7 @@ xmf-image = { path = "../xmf-image", default-features = false, optional = true }
 xmf-media = { path = "../xmf-media", optional = true }
 xmf-mp4 = { path = "../xmf-mp4", optional = true }
 xmf-opus = { path = "../xmf-opus", optional = true }
+xmf-record = { path = "../xmf-record", optional = true }
 xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }
@@ -54,8 +56,8 @@ xmf-opus = { path = "../xmf-opus" }
 
 [[example]]
 name = "test_files"
-required-features = ["edit", "convert", "encode", "images", "sign"]
+required-features = ["edit", "convert", "encode", "images", "record", "sign"]
 
 [[test]]
 name = "media"
-required-features = ["encode"]
+required-features = ["encode", "record"]

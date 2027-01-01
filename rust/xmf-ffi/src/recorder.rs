@@ -154,6 +154,8 @@ impl XmfRecorder {
                     SigningSetting::Refused => return None,
                 },
                 date_utc_ns: date_utc_ns(),
+                first_track_uid: None,
+                encoder_clock: None,
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),

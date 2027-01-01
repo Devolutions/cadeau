@@ -18,7 +18,7 @@ import { gzipSync } from "node:zlib";
 
 const crate = dirname(dirname(fileURLToPath(import.meta.url)));
 const workspace = dirname(crate);
-const MODULES = ["image", "images", "webm", "play", "edit", "convert", "encode", "sign"];
+const MODULES = ["image", "images", "webm", "play", "edit", "convert", "encode", "record", "sign"];
 const { values, positionals: variants } = parseArgs({
   allowPositionals: true,
   options: { measure: { type: "boolean" }, module: { type: "string", multiple: true } },

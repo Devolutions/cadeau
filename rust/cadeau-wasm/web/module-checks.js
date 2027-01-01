@@ -196,6 +196,50 @@ const checks = {
     }
   },
 
+  async record({ module, file, add, copy }) {
+    const size = 160 * 96 * 4;
+    const pictures = await file("pictures.rgba");
+    const sound = new Float32Array((await file("sound.f32")).slice().buffer);
+    for (const codec of ["vp8", "vp9", "av1", "h264"]) {
+      const options = new module.RecorderOptions(codec, 160, 96);
+      options.frameRate = 10;
+      options.events = true;
+      options.followSize = codec === "av1";
+      options.fullColor = codec === "vp9";
+      options.indexFirst = codec === "vp9";
+      options.maxFrameInterval = 500;
+      options.setSound(codec === "vp9" ? 44100 : 48000, 2);
+      options.setTag("TITLE", "Test");
+      if (codec === "vp8") {
+        options.setKey(KEY, KEY_ID);
+        options.setSigningKey(SIGNING_KEY);
+      }
+      const record = (output) => {
+        const recorder = new module.Recorder(options, output);
+        const stream = [];
+        for (let i = 0; i < 12; i += 1) {
+          const now = 1000 + 120 * i;
+          const height = i < 8 ? 96 : 64;
+          const start = (i % 5) * size;
+          recorder.addPicture(pictures.slice(start, start + 160 * height * 4), 160, height, now);
+          recorder.addSound(sound, now, now);
+          if (i % 4 === 1) {
+            recorder.addEvent("window", `Title ${i}`, now - 10, now);
+          }
+          if (i === 7) {
+            recorder.flush(now + 50);
+          }
+          stream.push(recorder.takeOutput());
+        }
+        return { end: recorder.finish(1000 + 120 * 12 + 700), stream };
+      };
+      await copy(`record-file-${codec}`, async (output) => record(output).end);
+      options.live = true;
+      const { end, stream } = record();
+      add(`record-live-${codec}`, concat([...stream, end.takeData()]));
+    }
+  },
+
   async sign({ module, open, add }) {
     const key = module.publicKey(SIGNING_KEY);
     add("public.key", key);
@@ -231,9 +275,11 @@ function firstDifference(expected, data) {
 export async function checkModule(name, module, file, storage) {
   // The same date and the same random numbers as in the native program.
   Date.now = () => (978_307_200 + 800_000_000) * 1000;
+  performance.now = () => 0; // The speed of VP8 depends on it.
   crypto.getRandomValues = (array) => array.fill(9);
-  const results = new Map();
-  const add = (result, data) => results.set(result, typeof data === "string" ? new TextEncoder().encode(data) : data);
+  const results = [];
+  const add = (result, data, how = "") =>
+    results.push({ result, how, data: typeof data === "string" ? new TextEncoder().encode(data) : data });
   const open = async (input) => storage.open(await file(input));
   const copy = async (result, make) => {
     const output = await storage.create?.();
@@ -242,16 +288,16 @@ export async function checkModule(name, module, file, storage) {
   };
   await checks[name]({ module, file, open, copy, add });
   const different = [];
-  for (const [result, data] of results) {
+  for (const { result, how, data } of results) {
     const expected = await file(`expected/${result}`);
     const position = data.findIndex((byte, i) => byte !== expected[i]);
     if (position >= 0 || expected.length !== data.length) {
       const text = result.endsWith(".txt") ? firstDifference(expected, data) : ` from byte ${position}`;
-      different.push(`${result}${text}, ${data.length} bytes instead of ${expected.length}`);
+      different.push(`${result} ${how}${text}, ${data.length} bytes instead of ${expected.length}`);
     }
   }
   if (different.length) {
     throw new Error(`these are not as from the native build: ${different.join("; ")}`);
   }
-  return results.size;
+  return results.length;
 }

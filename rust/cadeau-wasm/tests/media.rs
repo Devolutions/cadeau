@@ -253,3 +253,92 @@ fn files_that_are_no_recordings_are_errors() {
         }
     }
 }
+
+mod record {
+    use std::io::Cursor;
+
+    use cadeau_wasm::pixels::PixelFormat;
+    use cadeau_wasm::{Environment, Recorder, RecorderOptions};
+    use xmf_record::Codec;
+
+    use super::*;
+
+    type File = Cursor<Vec<u8>>;
+
+    fn gray(level: u8) -> Vec<u8> {
+        vec![level; (WIDTH * HEIGHT * 4) as usize]
+    }
+
+    /// Records four pictures, with a sound and an event.
+    fn record(codec: Codec, file: Option<File>) -> Vec<u8> {
+        let mut options = RecorderOptions::new(codec, WIDTH, HEIGHT);
+        options.has_events = true;
+        options.set_sound(48_000, 1, None).unwrap();
+        options.set_tag("TITLE", "Test").unwrap();
+        let mut recorder = Recorder::new(&options, None, None, Environment::default(), file).unwrap();
+        let mut stream = Vec::new();
+        for (time, level) in (0..).step_by(200).zip([50, 100, 150, 200]) {
+            recorder
+                .add_picture(gray(level), PixelFormat::Rgba, WIDTH, HEIGHT, time)
+                .unwrap();
+            recorder.add_sound(&[0.1; 9600], time, time).unwrap();
+            stream.extend(recorder.take_output());
+        }
+        recorder.add_event("window", "Title", 610, 620).unwrap();
+        let (file, end) = recorder.finish(800).unwrap();
+        stream.extend(end.unwrap_or_default());
+        file.map_or(stream, Cursor::into_inner)
+    }
+
+    #[test]
+    fn recordings_have_their_pictures_sound_and_events() {
+        for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1, Codec::H264] {
+            for file in [Some(File::default()), None] {
+                let mut reader = open(record(codec, file));
+                let kinds: Vec<_> = reader.tracks().iter().map(|track| track.kind).collect();
+                assert_eq!(kinds.len(), 3, "{codec:?}: {kinds:?}");
+                let mut counts = [0; 3];
+                while let Some(frame) = reader.next_frame().unwrap() {
+                    counts[frame.track] += 1;
+                }
+                assert!(
+                    counts[0] >= 4 && counts[1] >= 39 && counts[2] == 1,
+                    "{codec:?}: {counts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_without_pictures_is_nothing() {
+        let options = RecorderOptions::new(Codec::Vp8, WIDTH, HEIGHT);
+        for file in [Some(File::default()), None] {
+            let recorder = Recorder::new(&options, None, None, Environment::default(), file).unwrap();
+            assert!(matches!(recorder.finish(10), Ok((None, None))));
+        }
+    }
+
+    #[test]
+    fn wrong_settings_and_pictures_are_errors() {
+        let new = |options: &RecorderOptions| {
+            Recorder::new(options, None, None, Environment::default(), Some(File::default()))
+        };
+        let options = |codec| RecorderOptions::new(codec, WIDTH, HEIGHT);
+        let mut slow = options(Codec::Vp8);
+        slow.frame_rate = 0;
+        assert!(new(&slow).is_err());
+        let mut color = options(Codec::Vp8);
+        color.has_full_color = true; // Only VP9 has it.
+        assert!(new(&color).is_err());
+        assert!(options(Codec::Vp8).set_sound(48_000, 3, None).is_err());
+        let mut recorder = new(&options(Codec::Vp8)).unwrap();
+        assert!(recorder
+            .add_picture(vec![0; 10], PixelFormat::Rgba, WIDTH, HEIGHT, 0)
+            .is_err());
+        assert!(recorder
+            .add_picture(vec![0; 10], PixelFormat::Rgba, u32::MAX, u32::MAX, 0)
+            .is_err());
+        assert!(recorder.add_sound(&[0.0; 100], 0, 0).is_err());
+        assert!(recorder.add_event("window", "Title", 0, 0).is_err());
+    }
+}

@@ -168,11 +168,25 @@ impl VideoEncoder {
     ///
     /// Fails when the codec [is not supported](VideoCodec::is_supported) or does not support the settings, or without enough memory.
     pub fn new(codec: VideoCodec, settings: EncoderSettings) -> Result<Self, EncodeError> {
+        Self::with_clock(codec, settings, None)
+    }
+
+    /// Creates an encoder with the clock that VP8 uses for [live](EncoderSettings::is_live) pictures, which gives the time since any
+    /// origin. Without one, it is the clock of Rust. In a browser, there is none: VP8 then always has its best quality.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`new`](Self::new).
+    pub fn with_clock(
+        codec: VideoCodec,
+        settings: EncoderSettings,
+        clock: Option<fn() -> Duration>,
+    ) -> Result<Self, EncodeError> {
         if settings.chroma == Chroma::I444 && codec != VideoCodec::Vp9 {
             return Err(EncodeError::Unsupported("only VP9 has the color of each pixel"));
         }
         Ok(Self(match codec {
-            VideoCodec::Vp8 => Box::new(vp8(settings)?),
+            VideoCodec::Vp8 => Box::new(vp8(settings, clock)?),
             VideoCodec::Vp9 => Box::new(vp9(settings)?),
             #[cfg(feature = "av1")]
             VideoCodec::Av1 => Box::new(Av1Encoder::new(settings)?),
@@ -214,7 +228,7 @@ impl VideoEncoder {
 const BAD_SETTINGS: EncodeError = EncodeError::Unsupported("the size or another setting is out of range");
 const BAD_COLORS: EncodeError = EncodeError::Unsupported("the codec cannot tell these colors");
 
-fn vp8(settings: EncoderSettings) -> Result<xmf_vp8::Encoder, EncodeError> {
+fn vp8(settings: EncoderSettings, clock: Option<fn() -> Duration>) -> Result<xmf_vp8::Encoder, EncodeError> {
     let mut config = xmf_vp8::EncoderConfig::new(settings.width, settings.height);
     config.timebase = xmf_vp8::Timebase {
         numerator: 1,
@@ -234,7 +248,11 @@ fn vp8(settings: EncoderSettings) -> Result<xmf_vp8::Encoder, EncodeError> {
         // The best quality that it has.
         config.speed = xmf_vp8::Speed::Fixed(4);
     }
-    xmf_vp8::Encoder::new(config).map_err(|error| match error {
+    let encoder = match clock {
+        Some(clock) => xmf_vp8::Encoder::with_clock(config, clock),
+        None => xmf_vp8::Encoder::new(config),
+    };
+    encoder.map_err(|error| match error {
         xmf_vp8::ConfigError::OutOfMemory => EncodeError::OutOfMemory,
         _ => BAD_SETTINGS,
     })

@@ -1,5 +1,6 @@
 //! Writes the encoded frames of a recording.
 
+use core::num::NonZeroU32;
 use std::io::{self, Seek, Write};
 use std::mem;
 
@@ -57,6 +58,9 @@ pub struct WriterConfig {
     pub has_cues_first: bool,
     /// Date of a WebM file, in nanoseconds since the start of 2001.
     pub date_utc_ns: Option<i64>,
+    /// Number of the first track of a WebM file, which should be another one in each file. The next tracks follow. The default is a
+    /// random number, but the ones of Rust are not in a browser.
+    pub first_track_uid: Option<NonZeroU32>,
 }
 
 /// Writes a recording to a file or to a stream.
@@ -349,6 +353,11 @@ impl<W: Write> WebmWriter<W> {
                 if signing_key.is_some() {
                     // After the encryption: anyone must be able to check the file.
                     header.add_track(Track::signatures())?;
+                }
+                if let Some(first) = self.config.first_track_uid {
+                    for (track, uid) in header.tracks.iter_mut().zip(u64::from(first.get())..) {
+                        track.uid = Some(uid);
+                    }
                 }
                 let mut muxer = (self.create)(output, header)?;
                 if let Some(key) = encryption {

@@ -1,6 +1,7 @@
 //! Encodes frames, and writes them.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::io::{self, Seek, Write};
 
 use xmf_color::{Plane, Size};
@@ -96,6 +97,11 @@ pub struct RecordingConfig {
     pub signing_key: Option<Signer>,
     /// Date of a WebM file, in nanoseconds since the start of 2001.
     pub date_utc_ns: Option<i64>,
+    /// Number of the first track of a WebM file, which should be another one in each file. The default is a random number, but the ones
+    /// of Rust are not in a browser.
+    pub first_track_uid: Option<NonZeroU32>,
+    /// Clock for the speed of VP8, where Rust has none. It gives the time since any origin.
+    pub encoder_clock: Option<fn() -> Duration>,
 }
 
 impl RecordingConfig {
@@ -107,7 +113,7 @@ impl RecordingConfig {
             chroma: self.chroma,
             ..EncoderSettings::screen(width, height, self.frame_rate, self.quality)
         };
-        VideoEncoder::new(self.codec.video(), settings).ok()
+        VideoEncoder::with_clock(self.codec.video(), settings, self.encoder_clock).ok()
     }
 }
 
@@ -250,6 +256,7 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
             signing_key: config.signing_key.take(),
             has_cues_first: config.has_cues_first,
             date_utc_ns: config.date_utc_ns,
+            first_track_uid: config.first_track_uid,
         };
         let writer = RecordingWriter::new(writer, destination);
         let frame_duration = u64::from(1000 / config.frame_rate);

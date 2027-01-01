@@ -181,6 +181,7 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
+ "xmf-record",
  "xmf-sign",
  "xmf-vp8",
  "xmf-vp9",

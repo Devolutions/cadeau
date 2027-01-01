@@ -14,7 +14,7 @@ use xmf_webm::{
 
 use super::copy::{buffered, RecordingCopy};
 use super::js::{js_error, message, to_ms, to_ns, to_number};
-use super::key::key;
+use super::key::{key, random_u64};
 use super::sink::Output;
 use super::storage::{FileAccess, Input, RecordingSource};
 
@@ -344,19 +344,6 @@ fn old_key_id(header: &SegmentHeader, has_key: bool) -> Result<Option<Vec<u8>>, 
         Some(track) if has_key && id.is_none() => Err(ParseError::WrongKey { track }),
         _ => Ok(id.cloned()),
     }
-}
-
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues, catch)]
-    fn get_random_values(bytes: &mut [u8]) -> Result<(), JsValue>;
-}
-
-/// Returns a random number for a key.
-fn random_u64() -> Result<u64, JsError> {
-    let mut bytes = [0; 8];
-    get_random_values(&mut bytes).map_err(|_| JsError::new("the browser gave no random number"))?;
-    Ok(u64::from_ne_bytes(bytes))
 }
 
 /// Converts a size, whose fraction is ignored.

@@ -1,7 +1,7 @@
 //! Makes recordings, and what the native build makes of them, for `web/check-modules.mjs`. The modules must make the same bytes.
 //!
 //! ```sh
-//! cargo run --release -p cadeau-wasm --example test_files --features play,edit,convert,encode,images,sign -- FOLDER
+//! cargo run --release -p cadeau-wasm --example test_files --features play,edit,convert,encode,images,record,sign -- FOLDER
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::similar_names)] // As in a test.
@@ -13,7 +13,9 @@
 mod recordings;
 
 use core::fmt::Write as _;
+use core::num::NonZeroU32;
 use core::ops::ControlFlow;
+use core::time::Duration;
 use std::fs;
 use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +23,8 @@ use std::path::{Path, PathBuf};
 use cadeau_wasm::pictures::{hide_outside_of_disc, Content};
 use cadeau_wasm::pixels::{swap_red_blue, PixelFormat};
 use cadeau_wasm::{
-    PictureDecoder, PictureEncoder, PictureEncoderOptions, RecordingReader, SoundDecoder, SoundEncoder, TrackCodec,
-    Transparency, WebmEncoder,
+    Environment, PictureDecoder, PictureEncoder, PictureEncoderOptions, Recorder, RecorderOptions, RecordingReader,
+    SoundDecoder, SoundEncoder, TrackCodec, Transparency, WebmEncoder,
 };
 use recordings::{Packet, HEIGHT, PICTURES, STEP_NS, WIDTH};
 use xmf_aes::Aes128;
@@ -33,6 +35,7 @@ use xmf_media::{
     ActivityDetector, Container, Converter, ConverterSettings, FileSource, MaxSize, PictureChecker, Preview,
     PreviewMode, RedactArea, Redactor, Silence, StillFinder, VideoCodec,
 };
+use xmf_record::{Codec, FileKey, Signer};
 use xmf_webm::{
     Chapter, CodecId, Encryption, Frame, Muxer, Reader, Recording, Recovery, RemuxOptions, SplitLimits, Tag, TextCue,
     TextKind, Track,
@@ -62,7 +65,7 @@ fn transparent(codec: cadeau_wasm::Codec) -> Vec<u8> {
     let mut options = cadeau_wasm::EncoderOptions::new(codec, WIDTH, HEIGHT);
     options.transparency = Some(Transparency::KeepColors);
     options.speed = Some(4);
-    let mut encoder = WebmEncoder::new(&options, || core::time::Duration::ZERO).unwrap();
+    let mut encoder = WebmEncoder::new(&options, || Duration::ZERO).unwrap();
     for (time, number) in (0..u64::from(PICTURES)).zip(0..) {
         let mut pixels = Content::Film.picture(WIDTH as usize, HEIGHT as usize, number);
         hide_outside_of_disc(&mut pixels, WIDTH as usize, HEIGHT as usize, number);
@@ -474,6 +477,72 @@ fn encode(folder: &Folder) {
     folder.expect("encode-opus", &file);
 }
 
+/// Records the same pictures, sound and events with each codec, to a file and as a stream. `encode` made the pictures and the sound.
+fn record(folder: &Folder) {
+    const START: u64 = 1000;
+    const STEP: u64 = 120;
+    let bytes = fs::read(folder.0.join("sound.f32")).unwrap();
+    let sound: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+        .collect();
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1, Codec::H264] {
+        for is_live in [false, true] {
+            let mut options = RecorderOptions::new(codec, WIDTH, HEIGHT);
+            options.frame_rate = 10;
+            options.has_events = true;
+            options.follows_size = codec == Codec::Av1;
+            options.has_full_color = codec == Codec::Vp9;
+            options.has_index_first = codec == Codec::Vp9;
+            options.max_frame_interval = NonZeroU32::new(500);
+            let rate = if codec == Codec::Vp9 { 44_100 } else { 48_000 };
+            options.set_sound(rate, 2, None).unwrap();
+            options.set_tag("TITLE", "Test").unwrap();
+            let key = || FileKey::new(Encryption::new(KEY_ID.to_vec()), Aes128::new(&KEY), RANDOM);
+            let signer = || Signer::new(xmf_sign::SigningKey::new(&SIGNING_KEY).unwrap());
+            let environment = Environment {
+                date_utc_ns: Some(DATE_NS),
+                random: NonZeroU32::new(0x0909_0909),
+                clock: Some(|| Duration::ZERO),
+            };
+            let mut recorder = Recorder::new(
+                &options,
+                (codec == Codec::Vp8).then(key),
+                (codec == Codec::Vp8).then(signer),
+                environment,
+                (!is_live).then(memory),
+            )
+            .unwrap();
+            let mut stream = Vec::new();
+            for index in 0..12 {
+                let now = START + STEP * index;
+                // The size changes once.
+                let height = if index < 8 { HEIGHT } else { HEIGHT - 32 };
+                let pixels = Content::Film.picture(WIDTH as usize, HEIGHT as usize, index as usize % 5);
+                let pixels = pixels[..(WIDTH * height * 4) as usize].to_vec();
+                recorder
+                    .add_picture(pixels, PixelFormat::Rgba, WIDTH, height, now)
+                    .unwrap();
+                recorder.add_sound(&sound, now, now).unwrap();
+                if index % 4 == 1 {
+                    recorder
+                        .add_event("window", &format!("Title {index}"), now - 10, now)
+                        .unwrap();
+                }
+                if index == 7 {
+                    recorder.flush(now + 50).unwrap();
+                }
+                stream.extend(recorder.take_output());
+            }
+            let (file, end) = recorder.finish(START + STEP * 12 + 700).unwrap();
+            stream.extend(end.unwrap_or_default());
+            let file = file.map_or(stream, Cursor::into_inner);
+            let kind = if is_live { "live" } else { "file" };
+            folder.expect(&format!("record-{kind}-{codec:?}").to_lowercase(), &file);
+        }
+    }
+}
+
 fn sign(folder: &Folder, signed: &[u8]) {
     folder.write("signed.webm", signed);
     let mut changed = signed.to_vec();
@@ -518,6 +587,7 @@ fn main() {
     folder.expect("finish.mp4", &mp4.remux(Vec::new()).unwrap());
     convert(&folder, &file);
     encode(&folder);
+    record(&folder);
     images(&folder);
     sign(&folder, &all(Protection::Signed));
 }

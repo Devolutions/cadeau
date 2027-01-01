@@ -5,28 +5,38 @@
 
 #[cfg(feature = "convert")]
 mod convert;
-#[cfg(any(feature = "convert", feature = "edit"))]
+#[cfg(any(feature = "convert", feature = "edit", feature = "record"))]
+#[allow(dead_code)] // Each feature needs only some of it.
 mod copy;
 #[cfg(feature = "edit")]
 mod edit;
 #[cfg(feature = "encode")]
 mod encode;
-#[cfg(any(feature = "edit", feature = "encode", feature = "play", feature = "sign"))]
+#[cfg(any(
+    feature = "edit",
+    feature = "encode",
+    feature = "play",
+    feature = "record",
+    feature = "sign",
+    feature = "webm"
+))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod js;
-#[cfg(any(feature = "edit", feature = "play"))]
+#[cfg(any(feature = "edit", feature = "play", feature = "record"))]
+#[allow(dead_code)] // Each feature needs only some of it.
 mod key;
 #[cfg(feature = "play")]
 mod play;
+#[cfg(feature = "record")]
+mod record;
 #[cfg(feature = "sign")]
 mod sign;
-#[cfg(any(feature = "convert", feature = "edit"))]
+#[cfg(any(feature = "convert", feature = "edit", feature = "record"))]
+#[allow(dead_code)] // Each feature needs only some of it.
 mod sink;
-#[cfg(any(feature = "edit", feature = "play", feature = "sign"))]
+#[cfg(any(feature = "edit", feature = "play", feature = "record", feature = "sign"))]
+#[allow(dead_code)] // Each feature needs only some of it.
 mod storage;
-
-#[cfg(feature = "webm")]
-use core::time::Duration;
 
 #[cfg(feature = "webm")]
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -34,22 +44,11 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{Clamped, JsError};
 
 #[cfg(feature = "webm")]
+use self::js::clock;
+#[cfg(feature = "webm")]
 use crate::pixels::{self, PixelFormat};
 #[cfg(feature = "webm")]
 use crate::{Codec, EncoderOptions, Error, Transparency};
-
-#[cfg(feature = "webm")]
-#[wasm_bindgen]
-extern "C" {
-    /// Exists in pages and in workers. `std::time::Instant` does not work on this platform.
-    #[wasm_bindgen(js_namespace = performance)]
-    fn now() -> f64;
-}
-
-#[cfg(feature = "webm")]
-fn clock() -> Duration {
-    Duration::try_from_secs_f64(now() / 1000.0).unwrap_or_default()
-}
 
 #[cfg(feature = "webm")]
 fn codec_from_name(name: &str) -> Result<Codec, JsError> {

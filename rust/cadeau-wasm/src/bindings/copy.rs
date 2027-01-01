@@ -57,6 +57,14 @@ impl RecordingCopy {
         }
     }
 
+    pub(super) fn from_bytes(data: Option<Vec<u8>>) -> Self {
+        Self {
+            data,
+            times: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
     pub(super) fn from_buffered(output: Buffered) -> Result<Self, JsError> {
         let output = output.into_inner().map_err(|error| js_error(error.into_error()))?;
         Ok(Self::new(output))

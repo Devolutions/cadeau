@@ -136,6 +136,7 @@ impl ClipWriter {
             signing_key: None,
             has_cues_first: false,
             date_utc_ns: date_utc_ns(),
+            first_track_uid: None,
         };
         let output = Destination::File(path.to_owned()).open().map_err(|_| ERROR_WRITE)?;
         let writer = RecordingWriter::new(config, output);

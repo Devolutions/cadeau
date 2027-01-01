@@ -29,6 +29,7 @@ A page downloads what its package has, so choose the modules that it needs. They
 | `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.72 MB | 1.59 MB |
 | `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.37 MB | 0.80 MB |
 | `image` | PNG and BMP | 0.25 MB | 0.10 MB |
+| `record` | Records with the four codecs, sound, events, tags, keys and signatures | 4.00 MB | 1.31 MB |
 | `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.79 MB | 0.57 MB |
 | `sign` | Checks signatures | 1.17 MB | 0.35 MB |
 
@@ -82,6 +83,25 @@ const hidden = redactor.run().takeData(); // look at it before you give it to so
 
 checkSignatures(file, publicKey).result === "complete";               // module sign
 ```
+
+The module `record` is the recorder of the native library: VP8, VP9 and AV1 in WebM, H.264 in MP4, with sound in Opus, events, tags,
+encryption and signatures.
+
+```js
+const options = new RecorderOptions("vp9", canvas.width, canvas.height); // or "vp8", "av1", "h264"
+options.setSound(audioContext.sampleRate, 2);
+options.events = true;
+options.setTag("TITLE", "Session 12");
+const recorder = new Recorder(options, await handle.createSyncAccessHandle()); // without a file, this stays in memory
+
+recorder.addPicture(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, performance.now());
+recorder.addSound(samples, timeOfFirstSample, performance.now()); // Float32Array, where the channels alternate
+recorder.addEvent("window", "Title of the window", performance.now(), performance.now());
+const wait = recorder.timeout(performance.now()); // if nothing comes in this time, call recorder.flush(performance.now())
+recorder.finish(performance.now());
+```
+
+With `options.live = true`, there is no file: `takeOutput()` gives the next bytes of a stream, and `finish().takeData()` the last ones.
 
 The module `encode` gives encoded pictures and sound for something else than a file, such as a connection:
 
@@ -157,8 +177,8 @@ Colors are not multiplied by alpha, as in `ImageData`. Both videos are encoded o
 ## Differences with the native libraries
 
 - `std::time::Instant` does not exist here: the automatic speed of VP8 uses `performance.now()`.
-- The recorder with its named pipes and files (`xmf-stream`, `xmf-ffi`) is not included. The application gives the time of each
-  picture. The module `encode` has encoders for all the codecs, but nothing writes their result in a file yet.
+- The recorder is the same (`xmf-record`), but named pipes (`xmf-stream`) do not exist here: the page sends the bytes of a stream. The page also
+  gives the time with each call.
 - The random numbers for a new key come from `crypto.getRandomValues`, and the dates from `Date.now`.
 - The packets and the samples are the same. `tests/data/checksums.txt` has checksums from a native build, which the native tests,
   `web/check.mjs` and the page compare. `web/check-modules.mjs` compares what the modules make with the files of

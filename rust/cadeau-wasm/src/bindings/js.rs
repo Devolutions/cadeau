@@ -1,5 +1,6 @@
 //! What JavaScript has, and conversions of its values.
 
+use core::time::Duration;
 use std::error::Error;
 
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -11,6 +12,15 @@ const NANOSECONDS_PER_MILLISECOND: f64 = 1e6;
 extern "C" {
     #[wasm_bindgen(js_name = String)]
     fn to_string(value: &JsValue) -> String;
+
+    /// Exists in pages and in workers. `std::time::Instant` does not work on this platform.
+    #[wasm_bindgen(js_namespace = performance)]
+    fn now() -> f64;
+}
+
+/// Returns the time since the start of the page or of the worker.
+pub(super) fn clock() -> Duration {
+    Duration::try_from_secs_f64(now() / 1000.0).unwrap_or_default()
 }
 
 /// Returns the message of an error of JavaScript.
