@@ -11,6 +11,7 @@ use xmf_media::{
     Container, Converter, ConverterSettings, Error, RedactArea, RedactError, Redactor, RewriteError, VideoCodec,
     VideoDecoder, VideoFile,
 };
+use xmf_mp4::Recording;
 use xmf_webm::{check_event_list, EventListCheck, Reader, Track, TrackSettings};
 
 use super::media::TemporaryFile;
@@ -191,7 +192,7 @@ fn check_packets(copy: &Path, has_area: bool, silent_time: Option<Range<u64>>) {
     };
     let mut file = File::open(copy).expect("the copy exists");
     if Container::detect(&mut file).expect("the copy has a format") == Container::Mp4 {
-        let recording = xmf_mp4::Recording::parse(file).expect("the copy is valid");
+        let recording = Recording::parse(file).expect("the copy is valid");
         let mut frames = recording.into_frames();
         while let Ok(Some(frame)) = frames.next_frame() {
             if frame.track == xmf_mp4::Track::Audio {
@@ -284,12 +285,29 @@ pub(crate) fn redact(data: &[u8]) {
     });
 }
 
-/// Returns the packets of the video of a copy, with their times, or `None` if there is no copy.
-fn packets(copy: &Path) -> Option<Vec<(u64, bool, Vec<u8>)>> {
-    let mut file = VideoFile::open(copy).ok()?;
+/// Track, time and content of a packet.
+type CopiedPacket = (u8, u64, bool, Vec<u8>);
+
+/// Returns all the packets of a copy, or `None` if there is no copy.
+fn packets(copy: &Path) -> Option<Vec<CopiedPacket>> {
+    let file = fs::read(copy).expect("there is a file");
     let mut packets = Vec::new();
-    while let Some(packet) = file.next_packet().expect("the copy is right") {
-        packets.push((packet.time_ns, packet.is_key_frame, packet.data.to_vec()));
+    if let Ok(mut reader) = Reader::new(Cursor::new(&file)) {
+        while let Some(packet) = reader.next_frame().expect("the copy is right") {
+            let frame = packet.frame;
+            let data = frame.data.to_vec();
+            packets.push((frame.track.get(), frame.timestamp_ns, frame.is_keyframe, data));
+        }
+    } else {
+        let mut frames = Recording::parse(Cursor::new(&file)).ok()?.into_frames();
+        while let Some(frame) = frames.next_frame().expect("the copy is right") {
+            let track = match frame.track {
+                xmf_mp4::Track::Video => 1,
+                xmf_mp4::Track::Audio => 2,
+                _ => 3,
+            };
+            packets.push((track, frame.timestamp_ns, frame.is_keyframe, frame.data.to_vec()));
+        }
     }
     Some(packets)
 }
@@ -320,15 +338,8 @@ pub(crate) fn convert(data: &[u8]) {
         // the time of the conversion.
         if choice >= 200 && threads.is_some_and(|threads| threads.get() > 1) {
             let first = packets(copy);
-            let first_file = fs::read(copy).expect("there is a file");
             assert_eq!(result, convert(NonZeroUsize::new(1)));
             assert!(first == packets(copy), "the threads change the copy");
-            // The other tracks are only compared in WebM.
-            let second = fs::read(copy).expect("there is a file");
-            assert!(
-                webm_packets(&first_file) == webm_packets(&second),
-                "the threads change a track of the copy"
-            );
         }
         if result.0.is_err() {
             return check_unchanged(copy);
@@ -337,27 +348,12 @@ pub(crate) fn convert(data: &[u8]) {
         let is_right = decode(copy, |shown| times.push(shown.time_ns));
         assert!(is_right, "the copy is damaged");
         assert!(!times.is_empty());
-        check_times(original, &times, result.1);
+        check_times(original, copy, &times, result.1);
     });
 }
 
-/// Track, time and content of a packet.
-type WebmPacket = (u8, u64, bool, Vec<u8>);
-
-/// Returns the packets of a copy, or `None` if it is an MP4 file.
-fn webm_packets(file: &[u8]) -> Option<Vec<WebmPacket>> {
-    let mut reader = Reader::new(Cursor::new(file)).ok()?;
-    let mut packets = Vec::new();
-    while let Some(packet) = reader.next_frame().expect("the copy is valid") {
-        let frame = packet.frame;
-        let track = frame.track.get();
-        packets.push((track, frame.timestamp_ns, frame.is_keyframe, frame.data.to_vec()));
-    }
-    Some(packets)
-}
-
 /// Checks that a copy has the pictures of a file at their times, whatever encoded them.
-fn check_times(original: &Path, times: &[u64], lost_pictures: u64) {
+fn check_times(original: &Path, copy: &Path, times: &[u64], lost_pictures: u64) {
     /// The library shows a picture again after this time.
     const MAX_SHOWN_NS: u64 = 5 * 3600 * 1_000_000_000;
 
@@ -373,8 +369,8 @@ fn check_times(original: &Path, times: &[u64], lost_pictures: u64) {
     };
     let mut last_ns = 0;
     loop {
-        let (data, time_ns) = match file.next_packet() {
-            Ok(Some(packet)) => (packet.data, packet.time_ns),
+        let (data, time_ns, is_marked) = match file.next_packet() {
+            Ok(Some(packet)) => (packet.data, packet.time_ns, packet.is_key_frame),
             Ok(None) => break,
             Err(_) => {
                 is_right = false;
@@ -383,7 +379,10 @@ fn check_times(original: &Path, times: &[u64], lost_pictures: u64) {
         };
         // Times can go back in a damaged file. The library then uses the last one.
         last_ns = time_ns.max(last_ns);
-        if codec.is_key_frame(data) {
+        let is_key_frame = codec.is_key_frame(data);
+        // The library only starts where both the file and the stream have one.
+        is_right &= is_marked == is_key_frame;
+        if is_key_frame {
             // Otherwise, VP8 accepts key frames that are incomplete.
             decoder.flush();
             take(&mut decoder);
@@ -396,6 +395,14 @@ fn check_times(original: &Path, times: &[u64], lost_pictures: u64) {
     take(&mut decoder);
     // Of two pictures with the same time, the first one is never shown.
     expected.dedup();
+    let container = File::open(copy).map(|mut file| Container::detect(&mut file).ok());
+    if container.expect("there is a copy") == Some(Container::Mp4) {
+        // These files always start at zero.
+        let first_ns = expected.first().copied().unwrap_or(0);
+        expected
+            .iter_mut()
+            .for_each(|time_ns| *time_ns = time_ns.saturating_sub(first_ns));
+    }
     let is_long = |pair: &[u64]| pair[1] - pair[0] >= MAX_SHOWN_NS;
     if expected.windows(2).any(is_long) {
         return;
@@ -406,9 +413,12 @@ fn check_times(original: &Path, times: &[u64], lost_pictures: u64) {
     );
     if is_right {
         assert_eq!(lost_pictures, 0, "pictures are lost");
-        let is_same = |(time, expected): (&u64, &u64)| time.abs_diff(*expected) <= MAX_TIME_ERROR_NS;
+        // The file can tell that it ends long after its last picture.
+        let last_ns = expected.last().copied().unwrap_or(0);
+        let repeated = (1..).map(|count| last_ns.saturating_add(count * MAX_SHOWN_NS));
+        let is_same = |(time, expected): (&u64, u64)| time.abs_diff(expected) <= MAX_TIME_ERROR_NS;
         assert!(
-            times.len() == expected.len() && times.iter().zip(&expected).all(is_same),
+            times.len() >= expected.len() && times.iter().zip(expected.iter().copied().chain(repeated)).all(is_same),
             "other times: {times:?}, not {expected:?}"
         );
     }
@@ -434,6 +444,6 @@ mod tests {
             count(redact, seeds::media_redact()),
             count(convert, seeds::media_convert()),
         );
-        assert_eq!(counts, (12, 16), "files are not copied any more");
+        assert_eq!(counts, (14, 21), "files are not copied any more");
     }
 }

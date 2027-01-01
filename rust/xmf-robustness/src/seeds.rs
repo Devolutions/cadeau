@@ -1185,9 +1185,10 @@ pub(crate) fn media_rewrite() -> Vec<Seed> {
 
 /// Files with pictures, after the options of a target: two of them for each file.
 fn videos_with(options: &[&[u8]]) -> Vec<Seed> {
-    let files = videos()
-        .into_iter()
-        .chain([mp4_file(xmf_mp4::Codec::H264, false, false, usize::MAX)]);
+    let files = videos().into_iter().chain([
+        mp4_file(xmf_mp4::Codec::H264, false, false, usize::MAX),
+        mp4_file(xmf_mp4::Codec::Vp9, false, false, usize::MAX),
+    ]);
     let options = options.iter().cycle();
     files
         .flat_map(|file| [file.clone(), file])
@@ -1286,14 +1287,19 @@ fn layered(is_opaque: bool) -> Vec<u8> {
 
 pub(crate) fn media_convert() -> Vec<Seed> {
     let mut seeds = videos_with(&[&[0, 4, 200], &[1, 8, 20], &[2, 1, 60], &[3, 4, 30]]);
-    // Each group of pictures is long enough to be encoded by another thread.
-    let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
-    for (codec, options) in codecs
-        .into_iter()
-        .zip([[1, 219, 30], [3, 229, 90], [0, 239, 60], [2, 235, 7]])
-    {
+    // Each group of pictures is long enough to be encoded by another thread. The copies are in both formats.
+    let options = [
+        [1, 219, 30],
+        [6, 229, 90],
+        [0, 239, 60],
+        [5, 235, 7],
+        [3, 219, 30],
+        [4, 229, 2],
+        [2, 239, 60],
+    ];
+    for (file, options) in meetings(12_000 * MS).into_iter().zip(options) {
         seeds.push(Seed {
-            data: [&options[..], &meeting(codec, 12_000 * MS)].concat(),
+            data: [&options[..], &file].concat(),
             starts: vec![0, options.len()],
         });
     }
@@ -1301,10 +1307,8 @@ pub(crate) fn media_convert() -> Vec<Seed> {
 }
 
 pub(crate) fn media_still() -> Vec<Seed> {
-    let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
-    codecs
+    meetings(200 * MS)
         .into_iter()
-        .map(|codec| meeting(codec, 200 * MS))
         .flat_map(|file| [[0, 20], [1, 45]].map(|options| [&options[..], &file].concat()))
         .map(|data| Seed {
             data,
@@ -1316,10 +1320,19 @@ pub(crate) fn media_still() -> Vec<Seed> {
 /// Number of pictures of a [`meeting`]. Every sixth one is a key frame.
 const MEETING_LEN: usize = 24;
 
-/// Makes a recording where nothing happens most of the time: MP4 for H.264, and WebM for the others.
+/// Makes a [`meeting`] in each codec, in MP4 and in WebM if it can have the codec.
+fn meetings(step_ns: u64) -> Vec<Vec<u8>> {
+    use VideoCodec::{Av1, Vp8, Vp9, H264};
+
+    let webm = [Vp8, Vp9, Av1].map(|codec| meeting(codec, step_ns, false));
+    let mp4 = [Vp8, Vp9, Av1, H264].map(|codec| meeting(codec, step_ns, true));
+    webm.into_iter().chain(mp4).collect()
+}
+
+/// Makes a recording where nothing happens most of the time.
 ///
 /// The picture changes twice, there is an event between these changes, and someone speaks near the end.
-fn meeting(codec: VideoCodec, step_ns: u64) -> Vec<u8> {
+fn meeting(codec: VideoCodec, step_ns: u64, is_mp4: bool) -> Vec<u8> {
     const SIZE: (u32, u32) = (64, 48);
     const CHANGES: [usize; 2] = [3, 16];
     const EVENT: usize = 9;
@@ -1368,10 +1381,10 @@ fn meeting(codec: VideoCodec, step_ns: u64) -> Vec<u8> {
     let sound = |index: usize| if index >= 20 { &sounds[index][..] } else { &SILENCE[..] };
     let writer = Cursor::new(Vec::new());
 
-    if codec == VideoCodec::H264 {
+    if is_mp4 {
         use xmf_mp4::{AudioTrack, Colour, Frame, MovieHeader, Muxer, VideoTrack};
 
-        let mut video = VideoTrack::new(xmf_mp4::Codec::H264);
+        let mut video = VideoTrack::new(codec.to_mp4());
         video.colour = Some(Colour::full_range_bt709());
         let mut header = MovieHeader::new(video);
         header.audio = Some(AudioTrack::opus(*b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0"));
