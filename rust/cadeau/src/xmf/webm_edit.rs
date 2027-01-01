@@ -7,7 +7,7 @@
 //! all last the same, the sound can end a little too early or too late.
 
 use core::fmt;
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, c_int, CString};
 use std::path::Path;
 use std::ptr;
 use std::time::Duration;
@@ -94,8 +94,20 @@ impl std::error::Error for WebmJoinError {
 /// [`WebmError::DifferentVideo`], [`WebmError::DifferentAudio`] and [`WebmError::DifferentKey`] mean that a file cannot follow the
 /// previous ones.
 pub fn webm_join(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<Vec<Duration>, WebmJoinError> {
+    join_with(inputs, output.as_ref(), |inputs, count, output, starts, failed| {
+        // SAFETY: There are `count` null-terminated paths, as many writable times, and `failed` is writable.
+        unsafe { XmfWebM_JoinFiles(inputs, count, output, starts, failed) }
+    })
+}
+
+/// Joins files with a function that has the arguments of `XmfWebM_JoinFiles`.
+pub(super) fn join_with(
+    inputs: &[impl AsRef<Path>],
+    output: &Path,
+    join: impl FnOnce(*const *const c_char, u32, *const c_char, *mut u64, *mut u32) -> c_int,
+) -> Result<Vec<Duration>, WebmJoinError> {
     let general = |error| WebmJoinError { input: None, error };
-    let output = to_c_path(output.as_ref()).map_err(general)?;
+    let output = to_c_path(output).map_err(general)?;
     let count = u32::try_from(inputs.len()).map_err(|_| general(WebmError::BadArgument))?;
     let mut paths = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
@@ -107,16 +119,13 @@ pub fn webm_join(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Resul
     let pointers: Vec<*const c_char> = paths.iter().map(|path| path.as_ptr()).collect();
     let mut starts = vec![0; inputs.len()];
     let mut failed = count;
-    // SAFETY: There are `count` null-terminated paths, as many writable times, and `failed` is writable.
-    let result = unsafe {
-        XmfWebM_JoinFiles(
-            pointers.as_ptr(),
-            count,
-            output.as_ptr(),
-            starts.as_mut_ptr(),
-            ptr::addr_of_mut!(failed),
-        )
-    };
+    let result = join(
+        pointers.as_ptr(),
+        count,
+        output.as_ptr(),
+        starts.as_mut_ptr(),
+        ptr::addr_of_mut!(failed),
+    );
     WebmError::check(result).map_err(|error| WebmJoinError {
         input: usize::try_from(failed).ok().filter(|index| *index < inputs.len()),
         error,

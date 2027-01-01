@@ -153,6 +153,8 @@ pub(crate) fn is_expected(step: &str, difference: &Difference) -> bool {
 
 type Copy = fn(&Path, &Path) -> Result<(), Failure>;
 
+type Cut = fn(&Path, &Path, u64, u64) -> Result<(), Failure>;
+
 /// Leaves out what the reader does not give, since each step would tell it again.
 fn without_lost_tracks(mut movie: Movie, read: &Movie) -> Movie {
     let mut others = read.tracks.clone();
@@ -228,12 +230,15 @@ fn test(folder: &Path, case: &Case) -> Result<Vec<(&'static str, Difference)>, F
         let input = path.clone();
         steps.push((name, Box::new(move |output| function(&input, output))));
     }
-    if is_matroska {
-        let input = path.clone();
-        steps.push(("cut", Box::new(move |output| webm::cut(&input, output, part.0, part.1))));
-        let input = path.clone();
-        steps.push(("join", Box::new(move |output| webm::join(&input, output))));
-    }
+    let (cut, join) = if is_matroska {
+        (webm::cut as Cut, webm::join as Copy)
+    } else {
+        (mp4::cut as Cut, mp4::join as Copy)
+    };
+    let input = path.clone();
+    steps.push(("cut", Box::new(move |output| cut(&input, output, part.0, part.1))));
+    let input = path.clone();
+    steps.push(("join", Box::new(move |output| join(&input, output))));
     for (step, function) in steps {
         let name = format!("{step}-{}", case.name);
         let output = folder.join("out").join(&name);

@@ -4,7 +4,7 @@
 //!   played up to its last fragment, and a finished one is a plain MP4 file.
 //! - [`Recording`] reads an existing file, including one that was cut short, and rewrites it as a plain MP4 file with its
 //!   index at the start. [`remux_file`] does the same from one path to another, for any MP4 file.
-//! - [`file::Reader`] reads any other file, with all its tracks and any codec, and [`file::Movie`] copies it.
+//! - [`file::Reader`] reads any other file, with all its tracks and any codec. [`file::Movie`] copies, cuts, joins and splits it.
 //!
 //! The video is in H.264, AV1, VP9 or VP8, and the sound in Opus. `DESIGN.md` describes the files and the reasons behind
 //! them. H.264 plays nearly everywhere. FFmpeg, Chrome and Windows play this sound, but old Apple devices cannot.
@@ -41,6 +41,7 @@
 mod av1;
 mod boxes;
 mod codec;
+mod disk;
 mod event;
 pub mod file;
 mod fragment;

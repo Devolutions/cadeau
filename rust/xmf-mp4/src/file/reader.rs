@@ -2,8 +2,9 @@
 
 use std::io::{Read, Seek};
 
-use super::order::{next_track, Position};
+use super::order::{next_track, NextPacket, Position};
 use super::parse::{FullMovie, FullTrack};
+use super::timeline::Timeline;
 use super::{MediaKind, Movie, MovieInfo, Track};
 use crate::boxes::kind;
 use crate::movie::rescale;
@@ -59,7 +60,7 @@ pub struct Reader<R> {
 pub struct Packet<'data> {
     /// Position of its track in [`Reader::tracks`].
     pub track: usize,
-    /// When it is decoded, in units of the track. It is never after its presentation. It can be negative.
+    /// When it is decoded, in units of the track. It is never after its presentation, except for some [hidden](Self::is_hidden) ones. It can be negative.
     pub decode_time: i64,
     /// When it is shown or played, in units of the track. It is negative for what is before the start, such as the delay of a sound.
     pub presentation_time: i64,
@@ -69,6 +70,9 @@ pub struct Packet<'data> {
     pub presentation_ns: i64,
     /// Whether decoding can start here.
     pub is_keyframe: bool,
+    /// Whether the edit list leaves it out entirely: it is then only useful to decode other ones, such as the first frames of a video that was cut
+    /// between two key frames.
+    pub is_hidden: bool,
     /// What is known of the frames that need this one, or that this one needs: the byte that an `sdtp` box has, or zero.
     pub dependencies: u8,
     /// Position of its description in [`Track::entries`].
@@ -103,19 +107,20 @@ impl<R: Read + Seek> Reader<R> {
         let mut tracks = Vec::with_capacity(read_tracks.len());
         let mut positions = Vec::with_capacity(read_tracks.len());
         let mut all_samples = Vec::with_capacity(read_tracks.len());
-        for FullTrack {
-            mut track,
-            samples,
-            shift,
-        } in read_tracks
-        {
+        for FullTrack { mut track, samples } in read_tracks {
             let index = &samples.index;
             track.packet_count = index.len();
             track.duration = index.duration();
             track.data_len = index.data_len();
             track.has_only_key_frames = index.keyframes().is_none();
-            let first = i64::try_from(samples.first_time()).unwrap_or(i64::MAX);
-            positions.push(Position::new(index, shift.saturating_add(first)));
+            let timeline = Timeline::new(
+                &track.edits,
+                info.timescale,
+                track.timescale,
+                samples.first_time(),
+                samples.has_fragments(),
+            );
+            positions.push(Position::new(index, timeline));
             tracks.push(track);
             all_samples.push(samples);
         }
@@ -170,7 +175,7 @@ impl<R: Read + Seek> Reader<R> {
     pub fn duration_ns(&self) -> u64 {
         let end = |((track, samples), position): ((&Track, &TrackSamples), &Position)| {
             let end = i64::try_from(samples.index.presentation_end()).unwrap_or(i64::MAX);
-            let end = track.to_ns(end.saturating_add(position.presentation_shift));
+            let end = track.to_ns(position.timeline.played_at(end));
             let edits = track
                 .edits
                 .iter()
@@ -211,7 +216,10 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         };
         let position = &mut self.positions[track];
-        let Some((sample, _)) = position.next else {
+        let Some(NextPacket {
+            sample, decode_time, ..
+        }) = position.next
+        else {
             return Ok(None);
         };
         self.source.read_to(sample.offset, sample.len.into(), &mut self.data)?;
@@ -219,11 +227,12 @@ impl<R: Read + Seek> Reader<R> {
         let presentation_time = position.presentation_time(&sample);
         Ok(Some(Packet {
             track,
-            decode_time: position.decode_time(&sample),
+            decode_time,
             presentation_time,
             duration: sample.duration,
             presentation_ns: self.tracks[track].to_ns(presentation_time),
             is_keyframe: sample.is_keyframe,
+            is_hidden: position.is_hidden(&sample),
             dependencies: sample.dependencies,
             entry: usize::try_from(sample.description).unwrap_or(usize::MAX),
             offset: sample.offset,

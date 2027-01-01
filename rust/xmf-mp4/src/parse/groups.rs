@@ -138,6 +138,39 @@ impl SampleGroups {
         assignment
     }
 
+    /// Returns the groups of a part of the samples.
+    pub(crate) fn cut(&self, start: u32, count: u32) -> Self {
+        Self {
+            descriptions: self.descriptions.clone(),
+            assignments: self.slice(start, count),
+        }
+    }
+
+    /// Adds the groups of the samples that come after the `sample_count` ones of this track.
+    pub(crate) fn append(&mut self, next: &Self, sample_count: u32) {
+        // The numbers of the descriptions, for each type.
+        let mut numbers = Vec::with_capacity(next.descriptions.len());
+        for GroupDescriptions { kind, entries } in &next.descriptions {
+            let entries = entries.iter().cloned();
+            let new: Vec<u32> = entries.map(|entry| self.add_description(*kind, entry, true)).collect();
+            numbers.push((*kind, new));
+        }
+        for assignment in &next.assignments {
+            let numbers = numbers.iter().find(|(kind, _)| *kind == assignment.kind);
+            let own = self.assignment(assignment.kind, assignment.parameter, sample_count);
+            for run in &assignment.runs {
+                let position = run
+                    .description
+                    .checked_sub(1)
+                    .and_then(|position| usize::try_from(position).ok());
+                let number = position
+                    .zip(numbers)
+                    .and_then(|(position, (_, numbers))| numbers.get(position));
+                own.push(run.count, number.copied().unwrap_or(0));
+            }
+        }
+    }
+
     /// Returns the groups of some samples, whose descriptions keep their numbers.
     pub(crate) fn slice(&self, start: u32, count: u32) -> Vec<GroupRuns> {
         let slices = self.assignments.iter().map(|assignment| assignment.slice(start, count));

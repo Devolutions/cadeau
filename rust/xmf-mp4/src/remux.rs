@@ -1,12 +1,13 @@
 //! Rewrites recordings as plain files whose index is at the start, and reads their frames.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::{error, fmt};
 
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
 use crate::codec::{entry_colour, entry_opus_head, entry_size, Codec, Unpacker};
+use crate::disk::InputFile;
 use crate::event;
 use crate::file::{self, Layout, WriteError};
 use crate::header::{AudioTrack, Colour, Dimensions};
@@ -186,7 +187,7 @@ impl<R: Read + Seek> Recording<R> {
         let totals = indexes.fold((0, 0), |sum, index| {
             (sum.0 + u64::from(index.len()), sum.1 + index.data_len())
         });
-        movie.has_file_type(&encode_file_type(self.movie.codec)) && movie.totals() == totals
+        movie.has_file_type(&encode_file_type(self.movie.codec)) && movie.totals() == totals && movie.plays_everything()
     }
 
     /// Reads the frames, for instance to decode them.
@@ -497,13 +498,9 @@ impl<R: Read + Seek> Frames<R> {
 /// - [`RemuxError::Parse`] when the input is not a valid MP4 file, or when it cannot be copied.
 /// - [`RemuxError::Mux`] when there is nothing to copy, or when the output fails.
 pub fn remux_file(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), RemuxError> {
-    let input = open_input(input.as_ref()).map_err(RemuxError::Open)?;
-    #[cfg(unix)]
-    let input_metadata = input.metadata().map_err(RemuxError::Open)?;
-    let copy = FileCopy::new(input)?;
-    #[cfg(unix)]
-    check_is_another_file(&input_metadata, output.as_ref()).map_err(RemuxError::Open)?;
-    let output = BufWriter::new(File::create(output).map_err(RemuxError::Open)?);
+    let input = InputFile::open(input.as_ref()).map_err(RemuxError::Open)?;
+    let copy = FileCopy::new(input.file)?;
+    let output = input.id.create_other(output.as_ref()).map_err(RemuxError::Open)?;
     match copy {
         FileCopy::Recording(recording) => drop(recording.remux(output)?),
         FileCopy::Movie(mut movie) => drop(movie.write(output, Layout::IndexFirst)?),
@@ -557,36 +554,6 @@ impl From<WriteError> for RemuxError {
             WriteError::External => unsupported("the packets of a track are in another file"),
             WriteError::Encrypted => unsupported("encrypted tracks cannot be copied"),
         }
-    }
-}
-
-/// Opens a file so that it cannot be opened for writing until it is closed, whatever path is used.
-#[cfg(windows)]
-fn open_input(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_SHARE_READ: u32 = 1;
-
-    File::options().read(true).share_mode(FILE_SHARE_READ).open(path)
-}
-
-#[cfg(not(windows))]
-fn open_input(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
-/// Fails when `path` leads to the file that has the given metadata, since creating it again would erase it.
-#[cfg(unix)]
-fn check_is_another_file(metadata: &std::fs::Metadata, path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    match std::fs::metadata(path) {
-        Ok(other) if (other.dev(), other.ino()) == (metadata.dev(), metadata.ino()) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the input and the output are the same file",
-        )),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
     }
 }
 

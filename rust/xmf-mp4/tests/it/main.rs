@@ -5,6 +5,7 @@ mod boxes;
 mod codecs;
 mod copies;
 mod corrupted;
+mod edits;
 mod events;
 mod finalize;
 mod foreign;

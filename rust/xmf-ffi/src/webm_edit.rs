@@ -83,7 +83,27 @@ pub unsafe extern "C" fn XmfWebM_JoinFiles(
     starts: *mut u64,
     failed_input: *mut u32,
 ) -> c_int {
-    // The error comes with the index of the file, if there is one.
+    let join = |inputs: &[PathBuf], output| {
+        join_files(inputs, output).map_err(|JoinError { input, error, .. }| (to_edit_code(&error), input))
+    };
+    // SAFETY: Same contract.
+    unsafe { join_paths(input_paths, count, output_path, starts, failed_input, join) }
+}
+
+/// Joins files with a function that returns the time at which each of them starts, or an error and the index of the file that
+/// has it, if there is one.
+///
+/// # Safety
+///
+/// The contract of `XmfWebM_JoinFiles`.
+pub(crate) unsafe fn join_paths(
+    input_paths: *const *const c_char,
+    count: u32,
+    output_path: *const c_char,
+    starts: *mut u64,
+    failed_input: *mut u32,
+    join: impl FnOnce(&[PathBuf], PathBuf) -> Result<Vec<u64>, (c_int, Option<usize>)>,
+) -> c_int {
     let result = guard(Err((ERROR_INTERNAL, None)), || {
         // SAFETY: Same contract.
         let output = unsafe { path::from_c(output_path) }.ok_or((ERROR_ARGUMENT, None))?;
@@ -98,7 +118,7 @@ pub unsafe extern "C" fn XmfWebM_JoinFiles(
             unsafe { path::from_c(*path) }.ok_or((ERROR_ARGUMENT, Some(index)))
         };
         let inputs: Vec<PathBuf> = paths.iter().enumerate().map(to_path).collect::<Result<_, _>>()?;
-        join_files(&inputs, output).map_err(|JoinError { input, error, .. }| (to_edit_code(&error), input))
+        join(&inputs, output)
     });
     match result {
         Ok(times) => {
@@ -131,6 +151,30 @@ pub unsafe extern "C" fn XmfWebM_SplitFile(
     max_duration: u64,
     max_size: u64,
 ) -> c_int {
+    let split = |input: PathBuf, output: &Path| {
+        let limits = SplitLimits {
+            max_duration_ns: Some(max_duration).filter(|max| *max != 0),
+            max_size: Some(max_size).filter(|max| *max != 0),
+        };
+        split_file(input, limits, |number| numbered(output, number))
+            .map(|parts| parts.len())
+            .map_err(|error| to_edit_code(&error))
+    };
+    // SAFETY: Same contract.
+    unsafe { split_path(input_path, output_path, max_duration > 0 || max_size > 0, split) }
+}
+
+/// Splits a file with a function that returns the number of files or an error.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings.
+pub(crate) unsafe fn split_path(
+    input_path: *const c_char,
+    output_path: *const c_char,
+    has_limits: bool,
+    split: impl FnOnce(PathBuf, &Path) -> Result<usize, c_int>,
+) -> c_int {
     guard(ERROR_INTERNAL, || {
         // SAFETY: Same contract.
         let input = unsafe { path::from_c(input_path) };
@@ -139,16 +183,12 @@ pub unsafe extern "C" fn XmfWebM_SplitFile(
         let (Some(input), Some(output)) = (input, output) else {
             return ERROR_ARGUMENT;
         };
-        let limits = SplitLimits {
-            max_duration_ns: Some(max_duration).filter(|max| *max != 0),
-            max_size: Some(max_size).filter(|max| *max != 0),
-        };
-        if limits == SplitLimits::default() || output.file_name().is_none() {
+        if !has_limits || output.file_name().is_none() {
             return ERROR_ARGUMENT;
         }
-        match split_file(input, limits, |number| numbered(&output, number)) {
-            Ok(parts) => c_int::try_from(parts.len()).unwrap_or(ERROR_INTERNAL),
-            Err(error) => to_edit_code(&error),
+        match split(input, &output) {
+            Ok(count) => c_int::try_from(count).unwrap_or(ERROR_INTERNAL),
+            Err(code) => code,
         }
     })
 }
@@ -198,7 +238,7 @@ pub unsafe extern "C" fn XmfWebM_ConvertContainer(
 }
 
 /// Makes `a-1.webm` from `a.webm`.
-fn numbered(path: &Path, number: usize) -> PathBuf {
+pub(crate) fn numbered(path: &Path, number: usize) -> PathBuf {
     let mut name = path.file_stem().map(OsString::from).unwrap_or_default();
     name.push(format!("-{number}"));
     if let Some(extension) = path.extension() {

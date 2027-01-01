@@ -33,6 +33,7 @@ the absence of a panic:
 | `mp4`                                   | Reading, seeking and copying                                                      |
 | `mp4-file`                              | Reading any MP4 file, with all its tracks                                         |
 | `mp4-copy`                              | Copying any MP4 file in the three layouts: the packets must be the same           |
+| `mp4-edit`                              | Cutting, joining and splitting any MP4 file                                       |
 | `mp4-writer`                            | Writing frames, sound and events in any order, to a file that can fail            |
 | `media-preview`                         | Pictures of a file at several times and sizes, for all the codecs                 |
 | `media-pictures`                        | Leaving out the damaged pictures of a file, or its still parts                    |

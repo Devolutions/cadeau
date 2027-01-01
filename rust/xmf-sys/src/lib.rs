@@ -65,6 +65,15 @@ pub const XMF_WEBM_REMUX_CUES_FIRST: u32 = 1;
 /// Copies all the video and audio tracks, and all their settings.
 pub const XMF_WEBM_REMUX_KEEP_ALL: u32 = 2;
 
+/// The index is at the start of the file.
+pub const XMF_MP4_LAYOUT_INDEX_FIRST: u32 = 1;
+/// The index is at the end of the file.
+pub const XMF_MP4_LAYOUT_INDEX_LAST: u32 = 2;
+/// Each fragment has its own index.
+pub const XMF_MP4_LAYOUT_FRAGMENTS: u32 = 3;
+/// Starts at the exact time instead of the key frame before.
+pub const XMF_MP4_CUT_EXACT: u32 = 1;
+
 pub const XMF_MUXER_FILE_OPEN_ERROR: c_int = -1001;
 pub const XMF_MUXER_PARSER_ERROR: c_int = -1002;
 pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
@@ -230,6 +239,11 @@ pub mod raw {
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
             fn XmfWebM_ShortenFile(inputPath: *const c_char, outputPath: *const c_char, maxPause: u64, flags: u32, removed: *mut XmfWebMPart, capacity: u32) -> c_int,
+
+            fn XmfMp4_CopyFile(inputPath: *const c_char, outputPath: *const c_char, layout: u32, fragmentDuration: u64, tracks: *const u32, trackCount: u32) -> c_int,
+            fn XmfMp4_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, flags: u32, realStart: *mut u64) -> c_int,
+            fn XmfMp4_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
+            fn XmfMp4_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
 
             // Encryption
             fn XmfWebM_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKey: *const u8, newKey: *const u8, newKeyId: *const u8, newKeyIdSize: u32) -> c_int,

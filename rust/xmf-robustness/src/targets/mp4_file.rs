@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use xmf_mp4::file::{Layout, Packet, Reader, Track, WriteError};
+use xmf_mp4::file::{CutStart, Layout, Movie, Packet, Reader, SplitLimits, Track, WriteError};
 
 use crate::input::Input;
 
@@ -63,6 +63,77 @@ pub(crate) fn mp4_copy(data: &[u8]) {
             panic!("packet {position} of track {track} was {packet:?}, and is {copied:?}, {layout:?}");
         }
     }
+}
+
+/// Cuts the file, joins it with itself, and splits it. Reads the results.
+pub(crate) fn mp4_edit(data: &[u8]) {
+    let mut input = Input(data);
+    let (choice, start, len) = (input.byte(), input.u16(), input.u16());
+    let file = input.0;
+    let open = || Reader::new(Cursor::new(file)).ok().map(Reader::into_movie);
+    let Some(mut movie) = open() else {
+        return;
+    };
+    let duration_ns = movie.duration_ns();
+    // From 1 ns to an hour.
+    let unit = 1u64 << (choice >> 3);
+    let start_ns = u64::from(start).saturating_mul(unit);
+    let end_ns = (len > 0).then(|| start_ns.saturating_add(u64::from(len).saturating_mul(unit)));
+    let mode = if choice & 1 == 0 {
+        CutStart::KeyFrame
+    } else {
+        CutStart::Exact
+    };
+    if choice & 2 == 0 {
+        match movie.cut(start_ns, end_ns, mode) {
+            Some(part) => {
+                assert!(part.start_ns < part.end_ns, "an empty part");
+                assert!(
+                    part.start_ns <= start_ns.saturating_add(1_000_000_000),
+                    "it starts later"
+                );
+            }
+            None => assert_eq!(movie.duration_ns(), duration_ns, "the movie has changed"),
+        }
+    }
+    if choice & 4 == 0 {
+        let count: usize = movie.tracks().map(|track| track.packet_count() as usize).sum();
+        if let Some(other) = open() {
+            if movie.append(other).is_ok() {
+                let joined: usize = movie.tracks().map(|track| track.packet_count() as usize).sum();
+                assert!(joined >= count, "packets are lost");
+            }
+        }
+        check_edit(&mut movie, file.len());
+    } else {
+        const MAX_PARTS: usize = 8;
+        let limits = SplitLimits {
+            max_duration_ns: (start > 0).then_some(start_ns),
+            max_size: (len > 0).then_some(len.into()),
+        };
+        let result = movie.split(limits, |number| {
+            if number > MAX_PARTS {
+                return Err(WriteError::TooLarge);
+            }
+            Ok(Vec::new())
+        });
+        assert!(
+            !matches!(result, Err(WriteError::Read(_))),
+            "the packets are in the file"
+        );
+    }
+}
+
+/// Writes a file that was changed, and reads the result.
+fn check_edit(movie: &mut Movie<Cursor<&[u8]>>, len: usize) {
+    let copy = match movie.write(Vec::new(), Layout::IndexFirst) {
+        Ok(copy) => copy,
+        Err(WriteError::NoPackets | WriteError::External | WriteError::Encrypted | WriteError::TooLarge) => return,
+        Err(error) => panic!("the packets are not copied: {error}"),
+    };
+    assert!(copy.len() <= 1024 * len + 1024, "{} bytes from {len}", copy.len());
+    let mut reader = Reader::new(Cursor::new(&copy[..])).expect("the copy is valid");
+    read_all(&mut reader);
 }
 
 /// Reads the packets of each track. Those of sound without compression become one, since their limits depend on where they are in the file.

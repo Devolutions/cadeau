@@ -22,7 +22,7 @@ use fragments::{read_fragment, FragmentDefaults};
 pub(crate) use groups::{GroupDescriptions, GroupRuns, SampleGroups};
 pub(crate) use source::{Element, Source};
 use tables::read_movie;
-pub(crate) use tables::{read_edits, read_samples, read_tags, shift_of, Tags};
+pub(crate) use tables::{read_edits, read_samples, read_tags, Tags};
 
 /// Error returned when a file cannot be read.
 #[derive(Debug)]

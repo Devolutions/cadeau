@@ -21,6 +21,7 @@ mod join;
 mod json;
 mod key;
 mod new_file;
+mod part;
 mod pattern;
 mod picture;
 mod problem;

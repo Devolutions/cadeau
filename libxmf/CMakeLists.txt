@@ -14,6 +14,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfLiveStream.h
     XmfRecorder.h
     XmfRedactor.h
+    XmfMp4Edit.h
     XmfMp4Reader.h
     XmfMuxer.h
     XmfOpusDecoder.h

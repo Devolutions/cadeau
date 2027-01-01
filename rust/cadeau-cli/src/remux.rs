@@ -6,6 +6,7 @@ use std::path::Path;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use xmf_media::Container;
+use xmf_mp4::file::{copy_file, CopyOptions, Layout};
 use xmf_webm::{
     convert_to_webm, CodecId, FileOptions, LeftOutTrack, Reader, RemuxError, RemuxOptions, Track, TrackKind,
     UnsupportedTracks, ZlibDecoder,
@@ -15,11 +16,17 @@ use crate::args::{Args, Opt, FORCE, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::new_file::{Existing, Output};
+use crate::part::mp4_failure;
 use crate::text::{clean, quoted};
 
 const LEAVE_OUT_TRACKS: Opt = Opt::flag("--leave-out-tracks");
+const TRACKS: Opt = Opt::value("--tracks");
+const FRAGMENTS: Opt = Opt::flag("--fragments");
 
-pub(crate) const OPTIONS: &[Opt] = &[LEAVE_OUT_TRACKS, OUTPUT, FORCE];
+/// Shortest duration of a fragment.
+const FRAGMENT_NS: u64 = 2_000_000_000;
+
+pub(crate) const OPTIONS: &[Opt] = &[LEAVE_OUT_TRACKS, TRACKS, FRAGMENTS, OUTPUT, FORCE];
 
 struct Inflate;
 
@@ -38,13 +45,19 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     } else {
         UnsupportedTracks::Refuse
     };
+    let options = read_mp4_options(&mut args)?;
     let (file, container) = input::open(&path)?;
     // On Windows, the copy needs a file that nothing else has open for writing.
     drop(file);
+    if options.is_some() && container != Container::Mp4 {
+        return Err(args.usage("\"--tracks\" and \"--fragments\" are only for MP4 files"));
+    }
     let output = Output::create(output, existing, &[&path])?;
     input::tell_lost_signatures(&path);
     let mut left_out = Vec::new();
-    if container == Container::Mp4 {
+    if let Some(options) = options {
+        copy_file(&path, output.part(), &options).map_err(|error| mp4_failure(&path, output.path(), &error))?;
+    } else if container == Container::Mp4 {
         xmf_mp4::remux_file(&path, output.part()).map_err(|error| match error {
             xmf_mp4::RemuxError::Open(error) => Failure::read(&path, &error),
             xmf_mp4::RemuxError::Parse(error) => Failure::read(&path, &error),
@@ -65,6 +78,23 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         writeln!(stdout, "Left out {what}").map_err(Failure::Stdout)?;
     }
     Ok(Outcome::Done)
+}
+
+/// Returns how to copy an MP4 file, or `None` without any option for this.
+fn read_mp4_options(args: &mut Args) -> Result<Option<CopyOptions>, Failure> {
+    let mut options = CopyOptions::default();
+    if let Some(tracks) = args.take(TRACKS.name) {
+        let numbers = tracks.to_str().map(|tracks| tracks.split(',').map(str::parse));
+        let numbers = numbers.and_then(|numbers| numbers.collect::<Result<_, _>>().ok());
+        let numbers = numbers.ok_or_else(|| args.usage("\"--tracks\" needs numbers, such as 1 or 1,3"))?;
+        options.tracks = Some(numbers);
+    }
+    if args.has(FRAGMENTS.name) {
+        options.layout = Layout::Fragments {
+            min_duration_ns: FRAGMENT_NS,
+        };
+    }
+    Ok(Some(options).filter(|options| *options != CopyOptions::default()))
 }
 
 /// Opens a Matroska file that must become a WebM one, from the name of the output. Returns `None` for other copies.

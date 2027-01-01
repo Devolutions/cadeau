@@ -5,19 +5,26 @@
 //! does not know.
 //!
 //! - [`Reader`] gives the [tracks](Track) of a file and their [packets](Packet).
-//! - [`Movie`] copies them, with everything that the file tells about them.
+//! - [`Movie`] copies them, with everything that the file tells about them. It can also cut, join and split files.
+//! - [`copy_file`], [`cut_file`], [`join_files`] and [`split_file`] do this from paths to others.
 
+mod chapters;
 mod codec;
+mod edit;
 mod encode;
 mod entry;
+mod files;
 mod movie;
 mod order;
 mod parse;
 mod reader;
+mod timeline;
 mod track;
 
 pub use codec::{CodecName, PcmFormat};
+pub use edit::{CutStart, Mismatch, Part, SplitLimits};
 pub use entry::{AudioSettings, CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry};
+pub use files::{copy_file, cut_file, join_files, split_file, CopyOptions, FileError, JoinError};
 pub use movie::{Layout, Movie, WriteError};
 pub use parse::MovieInfo;
 pub use reader::{Packet, Reader};

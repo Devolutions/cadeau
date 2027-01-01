@@ -395,6 +395,11 @@ see its notes.
 
 `XmfWebM_ConvertContainer` is new too, and calls `convert_file_to_webm`. The kind of container is an argument, so that others can be added.
 
+## Editing MP4 files
+
+`XmfMp4_CopyFile`, `XmfMp4_CutFile`, `XmfMp4_JoinFiles` and `XmfMp4_SplitFile` are new. They call the functions of `xmf_mp4::file`, see the
+notes of `xmf-mp4`. The error codes are the ones of WebM files. `XmfMp4_Remux` does not change.
+
 ## Checking and repairing WebM files
 
 `XmfWebM_CheckFile` and `XmfWebM_RepairFile` are new. They call `Recovery` of `xmf-webm`, see its notes. With `XMF_WEBM_CHECK_PICTURES`, each

@@ -236,13 +236,16 @@ JSON: times are in nanoseconds. New versions can add fields, and "version"
 changes if the others do.
 "#;
 
-pub(crate) const CUT: &str = r#"Copies a part of a WebM recording, without encoding it again.
+pub(crate) const CUT: &str = r#"Copies a part of a recording, without encoding it again.
 
-Usage: cadeau cut FILE [--start TIME] [--end TIME] -o OUTPUT [--json]
+Usage: cadeau cut FILE [--start TIME] [--end TIME] [--exact] -o OUTPUT
+                  [--json]
 
 Options:
       --start TIME     Such as 90, 1:30 or 1:02:03.5. The default is the start
       --end TIME       The default is the end of the recording
+      --exact          Starts an MP4 file at this time, and not before: the
+                       copy tells players to skip the pictures that it needs
   -o, --output OUTPUT  The copy
       --json           Prints the real times as JSON, for programs
       --force          Replaces this file if it exists
@@ -250,8 +253,13 @@ Options:
 
 The copy starts at the key frame before the start, since the pictures after it
 need it. When nothing changes for more than 10 seconds before the start, it
-starts less than a second before instead, with a few quick pictures. This
-prints the real times.
+starts less than a second before instead, with a few quick pictures: this is
+for WebM. This prints the real times.
+
+With "--exact", some players such as those of Windows still show these
+pictures.
+
+This works for WebM, and for the MP4 and MOV files of any program.
 
 Do not cut a recording to hide something: the copy can have a little of what is
 before the start and after the end.
@@ -259,7 +267,7 @@ before the start and after the end.
 What is damaged is left out without telling it: use "cadeau check" before.
 "#;
 
-pub(crate) const JOIN: &str = r#"Copies several WebM recordings to one file, one after the other, without
+pub(crate) const JOIN: &str = r#"Copies several recordings to one file, one after the other, without
 encoding them again.
 
 Usage: cadeau join FILE FILE... -o OUTPUT [--json]
@@ -270,15 +278,16 @@ Options:
       --force          Replaces this file if it exists
   -h, --help           Prints this text
 
-The recordings must have the same video codec. This prints when each one
-starts.
+The recordings must have the same video codec, and be all in WebM or all in
+MP4. MP4 files can come from any program, but their sound must have the same
+codec and settings. This prints when each one starts.
 On Windows too, the last part of a path can have * and ?, as in "part-*.webm":
 the files are then in the order of their names.
 
 What is damaged is left out without telling it: use "cadeau check" before.
 "#;
 
-pub(crate) const SPLIT: &str = r#"Copies a WebM recording to several files, without encoding it again.
+pub(crate) const SPLIT: &str = r#"Copies a recording to several files, without encoding it again.
 
 Usage: cadeau split FILE [--max-time TIME] [--max-size SIZE] -o OUTPUT [--json]
 
@@ -292,7 +301,7 @@ Options:
 
 Each file starts at a key frame. A file is over a limit when it has no other
 key frame before, and this tells it. "cadeau join" puts the files together
-again.
+again. This works for WebM, and for the MP4 and MOV files of any program.
 
 What is damaged is left out without telling it: use "cadeau check" before.
 "#;
@@ -300,12 +309,17 @@ What is damaged is left out without telling it: use "cadeau check" before.
 pub(crate) const REMUX: &str = r#"Copies a recording without encoding it again. The copy has a duration, and
 its index is at the start, so that players can seek in it.
 
-Usage: cadeau remux FILE -o OUTPUT [--leave-out-tracks]
+Usage: cadeau remux FILE -o OUTPUT [--leave-out-tracks] [--tracks LIST]
+                    [--fragments]
 
 Options:
   -o, --output OUTPUT     The copy
       --leave-out-tracks  Makes a WebM file without the video and audio that it
                           cannot have. This is an error by default
+      --tracks LIST       Copies only these tracks of an MP4 file, such as 1,3.
+                          "cadeau info" shows their numbers
+      --fragments         Makes an MP4 file in fragments, for programs that
+                          play it while they receive it
       --force             Replaces this file if it exists
   -h, --help              Prints this text
 

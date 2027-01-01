@@ -4,13 +4,15 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use xmf_webm::{FileOptions, Part, SplitLimits};
+use xmf_media::Container;
+use xmf_webm::{FileOptions, SplitLimits};
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
 use crate::json::{Json, Object};
 use crate::new_file::{finish_all, numbered, Existing, Output};
+use crate::part::{container, mp4_failure, Part};
 use crate::text::{clean, Time};
 use crate::units::parse_size;
 
@@ -33,14 +35,13 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let output = args.take_output()?;
     let limits = read_limits(&mut args)?;
     let existing = Existing::from_force(args.has(FORCE.name));
-    input::check_webm(&path, "split")?;
+    let is_mp4 = container(&path)? == Container::Mp4;
 
     input::tell_lost_signatures(&path);
     // They all get their names at the end, so that an error leaves nothing.
     let mut outputs = Vec::new();
     let mut failure = None;
-    let options = FileOptions::from_output(&output);
-    let to_path = |number| {
+    let next = |number| {
         match Output::create(numbered(&output, number), existing, &[&path]) {
             Ok(output) => {
                 let part = output.part().to_owned();
@@ -53,10 +54,22 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
             }
         }
     };
-    let parts = xmf_webm::split_file_with(&path, limits, to_path, options);
+    let parts: Result<Vec<Part>, Failure> = if is_mp4 {
+        let limits = xmf_mp4::file::SplitLimits {
+            max_duration_ns: limits.max_duration_ns,
+            max_size: limits.max_size,
+        };
+        let parts = xmf_mp4::file::split_file(&path, limits, next);
+        let parts = parts.map(|parts| parts.into_iter().map(Part::from).collect());
+        parts.map_err(|error| mp4_failure(&path, &output, &error))
+    } else {
+        let parts = xmf_webm::split_file_with(&path, limits, next, FileOptions::from_output(&output));
+        let parts = parts.map(|parts| parts.into_iter().map(Part::from).collect());
+        parts.map_err(|error| Failure::copy(&path, &output, &error))
+    };
     let parts = match (parts, failure) {
         (_, Some(failure)) => return Err(failure),
-        (Err(error), None) => return Err(Failure::copy(&path, &output, &error)),
+        (Err(error), None) => return Err(error),
         (Ok(parts), None) => parts,
     };
     let describe = |(output, part): (&Output, Part)| {

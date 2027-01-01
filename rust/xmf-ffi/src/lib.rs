@@ -23,6 +23,7 @@ mod encryption;
 mod image;
 mod live_stream;
 mod media_error;
+mod mp4_edit;
 mod mp4_reader;
 mod mp4_remux;
 #[cfg_attr(not(feature = "opus"), path = "opus_decoder_absent.rs")]
@@ -55,6 +56,7 @@ pub use converter::*;
 pub use encryption::XmfWebM_ChangeKey;
 pub use image::*;
 pub use live_stream::*;
+pub use mp4_edit::*;
 pub use mp4_reader::*;
 pub use mp4_remux::*;
 pub use opus_decoder::*;

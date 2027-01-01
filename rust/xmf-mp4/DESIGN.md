@@ -127,8 +127,33 @@ the copy starts, so the output does not need to seek.
 - **Limits.** Encrypted tracks, and those whose data is in another file, are refused before anything is written. So is a copy that is 4 times larger than
   the input, which tracks that share their data could give.
 
+## Cut, join and split
+
+`Movie::cut`, `append` and `split` change what a copy has. The packets stay the same.
+
+- **Cut.** The start is a key frame of the video, at or before the time that is asked, or this exact time. The frames before an exact
+  start are needed to decode the next ones, so the copy has them, and the edit list hides them. FFmpeg and
+  Chromium follow it. Media Foundation does not, and plays everything.
+- **Sound** also starts a little before, because decoders need the previous packets: one for AAC, 80 ms for Opus. The edit list hides them.
+  This is as short as possible, since Media Foundation plays it, which makes the sound late. For an exact start, all the sound from the
+  key frame on is there: the pictures and the sound then stay together in such players.
+- **Frames that are shown before the first key frame**, but come after it, need those before the cut. They are left out, and the key frame
+  keeps its time.
+- **Time scale.** The edit lists use the one of the whole file, which is often milliseconds. It becomes the smallest one that is exact for all the tracks,
+  up to 10 million.
+- **Join.** Tracks of the same kind follow each other, first those that have the same language. The others are added, with nothing before.
+  Each file starts where the previous one ends, that is where its longest track does: the edit list has a part for each file.
+- **What can follow.** The codec and the settings of the sound must be the same. The settings of the video can change, with another sample
+  entry. A decoder must support this, and FFmpeg does not show the right shape.
+- **Files that were split** give the same frames again when they are joined. A frame that is at the end of a part and at the start of the next one,
+  because other frames need it, is only there once.
+- **Split.** The parts start at key frames, or every 100 ms without a video. Their size is known before they are written, because
+  the index comes first and its size can be computed. The largest part under the limit is found with a binary search.
+- **Chapters** of both kinds, and the date, move with the content. The tags and covers go to each part, and a joined file has those of the first one.
+- **Limits.** An application that reads such a file with `Recording` sees what the edit list hides.
+
 `remux_file` reads a file in both ways. It uses `Recording` for what `Muxer` wrote, and `Movie` for the other files, or when a `Recording`
-would lose packets.
+would lose packets or show what an edit list hides.
 
 ## Interrupted recordings
 

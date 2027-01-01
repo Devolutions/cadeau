@@ -1567,6 +1567,24 @@ pub(crate) fn any_mp4() -> Vec<Seed> {
 
 /// The first two bytes choose the layout.
 pub(crate) fn mp4_copies() -> Vec<Seed> {
+    mp4_with_options(&[&[0], &[1], &[2, 0], &[2, 30]])
+}
+
+pub(crate) fn mp4_edits() -> Vec<Seed> {
+    // The bits of the first byte, whose highest ones are the unit of the times, then a start and a length.
+    const MS: u8 = 20 << 3;
+    mp4_with_options(&[
+        &[MS, 100, 0, 200, 0],
+        &[MS | 1, 100, 0, 200, 0],
+        &[MS | 1, 50, 0, 0, 0],
+        &[MS | 2, 0, 0, 0, 0],
+        &[MS | 6, 100, 0, 0, 0],
+        &[MS | 7, 0, 0, 0, 8],
+        &[MS | 5, 30, 0, 200, 4],
+    ])
+}
+
+fn mp4_with_options(options: &[&[u8]]) -> Vec<Seed> {
     let mut seeds = Vec::new();
     let files = [
         other_mp4_file(false),
@@ -1574,9 +1592,9 @@ pub(crate) fn mp4_copies() -> Vec<Seed> {
         mp4_file(xmf_mp4::Codec::H264, true, true, 30),
     ];
     for file in files {
-        for options in [&[0][..], &[1], &[2, 0], &[2, 30]] {
+        for options in options {
             seeds.push(Seed {
-                data: [options, &file].concat(),
+                data: [*options, &file].concat(),
                 starts: vec![0, options.len()],
             });
         }

@@ -1,5 +1,7 @@
 //! Position, size and duration of each sample.
 
+use crate::movie::rescale;
+
 /// Limit on the number of samples of a file, so that its index stays below 4 GiB. This is 12 days at 60 frames per second.
 pub(crate) const MAX_SAMPLES: usize = 1 << 26;
 
@@ -76,6 +78,38 @@ pub(crate) struct NewSample {
     pub(crate) dependencies: u8,
 }
 
+/// A part of an index, to add it to another one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IndexRange<'a> {
+    index: &'a SampleIndex,
+    /// Position of the first sample, starting at 0.
+    pub(crate) start: u32,
+    pub(crate) count: u32,
+    /// What to add to the offsets of the data.
+    pub(crate) base: u64,
+    /// What to add to the composition offsets.
+    pub(crate) composition_shift: i64,
+    /// The new position of each description, or nothing if they do not change.
+    pub(crate) descriptions: &'a [u32],
+    /// Units of the times, and those of the other index if they are not the same.
+    pub(crate) timescales: Option<(u32, u32)>,
+}
+
+impl<'a> IndexRange<'a> {
+    /// Returns all the samples of an index.
+    pub(crate) fn new(index: &'a SampleIndex) -> Self {
+        Self {
+            index,
+            start: 0,
+            count: index.len(),
+            base: 0,
+            composition_shift: 0,
+            descriptions: &[],
+            timescales: None,
+        }
+    }
+}
+
 impl From<&Sample> for NewSample {
     fn from(sample: &Sample) -> Self {
         Self {
@@ -145,6 +179,61 @@ impl SampleIndex {
         true
     }
 
+    /// Adds samples of another index, up to the limit.
+    pub(crate) fn push_range(&mut self, range: &IndexRange<'_>) {
+        let mut cursor = SampleCursor::at(range.index, range.start);
+        // Where the data of the last sample ends, and its description.
+        let mut last = None;
+        let to_own = |time| match range.timescales {
+            Some((from, to)) => rescale(time, from, to),
+            None => time,
+        };
+        for _ in 0..range.count {
+            let Some(sample) = cursor.next(range.index) else {
+                return;
+            };
+            let entry = usize::try_from(sample.description).unwrap_or(usize::MAX);
+            let description = range.descriptions.get(entry).copied().unwrap_or(sample.description);
+            let offset = sample.offset.saturating_add(range.base);
+            if last != Some((offset, description)) {
+                self.push_chunk(offset, description);
+            }
+            last = Some((offset + u64::from(sample.len), description));
+            let mut new = NewSample::from(&sample);
+            if range.timescales.is_some() {
+                // The sum of the durations stays right.
+                let duration = to_own(sample.time + u64::from(sample.duration)) - to_own(sample.time);
+                new.duration = u32::try_from(duration.min(MAX_SAMPLE_DURATION)).unwrap_or(0);
+                let offset = to_own(sample.composition_offset.unsigned_abs().into());
+                let offset = i32::try_from(offset).unwrap_or(i32::MAX);
+                new.composition_offset = offset * sample.composition_offset.signum();
+            }
+            let offset = i64::from(new.composition_offset).saturating_add(range.composition_shift);
+            let limit = |limit: i32| i64::from(limit);
+            let offset = offset.clamp(limit(i32::MIN), limit(i32::MAX));
+            new.composition_offset = i32::try_from(offset).unwrap_or(0);
+            if !self.push(new) {
+                return;
+            }
+        }
+    }
+
+    /// Shows all the samples later.
+    pub(crate) fn delay(&mut self, by: u32) {
+        if by == 0 {
+            return;
+        }
+        if self.offsets.is_empty() {
+            self.offsets = vec![OffsetRun {
+                count: self.len(),
+                offset: 0,
+            }];
+        }
+        for run in &mut self.offsets {
+            run.offset = run.offset.saturating_add_unsigned(by);
+        }
+    }
+
     /// Adds the composition offset of a sample. The ones before have none if this is the first run.
     fn push_offset(&mut self, previous: u32, offset: i32) {
         if self.offsets.is_empty() && previous > 0 {
@@ -179,7 +268,7 @@ impl SampleIndex {
         }
         self.duration -= u64::from(duration);
         let extended = u64::from(duration).saturating_add(by).min(MAX_SAMPLE_DURATION);
-        self.push_duration(u32::try_from(extended).unwrap_or(duration));
+        self.push_duration(u32::try_from(extended).unwrap_or(duration).max(duration));
     }
 
     /// Number of samples.
@@ -284,6 +373,24 @@ impl SampleIndex {
         }
         self.duration = start;
         self.push_duration(u32::try_from(duration.min(MAX_SAMPLE_DURATION)).unwrap_or(0));
+    }
+
+    /// Returns when the first sample that is shown starts. It can be negative.
+    pub(crate) fn presentation_start(&self) -> i64 {
+        let lowest = i64::from(self.lowest_offset());
+        let mut cursor = SampleCursor::default();
+        let mut start = i64::MAX;
+        while let Some(sample) = cursor.next(self) {
+            let time = i64::try_from(sample.time).unwrap_or(i64::MAX);
+            if time.saturating_add(lowest) >= start {
+                break;
+            }
+            start = start.min(time.saturating_add(sample.composition_offset.into()));
+        }
+        if start == i64::MAX {
+            return 0;
+        }
+        start
     }
 
     /// Returns when the last sample that is shown ends.

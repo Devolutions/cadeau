@@ -7,8 +7,8 @@ use super::track::{macintosh_language, unpack_language, TrackExtras};
 use super::{Display, MediaKind, SampleEntry, Track};
 use crate::boxes::{kind, FourCc};
 use crate::parse::{
-    enable_fragments, read_edits, read_samples, read_tags, shift_of, Description, Element, Grouping, ParseError,
-    Result, Rules, Source, Tags, TrackSamples,
+    enable_fragments, read_edits, read_samples, read_tags, Description, Element, Grouping, ParseError, Result, Rules,
+    Source, Tags, TrackSamples,
 };
 
 /// Limit on the number of tracks. Files have less than 100 of them.
@@ -66,8 +66,6 @@ pub(super) struct FullMovie {
 pub(super) struct FullTrack {
     pub(super) track: Track,
     pub(super) samples: TrackSamples,
-    /// What the edit list adds to the times, in units of the track.
-    pub(super) shift: i64,
 }
 
 impl Description for FullMovie {
@@ -207,12 +205,7 @@ impl FullMovie {
             self.keep_damage(result)?;
         }
         self.positions.entry(track.id).or_insert(self.tracks.len());
-        let shift = shift_of(&track.edits, self.info.timescale, track.timescale);
-        self.tracks.push(FullTrack {
-            track,
-            samples,
-            shift: shift.unwrap_or(0),
-        });
+        self.tracks.push(FullTrack { track, samples });
         Ok(())
     }
 }

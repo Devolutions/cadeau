@@ -322,6 +322,9 @@ This copies a part of a WebM file without encoding it again. The copy starts at 
 longer than asked. Do not use it to hide something. `XmfWebMEdit.h` also joins and splits files, and `XmfWebMShorten.h` removes the parts where nothing
 happens.
 
+`XmfMp4Edit.h` does the same with MP4 and MOV files of any program and any codec: `XmfMp4_CutFile`, `XmfMp4_JoinFiles` and `XmfMp4_SplitFile`.
+`XmfMp4_CopyFile` keeps only some tracks, or writes fragments for a browser. In Rust, this is `cadeau::xmf::mp4_edit`, and in .NET `XmfMp4Editor`.
+
 ```c
 // From 5 to 8 seconds.
 return XmfWebM_CutFile(path, output_path, 5 * second, 8 * second, &real_start) == 0;

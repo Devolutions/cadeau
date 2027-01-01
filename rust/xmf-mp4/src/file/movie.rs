@@ -4,15 +4,13 @@ use std::io::{self, Read, Seek, Write};
 use std::{error, fmt};
 
 use super::encode::{encode_file_type, encode_fragment, FragmentPart, OutputMovie, OutputTrack};
-use super::order::{next_track, Position};
+use super::order::{next_track, NextPacket, Position};
+use super::timeline::{Timeline, NORMAL_SPEED};
 use super::{Edit, MediaKind, MovieInfo, Track};
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
 use crate::index::{Chunk, NewSample, Sample, SampleCursor, SampleIndex};
 use crate::movie::rescale;
-use crate::parse::{shift_of, Grouping, ParseError, SampleGroups, Source, TrackSamples};
-
-/// Normal speed, in an edit list.
-const NORMAL_SPEED: u32 = 1 << 16;
+use crate::parse::{Grouping, ParseError, SampleGroups, Source, TrackSamples};
 
 /// Longest chunk, in nanoseconds, unless its packets are longer. A player reads a chunk at once.
 const MAX_CHUNK_NS: i64 = 1_000_000_000;
@@ -24,10 +22,11 @@ const MAX_GROWTH: u64 = 4;
 const BUFFER_LEN: u64 = 256 * 1024;
 
 /// How a file is organized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Layout {
     /// The index, then all the packets: a player can start before it has the whole file.
+    #[default]
     IndexFirst,
     /// All the packets, then the index.
     IndexLast,
@@ -112,26 +111,39 @@ impl From<ParseError> for WriteError {
 /// ```
 #[derive(Debug)]
 pub struct Movie<R> {
-    source: Source<R>,
-    info: MovieInfo,
-    extras: Vec<Vec<u8>>,
-    tracks: Vec<MovieTrack>,
+    pub(super) inputs: Inputs<R>,
+    pub(super) contents: Contents,
+}
+
+/// The files that have the packets. Their positions follow each other, as if they were a single file.
+#[derive(Debug)]
+pub(super) struct Inputs<R> {
+    /// With the position where each one starts.
+    sources: Vec<(u64, Source<R>)>,
+}
+
+/// What to write, besides the data of the packets.
+#[derive(Debug, Clone)]
+pub(super) struct Contents {
+    pub(super) info: MovieInfo,
+    pub(super) extras: Vec<Vec<u8>>,
+    pub(super) tracks: Vec<MovieTrack>,
 }
 
 /// A track with its packets.
-#[derive(Debug)]
-struct MovieTrack {
-    track: Track,
+#[derive(Debug, Clone)]
+pub(super) struct MovieTrack {
+    pub(super) track: Track,
     /// The times start at zero.
-    index: SampleIndex,
-    groups: SampleGroups,
+    pub(super) index: SampleIndex,
+    pub(super) groups: SampleGroups,
     /// Present when the packets are made of samples that have no size and duration of their own in the file.
-    grouping: Option<Grouping>,
+    pub(super) grouping: Option<Grouping>,
 }
 
 /// Where the packets of a file go.
 #[derive(Debug, Default)]
-struct Plan {
+pub(super) struct Plan {
     /// The track of each chunk, in the order of the file.
     order: Vec<usize>,
     /// For each track. The positions are relative to the start of the data.
@@ -163,10 +175,21 @@ impl MovieTrack {
         }
     }
 
-    /// Returns when a sample is decoded, in nanoseconds and without the edit list.
-    fn position(&self, timescale: u32) -> Position {
-        let shift = shift_of(&self.track.edits, timescale, self.track.timescale);
-        Position::new(&self.index, shift.unwrap_or(0))
+    /// Returns the start of the track.
+    pub(super) fn position(&self, timescale: u32) -> Position {
+        let Track {
+            edits, timescale: own, ..
+        } = &self.track;
+        Position::new(&self.index, Timeline::new(edits, timescale, *own, 0, false))
+    }
+
+    /// Returns when the track ends, in units of the movie.
+    pub(super) fn end(&self, timescale: u32) -> u64 {
+        if self.track.edits.is_empty() {
+            return rescale(self.index.presentation_end(), self.track.timescale, timescale);
+        }
+        let edits = self.track.edits.iter();
+        edits.fold(0, |sum, edit| sum.saturating_add(edit.duration))
     }
 
     /// Changes the edit list so that it is right without fragments, and when the times start at zero instead of `first_time`.
@@ -177,24 +200,7 @@ impl MovieTrack {
         if track.edits.is_empty() && first_time > 0 {
             track.edits = vec![Edit::nothing(to_movie(first_time)), Edit::new(0, 0)];
         } else if first_time > 0 {
-            let mut edits = Vec::with_capacity(track.edits.len() + 1);
-            for mut edit in track.edits.drain(..) {
-                if let Some(time) = edit.media_time {
-                    // This part plays nothing until the first packet.
-                    let missing = to_movie(first_time.saturating_sub(time));
-                    if missing > 0 {
-                        edits.push(Edit::nothing(missing));
-                        // Zero means up to the end.
-                        edit.duration = match edit.duration {
-                            0 => 0,
-                            duration => duration.saturating_sub(missing).max(1),
-                        };
-                    }
-                    edit.media_time = Some(time.saturating_sub(first_time));
-                }
-                edits.push(edit);
-            }
-            track.edits = edits;
+            track.edits = shift_edits(&track.edits, first_time, to_movie);
         }
         // The edit list of a file with fragments does not know when they end.
         if let Some(last) = track
@@ -238,8 +244,30 @@ impl MovieTrack {
     }
 }
 
+/// Changes an edit list for packets that start at zero instead of `first_time`. `to_movie` converts a duration of the track.
+pub(super) fn shift_edits(edits: &[Edit], first_time: u64, to_movie: impl Fn(u64) -> u64) -> Vec<Edit> {
+    let mut shifted = Vec::with_capacity(edits.len() + 1);
+    for mut edit in edits.iter().copied() {
+        if let Some(time) = edit.media_time {
+            // This part plays nothing until the first packet.
+            let missing = to_movie(first_time.saturating_sub(time));
+            if missing > 0 {
+                shifted.push(Edit::nothing(missing));
+                // Zero means up to the end.
+                edit.duration = match edit.duration {
+                    0 => 0,
+                    duration => duration.saturating_sub(missing).max(1),
+                };
+            }
+            edit.media_time = Some(time.saturating_sub(first_time));
+        }
+        shifted.push(edit);
+    }
+    shifted
+}
+
 impl Edit {
-    fn new(duration: u64, media_time: u64) -> Self {
+    pub(super) fn new(duration: u64, media_time: u64) -> Self {
         Self {
             duration,
             media_time: Some(media_time),
@@ -247,7 +275,7 @@ impl Edit {
         }
     }
 
-    fn nothing(duration: u64) -> Self {
+    pub(super) fn nothing(duration: u64) -> Self {
         Self {
             duration,
             media_time: None,
@@ -256,25 +284,27 @@ impl Edit {
     }
 }
 
-/// Returns the lowest number that all the time scales divide, or the first one if it is too large.
-fn common_timescale(timescales: impl Iterator<Item = u32>) -> u32 {
+/// Returns the lowest number that all the time scales divide. Those that would make it too large are left out, except the first one.
+pub(super) fn common_timescale(timescales: impl Iterator<Item = u32>) -> u32 {
+    /// Durations of seven minutes still fit in 32 bits.
+    const MAX_TIMESCALE: u64 = 10_000_000;
+
     fn divisor(mut a: u64, mut b: u64) -> u64 {
         while b > 0 {
             (a, b) = (b, a % b);
         }
         a
     }
-    let mut first = None;
-    let mut common = 1;
-    for timescale in timescales.map(u64::from).filter(|timescale| *timescale > 0) {
-        first.get_or_insert(timescale);
-        common = common / divisor(common, timescale) * timescale;
-        if i32::try_from(common).is_err() {
-            common = first.unwrap_or(1);
-            break;
+    let timescales = timescales.map(u64::from).filter(|timescale| *timescale > 0);
+    let common = timescales.reduce(|common, timescale| {
+        let next = common / divisor(common, timescale) * timescale;
+        if next > MAX_TIMESCALE {
+            common
+        } else {
+            next
         }
-    }
-    u32::try_from(common).unwrap_or(1)
+    });
+    u32::try_from(common.unwrap_or(1)).unwrap_or(1)
 }
 
 impl<R: Read + Seek> Movie<R> {
@@ -284,87 +314,80 @@ impl<R: Read + Seek> Movie<R> {
         extras: Vec<Vec<u8>>,
         tracks: Vec<(Track, TrackSamples)>,
     ) -> Self {
-        let mut movie = Self {
-            source,
+        let mut movie = Contents {
             info,
             extras,
             tracks: Vec::with_capacity(tracks.len()),
         };
-        let old_timescale = movie.info.timescale;
         // Tracks that do not start at zero get an edit list, which must be exact.
         let starts_later = tracks.iter().any(|(_, samples)| samples.first_time() > 0);
+        let old_timescale = movie.info.timescale;
         if old_timescale == 0 || starts_later {
             let timescales = tracks.iter().map(|(track, _)| track.timescale);
             movie.info.timescale = common_timescale([old_timescale].into_iter().chain(timescales));
         }
         let timescale = movie.info.timescale;
         for (mut track, samples) in tracks {
-            for edit in &mut track.edits {
-                edit.duration = match old_timescale {
-                    0 => 0,
-                    _ => rescale(edit.duration, old_timescale, timescale),
-                };
-            }
+            rescale_edits(&mut track.edits, old_timescale, timescale);
             // Two tracks cannot have the same number.
             let is_used = |id: u32| id == 0 || movie.tracks.iter().any(|other| other.track.id == id);
             if is_used(track.id) {
-                track.id = (1..).find(|id| !is_used(*id)).unwrap_or(0);
+                track.id = movie.free_id();
             }
             let (first_time, has_fragments) = (samples.first_time(), samples.has_fragments());
             let mut track = MovieTrack::new(track, samples);
             track.normalize_edits(first_time, has_fragments, timescale);
             movie.tracks.push(track);
         }
-        movie
+        Self {
+            inputs: Inputs {
+                sources: vec![(0, source)],
+            },
+            contents: movie,
+        }
     }
 
     /// Returns the tracks.
     pub fn tracks(&self) -> impl ExactSizeIterator<Item = &Track> {
-        self.tracks.iter().map(|track| &track.track)
+        self.contents.tracks.iter().map(|track| &track.track)
+    }
+
+    /// Returns when the last track ends, in nanoseconds.
+    #[must_use]
+    pub fn duration_ns(&self) -> u64 {
+        self.contents.duration_ns()
     }
 
     /// Removes the tracks for which `is_kept` returns `false`.
     pub fn retain_tracks(&mut self, mut is_kept: impl FnMut(&Track) -> bool) {
-        self.tracks.retain(|track| is_kept(&track.track));
+        self.contents.tracks.retain(|track| is_kept(&track.track));
     }
 
     /// Returns the number of packets of all the tracks, and the size of their data.
     pub(crate) fn totals(&self) -> (u64, u64) {
-        let totals = self
-            .tracks
-            .iter()
-            .map(|MovieTrack { index, .. }| (u64::from(index.len()), index.data_len()));
-        totals.fold((0, 0), |sum, track| (sum.0 + track.0, sum.1 + track.1))
+        self.contents.totals()
     }
 
     /// Returns whether the file tells that it is of this type.
     pub(crate) fn has_file_type(&self, file_type: &[u8]) -> bool {
-        encode_file_type(&self.info, false) == file_type
+        encode_file_type(&self.contents.info, false) == file_type
+    }
+
+    /// Returns whether all that the video and the sound have is played, except what is before the start of the sound.
+    pub(crate) fn plays_everything(&self) -> bool {
+        self.contents.plays_everything()
     }
 
     /// Must be called when something else has moved the input.
     pub(crate) fn forget_position(&mut self) {
-        self.source.forget_position();
+        for (_, source) in &mut self.inputs.sources {
+            source.forget_position();
+        }
     }
 
     /// Returns why the tracks cannot be written.
     pub(crate) fn check(&self) -> Result<(), WriteError> {
-        if self.tracks.iter().all(|track| track.index.is_empty()) {
-            return Err(WriteError::NoPackets);
-        }
-        if self.tracks.iter().any(|track| track.track.is_external) {
-            return Err(WriteError::External);
-        }
-        // Several tracks can have the same data, but a small file must not become a very large one.
-        let (_, data_len) = self.totals();
-        if data_len / MAX_GROWTH > self.source.len() {
-            return Err(WriteError::TooLarge);
-        }
-        let mut entries = self.tracks.iter().flat_map(|track| &track.track.entries);
-        if entries.any(super::SampleEntry::is_encrypted) {
-            return Err(WriteError::Encrypted);
-        }
-        Ok(())
+        self.contents.check(self.inputs.len())
     }
 
     /// Writes a file, and returns `output`.
@@ -376,17 +399,133 @@ impl<R: Read + Seek> Movie<R> {
     ///
     /// Fails when the input or the output fails, and for tracks that cannot be copied: see [`WriteError`]. Nothing is written
     /// in this last case, which [`retain_tracks`](Self::retain_tracks) can avoid.
-    pub fn write<W: Write>(&mut self, mut output: W, layout: Layout) -> Result<W, WriteError> {
-        self.check()?;
+    pub fn write<W: Write>(&mut self, output: W, layout: Layout) -> Result<W, WriteError> {
+        self.contents.write(&mut self.inputs, output, layout)
+    }
+}
+
+/// Changes the units of the durations of an edit list.
+pub(super) fn rescale_edits(edits: &mut [Edit], from: u32, to: u32) {
+    for edit in edits {
+        edit.duration = match from {
+            0 => 0,
+            _ => rescale(edit.duration, from, to),
+        };
+    }
+}
+
+impl<R: Read + Seek> Inputs<R> {
+    /// Returns the size of all the files.
+    pub(super) fn len(&self) -> u64 {
+        self.sources.iter().map(|(_, source)| source.len()).sum()
+    }
+
+    /// Adds the files of another movie. Returns what to add to its positions.
+    pub(super) fn append(&mut self, other: Self) -> u64 {
+        // The data of two files is never contiguous: at least a byte is between them.
+        let ends = self.sources.iter().map(|(start, source)| start + source.len() + 1);
+        let end = ends.max().unwrap_or(0);
+        let sources = other.sources.into_iter();
+        self.sources
+            .extend(sources.map(|(start, source)| (start + end, source)));
+        end
+    }
+
+    pub(super) fn read_to(&mut self, position: u64, len: u64, buffer: &mut Vec<u8>) -> Result<(), ParseError> {
+        let next = self.sources.partition_point(|(start, _)| *start <= position);
+        match self.sources.get_mut(next.saturating_sub(1)) {
+            Some((start, source)) => source.read_to(position - *start, len, buffer),
+            None => Err(ParseError::Truncated { offset: position }),
+        }
+    }
+}
+
+impl Contents {
+    /// Returns a number that no track has.
+    pub(super) fn free_id(&self) -> u32 {
+        let is_used = |id: &u32| self.tracks.iter().any(|other| other.track.id == *id);
+        (1..).find(|id| !is_used(id)).unwrap_or(0)
+    }
+
+    /// Returns when the last track ends, in units of the movie.
+    pub(super) fn duration(&self) -> u64 {
+        let ends = self.tracks.iter().map(|track| track.end(self.info.timescale));
+        ends.max().unwrap_or(0)
+    }
+
+    pub(super) fn duration_ns(&self) -> u64 {
+        rescale(self.duration(), self.info.timescale, 1_000_000_000)
+    }
+
+    /// Returns the number of packets of all the tracks, and the size of their data.
+    pub(super) fn totals(&self) -> (u64, u64) {
+        let totals = self
+            .tracks
+            .iter()
+            .map(|MovieTrack { index, .. }| (u64::from(index.len()), index.data_len()));
+        totals.fold((0, 0), |sum, track| (sum.0 + track.0, sum.1 + track.1))
+    }
+
+    fn plays_everything(&self) -> bool {
+        let plays_all = |MovieTrack { track, index, .. }: &MovieTrack| {
+            let start = track.edits.iter().position(|edit| edit.media_time.is_some());
+            let played = &track.edits[start.unwrap_or(track.edits.len())..];
+            match (played, track.edits.is_empty()) {
+                ([], is_empty) => is_empty,
+                ([edit], _) => {
+                    let start = edit.media_time.unwrap_or(0);
+                    let len = rescale(edit.duration, self.info.timescale, track.timescale);
+                    // The duration is rounded to the units of the movie.
+                    let precision = rescale(1, self.info.timescale, track.timescale) + 1;
+                    let end = start.saturating_add(len).saturating_add(precision);
+                    let is_from_start = start == 0 || track.kind != MediaKind::Video;
+                    is_from_start && end >= index.presentation_end()
+                }
+                _ => false,
+            }
+        };
+        let is_played = |track: &&MovieTrack| matches!(track.track.kind, MediaKind::Video | MediaKind::Audio);
+        self.tracks.iter().filter(is_played).all(plays_all)
+    }
+
+    /// Returns why the tracks cannot be written. `input_len` is the size of the files that have the data.
+    pub(super) fn check(&self, input_len: u64) -> Result<(), WriteError> {
+        if self.tracks.iter().all(|track| track.index.is_empty()) {
+            return Err(WriteError::NoPackets);
+        }
+        if self.tracks.iter().any(|track| track.track.is_external) {
+            return Err(WriteError::External);
+        }
+        // Several tracks can have the same data, but a small file must not become a very large one.
+        let (_, data_len) = self.totals();
+        if data_len / MAX_GROWTH > input_len {
+            return Err(WriteError::TooLarge);
+        }
+        let mut entries = self.tracks.iter().flat_map(|track| &track.track.entries);
+        if entries.any(super::SampleEntry::is_encrypted) {
+            return Err(WriteError::Encrypted);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write<R: Read + Seek, W: Write>(
+        &self,
+        inputs: &mut Inputs<R>,
+        mut output: W,
+        layout: Layout,
+    ) -> Result<W, WriteError> {
+        self.check(inputs.len())?;
         match layout {
-            Layout::Fragments { min_duration_ns } => self.write_fragments(&mut output, min_duration_ns)?,
-            _ => self.write_with_index(&mut output, layout == Layout::IndexFirst)?,
+            Layout::Fragments { min_duration_ns } => self.write_fragments(inputs, &mut output, min_duration_ns)?,
+            _ => self.write_with_index(inputs, &mut output, layout == Layout::IndexFirst)?,
         }
         output.flush().map_err(WriteError::Write)?;
         Ok(output)
     }
 
-    fn write_with_index(&mut self, output: &mut impl Write, is_first: bool) -> Result<(), WriteError> {
+    /// Returns where the packets go, and everything that comes before them: the start of the file, the index, and the header of the data. The index
+    /// comes after the data if `is_first` is false.
+    fn encode_start(&self, is_first: bool) -> Result<(Plan, [Vec<u8>; 3]), WriteError> {
         let mut plan = self.plan();
         let start = encode_file_type(&self.info, false);
         let data_header = match u32::try_from(plan.data_len + BOX_HEADER_LEN as u64) {
@@ -413,7 +552,23 @@ impl<R: Read + Seek> Movie<R> {
                 }
             }
         }
+        Ok((plan, [start, index, data_header]))
+    }
 
+    /// Returns the size of the file with its index at the start.
+    pub(super) fn encoded_len(&self) -> Result<u64, WriteError> {
+        let (plan, start) = self.encode_start(true)?;
+        let start_len: usize = start.iter().map(Vec::len).sum();
+        Ok(start_len as u64 + plan.data_len)
+    }
+
+    fn write_with_index<R: Read + Seek>(
+        &self,
+        inputs: &mut Inputs<R>,
+        output: &mut impl Write,
+        is_first: bool,
+    ) -> Result<(), WriteError> {
+        let (plan, [start, index, data_header]) = self.encode_start(is_first)?;
         let mut write = |bytes: &[u8]| output.write_all(bytes).map_err(WriteError::Write);
         write(&start)?;
         if is_first {
@@ -428,11 +583,11 @@ impl<R: Read + Seek> Movie<R> {
             *chunk += 1;
             for _ in 0..sample_count {
                 if let Some(sample) = cursor.next(&self.tracks[*track].index) {
-                    data.push(&sample, &mut self.source, output)?;
+                    data.push(&sample, inputs, output)?;
                 }
             }
         }
-        data.finish(&mut self.source, output)?;
+        data.finish(inputs, output)?;
         if !is_first {
             output.write_all(&index).map_err(WriteError::Write)?;
         }
@@ -452,7 +607,7 @@ impl<R: Read + Seek> Movie<R> {
             self.tracks.iter().map(|track| (&track.track, &track.index)),
             &mut positions,
         ) {
-            let Some((sample, time_ns)) = positions[track].next.take() else {
+            let Some(NextPacket { sample, time_ns, .. }) = positions[track].next.take() else {
                 break;
             };
             let chunks = &mut plan.chunks[track];
@@ -505,7 +660,12 @@ impl<R: Read + Seek> Movie<R> {
         movie.encode().ok_or(WriteError::TooLarge)
     }
 
-    fn write_fragments(&mut self, output: &mut impl Write, min_duration_ns: u64) -> Result<(), WriteError> {
+    fn write_fragments<R: Read + Seek>(
+        &self,
+        inputs: &mut Inputs<R>,
+        output: &mut impl Write,
+        min_duration_ns: u64,
+    ) -> Result<(), WriteError> {
         const DEFAULT_DURATION_NS: i64 = 1_000_000_000;
 
         let timescale = self.info.timescale;
@@ -552,7 +712,8 @@ impl<R: Read + Seek> Movie<R> {
         let mut data = DataCopy::default();
         for sequence_number in 1u32.. {
             let waiting = self.tracks.iter().zip(&mut positions);
-            let waiting = waiting.filter_map(|(track, position)| Some(position.peek(&track.track, &track.index)?.1));
+            let waiting =
+                waiting.filter_map(|(track, position)| Some(position.peek(&track.track, &track.index)?.time_ns));
             let Some(start_ns) = waiting.min() else {
                 break;
             };
@@ -560,8 +721,7 @@ impl<R: Read + Seek> Movie<R> {
             // The fragment ends where the next one can start. It has at least one packet.
             let without_video = next_ns.max(start_ns.saturating_add(DEFAULT_DURATION_NS));
             let end_of = |main: usize| {
-                let (_, video_ns) = positions[main].next?;
-                if video_ns >= without_video {
+                if positions[main].next?.time_ns >= without_video {
                     return None;
                 }
                 let MovieTrack { track, index, .. } = &self.tracks[main];
@@ -573,9 +733,9 @@ impl<R: Read + Seek> Movie<R> {
             let mut samples = Vec::new();
             for (number, track) in self.tracks.iter().enumerate() {
                 let start = schedules[number].0;
-                while let Some((sample, _)) = positions[number]
+                while let Some(NextPacket { sample, .. }) = positions[number]
                     .peek(&track.track, &track.index)
-                    .filter(|(_, time_ns)| *time_ns < end || end == i64::MAX)
+                    .filter(|next| next.time_ns < end || end == i64::MAX)
                 {
                     positions[number].next = None;
                     let part = parts.last_mut().filter(|part: &&mut FragmentPart| {
@@ -608,9 +768,9 @@ impl<R: Read + Seek> Movie<R> {
             let header = encode_fragment(sequence_number, &parts).ok_or(WriteError::TooLarge)?;
             output.write_all(&header).map_err(WriteError::Write)?;
             for sample in &samples {
-                data.push(sample, &mut self.source, output)?;
+                data.push(sample, inputs, output)?;
             }
-            data.finish(&mut self.source, output)?;
+            data.finish(inputs, output)?;
         }
         Ok(())
     }
@@ -641,23 +801,23 @@ impl DataCopy {
     fn push<R: Read + Seek>(
         &mut self,
         sample: &Sample,
-        source: &mut Source<R>,
+        inputs: &mut Inputs<R>,
         output: &mut impl Write,
     ) -> Result<(), WriteError> {
         let len = u64::from(sample.len);
         if self.start + self.len != sample.offset || self.len + len > BUFFER_LEN {
-            self.finish(source, output)?;
+            self.finish(inputs, output)?;
             self.start = sample.offset;
         }
         self.len += len;
         Ok(())
     }
 
-    fn finish<R: Read + Seek>(&mut self, source: &mut Source<R>, output: &mut impl Write) -> Result<(), WriteError> {
+    fn finish<R: Read + Seek>(&mut self, inputs: &mut Inputs<R>, output: &mut impl Write) -> Result<(), WriteError> {
         // A packet can be larger than the buffer.
         while self.len > 0 {
             let len = self.len.min(BUFFER_LEN);
-            source.read_to(self.start, len, &mut self.buffer)?;
+            inputs.read_to(self.start, len, &mut self.buffer)?;
             output.write_all(&self.buffer).map_err(WriteError::Write)?;
             self.start += len;
             self.len -= len;

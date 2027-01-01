@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
-use xmf_mp4::file::{CodecName, MediaKind, Reader, SampleEntry};
+use xmf_mp4::file::{CodecName, CutStart, MediaKind, Reader, SampleEntry};
 use xmf_mp4::{MovieHeader, Muxer, Recording, VideoTrack};
 
 use crate::movie::{Data, Kind, Movie, Packet, Tags, Track};
@@ -254,4 +254,24 @@ fn copy_with<W: Write>(
 /// Fails when the function does.
 pub fn remux(input: &Path, output: &Path) -> Result<(), Failure> {
     Ok(xmf_mp4::remux_file(input, output)?)
+}
+
+/// Copies what is between two times.
+///
+/// # Errors
+///
+/// Fails when the function does.
+pub fn cut(input: &Path, output: &Path, start_ns: u64, end_ns: u64) -> Result<(), Failure> {
+    xmf_mp4::file::cut_file(input, output, start_ns, Some(end_ns), CutStart::KeyFrame)?;
+    Ok(())
+}
+
+/// Writes the file twice, one after the other.
+///
+/// # Errors
+///
+/// Fails when the function does.
+pub fn join(input: &Path, output: &Path) -> Result<(), Failure> {
+    xmf_mp4::file::join_files(&[input, input], output)?;
+    Ok(())
 }

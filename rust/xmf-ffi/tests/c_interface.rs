@@ -130,6 +130,7 @@ fn exports_are_listed() {
         include_str!("../src/encryption/mod.rs"),
         include_str!("../src/image.rs"),
         include_str!("../src/live_stream.rs"),
+        include_str!("../src/mp4_edit.rs"),
         include_str!("../src/mp4_reader.rs"),
         include_str!("../src/mp4_remux.rs"),
         include_str!("../src/opus_decoder.rs"),

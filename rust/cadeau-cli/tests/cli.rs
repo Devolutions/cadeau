@@ -1733,7 +1733,10 @@ fn wrong_recordings_are_not_joined() {
             ["a.webm", "b.webm"],
             "b.webm\" to those before: the video codec is not the same",
         ),
-        (["a.webm", "c.mp4"], "c.mp4\" cannot be joined: it is not a WebM file"),
+        (
+            ["a.webm", "c.mp4"],
+            "c.mp4\" to those before: one is in WebM and the other in MP4",
+        ),
         (["a.webm", "d.webm"], "cannot read \""),
         (["a.webm", "e.webm"], "e.webm\": "),
     ] {
@@ -1742,11 +1745,82 @@ fn wrong_recordings_are_not_joined() {
         args.extend(names.map(|name| folder.path(name).into_os_string()));
         run(args).check_failure(1, message);
     }
-    for (command, option) in [("cut", "--start"), ("split", "--max-time")] {
-        let result = to_file(command, &folder.path("c.mp4"), &folder.path("out"), &[option, "1"]);
-        result.check_failure(1, "it is not a WebM file");
+    let output = folder.path("out");
+    let webm = folder.path("a.webm");
+    to_file("cut", &webm, &output, &["--start", "1", "--exact"]).check_failure(2, "\"--exact\" is only for MP4 files");
+    for option in [&["--tracks", "1"][..], &["--fragments"]] {
+        to_file("remux", &webm, &output, option).check_failure(2, "are only for MP4 files");
     }
     assert_eq!(folder.names(), ["a.webm", "b.webm", "c.mp4", "d.webm"]);
+}
+
+#[test]
+fn mp4_files_are_cut_joined_and_split() {
+    let folder = Folder::new("mp4-edit");
+    let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
+    let output = folder.path("cut.mp4");
+    let result = to_file("cut", &path, &output, &["--start", "1.5", "--end", "2.5"]);
+    result.check_success();
+    let expected =
+        "Copied 0:00:01.000 to 0:00:02.500. What comes before 0:00:01.500 is needed to show the next pictures.\n";
+    assert_eq!(result.stdout, expected);
+    let options = ["--start", "1.5", "--end", "2.5", "--exact", "--force"];
+    let result = to_file("cut", &path, &output, &options);
+    result.check_success();
+    assert_eq!(result.stdout, "Copied 0:00:01.500 to 0:00:02.500.\n");
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(info.contains("0:00:01.000"), "{info}");
+    to_file("cut", &path, &output, &["--start", "9", "--force"]).check_failure(1, "cannot copy");
+    fs::remove_file(&output).unwrap();
+
+    let result = to_file("split", &path, &folder.path("part.mp4"), &["--max-time", "1.5"]);
+    result.check_success();
+    let names = ["a.mp4", "part-001.mp4", "part-002.mp4", "part-003.mp4", "part-004.mp4"];
+    assert_eq!(folder.names(), names);
+    assert_eq!(result.stdout.lines().count(), 4, "{result:?}");
+    let joined = folder.path("joined.mp4");
+    let mut args = vec!["join".into(), "-o".into(), joined.clone().into_os_string()];
+    args.extend(names[1..].iter().map(|name| folder.path(name).into_os_string()));
+    let result = run(&args);
+    result.check_success();
+    assert_eq!(result.stdout.lines().count(), 4, "{result:?}");
+    let info = with_file("info", &joined, &[]).stdout;
+    assert!(info.contains("20 frames, 4 key frames"), "{info}");
+    for index in [0, 7, 19] {
+        let picture = folder.path("a.png");
+        let time = format!("{}.{}", index / 5, index % 5 * 2);
+        to_file("picture", &joined, &picture, &["--at", &time, "--force"]).check_success();
+        assert!(is_picture(&picture, index), "{index}");
+    }
+}
+
+#[test]
+fn tracks_of_mp4_files_are_copied() {
+    let packets = recordings::encode(VideoCodec::H264);
+    let mut header = xmf_mp4::MovieHeader::new(xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264));
+    header.audio = Some(xmf_mp4::AudioTrack::opus(
+        *b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0",
+    ));
+    let mut muxer = xmf_mp4::Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &packets {
+        let frame = xmf_mp4::Frame::video(packet.time_ns, packet.is_key_frame, &packet.data);
+        muxer.write_frame(frame).unwrap();
+        let sound = xmf_mp4::Frame::audio(packet.time_ns, &[0xFC, 1, 2]);
+        muxer.write_frame(sound).unwrap();
+    }
+    let folder = Folder::new("mp4-tracks");
+    let path = folder.file("a.mp4", &muxer.finalize_at(4_000_000_000).unwrap().into_inner());
+    let output = folder.path("b.mp4");
+    to_file("remux", &path, &output, &["--tracks", "2"]).check_success();
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(info.contains("Opus") && !info.contains("H.264"), "{info}");
+    to_file("remux", &path, &output, &["--fragments", "--force"]).check_success();
+    let data = fs::read(&output).unwrap();
+    assert!(data.windows(4).any(|bytes| bytes == b"moof"));
+    let info = with_file("info", &output, &[]).stdout;
+    assert!(info.contains("20 frames, 4 key frames"), "{info}");
+    to_file("remux", &path, &output, &["--tracks", "9", "--force"]).check_failure(1, "cannot copy");
+    to_file("remux", &path, &output, &["--tracks", "1,b", "--force"]).check_failure(2, "such as 1 or 1,3");
 }
 
 /// On the other systems, the shell does it.

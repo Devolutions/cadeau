@@ -5,6 +5,7 @@ pub mod encryption;
 pub mod image;
 pub mod live_stream;
 pub mod mp4;
+pub mod mp4_edit;
 pub mod muxer;
 pub mod preview;
 mod progress;
