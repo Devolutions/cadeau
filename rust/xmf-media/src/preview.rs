@@ -183,9 +183,9 @@ impl Preview {
     ///
     /// # Errors
     ///
-    /// Fails in the same cases as [`VideoFile::open`].
+    /// Fails in the same cases as [`VideoFile::open`], and when the codec [is not supported](crate::VideoCodec::is_supported).
     pub fn open(source: impl Into<FileSource>) -> Result<Self, Error> {
-        Ok(Self::from_file(VideoFile::open(source)?))
+        Self::from_file(VideoFile::open(source)?)
     }
 
     /// Opens a file whose video is encrypted, with its key. The pictures are not encrypted.
@@ -197,21 +197,24 @@ impl Preview {
         source: impl Into<FileSource>,
         cipher: impl FrameCipher + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        Ok(Self::from_file(VideoFile::open_with_cipher(source, cipher)?))
+        Self::from_file(VideoFile::open_with_cipher(source, cipher)?)
     }
 
-    fn from_file(file: VideoFile) -> Self {
+    fn from_file(file: VideoFile) -> Result<Self, Error> {
         let track = file.track();
+        if !track.codec.is_supported() {
+            return Err(Error::UnsupportedCodec);
+        }
         let mut decoder = VideoDecoder::new(track.codec, THREADS);
         decoder.set_colors(track.colors);
-        Self {
+        Ok(Self {
             file,
             decoder,
             position: None,
             full: Pixels::default(),
             is_converted: false,
             small: Pixels::default(),
-        }
+        })
     }
 
     /// Returns the duration, or `None` if the file does not tell it.

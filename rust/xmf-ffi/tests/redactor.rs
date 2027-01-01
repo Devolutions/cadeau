@@ -163,6 +163,7 @@ fn contains(path: &TempFile, text: &[u8]) -> bool {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn areas_and_texts_are_hidden() {
     for codec in CODECS {
         let input = record(&format!("{codec}"), codec);
@@ -199,6 +200,7 @@ fn areas_and_texts_are_hidden() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn other_styles_and_silence() {
     let input = record("styles", 1);
     // The screen has one level, so blurred areas and squares have it too.

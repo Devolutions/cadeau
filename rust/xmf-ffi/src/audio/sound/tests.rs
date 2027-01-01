@@ -8,11 +8,12 @@ use super::super::SampleFormat;
 use super::*;
 
 fn encoder(rate: u32, channels: u32) -> SoundEncoder {
-    SoundEncoder::new(AudioConfig {
+    let config = AudioConfig {
         format: AudioFormat::new(SampleFormat::S16, rate, channels).unwrap(),
         bit_rate: 0,
         has_constant_size: false,
-    })
+    };
+    SoundEncoder::new(config).unwrap()
 }
 
 /// Makes a sound that is heard for 100 ms at the start of each second, on the left channel only.

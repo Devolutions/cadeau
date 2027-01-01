@@ -151,19 +151,24 @@ fn exports_are_listed() {
         include_str!("../src/webm_writer.rs"),
         include_str!("../../xpp-ffi-ycbcr/src/lib.rs"),
     ];
-    let defined: BTreeSet<&str> = sources
-        .iter()
-        .flat_map(|source| source.split("extern \"C\" fn ").skip(1))
-        .filter_map(|text| text.split('(').next())
-        .collect();
+    let functions = |source: &'static str| {
+        let texts = source.split("extern \"C\" fn ").skip(1);
+        texts.filter_map(|text| text.split('(').next())
+    };
+    let defined: BTreeSet<&str> = sources.into_iter().flat_map(functions).collect();
     assert_eq!(listed, defined);
+    // Without Opus, another file has the same functions.
+    let opus: BTreeSet<&str> = functions(include_str!("../src/opus_decoder.rs")).collect();
+    let absent: BTreeSet<&str> = functions(include_str!("../src/opus_decoder_absent.rs")).collect();
+    assert_eq!(opus, absent);
 }
 
 #[test]
 fn images_are_saved_and_loaded() {
     let directory = TempDir::new("images");
     let pixels = opaque_pixels(5 * 4 * 3);
-    for name in ["a.png", "a.bmp", "é 漢.PNG", "a.webp"] {
+    let webp = cfg!(feature = "webp").then_some("a.webp");
+    for name in ["a.png", "a.bmp", "é 漢.PNG"].into_iter().chain(webp) {
         let (path, text) = directory.file(name);
         assert!(unsafe { XmfImage_SaveFile(text.as_ptr(), pixels.as_ptr(), 5, 3, 20) });
         assert!(path.exists(), "{name}");
@@ -187,6 +192,7 @@ fn images_are_saved_and_loaded() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "webp"), ignore = "needs WebP")]
 fn webp_images_are_saved_and_loaded() {
     let directory = TempDir::new("webp");
     // 3 rows of 5 pixels, with 4 bytes of padding, and any transparency.
@@ -226,6 +232,7 @@ fn webp_images_are_saved_and_loaded() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "webp"), ignore = "needs WebP")]
 fn bad_arguments_of_webp_are_errors() {
     let directory = TempDir::new("webp-errors");
     let (path, text) = directory.file("a.webp");
@@ -270,6 +277,7 @@ fn bad_arguments_of_webp_are_errors() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "jpeg"), ignore = "needs JPEG")]
 fn jpeg_images_are_saved_and_loaded() {
     let directory = TempDir::new("jpeg");
     // 3 rows of 5 pixels, with 4 bytes of padding, and any transparency, which is lost.
@@ -311,6 +319,7 @@ fn jpeg_images_are_saved_and_loaded() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "jpeg"), ignore = "needs JPEG")]
 fn bad_arguments_of_jpeg_are_errors() {
     let directory = TempDir::new("jpeg-errors");
     let (path, text) = directory.file("a.jpg");
@@ -349,6 +358,7 @@ fn bad_arguments_of_jpeg_are_errors() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn avif_images_are_loaded() {
     let file = include_bytes!("../../xmf-avif/tests/data/i444-alpha.avif");
     let directory = TempDir::new("avif");
@@ -378,6 +388,7 @@ fn avif_images_are_loaded() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn avif_images_are_saved() {
     let directory = TempDir::new("avif-saving");
     // Gradients, with 4 bytes of padding, and a transparency that is never 0.
@@ -412,6 +423,7 @@ fn avif_images_are_saved() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn bad_arguments_of_avif_are_errors() {
     let directory = TempDir::new("avif-errors");
     let (path, text) = directory.file("a.avif");

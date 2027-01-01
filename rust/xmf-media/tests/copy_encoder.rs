@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
-use recordings::{TempFile, CODECS};
+use recordings::{codecs, TempFile};
 use xmf_color::{ChromaFormat, Plane, Range as ColorRange, Size};
 use xmf_media::{
     rewrite_file, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncoderInput, EncoderSettings, FileHeader,
@@ -278,7 +278,7 @@ fn a_group_is_encoded_like_the_others() {
             range: Some(range),
         }));
     for (index, colors) in colors.enumerate() {
-        for codec in CODECS {
+        for codec in codecs() {
             let input = Source {
                 colors,
                 ..Source::new(codec)
@@ -313,13 +313,13 @@ fn a_conversion_keeps_the_colors_and_has_key_frames() {
         matrix: BT601,
         range: Some(ColorRange::Studio),
     };
-    for from in CODECS {
+    for from in codecs() {
         let input = Source {
             colors,
             ..Source::new(from)
         }
         .save("convert");
-        for to in CODECS {
+        for to in codecs() {
             let mut copy = Copy::conversion(to);
             copy.key_frame_interval = Some(Duration::from_millis(500));
             let (output, result) = copy.run(&input.0);
@@ -351,6 +351,7 @@ fn a_conversion_keeps_the_colors_and_has_key_frames() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn an_odd_size_becomes_even_for_h264() {
     let size = Size { width: 97, height: 65 };
     let input = Source {
@@ -412,6 +413,9 @@ fn the_highest_quantizer_limits_the_loss() {
         (VideoCodec::Av1, [60, 255]),
         (VideoCodec::H264, [15, 45]),
     ] {
+        if !codec.is_supported() {
+            continue;
+        }
         let input = Source::new(codec).save("quantizer");
         let errors = limits.map(|limit| {
             let mut copy = Copy::second_group(codec);
@@ -432,7 +436,7 @@ fn the_highest_quantizer_limits_the_loss() {
 #[test]
 fn settings_that_a_codec_does_not_have_are_refused() {
     let settings = EncoderSettings::screen(64, 48, 10, 5);
-    for codec in CODECS {
+    for codec in codecs() {
         let is_supported = |settings| match VideoEncoder::new(codec, settings) {
             Ok(_) => true,
             Err(error) => {

@@ -133,6 +133,7 @@ fn frame_place(file: &[u8], index: usize) -> (usize, usize) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn damaged_recordings_are_repaired() {
     let dir = TempDir::new("damaged");
     for codec in 0..3 {
@@ -164,6 +165,7 @@ fn damaged_recordings_are_repaired() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn pictures_are_checked() {
     let dir = TempDir::new("pictures");
     for codec in [1, 2] {

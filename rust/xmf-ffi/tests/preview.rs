@@ -227,6 +227,7 @@ fn numbers(seed: u64) -> impl FnMut(usize) -> usize {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn pictures_are_those_of_the_recording() {
     for codec in [VP8, VP9, AV1, H264] {
         let path = TempFile::for_codec("é", codec);
@@ -300,6 +301,7 @@ fn pictures_fit_in_the_limits() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "webp"), ignore = "needs WebP")]
 fn pictures_can_be_saved() {
     let path = TempFile::new("saved.webm");
     record(&path, VP8, 100, 1, &changing(3));
@@ -332,6 +334,7 @@ fn pictures_can_be_saved() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn sizes_can_change() {
     for codec in [VP8, VP9, AV1, H264] {
         let path = TempFile::for_codec("sizes", codec);
@@ -359,6 +362,7 @@ fn sizes_can_change() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn empty_pictures_are_skipped() {
     let plain = |level: u8| (160, 100, halves(160, 100, level, level));
     let mut with_pointer = plain(90);
@@ -514,6 +518,7 @@ fn wrong_calls_give_errors() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn recordings_can_be_cut_short() {
     for codec in [VP8, H264] {
         let path = TempFile::for_codec("cut", codec);
@@ -580,6 +585,7 @@ fn difference(a: &Picture, b: &Picture) -> u8 {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn clips_have_pictures_of_the_whole_recording() {
     // With one key frame, the pictures are those of the exact times.
     for (codec, key_interval) in [(VP8, 1000), (H264, 1000), (AV1, 1)] {
@@ -707,6 +713,7 @@ fn wrong_clips_give_errors() {
 
 /// Changes files in many ways. The preview must give errors or wrong pictures, and nothing else.
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn damaged_files_are_harmless() {
     let count: u32 = env::var("XMF_FUZZ_COUNT").map_or(200, |count| count.parse().unwrap());
     let mut random = numbers(env::var("XMF_FUZZ_SEED").map_or(1, |seed| seed.parse().unwrap()));

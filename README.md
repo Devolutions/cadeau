@@ -89,6 +89,23 @@ cmake --install build --prefix install
 
 `-DWITH_XMF=OFF` only builds libxpp. When building for another platform, add its Rust target first, for instance with `rustup target add aarch64-pc-windows-msvc` in the `rust` directory.
 
+`-DXMF_FEATURES` makes a smaller libxmf, with only some codecs. It is `all`, `none`, or a list such as `-DXMF_FEATURES="opus;webp"`:
+
+| Feature | What needs it | Size |
+| --- | --- | ---: |
+| `av1` | AV1, and AVIF images | 1,680 KB |
+| `signatures` | Signed recordings | 1,300 KB |
+| `h264` | H.264. MP4 files can be read, checked and repaired without it. | 740 KB |
+| `opus` | Opus, and the sound of recordings | 600 KB |
+| `webp` | WebP images | 280 KB |
+| `vorbis` | Vorbis | 170 KB |
+| `jpeg` | JPEG images | 110 KB |
+| `encryption` | Recordings with a key | 60 KB |
+
+The sizes are about those in `xmf.dll` for Windows x64, which has 4,550 KB without any feature, and 9,480 KB with all.
+
+VP8, VP9, PNG, BMP and the WebM and MP4 files are always there. So are all the functions: those that need a missing feature return an error, as their headers tell.
+
 The code is in the `rust` directory, one crate for each codec and container. To work on it, Cargo is enough:
 
 ```powershell

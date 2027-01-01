@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use xmf_opus::{Channels, Decoder, SampleRate, StreamHeader};
 use xmf_webm::{CodecId, Packet, Track};
 
+#[cfg(not(feature = "opus"))]
+use crate::absent::SoundMeter;
+#[cfg(feature = "opus")]
+use crate::sound_meter::SoundMeter;
 use crate::{ChangeDetector, VideoCodec};
-
-/// Samples of each channel in the longest packet, 120 ms at 48 kHz.
-const MAX_PACKET_LEN: usize = 5760;
 
 /// Which sound counts as silence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -69,33 +69,5 @@ impl ActivityDetector {
         let detector = self.pictures.entry(number);
         let detector = detector.or_insert_with(|| ChangeDetector::new(codec));
         detector.is_changed(packet.frame.data)
-    }
-}
-
-#[derive(Debug)]
-struct SoundMeter {
-    decoder: Decoder,
-    channels: usize,
-    samples: Vec<i16>,
-}
-
-impl SoundMeter {
-    fn new(track: &Track) -> Self {
-        let header = track.codec_private.as_deref().and_then(StreamHeader::parse);
-        let channels = header.map_or(Channels::Stereo, |header| header.channels);
-        let mut decoder = Decoder::new(SampleRate::Hz48000, channels);
-        decoder.set_gain(header.map_or(0, |header| header.gain));
-        Self {
-            decoder,
-            channels: channels.count(),
-            samples: vec![0; MAX_PACKET_LEN * channels.count()],
-        }
-    }
-
-    /// Returns the largest sample of a packet, or `None` if it cannot be decoded.
-    fn peak(&mut self, packet: &[u8]) -> Option<u16> {
-        let len = self.decoder.decode(packet, &mut self.samples).ok()?;
-        let samples = self.samples.get(..len * self.channels)?;
-        Some(samples.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0))
     }
 }

@@ -36,6 +36,12 @@ impl OpusDecoder {
         }
     }
 
+    /// Creates a decoder that converts nothing, from the private data of a track.
+    pub(crate) fn from_track(codec_private: &[u8]) -> Result<Self, DecodeError> {
+        let header = StreamHeader::parse(codec_private).ok_or(DecodeError::Damaged("invalid Opus header"))?;
+        Ok(Self::new(Some(header), SampleRate::Hz48000, None))
+    }
+
     /// Number of channels of the decoded sound.
     #[must_use]
     pub fn channels(&self) -> usize {

@@ -120,6 +120,7 @@ fn count(path: &TempFile, codec: u32) -> usize {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn recordings_are_converted() {
     for from in CODECS {
         let input = record(&format!("{from}"), from, (64, 48));
@@ -155,6 +156,7 @@ fn recordings_are_converted() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn losses_are_told() {
     let input = record("losses", 0, (64, 48));
     let mut reader = Reader::new(fs::File::open(&input.0).unwrap()).unwrap();
@@ -193,6 +195,7 @@ fn cancelling_is_an_error() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn wrong_arguments_are_refused() {
     let input = record("arguments", 1, (8, 8));
     let output = TempFile::new("arguments-out");

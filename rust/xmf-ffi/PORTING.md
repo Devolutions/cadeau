@@ -626,6 +626,46 @@ pictures are encoded again.
 - Nothing writes an attachment to a folder, since its name can be a path that the maker of the file chose. The caller reads it in
   pieces, and chooses a name.
 
+## Features
+
+Each optional codec or format is a feature, on by default. `XMF_FEATURES` in CMake chooses them. A feature never removes a function, so that
+all the libraries have the same exports, and an application can load any of them:
+
+| Without | What fails |
+| --- | --- |
+| `av1` | `SetCodec` of the recorder and of the converter return false. `XmfVideoDecoder_New` returns null. The functions for AVIF images return false. |
+| `h264` | The same for H.264. `XmfMp4Reader_*` and `XmfMp4_Remux` do not need the codec. |
+| `opus` | `XmfRecorder_SetAudioFormat` returns false. `XmfOpusDecoder_New` and `XmfAudioDecoder_New` return null. `XmfRedactor_SilenceSound` returns `XMF_DECODE_ERROR_UNSUPPORTED` for a file with sound. |
+| `vorbis` | `XmfAudioDecoder_New` returns null. |
+| `webp`, `jpeg` | The functions for these images return false. |
+| `encryption`, `signatures` | See above. |
+
+- Previews, conversions and hidden areas of a file whose codec is missing give `XMF_DECODE_ERROR_UNSUPPORTED`. Files can still be read,
+  written, cut, joined and repaired. `XMF_WEBM_CHECK_PICTURES` counts such pictures as right, and all the sound is heard for
+  `XmfWebM_ShortenFile`, which then removes less.
+- `xmf-image` keeps the crates of WebP and JPEG without their features, for the types of the settings. The linker removes the code.
+- Code that uses a missing type has another file with the same functions and a type that cannot be created: `audio/absent.rs`,
+  `opus_decoder_absent.rs`, and `absent.rs` of `xmf-media`. So the callers have no condition.
+- Use `-p xmf-ffi` to test some features: with `--workspace`, Cargo turns on all those that a crate needs. Tests that need a missing
+  feature are ignored, and `tests/features.rs` checks the errors.
+
+Size of `xmf.dll` for Windows x64:
+
+| Features | Size |
+| --- | ---: |
+| none | 4,532 KB |
+| `av1` | + 1,678 KB |
+| `signatures` | + 1,298 KB |
+| `h264` | + 744 KB |
+| `opus` | + 596 KB |
+| `webp` | + 284 KB |
+| `vorbis` | + 168 KB |
+| `jpeg` | + 114 KB |
+| `encryption` | + 57 KB |
+| all | 9,452 KB |
+
+`signatures` only uses Ed25519, but `picky` also brings RSA and other curves into the library.
+
 ## Speed checks
 
 `examples/library_speed` finds what became slower between two builds of `xmf` and `xpp`. It loads both and calls the

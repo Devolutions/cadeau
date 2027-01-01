@@ -160,6 +160,7 @@ fn record(path: &TempFile, sizes: &[(u32, u32)], pictures: u8) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn recordings_are_read_and_decoded() {
     let path = TempFile::new("é.mp4");
     record(&path, &[(64, 48)], 35);
@@ -242,6 +243,7 @@ fn with_sound_and_events(path: &TempFile) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn sound_events_and_tags_are_read() {
     let path = TempFile::new("sound.mp4");
     with_sound_and_events(&path);
@@ -319,6 +321,7 @@ fn sound_events_and_tags_are_read() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn sizes_can_change() {
     let path = TempFile::new("sizes.mp4");
     let sizes = [(64, 48), (96, 32), (32, 80)];
@@ -335,6 +338,7 @@ fn sizes_can_change() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn recordings_can_be_cut_short() {
     let path = TempFile::new("cut.mp4");
     record(&path, &[(64, 48)], 35);
@@ -359,6 +363,7 @@ fn recordings_can_be_cut_short() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn wrong_calls_give_errors() {
     let path = TempFile::new("errors.mp4");
     assert_eq!(Reader::open(&path).err(), Some(ERROR_OPEN));
@@ -409,6 +414,7 @@ fn wrong_calls_give_errors() {
 
 /// Changes files in many ways. The reader must give errors or wrong frames, and nothing else.
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn damaged_files_are_harmless() {
     let count: u32 = env::var("XMF_FUZZ_COUNT").map_or(300, |count| count.parse().unwrap());
     let mut state = env::var("XMF_FUZZ_SEED").map_or(1u64, |seed| seed.parse().unwrap());

@@ -771,6 +771,7 @@ fn clock_can_stop_or_go_backward() {
 
 /// The encoder cannot use a time so far from the start, but the frames must not be lost.
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn clock_can_jump_very_far() {
     const JUMP: u64 = 10_000_000_000_000;
     let functions = tested();
@@ -834,6 +835,7 @@ fn key_frames_are_regular() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn codec_can_change() {
     let functions = tested();
     let set_codec = tested_new().set_codec;
@@ -917,6 +919,7 @@ fn h264_recorder(path: &Path, width: u32, height: u32) -> Recorder {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn h264_is_in_mp4_files() {
     let directory = TempDir::new("h264");
     let path = directory.join("a.mp4");
@@ -956,6 +959,7 @@ fn h264_is_in_mp4_files() {
 
 /// Players of MP4 only support frames of a few hours.
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn h264_pictures_can_stay_for_days() {
     const HOUR: u64 = 3_600_000;
     let directory = TempDir::new("days");
@@ -982,6 +986,7 @@ fn h264_pictures_can_stay_for_days() {
 
 /// The times no longer have 32 bits of milliseconds after 49 days.
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn recordings_can_last_for_months() {
     /// Below the 5 hours after which H.264 repeats a picture, even for the second one, which stays twice as long.
     const STEP: u64 = 2 * 3_600_000;
@@ -1091,6 +1096,7 @@ fn recordings_can_last_for_months() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn h264_recordings_have_an_even_size() {
     let directory = TempDir::new("even");
     let path = directory.join("a.mp4");
@@ -1111,6 +1117,7 @@ fn h264_recordings_have_an_even_size() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn h264_files_can_be_read_during_the_recording() {
     let directory = TempDir::new("during");
     let path = directory.join("a.mp4");
@@ -1135,6 +1142,7 @@ fn h264_files_can_be_read_during_the_recording() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn interrupted_h264_recordings_can_be_repaired() {
     let directory = TempDir::new("repair");
     let path = directory.join("a.mp4");
@@ -1182,6 +1190,7 @@ fn interrupted_h264_recordings_can_be_repaired() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn h264_needs_a_large_enough_size() {
     let directory = TempDir::new("small");
     let path = directory.join("a.mp4");
@@ -1217,6 +1226,7 @@ fn key_times_with_interval(
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn key_frames_can_depend_on_the_time() {
     for codec in [0, 1, 2, 3] {
         let regular = |step: u64| (0..10_000 / step).map(move |i| i * step);
@@ -1271,6 +1281,7 @@ fn record_still_parts(codec: u32, max_interval: u32, key_interval: u32, has_even
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn still_pictures_can_be_repeated() {
     let max_gap = |movie: &Movie| movie.frames.windows(2).map(|pair| pair[1].time - pair[0].time).max();
     for (codec, has_events) in [(0, false), (1, false), (2, false), (3, false), (0, true)] {
@@ -1363,6 +1374,7 @@ fn frame_size_can_change_during_a_recording() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn recordings_can_follow_the_size_of_the_frames() {
     const FOLLOW: u32 = 1;
     let functions = tested();
@@ -1444,6 +1456,7 @@ fn recordings_can_follow_the_size_of_the_frames() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn vp9_can_keep_the_color_of_each_pixel() {
     const RED: [u8; 3] = [0, 0, 255];
     const BLUE: [u8; 3] = [255, 0, 0];
@@ -1518,6 +1531,7 @@ fn vp9_can_keep_the_color_of_each_pixel() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn sizes_that_cannot_be_encoded_do_not_stop_a_recording() {
     let functions = tested();
     let directory = TempDir::new("unsupported");
@@ -1807,6 +1821,7 @@ fn errors_at_the_end_are_reported() {
 #[cfg(windows)]
 #[allow(clippy::incompatible_msrv)] // `File::lock` is only for this test.
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn write_errors_are_reported() {
     const WRITE: u32 = 2;
     let new = tested_new();

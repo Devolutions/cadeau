@@ -76,6 +76,7 @@ impl<'a> Picture<'a> {
         picture!(frame, frame.bit_depth(), chroma, colors)
     }
 
+    #[cfg(feature = "av1")]
     pub(crate) fn from_av1(frame: &'a xmf_av1::Frame) -> Self {
         use xmf_av1::{ChromaFormat as Chroma, ColorRange};
 
@@ -89,6 +90,7 @@ impl<'a> Picture<'a> {
         picture!(frame, frame.bit_depth(), chroma, colors)
     }
 
+    #[cfg(feature = "h264")]
     pub(crate) fn from_h264(frame: &'a xmf_h264::Frame) -> Self {
         let color = frame.color();
         let colors = Colors::new(color.matrix.into(), color.full_range);

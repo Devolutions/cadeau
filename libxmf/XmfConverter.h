@@ -72,7 +72,7 @@ extern "C"
 	 * Chooses the new codec, and so the format of the new file: MP4 for H.264, and WebM for the others.
 	 *
 	 * @param codec  An XmfRecorderCodec, see XmfRecorder.h. The default is VP8.
-	 * @return False if the value is unknown.
+	 * @return False if the value is unknown, or if this library was built without this codec.
 	 */
 	XMF_EXPORT bool XmfConverter_SetCodec(XmfConverter* converter, uint32_t codec);
 

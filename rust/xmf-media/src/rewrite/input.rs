@@ -98,6 +98,9 @@ impl Input {
                 (codec, source)
             }
         };
+        if !codec.is_supported() {
+            return Err(Error::UnsupportedCodec.into());
+        }
         Ok(Self {
             file: copy,
             source,

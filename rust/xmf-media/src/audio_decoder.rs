@@ -1,12 +1,22 @@
 use core::fmt;
 
-use xmf_opus::{SampleRate, StreamHeader};
+#[cfg(feature = "opus")]
+use xmf_opus::Sample as OpusSample;
+#[cfg(feature = "vorbis")]
+use xmf_vorbis::Sample as VorbisSample;
 use xmf_webm::CodecId;
 
+#[cfg(not(feature = "vorbis"))]
+use crate::absent::{AbsentDecoder as VorbisDecoder, Sample as VorbisSample};
+#[cfg(not(feature = "opus"))]
+use crate::absent::{AbsentDecoder as OpusDecoder, Sample as OpusSample};
+#[cfg(feature = "opus")]
+use crate::opus_decoder::OpusDecoder;
+#[cfg(feature = "vorbis")]
 use crate::vorbis_decoder::VorbisDecoder;
-use crate::{DecodeError, OpusDecoder};
+use crate::DecodeError;
 
-/// Codecs of sound that can be decoded.
+/// Codecs of sound. Each has a feature, without which [`AudioDecoder::new`] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AudioCodec {
@@ -48,7 +58,11 @@ pub struct Sound {
 }
 
 /// Types of samples that all the decoders give: `f32` and `i16`.
-pub trait AudioSample: xmf_opus::Sample + xmf_vorbis::Sample {}
+#[cfg_attr(
+    not(any(feature = "opus", feature = "vorbis")),
+    allow(clippy::trait_duplication_in_bounds)
+)]
+pub trait AudioSample: OpusSample + VorbisSample {}
 
 impl AudioSample for f32 {}
 impl AudioSample for i16 {}
@@ -99,13 +113,11 @@ impl AudioDecoder {
     ///
     /// # Errors
     ///
-    /// Fails when the private data is damaged, and when it asks for too many channels or too much memory.
+    /// Fails when the private data is damaged, when it asks for too many channels or too much memory, and when the feature of the
+    /// codec is off.
     pub fn new(codec: AudioCodec, codec_private: &[u8], codec_delay_ns: u64) -> Result<Self, DecodeError> {
         let codec = match codec {
-            AudioCodec::Opus => {
-                let header = StreamHeader::parse(codec_private).ok_or(DecodeError::Damaged("invalid Opus header"))?;
-                Codec::Opus(Box::new(OpusDecoder::new(Some(header), SampleRate::Hz48000, None)))
-            }
+            AudioCodec::Opus => Codec::Opus(Box::new(OpusDecoder::from_track(codec_private)?)),
             AudioCodec::Vorbis => Codec::Vorbis(Box::new(VorbisDecoder::new(codec_private, codec_delay_ns)?)),
         };
         Ok(Self { codec })
@@ -120,8 +132,7 @@ impl AudioDecoder {
         }
     }
 
-    /// Number of channels. With more than two, they are in the order of
-    /// [`xmf_vorbis::Decoder::channels`](xmf_vorbis::Decoder::channels).
+    /// Number of channels. With more than two, they are in the order of `xmf_vorbis::Decoder::channels`.
     #[must_use]
     pub fn channels(&self) -> usize {
         match &self.codec {

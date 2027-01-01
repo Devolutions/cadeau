@@ -47,6 +47,11 @@ impl fmt::Display for DecodeError {
 
 impl error::Error for DecodeError {}
 
+impl DecodeError {
+    /// The feature of the codec is off.
+    pub(crate) const NOT_IN_BUILD: Self = Self::Unsupported("the codec is not in this build");
+}
+
 /// Converts the error of a crate. They have the same names in the crates, but not the same type.
 macro_rules! from_codec {
     ($crate_name:ident, $needs_key_frame:pat) => {
@@ -67,7 +72,9 @@ macro_rules! from_codec {
 
 from_codec!(xmf_vp8, xmf_vp8::DecodeError::KeyFrameRequired);
 from_codec!(xmf_vp9, xmf_vp9::DecodeError::KeyFrameRequired);
+#[cfg(feature = "av1")]
 from_codec!(xmf_av1, xmf_av1::DecodeError::MissingReference);
+#[cfg(feature = "h264")]
 from_codec!(xmf_h264, xmf_h264::DecodeError::KeyFrameRequired);
 
 /// Error returned when the pictures of a file cannot be read.

@@ -180,7 +180,7 @@ struct Timeline {
 impl Timeline {
     fn new(audio: Option<AudioConfig>, has_events: bool, is_live_mp4: bool) -> Self {
         Self {
-            sound: audio.map(SoundEncoder::new),
+            sound: audio.and_then(SoundEncoder::new),
             has_events,
             waiting_event: None,
             last_event_time: 0,
@@ -235,7 +235,7 @@ impl Recording {
         let sound = timeline.as_ref().and_then(|timeline| timeline.sound.as_ref());
         let writer = WriterConfig {
             codec: config.codec,
-            sound: sound.map(SoundEncoder::header),
+            sound: sound.map(|sound| Box::new(sound.track())),
             has_events: config.has_events,
             tags: core::mem::take(&mut config.tags),
             encryption,

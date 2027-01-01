@@ -3,7 +3,6 @@
 use std::io::Write;
 
 use xmf_mp4::{AudioTrack, Codec, Colour, Frame, MovieHeader, MuxError, Muxer, VideoTrack};
-use xmf_opus::StreamHeader;
 
 use crate::audio::SoundPacket;
 use crate::events::Event;
@@ -56,9 +55,7 @@ impl<W: Write> Mp4Writer<W> {
         if is_live && has_open_frames {
             header.max_fragment_duration_ns = LIVE_FRAGMENT_NS;
         }
-        header.audio = config
-            .sound
-            .map(|sound| AudioTrack::opus(StreamHeader::to_bytes(&sound)));
+        header.audio = config.sound.and_then(|track| track.codec_private).map(AudioTrack::opus);
         header.events = config.has_events;
         header.tags = config.tags;
         Self {

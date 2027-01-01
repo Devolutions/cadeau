@@ -8,6 +8,7 @@ include = ["src/**/*", "README.md", "build.rs"]
 links = "xmf"
 build = "build.rs"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true

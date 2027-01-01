@@ -148,6 +148,7 @@ fn total(parts: &[(u64, u64)]) -> u64 {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "opus")), ignore = "needs AV1 and Opus")]
 fn small_changes_stay() {
     let dir = TempDir::new("changes");
     let (input, output) = (dir.path("input.webm"), dir.path("é.webm"));
@@ -200,6 +201,7 @@ fn small_changes_stay() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn colors_and_fades_are_changes() {
     let dir = TempDir::new("fades");
     let (input, output) = (dir.path("input.webm"), dir.path("output.webm"));
@@ -241,6 +243,7 @@ fn colors_and_fades_are_changes() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sounds_and_events_are_not_removed() {
     let dir = TempDir::new("sounds");
     let (input, output) = (dir.path("input.webm"), dir.path("output.webm"));

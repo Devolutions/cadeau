@@ -46,6 +46,7 @@ fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn tags_are_those_of_the_next_recordings() {
     let directory = TempDir::new("tags");
     let path = directory.join("a.webm");
@@ -127,6 +128,7 @@ fn recordings_without_tags_are_the_same() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn wrong_tags_are_refused() {
     let directory = TempDir::new("wrong-tags");
     let path = directory.join("a.webm");

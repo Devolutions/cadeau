@@ -123,7 +123,8 @@ extern "C"
 	 * @param start  In nanoseconds.
 	 * @param end    In nanoseconds. It can be UINT64_MAX, for all the rest.
 	 * @return 0, XMF_WEBM_ERROR_ARGUMENT if the time is empty or starts after the end of the recording, or XMF_DECODE_ERROR_UNSUPPORTED if
-	 *         the file has other sound than Opus with one or two channels, such as Vorbis. Nothing is then silent.
+	 *         the file has other sound than Opus with one or two channels, such as Vorbis, or if
+	 *         this library was built without Opus. Nothing is then silent.
 	 */
 	XMF_EXPORT int XmfRedactor_SilenceSound(XmfRedactor* redactor, uint64_t start, uint64_t end);
 

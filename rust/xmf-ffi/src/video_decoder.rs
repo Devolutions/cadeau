@@ -11,15 +11,16 @@ use crate::guard;
 use crate::media_error::decode_code;
 use crate::webm_types::checked_size;
 
-/// Returns the codec that has this number in `XmfVideoCodec`.
+/// Returns the codec that has this number in `XmfVideoCodec`, or `None` if this library cannot decode it.
 fn codec_from_c(codec: u32) -> Option<VideoCodec> {
-    match codec {
-        1 => Some(VideoCodec::Vp8),
-        2 => Some(VideoCodec::Vp9),
-        3 => Some(VideoCodec::Av1),
-        10 => Some(VideoCodec::H264),
-        _ => None,
-    }
+    let codec = match codec {
+        1 => VideoCodec::Vp8,
+        2 => VideoCodec::Vp9,
+        3 => VideoCodec::Av1,
+        10 => VideoCodec::H264,
+        _ => return None,
+    };
+    codec.is_supported().then_some(codec)
 }
 
 /// Returns a range as in `XmfVideoFrame` and `XmfWebMTrackInfo`.

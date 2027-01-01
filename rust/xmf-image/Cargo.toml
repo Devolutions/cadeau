@@ -15,9 +15,11 @@ keywords.workspace = true
 workspace = true
 
 [features]
-default = ["avif"]
-# Loads and saves AVIF files, with the AV1 codec. Without it, they are an error.
-avif = ["dep:xmf-avif"]
+default = ["avif", "jpeg", "webp"]
+# Without its feature, a format is an error. The last two crates stay for the types of their settings, which take no room.
+avif = ["dep:xmf-avif"] # With the AV1 codec.
+jpeg = []
+webp = []
 
 [dependencies]
 # Uses `fdeflate`, and `flate2` with its default `miniz_oxide` backend: no C zlib.

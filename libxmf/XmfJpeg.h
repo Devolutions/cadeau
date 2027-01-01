@@ -12,6 +12,8 @@
  *
  * XmfImage_LoadFile also loads ".jpg" and ".jpeg" files, and XmfImage_SaveFile saves them like XmfJpeg_SaveFile with the
  * quality 90.
+ *
+ * The functions return false after an error, and when this library was built without JPEG.
  */
 
 #ifdef __cplusplus

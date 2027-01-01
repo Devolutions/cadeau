@@ -228,6 +228,7 @@ fn record(recorder: &Recorder, path: &CString) {
 
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "opus")), ignore = "needs AV1 and Opus")]
 fn recordings_can_only_be_read_with_their_key() {
     let directory = TempDir::new("read");
     for codec in CODECS {
@@ -280,6 +281,7 @@ fn recordings_can_only_be_read_with_their_key() {
 /// The size of the packets would say when somebody speaks.
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn packets_of_sound_all_have_the_same_size() {
     let directory = TempDir::new("sound");
     let path = directory.path("a.webm");
@@ -322,6 +324,7 @@ fn packets_of_sound_all_have_the_same_size() {
 /// Chromium and FFmpeg lose encrypted sound when its packets have an odd size.
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sound_can_be_played_with_any_bitrate() {
     let directory = TempDir::new("bitrate");
     let path = directory.path("a.webm");
@@ -401,6 +404,7 @@ fn nothing_is_recorded_when_the_key_is_not_accepted() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn mp4_files_are_never_encrypted() {
     let directory = TempDir::new("mp4");
     let recorder = Recorder::new(H264);
@@ -448,6 +452,7 @@ fn recordings_with_the_same_key_have_other_ivs() {
 
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn live_streams_are_encrypted() {
     let directory = TempDir::new("live");
     let recorder = Recorder::new(1);
@@ -477,6 +482,7 @@ fn change(input: &CString, output: &CString, old: Option<&[u8; 16]>, new: Option
 
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "opus")), ignore = "needs AV1 and Opus")]
 fn the_key_of_a_file_can_change() {
     const OTHER: [u8; 16] = [7; 16];
     let directory = TempDir::new("change");
@@ -534,6 +540,7 @@ fn the_key_of_a_file_can_change() {
 /// Without the key, an encrypted file is cut and split like the clear one that it comes from.
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn encrypted_recordings_are_cut_split_and_joined_without_the_key() {
     const SECOND: u64 = 1_000_000_000;
     let directory = TempDir::new("edit");
@@ -656,6 +663,7 @@ impl Drop for Preview {
 
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "opus")), ignore = "needs AV1 and Opus")]
 fn previews_of_encrypted_recordings_need_the_key() {
     for codec in CODECS {
         let directory = TempDir::new(&format!("preview-{codec}"));
@@ -686,6 +694,7 @@ fn previews_of_encrypted_recordings_need_the_key() {
 
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn clips_have_the_encryption_of_their_recording() {
     let directory = TempDir::new("clips");
     let path = |name: &str| directory.path(name);
@@ -728,6 +737,7 @@ fn clips_have_the_encryption_of_their_recording() {
 
 #[cfg(feature = "encryption")]
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn arguments_of_the_preview_are_checked() {
     let directory = TempDir::new("preview-arguments");
     let path = directory.path("a.webm");

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use event_lists::List;
 use recordings::{
-    encode, encode_with, frame, level, recording, recording_of, webm_header, Packet, TempFile, CODECS, HEIGHT,
+    codecs, encode, encode_with, frame, level, recording, recording_of, webm_header, Packet, TempFile, HEIGHT,
     KEY_FRAMES, PICTURES, STEP_NS, WIDTH,
 };
 use xmf_media::{
@@ -129,7 +129,7 @@ fn contains(file: &Path, content: &[u8]) -> bool {
 
 #[test]
 fn areas_are_black_and_the_rest_stays() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("redact-{codec}"), &recording(codec));
         // Pictures 7 to 11, in the second and the third group.
         let (output, encoded) = hide(&input, &[area(time(7) + 101 * MS, time(11) + 1)]);
@@ -175,7 +175,7 @@ fn whole_pictures_are_hidden_with_a_margin() {
 
 #[test]
 fn areas_have_their_own_times_and_positions() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("redact-areas-{codec}"), &recording(codec));
         let areas = [
             area(time(2) + 101 * MS, time(3)),
@@ -207,7 +207,7 @@ fn areas_have_their_own_times_and_positions() {
 
 #[test]
 fn small_areas_are_accepted() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("redact-small-{codec}"), &recording(codec));
         for side in [1, 2, 5, 8, 16, 31] {
             // What is around is almost white.
@@ -264,7 +264,7 @@ fn typing(codec: VideoCodec, text: u32) -> Vec<u8> {
 
 #[test]
 fn pictures_where_only_the_area_changes_are_left_out() {
-    for codec in CODECS {
+    for codec in codecs() {
         for text in [3, 4] {
             let input = TempFile::with(&format!("redact-typing-{codec}-{text}"), &typing(codec, text));
             let duration_ns = Redactor::open(&input.0).unwrap().duration_ns();
@@ -418,7 +418,7 @@ fn removed_texts_are_not_in_the_list() {
 
 #[test]
 fn other_styles_keep_the_average() {
-    for codec in CODECS {
+    for codec in codecs() {
         // Narrow lines, black and white, that become grey.
         let lines = encode_with(
             codec,
@@ -538,6 +538,7 @@ fn loudest(samples: &[f32], from_ms: usize, to_ms: usize) -> f32 {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sound_can_be_silent() {
     let voice = Application::Voice;
     for (application, bitrate) in [(Application::Audio, 64_000), (voice, 24_000), (voice, 12_000)] {
@@ -619,6 +620,7 @@ fn mp4(change: impl FnOnce(&mut xmf_mp4::MovieHeader)) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn nothing_of_an_mp4_file_is_lost_without_a_word() {
     let with_tags = mp4(|header| header.tags = vec![("USER".into(), "somebody".into())]);
     let input = TempFile::with("redact-mp4-tags", &with_tags);
@@ -671,6 +673,7 @@ fn groups_before_with_a_hidden_frame_are_encoded() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn mistakes_are_errors() {
     let input = TempFile::with("redact-errors", &recording(VideoCodec::H264));
     let mut redactor = Redactor::open(&input.0).unwrap();
@@ -782,7 +785,7 @@ fn areas_after_an_unknown_end_are_refused() {
 /// The picture before lost ones stays on the screen, so it would be shown in the time of the area.
 #[test]
 fn lost_pictures_can_prevent_the_copy() {
-    for codec in CODECS {
+    for codec in codecs() {
         let mut video = encode(codec);
         // Only the start of a key frame, so the pictures up to the next one are lost.
         let len = video[5].data.len();

@@ -209,6 +209,7 @@ macro_rules! samples {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn all_formats_are_decoded() {
     // The bits, the chroma format, the matrix and the range.
     let files = [
@@ -362,6 +363,7 @@ fn to_mp4(packets: &[(u64, Vec<u8>)]) -> (Vec<u8>, Vec<(u64, Vec<u8>)>) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn h264_packets_can_have_sizes() {
     let packets = packets("xmf-h264/tests/data/test_vd_1d.264");
     let expected = Decoder::new(H264, 1).decode_all(&packets);
@@ -515,6 +517,7 @@ fn color_shift(picture: &[u8], screen: &[u8], (width, height): (u32, u32)) -> f6
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn recordings_have_the_colors_of_the_screen() {
     for codec in [VP8, VP9, AV1, H264] {
         let Recording { packets, keys, colors } = record(codec);
@@ -640,6 +643,7 @@ fn colors_of_the_file_are_used_when_the_stream_has_none() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn wrong_calls_give_errors() {
     for codec in [0, 4, 9, 11, u32::MAX] {
         assert!(XmfVideoDecoder_New(codec, 1).is_null());
@@ -709,6 +713,7 @@ fn wrong_calls_give_errors() {
 
 /// Changes packets in many ways. The decoders must give errors or wrong pictures, and nothing else.
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn damaged_packets_are_harmless() {
     let count: u32 = env::var("XMF_FUZZ_COUNT").map_or(40, |count| count.parse().unwrap());
     let mut state = env::var("XMF_FUZZ_SEED").map_or(1u64, |seed| seed.parse().unwrap());
@@ -874,6 +879,7 @@ fn pictures_without_transparency_are_opaque() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn wrong_transparency_gives_errors() {
     let packets = packets("xmf-vp9/tests/data/cadeau.ivf");
     let packet = packets[0].1.as_slice();

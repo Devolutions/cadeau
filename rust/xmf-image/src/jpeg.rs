@@ -40,6 +40,9 @@ impl<B: PixelBuffer> xmf_jpeg::PixelBuffer for Pixels<B> {
 }
 
 pub(crate) fn decode<B: PixelBuffer>(reader: impl Read, options: &DecodeOptions) -> Result<Image<B>, ImageError> {
+    if !cfg!(feature = "jpeg") {
+        return Err(ImageError::not_in_build(ImageFormat::Jpeg));
+    }
     let mut file = Vec::new();
     reader
         .take(MAX_FILE_LEN)
@@ -59,6 +62,9 @@ pub(crate) fn decode<B: PixelBuffer>(reader: impl Read, options: &DecodeOptions)
 }
 
 pub(crate) fn encode(view: &ImageView<'_>, options: &EncodeOptions) -> Result<Vec<u8>, ImageError> {
+    if !cfg!(feature = "jpeg") {
+        return Err(ImageError::not_in_build(ImageFormat::Jpeg));
+    }
     Encoder::new(options.jpeg_quality)
         .encode(view.data(), view.step() as usize, view.width(), view.height())
         .map_err(encoding_error)

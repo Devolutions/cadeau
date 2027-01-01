@@ -11,7 +11,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use recordings::{encode, level, recording, webm_header, TempFile, CODECS, HEIGHT, PICTURES, STEP_NS, WIDTH};
+use recordings::{codecs, encode, level, recording, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH};
 use xmf_color::{ChromaFormat, Plane, Range, Size};
 use xmf_media::{
     webm_track, Chroma, Colors, Converter, ConverterSettings, EncodeError, EncoderInput, EncoderSettings, Losses,
@@ -153,10 +153,10 @@ fn plain_recording(codec: VideoCodec, format: Format, pictures: &[(u64, (u32, u3
 
 #[test]
 fn every_codec_becomes_every_codec() {
-    for from in CODECS {
+    for from in codecs() {
         let input = TempFile::with(&format!("convert-{from}"), &recording(from));
         let duration_ns = VideoFile::open(&input.0).unwrap().duration_ns();
-        for to in CODECS {
+        for to in codecs() {
             let output = TempFile::new(&format!("convert-{from}-to-{to}"));
             let mut parts = Vec::new();
             let mut converter = Converter::open(&input.0).unwrap();
@@ -201,7 +201,7 @@ fn key_frames_follow_the_interval() {
         .map(|index| (index * 200, (WIDTH, HEIGHT), [100 + index as u8; 3]))
         .collect();
     let data = plain_recording(VideoCodec::Vp8, SCREEN, &frames);
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("interval-{codec}"), &data);
         let output = TempFile::new(&format!("interval-{codec}-out"));
         for (interval, expected) in [(10_000, 1), (1000, 4), (400, 10), (1, 20)] {
@@ -286,7 +286,7 @@ fn other_packets(path: &Path) -> Vec<(TrackNumber, u64, Option<u64>, Vec<u8>)> {
 fn webm_keeps_everything_else() {
     let input = TempFile::with("full", &full_recording(VideoCodec::Vp8));
     let before = Reader::new(fs::File::open(&input.0).unwrap()).unwrap().header().clone();
-    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let output = TempFile::new(&format!("full-{codec}"));
         let converter = convert(&input.0, &output.0, codec).unwrap();
         assert_eq!(converter.losses(codec), Losses::default());
@@ -311,6 +311,7 @@ fn webm_keeps_everything_else() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn mp4_tells_what_is_lost() {
     let input = TempFile::with("losses", &full_recording(VideoCodec::Vp9));
     let output = TempFile::new("losses-out");
@@ -336,7 +337,7 @@ fn transparency_is_lost() {
         muxer.write_frame(recordings::frame(track, packet)).unwrap();
     }
     let input = TempFile::with("alpha", &muxer.finalize().unwrap().into_inner());
-    for codec in CODECS {
+    for codec in codecs() {
         let output = TempFile::new(&format!("alpha-{codec}"));
         let converter = convert(&input.0, &output.0, codec).unwrap();
         assert!(converter.losses(codec).transparency);
@@ -356,9 +357,9 @@ fn sizes_change_as_in_the_recording() {
         [5, 250, 250],
     ];
     let frames: Vec<_> = (0..5).map(|i| (i as u64 * 100, sizes[i], colors[i])).collect();
-    for from in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+    for from in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let input = TempFile::with(&format!("sizes-{from}"), &plain_recording(from, SCREEN, &frames));
-        for to in CODECS {
+        for to in codecs() {
             let output = TempFile::new(&format!("sizes-{from}-{to}"));
             convert(&input.0, &output.0, to).unwrap();
             let shown = pictures(&output.0);
@@ -379,7 +380,7 @@ fn sizes_change_as_in_the_recording() {
 fn a_first_odd_size_stays_except_with_h264() {
     let frames = [(0, (35, 51), [10, 20, 200]), (100, (35, 51), [200, 20, 10])];
     let input = TempFile::with("odd", &plain_recording(VideoCodec::Vp9, SCREEN, &frames));
-    for codec in CODECS {
+    for codec in codecs() {
         let output = TempFile::new(&format!("odd-{codec}"));
         convert(&input.0, &output.0, codec).unwrap();
         let size = if codec == VideoCodec::H264 { (36, 52) } else { (35, 51) };
@@ -409,7 +410,7 @@ fn only_vp9_keeps_the_color_of_each_pixel() {
         ..SCREEN
     };
     let input = TempFile::with("444", &plain_recording(VideoCodec::Vp9, format, &frames));
-    for codec in CODECS {
+    for codec in codecs() {
         let output = TempFile::new(&format!("444-{codec}"));
         let converter = convert(&input.0, &output.0, codec).unwrap();
         let is_kept = codec == VideoCodec::Vp9;
@@ -442,7 +443,7 @@ fn colors_stay_as_they_are() {
         let format = Format { stream, file, ..SCREEN };
         let input = TempFile::with(&format!("colors-{index}"), &plain_recording(from, format, &frames));
         let before = pictures(&input.0);
-        for to in CODECS {
+        for to in codecs() {
             let output = TempFile::new(&format!("colors-{index}-{to}"));
             convert(&input.0, &output.0, to).unwrap();
             let (_, stream, file) = stored_format(&output.0);
@@ -470,7 +471,7 @@ fn a_picture_can_stay_for_many_hours() {
             &format!("hours-{hours}"),
             &plain_recording(VideoCodec::Vp8, SCREEN, &frames),
         );
-        for codec in CODECS {
+        for codec in codecs() {
             let output = TempFile::new(&format!("hours-{hours}-{codec}"));
             convert(&input.0, &output.0, codec).unwrap();
             let shown: Vec<_> = pictures(&output.0)
@@ -486,6 +487,7 @@ fn a_picture_can_stay_for_many_hours() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn damaged_times_do_not_take_forever() {
     // Years.
     let frames = [0, 1 << 43, (1 << 43) + 100].map(|time| (time, (64, 48), [10, 20, 200]));
@@ -569,7 +571,7 @@ fn primaries_stay_as_they_are() {
         muxer.finalize().unwrap().into_inner()
     };
     let input = TempFile::with("primaries", &write(header.clone()));
-    for codec in CODECS {
+    for codec in codecs() {
         let output = TempFile::new(&format!("primaries-{codec}"));
         convert(&input.0, &output.0, codec).unwrap();
         assert_eq!(stored_primaries(&output.0), (5, 6), "{codec}");
@@ -591,6 +593,9 @@ fn primaries_stay_as_they_are() {
         (VideoCodec::Vp9, (2, 2)),
         (VideoCodec::H264, (2, 2)),
     ] {
+        if !codec.is_supported() {
+            continue;
+        }
         let output = TempFile::new(&format!("no-primaries-{codec}"));
         convert(&input.0, &output.0, codec).unwrap();
         assert_eq!(stored_primaries(&output.0), expected, "{codec}");
@@ -598,6 +603,7 @@ fn primaries_stay_as_they_are() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn unusual_samples_are_converted() {
     for (name, is_444, has_losses) in [
         ("i420-10bit-grain.ivf", false, true),
@@ -607,7 +613,7 @@ fn unusual_samples_are_converted() {
     ] {
         let input = TempFile::with(&format!("samples-{name}"), &webm_from_ivf(name));
         let before = pictures(&input.0);
-        for codec in CODECS {
+        for codec in codecs() {
             let output = TempFile::new(&format!("samples-{name}-{codec}"));
             let mut settings = ConverterSettings::new(codec);
             settings.quality = 10;
@@ -653,6 +659,7 @@ fn a_size_that_the_codec_does_not_have_is_an_error() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn cancelling_leaves_the_old_file() {
     let input = TempFile::with("cancel", &recording(VideoCodec::Vp8));
     let output = TempFile::with("cancel-out", b"old");
@@ -695,7 +702,7 @@ fn the_output_is_not_the_input() {
 
 #[test]
 fn damaged_pictures_are_left_out() {
-    for codec in CODECS {
+    for codec in codecs() {
         let mut data = recording(codec);
         // The 7th picture, between the key frames 5 and 10.
         let whole = TempFile::with(&format!("damaged-{codec}-good"), &data);
@@ -721,7 +728,7 @@ fn damaged_pictures_are_left_out() {
             *byte = 0xff;
         }
         let input = TempFile::with(&format!("damaged-{codec}"), &data);
-        for to in CODECS {
+        for to in codecs() {
             let output = TempFile::new(&format!("damaged-{codec}-{to}"));
             let converter = convert(&input.0, &output.0, to).unwrap();
             assert_eq!(converter.lost_pictures(), 3, "{codec} to {to}");
@@ -735,7 +742,7 @@ fn damaged_pictures_are_left_out() {
 /// Each picture needs the one before it, so the order in the file is the right one.
 #[test]
 fn a_time_that_goes_back_does_not_change_the_order() {
-    for codec in CODECS.into_iter().filter(|codec| *codec != VideoCodec::H264) {
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let mut data = recording(codec);
         let whole = TempFile::with(&format!("times-{codec}-good"), &data);
         let mut good = pictures(&whole.0);
@@ -758,7 +765,7 @@ fn a_time_that_goes_back_does_not_change_the_order() {
         // It replaces the 7th one.
         good[7].time_ns = good[6].time_ns;
         good.remove(6);
-        for to in CODECS {
+        for to in codecs() {
             let output = TempFile::new(&format!("times-{codec}-{to}"));
             let converter = convert(&input.0, &output.0, to).unwrap();
             assert_eq!(converter.lost_pictures(), 0, "{codec} to {to}");
@@ -784,8 +791,9 @@ fn random_damage_gives_a_right_file_or_nothing() {
         state ^= state << 5;
         state as usize % limit
     };
+    let to: Vec<_> = codecs().collect();
     let mut right = 0;
-    for codec in CODECS {
+    for codec in codecs() {
         let data = if codec == VideoCodec::H264 {
             recording(codec)
         } else {
@@ -805,7 +813,7 @@ fn random_damage_gives_a_right_file_or_nothing() {
             let Ok(mut converter) = Converter::open(&input.0) else {
                 continue;
             };
-            let settings = ConverterSettings::new(CODECS[random(4)]);
+            let settings = ConverterSettings::new(to[random(to.len())]);
             let result = converter.run(&output.0, settings, |_| ControlFlow::Continue(()));
             assert_eq!(files_like(&output.0).len(), usize::from(result.is_ok()));
             if result.is_ok() {

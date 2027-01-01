@@ -18,20 +18,25 @@ crate-type = ["staticlib", "rlib"]
 workspace = true
 
 [features]
-default = ["encryption", "signatures"]
-# Recordings that need a key. Without it, the functions are there, but fail.
-encryption = ["dep:xmf-aes"]
-# Recordings that prove that nobody changed them. Without it, the functions are there, but fail.
-signatures = ["dep:xmf-sign"]
+# Without a feature, all the functions exist, but those that need it fail. `XMF_FEATURES` in CMake chooses them.
+default = ["av1", "encryption", "h264", "jpeg", "opus", "signatures", "vorbis", "webp"]
+av1 = ["xmf-image/avif", "xmf-media/av1"] # Also for AVIF.
+encryption = ["dep:xmf-aes"] # Recordings that need a key.
+h264 = ["xmf-media/h264"] # MP4 files can always be read and repaired.
+jpeg = ["xmf-image/jpeg"]
+opus = ["dep:xmf-opus", "xmf-media/opus"] # Also for the sound of the recorder.
+signatures = ["dep:xmf-sign"] # Recordings that prove that nobody changed them.
+vorbis = ["xmf-media/vorbis"]
+webp = ["xmf-image/webp"]
 
 [dependencies]
 miniz_oxide = "0.8" # Decompresses the frames of old Matroska files. `png` uses this version too.
 xmf-aes = { path = "../xmf-aes", optional = true }
 xmf-color = { path = "../xmf-color" }
-xmf-image = { path = "../xmf-image" }
-xmf-media = { path = "../xmf-media" }
+xmf-image = { path = "../xmf-image", default-features = false }
+xmf-media = { path = "../xmf-media", default-features = false }
 xmf-mp4 = { path = "../xmf-mp4" }
-xmf-opus = { path = "../xmf-opus" }
+xmf-opus = { path = "../xmf-opus", optional = true }
 xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }
@@ -49,4 +54,5 @@ rustix = { version = "1", features = ["time"] } # Reads the clock of the recorde
 libloading = "0.8" # Loads the reference native library.
 xmf-av1 = { path = "../xmf-av1" }
 xmf-h264 = { path = "../xmf-h264" }
+xmf-opus = { path = "../xmf-opus" }
 xmf-vorbis = { path = "../xmf-vorbis" }

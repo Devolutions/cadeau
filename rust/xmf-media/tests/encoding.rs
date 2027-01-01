@@ -9,7 +9,11 @@ use {
     xmf_webm as _,
 };
 
-const CODECS: [VideoCodec; 4] = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
+/// The codecs of this build.
+fn codecs() -> impl Iterator<Item = VideoCodec> {
+    let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
+    codecs.into_iter().filter(|codec| codec.is_supported())
+}
 
 fn settings(width: u32, height: u32) -> EncoderSettings {
     EncoderSettings {
@@ -42,7 +46,7 @@ fn every_codec_encodes_a_picture_that_can_be_decoded() {
         },
         size
     ));
-    for codec in CODECS {
+    for codec in codecs() {
         let mut encoder = VideoEncoder::new(codec, settings(64, 48)).unwrap();
         let mut decoder = VideoDecoder::new(codec, 1);
         let mut count = 0;
@@ -62,7 +66,7 @@ fn every_codec_encodes_a_picture_that_can_be_decoded() {
 #[test]
 fn an_encoder_refuses_a_picture_of_another_size() {
     let input = EncoderInput::new(Size { width: 32, height: 48 }).unwrap();
-    for codec in CODECS {
+    for codec in codecs() {
         let mut encoder = VideoEncoder::new(codec, settings(64, 48)).unwrap();
         assert!(encoder.encode(&input, 0, 100, false).is_err(), "{codec:?}");
     }
@@ -70,7 +74,7 @@ fn an_encoder_refuses_a_picture_of_another_size() {
 
 #[test]
 fn only_vp9_has_the_color_of_each_pixel() {
-    for codec in CODECS {
+    for codec in codecs() {
         let mut settings = settings(64, 48);
         settings.chroma = Chroma::I444;
         assert_eq!(

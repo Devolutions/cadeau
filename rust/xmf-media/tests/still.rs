@@ -9,7 +9,7 @@ mod recordings;
 
 use std::io::Cursor;
 
-use recordings::{Packet, TempFile, CODECS, KEY_FRAMES, PICTURES, STEP_NS};
+use recordings::{codecs, Packet, TempFile, KEY_FRAMES, PICTURES, STEP_NS};
 use xmf_media::{RewriteError, Silence, StillFinder, StillPart, StillParts, VideoCodec};
 use xmf_opus::{Application, Channels, Encoder, SampleRate, MAX_PACKET_BYTES};
 use xmf_webm::{CodecId, Frame, Muxer, SegmentHeader, TextCue, TextKind, Track};
@@ -41,7 +41,7 @@ fn times(parts: &[StillPart]) -> Vec<(u64, u64)> {
 
 #[test]
 fn a_part_is_between_two_changes() {
-    for codec in CODECS {
+    for codec in codecs() {
         let packets = encode(codec);
         let parts = find(&codec.to_string(), &recordings::recording_of(codec, &packets));
         assert_eq!(times(&parts.still), [(time(FIRST), time(LAST))], "{codec}");
@@ -57,7 +57,7 @@ fn a_part_is_between_two_changes() {
 fn a_small_change_is_found() {
     // A square of 8x8 pixels, as small as a letter, is there from this picture.
     let change = 9;
-    for codec in CODECS {
+    for codec in codecs() {
         let packets = recordings::encode_with(codec, |index, x, y| {
             let is_letter = index >= change && (72..80).contains(&x) && (40..48).contains(&y);
             if is_letter {
@@ -78,7 +78,7 @@ fn damaged_pictures_are_not_still() {
     let damaged = 8;
     let next_key = 10;
     assert!(damaged % KEY_FRAMES != 0 && next_key % KEY_FRAMES == 0);
-    for codec in CODECS {
+    for codec in codecs() {
         let mut packets = encode(codec);
         packets[usize::from(damaged)].data = if codec == VideoCodec::H264 {
             // A slice without anything in it.
@@ -154,6 +154,7 @@ fn sound(amplitude: impl Fn(u64) -> f64, count: u64) -> Vec<Vec<u8>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sound_and_events_are_not_still() {
     const PACKET_NS: u64 = 20_000_000;
     // Between the packets of the first picture that stays and of the next change.

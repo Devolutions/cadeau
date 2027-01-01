@@ -2,7 +2,7 @@ use core::fmt;
 
 use xmf_webm::{Av1Config, CodecId, Vp9Config};
 
-/// Codecs that can be decoded.
+/// Codecs of the pictures. AV1 and H.264 have a feature: see [`is_supported`](Self::is_supported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum VideoCodec {
@@ -17,6 +17,16 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    /// Whether the feature of the codec is on, so that it can be decoded and encoded.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        match self {
+            Self::Vp8 | Self::Vp9 => true,
+            Self::Av1 => cfg!(feature = "av1"),
+            Self::H264 => cfg!(feature = "h264"),
+        }
+    }
+
     /// Returns the codec of a WebM track, or `None` if it is another one.
     #[must_use]
     pub fn from_webm(codec: &CodecId) -> Option<Self> {

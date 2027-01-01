@@ -10,7 +10,7 @@ use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 
 use recordings::{
-    encode, frame, level, recording, webm_header, Encoder, Packet, TempFile, CODECS, HEIGHT, KEY_FRAMES, PICTURES,
+    codecs, encode, frame, level, recording, webm_header, Encoder, Packet, TempFile, HEIGHT, KEY_FRAMES, PICTURES,
     STEP_NS, WIDTH,
 };
 use xmf_color as _;
@@ -212,7 +212,7 @@ fn webm(codec: VideoCodec, packets: &[Packet]) -> Vec<u8> {
 
 #[test]
 fn stream_tells_key_frames() {
-    for codec in CODECS {
+    for codec in codecs() {
         for (index, packet) in encode(codec).iter().enumerate() {
             let is_key_frame = codec.is_key_frame(&packet.data);
             // The H.264 encoder adds some when the whole picture changes.
@@ -231,7 +231,7 @@ fn stream_tells_key_frames() {
 
 #[test]
 fn groups_are_copied_without_a_change() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("rewrite-same-{codec}"), &recording(codec));
         let mut boxes = Boxes::new(codec, 0..0);
         let (output, result) = rewrite(&input.0, &mut boxes);
@@ -253,7 +253,7 @@ fn groups_are_copied_without_a_change() {
 
 #[test]
 fn only_touched_groups_are_encoded() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("rewrite-box-{codec}"), &recording(codec));
         // In the second group, and just at the start of the third one.
         let mut boxes = Boxes::new(codec, time(7)..time(10) + MS);
@@ -348,7 +348,7 @@ fn others(path: &Path) -> Vec<(TrackNumber, u64, Option<u64>, Vec<u8>)> {
 
 #[test]
 fn other_tracks_stay_in_order_next_to_long_pictures() {
-    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let input = TempFile::with(&format!("rewrite-sound-{codec}"), &long_pictures(codec));
         for range in [0..1, 11_000 * MS..12_000 * MS, 0..u64::MAX] {
             let mut boxes = Boxes::new(codec, range);
@@ -389,7 +389,7 @@ fn other_packets_can_be_left_out() {
 
 #[test]
 fn damaged_packets_are_never_copied() {
-    for codec in CODECS.into_iter().filter(|codec| *codec != VideoCodec::H264) {
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let mut video = encode(codec);
         let garbage = vec![0xFF; 50];
         video[7].data.clone_from(&garbage);
@@ -550,7 +550,7 @@ fn other_videos_are_copied_if_this_is_accepted() {
 
 #[test]
 fn encoder_can_be_kept_between_groups() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("rewrite-kept-{codec}"), &recording(codec));
         let mut boxes = Boxes::new(codec, 0..u64::MAX);
         boxes.keeps_encoder = true;
@@ -592,7 +592,7 @@ impl Rewrite for ExceptSecond {
 
 #[test]
 fn encoder_is_not_kept_over_a_copied_group() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("rewrite-hole-{codec}"), &recording(codec));
         let mut rewriter = ExceptSecond(Boxes::new(codec, 0..0));
         let (output, result) = rewrite(&input.0, &mut rewriter);
@@ -610,7 +610,7 @@ fn encoder_is_not_kept_over_a_copied_group() {
 
 #[test]
 fn format_has_the_colors_of_the_stream_and_of_the_file() {
-    for codec in CODECS {
+    for codec in codecs() {
         let input = TempFile::with(&format!("rewrite-colors-{codec}"), &recording(codec));
         let mut boxes = Boxes::new(codec, 0..1);
         rewrite(&input.0, &mut boxes).1.unwrap();
@@ -665,6 +665,9 @@ fn picture_replaced_at_the_same_time_is_left_out() {
         .filter(|index| !replaced.contains(&(*index).into()))
         .collect();
     for to in [VideoCodec::H264, VideoCodec::Vp9] {
+        if !to.is_supported() {
+            continue;
+        }
         let (output, result) = rewrite(&input.0, &mut Converter(to));
         let summary = result.unwrap();
         assert_eq!((summary.encoded_pictures, summary.lost_pictures), (18, 0), "{to}");
@@ -707,13 +710,13 @@ impl Rewrite for Converter {
 
 #[test]
 fn another_codec_and_container_can_be_used() {
-    for from in CODECS {
+    for from in codecs() {
         let data = match from {
             VideoCodec::H264 => recording(from),
             _ => long_pictures(from),
         };
         let input = TempFile::with(&format!("rewrite-convert-{from}"), &data);
-        for to in CODECS {
+        for to in codecs() {
             let (output, result) = rewrite(&input.0, &mut Converter(to));
             let summary = result.unwrap();
             let expected = levels(&input.0);
@@ -756,7 +759,7 @@ fn times_after_a_long_picture(hours: u64, to: VideoCodec) -> Result<Vec<u64>, Re
 
 #[test]
 fn long_pictures_are_encoded_every_5_hours() {
-    for to in CODECS {
+    for to in codecs() {
         for (hours, repeated) in [(4, 1), (6, 2), (14, 3)] {
             let mut expected: Vec<_> = (0..repeated).map(|index| index * 5 * HOUR).collect();
             expected.extend([hours * HOUR, hours * HOUR + STEP_NS]);

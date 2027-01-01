@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use recordings::{encode, webm_header, TempFile, CODECS, HEIGHT, PICTURES, STEP_NS, WIDTH};
+use recordings::{codecs, encode, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH};
 use xmf_media::{Converter, ConverterSettings, Losses, RedactArea, Redactor, VideoCodec, VideoFile};
 use xmf_webm::{
     CodecId, Frame, Muxer, Packet, Reader, SimpleTag, Tag, TagTarget, TextCue, TextKind, Track, TrackSettings,
@@ -206,14 +206,14 @@ fn picture_times(path: &Path) -> Vec<u64> {
 #[test]
 fn conversions_keep_sound_events_and_tags() {
     let extras = Extras::new(0);
-    for from in CODECS {
+    for from in codecs() {
         let file = match from {
             VideoCodec::H264 => extras.mp4(),
             _ => extras.webm(from),
         };
         let input = TempFile::with(&format!("extras-{from}"), &file);
         assert!(Extras::read(&input.0).is_same_as(&extras));
-        for to in CODECS {
+        for to in codecs() {
             let output = TempFile::new(&format!("extras-{from}-{to}"));
             assert_eq!(convert(&input.0, &output.0, to), (Losses::default(), 0));
             let copied = Extras::read(&output.0);
@@ -225,6 +225,7 @@ fn conversions_keep_sound_events_and_tags() {
 
 /// The events and the tags of an MP4 file are hidden as those of a WebM file.
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn hidden_areas_and_texts_are_the_same_in_mp4() {
     let extras = Extras::new(0);
     for (codec, file) in [
@@ -285,6 +286,7 @@ fn hidden_areas_and_texts_are_the_same_in_mp4() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn late_sound_starts_with_silence_in_mp4() {
     let extras = Extras::new(705_000_000);
     let input = TempFile::with("extras-late", &extras.webm(VideoCodec::Vp8));
@@ -299,6 +301,7 @@ fn late_sound_starts_with_silence_in_mp4() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn a_damaged_packet_of_sound_costs_no_picture() {
     let mut extras = Extras::new(0);
     let good = extras.sound[60].1.clone();
@@ -308,7 +311,7 @@ fn a_damaged_packet_of_sound_costs_no_picture() {
     // No packet can have so many frames.
     file[at..at + 2].copy_from_slice(&[0xFF, 0xFF]);
     let input = TempFile::with("extras-damaged", &file);
-    for codec in CODECS {
+    for codec in codecs() {
         let output = TempFile::new(&format!("extras-damaged-{codec}"));
         assert_eq!(convert(&input.0, &output.0, codec).1, 0);
         assert_eq!(picture_times(&output.0).len(), usize::from(PICTURES));
@@ -319,6 +322,7 @@ fn a_damaged_packet_of_sound_costs_no_picture() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn what_mp4_cannot_have_is_told() {
     let extras = Extras::new(0);
     let check = |name: &str, change: &dyn Fn(&mut xmf_webm::SegmentHeader), expected: &dyn Fn(&mut Losses)| {
@@ -398,6 +402,7 @@ fn what_mp4_cannot_have_is_told() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn the_title_of_webm_becomes_a_tag_in_mp4() {
     for (tags, expected) in [(vec![], "Title"), (vec![Tag::new("TITLE", "Other")], "Other")] {
         let packets = encode(VideoCodec::Vp8);
@@ -418,6 +423,7 @@ fn the_title_of_webm_becomes_a_tag_in_mp4() {
 
 /// The text of an event that has no kind is not taken for a packet of sound.
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn a_damaged_event_is_no_sound() {
     let mut file = Extras::new(0).mp4();
     let at = file
@@ -440,6 +446,7 @@ Notepad"
 
 /// Nothing of the sound of a time stays in MP4 either, and the rest keeps its times.
 #[test]
+#[cfg_attr(not(all(feature = "h264", feature = "opus")), ignore = "needs H.264 and Opus")]
 fn sound_becomes_silent_in_both_containers() {
     const SILENT: [u8; 3] = [0xFC, 0xFF, 0xFE];
     for start_ns in [0, 705_000_000] {

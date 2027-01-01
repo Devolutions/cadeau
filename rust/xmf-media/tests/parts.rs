@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use recordings::{webm_header, Encoder, Packet, TempFile, CODECS, HEIGHT, WIDTH};
+use recordings::{codecs, webm_header, Encoder, Packet, TempFile, HEIGHT, WIDTH};
 use xmf_media::{
     rewrite_file, Converter, ConverterSettings, EncodeError, EncodedPicture, Group, Part, PartEncoders, Parts,
     PictureBuffer, PictureEncoder, PictureFormat, Rewrite, RewriteError, Summary, VideoCodec, VideoDecoder, VideoFile,
@@ -134,13 +134,14 @@ fn key_frames(path: &Path) -> (Vec<u64>, usize) {
 
 #[test]
 fn the_number_of_threads_does_not_change_the_file() {
-    for from in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+    let codecs: Vec<_> = codecs().collect();
+    for &from in codecs.iter().filter(|codec| **codec != VideoCodec::H264) {
         let input = TempFile::with(&format!("threads-{from}"), &recording(from));
         // Only the encoders are very different from each other.
         let others = if from == VideoCodec::Vp8 {
-            &CODECS[..]
+            &codecs[..]
         } else {
-            &CODECS[..1]
+            &codecs[..1]
         };
         for &to in others {
             let output = TempFile::new(&format!("threads-{from}-{to}"));
@@ -165,7 +166,7 @@ fn the_number_of_threads_does_not_change_the_file() {
 fn a_recording_with_one_part_does_not_depend_on_the_threads() {
     let data = recordings::recording(VideoCodec::Vp8);
     let input = TempFile::with("one-part", &data);
-    for codec in CODECS {
+    for codec in codecs() {
         let output = TempFile::new(&format!("one-part-{codec}"));
         let one = convert(&input.0, &output.0, codec, 1).unwrap();
         assert!(one == convert(&input.0, &output.0, codec, 8).unwrap(), "{codec}");
@@ -180,6 +181,7 @@ fn damage_has_the_same_result_with_any_number_of_threads() {
         random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
         (random >> 8) as usize % limit
     };
+    let codecs: Vec<_> = codecs().collect();
     let (mut lost, mut failed) = (0, 0);
     for round in 0..40 {
         let mut damaged = data.clone();
@@ -194,7 +196,7 @@ fn damage_has_the_same_result_with_any_number_of_threads() {
         }
         let input = TempFile::with("damage", &damaged);
         let output = TempFile::new("damage-out");
-        let codec = CODECS[round % CODECS.len()];
+        let codec = codecs[round % codecs.len()];
         let results = [1, 4].map(|threads| convert(&input.0, &output.0, codec, threads));
         match results {
             [Ok(one), Ok(several)] => {

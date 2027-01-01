@@ -173,6 +173,7 @@ fn find(data: &[u8], part: &[u8]) -> Option<usize> {
 
 #[cfg(feature = "signatures")]
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "opus")), ignore = "needs AV1 and Opus")]
 fn signed_recordings_are_proven() {
     let directory = TempDir::new("proven");
     for codec in [VP8, VP9, AV1] {
@@ -386,6 +387,7 @@ fn copies_have_no_signature() {
 
 /// The signatures are neither events nor a text that the copy loses.
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn mp4_copies_ignore_the_signatures() {
     let directory = TempDir::new("losses");
     let path = directory.path("a.webm");
@@ -437,6 +439,7 @@ fn nothing_is_recorded_when_the_key_is_not_accepted() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn mp4_files_are_never_signed() {
     let directory = TempDir::new("mp4");
     let recorder = Recorder::new(H264);

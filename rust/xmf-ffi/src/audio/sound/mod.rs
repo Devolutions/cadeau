@@ -3,9 +3,10 @@
 use std::collections::VecDeque;
 
 use xmf_opus::{Application, Bitrate, Channels, Encoder, RateControl, SampleRate, StreamHeader, MAX_PACKET_BYTES};
+use xmf_webm::{CodecId, Track};
 
 use super::resampler::{Resampler, OUTPUT_RATE};
-use super::{AudioConfig, AudioFormat};
+use super::{AudioConfig, AudioFormat, SoundPacket};
 
 /// Samples of each channel in a packet: 20 ms.
 const PACKET_LEN: usize = 960;
@@ -13,9 +14,6 @@ const PACKET_NS: u64 = 20_000_000;
 
 const SAMPLES_PER_MS: f64 = 48.0;
 const SAMPLES_PER_SECOND: f64 = 48_000.0;
-
-/// Sound cannot come from the future, but the clock of the application may be read a little before.
-pub(crate) const MAX_AHEAD_MS: u64 = 1000;
 
 /// Difference with the clock that is corrected at once, in samples: 200 ms.
 const MAX_DIFFERENCE: f64 = 200.0 * SAMPLES_PER_MS;
@@ -41,15 +39,6 @@ const MAX_SILENCE: f64 = 3600.0 * SAMPLES_PER_SECOND;
 /// Samples to read at once.
 const BLOCK_LEN: usize = 4800;
 
-/// A packet of Opus.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SoundPacket {
-    pub(crate) data: Vec<u8>,
-    pub(crate) timestamp_ns: u64,
-    /// Sound to remove at the end, in nanoseconds.
-    pub(crate) discard_padding_ns: Option<i64>,
-}
-
 /// Makes a continuous sound from the samples of a device, and encodes it.
 ///
 /// The number of samples is the clock. The times that come with the samples correct it: slowly when they are close, by
@@ -71,8 +60,10 @@ pub(crate) struct SoundEncoder {
 }
 
 impl SoundEncoder {
-    pub(crate) fn new(config: AudioConfig) -> Self {
-        Self {
+    /// Returns `None` in a build without Opus.
+    #[allow(clippy::unnecessary_wraps)] // It is then another type.
+    pub(crate) fn new(config: AudioConfig) -> Option<Self> {
+        Some(Self {
             encoder: new_encoder(config),
             resampler: Resampler::new(config.format.rate(), config.format.channels()),
             samples: Vec::new(),
@@ -82,15 +73,24 @@ impl SoundEncoder {
             packets: VecDeque::new(),
             input: Vec::new(),
             config,
-        }
+        })
     }
 
     pub(crate) fn format(&self) -> AudioFormat {
         self.config.format
     }
 
-    /// Returns what the file must say about the packets.
-    pub(crate) fn header(&self) -> StreamHeader {
+    /// Returns the track for the packets.
+    pub(crate) fn track(&self) -> Track {
+        let header = self.header();
+        let mut track = Track::audio(CodecId::Opus, 48_000.0, self.config.format.channels().into());
+        track.codec_private = Some(header.to_bytes().to_vec());
+        track.codec_delay_ns = header.codec_delay_ns();
+        track.seek_pre_roll_ns = StreamHeader::SEEK_PRE_ROLL_NS;
+        track
+    }
+
+    fn header(&self) -> StreamHeader {
         let channels = channels(self.config.format);
         let mut header = StreamHeader::new(SampleRate::Hz48000, channels, self.encoder.lookahead());
         header.input_rate = self.config.format.rate();

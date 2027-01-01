@@ -49,6 +49,7 @@ impl SoundClock {
     }
 
     /// Tells that the last packet has more samples, which were not decoded.
+    #[cfg_attr(not(feature = "vorbis"), allow(dead_code))]
     pub(crate) fn skip(&mut self, len: usize) {
         if let Some(last) = &mut self.last {
             last.end = last.end.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
@@ -56,6 +57,7 @@ impl SoundClock {
     }
 
     /// Tells where the next packet can also be, if the last one was the first of a stream without a delay. The time chooses.
+    #[cfg_attr(not(feature = "vorbis"), allow(dead_code))]
     pub(crate) fn skip_less(&mut self, lengths: [usize; 2]) {
         if self.delay == 0 && self.last.as_ref().is_some_and(|last| last.time == 0) {
             self.others = lengths.map(|len| u64::try_from(len).ok());

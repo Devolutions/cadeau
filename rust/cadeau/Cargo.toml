@@ -6,6 +6,7 @@ description = "Idiomatic rust bindings to Cadeau library, performance primitives
 categories = ["api-bindings"]
 include = ["src/**/*", "examples/**/*", "README.md"]
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true

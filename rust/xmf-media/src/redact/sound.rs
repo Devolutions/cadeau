@@ -1,9 +1,12 @@
 use core::ops::Range;
 
+#[cfg(feature = "opus")]
 use xmf_opus::{packet_len, StreamHeader};
 use xmf_webm::{CodecId, Track, TrackSettings};
 
 use super::area::{is_during, MAX_TIME_ERROR_NS};
+#[cfg(not(feature = "opus"))]
+use crate::absent::{packet_len, StreamHeader};
 
 /// Shortest time that is also silent on both sides, in nanoseconds: a packet of 20 ms.
 ///
@@ -23,7 +26,7 @@ const SILENT_FRAME: [u8; 2] = [0xff, 0xfe];
 pub(super) fn can_be_silent(track: &Track) -> bool {
     // Opus with more channels has several streams in a packet, and `StreamHeader` does not read it.
     let is_known = |private: &Vec<u8>| StreamHeader::parse(private).is_some();
-    track.codec_id == CodecId::Opus && track.codec_private.as_ref().map_or(true, is_known)
+    cfg!(feature = "opus") && track.codec_id == CodecId::Opus && track.codec_private.as_ref().map_or(true, is_known)
 }
 
 /// Where a packet comes from. The check of the copy must not find more than what was replaced, although the times can be a little
@@ -84,7 +87,7 @@ impl SilentPacket {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "opus"))]
 #[allow(clippy::unwrap_used)] // A panic is how a test fails.
 mod tests {
     use xmf_opus::{Channels, Decoder, SampleRate};

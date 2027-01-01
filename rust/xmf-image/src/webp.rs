@@ -41,6 +41,9 @@ impl<B: PixelBuffer> xmf_webp::PixelBuffer for Pixels<B> {
 
 /// Decodes an image. If it is animated, this is its first frame.
 pub(crate) fn decode<B: PixelBuffer>(reader: impl Read, options: &DecodeOptions) -> Result<Image<B>, ImageError> {
+    if !cfg!(feature = "webp") {
+        return Err(ImageError::not_in_build(ImageFormat::WebP));
+    }
     let mut file = Vec::new();
     reader
         .take(MAX_FILE_LEN)
@@ -60,6 +63,9 @@ pub(crate) fn decode<B: PixelBuffer>(reader: impl Read, options: &DecodeOptions)
 }
 
 pub(crate) fn encode(view: &ImageView<'_>, options: &EncodeOptions) -> Result<Vec<u8>, ImageError> {
+    if !cfg!(feature = "webp") {
+        return Err(ImageError::not_in_build(ImageFormat::WebP));
+    }
     let (pixels, step) = (view.data(), view.step() as usize);
     let (width, height) = (view.width(), view.height());
     match options.webp_compression {

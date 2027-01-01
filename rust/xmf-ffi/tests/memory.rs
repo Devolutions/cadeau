@@ -194,6 +194,7 @@ fn vp9_encoder_without_enough_memory_gives_an_error() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
 fn av1_decoder_without_enough_memory_gives_an_error() {
     /// `XMF_VIDEO_CODEC_AV1`
     const AV1: u32 = 3;

@@ -28,6 +28,7 @@ mod media_error;
 mod mp4;
 mod mp4_reader;
 mod mp4_remux;
+#[cfg_attr(not(feature = "opus"), path = "opus_decoder_absent.rs")]
 mod opus_decoder;
 mod path;
 mod preview;
@@ -50,7 +51,7 @@ mod webm_writer;
 mod writer;
 
 #[cfg(test)]
-use {libloading as _, xmf_av1 as _, xmf_h264 as _, xmf_vorbis as _}; // Used by the integration tests.
+use {libloading as _, xmf_av1 as _, xmf_h264 as _, xmf_opus as _, xmf_vorbis as _}; // Used by the integration tests.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

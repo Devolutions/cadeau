@@ -163,7 +163,7 @@ impl VideoEncoder {
     ///
     /// # Errors
     ///
-    /// Fails when the codec does not support the settings, or without enough memory.
+    /// Fails when the codec [is not supported](VideoCodec::is_supported) or does not support the settings, or without enough memory.
     pub fn new(codec: VideoCodec, settings: EncoderSettings) -> Result<Self, EncodeError> {
         if settings.chroma == Chroma::I444 && codec != VideoCodec::Vp9 {
             return Err(EncodeError::Unsupported("only VP9 has the color of each pixel"));
@@ -171,8 +171,12 @@ impl VideoEncoder {
         Ok(Self(match codec {
             VideoCodec::Vp8 => Box::new(vp8(settings)?),
             VideoCodec::Vp9 => Box::new(vp9(settings)?),
+            #[cfg(feature = "av1")]
             VideoCodec::Av1 => Box::new(Av1Encoder::new(settings)?),
+            #[cfg(feature = "h264")]
             VideoCodec::H264 => Box::new(h264(settings)?),
+            #[cfg(not(all(feature = "av1", feature = "h264")))]
+            _ => return Err(EncodeError::Unsupported("the codec is not in this build")),
         }))
     }
 
@@ -290,12 +294,14 @@ fn checked_time(timestamp: i64, duration: u64) -> Result<Duration, EncodeError> 
     }
 }
 
+#[cfg(feature = "av1")]
 struct Av1Encoder {
     encoder: xmf_av1::Encoder,
     /// The last frame.
     data: Vec<u8>,
 }
 
+#[cfg(feature = "av1")]
 impl Av1Encoder {
     fn new(settings: EncoderSettings) -> Result<Self, EncodeError> {
         let mut config = xmf_av1::EncoderConfig::new(settings.width, settings.height);
@@ -328,6 +334,7 @@ impl Av1Encoder {
     }
 }
 
+#[cfg(feature = "av1")]
 impl FrameEncoder for Av1Encoder {
     fn encode(
         &mut self,
@@ -351,6 +358,7 @@ impl FrameEncoder for Av1Encoder {
     }
 }
 
+#[cfg(feature = "h264")]
 fn h264(settings: EncoderSettings) -> Result<xmf_h264::Encoder, EncodeError> {
     /// The usual one for a screen.
     const MIN_QUANTIZER: u8 = 26;
@@ -392,6 +400,7 @@ fn h264(settings: EncoderSettings) -> Result<xmf_h264::Encoder, EncodeError> {
     })
 }
 
+#[cfg(feature = "h264")]
 impl FrameEncoder for xmf_h264::Encoder {
     fn encode(
         &mut self,

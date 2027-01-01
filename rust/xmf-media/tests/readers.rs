@@ -11,7 +11,7 @@ use core::ops::ControlFlow;
 use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-use recordings::{recording, TempFile, CODECS, PICTURES, STEP_NS};
+use recordings::{codecs, recording, TempFile, PICTURES, STEP_NS};
 use xmf_media::{
     Converter, ConverterSettings, Error, FileSource, MaxSize, Preview, PreviewMode, RedactArea, RedactError, Redactor,
     RewriteError, StillFinder, VideoCodec, VideoFile,
@@ -71,7 +71,7 @@ fn go_on(_: xmf_media::Progress) -> ControlFlow<()> {
 
 #[test]
 fn pictures_are_the_same() {
-    for codec in CODECS {
+    for codec in codecs() {
         let data = recording(codec);
         let file = TempFile::with(&format!("readers-pictures-{codec}"), &data);
         let mut previews = [
@@ -97,11 +97,11 @@ fn pictures_are_the_same() {
 
 #[test]
 fn conversions_are_the_same() {
-    for from in CODECS {
+    for from in codecs() {
         let data = recording(from);
         let input = TempFile::with(&format!("readers-convert-in-{from}"), &data);
         let output = TempFile::new(&format!("readers-convert-out-{from}"));
-        for to in CODECS {
+        for to in codecs() {
             if from == VideoCodec::H264 && to != VideoCodec::H264 {
                 // The new track gets a random number.
                 continue;
@@ -120,7 +120,7 @@ fn conversions_are_the_same() {
 
 #[test]
 fn hidden_areas_are_the_same() {
-    for codec in CODECS {
+    for codec in codecs() {
         let data = recording(codec);
         let input = TempFile::with(&format!("readers-hide-in-{codec}"), &data);
         let output = TempFile::new(&format!("readers-hide-out-{codec}"));
@@ -154,6 +154,7 @@ fn hidden_areas_are_the_same() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn a_new_file_has_the_date_of_the_settings() {
     let data = recording(VideoCodec::H264);
     let mut settings = ConverterSettings::new(VideoCodec::Vp8);

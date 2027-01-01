@@ -178,6 +178,7 @@ fn vorbis(name: &str, muxer: Muxer) -> Vorbis {
 const STREAMS: [&str; 4] = ["mono", "stereo", "surround", "other-encoder"];
 
 #[test]
+#[cfg_attr(not(feature = "vorbis"), ignore = "needs Vorbis")]
 fn vorbis_starts_at_the_right_time() {
     for (name, muxer) in STREAMS.into_iter().flat_map(|name| MUXERS.map(|muxer| (name, muxer))) {
         let vorbis = vorbis(name, muxer);
@@ -210,6 +211,7 @@ fn vorbis_starts_at_the_right_time() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "vorbis"), ignore = "needs Vorbis")]
 fn vorbis_padding_is_removed() {
     let Vorbis {
         private,
@@ -228,6 +230,7 @@ fn vorbis_padding_is_removed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "vorbis"), ignore = "needs Vorbis")]
 fn vorbis_sound_after_a_seek_is_the_same() {
     for (name, muxer) in STREAMS.into_iter().flat_map(|name| MUXERS.map(|muxer| (name, muxer))) {
         let Vorbis {
@@ -271,6 +274,7 @@ fn vorbis_sound_after_a_seek_is_the_same() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "vorbis"), ignore = "needs Vorbis")]
 fn floats_are_the_same_sound() {
     for name in STREAMS {
         let vorbis = vorbis(name, Muxer::Ffmpeg);
@@ -288,6 +292,7 @@ fn floats_are_the_same_sound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn opus_is_the_same_as_with_its_own_decoder() {
     let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio);
     let private = StreamHeader::new(SampleRate::Hz48000, Channels::Stereo, encoder.lookahead()).to_bytes();
@@ -320,6 +325,7 @@ fn opus_is_the_same_as_with_its_own_decoder() {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "opus", feature = "vorbis")), ignore = "needs Opus and Vorbis")]
 fn wrong_calls_give_errors() {
     let Vorbis {
         private,
@@ -395,6 +401,7 @@ fn wrong_calls_give_errors() {
 
 /// Changes the data in many ways. The decoder must give errors or wrong sounds, and nothing else.
 #[test]
+#[cfg_attr(not(feature = "vorbis"), ignore = "needs Vorbis")]
 fn damaged_data_is_harmless() {
     let count: u32 = env::var("XMF_FUZZ_COUNT").map_or(60, |count| count.parse().unwrap());
     let mut state = env::var("XMF_FUZZ_SEED").map_or(1u64, |seed| seed.parse().unwrap());

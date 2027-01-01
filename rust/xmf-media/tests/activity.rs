@@ -61,6 +61,7 @@ fn detect(file: Vec<u8>, silence: Silence) -> Vec<bool> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sounds_can_be_heard() {
     let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Audio);
     // A second of silence, of a sound of about -66 dBFS, and of a loud one.

@@ -214,7 +214,7 @@ fn info_tells_what_a_recording_has() {
 #[test]
 fn info_reads_all_codecs() {
     let folder = Folder::new("codecs");
-    for (codec, name) in recordings::CODECS.into_iter().zip(["vp8", "vp9", "av1", "h264"]) {
+    for (codec, name) in recordings::codecs().zip(["vp8", "vp9", "av1", "h264"]) {
         // The name does not tell the format.
         let path = folder.file(name, &recordings::recording(codec));
         let info = with_file("info", &path, &["--json"]);
@@ -998,7 +998,7 @@ fn check_picture(folder: &Folder, path: &Path, time: &str, expected: impl Fn(usi
 fn recordings_can_have_another_codec() {
     let folder = Folder::new("convert");
     let names = ["vp8", "vp9", "av1", "h264"];
-    for (codec, from) in recordings::CODECS.into_iter().zip(names) {
+    for (codec, from) in recordings::codecs().zip(names) {
         let path = folder.file("a", &recordings::recording(codec));
         for to in names {
             let output = folder.path(if to == "h264" { "b.mp4" } else { "b.webm" });
@@ -1412,7 +1412,7 @@ fn what_cannot_be_decoded_is_not_still() {
 #[test]
 fn thumbnails_are_small_pictures() {
     let folder = Folder::new("thumbnails");
-    for codec in recordings::CODECS {
+    for codec in recordings::codecs() {
         let path = folder.file("a", &recordings::recording(codec));
         let output = folder.path("b.png");
         // There is a key frame each second.
@@ -1488,7 +1488,7 @@ fn is_picture(path: &Path, index: u8) -> bool {
 #[test]
 fn pictures_are_those_of_the_time() {
     let folder = Folder::new("picture");
-    for codec in recordings::CODECS {
+    for codec in recordings::codecs() {
         let path = folder.file("a", &recordings::recording(codec));
         for (time, options, index, printed) in [
             ("0", &[][..], 0, "0:00:00.000"),

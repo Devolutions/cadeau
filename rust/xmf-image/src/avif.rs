@@ -26,6 +26,7 @@ impl Default for AvifQuality {
     }
 }
 
+#[cfg(feature = "avif")]
 fn unsupported(feature: &'static str) -> ImageError {
     ImageError::Unsupported {
         format: ImageFormat::Avif,
@@ -34,16 +35,13 @@ fn unsupported(feature: &'static str) -> ImageError {
 }
 
 #[cfg(not(feature = "avif"))]
-const NOT_IN_BUILD: &str = "the format is not in this build";
-
-#[cfg(not(feature = "avif"))]
 pub(crate) fn decode<B>(_: impl std::io::Read, _: &crate::DecodeOptions) -> Result<crate::Image<B>, ImageError> {
-    Err(unsupported(NOT_IN_BUILD))
+    Err(ImageError::not_in_build(ImageFormat::Avif))
 }
 
 #[cfg(not(feature = "avif"))]
 pub(crate) fn encode(_: &crate::ImageView<'_>, _: &crate::EncodeOptions) -> Result<Vec<u8>, ImageError> {
-    Err(unsupported(NOT_IN_BUILD))
+    Err(ImageError::not_in_build(ImageFormat::Avif))
 }
 
 #[cfg(feature = "avif")]

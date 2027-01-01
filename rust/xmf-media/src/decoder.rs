@@ -1,3 +1,4 @@
+#[cfg(feature = "h264")]
 use crate::h264::H264Decoder;
 use crate::{Colors, DecodeError, Picture, VideoCodec};
 
@@ -9,8 +10,13 @@ const MAX_FRAME_PIXELS: u64 = 1 << 28;
 pub(crate) enum Decoder {
     Vp8(Box<xmf_vp8::Decoder>),
     Vp9(Box<xmf_vp9::Decoder>),
+    #[cfg(feature = "av1")]
     Av1(Box<xmf_av1::Decoder>),
+    #[cfg(feature = "h264")]
     H264(Box<H264Decoder>),
+    /// The feature of the codec is off, so each packet is an error.
+    #[allow(dead_code)] // Not used with all the features.
+    Missing,
 }
 
 /// Picture that the caller took. It shares the samples of the decoder, without a copy.
@@ -19,11 +25,14 @@ pub(crate) enum Frame {
     /// A copy would have its own samples, so the decoder keeps it.
     InVp8Decoder,
     Vp9(xmf_vp9::Frame),
+    #[cfg(feature = "av1")]
     Av1(xmf_av1::Frame),
+    #[cfg(feature = "h264")]
     H264(xmf_h264::Frame),
 }
 
 impl Decoder {
+    #[cfg_attr(not(feature = "h264"), allow(unused_variables))]
     pub(crate) fn new(codec: VideoCodec, threads: usize, codec_private: &[u8]) -> Result<Self, DecodeError> {
         let max_frame_pixels = MAX_FRAME_PIXELS;
         Ok(match codec {
@@ -35,10 +44,12 @@ impl Decoder {
                 threads,
                 max_frame_pixels,
             }))),
+            #[cfg(feature = "av1")]
             VideoCodec::Av1 => Self::Av1(Box::new(xmf_av1::Decoder::new(xmf_av1::DecoderConfig {
                 threads,
                 max_frame_pixels,
             }))),
+            #[cfg(feature = "h264")]
             VideoCodec::H264 => Self::H264(Box::new(H264Decoder::new(
                 xmf_h264::DecoderConfig {
                     max_frame_pixels,
@@ -46,9 +57,14 @@ impl Decoder {
                 },
                 codec_private,
             )?)),
+            #[cfg(not(feature = "av1"))]
+            VideoCodec::Av1 => Self::Missing,
+            #[cfg(not(feature = "h264"))]
+            VideoCodec::H264 => Self::Missing,
         })
     }
 
+    #[cfg_attr(not(feature = "h264"), allow(unused_variables))]
     pub(crate) fn decode(&mut self, packet: &[u8], time_ns: u64) -> Result<(), DecodeError> {
         match self {
             Self::Vp8(decoder) => {
@@ -59,8 +75,11 @@ impl Decoder {
                 }
             }
             Self::Vp9(decoder) => decoder.decode(packet)?,
+            #[cfg(feature = "av1")]
             Self::Av1(decoder) => decoder.decode(packet)?,
+            #[cfg(feature = "h264")]
             Self::H264(decoder) => decoder.decode(packet, time_ns)?,
+            Self::Missing => return Err(DecodeError::NOT_IN_BUILD),
         }
         Ok(())
     }
@@ -70,11 +89,14 @@ impl Decoder {
         let frame = match self {
             Self::Vp8(decoder) => decoder.next_frame().map(|_| Frame::InVp8Decoder),
             Self::Vp9(decoder) => decoder.next_frame().cloned().map(Frame::Vp9),
+            #[cfg(feature = "av1")]
             Self::Av1(decoder) => decoder.next_frame().cloned().map(Frame::Av1),
+            #[cfg(feature = "h264")]
             Self::H264(decoder) => {
                 let (frame, time_ns) = decoder.next_frame()?;
                 return Some((Frame::H264(frame), Some(time_ns)));
             }
+            Self::Missing => None,
         };
         frame.map(|frame| (frame, None))
     }
@@ -84,7 +106,9 @@ impl Decoder {
             (Frame::InVp8Decoder, Self::Vp8(decoder)) => Picture::from_vp8(decoder.last_frame()?),
             (Frame::InVp8Decoder, _) => return None,
             (Frame::Vp9(frame), _) => Picture::from_vp9(frame),
+            #[cfg(feature = "av1")]
             (Frame::Av1(frame), _) => Picture::from_av1(frame),
+            #[cfg(feature = "h264")]
             (Frame::H264(frame), _) => Picture::from_h264(frame),
         })
     }
@@ -139,6 +163,8 @@ struct Taken {
 
 impl VideoDecoder {
     /// Creates a decoder that can use this number of threads, the one of the caller included.
+    ///
+    /// When the codec [is not supported](VideoCodec::is_supported), each packet is an error.
     ///
     /// # Panics
     ///
@@ -253,6 +279,7 @@ impl VideoDecoder {
     /// Makes the last pictures ready, at the end of a file.
     pub fn flush(&mut self) {
         self.drop_pictures();
+        #[cfg(feature = "h264")]
         if let Decoder::H264(decoder) = &mut self.decoder {
             decoder.flush();
         }

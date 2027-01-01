@@ -1,5 +1,6 @@
 use xmf_image::{EncodeOptions, Image, ImageError, ImageFormat, ImageView, PngCompression};
 
+use crate::features::lossless_formats;
 use crate::generator::Random;
 
 /// Returns random pixels, including the alpha and the padding. The last row has no padding.
@@ -19,7 +20,7 @@ fn without_padding(view: ImageView<'_>, pixels: &[u8]) -> Vec<u8> {
 fn pixels_are_preserved() {
     let mut random = Random::new(3);
 
-    for format in [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::WebP] {
+    for format in lossless_formats() {
         for (width, height) in [(1, 1), (1, 7), (7, 1), (3, 5), (64, 33), (257, 100)] {
             for padding in [0, 1, 4, 64, 1000] {
                 let step = width * 4 + padding;

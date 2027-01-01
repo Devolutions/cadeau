@@ -94,6 +94,7 @@ fn start(stream: *const XmfLiveStream) -> (i32, Vec<u8>, u64) {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "opus")), ignore = "needs AV1 and Opus")]
 fn recordings_can_be_joined_after_each_picture() {
     for codec in 0..3 {
         let stream = XmfLiveStream_New(0);
@@ -126,6 +127,7 @@ fn recordings_can_be_joined_after_each_picture() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn other_streams_are_refused() {
     let stream = XmfLiveStream_New(0);
     let mut results = Vec::new();
@@ -140,6 +142,7 @@ fn other_streams_are_refused() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn size_has_a_limit() {
     let stream = XmfLiveStream_New(1000);
     let mut results = Vec::new();

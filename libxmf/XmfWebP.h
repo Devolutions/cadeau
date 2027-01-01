@@ -9,6 +9,8 @@
  * The pixels are BGRA, with "step" bytes between the starts of two rows. An image has 16383 pixels at most in each direction.
  *
  * XmfImage_LoadFile also loads ".webp" files, and XmfImage_SaveFile saves them like XmfWebP_SaveLosslessFile with level 6.
+ *
+ * The functions return false after an error, and when this library was built without WebP.
  */
 
 #ifdef __cplusplus

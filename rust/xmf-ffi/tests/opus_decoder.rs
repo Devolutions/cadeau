@@ -122,6 +122,7 @@ fn difference(a: &[i16], b: &[i16]) -> f64 {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn the_delay_is_removed() {
     for len in [120, 240, 960, 2880] {
         let (private, packets) = encode(len, 48_000 / len);
@@ -161,6 +162,7 @@ fn the_delay_is_removed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn padding_is_removed() {
     let (private, mut packets) = encode(960, 4);
     let decoder = Decoder::new(&private, 0, 0);
@@ -199,6 +201,7 @@ fn padding_is_removed() {
 
 /// mkvmerge writes such files.
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn packets_of_a_block_have_one_time() {
     let (private, mut packets) = encode(960, 50);
     let decoder = Decoder::new(&private, 0, 0);
@@ -220,6 +223,7 @@ fn packets_of_a_block_have_one_time() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn rates_and_channels_are_converted() {
     let (private, packets) = encode(960, 50);
     let stereo = Decoder::new(&private, 48_000, 2).decode_all(&packets);
@@ -253,6 +257,7 @@ fn rates_and_channels_are_converted() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sound_after_a_seek_becomes_the_same() {
     let (private, packets) = encode(960, 100);
     let decoder = Decoder::new(&private, 0, 0);
@@ -322,6 +327,7 @@ fn record(path: &Path) -> (Vec<u8>, Vec<Packet>) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn recordings_have_the_right_sound() {
     let path = env::temp_dir().join(format!("xmf-ffi-opus-{}.webm", process::id()));
     let (private, packets) = record(&path);
@@ -335,6 +341,7 @@ fn recordings_have_the_right_sound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn wrong_calls_give_errors() {
     let (private, packets) = encode(960, 2);
     let new = |private: &[u8], rate, channels| unsafe {
@@ -398,6 +405,7 @@ fn wrong_calls_give_errors() {
 
 /// Changes packets in many ways. The decoder must give errors or wrong sounds, and nothing else.
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn damaged_packets_are_harmless() {
     let count: u32 = env::var("XMF_FUZZ_COUNT").map_or(300, |count| count.parse().unwrap());
     let mut state = env::var("XMF_FUZZ_SEED").map_or(1u64, |seed| seed.parse().unwrap());

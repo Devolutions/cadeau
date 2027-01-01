@@ -15,13 +15,14 @@ pub(crate) enum Codec {
 impl Codec {
     /// Returns the codec for a value of `XmfRecorderCodec`, or `None` if this library cannot encode with it.
     pub(crate) fn from_c(codec: u32) -> Option<Self> {
-        match codec {
-            0 => Some(Self::Vp8),
-            1 => Some(Self::Vp9),
-            2 => Some(Self::Av1),
-            3 => Some(Self::H264),
-            _ => None,
-        }
+        let codec = match codec {
+            0 => Self::Vp8,
+            1 => Self::Vp9,
+            2 => Self::Av1,
+            3 => Self::H264,
+            _ => return None,
+        };
+        codec.video().is_supported().then_some(codec)
     }
 
     /// Whether the file can be encrypted and signed.

@@ -1,9 +1,30 @@
 //! Sound of the recorder.
 
+#![cfg_attr(not(feature = "opus"), allow(dead_code))] // There is then no sound with these formats.
+
+#[cfg(not(feature = "opus"))]
+mod absent;
+#[cfg(feature = "opus")]
 mod resampler;
+#[cfg(feature = "opus")]
 mod sound;
 
-pub(crate) use sound::{SoundEncoder, SoundPacket, MAX_AHEAD_MS};
+#[cfg(not(feature = "opus"))]
+pub(crate) use absent::SoundEncoder;
+#[cfg(feature = "opus")]
+pub(crate) use sound::SoundEncoder;
+
+/// Sound cannot come from the future, but the clock of the application may be read a little before.
+pub(crate) const MAX_AHEAD_MS: u64 = 1000;
+
+/// A packet of Opus.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SoundPacket {
+    pub(crate) data: Vec<u8>,
+    pub(crate) timestamp_ns: u64,
+    /// Sound to remove at the end, in nanoseconds.
+    pub(crate) discard_padding_ns: Option<i64>,
+}
 
 /// How samples are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,9 +46,10 @@ impl AudioFormat {
     const MIN_RATE: u32 = 8_000;
     const MAX_RATE: u32 = 192_000;
 
-    /// Returns `None` if this format is not supported.
+    /// Returns `None` if this format is not supported, or if this library was built without Opus.
     pub(crate) fn new(sample: SampleFormat, rate: u32, channels: u32) -> Option<Self> {
-        let is_valid = (Self::MIN_RATE..=Self::MAX_RATE).contains(&rate) && (1..=2).contains(&channels);
+        let is_valid =
+            cfg!(feature = "opus") && (Self::MIN_RATE..=Self::MAX_RATE).contains(&rate) && (1..=2).contains(&channels);
         is_valid.then_some(Self {
             sample,
             rate,
@@ -82,7 +104,7 @@ pub(crate) struct AudioConfig {
     pub(crate) has_constant_size: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "opus"))]
 mod tests {
     use super::*;
 

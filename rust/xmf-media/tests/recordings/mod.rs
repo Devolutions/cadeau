@@ -11,7 +11,11 @@ use xmf_webm::{Av1Config, CodecId, Colour, Dimensions, Frame, Muxer, SegmentHead
 pub(crate) const WIDTH: u32 = 160;
 pub(crate) const HEIGHT: u32 = 96;
 
-pub(crate) const CODECS: [VideoCodec; 4] = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
+/// The codecs of this build.
+pub(crate) fn codecs() -> impl Iterator<Item = VideoCodec> {
+    let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
+    codecs.into_iter().filter(|codec| codec.is_supported())
+}
 
 /// Number of pictures of a recording.
 pub(crate) const PICTURES: u8 = 20;

@@ -4,6 +4,8 @@ use std::path::Path;
 use crate::ImageError;
 
 /// An image file format.
+///
+/// WebP, JPEG and AVIF have a feature. Without it, loading and saving give [`ImageError::Unsupported`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageFormat {
@@ -16,8 +18,6 @@ pub enum ImageFormat {
     /// JPEG, which always loses something when it is saved, and has no transparency.
     Jpeg,
     /// AVIF, which always loses something when it is saved. Only the main picture of an animation is loaded.
-    ///
-    /// Without the feature `avif`, loading and saving it are errors.
     Avif,
 }
 
@@ -54,7 +54,12 @@ impl ImageFormat {
     /// Whether images can be saved in this format, with the features of this build.
     #[must_use]
     pub fn can_be_saved(self) -> bool {
-        self != Self::Avif || cfg!(feature = "avif")
+        match self {
+            Self::Png | Self::Bmp => true,
+            Self::WebP => cfg!(feature = "webp"),
+            Self::Jpeg => cfg!(feature = "jpeg"),
+            Self::Avif => cfg!(feature = "avif"),
+        }
     }
 }
 

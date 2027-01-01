@@ -39,6 +39,14 @@ impl ImageError {
         }
     }
 
+    /// The error for a format whose feature is off.
+    pub(crate) fn not_in_build(format: ImageFormat) -> Self {
+        Self::Unsupported {
+            format,
+            feature: "the format is not in this build",
+        }
+    }
+
     /// Converts an error raised while reading an encoded image, whose data ending too early means it is truncated.
     pub(crate) fn from_read(format: ImageFormat, error: io::Error) -> Self {
         if error.kind() == io::ErrorKind::UnexpectedEof {

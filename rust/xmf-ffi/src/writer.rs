@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xmf_media::{webm_track, Colors};
-use xmf_opus::StreamHeader;
 use xmf_stream::{BipBuffer, BufferWriter};
-use xmf_webm::{CodecId, Dimensions, Frame, MuxError, Muxer, SegmentHeader, TextCue, TextKind, Track, TrackNumber};
+use xmf_webm::{Dimensions, Frame, MuxError, Muxer, SegmentHeader, TextCue, TextKind, Track, TrackNumber};
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
@@ -50,8 +49,8 @@ pub(crate) struct EncodedFrame<'a> {
 #[derive(Debug)]
 pub(crate) struct WriterConfig {
     pub(crate) codec: Codec,
-    /// The header of the packets of sound, if there is a track for them.
-    pub(crate) sound: Option<StreamHeader>,
+    /// The track for the packets of sound, if there is one.
+    pub(crate) sound: Option<Box<Track>>,
     /// Whether there is a track for the events.
     pub(crate) has_events: bool,
     /// Names and values about the whole recording. Each name is there once.
@@ -357,7 +356,7 @@ impl<W: Write> WebmWriter<W> {
                 let tracks = Tracks {
                     video: header.add_track(self.track(frame)?)?,
                     sound: match &self.config.sound {
-                        Some(sound) => Some(header.add_track(sound_track(sound))?),
+                        Some(sound) => Some(header.add_track((**sound).clone())?),
                         None => None,
                     },
                     events: if self.config.has_events {
@@ -448,18 +447,6 @@ impl<W: Write> WebmWriter<W> {
             State::Failed => Err(MuxError::AlreadyFailed),
         }
     }
-}
-
-fn sound_track(sound: &StreamHeader) -> Track {
-    let channels = match sound.channels {
-        xmf_opus::Channels::Mono => 1,
-        xmf_opus::Channels::Stereo => 2,
-    };
-    let mut track = Track::audio(CodecId::Opus, 48_000.0, channels);
-    track.codec_private = Some(sound.to_bytes().to_vec());
-    track.codec_delay_ns = sound.codec_delay_ns();
-    track.seek_pre_roll_ns = StreamHeader::SEEK_PRE_ROLL_NS;
-    track
 }
 
 fn event_track() -> Track {

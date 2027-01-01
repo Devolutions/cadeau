@@ -31,9 +31,9 @@ fn resolve_strategy() -> Strategy {
 }
 
 fn main() {
-    println!("cargo::rerun-if-env-changed=XMF_STATIC");
-    println!("cargo::rerun-if-env-changed=XMF_DYNAMIC");
-    println!("cargo::rerun-if-env-changed=XMF_SEARCH_PATH");
+    println!("cargo:rerun-if-env-changed=XMF_STATIC");
+    println!("cargo:rerun-if-env-changed=XMF_DYNAMIC");
+    println!("cargo:rerun-if-env-changed=XMF_SEARCH_PATH");
 
     let strategy = resolve_strategy();
 
@@ -51,6 +51,6 @@ fn main() {
     }
 
     if let Ok(search_path) = env::var("XMF_SEARCH_PATH") {
-        println!("cargo::rustc-link-search={search_path}");
+        println!("cargo:rustc-link-search={search_path}");
     }
 }

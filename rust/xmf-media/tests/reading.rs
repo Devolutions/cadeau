@@ -8,7 +8,7 @@ mod recordings;
 
 use std::io::Cursor;
 
-use recordings::{level, recording, TempFile, CODECS, HEIGHT, KEY_FRAMES, PICTURES, STEP_NS, WIDTH};
+use recordings::{codecs, level, recording, TempFile, HEIGHT, KEY_FRAMES, PICTURES, STEP_NS, WIDTH};
 use xmf_color::Range;
 use xmf_media::{
     Colors, Container, DecodeError, Error, MaxSize, Picture, Preview, PreviewMode, VideoCodec, VideoDecoder, VideoFile,
@@ -23,7 +23,7 @@ fn is_level(pixels: &[u8], index: u8) -> bool {
 
 #[test]
 fn all_the_pictures_are_decoded() {
-    for codec in CODECS {
+    for codec in codecs() {
         let file = TempFile::with(&format!("all-{codec}"), &recording(codec));
         let mut file = VideoFile::open(&file.0).unwrap();
         assert_eq!(file.track().codec, codec);
@@ -79,7 +79,7 @@ fn encrypted_recording(codec: VideoCodec) -> Vec<u8> {
 
 #[test]
 fn encrypted_recordings_need_their_key() {
-    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let file = TempFile::with(&format!("encrypted-{codec}"), &encrypted_recording(codec));
         let result = Preview::open(&file.0);
         assert!(
@@ -111,7 +111,7 @@ fn encrypted_recordings_need_their_key() {
 
 #[test]
 fn a_key_is_not_used_for_other_files() {
-    for codec in CODECS {
+    for codec in codecs() {
         let file = TempFile::with(&format!("useless-key-{codec}"), &recording(codec));
         let mut preview = Preview::open_with_cipher(&file.0, Xor(0x5A)).unwrap();
         assert_eq!(preview.file().key_id(), None);
@@ -122,7 +122,7 @@ fn a_key_is_not_used_for_other_files() {
 
 #[test]
 fn previews_are_at_the_right_time() {
-    for codec in CODECS {
+    for codec in codecs() {
         let file = TempFile::with(&format!("preview-{codec}"), &recording(codec));
         let mut preview = Preview::open(&file.0).unwrap();
         for index in [7, 8, 3, 19, 0] {
@@ -159,7 +159,7 @@ fn previews_are_at_the_right_time() {
 
 #[test]
 fn key_frames_with_the_same_time_are_different() {
-    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let mut data = recording(codec);
         // The last cluster, which starts with picture 15, gets the time of the first one.
         let time = [0xE7, 0x82, 0x0B, 0xB8];

@@ -30,8 +30,8 @@ extern "C"
 	 *                      if the size is 0: the sound is then in stereo, without a delay.
 	 * @param sampleRate    48000, 24000, 16000, 12000 or 8000. 0 is the same as 48000.
 	 * @param channels      1 or 2, or 0 for those of the track.
-	 * @return The decoder, to give to XmfOpusDecoder_Free. NULL if an argument is not valid, or if the track has more than two
-	 *         channels.
+	 * @return The decoder, to give to XmfOpusDecoder_Free. NULL if an argument is not valid, if the track has more than two
+	 *         channels, or if this library was built without Opus.
 	 */
 	XMF_EXPORT XmfOpusDecoder* XmfOpusDecoder_New(const uint8_t* codecPrivate, size_t size, uint32_t sampleRate, uint32_t channels);
 

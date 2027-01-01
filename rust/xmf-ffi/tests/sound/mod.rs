@@ -148,6 +148,10 @@ fn record(recorder: &Recorder, format: u32, rate: u32, channels: u32, duration: 
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "av1", feature = "h264", feature = "opus")),
+    ignore = "needs AV1, H.264 and Opus"
+)]
 fn sound_and_pictures_have_the_same_times() {
     let directory = TempDir::new("sound");
     let path = directory.join("a.webm");
@@ -204,6 +208,7 @@ fn sound_and_pictures_have_the_same_times() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn still_pictures_are_repeated_with_sound() {
     let directory = TempDir::new("still");
     let path = directory.join("a.webm");
@@ -234,6 +239,7 @@ fn still_pictures_are_repeated_with_sound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn pictures_that_come_too_fast_are_replaced_with_sound() {
     let directory = TempDir::new("fast");
     let path = directory.join("a.webm");
@@ -249,6 +255,7 @@ fn pictures_that_come_too_fast_are_replaced_with_sound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn pictures_do_not_wait_for_missing_sound() {
     let directory = TempDir::new("missing");
     let buffer = Buffer::new(tested());
@@ -279,6 +286,7 @@ fn pictures_do_not_wait_for_missing_sound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn long_gaps_are_fast_and_small() {
     let directory = TempDir::new("gap");
     let path = directory.join("a.webm");
@@ -308,6 +316,7 @@ fn long_gaps_are_fast_and_small() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn wrong_sound_is_refused() {
     let directory = TempDir::new("wrong");
     let path = directory.join("a.webm");
@@ -364,6 +373,7 @@ fn wrong_sound_is_refused() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn sound_does_not_need_to_be_aligned() {
     let directory = TempDir::new("aligned");
     let path = directory.join("a.webm");
@@ -376,6 +386,7 @@ fn sound_does_not_need_to_be_aligned() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn the_clock_can_go_back_with_sound() {
     let directory = TempDir::new("back");
     let path = directory.join("a.webm");
@@ -403,6 +414,10 @@ fn the_clock_can_go_back_with_sound() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "av1", feature = "h264", feature = "opus")),
+    ignore = "needs AV1, H.264 and Opus"
+)]
 fn the_size_can_change_with_sound() {
     let directory = TempDir::new("sizes");
     let path = directory.join("a.webm");
@@ -441,6 +456,7 @@ fn the_size_can_change_with_sound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
 fn recordings_without_sound_do_not_change() {
     let directory = TempDir::new("none");
     let play = |name: &str, has_setting: bool| {
@@ -464,6 +480,10 @@ fn recordings_without_sound_do_not_change() {
 
 /// Any calls must give a valid recording: the checks are those of [`SoundMovie::parse`].
 #[test]
+#[cfg_attr(
+    not(all(feature = "av1", feature = "h264", feature = "opus")),
+    ignore = "needs AV1, H.264 and Opus"
+)]
 fn random_calls_give_valid_recordings() {
     let directory = TempDir::new("random");
     let path = directory.join("a.webm");

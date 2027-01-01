@@ -78,6 +78,7 @@ fn event_recorder(path: &Path, codec: u32) -> Recorder {
 }
 
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn events_and_pictures_have_the_same_times() {
     let directory = TempDir::new("events");
     let path = directory.join("a.webm");
@@ -189,6 +190,10 @@ fn events_and_pictures_have_the_same_times() {
 
 /// The screen does not change, and the program can stop at any time.
 #[test]
+#[cfg_attr(
+    not(all(feature = "av1", feature = "h264", feature = "opus")),
+    ignore = "needs AV1, H.264 and Opus"
+)]
 fn events_are_soon_in_the_file() {
     let directory = TempDir::new("soon");
     let path = directory.join("a.webm");
@@ -229,6 +234,7 @@ fn events_are_soon_in_the_file() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn recordings_that_are_cut_short_have_their_events() {
     let directory = TempDir::new("cut");
     let path = directory.join("a.webm");
@@ -266,6 +272,7 @@ fn recordings_that_are_cut_short_have_their_events() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn wrong_events_are_refused() {
     const LIMIT: usize = 65_536;
     let directory = TempDir::new("wrong-events");
@@ -312,6 +319,7 @@ fn wrong_events_are_refused() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
 fn events_use_little_memory() {
     let directory = TempDir::new("flood");
     let path = directory.join("a.webm");
