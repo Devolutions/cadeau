@@ -240,6 +240,8 @@ pub struct Encoder {
     joined: Blocks,
     /// Blocks that changed since `split` got their auxiliary picture, or may have.
     stale: Blocks,
+    /// Blocks where the main picture has other content than the one that the auxiliary picture was last made for.
+    new_content: Blocks,
     /// When each block changed.
     changed_at: Vec<i64>,
     packets: Vec<StoredPacket>,
@@ -304,6 +306,7 @@ impl Encoder {
             detailed: blocks.clone(),
             joined: blocks.clone(),
             stale: blocks.clone(),
+            new_content: blocks.clone(),
             changed_at: vec![0; blocks.area()],
             waiting: blocks,
             packets: (0..2).map(|_| StoredPacket::default()).collect(),
@@ -671,6 +674,11 @@ impl Encoder {
         if stored.is_key_frame {
             self.has_auxiliary = false;
         }
+        if !is_420 {
+            // During a pause, this goes on until the next auxiliary picture.
+            let new_content = packet.new_content.iter();
+            new_content.for_each(|&area| self.new_content.add_rect(to_rect(area)));
+        }
         self.needs_key_frame = false;
         // The client keeps the old image where the decoder does not have the new one yet.
         for area in self.encoder.missing(View::Main) {
@@ -729,26 +737,26 @@ impl Encoder {
         if selected.is_empty() && !can_improve {
             return Ok(());
         }
-        let size = self.config.coded_size();
-        let mut changed = Blocks::new(size.width / BLOCK, size.height / BLOCK);
-        for block in selected.iter() {
-            self.split.add_to_auxiliary(block, &mut changed);
-        }
-        let changed: Vec<_> = changed
-            .rects()
-            .into_iter()
-            .map(|rect| {
-                to_area(Rect {
-                    x: rect.x * BLOCK,
-                    y: rect.y * BLOCK,
-                    width: rect.width * BLOCK,
-                    height: rect.height * BLOCK,
-                })
-            })
-            .collect();
+        let changed = self.auxiliary_areas(selected.iter());
         let moved = moved.iter().flat_map(|moved| self.split.moved_in_auxiliary(moved));
         let moved: Vec<_> = moved.map(|moved| to_moved_area(&moved)).collect();
         self.encode_auxiliary(time, Some(&changed), &moved, selected)
+    }
+
+    /// The areas of the auxiliary picture that have the colors of these blocks of the image.
+    fn auxiliary_areas(&self, blocks: impl Iterator<Item = [usize; 2]>) -> Vec<Area> {
+        let size = self.config.coded_size();
+        let mut areas = Blocks::new(size.width / BLOCK, size.height / BLOCK);
+        blocks.for_each(|block| self.split.add_to_auxiliary(block, &mut areas));
+        let to_area = |rect: Rect| {
+            to_area(Rect {
+                x: rect.x * BLOCK,
+                y: rect.y * BLOCK,
+                width: rect.width * BLOCK,
+                height: rect.height * BLOCK,
+            })
+        };
+        areas.rects().into_iter().map(to_area).collect()
     }
 
     /// Encodes the auxiliary picture. The client has to draw the `selected` blocks with it, also if it does not change.
@@ -764,6 +772,9 @@ impl Encoder {
         frame.changed = changed;
         frame.moved = moved;
         frame.always = !selected.is_empty();
+        let is_new = |&[column, row]: &[usize; 2]| self.new_content.contains(column, row);
+        let new_content = self.auxiliary_areas(selected.iter().filter(is_new));
+        frame.new_content = &new_content;
         let image = self.split.image(View::Auxiliary)?;
         let Some(packet) = self.encoder.encode(&image, time, &frame)? else {
             return Ok(());
@@ -774,6 +785,8 @@ impl Encoder {
         stored.view = View::Auxiliary;
         stored.is_key_frame = false;
         stored.quantizer = packet.quantizer;
+        // The first one has the whole image.
+        let is_first = !self.has_auxiliary;
         self.has_auxiliary = true;
 
         let size = self.config.coded_size();
@@ -782,6 +795,13 @@ impl Encoder {
         packet.changed.iter().for_each(|&area| improved.add_rect(to_rect(area)));
         let missing_areas = self.encoder.missing(View::Auxiliary);
         missing_areas.iter().for_each(|&area| missing.add_rect(to_rect(area)));
+        for block in self.new_content.clone().iter() {
+            let [column, row] = block;
+            let is_in_picture = is_first || selected.contains(column, row);
+            if is_in_picture && !self.split.is_in_auxiliary(block, &missing) {
+                self.new_content.set(column, row, false);
+            }
+        }
         for block in self.joined.iter() {
             let [column, row] = block;
             // The others that wait do not have their new colors in this picture.

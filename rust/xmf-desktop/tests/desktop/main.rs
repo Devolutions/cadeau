@@ -147,6 +147,54 @@ fn both_pictures_come_together() {
     }
 }
 
+/// The auxiliary picture does not look for old colors where the main one has other content.
+#[test]
+fn a_new_screen_is_smaller_than_a_key_frame() {
+    // Large enough to have many different blocks.
+    let size = [1024, 800];
+    for (colors, most_percent) in [(Colors::Yuv444, 65), (Colors::Yuv444V2, 80)] {
+        use AuxiliaryPicture::{Never, Together, WhenStill};
+        for (auxiliary_picture, has_pause) in [(Together, false), (WhenStill, false), (Together, true)] {
+            let quality = |config: &mut EncoderConfig| {
+                (config.min_quantizer, config.max_quantizer, config.bitrate) = (24, 24, None);
+                config.auxiliary_picture = auxiliary_picture;
+            };
+            let mut encoder = new_encoder(colors, size, quality);
+            let mut desktop = Desktop::new(Scene::NewScreen, size);
+            let size_of_colors = |encoder: &mut Encoder, desktop: &Desktop, start: i64| {
+                let mut size = 0;
+                for time in [start, start + 200] {
+                    encoder
+                        .encode(desktop.source(), time, &EncodeOptions::default())
+                        .unwrap();
+                    while let Some(packet) = encoder.next_packet() {
+                        size += packet.data.len() * usize::from(packet.view == View::Auxiliary);
+                    }
+                }
+                size
+            };
+            size_of_colors(&mut encoder, &desktop, 0);
+            desktop.step();
+            if has_pause {
+                // The encoder remembers what is new until the colors come again.
+                encoder.set_auxiliary_picture(Never);
+                for time in [400, 600] {
+                    assert_eq!(size_of_colors(&mut encoder, &desktop, time), 0);
+                    desktop.step();
+                }
+                assert_eq!(size_of_colors(&mut encoder, &desktop, 800), 0);
+                encoder.set_auxiliary_picture(auxiliary_picture);
+            }
+            let new_size = size_of_colors(&mut encoder, &desktop, 1000);
+            let key_size = size_of_colors(&mut new_encoder(colors, size, quality), &desktop, 0);
+            assert!(
+                new_size > 0 && 100 * new_size < most_percent * key_size,
+                "{new_size} {key_size}"
+            );
+        }
+    }
+}
+
 #[test]
 fn gray_text_needs_one_picture() {
     let mut encoder = new_encoder(Colors::Yuv444V2, SIZE, |_| {});
