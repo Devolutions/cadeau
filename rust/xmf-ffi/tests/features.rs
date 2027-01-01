@@ -20,6 +20,9 @@ mod recordings;
 
 const ERROR_ARGUMENT: c_int = -1101;
 const ERROR_UNSUPPORTED: c_int = -1103;
+/// The same for the functions of WebM files.
+const ERROR_WEBM_UNSUPPORTED: c_int = -1018;
+const ERROR_WEBM_ARGUMENT: c_int = -1006;
 
 /// The codec, its numbers for the recorder and for the decoder, and whether it is there.
 const VIDEO: [(VideoCodec, u32, u32, bool); 4] = [
@@ -200,6 +203,74 @@ fn image_formats_follow_the_features() {
     check("AVIF", cfg!(feature = "av1"), &|file, size| unsafe {
         XmfAvif_SaveMemory(data, WIDTH, HEIGHT, step, 75, file, size)
     });
+}
+
+/// An application that ignores the result must not get a recording in clear, or one without signatures.
+#[test]
+fn nothing_is_recorded_after_a_refused_key() {
+    type SetKey = unsafe fn(*mut XmfRecorder, *const u8) -> bool;
+    let encrypt: SetKey = |recorder, key| unsafe { XmfRecorder_SetEncryptionKey(recorder, key, b"id".as_ptr(), 2) };
+    let sign: SetKey = |recorder, key| unsafe { XmfRecorder_SetSigningKey(recorder, key) };
+    for (name, set_key, is_there) in [
+        ("encryption", encrypt, cfg!(feature = "encryption")),
+        ("signatures", sign, cfg!(feature = "signatures")),
+    ] {
+        let file = TempFile::new(&format!("ffi-features-{name}.webm"));
+        unsafe {
+            let recorder = XmfRecorder_New();
+            XmfRecorder_SetFileName(recorder, text(&file).as_ptr());
+            XmfRecorder_SetFrameSize(recorder, 32, 32);
+            XmfRecorder_SetCurrentTime(recorder, 1);
+            assert_eq!(set_key(recorder, [7; 32].as_ptr()), is_there, "{name}");
+            assert_eq!(XmfRecorder_Init(recorder), is_there, "{name}");
+            let pixels = [90u8; 32 * 32 * 4];
+            XmfRecorder_UpdateFrame(recorder, pixels.as_ptr(), 0, 0, 32, 32, 32 * 4);
+            XmfRecorder_SetCurrentTime(recorder, 500);
+            XmfRecorder_Uninit(recorder);
+            assert_eq!(file.0.exists(), is_there, "{name}");
+
+            // Until the application says that it wants none.
+            assert!(set_key(recorder, ptr::null()));
+            assert!(XmfRecorder_Init(recorder), "{name}");
+            XmfRecorder_Free(recorder);
+        }
+    }
+}
+
+#[test]
+fn files_keep_their_keys_without_the_features() {
+    let input = TempFile::with("ffi-features-keys", &recording(VideoCodec::Vp8));
+    let output = TempFile::new("ffi-features-keys-out");
+    let (key, mut public_key) = ([7; 32], [0; 32]);
+    let id = b"id";
+    unsafe {
+        let (input, output_text) = (text(&input), text(&output));
+        let change = |old: *const u8, new: *const u8| {
+            XmfWebM_ChangeKey(input.as_ptr(), output_text.as_ptr(), old, new, id.as_ptr(), 2)
+        };
+        let has_encryption = cfg!(feature = "encryption");
+        assert_eq!(change(ptr::null(), ptr::null()), ERROR_WEBM_ARGUMENT);
+        if !has_encryption {
+            assert_eq!(change(key.as_ptr(), ptr::null()), ERROR_WEBM_UNSUPPORTED);
+            assert_eq!(change(key.as_ptr(), key.as_ptr()), ERROR_WEBM_UNSUPPORTED);
+        }
+        let expected = if has_encryption { 0 } else { ERROR_WEBM_UNSUPPORTED };
+        assert_eq!(change(ptr::null(), key.as_ptr()), expected);
+        assert_eq!(output.0.exists(), has_encryption);
+
+        let has_signatures = cfg!(feature = "signatures");
+        let result = XmfWebM_GetPublicKey(key.as_ptr(), public_key.as_mut_ptr());
+        assert_eq!(result, if has_signatures { 0 } else { ERROR_WEBM_UNSUPPORTED });
+        assert_eq!(public_key != [0; 32], has_signatures);
+        // A file without signatures is never right.
+        let mut info = zeroed::<XmfWebMSignatureInfo>();
+        info.struct_size = size_of::<XmfWebMSignatureInfo>().try_into().unwrap();
+        (info.has_end, info.time) = (1, 5);
+        let result = XmfWebM_CheckSignature(input.as_ptr(), public_key.as_ptr(), &mut info);
+        assert_ne!(result, 0);
+        assert_eq!(result == ERROR_WEBM_UNSUPPORTED, !has_signatures);
+        assert_eq!((info.has_end, info.time), (0, 0));
+    }
 }
 
 #[test]

@@ -51,6 +51,9 @@ fn h264_packets(crate_name: &str, name: &str) -> Vec<Vec<u8>> {
     access_units(&read(crate_name, name)).map(<[u8]>::to_vec).collect()
 }
 
+/// Number of packets of each stream in `random.264`.
+const RANDOM_LEN: usize = 8;
+
 /// The start of a valid stream, for the decoders that got damaged packets before.
 pub(crate) mod clean {
     use super::{h264_packets, ivf};
@@ -76,7 +79,7 @@ pub(crate) mod clean {
         start(h264_packets("xmf-h264", "test_vd_1d.264"))
     }
 
-    pub(crate) fn h264_low_delay() -> Vec<Vec<u8>> {
+    pub(crate) fn h264_at_once() -> Vec<Vec<u8>> {
         h264()
     }
 
@@ -228,6 +231,14 @@ pub(crate) fn h264() -> Vec<Seed> {
     let packets = names.map(|name| h264_packets("xmf-h264", name));
     let mut seeds = streams(&packets);
     seeds.extend(streams(&[h264_packets("xmf-mp4", "Static.264")]));
+    // Each of these small streams uses other features, such as slice groups, weights and long-term references.
+    for packets in h264_packets("xmf-robustness", "random.264").chunks(RANDOM_LEN) {
+        for options in [0, 1] {
+            let mut writer = PacketWriter::new(&[options]);
+            packets.iter().for_each(|packet| writer.add(0, packet));
+            seeds.push(writer.into_seed());
+        }
+    }
     for packets in packets {
         let (configuration, _) = avc_packet(&packets[0]);
         // The packets of the next streams are read in another way.
@@ -1415,6 +1426,17 @@ pub(crate) fn media_still() -> Vec<Seed> {
         .collect()
 }
 
+/// Actions on files, with the size of the pieces, and the call that fails.
+pub(crate) fn media_readers() -> Vec<Seed> {
+    videos_with(&[
+        &[0, 100, 3, 7, 0, 0, 0],
+        &[1, 0, 2, 2, 0, 100, 2],
+        &[2, 9, 0, 0, 0, 20, 0],
+        &[3, 255, 0, 5, 0, 250, 1],
+        &[22, 0, 16, 3, 0, 128, 3],
+    ])
+}
+
 /// Number of pictures of a [`meeting`]. Every sixth one is a key frame.
 const MEETING_LEN: usize = 24;
 
@@ -1630,11 +1652,52 @@ pub(crate) fn mp4() -> Vec<Seed> {
     seeds
 }
 
+/// Settings and drawings for the encoder: all the rate controls, with each kind of content.
+pub(crate) fn h264_encoder() -> Vec<Seed> {
+    const NONE: u8 = 255;
+
+    let mut seeds = Vec::new();
+    for modes in 0..12 {
+        for options in [0x28, 0x31, 0x3E, 0xF3] {
+            let (width, height) = (100 - 7 * modes, 60 + 9 * modes);
+            let (slices, threads) = (1 + modes % 5, 1 + modes % 3);
+            // Without key frames in one half, and with a quality of 8 to 41 for the constant one.
+            let mut data = vec![options, width, height, modes, slices, threads, options & 6];
+            data.extend([8 + 3 * modes, NONE, NONE, 60, 2 + 4 * modes, NONE]);
+            if options & 0x80 != 0 {
+                data.extend([1, 1, 13, 6]);
+            }
+            let mut writer = PacketWriter::new(&data);
+            // Areas with a place to copy, a kind of drawing and a color.
+            let frames: [(u8, &[[u8; 8]]); 9] = [
+                (0, &[[0, 0, 255, 255, 0, 0, 0, 200], [10, 10, 70, 40, 0, 0, 1, 37]]),
+                (0, &[[20, 16, 9, 12, 0, 0, 0, 30]]),
+                (0, &[[0, 0, 255, 255, 0, 7, 3, 0]]),
+                (0, &[]),
+                (1, &[[40, 40, 30, 30, 0, 0, 2, 5]]),
+                (0, &[[5, 5, 60, 33, 3, 16, 3, 0], [70, 2, 9, 9, 0, 0, 0, 99]]),
+                (4, &[[0, 0, 255, 255, 0, 0, 2, 77]]),
+                (0, &[[0, 0, 255, 255, 0, 0, 1, 11]]),
+                (0, &[[0, 50, 255, 20, 0, 0, 0, 0]]),
+            ];
+            for (kind, areas) in frames {
+                writer.add(kind, &areas.concat());
+            }
+            writer.add(2, &[0, 1, 0, 0, 0, 0, 0, 0]);
+            seeds.push(writer.into_seed());
+        }
+    }
+    seeds
+}
+
 /// Images for the encoder of remote desktops.
 pub(crate) fn h264_desktop() -> Vec<Seed> {
     let mut seeds = Vec::new();
-    for options in [0, 0x04, 0x01, 0x16, 0x28, 0x3D, 0x4C, 0x92] {
-        let mut writer = PacketWriter::new(&[options, 150, 101, 0x00, 0x30, 5]);
+    let any_settings = [0x01, 0, 0, 0xF0, 0x41].as_slice(); // 30 frames per second.
+    let any_quality = [0x50, 20, 40, 0, 0].as_slice(); // And any times.
+    let usual = [0, 0x04, 0x01, 0x16, 0x28, 0x3D, 0x4C, 0x92].map(|options| (options, [0].as_slice()));
+    for (options, any) in usual.into_iter().chain([(0x08, any_settings), (0x15, any_quality)]) {
+        let mut writer = PacketWriter::new(&[&[options, 150, 101, 0x00, 0x30, 5], any].concat());
         // A place with another quality, then areas with a place to copy and a kind of drawing.
         let quality = [32, 16, 40, 60, 250];
         let steps: [(u8, &[[u8; 7]]); 9] = [
@@ -1738,6 +1801,36 @@ pub(crate) fn desktop_joiner() -> Vec<Seed> {
             writer.add(kind, &[&[size, 32], &planes[..1600]].concat());
         }
         seeds.push(writer.into_seed());
+    }
+    seeds
+}
+
+/// Sizes and rectangles for the conversions of colors.
+pub(crate) fn colors() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for (options, [width, height]) in [
+        (0, [63, 33]),
+        (2, [32, 16]),
+        (5, [150, 70]),
+        (0x13, [1, 1]),
+        (0x0E, [17, 31]),
+    ] {
+        for padding in [0, 5] {
+            let mut data = vec![options, width, 0, height, 0, padding, options, width];
+            for [x, y, rect_width, rect_height] in [[0, 0, 0xFF, 0xFF], [3, 5, 21, 8], [16, 2, 7, 13]] {
+                if options & 8 != 0 {
+                    data.push(0);
+                }
+                data.extend([x, 0, y, 0, rect_width, 0, rect_height, 0]);
+            }
+            if options & 8 != 0 {
+                data.extend([255, 2, 3, 255, 0, 4]);
+            }
+            seeds.push(Seed {
+                starts: vec![0, 8],
+                data,
+            });
+        }
     }
     seeds
 }

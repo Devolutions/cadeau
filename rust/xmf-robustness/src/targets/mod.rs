@@ -1,6 +1,8 @@
 //! What is tested.
 
+mod colors;
 mod desktop;
+mod encoder;
 mod images;
 mod media;
 mod mp4;
@@ -8,6 +10,7 @@ mod mp4_builder;
 mod mp4_file;
 mod mp4_metadata;
 mod mp4_writer;
+mod readers;
 mod redact;
 mod remote;
 mod repackage;
@@ -24,19 +27,21 @@ use crate::{seeds, Target};
 pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
 
 /// All the targets.
-pub static TARGETS: [Target; 40] = [
+pub static TARGETS: [Target; 43] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
     Target::new("h264", seeds::h264, video::h264),
     Target::new("h264-low-delay", seeds::h264, video::h264_low_delay),
     Target::new("h264-formats", seeds::h264_formats, video::h264_formats),
+    Target::new("h264-encoder", seeds::h264_encoder, encoder::h264),
     Target::new("h264-desktop", seeds::h264_desktop, desktop::desktop),
     Target::new("desktop-encoder", seeds::desktop_encoder, remote::encoder),
     Target::new("desktop-joiner", seeds::desktop_joiner, remote::joiner),
     Target::new("opus", seeds::opus, sound::opus),
     Target::new("vorbis", seeds::vorbis, sound::vorbis),
     Target::new("sound-headers", seeds::sound_headers, sound_headers::sound_headers),
+    Target::new("colors", seeds::colors, colors::colors),
     Target::new("png", seeds::png, images::png),
     Target::new("bmp", seeds::bmp, images::bmp),
     Target::new("webp", seeds::webp, images::webp),
@@ -65,4 +70,5 @@ pub static TARGETS: [Target; 40] = [
     Target::new("media-convert", seeds::media_convert, redact::convert),
     Target::new("media-still", seeds::media_still, still::still),
     Target::new("media-repackage", seeds::media_repackage, repackage::repackage),
+    Target::new("media-readers", seeds::media_readers, readers::readers),
 ];

@@ -20,11 +20,13 @@ the absence of a panic:
 | Target                                  | What it tests                                                                     |
 | --------------------------------------- | --------------------------------------------------------------------------------- |
 | `vp8`, `vp9`, `av1`, `h264`             | Sequences of packets, with changes of size, flushes, and 1 to 4 threads           |
-| `h264-low-delay`                        | The same packets for the decoder that gives each picture at once                  |
+| `h264-low-delay`                        | The same packets without delay: the same pictures, but in decoding order          |
 | `h264-formats`                          | Packets with any chroma format and up to 14 bits, without loss too                |
-| `h264-desktop`                          | Drawing on a screen with right and wrong hints, and what the decoder shows of it  |
+| `h264-encoder`                          | Drawings with any settings: the packets, what the decoder shows, and its error    |
+| `h264-desktop`                          | The same for remote desktops, with right and wrong hints, and late decoders       |
 | `desktop-encoder`                       | The same with 4:2:0 and 4:4:4 colors, lost packets and pictures of the caller     |
 | `desktop-joiner`                        | Drawing areas from any packets and pictures, with any size                        |
+| `colors`                                | Converting parts of pictures of any size, compared with one pixel at a time       |
 | `opus`, `vorbis`                        | Sequences of packets, with losses, corrections and resets                         |
 | `sound-headers`                         | What the packets of the sounds of other programs tell, such as AAC and FLAC       |
 | `png`, `bmp`, `webp`, `jpeg`, `avif`    | Reading a picture, then writing it in all the formats                             |
@@ -49,6 +51,7 @@ the absence of a panic:
 | `media-convert`                         | Encoding a file with another codec                                                |
 | `media-still`                           | Finding where nothing happens, compared with a player that decodes everything     |
 | `media-repackage`                       | Copying Matroska files to MP4 and back                                            |
+| `media-readers`                         | Readers and writers that give a few bytes at once, or that fail                   |
 
 ## Usage
 

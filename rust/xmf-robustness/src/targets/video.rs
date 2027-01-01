@@ -296,5 +296,44 @@ target!(vp8, xmf_vp8::Decoder);
 target!(vp9, xmf_vp9::Decoder);
 target!(av1, xmf_av1::Decoder);
 target!(h264, xmf_h264::Decoder);
-target!(h264_low_delay, H264LowDelay);
 target!(h264_formats, H264Formats);
+target!(h264_at_once, H264LowDelay);
+
+/// Decodes without delay. The pictures are those of the other decoder, in another order.
+pub(crate) fn h264_low_delay(data: &[u8]) {
+    h264_at_once(data);
+
+    let mut input = Input(data);
+    input.byte();
+    let mut decoders = [false, true].map(|low_delay| {
+        xmf_h264::Decoder::new(xmf_h264::DecoderConfig {
+            max_frame_pixels: MAX_PIXELS,
+            low_delay,
+            ..xmf_h264::DecoderConfig::default()
+        })
+    });
+    let mut all = [Vec::new(), Vec::new()];
+    for (kind, packet) in Packets(input) {
+        let [usual, at_once] = [0, 1].map(|index| {
+            let decoder = &mut decoders[index];
+            let is_valid = if kind & CONFIGURE == 0 {
+                decoder.decode(packet).is_ok()
+            } else {
+                decoder.configure(packet).is_ok()
+            };
+            if kind & FLUSH != 0 {
+                decoder.flush();
+            }
+            all[index].extend(pictures(decoder));
+            is_valid
+        });
+        assert_eq!(usual, at_once);
+    }
+    decoders[0].flush();
+    all[0].extend(pictures(&mut decoders[0]));
+    assert_eq!(decoders[1].next_frame().map(|frame| picture!(&frame)), None);
+    for pictures in &mut all {
+        pictures.sort_unstable_by_key(|picture| (picture.hash, picture.width, picture.height));
+    }
+    assert!(all[0] == all[1], "other pictures without delay");
+}
