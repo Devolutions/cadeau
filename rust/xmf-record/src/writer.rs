@@ -275,6 +275,15 @@ impl<F: Write + Seek, S: Write> RecordingWriter<F, S> {
         self.keep_error(result)
     }
 
+    /// Shows the last frame until this time, if it ends before. Only MP4 files have this.
+    pub(crate) fn extend_until(&mut self, end_ns: u64) {
+        match &mut self.output {
+            Output::File(Container::Mp4(writer)) => writer.extend_until(end_ns),
+            Output::Stream(Container::Mp4(writer)) => writer.extend_until(end_ns),
+            Output::File(Container::Webm(_)) | Output::Stream(Container::Webm(_)) => {}
+        }
+    }
+
     /// Completes the recording, and returns its output.
     pub fn finish(self) -> Result<Destination<F, S>, WriteError> {
         Ok(match self.output {

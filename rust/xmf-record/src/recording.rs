@@ -162,11 +162,11 @@ pub struct Recording<F, S> {
     max_frame_interval: Option<u64>,
     /// Timestamp in the output, once something was written.
     last_timestamp_ns: Option<u64>,
-    /// If there is sound or events.
+    /// If there is sound or events, and always in MP4.
     timeline: Option<Box<Timeline>>,
 }
 
-/// The sound and the events of a recording, and the real times of the pictures.
+/// The real times of the pictures, and the sound and the events of a recording.
 ///
 /// All times are in milliseconds since the first picture.
 struct Timeline {
@@ -208,6 +208,10 @@ impl Timeline {
         }
     }
 
+    fn has_only_pictures(&self) -> bool {
+        self.sound.is_none() && !self.has_events
+    }
+
     /// Converts a time of the clock.
     fn relative(&self, time: u64) -> i64 {
         let origin = self.origin.unwrap_or(time);
@@ -230,7 +234,7 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
             .checked_div(config.frame_rate)
             .filter(|duration| *duration > 0)?;
         let frame_duration = u64::from(frame_duration);
-        let has_timeline = config.audio.is_some() || config.has_events;
+        let has_timeline = config.audio.is_some() || config.has_events || config.codec == Codec::H264;
         let has_key = config.encryption.is_some() || config.signing_key.is_some();
         if has_key && !config.codec.supports_keys() {
             return None;
@@ -532,7 +536,7 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
             if packet.is_key_frame {
                 self.last_key_frame = Some(self.timestamp);
             }
-            // The timestamps of the output always increase. They start at 1 ms, or at 0 with sound or events.
+            // The timestamps of the output always increase. They start at 1 ms, or at 0 with real times.
             let min_timestamp_ns = match self.last_timestamp_ns {
                 Some(last) => last.saturating_add(NANOSECONDS_PER_MILLISECOND),
                 None if self.timeline.is_some() => 0,
@@ -579,7 +583,7 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
     }
 }
 
-/// With sound or events, each picture has the time when it came, instead of the end of the previous one.
+/// With sound or events, and always in MP4, each picture has the time when it came, instead of the end of the previous one.
 impl<F: Write + Seek, S: Write> Recording<F, S> {
     /// Returns the format of the sound that this recording accepts.
     pub fn audio_format(&self) -> Option<AudioFormat> {
@@ -713,6 +717,7 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
                 self.is_pending = true;
             } else if self.encode_at(0, self.frame_duration).is_ok() {
                 self.limit_frame_rate(0);
+                self.release_first_picture();
                 if let Some(timeline) = &mut self.timeline {
                     // A file starts with a picture, so these events are after it.
                     timeline.waiting_event = timeline.order.has_events().then_some(0);
@@ -724,8 +729,26 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
         self.keep_up(now);
     }
 
+    /// Encodes the first picture of a live stream of MP4 again, just after itself. Viewers then receive it at once, even if the
+    /// screen never changes and the application never calls [`Self::flush`].
+    fn release_first_picture(&mut self) {
+        if let Some(timeline) = self
+            .timeline
+            .as_mut()
+            .filter(|timeline| timeline.is_live_mp4 && timeline.has_only_pictures())
+        {
+            timeline.is_picture_held = false;
+            let _ = self.encode_at(1, 1);
+        }
+    }
+
     /// Encodes the picture that waits, if it is on the screen for `min_duration`. Zero is for the end of the recording.
     fn encode_waiting(&mut self, now: u64, min_duration: u64) {
+        self.encode_new(now, min_duration);
+        self.repeat_long_still(now);
+    }
+
+    fn encode_new(&mut self, now: u64, min_duration: u64) {
         let Some(timeline) = self.timeline.as_ref().filter(|_| self.is_pending) else {
             return;
         };
@@ -735,9 +758,39 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
         let duration = u64::try_from(timeline.relative(now).saturating_sub(start)).unwrap_or(0);
         if duration >= min_duration {
             // If this fails, the codec does not support the size. The sound must go on.
-            let _ = self.encode_at(start, duration.max(1));
+            let duration = match self.config.codec.max_duration() {
+                Some(max_duration) if duration / max_duration > MAX_REPEATS => 1,
+                Some(max_duration) => duration.clamp(1, max_duration),
+                None => duration.max(1),
+            };
+            let _ = self.encode_at(start, duration);
             self.is_pending = false;
             self.limit_frame_rate(start);
+        }
+    }
+
+    /// Encodes the last picture again each time that it is there for as long as the players of the file support.
+    fn repeat_long_still(&mut self, now: u64) {
+        let Some(max_duration) = self.config.codec.max_duration() else {
+            return;
+        };
+        let is_pending = self.is_pending;
+        let Some(timeline) = self.started().filter(|_| !is_pending) else {
+            return;
+        };
+        let start = timeline.last_picture_time;
+        let elapsed = u64::try_from(timeline.relative(now).saturating_sub(start)).unwrap_or(0);
+        let repeats = elapsed.saturating_sub(1) / max_duration;
+        if repeats > MAX_REPEATS {
+            // The clock is wrong, so the recording goes on just after this picture. The sound has its own limits.
+            if timeline.sound.is_none() {
+                let since_origin = u64::try_from(start).unwrap_or(0).saturating_add(1);
+                timeline.origin = Some(now.saturating_sub(since_origin));
+            }
+            return;
+        }
+        for index in 1..=repeats {
+            let _ = self.encode_at(start.saturating_add_unsigned(index * max_duration), 1);
         }
     }
 
@@ -837,9 +890,11 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
     /// Completes the sound and the events, and shows the last picture until its end.
     fn finish_timeline(&mut self, now: u64) {
         self.encode_waiting(now, 0);
+        let is_mp4 = self.config.codec == Codec::H264;
         let Some(timeline) = self.started() else {
             return;
         };
+        let has_only_pictures = timeline.has_only_pictures();
         // The clock may have gone back since the last picture.
         let now = timeline.relative(now).max(timeline.last_picture_time);
         let mut end = now;
@@ -847,7 +902,10 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
             end = end.max(sound.end_ms());
             sound.finish(now);
         }
-        if end >= self.timestamp {
+        if is_mp4 && has_only_pictures {
+            // The file tells how long its last picture stays. With events, live viewers only receive the last ones with a picture.
+            self.writer.extend_until(to_ns(end));
+        } else if end >= self.timestamp {
             let _ = self.encode_at(end, 1);
         }
         if let Some(timeline) = &mut self.timeline {

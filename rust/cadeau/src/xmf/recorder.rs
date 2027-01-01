@@ -326,8 +326,8 @@ impl RecorderBuilder {
 
     /// Adds a track of sound, which [`Recorder::update_audio`] fills. It is encoded with Opus.
     ///
-    /// With sound, each picture has the time when the recorder received it. Without sound, pictures can be recorded a little
-    /// earlier, or much earlier after a still screen. [`init`](Self::init) fails with [`RecorderError::BadArgument`] if the
+    /// With sound, and always in MP4, each picture has the time when the recorder received it. In WebM without sound, pictures
+    /// can be recorded a little earlier, or much earlier after a still screen. [`init`](Self::init) fails with [`RecorderError::BadArgument`] if the
     /// format is not supported.
     #[must_use]
     pub fn audio(mut self, audio: RecorderAudio) -> Self {

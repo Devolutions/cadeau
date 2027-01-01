@@ -406,8 +406,8 @@ namespace Devolutions.Cadeau
 
         /// <summary>
         /// Gives a track of sound to the next recording, which is encoded with Opus. A recording in progress keeps its own
-        /// format. With sound, each picture has the time when the recorder received it. Without sound, pictures can be
-        /// recorded a little earlier, or much earlier after a still screen.
+        /// format. With sound, and always in MP4, each picture has the time when the recorder received it. In WebM without
+        /// sound, pictures can be recorded a little earlier, or much earlier after a still screen.
         /// </summary>
         /// <param name="format">The other values are ignored with <see cref="XmfRecorderAudioFormat.None"/>.</param>
         /// <param name="sampleRate">From 8000 to 192000 Hz.</param>

@@ -41,6 +41,10 @@ Nothing used these, and no header declared them outside of `libxmf`:
 
 - The first frame is encoded at once, for one frame duration. The next ones are encoded when another frame or a timeout
   comes. The recording is thus late by up to one frame duration.
+- In WebM without sound and events, each frame starts where the last encoded one ends. So a frame that comes after the picture
+  was still is shown too early, by the length of this still moment, and the file is shorter than the recording. With changes at 0, 40,
+  80 and 120 s, and the end at 150 s, they are shown at 0, 0.1, 40.3 and 80.3 s, and the file ends there. Ours and the C recorder gave
+  the same times.
 - The first timestamp is 1 ms, although the next ones count from 0.
 - A frame replaces the previous one if this one lasted less than `1000 / frame rate` ms, unless it was flushed.
 - While the clock is stopped or goes backward, the last frame waits. It gets a duration of 1 ms if the recording ends then.
@@ -89,8 +93,8 @@ takes about half of the time, and has about 2% more bytes. The colors and the bi
 the sequence header of its first picture. After a change of size, the next key frame has another one, which players use.
 
 H.264 is in MP4, with CABAC, the settings for screens and the rate control that keeps the quality. The muxer keeps a frame until the next
-one, but the recorder already knows its duration: a frame is written at once in a buffer, and after a second at most in a file, or when
-the application calls `XmfRecorder_Timeout`. Players do not support frames of more than 6 hours, so a picture that stays is encoded
+one, which tells its duration. In a buffer, it is encoded again after 200 ms if there is no other, when the application calls `XmfRecorder_Timeout` as often as
+`XmfRecorder_GetTimeout` tells. Without sound and events, a file has all its frames after each call of `XmfRecorder_Timeout`. Players do not support frames of more than 6 hours, so a picture that stays is encoded
 again every 5 hours. After 41 days, this is taken as an error of the clock. `XmfMp4_Remux` repairs a file that was interrupted, and gives a
 stream an index. It returns the values of `XmfWebMMuxer_Remux`.
 
@@ -200,8 +204,8 @@ window: 28 to 32 dB for a screen of 1920x1200 scaled to 800x500 or 1280x800 and 
 `XmfRecorder_SetAudioFormat`, `SetAudioBitRate` and `UpdateAudio` are new. The sound is encoded with `xmf-opus`, at 48 kHz, in packets of
 20 ms. Without a call to `SetAudioFormat`, nothing changes.
 
-**Times of the pictures.** Only with sound, a picture has the time when it came. Without sound, it starts at the end of the previous one, like
-with the C recorder. The first picture is at 0 ms instead of 1 ms.
+**Times of the pictures.** With sound or events, and always in MP4, a picture has the time when it came, and the first one is at 0 ms instead of 1 ms.
+In WebM without them, it starts at the end of the previous one, like with the C recorder.
 
 **Times of the sound** (`audio/sound` of `xmf-record`). The number of samples is the clock, and the times that come with them correct it:
 
@@ -230,7 +234,11 @@ for one second is encoded again, because players of live streams stop at the las
 picture in MP4 has its duration, which is only known with the next one here. A live stream cannot have it earlier: a shorter duration makes
 a hole, where players stop. So a new picture is encoded again after 200 ms, and with sound, a still one every 200 ms: a player would otherwise be one second
 late. The fragments of a live stream
-with sound have 100 ms at most. Files keep fragments of one second.
+have 100 ms at most. Files keep fragments of one second.
+
+Without sound and events, the first picture of a live stream is encoded again after 1 ms, so that it leaves at once: a server then sees that the
+recording works, even if the screen never changes. Nothing is encoded again at the end, since the last picture of an MP4 file has a duration. One that
+stays for more than 5 hours is there several times, because players do not support much more.
 
 ### Events
 

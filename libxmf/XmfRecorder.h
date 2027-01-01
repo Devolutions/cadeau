@@ -229,8 +229,8 @@ XMF_EXPORT void XmfRecorder_SetCuesFirst(XmfRecorder* ctx, bool enabled);
 /**
  * Gives a track of sound to the next recording, which is encoded with Opus. A recording in progress keeps its own format.
  *
- * With sound, each picture has the time when the recorder received it. Without sound, pictures can be recorded a little
- * earlier, or much earlier after a still screen.
+ * With sound, and always in MP4, each picture has the time when the recorder received it. In WebM without sound, pictures can be
+ * recorded a little earlier, or much earlier after a still screen.
  *
  * @param format      A value of XmfRecorderAudioFormat. The other values are ignored with XMF_RECORDER_AUDIO_NONE.
  * @param sampleRate  From 8000 to 192000 Hz.

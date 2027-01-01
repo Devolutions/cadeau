@@ -8,17 +8,16 @@ use crate::audio::SoundPacket;
 use crate::events::Event;
 use crate::writer::{EncodedFrame, WriterConfig};
 
-/// After this time, a frame is written without waiting for the next one, in nanoseconds.
+/// After this time, a frame of a file is written without waiting for the next one, in nanoseconds. Other programs can then read it.
 const MAX_DELAY_NS: u64 = 1_000_000_000;
 
-/// How much time a fragment of a live stream has at most, in nanoseconds, with sound. Each one takes about 100 bytes more than
+/// How much time a fragment of a live stream has at most, in nanoseconds. Each one takes about 100 bytes more than
 /// its packets.
 const LIVE_FRAGMENT_NS: u64 = 100_000_000;
 
 /// Writes H.264 to an MP4 file, or to a stream of fragments.
 ///
-/// The muxer keeps the last frames until it knows how long they last. The recorder knows it already, except with sound or events: a
-/// picture then has the time when it came, and lasts until the next one.
+/// The muxer keeps the last frames until it knows how long they last: a picture has the time when it came, and lasts until the next one.
 pub(crate) struct Mp4Writer<W> {
     output: Output<W>,
     create: fn(W, MovieHeader) -> Result<Muxer<W>, MuxError>,
@@ -26,9 +25,9 @@ pub(crate) struct Mp4Writer<W> {
     header: MovieHeader,
     /// Writes each frame as soon as possible.
     is_live: bool,
-    /// Whether the end of a frame is only known with the next one.
-    has_open_frames: bool,
-    /// End of the last frame.
+    /// Whether there are only frames, without sound or events.
+    has_only_video: bool,
+    /// End of the last frame, unless the next one comes later.
     end_ns: u64,
 }
 
@@ -51,8 +50,8 @@ impl<W: Write> Mp4Writer<W> {
         let mut video = VideoTrack::new(Codec::H264);
         video.colour = Some(Colour::full_range_bt709());
         let mut header = MovieHeader::new(video);
-        let has_open_frames = config.sound.is_some() || config.has_events;
-        if is_live && has_open_frames {
+        let has_only_video = config.sound.is_none() && !config.has_events;
+        if is_live {
             header.max_fragment_duration_ns = LIVE_FRAGMENT_NS;
         }
         header.audio = config.sound.and_then(|track| track.codec_private).map(AudioTrack::opus);
@@ -63,7 +62,7 @@ impl<W: Write> Mp4Writer<W> {
             create,
             header,
             is_live,
-            has_open_frames,
+            has_only_video,
             end_ns: 0,
         }
     }
@@ -78,11 +77,9 @@ impl<W: Write> Mp4Writer<W> {
         };
         muxer.write_frame(Frame::video(frame.timestamp_ns, frame.is_key_frame, frame.data))?;
         self.end_ns = frame.end_ns;
-        if self.has_open_frames {
-            if self.is_live {
-                muxer.flush_finished()?;
-            }
-        } else if self.is_live || frame.end_ns.saturating_sub(frame.timestamp_ns) >= MAX_DELAY_NS {
+        if self.is_live {
+            muxer.flush_finished()?;
+        } else if self.has_only_video && frame.end_ns.saturating_sub(frame.timestamp_ns) >= MAX_DELAY_NS {
             muxer.flush_until(frame.end_ns)?;
         }
         Ok(())
@@ -119,13 +116,18 @@ impl<W: Write> Mp4Writer<W> {
 
     /// Writes the frames that wait for the next one, except the last one of a live stream if this would make a hole after it.
     pub(crate) fn flush(&mut self) -> Result<(), MuxError> {
-        if self.is_live && self.has_open_frames {
+        if self.is_live {
             return self.sync();
         }
         match &mut self.output {
             Output::Started(muxer) => muxer.flush_until(self.end_ns),
             Output::Empty(_) | Output::Failed => Ok(()),
         }
+    }
+
+    /// Shows the last frame until this time, if it ends before.
+    pub(crate) fn extend_until(&mut self, end_ns: u64) {
+        self.end_ns = self.end_ns.max(end_ns);
     }
 
     /// Returns the output, which is complete.

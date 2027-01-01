@@ -543,6 +543,11 @@ impl Movie {
         self.frames.iter().map(|frame| frame.time).collect()
     }
 
+    /// Removes the copy of the first picture, which live streams of MP4 have.
+    fn remove_second(&mut self) {
+        assert_eq!(self.frames.remove(1).time, 2);
+    }
+
     fn key_times(&self) -> Vec<i64> {
         let keys = self.frames.iter().filter(|frame| frame.is_key);
         keys.map(|frame| frame.time).collect()
@@ -805,7 +810,13 @@ fn clock_can_jump_very_far() {
         drop(recorder);
         let movie = Movie::open(&path);
         assert_levels(&movie.levels(10, 10), &[20, 60, 100, 140, 180]);
-        assert_eq!(movie.times(), [1, 100, 101, 301, 501], "codec {codec}");
+        // In MP4, the pictures have the times of the clock.
+        let times = if codec == H264 {
+            [1, 101, 201, 302, 502]
+        } else {
+            [1, 100, 101, 301, 501]
+        };
+        assert_eq!(movie.times(), times, "codec {codec}");
 
         // The jump can also be at the end.
         let recorder = self::recorder(functions, &path, 32, 32);
@@ -936,8 +947,8 @@ fn h264_is_in_mp4_files() {
     record();
     let file = Movie::open(&path);
     assert_eq!((&*file.codec, file.size), ("H264", (322, 182))); // The last row is there twice.
-    assert_eq!(file.times(), [1, 100, 300, 400, 500, 600, 700, 800]);
-    assert_eq!(file.duration, Some(899.0)); // The last picture has its real duration.
+    assert_eq!(file.times(), [1, 101, 201, 301, 401, 501, 601, 701]);
+    assert_eq!(file.duration, Some(800.0));
     for (picture, frame) in file.decode().iter().zip(&frames) {
         let expected = &frame.data[4 * (10 * 322 + 10)..][..3];
         let luma = 0.0722 * f64::from(expected[0]) + 0.7152 * f64::from(expected[1]) + 0.2126 * f64::from(expected[2]);
@@ -953,8 +964,63 @@ fn h264_is_in_mp4_files() {
     let buffer = Buffer::new(tested());
     recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
     record();
-    let live = Movie::parse(&buffer.read_all());
-    assert_eq!((live.size, live.frames), (file.size, file.frames));
+    let mut live = Movie::parse(&buffer.read_all());
+    assert_eq!(live.size, file.size);
+    assert_eq!(live.frames[0], file.frames[0]);
+    live.remove_second();
+    assert_eq!(live.times(), file.times());
+}
+
+/// A server must see that the recording works, even if the screen never changes.
+#[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
+fn the_first_h264_picture_is_sent_at_once() {
+    let directory = TempDir::new("first");
+    let recorder = h264_recorder(&directory.join("a.mp4"), 32, 32);
+    let buffer = Buffer::new(tested());
+    recorder.set(recorder.functions.set_bip_buffer, buffer.ptr);
+    recorder.update(&Bgra::grey(32, 32, 20));
+    let mut stream = buffer.read_all();
+    assert_levels(&Movie::parse(&stream).levels(9, 9), &[20]);
+
+    // A new picture waits for 200 ms at most, if the application calls when it must.
+    recorder.set_time(5000);
+    recorder.update(&Bgra::grey(32, 32, 60));
+    recorder.set_time(5200);
+    recorder.flush();
+    stream.extend(buffer.read_all());
+    let movie = Movie::parse(&stream);
+    assert_eq!(movie.times(), [1, 2, 4001]);
+    assert_levels(&movie.levels(9, 9), &[20, 20, 60]);
+}
+
+/// Pictures that come after a long still one are not shown too early.
+#[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
+fn h264_pictures_have_the_times_of_the_clock() {
+    let directory = TempDir::new("h264-times");
+    let path = directory.join("a.mp4");
+    let recorder = h264_recorder(&path, 32, 32);
+    recorder.update(&Bgra::grey(32, 32, 20));
+    recorder.set_time(1100);
+    recorder.uninit();
+    let movie = Movie::open(&path);
+    assert_eq!((movie.times(), movie.duration), (vec![1], Some(100.0)));
+
+    recorder.set_time(2000);
+    for (time, level) in [(2000, 20), (9000, 60), (9050, 100), (9300, 140)] {
+        recorder.set_time(time);
+        recorder.update(&Bgra::grey(32, 32, level));
+    }
+    recorder.set_time(9400);
+    recorder.uninit();
+    let movie = Movie::open(&path);
+    // The third one comes too soon after the second one, so it is shown later.
+    assert_eq!(
+        (movie.times(), movie.duration),
+        (vec![1, 7001, 7101, 7301], Some(7400.0))
+    );
+    assert_levels(&movie.levels(9, 9), &[20, 60, 100, 140]);
 }
 
 /// Players of MP4 only support frames of a few hours.
@@ -979,8 +1045,8 @@ fn h264_pictures_can_stay_for_days() {
         assert_levels(&[first, *last], &[20, 100]);
         assert_eq!(still.len(), count, "{hours} hours");
         assert_levels(still, &vec![60; count]);
-        let end = i64::try_from(200 + hours * HOUR).unwrap();
-        assert_eq!((movie.times()[1], *movie.times().last().unwrap()), (100, end));
+        let end = i64::try_from(101 + hours * HOUR).unwrap();
+        assert_eq!((movie.times()[1], *movie.times().last().unwrap()), (101, end));
     }
 }
 
@@ -988,15 +1054,18 @@ fn h264_pictures_can_stay_for_days() {
 #[test]
 #[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn recordings_can_last_for_months() {
-    /// Below the 5 hours after which H.264 repeats a picture, even for the second one, which stays twice as long.
+    /// Below the 5 hours after which H.264 repeats a picture.
     const STEP: u64 = 2 * 3_600_000;
     const PER_DAY: u64 = 12;
     const COUNT: u64 = 60 * PER_DAY;
     const NS_PER_MS: u64 = 1_000_000;
     let directory = TempDir::new("months");
     let level = |index: u64| 40 + u8::try_from(index * 37 % 160).unwrap();
-    // The first picture lasts for 100 ms, so all the others are late by this much.
-    let shown_at = |time_ms: u64| level(((time_ms - 100) / STEP).max(1));
+    // In WebM, the first picture lasts for 100 ms, and all the others start when the one before was encoded.
+    let shown_at = |codec, time_ms: u64| match codec {
+        H264 => level(time_ms / STEP),
+        _ => level(((time_ms - 100) / STEP).max(1)),
+    };
 
     for codec in [0, 1, 2, H264] {
         let path = directory.join(if codec == H264 { "a.mp4" } else { "a.webm" });
@@ -1015,7 +1084,7 @@ fn recordings_can_last_for_months() {
         record(Box::new(|_| {}));
 
         let movie = Movie::open(&path);
-        let end = i64::try_from(COUNT * STEP + 100).unwrap();
+        let end = i64::try_from(COUNT * STEP + if codec == H264 { 1 } else { 100 }).unwrap();
         assert_eq!(movie.frames.len() as u64, COUNT + 1, "codec {codec}");
         assert_eq!(movie.times().last(), Some(&end), "codec {codec}");
         assert!(movie
@@ -1038,7 +1107,7 @@ fn recordings_can_last_for_months() {
             let result = unsafe { XmfPreview_GetPicture(preview, time * NS_PER_MS, 1, 0, 0, &mut picture) };
             assert_eq!(result, 0);
             // SAFETY: The picture has at least one pixel until the next call.
-            assert_levels(&[unsafe { *picture.data }], &[shown_at(time)]);
+            assert_levels(&[unsafe { *picture.data }], &[shown_at(codec, time)]);
         }
         // SAFETY: Nothing uses it any more.
         unsafe { XmfPreview_Close(preview) };
@@ -1167,12 +1236,13 @@ fn interrupted_h264_recordings_can_be_repaired() {
     let expected = Movie::parse(&stream);
 
     // A whole stream, and one whose last frame is not complete.
-    for (len, count) in [(stream.len(), 4), (stream.len() - 1, 3)] {
+    // The first picture is there twice.
+    for (len, count) in [(stream.len(), 5), (stream.len() - 1, 4)] {
         fs::write(&path, &stream[..len]).unwrap();
         assert_eq!(remux(), 0);
         let copy = Movie::open(&copy_path);
         assert_eq!(copy.size, expected.size);
-        assert_levels(&copy.levels(33, 33), &[20, 60, 100, 140][..count]);
+        assert_levels(&copy.levels(33, 33), &[20, 20, 60, 100, 140][..count]);
         // The index comes before the frames.
         let file = fs::read(&copy_path).unwrap();
         let position = |name: &[u8]| file.windows(4).position(|window| window == name).unwrap();
@@ -1228,8 +1298,20 @@ fn key_times_with_interval(
 #[test]
 #[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn key_frames_can_depend_on_the_time() {
-    for codec in [0, 1, 2, 3] {
-        let regular = |step: u64| (0..10_000 / step).map(move |i| i * step);
+    let regular = |step: u64| (0..10_000 / step).map(move |i| i * step);
+    // In MP4, the pictures have the times of the clock.
+    let times = |interval, frame_rate, times: &mut dyn Iterator<Item = u64>| {
+        key_times_with_interval(H264, interval, frame_rate, times)
+    };
+    assert_eq!(times(2000, 10, &mut regular(100)), [1, 2001, 4001, 6001, 8001]);
+    assert_eq!(times(2000, 10, &mut regular(300)), [1, 1801, 3601, 5401, 7201, 9001]);
+    assert_eq!(times(9000, 30, &mut regular(40)), [1, 9001]);
+    let late = [0, 500, 1000, 8000, 8500, 9000];
+    assert_eq!(times(2000, 10, &mut late.into_iter()), [1, 1001, 8001]);
+    assert_eq!(times(1, 10, &mut [0, 100, 200].into_iter()), [1, 101, 201]);
+    assert_eq!(times(u32::MAX, 10, &mut regular(300)), [1]);
+
+    for codec in [0, 1, 2] {
         assert_eq!(
             key_times_with_interval(codec, 2000, 10, regular(100)),
             [1, 2000, 4000, 6000, 8000, 10_000]
@@ -1242,10 +1324,7 @@ fn key_frames_can_depend_on_the_time() {
         // The limit of 128 frames of the VP8 encoder does not apply.
         assert_eq!(key_times_with_interval(codec, 9000, 30, regular(40)), [1, 8993]);
         // A frame that stays for a long time is a key frame, and so is the next one.
-        assert_eq!(
-            key_times_with_interval(codec, 2000, 10, [0, 500, 1000, 8000, 8500, 9000]),
-            [1, 1100, 8100]
-        );
+        assert_eq!(key_times_with_interval(codec, 2000, 10, late), [1, 1100, 8100]);
         assert_eq!(key_times_with_interval(codec, 1, 10, [0, 100, 200]), [1, 100, 300]);
         assert_eq!(key_times_with_interval(codec, u32::MAX, 10, regular(300)), [1]);
     }
@@ -1410,17 +1489,20 @@ fn recordings_can_follow_the_size_of_the_frames() {
         record();
         let movie = Movie::open(&path);
         assert_eq!(movie.size, (402, 302)); // The one of the first frame.
-        assert_eq!(movie.times(), [1, 100, 300, 400, 500]);
         if codec == H264 {
-            // The other pictures are new scenes for this codec.
-            assert!([1, 300, 500].iter().all(|time| movie.key_times().contains(time)));
+            // This one has the times of the clock, and the other pictures are new scenes for it.
+            assert_eq!(movie.times(), [1, 101, 201, 301, 401]);
+            assert!([1, 201, 401].iter().all(|time| movie.key_times().contains(time)));
         } else {
+            assert_eq!(movie.times(), [1, 100, 300, 400, 500]);
             assert_eq!(movie.key_times(), [1, 300, 500]);
         }
+        // In MP4, the picture of 1300 was there at 1310, and the one of 1320 is too late.
+        let fourth = if codec == H264 { 180 } else { 90 };
         let pictures = movie.decode_any_size();
         let sizes: Vec<_> = pictures.iter().map(Picture::size).collect();
         assert_eq!(sizes, [(402, 302), (402, 302), (160, 120), (160, 120), (642, 482)]);
-        for (picture, level) in pictures.iter().zip([100, 60, 200, 90, 140]) {
+        for (picture, level) in pictures.iter().zip([100, 60, 200, fourth, 140]) {
             // The last column and row are complete, even if the frame does not have them.
             let luma = &picture.0[0];
             let (right, bottom) = (luma[0].len() - 1, luma.len() - 1);
@@ -1431,8 +1513,13 @@ fn recordings_can_follow_the_size_of_the_frames() {
 
         recorder.set(functions.set_bip_buffer, buffer.ptr);
         record();
-        let live = Movie::parse(&buffer.read_all());
-        assert_eq!((live.size, live.frames), (movie.size, movie.frames));
+        let mut live = Movie::parse(&buffer.read_all());
+        if codec == H264 {
+            live.remove_second();
+            assert_eq!((live.size, live.times()), (movie.size, movie.times()));
+        } else {
+            assert_eq!((live.size, live.frames), (movie.size, movie.frames));
+        }
 
         // Modes that do not exist change nothing: the size stays the same again.
         recorder.set(functions.set_bip_buffer, ptr::null_mut());
