@@ -7,6 +7,7 @@
 
 use core::ffi::c_int;
 use core::mem::{self, size_of_val};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
 use std::env;
 use std::ffi::CString;
@@ -388,7 +389,11 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(name: &str) -> Self {
-        Self(env::temp_dir().join(format!("xmf-ffi-decoder-{}-{name}", process::id())))
+        // Tests that run at once can use the same name.
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        Self(env::temp_dir().join(format!("xmf-ffi-decoder-{}-{count}-{name}", process::id())))
     }
 }
 
