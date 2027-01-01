@@ -455,7 +455,13 @@ pub fn compare_join(single: &Movie, double: &Movie) -> Vec<Difference> {
         .map(|packet| packet.time_ns + packet.duration_ns.unwrap_or(0))
         .max();
     let between = shift.unwrap_or(0) - (end.unwrap_or(0) - start);
-    if between > 200 * MS {
+    // The last picture of WebM has no duration. It is taken as the one before, with at most one second.
+    let last_ns = single.tracks.iter().filter_map(|track| match &track.packets[..] {
+        [.., before, last] if last.duration_ns.is_none() => Some(last.time_ns - before.time_ns),
+        _ => None,
+    });
+    let last_ns = last_ns.max().unwrap_or(0).min(1000 * MS);
+    if between > last_ns.max(0) + 200 * MS {
         report.add("time between both files", format!("{between} ns"));
     }
     if count != 2 * single.chapters.len() {

@@ -881,7 +881,9 @@ impl Test<'_> {
         for (step, damage) in [("repair-end", 0), ("repair-middle", 1), ("repair-start", 2)] {
             let mut content = fs::read(source)?;
             let len = content.len();
-            if damage != 1 && is_short(movie) {
+            let first_len = movie.tracks.first().and_then(|track| track.packets.first());
+            let is_first_cut = first_len.is_some_and(|packet| packet.data.size > len / 2);
+            if damage != 1 && (is_short(movie) || is_first_cut) {
                 continue; // Nothing would stay.
             }
             match damage {
