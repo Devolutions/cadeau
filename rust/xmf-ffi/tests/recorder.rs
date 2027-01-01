@@ -1765,6 +1765,7 @@ fn record_with_errors(recorder: &Recorder, start: u32) -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn full_disks_are_reported() {
     const DISK_FULL: u32 = 1;
     let new = tested_new();
@@ -1807,6 +1808,7 @@ fn full_disks_are_reported() {
 /// The end of a short recording is only written when it is over.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn errors_at_the_end_are_reported() {
     let new = tested_new();
     for codec in 0..4 {
