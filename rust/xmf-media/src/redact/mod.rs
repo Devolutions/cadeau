@@ -5,6 +5,7 @@ mod check;
 mod layer;
 mod sound;
 mod style;
+mod swallowed;
 
 use core::fmt;
 use core::ops::{ControlFlow, Range};
@@ -119,8 +120,9 @@ pub enum RedactError {
     /// An area is not black in the copy, some sound is not silent, or the list of the events has a text that is not in the copy. The
     /// copy is removed.
     NotHidden,
-    /// Some pictures of the recording cannot be decoded, and without them, something is not hidden in the copy: the picture before stays on
-    /// the screen, or the times are not the same. The copy is removed.
+    /// The recording is damaged, and something is not hidden in the copy. Either some pictures cannot be decoded, so that the picture before
+    /// stays on the screen or the times are not the same. Or the size of a frame is wrong, and its data has what follows in the file, such
+    /// as texts, sound or pictures. The copy is removed.
     LostPictures,
     /// The copy cannot be made.
     Rewrite(RewriteError),

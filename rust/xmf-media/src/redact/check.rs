@@ -1,9 +1,10 @@
 use core::ops::{ControlFlow, Range};
 
-use xmf_webm::{check_event_list, EventListCheck, Frame};
+use xmf_webm::{check_event_list, BlockAddition, EventListCheck, Frame, Track};
 
 use super::area::{is_during, regions, HiddenArea};
 use super::sound::{is_silent, is_sound, SilentPacket, SoundFile};
+use super::swallowed::Search;
 use super::RedactError;
 use crate::checker::checking_threads;
 use crate::rewrite::{report, Input, InputPacket, Plan};
@@ -42,14 +43,37 @@ pub(super) fn check(
 
     let tracks = input.tracks();
     let mut silence = SilentPacket::default();
+    let has_texts = tracks.values().any(Track::is_text);
+    let search = match Container::detect(&mut copy.open().map_err(Error::Open)?)? {
+        Container::WebM => Search::webm(tracks.len(), has_texts, input.codec()),
+        Container::Mp4 => Search::Mp4 { has_texts },
+    };
+    let mut has_swallowed = false;
 
     let mut started = 0usize;
     let mut done = 0;
     input.read(|packet| {
+        // The files where this happens are damaged, so it does not matter whether what is there should be hidden.
+        let mut look_in = |data: &[u8], additions: &[BlockAddition], is_text: bool| {
+            has_swallowed |= if is_text {
+                search.finds_in_text(data)
+            } else {
+                search.finds_in(data)
+            };
+            has_swallowed |= additions.iter().any(|addition| search.finds_in(&addition.data));
+        };
         let packet = match packet {
-            InputPacket::Video(packet) => packet,
+            InputPacket::Video(packet) => {
+                look_in(packet.data, packet.additions, false);
+                packet
+            }
             InputPacket::Other(packet) => {
                 let Frame { data, timestamp_ns, .. } = packet.frame;
+                look_in(
+                    data,
+                    packet.additions,
+                    tracks.get(&packet.frame.track).is_some_and(Track::is_text),
+                );
                 let sound = tracks.get(&packet.frame.track).filter(|track| is_sound(track));
                 if sound.is_some_and(|track| is_silent(silent_times, SoundFile::Copy, track, timestamp_ns, data)) {
                     check.is_hidden &= silence.like(data) == Some(data);
@@ -77,7 +101,9 @@ pub(super) fn check(
     })?;
     check.finish_group(plan.end_ns)?;
 
-    Ok(if !check.is_hidden {
+    Ok(if has_swallowed {
+        Some(RedactError::LostPictures)
+    } else if !check.is_hidden {
         Some(RedactError::NotHidden)
     } else if check.was_applied.contains(&false) {
         // The end of the recording was not known before.

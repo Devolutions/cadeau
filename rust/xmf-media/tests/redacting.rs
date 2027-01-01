@@ -813,6 +813,135 @@ fn lost_pictures_can_prevent_the_copy() {
     }
 }
 
+/// Changes the size of the block that has this frame, so that it ends at `end`.
+fn move_block_end(file: &mut [u8], frame: &[u8], end: usize) {
+    const HEAD_LEN: usize = 4;
+    let start = file.windows(frame.len()).position(|bytes| bytes == frame).unwrap() - HEAD_LEN;
+    let encode = |size: usize, len: usize| (size as u64 | 1 << (7 * len)).to_be_bytes()[8 - len..].to_vec();
+    let old = |len: usize| [&[0xA3], &encode(frame.len() + HEAD_LEN, len)[..]].concat();
+    let len = (1..=8).find(|len| file[..start].ends_with(&old(*len))).unwrap();
+    assert!(end - start < 1 << (7 * len));
+    file[start - len..start].copy_from_slice(&encode(end - start, len));
+}
+
+/// The data of a frame with a wrong size has what follows in the file. It must not be in the copy.
+#[test]
+fn texts_in_a_damaged_frame_are_not_copied() {
+    const TEXT: &[u8] = b"event2";
+    let video = encode(VideoCodec::Vp8);
+    let file = with_texts();
+    let text = file.windows(TEXT.len()).position(|bytes| bytes == TEXT).unwrap();
+    // The event comes after the picture of the same time.
+    for end in [text + 1, text + 3, text + TEXT.len(), text + TEXT.len() + 5] {
+        let mut damaged = file.clone();
+        move_block_end(&mut damaged, &video[10].data, end);
+        let input = TempFile::with("redact-damaged-frame", &damaged);
+        // Neither the pictures nor the sound need to be hidden.
+        let mut redactor = Redactor::open(&input.0).unwrap();
+        redactor.remove_texts(1_900 * MS..2_600 * MS).unwrap();
+        let (_, result) = run(&redactor, &input.0);
+        assert!(matches!(result, Err(RedactError::LostPictures)), "{end}: {result:?}");
+    }
+}
+
+/// The group before an area is copied, and its last frame can have the start of the first picture to hide.
+#[test]
+fn pictures_in_a_damaged_frame_are_not_copied() {
+    // H.264 is only in MP4 files.
+    for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
+        let mut video = encode(codec);
+        assert!(video[5].is_key_frame);
+        let file = recording_of(codec, &video);
+        let position = |packet: &Packet| {
+            let data = &packet.data;
+            file.windows(data.len()).position(|bytes| bytes == data).unwrap()
+        };
+        let (last, key) = (position(&video[4]), position(&video[5]));
+        let (last_len, key_len) = (video[4].data.len(), video[5].data.len());
+        for len in [24, key_len / 2, key_len] {
+            // The size of this block has one byte, so it cannot be changed in the file. A reader returns the same data here.
+            video[4].data = file[last..key + len].to_vec();
+            let input = TempFile::with(&format!("redact-damaged-{codec}"), &recording_of(codec, &video));
+            let mut redactor = Redactor::open(&input.0).unwrap();
+            redactor.add_area(&area(time(6), time(8))).unwrap();
+            let (output, result) = run(&redactor, &input.0);
+            if codec == VideoCodec::Av1 {
+                // The decoder refuses this frame, so its group is encoded again.
+                assert_eq!(result.unwrap().lost_pictures, 1, "{len}");
+                let start = &file[last + last_len..key + 16];
+                let has_start = |packet: &Vec<u8>| packet.windows(start.len()).any(|bytes| bytes == start);
+                assert!(!packets(&output.0).iter().any(has_start), "{len}");
+            } else {
+                assert!(
+                    matches!(result, Err(RedactError::LostPictures)),
+                    "{codec}, {len}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The pictures of these codecs do not have their size in an MP4 file, so they can go on over an event.
+#[test]
+fn events_in_a_damaged_picture_of_an_mp4_file_are_not_copied() {
+    let mut track = xmf_mp4::VideoTrack::new(xmf_mp4::Codec::Vp8);
+    track.size = Some(xmf_mp4::Dimensions::new(WIDTH, HEIGHT));
+    let mut header = xmf_mp4::MovieHeader::new(track);
+    header.events = true;
+    // Two lines after an empty one look like an event in another packet, and must be accepted.
+    let text = "first line\n\nsecond line\nthird line, which is longer";
+    for is_damaged in [false, true] {
+        let mut muxer = xmf_mp4::Muxer::new_seekable(Cursor::new(Vec::new()), header.clone()).unwrap();
+        for (index, packet) in encode(VideoCodec::Vp8).iter_mut().enumerate() {
+            if is_damaged && index == 3 {
+                packet.data.extend_from_slice(b"\0\x0Dwindow\nsecret");
+            }
+            let frame = xmf_mp4::Frame::video(packet.time_ns, packet.is_key_frame, &packet.data);
+            muxer.write_frame(frame).unwrap();
+            if index == 3 {
+                muxer.write_event(packet.time_ns, "window", text).unwrap();
+            }
+        }
+        let file = muxer.finalize_at(time(PICTURES)).unwrap().into_inner();
+        let input = TempFile::with("redact-damaged-mp4", &file);
+        let mut redactor = Redactor::open(&input.0).unwrap();
+        redactor.add_area(&area(time(12), time(13))).unwrap();
+        let (_, result) = run(&redactor, &input.0);
+        if is_damaged {
+            assert!(matches!(result, Err(RedactError::LostPictures)), "{result:?}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+/// In a live file, the last frame can go up to the end of the file, over the list of the events and the tags.
+#[test]
+fn the_end_of_a_file_in_a_damaged_frame_is_not_copied() {
+    const CLUSTER: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
+    const MARK: &[u8] = b"CADEAU_EVENTS";
+    let video = encode(VideoCodec::Vp8);
+    let mut file = event_lists::recording(List::Right, None);
+    // The sizes of the clusters become unknown.
+    let clusters: Vec<usize> = (0..file.len() - 12)
+        .filter(|start| file[*start..].starts_with(&CLUSTER))
+        .collect();
+    for start in clusters {
+        // The seek head has this too, with another size.
+        if file[start + 4] == 1 {
+            file[start + 5..start + 12].fill(0xFF);
+        }
+    }
+    let list = file.windows(MARK.len()).position(|bytes| bytes == MARK).unwrap();
+    let text = list + file[list..].windows(6).position(|bytes| bytes == b"event2").unwrap();
+    move_block_end(&mut file, &video.last().unwrap().data, text + 6);
+    let input = TempFile::with("redact-damaged-end", &file);
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor.remove_texts(1_900 * MS..2_600 * MS).unwrap();
+    let (_, result) = run(&redactor, &input.0);
+    assert!(matches!(result, Err(RedactError::LostPictures)), "{result:?}");
+}
+
 #[test]
 fn errors_tell_what_happened() {
     let error = RedactError::Rewrite(RewriteError::Encode(EncodeError::Failed));
