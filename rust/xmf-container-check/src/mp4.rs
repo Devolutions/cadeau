@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use xmf_mp4::file::{CodecName, MediaKind, Reader, SampleEntry};
@@ -207,6 +207,28 @@ pub fn read(path: &Path) -> Result<Movie, Failure> {
 ///
 /// Fails when the reader or the writer does.
 pub fn copy(input: &Path, output: &Path) -> Result<(), Failure> {
+    copy_with(input, |header| Ok(Muxer::new_seekable(create(output)?, header)?))
+}
+
+/// Does the same with the writer for live streams, which makes fragments.
+///
+/// # Errors
+///
+/// Fails when the reader or the writer does.
+pub fn copy_live(input: &Path, output: &Path) -> Result<(), Failure> {
+    copy_with(input, |header| Ok(Muxer::new_live(create(output)?, header)?))
+}
+
+fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(true);
+    Ok(BufWriter::new(options.open(path)?))
+}
+
+fn copy_with<W: Write>(
+    input: &Path,
+    create: impl FnOnce(MovieHeader) -> Result<Muxer<W>, Failure>,
+) -> Result<(), Failure> {
     let recording = Recording::parse(BufReader::new(File::open(input)?))?;
     let mut video = VideoTrack::new(recording.codec());
     video.colour = recording.colour();
@@ -214,19 +236,14 @@ pub fn copy(input: &Path, output: &Path) -> Result<(), Failure> {
     header.audio = recording.audio();
     header.events = recording.has_events();
     header.tags = recording.tags().to_vec();
+    let end_ns = recording.duration_ns();
 
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(output)?;
-    let mut muxer = Muxer::new_seekable(BufWriter::new(file), header)?;
+    let mut muxer = create(header)?;
     let mut frames = recording.into_frames();
     while let Some(frame) = frames.next_frame()? {
         muxer.write_frame(frame)?;
     }
-    muxer.finalize()?;
+    muxer.finalize_at(end_ns)?;
     Ok(())
 }
 

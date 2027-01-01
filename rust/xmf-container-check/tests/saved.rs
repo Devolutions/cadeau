@@ -5,9 +5,45 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xmf_container_check::{check_saved, Movie};
+#[cfg(feature = "recorder")]
+use cadeau as _;
+use xmf_color as _;
+use xmf_container_check::{check_saved, check_saved_writers, Movie};
+use xmf_media as _;
 use xmf_mp4 as _;
 use xmf_webm as _;
+
+/// Compares the differences with those of a file, and writes the new list next to the other files of the tests.
+fn assert_known(found: &str, known: &Path, folder: &Path) {
+    let name = known.file_name().unwrap();
+    let text = fs::read_to_string(known).unwrap_or_default().replace('\r', "");
+    let new = folder.join(name);
+    fs::write(&new, found).unwrap();
+    assert!(
+        found == text,
+        "{} has:\n{text}\nbut the differences are now, as in {}:\n{found}",
+        known.display(),
+        new.display()
+    );
+}
+
+#[test]
+fn the_writers_have_the_known_differences() {
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/recordings");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("writers");
+    fs::create_dir_all(&folder).unwrap();
+    let mut found = Vec::new();
+    for name in [
+        "vp8-small-webm.mkv",
+        "vp9-small-webm.mkv",
+        "av1-small-webm.mkv",
+        "h264-small.mp4",
+    ] {
+        found.extend(check_saved_writers(&data.join(name), &folder).unwrap());
+    }
+    found.push(String::new());
+    assert_known(&found.join("\n"), &data.join("known.txt"), &folder);
+}
 
 #[test]
 fn the_differences_are_the_known_ones() {
@@ -29,14 +65,5 @@ fn the_differences_are_the_known_ones() {
             found.push_str(&format!("{name}\t{line}\n"));
         }
     }
-    let known = fs::read_to_string(data.join("known.txt"))
-        .unwrap_or_default()
-        .replace('\r', "");
-    let new = folder.join("known.txt");
-    fs::write(&new, &found).unwrap();
-    assert!(
-        found == known,
-        "tests/data/known.txt has:\n{known}\nbut the differences are now, as in {}:\n{found}",
-        new.display()
-    );
+    assert_known(&found, &data.join("known.txt"), folder);
 }

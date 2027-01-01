@@ -1659,6 +1659,9 @@ dependencies = [
 name = "xmf-container-check"
 version = "0.0.0"
 dependencies = [
+ "cadeau",
+ "xmf-color",
+ "xmf-media",
  "xmf-mp4",
  "xmf-webm",
 ]

@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Display};
 
+use crate::decode::Shown;
 use crate::movie::{Data, Movie, Packet, Tags, Track};
 
 const MS: i64 = 1_000_000;
@@ -223,7 +224,7 @@ fn check_packets(report: &mut Report, expected: &[Packet], actual: &[Packet], sh
     report.check_all(
         "sound dropped at the end",
         pairs()
-            .filter(|(_, b)| b.discard_ns >= 0)
+            .filter(|(a, b)| a.discard_ns >= 0 && b.discard_ns >= 0)
             .map(|(a, b)| (a.discard_ns, b.discard_ns)),
         is_same_sample,
     );
@@ -239,6 +240,11 @@ fn check_packets(report: &mut Report, expected: &[Packet], actual: &[Packet], sh
 /// `is_full` also compares what FFmpeg finds in the frames, for a copy that it reads.
 #[must_use]
 pub fn compare(expected: &Movie, actual: &Movie, is_full: bool) -> Vec<Difference> {
+    compare_with(expected, actual, is_full, 0)
+}
+
+/// Does the same, but accepts that all the tracks are a little earlier or later.
+fn compare_with(expected: &Movie, actual: &Movie, is_full: bool, max_shift_ns: i64) -> Vec<Difference> {
     let mut report = Report::default();
     check_tags(&mut report, "tag of file", &expected.tags, &actual.tags);
     let tracks = match_tracks(expected, actual);
@@ -285,7 +291,7 @@ pub fn compare(expected: &Movie, actual: &Movie, is_full: bool) -> Vec<Differenc
         Some(other.time_ns - first.time_ns)
     });
     let shift = starts.next().filter(|shift| shift.abs() > ROUNDING_NS).unwrap_or(0);
-    if shift != 0 {
+    if shift.abs() > max_shift_ns {
         report.add("start time", format!("moved by {shift} ns"));
     }
     for (track, other) in &tracks {
@@ -451,5 +457,95 @@ pub fn compare_join(single: &Movie, double: &Movie) -> Vec<Difference> {
             format!("{} became {count}", single.chapters.len()),
         );
     }
+    report.differences
+}
+
+/// Compares a file with a copy whose pictures were encoded again.
+///
+/// `is_same_format` tells that both have the same container. Otherwise, some data are stored in another way.
+#[must_use]
+pub fn compare_encoded(source: &Movie, copy: &Movie, is_same_format: bool) -> Vec<Difference> {
+    let without_content = |movie: &Movie| {
+        let mut movie = movie.clone();
+        for track in &mut movie.tracks {
+            if track.kind == Some(crate::Kind::Video) {
+                "video".clone_into(&mut track.codec);
+                track.private = None;
+                track
+                    .properties
+                    .retain(|name, _| matches!(name.as_str(), "width" | "height" | "language" | "title"));
+                for packet in &mut track.packets {
+                    packet.data = Data::default();
+                    packet.is_key = false;
+                }
+            }
+            if !is_same_format {
+                track.private = None;
+                if track.kind == Some(crate::Kind::Text) {
+                    // The content is compared with our readers.
+                    "text".clone_into(&mut track.codec);
+                    track.flags.clear();
+                    for packet in &mut track.packets {
+                        packet.data = Data::default();
+                    }
+                }
+                // English is the default of Matroska.
+                track.properties.remove("language");
+                // The times of WebM are in milliseconds.
+                for packet in &mut track.packets {
+                    packet.time_ns = (packet.time_ns + MS / 2).div_euclid(MS) * MS;
+                }
+            }
+        }
+        movie
+    };
+    let (source, mut copy) = (without_content(source), without_content(copy));
+    if !is_same_format {
+        // The sound of MP4 starts with the pictures, so there is silence before the one that starts later.
+        for (track, other) in source.tracks.iter().zip(&mut copy.tracks) {
+            let added = other.packets.len().saturating_sub(track.packets.len());
+            let is_late = track.packets.first().is_some_and(|packet| packet.time_ns > 20 * MS);
+            if track.kind == Some(crate::Kind::Audio) && is_late {
+                other.packets.drain(..added);
+            }
+        }
+    }
+    // A recording in WebM can start with 1 ms.
+    let mut found = compare_with(&source, &copy, false, if is_same_format { 0 } else { MS });
+    if !is_same_format {
+        // The converter does not copy the date to MP4, where the name of a track is its kind of content. In WebM, an event has a
+        // longest duration.
+        let is_expected = |found: &Difference| {
+            let is_date = found.what.starts_with("tag of file") && found.detail.starts_with("CREATION_TIME");
+            let is_event = found.codec == "text" && matches!(found.what.as_str(), "title lost" | "durations");
+            // All the tracks of MP4 are enabled.
+            let is_flag = found.what == "flag default added";
+            is_date || is_event || is_flag || found.what == "times by less than 1 ms"
+        };
+        found.retain(|found| !is_expected(found));
+    }
+    found
+}
+
+/// Compares the pictures that two programs decode from the same file.
+pub(crate) fn compare_shown(expected: &[Shown], actual: &[Shown]) -> Vec<Difference> {
+    let mut report = Report::default();
+    if expected.len() != actual.len() {
+        let detail = format!("{} became {}", expected.len(), actual.len());
+        report.add("number of decoded pictures", detail);
+        return report.differences;
+    }
+    let pairs = || expected.iter().zip(actual);
+    let is_near = |a: &i64, b: &i64| (a - b).abs() <= ROUNDING_NS;
+    report.check_all(
+        "times of decoded pictures",
+        pairs().map(|(a, b)| (a.time_ns, b.time_ns)),
+        is_near,
+    );
+    report.check_all(
+        "decoded pictures",
+        pairs().map(|(a, b)| (a.data, b.data)),
+        PartialEq::eq,
+    );
     report.differences
 }

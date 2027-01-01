@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use crate::run::{run, Finding, Results};
-use crate::{cases, Failure};
+use crate::{cases, write, Failure};
 
 /// The same difference in several files.
 #[derive(Debug, Default)]
@@ -129,6 +129,37 @@ pub fn check_all(folder: &Path, filter: &str, jobs: usize) -> Result<String, Fai
         .filter(|case| case.name.contains(filter))
         .collect();
     let results = run(folder, &cases, jobs)?;
+    std::fs::write(folder.join("details.tsv"), details(&results))?;
+    Ok(table(&results))
+}
+
+/// Runs all the writers for the files of a folder, and returns a table of the differences. The copies go to `folder/out`.
+///
+/// FFmpeg first makes some files there, and each recording with sound and events also gets chapters.
+///
+/// `filter` is a part of the names of the files.
+///
+/// # Errors
+///
+/// Fails when FFmpeg cannot be started, or when the folder cannot be used.
+pub fn check_writers(folder: &Path, filter: &str, jobs: usize) -> Result<String, Failure> {
+    write::make_sources(folder)?;
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        let is_video = path
+            .extension()
+            .is_some_and(|extension| extension == "webm" || extension == "mkv" || extension == "mp4");
+        if is_video
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(filter))
+        {
+            sources.push(path);
+        }
+    }
+    sources.sort();
+    let results = write::run(&sources, &folder.join("out"), jobs)?;
     std::fs::write(folder.join("details.tsv"), details(&results))?;
     Ok(table(&results))
 }

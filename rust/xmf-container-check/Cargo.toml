@@ -14,6 +14,13 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Makes recordings with the recorder of the native library, which must be there to link the program.
+recorder = ["dep:cadeau"]
+
 [dependencies]
+cadeau = { path = "../cadeau", optional = true }
+xmf-color = { path = "../xmf-color" }
+xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-webm = { path = "../xmf-webm" }

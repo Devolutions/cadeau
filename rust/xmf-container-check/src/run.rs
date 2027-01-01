@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::thread;
 
 use crate::cases::Case;
+use crate::script::SMALL;
 use crate::{compare, compare_cut, compare_join, ffprobe, mp4, webm, Difference, Failure, Movie};
 
 /// Where the copy of a part starts and ends, in nanoseconds.
@@ -49,7 +50,7 @@ fn ffmpeg(folder: &Path, args: &[&str]) -> Result<String, Failure> {
 }
 
 /// Makes the files that the cases take.
-fn make_inputs(folder: &Path) -> Result<(), Failure> {
+pub(crate) fn make_inputs(folder: &Path) -> Result<(), Failure> {
     let text =
         "1\n00:00:00,500 --> 00:00:01,500\nHello <i>one</i>\n\n2\n00:00:02,000 --> 00:00:02,800\nTwo\nlines é漢\n";
     fs::write(folder.join("text.srt"), text)?;
@@ -75,7 +76,7 @@ fn make_inputs(folder: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn make(folder: &Path, case: &Case) -> Result<PathBuf, Failure> {
+pub(crate) fn make(folder: &Path, case: &Case) -> Result<PathBuf, Failure> {
     let path = folder.join(&case.name);
     if !path.exists() {
         let mut args: Vec<&str> = case.args.iter().map(String::as_str).collect();
@@ -116,7 +117,7 @@ fn decode(folder: &Path, name: &str) -> (String, String) {
 }
 
 /// Removes the numbers and the addresses, so that the same problem has the same message in all files.
-fn general(message: &str) -> String {
+pub(crate) fn general(message: &str) -> String {
     let line = message.lines().next().unwrap_or("");
     let line = line.rsplit_once("] ").map_or(line, |(_, line)| line);
     line.chars()
@@ -125,7 +126,7 @@ fn general(message: &str) -> String {
         .collect()
 }
 
-fn failure(what: &str, error: &dyn std::error::Error) -> Difference {
+pub(crate) fn failure(what: &str, error: &dyn std::error::Error) -> Difference {
     let mut detail = error.to_string();
     let mut source = error.source();
     while let Some(error) = source {
@@ -143,11 +144,11 @@ fn failure(what: &str, error: &dyn std::error::Error) -> Difference {
 type Step<'a> = (&'static str, Box<dyn Fn(&Path) -> Result<(), Failure> + 'a>);
 
 /// Whether a difference in a copy of an MP4 file is right. What is decoded is compared too.
-fn is_expected(step: &str, difference: &Difference) -> bool {
+pub(crate) fn is_expected(step: &str, difference: &Difference) -> bool {
     // Our reader puts the parameter sets of H.264 in front of the key frames, and our writer takes the header of AV1 from the
     // frames, where some encoders have another one.
     let what = (difference.codec.as_str(), difference.what.as_str());
-    matches!(what, ("h264", "content") | ("av1", "private data")) && step == "copy"
+    matches!(what, ("h264", "content") | ("av1", "private data")) && matches!(step, "copy" | "live")
 }
 
 type Copy = fn(&Path, &Path) -> Result<(), Failure>;
@@ -364,7 +365,7 @@ pub fn check_saved(path: &Path, expected: &Movie, folder: &Path) -> Result<Vec<S
     Ok(lines)
 }
 
-/// Makes the files of the test that needs no FFmpeg, and what `ffprobe` finds in them.
+/// Makes the files of the test that needs no FFmpeg, and what `ffprobe` finds in them. The small recordings of the folder are copied too.
 ///
 /// # Errors
 ///
@@ -373,6 +374,19 @@ pub fn save(folder: &Path, output: &Path) -> Result<(), Failure> {
     fs::create_dir_all(folder)?;
     fs::create_dir_all(output)?;
     make_inputs(folder)?;
+    for codec in ["vp8", "vp9", "av1", "h264"] {
+        let (extension, saved) = if codec == "h264" {
+            ("mp4", ".mp4")
+        } else {
+            ("webm", "-webm.mkv")
+        };
+        let path = folder.join(format!("{codec}-{SMALL}.{extension}"));
+        if path.exists() {
+            let recordings = output.join("recordings");
+            fs::create_dir_all(&recordings)?;
+            fs::copy(&path, recordings.join(format!("{codec}-{SMALL}{saved}")))?;
+        }
+    }
     for case in crate::cases::small() {
         let path = folder.join(&case.name);
         if path.exists() {

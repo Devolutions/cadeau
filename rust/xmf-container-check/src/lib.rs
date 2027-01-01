@@ -7,17 +7,25 @@
 
 mod cases;
 mod compare;
+mod decode;
 pub mod ffprobe;
 mod movie;
 pub mod mp4;
+#[cfg(feature = "recorder")]
+mod record;
 mod report;
 mod run;
+mod script;
 pub mod webm;
+mod write;
 
-pub use compare::{compare, compare_cut, compare_join, Difference};
+pub use compare::{compare, compare_cut, compare_encoded, compare_join, Difference};
 pub use movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags, Track};
-pub use report::check_all;
+#[cfg(feature = "recorder")]
+pub use record::record_all;
+pub use report::{check_all, check_writers};
 pub use run::{check_saved, save};
+pub use write::check_saved_writers;
 
 /// Why a file could not be read or written.
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;

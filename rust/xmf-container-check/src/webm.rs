@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use xmf_webm::{
-    CodecId, Frame, Muxer, Packet as FilePacket, Reader, RemuxOptions, SimpleTag, TagTarget, TextCue, Track,
-    TrackSettings,
+    Chapter as FileChapter, CodecId, Frame, Muxer, Packet as FilePacket, Reader, RemuxOptions, SegmentHeader,
+    SimpleTag, Tag, TagTarget, TextCue, TextKind, Track, TrackSettings,
 };
 
 use crate::movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags};
@@ -203,7 +203,8 @@ fn track(track: &Track) -> crate::movie::Track {
     // Matroska says that this is English, but FFmpeg only gives what is there.
     set(
         "language",
-        track.language.as_deref().map(text).filter(|language| language != "und"),
+        // English is the default.
+        Some(track.language.as_deref().map_or_else(|| "eng".to_owned(), text)).filter(|language| language != "und"),
     );
     set("title", track.name.as_deref().map(text));
     let kind = match &track.settings {
@@ -261,6 +262,7 @@ fn track(track: &Track) -> crate::movie::Track {
             tags.insert("ALPHA_MODE".to_owned(), "1".to_owned());
         }
     }
+    let is_metadata = matches!(track.codec_id, CodecId::WebVtt(TextKind::Metadata));
     let purpose = &track.purpose;
     let is_set = |flag: Option<bool>| flag == Some(true);
     let flags = [
@@ -271,6 +273,7 @@ fn track(track: &Track) -> crate::movie::Track {
         ("descriptions", is_set(purpose.text_descriptions)),
         ("original", is_set(purpose.original)),
         ("comment", is_set(purpose.commentary)),
+        ("metadata", is_metadata),
     ];
     crate::movie::Track {
         kind: Some(kind),
@@ -377,11 +380,27 @@ pub fn read(path: &Path) -> Result<Movie, Failure> {
 ///
 /// Fails when the reader or the writer does.
 pub fn copy(input: &Path, output: &Path) -> Result<(), Failure> {
+    copy_with(input, |header| Ok(Muxer::new_seekable(create(output)?, header)?))
+}
+
+/// Does the same with the writer for live streams.
+///
+/// # Errors
+///
+/// Fails when the reader or the writer does.
+pub fn copy_live(input: &Path, output: &Path) -> Result<(), Failure> {
+    copy_with(input, |header| Ok(Muxer::new_live(create(output)?, header)?))
+}
+
+fn copy_with<W: Write>(
+    input: &Path,
+    create: impl FnOnce(SegmentHeader) -> Result<Muxer<W>, Failure>,
+) -> Result<(), Failure> {
     let mut reader = open(input)?;
     let mut header = reader.header().clone();
     header.has_sorted_blocks = true;
     let mut latest = vec![0; header.tracks.len()];
-    let mut muxer = Muxer::new_seekable(create(output)?, header)?;
+    let mut muxer = create(header)?;
     if let Some(duration) = reader.duration_ns() {
         muxer.set_end(duration);
     }
@@ -411,6 +430,25 @@ pub fn copy(input: &Path, output: &Path) -> Result<(), Failure> {
     }
     muxer.finalize()?;
     Ok(())
+}
+
+/// Copies a file with two chapters, and a tag about the first one.
+///
+/// # Errors
+///
+/// Fails when the reader or the writer does.
+pub fn copy_with_chapters(input: &Path, output: &Path) -> Result<(), Failure> {
+    copy_with(input, |header| {
+        let mut muxer = Muxer::new_seekable(create(output)?, header)?;
+        let mut chapter = FileChapter::new(0, "Start");
+        chapter.uid = Some(1234);
+        muxer.add_chapter(chapter)?;
+        muxer.add_chapter(FileChapter::new(1_500_000_000, "Été 漢"))?;
+        let mut tag = Tag::new("COMMENT", "about a chapter");
+        tag.targets.push(TagTarget::Chapter(1234));
+        muxer.add_tag(tag)?;
+        Ok(muxer)
+    })
 }
 
 /// Copies all the file with the function that repairs recordings.
