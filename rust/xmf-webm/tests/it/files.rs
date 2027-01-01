@@ -411,6 +411,68 @@ pub(crate) fn comparable_recordings() -> Vec<(&'static str, Vec<u8>)> {
             ),
         ),
         (
+            "two videos",
+            Recording::new(
+                &[video_track(1, &[]), video_track(2, &[])],
+                vec![
+                    cluster(0, &[block(1, 0, KEYFRAME, b"a"), block(2, 20, KEYFRAME, b"b")]),
+                    cluster(1000, &[block(1, 0, KEYFRAME, b"a"), block(2, 20, DELTA, b"b")]),
+                    cluster(1500, &[block(1, 0, DELTA, b"a"), block(2, 20, KEYFRAME, b"b")]),
+                    cluster(31500, &[block(1, 0, DELTA, b"a"), block(2, 20, DELTA, b"b")]),
+                    cluster(62000, &[block(1, 0, DELTA, b"a"), block(2, 20, DELTA, b"b")]),
+                ],
+            ),
+        ),
+        // The audio is not marked as keyframes.
+        (
+            "two videos and audio",
+            Recording::new(
+                &[video_track(1, &[]), video_track(2, &[]), audio_track(3)],
+                vec![
+                    cluster(
+                        0,
+                        &[
+                            block(1, 0, KEYFRAME, b"a"),
+                            block(2, 20, KEYFRAME, b"b"),
+                            block(3, 30, DELTA, b"s"),
+                        ],
+                    ),
+                    cluster(
+                        1000,
+                        &[
+                            block(1, 0, KEYFRAME, b"a"),
+                            block(2, 20, DELTA, b"b"),
+                            block(3, 30, DELTA, b"s"),
+                        ],
+                    ),
+                    cluster(
+                        1500,
+                        &[
+                            block(1, 0, DELTA, b"a"),
+                            block(2, 20, KEYFRAME, b"b"),
+                            block(3, 30, DELTA, b"s"),
+                        ],
+                    ),
+                    cluster(
+                        31500,
+                        &[
+                            block(1, 0, DELTA, b"a"),
+                            block(2, 20, DELTA, b"b"),
+                            block(3, 30, DELTA, b"s"),
+                        ],
+                    ),
+                    cluster(
+                        62000,
+                        &[
+                            block(1, 0, DELTA, b"a"),
+                            block(2, 20, DELTA, b"b"),
+                            block(3, 30, DELTA, b"s"),
+                        ],
+                    ),
+                ],
+            ),
+        ),
+        (
             "block groups",
             one_cluster(&[
                 block_group(1, 0, b"key", &[]),

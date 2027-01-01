@@ -34,6 +34,8 @@ field, and because the parser has to tolerate the same damage. The existing crat
 - After a failure of the output, all the calls to a `Muxer` return an error, including `finalize`. libwebm carries on.
 - A video frame can come more than 32.767 s after audio that is held for it. The audio then goes before the cluster of
   the video frame, whereas libwebm fails. More than 32.767 s of audio can also come after a video frame.
+- The keyframe of a video starts a cluster, where the other videos often have no keyframe. When the indexed video is one of them, the cues leave out
+  this cluster, since a player cannot start there. Clusters that start after 30 seconds without a keyframe are in the cues, as in libwebm.
 - Audio tracks can be late compared with each other. The held frames are sorted when they could not be written otherwise,
   where libwebm fails.
 - Some errors are now `Parse` where libxmf returned `-1003`: an invalid first block, a cluster without a timecode, a tag

@@ -169,11 +169,15 @@ struct Segment<O: ?Sized> {
     /// Whether the file can have frames that are not shown.
     is_matroska: bool,
     cues_track: TrackNumber,
+    /// Whether the track of the cues is a video.
+    is_video_indexed: bool,
     encoded_header: EncodedHeader,
     is_header_written: bool,
     cluster: Option<Cluster>,
     cues: Vec<CuePoint>,
     is_cue_pending: bool,
+    /// Whether the keyframe of a video started the cluster.
+    is_keyframe_cluster: bool,
     queue: VecDeque<QueuedFrame>,
     queued_bytes: usize,
     last_timestamp_ns: u64,
@@ -531,6 +535,10 @@ impl<O: Output> Segment<O> {
             is_reordered: header.tracks.iter().any(can_reorder),
             is_matroska: !header.is_webm(),
             cues_track: header.effective_cues_track(),
+            is_video_indexed: {
+                let indexed = header.tracks.get(header.effective_cues_track().index());
+                indexed.is_some_and(Track::is_video)
+            },
             last_track_timestamps_ns: vec![0; header.tracks.len()],
             header,
             encoded_header,
@@ -538,6 +546,7 @@ impl<O: Output> Segment<O> {
             cluster: None,
             cues: Vec::new(),
             is_cue_pending: false,
+            is_keyframe_cluster: false,
             queue: VecDeque::new(),
             queued_bytes: 0,
             last_timestamp_ns: 0,
@@ -788,6 +797,7 @@ impl AnySegment<'_> {
         };
         if needs_cluster {
             self.start_cluster(frame.timestamp_ns)?;
+            self.is_keyframe_cluster = frame.is_keyframe && is_video;
         }
         let limit_ns = if self.header.has_sorted_blocks {
             frame.timestamp_ns
@@ -1043,6 +1053,7 @@ impl AnySegment<'_> {
     fn open_cluster(&mut self, timecode: u64) -> Result<(), MuxError> {
         self.finish_cluster()?;
         self.is_cue_pending = true;
+        self.is_keyframe_cluster = false;
         let position = self.segment_position();
         let previous = self.cluster.as_ref().filter(|_| self.header.has_previous_sizes);
         let previous_size = previous.map(|cluster| position - cluster.position);
@@ -1218,7 +1229,9 @@ impl AnySegment<'_> {
             cluster.block_count += 1;
             if self.is_cue_pending && frame.track == self.cues_track {
                 self.is_cue_pending = false;
-                if self.header.has_only_keyframe_cues && !frame.is_keyframe {
+                // The keyframe of another video started the cluster, and this picture needs the ones before it.
+                let is_between_keyframes = self.is_keyframe_cluster && self.is_video_indexed;
+                if !frame.is_keyframe && (self.header.has_only_keyframe_cues || is_between_keyframes) {
                     return Ok(must_sign);
                 }
                 self.cues.push(CuePoint {

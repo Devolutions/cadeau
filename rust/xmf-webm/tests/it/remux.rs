@@ -14,7 +14,7 @@ use crate::ebml::{
     element, float, uint, File, ReadFrame, AUDIO, CHANNELS, CLUSTER, CODEC_DELAY, CODEC_ID, CODEC_PRIVATE, COLOUR,
     CUES, CUE_POINT, CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, DISPLAY_WIDTH, DURATION, INFO, NAME, PROJECTION,
     PROJECTION_POSE_YAW, PROJECTION_PRIVATE, PROJECTION_TYPE, SAMPLING_FREQUENCY, SEEK_PRE_ROLL, SIMPLE_TAG, TAG, TAGS,
-    TAG_NAME, TAG_STRING, TIMECODE_SCALE, TRACKS, TRACK_ENTRY, TRACK_TYPE, VIDEO, VOID, WRITING_APP,
+    TAG_NAME, TAG_STRING, TIMECODE_SCALE, TRACKS, TRACK_ENTRY, TRACK_TYPE, TRACK_UID, VIDEO, VOID, WRITING_APP,
 };
 use crate::files::{
     audio_video_recording, block, cluster, comparable_recordings, track, video_recording, video_track, TempDir, DELTA,
@@ -25,6 +25,17 @@ pub(crate) fn remux(input: &[u8]) -> Result<File, RemuxError> {
     let recording = Recording::parse(Cursor::new(input))?;
     let output = recording.remux(Cursor::new(Vec::new()))?;
     Ok(File::read(output.into_inner()))
+}
+
+/// Remuxes with the track UIDs of `reference`, since they are random.
+pub(crate) fn remux_with_uids_of(input: &[u8], reference: &File) -> Vec<u8> {
+    let mut recording = Recording::parse(Cursor::new(input)).expect("parse");
+    let uids = reference.uints(&[TRACKS, TRACK_ENTRY, TRACK_UID]);
+    assert_eq!(recording.header().tracks.len(), uids.len());
+    for (track, uid) in recording.header_mut().tracks.iter_mut().zip(uids) {
+        track.uid = Some(uid);
+    }
+    recording.remux(Cursor::new(Vec::new())).expect("remux").into_inner()
 }
 
 fn remux_named(name: &str) -> Result<File, RemuxError> {
@@ -139,12 +150,11 @@ fn a_remuxed_file_does_not_change_when_remuxed_again() {
             continue;
         };
         let mut recording = Recording::parse(Cursor::new(&file.bytes)).expect("parse");
-        for (track, uid) in
-            recording
-                .header_mut()
-                .tracks
-                .iter_mut()
-                .zip(file.uints(&[TRACKS, TRACK_ENTRY, crate::ebml::TRACK_UID]))
+        for (track, uid) in recording
+            .header_mut()
+            .tracks
+            .iter_mut()
+            .zip(file.uints(&[TRACKS, TRACK_ENTRY, TRACK_UID]))
         {
             track.uid = Some(uid);
         }
@@ -170,6 +180,35 @@ fn cues_index_the_audio_track_when_there_is_one() {
 
     let file = remux(&video_recording().encode()).expect("remux");
     assert_eq!(file.uints(&[CUES, CUE_POINT, CUE_TIME]), [0, 100]);
+}
+
+/// Without options, all the pictures go in the last video, as with libxmf. The files in `tests/data` are its copies.
+#[test]
+fn copies_of_two_videos_are_those_of_libxmf() {
+    let copies: [(&str, &[u8]); 2] = [
+        ("two videos", include_bytes!("../data/two-videos-webm.mkv")),
+        (
+            "two videos and audio",
+            include_bytes!("../data/two-videos-and-audio-webm.mkv"),
+        ),
+    ];
+    for (name, expected) in copies {
+        let expected = File::read(expected.to_vec());
+        let (_, input) = comparable_recordings()
+            .into_iter()
+            .find(|(other, _)| *other == name)
+            .expect("recording");
+        let actual = File::read(remux_with_uids_of(&input, &expected));
+        assert_eq!(actual.root, expected.root, "{name}: structure");
+        assert!(actual.bytes == expected.bytes, "{name}: bytes");
+        // The clusters that start after 30 seconds have no keyframe, and are in the cues.
+        let times = actual.uints(&[CUES, CUE_POINT, CUE_TIME]);
+        assert_eq!(
+            times.iter().filter(|time| **time > 30_000).count(),
+            2,
+            "{name}: {times:?}"
+        );
+    }
 }
 
 #[test]

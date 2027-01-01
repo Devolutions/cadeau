@@ -20,6 +20,7 @@ use crate::ebml::{
 use crate::files::{
     self, audio_track, block, cluster, comparable_recordings, video_recording, video_track, TempDir, KEYFRAME,
 };
+use crate::remux::remux_with_uids_of;
 
 const LIBRARY_VARIABLE: &str = "XMF_REFERENCE_LIBRARY";
 const RECORDING_NAME: &str = "sample1-reference.webm";
@@ -215,17 +216,6 @@ fn error_code(error: &RemuxError) -> c_int {
         RemuxError::Mux(_) => MUX_ERROR,
         error => panic!("no code for {error:?}"),
     }
-}
-
-/// Remuxes with the track UIDs of `reference`, since they are random.
-fn remux_with_uids_of(input: &[u8], reference: &File) -> Vec<u8> {
-    let mut recording = Recording::parse(Cursor::new(input)).expect("parse");
-    let uids = reference.uints(&[TRACKS, TRACK_ENTRY, TRACK_UID]);
-    assert_eq!(recording.header().tracks.len(), uids.len());
-    for (track, uid) in recording.header_mut().tracks.iter_mut().zip(uids) {
-        track.uid = Some(uid);
-    }
-    recording.remux(Cursor::new(Vec::new())).expect("remux").into_inner()
 }
 
 /// Name of a recording, with the results of the reference and of this crate.

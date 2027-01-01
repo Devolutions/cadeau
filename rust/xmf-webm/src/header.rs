@@ -54,6 +54,7 @@ pub struct SegmentHeader {
     /// Whether the cues leave out the clusters where the indexed track does not start with a keyframe.
     ///
     /// Such clusters exist when keyframes are more than 30 seconds apart. By default the cues have them, like with libwebm.
+    /// The cues always leave out a cluster that the keyframe of another video started, when the indexed video has no keyframe there.
     pub has_only_keyframe_cues: bool,
     /// Whether held audio that is later than a video frame goes after it in the file.
     ///

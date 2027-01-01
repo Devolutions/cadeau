@@ -151,6 +151,51 @@ fn live_files_have_no_room() {
     assert!(File::read(output).all(&[VOID]).is_empty());
 }
 
+/// Writes 80 seconds of videos, with a picture each 100 ms and keyframes until 3 s. Each video has them `shift` pictures after the one before.
+/// Returns the times of the cues.
+fn cue_times_of_videos(count: u64, shift: u64, has_only_keyframe_cues: bool) -> Vec<u64> {
+    let mut header = SegmentHeader::new("tests");
+    header.has_only_keyframe_cues = has_only_keyframe_cues;
+    let mut add_video = |_| {
+        let video = Track::video(CodecId::Vp8, Dimensions::new(2, 2));
+        header.add_track(video).expect("add track")
+    };
+    let tracks: Vec<_> = (0..count).map(&mut add_video).collect();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("create muxer");
+    for index in 0..800 {
+        for (number, track) in (0..).zip(&tracks) {
+            let first = number * shift;
+            let frame = Frame {
+                track: *track,
+                timestamp_ns: index * 100_000_000,
+                is_keyframe: index == 0 || (index >= first && index <= 30 + first && (index - first) % 10 == 0),
+                discard_padding_ns: None,
+                data: b"frame",
+            };
+            muxer.write_frame(frame).expect("write frame");
+        }
+    }
+    let file = File::read(muxer.finalize().expect("finalize").into_inner());
+    file.uints(&[CUES, CUE_POINT, CUE_TIME])
+}
+
+/// The keyframe of a video starts a cluster, where the other videos do not start with one.
+#[test]
+fn cues_of_several_videos_lead_to_keyframes() {
+    let keyframes = [0, 1000, 2000, 3000];
+    // At the same time, or each at its own.
+    for (count, shift) in [(2, 0), (3, 0), (2, 5), (3, 3)] {
+        let times = cue_times_of_videos(count, shift, false);
+        assert_eq!(times[..4], keyframes, "{count} {shift}");
+        // The clusters that start after 30 seconds are there too, as with a single video.
+        assert_eq!(times.len(), 6, "{count} {shift} {times:?}");
+        assert!(times[4] >= 33_000 && times[5] >= 63_000, "{times:?}");
+        assert_eq!(cue_times_of_videos(count, shift, true), keyframes);
+    }
+    assert_eq!(cue_times_of_videos(1, 0, false), [0, 1000, 2000, 3000, 33_000, 63_000]);
+    assert_eq!(cue_times_of_videos(1, 0, true), keyframes);
+}
+
 /// The room is still empty when a recording is cut short, and a repair uses it for nothing.
 #[test]
 fn an_interrupted_file_with_room_is_repaired() {
