@@ -718,6 +718,37 @@ fn matroska_with_codecs() -> Vec<u8> {
     muxer.finalize().expect("there are frames").into_inner()
 }
 
+/// Makes the settings and the packets of sounds that are only copied. See `targets::sound_headers`.
+pub(crate) fn sound_headers() -> Vec<Seed> {
+    let alac = [
+        &[0, 0, 0x10, 0, 0, 16, 40, 10, 14, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        &44_100u32.to_be_bytes(),
+    ];
+    let mut flac = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0\x0A\xC4\x42\xF0".to_vec();
+    flac.resize(42, 0);
+    // Two frames of 8 bytes.
+    let ac3 = [
+        [0x0B, 0x77, 0, 3, 0, 16 << 3, 0, 0],
+        [0x0B, 0x77, 0x40, 3, 0, 16 << 3, 0, 0],
+    ];
+    let seeds: [(&[u8], &[u8]); 9] = [
+        (&[0x12, 0x10], b""),
+        (b"", &[0xFF, 0xFB, 0x94, 0x64]),
+        (b"", &ac3.concat()),
+        (b"", &[0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x3F, 0xF0, 0xB5, 0xE0]),
+        (&flac, &[0xFF, 0xF8, 0x79, 0x18, 0xC4, 0x80, 0x12, 0x34, 0]),
+        (&alac.concat(), &[0x20, 0, 0x10, 0, 0, 0x07, 0xD0]),
+        (&48_000u32.to_be_bytes(), b""),
+        // HE-AAC, then the codec that comes after it, which has a number above 6.
+        (&[0x2B, 0x11, 0x88, 0x00], b""),
+        (b"", &[0xFF, 0xF3, 0x84, 0xC4]),
+    ];
+    files((0..).zip(seeds).map(|(codec, (config, packet))| {
+        let config_len = u8::try_from(config.len()).expect("the settings are short");
+        [&[codec, config_len], config, packet].concat()
+    }))
+}
+
 /// Makes a Matroska file whose pictures can come after later ones, also around the key frames, with sound and pictures that must not
 /// be shown.
 fn matroska_with_late_pictures() -> Vec<u8> {
@@ -726,6 +757,9 @@ fn matroska_with_late_pictures() -> Vec<u8> {
     let video = header.add_track(video).expect("the track is valid");
     let sound = Track::audio(CodecId::Other(b"A_AAC".to_vec()), 48_000.0, 2);
     let sound = header.add_track(sound).expect("the track is valid");
+    let mut mp3 = Track::audio(CodecId::Other(b"A_MPEG/L3".to_vec()), 48_000.0, 2);
+    mp3.codec_delay_ns = 50 * MS;
+    let mp3 = header.add_track(mp3).expect("the track is valid");
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), with_uids(header)).expect("the header is valid");
     // The groups of 6 pictures start with a key frame, which the last pictures of the previous group need.
     let times = [
@@ -744,6 +778,9 @@ fn matroska_with_late_pictures() -> Vec<u8> {
         packet.is_invisible = index % 11 == 10;
         muxer.write_packet(packet).expect("the frame is valid");
         let packet = Packet::new(frame(sound, index.into(), true, &data));
+        muxer.write_packet(packet).expect("the frame is valid");
+        let data = [0xFF, 0xFB, 0x94, 0x64, index];
+        let packet = Packet::new(frame(mp3, index.into(), true, &data));
         muxer.write_packet(packet).expect("the frame is valid");
     }
     muxer.finalize().expect("there are frames").into_inner()

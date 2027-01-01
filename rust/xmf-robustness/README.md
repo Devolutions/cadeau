@@ -25,6 +25,7 @@ the absence of a panic:
 | `desktop-encoder`                       | The same with 4:2:0 and 4:4:4 colors, lost packets and pictures of the caller     |
 | `desktop-joiner`                        | Drawing areas from any packets and pictures, with any size                        |
 | `opus`, `vorbis`                        | Sequences of packets, with losses, corrections and resets                         |
+| `sound-headers`                         | What the packets of the sounds of other programs tell, such as AAC and FLAC       |
 | `png`, `bmp`, `webp`, `jpeg`, `avif`    | Reading a picture, then writing it in all the formats                             |
 | `webm-reader`                           | Reading, seeking and choosing tracks, in a file that can grow                     |
 | `webm-copy`, `webm-edit`, `webm-repair` | Copying, cutting, joining, splitting, shortening, checking and repairing          |

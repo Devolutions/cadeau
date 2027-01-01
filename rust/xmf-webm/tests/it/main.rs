@@ -17,6 +17,7 @@ mod live;
 mod matroska;
 mod mux;
 mod options;
+mod other_sound;
 mod picture_order;
 mod reader;
 mod reference;
@@ -28,3 +29,6 @@ mod shorten;
 mod signature;
 mod text;
 mod vp9;
+
+#[cfg(feature = "matroska")]
+use xmf_bitstream as _; // Only used by the library.

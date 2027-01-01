@@ -12,6 +12,7 @@ mod remote;
 mod rewrite;
 mod signature;
 mod sound;
+mod sound_headers;
 mod still;
 mod video;
 mod webm;
@@ -21,7 +22,7 @@ use crate::{seeds, Target};
 pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
 
 /// All the targets.
-pub static TARGETS: [Target; 36] = [
+pub static TARGETS: [Target; 37] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -32,6 +33,7 @@ pub static TARGETS: [Target; 36] = [
     Target::new("desktop-joiner", seeds::desktop_joiner, remote::joiner),
     Target::new("opus", seeds::opus, sound::opus),
     Target::new("vorbis", seeds::vorbis, sound::vorbis),
+    Target::new("sound-headers", seeds::sound_headers, sound_headers::sound_headers),
     Target::new("png", seeds::png, images::png),
     Target::new("bmp", seeds::bmp, images::bmp),
     Target::new("webp", seeds::webp, images::webp),

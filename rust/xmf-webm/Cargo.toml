@@ -13,12 +13,13 @@ keywords.workspace = true
 [features]
 default = ["matroska"]
 # Reads all that Matroska files have. Without it, `Reader::new_complete` and `RemuxOptions::keep_matroska` only keep what WebM allows.
-matroska = []
+matroska = ["dep:xmf-bitstream"]
 
 [lints]
 workspace = true
 
 [dependencies]
+xmf-bitstream = { path = "../xmf-bitstream", optional = true }
 
 [dev-dependencies]
 libloading = "0.8" # Loads the reference native library in `tests/it/reference.rs`.

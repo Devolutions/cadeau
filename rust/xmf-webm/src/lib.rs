@@ -65,6 +65,8 @@ mod parse;
 mod reader;
 mod remux;
 mod signature;
+#[cfg(feature = "matroska")]
+mod sound;
 mod srt;
 mod text;
 mod vorbis;

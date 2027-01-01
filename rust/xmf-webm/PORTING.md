@@ -374,6 +374,10 @@ below in a WebM file, even when the header has it.
   has its own, since the settings of ASS and VobSub have the styles and the colours.
 - **Shortening** needs to read the pictures and the sound, so these cannot be compressed, but the subtitles can.
 - **Repairing** a file whose start is damaged can lose the document type. The codecs then tell whether it is Matroska.
+- **Duration of sounds.** The packets of AAC, MP3, AC-3, DTS, TrueHD, FLAC, ALAC, WavPack and PCM tell how long they last, or the settings of their
+  decoder do: see `sound.rs`, and the crate `xmf-bitstream`. This gives the time of each packet of a block that has no duration, and the end
+  of a cut: its last packet then has the sound to drop after this end. Without it, as for the other codecs, a cut has the packets that start
+  before its end. Both take the delay of the track into account.
 - **Size.** All this is behind the feature `matroska`, on by default. The web player does not have it.
 
 - **Attached files.** `Muxer::write_attachments` writes them after the header and before the first frame, in pieces, so that large ones do not

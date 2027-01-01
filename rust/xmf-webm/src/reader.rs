@@ -23,6 +23,8 @@ use crate::parse::{
     FrameRange, Input, InputHeader, ParseError, Result, Source,
 };
 use crate::remux::{map_all_tracks, LeftOutTrack, RemuxError, TrackMapping};
+#[cfg(feature = "matroska")]
+use crate::sound::SoundFormat;
 use crate::text::TextCue;
 use crate::{vorbis, webvtt};
 
@@ -204,6 +206,9 @@ struct OpenBlock {
 pub(crate) struct PacketClock {
     /// Tracks of Vorbis with valid headers.
     vorbis: BTreeMap<TrackNumber, VorbisClock>,
+    /// Tracks that only Matroska files have, and that are copied as such.
+    #[cfg(feature = "matroska")]
+    others: BTreeMap<TrackNumber, SoundFormat>,
 }
 
 #[derive(Debug)]
@@ -214,9 +219,6 @@ struct VorbisClock {
 }
 
 impl PacketClock {
-    /// How many bytes at the start of a packet are enough. Vorbis only needs one.
-    const START_LEN: usize = opus::START_LEN;
-
     pub(crate) fn new(header: &SegmentHeader) -> Self {
         let to_clock = |(index, track): (usize, &Track)| {
             let private_data = track
@@ -229,8 +231,18 @@ impl PacketClock {
             };
             Some((header.track_number(index)?, clock))
         };
+        #[cfg(feature = "matroska")]
+        let to_format = |(index, track)| Some((header.track_number(index)?, SoundFormat::new(track)?));
         Self {
             vorbis: header.tracks.iter().enumerate().filter_map(to_clock).collect(),
+            #[cfg(feature = "matroska")]
+            others: header
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|_| header.is_matroska)
+                .filter_map(to_format)
+                .collect(),
         }
     }
 
@@ -255,6 +267,9 @@ impl PacketClock {
                 *previous = packet.first().copied();
                 duration_ns
             }
+            #[cfg(feature = "matroska")]
+            _ => self.others.get(&track).and_then(|format| format.duration_ns(packet)),
+            #[cfg(not(feature = "matroska"))]
             _ => None,
         };
         duration_ns.unwrap_or(0)
@@ -966,11 +981,17 @@ impl AnyReader<'_> {
             .map(|track| track.codec_id.clone())
             .filter(|_| block.duration_ns.is_none() && block.frames.len() > 1);
         let mut time_ns = block.timestamp_ns;
+        // The other codecs of Matroska files need more than Opus and Vorbis.
+        let start_len = if cfg!(feature = "matroska") && self.header.is_matroska {
+            usize::MAX
+        } else {
+            opus::START_LEN
+        };
         let mut times = Vec::with_capacity(block.frames.len());
         for frame in &block.frames {
             times.push(time_ns);
             let step_ns = if codec_id.is_some() {
-                self.read_start(block.track, *frame, PacketClock::START_LEN)?;
+                self.read_start(block.track, *frame, start_len)?;
                 self.clock.next_ns(block.track, codec_id.as_ref(), &self.data)
             } else {
                 block.duration_ns.unwrap_or(0)

@@ -18,6 +18,8 @@ use crate::opus::{self, Head};
 use crate::order::{can_reorder, MAX_REORDERED};
 use crate::reader::{AnyReader, Cursor, Packet, Reader};
 use crate::remux::RemuxError;
+#[cfg(feature = "matroska")]
+use crate::sound::SoundFormat;
 use crate::vp9::Vp9Config;
 
 /// Longest sound to keep before the start. Files can ask for more than the 80 ms of Opus.
@@ -135,7 +137,13 @@ enum TrackPlan {
         first_ns: u64,
         clock: SoundClock,
     },
-    OtherAudio,
+    OtherAudio {
+        /// Time between a packet and its sound.
+        delay_ns: u64,
+        /// What tells the duration of the packets, if it is known.
+        #[cfg(feature = "matroska")]
+        format: Option<SoundFormat>,
+    },
     Text,
 }
 
@@ -230,7 +238,11 @@ impl Plan {
                 first_ns: start_ns,
                 clock: SoundClock::new(track),
             },
-            (TrackSettings::Audio(_), _) => TrackPlan::OtherAudio,
+            (TrackSettings::Audio(_), _) => TrackPlan::OtherAudio {
+                delay_ns: if header.is_matroska { track.codec_delay_ns } else { 0 },
+                #[cfg(feature = "matroska")]
+                format: SoundFormat::new(track).filter(|_| header.is_matroska && track.has_plain_frames()),
+            },
             (TrackSettings::Text | TrackSettings::Other(_), _) => TrackPlan::Text,
         };
         let mut plan = Self {
@@ -393,10 +405,14 @@ impl Plan {
         Ok((output, part))
     }
 
-    /// Returns the duration of a packet of Opus, or 0 for the other codecs.
+    /// Returns the duration of a packet of sound, or 0 if it is not known.
     fn duration_ns(&mut self, packet: &Packet<'_>) -> u64 {
         match self.tracks.get_mut(packet.frame.track.index()) {
             Some(TrackPlan::Opus { clock, .. }) => clock.duration_ns(packet.frame.timestamp_ns, packet.frame.data),
+            #[cfg(feature = "matroska")]
+            Some(TrackPlan::OtherAudio {
+                format: Some(format), ..
+            }) => format.duration_ns(packet.frame.data).unwrap_or(0),
             _ => 0,
         }
     }
@@ -405,7 +421,10 @@ impl Plan {
     fn end_of(&self, packet: &Packet<'_>, duration_ns: u64) -> u64 {
         let start_ns = packet.frame.timestamp_ns;
         match self.tracks.get(packet.frame.track.index()) {
-            Some(TrackPlan::Opus { delay_ns, .. }) => {
+            // Without a duration, this is where the packet starts.
+            Some(TrackPlan::OtherAudio { .. }) if duration_ns == 0 && packet.is_invisible => 0,
+            Some(TrackPlan::OtherAudio { .. }) if duration_ns == 0 => start_ns,
+            Some(TrackPlan::Opus { delay_ns, .. } | TrackPlan::OtherAudio { delay_ns, .. }) => {
                 let padding_ns = unsigned(packet.frame.discard_padding_ns.unwrap_or(0));
                 start_ns
                     .saturating_add(duration_ns)
@@ -428,6 +447,7 @@ impl Plan {
         let mut discard_padding_ns = frame.discard_padding_ns;
         let mut duration_ns = None;
         let mut is_invisible = packet.is_invisible;
+        let packet_end_ns = time_ns.saturating_add(packet_ns);
         let time_ns = match self.tracks.get_mut(frame.track.index())? {
             TrackPlan::Video {
                 is_waiting,
@@ -466,19 +486,15 @@ impl Plan {
                 if time_ns < *first_ns || played_ns >= limit_ns {
                     return None;
                 }
-                // The other packets keep their padding: there can be some in the middle of a joined file.
-                if let Some(end_ns) = self.end_ns {
-                    let packet_end_ns = time_ns.saturating_add(packet_ns);
-                    let after_ns = signed(packet_end_ns) - signed(end_ns.saturating_add(*delay_ns));
-                    if after_ns > discard_padding_ns.unwrap_or(0).max(0) {
-                        discard_padding_ns = Some(after_ns);
-                    }
-                }
+                discard_padding_ns = padding_to(self.end_ns, discard_padding_ns, packet_end_ns, *delay_ns);
                 time_ns - *first_ns
             }
-            TrackPlan::OtherAudio => {
-                if time_ns < start_ns || time_ns >= limit_ns {
+            TrackPlan::OtherAudio { delay_ns, .. } => {
+                if time_ns < start_ns || time_ns.saturating_sub(*delay_ns) >= limit_ns {
                     return None;
+                }
+                if packet_ns > 0 {
+                    discard_padding_ns = padding_to(self.end_ns, discard_padding_ns, packet_end_ns, *delay_ns);
                 }
                 time_ns - start_ns
             }
@@ -504,6 +520,15 @@ impl Plan {
             is_invisible,
         })
     }
+}
+
+/// Returns the sound to drop at the end of a packet so that it stops at the end of the copy. The other packets keep their padding:
+/// there can be some in the middle of a joined file.
+fn padding_to(end_ns: Option<u64>, padding_ns: Option<i64>, packet_end_ns: u64, delay_ns: u64) -> Option<i64> {
+    let after_ns = end_ns.map(|end_ns| signed(packet_end_ns) - signed(end_ns.saturating_add(delay_ns)));
+    after_ns
+        .filter(|after_ns| *after_ns > padding_ns.unwrap_or(0).max(0))
+        .or(padding_ns)
 }
 
 /// Puts the size of the first pictures of the copy in the header, since players use it for their window. The size can change in a

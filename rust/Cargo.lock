@@ -1879,6 +1879,7 @@ name = "xmf-webm"
 version = "0.0.0"
 dependencies = [
  "libloading",
+ "xmf-bitstream",
 ]
 
 [[package]]
