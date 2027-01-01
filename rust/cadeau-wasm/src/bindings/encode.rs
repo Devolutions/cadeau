@@ -3,7 +3,7 @@
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsError;
 
-use super::js::to_ns;
+use super::js::{clock, to_ns};
 use crate::codec::video_codec;
 use crate::encode::{self, PictureEncoderOptions};
 use crate::pixels::PixelFormat;
@@ -44,6 +44,13 @@ impl JsPictureEncoderOptions {
     pub fn set_full_color(&mut self, has_full_color: bool) {
         self.0.has_full_color = has_full_color;
     }
+
+    /// For pictures that must be encoded as fast as they come. VP8 is then faster when the computer is slow, so the result is not always the
+    /// same. The other codecs do not change.
+    #[wasm_bindgen(setter, js_name = live)]
+    pub fn set_live(&mut self, is_live: bool) {
+        self.0.is_live = is_live;
+    }
 }
 
 /// Encoded picture.
@@ -66,7 +73,7 @@ impl EncodedPicture {
     }
 }
 
-/// Encodes pictures. The result is the same as from the native libraries.
+/// Encodes pictures. The result is the same as from the native libraries, unless `live` is set.
 #[wasm_bindgen(js_name = PictureEncoder)]
 #[derive(Debug)]
 pub struct JsPictureEncoder(encode::PictureEncoder);
@@ -75,7 +82,7 @@ pub struct JsPictureEncoder(encode::PictureEncoder);
 impl JsPictureEncoder {
     #[wasm_bindgen(constructor)]
     pub fn new(options: &JsPictureEncoderOptions) -> Result<JsPictureEncoder, JsError> {
-        Ok(Self(encode::PictureEncoder::new(&options.0)?))
+        Ok(Self(encode::PictureEncoder::with_clock(&options.0, Some(clock))?))
     }
 
     /// Encodes a picture in red, green, blue, alpha, with its time and its duration in milliseconds. Returns `undefined` if the encoder

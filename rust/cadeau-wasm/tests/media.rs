@@ -9,6 +9,8 @@
 mod recordings;
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use cadeau_wasm::pixels::PixelFormat;
 use cadeau_wasm::{
@@ -135,6 +137,42 @@ fn encode_sound(samples: &[f32]) -> (Vec<u8>, Vec<Vec<u8>>) {
     }
     packets.extend(encoder.finish().unwrap());
     (encoder.header(), packets)
+}
+
+#[test]
+fn live_pictures_follow_the_clock() {
+    /// On this computer, everything takes very long.
+    fn slow_clock() -> Duration {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        Duration::from_millis(200 * CALLS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    const SIDE: u32 = 128;
+    let encode = |codec, is_live| {
+        let mut options = PictureEncoderOptions::new(codec, SIDE, SIDE);
+        options.is_live = is_live;
+        let mut encoder = PictureEncoder::with_clock(&options, Some(slow_clock)).unwrap();
+        let mut decoder = PictureDecoder::new(codec, &[]).unwrap();
+        let mut packets = Vec::new();
+        for index in 0..20u32 {
+            // A pattern that moves.
+            let pixels = (0..SIDE * SIDE).flat_map(|i| {
+                let (x, y) = (i % SIDE + 3 * index, i / SIDE + index);
+                [(x * y / 8) as u8, (x * 5) as u8, (y * 7) as u8, 255]
+            });
+            let time = i64::from(index) * 40;
+            let picture = encoder.encode(pixels.collect(), PixelFormat::Rgba, time, 40, false);
+            if let Some(picture) = picture.unwrap() {
+                decoder.decode(&picture.data, None, u64::from(index)).unwrap();
+                while decoder.next_picture().is_some() {}
+                packets.push(picture.data);
+            }
+        }
+        packets
+    };
+    // Only VP8 has other speeds.
+    assert!(encode(VideoCodec::Vp8, true) != encode(VideoCodec::Vp8, false));
+    assert!(encode(VideoCodec::Vp9, true) == encode(VideoCodec::Vp9, false));
 }
 
 #[test]

@@ -136,6 +136,8 @@ if (picture) { // it can leave some out, to keep the bitrate
 }
 ```
 
+With `options.live = true`, VP8 takes less time when the computer cannot follow, and its pictures are then not as good.
+
 The module `write` does the opposite: it has no codec, and puts what the browser encodes in a WebM or an MP4. It is small, and WebCodecs can use
 the hardware.
 

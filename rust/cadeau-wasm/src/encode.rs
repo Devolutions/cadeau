@@ -1,5 +1,7 @@
 //! Encodes pictures, for a stream or for a file that something else writes.
 
+use core::time::Duration;
+
 use xmf_color::{Plane, Size};
 use xmf_media::{screen_bitrate, Chroma, Colors, EncoderInput, EncoderSettings, VideoCodec, VideoEncoder};
 
@@ -24,6 +26,9 @@ pub struct PictureEncoderOptions {
     pub frame_rate: u32,
     /// Keeps the color of each pixel, with VP9 only.
     pub has_full_color: bool,
+    /// Whether the pictures must be encoded as fast as they come. VP8 is then faster when the computer is slow, so its packets are not
+    /// always the same.
+    pub is_live: bool,
 }
 
 impl PictureEncoderOptions {
@@ -38,6 +43,7 @@ impl PictureEncoderOptions {
             quality: 5,
             frame_rate: 24,
             has_full_color: false,
+            is_live: false,
         }
     }
 }
@@ -67,6 +73,16 @@ impl PictureEncoder {
     ///
     /// Fails if the codec does not support the settings.
     pub fn new(options: &PictureEncoderOptions) -> Result<Self, Error> {
+        Self::with_clock(options, None)
+    }
+
+    /// Creates an encoder with the clock that VP8 uses for [live](PictureEncoderOptions::is_live) pictures, which gives the time since any
+    /// origin. Without one, it is the clock of Rust, which does not exist in a browser.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the codec does not support the settings.
+    pub fn with_clock(options: &PictureEncoderOptions, clock: Option<fn() -> Duration>) -> Result<Self, Error> {
         const TOO_LARGE: Error = Error::InvalidArgument("the picture is too large");
         let (width, height) = (options.width, options.height);
         if width == 0 || height == 0 {
@@ -100,13 +116,13 @@ impl PictureEncoder {
             chroma,
             colors: Colors::SCREEN,
             max_quantizer: None,
-            // This would need a clock.
-            is_live: false,
+            is_live: options.is_live,
             threads: Some(1),
             tile_threads: None,
         };
         // This checks the size before there is memory for a picture.
-        let encoder = VideoEncoder::new(options.codec, settings).map_err(Error::failed("create the encoder"))?;
+        let encoder =
+            VideoEncoder::with_clock(options.codec, settings, clock).map_err(Error::failed("create the encoder"))?;
         let input = if is_even {
             EncoderInput::even(size, chroma)
         } else {
