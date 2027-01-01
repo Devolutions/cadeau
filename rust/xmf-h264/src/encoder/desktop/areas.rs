@@ -6,7 +6,7 @@ use super::capture::next_run;
 use super::config::Area;
 
 /// The columns and the rows of macroblocks that an area touches, in a picture of this number of macroblocks.
-fn macroblocks(area: &Area, size: [usize; 2]) -> [Range<usize>; 2] {
+pub(super) fn macroblocks(area: &Area, size: [usize; 2]) -> [Range<usize>; 2] {
     let range = |start: u32, len: u32, size: usize| {
         if len == 0 {
             return 0..0;

@@ -126,6 +126,12 @@ pub struct FrameOptions<'a> {
     pub changed: Option<&'a [Area]>,
     /// Areas that moved since the previous image. The encoder checks them, so they may be wrong.
     pub moved: &'a [MovedArea],
+    /// Areas where nothing is like in the previous image, such as a window that opens. The encoder then searches less, so a
+    /// wrong area makes the packet larger. What did not change is ignored. For the auxiliary view, this comes from
+    /// [`DesktopPacket::new_content`] of the main one, which shows it better.
+    ///
+    /// [`DesktopPacket::new_content`]: crate::DesktopPacket::new_content
+    pub new_content: &'a [Area],
     /// Areas with another quality.
     pub quality: &'a [AreaQuality],
     /// The view of the image, for a stream with two of them.

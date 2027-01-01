@@ -211,7 +211,7 @@ impl Session {
             starts.push(packet.data.len());
             assert!(starts.windows(2).all(|pair| pair[1] - pair[0] <= max_size));
         }
-        for area in packet.changed {
+        for area in packet.changed.iter().chain(packet.new_content) {
             assert!(area.width > 0 && (area.left + area.width) as usize <= screen.width);
             assert!(area.height > 0 && (area.top + area.height) as usize <= screen.height);
         }
@@ -395,6 +395,9 @@ pub(crate) fn desktop(data: &[u8]) {
         } else {
             &[]
         };
+        if kind & WRONG_HINTS != 0 {
+            frame.new_content = &changed;
+        }
         frame.view = if view == 0 { View::Main } else { View::Auxiliary };
         session.time = match kind & LONG_PAUSE {
             0 => session.time.saturating_add(33),

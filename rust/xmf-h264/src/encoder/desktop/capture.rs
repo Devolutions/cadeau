@@ -16,6 +16,8 @@ pub(super) struct Difference {
     pub(super) still: u8,
     /// How much the samples differ from the next ones: about what a prediction inside the picture leaves.
     pub(super) detail: i32,
+    /// Whether the caller says that the content is new.
+    pub(super) is_told_new: bool,
 }
 
 impl Difference {
@@ -29,7 +31,7 @@ impl Difference {
         const RATIO: i32 = 6;
         const MIN_DIFFERENCE: i32 = 2500;
         let total = self.total();
-        total > MIN_DIFFERENCE && 4 * total > RATIO * self.detail
+        self.is_told_new || total > MIN_DIFFERENCE && 4 * total > RATIO * self.detail
     }
 }
 

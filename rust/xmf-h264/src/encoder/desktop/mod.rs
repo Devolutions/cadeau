@@ -68,6 +68,9 @@ pub struct DesktopPacket<'a> {
     pub is_key_frame: bool,
     /// The parts of the picture that are not the same as in the previous frame of the same view.
     pub changed: &'a [Area],
+    /// The parts of the image where nothing is like in the previous one of the same view, or the whole image for a key
+    /// frame. Some of it can be for later, see [`DesktopEncoder::missing`].
+    pub new_content: &'a [Area],
     /// Average quantizer of what changed.
     pub quantizer: u8,
     /// The same as [`DesktopEncoder::is_complete`], for the view of the frame.
@@ -146,6 +149,7 @@ pub struct DesktopEncoder {
 
     packet: Vec<u8>,
     areas: Vec<Area>,
+    new_content: Vec<Area>,
 }
 
 /// What a frame is.
@@ -215,6 +219,7 @@ impl DesktopEncoder {
             rows: filled(false, params.mb_height).ok_or(memory)?,
             packet: Vec::new(),
             areas: Vec::new(),
+            new_content: Vec::new(),
             config,
             params,
         })
@@ -342,6 +347,7 @@ impl DesktopEncoder {
             data: &self.packet,
             is_key_frame: kind.key && (kind.idr || self.config.two_views),
             changed: &self.areas,
+            new_content: &self.new_content,
             quantizer,
             is_complete,
         }))
@@ -387,7 +393,7 @@ impl DesktopEncoder {
         self.write_start(kind)?;
         let parts = self.make_parts(view, kind, budget, refined_quantizer);
         let quantizers = self.encode_parts(view, kind, refined_quantizer, parts)?;
-        self.finish(view);
+        self.finish(view, kind.key);
         let is_complete = self.has_best_quality(view);
         self.views[view].is_complete = is_complete;
         let average = if quantizers[1] == 0 {
@@ -514,6 +520,13 @@ impl DesktopEncoder {
             if is_missing {
                 // The reference is not the previous image.
                 difference.still = 0;
+            }
+        }
+
+        for area in options.new_content {
+            let [columns, rows] = areas::macroblocks(area, size);
+            for index in rows.flat_map(|y| columns.clone().map(move |x| y * size[0] + x)) {
+                self.differences[index].is_told_new |= self.classes[index] == Class::Changed;
             }
         }
 
@@ -853,7 +866,7 @@ impl DesktopEncoder {
     }
 
     /// Prepares the state for the next frame.
-    fn finish(&mut self, view: usize) {
+    fn finish(&mut self, view: usize, is_key: bool) {
         let (width, height) = (self.params.mb_width, self.params.mb_height);
         let state = &mut self.views[view];
         let current = &mut state.pictures[1 - state.last];
@@ -919,6 +932,13 @@ impl DesktopEncoder {
             |index| classes[index] != Class::Far,
             &mut self.areas,
         );
+        let differences = &self.differences;
+        let is_new = |index: usize| match classes[index] {
+            Class::Intra => is_key,
+            Class::Changed | Class::Moved => differences[index].is_new(),
+            _ => false,
+        };
+        areas::areas([width, height], size, is_new, &mut self.new_content);
     }
 }
 

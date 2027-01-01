@@ -162,12 +162,18 @@ fn hints_can_be_wrong() {
     // It finds it without the hint.
     assert!(encode(&mut encoder, &desktop, time + 66, &FrameOptions::default()) > 1000);
 
-    // These areas did not move, or are outside the picture.
+    // These areas did not move and have no new content, or are outside the picture.
     desktop.step();
     let everything = area([0, 0, SIZE[0], SIZE[1]]);
+    let far = Area {
+        left: u32::MAX,
+        ..everything
+    };
     let moved = [[3, 5], [0, 2], [600, 300], [u32::MAX, u32::MAX]].map(|from| MovedArea { from, to: everything });
     let mut options = FrameOptions::default();
     options.moved = &moved;
+    let new_content = [far, everything];
+    options.new_content = &new_content;
     let mut decoder = Decoder::default();
     options.key_frame = true;
     for index in 0..3 {
@@ -178,6 +184,61 @@ fn hints_can_be_wrong() {
         options.key_frame = false;
         desktop.step();
     }
+}
+
+#[test]
+fn the_packets_tell_what_is_new() {
+    let mut encoder = new_encoder(|config| (config.min_quantizer, config.bitrate) = (24, 0));
+    let everything = area([0, 0, SIZE[0], SIZE[1]]);
+    let samples = |areas: &[Area]| areas.iter().map(|area| area.width * area.height).sum::<u32>();
+    for (scene, least, most) in [
+        (Scene::NewScreen, 20, 100),
+        (Scene::Typing, 0, 1),
+        (Scene::Scrolling, 1, 99),
+    ] {
+        let mut desktop = Desktop::new(scene, SIZE);
+        let mut options = FrameOptions::default();
+        options.key_frame = true;
+        let packet = encoder.encode(&image(&desktop), 0, &options);
+        let packet = packet
+            .expect("the image is right")
+            .expect("the first frame has a packet");
+        assert_eq!(packet.new_content, [everything]);
+        desktop.step();
+        let packet = encoder.encode(&image(&desktop), 33, &FrameOptions::default());
+        let packet = packet.expect("the image is right").expect("the image changed");
+        let share = 100 * samples(packet.new_content) / samples(&[everything]);
+        assert!((least..=most).contains(&share), "{scene:?}: {share}%");
+        assert!(samples(packet.new_content) <= samples(packet.changed));
+    }
+}
+
+/// The hint is for content that the encoder does not recognize: smooth, but at other places.
+#[test]
+fn new_content_is_coded_without_a_search() {
+    let encode_all = |with_hint: bool| {
+        let mut encoder = new_encoder(|config| (config.min_quantizer, config.bitrate) = (24, 0));
+        let mut desktop = Desktop::new(Scene::Video, SIZE);
+        let mut decoder = Decoder::default();
+        let changed = [area([0, 0, SIZE[0], SIZE[1]])];
+        let mut options = FrameOptions::default();
+        let mut sizes = Vec::new();
+        for time in 0..3 {
+            let screen = image(&desktop);
+            let packet = encoder.encode(&screen, 33 * time, &options);
+            let packet = packet.expect("the image is right").expect("the image changed");
+            decoder.decode(packet.data).expect("the packet is valid");
+            sizes.push(packet.data.len());
+            desktop.step();
+            if with_hint {
+                options.new_content = &changed;
+            }
+        }
+        sizes
+    };
+    let [without, with] = [false, true].map(encode_all);
+    assert_eq!(without[0], with[0]);
+    assert!(with[1] > without[1], "{with:?} {without:?}");
 }
 
 #[test]
