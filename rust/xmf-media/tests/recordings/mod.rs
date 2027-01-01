@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, fs, process};
 
-use xmf_media::VideoCodec;
+use xmf_media::{Container, VideoCodec};
 use xmf_webm::{Av1Config, CodecId, Colour, Dimensions, Frame, Muxer, SegmentHeader, Track, TrackNumber, Vp9Config};
 
 pub(crate) const WIDTH: u32 = 160;
@@ -44,6 +44,13 @@ impl TempFile {
         fs::write(&file.0, data).unwrap();
         file
     }
+}
+
+/// Returns the formats of files that can have a codec.
+#[allow(dead_code)] // Only for conversions.
+pub(crate) fn containers(codec: VideoCodec) -> impl Iterator<Item = Container> {
+    let all = [Container::WebM, Container::Mp4].into_iter();
+    all.filter(move |container| container.supports(codec))
 }
 
 impl Drop for TempFile {

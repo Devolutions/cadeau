@@ -17,6 +17,8 @@ pub enum RewriteError {
     Webm(xmf_webm::MuxError),
     /// The MP4 file cannot be written.
     Mp4(xmf_mp4::MuxError),
+    /// The format of the new file cannot have its codec: WebM has no H.264.
+    Container,
     /// A picture cannot be encoded.
     Encode(EncodeError),
     /// The recording changed while it was read.
@@ -35,6 +37,7 @@ impl fmt::Display for RewriteError {
             Self::Create(_) => f.write_str("failed to create the copy"),
             Self::Webm(_) => f.write_str("failed to write the WebM file"),
             Self::Mp4(_) => f.write_str("failed to write the MP4 file"),
+            Self::Container => f.write_str("WebM files cannot have H.264: use MP4 or another codec"),
             Self::Encode(_) => f.write_str("failed to encode a picture"),
             Self::InputChanged => f.write_str("the recording changed while it was read"),
             Self::Cancelled => f.write_str("the copy was cancelled"),
@@ -51,7 +54,7 @@ impl error::Error for RewriteError {
             Self::Webm(error) => Some(error),
             Self::Mp4(error) => Some(error),
             Self::Encode(error) => Some(error),
-            Self::Unsupported(_) | Self::InputChanged | Self::Cancelled | Self::Refused => None,
+            Self::Unsupported(_) | Self::Container | Self::InputChanged | Self::Cancelled | Self::Refused => None,
         }
     }
 }

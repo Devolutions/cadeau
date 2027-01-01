@@ -11,11 +11,14 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use recordings::{codecs, encode, level, recording, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH};
+use recordings::{
+    codecs, containers, encode, level, recording, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH,
+};
 use xmf_color::{ChromaFormat, Plane, Range, Size};
 use xmf_media::{
-    webm_track, Chroma, Colors, Converter, ConverterSettings, EncodeError, EncoderInput, EncoderSettings, Losses,
-    Picture, RewriteError, VideoCodec, VideoDecoder, VideoEncoder, VideoFile,
+    webm_track, Chroma, Colors, Container, Converter, ConverterSettings, EncodeError, EncoderInput, EncoderSettings,
+    Losses, MaxSize, Picture, Preview, PreviewMode, RedactArea, RedactStyle, Redactor, RewriteError, StillFinder,
+    VideoCodec, VideoDecoder, VideoEncoder, VideoFile,
 };
 use xmf_webm::{
     Chapter, CodecId, Dimensions, Frame, Muxer, Packet, Reader, SegmentHeader, Tag, TextKind, Track, TrackNumber,
@@ -68,9 +71,117 @@ fn pictures(path: &Path) -> Vec<Shown> {
 
 /// Converts a file with the default settings.
 fn convert(input: &Path, output: &Path, codec: VideoCodec) -> Result<Converter, RewriteError> {
+    convert_to(input, output, codec, None)
+}
+
+fn convert_to(
+    input: &Path,
+    output: &Path,
+    codec: VideoCodec,
+    container: Option<Container>,
+) -> Result<Converter, RewriteError> {
+    let mut settings = ConverterSettings::new(codec);
+    settings.container = container;
     let mut converter = Converter::open(input).unwrap();
-    converter.run(output, ConverterSettings::new(codec), |_| ControlFlow::Continue(()))?;
+    converter.run(output, settings, |_| ControlFlow::Continue(()))?;
     Ok(converter)
+}
+
+#[test]
+fn the_name_tells_the_format() {
+    use Container::{Mp4, WebM};
+
+    let input = TempFile::with("format", &recording(VideoCodec::Vp8));
+    let names = [
+        ("a.webm", Some(WebM)),
+        ("a.WebM", Some(WebM)),
+        ("a.mp4", Some(Mp4)),
+        ("a.M4V", Some(Mp4)),
+        ("a.mkv", None),
+        ("a.mp4.part", None),
+        ("mp4", None),
+    ];
+    for codec in codecs() {
+        let usual = if codec == VideoCodec::H264 { Mp4 } else { WebM };
+        assert_eq!(Container::for_output(None, codec), usual);
+        for (name, format) in names {
+            let output = TempFile::new(&format!("format-{codec}-{name}"));
+            for option in [None, Some(WebM), Some(Mp4)] {
+                let expected = option.or(format).unwrap_or(usual);
+                let result = convert_to(&input.0, &output.0, codec, option);
+                if codec == VideoCodec::H264 && expected == WebM {
+                    assert!(matches!(result, Err(RewriteError::Container)), "{codec}, {name}");
+                    assert!(!output.0.exists());
+                    continue;
+                }
+                result.unwrap();
+                let mut file = fs::File::open(&output.0).unwrap();
+                assert_eq!(Container::detect(&mut file).unwrap(), expected, "{codec}, {name}");
+                drop(file);
+                fs::remove_file(&output.0).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn new_mp4_files_work_as_recordings() {
+    let input = TempFile::with("mp4-input", &recording(VideoCodec::Vp8));
+    for codec in codecs() {
+        let path = TempFile::new(&format!("mp4-{codec}.mp4"));
+        convert(&input.0, &path.0, codec).unwrap();
+        let shown = pictures(&path.0);
+        assert_eq!(shown.len(), PICTURES.into(), "{codec}");
+
+        let mut preview = Preview::open(&path.0).unwrap();
+        assert_eq!(preview.file().track().codec, codec);
+        for index in [13, 2] {
+            let picture = preview.picture(shown[index].time_ns, PreviewMode::Exact, MaxSize::default());
+            assert_eq!(
+                picture.unwrap().data[..3],
+                shown[index].color,
+                "{codec}, picture {index}"
+            );
+        }
+        assert!(StillFinder::new().find(&path.0).unwrap().still.is_empty(), "{codec}");
+
+        // The areas are in a group that is encoded again, next to others that are copied.
+        let mut redactor = Redactor::open(&path.0).unwrap();
+        let hidden = 7..=8;
+        redactor
+            .add_area(&RedactArea {
+                x: 0,
+                y: 0,
+                width: WIDTH / 2,
+                height: HEIGHT,
+                start_ns: shown[7].time_ns + 101_000_000,
+                end_ns: shown[8].time_ns + 1,
+                picture_size: None,
+                style: RedactStyle::Black,
+            })
+            .unwrap();
+        let copy = TempFile::new(&format!("mp4-{codec}-hidden"));
+        redactor.run(&copy.0, |_| ControlFlow::Continue(())).unwrap();
+        let mut file = fs::File::open(&copy.0).unwrap();
+        assert_eq!(Container::detect(&mut file).unwrap(), Container::Mp4, "{codec}");
+        assert_eq!(VideoFile::open(&copy.0).unwrap().track().codec, codec);
+        let copied = pictures(&copy.0);
+        assert_eq!(copied.len(), shown.len(), "{codec}");
+        for (index, (copied, original)) in copied.iter().zip(&shown).enumerate() {
+            // The first pixel is in the area, which is half of the picture.
+            let (color, average) = if hidden.contains(&index) {
+                ([0; 3], original.average.map(|value| value / 2))
+            } else {
+                (original.color, original.average)
+            };
+            assert_eq!(copied.time_ns, original.time_ns);
+            assert!(is_near(copied.color, color, 6), "{codec}, picture {index}: {copied:?}");
+            assert!(
+                is_near(copied.average, average, 6),
+                "{codec}, picture {index}: {copied:?}"
+            );
+        }
+    }
 }
 
 /// Returns the files whose name starts with the one of `path`.
@@ -160,7 +271,9 @@ fn every_codec_becomes_every_codec() {
             let output = TempFile::new(&format!("convert-{from}-to-{to}"));
             let mut parts = Vec::new();
             let mut converter = Converter::open(&input.0).unwrap();
-            assert_eq!(converter.losses(to), Losses::default());
+            for container in containers(to) {
+                assert_eq!(converter.losses(to, container), Losses::default());
+            }
             let result = converter.run(&output.0, ConverterSettings::new(to), |progress| {
                 parts.push((progress.done, progress.total));
                 ControlFlow::Continue(())
@@ -289,7 +402,7 @@ fn webm_keeps_everything_else() {
     for codec in codecs().filter(|codec| *codec != VideoCodec::H264) {
         let output = TempFile::new(&format!("full-{codec}"));
         let converter = convert(&input.0, &output.0, codec).unwrap();
-        assert_eq!(converter.losses(codec), Losses::default());
+        assert_eq!(converter.losses(codec, Container::WebM), Losses::default());
         assert_eq!(other_packets(&output.0), other_packets(&input.0));
         assert_eq!(pictures(&output.0).len(), usize::from(PICTURES));
 
@@ -316,7 +429,9 @@ fn mp4_tells_what_is_lost() {
     let input = TempFile::with("losses", &full_recording(VideoCodec::Vp9));
     let output = TempFile::new("losses-out");
     let converter = convert(&input.0, &output.0, VideoCodec::H264).unwrap();
-    let losses = converter.losses(VideoCodec::H264);
+    let losses = converter.losses(VideoCodec::H264, Container::Mp4);
+    assert_eq!(converter.losses(VideoCodec::Av1, Container::Mp4), losses);
+    assert_eq!(converter.losses(VideoCodec::Av1, Container::WebM), Losses::default());
     // The sound has no header, so it cannot be decoded. The events and the tag are in the new file.
     let mut expected = Losses::default();
     (expected.sound, expected.chapters, expected.other_video) = (true, true, true);
@@ -340,8 +455,11 @@ fn transparency_is_lost() {
     for codec in codecs() {
         let output = TempFile::new(&format!("alpha-{codec}"));
         let converter = convert(&input.0, &output.0, codec).unwrap();
-        assert!(converter.losses(codec).transparency);
-        assert!(!Converter::open(&output.0).unwrap().losses(codec).transparency);
+        for container in containers(codec) {
+            assert!(converter.losses(codec, container).transparency);
+            let copy = Converter::open(&output.0).unwrap();
+            assert!(!copy.losses(codec, container).transparency);
+        }
         assert_eq!(pictures(&output.0).len(), usize::from(PICTURES));
     }
 }
@@ -361,16 +479,18 @@ fn sizes_change_as_in_the_recording() {
         let input = TempFile::with(&format!("sizes-{from}"), &plain_recording(from, SCREEN, &frames));
         for to in codecs() {
             let output = TempFile::new(&format!("sizes-{from}-{to}"));
-            convert(&input.0, &output.0, to).unwrap();
-            let shown = pictures(&output.0);
-            let expected = [(64, 48), (80, 40), (34, 58), (34, 58), (64, 48)];
-            assert_eq!(shown.iter().map(|picture| picture.size).collect::<Vec<_>>(), expected);
-            for (picture, (time_ms, _, color)) in shown.iter().zip(&frames) {
-                assert_eq!(picture.time_ns, time_ms * 1_000_000);
-                assert!(
-                    is_near(picture.color, *color, 6),
-                    "{from} to {to}: {picture:?}, {color:?}"
-                );
+            for container in containers(to) {
+                convert_to(&input.0, &output.0, to, Some(container)).unwrap();
+                let shown = pictures(&output.0);
+                let expected = [(64, 48), (80, 40), (34, 58), (34, 58), (64, 48)];
+                assert_eq!(shown.iter().map(|picture| picture.size).collect::<Vec<_>>(), expected);
+                for (picture, (time_ms, _, color)) in shown.iter().zip(&frames) {
+                    assert_eq!(picture.time_ns, time_ms * 1_000_000);
+                    assert!(
+                        is_near(picture.color, *color, 6),
+                        "{from} to {to} in {container:?}: {picture:?}, {color:?}"
+                    );
+                }
             }
         }
     }
@@ -414,7 +534,7 @@ fn only_vp9_keeps_the_color_of_each_pixel() {
         let output = TempFile::new(&format!("444-{codec}"));
         let converter = convert(&input.0, &output.0, codec).unwrap();
         let is_kept = codec == VideoCodec::Vp9;
-        assert_eq!(converter.losses(codec).colors, !is_kept);
+        assert!(containers(codec).all(|container| converter.losses(codec, container).colors != is_kept));
         assert_eq!(stored_format(&output.0).0 == ChromaFormat::I444, is_kept, "{codec}");
         for (picture, (_, _, color)) in pictures(&output.0).iter().zip(&frames) {
             assert!(is_near(picture.color, *color, 16), "{codec}: {picture:?}, {color:?}");
@@ -623,7 +743,7 @@ fn unusual_samples_are_converted() {
                 .unwrap();
             let is_kept = is_444 && codec == VideoCodec::Vp9;
             assert_eq!(
-                converter.losses(codec).colors,
+                converter.losses(codec, Container::Mp4).colors,
                 has_losses || (is_444 && !is_kept),
                 "{name}, {codec}"
             );

@@ -283,11 +283,23 @@ pub(crate) fn redact(data: &[u8]) {
     });
 }
 
+/// Returns the packets of the video of a copy, with their times, or `None` if there is no copy.
+fn packets(copy: &Path) -> Option<Vec<(u64, bool, Vec<u8>)>> {
+    let mut file = VideoFile::open(copy).ok()?;
+    let mut packets = Vec::new();
+    while let Some(packet) = file.next_packet().expect("the copy is right") {
+        packets.push((packet.time_ns, packet.is_key_frame, packet.data.to_vec()));
+    }
+    Some(packets)
+}
+
 /// Encodes a file with another codec.
 pub(crate) fn convert(data: &[u8]) {
     let mut input = Input(data);
     let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
-    let mut settings = ConverterSettings::new(codecs[usize::from(input.byte() % 4)]);
+    let kind = input.byte();
+    let mut settings = ConverterSettings::new(codecs[usize::from(kind % 4)]);
+    settings.container = (kind / 4 % 2 == 1).then_some(Container::Mp4);
     let choice = input.byte();
     settings.quality = u32::from(choice % 10) + 1;
     let threads = NonZeroUsize::new(usize::from(choice / 10 % 4) + 1);
@@ -296,9 +308,7 @@ pub(crate) fn convert(data: &[u8]) {
         let Ok(mut converter) = Converter::open(original) else {
             return check_unchanged(copy);
         };
-        let _ = converter.losses(settings.codec);
-        let container = File::open(original).map(|mut file| Container::detect(&mut file).ok());
-        let is_mp4 = container.expect("it was opened before") == Some(Container::Mp4);
+        let _ = converter.losses(settings.codec, Container::Mp4);
         let mut convert = |threads| {
             settings.threads = threads;
             converter
@@ -306,15 +316,12 @@ pub(crate) fn convert(data: &[u8]) {
                 .map_err(|error| format!("{error:?}"))
         };
         let result = convert(threads);
-        // The number of threads never matters, except that a WebM copy of an MP4 file has the time of the conversion.
+        // The number of threads never matters. The header can still change: without IDs or a date, the copy gets random ones and
+        // the time of the conversion.
         if choice >= 200 && threads.is_some_and(|threads| threads.get() > 1) {
-            let first = fs::read(copy).expect("there is a file");
+            let first = packets(copy);
             assert_eq!(result, convert(NonZeroUsize::new(1)));
-            let second = fs::read(copy).expect("there is a file");
-            assert!(
-                first == second || first.len() == second.len() && is_mp4,
-                "the threads change the copy"
-            );
+            assert!(first == packets(copy), "the threads change the copy");
         }
         if result.is_err() {
             return check_unchanged(copy);

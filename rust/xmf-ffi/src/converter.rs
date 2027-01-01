@@ -5,7 +5,7 @@ use core::num::NonZeroUsize;
 use core::ops::ControlFlow;
 use core::ptr;
 
-use xmf_media::{Converter, ConverterSettings, Losses, Progress, VideoCodec};
+use xmf_media::{Container, Converter, ConverterSettings, Losses, Progress, VideoCodec};
 
 use crate::codec::Codec;
 use crate::media_error::{rewrite_code, to_code};
@@ -127,6 +127,23 @@ pub unsafe extern "C" fn XmfConverter_SetCodec(converter: *mut XmfConverter, cod
     unsafe { set(converter, true, |settings| settings.codec = codec.video()) }
 }
 
+/// Chooses the format of the new file, as a value of `XmfConverterFormat`. Returns `false` if it is unknown.
+///
+/// # Safety
+///
+/// `converter` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfConverter_SetFormat(converter: *mut XmfConverter, format: u32) -> bool {
+    let container = match format {
+        0 => None,
+        1 => Some(Container::WebM),
+        2 => Some(Container::Mp4),
+        _ => return false,
+    };
+    // SAFETY: Same contract.
+    unsafe { set(converter, true, |settings| settings.container = container) }
+}
+
 /// Sets the quality, from 1 to 10. Returns `false` for another value.
 ///
 /// # Safety
@@ -184,14 +201,19 @@ pub unsafe extern "C" fn XmfConverter_SetThreads(converter: *mut XmfConverter, t
 ///
 /// # Safety
 ///
-/// `converter` must be null or valid, and not be in use elsewhere.
+/// `converter` must be null or valid, and not be in use elsewhere. `output_path` must be null or a null-terminated string.
 #[no_mangle]
-pub unsafe extern "C" fn XmfConverter_GetLosses(converter: *const XmfConverter) -> u32 {
+pub unsafe extern "C" fn XmfConverter_GetLosses(converter: *const XmfConverter, output_path: *const c_char) -> u32 {
     // SAFETY: Same contract.
     let converter = unsafe { converter.as_ref() };
     guard(0, || {
-        converter.map_or(0, |converter| {
-            losses_to_c(converter.converter.losses(converter.settings.codec))
+        // SAFETY: Same contract.
+        let path = unsafe { path::from_c(output_path) };
+        converter.map_or(0, |XmfConverter { converter, settings }| {
+            let container = settings
+                .container
+                .unwrap_or_else(|| Container::for_output(path.as_deref(), settings.codec));
+            losses_to_c(converter.losses(settings.codec, container))
         })
     })
 }

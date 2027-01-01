@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use xmf_media::{Converter, ConverterSettings, Losses, VideoCodec};
+use xmf_media::{Container, Converter, ConverterSettings, Losses, VideoCodec};
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
 use crate::failure::{Failure, Outcome};
@@ -15,15 +15,17 @@ use crate::progress::Meter;
 use crate::text::{quoted, Count};
 
 const CODEC: Opt = Opt::value("--codec");
+const FORMAT: Opt = Opt::value("--format");
 const THREADS: Opt = Opt::value("--threads");
 
-pub(crate) const OPTIONS: &[Opt] = &[CODEC, QUALITY, THREADS, OUTPUT, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[CODEC, FORMAT, QUALITY, THREADS, OUTPUT, FORCE];
 
 pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Failure> {
     let path = args.take_file()?;
     let output = args.take_output()?;
-    let codec = take_codec(&mut args, &output)?;
+    let (codec, container) = take_codec(&mut args, &output)?;
     let mut settings = ConverterSettings::new(codec);
+    settings.container = Some(container);
     if let Some(quality) = args.take(QUALITY.name) {
         let quality = quality.to_str().and_then(|quality| quality.parse().ok());
         let quality = quality.filter(|quality| (1..=10).contains(quality));
@@ -41,9 +43,13 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let mut converter = Converter::open(&path).map_err(|error| Failure::read_decrypted(&path, &error))?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     // This can take a long time, so people must have it before.
-    write_losses(&converter.losses(codec), input::has_signatures(&path), stdout)
-        .and_then(|()| stdout.flush())
-        .map_err(Failure::Stdout)?;
+    write_losses(
+        &converter.losses(codec, container),
+        input::has_signatures(&path),
+        stdout,
+    )
+    .and_then(|()| stdout.flush())
+    .map_err(Failure::Stdout)?;
     let mut meter = Meter::new();
     let result = converter.run(output.part(), settings, |progress| meter.show(progress));
     drop(meter);
@@ -52,15 +58,34 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     write_lost_pictures(converter.lost_pictures(), stdout)
 }
 
-/// Reads the codec. The name of the output must be right for it, since programs rely on this name.
-fn take_codec(args: &mut Args, output: &Path) -> Result<VideoCodec, Failure> {
-    let codec = args.take(CODEC.name);
+/// Reads the codec and the format. The name of the output must be right for them, since programs rely on this name.
+fn take_codec(args: &mut Args, output: &Path) -> Result<(VideoCodec, Container), Failure> {
     let is_named = |end: &str| {
         let extension = output.extension();
         extension.is_some_and(|extension| extension.eq_ignore_ascii_case(end))
     };
-    let codec = match codec {
-        None if is_named("mp4") => VideoCodec::H264,
+    let named = if is_named("mp4") || is_named("m4v") {
+        Some(Container::Mp4)
+    } else {
+        is_named("webm").then_some(Container::WebM)
+    };
+    let format = match args.take(FORMAT.name) {
+        None => None,
+        Some(format) => match format.to_ascii_lowercase().to_str() {
+            Some("webm") => Some(Container::WebM),
+            Some("mp4") => Some(Container::Mp4),
+            _ => {
+                let format = quoted(format.as_ref());
+                return Err(args.usage(&format!("{format} is not one of the formats: webm and mp4")));
+            }
+        },
+    };
+    if format.is_some() && named.is_some() && format != named {
+        return Err(args.usage("the name of the output ends as the one of another format"));
+    }
+    let container = format.or(named);
+    let codec = match args.take(CODEC.name) {
+        None if container == Some(Container::Mp4) => VideoCodec::H264,
         None => return Err(args.usage("the codec is needed, with \"--codec\"")),
         Some(codec) => match codec.to_ascii_lowercase().to_str() {
             Some("vp8") => VideoCodec::Vp8,
@@ -73,16 +98,11 @@ fn take_codec(args: &mut Args, output: &Path) -> Result<VideoCodec, Failure> {
             }
         },
     };
-    let (container, wrong_end) = match codec {
-        VideoCodec::H264 => ("an MP4", "webm"),
-        _ => ("a WebM", "mp4"),
-    };
-    if is_named(wrong_end) {
-        return Err(args.usage(&format!(
-            "{codec} makes {container} file, so its name cannot end with .{wrong_end}"
-        )));
+    let container = container.unwrap_or_else(|| Container::for_output(None, codec));
+    if !container.supports(codec) {
+        return Err(args.usage("WebM files cannot have H.264: use a name that ends with .mp4, or another codec"));
     }
-    Ok(codec)
+    Ok((codec, container))
 }
 
 fn write_losses(losses: &Losses, signatures: bool, stdout: &mut dyn Write) -> io::Result<()> {

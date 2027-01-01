@@ -258,7 +258,7 @@ static bool convert(const char* path, const char* output_path)
 		return false;
 
 	XmfConverter_SetCodec(converter, XMF_RECORDER_CODEC_H264);
-	if (XmfConverter_GetLosses(converter) & XMF_CONVERTER_LOSS_SOUND)
+	if (XmfConverter_GetLosses(converter, output_path) & XMF_CONVERTER_LOSS_SOUND)
 		puts("The new file will have no sound.");
 
 	// The third argument is a function that gets the progress, and can cancel.

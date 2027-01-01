@@ -324,13 +324,17 @@ What is damaged is left out without telling it: use "cadeau check" before.
 pub(crate) const CONVERT: &str = r#"Copies a recording with another video codec. The rest stays as it is, if the
 new file can have it.
 
-Usage: cadeau convert FILE -o OUTPUT [--codec CODEC] [--quality QUALITY]
-                      [--threads THREADS]
+Usage: cadeau convert FILE -o OUTPUT [--codec CODEC] [--format FORMAT]
+                      [--quality QUALITY] [--threads THREADS]
 
 Options:
-      --codec CODEC      vp8, vp9 or av1 to make a WebM file, or h264 to make
-                         an MP4 file. It is only needed if the name of the
-                         output does not end with .mp4
+      --codec CODEC      vp8, vp9, av1 or h264. MP4 files can have all of them,
+                         and WebM files all but h264. Without this option, MP4
+                         files get h264, and WebM files need it
+      --format FORMAT    webm or mp4. It is only needed if the name of the
+                         output does not end with .webm, .mp4 or .m4v. Without
+                         both, h264 makes an MP4 file, and the others a WebM
+                         file
       --quality QUALITY  From 1 to 10. The size of the video is proportional to
                          it. The default is 5
       --threads THREADS  Largest number of threads, from 1 to 8. With 0, the
@@ -343,9 +347,10 @@ Options:
 This encodes all the pictures again, which takes time and loses some quality.
 Before it starts, this tells what the copy will not have. MP4 files can only
 have one sound, in Opus, the events and the tags: no subtitles or chapters. Old
-Apple devices play them without the sound. From MP4 files that other programs
-made, sound in AAC and subtitles are not copied, and this does not tell it.
-The recording does not change.
+Apple devices play them without the sound, and fewer players know vp8, vp9 and
+av1 in MP4 files than h264. From MP4 files that other programs made, sound in
+AAC and subtitles are not copied, and this does not tell it. The recording does
+not change.
 
 The exit code is 3 when damaged pictures were left out.
 Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)

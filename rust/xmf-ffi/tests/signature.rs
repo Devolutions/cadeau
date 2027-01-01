@@ -403,7 +403,7 @@ fn mp4_copies_ignore_the_signatures() {
             let converter = XmfConverter_Open(path.as_ptr(), &mut error);
             assert_eq!(error, 0);
             assert!(XmfConverter_SetCodec(converter, H264));
-            assert_eq!(XmfConverter_GetLosses(converter), 0);
+            assert_eq!(XmfConverter_GetLosses(converter, ptr::null()), 0);
             let copy = directory.path("a.mp4");
             assert_eq!(XmfConverter_Run(converter, copy.as_ptr(), None, ptr::null_mut()), 0);
             XmfConverter_Close(converter);

@@ -60,7 +60,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | `still` | Tells when nothing happens, for instance so that the web player can skip it |
 | `cut`, `join`, `split`, `shorten` | Edit WebM files without encoding them again |
 | `remux` | Makes a copy where players can seek, from a recording that was interrupted or that a browser made. Also copies Matroska files to WebM |
-| `convert` | Makes a copy with another video codec: VP8, VP9 or AV1 in WebM, or H.264 in MP4 |
+| `convert` | Makes a copy with another video codec: VP8, VP9 or AV1 in WebM or MP4, or H.264 in MP4 |
 | `hide` | Makes a copy where areas of the pictures are black, a time is silent, or some texts are removed, for instance when a password was recorded. It tells what the copy still has |
 | `check`, `repair` | Tell what is damaged, and copy the rest |
 | `verify` | Tells whether a signed recording is complete and unchanged. Only the recording itself proves it: copies have no signatures |

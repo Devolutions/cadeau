@@ -28,6 +28,7 @@ XmfConverter_GetLostPictures
 XmfConverter_Open
 XmfConverter_Run
 XmfConverter_SetCodec
+XmfConverter_SetFormat
 XmfConverter_SetFrameRate
 XmfConverter_SetKeyFrameInterval
 XmfConverter_SetQuality

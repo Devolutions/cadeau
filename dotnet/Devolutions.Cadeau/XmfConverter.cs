@@ -6,6 +6,22 @@ using System.Threading;
 
 namespace Devolutions.Cadeau
 {
+    /// <summary>Format of a new file of <see cref="XmfConverter"/>.</summary>
+    public enum XmfConverterFormat : uint
+    {
+        /// <summary>
+        /// The name of the new file tells it: MP4 for ".mp4" and ".m4v", and WebM for ".webm". With another name, it is MP4 for H.264,
+        /// and WebM for the other codecs.
+        /// </summary>
+        Auto = 0,
+
+        /// <summary>WebM cannot have H.264.</summary>
+        WebM = 1,
+
+        /// <summary>Fewer players know VP8, VP9 and AV1 in MP4 than H.264.</summary>
+        Mp4 = 2,
+    }
+
     /// <summary>What a new file of <see cref="XmfConverter"/> cannot have.</summary>
     [Flags]
     public enum XmfConverterLosses : uint
@@ -37,10 +53,10 @@ namespace Devolutions.Cadeau
 
     /// <summary>
     /// Encodes the video of a recording again with another codec, and copies the rest: for example VP8 in WebM to H.264 in MP4, or
-    /// to AV1 in WebM. A converter can be used from any thread, but only by one at a time.
+    /// to AV1 in WebM or MP4. A converter can be used from any thread, but only by one at a time.
     /// </summary>
     /// <remarks>
-    /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). Each picture loses some quality, as with any encoder. All the
+    /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (also H.264). Each picture loses some quality, as with any encoder. All the
     /// pictures are kept, with their times.
     /// </remarks>
     public sealed class XmfConverter : IDisposable
@@ -72,6 +88,10 @@ namespace Devolutions.Cadeau
             [return: MarshalAs(UnmanagedType.U1)]
             public static extern bool SetCodec(ConverterHandle converter, uint codec);
 
+            [DllImport(Lib, EntryPoint = "XmfConverter_SetFormat")]
+            [return: MarshalAs(UnmanagedType.U1)]
+            public static extern bool SetFormat(ConverterHandle converter, uint format);
+
             [DllImport(Lib, EntryPoint = "XmfConverter_SetQuality")]
             [return: MarshalAs(UnmanagedType.U1)]
             public static extern bool SetQuality(ConverterHandle converter, uint quality);
@@ -89,7 +109,7 @@ namespace Devolutions.Cadeau
             public static extern bool SetThreads(ConverterHandle converter, uint threads);
 
             [DllImport(Lib, EntryPoint = "XmfConverter_GetLosses")]
-            public static extern uint GetLosses(ConverterHandle converter);
+            public static extern uint GetLosses(ConverterHandle converter, byte[] outputPath);
 
             [DllImport(Lib, EntryPoint = "XmfConverter_Run")]
             public static extern int Run(ConverterHandle converter, byte[] outputPath, XmfProgress.Function progress, IntPtr context);
@@ -115,11 +135,15 @@ namespace Devolutions.Cadeau
             }
         }
 
-        /// <summary>
-        /// Chooses the new codec, and so the format of the new file: MP4 for H.264, and WebM for the others. The default is VP8.
-        /// </summary>
+        /// <summary>Chooses the new codec. The default is VP8.</summary>
         /// <returns>False if the value is unknown.</returns>
         public bool SetCodec(XmfRecorderCodec codec) => Ffi.SetCodec(this.handle, (uint)codec);
+
+        /// <summary>
+        /// Chooses the format of the new file, whatever its name is. The default is <see cref="XmfConverterFormat.Auto"/>.
+        /// </summary>
+        /// <returns>False if the value is unknown.</returns>
+        public bool SetFormat(XmfConverterFormat format) => Ffi.SetFormat(this.handle, (uint)format);
 
         /// <summary>Sets the quality, from 1 to 10. The default is 5.</summary>
         /// <returns>False for another value.</returns>
@@ -152,7 +176,7 @@ namespace Devolutions.Cadeau
         public bool SetThreads(uint threads) => Ffi.SetThreads(this.handle, threads);
 
         /// <summary>
-        /// What the new file cannot have, for the codec that is set. MP4 files can have one sound, which must be in Opus, the events,
+        /// Tells what the new file cannot have, for the codec and the format that are set. MP4 files can have one sound, which must be in Opus, the events,
         /// and the tags about the whole file. They cannot have the rest, such as chapters and subtitles. Old Apple devices do not play
         /// Opus in MP4 files: they show the video without sound, and this is not a loss here.
         /// </summary>
@@ -160,7 +184,15 @@ namespace Devolutions.Cadeau
         /// This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events of more than
         /// 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
         /// </remarks>
-        public XmfConverterLosses Losses => (XmfConverterLosses)Ffi.GetLosses(this.handle);
+        /// <param name="outputPath">
+        /// The one that <see cref="Run"/> will get, since its name can tell the format. The file does not have to exist. Null counts as a
+        /// name without a known end.
+        /// </param>
+        public XmfConverterLosses GetLosses(string outputPath)
+        {
+            byte[] path = outputPath == null ? null : Encoding.UTF8.GetBytes(outputPath + "\0");
+            return (XmfConverterLosses)Ffi.GetLosses(this.handle, path);
+        }
 
         /// <summary>
         /// How many pictures of the recording the last <see cref="Run"/> could not decode. They are left out, and the one before stays
@@ -176,13 +208,17 @@ namespace Devolutions.Cadeau
         /// exception, there is no new file, and one that was there before is the same.
         /// </remarks>
         /// <param name="outputPath">
-        /// Path of the new file. One that is already there is replaced, but it cannot be the recording.
+        /// Path of the new file. One that is already there is replaced, but it cannot be the recording. The end of the name can tell the
+        /// format, see <see cref="XmfConverterFormat"/>.
         /// </param>
         /// <param name="progress">
         /// Receives a number from 0 to 1, several times per second. If it throws an exception, the conversion stops, and this method
         /// throws the same one.
         /// </param>
         /// <param name="cancellationToken">Stops the conversion.</param>
+        /// <exception cref="InvalidOperationException">
+        /// The new file would be WebM with H.264, which is not possible. Nothing is written.
+        /// </exception>
         /// <exception cref="OperationCanceledException">The token stopped the conversion.</exception>
         /// <exception cref="XmfWebMException">The recording cannot be read, or the new file cannot be written.</exception>
         /// <exception cref="XmfDecodeException">
@@ -200,6 +236,12 @@ namespace Devolutions.Cadeau
                 (report, context) => Ffi.Run(this.handle, path, report, context),
                 progress,
                 cancellationToken);
+            if (result == (int)XmfWebMError.Argument)
+            {
+                // The other arguments are always right.
+                throw new InvalidOperationException("WebM files cannot have H.264. Use a name that ends with .mp4, or another codec.");
+            }
+
             if (result < 0)
             {
                 throw XmfProgress.ToException(result);

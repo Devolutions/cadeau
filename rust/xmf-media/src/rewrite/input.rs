@@ -80,10 +80,7 @@ impl Input {
             }
             Container::Mp4 => {
                 let recording = Recording::parse(file).map_err(Error::Mp4)?;
-                let codec = match recording.codec() {
-                    xmf_mp4::Codec::H264 => VideoCodec::H264,
-                    _ => return Err(Error::UnsupportedCodec.into()),
-                };
+                let codec = VideoCodec::from_mp4(recording.codec()).ok_or(Error::UnsupportedCodec)?;
                 let header = movie_header(&recording);
                 let mut extras = SegmentHeader::new("");
                 let size = Dimensions::new(1, 1);

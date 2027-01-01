@@ -14,10 +14,10 @@ use crate::clock::{self, ProgressTimer};
 use crate::file::Source;
 use crate::picture::to_size;
 use crate::{
-    add_to_webm, rewrite_file, rewrite_to, webm_track, Chroma, Colors, CopyEncoder, EncodeError, EncodedPicture,
-    EncoderInput, EncoderSettings, Error, FileHeader, FileSource, Group, Loss, Mp4Extras, Part, PartEncoders, Parts,
-    Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec,
-    VideoDecoder, VideoFile,
+    add_to_webm, rewrite_file, rewrite_to, webm_track, Chroma, Colors, Container, CopyEncoder, EncodeError,
+    EncodedPicture, EncoderInput, EncoderSettings, Error, FileHeader, FileSource, Group, Loss, Mp4Extras, Part,
+    PartEncoders, Parts, Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError,
+    Summary, VideoCodec, VideoDecoder, VideoFile,
 };
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -29,8 +29,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConverterSettings {
-    /// The new codec. H.264 goes to MP4, and the others to WebM.
+    /// The new codec.
     pub codec: VideoCodec,
+    /// Format of the new file. By default, its name tells it, if it has one: see [`Container::for_output`].
+    pub container: Option<Container>,
     /// From 1 to 10. The bitrate is proportional to it.
     pub quality: u32,
     /// Frames per second that the bitrate is for, from 1 to 30. All the pictures are kept, even if there are more.
@@ -55,12 +57,41 @@ impl ConverterSettings {
     pub fn new(codec: VideoCodec) -> Self {
         Self {
             codec,
+            container: None,
             quality: 5,
             frame_rate: 24,
             key_frame_interval: 10_000,
             threads: None,
             date_utc_ns: None,
         }
+    }
+}
+
+impl Container {
+    /// Returns the format of a new file from the end of its name: MP4 for `.mp4` and `.m4v`, and WebM for `.webm`.
+    ///
+    /// With another name, or with none, it is the usual one of the codec: MP4 for H.264, and WebM for the others.
+    #[must_use]
+    pub fn for_output(output: Option<&Path>, codec: VideoCodec) -> Self {
+        let extension = output.and_then(Path::extension);
+        let is_one_of = |ends: &[&str]| {
+            extension.is_some_and(|extension| ends.iter().any(|end| extension.eq_ignore_ascii_case(end)))
+        };
+        if is_one_of(&["mp4", "m4v"]) {
+            Self::Mp4
+        } else if is_one_of(&["webm"]) {
+            Self::WebM
+        } else if codec == VideoCodec::H264 {
+            Self::Mp4
+        } else {
+            Self::WebM
+        }
+    }
+
+    /// Tells whether a file of this format can have this codec. Only WebM with H.264 is not possible.
+    #[must_use]
+    pub fn supports(self, codec: VideoCodec) -> bool {
+        self == Self::Mp4 || codec != VideoCodec::H264
     }
 }
 
@@ -134,11 +165,11 @@ impl Converter {
         })
     }
 
-    /// Returns what a file with this codec cannot have.
+    /// Returns what a file of this format, with this codec, cannot have.
     ///
     /// Encoding again also loses some quality, whatever the codec is.
     #[must_use]
-    pub fn losses(&self, codec: VideoCodec) -> Losses {
+    pub fn losses(&self, codec: VideoCodec, container: Container) -> Losses {
         let mut losses = Losses {
             colors: self.samples.is_some_and(|(bit_depth, chroma)| {
                 bit_depth > 8
@@ -156,7 +187,7 @@ impl Converter {
                 let mut videos = header.tracks.iter().filter_map(video_settings);
                 losses.transparency = videos.next().is_some_and(|video| video.has_alpha);
                 losses.attachments = !reader.attachments().is_empty();
-                if codec == VideoCodec::H264 {
+                if container == Container::Mp4 {
                     let extras = Mp4Extras::from_webm(header);
                     for (index, track) in header.tracks.iter().enumerate() {
                         let number = header.track_number(index);
@@ -195,14 +226,18 @@ impl Converter {
     ///
     /// # Errors
     ///
-    /// Fails with [`RewriteError::Cancelled`] when the caller cancels, with [`EncodeError::Unsupported`] when the codec does not
+    /// Fails with [`RewriteError::Container`] when the format cannot have the codec, before anything is read or written, with
+    /// [`RewriteError::Cancelled`] when the caller cancels, with [`EncodeError::Unsupported`] when the codec does not
     /// support the size of a picture, and for the reasons of [`rewrite_file`].
     pub fn run(
         &mut self,
         output: impl AsRef<Path>,
-        settings: ConverterSettings,
+        mut settings: ConverterSettings,
         progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<(), RewriteError> {
+        settings
+            .container
+            .get_or_insert_with(|| Container::for_output(Some(output.as_ref()), settings.codec));
         self.convert(settings, progress, |source, conversion| {
             rewrite_file(source, output, conversion).map(|summary| ((), summary))
         })
@@ -232,11 +267,18 @@ impl Converter {
         rewrite: impl FnOnce(FileSource, &mut Conversion<P>) -> Result<(T, Summary), RewriteError>,
     ) -> Result<T, RewriteError> {
         self.lost_pictures = 0;
+        let container = settings
+            .container
+            .unwrap_or_else(|| Container::for_output(None, settings.codec));
+        if !container.supports(settings.codec) {
+            return Err(RewriteError::Container);
+        }
         let mut conversion = Conversion {
             encoders: Arc::new(ConversionEncoders {
                 settings,
                 videos: Mutex::default(),
             }),
+            container,
             duration_ns: self.file.duration_ns(),
             progress,
             last_progress: ProgressTimer::default(),
@@ -273,6 +315,7 @@ struct ConversionEncoders {
 
 struct Conversion<F> {
     encoders: Arc<ConversionEncoders>,
+    container: Container,
     /// Duration of the recording, only to choose the room for the cues.
     duration_ns: Option<u64>,
     progress: F,
@@ -310,10 +353,14 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
         let first = self.encoders.videos().values().next().copied();
         let (size, colors) = first.ok_or(EncodeError::Failed)?;
         let codec = self.encoders.settings.codec;
-        if codec == VideoCodec::H264 {
-            let mut video = xmf_mp4::VideoTrack::new(xmf_mp4::Codec::H264);
+        let mut known = primaries_and_transfer(&header);
+        if codec == VideoCodec::Av1 && known.contains(&None) {
+            known = usual_primaries_and_transfer(colors);
+        }
+        let [primaries, transfer] = known;
+        if self.container == Container::Mp4 {
+            let mut video = xmf_mp4::VideoTrack::new(codec.to_mp4());
             video.colour = colors.to_mp4().map(|mut colour| {
-                let [primaries, transfer] = primaries_and_transfer(&header);
                 keep_known(&mut colour.primaries, primaries);
                 keep_known(&mut colour.transfer_characteristics, transfer);
                 colour
@@ -332,11 +379,6 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
         }
         let mut new = webm_track(codec, size, packet, colors).ok_or(EncodeError::Failed)?;
         if let Some(colour) = new.video_settings_mut().and_then(|video| video.colour.as_mut()) {
-            let mut known = primaries_and_transfer(&header);
-            if codec == VideoCodec::Av1 && known.contains(&None) {
-                known = usual_primaries_and_transfer(colors);
-            }
-            let [primaries, transfer] = known;
             keep_known(colour.primaries.get_or_insert(UNKNOWN_COLOR.into()), primaries);
             keep_known(
                 colour.transfer_characteristics.get_or_insert(UNKNOWN_COLOR.into()),

@@ -345,8 +345,12 @@ ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
 ## Convert
 
 `XmfConverter` encodes the video again with another codec: for example VP8 in WebM to H.264 in MP4, which more devices can play. The pictures
-lose some quality, and a long recording takes minutes, although several threads share it: `SetThreads` limits their number. MP4 files cannot have chapters, subtitles or a second sound, so ask before it is
-too late. Their sound is in Opus, which old Apple devices do not play in MP4 files. An encrypted recording must be decrypted first.
+lose some quality, and a long recording takes minutes, although several threads share it: `SetThreads` limits their number. An encrypted
+recording must be decrypted first.
+
+The name of the new file tells its format, unless `SetFormat` chooses it. `.mp4` works with all the codecs, although fewer players know VP8,
+VP9 and AV1 there than H.264. `.webm` works with all but H.264. MP4 files cannot have chapters, subtitles or a second sound, so ask before it
+is too late. Their sound is in Opus, which old Apple devices do not play in MP4 files.
 
 ```c
 XmfConverter* converter = XmfConverter_Open(path, &error);
@@ -354,7 +358,7 @@ if (!converter)
 	return false;
 
 XmfConverter_SetCodec(converter, XMF_RECORDER_CODEC_H264);
-if (XmfConverter_GetLosses(converter) & XMF_CONVERTER_LOSS_SOUND)
+if (XmfConverter_GetLosses(converter, output_path) & XMF_CONVERTER_LOSS_SOUND)
 	puts("The new file will have no sound.");
 
 // The third argument is a function that gets the progress, and can cancel.
@@ -369,7 +373,7 @@ use std::ops::ControlFlow;
 fn convert(path: &str, output_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut converter = Converter::open(path)?;
     converter.set_codec(RecorderCodec::H264)?;
-    if converter.losses().sound {
+    if converter.losses(output_path).sound {
         println!("The new file will have no sound.");
     }
     converter.run(output_path, |progress| {
@@ -383,7 +387,7 @@ fn convert(path: &str, output_path: &str) -> Result<(), Box<dyn std::error::Erro
 ```csharp
 using var converter = new XmfConverter(path);
 converter.SetCodec(XmfRecorderCodec.H264);
-if (converter.Losses.HasFlag(XmfConverterLosses.Sound))
+if (converter.GetLosses(outputPath).HasFlag(XmfConverterLosses.Sound))
 {
     Console.WriteLine("The new file will have no sound.");
 }

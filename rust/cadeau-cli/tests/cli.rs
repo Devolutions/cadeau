@@ -1000,20 +1000,47 @@ fn recordings_can_have_another_codec() {
     let names = ["vp8", "vp9", "av1", "h264"];
     for (codec, from) in recordings::codecs().zip(names) {
         let path = folder.file("a", &recordings::recording(codec));
-        for to in names {
-            let output = folder.path(if to == "h264" { "b.mp4" } else { "b.webm" });
+        for (to, name) in [
+            ("vp8", "b.webm"),
+            ("vp9", "b.webm"),
+            ("av1", "b.webm"),
+            ("vp8", "b.mp4"),
+            ("vp9", "b.mp4"),
+            ("av1", "b.m4v"),
+            ("h264", "b.mp4"),
+        ] {
+            let output = folder.path(name);
             let result = to_file("convert", &path, &output, &["--codec", to, "--force"]);
             result.check_success();
             assert_eq!(result.stdout, "", "{from} to {to}");
             let info = with_file("info", &output, &["--json"]).stdout;
             assert!(info.contains(&format!("\"codec\": \"{to}\"")), "{from} to {to}: {info}");
+            let is_mp4 = fs::read(&output).unwrap()[4..8] == *b"ftyp";
+            assert_eq!(is_mp4, name != "b.webm", "{from} to {to}, {name}");
             check_picture(&folder, &output, "1.4", |_, _| recordings::level(7));
             check_picture(&folder, &output, "3.8", |_, _| recordings::level(19));
         }
     }
 
+    // The option is for other names.
+    let path = folder.file("a", &recordings::recording(VideoCodec::Vp8));
+    let output = folder.path("other");
+    for (options, is_mp4) in [
+        (&["--codec", "vp9"][..], false),
+        (&["--codec", "h264"], true),
+        (&["--format", "mp4"], true),
+        (&["--format", "MP4", "--codec", "vp9"], true),
+        (&["--format", "webm", "--codec", "av1"], false),
+    ] {
+        to_file("convert", &path, &output, &[options, &["--force"]].concat()).check_success();
+        assert_eq!(fs::read(&output).unwrap()[4..8] == *b"ftyp", is_mp4, "{options:?}");
+    }
+
     // What the copy cannot have is told, even if there is an error later.
     let path = folder.file("full.webm", &full(VideoCodec::Vp8));
+    let result = to_file("convert", &path, &folder.path("av1.mp4"), &["--codec", "av1"]);
+    result.check_success();
+    assert_eq!(result.stdout, "The copy will not have:\n  the chapters\n");
     let result = to_file("convert", &path, &folder.path("full.mp4"), &[]);
     result.check_success();
     assert_eq!(result.stdout, "The copy will not have:\n  the chapters\n");
@@ -1819,12 +1846,20 @@ fn wrong_command_lines_give_errors() {
             "\"vp7\" is not one of the codecs",
         ),
         (
-            &["convert", "a", "-o", "b.MP4", "--codec", "AV1"],
-            "AV1 makes a WebM file, so its name cannot end with .mp4",
+            &["convert", "a", "-o", "b.MP4", "--codec", "AV1", "--format", "webm"],
+            "the name of the output ends as the one of another format",
+        ),
+        (
+            &["convert", "a", "-o", "b", "--codec", "av1", "--format", "mkv"],
+            "\"mkv\" is not one of the formats: webm and mp4",
+        ),
+        (
+            &["convert", "a", "-o", "b", "--codec", "h264", "--format", "webm"],
+            "WebM files cannot have H.264: use a name that ends with .mp4, or another codec",
         ),
         (
             &["convert", "a", "-o", "b.webm", "--codec", "h264"],
-            "H.264 makes an MP4 file, so its name cannot end with .webm",
+            "WebM files cannot have H.264: use a name that ends with .mp4, or another codec",
         ),
         (&["convert", "a", "-o", "b.mp4", "--quality", "0"], "from 1 to 10"),
         (&["convert", "a", "-o", "b.mp4", "--quality", "11"], "from 1 to 10"),

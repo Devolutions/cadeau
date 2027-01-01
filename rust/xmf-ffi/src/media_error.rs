@@ -12,7 +12,7 @@ use crate::webm_types::{
     ERROR_CANCELLED, ERROR_INCOMPLETE_FILE, ERROR_INTERNAL, ERROR_INVALID_FILE, ERROR_NO_VIDEO, ERROR_OPEN, ERROR_READ,
     ERROR_WRITE,
 };
-use crate::{mp4_reader, webm_reader};
+use crate::{mp4_reader, webm_reader, webm_types};
 
 /// Returns a value of `XmfDecodeError`.
 pub(crate) fn decode_code(error: DecodeError) -> c_int {
@@ -56,6 +56,7 @@ pub(crate) fn rewrite_code(error: &RewriteError) -> c_int {
         RewriteError::Webm(_) | RewriteError::Mp4(_) => ERROR_INVALID_FILE,
         RewriteError::Unsupported(_) | RewriteError::Encode(EncodeError::Unsupported(_)) => ERROR_UNSUPPORTED,
         RewriteError::Encode(EncodeError::OutOfMemory) => ERROR_NO_MEMORY,
+        RewriteError::Container => webm_types::ERROR_ARGUMENT,
         RewriteError::InputChanged => ERROR_READ,
         RewriteError::Cancelled => ERROR_CANCELLED,
         _ => ERROR_INTERNAL,

@@ -15,10 +15,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use recordings::{codecs, webm_header, Encoder, Packet, TempFile, HEIGHT, WIDTH};
+use recordings::{codecs, containers, webm_header, Encoder, Packet, TempFile, HEIGHT, WIDTH};
 use xmf_media::{
-    rewrite_file, Converter, ConverterSettings, EncodeError, EncodedPicture, Group, Part, PartEncoders, Parts,
-    PictureBuffer, PictureEncoder, PictureFormat, Rewrite, RewriteError, Summary, VideoCodec, VideoDecoder, VideoFile,
+    rewrite_file, Container, Converter, ConverterSettings, EncodeError, EncodedPicture, Group, Part, PartEncoders,
+    Parts, PictureBuffer, PictureEncoder, PictureFormat, Rewrite, RewriteError, Summary, VideoCodec, VideoDecoder,
+    VideoFile,
 };
 use xmf_webm::{CodecId, Frame, Muxer, SegmentHeader, TextKind, Track, TrackSettings};
 
@@ -99,7 +100,18 @@ fn write(header: SegmentHeader, frames: &[OwnedFrame], is_event: impl Fn(xmf_web
 
 /// Converts a file. Returns the new one, with the number of pictures that were lost.
 fn convert(input: &Path, output: &Path, codec: VideoCodec, threads: usize) -> Result<(Vec<u8>, u64), RewriteError> {
+    convert_to(input, output, codec, None, threads)
+}
+
+fn convert_to(
+    input: &Path,
+    output: &Path,
+    codec: VideoCodec,
+    container: Option<Container>,
+    threads: usize,
+) -> Result<(Vec<u8>, u64), RewriteError> {
     let mut settings = ConverterSettings::new(codec);
+    settings.container = container;
     settings.threads = NonZeroUsize::new(threads);
     let mut converter = Converter::open(input)?;
     let mut last = 0;
@@ -109,6 +121,16 @@ fn convert(input: &Path, output: &Path, codec: VideoCodec, threads: usize) -> Re
         ControlFlow::Continue(())
     })?;
     Ok((fs::read(output).unwrap(), converter.lost_pictures()))
+}
+
+/// Returns the packets of the video, with their times and whether they are key frames.
+fn video_packets(path: &Path) -> Vec<(u64, bool, Vec<u8>)> {
+    let mut file = VideoFile::open(path).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = file.next_packet().unwrap() {
+        packets.push((packet.time_ns, packet.is_key_frame, packet.data.to_vec()));
+    }
+    packets
 }
 
 /// Returns the times of the key frames, in seconds, and the number of pictures. All of them must be right.
@@ -145,19 +167,28 @@ fn the_number_of_threads_does_not_change_the_file() {
         };
         for &to in others {
             let output = TempFile::new(&format!("threads-{from}-{to}"));
-            let one = convert(&input.0, &output.0, to, 1).unwrap();
-            assert_eq!(one.1, 0);
-            let (times, count) = key_frames(&output.0);
-            assert_eq!(count, usize::from(PICTURES), "{from} to {to}");
-            // Each part starts with one, whatever the encoder does between them.
-            for index in 0..PARTS as u64 {
-                assert!(times.contains(&(index * 60)), "{from} to {to}: {times:?}");
+            let mut packets = Vec::new();
+            for container in containers(to) {
+                let one = convert_to(&input.0, &output.0, to, Some(container), 1).unwrap();
+                assert_eq!(one.1, 0);
+                let (times, count) = key_frames(&output.0);
+                assert_eq!(count, usize::from(PICTURES), "{from} to {to} in {container:?}");
+                // Each part starts with one, whatever the encoder does between them.
+                for index in 0..PARTS as u64 {
+                    assert!(
+                        times.contains(&(index * 60)),
+                        "{from} to {to} in {container:?}: {times:?}"
+                    );
+                }
+                packets.push(video_packets(&output.0));
+                // Without a number, it depends on the computer.
+                for threads in [3, 100, 0] {
+                    let several = convert_to(&input.0, &output.0, to, Some(container), threads).unwrap();
+                    assert!(one == several, "{from} to {to} in {container:?} with {threads} threads");
+                }
             }
-            // Without a number, it depends on the computer.
-            for threads in [3, 100, 0] {
-                let several = convert(&input.0, &output.0, to, threads).unwrap();
-                assert!(one == several, "{from} to {to} with {threads} threads");
-            }
+            // Both formats have the same video.
+            assert!(packets.windows(2).all(|pair| pair[0] == pair[1]), "{from} to {to}");
         }
     }
 }

@@ -134,7 +134,7 @@ fn recordings_are_converted() {
                 assert!(XmfConverter_SetFrameRate(converter.0, 10));
                 assert!(XmfConverter_SetKeyFrameInterval(converter.0, 1000));
                 assert!(XmfConverter_SetThreads(converter.0, to * 2));
-                assert_eq!(XmfConverter_GetLosses(converter.0), 0);
+                assert_eq!(XmfConverter_GetLosses(converter.0, ptr::null()), 0);
             }
             let mut parts = Vec::new();
             let result = converter.run(&output, |part| {
@@ -156,7 +156,7 @@ fn recordings_are_converted() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
 fn losses_are_told() {
     let input = record("losses", 0, (64, 48));
     let mut reader = Reader::new(fs::File::open(&input.0).unwrap()).unwrap();
@@ -173,10 +173,56 @@ fn losses_are_told() {
     muxer.finalize().unwrap();
     let converter = Converter::open(&path).unwrap();
     let all = LOSS_SOUND | LOSS_TEXT | LOSS_CHAPTERS | LOSS_TAGS;
-    for (codec, losses) in [(H264, all), (1, 0)] {
+    // The name counts, unless a format is set.
+    for (codec, format, name, losses) in [
+        (H264, 0, None, all),
+        (1, 0, None, 0),
+        (1, 0, Some(c"new.webm"), 0),
+        (1, 0, Some(c"folder.mp4/new"), 0),
+        (1, 0, Some(c"new.mp4"), all),
+        (2, 0, Some(c"new.M4V"), all),
+        (1, 1, Some(c"new.mp4"), 0),
+        (1, 2, Some(c"new.webm"), all),
+        (1, 2, None, all),
+    ] {
+        let path = name.map_or(ptr::null(), |name| name.as_ptr());
         unsafe {
             assert!(XmfConverter_SetCodec(converter.0, codec));
-            assert_eq!(XmfConverter_GetLosses(converter.0), losses);
+            assert!(XmfConverter_SetFormat(converter.0, format));
+            assert_eq!(
+                XmfConverter_GetLosses(converter.0, path),
+                losses,
+                "{codec} {format} {name:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(all(feature = "av1", feature = "h264")), ignore = "needs AV1 and H.264")]
+fn the_name_or_the_option_tells_the_format() {
+    let input = record("format", 0, (64, 48));
+    let converter = Converter::open(&input).unwrap();
+    for codec in CODECS {
+        assert!(unsafe { XmfConverter_SetCodec(converter.0, codec) });
+        let usual = if codec == H264 { 2 } else { 1 };
+        for (name, named) in [("webm", 1), ("mp4", 2), ("other", usual)] {
+            let output = TempFile::new(&format!("format-{codec}.{name}"));
+            for format in 0..=2 {
+                assert!(unsafe { XmfConverter_SetFormat(converter.0, format) });
+                let expected = if format == 0 { named } else { format };
+                let result = converter.run(&output, |_| true);
+                if codec == H264 && expected == 1 {
+                    assert_eq!(result, ERROR_ARGUMENT, "{name}, {format}");
+                    assert!(!output.0.exists());
+                    continue;
+                }
+                assert_eq!(result, 0, "{codec}, {name}, {format}");
+                let start = fs::read(&output.0).unwrap()[4..8].to_vec();
+                assert_eq!(start == b"ftyp", expected == 2, "{codec}, {name}, {format}");
+                count(&output, codec);
+                fs::remove_file(&output.0).unwrap();
+            }
         }
     }
 }
@@ -207,17 +253,19 @@ fn wrong_arguments_are_refused() {
         assert_eq!(error, ERROR_ARGUMENT);
         XmfConverter_Close(null);
         assert!(!XmfConverter_SetCodec(null, 0));
+        assert!(!XmfConverter_SetFormat(null, 0));
         assert!(!XmfConverter_SetQuality(null, 5));
         assert!(!XmfConverter_SetFrameRate(null, 5));
         assert!(!XmfConverter_SetKeyFrameInterval(null, 5));
         assert!(!XmfConverter_SetThreads(null, 1));
-        assert_eq!(XmfConverter_GetLosses(null), 0);
+        assert_eq!(XmfConverter_GetLosses(null, ptr::null()), 0);
         assert_eq!(XmfConverter_GetLostPictures(null), 0);
         let path = output.text();
         assert_eq!(XmfConverter_Run(null, path.as_ptr(), None, null.cast()), ERROR_ARGUMENT);
 
         let converter = Converter::open(&input).unwrap();
         assert!(!XmfConverter_SetCodec(converter.0, 4));
+        assert!(!XmfConverter_SetFormat(converter.0, 3));
         assert!(!XmfConverter_SetQuality(converter.0, 0));
         assert!(!XmfConverter_SetQuality(converter.0, 11));
         assert!(!XmfConverter_SetFrameRate(converter.0, 0));

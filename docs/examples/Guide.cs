@@ -207,7 +207,7 @@ void Convert(string path, string outputPath)
 {
     using var converter = new XmfConverter(path);
     converter.SetCodec(XmfRecorderCodec.H264);
-    if (converter.Losses.HasFlag(XmfConverterLosses.Sound))
+    if (converter.GetLosses(outputPath).HasFlag(XmfConverterLosses.Sound))
     {
         Console.WriteLine("The new file will have no sound.");
     }

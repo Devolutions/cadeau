@@ -12,8 +12,8 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use recordings::{codecs, encode, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH};
-use xmf_media::{Converter, ConverterSettings, Losses, RedactArea, Redactor, VideoCodec, VideoFile};
+use recordings::{codecs, containers, encode, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH};
+use xmf_media::{Container, Converter, ConverterSettings, Losses, RedactArea, Redactor, VideoCodec, VideoFile};
 use xmf_webm::{
     CodecId, Frame, Muxer, Packet, Reader, SimpleTag, Tag, TagTarget, TextCue, TextKind, Track, TrackSettings,
 };
@@ -187,11 +187,15 @@ impl Extras {
 }
 
 fn convert(input: &Path, output: &Path, codec: VideoCodec) -> (Losses, u64) {
+    convert_to(input, output, codec, Container::for_output(None, codec))
+}
+
+fn convert_to(input: &Path, output: &Path, codec: VideoCodec, container: Container) -> (Losses, u64) {
+    let mut settings = ConverterSettings::new(codec);
+    settings.container = Some(container);
     let mut converter = Converter::open(input).unwrap();
-    converter
-        .run(output, ConverterSettings::new(codec), |_| ControlFlow::Continue(()))
-        .unwrap();
-    (converter.losses(codec), converter.lost_pictures())
+    converter.run(output, settings, |_| ControlFlow::Continue(())).unwrap();
+    (converter.losses(codec, container), converter.lost_pictures())
 }
 
 fn picture_times(path: &Path) -> Vec<u64> {
@@ -215,10 +219,15 @@ fn conversions_keep_sound_events_and_tags() {
         assert!(Extras::read(&input.0).is_same_as(&extras));
         for to in codecs() {
             let output = TempFile::new(&format!("extras-{from}-{to}"));
-            assert_eq!(convert(&input.0, &output.0, to), (Losses::default(), 0));
-            let copied = Extras::read(&output.0);
-            assert!(copied.is_same_as(&extras), "{from} to {to}: {copied:?}");
-            assert_eq!(picture_times(&output.0).len(), usize::from(PICTURES));
+            for container in containers(to) {
+                assert_eq!(convert_to(&input.0, &output.0, to, container), (Losses::default(), 0));
+                let copied = Extras::read(&output.0);
+                assert!(
+                    copied.is_same_as(&extras),
+                    "{from} to {to} in {container:?}: {copied:?}"
+                );
+                assert_eq!(picture_times(&output.0).len(), usize::from(PICTURES));
+            }
         }
     }
 }
@@ -340,7 +349,9 @@ fn what_mp4_cannot_have_is_told() {
         let output = TempFile::new(&format!("{name}-out"));
         assert_eq!(convert(&input.0, &output.0, VideoCodec::H264).0, losses, "{name}");
         assert_eq!(
-            Converter::open(&input.0).unwrap().losses(VideoCodec::Av1),
+            Converter::open(&input.0)
+                .unwrap()
+                .losses(VideoCodec::Av1, Container::WebM),
             Losses::default()
         );
     };

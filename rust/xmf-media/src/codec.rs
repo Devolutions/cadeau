@@ -38,6 +38,29 @@ impl VideoCodec {
         }
     }
 
+    /// Returns the codec of an MP4 track, or `None` if it is another one.
+    #[must_use]
+    pub fn from_mp4(codec: xmf_mp4::Codec) -> Option<Self> {
+        match codec {
+            xmf_mp4::Codec::Vp8 => Some(Self::Vp8),
+            xmf_mp4::Codec::Vp9 => Some(Self::Vp9),
+            xmf_mp4::Codec::Av1 => Some(Self::Av1),
+            xmf_mp4::Codec::H264 => Some(Self::H264),
+            _ => None,
+        }
+    }
+
+    /// Returns the codec of an MP4 track with this video.
+    #[must_use]
+    pub fn to_mp4(self) -> xmf_mp4::Codec {
+        match self {
+            Self::Vp8 => xmf_mp4::Codec::Vp8,
+            Self::Vp9 => xmf_mp4::Codec::Vp9,
+            Self::Av1 => xmf_mp4::Codec::Av1,
+            Self::H264 => xmf_mp4::Codec::H264,
+        }
+    }
+
     /// Tells whether decoding can start at a packet, and gives a picture then. H.264 must have start codes.
     ///
     /// This only reads the start of the packet. The rest can still be damaged.

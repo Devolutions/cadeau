@@ -1,7 +1,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use xmf_mp4::{Codec, Frames, Recording};
+use xmf_mp4::{Frames, Recording};
 use xmf_webm::{FrameCipher, Reader, TrackSettings};
 
 use crate::source::InputFile;
@@ -184,10 +184,7 @@ impl VideoFile {
             Colors::new(colour.matrix_coefficients.into(), colour.is_full_range)
         });
         let track = VideoTrack {
-            codec: match recording.codec() {
-                Codec::H264 => VideoCodec::H264,
-                _ => return Err(Error::UnsupportedCodec),
-            },
+            codec: VideoCodec::from_mp4(recording.codec()).ok_or(Error::UnsupportedCodec)?,
             display_size: None,
             colors,
         };

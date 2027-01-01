@@ -7,9 +7,9 @@
 
 /**
  * Encodes the video of a recording again with another codec, and copies the rest: for example VP8 in WebM to H.264 in MP4, or to
- * AV1 in WebM.
+ * AV1 in WebM or MP4.
  *
- * It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). Each picture loses some quality, as with any encoder. To change
+ * It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (also H.264). Each picture loses some quality, as with any encoder. To change
  * a file without this loss, see XmfWebMEdit.h, XmfWebM_Remux and XmfMp4_Remux.
  *
  * All the pictures are kept, with their times. If the size of the pictures changes, it changes in the new file too.
@@ -20,6 +20,20 @@
  * A converter can be used from any thread, but only by one at a time.
  */
 typedef struct xmf_converter XmfConverter;
+
+/** Format of the new file. More values can come later. */
+typedef enum
+{
+	/**
+	 * The name of the new file tells it: MP4 for ".mp4" and ".m4v", and WebM for ".webm". With another name, it is MP4 for H.264, and
+	 * WebM for the other codecs.
+	 */
+	XMF_CONVERTER_FORMAT_AUTO = 0,
+	/** WebM cannot have H.264. */
+	XMF_CONVERTER_FORMAT_WEBM = 1,
+	/** Fewer players know VP8, VP9 and AV1 in MP4 than H.264. */
+	XMF_CONVERTER_FORMAT_MP4 = 2,
+} XmfConverterFormat;
 
 /** What the new file cannot have. */
 typedef enum
@@ -69,12 +83,20 @@ extern "C"
 	XMF_EXPORT void XmfConverter_Close(XmfConverter* converter);
 
 	/**
-	 * Chooses the new codec, and so the format of the new file: MP4 for H.264, and WebM for the others.
+	 * Chooses the new codec.
 	 *
 	 * @param codec  An XmfRecorderCodec, see XmfRecorder.h. The default is VP8.
 	 * @return False if the value is unknown, or if this library was built without this codec.
 	 */
 	XMF_EXPORT bool XmfConverter_SetCodec(XmfConverter* converter, uint32_t codec);
+
+	/**
+	 * Chooses the format of the new file, whatever its name is.
+	 *
+	 * @param format  An XmfConverterFormat. The default is XMF_CONVERTER_FORMAT_AUTO.
+	 * @return False if the value is unknown.
+	 */
+	XMF_EXPORT bool XmfConverter_SetFormat(XmfConverter* converter, uint32_t format);
 
 	/** @param quality  From 1 to 10. The default is 5. @return False for another value. */
 	XMF_EXPORT bool XmfConverter_SetQuality(XmfConverter* converter, uint32_t quality);
@@ -110,16 +132,18 @@ extern "C"
 	XMF_EXPORT bool XmfConverter_SetThreads(XmfConverter* converter, uint32_t threads);
 
 	/**
-	 * Tells what the new file cannot have, for the codec that is set.
+	 * Tells what the new file cannot have, for the codec and the format that are set.
 	 *
 	 * MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the rest,
 	 * such as chapters and subtitles. Old Apple devices do not play Opus in MP4 files: they show the video without sound, and this
 	 * is not a loss here. This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events
 	 * of more than 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
 	 *
+	 * @param outputPath  The one that XmfConverter_Run will get, since its name can tell the format. The file does not have to exist.
+	 *                    NULL counts as a name without a known end.
 	 * @return A combination of XmfConverterLoss, or 0 if nothing is lost.
 	 */
-	XMF_EXPORT uint32_t XmfConverter_GetLosses(const XmfConverter* converter);
+	XMF_EXPORT uint32_t XmfConverter_GetLosses(const XmfConverter* converter, const char* outputPath);
 
 	/**
 	 * Writes the new file. This can take minutes for a long recording, so do not call it on the thread of a window.
@@ -130,10 +154,12 @@ extern "C"
 	 * Pictures that are damaged are left out, with those that need them, and the one before stays on the screen.
 	 *
 	 * @param outputPath  Path in UTF-8. On Windows, it can also be in the ANSI code page. A file that is already there is replaced, but
-	 *                    it cannot be the recording: this gives XMF_WEBM_ERROR_OPEN.
+	 *                    it cannot be the recording: this gives XMF_WEBM_ERROR_OPEN. The end of the name can tell the format, see
+	 *                    XmfConverterFormat.
 	 * @param progress    Can be NULL.
 	 * @param context     Given to progress.
-	 * @return 0, or an error. XMF_WEBM_ERROR_CANCELLED means that progress returned false, XMF_WEBM_ERROR_WRITE that the new file cannot
+	 * @return 0, or an error. XMF_WEBM_ERROR_ARGUMENT means that the new file would be WebM with H.264, which is not possible: use a
+	 *         name that ends with ".mp4", or another codec. Nothing is written then. XMF_WEBM_ERROR_CANCELLED means that progress returned false, XMF_WEBM_ERROR_WRITE that the new file cannot
 	 *         be written, XMF_WEBM_ERROR_INVALID_FILE that the recording has a damage that cannot be left out,
 	 *         and XMF_DECODE_ERROR_UNSUPPORTED that the codec does not support the size of a picture.
 	 */

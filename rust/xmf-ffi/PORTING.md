@@ -517,14 +517,16 @@ RFC 8032 and FIPS 180-4.
 
 `XmfConverter_*` are new. They are the C interface of `Converter` in `xmf-media`, which is a `Rewrite` that encodes every group. Each part of the recording has its own encoder.
 
+- The new file is WebM or MP4. Its name tells which one, or `XmfConverter_SetFormat`; with another name, H.264 goes to MP4 and the others to
+  WebM. MP4 can have all four codecs, with the same packets as WebM. H.264 in WebM is refused before anything is written.
 - The settings of the encoders are those of the recorder, but VP8 has a fixed speed, so that the same recording always gives the same file.
 - The samples go from the decoder to the encoder without a conversion, and the new file tells the same colors. When a recording tells
   nothing, the new file tells BT.709 with the full range, which is what older versions of the recorder wrote without telling it.
-- The primaries and the transfer function stay too. When a recording does not tell them, an AV1 file tells the usual ones of its matrix:
+- The primaries and the transfer function stay too. When a recording does not tell them, a file in AV1 tells the usual ones of its matrix:
   without them, Chromium shows it as BT.709.
 - Times that go back in a damaged recording are `XMF_WEBM_ERROR_INVALID_FILE`, and not a write error.
 - Pictures with more than 8 bits, 4:4:4 for another codec than VP9, and colors that the codec cannot tell are converted to those of the recorder.
-- The first size of a WebM file stays as it is. Later ones, and all those of H.264, are rounded up to even ones, as in the recorder.
+- The first size stays as it is. Later ones, and all those of H.264, are rounded up to even ones, as in the recorder.
 - The bitrate depends on the size of the pictures and on the settings, and not on the recording.
 - `XmfConverter_Run` has the first callback of the library. It is called on the same thread. `cadeau` and .NET keep a panic or an exception of the application, stop the
   conversion, and raise it again after it.
@@ -532,7 +534,7 @@ RFC 8032 and FIPS 180-4.
 - Encrypted recordings must be decrypted first.
 - `rewrite_file` changes the sound and the events of an MP4 file to the tracks and packets that they would be in WebM, and back
   (`extras.rs`). An MP4 file gets the first sound in Opus, the first WebVTT track for programs, and the tags about the whole file whose
-  names are all different. `XmfConverter_GetLosses` tells the rest. The title of a WebM file becomes the tag `TITLE`.
+  names are all different. `XmfConverter_GetLosses` tells the rest, and needs the name of the new file for that. The title of a WebM file becomes the tag `TITLE`.
 - When the sound of a WebM file starts after the first picture, the MP4 file has silence before it, since some players ignore a gap there.
 
 ### Threads

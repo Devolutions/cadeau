@@ -4,12 +4,14 @@ use core::fmt;
 use std::ffi::{c_int, CString};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::ptr;
 use std::time::Duration;
 
 use xmf_sys::{
     XmfConverter, XmfConverter_Close, XmfConverter_GetLosses, XmfConverter_GetLostPictures, XmfConverter_Open,
-    XmfConverter_Run, XmfConverter_SetCodec, XmfConverter_SetFrameRate, XmfConverter_SetKeyFrameInterval,
-    XmfConverter_SetQuality, XmfConverter_SetThreads, XMF_CONVERTER_LOSS_ATTACHMENTS, XMF_CONVERTER_LOSS_CHAPTERS,
+    XmfConverter_Run, XmfConverter_SetCodec, XmfConverter_SetFormat, XmfConverter_SetFrameRate,
+    XmfConverter_SetKeyFrameInterval, XmfConverter_SetQuality, XmfConverter_SetThreads, XMF_CONVERTER_FORMAT_AUTO,
+    XMF_CONVERTER_FORMAT_MP4, XMF_CONVERTER_FORMAT_WEBM, XMF_CONVERTER_LOSS_ATTACHMENTS, XMF_CONVERTER_LOSS_CHAPTERS,
     XMF_CONVERTER_LOSS_COLORS, XMF_CONVERTER_LOSS_OTHER_VIDEO, XMF_CONVERTER_LOSS_SOUND, XMF_CONVERTER_LOSS_TAGS,
     XMF_CONVERTER_LOSS_TEXT, XMF_CONVERTER_LOSS_TRANSPARENCY,
 };
@@ -26,6 +28,8 @@ pub enum ConverterError {
     File(WebmError),
     /// About the pictures. [`DecodeError::Unsupported`] is also for a size that the new codec does not support.
     Picture(DecodeError),
+    /// The new file would be WebM with H.264, which is not possible.
+    Format,
     /// The function that receives the progress stopped it.
     Cancelled,
 }
@@ -35,7 +39,7 @@ impl std::error::Error for ConverterError {
         match self {
             Self::File(error) => Some(error),
             Self::Picture(error) => Some(error),
-            Self::Cancelled => None,
+            Self::Format | Self::Cancelled => None,
         }
     }
 }
@@ -45,6 +49,7 @@ impl fmt::Display for ConverterError {
         f.write_str(match self {
             Self::File(_) => "failed to read the recording, or to write the new one",
             Self::Picture(_) => "failed to convert the pictures",
+            Self::Format => "WebM files cannot have H.264: use a name that ends with .mp4, or another codec",
             Self::Cancelled => "the conversion was cancelled",
         })
     }
@@ -62,6 +67,21 @@ impl ConverterError {
         }
         Ok(())
     }
+}
+
+/// Format of the new file. See [`Converter::set_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ConverterFormat {
+    /// The name of the new file tells it: MP4 for `.mp4` and `.m4v`, and WebM for `.webm`.
+    ///
+    /// With another name, it is MP4 for H.264, and WebM for the other codecs.
+    #[default]
+    Auto,
+    /// WebM, which cannot have H.264.
+    WebM,
+    /// MP4. Fewer players know VP8, VP9 and AV1 in MP4 than H.264.
+    Mp4,
 }
 
 /// What the new file cannot have. See [`Converter::losses`].
@@ -83,9 +103,9 @@ pub struct ConverterLosses {
 }
 
 /// Encodes the video of a recording again with another codec, and copies the rest: for example VP8 in WebM to H.264 in MP4, or to
-/// AV1 in WebM.
+/// AV1 in WebM or MP4.
 ///
-/// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). Each picture loses some quality, as with any encoder. All the
+/// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (also H.264). Each picture loses some quality, as with any encoder. All the
 /// pictures are kept, with their times.
 ///
 /// # Examples
@@ -99,7 +119,7 @@ pub struct ConverterLosses {
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut converter = Converter::open("recording.webm")?;
 /// converter.set_codec(RecorderCodec::H264)?;
-/// if converter.losses().sound {
+/// if converter.losses("recording.mp4").sound {
 ///     println!("The new file will have no sound.");
 /// }
 /// converter.run("recording.mp4", |progress| {
@@ -134,10 +154,21 @@ impl Converter {
         Ok(Self { ptr })
     }
 
-    /// Chooses the new codec, and so the format of the new file: MP4 for H.264, and WebM for the others. The default is VP8.
+    /// Chooses the new codec. The default is VP8.
     pub fn set_codec(&mut self, codec: RecorderCodec) -> Result<(), ConverterError> {
         // SAFETY: The converter is valid.
         accepted(unsafe { XmfConverter_SetCodec(self.ptr, codec.to_raw()) })
+    }
+
+    /// Chooses the format of the new file, whatever its name is. The default is [`ConverterFormat::Auto`].
+    pub fn set_format(&mut self, format: ConverterFormat) -> Result<(), ConverterError> {
+        let format = match format {
+            ConverterFormat::Auto => XMF_CONVERTER_FORMAT_AUTO,
+            ConverterFormat::WebM => XMF_CONVERTER_FORMAT_WEBM,
+            ConverterFormat::Mp4 => XMF_CONVERTER_FORMAT_MP4,
+        };
+        // SAFETY: The converter is valid.
+        accepted(unsafe { XmfConverter_SetFormat(self.ptr, format) })
     }
 
     /// Sets the quality, from 1 to 10. The default is 5.
@@ -175,7 +206,9 @@ impl Converter {
         accepted(unsafe { XmfConverter_SetThreads(self.ptr, threads) })
     }
 
-    /// Tells what the new file cannot have, for the codec that is set.
+    /// Tells what the new file cannot have, for the codec and the format that are set.
+    ///
+    /// `path` is the one that [`run`](Self::run) will get, since its name can tell the format. The file does not have to exist.
     ///
     /// MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the
     /// rest, such as chapters and subtitles. Old Apple devices do not play Opus in MP4 files: they show the video without sound,
@@ -183,9 +216,12 @@ impl Converter {
     ///
     /// This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events of more than
     /// 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
-    pub fn losses(&self) -> ConverterLosses {
-        // SAFETY: The converter is valid.
-        let losses = unsafe { XmfConverter_GetLosses(self.ptr) };
+    pub fn losses(&self, path: impl AsRef<Path>) -> ConverterLosses {
+        // `run` refuses the paths that are not possible.
+        let path = c_path(path.as_ref()).ok();
+        let path = path.as_ref().map_or(ptr::null(), |path| path.as_ptr());
+        // SAFETY: The converter is valid, and the path is null or a null-terminated string.
+        let losses = unsafe { XmfConverter_GetLosses(self.ptr, path) };
         let has = |flag: u32| losses & flag != 0;
         ConverterLosses {
             sound: has(XMF_CONVERTER_LOSS_SOUND),
@@ -206,6 +242,9 @@ impl Converter {
     /// The new file appears when it is complete: until then, it is in the same folder with `.part` after its name. After an error,
     /// there is no new file, and one that was there before is the same. It cannot be the recording.
     ///
+    /// The end of the name can tell the format, see [`ConverterFormat`]. H.264 in WebM gives [`ConverterError::Format`], and nothing
+    /// is written.
+    ///
     /// `progress` receives a number from 0 to 1 several times per second. [`ControlFlow::Break`] stops the conversion with
     /// [`ConverterError::Cancelled`].
     pub fn run(
@@ -218,7 +257,11 @@ impl Converter {
             // SAFETY: The converter is valid, and the path is a null-terminated string. The function can be called with the context.
             unsafe { XmfConverter_Run(self.ptr, path.as_ptr(), Some(function), context) }
         });
-        ConverterError::check(result)?;
+        ConverterError::check(result).map_err(|error| match error {
+            // The other arguments are always right.
+            ConverterError::File(WebmError::BadArgument) => ConverterError::Format,
+            error => error,
+        })?;
         // SAFETY: The converter is valid.
         Ok(unsafe { XmfConverter_GetLostPictures(self.ptr) })
     }
