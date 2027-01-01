@@ -64,7 +64,7 @@ pub struct DesktopPacket<'a> {
     /// The NAL units, with start codes.
     pub data: &'a [u8],
     /// Whether the frame can be decoded without the previous ones. With two views, the next frame of the other view
-    /// does not need the previous ones either.
+    /// does not need the previous ones either. A new decoder must still start with a key frame of the main view.
     pub is_key_frame: bool,
     /// The parts of the picture that are not the same as in the previous frame of the same view.
     pub changed: &'a [Area],

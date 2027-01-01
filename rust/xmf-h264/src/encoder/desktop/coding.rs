@@ -201,10 +201,12 @@ impl SliceCoder<'_> {
                 _ => control.quantizer(),
             } + raised;
             let offset = plan.offsets.get(index).map_or(0, |&offset| i32::from(offset));
-            let quantizer = (quantizer + offset).clamp(LOWEST_QUANTIZER, HIGHEST_QUANTIZER);
+            let mut quantizer = (quantizer + offset).clamp(LOWEST_QUANTIZER, HIGHEST_QUANTIZER);
 
             let mut is_deferred = before >= limit || {
-                self.code_active(plan, part, index, class, quantizer as u8, &snapshot)?;
+                quantizer = self
+                    .code_active(plan, part, index, class, quantizer as u8, &snapshot)?
+                    .into();
                 self.position() > limit && snapshot.can_rewind(&self)
             };
             if is_deferred {
@@ -333,13 +335,13 @@ impl SliceCoder<'_> {
         class: Class,
         quantizer: u8,
         snapshot: &Snapshot,
-    ) -> Result<(), EncodeError> {
+    ) -> Result<u8, EncodeError> {
         let mut quantizer = quantizer;
         loop {
             self.mb.coded = 0;
             self.set_quantizer(quantizer);
             if self.code_class(plan, part, index, class, quantizer).is_ok() {
-                return Ok(());
+                return Ok(quantizer);
             }
             if quantizer >= HIGHEST_QUANTIZER as u8 || !snapshot.can_rewind(self) {
                 return Err(EncodeError::TooLarge);
