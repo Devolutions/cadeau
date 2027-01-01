@@ -93,16 +93,16 @@ cmake --install build --prefix install
 
 | Feature | What needs it | Size |
 | --- | --- | ---: |
-| `av1` | AV1, and AVIF images | 1,680 KB |
-| `signatures` | Signed recordings | 1,300 KB |
-| `h264` | H.264. MP4 files can be read, checked and repaired without it. | 740 KB |
+| `av1` | AV1, and AVIF images | 1,690 KB |
+| `signatures` | Signed recordings | 1,010 KB |
+| `h264` | H.264. MP4 files can be read, checked and repaired without it. | 750 KB |
 | `opus` | Opus, and the sound of recordings | 600 KB |
 | `webp` | WebP images | 280 KB |
 | `vorbis` | Vorbis | 170 KB |
 | `jpeg` | JPEG images | 110 KB |
-| `encryption` | Recordings with a key | 60 KB |
+| `encryption` | Recordings with a key | 50 KB |
 
-The sizes are about those in `xmf.dll` for Windows x64, which has 4,550 KB without any feature, and 9,480 KB with all.
+The sizes are about those in `xmf.dll` for Windows x64, which has 4,610 KB without any feature, and 9,250 KB with all.
 
 VP8, VP9, PNG, BMP and the WebM and MP4 files are always there. So are all the functions: those that need a missing feature return an error, as their headers tell.
 

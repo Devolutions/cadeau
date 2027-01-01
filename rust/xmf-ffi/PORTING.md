@@ -666,18 +666,20 @@ Size of `xmf.dll` for Windows x64:
 
 | Features | Size |
 | --- | ---: |
-| none | 4,532 KB |
-| `av1` | + 1,678 KB |
-| `signatures` | + 1,298 KB |
-| `h264` | + 744 KB |
-| `opus` | + 596 KB |
+| none | 4,610 KB |
+| `av1` | + 1,692 KB |
+| `signatures` | + 1,012 KB |
+| `h264` | + 746 KB |
+| `opus` | + 598 KB |
 | `webp` | + 284 KB |
-| `vorbis` | + 168 KB |
+| `vorbis` | + 169 KB |
 | `jpeg` | + 114 KB |
-| `encryption` | + 57 KB |
-| all | 9,452 KB |
+| `encryption` | + 53 KB |
+| all | 9,250 KB |
 
-`signatures` only uses Ed25519, but `picky` also brings RSA and other curves into the library.
+`signatures` only uses Ed25519, but `picky` also brings RSA and other curves into the library: no feature of it leaves them out. The
+release profile in `rust/Cargo.toml` compiles them for size, which saves 280 KB. Ed25519, SHA-256 and AES are still compiled for
+speed.
 
 ## Speed checks
 

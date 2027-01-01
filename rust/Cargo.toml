@@ -53,6 +53,24 @@ xmf-sys = { version = "0.5.0", path = "./xmf-sys" }
 [profile.release]
 codegen-units = 1 # The video encoders are noticeably faster.
 
+# `xmf.dll` is 280 KB smaller, and signatures and encryption are as fast: these crates mostly bring RSA and the curves of NIST, which
+# `xmf-sign` does not use, but which `picky` has no feature to leave out. Do not add `aes`, `curve25519-dalek`, `ed25519-dalek` or
+# `sha2`, which do the work.
+[profile.release.package.crypto-bigint]
+opt-level = "s"
+[profile.release.package.p256]
+opt-level = "s"
+[profile.release.package.p384]
+opt-level = "s"
+[profile.release.package.p521]
+opt-level = "s"
+[profile.release.package.picky]
+opt-level = "s"
+[profile.release.package.picky-asn1-x509]
+opt-level = "s"
+[profile.release.package.rsa]
+opt-level = "s"
+
 # For `xmf-robustness`: optimized, with all the checks.
 [profile.checked]
 inherits = "release"
