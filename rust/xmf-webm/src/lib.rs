@@ -73,17 +73,19 @@ mod webvtt;
 pub use attachment::Attachment;
 pub use av1::Av1Config;
 pub use edit::{
-    check_file, convert_file_to_webm, convert_to_webm, copy_header, cut, cut_file, join, join_files, repair_file,
-    repair_file_and_check_pictures, repair_file_without_invalid_pictures, shorten, shorten_file, split, split_file,
-    CopyWriter, JoinError, Part, Problem, ProblemKind, Recovery, SplitLimits, UnsupportedTracks,
+    check_file, convert_file_to_webm, convert_to_webm, copy_header, cut, cut_file, cut_file_with, join, join_files,
+    join_files_with, repair_file, repair_file_and_check_pictures, repair_file_with,
+    repair_file_without_invalid_pictures, shorten, shorten_file, shorten_file_with, split, split_file, split_file_with,
+    CopyWriter, FileOptions, InvalidPictures, JoinError, Part, Problem, ProblemKind, Recovery, SplitLimits,
+    UnsupportedTracks,
 };
 pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};
 pub use event_list::{check_event_list, EventList, EventListCheck};
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
-    Dimensions, DisplayUnit, Interlacing, MasteringMetadata, Projection, SegmentHeader, StereoMode, Track, TrackNumber,
-    TrackSettings, VideoSettings,
+    Dimensions, DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, SegmentHeader, StereoMode,
+    Track, TrackNumber, TrackPurpose, TrackSettings, VideoSettings,
 };
 pub use live::{LiveStart, LiveStream};
 pub use metadata::{Chapter, ChapterTitle, SimpleTag, Tag, TagTarget};

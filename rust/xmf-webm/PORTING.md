@@ -131,8 +131,8 @@ It also reads Matroska files that are not WebM:
 Frames that are compressed as Matroska files allow, or encrypted when the key is absent, give an error, and
 `Reader::track_encoding` tells which tracks have them. Only the removal of the same first bytes from each frame ("header
 stripping") is undone, and zlib if the caller implements `ZlibDecoder`, since this crate has no dependency. A frame above 256 MiB is
-refused then, since a few bytes can give a lot of memory. The older bzlib and lzo are not read. The functions that copy files always
-refuse compressed ones. libxmf copied such frames as they are, without the
+refused then, since a few bytes can give a lot of memory. The older bzlib and lzo are not read. The functions that copy files
+refuse compressed ones, except for [complete copies](#copies-of-matroska-files). libxmf copied such frames as they are, without the
 element that tells how to read them, so no player could read the copy.
 
 ## Encryption
@@ -344,6 +344,35 @@ times again.
     cannot be joined with one that has some.
   - Recordings must have the same key IDs, for the same tracks. Using a key twice with the same IVs is not safe: this is not
     checked, and joining the two recordings does not change it.
+
+## Copies of Matroska files
+
+`Reader::new` only gives what WebM allows, and so do the copies that it makes. `Reader::new_complete`, `RemuxOptions::keep_matroska`,
+`Recovery::new_complete` and `FileOptions` keep the rest too. They change nothing for a WebM file, and `Muxer` never writes what is
+below in a WebM file, even when the header has it.
+
+- **Tracks.** Subtitles in any codec, buttons and so on, as `TrackSettings::Text` and `TrackSettings::Other`. `S_TEXT/WEBVTT` is not
+  converted to the way of WebM.
+- **Settings.** For whom a track is, the order of the fields and all the stereo modes have their own names. An element of a track, or of its
+  video or audio settings, that this crate does not know is kept as bytes: codec decode settings, links to attachments, operations that
+  make a track from others, and so on. IDs inside them stay right, since the copies keep the IDs of the tracks. The unknown
+  elements of the colours and of the projection are ignored: they are an error otherwise, as with libxmf.
+- **Compressed frames** are copied as they are, with what tells how to read them. `mkvmerge` compresses the subtitles of Blu-ray and
+  DVD by default. This is also done with a compression, or an encryption, that this crate does not know. First bytes that were removed
+  are put back.
+- **Packets without a duration.** Those of Blu-ray subtitles are shown until the next one. A cut starts with the last one before its
+  start. This is the case of all the codecs of subtitles and other data that are not WebVTT and SRT. When such a packet only
+  changes the previous one, which few files do, the first text of the copy can be wrong until the next complete one.
+- **Several packets in a block.** Each gets its own time from the duration of the packets, which is in the track or, for Opus and Vorbis,
+  in the data. `RemuxOptions` without `keep_matroska` gives them the time of the block, as libxmf does.
+- **Joining.** Two tracks of subtitles become one if they have the same codec, language, name, settings and compression. If not, each
+  has its own, since the settings of ASS and VobSub have the styles and the colours.
+- **Shortening** needs to read the pictures and the sound, so these cannot be compressed, but the subtitles can.
+- **Repairing** a file whose start is damaged can lose the document type. The codecs then tell whether it is Matroska.
+- **Size.** All this is behind the feature `matroska`, on by default. The web player does not have it.
+
+Still lost: attachments, chapters inside others and all the lists of chapters but the first one, tags about
+these, the ID of the file and its links to others, and the elements of a block other than its duration, additions and padding.
 
 ## From Matroska to WebM
 

@@ -351,7 +351,7 @@ impl Layout {
             tracks.find(|track| track.description.as_ref().is_some_and(is_wanted))
         };
         let main_track = find(crate::Track::is_video)
-            .or_else(|| find(|track| !track.is_text()))
+            .or_else(|| find(|track| !track.is_extra()))
             .or_else(|| tracks.first())
             .ok_or("there are no tracks")?;
         Ok(Self {

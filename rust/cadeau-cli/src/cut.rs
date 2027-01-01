@@ -2,6 +2,8 @@
 
 use std::io::Write;
 
+use xmf_webm::FileOptions;
+
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
 use crate::input;
@@ -30,8 +32,14 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     input::check_webm(&path, "cut")?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     input::tell_lost_signatures(&path);
-    let part = xmf_webm::cut_file(&path, output.part(), start_ns, end_ns)
-        .map_err(|error| Failure::copy(&path, output.path(), &error))?;
+    let part = xmf_webm::cut_file_with(
+        &path,
+        output.part(),
+        start_ns,
+        end_ns,
+        FileOptions::from_output(output.path()),
+    )
+    .map_err(|error| Failure::copy(&path, output.path(), &error))?;
     output.finish()?;
     let result = if args.has(JSON.name) {
         let object = Object::default()

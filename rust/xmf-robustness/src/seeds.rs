@@ -764,7 +764,15 @@ fn matroska_with_attachments() -> Vec<u8> {
     let tracks = [
         track(1, 1, b"V_VP8", &[size, compressed.clone()].concat()),
         track(2, 17, b"S_TEXT/UTF8", &compressed),
-        track(3, 17, b"S_TEXT/ASS", &[]),
+        track(3, 17, b"S_TEXT/ASS", &element(&[0x63, 0xA2], b"[styles]")),
+        // Without durations, compressed, and with settings that few files have.
+        track(
+            4,
+            17,
+            b"S_HDMV/PGS",
+            &[compressed, element(&[0x55, 0xAB], &[1])].concat(),
+        ),
+        track(5, 18, b"B_VOBBTN", &element(&[0x74, 0x46], &[7])),
     ];
     let attachment = |name: &[u8], data: &[u8]| {
         let content = [
@@ -786,6 +794,8 @@ fn matroska_with_attachments() -> Vec<u8> {
             element(&[0xA3], b"\x81\x00\x00\x80key"),
             text(b"<b>one</b> "),
             element(&[0xA3], b"\x83\x00\x08\x80other"),
+            element(&[0xA3], b"\x84\x00\x0A\x80picture"),
+            element(&[0xA3], b"\x85\x00\x0B\x80button"),
             element(&[0xA3], b"\x81\x00\x28\x00delta"),
         ];
         element(&[0x1F, 0x43, 0xB6, 0x75], &blocks.concat())
@@ -802,6 +812,25 @@ fn matroska_with_attachments() -> Vec<u8> {
     ];
     let header = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"matroska"));
     [header, element(&[0x18, 0x53, 0x80, 0x67], &segment.concat())].concat()
+}
+
+/// Matroska files with what WebM does not have, with the options of the target before them.
+fn complete_matroska(options: &[&[u8]]) -> Vec<Seed> {
+    let files = [
+        matroska_with_codecs(),
+        matroska_with_late_pictures(),
+        matroska_with_attachments(),
+    ];
+    let mut seeds = Vec::new();
+    for file in &files {
+        for options in options {
+            seeds.push(Seed {
+                data: [options, file.as_slice()].concat(),
+                starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
 }
 
 pub(crate) fn webm_matroska() -> Vec<Seed> {
@@ -851,7 +880,9 @@ pub(crate) fn webm_reader() -> Vec<Seed> {
 }
 
 pub(crate) fn webm_copy() -> Vec<Seed> {
-    webm(&[&[0], &[1], &[2], &[3]])
+    let mut seeds = webm(&[&[0], &[1], &[2], &[3]]);
+    seeds.extend(complete_matroska(&[&[4], &[5]]));
+    seeds
 }
 
 pub(crate) fn webm_edit() -> Vec<Seed> {
@@ -863,6 +894,12 @@ pub(crate) fn webm_edit() -> Vec<Seed> {
         &[2, 0, 0, 0, 0, 200, 1],
         &[3, 100, 0, 4, 0, 0, 0, 0, 0],
     ]);
+    seeds.extend(complete_matroska(&[
+        &[64, 100, 0, 0, 0, 0, 0, 0, 0],
+        &[65, 60, 0, 0, 0, 0, 0, 0, 0],
+        &[66, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[67, 100, 0, 0, 0, 0, 0, 0, 0],
+    ]));
     // Without the key.
     for kind in 0..4 {
         for file in encrypted_recordings() {
@@ -876,7 +913,9 @@ pub(crate) fn webm_edit() -> Vec<Seed> {
 }
 
 pub(crate) fn webm_repair() -> Vec<Seed> {
-    webm(&[&[0], &[1], &[2], &[4]])
+    let mut seeds = webm(&[&[0], &[1], &[2], &[4]]);
+    seeds.extend(complete_matroska(&[&[8], &[12]]));
+    seeds
 }
 
 pub(crate) fn webm_live() -> Vec<Seed> {

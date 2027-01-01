@@ -120,6 +120,8 @@ pub(crate) fn copy(data: &[u8]) {
     let mut options = RemuxOptions::default();
     options.cues_first = options_byte & 1 != 0;
     options.keep_all = options_byte & 2 != 0;
+    options.keep_matroska = options_byte & 4 != 0;
+    let first_options = options.clone();
     let Ok(recording) = Recording::parse_with(Cursor::new(file), options) else {
         return;
     };
@@ -135,7 +137,15 @@ pub(crate) fn copy(data: &[u8]) {
         file.len()
     );
     // The copy keeps a few values that the reader refuses.
-    if let Ok(copy) = Recording::parse(Cursor::new(&output)) {
+    // By default, the videos all go to one track, which cannot have the late pictures of another codec.
+    // A copy with only what Matroska allows has no track without the option.
+    let videos = |reader: Reader<_>| reader.header().tracks.iter().filter(|track| track.is_video()).count();
+    let options = if first_options.keep_matroska || open_with(&output, true).map_or(0, videos) > 1 {
+        first_options
+    } else {
+        RemuxOptions::default()
+    };
+    if let Ok(copy) = Recording::parse_with(Cursor::new(&output), options) {
         copy.remux(Cursor::new(Vec::new())).expect("the copy is valid");
         check_events(&output);
     }
@@ -143,6 +153,25 @@ pub(crate) fn copy(data: &[u8]) {
 
 fn open(file: &[u8]) -> Option<Reader<Cursor<&[u8]>>> {
     Reader::new(Cursor::new(file)).ok()
+}
+
+/// Opens a file with all that Matroska allows, if `is_complete` is set.
+fn open_with(file: &[u8], is_complete: bool) -> Option<Reader<Cursor<&[u8]>>> {
+    if is_complete {
+        Reader::new_complete(Cursor::new(file)).ok()
+    } else {
+        open(file)
+    }
+}
+
+/// Reads all the frames of a complete copy, except those that are compressed.
+fn read_complete(file: &[u8]) {
+    let mut reader = open_with(file, true).expect("the copy is valid");
+    let mut steps = 0;
+    while !matches!(reader.next_frame(), Ok(None)) {
+        steps += 1;
+        assert!(steps <= file.len(), "more frames than bytes");
+    }
 }
 
 /// Cuts, splits and joins files.
@@ -153,6 +182,8 @@ pub(crate) fn edit(data: &[u8]) {
     let max_size = u64::from(input.u16());
     let second_len = usize::from(input.u16());
     let file = input.0;
+    let is_complete = kind & 64 != 0;
+    let open_input = |file| open_with(file, is_complete);
     // Joining can add silence, and each frame can be alone in a cluster.
     let max_len = 4_096 + 64 * file.len();
     let check = |output: Cursor<Vec<u8>>| {
@@ -160,12 +191,15 @@ pub(crate) fn edit(data: &[u8]) {
         if let Some(mut reader) = open(&output) {
             read(&mut reader, usize::MAX, output.len());
             check_events(&output);
+            if is_complete {
+                read_complete(&output);
+            }
         }
         output.len()
     };
     match kind % 4 {
         0 => {
-            let Some(mut reader) = open(file) else { return };
+            let Some(mut reader) = open_input(file) else { return };
             let end = Some(end).filter(|end| *end > 0);
             for _ in 0..2 {
                 // The reader can be used again.
@@ -177,7 +211,7 @@ pub(crate) fn edit(data: &[u8]) {
             }
         }
         1 => {
-            let Some(mut reader) = open(file) else { return };
+            let Some(mut reader) = open_input(file) else { return };
             let limits = SplitLimits {
                 max_duration_ns: Some(start).filter(|limit| *limit > 0),
                 max_size: Some(max_size).filter(|limit| *limit > 0),
@@ -190,7 +224,8 @@ pub(crate) fn edit(data: &[u8]) {
         2 => {
             // The same file, with another end.
             let second = &file[..file.len().saturating_sub(second_len % (file.len() + 1))];
-            let (Some(first), Some(second), Some(third)) = (open(file), open(second), open(file)) else {
+            let (Some(first), Some(second), Some(third)) = (open_input(file), open_input(second), open_input(file))
+            else {
                 return;
             };
             if let Ok((output, times)) = join(&mut [first, second, third], Cursor::new(Vec::new())) {
@@ -199,7 +234,7 @@ pub(crate) fn edit(data: &[u8]) {
             }
         }
         _ => {
-            let Some(mut reader) = open(file) else { return };
+            let Some(mut reader) = open_input(file) else { return };
             // Any answer is possible.
             let is_active = |data: &[u8]| data.last().map_or(true, |byte| byte & 7 == 0);
             let result = shorten(&mut reader, Cursor::new(Vec::new()), start, |_, packet| {
@@ -218,10 +253,13 @@ pub(crate) fn repair(data: &[u8]) {
     const USE_OTHER_HEADER: u8 = 1;
     const CHECK_PICTURES: u8 = 2;
     const LEAVE_OUT_PICTURES: u8 = 4;
+    const KEEP_MATROSKA: u8 = 8;
 
     let (options, file) = data.split_first().unwrap_or((&0, &[]));
     let input = Cursor::new(file);
-    let recovery = if options & USE_OTHER_HEADER == 0 {
+    let recovery = if options & KEEP_MATROSKA != 0 {
+        Recovery::new_complete(input)
+    } else if options & USE_OTHER_HEADER == 0 {
         Recovery::new(input)
     } else {
         Recovery::with_header_of(input, Cursor::new(file))
@@ -258,6 +296,9 @@ pub(crate) fn repair(data: &[u8]) {
     assert_eq!(problems, expected, "the same problems");
 
     let output = output.into_inner();
+    if options & KEEP_MATROSKA != 0 {
+        read_complete(&output);
+    }
     let mut reader = open(&output).expect("the copy is valid");
     assert!(read(&mut reader, usize::MAX, output.len()) <= file.len());
     check_events(&output);

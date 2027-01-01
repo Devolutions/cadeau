@@ -45,7 +45,9 @@ const MAX_LEAD_PICTURES: u64 = 450;
 /// - The keyframes are those of the first video track, or else those of the first audio track.
 /// - Opus is cut within its packets, at both ends. The copy has a little sound from before the start, since the decoder needs it,
 ///   but players do not play it. Other audio codecs are cut between two packets.
-/// - A text that is shown when the copy starts or ends is kept, for a shorter time.
+/// - A text that is shown when the copy starts or ends is kept, for a shorter time. In a [complete](Reader::new_complete) copy, this is
+///   the same for subtitles of any codec. A packet that has no duration, such as those of Blu-ray, lasts until the next one: the last
+///   one before the start is moved there.
 /// - Chapters and the date of the file move with the frames. Tags are kept, except those that count what is in the file.
 ///
 /// Files that are not WebM can have pictures that come after later ones, which they need, such as the B-frames of H.264. The copy
@@ -138,6 +140,8 @@ pub(super) struct LongText {
     track: TrackNumber,
     start_ns: u64,
     end_ns: u64,
+    /// Whether the file only tells when it ends with the next one.
+    lasts_until_next: bool,
     /// Position in the file after the text.
     position: u64,
     data: Vec<u8>,
@@ -222,7 +226,7 @@ impl Plan {
                 clock: SoundClock::new(track),
             },
             (TrackSettings::Audio(_), _) => TrackPlan::OtherAudio,
-            (TrackSettings::Text, _) => TrackPlan::Text,
+            (TrackSettings::Text | TrackSettings::Other(_), _) => TrackPlan::Text,
         };
         let mut plan = Self {
             start_ns,
@@ -315,13 +319,14 @@ impl Plan {
     pub(super) fn add_texts(&mut self, texts: &[LongText]) {
         let is_shown = |text: &&LongText| {
             // The others are read again.
-            let is_before = text.position <= self.lead.position();
+            let is_before = text.lasts_until_next || text.position <= self.lead.position();
             is_before && text.start_ns < self.start_ns && text.end_ns > self.start_ns
         };
         let to_frame = |text: &LongText| OwnedFrame {
             track: text.track,
             timestamp_ns: 0,
-            duration_ns: Some(text.end_ns.min(self.end_ns.unwrap_or(u64::MAX)) - self.start_ns),
+            duration_ns: Some(text.end_ns.min(self.end_ns.unwrap_or(u64::MAX)) - self.start_ns)
+                .filter(|_| !text.lasts_until_next),
             is_keyframe: true,
             discard_padding_ns: None,
             data: text.data.clone(),
@@ -617,31 +622,59 @@ fn has_opus_header(track: &Track) -> bool {
     track.codec_private.as_deref().and_then(Head::parse).is_some()
 }
 
-/// Reads the texts that are shown at one of `times_ns`, from the start of the file to a position in it.
+/// Reads the texts that are shown at one of `times_ns`, from the start of the file to a position in it. Those that last until the next
+/// one are read further, since the last one before each time is needed.
 pub(super) fn long_texts<R: Read + Seek>(
     reader: &mut Reader<R>,
     times_ns: &[u64],
     stop: u64,
 ) -> Result<Vec<LongText>, RemuxError> {
     let mut texts = Vec::new();
-    if !reader.header().tracks.iter().any(Track::is_text) {
+    let tracks = &reader.header().tracks;
+    if !tracks.iter().any(Track::is_extra) {
         return Ok(texts);
     }
-    enable_tracks(reader, |header, index| header.tracks[index].is_text());
+    let lasting: Vec<_> = tracks.iter().map(Track::lasts_until_next).collect();
+    let mut last_texts: Vec<Option<LongText>> = vec![None; tracks.len()];
+    let is_shown = |start_ns: u64, end_ns: u64| times_ns.iter().any(|time| *time > start_ns && *time < end_ns);
+    let last_time_ns = times_ns.iter().copied().max().unwrap_or(0);
+    enable_tracks(reader, |header, index| header.tracks[index].is_extra());
     reader.rewind();
-    while reader.cursor().position() < stop {
+    let mut is_past_stop = false;
+    loop {
+        if !is_past_stop && reader.cursor().position() >= stop {
+            if !lasting.contains(&true) {
+                break;
+            }
+            is_past_stop = true;
+            enable_tracks(reader, |_, index| lasting[index]);
+        }
         let mut text = match reader.next_frame() {
             Ok(Some(packet)) => {
                 let frame = packet.frame;
-                let end_ns = frame.timestamp_ns.saturating_add(packet.duration_ns.unwrap_or(0));
-                let is_shown = |time: &u64| *time > frame.timestamp_ns && *time < end_ns;
-                if !times_ns.iter().any(is_shown) {
+                let start_ns = frame.timestamp_ns;
+                let lasts_until_next = packet.duration_ns.is_none() && lasting[frame.track.index()];
+                if is_past_stop && start_ns > last_time_ns.saturating_add(WINDOW_NS) {
+                    break;
+                }
+                if let Some(mut text) = last_texts[frame.track.index()].take() {
+                    text.end_ns = start_ns;
+                    if is_shown(text.start_ns, start_ns) {
+                        texts.push(text);
+                    }
+                }
+                let end_ns = match packet.duration_ns {
+                    _ if lasts_until_next => u64::MAX,
+                    duration_ns => start_ns.saturating_add(duration_ns.unwrap_or(0)),
+                };
+                if !is_shown(start_ns, end_ns) || (is_past_stop && !lasts_until_next) {
                     continue;
                 }
                 LongText {
                     track: frame.track,
-                    start_ns: frame.timestamp_ns,
+                    start_ns,
                     end_ns,
+                    lasts_until_next,
                     position: 0,
                     data: frame.data.to_vec(),
                     additions: packet.additions.to_vec(),
@@ -654,8 +687,14 @@ pub(super) fn long_texts<R: Read + Seek>(
             }
         };
         text.position = reader.cursor().position();
-        texts.push(text);
+        if text.lasts_until_next {
+            let index = text.track.index();
+            last_texts[index] = Some(text);
+        } else {
+            texts.push(text);
+        }
     }
+    texts.extend(last_texts.into_iter().flatten());
     Ok(texts)
 }
 

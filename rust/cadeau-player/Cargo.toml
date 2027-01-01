@@ -21,7 +21,8 @@ workspace = true
 # The same version as `xmf-aes`, which cannot be used here: it also makes keys, and there is no random number on this target.
 aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 xmf-mp4 = { path = "../xmf-mp4" }
-xmf-webm = { path = "../xmf-webm" }
+# It only plays what WebM allows.
+xmf-webm = { path = "../xmf-webm", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The same version as the `wasm-bindgen` program. It needs Rust 1.81, but only for this target.

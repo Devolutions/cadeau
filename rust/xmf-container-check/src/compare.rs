@@ -314,6 +314,16 @@ fn find(whole: &[Packet], part: &[Packet]) -> Option<usize> {
     whole.windows(part.len().max(1)).position(is_here)
 }
 
+/// Leaves out the pictures that are shown before the key frame `first`, but come after it: they also need the previous ones.
+fn without_leading_pictures(whole: &[Packet], first: &Packet) -> Vec<Packet> {
+    let start = whole.iter().position(|packet| packet.data == first.data).unwrap_or(0);
+    let Some((key, next)) = whole.get(start..).and_then(<[Packet]>::split_first) else {
+        return Vec::new();
+    };
+    let shown = next.iter().filter(|packet| packet.time_ns >= key.time_ns);
+    std::iter::once(key).chain(shown).cloned().collect()
+}
+
 /// Compares a file with the part that was copied between two times.
 #[must_use]
 pub fn compare_cut(whole: &Movie, part: &Movie, start_ns: i64, end_ns: i64) -> Vec<Difference> {
@@ -341,11 +351,17 @@ pub fn compare_cut(whole: &Movie, part: &Movie, start_ns: i64, end_ns: i64) -> V
             }
             continue;
         }
-        let Some(first) = find(&track.packets, &other.packets) else {
+        let whole_group;
+        let mut packets = &track.packets;
+        if track.kind == Some(crate::Kind::Video) && find(packets, &other.packets).is_none() {
+            whole_group = without_leading_pictures(packets, &other.packets[0]);
+            packets = &whole_group;
+        }
+        let Some(first) = find(packets, &other.packets) else {
             report.add("content", "the packets are not those of the file");
             continue;
         };
-        let originals = &track.packets[first..first + other.packets.len()];
+        let originals = &packets[first..first + other.packets.len()];
         let kept = originals.iter().filter(is_inside).count();
         if kept < inside {
             report.add("number of packets", format!("{kept} of the {inside} between the times"));
@@ -353,7 +369,9 @@ pub fn compare_cut(whole: &Movie, part: &Movie, start_ns: i64, end_ns: i64) -> V
         if track.kind == Some(crate::Kind::Video) && !other.packets[0].is_key {
             report.add("start", "not a key frame");
         }
-        let late = originals
+        // A picture from after the end is right when one before the end needs it. It is hidden, which FFmpeg does not tell.
+        let last = originals.iter().rposition(|packet| is_inside(&packet)).unwrap_or(0);
+        let late = originals[last..]
             .iter()
             .filter(|packet| packet.time_ns >= end_ns + 20 * MS)
             .count();

@@ -7,8 +7,8 @@ use std::path::Path;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use xmf_media::Container;
 use xmf_webm::{
-    convert_to_webm, CodecId, LeftOutTrack, Reader, RemuxError, RemuxOptions, Track, TrackKind, UnsupportedTracks,
-    ZlibDecoder,
+    convert_to_webm, CodecId, FileOptions, LeftOutTrack, Reader, RemuxError, RemuxOptions, Track, TrackKind,
+    UnsupportedTracks, ZlibDecoder,
 };
 
 use crate::args::{Args, Opt, FORCE, OUTPUT};
@@ -55,6 +55,7 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     } else {
         let mut options = RemuxOptions::default();
         options.keep_all = true;
+        options.keep_matroska = FileOptions::from_output(output.path()).keep_matroska;
         options.cues_first = true;
         xmf_webm::remux_file_with(&path, output.part(), options)
             .map_err(|error| Failure::copy(&path, output.path(), &error))?;

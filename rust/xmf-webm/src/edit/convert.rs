@@ -77,12 +77,13 @@ impl Plan {
             tracks: Vec::new(),
             cues_track: None,
             tags: Vec::new(),
+            is_matroska: false,
             ..input.clone()
         };
         let mut targets = Vec::with_capacity(input.tracks.len());
         let mut is_refused = false;
         for (index, track) in input.tracks.into_iter().enumerate() {
-            let is_text = track.is_text();
+            let is_text = track.is_extra();
             let is_srt = track.codec_id == CodecId::Srt;
             let default_duration_ns = track.default_duration_ns.unwrap_or(0);
             // Encrypted frames are copied without the key.

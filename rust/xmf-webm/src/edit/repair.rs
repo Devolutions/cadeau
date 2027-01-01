@@ -170,7 +170,16 @@ impl<R: Read + Seek> Recovery<R> {
     /// Fails when the input fails, and when nothing in it looks like a WebM file. A damaged header is not an error yet: see
     /// [`header`](Self::header).
     pub fn new(input: R) -> Result<Self, RemuxError> {
-        Self::open(Source::new(input)?, None)
+        Self::open(Source::new(input)?, None, Detail::All)
+    }
+
+    /// Same as [`new`](Self::new), and keeps all that a Matroska file has, like [`Reader::new_complete`].
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`new`](Self::new).
+    pub fn new_complete(input: R) -> Result<Self, RemuxError> {
+        Self::open(Source::new(input)?, None, Detail::Complete)
     }
 
     /// Same as [`new`](Self::new), with the tracks of another recording in case those of this one cannot be read.
@@ -184,13 +193,13 @@ impl<R: Read + Seek> Recovery<R> {
     /// when the first keyframe does not have its codec and its size.
     pub fn with_header_of<H: Read + Seek>(input: R, other: H) -> Result<Self, RemuxError> {
         let other = read_header(&mut Source::new(other)?, Detail::All)?;
-        Self::open(Source::new(input)?, Some(other))
+        Self::open(Source::new(input)?, Some(other), Detail::All)
     }
 
-    fn open(mut source: Source<R>, other: Option<InputHeader>) -> Result<Self, RemuxError> {
+    fn open(mut source: Source<R>, other: Option<InputHeader>, detail: Detail) -> Result<Self, RemuxError> {
         let mut problems = Vec::new();
         let mut is_guess = false;
-        let (mut header, start) = match read_header(&mut source, Detail::All) {
+        let (mut header, start) = match read_header(&mut source, detail) {
             Ok(mut header) if has_tracks(&header) => {
                 if let Some(other) = other {
                     complete_tracks(&mut header.tracks, other.tracks)?;
@@ -213,7 +222,7 @@ impl<R: Read + Seek> Recovery<R> {
                 };
                 let size = start.saturating_sub(offset);
                 problems.push(Problem::new(ProblemKind::DamagedHeader, offset, size, 0));
-                let found = InputHeader::find(&mut source, start)?.filter(has_tracks);
+                let found = InputHeader::find(&mut source, start, detail)?.filter(has_tracks);
                 let header = match (found, other) {
                     (Some(mut found), Some(other)) => {
                         complete_tracks(&mut found.tracks, other.tracks)?;
@@ -675,13 +684,11 @@ impl Walk {
             let padding_ns = u64::try_from(padding_ns.unwrap_or(0)).unwrap_or(0);
             let not_played_ns = track.codec_delay_ns.saturating_add(padding_ns);
             self.end_ns = self.end_ns.max(end_ns.saturating_sub(not_played_ns));
-        } else if !track.is_text() && !block.is_invisible {
+        } else if !track.is_extra() && !block.is_invisible {
             self.end_ns = self.end_ns.max(time_ns);
         }
 
-        let judge = judge
-            .as_mut()
-            .filter(|_| track.is_video() && track.encryption.is_none());
+        let judge = judge.as_mut().filter(|_| track.is_video() && track.has_plain_frames());
         if judge.is_none() && sink.is_none() {
             return Ok(true);
         }
@@ -719,7 +726,7 @@ impl Walk {
         sink(OwnedFrame {
             track: block.track,
             timestamp_ns: time_ns,
-            duration_ns: block.duration_ns.filter(|_| track.is_text()),
+            duration_ns: block.duration_ns.filter(|_| track.is_extra()),
             is_keyframe: block.is_keyframe || padding_ns.is_some(),
             discard_padding_ns: padding_ns,
             data: data.to_vec(),
@@ -811,7 +818,7 @@ fn check_first_frame(track: &Track, data: &[u8]) -> Result<(), Mismatch> {
             .ok_or(Mismatch::Encryption("the frames are not encrypted"));
     }
     match &track.settings {
-        TrackSettings::Video(settings) => check_keyframe(track, settings, data),
+        TrackSettings::Video(settings) if track.has_plain_frames() => check_keyframe(track, settings, data),
         _ => Ok(()),
     }
 }

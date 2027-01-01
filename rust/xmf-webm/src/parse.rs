@@ -7,12 +7,12 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::{error, fmt};
 
 use crate::attachment::{read_attachments, Attachment};
-use crate::ebml::id;
+use crate::ebml::{id, matroska_id, other_id};
 use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
 use crate::header::{
     AspectRatioType, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping, Dimensions,
-    DisplayUnit, Interlacing, MasteringMetadata, Projection, StereoMode, Track, TrackNumber, TrackSettings,
-    VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
+    DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, StereoMode, Track, TrackNumber,
+    TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
 use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
 use crate::mux::to_f32;
@@ -34,6 +34,9 @@ const SEEK_ENTRY_LEN: u64 = 16;
 
 /// What the description of additional data costs in memory, in the same way.
 const MAPPING_LEN: u64 = 80;
+
+/// Same for an [`OtherElement`], without its content.
+const OTHER_LEN: u64 = 32;
 
 /// Additional data of a block after this many are ignored. Real files have one or two.
 const MAX_ADDITIONS: usize = 16;
@@ -130,12 +133,22 @@ pub(crate) fn valid<T>(value: Result<T>) -> Result<Option<T>> {
 }
 
 /// Which settings to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Detail {
     /// Only what libxmf copies.
     Libxmf,
-    /// Everything that this crate can write.
+    /// Everything that this crate can write in a WebM file.
     All,
+    /// All the tracks, and what this crate does not know, for a Matroska file.
+    Complete,
+}
+
+impl Detail {
+    /// Returns whether to read what WebM does not allow. Without the feature, the compiler leaves out the code for it.
+    #[inline]
+    pub(crate) fn is_complete(self) -> bool {
+        cfg!(feature = "matroska") && self == Self::Complete
+    }
 }
 
 /// Random access to the bytes of a file.
@@ -417,6 +430,8 @@ pub(crate) struct InputHeader {
     pub(crate) is_unfinished: bool,
     /// Whether the file says that it is Matroska, and not WebM.
     pub(crate) is_matroska: bool,
+    /// Whether this was read with [`Detail::Complete`], for a Matroska file.
+    pub(crate) is_complete: bool,
     /// Where the cues are said to be. Only with [`Detail::All`].
     pub(crate) cues_position: Option<u64>,
     /// Where there may be tags, chapters and attachments after the first cluster. Only with [`Detail::All`].
@@ -555,6 +570,8 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         is_unfinished,
         is_matroska,
     } = find_segment(source)?;
+    // A WebM file has nothing more.
+    let detail = if is_matroska { detail } else { detail.min(Detail::All) };
     let mut position = segment_start;
 
     let mut cues_position = None;
@@ -585,23 +602,23 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
             return Err(ParseError::Truncated { offset: position });
         }
         match id {
-            id::SEEK_HEAD if detail == Detail::All => {
+            id::SEEK_HEAD if detail >= Detail::All => {
                 seek_entries.extend(valid(read_seek_head(source, element))?.unwrap_or_default());
             }
-            id::CUES if detail == Detail::All => cues_position = Some(position),
+            id::CUES if detail >= Detail::All => cues_position = Some(position),
             id::INFO if info.is_some() => return Err(ParseError::invalid(position, "duplicate segment information")),
             id::INFO => info = Some(read_info(source, element, detail)?),
             id::TRACKS if tracks.is_some() => return Err(ParseError::invalid(position, "duplicate tracks")),
             id::TRACKS => tracks = Some(read_tracks(source, element, detail)?),
-            id::TAGS if detail == Detail::All => {
+            id::TAGS if detail >= Detail::All => {
                 let more = valid(read_tags(source, element, detail))?;
                 tags.get_or_insert_with(Vec::new).extend(more.unwrap_or_default());
             }
             id::TAGS if tags.is_none() => tags = Some(read_tags(source, element, detail)?),
-            id::CHAPTERS if detail == Detail::All && chapters.is_empty() => {
+            id::CHAPTERS if detail >= Detail::All && chapters.is_empty() => {
                 chapters = valid(read_chapters(source, element))?.unwrap_or_default();
             }
-            id::ATTACHMENTS if detail == Detail::All && attachments.is_empty() => {
+            id::ATTACHMENTS if detail >= Detail::All && attachments.is_empty() => {
                 attachments = valid(read_attachments(source, element))?.unwrap_or_default();
             }
             _ => {}
@@ -635,6 +652,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
         segment_start,
         is_unfinished,
         is_matroska,
+        is_complete: detail.is_complete(),
         cues_position: cues_position.or_else(|| positions_of(id::CUES).next()),
         later_positions,
     })
@@ -642,7 +660,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
 
 impl InputHeader {
     /// Looks for the information and the tracks of a file whose header is damaged, before `stop`.
-    pub(crate) fn find<R: Read + Seek>(source: &mut Source<R>, stop: u64) -> Result<Option<Self>> {
+    pub(crate) fn find<R: Read + Seek>(source: &mut Source<R>, stop: u64, detail: Detail) -> Result<Option<Self>> {
         const ID_LEN: usize = 4;
 
         let len = usize::try_from(stop.min(MAX_SEARCHED_HEADER)).unwrap_or(0);
@@ -654,20 +672,34 @@ impl InputHeader {
             if info.is_none() && id == id::INFO.to_be_bytes() {
                 let element = valid(source.child(position, stop))?;
                 info = match element {
-                    Some(element) => valid(read_info(source, element, Detail::All))?,
+                    Some(element) => valid(read_info(source, element, detail))?,
                     None => None,
                 };
             }
             if tracks.is_none() && id == id::TRACKS.to_be_bytes() {
                 let element = valid(source.child(position, stop))?;
                 tracks = match element {
-                    Some(element) => valid(read_tracks(source, element, Detail::All))?,
+                    Some(element) => valid(read_tracks(source, element, detail))?,
                     None => None,
                 };
             }
         }
-        let to_header = |(info, tracks)| Self::without_clusters(info, tracks);
-        Ok(info.zip(tracks).map(to_header))
+        let Some((info, tracks)) = info.zip(tracks) else {
+            return Ok(None);
+        };
+        let mut header = Self::without_clusters(info, tracks);
+        if detail.is_complete() {
+            // What tells whether this is a Matroska file can be lost too.
+            let is_matroska = |track: &InputTrack| {
+                let track = track.description.as_ref();
+                track.is_some_and(|track| matches!(track.codec_id, CodecId::Srt | CodecId::Other(_)))
+            };
+            if !header.tracks.iter().any(is_matroska) {
+                return Self::find(source, stop, Detail::All);
+            }
+            header.is_complete = true;
+        }
+        Ok(Some(header))
     }
 
     /// Keeps only what another recording with the same settings also has.
@@ -696,6 +728,7 @@ impl InputHeader {
             is_unfinished: true,
             // Only the damaged files that are repaired come here, where it does not matter.
             is_matroska: false,
+            is_complete: false,
             cues_position: None,
             later_positions: Vec::new(),
         }
@@ -955,8 +988,8 @@ fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: De
                 }
                 duration = Some(value);
             }
-            id::TITLE if detail == Detail::All => title = Some(source.text(element)?).filter(|title| !title.is_empty()),
-            id::DATE_UTC if detail == Detail::All => date_utc_ns = valid(source.int(element))?,
+            id::TITLE if detail >= Detail::All => title = Some(source.text(element)?).filter(|title| !title.is_empty()),
+            id::DATE_UTC if detail >= Detail::All => date_utc_ns = valid(source.int(element))?,
             _ => {}
         }
         position = element.end;
@@ -1006,6 +1039,7 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
     let mut video = None;
     let mut audio = None;
     let mut storage = TrackStorage::default();
+    let mut encodings = None;
 
     let mut position = parent.start;
     while position < parent.end {
@@ -1022,7 +1056,10 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
             id::SEEK_PRE_ROLL => seek_pre_roll_ns = source.uint(element)?,
             id::VIDEO => video = Some(element),
             id::AUDIO => audio = Some(element),
-            id::CONTENT_ENCODINGS => storage = read_storage(source, element)?,
+            id::CONTENT_ENCODINGS => {
+                storage = read_storage(source, element)?;
+                encodings = Some(element);
+            }
             _ => {}
         }
         position = element.end;
@@ -1036,6 +1073,13 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
         _ => TrackKind::Other,
     };
     let original_codec_id = codec_id.clone().unwrap_or_default();
+    // A copy can have what cannot be read as it is, with what tells how to read it.
+    let kept_encodings = match encodings
+        .filter(|_| detail.is_complete() && storage.is_unreadable() && storage.frames.encryption().is_none())
+    {
+        Some(element) => Some((source.bytes(element)?, codec_private.clone())),
+        None => None,
+    };
     match storage.codec_private {
         Storage::WithoutPrefix(prefix) => {
             if let Some(data) = codec_private.as_mut() {
@@ -1057,7 +1101,8 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
     }
     // Without the key, the frames could not be converted when they are copied.
     let is_encrypted = storage.frames.encryption().is_some();
-    let is_matroska_webvtt = original_codec_id == webvtt::CODEC_ID && !is_encrypted;
+    // A complete copy has its texts as they are.
+    let is_matroska_webvtt = original_codec_id == webvtt::CODEC_ID && !is_encrypted && !detail.is_complete();
     let description = match (track_type, video, audio) {
         (None, _, _) => return Err(ParseError::invalid(parent.start, "a track has no type")),
         (Some(TRACK_TYPE_VIDEO), Some(video), None) => Some(read_video(source, video, codec_id, detail)?),
@@ -1068,13 +1113,21 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
                 "the settings of a track do not match its type",
             ));
         }
-        (Some(TextKind::SUBTITLE_TYPE | TextKind::METADATA_TYPE), None, None) if detail == Detail::All => {
+        (Some(TextKind::SUBTITLE_TYPE | TextKind::METADATA_TYPE), None, None) if detail >= Detail::All => {
             match codec_id.map(CodecId::from) {
                 Some(CodecId::WebVtt(kind)) => Some(Track::text(kind)),
                 Some(CodecId::Srt) => Some(Track::srt()),
                 Some(_) if is_matroska_webvtt => Some(Track::text(TextKind::Subtitles)),
+                Some(codec_id) if detail.is_complete() => Some(match kind {
+                    TrackKind::Text => Track::new(codec_id, TrackSettings::Text),
+                    _ => Track::new(codec_id, TrackSettings::Other(TextKind::METADATA_TYPE)),
+                }),
                 _ => None,
             }
+        }
+        (Some(kind), None, None) if detail.is_complete() => {
+            let codec_id = codec_id.map_or(CodecId::Other(Vec::new()), CodecId::from);
+            Some(Track::new(codec_id, TrackSettings::Other(kind)))
         }
         (Some(_), None, None) => None,
     };
@@ -1083,20 +1136,27 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
         track.codec_private = codec_private;
         track.encryption = storage.frames.encryption().cloned();
         // libxmf only copies the delays of audio tracks.
-        if !track.is_video() || detail == Detail::All {
+        if !track.is_video() || detail >= Detail::All {
             track.codec_delay_ns = codec_delay_ns;
             track.seek_pre_roll_ns = seek_pre_roll_ns;
         }
         track
     });
     let mut description = match description {
-        Some(track) if detail == Detail::All => Some(read_other_track_settings(source, parent, track)?),
+        Some(track) if detail >= Detail::All => Some(read_other_track_settings(source, parent, track, detail)?),
         description => description,
     };
     if let Some(track) = description.as_mut().filter(|_| is_matroska_webvtt) {
         // The additional data becomes a part of the text.
         track.max_block_addition_id = 0;
         track.block_addition_mappings.clear();
+    }
+    if let (Some(track), Some((data, codec_private))) = (&mut description, kept_encodings) {
+        track.codec_private = codec_private;
+        track.other_elements.push(OtherElement {
+            id: id::CONTENT_ENCODINGS,
+            data,
+        });
     }
     Ok(InputTrack {
         number,
@@ -1113,6 +1173,7 @@ fn read_other_track_settings<R: Read + Seek>(
     source: &mut Source<R>,
     parent: Element,
     mut track: Track,
+    detail: Detail,
 ) -> Result<Track> {
     let mut is_default = true;
     let mut position = parent.start;
@@ -1139,12 +1200,35 @@ fn read_other_track_settings<R: Read + Seek>(
             id::FLAG_DEFAULT => is_default = valid(source.uint(element))? != Some(0),
             id::FLAG_FORCED => track.is_forced = valid(source.uint(element))?.unwrap_or(0) != 0,
             id::DEFAULT_DURATION => track.default_duration_ns = valid(source.positive_uint(element))?,
+            // They are read before.
+            id::TRACK_NUMBER | id::TRACK_TYPE | id::CODEC_ID | id::NAME | id::CODEC_PRIVATE | id::CODEC_DELAY => {}
+            id::SEEK_PRE_ROLL | id::VIDEO | id::AUDIO | id::CONTENT_ENCODINGS => {}
+            id if detail.is_complete() => match track.purpose.field_mut(id) {
+                Some(field) => *field = valid(source.uint(element))?.map(|value| value != 0),
+                None => keep_other(source, element, &mut track.other_elements)?,
+            },
             _ => {}
         }
         position = element.end;
     }
     track.is_default = is_default;
     Ok(track)
+}
+
+/// Keeps an element that this crate does not know.
+fn keep_other<R: Read + Seek>(
+    source: &mut Source<R>,
+    element: Element,
+    elements: &mut Vec<OtherElement>,
+) -> Result<()> {
+    if !matches!(element.id, id::VOID | other_id::CRC_32) {
+        source.charge_metadata(element.start, OTHER_LEN)?;
+        elements.push(OtherElement {
+            id: element.id,
+            data: source.bytes(element)?,
+        });
+    }
+    Ok(())
 }
 
 fn read_mapping<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<BlockAdditionMapping> {
@@ -1180,8 +1264,8 @@ fn read_video<R: Read + Seek>(
         let element = source.child(position, parent.end)?;
         match element.id {
             // A size that is missing is 0, and is written like this in copies.
-            id::PIXEL_WIDTH if detail == Detail::All => size.width = source.u32(element)?,
-            id::PIXEL_HEIGHT if detail == Detail::All => size.height = source.u32(element)?,
+            id::PIXEL_WIDTH if detail >= Detail::All => size.width = source.u32(element)?,
+            id::PIXEL_HEIGHT if detail >= Detail::All => size.height = source.u32(element)?,
             id::PIXEL_WIDTH => size.width = source.positive_u32(element)?,
             id::PIXEL_HEIGHT => size.height = source.positive_u32(element)?,
             id::FRAME_RATE => {
@@ -1191,8 +1275,8 @@ fn read_video<R: Read + Seek>(
                 }
             }
             id::COLOUR if colour.is_some() => return Err(ParseError::invalid(position, "duplicate colour")),
-            id::COLOUR => colour = Some(read_colour(source, element)?),
-            id::PROJECTION => projection = Some(read_projection(source, element)?),
+            id::COLOUR => colour = Some(read_colour(source, element, detail)?),
+            id::PROJECTION => projection = Some(read_projection(source, element, detail)?),
             _ => {}
         }
         position = element.end;
@@ -1203,8 +1287,8 @@ fn read_video<R: Read + Seek>(
         settings.frame_rate = frame_rate.map(to_f32);
         settings.colour = colour;
         settings.projection = projection;
-        if detail == Detail::All {
-            read_other_video_settings(source, parent, settings)?;
+        if detail >= Detail::All {
+            read_other_video_settings(source, parent, settings, detail)?;
         }
     }
     Ok(track)
@@ -1215,6 +1299,7 @@ fn read_other_video_settings<R: Read + Seek>(
     source: &mut Source<R>,
     parent: Element,
     settings: &mut VideoSettings,
+    detail: Detail,
 ) -> Result<()> {
     let mut display_width = None;
     let mut display_height = None;
@@ -1243,9 +1328,19 @@ fn read_other_video_settings<R: Read + Seek>(
             }
             id::ALPHA_MODE => settings.has_alpha = valid(source.uint(element))? == Some(1),
             id::STEREO_MODE => {
-                let mode = valid(source.uint(element))?.and_then(StereoMode::from_code);
-                settings.stereo_mode = mode.unwrap_or_default();
+                let code = valid(source.uint(element))?.unwrap_or(0);
+                settings.stereo_mode = match StereoMode::from_code(code) {
+                    Some(mode) => mode,
+                    None if detail.is_complete() => StereoMode::Other(code),
+                    None => StereoMode::Mono,
+                };
             }
+            // They are read before.
+            id::PIXEL_WIDTH | id::PIXEL_HEIGHT | id::FRAME_RATE | id::COLOUR | id::PROJECTION => {}
+            matroska_id::FIELD_ORDER if detail.is_complete() => {
+                settings.field_order = valid(source.uint(element))?;
+            }
+            _ if detail.is_complete() => keep_other(source, element, &mut settings.other_elements)?,
             _ => {}
         }
         position = element.end;
@@ -1270,7 +1365,7 @@ fn read_other_video_settings<R: Read + Seek>(
     Ok(())
 }
 
-fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Colour> {
+fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<Colour> {
     let mut colour = Colour::default();
     let mut position = parent.start;
     while position < parent.end {
@@ -1290,7 +1385,11 @@ fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Resul
             id::MAX_CLL => &mut colour.max_cll,
             id::MAX_FALL => &mut colour.max_fall,
             id::MASTERING_METADATA if colour.mastering_metadata.is_none() => {
-                colour.mastering_metadata = Some(read_mastering_metadata(source, element)?);
+                colour.mastering_metadata = Some(read_mastering_metadata(source, element, detail)?);
+                position = element.end;
+                continue;
+            }
+            _ if detail.is_complete() => {
                 position = element.end;
                 continue;
             }
@@ -1302,7 +1401,11 @@ fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Resul
     Ok(colour)
 }
 
-fn read_mastering_metadata<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<MasteringMetadata> {
+fn read_mastering_metadata<R: Read + Seek>(
+    source: &mut Source<R>,
+    parent: Element,
+    detail: Detail,
+) -> Result<MasteringMetadata> {
     #[derive(Clone, Copy)]
     enum Axis {
         X,
@@ -1330,6 +1433,7 @@ fn read_mastering_metadata<R: Read + Seek>(source: &mut Source<R>, parent: Eleme
             id::PRIMARY_B_CHROMATICITY_Y => Some((&mut metadata.blue, Axis::Y)),
             id::WHITE_POINT_CHROMATICITY_X => Some((&mut metadata.white_point, Axis::X)),
             id::WHITE_POINT_CHROMATICITY_Y => Some((&mut metadata.white_point, Axis::Y)),
+            _ if detail.is_complete() => None,
             _ => {
                 return Err(ParseError::invalid(
                     position,
@@ -1350,7 +1454,7 @@ fn read_mastering_metadata<R: Read + Seek>(source: &mut Source<R>, parent: Eleme
     Ok(metadata)
 }
 
-fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Projection> {
+fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<Projection> {
     let any_float = f64::from(f32::MIN)..=f64::from(f32::MAX);
     let mut projection = Projection::default();
     let mut position = parent.start;
@@ -1362,6 +1466,7 @@ fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> R
             id::PROJECTION_POSE_YAW => projection.pose_yaw = source.float_in(element, any_float.clone())?,
             id::PROJECTION_POSE_PITCH => projection.pose_pitch = source.float_in(element, any_float.clone())?,
             id::PROJECTION_POSE_ROLL => projection.pose_roll = source.float_in(element, any_float.clone())?,
+            _ if detail.is_complete() => {}
             _ => return Err(ParseError::invalid(position, "unexpected element in a projection")),
         }
         position = element.end;
@@ -1382,6 +1487,7 @@ fn read_audio<R: Read + Seek>(
     let mut output_sampling_frequency = None;
     let mut channels = 1;
     let mut bit_depth = None;
+    let mut other_elements = Vec::new();
 
     let mut position = parent.start;
     while position < parent.end {
@@ -1393,12 +1499,13 @@ fn read_audio<R: Read + Seek>(
                     return Err(ParseError::invalid(position, "the sampling frequency is out of range"));
                 }
             }
-            id::OUTPUT_SAMPLING_FREQUENCY if detail == Detail::All => {
+            id::OUTPUT_SAMPLING_FREQUENCY if detail >= Detail::All => {
                 let frequency = valid(source.float(element))?;
                 output_sampling_frequency = frequency.filter(|frequency| FREQUENCIES.contains(frequency));
             }
             id::CHANNELS => channels = source.positive_u32(element)?,
             id::BIT_DEPTH => bit_depth = Some(source.positive_u32(element)?),
+            _ if detail.is_complete() => keep_other(source, element, &mut other_elements)?,
             _ => {}
         }
         position = element.end;
@@ -1416,6 +1523,7 @@ fn read_audio<R: Read + Seek>(
     if let TrackSettings::Audio(settings) = &mut track.settings {
         settings.bit_depth = bit_depth;
         settings.output_sampling_frequency = output_sampling_frequency.map(to_f32);
+        settings.other_elements = other_elements;
     }
     Ok(track)
 }

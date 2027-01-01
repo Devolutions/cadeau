@@ -466,6 +466,7 @@ fn matroska(codecs: &[&str]) -> Vec<u8> {
         let mut track = match codec {
             "V_VP8" => Track::video(CodecId::Vp8, Dimensions::new(640, 480)),
             "S_TEXT/UTF8" => Track::srt(),
+            _ if id.starts_with('S') => Track::subtitles(codec),
             _ if id.starts_with('V') => Track::video(other(codec), Dimensions::new(640, 480)),
             _ => Track::audio(other(codec), 48_000.0, 2),
         };
@@ -553,6 +554,39 @@ fn matroska_files_become_webm() {
     assert_eq!(doc_type(&output), (false, true));
     let reader = Reader::new(File::open(&output).unwrap()).unwrap();
     assert_eq!(reader.header().tracks.len(), 3);
+
+    // Also the subtitles that WebM does not have, by all the commands that copy.
+    let all = folder.file("d.mkv", &matroska(&["V_VP8", "S_TEXT/ASS", "S_HDMV/PGS+zlib"]));
+    let info = with_file("info", &all, &[]).stdout;
+    for expected in ["Matroska, ", "Text, S_TEXT/ASS", "Text, S_HDMV/PGS", "compressed"] {
+        assert!(info.contains(expected), "{expected}: {info}");
+    }
+    let copy = folder.path("d-copy.mkv");
+    for (command, options) in [
+        ("remux", &[][..]),
+        ("repair", &[]),
+        ("cut", &["--end", "1"]),
+        ("split", &["--max-time", "1"]),
+        ("shorten", &["--max-pause", "0.1"]),
+    ] {
+        let result = to_file(command, &all, &copy, options);
+        assert!(result.stderr.is_empty(), "{command}: {result:?}");
+        let copy = if command == "split" {
+            folder.path("d-copy-001.mkv")
+        } else {
+            copy.clone()
+        };
+        let reader = Reader::new_complete(File::open(&copy).unwrap()).unwrap();
+        let codecs: Vec<_> = reader
+            .header()
+            .tracks
+            .iter()
+            .map(|track| track.codec_id.as_bytes())
+            .collect();
+        assert_eq!(codecs, [&b"V_VP8"[..], b"S_TEXT/ASS", b"S_HDMV/PGS"], "{command}");
+        fs::remove_file(copy).unwrap();
+    }
+    fs::remove_file(all).unwrap();
 
     let output = folder.path("b.webm");
     to_file("remux", &path, &output, &[]).check_failure(

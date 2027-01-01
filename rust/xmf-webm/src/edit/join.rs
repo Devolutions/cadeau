@@ -10,6 +10,7 @@ use super::{
     check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed, unsigned, JoinError,
 };
 use crate::av1::Av1Features;
+use crate::ebml::id;
 use crate::header::{
     random_uid, AspectRatioType, CodecId, Interlacing, SegmentHeader, Track, TrackNumber, TrackSettings, VideoSettings,
 };
@@ -149,7 +150,7 @@ impl Plan {
                 track: header.track_number(index)?,
                 is_stereo: head.is_stereo(),
                 delay_ns: track.codec_delay_ns,
-                can_be_silent: head.has_simple_channels() && track.encryption.is_none(),
+                can_be_silent: head.has_simple_channels() && track.has_plain_frames(),
                 position_ns: None,
                 small_gaps_ns: 0,
                 silence_ns: 0,
@@ -377,7 +378,7 @@ impl<W: Write + Seek> Writer<'_, W> {
                 sound.position_ns = Some(time_ns.saturating_add(duration_ns).saturating_sub(padding_ns));
                 frame.timestamp_ns = unsigned(time_ns.saturating_add(signed(sound.delay_ns)));
                 frame.is_keyframe = true;
-            } else if self.tracks.get(track.index()).is_some_and(Track::is_text) {
+            } else if self.tracks.get(track.index()).is_some_and(Track::is_extra) {
                 // It must not go over the next recording.
                 let left_ns = plan.end_ns.saturating_sub(frame.timestamp_ns);
                 frame.duration_ns = packet.duration_ns.map(|duration| duration.min(left_ns));
@@ -557,7 +558,7 @@ impl InputPlan {
                 }
                 continue;
             }
-            if input.header().tracks[index].is_text() {
+            if input.header().tracks[index].is_extra() {
                 text_end_ns = text_end_ns.max(time_ns.saturating_add(block.duration_ns.unwrap_or(0)));
                 continue;
             }
@@ -626,7 +627,7 @@ fn add_input<R: Read + Seek>(
         tracks.pop();
     }
     for (index, mut track) in tracks.into_iter().enumerate() {
-        let has_unknown_format = track.codec_private.is_none() && track.encryption.is_none();
+        let has_unknown_format = track.codec_private.is_none() && track.has_plain_frames();
         if track.codec_id == CodecId::Vp9 && has_unknown_format && input_index > 0 {
             track.codec_private = read_vp9_format(input, index)?;
         }
@@ -642,7 +643,10 @@ fn add_input<R: Read + Seek>(
                     let mappings = track.block_addition_mappings.clone();
                     (track.codec_id.clone(), language, track.name.clone(), mappings)
                 };
-                key(&track) == key(other)
+                key(&track) == key(other) && has_same_format(&track, other)
+            }
+            (TrackSettings::Other(kind), TrackSettings::Other(other_kind)) => {
+                kind == other_kind && track.codec_id == other.codec_id && has_same_format(&track, other)
             }
             _ => false,
         };
@@ -666,6 +670,25 @@ fn add_input<R: Read + Seek>(
     Ok(plan)
 }
 
+/// Returns whether the packets of two tracks of subtitles, or of something else, can be in the same one.
+fn has_same_format(first: &Track, second: &Track) -> bool {
+    // The settings of WebVTT and SRT are only styles.
+    let is_known = matches!(first.codec_id, CodecId::WebVtt(_) | CodecId::Srt);
+    (is_known || first.codec_private == second.codec_private) && has_same_encodings(first, second)
+}
+
+/// Returns whether the frames are compressed in the same way.
+fn has_same_encodings(first: &Track, second: &Track) -> bool {
+    let encodings = |track: &Track| {
+        let elements = track.other_elements.iter();
+        elements
+            .filter(|element| element.id == id::CONTENT_ENCODINGS)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    encodings(first) == encodings(second)
+}
+
 /// Returns the keys that a recording needs.
 fn key_ids(header: &SegmentHeader) -> BTreeSet<&[u8]> {
     let encryptions = header.tracks.iter().filter_map(|track| track.encryption.as_ref());
@@ -676,6 +699,10 @@ fn key_ids(header: &SegmentHeader) -> BTreeSet<&[u8]> {
 fn merge_track(output: &mut Track, input: &Track) -> Result<(), RemuxError> {
     if output.encryption != input.encryption {
         return Err(encryption_error("the same tracks are not encrypted everywhere"));
+    }
+    if !has_same_encodings(output, input) {
+        let error = if output.is_video() { video_error } else { audio_error };
+        return Err(error("the frames are not compressed in the same way"));
     }
     let has_same_codec = output.codec_id == input.codec_id;
     if let TrackSettings::Video(_) = output.settings {
@@ -801,7 +828,7 @@ fn read_vp9_format<R: Read + Seek>(input: &mut Reader<R>, index: usize) -> Resul
 /// Fails when an input has no sound for a track that is encrypted or not in Opus, since there is no silence for it.
 fn check_all_have_audio(header: &SegmentHeader, inputs: &[InputPlan]) -> Result<(), JoinError> {
     for (index, track) in header.tracks.iter().enumerate() {
-        let can_be_silent = track.codec_id == CodecId::Opus && track.encryption.is_none();
+        let can_be_silent = track.codec_id == CodecId::Opus && track.has_plain_frames();
         let is_checked = matches!(track.settings, TrackSettings::Audio(_)) && !can_be_silent;
         let is_missing = |input: &InputPlan| !input.outputs.iter().any(|output| output.index() == index);
         if let Some(input) = inputs.iter().position(is_missing).filter(|_| is_checked) {

@@ -10,6 +10,11 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 
+[features]
+default = ["matroska"]
+# Reads all that Matroska files have. Without it, `Reader::new_complete` and `RemuxOptions::keep_matroska` only keep what WebM allows.
+matroska = []
+
 [lints]
 workspace = true
 

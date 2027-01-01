@@ -1,6 +1,5 @@
 camera.mov	copy	error: invalid file at offset : reordered frames are not supported
 camera.mov	remux	error: failed to read the recording: invalid file at offset : reordered frames are not supported
-film.mkv	read	track lost	ass
 film.mkv	copy	number of attachments
 film.mkv	remux	number of attachments
 film.mp4	read	tag of file lost

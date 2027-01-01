@@ -313,7 +313,12 @@ This is for recordings that were interrupted, or that a browser made. The copy
 has everything: sound, events, tags and chapters. MP4 files only keep their
 first video track, their first sound in Opus, their events and their tags.
 
-A Matroska file (.mkv) becomes a WebM file if the name of the output ends with
+The copy of a Matroska file (.mkv) keeps all its tracks if its name ends with
+.mkv, .mka or .mks: also subtitles of any kind, and compressed ones. Attached
+files are lost. This is the same for "cut", "join", "split", "shorten" and
+"repair".
+
+A Matroska file becomes a WebM file if the name of the output ends with
 .webm. This works for VP8, VP9, AV1, Opus and Vorbis. SRT subtitles become
 WebVTT ones, without their colors. Other subtitles and attached files are left
 out, and this tells which ones. The index of such a copy is at its end.

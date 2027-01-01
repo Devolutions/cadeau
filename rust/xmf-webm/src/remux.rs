@@ -8,14 +8,14 @@ use std::{error, fmt, mem, vec};
 use crate::ebml::{uint_len, SMALLEST_VOID};
 use crate::encoding::{Storage, TrackEncoding};
 use crate::encryption::{Cipher, EncryptedFrame, Encryption, FrameCipher, Keys};
-use crate::header::{BlockAddition, SegmentHeader, TrackNumber, MAX_CUES_ROOM};
+use crate::header::{BlockAddition, SegmentHeader, Track, TrackNumber, MAX_CUES_ROOM};
 use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
 use crate::parse::{
     read_cues, read_header, valid, AdditionRange, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack,
     ParseError, Source,
 };
-use crate::reader::{find_later_metadata, Packet};
+use crate::reader::{find_later_metadata, Packet, PacketClock};
 
 /// How many key frames in a row must look wrong before the key is.
 const MAX_WRONG_KEYFRAMES: usize = 10;
@@ -142,6 +142,12 @@ pub struct RemuxOptions {
     /// the order of their timestamps. The cues only have keyframes, of the first video track when there is one, and have the
     /// same details as those of the recording.
     pub keep_all: bool,
+    /// Also copies what only Matroska files have, as [`Reader::new_complete`](crate::Reader::new_complete) tells. This implies
+    /// [`keep_all`](Self::keep_all).
+    ///
+    /// The copy of a Matroska file is then one too, and frames that are compressed are copied as they are. This changes nothing for a
+    /// WebM file.
+    pub keep_matroska: bool,
 }
 
 /// Existing WebM file, whose end may be missing or damaged.
@@ -197,11 +203,22 @@ impl<R: Read + Seek> Recording<R> {
     /// # Errors
     ///
     /// Fails in the same cases as [`parse`](Self::parse).
-    pub fn parse_with(reader: R, options: RemuxOptions) -> Result<Self, ParseError> {
+    pub fn parse_with(reader: R, mut options: RemuxOptions) -> Result<Self, ParseError> {
+        options.keep_all |= options.keep_matroska;
         let mut source = Source::new(reader)?;
-        let detail = if options.keep_all { Detail::All } else { Detail::Libxmf };
+        let detail = match options {
+            RemuxOptions {
+                keep_matroska: true, ..
+            } => Detail::Complete,
+            RemuxOptions { keep_all: true, .. } => Detail::All,
+            _ => Detail::Libxmf,
+        };
         let mut input = read_header(&mut source, detail)?;
-        input.leave_out_matroska_texts();
+        if !input.is_complete {
+            input.leave_out_matroska_texts();
+        }
+        // There is nothing more in a WebM file.
+        options.keep_matroska = input.is_complete;
         input.leave_out_signatures();
         let duration = input.duration();
         let has_previous_sizes = check_clusters(&mut source, input.clusters.clone())?;
@@ -216,6 +233,7 @@ impl<R: Read + Seek> Recording<R> {
         header.title = input.info.title;
         header.date_utc_ns = input.info.date_utc_ns;
         header.chapters = input.chapters;
+        header.is_matroska = input.is_complete;
         header.has_only_keyframe_cues = options.keep_all;
         header.has_sorted_blocks = options.keep_all;
         header.has_event_list = options.keep_all;
@@ -237,6 +255,7 @@ impl<R: Read + Seek> Recording<R> {
             let Some(track) = mapping.output else { continue };
             let encryption = mapping.storage.encryption();
             let encoding = match mapping.storage.prefix() {
+                Err(_) if header.track(track).is_some_and(Track::has_encodings) => None,
                 Err(encoding) if encryption.is_none() => Some(encoding),
                 _ => Some(TrackEncoding::Encrypted)
                     .filter(|_| header.track(track).and_then(|track| track.encryption.as_ref()) != encryption),
@@ -421,6 +440,7 @@ impl<R: Read + Seek> Recording<R> {
     /// of all of them, with the text, with [`RemuxOptions::keep_all`].
     pub fn into_frames(self) -> Frames<R> {
         Frames {
+            clock: self.options.keep_matroska.then(|| PacketClock::new(&self.header)),
             blocks: Blocks::new(self.clusters.clone()),
             recording: self,
             block: None,
@@ -491,6 +511,12 @@ impl<R: Read + Seek> Recording<R> {
         let duration_ns = block
             .duration
             .and_then(|duration| duration.checked_mul(self.timecode_scale_ns));
+        let count = if self.options.keep_matroska {
+            block.frames.len().max(1) as u64
+        } else {
+            1
+        };
+        let duration_ns = duration_ns.map(|duration| duration / count);
         Ok(Some(OpenBlock {
             input,
             track,
@@ -518,6 +544,8 @@ pub struct Frames<R> {
     /// The last frame.
     data: Vec<u8>,
     additions: Vec<BlockAddition>,
+    /// Tells the time of the packets of a block after the first one. Without it, they have the time of the block, as with libxmf.
+    clock: Option<PacketClock>,
     is_finished: bool,
 }
 
@@ -542,7 +570,7 @@ struct OpenBlock {
     input: usize,
     track: TrackNumber,
     timestamp_ns: u64,
-    /// Duration of all the frames together.
+    /// Duration of all the frames together, or of each one when [`Frames::clock`] is there.
     duration_ns: Option<u64>,
     is_keyframe: bool,
     discard_padding_ns: Option<i64>,
@@ -598,14 +626,26 @@ impl<R: Read + Seek> Frames<R> {
             let (track, encoding) = (block.track, TrackEncoding::Encrypted);
             return Err(ParseError::Encoded { track, encoding }.into());
         }
+        let is_decrypted = encryption.map_or(true, |key| self.recording.keys.has(key));
         self.recording.read_frame(block, range, &mut self.data)?;
         self.recording
             .source
             .read_additions(&mem::take(&mut block.additions), &mut self.additions)?;
         self.is_finished = false;
+        let timestamp_ns = block.timestamp_ns;
+        if let Some(clock) = &mut self.clock {
+            let track = self.recording.header.track(block.track);
+            let is_plain = is_decrypted && track.is_some_and(|track| !track.has_encodings());
+            let default_duration_ns = track.and_then(|track| track.default_duration_ns);
+            // This is also needed for the blocks of one packet, since the next one can depend on it.
+            let packet_ns =
+                is_plain.then(|| clock.next_ns(block.track, track.map(|track| &track.codec_id), &self.data));
+            let step_ns = block.duration_ns.or(default_duration_ns).or(packet_ns);
+            block.timestamp_ns = timestamp_ns.saturating_add(step_ns.unwrap_or(0));
+        }
         let frame = Frame {
             track: block.track,
-            timestamp_ns: block.timestamp_ns,
+            timestamp_ns,
             is_keyframe: block.is_keyframe,
             discard_padding_ns: block.discard_padding_ns,
             data: &self.data,

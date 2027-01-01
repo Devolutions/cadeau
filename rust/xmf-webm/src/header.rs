@@ -6,7 +6,8 @@ use std::ops::Range;
 
 use crate::av1::Av1Config;
 use crate::ebml::{
-    encode_in_room, id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void, UNKNOWN_SIZE,
+    encode_in_room, id, matroska_id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void,
+    UNKNOWN_SIZE,
 };
 use crate::encryption::Encryption;
 use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
@@ -83,6 +84,11 @@ pub struct SegmentHeader {
     /// There is no list when there are no events, when there are several such tracks, when one has more than a text and its duration,
     /// or when the list would take more than 32 MiB. The list stays in memory until the end. A [`Reader`](crate::Reader) does not set this.
     pub has_event_list: bool,
+    /// Whether to write a Matroska file even when all the tracks can be in a WebM one.
+    ///
+    /// Such a file can have what WebM does not allow, like [`Track::purpose`]. Files with other codecs than those of WebM are always
+    /// Matroska.
+    pub is_matroska: bool,
     /// Tags, written before the first cluster. [`Muxer::add_tag`](crate::Muxer::add_tag) can add other ones later.
     pub tags: Vec<Tag>,
     /// Chapters, in order, written before the first cluster.
@@ -109,6 +115,7 @@ impl SegmentHeader {
             has_detailed_cues: false,
             has_previous_sizes: false,
             has_event_list: false,
+            is_matroska: false,
             tags: Vec::new(),
             chapters: Vec::new(),
         }
@@ -191,13 +198,16 @@ impl SegmentHeader {
         }
         self.tags.iter().try_for_each(|tag| tag.validate(self))?;
         self.chapters.iter().try_for_each(Chapter::validate)?;
-        self.tracks.iter().try_for_each(Track::validate)
+        let is_webm = self.is_webm();
+        self.tracks.iter().try_for_each(|track| track.validate(is_webm))
     }
 
     pub(crate) fn is_webm(&self) -> bool {
-        self.tracks
-            .iter()
-            .all(|track| !matches!(track.codec_id, CodecId::Srt | CodecId::Other(_)))
+        let is_matroska = |track: &Track| {
+            matches!(track.codec_id, CodecId::Srt | CodecId::Other(_))
+                || matches!(track.settings, TrackSettings::Other(_))
+        };
+        !self.is_matroska && !self.tracks.iter().any(is_matroska)
     }
 }
 
@@ -309,6 +319,10 @@ pub struct Track {
     pub block_addition_mappings: Vec<BlockAdditionMapping>,
     /// How the frames are encrypted, if they are. [`Muxer::set_cipher`](crate::Muxer::set_cipher) is then needed to write them.
     pub encryption: Option<Encryption>,
+    /// For whom the track is. Only Matroska files have this.
+    pub purpose: TrackPurpose,
+    /// Settings that this crate does not know, which are only written in Matroska files.
+    pub other_elements: Vec<OtherElement>,
     /// What is specific to video, audio or text.
     pub settings: TrackSettings,
 }
@@ -331,6 +345,8 @@ impl Track {
                 frame_rate: None,
                 colour: None,
                 projection: None,
+                field_order: None,
+                other_elements: Vec::new(),
             }),
         )
     }
@@ -363,6 +379,7 @@ impl Track {
                 output_sampling_frequency: None,
                 channels,
                 bit_depth: None,
+                other_elements: Vec::new(),
             }),
         )
     }
@@ -386,7 +403,16 @@ impl Track {
         Self::new(CodecId::Srt, TrackSettings::Text)
     }
 
-    fn new(codec_id: CodecId, settings: TrackSettings) -> Self {
+    /// Creates a track of subtitles in any format, which WebM does not allow, such as `S_TEXT/ASS`, `S_HDMV/PGS` or `S_VOBSUB`.
+    ///
+    /// Many formats need [`codec_private`](Self::codec_private). Write the frames with
+    /// [`Muxer::write_packet`](crate::Muxer::write_packet) and their duration.
+    #[must_use]
+    pub fn subtitles(codec_id: impl Into<Vec<u8>>) -> Self {
+        Self::new(CodecId::from(codec_id.into()), TrackSettings::Text)
+    }
+
+    pub(crate) fn new(codec_id: CodecId, settings: TrackSettings) -> Self {
         Self {
             codec_id,
             uid: None,
@@ -405,6 +431,8 @@ impl Track {
             max_block_addition_id: 0,
             block_addition_mappings: Vec::new(),
             encryption: None,
+            purpose: TrackPurpose::default(),
+            other_elements: Vec::new(),
             settings,
         }
     }
@@ -415,7 +443,29 @@ impl Track {
         matches!(self.settings, TrackSettings::Video(_))
     }
 
-    /// Returns whether this is a text track.
+    /// Returns whether this has neither pictures nor sound: the packets then have a duration, like texts.
+    pub(crate) fn is_extra(&self) -> bool {
+        matches!(self.settings, TrackSettings::Text | TrackSettings::Other(_))
+    }
+
+    /// Returns whether the frames are compressed in a way that only the file tells, which a copy keeps.
+    pub(crate) fn has_encodings(&self) -> bool {
+        self.other_elements
+            .iter()
+            .any(|element| element.id == id::CONTENT_ENCODINGS)
+    }
+
+    /// Returns whether the frames are as the codec makes them, neither compressed nor encrypted.
+    pub(crate) fn has_plain_frames(&self) -> bool {
+        self.encryption.is_none() && !self.has_encodings()
+    }
+
+    /// Returns whether a packet without a duration lasts until the next one, like the subtitles of Blu-ray.
+    pub(crate) fn lasts_until_next(&self) -> bool {
+        self.is_extra() && matches!(self.codec_id, CodecId::Other(_))
+    }
+
+    /// Returns whether this is a text track. The subtitles of some formats are pictures.
     #[must_use]
     pub fn is_text(&self) -> bool {
         matches!(self.settings, TrackSettings::Text)
@@ -425,11 +475,11 @@ impl Track {
     pub fn video_settings_mut(&mut self) -> Option<&mut VideoSettings> {
         match &mut self.settings {
             TrackSettings::Video(video) => Some(video),
-            TrackSettings::Audio(_) | TrackSettings::Text => None,
+            TrackSettings::Audio(_) | TrackSettings::Text | TrackSettings::Other(_) => None,
         }
     }
 
-    fn validate(&self) -> Result<(), MuxError> {
+    fn validate(&self, is_webm: bool) -> Result<(), MuxError> {
         let has_private_data = self.codec_private.as_ref().is_some_and(|data| !data.is_empty());
         if self.codec_id == CodecId::Av1 && !has_private_data {
             return Err(MuxError::InvalidHeader("an AV1 track needs codec private data"));
@@ -443,9 +493,13 @@ impl Track {
         match &self.settings {
             TrackSettings::Video(VideoSettings {
                 colour: Some(colour), ..
-            }) if !colour.is_valid() => Err(MuxError::InvalidHeader("the colour description is invalid")),
-            TrackSettings::Text if !matches!(self.codec_id, CodecId::WebVtt(_) | CodecId::Srt) => {
-                Err(MuxError::InvalidHeader("a text track is not in WebVTT or SRT"))
+            }) if is_webm && !colour.is_valid() => Err(MuxError::InvalidHeader("the colour description is invalid")),
+            // Those of WebM are for pictures and sound.
+            TrackSettings::Text if !matches!(self.codec_id, CodecId::WebVtt(_) | CodecId::Srt | CodecId::Other(_)) => {
+                Err(MuxError::InvalidHeader("the codec of a text track is not one for text"))
+            }
+            TrackSettings::Other(kind) if !(1..=254).contains(kind) => {
+                Err(MuxError::InvalidHeader("the type of a track is not valid"))
             }
             _ => Ok(()),
         }
@@ -457,10 +511,11 @@ impl Track {
             (TrackSettings::Audio(_), _) => TRACK_TYPE_AUDIO,
             (TrackSettings::Text, CodecId::WebVtt(kind)) => kind.track_type(),
             (TrackSettings::Text, _) => TextKind::SUBTITLE_TYPE,
+            (TrackSettings::Other(kind), _) => *kind,
         }
     }
 
-    fn write(&self, out: &mut Vec<u8>, number: u64) {
+    fn write(&self, out: &mut Vec<u8>, number: u64, is_webm: bool) {
         put_master(out, id::TRACK_ENTRY, |out| {
             put_uint(out, id::TRACK_NUMBER, number);
             put_uint(out, id::TRACK_UID, self.uid.unwrap_or_else(random_uid));
@@ -509,14 +564,77 @@ impl Track {
                 put_bytes(out, id::LANGUAGE_BCP47, language);
             }
             match &self.settings {
-                TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out)),
-                TrackSettings::Audio(audio) => put_master(out, id::AUDIO, |out| audio.write(out)),
-                TrackSettings::Text => {}
+                TrackSettings::Video(video) => put_master(out, id::VIDEO, |out| video.write(out, is_webm)),
+                TrackSettings::Audio(audio) => put_master(out, id::AUDIO, |out| audio.write(out, is_webm)),
+                TrackSettings::Text | TrackSettings::Other(_) => {}
+            }
+            if !is_webm {
+                self.purpose.write(out);
+                put_others(out, &self.other_elements);
             }
             if let Some(encryption) = &self.encryption {
                 encryption.write(out);
             }
         });
+    }
+}
+
+/// Element of a Matroska file that this crate does not know, or that few programs use. Copies keep it as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherElement {
+    /// ID, with its length marker, such as `0x7446` for `AttachmentLink`.
+    pub id: u32,
+    /// The content, as it is in the file.
+    pub data: Vec<u8>,
+}
+
+fn put_others(out: &mut Vec<u8>, elements: &[OtherElement]) {
+    for element in elements {
+        put_bytes(out, element.id, &element.data);
+    }
+}
+
+/// For whom a track is, so that players can choose the right one. `None` when the file does not tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct TrackPurpose {
+    /// Whether it is for people who hear badly.
+    pub hearing_impaired: Option<bool>,
+    /// Whether it is for people who see badly.
+    pub visual_impaired: Option<bool>,
+    /// Whether its texts describe the pictures.
+    pub text_descriptions: Option<bool>,
+    /// Whether it is in the original language.
+    pub original: Option<bool>,
+    /// Whether it is a commentary.
+    pub commentary: Option<bool>,
+}
+
+impl TrackPurpose {
+    /// Returns where the value of an element goes, if it is one of these.
+    pub(crate) fn field_mut(&mut self, id: u32) -> Option<&mut Option<bool>> {
+        Some(match id {
+            matroska_id::FLAG_HEARING_IMPAIRED => &mut self.hearing_impaired,
+            matroska_id::FLAG_VISUAL_IMPAIRED => &mut self.visual_impaired,
+            matroska_id::FLAG_TEXT_DESCRIPTIONS => &mut self.text_descriptions,
+            matroska_id::FLAG_ORIGINAL => &mut self.original,
+            matroska_id::FLAG_COMMENTARY => &mut self.commentary,
+            _ => return None,
+        })
+    }
+
+    fn write(self, out: &mut Vec<u8>) {
+        for (id, value) in [
+            (matroska_id::FLAG_HEARING_IMPAIRED, self.hearing_impaired),
+            (matroska_id::FLAG_VISUAL_IMPAIRED, self.visual_impaired),
+            (matroska_id::FLAG_TEXT_DESCRIPTIONS, self.text_descriptions),
+            (matroska_id::FLAG_ORIGINAL, self.original),
+            (matroska_id::FLAG_COMMENTARY, self.commentary),
+        ] {
+            if let Some(value) = value {
+                put_uint(out, id, value.into());
+            }
+        }
     }
 }
 
@@ -572,6 +690,8 @@ pub enum TrackSettings {
     Audio(AudioSettings),
     /// The track is text. The codec tells of which kind.
     Text,
+    /// The track is something else, such as the buttons of a menu, with its type as in the file. Only Matroska files can have it.
+    Other(u64),
 }
 
 /// Width and height of a picture.
@@ -731,10 +851,15 @@ pub struct VideoSettings {
     pub colour: Option<Colour>,
     /// Projection of a spherical video.
     pub projection: Option<Projection>,
+    /// Which of the two fields of an interlaced video comes first, as Matroska files store it: 1 for the top one, 6 for the bottom
+    /// one, 9 and 14 when their lines are in another order.
+    pub field_order: Option<u64>,
+    /// Settings that this crate does not know, which are only written in Matroska files.
+    pub other_elements: Vec<OtherElement>,
 }
 
 impl VideoSettings {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>, is_webm: bool) {
         put_uint(out, id::PIXEL_WIDTH, self.size.width.into());
         put_uint(out, id::PIXEL_HEIGHT, self.size.height.into());
         for (id, value) in [
@@ -760,7 +885,7 @@ impl VideoSettings {
         if self.interlacing != Interlacing::Unknown {
             put_uint(out, id::FLAG_INTERLACED, self.interlacing.code());
         }
-        if self.stereo_mode != StereoMode::Mono {
+        if self.stereo_mode != StereoMode::Mono && !(is_webm && matches!(self.stereo_mode, StereoMode::Other(_))) {
             put_uint(out, id::STEREO_MODE, self.stereo_mode.code());
         }
         if self.has_alpha {
@@ -774,6 +899,12 @@ impl VideoSettings {
         }
         if let Some(projection) = &self.projection {
             projection.write(out);
+        }
+        if !is_webm {
+            if let Some(order) = self.field_order {
+                put_uint(out, matroska_id::FIELD_ORDER, order);
+            }
+            put_others(out, &self.other_elements);
         }
     }
 }
@@ -790,10 +921,12 @@ pub struct AudioSettings {
     pub channels: u32,
     /// Bits per sample.
     pub bit_depth: Option<u32>,
+    /// Settings that this crate does not know, which are only written in Matroska files.
+    pub other_elements: Vec<OtherElement>,
 }
 
 impl AudioSettings {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>, is_webm: bool) {
         put_float(out, id::SAMPLING_FREQUENCY, self.sampling_frequency);
         if let Some(frequency) = self.output_sampling_frequency {
             put_float(out, id::OUTPUT_SAMPLING_FREQUENCY, frequency);
@@ -801,6 +934,9 @@ impl AudioSettings {
         put_uint(out, id::CHANNELS, self.channels.into());
         if let Some(bit_depth) = self.bit_depth {
             put_uint(out, id::BIT_DEPTH, bit_depth.into());
+        }
+        if !is_webm {
+            put_others(out, &self.other_elements);
         }
     }
 }
@@ -820,6 +956,8 @@ pub enum StereoMode {
     TopBottomLeftFirst,
     /// Side by side, with the right eye first.
     SideBySideRightFirst,
+    /// Another value of Matroska, such as 13 for two pictures in each frame. WebM does not allow it, so it is not written there.
+    Other(u64),
 }
 
 impl StereoMode {
@@ -830,6 +968,7 @@ impl StereoMode {
             Self::TopBottomRightFirst => 2,
             Self::TopBottomLeftFirst => 3,
             Self::SideBySideRightFirst => 11,
+            Self::Other(code) => code,
         }
     }
 
@@ -1138,9 +1277,10 @@ impl EncodedHeader {
         let duration_offset = bytes.len() - info.len() + offset_in_info;
 
         begin(id::TRACKS, &bytes);
+        let is_webm = header.is_webm();
         put_master(&mut bytes, id::TRACKS, |out| {
             for (track, number) in header.tracks.iter().zip(1..) {
-                track.write(out, number);
+                track.write(out, number, is_webm);
             }
         });
 

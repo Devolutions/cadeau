@@ -27,7 +27,7 @@ pub(super) struct SoundClock {
 impl SoundClock {
     pub(super) fn new(track: &Track) -> Self {
         Self {
-            is_encrypted: track.encryption.is_some(),
+            is_encrypted: !track.has_plain_frames(),
             last: None,
             step_ns: None,
             duration_ns: USUAL_NS,

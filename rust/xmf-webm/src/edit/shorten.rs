@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 
 use super::sorter::{Output, OwnedFrame, WINDOW_NS};
-use super::{check_is_clear, check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, Part};
+use super::{
+    check_is_clear, check_tracks, copy_encrypted, enable_tracks, ignore_damage, keep_index_style, prepare_header, Part,
+};
+use crate::encoding::TrackEncoding;
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::mux::Frame;
 use crate::opus;
 use crate::order::{can_reorder, PictureTimes};
-use crate::parse::FrameRange;
+use crate::parse::{FrameRange, ParseError};
 use crate::reader::{BlockInfo, Packet, Reader};
 use crate::remux::RemuxError;
 
@@ -132,6 +135,22 @@ impl Plan {
         is_active: Judge<'_>,
     ) -> Result<Self, RemuxError> {
         check_is_clear(reader)?;
+        // Those of the subtitles are not looked at.
+        let header = reader.header();
+        let is_compressed = |track: &Track| track.has_encodings() && !track.is_extra();
+        let compressed = header.tracks.iter().position(is_compressed);
+        if let Some(track) = compressed.and_then(|index| header.track_number(index)) {
+            let encoding = TrackEncoding::Compressed;
+            return Err(ParseError::Encoded { track, encoding }.into());
+        }
+        copy_encrypted(reader, |reader| Self::read(reader, max_pause_ns, is_active))
+    }
+
+    fn read<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        max_pause_ns: u64,
+        is_active: Judge<'_>,
+    ) -> Result<Self, RemuxError> {
         check_tracks(reader)?;
         enable_tracks(reader, |_, _| true);
         let max_pause_ns = max_pause_ns.max(MIN_PAUSE_NS);
@@ -273,6 +292,14 @@ impl Plan {
         reader: &mut Reader<R>,
         output: W,
     ) -> Result<(W, Vec<Part>), RemuxError> {
+        copy_encrypted(reader, |reader| self.write_frames(reader, output))
+    }
+
+    fn write_frames<R: Read + Seek, W: Write + Seek>(
+        self,
+        reader: &mut Reader<R>,
+        output: W,
+    ) -> Result<(W, Vec<Part>), RemuxError> {
         let mut header = reader.header().clone();
         prepare_header(&mut header);
         keep_index_style(&mut header, reader)?;
@@ -287,7 +314,7 @@ impl Plan {
             };
             let place = match track {
                 track if track.is_video() => pictures.next().map_or(Place::Same, |picture| picture.place),
-                track if track.is_text() => Place::Same,
+                track if track.is_extra() => Place::Same,
                 _ if self.is_removed(time_ns) => Place::Removed,
                 _ => Place::Same,
             };
@@ -296,7 +323,7 @@ impl Plan {
                 Place::At(time_ns) => time_ns,
                 Place::Removed => return Ok(()),
             };
-            let duration_ns = block.duration_ns.filter(|_| track.is_text());
+            let duration_ns = block.duration_ns.filter(|_| track.is_extra());
             let end_ns = duration_ns.map(|duration| self.to_copy(time_ns.saturating_add(duration)));
             let mut additions = Vec::new();
             let data = reader.read_packet(block, frame, &mut additions)?.to_vec();
@@ -354,7 +381,7 @@ impl Survey {
                     is_changed: seen.insert(block.track),
                     place: Place::Same,
                 });
-            } else if track.is_text() {
+            } else if track.is_extra() {
                 let end_ns = time_ns.saturating_add(block.duration_ns.unwrap_or(0));
                 let times = [time_ns, end_ns].map(|time_ns| Pause {
                     start_ns: time_ns,

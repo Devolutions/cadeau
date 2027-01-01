@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use xmf_webm::RemuxError;
+use xmf_webm::{FileOptions, RemuxError};
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
@@ -26,16 +26,17 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let inputs: Vec<&Path> = files.iter().map(AsRef::as_ref).collect();
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &inputs)?;
     files.iter().for_each(|file| input::tell_lost_signatures(file));
-    let starts = xmf_webm::join_files(&files, output.part()).map_err(|error| {
-        let file = error.input.and_then(|index| files.get(index));
-        match (&error.error, file) {
-            (RemuxError::Mismatch(mismatch), Some(file)) => {
-                Failure::Work(format!("cannot join {} to those before: {mismatch}", quoted(file)))
+    let starts =
+        xmf_webm::join_files_with(&files, output.part(), FileOptions::from_output(output.path())).map_err(|error| {
+            let file = error.input.and_then(|index| files.get(index));
+            match (&error.error, file) {
+                (RemuxError::Mismatch(mismatch), Some(file)) => {
+                    Failure::Work(format!("cannot join {} to those before: {mismatch}", quoted(file)))
+                }
+                (error, Some(file)) => Failure::copy(file, output.path(), error),
+                (error, None) => Failure::write(output.path(), error),
             }
-            (error, Some(file)) => Failure::copy(file, output.path(), error),
-            (error, None) => Failure::write(output.path(), error),
-        }
-    })?;
+        })?;
     output.finish()?;
     let result = if args.has(JSON.name) {
         let inputs = starts

@@ -14,6 +14,7 @@ mod shorten;
 mod sorter;
 mod split;
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,38 @@ impl error::Error for JoinError {
     }
 }
 
+/// What the functions for files keep. By default, it is what WebM allows, as with [`Reader::new`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileOptions {
+    /// Keeps all that a Matroska file has, as with [`Reader::new_complete`]. The copy is then a Matroska file too, so its name should
+    /// end with `.mkv`, `.mka` or `.mks`. This changes nothing for a WebM file.
+    pub keep_matroska: bool,
+}
+
+impl FileOptions {
+    /// Chooses to [keep all](Self::keep_matroska) when the name of the output is one of a Matroska file.
+    pub fn from_output(path: impl AsRef<Path>) -> Self {
+        let extension = path.as_ref().extension();
+        let is_matroska = |extension: &OsStr| {
+            ["mkv", "mka", "mks", "mk3d"]
+                .iter()
+                .any(|name| extension.eq_ignore_ascii_case(name))
+        };
+        Self {
+            keep_matroska: extension.is_some_and(is_matroska),
+        }
+    }
+
+    fn open(self, file: File) -> Result<Reader<File>, ParseError> {
+        if self.keep_matroska {
+            Reader::new_complete(file)
+        } else {
+            Reader::new(file)
+        }
+    }
+}
+
 /// Copies what is between two times of the recording at `input` to a file at `output`, which is created or replaced.
 ///
 /// This is [`cut`] for files. The input is never modified. The output is not touched when the input is invalid, when there is
@@ -85,8 +118,23 @@ pub fn cut_file(
     start_ns: u64,
     end_ns: Option<u64>,
 ) -> Result<Part, RemuxError> {
+    cut_file_with(input, output, start_ns, end_ns, FileOptions::default())
+}
+
+/// Does the same as [`cut_file`], with options.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`cut_file`].
+pub fn cut_file_with(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    start_ns: u64,
+    end_ns: Option<u64>,
+    options: FileOptions,
+) -> Result<Part, RemuxError> {
     let input = InputFile::open(input.as_ref())?;
-    let mut reader = Reader::new(input.file)?;
+    let mut reader = options.open(input.file)?;
     reader.set_raw(true);
     let plan = cut::Plan::new(&mut reader, start_ns, end_ns)?;
     let output = input.id.create_other(output.as_ref())?;
@@ -131,12 +179,25 @@ pub fn convert_file_to_webm(
 ///   input that is open for writing elsewhere.
 /// - The cases listed by [`join`] and [`Reader::new`].
 pub fn join_files<P: AsRef<Path>>(inputs: &[P], output: impl AsRef<Path>) -> Result<Vec<u64>, JoinError> {
+    join_files_with(inputs, output, FileOptions::default())
+}
+
+/// Does the same as [`join_files`], with options.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`join_files`].
+pub fn join_files_with<P: AsRef<Path>>(
+    inputs: &[P],
+    output: impl AsRef<Path>,
+    options: FileOptions,
+) -> Result<Vec<u64>, JoinError> {
     let mut readers = Vec::with_capacity(inputs.len());
     let mut ids = Vec::with_capacity(inputs.len());
     for (index, path) in inputs.iter().enumerate() {
         let open = || {
             let input = InputFile::open(path.as_ref())?;
-            let mut reader = Reader::new(input.file)?;
+            let mut reader = options.open(input.file)?;
             reader.set_raw(true);
             Ok((reader, input.id))
         };
@@ -169,10 +230,24 @@ pub fn join_files<P: AsRef<Path>>(inputs: &[P], output: impl AsRef<Path>) -> Res
 pub fn split_file(
     input: impl AsRef<Path>,
     limits: SplitLimits,
+    path: impl FnMut(usize) -> PathBuf,
+) -> Result<Vec<Part>, RemuxError> {
+    split_file_with(input, limits, path, FileOptions::default())
+}
+
+/// Does the same as [`split_file`], with options.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`split_file`].
+pub fn split_file_with(
+    input: impl AsRef<Path>,
+    limits: SplitLimits,
     mut path: impl FnMut(usize) -> PathBuf,
+    options: FileOptions,
 ) -> Result<Vec<Part>, RemuxError> {
     let input = InputFile::open(input.as_ref())?;
-    let mut reader = Reader::new(input.file)?;
+    let mut reader = options.open(input.file)?;
     split(&mut reader, limits, |number| input.id.create_other(&path(number)))
 }
 
@@ -207,7 +282,24 @@ pub fn repair_file(
     output: impl AsRef<Path>,
     header: Option<&Path>,
 ) -> Result<Vec<Problem>, RemuxError> {
-    repair_file_with(input.as_ref(), output.as_ref(), header, None)
+    repair_file_with(
+        input,
+        output,
+        header,
+        FileOptions::default(),
+        InvalidPictures::Unchecked,
+    )
+}
+
+/// What to do with the pictures that cannot be decoded, when repairing a file.
+#[non_exhaustive]
+pub enum InvalidPictures<'a> {
+    /// They are not looked for.
+    Unchecked,
+    /// They are found, and copied. The function returns `true` for the packets that can be decoded.
+    Find(&'a mut dyn FnMut(&Track, Packet<'_>) -> bool),
+    /// They are found, and left out.
+    LeaveOut(&'a mut dyn FnMut(&Track, Packet<'_>) -> bool),
 }
 
 /// Same as [`repair_file`], with a function that decodes the pictures, like for [`Recovery::check_pictures`].
@@ -221,8 +313,8 @@ pub fn repair_file_and_check_pictures(
     header: Option<&Path>,
     mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
 ) -> Result<Vec<Problem>, RemuxError> {
-    let judge = Judge::that_keeps(&mut is_right);
-    repair_file_with(input.as_ref(), output.as_ref(), header, Some(judge))
+    let pictures = InvalidPictures::Find(&mut is_right);
+    repair_file_with(input, output, header, FileOptions::default(), pictures)
 }
 
 /// Same as [`repair_file_and_check_pictures`], without the pictures that are damaged, like
@@ -237,21 +329,36 @@ pub fn repair_file_without_invalid_pictures(
     header: Option<&Path>,
     mut is_right: impl FnMut(&Track, Packet<'_>) -> bool,
 ) -> Result<Vec<Problem>, RemuxError> {
-    let judge = Judge::that_leaves_out(&mut is_right);
-    repair_file_with(input.as_ref(), output.as_ref(), header, Some(judge))
+    let pictures = InvalidPictures::LeaveOut(&mut is_right);
+    repair_file_with(input, output, header, FileOptions::default(), pictures)
 }
 
-fn repair_file_with(
-    input: &Path,
-    output: &Path,
+/// Does the same as [`repair_file`], [`repair_file_and_check_pictures`] or [`repair_file_without_invalid_pictures`], with options.
+///
+/// With another recording for its header, this only keeps what WebM allows.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`repair_file`].
+pub fn repair_file_with(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
     header: Option<&Path>,
-    judge: Option<Judge<'_>>,
+    options: FileOptions,
+    pictures: InvalidPictures<'_>,
 ) -> Result<Vec<Problem>, RemuxError> {
+    let (input, output) = (input.as_ref(), output.as_ref());
+    let judge = match pictures {
+        InvalidPictures::Unchecked => None,
+        InvalidPictures::Find(is_right) => Some(Judge::that_keeps(is_right)),
+        InvalidPictures::LeaveOut(is_right) => Some(Judge::that_leaves_out(is_right)),
+    };
     let input = InputFile::open(input)?;
     // On Windows, creating the output only fails for the files that are still open.
     let header = header.map(InputFile::open).transpose()?;
     let mut recovery = match &header {
         Some(header) => Recovery::with_header_of(input.file, &header.file)?,
+        None if options.keep_matroska => Recovery::new_complete(input.file)?,
         None => Recovery::new(input.file)?,
     };
     recovery.prepare()?;
@@ -277,10 +384,25 @@ pub fn shorten_file(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     max_pause_ns: u64,
+    is_active: impl FnMut(&Track, Packet<'_>) -> bool,
+) -> Result<Vec<Part>, RemuxError> {
+    shorten_file_with(input, output, max_pause_ns, is_active, FileOptions::default())
+}
+
+/// Does the same as [`shorten_file`], with options.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`shorten_file`].
+pub fn shorten_file_with(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    max_pause_ns: u64,
     mut is_active: impl FnMut(&Track, Packet<'_>) -> bool,
+    options: FileOptions,
 ) -> Result<Vec<Part>, RemuxError> {
     let input = InputFile::open(input.as_ref())?;
-    let mut reader = Reader::new(input.file)?;
+    let mut reader = options.open(input.file)?;
     let plan = shorten::Plan::new(&mut reader, max_pause_ns, &mut is_active)?;
     let output = input.id.create_other(output.as_ref())?;
     plan.write(&mut reader, output).map(|(_, removed)| removed)
@@ -356,7 +478,7 @@ fn check_tracks<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
     let tracks = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
     for track in tracks {
         // Some of the functions need the size or the first bytes of a frame without the rest.
-        let zlib = Some(TrackEncoding::Compressed).filter(|_| reader.is_zlib(track));
+        let zlib = Some(TrackEncoding::Compressed).filter(|_| reader.is_decompressed(track));
         if let Some(encoding) = reader.track_encoding(track).or(zlib) {
             return Err(ParseError::Encoded { track, encoding });
         }

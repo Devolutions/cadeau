@@ -309,7 +309,7 @@ fn read_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Det
                     tag.tag.simple_tags.extend(valid(simple_tag)?);
                 }
             }
-            id::TARGETS if detail == Detail::All => read_targets(source, element, &mut tag)?,
+            id::TARGETS if detail >= Detail::All => read_targets(source, element, &mut tag)?,
             _ => {}
         }
         position = element.end;
@@ -367,11 +367,11 @@ fn read_simple_tag<R: Read + Seek>(
         match element.id {
             id::TAG_NAME if element.len() > 0 => name = Some(source.text(element)?),
             id::TAG_STRING if element.len() > 0 => value = Some(source.text(element)?),
-            id::TAG_BINARY if detail == Detail::All => tag.binary = Some(source.bytes(element)?),
-            id::TAG_DEFAULT if detail == Detail::All => tag.is_default = valid(source.uint(element))? != Some(0),
-            id::TAG_LANGUAGE if detail == Detail::All => tag.language = read_language(source, element)?,
-            id::TAG_LANGUAGE_BCP47 if detail == Detail::All => tag.language_bcp47 = read_language(source, element)?,
-            id::SIMPLE_TAG if detail == Detail::All && depth < MAX_TAG_DEPTH && element.len() > 0 => {
+            id::TAG_BINARY if detail >= Detail::All => tag.binary = Some(source.bytes(element)?),
+            id::TAG_DEFAULT if detail >= Detail::All => tag.is_default = valid(source.uint(element))? != Some(0),
+            id::TAG_LANGUAGE if detail >= Detail::All => tag.language = read_language(source, element)?,
+            id::TAG_LANGUAGE_BCP47 if detail >= Detail::All => tag.language_bcp47 = read_language(source, element)?,
+            id::SIMPLE_TAG if detail >= Detail::All && depth < MAX_TAG_DEPTH && element.len() > 0 => {
                 let child = valid(read_simple_tag(source, element, detail, depth + 1))?;
                 tag.simple_tags.extend(child);
             }

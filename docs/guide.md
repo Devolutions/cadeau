@@ -700,6 +700,13 @@ int leftOut = XmfWebMEditor.ConvertFromMatroska(path, outputPath);
 - **Subtitles.** SRT and WebVTT ones are kept, without their colors. The other ones are left out.
 - **Result.** It is the number of tracks that were left out. Attached files are lost too, but are not counted.
 
+The command line tool also copies a Matroska file to another one, with all its tracks: subtitles of any kind too, but not the attached
+files. The name of the output tells it:
+
+```sh
+cadeau cut film.mkv --start 10:00 --end 12:00 -o part.mkv
+```
+
 `XmfWebMReader` reads `.mkv` files directly, also with H.264, SRT and attached files.
 
 ## Repair

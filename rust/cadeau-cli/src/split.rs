@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use xmf_webm::{Part, SplitLimits};
+use xmf_webm::{FileOptions, Part, SplitLimits};
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
@@ -39,7 +39,8 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     // They all get their names at the end, so that an error leaves nothing.
     let mut outputs = Vec::new();
     let mut failure = None;
-    let parts = xmf_webm::split_file(&path, limits, |number| {
+    let options = FileOptions::from_output(&output);
+    let to_path = |number| {
         match Output::create(numbered(&output, number), existing, &[&path]) {
             Ok(output) => {
                 let part = output.part().to_owned();
@@ -51,7 +52,8 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
                 PathBuf::new() // Nothing can be made there, so this stops.
             }
         }
-    });
+    };
+    let parts = xmf_webm::split_file_with(&path, limits, to_path, options);
     let parts = match (parts, failure) {
         (_, Some(failure)) => return Err(failure),
         (Err(error), None) => return Err(Failure::copy(&path, &output, &error)),

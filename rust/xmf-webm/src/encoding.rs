@@ -136,6 +136,15 @@ pub(crate) struct TrackStorage {
     pub(crate) codec_private: Storage,
 }
 
+impl TrackStorage {
+    /// Returns whether something is compressed, or stored in a way that is not known. This is not the case of the encryption of WebM.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        [&self.frames, &self.codec_private]
+            .iter()
+            .any(|storage| matches!(storage, Storage::Zlib { .. } | Storage::Unreadable(_)))
+    }
+}
+
 /// Longest prefix that is accepted. Real ones have a few bytes, and each frame gets it.
 const MAX_PREFIX_LEN: u64 = 256;
 

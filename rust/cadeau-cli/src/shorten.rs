@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use xmf_media::{ActivityDetector, Silence};
-use xmf_webm::{Packet, Track};
+use xmf_webm::{FileOptions, Packet, Track};
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::failure::{Failure, Outcome};
@@ -36,9 +36,10 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     input::check_webm(&path, "shortened")?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     input::tell_lost_signatures(&path);
+    let options = FileOptions::from_output(output.path());
     let mut detector = ActivityDetector::new(silence);
     let is_active = |track: &Track, packet: Packet<'_>| detector.is_active(track, &packet);
-    let removed = xmf_webm::shorten_file(&path, output.part(), max_pause_ns, is_active)
+    let removed = xmf_webm::shorten_file_with(&path, output.part(), max_pause_ns, is_active, options)
         .map_err(|error| Failure::copy(&path, output.path(), &error))?;
     output.finish()?;
 

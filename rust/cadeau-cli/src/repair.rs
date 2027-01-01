@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use xmf_media::PictureChecker;
-use xmf_webm::{Packet, Track};
+use xmf_webm::{FileOptions, InvalidPictures, Packet, Track};
 
 use crate::args::{Args, Opt, FORCE, JSON, OUTPUT};
 use crate::check::PICTURES;
@@ -34,15 +34,17 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &inputs)?;
     let header = other.as_deref();
     let mut checker = PictureChecker::new();
-    let is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
-    let result = if leaves_out {
-        xmf_webm::repair_file_without_invalid_pictures(&path, output.part(), header, is_right)
+    let mut is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
+    let pictures = if leaves_out {
+        InvalidPictures::LeaveOut(&mut is_right)
     } else if checks_pictures {
-        xmf_webm::repair_file_and_check_pictures(&path, output.part(), header, is_right)
+        InvalidPictures::Find(&mut is_right)
     } else {
-        xmf_webm::repair_file(&path, output.part(), header)
+        InvalidPictures::Unchecked
     };
-    let problems = result.map_err(|error| Failure::copy(&path, output.path(), &error))?;
+    let options = FileOptions::from_output(output.path());
+    let problems = xmf_webm::repair_file_with(&path, output.part(), header, options, pictures)
+        .map_err(|error| Failure::copy(&path, output.path(), &error))?;
     output.finish()?;
     problem::write_all(&problems, args.has(JSON.name), stdout).map_err(Failure::Stdout)?;
     Ok(problem::outcome(&problems))

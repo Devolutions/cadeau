@@ -26,6 +26,8 @@ pub(crate) const OPTIONS: &[Opt] = &[KEY, JSON];
 #[derive(Debug)]
 struct Info {
     container: Container,
+    /// Whether a file that is read like WebM can have what only Matroska allows.
+    is_matroska: bool,
     size: u64,
     duration_ns: u64,
     /// `None` when the format does not tell it.
@@ -202,6 +204,7 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
     });
     Ok(Info {
         container: Container::Mp4,
+        is_matroska: false,
         size,
         duration_ns,
         is_finished: None,
@@ -251,6 +254,7 @@ fn read_any_mp4(path: &Path, mut reader: xmf_mp4::file::Reader<&File>, size: u64
     });
     Ok(Info {
         container: Container::Mp4,
+        is_matroska: false,
         size,
         duration_ns: reader.duration_ns(),
         is_finished: None,
@@ -307,7 +311,7 @@ fn name_mp4_codec(entry: Option<&SampleEntry>) -> String {
 fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure> {
     let failure = |error: ParseError| Failure::read(path, &error);
     let size = size_of(path, &file)?;
-    let mut reader = Reader::new(file).map_err(failure)?;
+    let mut reader = Reader::new_complete(file).map_err(failure)?;
     if let Some(key) = key {
         key.unlock(path, &mut reader)?;
     }
@@ -356,6 +360,7 @@ fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure
     let signatures = signatures.and_then(|_| tracks.last()?.frames.as_ref().ok());
     Ok(Info {
         container: Container::WebM,
+        is_matroska: reader.is_matroska(),
         size,
         duration_ns: reader.duration_ns().unwrap_or(end_ns),
         is_finished: Some(is_finished),
@@ -379,6 +384,7 @@ fn describe_track(track: &Track) -> TrackInfo {
             sample_rate: audio.output_sampling_frequency.unwrap_or(audio.sampling_frequency),
             channels: audio.channels,
         },
+        TrackSettings::Other(_) => Kind::Other,
         _ => Kind::Text,
     };
     // Programs can rely on these names.
@@ -447,6 +453,7 @@ fn add_tags(tags: &mut Vec<TagInfo>, simple_tags: &[SimpleTag], parent: &str, ta
 fn to_json(info: &Info) -> Object {
     let container = match info.container {
         Container::Mp4 => "mp4",
+        _ if info.is_matroska => "matroska",
         _ => "webm",
     };
     let tags = info.tags.iter().map(|tag| {
@@ -522,6 +529,7 @@ fn encoding_name(encoding: TrackEncoding) -> &'static str {
 fn write_text(info: &Info, output: &mut dyn Write) -> io::Result<()> {
     let container = match info.container {
         Container::Mp4 => "MP4",
+        _ if info.is_matroska => "Matroska",
         _ => "WebM",
     };
     writeln!(output, "Container    {container}, {}", Count(info.size, "byte"))?;

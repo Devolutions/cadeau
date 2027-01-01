@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use crate::ebml::{fixed_size, id, put_id};
 use crate::encryption::{put_stored_text, split_stored_text, IV_LEN};
-use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
+use crate::header::{CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
 use crate::parse::{read_header, valid, Block, Detail, Element, InputHeader, InputTrack, Result, Source};
 use crate::reader::{Cursor, Step};
 use crate::text::TextKind;
@@ -60,7 +60,9 @@ fn only_event_track(are_events: impl Iterator<Item = bool>) -> Option<usize> {
 }
 
 fn has_events(track: &Track) -> bool {
-    track.codec_id == CodecId::WebVtt(TextKind::Metadata) && !track.is_signatures()
+    // A damaged file can have this codec in a track of another type.
+    let has_texts = matches!(track.settings, TrackSettings::Text);
+    has_texts && track.codec_id == CodecId::WebVtt(TextKind::Metadata) && !track.is_signatures()
 }
 
 /// Encodes the events, each one after the previous one.

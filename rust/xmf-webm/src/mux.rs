@@ -543,7 +543,7 @@ impl<W: Write> Muxer<W> {
             Protection::Encrypt { .. } => false,
             Protection::Copy => true,
         };
-        let is_av1 = track.codec_id == CodecId::Av1 && !is_copied;
+        let is_av1 = track.codec_id == CodecId::Av1 && !is_copied && !track.has_encodings();
         let block = Some(frame.data).filter(|_| is_av1).and_then(av1::block_data);
         let frame = match &block {
             Some(block) => Frame {
@@ -960,7 +960,7 @@ impl<W: Write> Muxer<W> {
         }
         let timecode = self.timecode(frame.timestamp_ns);
         let track = self.header.track(frame.track);
-        let is_text = track.is_some_and(Track::is_text);
+        let is_text = track.is_some_and(Track::is_extra);
         let timecode_scale_ns = self.header.timecode_scale_ns;
         let to_duration = |duration_ns: u64| {
             let end = frame.timestamp_ns.saturating_add(duration_ns) / timecode_scale_ns;

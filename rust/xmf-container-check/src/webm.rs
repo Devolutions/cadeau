@@ -16,7 +16,7 @@ use crate::Failure;
 type Input = Reader<BufReader<File>>;
 
 fn open(path: &Path) -> Result<Input, Failure> {
-    Ok(Reader::new_matroska(BufReader::new(File::open(path)?))?)
+    Ok(Reader::new_complete(BufReader::new(File::open(path)?))?)
 }
 
 fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
@@ -261,7 +261,17 @@ fn track(track: &Track) -> crate::movie::Track {
             tags.insert("ALPHA_MODE".to_owned(), "1".to_owned());
         }
     }
-    let flags = [("default", track.is_default), ("forced", track.is_forced)];
+    let purpose = &track.purpose;
+    let is_set = |flag: Option<bool>| flag == Some(true);
+    let flags = [
+        ("default", track.is_default),
+        ("forced", track.is_forced),
+        ("hearing_impaired", is_set(purpose.hearing_impaired)),
+        ("visual_impaired", is_set(purpose.visual_impaired)),
+        ("descriptions", is_set(purpose.text_descriptions)),
+        ("original", is_set(purpose.original)),
+        ("comment", is_set(purpose.commentary)),
+    ];
     crate::movie::Track {
         kind: Some(kind),
         codec: codec_name(track),
@@ -410,7 +420,7 @@ pub fn copy(input: &Path, output: &Path) -> Result<(), Failure> {
 /// Fails when the function does.
 pub fn remux(input: &Path, output: &Path) -> Result<(), Failure> {
     let mut options = RemuxOptions::default();
-    options.keep_all = true;
+    options.keep_matroska = true;
     Ok(xmf_webm::remux_file_with(input, output, options)?)
 }
 

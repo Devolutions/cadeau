@@ -119,7 +119,7 @@ fn find_points<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(Vec<Point>, Po
                 size,
             });
         }
-        let is_text = reader.header().track(block.track).is_some_and(Track::is_text);
+        let is_text = reader.header().track(block.track).is_some_and(Track::is_extra);
         size += block.frames.iter().map(|frame| frame.len as u64).sum::<u64>();
         let additions = block.additions.iter();
         size += additions

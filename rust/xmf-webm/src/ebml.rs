@@ -14,6 +14,16 @@ pub(crate) mod other_id {
     pub(crate) const ENCRYPTED_BLOCK: u32 = 0xAF;
 }
 
+/// Element IDs that are only for Matroska files, where this crate writes them.
+pub(crate) mod matroska_id {
+    pub(crate) const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
+    pub(crate) const FLAG_VISUAL_IMPAIRED: u32 = 0x55AC;
+    pub(crate) const FLAG_TEXT_DESCRIPTIONS: u32 = 0x55AD;
+    pub(crate) const FLAG_ORIGINAL: u32 = 0x55AE;
+    pub(crate) const FLAG_COMMENTARY: u32 = 0x55AF;
+    pub(crate) const FIELD_ORDER: u32 = 0x9D;
+}
+
 /// Element IDs, including their length marker.
 pub(crate) mod id {
     pub(crate) const EBML: u32 = 0x1A45_DFA3;

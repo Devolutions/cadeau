@@ -72,6 +72,8 @@ pub struct Reader<R> {
     keys: Keys,
     zlib: Option<Zlib>,
     is_matroska: bool,
+    /// Whether the header has all that the file has, also how the frames are compressed.
+    is_complete: bool,
     /// Whether to return the frames of the encrypted tracks as they are in the file.
     is_raw: bool,
     /// Whether an error prevents from going further.
@@ -195,7 +197,7 @@ struct OpenBlock {
 
 /// Tells the duration of the packets of the blocks that do not have one.
 #[derive(Debug, Default)]
-struct PacketClock {
+pub(crate) struct PacketClock {
     /// Tracks of Vorbis with valid headers.
     vorbis: BTreeMap<TrackNumber, VorbisClock>,
 }
@@ -211,7 +213,7 @@ impl PacketClock {
     /// How many bytes at the start of a packet are enough. Vorbis only needs one.
     const START_LEN: usize = opus::START_LEN;
 
-    fn new(header: &SegmentHeader) -> Self {
+    pub(crate) fn new(header: &SegmentHeader) -> Self {
         let to_clock = |(index, track): (usize, &Track)| {
             let private_data = track
                 .codec_private
@@ -241,7 +243,7 @@ impl PacketClock {
     }
 
     /// Returns the duration of the next packet of a track, or 0 if it does not tell it.
-    fn next_ns(&mut self, track: TrackNumber, codec_id: Option<&CodecId>, packet: &[u8]) -> u64 {
+    pub(crate) fn next_ns(&mut self, track: TrackNumber, codec_id: Option<&CodecId>, packet: &[u8]) -> u64 {
         let duration_ns = match (codec_id, self.vorbis.get_mut(&track)) {
             (Some(CodecId::Opus), _) => opus::packet_duration_ns(packet),
             (_, Some(VorbisClock { modes, previous })) => {
@@ -305,7 +307,7 @@ impl<R: Read + Seek> Reader<R> {
     /// complete: if the file is still being written, this can be tried again later.
     pub fn new(input: R) -> Result<Self> {
         let mut source = Source::new(input)?;
-        let input = read_whole_header(&mut source)?;
+        let input = read_whole_header(&mut source, Detail::All)?;
         Ok(Self::with_input(source, input))
     }
 
@@ -324,13 +326,34 @@ impl<R: Read + Seek> Reader<R> {
     /// Fails in the same cases as [`new`](Self::new).
     pub fn new_matroska(input: R) -> Result<Self> {
         let mut source = Source::new(input)?;
-        let input = read_whole_header(&mut source)?;
+        let input = read_whole_header(&mut source, Detail::All)?;
         Ok(Self::with_all_tracks(source, input))
     }
 
-    /// Reads a file whose headers were read, without the texts that WebM does not have.
+    /// Does the same as [`new`](Self::new), and gives all that a Matroska file has, so that its copies lose nothing.
+    ///
+    /// - All the tracks: subtitles of any codec, buttons and so on, with the settings that WebM does not have
+    ///   ([`Track::purpose`], [`Track::other_elements`] and the ones of the video and of the sound).
+    /// - WebVTT that is not stored as in WebM files has the codec `S_TEXT/WEBVTT`, and its frames are as they are.
+    /// - The functions that copy files keep the frames that are [compressed](Self::track_encoding) as they are.
+    ///   [`next_frame`](Self::next_frame) still needs a [decoder](Self::set_zlib_decoder) for them.
+    ///
+    /// The copies are then [Matroska](SegmentHeader::is_matroska) files if this one is. With a WebM file, this is [`new`](Self::new).
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`new`](Self::new).
+    pub fn new_complete(input: R) -> Result<Self> {
+        let mut source = Source::new(input)?;
+        let input = read_whole_header(&mut source, Detail::Complete)?;
+        Ok(Self::with_input(source, input))
+    }
+
+    /// Reads a file whose headers were read, without the texts that WebM does not have, unless the headers are complete.
     pub(crate) fn with_input(source: Source<R>, mut input: InputHeader) -> Self {
-        input.leave_out_matroska_texts();
+        if !input.is_complete {
+            input.leave_out_matroska_texts();
+        }
         Self::with_all_tracks(source, input)
     }
 
@@ -343,6 +366,7 @@ impl<R: Read + Seek> Reader<R> {
         header.title = input.info.title;
         header.date_utc_ns = input.info.date_utc_ns;
         header.chapters = input.chapters;
+        header.is_matroska = input.is_complete;
         let tracks = map_all_tracks(input.tracks, &mut header);
         header.tags = resolve_tags(input.tags, &header);
         Self {
@@ -364,6 +388,7 @@ impl<R: Read + Seek> Reader<R> {
             keys: Keys::default(),
             zlib: None,
             is_matroska: input.is_matroska,
+            is_complete: input.is_complete,
             is_raw: false,
             is_stopped: false,
         }
@@ -661,8 +686,23 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         self.zlib = Some(decoder);
+        self.forget_compression();
         // The headers of Vorbis are now known.
         self.clock = PacketClock::new(&self.header);
+    }
+
+    /// Makes the header tell that the frames of the tracks that use zlib are not compressed, since the reader decompresses them.
+    fn forget_compression(&mut self) {
+        for mapping in &self.tracks {
+            let track = mapping
+                .output
+                .and_then(|track| self.header.tracks.get_mut(track.index()));
+            if let (Storage::Zlib { .. }, Some(track)) = (&mapping.storage, track) {
+                track
+                    .other_elements
+                    .retain(|element| element.id != id::CONTENT_ENCODINGS);
+            }
+        }
     }
 
     /// Tells whether the frames of a track are compressed or encrypted. They cannot be read then.
@@ -681,8 +721,9 @@ impl<R: Read + Seek> Reader<R> {
     fn unread_encoding(&self, mapping: &TrackMapping) -> Option<TrackEncoding> {
         let encryption = mapping.storage.encryption();
         let is_zlib = matches!(mapping.storage, Storage::Zlib { .. });
-        let is_read =
-            encryption.is_some_and(|key| self.is_raw || self.keys.has(key)) || (is_zlib && self.zlib.is_some());
+        let is_read = encryption.is_some_and(|key| self.is_raw || self.keys.has(key))
+            || (is_zlib && self.zlib.is_some())
+            || (encryption.is_none() && self.is_raw && self.is_complete);
         mapping.storage.prefix().err().filter(|_| !is_read)
     }
 
@@ -698,9 +739,9 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Returns whether a track is compressed with zlib, even if the reader can decompress it.
-    pub(crate) fn is_zlib(&self, track: TrackNumber) -> bool {
+    pub(crate) fn is_decompressed(&self, track: TrackNumber) -> bool {
         let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
-        mapping.is_some_and(|mapping| matches!(mapping.storage, Storage::Zlib { .. }))
+        mapping.is_some_and(|mapping| matches!(mapping.storage, Storage::Zlib { .. })) && self.zlib.is_some()
     }
 
     /// Chooses whether to return the frames of the encrypted tracks as they are in the file, to copy them.
@@ -798,7 +839,7 @@ impl<R: Read + Seek> Reader<R> {
     pub fn refresh(&mut self) -> Result<()> {
         self.source.refresh()?;
         // The header may be read while it is changed. Its tracks never change.
-        if let Some(input) = valid(read_whole_header(&mut self.source))? {
+        if let Some(input) = valid(read_whole_header(&mut self.source, Detail::All))? {
             let segment = Segment::new(&input);
             self.header.chapters = input.chapters;
             self.attachments = input.attachments;
@@ -843,7 +884,7 @@ impl<R: Read + Seek> Reader<R> {
     pub(crate) fn frame_times(&mut self, block: &BlockInfo) -> Result<Vec<u64>> {
         let track = self.header.track(block.track);
         let codec_id = track
-            .filter(|track| track.encryption.is_none())
+            .filter(|track| track.has_plain_frames())
             .map(|track| track.codec_id.clone())
             .filter(|_| block.duration_ns.is_none() && block.frames.len() > 1);
         let mut time_ns = block.timestamp_ns;
@@ -945,7 +986,7 @@ impl<R: Read + Seek> Reader<R> {
         let default_duration_ns = settings.and_then(|track| track.default_duration_ns);
         let duration_ns = block_duration_ns.or(default_duration_ns);
         // A block with several packets often has no duration, but each packet tells its own, if it is not encrypted.
-        let is_clear = |track: &Track| track.encryption.is_none() || !self.is_raw;
+        let is_clear = |track: &Track| track.has_plain_frames() || !self.is_raw;
         let are_packets_timed = duration_ns.is_none() && block.frames.len() > 1 && settings.is_some_and(is_clear);
         Ok(Some(OpenBlock {
             track,
@@ -1260,8 +1301,8 @@ pub(crate) struct IndexStyle {
 }
 
 /// Reads the header, and the tags, chapters and attachments that it places after the first cluster.
-fn read_whole_header<R: Read + Seek>(source: &mut Source<R>) -> Result<InputHeader> {
-    let mut input = read_header(source, Detail::All)?;
+fn read_whole_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail) -> Result<InputHeader> {
+    let mut input = read_header(source, detail)?;
     for position in mem::take(&mut input.later_positions) {
         input.read_later(source, position)?;
     }
