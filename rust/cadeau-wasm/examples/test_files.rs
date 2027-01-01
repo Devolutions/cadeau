@@ -1,7 +1,7 @@
 //! Makes recordings, and what the native build makes of them, for `web/check-modules.mjs`. The modules must make the same bytes.
 //!
 //! ```sh
-//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write,desktop -- FOLDER
+//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,mp4,record,sign,write,desktop -- FOLDER
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::similar_names)] // As in a test.
@@ -384,6 +384,68 @@ fn edit_mp4(folder: &Folder) {
         .map(|part| format!("{}-{}", microseconds(part.start_ns), microseconds(part.end_ns)))
         .collect();
     folder.expect("split-mp4.txt", times.join(" ").as_bytes());
+}
+
+/// Changes an MP4 file, and copies it to WebM and back.
+fn change_mp4(folder: &Folder, webm: &[u8]) {
+    let id = core::array::from_fn(|i| u8::try_from(i).unwrap());
+    let file = fs::read(folder.0.join("sound.mp4")).unwrap();
+    let open = |file: &[u8]| {
+        let reader = xmf_mp4::file::Reader::new(Cursor::new(file.to_vec())).unwrap();
+        reader.into_movie()
+    };
+    let list = |movie: &Movie<Memory>| {
+        let tracks = movie.tracks().map(|track| {
+            let entry = &track.entries[0];
+            let kind = format!("{:?}", track.kind).to_lowercase();
+            format!(
+                "{} {kind} {} {}",
+                track.id,
+                entry.media_type_codec(),
+                entry.is_encrypted()
+            )
+        });
+        tracks.collect::<Vec<_>>()
+    };
+    let chapter = |start_ns, title: &str| xmf_mp4::file::Chapter {
+        start_ns,
+        title: title.to_owned(),
+    };
+    let mut movie = open(&file);
+    let mut texts = list(&movie);
+    assert!(texts.len() > 1, "there is nothing to choose");
+    movie.set_tags(&[("TITLE", "Été"), ("My tag", "1")].map(|(name, value)| (name.to_owned(), value.to_owned())));
+    movie.set_chapters(&[chapter(1000 * MS, "Second"), chapter(0, "First")]);
+    let edited = movie.write(Vec::new(), Layout::IndexFirst).unwrap();
+    folder.expect("edited.mp4", &edited);
+    texts.extend(["TITLE", "Été", "My tag", "1", "0 1000000", "First", "Second"].map(str::to_owned));
+    let first = movie.tracks().next().unwrap().id;
+    movie.retain_tracks(|track| track.id == first);
+    let layout = Layout::Fragments {
+        min_duration_ns: 500 * MS,
+    };
+    folder.expect("fragments.mp4", &movie.write(Vec::new(), layout).unwrap());
+    movie.encrypt(xmf_mp4::file::Encryption::cenc(id, RANDOM), Aes128::new(&KEY));
+    let encrypted = movie.write(Vec::new(), Layout::IndexFirst).unwrap();
+    folder.expect("encrypted.mp4", &encrypted);
+    let mut movie = open(&encrypted);
+    texts.push(list(&movie).swap_remove(0));
+    movie.add_key(id, Aes128::new(&KEY));
+    movie.decrypt();
+    folder.expect("decrypted.mp4", &movie.write(Vec::new(), Layout::IndexFirst).unwrap());
+    folder.expect("mp4.txt", texts.join("\n").as_bytes());
+
+    let mut reader = xmf_mp4::file::Reader::new(Cursor::new(file)).unwrap();
+    let mut options = xmf_media::MatroskaOptions::default();
+    options.is_webm = true;
+    options.first_track_uid = NonZeroU32::new(RANDOM as u32);
+    let (output, _) = xmf_media::movie_to_matroska(&mut reader, memory(), options).unwrap();
+    folder.expect("from-mp4.webm", output.get_ref());
+    let refuse = xmf_webm::UnsupportedTracks::Refuse;
+    let mut matroska = Reader::new_matroska(Cursor::new(webm)).unwrap();
+    let (mut movie, left_out) = xmf_media::matroska_to_movie(&mut matroska, Cursor::new(webm), refuse).unwrap();
+    folder.expect("from-webm.mp4", &movie.write(Vec::new(), Layout::IndexFirst).unwrap());
+    folder.expect("notes.txt", left_out.len().to_string().as_bytes());
 }
 
 /// Makes a short video of a recording.
@@ -803,6 +865,7 @@ fn main() {
     folder.expect("finish.mp4", &mp4.remux(Vec::new()).unwrap());
     convert(&folder, &file, &encrypted);
     edit_mp4(&folder);
+    change_mp4(&folder, &file);
     encode(&folder);
     desktop(&folder);
     record(&folder);

@@ -22,6 +22,7 @@ image = ["dep:xmf-image"] # PNG and BMP.
 images = ["image", "xmf-image/avif", "xmf-image/jpeg", "xmf-image/webp"] # WebP, JPEG and AVIF.
 play = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Reads recordings, and decodes them.
 edit = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Cuts, joins and repairs recordings without decoding them, and changes their key.
+mp4 = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Changes the tracks, tags, chapters and encryption of MP4 files, and copies between MP4 and WebM.
 convert = ["play", "dep:xmf-record", "xmf-record/clip"] # Encodes with other codecs, makes previews and clips, hides areas, and finds still parts.
 encode = ["play"] # Encodes pictures and sound, for something else than a file.
 record = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-record", "dep:xmf-sign"] # Records pictures, sound and events.
@@ -66,7 +67,7 @@ xmf-opus = { path = "../xmf-opus" }
 
 [[example]]
 name = "test_files"
-required-features = ["codecs", "desktop", "edit", "convert", "encode", "images", "record", "sign", "write"]
+required-features = ["codecs", "desktop", "edit", "convert", "encode", "images", "mp4", "record", "sign", "write"]
 
 [[test]]
 name = "media"

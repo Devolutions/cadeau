@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
+use std::num::NonZeroU32;
 
 use xmf_bitstream::{aac, flac};
 use xmf_mp4::file::{CodecName, Cover, CoverFormat, Cue, CueDecoder, MediaKind, Reader, Track as Mp4Track};
@@ -43,6 +44,9 @@ pub struct MatroskaOptions {
     /// Bytes to keep for the index at the start of the file, so that players can seek before they have all of it. See
     /// [`SegmentHeader::cues_room`].
     pub cues_room: Option<usize>,
+    /// ID of the first track. The other tracks follow it, and then the chapters. It should be random, and is so by default, except in browsers:
+    /// Rust has no random numbers there.
+    pub first_track_uid: Option<NonZeroU32>,
 }
 
 /// Writes a Matroska or WebM file from an MP4 or QuickTime file, without decoding anything. Returns the output, and what it does not
@@ -152,14 +156,19 @@ impl Plan {
         }
         let mut left_out = Vec::new();
         let mut targets = Vec::with_capacity(reader.tracks().len());
+        let mut uids = options.first_track_uid.map(|first| u64::from(first.get())..);
+        let mut next_uid = || uids.as_mut().and_then(Iterator::next);
         for position in 0..reader.tracks().len() {
             let first = first_packet(reader, position)?;
             let target = match new_track(reader, position, &first, options.is_webm) {
-                Ok((track, change, content)) => Some(Target {
-                    track: header.add_track(track)?,
-                    change,
-                    content,
-                }),
+                Ok((mut track, change, content)) => {
+                    track.uid = next_uid();
+                    Some(Target {
+                        track: header.add_track(track)?,
+                        change,
+                        content,
+                    })
+                }
                 Err(Refusal::Chapters) => None,
                 Err(Refusal::Reason(reason)) => {
                     let track = &reader.tracks()[position];
@@ -173,6 +182,9 @@ impl Plan {
                 }
             };
             targets.push(target);
+        }
+        for chapter in &mut header.chapters {
+            chapter.uid = next_uid();
         }
         if options.is_webm && !reader.covers().is_empty() {
             left_out.push(LeftOut::Covers);

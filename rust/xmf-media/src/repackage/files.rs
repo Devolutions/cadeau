@@ -85,6 +85,7 @@ pub fn repackage_file(
         is_webm: format == RepackageFormat::WebM,
         unsupported,
         cues_room: None,
+        first_track_uid: None,
     };
     let plan = Plan::new(&mut reader, options)?;
     let (_, left_out) = plan.write(&mut reader, create().map_err(RepackageError::Open)?)?;

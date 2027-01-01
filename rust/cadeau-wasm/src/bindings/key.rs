@@ -1,6 +1,6 @@
 //! Keys of encrypted recordings.
 
-#[cfg(any(feature = "convert", feature = "record"))]
+#[cfg(any(feature = "convert", feature = "mp4", feature = "record"))]
 use core::num::NonZeroU32;
 
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -27,7 +27,7 @@ pub(super) fn random_u64() -> Result<u64, JsError> {
 }
 
 /// Returns a random number for the first track of a file.
-#[cfg(any(feature = "convert", feature = "record"))]
+#[cfg(any(feature = "convert", feature = "mp4", feature = "record"))]
 pub(super) fn random_uid() -> Result<NonZeroU32, JsError> {
     #[allow(clippy::cast_possible_truncation)] // All the bits are random.
     let random = random_u64()? as u32;

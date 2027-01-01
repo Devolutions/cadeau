@@ -9,6 +9,7 @@ mod recordings;
 
 use std::fs;
 use std::io::Cursor;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use recordings::TempFile;
@@ -619,6 +620,34 @@ fn covers_and_chapters_are_kept() {
         .map(|chapter| (chapter.start_ns / MS, chapter.title.as_str()))
         .collect();
     assert_eq!(chapters, [(0, "Part"), (0, "First"), (40, "Second"), (80, "End")]);
+}
+
+#[test]
+fn the_ids_of_tracks_and_chapters_can_be_chosen() {
+    let file = mp4_from_entries(&[(MediaKind::Audio, b"QDM2", &[1]), (MediaKind::Video, b"AVdn", &[2])]);
+    let mut movie = xmf_mp4::file::Reader::new(Cursor::new(file)).unwrap().into_movie();
+    let chapter = xmf_mp4::file::Chapter {
+        start_ns: 0,
+        title: "One".to_owned(),
+    };
+    movie.set_chapters(&[chapter]);
+    let file = movie.write(Vec::new(), Layout::IndexFirst).unwrap();
+
+    let ids = |first_track_uid| {
+        let mut options = MatroskaOptions::default();
+        options.first_track_uid = first_track_uid;
+        let mut reader = xmf_mp4::file::Reader::new(Cursor::new(&file)).unwrap();
+        let (copy, _) = movie_to_matroska(&mut reader, Cursor::new(Vec::new()), options).unwrap();
+        let reader = xmf_webm::Reader::new_matroska(copy).unwrap();
+        let header = reader.header();
+        let tracks = header.tracks.iter().map(|track| track.uid.unwrap());
+        let chapters = header.chapters.iter().map(|chapter| chapter.uid.unwrap());
+        tracks.chain(chapters).collect::<Vec<_>>()
+    };
+    let random = ids(None);
+    assert!(random.len() == 3 && random[0] != random[1] && random != ids(None));
+    let first = u64::from(u32::MAX);
+    assert_eq!(ids(NonZeroU32::new(u32::MAX)), [first, first + 1, first + 2]);
 }
 
 #[test]

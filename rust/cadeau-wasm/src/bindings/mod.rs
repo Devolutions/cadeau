@@ -5,7 +5,13 @@
 
 #[cfg(feature = "convert")]
 mod convert;
-#[cfg(any(feature = "convert", feature = "edit", feature = "record", feature = "write"))]
+#[cfg(any(
+    feature = "convert",
+    feature = "edit",
+    feature = "mp4",
+    feature = "record",
+    feature = "write"
+))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod copy;
 #[cfg(feature = "desktop")]
@@ -18,6 +24,7 @@ mod encode;
 mod encode_sound;
 #[cfg(any(
     feature = "edit",
+    feature = "mp4",
     feature = "encode",
     feature = "play",
     feature = "record",
@@ -27,20 +34,35 @@ mod encode_sound;
 ))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod js;
-#[cfg(any(feature = "edit", feature = "play", feature = "record", feature = "write"))]
+#[cfg(any(
+    feature = "edit",
+    feature = "mp4",
+    feature = "play",
+    feature = "record",
+    feature = "write"
+))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod key;
+#[cfg(feature = "mp4")]
+mod mp4;
 #[cfg(feature = "play")]
 mod play;
 #[cfg(feature = "record")]
 mod record;
 #[cfg(feature = "sign")]
 mod sign;
-#[cfg(any(feature = "convert", feature = "edit", feature = "record", feature = "write"))]
+#[cfg(any(
+    feature = "convert",
+    feature = "edit",
+    feature = "mp4",
+    feature = "record",
+    feature = "write"
+))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod sink;
 #[cfg(any(
     feature = "edit",
+    feature = "mp4",
     feature = "play",
     feature = "record",
     feature = "sign",

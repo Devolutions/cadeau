@@ -155,6 +155,34 @@ const checks = {
     );
   },
 
+  async mp4({ module, open, copy, add }) {
+    const id = Uint8Array.from({ length: 16 }, (_, i) => i);
+    const editor = new module.Mp4Editor(await open("sound.mp4"));
+    const list = (tracks) => tracks.map((track) => `${track.id} ${track.kind} ${track.codec} ${track.isEncrypted}`);
+    const before = list(editor.tracks);
+    editor.setTags(["TITLE", "Été", "My tag", "1"]);
+    editor.setChapters([1000, 0], ["Second", "First"]);
+    await copy("edited.mp4", async (output) => editor.write(undefined, output));
+    const chapters = [...editor.chapterTimes()].map(microseconds).join(" ");
+    editor.keepTracks([editor.tracks[0].id]);
+    await copy("fragments.mp4", async (output) => editor.write(500, output));
+    editor.encrypt(id, KEY);
+    await copy("encrypted.mp4", async (output) => editor.write(undefined, output));
+    const other = new module.Mp4Editor(await open("expected/encrypted.mp4"));
+    const encrypted = list(other.tracks.slice(0, 1));
+    other.decrypt(id, KEY);
+    await copy("decrypted.mp4", async (output) => other.write(undefined, output));
+    add("mp4.txt", [...before, ...editor.tags, chapters, ...editor.chapterTitles(), ...encrypted].join("\n"));
+    await copy("from-mp4.webm", async (output) => module.repackageRecording(await open("sound.mp4"), false, output));
+    let notes;
+    await copy("from-webm.mp4", async (output) => {
+      const copied = module.repackageRecording(await open("all.webm"), false, output);
+      notes = copied.notes;
+      return copied;
+    });
+    add("notes.txt", String(notes.length));
+  },
+
   async convert({ module, open, copy, add }) {
     for (const [name, codec, format] of [...["vp8", "vp9", "av1", "h264"].map((codec) => [codec, codec]), ["vp9-mp4", "vp9", "mp4"]]) {
       await copy(`convert-${name}`, async (output) => {

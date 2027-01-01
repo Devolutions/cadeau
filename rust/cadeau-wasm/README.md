@@ -28,6 +28,7 @@ A page downloads what its package has, so choose the modules that it needs. They
 | --- | --- | ---: | ---: |
 | `play` | Plays WebM and MP4 with all the codecs, sound, seeking, keys, events | 3.00 MB | 1.02 MB |
 | `edit` | Cuts, joins, splits, repairs, and changes the key, without decoding | 0.92 MB | 0.35 MB |
+| `mp4` | Changes the tracks, tags, chapters and encryption of MP4 files, and copies between MP4 and WebM | 0.87 MB | 0.34 MB |
 | `convert` | Converts to another codec, hides areas, makes previews and short clips, finds and shortens still parts | 5.11 MB | 1.76 MB |
 | `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.55 MB | 1.58 MB |
 | `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.22 MB | 0.78 MB |
@@ -142,6 +143,18 @@ if (picture) { // it can leave some out, to keep the bitrate
 ```
 
 With `options.live = true`, VP8 takes less time when the computer cannot follow, and its pictures are then not as good.
+
+The module `mp4` makes copies of MP4 files without decoding them:
+
+```js
+const editor = new Mp4Editor(file);
+editor.keepTracks(editor.tracks.filter((track) => track.kind !== "text").map((track) => track.id));
+editor.setTags(["TITLE", "Setup of the server", "DATE", "2027"]); // names and values, in turn
+editor.setChapters([0, 60_000], ["Start", "Network"]);
+const copy = editor.write(); // `write(1000)` makes fragments of at least a second, for `MediaSource`
+
+repackageRecording(file); // from MP4 to WebM, or from WebM or Matroska to MP4, with the same codecs
+```
 
 The module `desktop` is for pages that show the screen of another computer, or send one. It makes and draws the H.264 pictures. The messages that
 carry them belong to the page. With the colors "yuv444v2", colored text stays sharp: a packet is then for the main picture, or for a second one with
