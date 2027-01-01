@@ -1,6 +1,6 @@
 //! Writes recordings one after the other.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 use std::mem;
 use std::ops::Range;
@@ -12,12 +12,12 @@ use super::{
 };
 use crate::attachment::Attachment;
 use crate::av1::Av1Features;
-use crate::chapters::{any_chapter, for_each_chapter, move_times, ChapterList};
+use crate::chapters::{for_each_chapter, move_times, ChapterList};
 use crate::ebml::{id, matroska_id};
 use crate::header::{
     random_uid, AspectRatioType, CodecId, Interlacing, SegmentHeader, Track, TrackNumber, TrackSettings, VideoSettings,
 };
-use crate::metadata::{Chapter, Tag, TagTarget};
+use crate::metadata::{Tag, TagTarget};
 use crate::mux::MuxError;
 use crate::opus::{self, Head};
 use crate::order::can_reorder;
@@ -99,6 +99,9 @@ pub(super) struct Plan {
     attachments: Vec<JoinedAttachment>,
 }
 
+/// IDs of an input, with those that they have in the output.
+type NewUids = BTreeMap<u64, u64>;
+
 /// File that is inside one of the inputs.
 #[derive(Debug)]
 struct JoinedAttachment {
@@ -125,7 +128,7 @@ struct InputPlan {
     /// Tracks that the output has because of this input, by position.
     new_tracks: Range<usize>,
     /// IDs of the attachments, in the input and in the output.
-    attachment_uids: Vec<(u64, u64)>,
+    attachment_uids: NewUids,
 }
 
 /// When the sound of an input is played, from the [origin](InputPlan::origin_ns) of this input.
@@ -236,6 +239,9 @@ impl Plan {
 
     /// Chooses the files to put inside the output: those of all the inputs, but only once when several have the same.
     fn add_attachments(&mut self, inputs: &mut [&mut AnyReader<'_>]) -> Result<(), JoinError> {
+        // A file can have thousands of them.
+        let mut used_uids = BTreeSet::new();
+        let mut alike: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         for input in 0..inputs.len() {
             if !inputs[input].header().is_matroska {
                 continue;
@@ -250,21 +256,16 @@ impl Plan {
                 }
                 let mut attachment = inputs[input].attachments()[index].clone();
                 let old_uid = attachment.uid;
-                let is_alike = |other: &Attachment| {
-                    (&other.name, &other.media_type, other.size)
-                        == (&attachment.name, &attachment.media_type, attachment.size)
-                };
-                let candidates: Vec<_> = self
-                    .attachments
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, other)| other.input < input && is_alike(&other.attachment))
-                    .map(|(position, other)| (position, (other.input, other.index)))
-                    .take(MAX_COMPARED)
-                    .collect();
+                let kind = (attachment.name.clone(), attachment.media_type.clone(), attachment.size);
+                let alike = alike.entry(kind).or_default();
                 let mut same = None;
-                for (position, other) in candidates {
-                    if has_same_content(inputs, other, (input, index)).map_err(to_error)? {
+                // They are in the order of the inputs.
+                for &position in alike.iter().take(MAX_COMPARED) {
+                    let other = &self.attachments[position];
+                    if other.input == input {
+                        break;
+                    }
+                    if has_same_content(inputs, (other.input, other.index), (input, index)).map_err(to_error)? {
                         same = Some(position);
                         break;
                     }
@@ -272,10 +273,12 @@ impl Plan {
                 let new_uid = match same {
                     Some(position) => self.attachments[position].attachment.uid,
                     None => {
-                        let mut others = self.attachments.iter();
-                        let is_used = others.any(|other| other.attachment.uid == old_uid);
-                        let uid = old_uid.filter(|_| !is_used).unwrap_or_else(random_uid);
+                        let uid = old_uid
+                            .filter(|uid| !used_uids.contains(uid))
+                            .unwrap_or_else(random_uid);
+                        used_uids.insert(uid);
                         attachment.uid = Some(uid);
+                        alike.push(self.attachments.len());
                         self.attachments.push(JoinedAttachment {
                             attachment,
                             input,
@@ -284,7 +287,9 @@ impl Plan {
                         Some(uid)
                     }
                 };
-                self.inputs[input].attachment_uids.extend(old_uid.zip(new_uid));
+                if let Some((old, new)) = old_uid.zip(new_uid) {
+                    self.inputs[input].attachment_uids.entry(old).or_insert(new);
+                }
             }
         }
         for plan in &self.inputs {
@@ -305,13 +310,17 @@ impl Plan {
         };
         let all_lists: Vec<_> = inputs.iter().map(to_lists).collect();
         let mut joined: Vec<ChapterList> = Vec::new();
+        // There can be thousands of chapters and tags.
+        let (mut used_uids, mut used_string_uids) = (BTreeSet::new(), BTreeSet::new());
+        let mut used_editions = BTreeSet::new();
+        let mut known_names: BTreeMap<_, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for (index, ((plan, input), lists)) in self.inputs.iter().zip(inputs).zip(&all_lists).enumerate() {
             let move_time = |time: u64| {
                 let time = time.saturating_sub(plan.origin_ns);
                 time.saturating_add(plan.start_ns).min(plan.end_ns)
             };
-            let mut new_uids = Vec::new();
-            let mut new_editions = Vec::new();
+            let mut new_uids = NewUids::new();
+            let mut new_editions = NewUids::new();
             let mut lists = lists.clone();
             for (position, list) in lists.iter_mut().enumerate() {
                 // Players would leave out the inputs that do not have such a list.
@@ -329,53 +338,67 @@ impl Plan {
                 move_times(&mut list.chapters, &move_time);
                 for_each_chapter(&mut list.chapters, &mut |chapter| {
                     // Files that were cut from the same one have the same IDs.
-                    let is_used = |is_it: &dyn Fn(&Chapter) -> bool| {
-                        let mut others = joined.iter();
-                        others.any(|other| any_chapter(&other.chapters, &is_it))
-                    };
                     let string_uid = chapter.string_uid.take();
-                    chapter.string_uid =
-                        string_uid.filter(|uid| !is_used(&|other| other.string_uid.as_ref() == Some(uid)));
-                    let uid = chapter.uid.filter(|uid| !is_used(&|other| other.uid == Some(*uid)));
+                    chapter.string_uid = string_uid.filter(|uid| !used_string_uids.contains(uid));
+                    let uid = chapter.uid.filter(|uid| !used_uids.contains(uid));
                     let uid = uid.unwrap_or_else(random_uid);
-                    new_uids.extend(chapter.uid.map(|old| (old, uid)));
+                    if let Some(old) = chapter.uid {
+                        new_uids.entry(old).or_insert(uid);
+                    }
                     chapter.uid = Some(uid);
+                });
+            }
+            for list in &mut lists {
+                for_each_chapter(&mut list.chapters, &mut |chapter| {
+                    used_uids.extend(chapter.uid);
+                    used_string_uids.extend(chapter.string_uid.clone());
                 });
             }
             for (position, mut list) in lists.into_iter().enumerate() {
                 let old_uid = list.edition.uid;
-                if let Some(other) = joined.get_mut(position) {
+                let free_uid = || {
+                    old_uid.map(|uid| {
+                        if used_editions.contains(&uid) {
+                            random_uid()
+                        } else {
+                            uid
+                        }
+                    })
+                };
+                let new_uid = if let Some(other) = joined.get_mut(position) {
                     other.chapters.append(&mut list.chapters);
-                    other.edition.uid = other.edition.uid.or(old_uid);
-                    new_editions.extend(old_uid.zip(other.edition.uid));
+                    other.edition.uid = other.edition.uid.or_else(free_uid);
+                    other.edition.uid
                 } else {
-                    let is_used = joined.iter().any(|other| other.edition.uid == old_uid);
-                    list.edition.uid = old_uid.map(|uid| if is_used { random_uid() } else { uid });
-                    new_editions.extend(old_uid.zip(list.edition.uid));
+                    list.edition.uid = free_uid();
+                    let uid = list.edition.uid;
                     joined.push(list);
+                    uid
+                };
+                used_editions.extend(new_uid);
+                if let Some((old, new)) = old_uid.zip(new_uid) {
+                    new_editions.entry(old).or_insert(new);
                 }
             }
 
-            let find = |uids: &[(u64, u64)], uid: u64| uids.iter().find(|(old, _)| *old == uid).map(|(_, new)| *new);
             let tags = retarget(input.header().tags.iter().cloned(), |target| match target {
                 TagTarget::Track(track) => plan.outputs.get(track.index()).copied().map(TagTarget::Track),
-                TagTarget::Chapter(uid) => find(&new_uids, uid).map(TagTarget::Chapter),
-                TagTarget::Edition(uid) => find(&new_editions, uid).map(TagTarget::Edition),
-                TagTarget::Attachment(uid) => find(&plan.attachment_uids, uid).map(TagTarget::Attachment),
+                TagTarget::Chapter(uid) => new_uids.get(&uid).copied().map(TagTarget::Chapter),
+                TagTarget::Edition(uid) => new_editions.get(&uid).copied().map(TagTarget::Edition),
+                TagTarget::Attachment(uid) => plan.attachment_uids.get(&uid).copied().map(TagTarget::Attachment),
             });
             let known = self.header.tags.len();
             for mut tag in tags {
-                let subject = |tag: &Tag| (tag.targets.clone(), tag.level, tag.level_name.clone());
-                let is_same = |other: &&Tag| subject(other) == subject(&tag);
-                let others = self.header.tags[..known].iter().filter(is_same);
-                let names: Vec<_> = others
-                    .flat_map(|other| &other.simple_tags)
-                    .map(|other| &other.name)
-                    .collect();
-                tag.simple_tags.retain(|simple| !names.contains(&&simple.name));
+                if let Some(names) = known_names.get(&subject(&tag)) {
+                    tag.simple_tags.retain(|simple| !names.contains(&simple.name));
+                }
                 if !tag.simple_tags.is_empty() {
                     self.header.tags.push(tag);
                 }
+            }
+            for tag in &self.header.tags[known..] {
+                let names = tag.simple_tags.iter().map(|simple| simple.name.clone());
+                known_names.entry(subject(tag)).or_default().extend(names);
             }
         }
         self.header.set_chapter_lists(joined);
@@ -838,16 +861,21 @@ fn add_input(
 }
 
 /// Changes the IDs of the attached files that a track needs.
-fn relink(track: &mut Track, uids: &[(u64, u64)]) {
+fn relink(track: &mut Track, uids: &NewUids) {
     for element in &mut track.other_elements {
         if element.id != matroska_id::ATTACHMENT_LINK {
             continue;
         }
         let uid = element.data.iter().fold(0u64, |uid, byte| uid << 8 | u64::from(*byte));
-        if let Some((_, new)) = uids.iter().find(|(old, new)| *old == uid && old != new) {
+        if let Some((_, new)) = uids.get_key_value(&uid).filter(|(old, new)| old != new) {
             element.data = new.to_be_bytes().to_vec();
         }
     }
+}
+
+/// What a tag is about: in the output, a name comes only once for each.
+fn subject(tag: &Tag) -> (Vec<TagTarget>, Option<u64>, Option<Vec<u8>>) {
+    (tag.targets.clone(), tag.level, tag.level_name.clone())
 }
 
 /// Returns whether a file inside an input is the same as one inside another input. The sizes are the same.

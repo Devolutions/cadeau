@@ -1,5 +1,6 @@
 //! Copies what is between two times.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
 use std::ops::Range;
 use std::{iter, mem};
@@ -810,9 +811,12 @@ fn move_chapters(header: &mut SegmentHeader, start_ns: u64, end_ns: Option<u64>)
     }
     header.set_chapter_lists(lists);
 
+    let mut uids = BTreeSet::new();
+    header.for_each_chapter(|chapter| uids.extend(chapter.uid));
+    let editions: BTreeSet<_> = header.chapter_lists().filter_map(|(edition, _)| edition.uid).collect();
     let is_kept = |target: &TagTarget| match target {
-        TagTarget::Chapter(uid) => header.has_chapter(*uid),
-        TagTarget::Edition(uid) => header.has_edition(*uid),
+        TagTarget::Chapter(uid) => uids.contains(uid),
+        TagTarget::Edition(uid) => editions.contains(uid),
         TagTarget::Track(_) | TagTarget::Attachment(_) => true,
     };
     let tags = retarget(header.tags.iter().cloned(), |target| Some(target).filter(is_kept));

@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // A panic is how a test fails.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::Path;
@@ -1434,4 +1435,76 @@ fn check_packets_of_a_block(codec_id: &[u8], codec_private: &[u8]) {
     assert!(!recovery.check().unwrap().iter().any(sound_gap));
     let (copy, _) = recovery.repair(Cursor::new(Vec::new())).unwrap();
     assert_eq!(times(copy.get_ref()), expected);
+}
+
+/// This would take many minutes if the time grew with the square of the number of chapters.
+#[test]
+fn recordings_with_very_many_chapters_are_joined() {
+    const COUNT: u64 = 20_000;
+
+    let input = |first_uid: u64| {
+        let mut header = SegmentHeader::new("test");
+        let track = header
+            .add_track(Track::video(CodecId::Vp8, Dimensions::new(16, 16)))
+            .expect("the track fits");
+        for uid in first_uid..first_uid + COUNT {
+            let mut chapter = Chapter::new(0, "A");
+            chapter.uid = Some(uid);
+            header.chapters.push(chapter);
+            header.tags.push(Tag {
+                targets: vec![TagTarget::Chapter(uid)],
+                ..Tag::new("TITLE", "a")
+            });
+        }
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).expect("the header is valid");
+        muxer
+            .write_frame(Frame {
+                track,
+                timestamp_ns: 0,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data: b"frame",
+            })
+            .expect("the frame is written");
+        let file = muxer.finalize().expect("the file is finished");
+        Reader::new(Cursor::new(file.into_inner())).expect("the file is valid")
+    };
+    // Half of the IDs of the second one are already used.
+    let mut inputs = [input(1), input(COUNT / 2 + 1)];
+    let (output, _) = join(&mut inputs, Cursor::new(Vec::new())).expect("the files are joined");
+    let output = Reader::new(Cursor::new(output.into_inner())).expect("the output is valid");
+    let header = output.header();
+    let uids: BTreeSet<_> = header.chapters.iter().filter_map(|chapter| chapter.uid).collect();
+    assert_eq!(uids.len() as u64, 2 * COUNT);
+    let targets: BTreeSet<_> = header.tags.iter().flat_map(|tag| tag.targets.clone()).collect();
+    assert_eq!(targets, uids.into_iter().map(TagTarget::Chapter).collect());
+}
+
+#[test]
+fn tags_of_webm_files_have_no_target_of_matroska() {
+    let mut header = SegmentHeader::new("test");
+    let track = header
+        .add_track(Track::video(CodecId::Vp8, Dimensions::new(16, 16)))
+        .unwrap();
+    header.tags.push(Tag {
+        targets: vec![TagTarget::Edition(1), TagTarget::Track(track), TagTarget::Attachment(2)],
+        ..Tag::new("TITLE", "a")
+    });
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    muxer
+        .write_frame(Frame {
+            track,
+            timestamp_ns: 0,
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: b"frame",
+        })
+        .unwrap();
+    let file = muxer.finalize().unwrap().into_inner();
+    // The IDs of the two elements.
+    for id in [[0x63, 0xC9, 0x81], [0x63, 0xC6, 0x81]] {
+        assert!(!file.windows(3).any(|bytes| bytes == id));
+    }
+    let reader = Reader::new_complete(Cursor::new(file)).unwrap();
+    assert_eq!(reader.header().tags[0].targets, [TagTarget::Track(track)]);
 }

@@ -71,12 +71,6 @@ pub(crate) fn move_times(chapters: &mut [Chapter], move_time: &impl Fn(u64) -> u
     }
 }
 
-/// Returns whether one of the chapters, or of those inside them, is the one that is looked for.
-pub(crate) fn any_chapter(chapters: &[Chapter], is_it: &impl Fn(&Chapter) -> bool) -> bool {
-    let mut chapters = chapters.iter();
-    chapters.any(|chapter| is_it(chapter) || any_chapter(&chapter.chapters, is_it))
-}
-
 /// Puts the chapters that are inside others after them, and leaves out the hidden ones, as WebM needs it.
 pub(crate) fn flatten(chapters: &[Chapter]) -> Vec<Chapter> {
     let mut flat = Vec::new();
@@ -96,7 +90,7 @@ pub(crate) fn flatten(chapters: &[Chapter]) -> Vec<Chapter> {
 
 impl SegmentHeader {
     /// Returns the lists that are not empty. WebM files only have the first one.
-    fn chapter_lists(&self) -> impl Iterator<Item = (&Edition, &[Chapter])> {
+    pub(crate) fn chapter_lists(&self) -> impl Iterator<Item = (&Edition, &[Chapter])> {
         let is_webm = self.is_webm();
         let others = self.other_chapters.iter().filter(move |_| !is_webm);
         let others = others.map(|list| (&list.edition, list.chapters.as_slice()));
@@ -127,18 +121,6 @@ impl SegmentHeader {
         for list in &mut self.other_chapters {
             for_each_chapter(&mut list.chapters, &mut visit);
         }
-    }
-
-    /// Returns whether a chapter of any list has this ID.
-    pub(crate) fn has_chapter(&self, uid: u64) -> bool {
-        let is_it = |chapter: &Chapter| chapter.uid == Some(uid);
-        let mut others = self.other_chapters.iter();
-        any_chapter(&self.chapters, &is_it) || others.any(|list| any_chapter(&list.chapters, &is_it))
-    }
-
-    /// Returns whether a list of chapters has this ID.
-    pub(crate) fn has_edition(&self, uid: u64) -> bool {
-        self.chapter_lists().any(|(edition, _)| edition.uid == Some(uid))
     }
 
     /// Removes all the lists, and returns them.

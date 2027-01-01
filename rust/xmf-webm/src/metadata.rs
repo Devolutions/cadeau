@@ -123,7 +123,7 @@ pub struct Tag {
 }
 
 /// Part of a file that tags are about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum TagTarget {
     /// A track.
@@ -203,6 +203,7 @@ impl Tag {
                                 }
                             }
                             TagTarget::Chapter(uid) => put_uint(out, id::TAG_CHAPTER_UID, *uid),
+                            TagTarget::Edition(_) | TagTarget::Attachment(_) if header.is_webm() => {}
                             TagTarget::Edition(uid) => put_uint(out, id::TAG_EDITION_UID, *uid),
                             TagTarget::Attachment(uid) => put_uint(out, id::TAG_ATTACHMENT_UID, *uid),
                         }
