@@ -7,7 +7,7 @@ use safe_arch as _;
 use scenes::{Desktop, Scene};
 use xmf_h264::{
     Area, AreaQuality, ConfigError, Decoder, DecoderConfig, DesktopConfig, DesktopEncoder, EncodeError, FrameOptions,
-    Image, ImagePlane, MovedArea,
+    Image, ImagePlane, MovedArea, View,
 };
 use {bytemuck as _, libloading as _, md5 as _, wide as _, xmf_mp4 as _, xmf_threads as _, xmf_vp9_avx2 as _}; // Used by the library and by other tests.
 
@@ -244,7 +244,7 @@ fn the_quality_can_be_fixed() {
         assert!(encode(&mut encoder, &desktop, 0, &FrameOptions::default()) > size);
         // What did not change since gets the best quality in a few frames.
         let mut count = 0;
-        while !encoder.is_complete(xmf_h264::View::Main) {
+        while !encoder.is_complete(View::Main) {
             encode(&mut encoder, &desktop, 0, &FrameOptions::default());
             count += 1;
             assert!(count <= 16);
@@ -277,6 +277,52 @@ fn the_settings_can_change() {
     encoder.set_quality(36, 44).expect("valid settings");
     let third = mean(&mut encoder);
     assert!(4 * third < 3 * first, "{first} {third}");
+}
+
+/// An application that encodes until the image is complete must not do it forever.
+#[test]
+fn an_image_is_complete_after_other_settings() {
+    let mut encoder = new_encoder(|_| ());
+    let desktop = Desktop::new(Scene::Typing, SIZE);
+    let mut time = 0;
+    complete(&mut encoder, &desktop, &mut time);
+    for quality in [18, 30] {
+        encoder.set_quality(quality, 44).expect("valid settings");
+    }
+    assert_eq!(encode(&mut encoder, &desktop, time + 100, &FrameOptions::default()), 0);
+    assert!(encoder.is_complete(View::Main));
+}
+
+#[test]
+fn a_packet_can_change_nothing() {
+    let mut encoder = new_encoder(|_| ());
+    let desktop = Desktop::new(Scene::Typing, SIZE);
+    let mut time = 0;
+    complete(&mut encoder, &desktop, &mut time);
+    let mut options = FrameOptions::default();
+    options.always = true;
+    let screen = image(&desktop);
+    let packet = encoder.encode(&screen, time + 100, &options);
+    let packet = packet.expect("the image is right").expect("there is always a packet");
+    assert!(packet.data.len() < 50 && packet.changed.is_empty() && packet.is_complete && !packet.is_key_frame);
+}
+
+/// What the decoder does not have yet is listed, until it gets it.
+#[test]
+fn the_missing_parts_come_later() {
+    let mut encoder = new_encoder(|config| {
+        config.bitrate = 1_000_000;
+        config.max_frame_size = Some(3000);
+    });
+    let pixels = |areas: Vec<Area>| areas.iter().map(|area| area.width * area.height).sum::<u32>();
+    let all = to_u32(SIZE[0] * SIZE[1]);
+    assert_eq!(pixels(encoder.missing(View::Main)), all);
+    let desktop = Desktop::new(Scene::NewScreen, SIZE);
+    encode(&mut encoder, &desktop, 0, &FrameOptions::default());
+    let first = pixels(encoder.missing(View::Main));
+    assert!(first > 0 && first < all, "{first}");
+    complete(&mut encoder, &desktop, &mut 100);
+    assert_eq!(pixels(encoder.missing(View::Main)), 0);
 }
 
 #[test]

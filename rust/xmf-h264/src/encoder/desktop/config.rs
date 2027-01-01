@@ -130,4 +130,6 @@ pub struct FrameOptions<'a> {
     pub quality: &'a [AreaQuality],
     /// The view of the image, for a stream with two of them.
     pub view: View,
+    /// Gives a packet even if there is nothing to send. It is then very small, and the picture stays the same.
+    pub always: bool,
 }

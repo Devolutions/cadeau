@@ -12,6 +12,7 @@ members = [
   "xmf-vp9",
   "xmf-vp9-avx2",
   "xmf-h264",
+  "xmf-desktop",
   "xmf-mp4",
   "xmf-aes",
   "xmf-sign",

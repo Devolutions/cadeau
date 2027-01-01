@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 xmf-av1 = { path = "../xmf-av1" }
 xmf-color = { path = "../xmf-color" }
+xmf-desktop = { path = "../xmf-desktop" }
 xmf-h264 = { path = "../xmf-h264" }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }

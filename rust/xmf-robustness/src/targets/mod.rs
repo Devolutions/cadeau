@@ -7,6 +7,7 @@ mod mp4;
 mod mp4_file;
 mod mp4_writer;
 mod redact;
+mod remote;
 mod rewrite;
 mod signature;
 mod sound;
@@ -17,13 +18,15 @@ mod webm;
 use crate::{seeds, Target};
 
 /// All the targets.
-pub static TARGETS: [Target; 33] = [
+pub static TARGETS: [Target; 35] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
     Target::new("h264", seeds::h264, video::h264),
     Target::new("h264-low-delay", seeds::h264, video::h264_low_delay),
     Target::new("h264-desktop", seeds::h264_desktop, desktop::desktop),
+    Target::new("desktop-encoder", seeds::desktop_encoder, remote::encoder),
+    Target::new("desktop-joiner", seeds::desktop_joiner, remote::joiner),
     Target::new("opus", seeds::opus, sound::opus),
     Target::new("vorbis", seeds::vorbis, sound::vorbis),
     Target::new("png", seeds::png, images::png),

@@ -1560,6 +1560,90 @@ pub(crate) fn h264_desktop() -> Vec<Seed> {
     seeds
 }
 
+/// Images for the encoder of remote desktops with all the colors.
+pub(crate) fn desktop_encoder() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for (i, options) in [0, 0x08, 0x10, 0x24, 0x61, 0x31, 0x83, 0x3A, 0x68]
+        .into_iter()
+        .enumerate()
+    {
+        for colors in 0..3 {
+            let size = [[150, 101], [40, 200], [7, 2]][(i + usize::from(colors)) % 3];
+            let mut writer = PacketWriter::new(&[colors, options, size[0], size[1], 0x00, 0x10]);
+            // The numbers for the settings, then areas with a place to copy and a kind of drawing.
+            let numbers = [200, 20, 40, 0];
+            let steps: [(u8, &[[u8; 7]]); 10] = [
+                (0, &[[0, 0, 254, 254, 0, 0, 37], [16, 10, 90, 70, 0, 0, 1]]),
+                (4, &[[20, 20, 8, 12, 0, 0, 5]]),
+                (4, &[[16, 10, 90, 50, 16, 30, 3], [16, 60, 90, 20, 0, 0, 5]]),
+                (2, &[[40, 40, 30, 30, 0, 0, 9]]),
+                (0x90, &[[0, 0, 100, 100, 0, 0, 9]]),
+                (0, &[]),
+                (0x24, &[[3, 5, 60, 7, 0, 0, 13], [90, 90, 20, 20, 0, 0, 8]]),
+                (0x44, &[[50, 50, 9, 9, 0, 0, 2]]),
+                (0x10, &[[0, 0, 30, 30, 0, 0, 2]]),
+                (0x81, &[[0, 0, 254, 254, 0, 0, 1]]),
+            ];
+            for (kind, areas) in steps {
+                let mut packet = numbers.to_vec();
+                packet.extend(areas.iter().flatten());
+                writer.add(kind, &packet);
+            }
+            seeds.push(writer.into_seed());
+        }
+    }
+    seeds
+}
+
+/// Packets and pictures for what draws both pictures of remote desktops.
+pub(crate) fn desktop_joiner() -> Vec<Seed> {
+    use xmf_desktop::{Colors, EncodeOptions, Encoder, EncoderConfig, Source, View};
+
+    let (width, height) = (60, 40);
+    let mut seeds = Vec::new();
+    for (i, colors) in [Colors::Yuv420, Colors::Yuv444, Colors::Yuv444V2]
+        .into_iter()
+        .enumerate()
+    {
+        let mut config = EncoderConfig::new(width, height);
+        config.colors = colors;
+        let mut encoder = Encoder::new(config).expect("the settings are valid");
+        let mut writer = PacketWriter::new(&[i.to_le_bytes()[0], 0, 70, 39]);
+        for time in 0..3u8 {
+            let pixels = (0..width * height).flat_map(|at| {
+                let is_ink = (at % width / 2 + at / width / 3 + usize::from(time)) % 3 == 0;
+                if is_ink {
+                    [200, 40, 10, 255]
+                } else {
+                    [250; 4]
+                }
+            });
+            let pixels: Vec<u8> = pixels.collect();
+            let source = Source {
+                data: &pixels,
+                stride: width * 4,
+                width,
+                height,
+            };
+            let result = encoder.encode(source, i64::from(time) * 33, &EncodeOptions::default());
+            result.expect("the image has the right size");
+            while let Some(packet) = encoder.next_packet() {
+                writer.add(u8::from(packet.view == View::Auxiliary), packet.data);
+            }
+        }
+        // Planes of 32x32 samples, then a picture of another decoder, and one with another size.
+        let planes: Vec<u8> = (0..=255).cycle().take(2000).collect();
+        for kind in [0x28, 0x29, 0x39, 0x38, 0x29] {
+            writer.add(kind, &[&[32, 32, 32, 16, 16], &planes[..]].concat());
+        }
+        for (kind, size) in [(0x2C, 32), (0x2D, 32), (0x3C, 48), (0x3D, 48), (0x1E, 0)] {
+            writer.add(kind, &[&[size, 32], &planes[..1600]].concat());
+        }
+        seeds.push(writer.into_seed());
+    }
+    seeds
+}
+
 /// Files with any kind of track.
 pub(crate) fn any_mp4() -> Vec<Seed> {
     let mut seeds = mp4();

@@ -264,6 +264,21 @@ impl DesktopEncoder {
         state.has_reference && state.is_complete
     }
 
+    /// The parts of the last image of a view that the decoder does not have yet, because they did not fit in the packets. The
+    /// next ones have them, also if the image stays the same.
+    pub fn missing(&self, view: View) -> Vec<Area> {
+        let state = &self.views[usize::from(view == View::Auxiliary && self.config.two_views)];
+        let params = &self.params;
+        let mut missing = Vec::new();
+        areas::areas(
+            [params.mb_width, params.mb_height],
+            [params.actual_width, params.actual_height],
+            |index| !state.has_reference || state.qualities[index] == MISSING,
+            &mut missing,
+        );
+        missing
+    }
+
     fn update(&mut self, config: DesktopConfig) -> Result<(), ConfigError> {
         check(&config)?;
         self.rate
@@ -351,7 +366,9 @@ impl DesktopEncoder {
         self.capture(image, view, kind.key, options.changed);
         self.classify(view, kind, options);
         let refined_quantizer = self.choose_refined(view, budget, options.quality.is_empty());
-        if !self.find_near() {
+        if !self.find_near() && !options.always {
+            // The settings can have changed since the last packet.
+            self.views[view].is_complete = self.has_best_quality(view);
             return Ok(None);
         }
 
@@ -371,12 +388,7 @@ impl DesktopEncoder {
         let parts = self.make_parts(view, kind, budget, refined_quantizer);
         let quantizers = self.encode_parts(view, kind, refined_quantizer, parts)?;
         self.finish(view);
-        let min_quantizer = self.config.min_quantizer;
-        let offsets = &self.offsets;
-        let is_complete = self.views[view].qualities.iter().enumerate().all(|(index, &quality)| {
-            let offset = offsets.get(index).copied().unwrap_or(0);
-            i32::from(quality) <= wanted_quantizer(min_quantizer, offset)
-        });
+        let is_complete = self.has_best_quality(view);
         self.views[view].is_complete = is_complete;
         let average = if quantizers[1] == 0 {
             refined_quantizer
@@ -384,6 +396,14 @@ impl DesktopEncoder {
             quantizers[0] / quantizers[1]
         };
         Ok(Some((average.clamp(0, 51) as u8, is_complete)))
+    }
+
+    /// Whether each macroblock of the last picture has the quality that it should have in the end.
+    fn has_best_quality(&self, view: usize) -> bool {
+        self.views[view].qualities.iter().enumerate().all(|(index, &quality)| {
+            let offset = self.offsets.get(index).copied().unwrap_or(0);
+            i32::from(quality) <= wanted_quantizer(self.config.min_quantizer, offset)
+        })
     }
 
     /// Copies what changed in the image, and measures it.

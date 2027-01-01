@@ -1,0 +1,20 @@
+[package]
+name = "xmf-desktop"
+version = "0.0.0"
+description = "H.264 pictures of remote desktops for XMF, with 4:2:0 and 4:4:4 colors"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+license.workspace = true
+rust-version = "1.80" # For `xmf-threads`.
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }
+xmf-h264 = { path = "../xmf-h264" }
+xmf-threads = { path = "../xmf-threads" }
