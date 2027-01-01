@@ -50,6 +50,8 @@ typedef enum
 	XMF_WEBM_ERROR_NOT_HIDDEN = -1021,
 	/** The file is not signed, was changed or is damaged, or another key signed it. See XmfWebMSignature.h. */
 	XMF_WEBM_ERROR_SIGNATURE = -1022,
+	/** The file has no room for the changes, or was not finished. A copy of it can be changed. See XmfWebMChanges_Apply. */
+	XMF_WEBM_ERROR_NO_ROOM = -1023,
 } XmfWebMError;
 
 typedef enum

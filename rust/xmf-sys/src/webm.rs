@@ -4,6 +4,7 @@ use std::ptr;
 
 pub type XmfWebMReader = c_void;
 pub type XmfWebMWriter = c_void;
+pub type XmfWebMChanges = c_void;
 
 pub const XMF_WEBM_ERROR_OPEN: c_int = -1001;
 pub const XMF_WEBM_ERROR_INVALID_FILE: c_int = -1002;
@@ -35,6 +36,7 @@ pub const XMF_WEBM_ERROR_TRACK: c_int = -1019;
 pub const XMF_WEBM_ERROR_CANCELLED: c_int = -1020;
 pub const XMF_WEBM_ERROR_NOT_HIDDEN: c_int = -1021;
 pub const XMF_WEBM_ERROR_SIGNATURE: c_int = -1022;
+pub const XMF_WEBM_ERROR_NO_ROOM: c_int = -1023;
 
 pub const XMF_WEBM_CONTAINER_WEBM: u32 = 1;
 pub const XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS: u32 = 1;

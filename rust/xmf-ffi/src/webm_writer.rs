@@ -249,7 +249,7 @@ fn to_colour(info: &XmfWebMTrackInfo) -> Option<Colour> {
 /// # Safety
 ///
 /// `text` must be null or a null-terminated string.
-unsafe fn text(text: *const c_char) -> Option<Option<Vec<u8>>> {
+pub(crate) unsafe fn text(text: *const c_char) -> Option<Option<Vec<u8>>> {
     if text.is_null() {
         return Some(None);
     }
@@ -331,6 +331,76 @@ pub unsafe extern "C" fn XmfWebMWriter_WriteText(
     unsafe { with(writer, body) }
 }
 
+/// Reads a chapter, or returns `None` if it is not valid.
+///
+/// # Safety
+///
+/// `chapter` must be null or readable for the size at its start, and its texts must be null or null-terminated strings.
+pub(crate) unsafe fn to_chapter(chapter: *const XmfWebMChapter) -> Option<Chapter> {
+    // SAFETY: Same contract.
+    unsafe { checked_size(chapter) }?;
+    // SAFETY: The structure has all the fields.
+    let info = unsafe { chapter.read() };
+    // SAFETY: Same contract.
+    let title = unsafe { text(info.title) }?;
+    // SAFETY: Same contract.
+    let language = unsafe { text(info.language) }?;
+    // SAFETY: Same contract.
+    let string_uid = unsafe { text(info.id) }?;
+    let mut chapter = Chapter::default();
+    chapter.string_uid = string_uid;
+    chapter.start_ns = info.start;
+    chapter.end_ns = Some(info.end).filter(|end_ns| *end_ns > 0);
+    chapter.titles.extend(title.map(|text| {
+        let (language, language_bcp47) = split_language(language);
+        ChapterTitle {
+            text,
+            language,
+            language_bcp47,
+            ..ChapterTitle::default()
+        }
+    }));
+    Some(chapter)
+}
+
+/// Reads a tag and the number of its track, or returns `None` if it is not valid.
+///
+/// # Safety
+///
+/// `tag` must be null or readable for the size at its start, its texts must be null or null-terminated strings, and its data must be
+/// readable.
+pub(crate) unsafe fn to_tag(tag: *const XmfWebMTag) -> Option<(u32, Tag)> {
+    // SAFETY: Same contract.
+    unsafe { checked_size(tag) }?;
+    // SAFETY: The structure has all the fields.
+    let info = unsafe { tag.read() };
+    // SAFETY: Same contract.
+    let name = unsafe { text(info.name) }.flatten()?;
+    // SAFETY: Same contract. libxmf cannot remux a file that has an empty value.
+    let value = unsafe { text(info.value) }?;
+    // SAFETY: Same contract.
+    let binary = unsafe { bytes(info.data, info.data_size) }.map(<[u8]>::to_vec);
+    if value.is_some() == binary.is_some() {
+        return None;
+    }
+    // SAFETY: Same contract.
+    let language = unsafe { text(info.language) }?;
+    let (language, language_bcp47) = split_language(language);
+    let tag = Tag {
+        simple_tags: vec![SimpleTag {
+            name,
+            value: value.unwrap_or_default(),
+            binary,
+            language,
+            language_bcp47,
+            is_default: info.flags & TAG_NOT_DEFAULT == 0,
+            ..SimpleTag::default()
+        }],
+        ..Tag::default()
+    };
+    Some((info.track, tag))
+}
+
 /// Adds a chapter. Returns 0 or an error.
 ///
 /// # Safety
@@ -341,28 +411,7 @@ pub unsafe extern "C" fn XmfWebMWriter_WriteText(
 pub unsafe extern "C" fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, chapter: *const XmfWebMChapter) -> c_int {
     let body = |writer: &mut WebmFile| {
         // SAFETY: Same contract.
-        unsafe { checked_size(chapter) }.ok_or(FileError::Argument)?;
-        // SAFETY: The structure has all the fields.
-        let info = unsafe { chapter.read() };
-        // SAFETY: Same contract.
-        let title = unsafe { text(info.title) }.ok_or(FileError::Argument)?;
-        // SAFETY: Same contract.
-        let language = unsafe { text(info.language) }.ok_or(FileError::Argument)?;
-        // SAFETY: Same contract.
-        let string_uid = unsafe { text(info.id) }.ok_or(FileError::Argument)?;
-        let mut chapter = Chapter::default();
-        chapter.string_uid = string_uid;
-        chapter.start_ns = info.start;
-        chapter.end_ns = Some(info.end).filter(|end_ns| *end_ns > 0);
-        chapter.titles.extend(title.map(|text| {
-            let (language, language_bcp47) = split_language(language);
-            ChapterTitle {
-                text,
-                language,
-                language_bcp47,
-                ..ChapterTitle::default()
-            }
-        }));
+        let chapter = unsafe { to_chapter(chapter) }.ok_or(FileError::Argument)?;
         writer.add_chapter(chapter)?;
         Ok(0)
     };
@@ -380,34 +429,8 @@ pub unsafe extern "C" fn XmfWebMWriter_AddChapter(writer: *mut XmfWebMWriter, ch
 pub unsafe extern "C" fn XmfWebMWriter_AddTag(writer: *mut XmfWebMWriter, tag: *const XmfWebMTag) -> c_int {
     let body = |writer: &mut WebmFile| {
         // SAFETY: Same contract.
-        unsafe { checked_size(tag) }.ok_or(FileError::Argument)?;
-        // SAFETY: The structure has all the fields.
-        let info = unsafe { tag.read() };
-        // SAFETY: Same contract.
-        let name = unsafe { text(info.name) }.flatten().ok_or(FileError::Argument)?;
-        // SAFETY: Same contract. libxmf cannot remux a file that has an empty value.
-        let value = unsafe { text(info.value) }.ok_or(FileError::Argument)?;
-        // SAFETY: Same contract.
-        let binary = unsafe { bytes(info.data, info.data_size) }.map(<[u8]>::to_vec);
-        if value.is_some() == binary.is_some() {
-            return Err(FileError::Argument);
-        }
-        // SAFETY: Same contract.
-        let language = unsafe { text(info.language) }.ok_or(FileError::Argument)?;
-        let (language, language_bcp47) = split_language(language);
-        let tag = Tag {
-            simple_tags: vec![SimpleTag {
-                name,
-                value: value.unwrap_or_default(),
-                binary,
-                language,
-                language_bcp47,
-                is_default: info.flags & TAG_NOT_DEFAULT == 0,
-                ..SimpleTag::default()
-            }],
-            ..Tag::default()
-        };
-        writer.add_tag(info.track, tag)?;
+        let (track, tag) = unsafe { to_tag(tag) }.ok_or(FileError::Argument)?;
+        writer.add_tag(track, tag)?;
         Ok(0)
     };
     // SAFETY: Same contract.

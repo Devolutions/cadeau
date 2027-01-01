@@ -25,6 +25,7 @@ pub(crate) const ERROR_TRACK: c_int = -1019;
 pub(crate) const ERROR_CANCELLED: c_int = -1020;
 pub(crate) const ERROR_NOT_HIDDEN: c_int = -1021;
 pub(crate) const ERROR_SIGNATURE: c_int = -1022;
+pub(crate) const ERROR_NO_ROOM: c_int = -1023;
 
 pub(crate) const VIDEO: u32 = 1;
 pub(crate) const AUDIO: u32 = 2;

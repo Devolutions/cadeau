@@ -25,6 +25,15 @@
  * too late.
  */
 
+/**
+ * Changes the title, tags, chapters and attached files of a finished WebM or Matroska file, without a copy. This takes the same short time
+ * for any size.
+ *
+ * Choose what to change, then call XmfWebMChanges_Apply. The same changes can be made to several files. An object can be used from any
+ * thread, but only by one at a time.
+ */
+typedef struct xmf_webm_changes XmfWebMChanges;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -127,6 +136,86 @@ extern "C" {
 	 * @return 0 or an XmfWebMError.
 	 */
 	XMF_EXPORT int XmfWebM_GetLosses(const char* inputPath, const char* outputPath, uint32_t* losses);
+
+	/** @return Changes to give to XmfWebMChanges_Free, or NULL after an error. */
+	XMF_EXPORT XmfWebMChanges* XmfWebMChanges_New(void);
+
+	/** @param changes  It can be NULL. */
+	XMF_EXPORT void XmfWebMChanges_Free(XmfWebMChanges* changes);
+
+	/**
+	 * Replaces the title.
+	 *
+	 * @param title  In UTF-8. NULL or an empty one removes the title.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_SetTitle(XmfWebMChanges* changes, const char* title);
+
+	/**
+	 * Removes tags that are in the file, and never those of XmfWebMChanges_AddTag. To replace a tag, call both.
+	 *
+	 * @param name  Name of the tags about the whole file to remove, or NULL for all the tags, also those about tracks.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_RemoveTags(XmfWebMChanges* changes, const char* name);
+
+	/**
+	 * Adds a tag about the whole file.
+	 *
+	 * @param tag  Its texts are copied. The track must be 0.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_AddTag(XmfWebMChanges* changes, const XmfWebMTag* tag);
+
+	/**
+	 * Removes all the chapters of the file, and none of XmfWebMChanges_AddChapter.
+	 *
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_RemoveChapters(XmfWebMChanges* changes);
+
+	/**
+	 * Adds a chapter to a new list, which replaces all the chapters of the file. To keep them, add them too: see
+	 * XmfWebMReader_GetChapter.
+	 *
+	 * @param chapter  Its texts are copied.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_AddChapter(XmfWebMChanges* changes, const XmfWebMChapter* chapter);
+
+	/**
+	 * Removes an attached file.
+	 *
+	 * @param index  The one of XmfWebMReader_GetAttachment. It does not change when others are removed.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_RemoveAttachment(XmfWebMChanges* changes, uint32_t index);
+
+	/**
+	 * Attaches a file after the other ones. Only Matroska files can have some.
+	 *
+	 * @param attachment  Its texts are copied. The name is necessary. Players look for a cover ("cover.jpg") and for fonts by their names and
+	 *                    types. NULL as the type means any bytes. The size is not used.
+	 * @param path        File that has the content. XmfWebMChanges_Apply reads it.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebMChanges_AddAttachment(XmfWebMChanges* changes, const XmfWebMAttachment* attachment, const char* path);
+
+	/**
+	 * Changes a file, which must not be in use elsewhere.
+	 *
+	 * The frames and their index do not move. What is removed is erased from the file, but not from its disk: an old copy can still be
+	 * there.
+	 *
+	 * @return 0 or an XmfWebMError. The file is not changed after these:
+	 *         - XMF_WEBM_ERROR_NO_ROOM: a title is too long for the free place at the start of a WebM file, or the recording was not
+	 *           finished, for example. Change a copy that XmfWebMMuxer_RemuxEx made, with XMF_WEBM_REMUX_KEEP_ALL and
+	 *           XMF_WEBM_REMUX_KEEP_MATROSKA;
+	 *         - XMF_WEBM_ERROR_SIGNATURE: the file is signed, and the signature would not be right any more;
+	 *         - XMF_WEBM_ERROR_ARGUMENT: a chapter or a tag is not valid, there is no such attached file, or it is a WebM file, which
+	 *           cannot have some.
+	 */
+	XMF_EXPORT int XmfWebMChanges_Apply(XmfWebMChanges* changes, const char* path);
 
 #ifdef __cplusplus
 }

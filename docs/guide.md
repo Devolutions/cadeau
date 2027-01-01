@@ -915,6 +915,8 @@ The title, tags, chapters and attached files of a WebM or Matroska file can chan
 cadeau edit film.mkv --title "A film" --tag ARTIST=Someone --chapter 0=Start --chapter 10:00=End --attach cover.jpg
 ```
 
+`XmfWebMChanges_Apply` does this in C. It is `WebmChanges` in `cadeau`, and `XmfWebMChanges` in .NET.
+
 One track, or an attached file, can be saved alone:
 
 ```sh

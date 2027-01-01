@@ -198,6 +198,16 @@ XmfVpxPacket_Destroy
 XmfVpxPacket_GetFrame
 XmfVpxPacket_GetKind
 XmfVpxPacket_IsEmpty
+XmfWebMChanges_AddAttachment
+XmfWebMChanges_AddChapter
+XmfWebMChanges_AddTag
+XmfWebMChanges_Apply
+XmfWebMChanges_Free
+XmfWebMChanges_New
+XmfWebMChanges_RemoveAttachment
+XmfWebMChanges_RemoveChapters
+XmfWebMChanges_RemoveTags
+XmfWebMChanges_SetTitle
 XmfWebMMuxer_Free
 XmfWebMMuxer_New
 XmfWebMMuxer_Remux

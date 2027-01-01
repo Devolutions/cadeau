@@ -79,6 +79,11 @@ namespace Devolutions.Cadeau
         /// The file is not signed, was changed or is damaged, or another key signed it. See <see cref="XmfWebMSignature"/>.
         /// </summary>
         Signature = -1022,
+
+        /// <summary>
+        /// The file has no room for the changes, or was not finished. A copy of it can be changed. See <see cref="XmfWebMChanges"/>.
+        /// </summary>
+        NoRoom = -1023,
     }
 
     public class XmfWebMException : IOException

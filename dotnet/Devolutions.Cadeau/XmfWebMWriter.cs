@@ -282,6 +282,32 @@ namespace Devolutions.Cadeau
         /// <exception cref="XmfWebMException">The times are not valid, or the output is complete.</exception>
         public void AddChapter(XmfWebMChapter chapter)
         {
+            Pass(chapter, (ref XmfWebMChapterInfo info) => Ffi.AddChapter(this.handle, ref info));
+        }
+
+        /// <summary>
+        /// Adds a tag. Those that come after the first frame are written by <see cref="Finish"/>, like the chapters.
+        /// </summary>
+        /// <exception cref="XmfWebMException">There is no name, no value or no such track, or the output is complete.</exception>
+        public void AddTag(XmfWebMTag tag)
+        {
+            Pass(tag, (ref XmfWebMTagInfo info) => Ffi.AddTag(this.handle, ref info));
+        }
+
+        /// <summary>Completes and closes the output. The writer can only be disposed after this, even if it fails.</summary>
+        /// <exception cref="XmfWebMException">There is no frame, or the output failed.</exception>
+        public void Finish()
+        {
+            XmfWebMException.Check(Ffi.Finish(this.handle));
+        }
+
+        internal delegate int ChapterCall(ref XmfWebMChapterInfo info);
+
+        internal delegate int TagCall(ref XmfWebMTagInfo info);
+
+        /// <summary>Gives a chapter to a function of the library.</summary>
+        internal static void Pass(XmfWebMChapter chapter, ChapterCall call)
+        {
             if (chapter == null)
             {
                 throw new ArgumentNullException(nameof(chapter));
@@ -301,7 +327,7 @@ namespace Devolutions.Cadeau
                 info.Title = title.AddrOfPinnedObject();
                 info.Language = language.AddrOfPinnedObject();
                 info.Id = id.AddrOfPinnedObject();
-                XmfWebMException.Check(Ffi.AddChapter(this.handle, ref info));
+                XmfWebMException.Check(call(ref info));
             }
             finally
             {
@@ -311,11 +337,8 @@ namespace Devolutions.Cadeau
             }
         }
 
-        /// <summary>
-        /// Adds a tag. Those that come after the first frame are written by <see cref="Finish"/>, like the chapters.
-        /// </summary>
-        /// <exception cref="XmfWebMException">There is no name, no value or no such track, or the output is complete.</exception>
-        public void AddTag(XmfWebMTag tag)
+        /// <summary>Gives a tag to a function of the library.</summary>
+        internal static void Pass(XmfWebMTag tag, TagCall call)
         {
             if (tag == null)
             {
@@ -339,7 +362,7 @@ namespace Devolutions.Cadeau
                 info.Value = value.AddrOfPinnedObject();
                 info.Language = language.AddrOfPinnedObject();
                 info.Data = data.AddrOfPinnedObject();
-                XmfWebMException.Check(Ffi.AddTag(this.handle, ref info));
+                XmfWebMException.Check(call(ref info));
             }
             finally
             {
@@ -350,14 +373,7 @@ namespace Devolutions.Cadeau
             }
         }
 
-        /// <summary>Completes and closes the output. The writer can only be disposed after this, even if it fails.</summary>
-        /// <exception cref="XmfWebMException">There is no frame, or the output failed.</exception>
-        public void Finish()
-        {
-            XmfWebMException.Check(Ffi.Finish(this.handle));
-        }
-
-        private static byte[] ToText(string text)
+        internal static byte[] ToText(string text)
         {
             return text == null ? null : Encoding.UTF8.GetBytes(text + "\0");
         }

@@ -410,6 +410,9 @@ all that a Matroska file has, like the command line tool (`FileOptions::from_out
 
 `XmfWebM_ConvertContainer` is new too, and calls `convert_file_to_webm`. The kind of container is an argument, so that others can be added.
 
+The functions of `XmfWebMChanges` are new, and call `Changes` of `xmf-webm`. As with `cadeau edit`, tags are added to those of the file, while
+chapters replace them. A tag can only be about the whole file, since the numbers of the tracks are not the same for each way to read a file.
+
 ## Editing MP4 files
 
 `XmfMp4_CopyFile`, `XmfMp4_CutFile`, `XmfMp4_JoinFiles` and `XmfMp4_SplitFile` are new. They call the functions of `xmf_mp4::file`, see the

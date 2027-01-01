@@ -21,11 +21,12 @@ use xmf_sys::{
     XMF_WEBM_ENCODING_ENCRYPTED, XMF_WEBM_ENCODING_NONE, XMF_WEBM_ERROR_ARGUMENT, XMF_WEBM_ERROR_CANCELLED,
     XMF_WEBM_ERROR_DIFFERENT_AUDIO, XMF_WEBM_ERROR_DIFFERENT_KEY, XMF_WEBM_ERROR_DIFFERENT_VIDEO,
     XMF_WEBM_ERROR_ENCODED, XMF_WEBM_ERROR_INCOMPLETE_FILE, XMF_WEBM_ERROR_INVALID_FILE, XMF_WEBM_ERROR_NOTHING,
-    XMF_WEBM_ERROR_NOT_HIDDEN, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_VIDEO, XMF_WEBM_ERROR_OPEN,
-    XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_SIGNATURE, XMF_WEBM_ERROR_TOO_MUCH_WAITING,
-    XMF_WEBM_ERROR_TRACK, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE, XMF_WEBM_ERROR_WRONG_KEY,
-    XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED, XMF_WEBM_TRACK_FORCED,
-    XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT, XMF_WEBM_VIDEO,
+    XMF_WEBM_ERROR_NOT_HIDDEN, XMF_WEBM_ERROR_NO_FRAME, XMF_WEBM_ERROR_NO_ROOM, XMF_WEBM_ERROR_NO_VIDEO,
+    XMF_WEBM_ERROR_OPEN, XMF_WEBM_ERROR_ORDER, XMF_WEBM_ERROR_READ, XMF_WEBM_ERROR_SIGNATURE,
+    XMF_WEBM_ERROR_TOO_MUCH_WAITING, XMF_WEBM_ERROR_TRACK, XMF_WEBM_ERROR_UNSUPPORTED, XMF_WEBM_ERROR_WRITE,
+    XMF_WEBM_ERROR_WRONG_KEY, XMF_WEBM_KEY_FRAME, XMF_WEBM_TAG_NOT_DEFAULT, XMF_WEBM_TEXT, XMF_WEBM_TRACK_DISABLED,
+    XMF_WEBM_TRACK_FORCED, XMF_WEBM_TRACK_INTERLACED, XMF_WEBM_TRACK_NOT_DEFAULT, XMF_WEBM_TRACK_TRANSPARENT,
+    XMF_WEBM_VIDEO,
 };
 
 use crate::xmf::bip_buffer::BipBuffer;
@@ -74,6 +75,9 @@ pub enum WebmError {
     NotHidden,
     /// The file is not signed, was changed or is damaged, or another key signed it.
     Signature,
+    /// The file has no room for the changes, or was not finished. A copy of it can be changed. See
+    /// [`WebmChanges::apply`](crate::xmf::webm_edit::WebmChanges::apply).
+    NoRoom,
     Unexpected,
 }
 
@@ -103,6 +107,7 @@ impl fmt::Display for WebmError {
             WebmError::Cancelled => "the work was cancelled",
             WebmError::NotHidden => "an area, some sound or a text is not hidden in the copy",
             WebmError::Signature => "the file is not signed with this key, or was changed",
+            WebmError::NoRoom => "the file has no room for the changes, or was not finished",
             WebmError::Unexpected => "an unexpected error happened",
         })
     }
@@ -134,6 +139,7 @@ impl WebmError {
             XMF_WEBM_ERROR_CANCELLED => Err(Self::Cancelled),
             XMF_WEBM_ERROR_NOT_HIDDEN => Err(Self::NotHidden),
             XMF_WEBM_ERROR_SIGNATURE => Err(Self::Signature),
+            XMF_WEBM_ERROR_NO_ROOM => Err(Self::NoRoom),
             _ => Err(Self::Unexpected),
         }
     }
@@ -434,6 +440,23 @@ impl WebmChapter {
             id: None,
         }
     }
+
+    /// Calls a function with the structure for C, whose texts live until the end of the call.
+    pub(super) fn with_raw(&self, call: impl FnOnce(&XmfWebMChapter) -> c_int) -> Result<(), WebmError> {
+        let title = self.title.as_deref().map(to_text).transpose()?;
+        let language = self.language.as_deref().map(to_text).transpose()?;
+        let id = self.id.as_deref().map(to_text).transpose()?;
+        let raw = XmfWebMChapter {
+            start: nanoseconds(self.start),
+            end: self.end.map_or(0, nanoseconds),
+            title: or_null(&title),
+            language: or_null(&language),
+            id: or_null(&id),
+            ..XmfWebMChapter::default()
+        };
+        WebmError::check(call(&raw))?;
+        Ok(())
+    }
 }
 
 /// Name and value about a file or a track.
@@ -505,6 +528,24 @@ impl WebmTag {
             language: None,
             is_default: true,
         }
+    }
+
+    /// Calls a function with the structure for C, whose values live until the end of the call.
+    pub(super) fn with_raw(&self, call: impl FnOnce(&XmfWebMTag) -> c_int) -> Result<(), WebmError> {
+        let (name, value) = (to_text(&self.name)?, to_text(&self.value)?);
+        let language = self.language.as_deref().map(to_text).transpose()?;
+        let raw = XmfWebMTag {
+            track: self.track.map_or(Ok(0), track_number)?,
+            name: name.as_ptr(),
+            value: value.as_ptr(),
+            language: or_null(&language),
+            data: self.data.as_ptr(),
+            data_size: self.data.len(),
+            flags: if self.is_default { 0 } else { XMF_WEBM_TAG_NOT_DEFAULT },
+            ..XmfWebMTag::default()
+        };
+        WebmError::check(call(&raw))?;
+        Ok(())
     }
 }
 
@@ -973,39 +1014,14 @@ impl WebmWriter {
     /// They are written by [`finish`](Self::finish), hence are lost without it, and nothing tells where they are in a live
     /// stream. For events, a text track is safer.
     pub fn add_chapter(&mut self, chapter: &WebmChapter) -> Result<(), WebmError> {
-        let title = chapter.title.as_deref().map(to_text).transpose()?;
-        let language = chapter.language.as_deref().map(to_text).transpose()?;
-        let id = chapter.id.as_deref().map(to_text).transpose()?;
-        let raw = XmfWebMChapter {
-            start: nanoseconds(chapter.start),
-            end: chapter.end.map_or(0, nanoseconds),
-            title: or_null(&title),
-            language: or_null(&language),
-            id: or_null(&id),
-            ..XmfWebMChapter::default()
-        };
-        // SAFETY: The writer is valid. The structure has its size, and its texts live until the end of the call.
-        WebmError::check(unsafe { XmfWebMWriter_AddChapter(self.ptr, &raw) })?;
-        Ok(())
+        // SAFETY: The writer is valid, and `with_raw` gives a valid structure.
+        chapter.with_raw(|raw| unsafe { XmfWebMWriter_AddChapter(self.ptr, raw) })
     }
 
     /// Adds a tag. Those that come after the first frame are written by [`finish`](Self::finish), like the chapters.
     pub fn add_tag(&mut self, tag: &WebmTag) -> Result<(), WebmError> {
-        let (name, value) = (to_text(&tag.name)?, to_text(&tag.value)?);
-        let language = tag.language.as_deref().map(to_text).transpose()?;
-        let raw = XmfWebMTag {
-            track: tag.track.map_or(Ok(0), track_number)?,
-            name: name.as_ptr(),
-            value: value.as_ptr(),
-            language: or_null(&language),
-            data: tag.data.as_ptr(),
-            data_size: tag.data.len(),
-            flags: if tag.is_default { 0 } else { XMF_WEBM_TAG_NOT_DEFAULT },
-            ..XmfWebMTag::default()
-        };
-        // SAFETY: The writer is valid. The structure has its size, and its values live until the end of the call.
-        WebmError::check(unsafe { XmfWebMWriter_AddTag(self.ptr, &raw) })?;
-        Ok(())
+        // SAFETY: The writer is valid, and `with_raw` gives a valid structure.
+        tag.with_raw(|raw| unsafe { XmfWebMWriter_AddTag(self.ptr, raw) })
     }
 
     /// Completes and closes the output.
@@ -1029,11 +1045,11 @@ pub(crate) fn track_number(track: usize) -> Result<u32, WebmError> {
     number.ok_or(WebmError::BadArgument)
 }
 
-fn to_text(text: &str) -> Result<CString, WebmError> {
+pub(super) fn to_text(text: &str) -> Result<CString, WebmError> {
     CString::new(text).map_err(|_| WebmError::BadArgument)
 }
 
-fn or_null(text: &Option<CString>) -> *const c_char {
+pub(super) fn or_null(text: &Option<CString>) -> *const c_char {
     text.as_ref().map_or(ptr::null(), |text| text.as_ptr())
 }
 

@@ -17,12 +17,15 @@ use std::ptr;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfWebM_ConvertContainer, XmfWebM_CutFile, XmfWebM_GetLosses, XmfWebM_JoinFiles, XmfWebM_SplitFile,
-    XMF_WEBM_CONTAINER_WEBM, XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
+    XmfWebMAttachment, XmfWebMChanges, XmfWebMChanges_AddAttachment, XmfWebMChanges_AddChapter, XmfWebMChanges_AddTag,
+    XmfWebMChanges_Apply, XmfWebMChanges_Free, XmfWebMChanges_New, XmfWebMChanges_RemoveAttachment,
+    XmfWebMChanges_RemoveChapters, XmfWebMChanges_RemoveTags, XmfWebMChanges_SetTitle, XmfWebM_ConvertContainer,
+    XmfWebM_CutFile, XmfWebM_GetLosses, XmfWebM_JoinFiles, XmfWebM_SplitFile, XMF_WEBM_CONTAINER_WEBM,
+    XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
 };
 
 use crate::xmf::converter::ConverterLosses;
-use crate::xmf::webm::{nanoseconds, WebmError};
+use crate::xmf::webm::{nanoseconds, or_null, to_text, WebmChapter, WebmError, WebmTag};
 
 /// Copies what is between two times, and returns the time of the input at which the copy starts. Without `end`, this is until the
 /// end of the file.
@@ -267,6 +270,151 @@ pub fn webm_from_matroska(
     let left_out = usize::try_from(left_out).unwrap_or(usize::MAX);
     WebmError::check(result).map_err(|error| WebmConvertError { error, left_out })?;
     Ok(left_out)
+}
+
+/// Changes the title, tags, chapters and attached files of a finished WebM or Matroska file, without a copy. This takes the same short time for
+/// any size.
+///
+/// The same changes can be made to several files.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use cadeau::xmf::webm::WebmTag;
+/// use cadeau::xmf::webm_edit::WebmChanges;
+///
+/// # fn main() -> Result<(), cadeau::xmf::webm::WebmError> {
+/// let mut changes = WebmChanges::new()?;
+/// changes.set_title("A title")?;
+/// changes.remove_tags("ARTIST")?;
+/// changes.add_tag(&WebmTag::new("ARTIST", "Someone"))?;
+/// changes.apply("recording.webm")?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct WebmChanges {
+    // INVARIANT: A valid pointer returned by `XmfWebMChanges_New`, which is owned.
+    ptr: *mut XmfWebMChanges,
+}
+
+// SAFETY: The changes can be used from any thread, by one at a time.
+unsafe impl Send for WebmChanges {}
+
+impl WebmChanges {
+    /// Changes nothing yet.
+    pub fn new() -> Result<Self, WebmError> {
+        // SAFETY: FFI call with no outstanding precondition.
+        let ptr = unsafe { XmfWebMChanges_New() };
+        if ptr.is_null() {
+            return Err(WebmError::Unexpected);
+        }
+        Ok(Self { ptr })
+    }
+
+    /// Replaces the title. An empty one removes it.
+    pub fn set_title(&mut self, title: &str) -> Result<(), WebmError> {
+        let title = to_text(title)?;
+        // SAFETY: The changes are valid, and the title is a null-terminated string.
+        WebmError::check(unsafe { XmfWebMChanges_SetTitle(self.ptr, title.as_ptr()) })?;
+        Ok(())
+    }
+
+    /// Removes the tags about the whole file that have a name. To replace a tag, call this and [`add_tag`](Self::add_tag), in any order.
+    pub fn remove_tags(&mut self, name: &str) -> Result<(), WebmError> {
+        let name = to_text(name)?;
+        // SAFETY: The changes are valid, and the name is a null-terminated string.
+        WebmError::check(unsafe { XmfWebMChanges_RemoveTags(self.ptr, name.as_ptr()) })?;
+        Ok(())
+    }
+
+    /// Removes all the tags of the file, also those about tracks, and none of [`add_tag`](Self::add_tag).
+    pub fn remove_all_tags(&mut self) -> Result<(), WebmError> {
+        // SAFETY: The changes are valid, and the name can be null.
+        WebmError::check(unsafe { XmfWebMChanges_RemoveTags(self.ptr, ptr::null()) })?;
+        Ok(())
+    }
+
+    /// Adds a tag, which must be about the whole file.
+    pub fn add_tag(&mut self, tag: &WebmTag) -> Result<(), WebmError> {
+        // SAFETY: The changes are valid, and `with_raw` gives a valid structure.
+        tag.with_raw(|raw| unsafe { XmfWebMChanges_AddTag(self.ptr, raw) })
+    }
+
+    /// Removes all the chapters of the file, and none of [`add_chapter`](Self::add_chapter).
+    pub fn remove_chapters(&mut self) -> Result<(), WebmError> {
+        // SAFETY: The changes are valid.
+        WebmError::check(unsafe { XmfWebMChanges_RemoveChapters(self.ptr) })?;
+        Ok(())
+    }
+
+    /// Adds a chapter to a new list, which replaces all the chapters of the file. To keep them, add them too: see
+    /// [`WebmReader::chapters`](crate::xmf::webm::WebmReader::chapters).
+    pub fn add_chapter(&mut self, chapter: &WebmChapter) -> Result<(), WebmError> {
+        // SAFETY: The changes are valid, and `with_raw` gives a valid structure.
+        chapter.with_raw(|raw| unsafe { XmfWebMChanges_AddChapter(self.ptr, raw) })
+    }
+
+    /// Removes the file at a position in [`WebmReader::attachments`](crate::xmf::webm::WebmReader::attachments). The positions do not change
+    /// when others are removed.
+    pub fn remove_attachment(&mut self, index: usize) -> Result<(), WebmError> {
+        let index = u32::try_from(index).map_err(|_| WebmError::BadArgument)?;
+        // SAFETY: The changes are valid.
+        WebmError::check(unsafe { XmfWebMChanges_RemoveAttachment(self.ptr, index) })?;
+        Ok(())
+    }
+
+    /// Attaches the file at `path` after the other ones, with another name. [`apply`](Self::apply) reads it. Only Matroska files can have
+    /// some.
+    ///
+    /// Players look for a cover (`cover.jpg`) and for fonts by their names and types, such as `image/jpeg` and `font/ttf`.
+    pub fn add_attachment(
+        &mut self,
+        name: &str,
+        media_type: &str,
+        description: Option<&str>,
+        path: impl AsRef<Path>,
+    ) -> Result<(), WebmError> {
+        let (name, media_type) = (to_text(name)?, to_text(media_type)?);
+        let description = description.map(to_text).transpose()?;
+        let path = to_c_path(path.as_ref())?;
+        let raw = XmfWebMAttachment {
+            name: name.as_ptr(),
+            media_type: media_type.as_ptr(),
+            description: or_null(&description),
+            ..XmfWebMAttachment::default()
+        };
+        // SAFETY: The changes are valid. The structure has its size, and the texts live until the end of the call.
+        WebmError::check(unsafe { XmfWebMChanges_AddAttachment(self.ptr, &raw, path.as_ptr()) })?;
+        Ok(())
+    }
+
+    /// Changes the file at `path`, which must not be in use elsewhere.
+    ///
+    /// The frames and their index do not move. What is removed is erased from the file, but not from its disk: an old copy can still be
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// The file is not changed after these:
+    /// - [`WebmError::NoRoom`]: a title is too long for the free place at the start of a WebM file, or the recording was not finished, for
+    ///   example. A copy of it can be changed.
+    /// - [`WebmError::Signature`]: the file is signed, and the signature would not be right any more.
+    /// - [`WebmError::BadArgument`]: a chapter or a tag is not valid, there is no such attached file, or it is a WebM file, which cannot have
+    ///   some.
+    pub fn apply(&mut self, path: impl AsRef<Path>) -> Result<(), WebmError> {
+        let path = to_c_path(path.as_ref())?;
+        // SAFETY: The changes are valid, and the path is a null-terminated string.
+        WebmError::check(unsafe { XmfWebMChanges_Apply(self.ptr, path.as_ptr()) })?;
+        Ok(())
+    }
+}
+
+impl Drop for WebmChanges {
+    fn drop(&mut self) {
+        // SAFETY: The changes are owned, and not used again.
+        unsafe { XmfWebMChanges_Free(self.ptr) };
+    }
 }
 
 pub(super) fn to_c_path(path: &Path) -> Result<CString, WebmError> {

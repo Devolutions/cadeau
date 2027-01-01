@@ -41,6 +41,7 @@ mod time_source;
 mod video_decoder;
 mod vpx;
 mod webm;
+mod webm_changes;
 mod webm_edit;
 mod webm_file;
 mod webm_reader;
@@ -74,6 +75,7 @@ pub use signature::{XmfWebMSignatureInfo, XmfWebM_CheckSignature, XmfWebM_GetPub
 pub use video_decoder::*;
 pub use vpx::*;
 pub use webm::*;
+pub use webm_changes::*;
 pub use webm_edit::*;
 pub use webm_reader::*;
 pub use webm_repair::*;
