@@ -15,9 +15,10 @@ keywords.workspace = true
 workspace = true
 
 [features]
-default = ["av1", "h264", "opus"]
+default = ["av1", "clip", "h264", "opus"]
 # Without its feature, a codec cannot record.
 av1 = ["xmf-media/av1"]
+clip = [] # Short videos of recordings.
 h264 = ["xmf-media/h264"]
 opus = ["dep:xmf-opus", "xmf-media/opus"]
 

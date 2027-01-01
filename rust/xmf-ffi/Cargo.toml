@@ -42,7 +42,7 @@ xmf-image = { path = "../xmf-image", default-features = false }
 xmf-media = { path = "../xmf-media", default-features = false }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus", optional = true }
-xmf-record = { path = "../xmf-record", default-features = false }
+xmf-record = { path = "../xmf-record", default-features = false, features = ["clip"] }
 xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }

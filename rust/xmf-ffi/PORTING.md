@@ -487,7 +487,7 @@ file, `VideoDecoder` decodes them, and `scale_bgra` of `xmf-color` makes the pic
 kept, so that several times with the same key frame are only decoded once. The first picture that is not empty is searched in a copy
 with a side of 160 pixels, so that it does not depend on the size that the caller wants.
 
-`XmfPreview_SaveClip`, in `clip.rs`, encodes such pictures with VP9, and writes them with the writer of the recorder. For 12 pictures of a screen with
+`XmfPreview_SaveClip`, in `clip.rs` of `xmf-record`, encodes such pictures with VP9, and writes them with the writer of the recorder. For 12 pictures of a screen with
 the same quality, VP8 was faster, but made files that are 12 to 25 % larger. When a picture is damaged, or when its packet has none, the last one stays. The output cannot be the recording: on Windows, a
 try to open it without sharing tells this, and elsewhere its device and inode.
 
