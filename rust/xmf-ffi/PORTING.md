@@ -615,6 +615,18 @@ pictures are encoded again.
   layers. If they are opaque, none of them is in the copy. They are not always 255 after the encoder: the lowest sample was 246 in
   recordings of opaque canvases, so a block of 8x8 is opaque from an average of 250, if no sample is below 239.
 
+## Remote desktops
+
+`XmfH264Encoder_*` and `XmfH264Joiner_*` are new. They are the C interface of `xmf-desktop`: `src/h264.rs` checks the pointers and the sizes, and
+turns the settings into those of the crate. Nothing in them knows how the packets travel.
+
+- The errors are those of `XmfDecodeError`, also for the encoder. A setting that is not valid gives no encoder.
+- 0 is the usual value of each setting, so a structure of an older program, which is shorter, can be accepted later.
+- `XmfH264Joiner_TakePicture` keeps a reference to the picture of `XmfVideoDecoder`, so it costs no copy.
+- Without the feature `h264`, `src/h264_absent.rs` has the same functions. They return an error, or no object. A test compares the two files.
+
+`XmfVideoDecoder_ToBgraAreas`, `_SetLowDelay` and `_GetCodedPlanes` are for the same use. The decoder works as before without them.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in

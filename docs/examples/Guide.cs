@@ -26,10 +26,11 @@ Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 byte[] signingKey = new byte[XmfWebMSignature.KeySize]; // A real key is random too.
 RecordSigned("guide-signed.webm", signingKey);
+bool isShared = ShareScreen();
 bool isUnchanged = IsUnchanged("guide-signed.webm", XmfWebMSignature.GetPublicKey(signingKey));
 
 pin.Free();
-bool success = count == 100 && transparentCount > 0 && isUnchanged;
+bool success = count == 100 && transparentCount > 0 && isShared && isUnchanged;
 Console.WriteLine(success ? "success" : "failure");
 return success ? 0 : 1;
 
@@ -228,6 +229,61 @@ void Hide(string path, string outputPath)
     {
         Console.WriteLine("Some texts of this time are still there.");
     }
+}
+
+// Shows the pixels in another place, and compares what the client has in the end.
+bool ShareScreen()
+{
+    const ulong Millisecond = 1_000_000;
+    byte[] screen = new byte[pixels.Length];
+
+    using var decoder = new XmfVideoDecoder(XmfVideoCodec.H264);
+    decoder.SetLowDelay(true); // Each packet gives its picture at once.
+    using var joiner = new XmfH264Joiner(XmfH264Colors.Yuv444V2);
+
+    void Receive(XmfH264Picture picture, byte[] data, XmfArea[] areas)
+    {
+        decoder.Decode(data, 0); // After an exception, ask for a key frame.
+        if (decoder.TryGetFrame(out _))
+        {
+            joiner.TakePicture(picture, decoder);
+            joiner.ToBgra(picture, screen, Width, Height, Step, areas);
+        }
+    }
+
+    // A real program sends the packet and its areas to the client through the network.
+    void Send(XmfH264Picture picture, byte[] data, XmfArea[] areas) => Receive(picture, data, areas);
+
+    var config = new XmfH264EncoderConfig { Width = Width, Height = Height, Colors = XmfH264Colors.Yuv444V2 };
+    config.Bitrate = 10_000_000; // What the connection can carry, in bits per second. 0 if there is no limit.
+    using var encoder = new XmfH264Encoder(config);
+
+    for (int i = 0; i < 100 || (i < 130 && !encoder.IsComplete); i++)
+    {
+        var options = new XmfH264FrameOptions { Changed = Array.Empty<XmfArea>() };
+        if (i < 100)
+        {
+            Draw(i);
+            options.Changed = new[] { new XmfArea(0, 100, Width, 100) }; // It can be larger than what really changed.
+        }
+
+        // From 100, nothing changes, but what did not fit in the bitrate is still missing.
+        encoder.Encode(pixels, Step, (ulong)i * 33 * Millisecond, options);
+        while (encoder.TryGetPacket(out XmfH264Packet packet))
+        {
+            Send(packet.Picture, packet.Data, packet.Areas);
+        }
+    }
+
+    for (int i = 0; i < pixels.Length; i++)
+    {
+        if (i % 4 != 3 && Math.Abs(screen[i] - pixels[i]) > 24)
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void Encrypt(string path, string outputPath, byte[] key)

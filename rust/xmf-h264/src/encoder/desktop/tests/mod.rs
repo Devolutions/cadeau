@@ -341,3 +341,30 @@ fn what_the_filter_blurs_becomes_sharp_again() {
         desktop.planes = before;
     }
 }
+
+/// A packet that changes nothing also uses the connection, and after an error the decoder has nothing that counts.
+#[test]
+fn empty_packets_and_errors_are_counted() {
+    let mut session = Session::new(config());
+    let desktop = Desktop::new(Scene::Typing, SIZE);
+    while !session.encoder.is_complete(View::Main) {
+        session.encode(&desktop, &FrameOptions::default());
+        assert!(session.sizes.len() < 100);
+    }
+    // The connection has time to carry all the packets.
+    session.time += 10_000;
+    let options = FrameOptions {
+        always: true,
+        ..FrameOptions::default()
+    };
+    assert!(session.encode(&desktop, &options) && session.encoder.is_complete(View::Main));
+    let bits = session.sizes.last().map_or(0.0, |&bytes| bytes as f64 * 8.0);
+    assert!(bits > 0.0 && session.encoder.rate.waiting() >= bits);
+    assert!(session.encoder.missing(View::Main).is_empty());
+
+    session.encoder.forget(0);
+    assert!(!session.encoder.is_complete(View::Main));
+    let missing = session.encoder.missing(View::Main);
+    let whole = (SIZE[0] * SIZE[1]) as u32;
+    assert_eq!(missing.iter().map(|area| area.width * area.height).sum::<u32>(), whole);
+}

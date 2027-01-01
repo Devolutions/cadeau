@@ -128,6 +128,7 @@ fn exports_are_listed() {
         include_str!("../src/buffer.rs"),
         include_str!("../src/converter.rs"),
         include_str!("../src/encryption/mod.rs"),
+        include_str!("../src/h264.rs"),
         include_str!("../src/image.rs"),
         include_str!("../src/live_stream.rs"),
         include_str!("../src/mp4_edit.rs"),
@@ -158,10 +159,17 @@ fn exports_are_listed() {
     };
     let defined: BTreeSet<&str> = sources.into_iter().flat_map(functions).collect();
     assert_eq!(listed, defined);
-    // Without Opus, another file has the same functions.
-    let opus: BTreeSet<&str> = functions(include_str!("../src/opus_decoder.rs")).collect();
-    let absent: BTreeSet<&str> = functions(include_str!("../src/opus_decoder_absent.rs")).collect();
-    assert_eq!(opus, absent);
+    // Without some codecs, another file has the same functions.
+    for (present, absent) in [
+        (
+            include_str!("../src/opus_decoder.rs"),
+            include_str!("../src/opus_decoder_absent.rs"),
+        ),
+        (include_str!("../src/h264.rs"), include_str!("../src/h264_absent.rs")),
+    ] {
+        let [present, absent] = [present, absent].map(|source| functions(source).collect::<BTreeSet<_>>());
+        assert_eq!(present, absent);
+    }
 }
 
 #[test]

@@ -602,6 +602,12 @@ namespace Devolutions.Cadeau.Test
                 return;
             }
 
+            if (args.Length > 0 && args[0] == "h264")
+            {
+                H264Tests.Run();
+                return;
+            }
+
             if (args.Length > 1 && args[0] == "transcode")
             {
                 TestTranscode(args[1], args.Length > 2 ? args[2] : null);

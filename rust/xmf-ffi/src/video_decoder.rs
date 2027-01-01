@@ -1,9 +1,10 @@
 //! See `XmfVideoDecoder.h`.
 
 use core::ffi::c_int;
+use core::mem::size_of;
 use core::{ptr, slice};
 
-use xmf_color::{ChromaFormat, ConvertError, Range};
+use xmf_color::{ChromaFormat, ConvertError, Range, Rect};
 use xmf_media::{Colors, Error, Picture, VideoCodec, VideoDecoder};
 
 use crate::decode_error::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_UNSUPPORTED};
@@ -97,9 +98,91 @@ impl XmfVideoFrame {
     }
 }
 
+/// Part of an image, in pixels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XmfArea {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<XmfArea> for Rect {
+    fn from(area: XmfArea) -> Self {
+        Self {
+            x: to_usize(area.x),
+            y: to_usize(area.y),
+            width: to_usize(area.width),
+            height: to_usize(area.height),
+        }
+    }
+}
+
+pub(crate) const YUV_I420: u32 = 1;
+
+/// Samples of a 4:2:0 picture.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfYuvPlanes {
+    pub struct_size: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub planes: [*const u8; 3],
+    pub strides: [usize; 3],
+}
+
+/// Sizes are at most 2^32 - 1, and a processor with smaller ones cannot have such an image.
+pub(crate) fn to_usize(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Number of bytes of some rows. The last one can end before the stride does. `None` if there are none, if they overlap, or if they
+/// cannot be in memory.
+pub(crate) fn rows_len(row: usize, rows: u32, stride: usize) -> Option<usize> {
+    if row == 0 || stride < row {
+        return None;
+    }
+    let len = to_usize(rows.checked_sub(1)?).checked_mul(stride)?.checked_add(row)?;
+    isize::try_from(len).is_ok().then_some(len)
+}
+
+/// Makes a slice of the rows of an image with 4 bytes per pixel. `None` if an argument is not valid.
+///
+/// # Safety
+///
+/// `bgra` must be null or writable for `height` rows with a row every `stride` bytes, during `'a`.
+pub(crate) unsafe fn pixels_from_c<'a>(bgra: *mut u8, width: u32, height: u32, stride: usize) -> Option<&'a mut [u8]> {
+    let len = rows_len(to_usize(width).checked_mul(Picture::BYTES_PER_PIXEL)?, height, stride)?;
+    // SAFETY: The caller guarantees this, as the pointer is not null.
+    (!bgra.is_null()).then(|| unsafe { slice::from_raw_parts_mut(bgra, len) })
+}
+
+/// Makes a slice of elements. Without any, the pointer can be null. `None` if an argument is not valid.
+///
+/// # Safety
+///
+/// `data` must be null or readable for `count` elements, during `'a`.
+pub(crate) unsafe fn elements_from_c<'a, T>(data: *const T, count: usize) -> Option<&'a [T]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    let is_possible = count <= isize::MAX.unsigned_abs() / size_of::<T>();
+    // SAFETY: The caller guarantees this, as the pointer is not null.
+    (!data.is_null() && is_possible).then(|| unsafe { slice::from_raw_parts(data, count) })
+}
+
 /// Decodes video.
 #[derive(Debug)]
 pub struct XmfVideoDecoder(VideoDecoder);
+
+impl XmfVideoDecoder {
+    #[cfg(feature = "h264")]
+    pub(crate) fn decoder(&self) -> &VideoDecoder {
+        &self.0
+    }
+}
 
 /// Runs `body` with the decoder. Returns what it returns, or an error.
 ///
@@ -331,10 +414,125 @@ pub unsafe extern "C" fn XmfVideoDecoder_ToBgra(
         };
         // SAFETY: The caller guarantees this, as the pointer is not null.
         let bgra = unsafe { slice::from_raw_parts_mut(bgra, len) };
-        picture.to_bgra(bgra, stride).map(|()| 0).map_err(|error| match error {
-            Error::UnsupportedColors | Error::Convert(ConvertError::UnsupportedFormat { .. }) => ERROR_UNSUPPORTED,
-            _ => ERROR_ARGUMENT,
-        })
+        picture.to_bgra(bgra, stride).map(|()| 0).map_err(convert_code)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(decoder, body) }
+}
+
+fn convert_code(error: Error) -> c_int {
+    match error {
+        Error::UnsupportedColors | Error::Convert(ConvertError::UnsupportedFormat { .. }) => ERROR_UNSUPPORTED,
+        _ => ERROR_ARGUMENT,
+    }
+}
+
+/// Side of the blocks for [`MAX_COVERAGE`].
+const BLOCK: usize = 16;
+/// How many times areas can cover the blocks of an image. This bounds the time of a call, since they can come from a damaged message.
+const MAX_COVERAGE: usize = 4;
+
+/// Cuts an area at the edges of an image of this size. It can become empty.
+fn cut(area: XmfArea, width: u32, height: u32) -> Rect {
+    let (x, y) = (area.x.min(width), area.y.min(height));
+    Rect::from(XmfArea {
+        x,
+        y,
+        width: area.width.min(width - x),
+        height: area.height.min(height - y),
+    })
+}
+
+/// Converts areas of the picture that [`XmfVideoDecoder_NextFrame`] gave last. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `decoder` must be null or valid, and not be in use elsewhere. `bgra` must be null or writable for `height` rows, with a
+/// row every `stride` bytes, and `areas` must be null or readable for `area_count` areas.
+#[no_mangle]
+pub unsafe extern "C" fn XmfVideoDecoder_ToBgraAreas(
+    decoder: *mut XmfVideoDecoder,
+    bgra: *mut u8,
+    width: u32,
+    height: u32,
+    stride: u32,
+    areas: *const XmfArea,
+    area_count: usize,
+) -> c_int {
+    let body = |decoder: &mut VideoDecoder| {
+        let picture = decoder.picture().ok_or(ERROR_ARGUMENT)?;
+        let stride = to_usize(stride);
+        // SAFETY: Same contract.
+        let bgra = unsafe { pixels_from_c(bgra, width, height, stride) }.ok_or(ERROR_ARGUMENT)?;
+        // SAFETY: Same contract.
+        let areas = unsafe { elements_from_c(areas, area_count) }.ok_or(ERROR_ARGUMENT)?;
+        let areas = || {
+            let (width, height) = (width.min(picture.width), height.min(picture.height));
+            let areas = areas.iter().map(move |area| cut(*area, width, height));
+            areas.filter(|area| area.width > 0 && area.height > 0)
+        };
+        let blocks = |start: usize, len: usize| (start + len - 1) / BLOCK - start / BLOCK + 1;
+        let covered = areas().fold(0usize, |covered, area| {
+            covered.saturating_add(blocks(area.x, area.width) * blocks(area.y, area.height))
+        });
+        let limit = to_usize(width)
+            .div_ceil(BLOCK)
+            .saturating_mul(to_usize(height).div_ceil(BLOCK));
+        if covered > limit.saturating_mul(MAX_COVERAGE) {
+            return Err(ERROR_ARGUMENT);
+        }
+        // The first one fails if the colors are not supported, before anything is written.
+        for area in areas() {
+            picture.to_bgra_area(bgra, stride, area).map_err(convert_code)?;
+        }
+        Ok(0)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(decoder, body) }
+}
+
+/// Makes H.264 give each picture right after its packet. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `decoder` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfVideoDecoder_SetLowDelay(decoder: *mut XmfVideoDecoder, enabled: u32) -> c_int {
+    let body = |decoder: &mut VideoDecoder| decoder.set_low_delay(enabled != 0).map(|()| 0).map_err(decode_code);
+    // SAFETY: Same contract.
+    unsafe { with(decoder, body) }
+}
+
+/// Gets the samples of the last picture, with those that the stream hides. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `decoder` must be null or valid, and not be in use elsewhere. `planes` must be null or writable for the size at its start.
+#[no_mangle]
+pub unsafe extern "C" fn XmfVideoDecoder_GetCodedPlanes(
+    decoder: *mut XmfVideoDecoder,
+    planes: *mut XmfYuvPlanes,
+) -> c_int {
+    // SAFETY: Same contract.
+    let Some(struct_size) = (unsafe { checked_size(planes) }) else {
+        return ERROR_ARGUMENT;
+    };
+    let body = |decoder: &mut VideoDecoder| {
+        if decoder.codec() != VideoCodec::H264 {
+            return Err(ERROR_UNSUPPORTED);
+        }
+        let picture = decoder.coded_picture().ok_or(ERROR_ARGUMENT)?;
+        let coded = XmfYuvPlanes {
+            struct_size,
+            format: YUV_I420,
+            width: picture.width,
+            height: picture.height,
+            planes: picture.planes.map(|plane| plane.data.as_ptr()),
+            strides: picture.planes.map(|plane| plane.stride),
+        };
+        // SAFETY: It has room for the structure.
+        unsafe { planes.write(coded) };
+        Ok(0)
     };
     // SAFETY: Same contract.
     unsafe { with(decoder, body) }

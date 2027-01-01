@@ -2,6 +2,7 @@ pub mod bip_buffer;
 pub mod converter;
 pub mod decoder;
 pub mod encryption;
+pub mod h264;
 pub mod image;
 pub mod live_stream;
 pub mod mp4;

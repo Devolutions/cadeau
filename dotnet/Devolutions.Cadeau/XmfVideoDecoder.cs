@@ -130,6 +130,69 @@ namespace Devolutions.Cadeau
         public bool? IsFullRange => this.ColorRange == 0 ? (bool?)null : this.ColorRange == 2;
     }
 
+    /// <summary>Part of an image, in pixels.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XmfArea
+    {
+        public uint X;
+
+        public uint Y;
+
+        public uint Width;
+
+        public uint Height;
+
+        public XmfArea(uint x, uint y, uint width, uint height)
+        {
+            this.X = x;
+            this.Y = y;
+            this.Width = width;
+            this.Height = height;
+        }
+    }
+
+    /// <summary>
+    /// Formats of <see cref="XmfYuvPlanes"/>. Both have 8 bits for each sample, and a sample of U and V for 2x2 pixels.
+    /// </summary>
+    public enum XmfYuvFormat : uint
+    {
+        /// <summary>Y, U and V.</summary>
+        I420 = 1,
+
+        /// <summary>Y, then a plane with U and V that alternate. Decoders of graphics cards usually give this.</summary>
+        NV12 = 2,
+    }
+
+    /// <summary>Samples of a picture. The size of U and V is half of that of Y, rounded up.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XmfYuvPlanes
+    {
+        internal uint StructSize;
+
+        public XmfYuvFormat Format;
+
+        /// <summary>Width in pixels.</summary>
+        public uint Width;
+
+        /// <summary>Height in pixels.</summary>
+        public uint Height;
+
+        public IntPtr Y;
+
+        /// <summary>With <see cref="XmfYuvFormat.NV12"/>, this plane has U and V.</summary>
+        public IntPtr U;
+
+        /// <summary>Not used with <see cref="XmfYuvFormat.NV12"/>.</summary>
+        public IntPtr V;
+
+        /// <summary>Bytes between the starts of two rows of Y.</summary>
+        public UIntPtr StrideY;
+
+        public UIntPtr StrideU;
+
+        public UIntPtr StrideV;
+    }
+
     /// <summary>
     /// Decodes the frames of a video track, such as those of <see cref="XmfWebMReader"/>. A decoder can be used from any thread,
     /// but only by one at a time.
@@ -195,7 +258,24 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfVideoDecoder_ToBgra")]
             public static extern int ToBgra(DecoderHandle decoder, IntPtr bgra, uint width, uint height, uint stride);
+
+            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_ToBgraAreas")]
+            public static extern int ToBgraAreas(DecoderHandle decoder, byte[] bgra, uint width, uint height, uint stride, XmfArea[] areas,
+                UIntPtr areaCount);
+
+            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_ToBgraAreas")]
+            public static extern int ToBgraAreas(DecoderHandle decoder, IntPtr bgra, uint width, uint height, uint stride, XmfArea[] areas,
+                UIntPtr areaCount);
+
+            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_SetLowDelay")]
+            public static extern int SetLowDelay(DecoderHandle decoder, uint enabled);
+
+            [DllImport(Lib, EntryPoint = "XmfVideoDecoder_GetCodedPlanes")]
+            public static extern int GetCodedPlanes(DecoderHandle decoder, ref XmfYuvPlanes planes);
         }
+
+        /// <summary>For the functions of other classes.</summary>
+        internal SafeHandle Handle => this.handle;
 
         /// <summary>Creates a decoder.</summary>
         /// <param name="codec">Codec of the packets.</param>
@@ -261,6 +341,19 @@ namespace Devolutions.Cadeau
         {
             uint range = isFullRange == null ? 0u : isFullRange.Value ? 2u : 1u;
             XmfDecodeException.Check(Ffi.SetColors(this.handle, matrix, range));
+        }
+
+        /// <summary>
+        /// Makes H.264 give each picture right after its packet, as remote desktops and calls need. Without this, a stream that does not say
+        /// that its pictures are in order makes the decoder wait for up to 16 others. If they are not in order, they now come in the order of
+        /// the packets.
+        /// </summary>
+        /// <remarks>
+        /// For H.264, this also does the same as <see cref="Reset"/>, so call it before the first packet. The other codecs never wait.
+        /// </remarks>
+        public void SetLowDelay(bool isEnabled)
+        {
+            XmfDecodeException.Check(Ffi.SetLowDelay(this.handle, isEnabled ? 1u : 0u));
         }
 
         /// <summary>
@@ -371,9 +464,67 @@ namespace Devolutions.Cadeau
             XmfDecodeException.Check(Ffi.ToBgra(this.handle, bgra, width, height, stride));
         }
 
+        /// <summary>
+        /// Same as <see cref="ToBgra(IntPtr, uint, uint, uint)"/>, only for some areas. The other pixels stay as they are, and nothing is drawn
+        /// after an error.
+        /// </summary>
+        /// <param name="bgra">Pixels of the whole image.</param>
+        /// <param name="width">Width of the image. It can be smaller or larger than the picture.</param>
+        /// <param name="height">Height of the image.</param>
+        /// <param name="stride">Bytes between the starts of two rows, at least 4 times the width.</param>
+        /// <param name="areas">Parts that are outside of the image or of the picture are ignored.</param>
+        /// <exception cref="XmfDecodeException">
+        /// There is no picture, it has an uncommon matrix, or the areas cover the image more than 4 times.
+        /// </exception>
+        public void ToBgra(byte[] bgra, uint width, uint height, uint stride, XmfArea[] areas)
+        {
+            CheckPixels(bgra, width, height, stride);
+            UIntPtr count = (UIntPtr)(areas ?? throw new ArgumentNullException(nameof(areas))).Length;
+            XmfDecodeException.Check(Ffi.ToBgraAreas(this.handle, bgra, width, height, stride, areas, count));
+        }
+
+        /// <summary>
+        /// Same as <see cref="ToBgra(byte[], uint, uint, uint, XmfArea[])"/>, for memory that is not in an array.
+        /// </summary>
+        public void ToBgra(IntPtr bgra, uint width, uint height, uint stride, XmfArea[] areas)
+        {
+            UIntPtr count = (UIntPtr)(areas ?? throw new ArgumentNullException(nameof(areas))).Length;
+            XmfDecodeException.Check(Ffi.ToBgraAreas(this.handle, bgra, width, height, stride, areas, count));
+        }
+
+        /// <summary>
+        /// Gets the samples of the H.264 picture that <see cref="TryGetFrame"/> gave last, with the columns and the rows at the edges that the
+        /// stream hides. They are valid as long as those of <see cref="XmfVideoFrame"/>.
+        /// </summary>
+        /// <remarks>
+        /// Two pictures that have the colors of 4:4:4 together can have samples there: see <see cref="XmfH264Joiner"/>.
+        /// </remarks>
+        /// <exception cref="XmfDecodeException">There is no picture, or it has another codec.</exception>
+        public XmfYuvPlanes GetCodedPlanes()
+        {
+            var planes = new XmfYuvPlanes { StructSize = (uint)Marshal.SizeOf<XmfYuvPlanes>() };
+            XmfDecodeException.Check(Ffi.GetCodedPlanes(this.handle, ref planes));
+            return planes;
+        }
+
         public void Dispose()
         {
             this.handle.Dispose();
+        }
+
+        /// <summary>Checks that an array has all the rows. The last one can end before the stride does.</summary>
+        internal static void CheckPixels(byte[] bgra, uint width, uint height, uint stride)
+        {
+            if (bgra == null)
+            {
+                throw new ArgumentNullException(nameof(bgra));
+            }
+
+            ulong row = (ulong)width * 4;
+            if (height == 0 || stride < row || (ulong)(height - 1) * stride + row > (ulong)bgra.LongLength)
+            {
+                throw new ArgumentException("The array is too small for the size and the stride.", nameof(bgra));
+            }
         }
     }
 }

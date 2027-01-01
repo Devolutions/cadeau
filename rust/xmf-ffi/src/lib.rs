@@ -20,6 +20,9 @@ mod converter;
 mod decode_error;
 mod destination;
 mod encryption;
+#[cfg_attr(not(feature = "h264"), path = "h264_absent.rs")]
+mod h264;
+mod h264_types;
 mod image;
 mod live_stream;
 mod media_error;
@@ -46,7 +49,7 @@ mod webm_types;
 mod webm_writer;
 
 #[cfg(test)]
-use {libloading as _, xmf_av1 as _, xmf_h264 as _, xmf_opus as _, xmf_vorbis as _}; // Used by the integration tests.
+use {libloading as _, xmf_av1 as _, xmf_desktop as _, xmf_h264 as _, xmf_opus as _, xmf_vorbis as _}; // Used by the integration tests.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -54,6 +57,8 @@ pub use audio_decoder::*;
 pub use buffer::*;
 pub use converter::*;
 pub use encryption::XmfWebM_ChangeKey;
+pub use h264::*;
+pub use h264_types::*;
 pub use image::*;
 pub use live_stream::*;
 pub use mp4_edit::*;

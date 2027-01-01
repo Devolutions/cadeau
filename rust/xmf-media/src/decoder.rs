@@ -34,6 +34,16 @@ pub(crate) enum Frame {
 impl Decoder {
     #[cfg_attr(not(feature = "h264"), allow(unused_variables))]
     pub(crate) fn new(codec: VideoCodec, threads: usize, codec_private: &[u8]) -> Result<Self, DecodeError> {
+        Self::with_delay(codec, threads, codec_private, false)
+    }
+
+    #[cfg_attr(not(feature = "h264"), allow(unused_variables))]
+    fn with_delay(
+        codec: VideoCodec,
+        threads: usize,
+        codec_private: &[u8],
+        low_delay: bool,
+    ) -> Result<Self, DecodeError> {
         let max_frame_pixels = MAX_FRAME_PIXELS;
         Ok(match codec {
             VideoCodec::Vp8 => Self::Vp8(Box::new(xmf_vp8::Decoder::new(xmf_vp8::DecoderConfig {
@@ -53,7 +63,7 @@ impl Decoder {
             VideoCodec::H264 => Self::H264(Box::new(H264Decoder::new(
                 xmf_h264::DecoderConfig {
                     max_frame_pixels,
-                    ..xmf_h264::DecoderConfig::default()
+                    low_delay,
                 },
                 codec_private,
             )?)),
@@ -140,6 +150,7 @@ pub struct VideoDecoder {
     threads: usize,
     /// Only kept for H.264.
     codec_private: Vec<u8>,
+    low_delay: bool,
     colors: Colors,
     decoder: Decoder,
     /// Time of the last packet.
@@ -175,6 +186,7 @@ impl VideoDecoder {
             codec,
             threads,
             codec_private: Vec::new(),
+            low_delay: false,
             colors: Colors::UNKNOWN,
             decoder: Decoder::new(codec, threads, &[]).expect("only a configuration can be wrong"),
             time_ns: 0,
@@ -191,12 +203,34 @@ impl VideoDecoder {
     /// Fails when the data is invalid. Nothing changes then.
     pub fn set_codec_private(&mut self, data: &[u8]) -> Result<(), DecodeError> {
         if self.codec == VideoCodec::H264 {
-            let decoder = Decoder::new(self.codec, self.threads, data)?;
+            let decoder = Decoder::with_delay(self.codec, self.threads, data, self.low_delay)?;
             self.drop_pictures();
             self.decoder = decoder;
             self.codec_private = data.to_vec();
         }
         Ok(())
+    }
+
+    /// Whether H.264 gives each picture right after its packet, as remote desktops and calls need. The decoder starts again.
+    ///
+    /// Otherwise, a stream that does not say that its pictures are in order makes the decoder wait for others. If they are not in
+    /// order, they come in the order of the packets with a low delay. The other codecs never wait, and nothing changes for them.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`reset`](Self::reset).
+    pub fn set_low_delay(&mut self, low_delay: bool) -> Result<(), DecodeError> {
+        self.low_delay = low_delay;
+        if self.codec == VideoCodec::H264 {
+            self.reset()?;
+        }
+        Ok(())
+    }
+
+    /// The codec that this decodes.
+    #[must_use]
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
     }
 
     /// Gives the colors of the file, for a stream that does not tell its own.
@@ -212,7 +246,7 @@ impl VideoDecoder {
     pub fn reset(&mut self) -> Result<(), DecodeError> {
         self.drop_pictures();
         self.alpha = None;
-        self.decoder = Decoder::new(self.codec, self.threads, &self.codec_private)?;
+        self.decoder = Decoder::with_delay(self.codec, self.threads, &self.codec_private, self.low_delay)?;
         Ok(())
     }
 
@@ -317,5 +351,34 @@ impl VideoDecoder {
             alpha: alpha.map(|picture| picture.planes[0]),
             ..picture
         })
+    }
+    /// Returns the last picture that the caller took, if it is H.264. A copy of it shares its samples.
+    #[cfg(feature = "h264")]
+    #[must_use]
+    pub fn h264_frame(&self) -> Option<&xmf_h264::Frame> {
+        match &self.taken.as_ref()?.frame {
+            Frame::H264(frame) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// Returns the same as [`picture`](Self::picture) for H.264, with the columns and the rows at the edges that the stream hides.
+    /// Two pictures that have the colors of 4:4:4 need them. This is `None` for the other codecs.
+    #[must_use]
+    pub fn coded_picture(&self) -> Option<Picture<'_>> {
+        #[cfg(feature = "h264")]
+        if let Some(frame) = self.h264_frame() {
+            let planes = frame.coded_planes();
+            return Some(Picture {
+                width: planes[0].width(),
+                height: planes[0].height(),
+                planes: planes.map(|plane| xmf_color::Plane {
+                    data: plane.data(),
+                    stride: plane.stride(),
+                }),
+                ..self.picture()?
+            });
+        }
+        None
     }
 }

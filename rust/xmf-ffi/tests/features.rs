@@ -6,6 +6,7 @@
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
 use core::ffi::c_int;
+use core::mem::{size_of, zeroed};
 use std::ffi::CString;
 use std::{fs, ptr};
 
@@ -116,7 +117,7 @@ fn files_with_a_missing_codec_can_be_read_but_not_shown() {
             if codec == VideoCodec::H264 {
                 let reader = XmfMp4Reader_Open(input.as_ptr(), &mut error);
                 assert_eq!(error, 0);
-                let mut frame = core::mem::zeroed::<XmfWebMFrame>();
+                let mut frame = zeroed::<XmfWebMFrame>();
                 frame.struct_size = size_of::<XmfWebMFrame>().try_into().unwrap();
                 while XmfMp4Reader_NextFrame(reader, &mut frame) > 0 {
                     count += 1;
@@ -209,5 +210,24 @@ fn keys_follow_the_feature() {
         let is_set = XmfRecorder_SetEncryptionKey(recorder, key.as_ptr(), b"id".as_ptr(), 2);
         assert_eq!(is_set, cfg!(feature = "encryption"));
         XmfRecorder_Free(recorder);
+    }
+}
+
+#[test]
+fn remote_desktops_follow_the_feature() {
+    let is_there = cfg!(feature = "h264");
+    unsafe {
+        let mut config: XmfH264EncoderConfig = zeroed();
+        #[allow(clippy::cast_possible_truncation)] // It is small.
+        let struct_size = size_of::<XmfH264EncoderConfig>() as u32;
+        (config.struct_size, config.width, config.height) = (struct_size, WIDTH, HEIGHT);
+        let encoder = XmfH264Encoder_New(&config);
+        assert_eq!(!encoder.is_null(), is_there);
+        let expected = if is_there { 0 } else { ERROR_ARGUMENT };
+        assert_eq!(XmfH264Encoder_IsComplete(encoder), expected);
+        XmfH264Encoder_Free(encoder);
+        let joiner = XmfH264Joiner_New(0, 0);
+        assert_eq!(!joiner.is_null(), is_there);
+        XmfH264Joiner_Free(joiner);
     }
 }

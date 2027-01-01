@@ -34,6 +34,52 @@ pub const XMF_CHROMA_422: u32 = 2;
 pub const XMF_CHROMA_440: u32 = 3;
 pub const XMF_CHROMA_444: u32 = 4;
 
+/// Y, U and V.
+pub const XMF_YUV_I420: u32 = 1;
+/// Y, then a plane with U and V that alternate.
+pub const XMF_YUV_NV12: u32 = 2;
+
+/// Part of an image, in pixels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XmfArea {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Samples of a 4:2:0 picture with 8 bits.
+///
+/// The default value has the right `struct_size`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XmfYuvPlanes {
+    pub struct_size: u32,
+    /// [`XMF_YUV_I420`] or [`XMF_YUV_NV12`].
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    /// The third one is not used with [`XMF_YUV_NV12`].
+    pub planes: [*const u8; 3],
+    /// Bytes between the starts of two rows.
+    pub strides: [usize; 3],
+}
+
+impl Default for XmfYuvPlanes {
+    fn default() -> Self {
+        Self {
+            #[allow(clippy::cast_possible_truncation)] // It is small.
+            struct_size: size_of::<Self>() as u32,
+            format: 0,
+            width: 0,
+            height: 0,
+            planes: [ptr::null(); 3],
+            strides: [0; 3],
+        }
+    }
+}
+
 /// Decoded picture.
 ///
 /// The default value has the right `struct_size`.

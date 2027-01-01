@@ -6,15 +6,17 @@ use std::time::Duration;
 use std::{ptr, slice};
 
 use xmf_sys::{
-    XmfAudioDecoder, XmfAudioDecoder_Decode, XmfAudioDecoder_DecodeFloat, XmfAudioDecoder_Free,
+    XmfArea, XmfAudioDecoder, XmfAudioDecoder_Decode, XmfAudioDecoder_DecodeFloat, XmfAudioDecoder_Free,
     XmfAudioDecoder_GetFormat, XmfAudioDecoder_New, XmfAudioDecoder_Reset, XmfOpusDecoder, XmfOpusDecoder_Decode,
     XmfOpusDecoder_Free, XmfOpusDecoder_New, XmfOpusDecoder_Reset, XmfVideoDecoder, XmfVideoDecoder_Decode,
-    XmfVideoDecoder_DecodeWithAlpha, XmfVideoDecoder_Flush, XmfVideoDecoder_Free, XmfVideoDecoder_New,
-    XmfVideoDecoder_NextFrame, XmfVideoDecoder_Reset, XmfVideoDecoder_SetCodecPrivate, XmfVideoDecoder_SetColors,
-    XmfVideoDecoder_ToBgra, XmfVideoFrame, XMF_AUDIO_CODEC_OPUS, XMF_AUDIO_CODEC_VORBIS, XMF_CHROMA_420,
-    XMF_CHROMA_422, XMF_CHROMA_440, XMF_CHROMA_444, XMF_DECODE_ERROR_ARGUMENT, XMF_DECODE_ERROR_DAMAGED,
+    XmfVideoDecoder_DecodeWithAlpha, XmfVideoDecoder_Flush, XmfVideoDecoder_Free, XmfVideoDecoder_GetCodedPlanes,
+    XmfVideoDecoder_New, XmfVideoDecoder_NextFrame, XmfVideoDecoder_Reset, XmfVideoDecoder_SetCodecPrivate,
+    XmfVideoDecoder_SetColors, XmfVideoDecoder_SetLowDelay, XmfVideoDecoder_ToBgra, XmfVideoDecoder_ToBgraAreas,
+    XmfVideoFrame, XmfYuvPlanes, XMF_AUDIO_CODEC_OPUS, XMF_AUDIO_CODEC_VORBIS, XMF_CHROMA_420, XMF_CHROMA_422,
+    XMF_CHROMA_440, XMF_CHROMA_444, XMF_DECODE_ERROR_ARGUMENT, XMF_DECODE_ERROR_DAMAGED,
     XMF_DECODE_ERROR_KEY_FRAME_NEEDED, XMF_DECODE_ERROR_NO_MEMORY, XMF_DECODE_ERROR_TOO_LARGE,
     XMF_DECODE_ERROR_UNSUPPORTED, XMF_VIDEO_CODEC_AV1, XMF_VIDEO_CODEC_H264, XMF_VIDEO_CODEC_VP8, XMF_VIDEO_CODEC_VP9,
+    XMF_YUV_I420, XMF_YUV_NV12,
 };
 
 use crate::xmf::webm::{nanoseconds, WebmCodec, WebmFrame, WebmTrack, WebmTrackKind};
@@ -107,6 +109,90 @@ pub enum ChromaFormat {
     I444,
 }
 
+/// Part of an image, in pixels.
+#[repr(C)] // Same as `XmfArea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct Area {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Area {
+    pub(super) fn as_raw(areas: &[Self]) -> *const XmfArea {
+        areas.as_ptr().cast()
+    }
+}
+
+/// Samples of a plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YuvPlane<'a> {
+    /// The last row can end before the stride does.
+    pub data: &'a [u8],
+    /// Bytes between the starts of two rows.
+    pub stride: usize,
+}
+
+/// A 4:2:0 picture with 8 bits for each sample. There is a sample of U and V for 2x2 pixels, also when a size is odd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YuvPicture<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub planes: YuvPlanes<'a>,
+}
+
+/// The planes of a [`YuvPicture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvPlanes<'a> {
+    /// Y, U and V.
+    I420([YuvPlane<'a>; 3]),
+    /// Y, then a plane with U and V that alternate. Decoders of graphics cards usually give this.
+    Nv12([YuvPlane<'a>; 2]),
+}
+
+impl YuvPicture<'_> {
+    /// The structure for the library, if all the samples are there.
+    pub(super) fn to_raw(self) -> Result<XmfYuvPlanes, DecodeError> {
+        let mut result = XmfYuvPlanes {
+            format: match self.planes {
+                YuvPlanes::I420(_) => XMF_YUV_I420,
+                YuvPlanes::Nv12(_) => XMF_YUV_NV12,
+            },
+            width: self.width,
+            height: self.height,
+            ..XmfYuvPlanes::default()
+        };
+        let (planes, chroma_row) = match &self.planes {
+            YuvPlanes::I420(planes) => (&planes[..], u64::from(self.width.div_ceil(2))),
+            YuvPlanes::Nv12(planes) => (&planes[..], 2 * u64::from(self.width.div_ceil(2))),
+        };
+        for (index, plane) in planes.iter().enumerate() {
+            let (row, height) = if index == 0 {
+                (self.width.into(), self.height)
+            } else {
+                (chroma_row, self.height.div_ceil(2))
+            };
+            check_rows(plane.data.len(), row, height, plane.stride)?;
+            (result.planes[index], result.strides[index]) = (plane.data.as_ptr(), plane.stride);
+        }
+        Ok(result)
+    }
+}
+
+/// Checks that a buffer has all the rows of an image. The last one can end before the stride does.
+pub(super) fn check_rows(len: usize, row: u64, rows: u32, stride: usize) -> Result<(), DecodeError> {
+    let row = usize::try_from(row).map_err(|_| DecodeError::BadArgument)?;
+    let rows = usize::try_from(rows).map_err(|_| DecodeError::BadArgument)?;
+    let before = rows.checked_sub(1).and_then(|rows| rows.checked_mul(stride));
+    let needed = before.and_then(|before| before.checked_add(row));
+    if stride >= row && needed.is_some_and(|needed| needed <= len) {
+        Ok(())
+    } else {
+        Err(DecodeError::BadArgument)
+    }
+}
+
 /// Decodes the frames of a video track.
 ///
 /// After an error, the decoder can still be used. The next pictures are usually wrong or missing until a keyframe.
@@ -197,6 +283,18 @@ impl VideoDecoder {
         Ok(())
     }
 
+    /// Makes H.264 give each picture right after its packet, as remote desktops and calls need.
+    ///
+    /// Without this, a stream that does not say that its pictures are in order makes the decoder wait for up to 16 others. If they are
+    /// not in order, they now come in the order of the packets.
+    ///
+    /// For H.264, this also does the same as [`reset`](Self::reset), so call it before the first packet. The other codecs never wait.
+    pub fn set_low_delay(&mut self, is_enabled: bool) -> Result<(), DecodeError> {
+        // SAFETY: The decoder is valid.
+        DecodeError::check(unsafe { XmfVideoDecoder_SetLowDelay(self.ptr, is_enabled.into()) })?;
+        Ok(())
+    }
+
     /// Decodes a packet, which has the data of one picture and cannot be empty. Then call [`next_frame`](Self::next_frame)
     /// until it returns `None`: pictures that were not taken are lost at the next packet.
     ///
@@ -271,6 +369,60 @@ pub struct VideoFrame<'a> {
 }
 
 impl VideoFrame<'_> {
+    /// The decoder, whose last picture is this one.
+    pub(super) fn decoder(&self) -> *mut XmfVideoDecoder {
+        self.decoder.ptr
+    }
+
+    /// Converts areas of the picture to 4 bytes per pixel, as [`to_bgra`](Self::to_bgra) does. The other pixels stay as they are.
+    ///
+    /// `bgra` has an image of this size, with a row every `stride` bytes. It can be smaller or larger than the picture. What is outside
+    /// of one of them is ignored. This fails if the areas cover the image more than 4 times.
+    pub fn write_bgra_areas(
+        &self,
+        bgra: &mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        areas: &[Area],
+    ) -> Result<(), DecodeError> {
+        check_rows(bgra.len(), u64::from(width) * 4, height, stride)?;
+        let stride = u32::try_from(stride).map_err(|_| DecodeError::BadArgument)?;
+        let (bgra, count) = (bgra.as_mut_ptr(), areas.len());
+        let areas = Area::as_raw(areas);
+        // SAFETY: The decoder is valid, there is room for all the rows, and there are as many areas.
+        let result =
+            unsafe { XmfVideoDecoder_ToBgraAreas(self.decoder.ptr, bgra, width, height, stride, areas, count) };
+        DecodeError::check(result).map(|_| ())
+    }
+
+    /// The samples of an H.264 picture, with the columns and the rows at the edges that the stream hides.
+    ///
+    /// Two pictures that have the colors of 4:4:4 together can have samples there: see [`h264`](crate::xmf::h264). This fails for the
+    /// other codecs.
+    pub fn coded_picture(&self) -> Result<YuvPicture<'_>, DecodeError> {
+        let mut raw = XmfYuvPlanes::default();
+        // SAFETY: The decoder is valid, and the structure has its size.
+        DecodeError::check(unsafe { XmfVideoDecoder_GetCodedPlanes(self.decoder.ptr, &mut raw) })?;
+        let plane = |index: usize, row: u32, rows: u32| {
+            let stride = raw.strides[index];
+            let len = (rows as usize - 1) * stride + row as usize;
+            // SAFETY: The plane has these rows, and is valid until the decoder changes, which needs this borrow to end.
+            let data = unsafe { slice::from_raw_parts(raw.planes[index], len) };
+            YuvPlane { data, stride }
+        };
+        let (width, height) = (raw.width.div_ceil(2), raw.height.div_ceil(2));
+        Ok(YuvPicture {
+            width: raw.width,
+            height: raw.height,
+            planes: YuvPlanes::I420([
+                plane(0, raw.width, raw.height),
+                plane(1, width, height),
+                plane(2, width, height),
+            ]),
+        })
+    }
+
     /// Width in pixels. It can change from one picture to the next.
     pub fn width(&self) -> u32 {
         self.raw.width

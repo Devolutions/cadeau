@@ -89,6 +89,11 @@ impl Rate {
     pub(super) fn add(&mut self, bytes: usize) {
         self.waiting += bytes as f64 * 8.0;
     }
+
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> f64 {
+        self.waiting
+    }
 }
 
 /// How many bits a part of a picture needs, from the frames before it.

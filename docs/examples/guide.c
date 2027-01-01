@@ -4,6 +4,7 @@
 
 #include "XmfBipBuffer.h"
 #include "XmfConverter.h"
+#include "XmfH264.h"
 #include "XmfImage.h"
 #include "XmfLiveStream.h"
 #include "XmfPreview.h"
@@ -326,6 +327,69 @@ static bool is_unchanged(const char* path, const uint8_t* public_key)
 	return result == 0 && info.has_end;
 }
 
+static XmfVideoDecoder* decoder;
+static XmfH264Joiner* joiner;
+static uint8_t screen[STEP * HEIGHT];
+
+/** Draws a packet in the image of the client. */
+static bool receive(uint32_t picture, const uint8_t* data, size_t size, const XmfArea* areas, size_t area_count)
+{
+	XmfVideoFrame frame = { sizeof(frame) };
+	if (XmfVideoDecoder_Decode(decoder, data, size, 0) < 0 || XmfVideoDecoder_NextFrame(decoder, &frame) <= 0)
+		return false; // Ask for a key frame.
+
+	XmfH264Joiner_TakePicture(joiner, picture, decoder);
+	return XmfH264Joiner_ToBgra(joiner, picture, screen, WIDTH, HEIGHT, STEP, areas, area_count) == 0;
+}
+
+/** A real program sends the packet and its areas to the client through the network. */
+static void send_packet(uint32_t picture, const uint8_t* data, size_t size, const XmfArea* areas, size_t area_count)
+{
+	if (!receive(picture, data, size, areas, area_count))
+		puts("The client cannot draw the packet.");
+}
+
+/** Shows the pixels in another place, and compares what the client has in the end. */
+static bool share_screen(uint8_t* pixels)
+{
+	const uint64_t millisecond = 1000000;
+	decoder = XmfVideoDecoder_New(XMF_WEBM_CODEC_H264, 1);
+	XmfVideoDecoder_SetLowDelay(decoder, 1); // Each packet gives its picture at once.
+	joiner = XmfH264Joiner_New(XMF_H264_444_V2, XMF_H264_MAIN_CHROMA_DETECT);
+
+	XmfH264EncoderConfig config = { sizeof(config), WIDTH, HEIGHT, XMF_H264_444_V2 };
+	config.bitrate = 10000000; // What the connection can carry, in bits per second. 0 if there is no limit.
+	XmfH264Encoder* encoder = XmfH264Encoder_New(&config);
+
+	for (int i = 0; encoder && i < 130; i++)
+	{
+		XmfArea changed = { 0, 100, WIDTH, 100 }; // It can be larger than what really changed.
+		XmfH264FrameOptions options = { sizeof(options), 0, &changed, 1 };
+		if (i < 100)
+			draw(pixels, i);
+		else if (XmfH264Encoder_IsComplete(encoder))
+			break;
+		else
+			options.changed_count = 0; // Nothing changes now, but what did not fit in the bitrate is still missing.
+
+		XmfH264Encoder_EncodeBgra(encoder, pixels, STEP, i * 33 * millisecond, &options);
+		XmfH264Packet packet = { sizeof(packet) };
+		while (XmfH264Encoder_NextPacket(encoder, &packet) > 0)
+			send_packet(packet.picture, packet.data, packet.size, packet.areas, packet.area_count);
+	}
+
+	XmfH264Encoder_Free(encoder);
+	XmfH264Joiner_Free(joiner);
+	XmfVideoDecoder_Free(decoder);
+
+	for (int i = 0; i < STEP * HEIGHT; i++)
+	{
+		if (i % 4 != 3 && abs(screen[i] - pixels[i]) > 24)
+			return false;
+	}
+	return true;
+}
+
 int main(void)
 {
 	const uint8_t signing_key[XMF_WEBM_SIGNING_KEY_SIZE] = { 1, 2, 3 }; // A real key is random too.
@@ -342,6 +406,7 @@ int main(void)
 	               record_signed("guide-signed.webm", pixels, signing_key) &&
 	               XmfWebM_GetPublicKey(signing_key, public_key) == 0 && is_unchanged("guide-signed.webm", public_key) &&
 	               !is_unchanged("guide.webm", public_key) && // It is not signed.
+	               share_screen(pixels) &&
 	               convert_matroska("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
 	puts(success ? "success" : "failure");

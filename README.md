@@ -19,7 +19,7 @@ Without CMake, define `XPP_STATIC` on Windows, and link the system libraries tha
 
 libxmf reads and writes images, and records, plays and edits videos. It is a shared library with a C interface, whose headers are in `libxmf`, and in `include/xmf` once installed, so that an application can also load it while it runs, only when it needs it. It is written in Rust, with its own codecs. The functions are also in the crate [cadeau](rust/cadeau/README.md) for Rust, and in the package `Devolutions.Cadeau` for .NET.
 
-[The guide](docs/guide.md) has examples in C, Rust and C#: record, record live, decode, make a thumbnail, cut and repair.
+[The guide](docs/guide.md) has examples in C, Rust and C#: record, record live, decode, make a thumbnail, cut, repair, and show a screen on another computer.
 
 | | Formats |
 | --- | --- |
@@ -95,14 +95,14 @@ cmake --install build --prefix install
 | --- | --- | ---: |
 | `av1` | AV1, and AVIF images | 1,690 KB |
 | `signatures` | Signed recordings | 1,010 KB |
-| `h264` | H.264. MP4 files can be read, checked and repaired without it. | 750 KB |
+| `h264` | H.264, also for remote desktops. MP4 files can be read, checked and repaired without it. | 1,000 KB |
 | `opus` | Opus, and the sound of recordings | 600 KB |
 | `webp` | WebP images | 280 KB |
 | `vorbis` | Vorbis | 170 KB |
 | `jpeg` | JPEG images | 110 KB |
 | `encryption` | Recordings with a key | 50 KB |
 
-The sizes are about those in `xmf.dll` for Windows x64, which has 4,610 KB without any feature, and 9,250 KB with all.
+The sizes are about those in `xmf.dll` for Windows x64, which has 4,610 KB without any feature, and 9,570 KB with all.
 
 VP8, VP9, PNG, BMP and the WebM and MP4 files are always there. So are all the functions: those that need a missing feature return an error, as their headers tell.
 

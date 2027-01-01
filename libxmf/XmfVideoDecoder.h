@@ -63,6 +63,43 @@ typedef struct
 	size_t alpha_stride;
 } XmfVideoFrame;
 
+/** Part of an image, in pixels. */
+typedef struct
+{
+	uint32_t x;
+	uint32_t y;
+	uint32_t width;
+	uint32_t height;
+} XmfArea;
+
+/** Formats of XmfYuvPlanes. Both have 8 bits for each sample, and a sample of U and V for 2x2 pixels. */
+typedef enum
+{
+	/** Y, U and V. */
+	XMF_YUV_I420 = 1,
+	/** Y, then a plane with U and V that alternate. Decoders of graphics cards usually give this. */
+	XMF_YUV_NV12 = 2,
+} XmfYuvFormat;
+
+/**
+ * Samples of a picture. Where a function gets one, a size of 0, more than 2^28 pixels, a plane that is NULL, a stride that is smaller than a
+ * row or an unknown format is XMF_DECODE_ERROR_ARGUMENT.
+ */
+typedef struct
+{
+	/** sizeof(XmfYuvPlanes), so that fields can be added later. */
+	uint32_t struct_size;
+	/** XmfYuvFormat */
+	uint32_t format;
+	/** Size in pixels. That of U and V is half of it, rounded up. */
+	uint32_t width;
+	uint32_t height;
+	/** The third one is not used with XMF_YUV_NV12. */
+	const uint8_t* planes[3];
+	/** Bytes between the starts of two rows, for each plane. The last row can end before the stride does. */
+	size_t strides[3];
+} XmfYuvPlanes;
+
 /**
  * Decodes the frames of a video track, such as those of XmfWebMReader:
  *
@@ -154,7 +191,7 @@ extern "C"
 	 * Gets the next picture. A packet usually gives one, but it can also give none, or several with H.264.
 	 *
 	 * @param frame  Receives the picture. Set its struct_size first. Its samples are valid until the next call with this
-	 *               decoder, except XmfVideoDecoder_ToBgra.
+	 *               decoder, except XmfVideoDecoder_ToBgra, XmfVideoDecoder_ToBgraAreas and XmfVideoDecoder_GetCodedPlanes.
 	 * @return 1, 0 if there is no picture, or an XmfDecodeError.
 	 */
 	XMF_EXPORT int XmfVideoDecoder_NextFrame(XmfVideoDecoder* decoder, XmfVideoFrame* frame);
@@ -190,6 +227,45 @@ extern "C"
 	 *         XMF_DECODE_ERROR_UNSUPPORTED if it has an uncommon matrix.
 	 */
 	XMF_EXPORT int XmfVideoDecoder_ToBgra(XmfVideoDecoder* decoder, uint8_t* bgra, uint32_t width, uint32_t height, uint32_t stride);
+
+	/**
+	 * Same as XmfVideoDecoder_ToBgra, only for some areas. The other pixels stay as they are.
+	 *
+	 * @param bgra        Pixels of the whole image.
+	 * @param width       Width of the image. Unlike for XmfVideoDecoder_ToBgra, it can be smaller or larger than the picture.
+	 * @param height      Height of the image.
+	 * @param stride      Bytes between the starts of two rows, at least 4 times the width.
+	 * @param areas       Parts that are outside of the image or of the picture are ignored. It can be NULL if the count is 0.
+	 * @return 0, or an XmfDecodeError. After an error, nothing was drawn. XMF_DECODE_ERROR_ARGUMENT also means a size of 0, or areas that
+	 *         cover the blocks of 16x16 pixels of the image more than 4 times.
+	 */
+	XMF_EXPORT int XmfVideoDecoder_ToBgraAreas(XmfVideoDecoder* decoder, uint8_t* bgra, uint32_t width, uint32_t height, uint32_t stride,
+	                                           const XmfArea* areas, size_t area_count);
+
+	/**
+	 * Makes H.264 give each picture right after its packet, as remote desktops and calls need. Without this, a stream that does not say that
+	 * its pictures are in order makes the decoder wait for up to 16 others. If they are not in order, they now come in the order of the
+	 * packets.
+	 *
+	 * For H.264, this also does the same as XmfVideoDecoder_Reset, so call it before the first packet. The other codecs never wait, and
+	 * nothing changes for them.
+	 *
+	 * @param enabled  0 for the usual order, which is the default.
+	 * @return 0, or an XmfDecodeError.
+	 */
+	XMF_EXPORT int XmfVideoDecoder_SetLowDelay(XmfVideoDecoder* decoder, uint32_t enabled);
+
+	/**
+	 * Gets the samples of the picture that XmfVideoDecoder_NextFrame gave last, with the columns and the rows at the edges that the stream
+	 * hides. Two pictures that have the colors of 4:4:4 together can have samples there: see XmfH264.h. Only for H.264.
+	 *
+	 * @param planes  Receives them as XMF_YUV_I420. Set its struct_size first. They are valid as long as those of XmfVideoFrame: until the next
+	 *                call with this decoder, except XmfVideoDecoder_ToBgra, XmfVideoDecoder_ToBgraAreas, this function and
+	 *                XmfH264Joiner_TakePicture.
+	 * @return 0, or an XmfDecodeError: XMF_DECODE_ERROR_ARGUMENT if there is no picture, and XMF_DECODE_ERROR_UNSUPPORTED for the other
+	 *         codecs. After an error, planes does not change.
+	 */
+	XMF_EXPORT int XmfVideoDecoder_GetCodedPlanes(XmfVideoDecoder* decoder, XmfYuvPlanes* planes);
 
 #ifdef __cplusplus
 }

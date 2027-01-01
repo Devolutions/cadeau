@@ -1689,6 +1689,7 @@ dependencies = [
  "xmf-aes",
  "xmf-av1",
  "xmf-color",
+ "xmf-desktop",
  "xmf-h264",
  "xmf-image",
  "xmf-media",

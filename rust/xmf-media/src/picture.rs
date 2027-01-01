@@ -1,4 +1,4 @@
-use xmf_color::{yuv_to_bgra, ChromaFormat, Plane, PlaneMut, Size, YuvFormat, YuvImage};
+use xmf_color::{yuv_to_bgra, ChromaFormat, Plane, PlaneMut, Rect, Size, YuvFormat, YuvImage};
 
 use crate::{Colors, DecodeError, Error};
 
@@ -136,6 +136,76 @@ impl<'a> Picture<'a> {
         }
         Ok(())
     }
+
+    /// Converts an area of the picture. `bgra` has room for the whole picture, and the pixels outside of the area stay the same. Those
+    /// of the area become the same as with [`to_bgra`](Self::to_bgra). What is outside of the picture is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`to_bgra`](Self::to_bgra). Only the rows of the area must be in `bgra`.
+    pub fn to_bgra_area(&self, bgra: &mut [u8], stride: usize, area: Rect) -> Result<(), Error> {
+        let size = to_size(self.width, self.height)?;
+        let (step_x, step_y) = chroma_steps(self.chroma);
+        let ends = |start: usize, len: usize, limit: usize, step: usize| {
+            let start = start.min(limit);
+            let end = start.saturating_add(len).min(limit);
+            // Pixels share their colors by pairs. An area that starts in the middle of one is converted in two parts.
+            let middle = start.next_multiple_of(step).min(end);
+            [start, middle, end]
+        };
+        let columns = ends(area.x, area.width, size.width, step_x);
+        let rows = ends(area.y, area.height, size.height, step_y);
+        for y in rows.windows(2) {
+            for x in columns.windows(2) {
+                let part = Rect {
+                    x: x[0],
+                    y: y[0],
+                    width: x[1] - x[0],
+                    height: y[1] - y[0],
+                };
+                if part.width > 0 && part.height > 0 {
+                    let start = part
+                        .y
+                        .saturating_mul(stride)
+                        .saturating_add(part.x * Self::BYTES_PER_PIXEL);
+                    let pixels = bgra.get_mut(start..).unwrap_or_default();
+                    self.part(part).to_bgra(pixels, stride)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An area of the picture, which is not empty, as a picture. It must start where the samples of U and V do, or have only one
+    /// column or row.
+    #[allow(clippy::cast_possible_truncation)] // The picture is larger, and its size has 32 bits.
+    fn part(&self, area: Rect) -> Self {
+        let sample_len = if self.bit_depth > 8 { 2 } else { 1 };
+        let part = |plane: Plane<'a>, x: usize, y: usize| Plane {
+            data: plane.data.get(y * plane.stride + x * sample_len..).unwrap_or_default(),
+            stride: plane.stride,
+        };
+        let (step_x, step_y) = chroma_steps(self.chroma);
+        let [y, u, v] = self.planes;
+        let chroma = |plane| part(plane, area.x / step_x, area.y / step_y);
+        Self {
+            width: area.width as u32,
+            height: area.height as u32,
+            planes: [part(y, area.x, area.y), chroma(u), chroma(v)],
+            alpha: self.alpha.map(|alpha| part(alpha, area.x, area.y)),
+            ..*self
+        }
+    }
+}
+
+/// How many columns and rows share a sample of U and V.
+fn chroma_steps(chroma: ChromaFormat) -> (usize, usize) {
+    match chroma {
+        ChromaFormat::Monochrome | ChromaFormat::I444 => (1, 1),
+        ChromaFormat::I420 => (2, 2),
+        ChromaFormat::I422 => (2, 1),
+        ChromaFormat::I440 => (1, 2),
+    }
 }
 
 /// Reduces a sample, so that the largest one gives 255.
@@ -152,4 +222,92 @@ pub(crate) fn to_size(width: u32, height: u32) -> Result<Size, Error> {
         width: size(width)?,
         height: size(height)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use xmf_color::Range;
+
+    use super::*;
+
+    const WIDTH: usize = 35;
+    const HEIGHT: usize = 19;
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn areas_are_the_same_as_the_whole_picture() {
+        // Two bytes for each sample, in all the formats. The values are below 1024.
+        let samples: Vec<u8> = (0..4 * WIDTH * HEIGHT)
+            .flat_map(|index| ((index * 7919 % 1021) as u16).to_ne_bytes())
+            .collect();
+        let areas = [
+            [0, 0, WIDTH, HEIGHT],
+            [1, 1, 1, 1],
+            [3, 5, 20, 7],
+            [4, 2, 9, 30],
+            [34, 18, 9, 9],
+        ];
+        let others = [
+            [40, 2, 5, 5],
+            [2, 19, 5, 5],
+            [7, 7, 0, 4],
+            [1, 1, usize::MAX, usize::MAX],
+        ];
+        let matrices = [
+            Colors::UNKNOWN,
+            Colors {
+                matrix: 6,
+                range: Some(Range::Studio),
+            },
+        ];
+        for chroma in [
+            ChromaFormat::Monochrome,
+            ChromaFormat::I420,
+            ChromaFormat::I422,
+            ChromaFormat::I440,
+            ChromaFormat::I444,
+        ] {
+            for (bit_depth, colors) in [(8, matrices[0]), (8, matrices[1]), (10, matrices[1])] {
+                let plane = |start: usize| Plane {
+                    data: &samples[start..],
+                    stride: 2 * WIDTH + 2,
+                };
+                let picture = Picture {
+                    width: WIDTH as u32,
+                    height: HEIGHT as u32,
+                    bit_depth,
+                    chroma,
+                    colors,
+                    time_ns: 0,
+                    planes: [plane(0), plane(200), plane(400)],
+                    alpha: Some(plane(600)),
+                };
+                let stride = 4 * WIDTH + 3;
+                let mut whole = vec![1; stride * HEIGHT];
+                picture.to_bgra(&mut whole, stride).expect("the format is supported");
+                for [x, y, width, height] in areas.into_iter().chain(others) {
+                    let mut pixels = vec![1; stride * HEIGHT];
+                    let area = Rect { x, y, width, height };
+                    picture
+                        .to_bgra_area(&mut pixels, stride, area)
+                        .expect("the format is supported");
+                    for (at, (pixel, expected)) in pixels.iter().zip(&whole).enumerate() {
+                        let (column, row) = (at % stride / 4, at / stride);
+                        let is_inside = at % stride < 4 * WIDTH
+                            && (x..x.saturating_add(width)).contains(&column)
+                            && (y..y.saturating_add(height)).contains(&row);
+                        let expected = if is_inside { *expected } else { 1 };
+                        assert_eq!(*pixel, expected, "{chroma:?} {bit_depth} {area:?} {column} {row}");
+                    }
+                }
+                let area = Rect {
+                    x: 0,
+                    y: 1,
+                    width: 1,
+                    height: HEIGHT,
+                };
+                assert!(picture.to_bgra_area(&mut whole[..stride * 2], stride, area).is_err());
+            }
+        }
+    }
 }

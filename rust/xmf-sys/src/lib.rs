@@ -5,6 +5,7 @@
 
 mod converter;
 mod decoder;
+mod h264;
 mod macros;
 mod preview;
 mod redactor;
@@ -80,6 +81,7 @@ pub const XMF_MUXER_MUXER_ERROR: c_int = -1003;
 
 pub use converter::*;
 pub use decoder::*;
+pub use h264::*;
 pub use preview::*;
 #[doc(inline)]
 pub use raw::global::*;
@@ -232,6 +234,25 @@ pub mod raw {
             fn XmfVideoDecoder_Flush(decoder: *mut XmfVideoDecoder) -> c_int,
             fn XmfVideoDecoder_Reset(decoder: *mut XmfVideoDecoder) -> c_int,
             fn XmfVideoDecoder_ToBgra(decoder: *mut XmfVideoDecoder, bgra: *mut u8, width: u32, height: u32, stride: u32) -> c_int,
+            fn XmfVideoDecoder_ToBgraAreas(decoder: *mut XmfVideoDecoder, bgra: *mut u8, width: u32, height: u32, stride: u32, areas: *const XmfArea, areaCount: usize) -> c_int,
+            fn XmfVideoDecoder_SetLowDelay(decoder: *mut XmfVideoDecoder, enabled: u32) -> c_int,
+            fn XmfVideoDecoder_GetCodedPlanes(decoder: *mut XmfVideoDecoder, planes: *mut XmfYuvPlanes) -> c_int,
+
+            // H.264 of remote desktops
+            fn XmfH264Encoder_New(config: *const XmfH264EncoderConfig) -> *mut XmfH264Encoder,
+            fn XmfH264Encoder_Free(encoder: *mut XmfH264Encoder) -> (),
+            fn XmfH264Encoder_SetRate(encoder: *mut XmfH264Encoder, bitrate: u32, frameRate: u32, maxFrameSize: u32) -> c_int,
+            fn XmfH264Encoder_SetQuality(encoder: *mut XmfH264Encoder, minQuantizer: u32, maxQuantizer: u32) -> c_int,
+            fn XmfH264Encoder_EncodeBgra(encoder: *mut XmfH264Encoder, bgra: *const u8, stride: usize, time: u64, options: *const XmfH264FrameOptions) -> c_int,
+            fn XmfH264Encoder_EncodeYuv(encoder: *mut XmfH264Encoder, picture: u32, planes: *const XmfYuvPlanes, time: u64, options: *const XmfH264FrameOptions) -> c_int,
+            fn XmfH264Encoder_GetPictureSize(encoder: *const XmfH264Encoder, width: *mut u32, height: *mut u32) -> c_int,
+            fn XmfH264Encoder_NextPacket(encoder: *mut XmfH264Encoder, packet: *mut XmfH264Packet) -> c_int,
+            fn XmfH264Encoder_IsComplete(encoder: *const XmfH264Encoder) -> c_int,
+            fn XmfH264Joiner_New(colors: u32, mainChroma: u32) -> *mut XmfH264Joiner,
+            fn XmfH264Joiner_Free(joiner: *mut XmfH264Joiner) -> (),
+            fn XmfH264Joiner_TakePicture(joiner: *mut XmfH264Joiner, picture: u32, decoder: *const XmfVideoDecoder) -> c_int,
+            fn XmfH264Joiner_SetPicture(joiner: *mut XmfH264Joiner, picture: u32, planes: *const XmfYuvPlanes) -> c_int,
+            fn XmfH264Joiner_ToBgra(joiner: *mut XmfH264Joiner, picture: u32, bgra: *mut u8, width: u32, height: u32, stride: usize, areas: *const XmfArea, areaCount: usize) -> c_int,
 
             // Editing
             fn XmfWebM_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,

@@ -1,6 +1,6 @@
 # Guide
 
-How to record the screen, read a recording and cut it, in C, Rust and .NET. The [headers](../libxmf) describe all the functions.
+How to record the screen, read a recording and cut it, and show a screen on another computer, in C, Rust and .NET. The [headers](../libxmf) describe all the functions.
 The Rust and .NET packages have the same ones.
 
 - **C**: install the library with `cmake --install`, then use the CMake target `xmf`. [examples](examples) has a whole program and its
@@ -676,6 +676,167 @@ writer.Finish();
 - **Players.** Chrome, Edge and Firefox show the video over the page. Safari usually shows it as opaque, with the hidden colors: give
   these a color that suits the page.
 - **Reading.** `XmfVideoDecoder` gives the alpha back: see [Decode](#decode).
+
+## Remote desktop
+
+`XmfH264Encoder` makes H.264 packets of the changes of a screen, and `XmfH264Joiner` draws their areas. How they travel is up to your
+application: it sends the kind of picture, the data and the areas of each packet.
+
+The encoder compares each image with the one before.
+
+```c
+XmfH264EncoderConfig config = { sizeof(config), WIDTH, HEIGHT, XMF_H264_444_V2 };
+config.bitrate = 10000000; // What the connection can carry, in bits per second. 0 if there is no limit.
+XmfH264Encoder* encoder = XmfH264Encoder_New(&config);
+
+for (int i = 0; encoder && i < 130; i++)
+{
+	XmfArea changed = { 0, 100, WIDTH, 100 }; // It can be larger than what really changed.
+	XmfH264FrameOptions options = { sizeof(options), 0, &changed, 1 };
+	if (i < 100)
+		draw(pixels, i);
+	else if (XmfH264Encoder_IsComplete(encoder))
+		break;
+	else
+		options.changed_count = 0; // Nothing changes now, but what did not fit in the bitrate is still missing.
+
+	XmfH264Encoder_EncodeBgra(encoder, pixels, STEP, i * 33 * millisecond, &options);
+	XmfH264Packet packet = { sizeof(packet) };
+	while (XmfH264Encoder_NextPacket(encoder, &packet) > 0)
+		send_packet(packet.picture, packet.data, packet.size, packet.areas, packet.area_count);
+}
+
+XmfH264Encoder_Free(encoder);
+```
+
+The client has a decoder and a joiner:
+
+```c
+decoder = XmfVideoDecoder_New(XMF_WEBM_CODEC_H264, 1);
+XmfVideoDecoder_SetLowDelay(decoder, 1); // Each packet gives its picture at once.
+joiner = XmfH264Joiner_New(XMF_H264_444_V2, XMF_H264_MAIN_CHROMA_DETECT);
+```
+
+It gives them each packet, in the order of the encoder:
+
+```c
+XmfVideoFrame frame = { sizeof(frame) };
+if (XmfVideoDecoder_Decode(decoder, data, size, 0) < 0 || XmfVideoDecoder_NextFrame(decoder, &frame) <= 0)
+	return false; // Ask for a key frame.
+
+XmfH264Joiner_TakePicture(joiner, picture, decoder);
+return XmfH264Joiner_ToBgra(joiner, picture, screen, WIDTH, HEIGHT, STEP, areas, area_count) == 0;
+```
+
+In Rust, with both sides:
+
+```rust,no_run
+use cadeau::xmf::decoder::{Area, VideoDecoder};
+use cadeau::xmf::h264::{H264Colors, H264Encoder, H264EncoderConfig, H264FrameOptions, H264Joiner, H264Packet, H264Picture};
+use std::time::Duration;
+
+fn share(pixels: &mut [u8], send: impl Fn(H264Packet)) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = H264EncoderConfig::new(640, 360);
+    config.colors = H264Colors::Yuv444V2;
+    config.bitrate = Some(10_000_000); // What the connection can carry, in bits per second. `None` if there is no limit.
+    let mut encoder = H264Encoder::new(&config)?;
+
+    for i in 0..130 {
+        let everything = [Area { x: 0, y: 0, width: 640, height: 360 }];
+        let mut changed = &everything[..]; // It can be larger than what really changed.
+        if i < 100 {
+            pixels.fill(i); // Draw the image here.
+        } else if encoder.is_complete() {
+            break;
+        } else {
+            changed = &[]; // Nothing changes now, but what did not fit in the bitrate is still missing.
+        }
+
+        let options = H264FrameOptions { changed: Some(changed), ..H264FrameOptions::default() };
+        encoder.encode_bgra(pixels, 640 * 4, Duration::from_millis(33) * i.into(), options)?;
+        while let Some(packet) = encoder.next_packet()? {
+            send(packet);
+        }
+    }
+    Ok(())
+}
+
+// For the decoder, call `set_low_delay(true)` first: each packet then gives its picture at once.
+fn receive(
+    (decoder, joiner): (&mut VideoDecoder, &mut H264Joiner),
+    (picture, data, areas): (H264Picture, &[u8], &[Area]),
+    screen: &mut [u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    decoder.decode(data, Duration::ZERO)?; // After an error, ask for a key frame.
+    if let Some(frame) = decoder.next_frame()? {
+        joiner.take_picture(picture, &frame)?;
+        joiner.write_bgra(picture, screen, 640, 360, 640 * 4, areas)?;
+    }
+    Ok(())
+}
+```
+
+In C#:
+
+```csharp
+var config = new XmfH264EncoderConfig { Width = Width, Height = Height, Colors = XmfH264Colors.Yuv444V2 };
+config.Bitrate = 10_000_000; // What the connection can carry, in bits per second. 0 if there is no limit.
+using var encoder = new XmfH264Encoder(config);
+
+for (int i = 0; i < 100 || (i < 130 && !encoder.IsComplete); i++)
+{
+    var options = new XmfH264FrameOptions { Changed = Array.Empty<XmfArea>() };
+    if (i < 100)
+    {
+        Draw(i);
+        options.Changed = new[] { new XmfArea(0, 100, Width, 100) }; // It can be larger than what really changed.
+    }
+
+    // From 100, nothing changes, but what did not fit in the bitrate is still missing.
+    encoder.Encode(pixels, Step, (ulong)i * 33 * Millisecond, options);
+    while (encoder.TryGetPacket(out XmfH264Packet packet))
+    {
+        Send(packet.Picture, packet.Data, packet.Areas);
+    }
+}
+```
+
+```csharp
+using var decoder = new XmfVideoDecoder(XmfVideoCodec.H264);
+decoder.SetLowDelay(true); // Each packet gives its picture at once.
+using var joiner = new XmfH264Joiner(XmfH264Colors.Yuv444V2);
+```
+
+```csharp
+decoder.Decode(data, 0); // After an exception, ask for a key frame.
+if (decoder.TryGetFrame(out _))
+{
+    joiner.TakePicture(picture, decoder);
+    joiner.ToBgra(picture, screen, Width, Height, Step, areas);
+}
+```
+
+These settings are a good start for 1920x1080:
+
+| Connection | `colors` | `bitrate` | `late_colors` |
+| --- | --- | --- | --- |
+| Under about 5 Mbit/s | `XMF_H264_420` | What it can carry | |
+| From about 5 Mbit/s | `XMF_H264_444_V2` | What it can carry | 1 if the computer is slow, or much moves |
+| A fast local network | `XMF_H264_444_V2` | 0 | 0, or 1 as above |
+
+- **Colors.** `XMF_H264_420` blurs colored text, but it takes the least time and bits. The two others have all the colors, in two pictures, for
+  decoders that only support 4:2:0. `XMF_H264_444` is for clients that do not know `XMF_H264_444_V2`. On a slow connection, the colors would take
+  bits from the text that moves.
+- **When the image stops.** What did not fit in the bitrate, or has a low quality, is better after each new packet. So while
+  `XmfH264Encoder_IsComplete` returns 0, encode the same image about 30 times per second, with no changed area. Some calls give no packet, for
+  example when the bitrate has no room yet. When it returns 1, wait for the next change.
+- **A slow connection.** The client must get all the packets. When they wait in your application, do not drop any: encode fewer images. Call
+  `XmfH264Encoder_SetRate` when the speed of the connection changes.
+- **Time.** An image where everything changes takes much longer than a small change. With 4:4:4, set `late_colors` so that what moves takes about as
+  long as with 4:2:0, and `threads` for large screens.
+- **A new client, or a lost packet.** Set `XMF_H264_KEY_FRAME` for the next image. An image with another size needs a new encoder, decoder and joiner.
+- **Other decoders.** The decoder of a graphics card also works: give its pictures to `XmfH264Joiner_SetPicture`, with all their blocks for 4:4:4. To
+  use another encoder, see `XmfH264MainChroma`.
 
 ## Matroska files
 
