@@ -82,7 +82,7 @@ pub struct RecordingConfig {
     pub resize_mode: ResizeMode,
     /// From 1 to 10.
     pub quality: u32,
-    /// Highest number of frames per second. It is not zero.
+    /// Highest number of frames per second, from 1 to 1000.
     pub frame_rate: u32,
     /// Longest time between key frames, in milliseconds.
     pub key_frame_interval: Option<NonZeroU32>,
@@ -221,11 +221,15 @@ impl Timeline {
 }
 
 impl<F: Write + Seek, S: Write> Recording<F, S> {
-    /// Starts a recording. Returns `None` if the output cannot be created, or if the size, the colors, the encryption or the
-    /// signatures are not supported.
+    /// Starts a recording. Returns `None` if the output cannot be created, or if the size, the frame rate, the colors, the
+    /// encryption or the signatures are not supported.
     ///
     /// `create` is only called when all the rest is valid, since it can replace a file.
     pub fn new(mut config: RecordingConfig, create: impl FnOnce() -> io::Result<Destination<F, S>>) -> Option<Self> {
+        let frame_duration = 1000u32
+            .checked_div(config.frame_rate)
+            .filter(|duration| *duration > 0)?;
+        let frame_duration = u64::from(frame_duration);
         let has_timeline = config.audio.is_some() || config.has_events;
         let has_key = config.encryption.is_some() || config.signing_key.is_some();
         if has_key && !config.codec.supports_keys() {
@@ -259,7 +263,6 @@ impl<F: Write + Seek, S: Write> Recording<F, S> {
             first_track_uid: config.first_track_uid,
         };
         let writer = RecordingWriter::new(writer, destination);
-        let frame_duration = u64::from(1000 / config.frame_rate);
         let max_frame_interval = config.max_frame_interval;
         let max_frame_interval = max_frame_interval.map(|interval| {
             let interval = u64::from(interval.get()).min(MAX_FRAME_INTERVAL);
@@ -858,4 +861,42 @@ fn to_ns(time: i64) -> u64 {
     u64::try_from(time)
         .unwrap_or(0)
         .saturating_mul(NANOSECONDS_PER_MILLISECOND)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn a_frame_rate_must_leave_time_for_a_picture() {
+        for (frame_rate, is_valid) in [(0, false), (1, true), (1000, true), (1001, false), (u32::MAX, false)] {
+            let config = RecordingConfig {
+                codec: Codec::Vp8,
+                chroma: Chroma::default(),
+                size: Size { width: 16, height: 16 },
+                resize_mode: ResizeMode::Keep,
+                quality: 5,
+                frame_rate,
+                key_frame_interval: None,
+                max_frame_interval: None,
+                has_cues_first: false,
+                audio: None,
+                has_events: false,
+                tags: Vec::new(),
+                encryption: None,
+                signing_key: None,
+                date_utc_ns: None,
+                first_track_uid: None,
+                encoder_clock: None,
+            };
+            let mut is_created = false;
+            let recording: Option<Recording<_, Vec<u8>>> = Recording::new(config, || {
+                is_created = true;
+                Ok(Destination::File(Cursor::new(Vec::new())))
+            });
+            assert_eq!((recording.is_some(), is_created), (is_valid, is_valid), "{frame_rate}");
+        }
+    }
 }
