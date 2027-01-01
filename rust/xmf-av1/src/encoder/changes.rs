@@ -1,5 +1,9 @@
 //! Which parts of a picture are the same as in the previous one.
 
+use bytemuck::cast;
+use wide::u8x16;
+
+use super::distortion::{is_equal, vectors};
 use super::memory::{resize, OutOfMemory};
 use super::samples::Samples;
 
@@ -25,39 +29,50 @@ pub struct PictureView<'a> {
 pub struct Changes {
     masks: Vec<u64>,
     columns: usize,
-    /// The differences of each square of a row, not 0 where it changed.
-    differences: Vec<u64>,
 }
 
 impl Changes {
-    /// Compares two pictures of the same size, in all planes.
-    pub fn compare(&mut self, previous: &PictureView<'_>, current: &PictureView<'_>) -> Result<(), OutOfMemory> {
-        let (width, height) = (current.width, current.height);
-        debug_assert!((previous.width, previous.height) == (width, height) && width % CELL == 0 && height % CELL == 0);
-        self.reset(width, height, 0)?;
-        resize(&mut self.differences, width / CELL, 0)?;
-        let differences = &mut self.differences;
-        for cell_row in 0..height / CELL {
-            differences.fill(0);
-            for y in cell_row * CELL..(cell_row + 1) * CELL {
-                let (a, b) = (previous.planes[0].row(y, width), current.planes[0].row(y, width));
-                add_differences::<CELL>(a, b, differences, |bytes| u64::from_ne_bytes(*bytes));
-            }
-            for (a, b) in previous.planes[1..].iter().zip(&current.planes[1..]) {
-                for y in cell_row * CELL / 2..(cell_row + 1) * CELL / 2 {
-                    let (a, b) = (a.row(y, width / 2), b.row(y, width / 2));
-                    add_differences::<{ CELL / 2 }>(a, b, differences, |bytes| u32::from_ne_bytes(*bytes).into());
-                }
-            }
-            let start = cell_row / 8 * self.columns;
-            let masks = self.masks[start..start + self.columns].iter_mut();
-            for (mask, differences) in masks.zip(differences.chunks(8)) {
-                for (column, difference) in differences.iter().enumerate() {
-                    *mask |= u64::from(*difference != 0) << (cell_row % 8 * 8 + column);
-                }
-            }
+    /// Starts to compare two pictures. The size is the one of the luma plane.
+    pub fn start(&mut self, width: usize, height: usize) -> Result<(), OutOfMemory> {
+        self.reset(width, height, 0)
+    }
+
+    /// Compares a row of squares in two pictures of the same size, in all planes.
+    pub fn compare_row(&mut self, previous: &PictureView<'_>, current: &PictureView<'_>, row: usize) {
+        const HALF: usize = CELL / 2;
+        const HALF_SUPERBLOCK: usize = SUPERBLOCK / 2;
+
+        let width = current.width;
+        debug_assert!((previous.width, previous.height) == (width, current.height) && width % CELL == 0);
+        let start = row / 8 * self.columns;
+        let masks = self.masks[start..start + self.columns].iter_mut();
+        let pictures = [previous, current];
+        let luma = pictures.map(|picture| picture.planes[0].at(0, row * CELL));
+        let chroma = [1, 2].map(|plane| pictures.map(|picture| picture.planes[plane].at(0, row * HALF)));
+        for (column, mask) in masks.enumerate() {
+            let x = column * SUPERBLOCK;
+            let bits = if x + SUPERBLOCK <= width {
+                let luma = differences::<SUPERBLOCK, 4>(luma.map(|plane| plane.at(x, 0)), CELL);
+                let [u, v] = chroma
+                    .map(|planes| differences::<HALF_SUPERBLOCK, 2>(planes.map(|plane| plane.at(x / 2, 0)), HALF));
+                let luma: [u64; 8] = cast(luma);
+                let chroma: [u32; 8] = cast([u[0] | v[0], u[1] | v[1]]);
+                let squares = luma.into_iter().zip(chroma).enumerate();
+                squares.fold(0, |bits, (index, (luma, chroma))| {
+                    bits | u64::from(luma | u64::from(chroma) != 0) << index
+                })
+            } else {
+                (0..(width - x) / CELL).fold(0, |bits, index| {
+                    let x = x + index * CELL;
+                    let is_same = |[a, b]: [Samples<'_>; 2], x: usize, side: usize| {
+                        is_equal(a.at(x, 0), b.at(x, 0), (side, side))
+                    };
+                    let is_same = is_same(luma, x, CELL) && chroma.iter().all(|planes| is_same(*planes, x / 2, HALF));
+                    bits | u64::from(!is_same) << index
+                })
+            };
+            *mask |= bits << (row % 8 * 8);
         }
-        Ok(())
     }
 
     /// Says that the whole picture changed.
@@ -81,6 +96,11 @@ impl Changes {
         &self.masks[row * self.columns..][..self.columns]
     }
 
+    /// All the superblocks, row by row.
+    pub fn superblocks(&self) -> &[u64] {
+        &self.masks
+    }
+
     /// The rows and columns of the squares that changed.
     pub fn squares(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         (0..self.row_count()).flat_map(|row| {
@@ -90,6 +110,11 @@ impl Changes {
                 bits.map(move |bit| (row * 8 + bit / 8, column * 8 + bit % 8))
             })
         })
+    }
+
+    /// The numbers of rows and columns of superblocks.
+    pub fn size(&self) -> (usize, usize) {
+        (self.row_count(), self.columns)
     }
 
     pub fn row_count(&self) -> usize {
@@ -102,19 +127,33 @@ impl Changes {
     }
 }
 
-/// Adds the differences of a row to those of each square. `W` is the width of a square in the plane.
+/// Returns a vector for each 16 columns, whose bits are not 0 where rows of `W` samples have differences.
 #[inline(always)]
-fn add_differences<const W: usize>(a: &[u8], b: &[u8], out: &mut [u64], load: impl Fn(&[u8; W]) -> u64) {
-    let load = |bytes: &[u8]| load(bytes.try_into().expect("the chunks have this length"));
-    for ((a, b), out) in a.chunks_exact(W).zip(b.chunks_exact(W)).zip(out) {
-        *out |= load(a) ^ load(b);
+fn differences<const W: usize, const VECTORS: usize>([a, b]: [Samples<'_>; 2], height: usize) -> [u8x16; VECTORS] {
+    let mut all = [u8x16::ZERO; VECTORS];
+    for (a, b) in a.rows::<W>().zip(b.rows::<W>()).take(height) {
+        for (all, (a, b)) in all.iter_mut().zip(vectors(a).zip(vectors(b))) {
+            *all |= a ^ b;
+        }
     }
+    all
 }
 
 /// Returns the bits of a rectangle in a superblock, whose position and size are in squares of 8x8.
 pub fn rectangle_mask((row, column): (usize, usize), (width, height): (usize, usize)) -> u64 {
     let line = (0xFF >> (8 - width)) << column;
     (row..row + height).fold(0, |mask, row| mask | line << (8 * row))
+}
+
+#[cfg(test)]
+impl Changes {
+    /// Compares two pictures of the same size.
+    pub fn compare(&mut self, previous: &PictureView<'_>, current: &PictureView<'_>) {
+        self.start(current.width, current.height).unwrap();
+        for row in 0..current.height / CELL {
+            self.compare_row(previous, current, row);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,7 +181,7 @@ mod tests {
                 height,
             });
             let mut changes = Changes::default();
-            changes.compare(&views[0], &views[1]).unwrap();
+            changes.compare(&views[0], &views[1]);
             changes
         };
         assert_eq!(compare(&planes, &planes).count(), 0);

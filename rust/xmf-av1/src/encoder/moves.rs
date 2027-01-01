@@ -63,6 +63,42 @@ pub struct MoveFinder {
     votes: Table<u32>,
     rows: HashRows,
     lines: LineMatcher,
+    last: Chosen,
+}
+
+/// The squares that the hash chose in the last picture: the next frame often needs them again.
+#[derive(Debug, Clone, Default)]
+struct Chosen {
+    squares: Vec<ChosenSquare>,
+    /// The superblocks whose squares are there.
+    is_known: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChosenSquare {
+    key: u64,
+    x: u16,
+    y: u16,
+}
+
+impl Chosen {
+    /// The table has no room for more.
+    const MOST: usize = 1 << Table::<Position>::BITS;
+
+    fn start(&mut self, superblock_count: usize) -> Result<(), OutOfMemory> {
+        self.squares.clear();
+        reserve(&mut self.squares, Self::MOST)?;
+        self.is_known.clear();
+        resize(&mut self.is_known, superblock_count, true)
+    }
+
+    fn add(&mut self, square: ChosenSquare) {
+        if self.squares.len() < Self::MOST {
+            self.squares.push(square);
+        } else {
+            self.is_known.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,10 +116,17 @@ impl MoveFinder {
             votes: Table::new()?,
             rows: HashRows::default(),
             lines: LineMatcher::default(),
+            last: Chosen::default(),
         })
     }
 
-    /// Returns the most frequent motions in the parts that changed, from the first one.
+    /// Forgets the last picture: the next call of [`Self::find`] is not with the picture after it.
+    pub fn forget(&mut self) {
+        self.last.is_known.clear();
+    }
+
+    /// Returns the most frequent motions in the parts that changed, from the first one. `previous` is the `current` of
+    /// the last call, unless there was a call of [`Self::forget`] since.
     ///
     /// `is_film` says which superblocks to ignore: the squares of a film are never exactly somewhere else.
     pub fn find(
@@ -99,25 +142,52 @@ impl MoveFinder {
         if width < SIDE + LANES + 1 || height < SIDE {
             return Ok(Vec::new());
         }
+        let (superblock_rows, superblock_columns) = changes.size();
+        let is_used = |row: usize, column: usize| changes.superblock(row, column) != 0 && !is_film(row, column);
 
-        for (rows, columns) in changed_areas(changes, &is_film, width, height) {
-            let squares = &mut self.squares;
+        let squares = &mut self.squares;
+        let mut add = |key: u64, x: u16, y: u16| {
+            let position = Position {
+                x,
+                y,
+                is_repeated: false,
+            };
+            if let Some(other) = squares.insert(key, position) {
+                other.is_repeated = true;
+            }
+        };
+        let is_known = |row: usize, column: usize| {
+            let is_known = self.last.is_known.get(row * superblock_columns + column);
+            is_known.is_some_and(|is_known| *is_known)
+        };
+        for square in &self.last.squares {
+            let (row, column) = (usize::from(square.y) / SUPERBLOCK, usize::from(square.x) / SUPERBLOCK);
+            if is_known(row, column) && is_used(row, column) {
+                add(square.key, square.x, square.y);
+            }
+        }
+        let is_missing = |row: usize, column: usize| is_used(row, column) && !is_known(row, column);
+        for (rows, columns) in areas(changes.size(), &is_missing, width, height) {
             self.rows.choose(previous, rows, columns, |x, y| {
-                let position = Position {
-                    x: x as u16,
-                    y: y as u16,
-                    is_repeated: false,
-                };
-                if let Some(other) = squares.insert(square_key(previous.at(x, y)), position) {
-                    other.is_repeated = true;
-                }
-            })?;
+                add(square_key(previous.at(x, y)), x as u16, y as u16);
+            });
+        }
+
+        self.last.start(superblock_rows * superblock_columns)?;
+        for (index, is_known) in self.last.is_known.iter_mut().enumerate() {
+            *is_known = is_used(index / superblock_columns, index % superblock_columns);
         }
         let mut repeated_count = 0;
-        for (rows, columns) in changed_areas(changes, &is_film, width, height) {
-            let (squares, votes) = (&self.squares, &mut self.votes);
+        for (rows, columns) in areas(changes.size(), &is_used, width, height) {
+            let (squares, votes, last) = (&self.squares, &mut self.votes, &mut self.last);
             self.rows.choose(current, rows, columns, |x, y| {
-                let Some(place) = squares.get(square_key(current.at(x, y))) else {
+                let key = square_key(current.at(x, y));
+                last.add(ChosenSquare {
+                    key,
+                    x: x as u16,
+                    y: y as u16,
+                });
+                let Some(place) = squares.get(key) else {
                     return;
                 };
                 repeated_count += u32::from(place.is_repeated);
@@ -129,7 +199,7 @@ impl MoveFinder {
                 if let Some(count) = votes.insert(key, 1) {
                     *count += 1;
                 }
-            })?;
+            });
         }
 
         let mut best: Vec<(u64, u32)> = Vec::new();
@@ -239,22 +309,22 @@ fn line_key(samples: &[u8]) -> Option<u64> {
     (!is_flat).then_some(key ^ key >> 32)
 }
 
-/// Returns the rows and columns of each group of superblocks that changed. Squares can start there.
-fn changed_areas<'a>(
-    changes: &'a Changes,
-    is_film: &'a impl Fn(usize, usize) -> bool,
+/// Returns the rows and columns of each group of superblocks that is used. Squares can start there. The number of columns
+/// is a multiple of 8, as the width.
+fn areas<'a>(
+    (superblock_rows, superblock_columns): (usize, usize),
+    is_used: &'a impl Fn(usize, usize) -> bool,
     width: usize,
     height: usize,
 ) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + 'a {
     let last_x = width - SIDE - LANES;
     let last_y = height - SIDE + 1;
-    (0..changes.row_count()).flat_map(move |row| {
-        let masks = changes.row(row);
-        let is_used = move |column: &usize| masks[*column] != 0 && !is_film(row, *column);
+    (0..superblock_rows).flat_map(move |row| {
+        let is_used = move |column: &usize| is_used(row, *column);
         let mut column = 0;
         std::iter::from_fn(move || {
-            let start = (column..masks.len()).find(is_used)?;
-            column = start + (start..masks.len()).take_while(is_used).count();
+            let start = (column..superblock_columns).find(is_used)?;
+            column = start + (start..superblock_columns).take_while(is_used).count();
             let rows = row * SUPERBLOCK..((row + 1) * SUPERBLOCK).min(last_y);
             Some((rows, start * SUPERBLOCK..(column * SUPERBLOCK).min(last_x)))
         })
@@ -270,14 +340,28 @@ fn square_key(samples: Samples<'_>) -> u64 {
     key ^ key >> 32
 }
 
+/// Columns whose hashes are made together: their rows fit in the fastest cache.
+const GROUP: usize = 512;
+/// Vectors for each row of a group.
+const VECTORS: usize = GROUP / LANES;
+
 /// The last rows of the partial hashes: of 1, 2 and 4 rows of samples.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct HashRows {
-    /// The hash of a part of a row, to make the one of twice as many samples.
-    parts: [Vec<i16>; 2],
-    one: [Vec<i16>; 2],
-    two: [Vec<i16>; 4],
-    four: [Vec<i16>; 8],
+    one: [i16x8; VECTORS],
+    two: [[i16x8; VECTORS]; 2],
+    four: [[i16x8; VECTORS]; 4],
+}
+
+impl Default for HashRows {
+    fn default() -> Self {
+        let row = [i16x8::ZERO; VECTORS];
+        Self {
+            one: row,
+            two: [row; 2],
+            four: [row; 4],
+        }
+    }
 }
 
 impl HashRows {
@@ -288,26 +372,27 @@ impl HashRows {
         rows: Range<usize>,
         columns: Range<usize>,
         mut found: impl FnMut(usize, usize),
-    ) -> Result<(), OutOfMemory> {
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        for start in columns.clone().step_by(GROUP) {
+            self.choose_group(samples, rows.clone(), start..columns.end.min(start + GROUP), &mut found);
+        }
+    }
+
+    fn choose_group(
+        &mut self,
+        samples: Samples<'_>,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        found: &mut impl FnMut(usize, usize),
+    ) {
         /// Odd numbers. The hash of twice as many samples is the one of the first half times a power, plus the other one.
         const ROW_FACTOR: i16 = 0x6A35;
         const COLUMN_FACTOR: i16 = 0x3C6F;
-        const fn squared(factor: i16) -> i16 {
-            factor.wrapping_mul(factor)
-        }
-
-        if rows.is_empty() || columns.is_empty() {
-            return Ok(());
-        }
-        let count = columns.len().next_multiple_of(LANES);
-        // The hashes of the parts need some columns more.
-        for row in &mut self.parts {
-            resize(row, count + LANES, 0)?;
-        }
-        let all = self.one.iter_mut().chain(&mut self.two).chain(&mut self.four);
-        for row in all {
-            resize(row, count, 0)?;
-        }
+        /// Samples after a square that the hashes of a row need.
+        const MARGIN: usize = 2 * LANES;
 
         /// Joins the hashes of the samples before with those of the next ones.
         #[inline(always)]
@@ -316,54 +401,47 @@ impl HashRows {
                 *out = before.wrapping_mul(factor).wrapping_add(*after);
             }
         }
+        let load = |values: &[i16]| i16x8::new(values.try_into().expect("the chunks have 8 values"));
+        let power = |factor: i16, exponent| i16x8::splat(factor.wrapping_pow(exponent));
+        let row_factor = power(ROW_FACTOR, 4);
+        let column_factors = [1, 2, 4].map(|exponent| power(COLUMN_FACTOR, exponent));
+
+        let count = columns.len();
+        let (mut first, mut second) = ([0i16; GROUP + MARGIN], [0i16; GROUP + MARGIN]);
+        let (first, second) = (&mut first[..count + MARGIN - 2], &mut second[..count + MARGIN - 4]);
         for y in rows.start..rows.end + SIDE - 1 {
             let height = y - rows.start;
-            let line = samples.at(columns.start, y).row(0, columns.len() + SIDE + LANES);
-            let [first, second] = &mut self.parts;
+            let line = samples.at(columns.start, y).row(0, count + MARGIN);
             // Differences between samples, so that flat rows give 0.
-            for (out, values) in first.iter_mut().zip(line.windows(3)) {
-                let [a, b, c] = [0, 1, 2].map(|index| i16::from(values[index]));
+            for (((out, a), b), c) in first.iter_mut().zip(line).zip(&line[1..]).zip(&line[2..]) {
+                let [a, b, c] = [a, b, c].map(|sample| i16::from(*sample));
                 *out = (b - a).wrapping_mul(ROW_FACTOR).wrapping_add(c - b);
             }
-            let factor = squared(ROW_FACTOR);
-            join(first, &first[2..], factor, second);
-            join(second, &second[4..], squared(factor), &mut self.one[height % 2]);
+            join(first, &first[2..], ROW_FACTOR.wrapping_pow(2), second);
 
-            let factor = COLUMN_FACTOR;
-            join(
-                &self.one[(height + 1) % 2],
-                &self.one[height % 2],
-                factor,
-                &mut self.two[height % 4],
-            );
-            let factor = squared(factor);
-            join(
-                &self.two[(height + 2) % 4],
-                &self.two[height % 4],
-                factor,
-                &mut self.four[height % 8],
-            );
-            if height + 1 < SIDE {
-                continue;
-            }
-            let factor = i16x8::splat(squared(factor));
-            let (above, below) = (&self.four[(height + 4) % 8], &self.four[height % 8]);
-            let first_row = y + 1 - SIDE;
-            for (group, (above, below)) in above.chunks_exact(LANES).zip(below.chunks_exact(LANES)).enumerate() {
-                let load = |values: &[i16]| i16x8::new(values.try_into().expect("there are 8 values"));
-                let hash = load(above) * factor + load(below);
-                let is_chosen = (hash & i16x8::splat(CHOICE_MASK)).cmp_eq(i16x8::splat(CHOICE));
-                let mut chosen = is_chosen.move_mask();
+            let rows = second.chunks_exact(LANES).zip(second[4..].chunks_exact(LANES));
+            let (one, two, four) = (&mut self.one, &mut self.two[height % 2], &mut self.four[height % 4]);
+            let partial = one.iter_mut().zip(two).zip(four);
+            for (group, ((before, after), ((one, two), four))) in rows.zip(partial).enumerate().take(count / LANES) {
+                let last = std::mem::replace(one, load(before) * row_factor + load(after));
+                let last = std::mem::replace(two, last * column_factors[0] + *one);
+                let last = std::mem::replace(four, last * column_factors[1] + *two);
+                let hash = last * column_factors[2] + *four;
+                let mut chosen = (hash & i16x8::splat(CHOICE_MASK))
+                    .cmp_eq(i16x8::splat(CHOICE))
+                    .move_mask();
+                if height + 1 < SIDE {
+                    continue;
+                }
                 while chosen != 0 {
-                    let x = columns.start + group * LANES + chosen.trailing_zeros() as usize;
-                    if x < columns.end {
-                        found(x, first_row);
-                    }
+                    found(
+                        columns.start + group * LANES + chosen.trailing_zeros() as usize,
+                        y + 1 - SIDE,
+                    );
                     chosen &= chosen - 1;
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -454,6 +532,10 @@ mod tests {
     }
 
     fn find(previous: &[u8], current: &[u8]) -> Vec<Move> {
+        find_with(&mut MoveFinder::new().unwrap(), previous, current)
+    }
+
+    fn find_with(finder: &mut MoveFinder, previous: &[u8], current: &[u8]) -> Vec<Move> {
         let chroma = vec![0; WIDTH * HEIGHT / 4];
         let view = |samples| PictureView {
             planes: [
@@ -465,9 +547,8 @@ mod tests {
             height: HEIGHT,
         };
         let mut changes = Changes::default();
-        changes.compare(&view(previous), &view(current)).unwrap();
+        changes.compare(&view(previous), &view(current));
         let (previous, current) = (Samples::new(previous, WIDTH), Samples::new(current, WIDTH));
-        let mut finder = MoveFinder::new().unwrap();
         finder
             .find(previous, current, (WIDTH, HEIGHT), &changes, |_, _| false)
             .unwrap()
@@ -488,6 +569,54 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn hashes_are_those_of_the_samples() {
+        const SIZE: (usize, usize) = (1104, 20);
+
+        let samples: Vec<_> = page().into_iter().cycle().take(SIZE.0 * SIZE.1).collect();
+        let samples = Samples::new(&samples, SIZE.0);
+        let power = |factor: i16, exponent: usize| factor.wrapping_pow(exponent as u32);
+        let hash = |x: usize, y: usize| {
+            let mut hash = 0i16;
+            for (row, column) in (0..64).map(|index| (index / 8, index % 8)) {
+                let line = samples.row(y + row, SIZE.0);
+                let difference = i16::from(line[x + column + 1]) - i16::from(line[x + column]);
+                let factor = power(0x3C6F, 7 - row).wrapping_mul(power(0x6A35, 7 - column));
+                hash = hash.wrapping_add(difference.wrapping_mul(factor));
+            }
+            hash
+        };
+        let (rows, columns) = (3..13, 64..SIZE.0 - 16);
+        let places = rows.clone().flat_map(|y| columns.clone().map(move |x| (x, y)));
+        let expected: Vec<_> = places.filter(|(x, y)| hash(*x, *y) & CHOICE_MASK == CHOICE).collect();
+        let mut found = Vec::new();
+        HashRows::default().choose(samples, rows, columns, |x, y| found.push((x, y)));
+        found.sort_unstable_by_key(|(x, y)| (*y, *x));
+        assert!(expected.len() > 20);
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn squares_of_the_last_picture_are_kept() {
+        let page = page();
+        let all = (0..HEIGHT, 0..WIDTH);
+        let pages = [
+            page.clone(),
+            moved(&page, all.clone(), 0, 12),
+            // Only a part of what changed before, and then more.
+            moved(&page, (0..90, 100..WIDTH), 0, 24),
+            moved(&page, all, 0, 36),
+        ];
+        let mut finder = MoveFinder::new().unwrap();
+        let mut counts = Vec::new();
+        for pages in pages.windows(2) {
+            let found = find_with(&mut finder, &pages[0], &pages[1]);
+            assert_eq!(found, find(&pages[0], &pages[1]));
+            counts.push(found.len());
+        }
+        assert!(counts.contains(&1), "{counts:?}");
     }
 
     #[test]

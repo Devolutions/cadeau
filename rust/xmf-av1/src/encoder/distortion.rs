@@ -36,6 +36,7 @@ macro_rules! with_width {
         }
     };
 }
+pub(super) use with_width;
 
 /// Sum of the absolute differences of two blocks.
 pub fn sad(a: Samples<'_>, b: Samples<'_>, (width, height): (usize, usize)) -> u32 {
@@ -251,7 +252,7 @@ fn load(values: &[i16]) -> i16x8 {
 
 /// Cuts a row in vectors. Rows of less than 16 samples are completed with zeros.
 #[inline(always)]
-fn vectors<const W: usize>(row: &[u8; W]) -> impl Iterator<Item = u8x16> + '_ {
+pub fn vectors<const W: usize>(row: &[u8; W]) -> impl Iterator<Item = u8x16> + '_ {
     row.chunks(16).map(|part| {
         if let Some(part) = part.first_chunk() {
             u8x16::new(*part)

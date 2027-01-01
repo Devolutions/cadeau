@@ -1,5 +1,6 @@
 //! The pictures that the caller gives, and their copy in the encoder.
 
+use super::analysis::SQUARE;
 use super::changes::PictureView;
 use super::error::EncodeError;
 use super::memory::{filled, OutOfMemory};
@@ -130,6 +131,13 @@ impl Source {
 
     /// Copies an image of the same size. A gray image can also have chroma planes here.
     pub fn copy_from(&mut self, image: &Image<'_>) {
+        for row in 0..self.size.1.div_ceil(SQUARE) {
+            self.copy_row(image, row);
+        }
+    }
+
+    /// Copies a row of squares of 8x8 luma samples. The last one also has the samples that are repeated.
+    pub fn copy_row(&mut self, image: &Image<'_>, row: usize) {
         /// Chroma of gray samples.
         const NO_COLOUR: u8 = 128;
 
@@ -137,18 +145,24 @@ impl Source {
         for p in 0..self.planes.len() {
             let (width, height) = plane_size(self.size, p);
             let stride = self.stride(p);
+            let side = plane_size((0, SQUARE), p).1;
+            let (start, end) = (row * side, (row + 1) * side);
             let copy = &mut self.planes[p];
-            let Some(plane) = image.plane(p).filter(|_| !copy.is_empty()) else {
-                copy.fill(NO_COLOUR);
+            if copy.is_empty() {
                 continue;
-            };
-            for (row, from) in copy
-                .chunks_exact_mut(stride)
-                .zip(plane.data.chunks(plane.stride))
-                .take(height)
-            {
-                row[..width].copy_from_slice(&from[..width]);
-                row[width..].fill(from[width - 1]);
+            }
+            let lines = copy[start * stride..].chunks_exact_mut(stride).take(side);
+            if let Some(plane) = image.plane(p) {
+                let from = plane.data[start * plane.stride..].chunks(plane.stride);
+                for (line, from) in lines.zip(from).take(height - start) {
+                    line[..width].copy_from_slice(&from[..width]);
+                    line[width..].fill(from[width - 1]);
+                }
+            } else {
+                lines.for_each(|line| line.fill(NO_COLOUR));
+            }
+            if end < height {
+                continue;
             }
             let end = height * stride;
             for start in (end..copy.len()).step_by(stride) {

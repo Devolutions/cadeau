@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::costs::{Costs, BIT};
-use super::distortion::{absolute_sum, product, subtract, transformed_sum};
+use super::distortion::{absolute_sum, product, subtract, transformed_sum, with_width};
 use super::memory::{boxed, reserve, resize, Boxed, OutOfMemory};
 use super::quantize::{LevelRange, Quantized, Quantizer};
 use super::samples::Samples;
@@ -371,9 +371,11 @@ impl<'a> BlockWriter<'a> {
             let y = ((block.row - self.origin.0) * 4) >> shift;
             let rows = source.samples[from_y * source.stride + from_x..].chunks(source.stride);
             let out = out.samples[y * out.stride + x..].chunks_mut(out.stride);
-            for (out, row) in out.zip(rows).take(height) {
-                out[..width].copy_from_slice(&row[..width]);
-            }
+            with_width!(width, W => for (out, row) in out.zip(rows).take(height) {
+                // Much faster than a copy whose length is not known.
+                let (out, row) = (out.first_chunk_mut::<W>(), row.first_chunk::<W>());
+                *out.expect("the plane has these columns") = *row.expect("the reference has these columns");
+            })
         }
         true
     }

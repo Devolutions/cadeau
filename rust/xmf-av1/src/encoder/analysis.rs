@@ -206,6 +206,8 @@ pub struct Analysis {
     next_refinement: usize,
     /// The superblocks that have squares to refine.
     refined: Vec<bool>,
+    /// The superblocks that have squares that are not unchanged.
+    changed: Vec<bool>,
     moved_count: usize,
     older_counts: [usize; MAX_OLDER],
     new_count: usize,
@@ -219,15 +221,11 @@ pub struct Analysis {
 impl Analysis {
     /// Looks at the squares that changed, and returns what they need.
     pub fn run(&mut self, pictures: &Pictures<'_>, threads: usize) -> Result<Residuals, OutOfMemory> {
-        (self.columns, self.rows) = (pictures.source.width / SQUARE, pictures.source.height / SQUARE);
-        self.squares.clear();
-        let unchanged = Square {
-            origin: Origin::Unchanged,
-            colours: Colours::ALL,
-            ..Square::OUTSIDE
-        };
-        resize(&mut self.squares, self.columns * self.rows, unchanged)?;
+        self.reset(pictures.source.width / SQUARE, pictures.source.height / SQUARE)?;
         let superblock_count = self.columns.div_ceil(SUPERBLOCK) * self.rows.div_ceil(SUPERBLOCK);
+        for (is_changed, mask) in self.changed.iter_mut().zip(pictures.changes.superblocks()) {
+            *is_changed = *mask != 0;
+        }
         self.refined.clear();
         resize(&mut self.refined, superblock_count, false)?;
         (self.moved_count, self.film_count, self.new_count) = (0, 0, 0);
@@ -261,6 +259,41 @@ impl Analysis {
         Ok(residuals)
     }
 
+    /// Makes all squares unchanged.
+    fn reset(&mut self, columns: usize, rows: usize) -> Result<(), OutOfMemory> {
+        let unchanged = Square {
+            origin: Origin::Unchanged,
+            colours: Colours::ALL,
+            ..Square::OUTSIDE
+        };
+        if (self.columns, self.rows) != (columns, rows) {
+            // They have no size when there is not enough memory.
+            (self.columns, self.rows) = (0, 0);
+            self.squares.clear();
+            resize(&mut self.squares, columns * rows, unchanged)?;
+            let superblock_count = columns.div_ceil(SUPERBLOCK) * rows.div_ceil(SUPERBLOCK);
+            self.changed.clear();
+            resize(&mut self.changed, superblock_count, false)?;
+            (self.columns, self.rows) = (columns, rows);
+            return Ok(());
+        }
+        if columns == 0 {
+            return Ok(());
+        }
+        // Most of them already are.
+        let squares = self.squares.chunks_mut(columns * SUPERBLOCK);
+        for (squares, changed) in squares.zip(self.changed.chunks(columns.div_ceil(SUPERBLOCK))) {
+            for line in squares.chunks_mut(columns) {
+                for (squares, is_changed) in line.chunks_mut(SUPERBLOCK).zip(changed) {
+                    if *is_changed {
+                        squares.fill(unchanged);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Looks at each square that changed.
     fn look_at_all(&mut self, pictures: &Pictures<'_>, threads: usize) -> Result<(), OutOfMemory> {
         /// Threads are only worth it for more squares.
@@ -272,12 +305,17 @@ impl Analysis {
         }
         let films = &self.films;
         let look_at_rows = |(first_row, squares): (usize, &mut [Square])| {
-            for (index, square) in squares.iter_mut().enumerate() {
-                let (row, column) = (first_row + index / columns, index % columns);
-                let mask = pictures.changes.superblock(row / SUPERBLOCK, column / SUPERBLOCK);
-                if mask >> (row % SUPERBLOCK * SUPERBLOCK + column % SUPERBLOCK) & 1 == 1 {
-                    let was_film = films[row / SUPERBLOCK * columns.div_ceil(SUPERBLOCK) + column / SUPERBLOCK];
-                    *square = look(pictures, (row, column), true, was_film);
+            let superblock_row = first_row / SUPERBLOCK;
+            let films = &films[superblock_row * columns.div_ceil(SUPERBLOCK)..];
+            let superblocks = pictures.changes.row(superblock_row).iter().zip(films).enumerate();
+            for (superblock_column, (mask, was_film)) in superblocks.filter(|(_, (mask, _))| **mask != 0) {
+                let first_column = superblock_column * SUPERBLOCK;
+                for (y, line) in squares.chunks_mut(columns).enumerate() {
+                    for (x, square) in line[first_column..].iter_mut().take(SUPERBLOCK).enumerate() {
+                        if mask >> (y * SUPERBLOCK + x) & 1 == 1 {
+                            *square = look(pictures, (first_row + y, first_column + x), true, *was_film);
+                        }
+                    }
                 }
             }
         };
@@ -399,6 +437,7 @@ impl Analysis {
                         self.squares[index] = square;
                         chosen_count += 1;
                         self.refined[superblock] = true;
+                        self.changed[superblock] = true;
                     }
                 }
             }

@@ -165,6 +165,16 @@ impl TileEncoder<'_> {
             if row + SUPERBLOCK <= self.frame.rows && column + SUPERBLOCK <= self.frame.columns {
                 return;
             }
+        } else if let Some(origin) = self.whole_copy(row, column) {
+            self.tree[0].levels[3][0] = Node {
+                square: Square {
+                    origin,
+                    ..Square::default()
+                },
+                choice: Choice::Copy,
+                ..Node::default()
+            };
+            return;
         }
         for index in 0..64 {
             let square = *self.input.analysis.square(row / 2 + index / 8, column / 2 + index % 8);
@@ -240,6 +250,19 @@ impl TileEncoder<'_> {
                 self.tree[0].levels[level][index] = node;
             }
         }
+    }
+
+    /// Returns where the samples of a superblock are, when all of them come from the same place.
+    fn whole_copy(&self, row: usize, column: usize) -> Option<Origin> {
+        let square = |index: usize| {
+            self.input
+                .analysis
+                .square(row / 2 + index / 8, column / 2 + index % 8)
+                .origin
+        };
+        let origin = square(0);
+        let is_copy = !matches!(origin, Origin::New | Origin::Outside);
+        (is_copy && (1..64).all(|index| square(index) == origin)).then_some(origin)
     }
 
     /// Returns the best way to code a square as one block.

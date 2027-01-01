@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::analysis::{Analysis, Pictures};
+use super::analysis::{Analysis, Pictures, SQUARE};
 use super::changes::Changes;
 use super::coding::{Results, TileMemory};
 use super::config::EncoderConfig;
@@ -123,16 +123,25 @@ impl Encoder {
             Some(source) => source,
             None => Source::new(self.config.width as usize, self.config.height as usize, 3)?,
         };
-        image_copy.copy_from(image);
-        let source = image_copy.view();
         let last = self.history.last().filter(|_| !needs_key);
+        if let Some(last) = last {
+            // Both use the samples while they are in the cache.
+            let previous = last.source.view();
+            self.changes.start(previous.width, previous.height)?;
+            for row in 0..previous.height / SQUARE {
+                image_copy.copy_row(image, row);
+                self.changes.compare_row(&previous, &image_copy.view(), row);
+            }
+        } else {
+            image_copy.copy_from(image);
+        }
+        let source = image_copy.view();
         let is_key = last.is_none();
 
         let mut moves = Vec::new();
         let mut older_slots = Vec::new();
         if let Some(last) = last {
             let previous = last.source.view();
-            self.changes.compare(&previous, &source)?;
             let size = (source.width, source.height);
             let analysis = &self.analysis;
             moves = self.move_finder.find(
@@ -145,6 +154,7 @@ impl Encoder {
             older_slots = self.history.find_older(&source, &self.changes);
         } else {
             self.changes.set_all(source.width, source.height)?;
+            self.move_finder.forget();
         }
         let older: Vec<_> = older_slots.iter().filter_map(|slot| self.history.get(*slot)).collect();
         let older_sources: Vec<_> = older.iter().map(|picture| picture.source.view()).collect();
