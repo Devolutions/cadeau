@@ -17,6 +17,11 @@ pub(crate) struct SoundClock {
     rate: u64,
     /// Sound to remove from the start of the stream, in nanoseconds.
     delay: u64,
+    /// The first sample of the stream, since the time 0, when the sound starts later than the file. Otherwise, or when it is not
+    /// known, this is 0.
+    start: u64,
+    /// No packet was decoded yet, so the next one is the first of the stream.
+    is_new: bool,
     /// The last packet, if there was one since the start or the last seek.
     last: Option<Last>,
     /// Where the next packet can also be, in samples since the time 0.
@@ -37,6 +42,8 @@ impl SoundClock {
         Self {
             rate,
             delay,
+            start: 0,
+            is_new: true,
             last: None,
             others: [None; 2],
         }
@@ -44,6 +51,8 @@ impl SoundClock {
 
     /// Forgets where the next packet is, after a hole or before a seek.
     pub(crate) fn forget(&mut self) {
+        // The next packet can be anywhere.
+        self.is_new = false;
         self.last = None;
         self.others = [None; 2];
     }
@@ -105,7 +114,16 @@ impl SoundClock {
         });
         self.others = [None; 2];
 
-        let too_early = delay.saturating_sub(position);
+        if self.is_new {
+            // With less than a packet, there can be another one before the time 0, which the file or its reader left out: the edit
+            // list of an MP4 file can do this. This packet then has sound from its start, which must not be lost.
+            self.start = if position < len_u64 { 0 } else { position };
+            self.is_new = false;
+        } else if position < self.start {
+            // The first packet was not the start of the stream.
+            self.start = 0;
+        }
+        let too_early = self.start.saturating_add(delay).saturating_sub(position);
         let padding = self.to_samples(discard_padding.unsigned_abs());
         let (at_start, at_end) = if discard_padding < 0 {
             (padding, 0)

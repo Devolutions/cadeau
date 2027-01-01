@@ -432,6 +432,11 @@ the delay of the encoder and the padding of WebM.
 - The times of WebM files are rounded to 1 ms, and packets that share a block have the same time. So `sound_clock.rs` of `xmf-media` counts the decoded
   samples, as long as this agrees with the times within 1 ms. When the packets come from the start without a hole, the number of samples to
   remove is then exact. After a seek or a hole, the count starts again from the time of the file.
+- The delay is removed from the first packet, as in FFmpeg, and not from the time 0: the sound can start later than the file. The first
+  packet that a decoder gets is the first one of the track, unless `Reset` was called before it. In that case, the sound is taken to start at 0.
+- This is also the case when the first packet comes less than its own duration after the time 0. In an MP4 file that was cut without encoding
+  it again, the reader leaves out a packet that starts before the first picture, so the next one is not the start of the sound. Nothing tells
+  whether there was one. So when the sound really starts 1 to 19 ms late, 6.5 ms at most are still played before it, at the right time.
 - An empty packet is an error. For `xmf-opus`, it is a lost packet.
 - The codebooks of a Vorbis stream can have 2^20 codes and 2^22 numbers together. More gives `XMF_DECODE_ERROR_TOO_LARGE`. The largest of 88
   files from various encoders have 19413 codes and 85928 numbers, about 50 times less.

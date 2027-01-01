@@ -199,6 +199,82 @@ fn padding_is_removed() {
     assert!(samples == all[..samples.len()]);
 }
 
+#[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
+fn the_delay_is_removed_when_the_sound_starts_late() {
+    for len in [120, 960] {
+        let (private, mut packets) = encode(len, 48_000 / len);
+        let all = Decoder::new(&private, 0, 0).decode_all(&packets);
+        // The second time is the duration of the longest packet.
+        for late in [500 * MS, 20 * MS] {
+            packets.iter_mut().for_each(|packet| packet.time += late);
+            let decoder = Decoder::new(&private, 0, 0);
+            // The second time is after a seek to the start.
+            for _ in 0..2 {
+                let mut position = 0;
+                for packet in &packets {
+                    let (start, samples) = decoder.decode(packet).unwrap();
+                    let expected = late + position as u64 * 1_000_000 / 48;
+                    assert!(
+                        start.abs_diff(expected) <= 1 || samples.is_empty(),
+                        "{len}: {start} {expected}"
+                    );
+                    assert!(samples == all[position * 2..][..samples.len()], "{len} {late}");
+                    position += samples.len() / 2;
+                }
+                assert_eq!(position, all.len() / 2);
+                decoder.reset();
+            }
+            packets.iter_mut().for_each(|packet| packet.time -= late);
+        }
+    }
+}
+
+/// The start of the sound is not known after a seek, a damaged packet, or when the first packet is not the start.
+#[test]
+#[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
+fn only_the_start_has_a_delay() {
+    let (private, packets) = encode(960, 50);
+    let pre_skip = usize::from(StreamHeader::parse(&private).unwrap().pre_skip);
+    let len = |decoder: &Decoder, index: usize| decoder.decode(&packets[index]).unwrap().1.len() / 2;
+
+    let decoder = Decoder::new(&private, 0, 0);
+    decoder.reset();
+    assert_eq!(len(&decoder, 20), 960);
+    decoder.reset();
+    assert_eq!(len(&decoder, 0), 960 - pre_skip);
+
+    let decoder = Decoder::new(&private, 0, 0);
+    let damaged = Packet {
+        time: packets[19].time,
+        discard_padding: 0,
+        data: vec![0xff],
+    };
+    assert_eq!(decoder.decode(&damaged).unwrap_err(), ERROR_DAMAGED);
+    assert_eq!(len(&decoder, 20), 960);
+
+    // A packet was before this one, but it started before the file, as in an MP4 file that was cut.
+    let decoder = Decoder::new(&private, 0, 0);
+    let mut second = Packet {
+        time: 19_979_167,
+        discard_padding: 0,
+        data: packets[1].data.clone(),
+    };
+    let (start, samples) = decoder.decode(&second).unwrap();
+    assert_eq!((start, samples.len() / 2), (13_479_166, 960));
+    second.time = 2 * MS;
+    let decoder = Decoder::new(&private, 0, 0);
+    let (start, samples) = decoder.decode(&second).unwrap();
+    assert_eq!((start, samples.len() / 2), (0, 960 - pre_skip + 96));
+
+    let decoder = Decoder::new(&private, 0, 0);
+    len(&decoder, 20);
+    for (index, expected) in [(10, 960), (20, 960), (0, 960 - pre_skip), (1, 960)] {
+        decoder.reset();
+        assert_eq!(len(&decoder, index), expected, "{index}");
+    }
+}
+
 /// mkvmerge writes such files.
 #[test]
 #[cfg_attr(not(feature = "opus"), ignore = "needs Opus")]
