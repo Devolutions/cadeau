@@ -41,6 +41,8 @@ pub use config::{Area, AreaQuality, DesktopConfig, FrameOptions, MovedArea, View
 
 /// Smallest limit of the size of a slice, in bytes.
 const MIN_SLICE_SIZE: usize = 1000;
+/// Smallest bitrate, if there is one.
+const MIN_BITRATE: u32 = 10_000;
 /// Macroblocks that a thread codes, or captures, at least: below this, waking it takes longer.
 const MIN_CODED_PER_THREAD: usize = 150;
 const MIN_CAPTURED_PER_THREAD: usize = 1000;
@@ -167,7 +169,8 @@ impl DesktopEncoder {
             content: Content::Screen,
             // The level depends on the number of pictures.
             frame_rate: config.frame_rate * view_count as f32,
-            bitrate: config.bitrate,
+            // The level does not depend on a bitrate this low.
+            bitrate: config.bitrate.max(MIN_BITRATE),
             complexity: config.complexity,
             entropy_coding: config.entropy_coding,
             color: config.color,
@@ -909,7 +912,7 @@ fn check(config: &DesktopConfig) -> Result<(), ConfigError> {
     if !config.frame_rate.is_finite() || !(1.0..=60.0).contains(&config.frame_rate) {
         return Err(ConfigError::FrameRate);
     }
-    if config.bitrate < 10_000 || config.bitrate > i32::MAX as u32 / 2 {
+    if config.bitrate != 0 && !(MIN_BITRATE..=i32::MAX as u32 / 2).contains(&config.bitrate) {
         return Err(ConfigError::Bitrate);
     }
     if !(12..=51).contains(&config.min_quantizer) || !(config.min_quantizer..=51).contains(&config.max_quantizer) {

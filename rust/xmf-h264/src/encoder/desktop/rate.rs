@@ -10,6 +10,8 @@ const LEARNING: f32 = 0.5;
 const TRUST_BITS: f32 = 3000.0;
 /// Macroblocks between two changes of the quantizer.
 const PERIOD: u32 = 12;
+/// More bits than any frame can have.
+const NO_LIMIT: f64 = 1e15;
 
 fn step(quantizer: i32) -> f32 {
     STEPS[quantizer.clamp(0, 51) as usize] as f32 / 100.0
@@ -50,11 +52,22 @@ impl Rate {
     pub(super) fn configure(&mut self, bitrate: u32, frame_rate: f32, max_frame_size: Option<usize>) {
         self.bitrate = f64::from(bitrate);
         self.frame_bits = self.bitrate / f64::from(frame_rate);
-        self.limit_bits = max_frame_size.map_or(self.bitrate / 8.0, |bytes| bytes as f64 * 8.0);
+        let limit = if bitrate == 0 { NO_LIMIT } else { self.bitrate / 8.0 };
+        self.limit_bits = max_frame_size.map_or(limit, |bytes| bytes as f64 * 8.0);
     }
 
     /// The budget of a frame at this time, in milliseconds.
     pub(super) fn budget(&mut self, time: i64) -> Budget {
+        if self.bitrate == 0.0 {
+            self.waiting = 0.0;
+            self.last_time = Some(time);
+            let target = (self.limit_bits * 0.9) as f32;
+            return Budget {
+                target,
+                spare: target,
+                limit: self.limit_bits as f32,
+            };
+        }
         if let Some(last) = self.last_time {
             let elapsed = time.saturating_sub(last).max(0) as f64 / 1000.0;
             self.waiting = (self.waiting - elapsed * self.bitrate).max(0.0);
@@ -189,6 +202,21 @@ mod tests {
         assert_eq!(rate.budget(2000), first);
         // The time does not go back.
         assert_eq!(rate.budget(0), first);
+    }
+
+    #[test]
+    fn without_a_bitrate_only_the_size_of_a_frame_counts() {
+        let mut rate = Rate::new();
+        rate.configure(0, 25.0, None);
+        let first = rate.budget(1000);
+        rate.add(100_000_000);
+        assert_eq!(rate.budget(1000), first);
+        assert_eq!(Model::new().quantizer(1e12, first.target, [20, 40]), 20);
+        rate.configure(0, 25.0, Some(10_000));
+        assert_eq!(rate.budget(1000).limit as i32, 80_000);
+        // What was sent before does not count against a new bitrate.
+        rate.configure(8_000_000, 25.0, None);
+        assert_eq!(rate.budget(1000).limit as i32, 1_000_000);
     }
 
     #[test]

@@ -70,7 +70,7 @@ fn wrong_settings_are_refused() {
     check(|config| config.width = 15, ConfigError::Size);
     check(|config| config.frame_rate = 0.5, ConfigError::FrameRate);
     check(|config| config.frame_rate = f32::NAN, ConfigError::FrameRate);
-    check(|config| config.bitrate = 0, ConfigError::Bitrate);
+    check(|config| config.bitrate = 9_999, ConfigError::Bitrate);
     check(|config| config.bitrate = u32::MAX, ConfigError::Bitrate);
     check(|config| config.min_quantizer = 11, ConfigError::Quantizer);
     check(|config| config.min_quantizer = 45, ConfigError::Quantizer);
@@ -80,7 +80,7 @@ fn wrong_settings_are_refused() {
 
     let mut encoder = new_encoder(|_| ());
     let before = encoder.config().clone();
-    assert_eq!(encoder.set_rate(0, 30.0, None), Err(ConfigError::Bitrate));
+    assert_eq!(encoder.set_rate(1, 30.0, None), Err(ConfigError::Bitrate));
     assert_eq!(encoder.set_quality(30, 20), Err(ConfigError::Quantizer));
     assert_eq!(encoder.config(), &before);
     let small = Desktop::new(Scene::Typing, [624, 368]);
@@ -209,6 +209,47 @@ fn a_moved_window_costs_little() {
     };
     let [without, with] = [false, true].map(encode_all);
     assert!(with < 25_000 && without < 25_000, "{with} {without}");
+}
+
+#[test]
+fn the_quality_can_be_fixed() {
+    for threads in [1, 4] {
+        let mut encoder = new_encoder(|config| {
+            config.bitrate = 0;
+            config.min_quantizer = 20;
+            config.threads = threads;
+        });
+        for scene in scenes::SCENES {
+            let mut desktop = Desktop::new(scene, SIZE);
+            // The time does not count.
+            for _ in 0..8 {
+                desktop.step();
+                let packet = encoder.encode(&image(&desktop), 0, &FrameOptions::default());
+                if let Some(packet) = packet.expect("the frame is valid") {
+                    assert!(
+                        packet.is_complete && packet.quantizer <= 20,
+                        "{scene:?} {}",
+                        packet.quantizer
+                    );
+                }
+            }
+        }
+        // A bitrate and back.
+        encoder.set_rate(300_000, 30.0, None).expect("valid settings");
+        let mut desktop = Desktop::new(Scene::NewScreen, SIZE);
+        let size = encode(&mut encoder, &desktop, 0, &FrameOptions::default());
+        assert!(size <= 300_000 / 64, "{size}");
+        encoder.set_rate(0, 30.0, None).expect("valid settings");
+        desktop.step();
+        assert!(encode(&mut encoder, &desktop, 0, &FrameOptions::default()) > size);
+        // What did not change since gets the best quality in a few frames.
+        let mut count = 0;
+        while !encoder.is_complete(xmf_h264::View::Main) {
+            encode(&mut encoder, &desktop, 0, &FrameOptions::default());
+            count += 1;
+            assert!(count <= 16);
+        }
+    }
 }
 
 #[test]

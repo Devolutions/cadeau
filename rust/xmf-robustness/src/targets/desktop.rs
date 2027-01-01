@@ -159,7 +159,10 @@ pub(crate) fn desktop(data: &[u8]) {
         0x40 => Complexity::Medium,
         _ => Complexity::High,
     };
-    config.bitrate = 10_000 + u32::from(input.u16()) * 100;
+    config.bitrate = match input.u16() {
+        0 => 0,
+        rate => 10_000 + u32::from(rate) * 100,
+    };
     config.refresh_frames = u32::from(input.byte());
     let mut session = Session {
         max_slice_size: config.max_slice_size,

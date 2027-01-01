@@ -14,9 +14,12 @@ pub struct DesktopConfig {
     pub height: u32,
     /// Largest number of frames per second, from 1 to 60. A frame of average size has the bits of this part of a second.
     pub frame_rate: f32,
-    /// Number of bits per second that the connection can carry.
+    /// Number of bits per second that the connection can carry, or 0 for a fixed quality: everything that changes then has
+    /// the quantizer `min_quantizer` at once, unless `max_frame_size` limits the frame. The level of the stream depends on
+    /// the bitrate that the encoder starts with. With 0, it only depends on the size and the frame rate.
     pub bitrate: u32,
-    /// Largest size of a frame, in bytes, or `None` for an eighth of a second of the bitrate.
+    /// Largest size of a frame, in bytes, or `None` for an eighth of a second of the bitrate, and for no limit without a
+    /// bitrate.
     ///
     /// What does not fit is in the next frames. The limit is lower while the connection still has to carry the previous
     /// frames, so that `bitrate` is never exceeded for long. A key frame can be larger if the limit is below about 12 bits for each
