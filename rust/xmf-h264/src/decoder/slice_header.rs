@@ -144,6 +144,16 @@ impl SliceHeader {
         if is_idr && frame_number != 0 {
             return Err(corrupt("invalid frame number of an IDR picture"));
         }
+        if sequence.allows_fields {
+            if reader.flag() {
+                return Err(DecodeError::Unsupported("interlaced pictures"));
+            }
+            if picture.slice_groups.is_some() {
+                return Err(DecodeError::Unsupported(
+                    "slice groups in a stream that can be interlaced",
+                ));
+            }
+        }
         let idr = if is_idr {
             Some(reader.unsigned_up_to(65535, "invalid IDR picture id")?)
         } else {

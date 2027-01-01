@@ -19,6 +19,8 @@ pub struct SequenceSet {
     pub allows_frame_number_gaps: bool,
     pub mb_width: u32,
     pub mb_height: u32,
+    /// Whether each slice says if it is a part of a frame or of a field. Only frames are supported.
+    pub allows_fields: bool,
     pub direct_8x8_inference: bool,
     pub crop: Crop,
     pub color: ColorInfo,
@@ -107,21 +109,32 @@ impl SequenceSet {
         let allows_frame_number_gaps = reader.flag();
         // Enough for any level, and small enough for all the calculations.
         let mb_width = reader.unsigned_up_to(4095, "invalid width")? + 1;
-        let mb_height = reader.unsigned_up_to(4095, "invalid height")? + 1;
-        let frames_only = reader.flag();
-        if !frames_only {
-            return Err(DecodeError::Unsupported("interlaced pictures"));
+        let mut mb_height = reader.unsigned_up_to(4095, "invalid height")? + 1;
+        let allows_fields = !reader.flag();
+        if allows_fields {
+            // The height was the one of a field.
+            mb_height *= 2;
+            if mb_height > 4096 {
+                return Err(corrupt("invalid height"));
+            }
+            // Whether the macroblocks can choose between frames and fields.
+            if reader.flag() {
+                return Err(DecodeError::Unsupported("interlaced pictures"));
+            }
         }
         let direct_8x8_inference = reader.flag();
+        if allows_fields && !direct_8x8_inference {
+            return Err(corrupt("invalid direct prediction"));
+        }
         let mut crop = Crop::default();
         if reader.flag() {
-            let max = [mb_width * 8, mb_height * 8];
-            let mut side = |max| Ok(2 * reader.unsigned_up_to(max, "invalid cropping")?);
+            let unit = if allows_fields { 4 } else { 2 };
+            let mut side = |size, unit| Ok(unit * reader.unsigned_up_to(size / unit, "invalid cropping")?);
             crop = Crop {
-                left: side(max[0])?,
-                right: side(max[0])?,
-                top: side(max[1])?,
-                bottom: side(max[1])?,
+                left: side(mb_width * 16, 2)?,
+                right: side(mb_width * 16, 2)?,
+                top: side(mb_height * 16, unit)?,
+                bottom: side(mb_height * 16, unit)?,
             };
             if crop.left + crop.right >= mb_width * 16 || crop.top + crop.bottom >= mb_height * 16 {
                 return Err(corrupt("invalid cropping"));
@@ -151,6 +164,7 @@ impl SequenceSet {
             allows_frame_number_gaps,
             mb_width,
             mb_height,
+            allows_fields,
             direct_8x8_inference,
             crop,
             color,

@@ -87,6 +87,8 @@ A packet is a whole access unit. openh264 also takes the NAL units one by one.
 
 Progressive streams of 4:2:0 with 8 bits per sample: I, P and B slices, CAVLC and CABAC, samples without coding (`I_PCM`), transforms of 8x8, scaling lists, explicit and implicit weights, spatial and temporal direct prediction, several slices, slice groups and slices in any order, up to 16 references with reordering, marking commands and long-term references, skipped frame numbers, and cropping. Redundant slices are ignored.
 
+A sequence can allow interlaced pictures, as those of some cameras do, if all its pictures are frames. Streams of the encoders of Intel, Media Foundation and x264 were compared with FFmpeg 9.1, with and without B-frames, intra refresh and several slices.
+
 A stream can start with a key frame, or with a recovery point message. In the second case, the first frames are not given: they come once the pictures are right.
 
 48 of the 55 streams of the folder `res` of openh264 give the same samples as openh264, in the same order. The others are the 6 streams with temporal direct prediction and the one without a base layer, see below. The test `streams_decode_like_the_reference` checks this.
@@ -115,7 +117,7 @@ The others, where what is said about openh264 comes from its source:
 ## Left out
 
 - The layers of scalable and multiview streams (SVC and MVC): NAL units of types 14, 15 and 20 are ignored. `sps_subsetsps_bothVUI.264` only has such a layer, so it gives no frame, where openh264 gives one.
-- Interlaced streams, data partitions, switching slices, lossless macroblocks, other chroma formats and more than 8 bits per sample: `Unsupported`.
+- Interlaced pictures, data partitions, switching slices, lossless macroblocks, other chroma formats and more than 8 bits per sample: `Unsupported`.
 - `DecodeParser`, the statistics and the other options.
 - Threads.
 

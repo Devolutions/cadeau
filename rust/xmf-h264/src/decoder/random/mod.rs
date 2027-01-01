@@ -183,13 +183,18 @@ impl Maker {
         out.flag(false);
         out.unsigned(size[0] - 1);
         out.unsigned(size[1] - 1);
-        out.flag(true);
-        out.flag(random.chance(50)); // Direct blocks of 8x8.
+        // Pictures that could be fields, but are frames. This doubles the height, and needs direct blocks of 8x8.
+        let allows_fields = !self.features.has_groups && random.chance(30);
+        out.flag(!allows_fields);
+        if allows_fields {
+            out.flag(false);
+        }
+        out.flag(allows_fields || random.chance(50)); // Direct blocks of 8x8.
         let is_cropped = random.chance(30);
         out.flag(is_cropped);
         if is_cropped {
-            for _ in 0..4 {
-                out.unsigned(random.below(4));
+            for max in [4, 4, 3, 3] {
+                out.unsigned(random.below(max));
             }
         }
         // Usability information, for the number of pictures to reorder.
@@ -314,6 +319,9 @@ impl Maker {
         out.unsigned(kind);
         out.unsigned(0);
         out.put(picture.frame_number, 4);
+        if self.decoder.sets.sequences[0].allows_fields {
+            out.flag(false);
+        }
         if picture.is_idr {
             out.unsigned(picture.idr_id);
         }
