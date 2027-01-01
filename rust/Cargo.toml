@@ -24,7 +24,6 @@ members = [
   "xmf-color",
   "xmf-media",
   "xmf-xpp",
-  "xmf-rdp",
   "xmf-stream",
   "xmf-ffi",
   "xpp-ffi",

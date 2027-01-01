@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use xmf_h264::access_units;
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
 use xmf_opus::{Channels, SampleRate, StreamHeader};
-use xmf_rdp::{Codec, Message, Rect, Region};
 use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
 use xmf_webm::{
     Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, FrameHasher, FrameSigner,
@@ -52,7 +51,7 @@ fn h264_packets(crate_name: &str, name: &str) -> Vec<Vec<u8>> {
 
 /// The start of a valid stream, for the decoders that got damaged packets before.
 pub(crate) mod clean {
-    use super::{h264_packets, ivf, rdp_messages, Codec};
+    use super::{h264_packets, ivf};
 
     fn start(mut packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         packets.truncate(2);
@@ -71,16 +70,6 @@ pub(crate) mod clean {
         start(ivf("xmf-av1", "screen.ivf"))
     }
 
-    /// Messages of [`Codec::Avc444`].
-    pub(crate) fn rdp() -> Vec<Vec<u8>> {
-        start(
-            rdp_messages(Codec::Avc444, 1)
-                .into_iter()
-                .map(|(_, message)| message)
-                .collect(),
-        )
-    }
-
     pub(crate) fn h264() -> Vec<Vec<u8>> {
         start(h264_packets("xmf-h264", "test_vd_1d.264"))
     }
@@ -88,121 +77,6 @@ pub(crate) mod clean {
     pub(crate) fn h264_low_delay() -> Vec<Vec<u8>> {
         h264()
     }
-}
-
-/// Size of the pictures of [`rdp`].
-pub(crate) const RDP_SIZE: (usize, usize) = (128, 96);
-
-/// Encodes the views of moving squares, and makes messages with them. Each has the number of its codec in the target.
-fn rdp_messages(codec: Codec, number: u8) -> Vec<(u8, Vec<u8>)> {
-    let (width, height) = RDP_SIZE;
-    let size = [width, height].map(|len| u32::try_from(len).expect("the picture is small"));
-    let mut encoder =
-        xmf_h264::Encoder::new(xmf_h264::EncoderConfig::new(size[0], size[1])).expect("the size is valid");
-    let mut view = |time: usize| {
-        let samples = |width: usize, height: usize| -> Vec<u8> {
-            let rows = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
-            rows.map(|(x, y)| ((x + 3 * time) / 9 * 31 + (y + time) / 11 * 57).to_le_bytes()[0])
-                .collect()
-        };
-        let (luma, chroma) = (samples(width, height), samples(width / 2, height / 2));
-        let plane = |data, stride| xmf_h264::ImagePlane { data, stride };
-        let planes = [
-            plane(&luma[..], width),
-            plane(&chroma, width / 2),
-            plane(&chroma, width / 2),
-        ];
-        let image = xmf_h264::Image::new(size[0], size[1], planes).expect("the planes are complete");
-        let packet = encoder.encode(&image, 0, xmf_h264::FrameFlags::default());
-        let packet = packet.expect("the picture is valid").expect("no picture is left out");
-        packet.data.to_vec()
-    };
-    let region = |x, y, width, height| Region {
-        rect: Rect { x, y, width, height },
-        quantizer: 26,
-        is_progressive: false,
-        quality: 90,
-    };
-    let whole = [region(0, 0, width, height)];
-    let parts = [region(16, 0, 32, 48), region(64, 32, 16, 16), region(3, 70, 100, 9)];
-    let mut messages = Vec::new();
-    for time in 0..4 {
-        let mut message = Vec::new();
-        let main = view(4 * time);
-        let written = if codec == Codec::Avc420 {
-            Message::write_main(codec, &parts, &main, &mut message)
-        } else if time % 2 == 0 {
-            Message::write_both(codec, (&whole, &main), (&parts, &view(4 * time + 1)), &mut message)
-        } else {
-            let mut first = Vec::new();
-            Message::write_main(codec, &parts, &main, &mut first).expect("the regions are valid");
-            messages.push((number, first));
-            Message::write_auxiliary(codec, &parts, &view(4 * time + 1), &mut message)
-        };
-        written.expect("the regions are valid");
-        messages.push((number, message));
-    }
-    messages
-}
-
-pub(crate) fn rdp() -> Vec<Seed> {
-    let codecs = [(Codec::Avc420, 0), (Codec::Avc444, 1), (Codec::Avc444V2, 2)];
-    let streams = codecs.map(|(codec, number)| rdp_messages(codec, number));
-    // Each stream alone, on surfaces of other sizes, then all of them on the same surface.
-    let mut seeds = Vec::new();
-    for (options, sizes) in [(0, 0), (1, 4), (2, 8)] {
-        for stream in &streams {
-            let mut writer = PacketWriter::new(&[options]);
-            stream
-                .iter()
-                .for_each(|(kind, message)| writer.add(kind | sizes, message));
-            seeds.push(writer.into_seed());
-        }
-    }
-    let mut writer = PacketWriter::default();
-    streams
-        .iter()
-        .flatten()
-        .for_each(|(kind, message)| writer.add(*kind, message));
-    seeds.push(writer.into_seed());
-    seeds
-}
-
-/// Drawings for the server of RDP, for each codec with a fixed quality and with a bitrate.
-pub(crate) fn rdp_server() -> Vec<Seed> {
-    let area = |x: u8, y: u8, right: u8, bottom: u8| [x, 0, y, 0, right, 0, bottom, 0];
-    let mut seeds = Vec::new();
-    for codec in 0..3 {
-        for options in [2, 3, 12, 1] {
-            let mut data = vec![codec, 70, 0, 45, 0, options];
-            if options & 6 == 0 {
-                data.extend([40, 0]);
-            }
-            let mut starts = Vec::new();
-            let mut add = |action: &[u8]| {
-                starts.push(data.len());
-                data.push(33); // Milliseconds.
-                data.extend(action);
-            };
-            for i in 0..4 {
-                add(&[
-                    &[4][..],
-                    &area(5 * i, 9 * i, 30 + 8 * i, 20 + 4 * i),
-                    &[60 * i, 200, 17 * i, 0],
-                ]
-                .concat());
-                add(&[3]);
-                add(&[if i == 2 { 1 } else { 2 }]);
-            }
-            if options == 1 {
-                add(&[&[7][..], &area(3, 3, 60, 41), &[1, 2, 3, 4]].concat());
-                add(&[3]);
-                add(&[0]);
-            }
-            seeds.push(Seed { data, starts });
-        }
-    }
-    seeds
 }
 
 /// Makes inputs from the packets of streams: a whole one, its first packet, and its start with other options.

@@ -22,7 +22,6 @@ xmf-media = { path = "../xmf-media" }
 xmf-bitstream = { path = "../xmf-bitstream" }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus" }
-xmf-rdp = { path = "../xmf-rdp" }
 xmf-vorbis = { path = "../xmf-vorbis" }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }

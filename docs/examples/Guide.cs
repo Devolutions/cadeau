@@ -26,11 +26,10 @@ Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 byte[] signingKey = new byte[XmfWebMSignature.KeySize]; // A real key is random too.
 RecordSigned("guide-signed.webm", signingKey);
-bool isServed = Serve();
 bool isUnchanged = IsUnchanged("guide-signed.webm", XmfWebMSignature.GetPublicKey(signingKey));
 
 pin.Free();
-bool success = count == 100 && transparentCount > 0 && isServed && isUnchanged;
+bool success = count == 100 && transparentCount > 0 && isUnchanged;
 Console.WriteLine(success ? "success" : "failure");
 return success ? 0 : 1;
 
@@ -229,61 +228,6 @@ void Hide(string path, string outputPath)
     {
         Console.WriteLine("Some texts of this time are still there.");
     }
-}
-
-// Sends a surface to a remote desktop, and compares what the client shows.
-bool Serve()
-{
-    const ulong Millisecond = 1_000_000;
-
-    using var client = new XmfRdpClient();
-    byte[] surface = new byte[pixels.Length];
-    int refreshed = 0;
-
-    void RefreshWindow(XmfRdpRect rect) => refreshed += rect.Width > 0 ? 1 : 0;
-
-    void Receive(byte[] data)
-    {
-        // After an exception, nothing is drawn, and the next messages fail until a key frame.
-        client.Decode(XmfRdpCodec.Avc444V2, data, surface, Width, Height, Step);
-        foreach (XmfRdpRect rect in client.GetRects())
-        {
-            RefreshWindow(rect);
-        }
-    }
-
-    // A real program sends the message to the client through the network.
-    void Send(XmfRdpRect bounds, byte[] data) => Receive(data);
-
-    var config = new XmfRdpServerConfig { Codec = XmfRdpCodec.Avc444V2, Width = Width, Height = Height };
-    config.LateAuxiliaryView = true; // What moves needs less time and fewer bits.
-    using var server = new XmfRdpServer(config);
-    for (int i = 0; i < 100; i++)
-    {
-        Draw(i);
-        var changed = new XmfRdpRect(0, 100, Width, 100); // It can be larger than what really changed.
-        XmfRdpMessage message = server.Encode(pixels, Step, new[] { changed }, (ulong)i * 33 * Millisecond);
-        if (message != null)
-        {
-            Send(message.Bounds, message.Data);
-        }
-    }
-
-    // The surface is still now. This sends the details of the colors.
-    if (server.Refine(3500 * Millisecond) is XmfRdpMessage last)
-    {
-        Send(last.Bounds, last.Data);
-    }
-
-    for (int i = 0; i < pixels.Length; i++)
-    {
-        if (i % 4 != 3 && Math.Abs(surface[i] - pixels[i]) > 16)
-        {
-            return false;
-        }
-    }
-
-    return refreshed > 0;
 }
 
 void Encrypt(string path, string outputPath, byte[] key)

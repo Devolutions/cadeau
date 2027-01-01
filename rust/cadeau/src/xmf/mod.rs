@@ -8,7 +8,6 @@ pub mod mp4;
 pub mod muxer;
 pub mod preview;
 mod progress;
-pub mod rdp;
 pub mod recorder;
 pub mod redactor;
 pub mod signature;

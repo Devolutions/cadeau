@@ -1672,7 +1672,6 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
- "xmf-rdp",
  "xmf-sign",
  "xmf-stream",
  "xmf-vorbis",
@@ -1752,14 +1751,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xmf-rdp"
-version = "0.0.0"
-dependencies = [
- "xmf-color",
- "xmf-h264",
-]
-
-[[package]]
 name = "xmf-robustness"
 version = "0.0.0"
 dependencies = [
@@ -1770,7 +1761,6 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
- "xmf-rdp",
  "xmf-vorbis",
  "xmf-vp8",
  "xmf-vp9",

@@ -19,7 +19,7 @@ Without CMake, define `XPP_STATIC` on Windows, and link the system libraries tha
 
 libxmf reads and writes images, and records, plays and edits videos. It is a shared library with a C interface, whose headers are in `libxmf`, and in `include/xmf` once installed, so that an application can also load it while it runs, only when it needs it. It is written in Rust, with its own codecs. The functions are also in the crate [cadeau](rust/cadeau/README.md) for Rust, and in the package `Devolutions.Cadeau` for .NET.
 
-[The guide](docs/guide.md) has examples in C, Rust and C#: record, record live, decode, make a thumbnail, cut, repair, and send a screen to a remote desktop.
+[The guide](docs/guide.md) has examples in C, Rust and C#: record, record live, decode, make a thumbnail, cut and repair.
 
 | | Formats |
 | --- | --- |
