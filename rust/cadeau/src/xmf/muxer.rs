@@ -62,7 +62,8 @@ pub fn webm_remux_with(
 /// Copies the MP4 file at `input_path`, which may not have been finished, to a new file at `output_path`, with its index at
 /// the start. Players can then seek as soon as they have the start of the file.
 ///
-/// Only the first video track is copied.
+/// The copy of a file of another program has all its tracks, with any codec, and its chapters, tags and dates. Encrypted
+/// files cannot be copied.
 pub fn mp4_remux(input_path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> Result<(), MuxerError> {
     let (input_path, output_path) = to_c_paths(input_path.as_ref(), output_path.as_ref())?;
     // SAFETY: input_path and output_path are valid C strings (null-terminated char arrays).

@@ -257,6 +257,12 @@ fn info_reads_mp4_files_of_other_programs() {
     let text = with_file("info", &path, &[]);
     text.check_success();
     assert!(text.stdout.contains("Video, HEVC, 160x96"), "{}", text.stdout);
+
+    let output = folder.path("copy.mp4");
+    to_file("remux", &path, &output, &[]).check_success();
+    let copy = with_file("info", &output, &[]);
+    let lines = |text: &str| text.lines().skip(2).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(lines(&copy.stdout), lines(&text.stdout));
 }
 
 #[test]

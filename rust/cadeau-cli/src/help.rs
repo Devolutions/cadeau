@@ -310,8 +310,8 @@ Options:
   -h, --help              Prints this text
 
 This is for recordings that were interrupted, or that a browser made. The copy
-has everything: sound, events, tags and chapters. MP4 files only keep their
-first video track, their first sound in Opus, their events and their tags.
+has everything: sound, events, tags and chapters. This also works for the MP4
+files of other programs, with any codec.
 
 The copy of a Matroska file (.mkv) keeps all its tracks if its name ends with
 .mkv, .mka or .mks: also subtitles of any kind, and compressed ones. Attached

@@ -2,9 +2,87 @@
 
 use std::io::Cursor;
 
-use xmf_mp4::file::{Packet, Reader};
+use xmf_mp4::file::{Layout, Packet, Reader, Track, WriteError};
 
 use crate::input::Input;
+
+/// The packets of each track: duration, whether it is a key frame, and data.
+type Packets = Vec<Vec<(u64, bool, Vec<u8>)>>;
+
+/// Copies the file, and reads the copy.
+pub(crate) fn mp4_copy(data: &[u8]) {
+    let mut input = Input(data);
+    let layout = match input.byte() % 3 {
+        0 => Layout::IndexFirst,
+        1 => Layout::IndexLast,
+        _ => Layout::Fragments {
+            min_duration_ns: 1 << (input.byte() % 40),
+        },
+    };
+    let file = input.0;
+    let Ok(mut reader) = Reader::new(Cursor::new(file)) else {
+        return;
+    };
+    let mut packets = read_all(&mut reader);
+    // The durations of fragments are on 31 bits. The times that follow then change too.
+    let is_too_long = |track: &Track| track.duration() > u64::from(u32::MAX / 2);
+    let has_durations = !(matches!(layout, Layout::Fragments { .. }) && reader.tracks().iter().any(is_too_long));
+    let mut movie = reader.into_movie();
+    let copy = match movie.write(Vec::new(), layout) {
+        Ok(copy) => copy,
+        Err(WriteError::NoPackets) => {
+            assert!(packets.iter().all(Vec::is_empty), "there are packets");
+            return;
+        }
+        Err(WriteError::External | WriteError::Encrypted | WriteError::TooLarge) => return,
+        Err(error) => panic!("the packets are not copied: {error}"),
+    };
+    assert!(
+        copy.len() <= 512 * file.len() + 1024,
+        "{} bytes from {}",
+        copy.len(),
+        file.len()
+    );
+    let mut reader = Reader::new(Cursor::new(&copy[..])).expect("the copy is valid");
+    let mut copied = read_all(&mut reader);
+    if !has_durations {
+        let all = packets.iter_mut().chain(&mut copied).flatten();
+        all.for_each(|(duration, ..)| *duration = 0);
+    }
+    if packets.iter().map(Vec::len).sum::<usize>() > copy.len() / 2 {
+        // The reader does not accept so many empty packets.
+        return;
+    }
+    assert_eq!(copied.len(), packets.len(), "tracks are missing");
+    for (track, (packets, copied)) in packets.iter().zip(&copied).enumerate() {
+        assert_eq!(copied.len(), packets.len(), "packets of track {track}, {layout:?}");
+        let changed = packets.iter().zip(copied).position(|(packet, copied)| packet != copied);
+        if let Some(position) = changed {
+            let describe = |(duration, is_keyframe, data): &(u64, bool, Vec<u8>)| (*duration, *is_keyframe, data.len());
+            let (packet, copied) = (describe(&packets[position]), describe(&copied[position]));
+            panic!("packet {position} of track {track} was {packet:?}, and is {copied:?}, {layout:?}");
+        }
+    }
+}
+
+/// Reads the packets of each track. Those of sound without compression become one, since their limits depend on where they are in the file.
+fn read_all(reader: &mut Reader<Cursor<&[u8]>>) -> Packets {
+    let is_pcm = |track: &Track| track.entries.iter().any(|entry| entry.pcm_format().is_some());
+    let is_pcm: Vec<bool> = reader.tracks().iter().map(is_pcm).collect();
+    let mut packets: Packets = vec![Vec::new(); is_pcm.len()];
+    while let Some(packet) = reader.next_packet().expect("the packets are in the file") {
+        let duration = u64::from(packet.duration);
+        let track = &mut packets[packet.track];
+        match track.last_mut() {
+            Some((total, true, data)) if is_pcm[packet.track] && packet.is_keyframe => {
+                *total += duration;
+                data.extend_from_slice(packet.data);
+            }
+            _ => track.push((duration, packet.is_keyframe, packet.data.to_vec())),
+        }
+    }
+    packets
+}
 
 /// Reads all the packets, then moves around.
 pub(crate) fn mp4_file(data: &[u8]) {

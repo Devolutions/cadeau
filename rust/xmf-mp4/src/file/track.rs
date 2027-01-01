@@ -78,6 +78,8 @@ pub struct Track {
     pub id: u32,
     /// What it has.
     pub kind: MediaKind,
+    /// Type of what handles it, which is more precise than the kind: there are several ones for text.
+    pub handler: [u8; 4],
     /// Units per second of its times.
     pub timescale: u32,
     /// Descriptions of its samples. Most tracks have one.
@@ -90,6 +92,8 @@ pub struct Track {
     pub alternate_group: u16,
     /// How to show the pictures.
     pub display: Display,
+    /// Which one is in front of the others. The lowest number is the first one.
+    pub layer: i16,
     /// Volume, with 8 bits after the point.
     pub volume: u16,
     /// Language, as `eng` or as `en-US`, if the file tells it.
@@ -111,6 +115,24 @@ pub struct Track {
     /// Whether all the packets are key frames.
     pub(crate) has_only_key_frames: bool,
     pub(crate) is_external: bool,
+    pub(super) extras: TrackExtras,
+}
+
+/// What this crate does not know in a track, or does not need: boxes that a copy keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct TrackExtras {
+    /// Flags of the track, besides whether it is enabled.
+    pub(super) flags: u32,
+    /// Version of the list of sample entries.
+    pub(super) entries_version: u8,
+    /// In the `trak`.
+    pub(super) track: Vec<Vec<u8>>,
+    /// In the `udta` of the `trak`.
+    pub(super) data: Vec<Vec<u8>>,
+    /// In the `mdia`.
+    pub(super) media: Vec<Vec<u8>>,
+    /// In the `minf`. This has the header for the type of track, such as `vmhd`.
+    pub(super) information: Vec<Vec<u8>>,
 }
 
 impl Track {
@@ -167,6 +189,19 @@ impl Track {
             time
         }
     }
+}
+
+/// Packs a language in three letters. Returns `None` for other forms.
+pub(super) fn pack_language(name: &str) -> Option<u16> {
+    let &[a, b, c] = name.as_bytes() else {
+        return None;
+    };
+    let is_valid = [a, b, c].iter().all(u8::is_ascii_lowercase);
+    is_valid.then(|| {
+        [a, b, c]
+            .iter()
+            .fold(0, |code, letter| code << 5 | u16::from(letter - 0x60))
+    })
 }
 
 /// Returns the name of a language of old QuickTime files.

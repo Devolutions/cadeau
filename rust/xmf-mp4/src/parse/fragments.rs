@@ -168,6 +168,7 @@ fn read_track_fragment<R: Read + Seek>(
         }
     }
 
+    let first = track.index.len();
     let mut offset = base;
     let mut is_complete = true;
     source.for_each_child(parent.start, parent.end, |source, element| {
@@ -183,6 +184,7 @@ fn read_track_fragment<R: Read + Seek>(
         }
         Ok(())
     })?;
+    track.read_groups(source, parent, first, true)?;
     Ok(offset)
 }
 

@@ -149,12 +149,13 @@ impl SampleEntry {
     /// Returns whether the samples are encrypted.
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
-        self.protection().is_some()
+        matches!(&self.stored_format(), b"encv" | b"enca" | b"enct" | b"encs" | b"drmi")
     }
 
     fn protection(&self) -> Option<(FourCc, &[u8])> {
-        let is_protected = matches!(&self.stored_format(), b"encv" | b"enca" | b"enct" | b"encs" | b"drmi");
-        let mut children = self.boxes().filter(|(kind, _)| is_protected && *kind == kind::SINF);
+        let mut children = self
+            .boxes()
+            .filter(|(kind, _)| self.is_encrypted() && *kind == kind::SINF);
         children.next()
     }
 

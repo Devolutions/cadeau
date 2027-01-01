@@ -474,6 +474,7 @@ pub(crate) fn read_samples<R: Read + Seek>(
         (None, Some(element)) => read_small_sizes(source, element)?,
         (element, _) => read_sizes(source, required(element, table)?)?,
     };
+    track.read_groups(source, table, 0, false)?;
     if sizes.is_empty() {
         return Ok(());
     }
@@ -569,6 +570,7 @@ pub(super) fn push_groups<R>(
 ) -> Result<Pushed> {
     const PACKET_SAMPLES: u32 = 1024;
     let Grouping { unit_len, unit_samples } = grouping;
+    track.is_grouped = true;
     let units_per_packet = (PACKET_SAMPLES / unit_samples).max(1);
     let mut units = sample_count / unit_samples;
     while units > 0 {

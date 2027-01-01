@@ -1565,6 +1565,25 @@ pub(crate) fn any_mp4() -> Vec<Seed> {
     seeds
 }
 
+/// The first two bytes choose the layout.
+pub(crate) fn mp4_copies() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    let files = [
+        other_mp4_file(false),
+        other_mp4_file(true),
+        mp4_file(xmf_mp4::Codec::H264, true, true, 30),
+    ];
+    for file in files {
+        for options in [&[0][..], &[1], &[2, 0], &[2, 30]] {
+            seeds.push(Seed {
+                data: [options, &file].concat(),
+                starts: vec![0, options.len()],
+            });
+        }
+    }
+    seeds
+}
+
 fn mp4_box(kind: &[u8; 4], payload: &[&[u8]]) -> Vec<u8> {
     let payload = payload.concat();
     let len = u32::try_from(8 + payload.len()).unwrap_or(0).to_be_bytes();

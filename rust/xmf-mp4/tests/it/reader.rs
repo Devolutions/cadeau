@@ -8,19 +8,19 @@ use xmf_mp4::ParseError;
 use crate::foreign::{ints, make_box};
 
 /// What a track has that is not in its sample tables.
-struct TestTrack {
-    id: u32,
-    handler: [u8; 4],
-    entry: Vec<u8>,
-    tables: Vec<u8>,
+pub(crate) struct TestTrack {
+    pub(crate) id: u32,
+    pub(crate) handler: [u8; 4],
+    pub(crate) entry: Vec<u8>,
+    pub(crate) tables: Vec<u8>,
     /// Boxes of the `trak`.
-    extras: Vec<u8>,
-    language: u16,
-    media_extras: Vec<u8>,
+    pub(crate) extras: Vec<u8>,
+    pub(crate) language: u16,
+    pub(crate) media_extras: Vec<u8>,
 }
 
 impl TestTrack {
-    fn new(id: u32, handler: &[u8; 4], entry: Vec<u8>, tables: &[Vec<u8>]) -> Self {
+    pub(crate) fn new(id: u32, handler: &[u8; 4], entry: Vec<u8>, tables: &[Vec<u8>]) -> Self {
         Self {
             id,
             handler: *handler,
@@ -43,7 +43,7 @@ impl TestTrack {
             make_box(b"mdhd", &[&ints(&[0, 0, 0, 1000, 0, language])]),
             make_box(b"hdlr", &[&ints(&[0, 0]), &self.handler, &[0; 12], b"A handler\0"]),
             self.media_extras.clone(),
-            make_box(b"minf", &[&table]),
+            make_box(b"minf", &[&header_of(&self.handler), &table]),
         ];
         make_box(
             b"trak",
@@ -56,10 +56,19 @@ impl TestTrack {
     }
 }
 
-/// The size of the `ftyp` and of the header of the `mdat`: where the data starts.
-const DATA_START: u32 = 24;
+/// Returns the box for the type of track.
+fn header_of(handler: &[u8; 4]) -> Vec<u8> {
+    match handler {
+        b"vide" => make_box(b"vmhd", &[&ints(&[1, 0, 0])]),
+        b"soun" => make_box(b"smhd", &[&ints(&[0, 0])]),
+        _ => make_box(b"nmhd", &[&[0; 4]]),
+    }
+}
 
-fn file(data: &[u8], tracks: &[TestTrack], extras: &[u8]) -> Vec<u8> {
+/// The size of the `ftyp` and of the header of the `mdat`: where the data starts.
+pub(crate) const DATA_START: u32 = 24;
+
+pub(crate) fn file(data: &[u8], tracks: &[TestTrack], extras: &[u8]) -> Vec<u8> {
     let tracks: Vec<u8> = tracks.iter().flat_map(TestTrack::encode).collect();
     // The time scale is 100.
     let header = make_box(b"mvhd", &[&ints(&[0, 2_082_844_801, 0, 100, 0]), &[0; 80]]);
@@ -71,14 +80,14 @@ fn file(data: &[u8], tracks: &[TestTrack], extras: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn read(file: Vec<u8>) -> Reader<Cursor<Vec<u8>>> {
+pub(crate) fn read(file: Vec<u8>) -> Reader<Cursor<Vec<u8>>> {
     Reader::new(Cursor::new(file)).expect("the file is valid")
 }
 
 /// Track, decoding time, presentation time, duration, key frame, and data.
-type ReadPacket = (usize, i64, i64, u32, bool, Vec<u8>);
+pub(crate) type ReadPacket = (usize, i64, i64, u32, bool, Vec<u8>);
 
-fn packets(reader: &mut Reader<Cursor<Vec<u8>>>) -> Vec<ReadPacket> {
+pub(crate) fn packets(reader: &mut Reader<Cursor<Vec<u8>>>) -> Vec<ReadPacket> {
     let mut packets = Vec::new();
     while let Some(packet) = reader.next_packet().expect("the packets are in the file") {
         packets.push((
@@ -93,7 +102,7 @@ fn packets(reader: &mut Reader<Cursor<Vec<u8>>>) -> Vec<ReadPacket> {
     packets
 }
 
-fn video_entry(kind: &[u8; 4], boxes: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn video_entry(kind: &[u8; 4], boxes: &[Vec<u8>]) -> Vec<u8> {
     let mut fixed = [0; 78];
     fixed[7] = 1;
     fixed[24..28].copy_from_slice(&[2, 128, 1, 104]);
@@ -101,7 +110,7 @@ fn video_entry(kind: &[u8; 4], boxes: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// `version` is the one of QuickTime.
-fn audio_entry(kind: &[u8; 4], version: u8, bits: u8, more: &[u8]) -> Vec<u8> {
+pub(crate) fn audio_entry(kind: &[u8; 4], version: u8, bits: u8, more: &[u8]) -> Vec<u8> {
     let mut fixed = [0; 28];
     fixed[7] = 1;
     fixed[9] = version;
@@ -112,7 +121,7 @@ fn audio_entry(kind: &[u8; 4], version: u8, bits: u8, more: &[u8]) -> Vec<u8> {
 }
 
 /// Tables of one chunk.
-fn tables(count: u32, duration: u32, sizes: Vec<u8>, more: &[Vec<u8>]) -> Vec<Vec<u8>> {
+pub(crate) fn tables(count: u32, duration: u32, sizes: Vec<u8>, more: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut tables = vec![
         make_box(b"stts", &[&ints(&[0, 1, count, duration])]),
         make_box(b"stsc", &[&ints(&[0, 1, 1, count, 1])]),
@@ -123,13 +132,13 @@ fn tables(count: u32, duration: u32, sizes: Vec<u8>, more: &[Vec<u8>]) -> Vec<Ve
     tables
 }
 
-fn sizes(values: &[u32]) -> Vec<u8> {
+pub(crate) fn sizes(values: &[u32]) -> Vec<u8> {
     let count = u32::try_from(values.len()).expect("small table");
     make_box(b"stsz", &[&ints(&[0, 0, count]), &ints(values)])
 }
 
 /// Four frames in the order I P B B, and one more key frame.
-fn reordered(offsets: [u32; 5], edits: &[u32]) -> Vec<u8> {
+pub(crate) fn reordered(offsets: [u32; 5], edits: &[u32]) -> Vec<u8> {
     let more = [
         make_box(b"stss", &[&ints(&[0, 2, 1, 5])]),
         make_box(
@@ -168,7 +177,7 @@ fn frames_can_have_another_order_and_edits() {
     // The usual edit list.
     let shifted = without_edits.map(|(decoded, shown)| (decoded - 40, shown - 40));
     let mut reader = check(reordered([40, 120, 0, 0, 40], &[20, 40, 1 << 16]), shifted);
-    assert_eq!(reader.duration_ns(), 160_000_000);
+    assert_eq!(reader.duration_ns(), 200_000_000);
     assert_eq!(reader.tracks()[0].edits[0].media_time, Some(40));
     // Something that is not played comes before, for 100 ms.
     let later = without_edits.map(|(decoded, shown)| (decoded + 60, shown + 60));

@@ -8,6 +8,7 @@ use std::{error, fmt};
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
 use crate::codec::{entry_colour, entry_opus_head, entry_size, Codec, Unpacker};
 use crate::event;
+use crate::file::{self, Layout, WriteError};
 use crate::header::{AudioTrack, Colour, Dimensions};
 use crate::index::{Sample, SampleCursor, SampleIndex};
 use crate::movie::{encode_file_type, encode_movie, TrackHeader, TrackKind};
@@ -177,6 +178,15 @@ impl<R: Read + Seek> Recording<R> {
         }
         output.flush().map_err(MuxError::Io)?;
         Ok(output)
+    }
+
+    /// Returns whether the file comes from a [`Muxer`](crate::Muxer), and this has all that is in `movie`.
+    fn has_all(&self, movie: &file::Movie<R>) -> bool {
+        let indexes = self.movie.tracks().map(|track| &track.samples.index);
+        let totals = indexes.fold((0, 0), |sum, index| {
+            (sum.0 + u64::from(index.len()), sum.1 + index.data_len())
+        });
+        movie.has_file_type(&encode_file_type(self.movie.codec)) && movie.totals() == totals
     }
 
     /// Reads the frames, for instance to decode them.
@@ -471,7 +481,11 @@ impl<R: Read + Seek> Frames<R> {
     }
 }
 
-/// Rewrites the recording at `input` as a plain MP4 file at `output`, which is created or replaced.
+/// Rewrites the file at `input` as a plain MP4 file at `output`, which is created or replaced.
+///
+/// A file that a [`Muxer`](crate::Muxer) wrote is copied like [`Recording::remux`] does. The copy of another file has all its tracks, with any codec,
+/// and what the file tells about them: see [`Movie`](file::Movie). Tracks that cannot be copied, such as encrypted ones, are only left
+/// out when `Recording::remux` can copy the others.
 ///
 /// The input is never modified. The output is not touched when the input is invalid or when it is the same file. When
 /// the copy fails later, what the output contained is lost, and it is left incomplete.
@@ -480,20 +494,70 @@ impl<R: Read + Seek> Frames<R> {
 ///
 /// - [`RemuxError::Open`] when a file cannot be opened, or when both paths lead to the same file. On Windows, this
 ///   includes an input that is open for writing elsewhere.
-/// - The cases listed by [`Recording::parse`] and [`Recording::remux`].
+/// - [`RemuxError::Parse`] when the input is not a valid MP4 file, or when it cannot be copied.
+/// - [`RemuxError::Mux`] when there is nothing to copy, or when the output fails.
 pub fn remux_file(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), RemuxError> {
     let input = open_input(input.as_ref()).map_err(RemuxError::Open)?;
     #[cfg(unix)]
     let input_metadata = input.metadata().map_err(RemuxError::Open)?;
-    let recording = Recording::parse(input)?;
-    if recording.movie.video.samples.index.is_empty() {
-        return Err(MuxError::NoFrames.into());
-    }
+    let copy = FileCopy::new(input)?;
     #[cfg(unix)]
     check_is_another_file(&input_metadata, output.as_ref()).map_err(RemuxError::Open)?;
-    let output = File::create(output).map_err(RemuxError::Open)?;
-    recording.remux(BufWriter::new(output))?;
+    let output = BufWriter::new(File::create(output).map_err(RemuxError::Open)?);
+    match copy {
+        FileCopy::Recording(recording) => drop(recording.remux(output)?),
+        FileCopy::Movie(mut movie) => drop(movie.write(output, Layout::IndexFirst)?),
+    }
     Ok(())
+}
+
+/// How to copy a file.
+enum FileCopy {
+    Recording(Box<Recording<File>>),
+    Movie(Box<file::Movie<File>>),
+}
+
+impl FileCopy {
+    /// Reads the file in both ways, and returns the one that keeps the most.
+    fn new(input: File) -> Result<Self, RemuxError> {
+        let other_input = input.try_clone().map_err(RemuxError::Open)?;
+        let recording = Recording::parse(input);
+        let movie = file::Reader::new(other_input).map(file::Reader::into_movie);
+        let refusal = match movie {
+            Ok(mut movie) => match movie.check() {
+                Ok(()) if !recording.as_ref().is_ok_and(|recording| recording.has_all(&movie)) => {
+                    movie.forget_position();
+                    return Ok(Self::Movie(Box::new(movie)));
+                }
+                result => result.err(),
+            },
+            Err(_) => None,
+        };
+        let mut recording = match (recording, refusal) {
+            (Ok(recording), _) => recording,
+            (Err(_), Some(refusal)) => return Err(refusal.into()),
+            (Err(error), None) => return Err(error.into()),
+        };
+        if recording.movie.video.samples.index.is_empty() {
+            return Err(MuxError::NoFrames.into());
+        }
+        recording.source.forget_position();
+        Ok(Self::Recording(Box::new(recording)))
+    }
+}
+
+impl From<WriteError> for RemuxError {
+    fn from(error: WriteError) -> Self {
+        let unsupported = |reason| Self::Parse(ParseError::Invalid { offset: 0, reason });
+        match error {
+            WriteError::Read(error) => Self::Parse(error),
+            WriteError::Write(error) => Self::Mux(MuxError::Io(error)),
+            WriteError::NoPackets => Self::Mux(MuxError::NoFrames),
+            WriteError::TooLarge => Self::Mux(MuxError::TooManyFrames),
+            WriteError::External => unsupported("the packets of a track are in another file"),
+            WriteError::Encrypted => unsupported("encrypted tracks cannot be copied"),
+        }
+    }
 }
 
 /// Opens a file so that it cannot be opened for writing until it is closed, whatever path is used.

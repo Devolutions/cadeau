@@ -2,15 +2,12 @@
 
 use std::io::{Read, Seek};
 
-use super::movie::{FullMovie, FullTrack};
-use super::{MovieInfo, Track};
+use super::order::{next_track, Position};
+use super::parse::{FullMovie, FullTrack};
+use super::{MediaKind, Movie, MovieInfo, Track};
 use crate::boxes::kind;
-use crate::index::{Sample, SampleCursor, SampleIndex};
 use crate::movie::rescale;
 use crate::parse::{read_file, ParseError, Source, TrackSamples};
-
-/// How far apart the packets of the tracks can be while they are read in the order of the file.
-const MAX_DISTANCE_NS: i64 = 1_000_000_000;
 
 /// Reads the tracks and the packets of an MP4 or QuickTime file, which can be cut short.
 ///
@@ -46,24 +43,14 @@ pub struct Reader<R> {
     source: Source<R>,
     info: MovieInfo,
     tags: Vec<(String, String)>,
+    extras: Vec<Vec<u8>>,
     tracks: Vec<Track>,
     /// For each track.
-    states: Vec<TrackState>,
+    samples: Vec<TrackSamples>,
+    /// For each track.
+    positions: Vec<Position>,
     damage: Option<ParseError>,
     data: Vec<u8>,
-}
-
-/// The packets of a track, and which one is next.
-#[derive(Debug)]
-struct TrackState {
-    index: SampleIndex,
-    /// What to add to the time of a sample to get when it is decoded, and when it is shown.
-    decode_shift: i64,
-    presentation_shift: i64,
-    cursor: SampleCursor,
-    /// The next sample, which is no longer in the cursor, and when it is decoded in nanoseconds.
-    next: Option<(Sample, i64)>,
-    is_disabled: bool,
 }
 
 /// A packet of a track.
@@ -92,77 +79,6 @@ pub struct Packet<'data> {
     pub data: &'data [u8],
 }
 
-impl TrackState {
-    fn new(samples: TrackSamples, shift: i64) -> Self {
-        let first = i64::try_from(samples.first_time()).unwrap_or(i64::MAX);
-        let presentation_shift = shift.saturating_add(first);
-        let index = samples.index;
-        // Offsets can be negative. Everything is then decoded a little earlier.
-        let lowest = index.offsets().iter().map(|run| run.offset).min().unwrap_or(0);
-        Self {
-            index,
-            decode_shift: presentation_shift.saturating_add(lowest.min(0).into()),
-            presentation_shift,
-            cursor: SampleCursor::default(),
-            next: None,
-            is_disabled: false,
-        }
-    }
-
-    /// Returns the next sample, and when it is decoded in nanoseconds.
-    fn peek(&mut self, track: &Track) -> Option<(Sample, i64)> {
-        if self.is_disabled {
-            return None;
-        }
-        if self.next.is_none() {
-            let sample = self.cursor.next(&self.index)?;
-            self.next = Some((sample, track.to_ns(self.decode_time(&sample))));
-        }
-        self.next
-    }
-
-    fn decode_time(&self, sample: &Sample) -> i64 {
-        let time = i64::try_from(sample.time).unwrap_or(i64::MAX);
-        time.saturating_add(self.decode_shift)
-    }
-
-    fn presentation_time(&self, sample: &Sample) -> i64 {
-        let time = i64::try_from(sample.time).unwrap_or(i64::MAX);
-        time.saturating_add(self.presentation_shift)
-            .saturating_add(sample.composition_offset.into())
-    }
-
-    fn sample(&self, position: u32) -> Option<Sample> {
-        SampleCursor::at(&self.index, position).next(&self.index)
-    }
-
-    /// Returns the last key frame that is shown at `time` or before, or the first one, and when it is shown.
-    fn find_keyframe(&self, time: i64) -> Option<(u32, i64)> {
-        /// The order of decoding is only different for a few packets.
-        const MAX_STEPS: usize = 16;
-
-        let target = u64::try_from(time.saturating_sub(self.decode_shift)).unwrap_or(0);
-        let mut position = self.index.find_keyframe(target)?;
-        let mut shown = self.presentation_time(&self.sample(position)?);
-        for _ in 0..MAX_STEPS {
-            if shown <= time {
-                break;
-            }
-            let Some(previous) = self.index.find_other_keyframe(position, true) else {
-                break;
-            };
-            position = previous;
-            shown = self.presentation_time(&self.sample(position)?);
-        }
-        Some((position, shown))
-    }
-
-    fn move_to(&mut self, position: u32) {
-        self.cursor = SampleCursor::at(&self.index, position);
-        self.next = None;
-    }
-}
-
 impl<R: Read + Seek> Reader<R> {
     /// Reads the description of a file, and where its packets are.
     ///
@@ -179,35 +95,48 @@ impl<R: Read + Seek> Reader<R> {
             mut info,
             tracks: read_tracks,
             tags,
+            extras,
             damage: movie_damage,
             ..
         } = movie;
         read_brands(&mut source, &mut info)?;
         let mut tracks = Vec::with_capacity(read_tracks.len());
-        let mut states = Vec::with_capacity(read_tracks.len());
+        let mut positions = Vec::with_capacity(read_tracks.len());
+        let mut all_samples = Vec::with_capacity(read_tracks.len());
         for FullTrack {
             mut track,
             samples,
             shift,
         } in read_tracks
         {
-            let state = TrackState::new(samples, shift);
-            track.packet_count = state.index.len();
-            track.duration = state.index.duration();
-            track.data_len = state.index.data_len();
-            track.has_only_key_frames = state.index.keyframes().is_none();
+            let index = &samples.index;
+            track.packet_count = index.len();
+            track.duration = index.duration();
+            track.data_len = index.data_len();
+            track.has_only_key_frames = index.keyframes().is_none();
+            let first = i64::try_from(samples.first_time()).unwrap_or(i64::MAX);
+            positions.push(Position::new(index, shift.saturating_add(first)));
             tracks.push(track);
-            states.push(state);
+            all_samples.push(samples);
         }
         Ok(Self {
             source,
             info,
             tags,
+            extras,
             tracks,
-            states,
+            samples: all_samples,
+            positions,
             damage: movie_damage.or(damage),
             data: Vec::new(),
         })
+    }
+
+    /// Returns all the tracks and their packets, to copy them.
+    #[must_use]
+    pub fn into_movie(self) -> Movie<R> {
+        let tracks = self.tracks.into_iter().zip(self.samples).collect();
+        Movie::new(self.source, self.info, self.extras, tracks)
     }
 
     /// Returns what the file tells about itself.
@@ -239,9 +168,9 @@ impl<R: Read + Seek> Reader<R> {
     /// This is where the last packet ends, or where the edit list stops before.
     #[must_use]
     pub fn duration_ns(&self) -> u64 {
-        let end = |(track, state): (&Track, &TrackState)| {
-            let duration = i64::try_from(state.index.duration()).unwrap_or(i64::MAX);
-            let end = track.to_ns(duration.saturating_add(state.presentation_shift));
+        let end = |((track, samples), position): ((&Track, &TrackSamples), &Position)| {
+            let end = i64::try_from(samples.index.presentation_end()).unwrap_or(i64::MAX);
+            let end = track.to_ns(end.saturating_add(position.presentation_shift));
             let edits = track
                 .edits
                 .iter()
@@ -253,14 +182,14 @@ impl<R: Read + Seek> Reader<R> {
             let edits = rescale(edits, self.info.timescale, 1_000_000_000);
             end.min(i64::try_from(edits).unwrap_or(i64::MAX))
         };
-        let ends = self.tracks.iter().zip(&self.states).map(end);
+        let ends = self.tracks.iter().zip(&self.samples).zip(&self.positions).map(end);
         ends.max().and_then(|end| u64::try_from(end).ok()).unwrap_or(0)
     }
 
     /// Chooses whether [`next_packet`](Self::next_packet) returns the packets of a track. By default, it returns all of them.
     pub fn set_track_enabled(&mut self, track: usize, is_enabled: bool) {
-        if let Some(state) = self.states.get_mut(track) {
-            state.is_disabled = !is_enabled;
+        if let Some(position) = self.positions.get_mut(track) {
+            position.is_disabled = !is_enabled;
         }
     }
 
@@ -274,22 +203,26 @@ impl<R: Read + Seek> Reader<R> {
     /// Fails when the input fails. The next call tries to read the same packet again, so a program that ignores this error may
     /// never end.
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, ParseError> {
-        let Some(position) = self.next_track() else {
+        let tracks = self
+            .tracks
+            .iter()
+            .zip(self.samples.iter().map(|samples| &samples.index));
+        let Some(track) = next_track(tracks, &mut self.positions) else {
             return Ok(None);
         };
-        let state = &mut self.states[position];
-        let Some((sample, _)) = state.next else {
+        let position = &mut self.positions[track];
+        let Some((sample, _)) = position.next else {
             return Ok(None);
         };
         self.source.read_to(sample.offset, sample.len.into(), &mut self.data)?;
-        state.next = None;
-        let presentation_time = state.presentation_time(&sample);
+        position.next = None;
+        let presentation_time = position.presentation_time(&sample);
         Ok(Some(Packet {
-            track: position,
-            decode_time: state.decode_time(&sample),
+            track,
+            decode_time: position.decode_time(&sample),
             presentation_time,
             duration: sample.duration,
-            presentation_ns: self.tracks[position].to_ns(presentation_time),
+            presentation_ns: self.tracks[track].to_ns(presentation_time),
             is_keyframe: sample.is_keyframe,
             dependencies: sample.dependencies,
             entry: usize::try_from(sample.description).unwrap_or(usize::MAX),
@@ -298,26 +231,10 @@ impl<R: Read + Seek> Reader<R> {
         }))
     }
 
-    /// Returns the track of the next packet.
-    fn next_track(&mut self) -> Option<usize> {
-        let mut earliest_ns = i64::MAX;
-        for (track, state) in self.tracks.iter().zip(&mut self.states) {
-            if let Some((_, time_ns)) = state.peek(track) {
-                earliest_ns = earliest_ns.min(time_ns);
-            }
-        }
-        let limit_ns = earliest_ns.saturating_add(MAX_DISTANCE_NS);
-        let waiting = self.states.iter().enumerate().filter_map(|(position, state)| {
-            let (sample, time_ns) = state.next.filter(|_| !state.is_disabled)?;
-            (time_ns <= limit_ns).then_some((sample.offset, position))
-        });
-        waiting.min().map(|(_, position)| position)
-    }
-
     /// Moves back to the first packets.
     pub fn rewind(&mut self) {
-        for state in &mut self.states {
-            state.move_to(0);
+        for (samples, position) in self.samples.iter().zip(&mut self.positions) {
+            position.move_to(&samples.index, 0);
         }
     }
 
@@ -326,26 +243,23 @@ impl<R: Read + Seek> Reader<R> {
     /// The key frames are those of the first video among the enabled tracks, or else those of the first enabled track. The other tracks move to
     /// what is played at the time of this frame. Returns this time, or `None` if there is no key frame. Nothing moves then.
     pub fn seek(&mut self, time_ns: i64) -> Option<i64> {
-        let mut candidates = self.tracks.iter().zip(&self.states).enumerate();
-        let mut enabled: Vec<_> = candidates
-            .by_ref()
-            .filter(|(_, (_, state))| !state.is_disabled && !state.index.is_empty())
+        let is_ready = |track: &usize| !self.positions[*track].is_disabled && !self.samples[*track].index.is_empty();
+        let is_video = |track: &usize| self.tracks[*track].kind == MediaKind::Video;
+        let mut enabled: Vec<usize> = (0..self.tracks.len()).filter(is_ready).collect();
+        enabled.sort_by_key(|track| !is_video(track));
+        let main = *enabled.first()?;
+        let find = |track: usize, time_ns: i64| {
+            let time = self.tracks[track].from_ns(time_ns);
+            self.positions[track].find_keyframe(&self.samples[track].index, time)
+        };
+        let (_, time) = find(main, time_ns)?;
+        let found_ns = self.tracks[main].to_ns(time);
+        let targets: Vec<_> = (0..self.tracks.len())
+            .map(|track| find(track, if track == main { time_ns } else { found_ns }))
             .collect();
-        enabled.sort_by_key(|(_, (track, _))| track.kind != super::MediaKind::Video);
-        let (main, (track, state)) = enabled.first()?;
-        let main = *main;
-        let (position, time) = state.find_keyframe(track.from_ns(time_ns))?;
-        let found_ns = track.to_ns(time);
-        for (other, (track, state)) in self.tracks.iter().zip(&mut self.states).enumerate() {
-            let position = if other == main {
-                Some(position)
-            } else {
-                state
-                    .find_keyframe(track.from_ns(found_ns))
-                    .map(|(position, _)| position)
-            };
-            if let Some(position) = position {
-                state.move_to(position);
+        for ((samples, position), target) in self.samples.iter().zip(&mut self.positions).zip(targets) {
+            if let Some((target, _)) = target {
+                position.move_to(&samples.index, target);
             }
         }
         Some(found_ns)

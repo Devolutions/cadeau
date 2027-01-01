@@ -5,15 +5,20 @@
 //! does not know.
 //!
 //! - [`Reader`] gives the [tracks](Track) of a file and their [packets](Packet).
+//! - [`Movie`] copies them, with everything that the file tells about them.
 
 mod codec;
+mod encode;
 mod entry;
 mod movie;
+mod order;
+mod parse;
 mod reader;
 mod track;
 
 pub use codec::{CodecName, PcmFormat};
 pub use entry::{AudioSettings, CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry};
-pub use movie::MovieInfo;
+pub use movie::{Layout, Movie, WriteError};
+pub use parse::MovieInfo;
 pub use reader::{Packet, Reader};
 pub use track::{Display, Edit, MediaKind, Track};

@@ -29,6 +29,7 @@ pub(crate) mod kind {
     pub(crate) const MDAT: FourCc = *b"mdat";
     pub(crate) const MDHD: FourCc = *b"mdhd";
     pub(crate) const MDIA: FourCc = *b"mdia";
+    pub(crate) const MEHD: FourCc = *b"mehd";
     pub(crate) const META: FourCc = *b"meta";
     pub(crate) const MFHD: FourCc = *b"mfhd";
     pub(crate) const MINF: FourCc = *b"minf";

@@ -4,6 +4,7 @@
 //! samples cannot be larger than the file in total, so that memory and time stay proportional to the length of the file.
 
 mod fragments;
+mod groups;
 mod source;
 mod tables;
 
@@ -18,6 +19,7 @@ use crate::movie::{rescale, TrackHeader};
 use crate::mux::Track;
 pub(crate) use fragments::read_defaults as enable_fragments;
 use fragments::{read_fragment, FragmentDefaults};
+pub(crate) use groups::{GroupDescriptions, GroupRuns, SampleGroups};
 pub(crate) use source::{Element, Source};
 use tables::read_movie;
 pub(crate) use tables::{read_edits, read_samples, read_tags, shift_of, Tags};
@@ -204,7 +206,11 @@ pub(crate) struct TrackSamples {
     /// Number of sample entries.
     description_count: usize,
     /// How sound without compression is grouped.
-    grouping: Option<Grouping>,
+    pub(crate) grouping: Option<Grouping>,
+    /// Whether some samples were grouped.
+    pub(crate) is_grouped: bool,
+    /// Those that a [`Movie`] does not need are not read.
+    pub(crate) groups: SampleGroups,
     /// Present when fragments may follow.
     defaults: Option<FragmentDefaults>,
     /// Time of the first sample, since fragments may start at any time.
@@ -224,6 +230,19 @@ pub(crate) struct Grouping {
     pub(crate) unit_samples: u32,
 }
 
+impl Grouping {
+    /// Returns whether a packet has whole units, with the right duration.
+    pub(crate) fn is_for(&self, len: u32, duration: u32) -> bool {
+        len % self.unit_len == 0 && u64::from(len / self.unit_len) * u64::from(self.unit_samples) == duration.into()
+    }
+
+    /// Returns the number of samples of sound in some units.
+    pub(crate) fn samples_in(&self, len: u64) -> u32 {
+        let samples = len / u64::from(self.unit_len) * u64::from(self.unit_samples);
+        u32::try_from(samples).unwrap_or(u32::MAX)
+    }
+}
+
 impl TrackSamples {
     pub(crate) fn new(id: u32, description_count: usize, rules: Rules, grouping: Option<Grouping>) -> Self {
         Self {
@@ -232,6 +251,8 @@ impl TrackSamples {
             rules,
             description_count,
             grouping,
+            is_grouped: false,
+            groups: SampleGroups::default(),
             defaults: None,
             first_time: None,
             has_fragments: false,
@@ -241,6 +262,28 @@ impl TrackSamples {
     /// Returns the time of the first sample.
     pub(crate) fn first_time(&self) -> u64 {
         self.first_time.unwrap_or(0)
+    }
+
+    /// Returns whether some of the samples are in fragments.
+    pub(crate) fn has_fragments(&self) -> bool {
+        self.has_fragments
+    }
+
+    /// Reads the groups of samples. They are not needed to read the samples, so damaged ones are ignored.
+    fn read_groups<R: Read + Seek>(
+        &mut self,
+        source: &mut Source<R>,
+        parent: Element,
+        sample_count: u32,
+        is_fragment: bool,
+    ) -> Result<()> {
+        if self.rules == Rules::Recording {
+            return Ok(());
+        }
+        match self.groups.read(source, parent, sample_count, is_fragment) {
+            Err(error @ ParseError::Io(_)) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Accepts samples in fragments, whose defaults can come next.
@@ -265,7 +308,7 @@ impl TrackSamples {
                 return Err(ParseError::invalid(offset, "a sample is empty"));
             }
             if sample.composition_offset != 0 {
-                return Err(ParseError::invalid(offset, "reordered frames are not supported"));
+                return Err(ParseError::invalid(offset, REORDERED));
             }
         }
         if offset > file_len || u64::from(len) > file_len - offset {
@@ -298,11 +341,20 @@ struct Scan<T> {
     damage: Option<ParseError>,
 }
 
+/// Why the frames of a recording cannot be read.
+const REORDERED: &str = "reordered frames are not supported";
+
 /// Reads the tracks of a recording.
 ///
 /// A file that was interrupted, or damaged, gives the samples that come before the damage.
 pub(crate) fn read_recording<R: Read + Seek>(source: &mut Source<R>) -> Result<Movie> {
-    let (mut movie, _) = read_file::<Movie, _>(source)?;
+    let (mut movie, damage) = read_file::<Movie, _>(source)?;
+    // This is not damage: without an error, the file would seem to have no frames.
+    if let Some(error @ ParseError::Invalid { reason: REORDERED, .. }) = damage {
+        if movie.video.samples.index.is_empty() {
+            return Err(error);
+        }
+    }
     movie.align_tracks();
     if movie.video.samples.has_fragments {
         detect_parameter_sets(source, &mut movie.video)?;

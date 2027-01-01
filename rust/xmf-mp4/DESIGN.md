@@ -111,6 +111,25 @@ differences are the `Rules`: a recording has no empty sample, and no frame that 
   number of packets is limited by the size of the file: a small file could otherwise tell that hundreds of tracks have the same data.
 - **Memory.** It is about the one of the tables in the file. A file of 1 GB with 1.7 million packets opens in 0.4 seconds.
 
+`Movie` copies such a file without changing the packets, with its index first or last, or in fragments. Everything is known before
+the copy starts, so the output does not need to seek.
+
+- **What is kept.** The fields that `Track` and `MovieInfo` have are written again. All the other boxes are copied as they are, except those with
+  positions in the file: tags, covers, `udta`, `meta`, and what is not known. References to tracks that the copy does not have are removed.
+- **What is lost.** `subs`, `stdp` and `cslg` in the sample tables, and boxes besides `moov`. A copy in fragments has no `sidx` and no `mfra`.
+- **Order.** It is the one in which the `Reader` gives the packets. A chunk ends when the track changes, or after a second.
+- **Groups of samples** (`sgpd` and `sbgp`) follow their samples. They tell for example how much sound to decode after a seek.
+- **Edit lists** get their real durations, since those of a file with fragments are zero. When the first packet does not start at zero, the
+  edit list tells it, with a time scale that is exact for all the tracks. In fragments, the packets start later instead, because
+  many players do not support a time without packets there.
+- **Fragments** start with a key frame of the first video. What an edit list hides before the start is then at negative times, which some players
+  play anyway, such as FFmpeg and Chrome with a whole file. They do not for a plain file.
+- **Limits.** Encrypted tracks, and those whose data is in another file, are refused before anything is written. So is a copy that is 4 times larger than
+  the input, which tracks that share their data could give.
+
+`remux_file` reads a file in both ways. It uses `Recording` for what `Muxer` wrote, and `Movie` for the other files, or when a `Recording`
+would lose packets.
+
 ## Interrupted recordings
 
 | Interruption | Result |
@@ -173,10 +192,9 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
 - Memory: the current fragment, and the index of a seekable output, which is 4 bytes per frame, 8 more when the duration
   changes, 4 more for a key frame, and 24 per fragment. 10 hours at 30 frames per second make an index of 4.5 MB.
 - 2^26 frames and packets of sound in a file (7 days at 60 frames per second), 1 GiB in a frame, 31 sequence and 255 picture parameter sets.
-- No reordered frames (B frames), encryption or dates, and no other sound than Opus. The tags have 8 MiB at most.
-- The repair also reads plain and fragmented files from other writers, with these limits. It copies the first video track,
-  the first sound track if it is in Opus, the events and the tags, but not the subtitles. Edit lists only count for the time
-  between the tracks.
+- `Muxer` and `Recording` have no reordered frames (B frames), encryption or dates, and no other sound than Opus. The tags have 8 MiB at most.
+- `Recording` also reads plain and fragmented files from other writers, with these limits: the first video track, the first sound track
+  if it is in Opus, the events and the tags, but not the subtitles. Edit lists only count for the time between the tracks.
 - Sound that comes before the first frame is copied, but `Frames` does not return it, since it has no time.
 - After an error of the input, `Frames::next_frame` tries the same frame again. After a damaged frame, it goes to the next one.
 - Reading untrusted files: sizes are checked before memory is reserved for them, and the frames cannot be larger than the

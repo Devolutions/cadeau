@@ -5,7 +5,7 @@ use xmf_mp4::{remux_file, MuxError, RemuxError};
 use crate::{guard, path};
 
 /// Copies an MP4 recording, which may not have been finished, to a new file with its index at the start, so that players
-/// can seek as soon as they have the start of the file. Only the first video track is copied.
+/// can seek as soon as they have the start of the file. The copy of a file of another program has all its tracks.
 ///
 /// Returns 0, or -1001 if a file cannot be opened, -1002 if the input is invalid or has no frame, -1003 if the output cannot
 /// be written, or 1 for another error.

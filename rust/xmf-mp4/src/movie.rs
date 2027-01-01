@@ -4,7 +4,7 @@ use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u3
 use crate::codec::{encode_opus_entry, entry_size, Codec};
 use crate::event;
 use crate::header::Dimensions;
-use crate::index::SampleIndex;
+use crate::index::{Chunk, SampleIndex};
 use crate::opus;
 use crate::tags::put_tags;
 
@@ -15,10 +15,10 @@ pub(crate) const DELTA_SAMPLE_FLAGS: u32 = 0x0101_0000;
 pub(crate) const KEY_SAMPLE_FLAGS: u32 = 0x0200_0000;
 
 /// Transformation that changes nothing.
-const IDENTITY_MATRIX: [u32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
+pub(crate) const IDENTITY_MATRIX: [u32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
 
 /// `und`, for undetermined, as three letters of 5 bits.
-const UNDETERMINED_LANGUAGE: u16 = 0x55C4;
+pub(crate) const UNDETERMINED_LANGUAGE: u16 = 0x55C4;
 
 /// What a track has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,11 +210,11 @@ pub(crate) fn encode_movie(tracks: &[(&TrackHeader, &SampleIndex)], tags: &[(Str
 }
 
 /// Version of a box whose times are on 32 bits if possible. The largest value means that the duration is unknown.
-fn time_version(duration: u64) -> u8 {
+pub(crate) fn time_version(duration: u64) -> u8 {
     u8::from(duration >= u64::from(u32::MAX))
 }
 
-fn put_time(out: &mut Vec<u8>, version: u8, time: u64) {
+pub(crate) fn put_time(out: &mut Vec<u8>, version: u8, time: u64) {
     match u32::try_from(time) {
         Ok(time) if version == 0 => put_u32(out, time),
         _ => put_u64(out, time),
@@ -396,28 +396,37 @@ fn put_sample_tables(out: &mut Vec<u8>, track: &TrackHeader, index: &SampleIndex
     }
 
     let chunks = index.chunks();
+    put_chunk_runs(out, chunks.iter().map(|chunk| (chunk.sample_count, chunk.description)));
+    put_full_box(out, kind::STSZ, 0, 0, |out| {
+        put_u32(out, 0); // Samples have different sizes.
+        put_u32(out, index.len());
+        index.sizes().iter().for_each(|size| put_u32(out, *size));
+    });
+    put_chunk_offsets(out, chunks);
+}
+
+/// Writes how many samples each chunk has, and the position of their description.
+pub(crate) fn put_chunk_runs(out: &mut Vec<u8>, chunks: impl Iterator<Item = (u32, u32)>) {
     put_full_box(out, kind::STSC, 0, 0, |out| {
         let count_offset = out.len();
         put_u32(out, 0);
         let mut count = 0u32;
         let mut previous = None;
         for (number, chunk) in (1u32..).zip(chunks) {
-            let entry = (chunk.sample_count, chunk.description + 1);
-            if previous != Some(entry) {
-                previous = Some(entry);
+            if previous != Some(chunk) {
+                previous = Some(chunk);
                 count += 1;
                 put_u32(out, number);
-                put_u32(out, entry.0);
-                put_u32(out, entry.1);
+                put_u32(out, chunk.0);
+                put_u32(out, chunk.1 + 1);
             }
         }
         out[count_offset..count_offset + 4].copy_from_slice(&count.to_be_bytes());
     });
-    put_full_box(out, kind::STSZ, 0, 0, |out| {
-        put_u32(out, 0); // Samples have different sizes.
-        put_u32(out, index.len());
-        index.sizes().iter().for_each(|size| put_u32(out, *size));
-    });
+}
+
+/// Writes where the chunks are, on 64 bits if needed.
+pub(crate) fn put_chunk_offsets(out: &mut Vec<u8>, chunks: &[Chunk]) {
     let is_large = chunks.iter().any(|chunk| u32::try_from(chunk.offset).is_err());
     put_full_box(out, if is_large { kind::CO64 } else { kind::STCO }, 0, 0, |out| {
         put_u32(out, to_u32(chunks.len()));

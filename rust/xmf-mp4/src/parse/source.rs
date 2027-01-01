@@ -99,6 +99,11 @@ impl<R: Read + Seek> Source<R> {
         Ok(())
     }
 
+    /// Must be called when something else has moved the reader.
+    pub(crate) fn forget_position(&mut self) {
+        self.position = None;
+    }
+
     pub(crate) fn read_array<const N: usize>(&mut self, offset: u64) -> Result<[u8; N]> {
         let mut bytes = [0; N];
         self.read_at(offset, &mut bytes)?;

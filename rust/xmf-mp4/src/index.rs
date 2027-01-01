@@ -76,6 +76,18 @@ pub(crate) struct NewSample {
     pub(crate) dependencies: u8,
 }
 
+impl From<&Sample> for NewSample {
+    fn from(sample: &Sample) -> Self {
+        Self {
+            len: sample.len,
+            duration: sample.duration,
+            composition_offset: sample.composition_offset,
+            is_keyframe: sample.is_keyframe,
+            dependencies: sample.dependencies,
+        }
+    }
+}
+
 impl SampleIndex {
     /// Starts a chunk, which contains the samples pushed next.
     pub(crate) fn push_chunk(&mut self, offset: u64, description: u32) {
@@ -187,6 +199,14 @@ impl SampleIndex {
         &self.runs
     }
 
+    /// Duration of each sample.
+    pub(crate) fn durations(&self) -> impl Iterator<Item = u32> + '_ {
+        let count = |run: &Run| usize::try_from(run.count).unwrap_or(usize::MAX);
+        self.runs
+            .iter()
+            .flat_map(move |run| std::iter::repeat(run.duration).take(count(run)))
+    }
+
     /// Numbers of the key frames, starting at 1, or `None` if all the samples are key frames.
     pub(crate) fn keyframes(&self) -> Option<&[u32]> {
         self.keyframes.as_deref()
@@ -264,6 +284,45 @@ impl SampleIndex {
         }
         self.duration = start;
         self.push_duration(u32::try_from(duration.min(MAX_SAMPLE_DURATION)).unwrap_or(0));
+    }
+
+    /// Returns when the last sample that is shown ends.
+    pub(crate) fn presentation_end(&self) -> u64 {
+        if self.offsets.is_empty() {
+            return self.duration;
+        }
+        // Only the end of each run of durations and offsets can be the last one.
+        let (mut time, mut end) = (0u64, 0u64);
+        let mut offsets = self.offsets.iter().copied();
+        let mut current = OffsetRun { count: 0, offset: 0 };
+        for run in &self.runs {
+            let mut left = run.count;
+            while left > 0 {
+                if current.count == 0 {
+                    current = offsets.next().unwrap_or(OffsetRun {
+                        count: u32::MAX,
+                        offset: 0,
+                    });
+                    continue;
+                }
+                let count = left.min(current.count);
+                time += u64::from(count) * u64::from(run.duration);
+                end = end.max(time.saturating_add_signed(current.offset.into()));
+                left -= count;
+                current.count -= count;
+            }
+        }
+        end
+    }
+
+    /// Returns the lowest composition offset, or zero if they are all positive.
+    pub(crate) fn lowest_offset(&self) -> i32 {
+        self.offsets.iter().map(|run| run.offset).min().unwrap_or(0).min(0)
+    }
+
+    /// What each sample tells about the others that it needs, or nothing if this is not known.
+    pub(crate) fn dependencies(&self) -> &[u8] {
+        &self.dependencies
     }
 
     /// Total duration.

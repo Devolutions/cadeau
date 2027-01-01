@@ -712,4 +712,4 @@ cadeau cut film.mkv --start 10:00 --end 12:00 -o part.mkv
 ## Repair
 
 A recording that was cut short, for example by a crash, still plays, but has no index and no duration. `XmfWebM_RepairFile` and
-`XmfMp4_Remux` make a copy that has them. `XmfWebM_CheckFile` tells what is wrong with a WebM file.
+`XmfMp4_Remux` make a copy that has them. `XmfMp4_Remux` also accepts the MP4 files of other programs, and copies all their tracks. `XmfWebM_CheckFile` tells what is wrong with a WebM file.

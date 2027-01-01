@@ -3,6 +3,7 @@
 mod audio;
 mod boxes;
 mod codecs;
+mod copies;
 mod corrupted;
 mod events;
 mod finalize;
