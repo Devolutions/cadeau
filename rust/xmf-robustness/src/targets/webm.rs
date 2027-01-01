@@ -244,7 +244,8 @@ pub(crate) fn in_place(data: &[u8]) {
         assert!(after.attachments().len() + usize::from(kind & 16 != 0) >= count);
     }
     assert_eq!(after.header().tracks, before.header().tracks);
-    same_frames(&mut before, &mut after, original.len());
+    let old_len = len_before_change(original);
+    same_frames(&mut before, &mut after, old_len);
 
     // Stops somewhere, where the input decides.
     let sum = data.iter().fold(0usize, |sum, byte| {
@@ -278,7 +279,19 @@ pub(crate) fn in_place(data: &[u8]) {
         "a change that stopped was made in part"
     );
     assert_eq!(now.header().tracks, before.header().tracks);
-    same_frames(&mut before, &mut now, original.len());
+    same_frames(&mut before, &mut now, old_len);
+}
+
+/// Returns the length of a file without what a change that did not finish has added, as the end of its journal tells.
+fn len_before_change(file: &[u8]) -> usize {
+    const MAGIC: &[u8] = b"xmf-webm change\0";
+
+    let is_marked = file.get(4) == Some(&0);
+    let position = file.windows(MAGIC.len()).rposition(|bytes| is_marked && bytes == MAGIC);
+    let bytes = position.and_then(|position| file.get(position + MAGIC.len() + 8..position + MAGIC.len() + 16));
+    let old_len = bytes.and_then(|bytes| Some(u64::from_be_bytes(bytes.try_into().ok()?)));
+    let old_len = old_len.and_then(|len| usize::try_from(len).ok());
+    old_len.map_or(file.len(), |len| len.min(file.len()))
 }
 
 /// Checks the frames of a changed file. `len` is the length of the file before.

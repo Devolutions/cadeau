@@ -16,7 +16,7 @@ use crate::chapters::fill_uids;
 use crate::ebml::{encode_in_room, fixed_size, id, other_id, put_bytes, put_id, put_long_size, put_master, put_uint};
 use crate::event_list::{FoundList, MARK};
 use crate::header::SegmentHeader;
-use crate::journal::{self, MARK_OFFSET, MAX_ENTRIES};
+use crate::journal::{self, Journal, Saved, HEAD_LEN, MARK_OFFSET, MAX_ENTRIES};
 use crate::metadata::{put_tags, TagTarget};
 use crate::parse::{find_finished_segment, read_seek_head, valid, AnySource, Detail, Element, Source};
 use crate::{Attachment, ChapterList, MuxError, ParseError, Reader, Tag};
@@ -209,7 +209,8 @@ impl<'a> Changes<'a> {
     /// Fails as [`ChangeError`] tells. Nothing is written before all that can be checked is right.
     ///
     /// If this stops halfway, for example after an error of `file`, the recording has all of the changes or none of them for the
-    /// readers of this crate, as [`apply_to_file`](Self::apply_to_file) tells.
+    /// readers of this crate, as [`apply_to_file`](Self::apply_to_file) tells. The next change uses what was added at the end again,
+    /// but only if all the old bytes were saved there. Else, what needs more room is refused with [`ChangeError::NoRoom`].
     pub fn apply<F: Read + Write + Seek>(self, file: F) -> Result<()> {
         self.run(&mut Any(file))
     }
@@ -237,7 +238,6 @@ impl<'a> Changes<'a> {
         if self.is_empty() {
             return Ok(());
         }
-        undo(storage)?;
         let header = self.new_header(storage)?;
         let mut source = Source::new(&mut *storage)?;
         let layout = Layout::read(&mut source)?;
@@ -476,6 +476,7 @@ struct Layout {
     head_end: u64,
     /// Whether the file ends with the segment.
     is_last: bool,
+    /// Length of the file, without what a change that stopped has left after it.
     file_len: u64,
     /// The list of the events if it is the last element, which it must stay: readers look for it there.
     last_list: Option<FoundList>,
@@ -520,6 +521,7 @@ impl Layout {
             position = element.end;
         }
         check_listed(source, &items, start)?;
+        let file_len = len_without_journal(source, end)?;
         let first_cluster = items.iter().find(|item| item.id == id::CLUSTER);
         Ok(Self {
             head_end: first_cluster.map_or(end, |cluster| cluster.start),
@@ -527,8 +529,8 @@ impl Layout {
             start,
             end,
             size_field,
-            is_last: end == source.len(),
-            file_len: source.len(),
+            is_last: end == file_len,
+            file_len,
             last_list: FoundList::before(source, end, start)?,
         })
     }
@@ -764,16 +766,13 @@ impl Plan {
         layout: &Layout,
         added: &mut [(Attachment, Box<dyn Read + '_>)],
     ) -> Result<()> {
-        // What another element replaces must be read before.
+        // What another element replaces must be read before. The source also knows what a change that stopped has saved.
+        let mut source = Source::new(&mut *storage)?;
+        let source = source.as_dyn();
         let mut parts = Vec::with_capacity(self.parts.len());
         for (start, mut part) in self.parts {
             if part.is_in_memory() {
-                let mut bytes = Vec::new();
-                copy_pieces(storage, &part.pieces, added, |_, chunk| {
-                    bytes.extend_from_slice(chunk);
-                    Ok(())
-                })?;
-                part.pieces = vec![Piece::Bytes(bytes)];
+                part.pieces = vec![Piece::Bytes(read_pieces(source, &part.pieces, added)?)];
             }
             parts.push((start, part));
         }
@@ -809,13 +808,14 @@ impl Plan {
         writes.push((layout.size_field.start, vec![0; size_len]));
         let mut writes = merge(writes);
 
+        let real_len = source.real_len()?;
         // The journal is always at the end of the file, where only a file on a disk can lose it again. Other ones keep its place as a
         // free one, for the next change.
         let mut saved = places_to_save(layout, &writes);
         let mut journal_len = encoded_len(&saved);
         let spare = self.spare.filter(|place| {
             let is_end = !S::CAN_SHRINK && self.end == layout.end;
-            is_end && place.end - place.start >= journal_len
+            is_end && real_len == layout.file_len && place.end - place.start >= journal_len
         });
         // Nothing can go after the list of the events, so a copy of it follows what is added.
         let is_added = self.end > layout.end || !S::CAN_SHRINK && spare.is_none();
@@ -834,19 +834,20 @@ impl Plan {
                 (end.max(layout.file_len), self.end, end)
             }
             None if layout.is_last => {
+                // It also covers what a change that stopped has left.
+                journal_len = journal_len.max(real_len.saturating_sub(self.end + list_len));
                 let list_start = self.end + journal_len;
                 (self.end, list_start, list_start + list_len)
             }
             None => return Err(ChangeError::NoRoom),
         };
         let list = match list {
-            Some(list) => list.moved(Source::new(&mut *storage)?.as_dyn(), list_start, layout.start)?,
+            Some(list) => list.moved(source, list_start, layout.start)?,
             None => Vec::new(),
         };
         // The mark is before all the elements. A file with something before its header has no place for it.
         let mut start = [0; 4];
-        storage.seek(SeekFrom::Start(0))?;
-        storage.read_exact(&mut start)?;
+        source.read_at(0, &mut start)?;
         if start != id::EBML.to_be_bytes() || saved.len() > MAX_ENTRIES {
             return Err(ChangeError::NoRoom);
         }
@@ -857,18 +858,26 @@ impl Plan {
             }
         }
         for (start, bytes) in &mut saved {
-            storage.seek(SeekFrom::Start(*start))?;
-            storage.read_exact(bytes)?;
+            source.read_at(*start, bytes)?;
         }
         let [mark, ..] = saved[0].1[..] else {
             return Err(ChangeError::NoRoom);
         };
         let new_len = if layout.is_last { end } else { layout.file_len };
-        let journal = journal::encode(&saved, layout.file_len, new_len);
+        let journal_head = journal::encode_head(journal_len - HEAD_LEN);
+        let mut journal = journal::encode(&saved, layout.file_len, new_len, journal_start);
+        let journal_end = journal_start + journal_len;
+        if HEAD_LEN + journal.len() as u64 == journal_len {
+            // A single write leaves fewer moments where the program can stop.
+            journal.splice(..0, journal_head.iter().copied());
+        }
 
+        // Nothing is refused any more.
+        undo(storage)?;
         let prepared = write_parts(storage, appended, added)
             .and_then(|()| write_at(storage, list_start, &list))
-            .and_then(|()| write_at(storage, journal_start, &journal))
+            .and_then(|()| write_at(storage, journal_start, &journal_head))
+            .and_then(|()| write_at(storage, journal_end - journal.len() as u64, &journal))
             .and_then(|()| Ok(storage.sync()?));
         if prepared.is_err() && S::CAN_SHRINK {
             // Without this, something that nothing uses would stay. The first error matters more than this one.
@@ -889,7 +898,7 @@ impl Plan {
         if S::CAN_SHRINK {
             storage.shrink(new_len)?;
         } else {
-            erased.push(journal_start + 9..journal_start + journal_len);
+            erased.push(journal_start + HEAD_LEN..journal_end);
         }
         for place in erased {
             let mut position = place.start;
@@ -978,58 +987,71 @@ fn write_marked<S: Storage>(storage: &mut S, writes: &[Bytes]) -> Result<()> {
     Ok(())
 }
 
+/// Returns the length of the file without what a change that stopped has left after it. `end` is the end of the segment.
+///
+/// The journal tells this only if it is exactly where [`Plan::write`] puts it.
+fn len_without_journal(source: &mut AnySource<'_>, end: u64) -> Result<u64> {
+    let len = source.len();
+    if !source.saved().is_empty() {
+        return Ok(len);
+    }
+    let Some(Journal {
+        footer,
+        end: journal_end,
+        ..
+    }) = source.find_journal()?
+    else {
+        return Ok(len);
+    };
+    let (old_len, new_len) = (footer.old_len, footer.new_len);
+    let known = if old_len == new_len { old_len } else { end };
+    let is_possible = known >= end && (known == old_len || known == new_len);
+    let is_after = journal_end == len && footer.start == old_len.max(new_len);
+    // In a file that cannot become shorter, it is a part of the new segment, and the change did not start.
+    let is_inside = known == old_len && new_len == len && footer.start >= old_len;
+    Ok(if is_possible && (is_after || is_inside) {
+        known
+    } else {
+        len
+    })
+}
+
 /// Gives a file that a change did not finish its old content back, and removes what the change left at the end.
 fn undo<S: Storage>(storage: &mut S) -> Result<()> {
     let mut source = Source::new(&mut *storage)?;
     let source = source.as_dyn();
     let saved = source.saved().to_vec();
-    if let Some(mark) = saved.iter().find(|saved| saved.place.contains(&MARK_OFFSET)).cloned() {
-        let old_len = source.len();
-        for saved in &saved {
-            let mut position = saved.place.start;
-            while position < saved.place.end {
-                let len = (saved.place.end - position).min(CHUNK_LEN as u64);
-                let mut bytes = vec![0; usize::try_from(len).unwrap_or(CHUNK_LEN)];
-                storage.seek(SeekFrom::Start(saved.from + (position - saved.place.start)))?;
-                storage.read_exact(&mut bytes)?;
-                // The mark is the last one.
-                if let Some(offset) = MARK_OFFSET.checked_sub(position) {
-                    if let Some(byte) = usize::try_from(offset).ok().and_then(|offset| bytes.get_mut(offset)) {
-                        *byte = 0;
-                    }
+    let Some((mark, others)) = saved.split_first() else {
+        // Without the mark, the change did not start, or only its journal is left.
+        if S::CAN_SHRINK {
+            if let Ok(Some((_, end))) = find_finished_segment(source) {
+                let len = len_without_journal(source, end)?;
+                if len < source.len() {
+                    storage.shrink(len)?;
                 }
-                write_at(storage, position, &bytes)?;
-                position += len;
             }
         }
-        storage.sync()?;
-        let mut byte = [0];
-        storage.seek(SeekFrom::Start(mark.from + (MARK_OFFSET - mark.place.start)))?;
-        storage.read_exact(&mut byte)?;
-        write_at(storage, MARK_OFFSET, &byte)?;
-        storage.sync()?;
-        if S::CAN_SHRINK {
-            storage.shrink(old_len)?;
+        return Ok(());
+    };
+    let old_len = source.len();
+    let mut put_back = |saved: &Saved| -> Result<()> {
+        let mut position = saved.place.start;
+        while position < saved.place.end {
+            let len = (saved.place.end - position).min(CHUNK_LEN as u64);
+            let mut bytes = vec![0; usize::try_from(len).unwrap_or(CHUNK_LEN)];
+            storage.seek(SeekFrom::Start(saved.from + (position - saved.place.start)))?;
+            storage.read_exact(&mut bytes)?;
+            write_at(storage, position, &bytes)?;
+            position += len;
         }
-        return Ok(());
+        Ok(storage.sync()?)
+    };
+    for saved in others {
+        put_back(saved)?;
     }
-    if !S::CAN_SHRINK {
-        return Ok(());
-    }
-    // Without the mark, the change did not start, or only its journal is left.
-    let Some((footer, table)) = source.read_footer(source.len())? else {
-        return Ok(());
-    };
-    let Ok(Some((_, end))) = find_finished_segment(source) else {
-        return Ok(());
-    };
-    let len = if footer.old_len == footer.new_len {
-        footer.old_len
-    } else {
-        end
-    };
-    if [footer.old_len, footer.new_len].contains(&len) && end <= len && len <= table.start {
-        storage.shrink(len)?;
+    put_back(mark)?;
+    if S::CAN_SHRINK {
+        storage.shrink(old_len)?;
     }
     Ok(())
 }
@@ -1158,7 +1180,7 @@ impl Places {
         let spare = last_item.and_then(|item| {
             let place = self.free.last().filter(|place| place.end == item.end)?;
             // The start of the place has the header of its element.
-            Some(item.payload.max(place.start + 9)..place.end)
+            Some(item.payload.max(place.start + HEAD_LEN)..place.end)
         });
         let is_void = |place: &Place| {
             let mut inside = items
@@ -1249,6 +1271,37 @@ fn write_at<S: Storage>(storage: &mut S, position: u64, bytes: &[u8]) -> Result<
     storage.seek(SeekFrom::Start(position))?;
     storage.write_all(bytes)?;
     Ok(())
+}
+
+/// Reads an element in memory.
+fn read_pieces(
+    source: &mut AnySource<'_>,
+    pieces: &[Piece],
+    added: &mut [(Attachment, Box<dyn Read + '_>)],
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for piece in pieces {
+        let start = bytes.len();
+        if let Piece::Bytes(more) = piece {
+            bytes.extend_from_slice(more);
+            continue;
+        }
+        bytes.resize(
+            start + usize::try_from(piece.len()).map_err(|_| ChangeError::NoRoom)?,
+            0,
+        );
+        match piece {
+            Piece::New { index, .. } => {
+                let (_, content) = &mut added[*index];
+                content
+                    .read_exact(&mut bytes[start..])
+                    .map_err(ChangeError::Attachment)?;
+            }
+            Piece::Old(range) => source.read_at(range.start, &mut bytes[start..])?,
+            Piece::Bytes(_) => {}
+        }
+    }
+    Ok(bytes)
 }
 
 /// Gives the bytes of an element to `write`, in several parts.
@@ -1450,10 +1503,113 @@ mod tests {
             }
             match result {
                 Ok(()) => assert!(is_changed || content(&again) == after, "{left}"),
-                Err(ChangeError::NoRoom) => assert!(content(&again) == now, "{left}"),
+                // Only what the journal tells is known to be useless.
+                Err(ChangeError::NoRoom) => {
+                    assert!(!has_journal(&stopped), "{left}");
+                    assert!(again == stopped, "{left}");
+                }
                 Err(error) => panic!("{left}: {error}"),
             }
         }
+    }
+
+    fn has_journal(file: &[u8]) -> bool {
+        let mut source = Source::new(Cursor::new(file)).unwrap();
+        let has_saved = !source.as_dyn().saved().is_empty();
+        has_saved || source.as_dyn().find_journal().unwrap().is_some()
+    }
+
+    fn change<const SHRINK: bool>(file: &[u8], left: usize, changes: Changes<'_>) -> (Result<()>, Vec<u8>) {
+        let mut storage = Stopping::<SHRINK> {
+            file: Cursor::new(file.to_vec()),
+            left,
+            written: 0,
+        };
+        let result = changes.run(&mut storage);
+        (result, storage.file.into_inner())
+    }
+
+    /// Returns a file that a change did not finish, with its mark.
+    fn marked_file() -> Vec<u8> {
+        let original = recording(true, "An old text");
+        let files = (0..).map(|left| {
+            let mut changes = Changes::new();
+            changes.set_title(&"x".repeat(300));
+            change::<true>(&original, left, changes).1
+        });
+        files.into_iter().find(|file| file[4] == 0).unwrap()
+    }
+
+    #[test]
+    fn a_refused_change_writes_nothing_to_a_file_with_a_mark() {
+        let file = marked_file();
+        let mut changes = Changes::new();
+        changes.remove_attachment(3);
+        let (result, after) = change::<true>(&file, usize::MAX, changes);
+        assert!(matches!(result, Err(ChangeError::NoAttachment(3))));
+        assert!(after == file);
+    }
+
+    /// Then the mark is only a wrong size, and the file is refused as it is.
+    #[test]
+    fn journals_whose_numbers_disagree_are_ignored() {
+        let file = marked_file();
+        assert!(Reader::new_complete(Cursor::new(&file[..])).is_ok());
+        let footer = file.len() - journal::FOOTER_LEN;
+        let count = usize::try_from(u64::from_be_bytes(file[footer + 16..footer + 24].try_into().unwrap())).unwrap();
+        let table = footer - 16 * count;
+        let start = u64::from_be_bytes(file[footer + 40..].try_into().unwrap());
+        let last = table + 16 * (count - 1);
+        let wrong = [
+            // The place of the mark, its length, and a place in the journal itself.
+            (table, 3),
+            (table + 8, 2),
+            (last, start + HEAD_LEN),
+            // The length of the file before, and the start of the element.
+            (footer + 24, file.len() as u64 + 1),
+            (footer + 40, start - 1),
+            (footer + 40, u64::MAX),
+        ];
+        for (position, value) in wrong {
+            let (len, mut file) = (file.len() as u64, file.clone());
+            file[position..position + 8].copy_from_slice(&value.to_be_bytes());
+            if position == last {
+                // So that the place is in the file before.
+                file[footer + 24..footer + 32].copy_from_slice(&len.to_be_bytes());
+            }
+            assert!(
+                Reader::new_complete(Cursor::new(&file[..])).is_err(),
+                "{position} {value}"
+            );
+            let mut changes = Changes::new();
+            changes.set_title("New");
+            let (result, after) = change::<true>(&file, usize::MAX, changes);
+            assert!(result.is_err() && after == file, "{position} {value}");
+        }
+    }
+
+    #[test]
+    fn only_an_exact_journal_is_removed_from_the_end() {
+        // Without the mark, and with its journal.
+        let original = recording(true, "An old text");
+        let mut file = marked_file();
+        file[4] = original[4];
+        let change_title = |file: &[u8]| {
+            let mut changes = Changes::new();
+            changes.set_title("New");
+            let (result, after) = change::<true>(file, usize::MAX, changes);
+            result.unwrap();
+            after
+        };
+        assert!(change_title(&file).len() <= original.len() + 100);
+
+        // Other bytes between the recording and the journal.
+        let end = original.len();
+        let mut followed = file[..end].to_vec();
+        followed.extend([0xEC, 0x83, 1, 2, 3]);
+        followed.extend_from_slice(&file[end..]);
+        let after = change_title(&followed);
+        assert!(after[end..] == followed[end..]);
     }
 
     #[test]

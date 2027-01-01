@@ -17,7 +17,7 @@ use crate::header::{
     DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, StereoMode, Track, TrackNumber,
     TrackSettings, VideoSettings, MAX_BLACK_LUMINANCE, MAX_LUMINANCE, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
-use crate::journal::{Footer, Saved, FOOTER_LEN, MARKED};
+use crate::journal::{Footer, Journal, Saved, FOOTER_LEN, MARKED};
 use crate::metadata::{read_chapters, read_tags, InputTag};
 use crate::mux::to_f32;
 use crate::remux::TrackKind;
@@ -284,34 +284,61 @@ impl AnySource<'_> {
         if start != MARKED {
             return Ok(());
         }
-        let mut found = self.read_footer(self.len)?;
-        if found.is_none() {
-            let end = self.len;
-            if let Some(start) = list_start(self, end)? {
-                found = self.read_footer(start)?;
-            }
-        }
-        let Some((footer, table)) = found.filter(|(footer, _)| footer.old_len <= self.len) else {
+        let Some(Journal { footer, saved, .. }) = self.find_journal()? else {
             return Ok(());
         };
-        let mut bytes = vec![0; usize::try_from(table.end - table.start).unwrap_or(0)];
-        self.read_at(table.start, &mut bytes)?;
-        if let Some(saved) = footer.saved(&bytes, table.start) {
+        // The start of the file is only valid with another byte there.
+        let mut mark = [0];
+        if let Some(saved) = saved.first() {
+            self.read_at(saved.from, &mut mark)?;
+        }
+        if mark != [0] {
             self.saved = saved;
             self.len = footer.old_len;
         }
         Ok(())
     }
 
-    /// Returns the footer of the journal of a change in place that ends at `end`, and where its places are.
-    pub(crate) fn read_footer(&mut self, end: u64) -> Result<Option<(Footer, Range<u64>)>> {
+    /// Returns the journal of a change in place at the end of the file, or before the list of the events that ends it.
+    pub(crate) fn find_journal(&mut self) -> Result<Option<Journal>> {
+        let len = self.len;
+        if let Some(journal) = self.journal_before(len)? {
+            return Ok(Some(journal));
+        }
+        match list_start(self, len)? {
+            Some(end) => self.journal_before(end),
+            None => Ok(None),
+        }
+    }
+
+    fn journal_before(&mut self, end: u64) -> Result<Option<Journal>> {
         let Some(offset) = end.checked_sub(FOOTER_LEN as u64) else {
             return Ok(None);
         };
         let mut bytes = [0; FOOTER_LEN];
         self.read_at(offset, &mut bytes)?;
-        let footer = Footer::parse(&bytes);
-        Ok(footer.and_then(|footer| Some((footer, footer.table(end)?))))
+        let Some(footer) = Footer::parse(&bytes).filter(|footer| footer.old_len <= self.len) else {
+            return Ok(None);
+        };
+        let Some((table, expected)) = footer.table(end).zip(footer.head(end)) else {
+            return Ok(None);
+        };
+        let mut head = vec![0; expected.len()];
+        self.read_at(footer.start, &mut head)?;
+        if head != expected {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; usize::try_from(table.end - table.start).unwrap_or(0)];
+        self.read_at(table.start, &mut bytes)?;
+        let saved = footer.saved(&bytes, table.start);
+        Ok(saved.map(|saved| Journal { footer, end, saved }))
+    }
+
+    /// Length of the file, with what a change in place that did not finish has added.
+    pub(crate) fn real_len(&mut self) -> Result<u64> {
+        let len = self.input.seek(SeekFrom::End(0))?;
+        self.position = Some(len);
+        Ok(len)
     }
 
     /// What a change in place that did not finish has overwritten, sorted by place.

@@ -431,7 +431,8 @@ of `xmf-mp4`. Like FFmpeg, it keeps the packets as they are. It differs in this:
   with the bytes that will be overwritten. Then a mark is set, the rest is written, and the mark is removed. The mark is a zero in place of the
   first byte of the size of the EBML header. Setting it and removing it write one byte, so a change is made as a whole or not at all.
   `Source` reads the saved bytes while the mark is there, so everything that reads files through it finds the recording as it was. The next change
-  first puts the saved bytes back. Players do not know the mark, and may refuse such a file until then, or until `Recovery` copies it.
+  puts the saved bytes back, once it is sure that it is possible. A journal only counts if all its numbers agree: where it starts, its size,
+  and the saved places, which are never in the journal itself. Players do not know the mark, and may refuse such a file until then, or until `Recovery` copies it.
 - **Room for the journal.** With `apply_to_file`, the file loses it after the change. With `apply`, it becomes a free place for the next one.
 - **Large files.** Attachments of more than 16 MB always go at the end, in pieces, and never in memory.
 - **What is removed is erased.** The file becomes shorter if the free place is at its end, only with `apply_to_file`.
