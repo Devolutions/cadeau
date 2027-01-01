@@ -80,7 +80,8 @@ fn find_starts(reader: &mut AnyReader<'_>, limits: SplitLimits) -> Result<Vec<u6
     let mut starts = vec![0];
     let mut start = Point { time_ns: 0, size: 0 };
     let mut previous = start;
-    for point in points.into_iter().chain([end]) {
+    // Before the first keyframe, there can only be sound and text, which are not a file alone.
+    for point in points.into_iter().skip(1).chain([end]) {
         if !fits(start, point) && previous.time_ns > start.time_ns {
             start = previous;
             starts.push(start.time_ns);

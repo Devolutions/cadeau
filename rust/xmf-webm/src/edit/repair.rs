@@ -897,7 +897,7 @@ fn check_keyframe(track: &Track, settings: &VideoSettings, data: &[u8]) -> Resul
 }
 
 /// Reads the size of a keyframe of VP8.
-fn vp8_size(data: &[u8]) -> Option<Dimensions> {
+pub(super) fn vp8_size(data: &[u8]) -> Option<Dimensions> {
     const SIZE_MASK: u16 = 0x3FFF;
 
     match data {

@@ -5,17 +5,20 @@ use std::ops::Range;
 use std::{iter, mem};
 
 use super::clock::SoundClock;
+use super::repair::vp8_size;
 use super::sorter::{Output, OwnedFrame, WINDOW_NS};
 use super::{
     check_tracks, copy_encrypted, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed,
     unsigned, Part,
 };
-use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
+use crate::av1::Av1Config;
+use crate::header::{BlockAddition, CodecId, Cropping, Dimensions, SegmentHeader, Track, TrackNumber, TrackSettings};
 use crate::metadata::{Chapter, TagTarget};
 use crate::opus::{self, Head};
 use crate::order::{can_reorder, MAX_REORDERED};
 use crate::reader::{AnyReader, Cursor, Packet, Reader};
 use crate::remux::RemuxError;
+use crate::vp9::Vp9Config;
 
 /// Longest sound to keep before the start. Files can ask for more than the 80 ms of Opus.
 const MAX_PRE_ROLL_NS: u64 = 500_000_000;
@@ -205,6 +208,10 @@ impl Plan {
         keep_index_style(&mut header, reader)?;
         move_chapters(&mut header, start_ns, end_ns);
         header.date_utc_ns = header.date_utc_ns.map(|date| date.saturating_add(signed(start_ns)));
+        if start_ns > 0 {
+            let first = early.map_or((lead, start_ns), |early| (early.keyframe, 0));
+            update_sizes(reader, &mut header, first)?;
+        }
         let is_waiting = keyframe_ns.is_some() && early.is_none();
         let first_ns = early.map_or(start_ns, |early| early.end_ns);
         let to_plan = |(track, needed_until): (&Track, u64)| match (&track.settings, &track.codec_id) {
@@ -496,6 +503,85 @@ impl Plan {
             additions: packet.additions.to_vec(),
             is_invisible,
         })
+    }
+}
+
+/// Puts the size of the first pictures of the copy in the header, since players use it for their window. The size can change in a
+/// recording, whose header has the first one.
+///
+/// The copy starts with the first keyframe of each video after `first`, which is a position and a time.
+fn update_sizes(
+    reader: &mut AnyReader<'_>,
+    header: &mut SegmentHeader,
+    first: (Cursor, u64),
+) -> Result<(), RemuxError> {
+    let (start, first_ns) = first;
+    for (index, track) in header.tracks.iter_mut().enumerate() {
+        let TrackSettings::Video(settings) = &track.settings else {
+            continue;
+        };
+        // These would have to change too, and only the one who made the recording knows how.
+        let has_shape = settings.display_size.is_some() || settings.cropping != Cropping::default();
+        if has_shape || !track.has_plain_frames() {
+            continue;
+        }
+        let old_size = settings.size;
+        enable_tracks(reader, |_, other| other == index);
+        reader.set_cursor(start);
+        let Some((size, codec_private)) = read_keyframe(reader, track, first_ns)?.filter(|(size, _)| *size != old_size)
+        else {
+            continue;
+        };
+        // Some headers do not have the size of the pictures from the start, for a reason that is not known here.
+        reader.rewind();
+        if !read_keyframe(reader, track, 0)?.is_some_and(|(size, _)| size == old_size) {
+            continue;
+        }
+        track.codec_private = codec_private.or_else(|| track.codec_private.take());
+        if let TrackSettings::Video(settings) = &mut track.settings {
+            settings.size = size;
+        }
+    }
+    Ok(())
+}
+
+/// Size of a keyframe, and the codec private data of the track if this has the size.
+type PictureFormat = (Dimensions, Option<Vec<u8>>);
+
+/// Returns the size of the next keyframe of a track at or after `first_ns`, and its codec private data if this has the size.
+fn read_keyframe(
+    reader: &mut AnyReader<'_>,
+    track: &Track,
+    first_ns: u64,
+) -> Result<Option<PictureFormat>, RemuxError> {
+    if !matches!(track.codec_id, CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1) {
+        return Ok(None);
+    }
+    loop {
+        let block = match reader.next_block() {
+            Ok(Some(block)) if !block.is_keyframe || block.timestamp_ns < first_ns => continue,
+            Ok(Some(block)) => block,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                ignore_damage(error)?;
+                continue;
+            }
+        };
+        let Some(frame) = block.frames.first() else {
+            return Ok(None);
+        };
+        let data = match reader.read_start(block.track, *frame, usize::MAX) {
+            Ok(data) => data,
+            Err(error) => {
+                ignore_damage(error)?;
+                continue;
+            }
+        };
+        return Ok(match track.codec_id {
+            CodecId::Vp8 => vp8_size(data).map(|size| (size, None)),
+            CodecId::Vp9 => Vp9Config::from_packet(data).map(|config| (config.size(), None)),
+            _ => Av1Config::from_packet(data).map(|config| (config.size(), Some(config.codec_private().to_vec()))),
+        });
     }
 }
 

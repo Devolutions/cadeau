@@ -10,7 +10,7 @@ use xmf_webm::{
     check_file, cut, cut_file, join, join_files, remux_file, remux_file_with, repair_file, shorten, shorten_file,
     split, split_file, Chapter, CodecId, Colour, Dimensions, Frame, JoinError, Mismatch, Muxer, Packet, ParseError,
     Part, Problem, ProblemKind, Reader, Recovery, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Tag, TagTarget,
-    TextCue, TextKind, Track, TrackNumber,
+    TextCue, TextKind, Track, TrackNumber, TrackSettings,
 };
 
 use crate::corrupted::Random;
@@ -681,6 +681,127 @@ fn parts_can_be_joined_again() {
             .map(|frame| frame.duration.unwrap())
             .sum();
         assert_eq!(long, 14 * SECOND);
+    }
+}
+
+/// Start of a keyframe of VP8.
+fn vp8_keyframe(width: u8, height: u8) -> Vec<u8> {
+    vec![0x10, 0, 0, 0x9D, 0x01, 0x2A, width, 0, height, 0, 1, 2, 3]
+}
+
+/// Keyframes each second, from `start`, with their sizes, and sound from the start.
+fn sized_file(video: Track, start: u64, sizes: &[(u8, u8)]) -> Vec<u8> {
+    let mut header = SegmentHeader::new("test");
+    let video = header.add_track(video).unwrap();
+    let audio = header.add_track(opus(1)).unwrap();
+    let pictures = (0..).zip(sizes).map(|(index, (width, height))| {
+        let data = vp8_keyframe(*width, *height);
+        (start + index * SECOND, video, data)
+    });
+    let end = start + sizes.len() as u64 * SECOND;
+    let sounds = (0..end / PACKET).map(|index| (index * PACKET, audio, sound(index)));
+    let mut frames: Vec<_> = pictures.chain(sounds).collect();
+    frames.sort_by_key(|(time, ..)| *time);
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for (timestamp_ns, track, data) in frames {
+        let frame = Frame {
+            track,
+            timestamp_ns,
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: &data,
+        };
+        muxer.write_frame(frame).unwrap();
+    }
+    muxer.finalize().unwrap().into_inner()
+}
+
+fn size_of(file: &[u8]) -> Dimensions {
+    match &read(file).0.tracks[0].settings {
+        TrackSettings::Video(settings) => settings.size,
+        _ => panic!("this is a video"),
+    }
+}
+
+#[test]
+fn a_part_has_the_size_of_its_first_picture() {
+    let (wide, high) = (Dimensions::new(64, 48), Dimensions::new(48, 64));
+    let sizes = [(64, 48), (64, 48), (48, 64), (48, 64)];
+    let video = Track::video(CodecId::Vp8, wide);
+    let file = sized_file(video.clone(), 0, &sizes);
+    for (second, size) in [(0, wide), (1, wide), (2, high), (3, high)] {
+        let part = cut_bytes(&file, second * SECOND, None).0;
+        assert_eq!(size_of(&part), size, "from {second} s");
+    }
+    let parts = [
+        cut_bytes(&file, 0, Some(2 * SECOND)).0,
+        cut_bytes(&file, 2 * SECOND, None).0,
+    ];
+    assert_eq!(size_of(&join_bytes(&parts).unwrap().0), wide);
+
+    // A header that was different from the start stays, and so does one with another shape.
+    let other = Dimensions::new(100, 100);
+    let file = sized_file(Track::video(CodecId::Vp8, other), 0, &sizes);
+    assert_eq!(size_of(&cut_bytes(&file, 3 * SECOND, None).0), other);
+    let mut shown = video;
+    if let TrackSettings::Video(settings) = &mut shown.settings {
+        settings.display_size = Some(Dimensions::new(128, 48));
+    }
+    let file = sized_file(shown, 0, &sizes);
+    assert_eq!(size_of(&cut_bytes(&file, 3 * SECOND, None).0), wide);
+}
+
+#[test]
+fn the_sound_before_the_first_picture_is_in_the_first_part() {
+    for start in [MS, 480 * MS, 2_500 * MS] {
+        let file = sized_file(
+            Track::video(CodecId::Vp8, Dimensions::new(64, 48)),
+            start,
+            &[(64, 48); 4],
+        );
+        let limits = SplitLimits {
+            max_duration_ns: Some(SECOND),
+            max_size: None,
+        };
+        let mut reader = open(file);
+        let parts = split(&mut reader, limits, |_| Ok(Cursor::new(Vec::new()))).unwrap();
+        let starts: Vec<_> = parts.iter().map(|part| part.start_ns).collect();
+        let second = start + SECOND;
+        assert_eq!(starts, [0, second, second + SECOND, second + 2 * SECOND]);
+    }
+}
+
+#[test]
+fn a_still_recording_without_sound_is_one_part() {
+    // As the recorder makes it: the only key frame is at 1 ms, and the next pictures come minutes later.
+    let mut header = SegmentHeader::new("test");
+    let track = header
+        .add_track(Track::video(CodecId::Vp8, Dimensions::new(64, 48)))
+        .unwrap();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for index in 0..8 {
+        let frame = Frame {
+            track,
+            timestamp_ns: MS + index * 60 * SECOND,
+            is_keyframe: index == 0,
+            discard_padding_ns: None,
+            data: &vp8_keyframe(64, 48),
+        };
+        muxer.write_frame(frame).unwrap();
+    }
+    let file = muxer.finalize().unwrap().into_inner();
+    for (max_duration_ns, max_size) in [(Some(SECOND), None), (Some(200 * SECOND), None), (None, Some(50))] {
+        let limits = SplitLimits {
+            max_duration_ns,
+            max_size,
+        };
+        let mut outputs = 0;
+        let parts = split(&mut open(file.clone()), limits, |_| {
+            outputs += 1;
+            Ok(Cursor::new(Vec::new()))
+        });
+        assert_eq!(parts.unwrap().len(), 1);
+        assert_eq!(outputs, 1);
     }
 }
 

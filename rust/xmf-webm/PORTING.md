@@ -325,6 +325,9 @@ times again.
   default value.
 - Text tracks with the same kind, language and name become one. Tags that the first recording does not have are added.
 - A split is a series of cuts. Its sizes are estimated before writing, a little above the real ones.
+  Sound that comes before the first keyframe is in the first part, which can thus be longer than asked.
+- When the size of the video changes in a recording in VP8, VP9 or AV1, the header of a part has the size of its first picture. It stays as
+  it is with a display size or cropping, which would have to change too, and when it was already different at the start of the recording.
 - Frames are sorted by time if they are less than a second away from their place, except the pictures of a track, since each can
   need those before it. A time that goes back, which only damaged files have, becomes the one before. This is the same in all the
   copies. A picture that a cut leaves out, because its time is after the end, takes the next ones with it, up to a keyframe.
