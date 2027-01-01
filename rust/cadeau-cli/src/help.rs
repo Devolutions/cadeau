@@ -368,8 +368,7 @@ Before it starts, this tells what the copy will not have. MP4 files can only
 have one sound, in Opus, the events and the tags: no subtitles or chapters. Old
 Apple devices play them without the sound, and fewer players know vp8, vp9 and
 av1 in MP4 files than h264. From MP4 files that other programs made, sound in
-AAC and subtitles are not copied, and this does not tell it. The recording does
-not change.
+AAC, subtitles and chapters are not copied. The recording does not change.
 
 The exit code is 3 when damaged pictures were left out.
 Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
@@ -381,6 +380,7 @@ for instance when it shows a password.
 
 Usage: cadeau hide FILE -o OUTPUT [--area AREA ...] [--texts TIME ...]
                    [--silence TIME ...] [--tags] [--drop-transparency]
+                   [--drop-tracks]
 
 Options:
       --area AREA      Makes a part of the pictures black: its size, then the
@@ -392,6 +392,9 @@ Options:
       --drop-transparency
                        Makes transparent pictures opaque. The colors of their
                        transparent pixels can then be seen
+      --drop-tracks    Accepts a copy without the sound and texts that this
+                       cannot copy from MP4 files of other programs: sound in
+                       AAC, a second sound, subtitles and chapters
   -o, --output OUTPUT  The copy
       --force          Replaces this file if it exists
   -h, --help           Prints this text

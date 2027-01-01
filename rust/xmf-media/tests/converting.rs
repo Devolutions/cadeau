@@ -765,6 +765,34 @@ fn unusual_samples_are_converted() {
     }
 }
 
+/// The copy could not have these pictures, so nothing is written, and the work does not even start.
+#[test]
+#[cfg_attr(not(feature = "av1"), ignore = "needs AV1")]
+fn more_than_8_bits_are_refused_before_the_redaction_starts() {
+    let input = TempFile::with("redact-10bit", &webm_from_ivf("i420-10bit-grain.ivf"));
+    let output = TempFile::new("redact-10bit-out");
+    let mut redactor = Redactor::open(&input.0).unwrap();
+    redactor
+        .add_area(&RedactArea {
+            width: 8,
+            height: 8,
+            end_ns: u64::MAX,
+            ..RedactArea::default()
+        })
+        .unwrap();
+    let mut calls = 0;
+    let result = redactor.run(&output.0, |_| {
+        calls += 1;
+        ControlFlow::Continue(())
+    });
+    let Err(xmf_media::RedactError::Rewrite(RewriteError::Encode(error))) = result else {
+        panic!("{result:?}");
+    };
+    assert!(matches!(error, EncodeError::Unsupported(_)), "{error:?}");
+    assert_eq!(calls, 0);
+    assert!(files_like(&output.0).is_empty());
+}
+
 #[test]
 fn a_size_that_the_codec_does_not_have_is_an_error() {
     let frames = [(0, (8, 8), [10, 20, 200])];

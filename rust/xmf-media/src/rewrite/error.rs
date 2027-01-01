@@ -9,7 +9,7 @@ use crate::{EncodeError, Error};
 pub enum RewriteError {
     /// The recording cannot be read, or has no picture that can be decoded.
     Input(Error),
-    /// The recording has something that a copy with other pictures cannot have.
+    /// The recording has something that the copy cannot have, or not with other pictures.
     Unsupported(&'static str),
     /// The output cannot be created, or cannot get its name.
     Create(io::Error),
@@ -29,11 +29,15 @@ pub enum RewriteError {
     Refused,
 }
 
+impl RewriteError {
+    pub(crate) const SEVERAL_VIDEOS: Self = Self::Unsupported("there are several videos");
+}
+
 impl fmt::Display for RewriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Input(_) => f.write_str("failed to read the recording"),
-            Self::Unsupported(reason) => write!(f, "the recording cannot be encoded again: {reason}"),
+            Self::Unsupported(reason) => write!(f, "a copy of the recording would lose something: {reason}"),
             Self::Create(_) => f.write_str("failed to create the copy"),
             Self::Webm(_) => f.write_str("failed to write the WebM file"),
             Self::Mp4(_) => f.write_str("failed to write the MP4 file"),

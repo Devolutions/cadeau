@@ -4,12 +4,53 @@
 
 use std::io;
 
-use xmf_mp4::{AudioTrack, MovieHeader, VideoTrack};
+use xmf_mp4::file::{MediaKind, Reader};
+use xmf_mp4::{AudioTrack, MovieHeader, Recording, VideoTrack};
 use xmf_webm::{CodecId, MuxError, SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber, TrackSettings};
+
+use crate::source::InputFile;
+use crate::FileSource;
 
 /// How long an event of an MP4 file lasts in a WebM file, as in those of the recorder. It is only a moment, but programs can
 /// ignore a text without a duration.
 pub(super) const EVENT_DURATION_NS: u64 = 1_000_000_000;
+
+/// What an MP4 file of another program has, and that copies do not keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ForeignTracks {
+    pub(crate) sound: bool,
+    pub(crate) text: bool,
+    pub(crate) chapters: bool,
+    pub(crate) video: bool,
+}
+
+impl ForeignTracks {
+    /// Reads all the tracks of the file that `recording` comes from.
+    pub(crate) fn find(source: &FileSource, recording: &Recording<InputFile>) -> Self {
+        // A damaged file can have fewer tracks here. What can be read of them is not known then.
+        let Some(reader) = source.open().ok().and_then(|file| Reader::new(file).ok()) else {
+            return Self::default();
+        };
+        let tracks = reader.tracks();
+        let chapters = tracks.iter().flat_map(|track| &track.references);
+        let chapters: Vec<u32> = chapters
+            .filter(|(kind, _)| kind == b"chap")
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        let count = |kind| {
+            let tracks = tracks
+                .iter()
+                .filter(|track| track.kind == kind && track.packet_count() > 0);
+            tracks.filter(|track| !chapters.contains(&track.id)).count()
+        };
+        Self {
+            sound: count(MediaKind::Audio) > usize::from(recording.audio().is_some()),
+            text: count(MediaKind::Text) > usize::from(recording.has_events()),
+            chapters: tracks.iter().any(|track| chapters.contains(&track.id)),
+            video: count(MediaKind::Video) > 1,
+        }
+    }
+}
 
 /// Kind of an event that comes from a text without a name.
 const UNKNOWN_KIND: &str = "text";

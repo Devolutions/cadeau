@@ -68,8 +68,9 @@ namespace Devolutions.Cadeau
     /// <para>
     /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
     /// copy does not have what was there. Only the parts around these times are encoded again, with a little loss. The rest is copied
-    /// without a change. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments
-    /// and SRT subtitles in Matroska files.
+    /// without a change. Only a copy without them can be made of MP4 files with sound in AAC, subtitles or chapters,
+    /// see <see cref="DropTracks"/>. What this library does not read in Matroska files is not copied,
+    /// such as attachments and SRT subtitles.
     /// </para>
     /// <para>
     /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
@@ -127,6 +128,9 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfRedactor_DropTransparency")]
             public static extern void DropTransparency(RedactorHandle redactor);
+
+            [DllImport(Lib, EntryPoint = "XmfRedactor_DropTracks")]
+            public static extern void DropTracks(RedactorHandle redactor);
 
             [DllImport(Lib, EntryPoint = "XmfRedactor_Run")]
             public static extern int Run(RedactorHandle redactor, byte[] outputPath, XmfProgress.Function progress, IntPtr context);
@@ -219,6 +223,16 @@ namespace Devolutions.Cadeau
         public void DropTransparency()
         {
             Ffi.DropTransparency(this.handle);
+        }
+
+        /// <summary>
+        /// Accepts that the copy of an MP4 file of another program does not have all its sound and texts. Without this,
+        /// <see cref="Run"/> fails with an <see cref="XmfDecodeException"/> when the file has sound in another codec than Opus, such as
+        /// AAC, a second sound, subtitles or chapters.
+        /// </summary>
+        public void DropTracks()
+        {
+            Ffi.DropTracks(this.handle);
         }
 
         /// <summary>

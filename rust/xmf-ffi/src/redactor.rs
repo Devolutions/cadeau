@@ -52,7 +52,7 @@ fn error_code(error: &RedactError) -> c_int {
     match error {
         RedactError::InvalidArea | RedactError::InvalidTime => ERROR_ARGUMENT,
         RedactError::Nothing => ERROR_NOTHING,
-        RedactError::Transparent => rewrite_code(&RewriteError::Unsupported("transparency")),
+        RedactError::Transparent | RedactError::LostTracks => rewrite_code(&RewriteError::Unsupported("a loss")),
         RedactError::NotHidden => ERROR_NOT_HIDDEN,
         RedactError::LostPictures => ERROR_INVALID_FILE,
         RedactError::Rewrite(error) => rewrite_code(error),
@@ -191,6 +191,19 @@ pub unsafe extern "C" fn XmfRedactor_DropTransparency(redactor: *mut XmfRedactor
     // SAFETY: Same contract.
     if let Some(redactor) = unsafe { redactor.as_mut() } {
         redactor.redactor.drop_transparency();
+    }
+}
+
+/// Accepts that the copy does not have all the sound and texts of an MP4 file of another program.
+///
+/// # Safety
+///
+/// `redactor` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfRedactor_DropTracks(redactor: *mut XmfRedactor) {
+    // SAFETY: Same contract.
+    if let Some(redactor) = unsafe { redactor.as_mut() } {
+        redactor.redactor.drop_tracks();
     }
 }
 

@@ -36,7 +36,7 @@ impl EncoderSettings {
         const MAX_BITRATE: u32 = 100_000;
 
         if format.bit_depth != 8 {
-            return Err(EncodeError::Unsupported("more than 8 bits for each color"));
+            return Err(EncodeError::TOO_MANY_BITS);
         }
         let chroma = match format.chroma {
             ChromaFormat::I420 => Chroma::I420,

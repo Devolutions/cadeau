@@ -314,6 +314,12 @@ impl RecordingRedactor {
         self.0.drop_transparency();
     }
 
+    /// Accepts that the copy of an MP4 file does not have its sound in AAC, its second sound, its subtitles and its chapters.
+    #[wasm_bindgen(js_name = dropTracks)]
+    pub fn drop_tracks(&mut self) {
+        self.0.drop_tracks();
+    }
+
     /// Writes the copy. Its `notes` tell what else changed, and how many texts are still there.
     pub fn run(
         &self,

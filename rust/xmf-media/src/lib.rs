@@ -87,7 +87,7 @@ pub use opus_decoder::OpusDecoder;
 pub use picture::Picture;
 pub use preview::{MaxSize, Preview, PreviewMode, PreviewPicture};
 pub use redact::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor};
-pub(crate) use rewrite::{add_to_webm, Mp4Extras};
+pub(crate) use rewrite::{add_to_webm, ForeignTracks, Mp4Extras};
 pub use rewrite::{
     rewrite_file, rewrite_to, CopyEncoder, FileHeader, Group, Loss, Part, PartEncoders, Parts, PictureBuffer,
     PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary,

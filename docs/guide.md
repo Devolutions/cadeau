@@ -460,6 +460,7 @@ if (redactor.RemainingTexts > 0)
 - The original does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
 - Texts of this time stay unless you remove them with `XmfRedactor_RemoveTexts`. `XmfRedactor_RemoveTags` removes the title and the tags.
 - Transparent pictures are refused, unless you call `XmfRedactor_DropTransparency`. A canvas that a browser recorded is accepted if it is opaque.
+- MP4 files with sound in AAC, subtitles or chapters are refused, unless you call `XmfRedactor_DropTracks`. The copy does not have them.
 - The sound stays, unless you make it silent with `XmfRedactor_SilenceSound`. The same content at another time or place on the screen stays.
 - During the time of an area, pictures where nothing else changes are left out, since their number would tell the length of a password. Faint
   changes, such as a highlight under the mouse, are only shown with the next picture. A few such pictures can stay, and more with VP8 at the lowest quality.

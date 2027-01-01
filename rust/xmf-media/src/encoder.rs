@@ -67,6 +67,10 @@ pub enum EncodeError {
     Failed,
 }
 
+impl EncodeError {
+    pub(crate) const TOO_MANY_BITS: Self = Self::Unsupported("more than 8 bits for each color");
+}
+
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

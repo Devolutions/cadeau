@@ -7,10 +7,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfRedactArea, XmfRedactor, XmfRedactor_AddArea, XmfRedactor_Close, XmfRedactor_DropTransparency,
-    XmfRedactor_GetLostPictures, XmfRedactor_GetRemainingTexts, XmfRedactor_Open, XmfRedactor_RemoveTags,
-    XmfRedactor_RemoveTexts, XmfRedactor_Run, XmfRedactor_SilenceSound, XMF_REDACT_BLACK, XMF_REDACT_BLUR_NOT_SAFE,
-    XMF_REDACT_SQUARES_NOT_SAFE,
+    XmfRedactArea, XmfRedactor, XmfRedactor_AddArea, XmfRedactor_Close, XmfRedactor_DropTracks,
+    XmfRedactor_DropTransparency, XmfRedactor_GetLostPictures, XmfRedactor_GetRemainingTexts, XmfRedactor_Open,
+    XmfRedactor_RemoveTags, XmfRedactor_RemoveTexts, XmfRedactor_Run, XmfRedactor_SilenceSound, XMF_REDACT_BLACK,
+    XMF_REDACT_BLUR_NOT_SAFE, XMF_REDACT_SQUARES_NOT_SAFE,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -127,8 +127,9 @@ pub struct RedactSummary {
 ///
 /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
 /// copy does not have what was there. Only the parts around these times are encoded again, with a little loss. The rest is copied without
-/// a change. What this library does not read is not copied, such as AAC sound in MP4 files, or attachments and SRT
-/// subtitles in Matroska files.
+/// a change. Only a copy without them can be made of MP4 files with sound in AAC, subtitles or chapters, see
+/// [`Redactor::drop_tracks`]. What this library does not read in Matroska files is not copied,
+/// such as attachments and SRT subtitles.
 ///
 /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
 /// from 100 ms before.
@@ -269,6 +270,13 @@ impl Redactor {
     pub fn drop_transparency(&mut self) {
         // SAFETY: The redactor is valid.
         unsafe { XmfRedactor_DropTransparency(self.ptr) };
+    }
+
+    /// Accepts that the copy of an MP4 file of another program does not have all its sound and texts. Without this, [`run`](Self::run) fails
+    /// when the file has sound in another codec than Opus, such as AAC, a second sound, subtitles or chapters.
+    pub fn drop_tracks(&mut self) {
+        // SAFETY: The redactor is valid.
+        unsafe { XmfRedactor_DropTracks(self.ptr) };
     }
 
     /// Writes the copy, then reads it again to check that the black areas are black, and that the sound is silent. This can take minutes.

@@ -13,7 +13,10 @@ use std::io::Cursor;
 use std::path::Path;
 
 use recordings::{codecs, containers, encode, webm_header, TempFile, HEIGHT, PICTURES, STEP_NS, WIDTH};
-use xmf_media::{Container, Converter, ConverterSettings, Losses, RedactArea, Redactor, VideoCodec, VideoFile};
+use xmf_media::{
+    rewrite_file, Container, Converter, ConverterSettings, EncodeError, Group, Losses, PictureEncoder, PictureFormat,
+    RedactArea, RedactError, Redactor, Rewrite, RewriteError, VideoCodec, VideoFile,
+};
 use xmf_webm::{
     CodecId, Frame, Muxer, Packet, Reader, SimpleTag, Tag, TagTarget, TextCue, TextKind, Track, TrackSettings,
 };
@@ -452,6 +455,102 @@ fn what_mp4_cannot_have_is_told() {
         },
         &|losses| losses.tags = true,
     );
+}
+
+/// Replaces some bytes. A finished file still has the header from before the recording, which no longer counts.
+fn replace_all(file: &mut [u8], from: &[u8], to: &[u8]) {
+    let places = (0..=file.len() - from.len()).filter(|start| file[*start..].starts_with(from));
+    let places: Vec<_> = places.collect();
+    assert!(!places.is_empty());
+    for start in places {
+        file[start..start + from.len()].copy_from_slice(to);
+    }
+}
+
+/// Says that a track has the chapters of the first one.
+fn add_chapters(file: &mut Vec<u8>, track: u32) {
+    let mut reference = Vec::new();
+    for part in [
+        &20u32.to_be_bytes()[..],
+        b"tref",
+        &12u32.to_be_bytes(),
+        b"chap",
+        &track.to_be_bytes(),
+    ] {
+        reference.extend_from_slice(part);
+    }
+    let movie = file.windows(4).rposition(|bytes| bytes == b"moov").unwrap() - 4;
+    let video = movie + file[movie..].windows(4).position(|bytes| bytes == b"trak").unwrap() - 4;
+    let size_at = |file: &[u8], start: usize| u32::from_be_bytes(file[start..start + 4].try_into().unwrap());
+    let end = video + size_at(file, video) as usize;
+    for start in [movie, video] {
+        let size = size_at(file, start) + reference.len() as u32;
+        file[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    file.splice(end..end, reference);
+}
+
+/// Copies a file as it is.
+struct Plain;
+
+impl Rewrite for Plain {
+    fn needs_encoding(&mut self, _: &Group) -> bool {
+        false
+    }
+
+    fn create_encoder(&mut self, _: &Group, _: &PictureFormat) -> Result<Box<dyn PictureEncoder>, EncodeError> {
+        Err(EncodeError::Failed)
+    }
+}
+
+/// Files of other programs have tracks that our copies cannot have.
+#[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
+fn lost_tracks_of_other_mp4_files_are_told() {
+    let file = Extras::new(0).mp4();
+    let check = |name: &str, change: &dyn Fn(&mut Vec<u8>), expected: &dyn Fn(&mut Losses)| {
+        let mut losses = Losses::default();
+        expected(&mut losses);
+        let mut changed = file.clone();
+        change(&mut changed);
+        let input = TempFile::with(name, &changed);
+        let converter = Converter::open(&input.0).unwrap();
+        for container in [Container::WebM, Container::Mp4] {
+            assert_eq!(converter.losses(VideoCodec::Vp9, container), losses, "{name}");
+        }
+        let output = TempFile::new(&format!("{name}-out"));
+        let copied = rewrite_file(&input.0, &output.0, &mut Plain);
+        let opened = Redactor::open(&input.0);
+        if losses == Losses::default() {
+            assert!(copied.is_ok() && opened.is_ok(), "{name}");
+        } else {
+            assert!(
+                matches!(copied, Err(RewriteError::Unsupported(_))),
+                "{name}: {copied:?}"
+            );
+            assert!(!output.0.exists());
+            let mut redactor = opened.unwrap();
+            redactor.remove_tags();
+            let run = |redactor: &Redactor| redactor.run(&output.0, |_| ControlFlow::Continue(()));
+            assert!(matches!(run(&redactor), Err(RedactError::LostTracks)), "{name}");
+            assert!(!output.0.exists());
+            redactor.drop_tracks();
+            run(&redactor).unwrap();
+            assert_eq!(picture_times(&output.0).len(), usize::from(PICTURES), "{name}");
+        }
+    };
+    check("foreign-none", &|_| {}, &|_| {});
+    // The name of another codec.
+    let sound = |file: &mut Vec<u8>| replace_all(file, b"Opus", b"mp4a");
+    check("foreign-sound", &sound, &|losses| losses.sound = true);
+    // The same format without our name.
+    let text = |file: &mut Vec<u8>| replace_all(file, b"Events\0", b"Titles\0");
+    check("foreign-text", &text, &|losses| losses.text = true);
+    let chapters = |file: &mut Vec<u8>| {
+        text(file);
+        add_chapters(file, 3);
+    };
+    check("foreign-chapters", &chapters, &|losses| losses.chapters = true);
 }
 
 #[test]

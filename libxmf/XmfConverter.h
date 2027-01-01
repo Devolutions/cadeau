@@ -134,7 +134,7 @@ extern "C"
 	 * Tells what the new file cannot have, for the codec and the format that are set.
 	 *
 	 * MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the rest,
-	 * such as chapters and subtitles. Old Apple devices do not play Opus in MP4 files: they show the video without sound, and this
+	 * such as chapters and subtitles. From an MP4 file, only the same can be copied, also to WebM. Old Apple devices do not play Opus in MP4 files: they show the video without sound, and this
 	 * is not a loss here. This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events
 	 * of more than 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
 	 *

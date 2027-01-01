@@ -553,7 +553,7 @@ RFC 8032 and FIPS 180-4.
 - Encrypted recordings must be decrypted first.
 - `rewrite_file` changes the sound and the events of an MP4 file to the tracks and packets that they would be in WebM, and back
   (`extras.rs`). An MP4 file gets the first sound in Opus, the first WebVTT track for programs, and the tags about the whole file whose
-  names are all different. `XmfConverter_GetLosses` tells the rest, and needs the name of the new file for that. The title of a WebM file becomes the tag `TITLE`.
+  names are all different. From the MP4 files of other programs, only the same tracks are copied. `XmfConverter_GetLosses` tells the rest, and needs the name of the new file for that. The title of a WebM file becomes the tag `TITLE`.
 - When the sound of a WebM file starts after the first picture, the MP4 file has silence before it, since some players ignore a gap there.
 - When sound or an event comes before the first picture, this picture starts with it in the MP4 file, and lasts until the second one. An edit list could keep its
   time, but Media Foundation ignores it, and the sound would then be early. All the other times stay.
@@ -619,7 +619,9 @@ pictures are encoded again.
 - `SilenceSound` replaces Opus packets by silent ones with the same duration, without encoding anything. The packets of a time and one more on
   each side are silent, since a decoder mixes the end of a packet with the next one. In an experiment with speech, the 20 ms after the silence
   had the hidden words at -27 dB without this, and -81 dB with it. The check of the copy finds the packets again.
-- Files that are encrypted or have several videos are refused: something would be lost, or stay, without a warning.
+- Files that are encrypted or have several videos are refused: something would be lost, or stay, without a warning. So are MP4 files of other
+  programs with sound in AAC, a second sound, subtitles or chapters, unless `XmfRedactor_DropTracks` accepts to lose them.
+- Pictures with more than 8 bits are refused before the work starts, from the first one.
 - Transparent pictures are refused if there is an area, unless `XmfRedactor_DropTransparency` accepts to lose this. Chromium gives a layer
   with the transparency to each picture that it records from a canvas, also when all is opaque, so `XmfRedactor_Run` first decodes these
   layers. If they are opaque, none of them is in the copy. They are not always 255 after the encoder: the lowest sample was 246 in

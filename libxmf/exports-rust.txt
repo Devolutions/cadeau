@@ -102,6 +102,7 @@ XmfRecorder_SetTag
 XmfRecorder_UpdateFrame
 XmfRedactor_AddArea
 XmfRedactor_Close
+XmfRedactor_DropTracks
 XmfRedactor_DropTransparency
 XmfRedactor_GetLostPictures
 XmfRedactor_GetRemainingTexts

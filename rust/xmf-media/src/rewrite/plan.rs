@@ -164,6 +164,7 @@ impl Plan {
         })?;
         groups.last_mut().ok_or(Error::NoVideo)?.group.end_ns = end_ns;
 
+        input.check_tracks(rewrite)?;
         for planned in &mut groups {
             planned.is_encoded = rewrite.needs_encoding(&planned.group);
         }

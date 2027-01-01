@@ -278,6 +278,7 @@ fn wrong_arguments_are_refused() {
         assert_eq!(XmfRedactor_SilenceSound(null, 0, 1), ERROR_ARGUMENT);
         XmfRedactor_RemoveTags(null);
         XmfRedactor_DropTransparency(null);
+        XmfRedactor_DropTracks(null);
         assert_eq!(XmfRedactor_GetRemainingTexts(null), 0);
         assert_eq!(XmfRedactor_GetLostPictures(null), 0);
         let path = output.text();

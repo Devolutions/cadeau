@@ -20,10 +20,11 @@ use sound::{SilentPacket, SoundFile};
 pub use style::RedactStyle;
 use xmf_webm::{Packet, SegmentHeader, TagTarget, Track};
 
+use crate::convert::first_samples;
 use crate::rewrite::{is_layer, Input, InputPacket};
 use crate::{
     rewrite_file, rewrite_to, CopyEncoder, EncodeError, EncoderSettings, Error, FileHeader, FileSource, Group, Loss,
-    PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec,
+    PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError, Summary, VideoCodec, VideoFile,
 };
 
 /// Hides parts of a finished recording in a copy: areas of the pictures, sound, texts and tags.
@@ -87,6 +88,9 @@ pub struct Redactor {
     /// Whether the file says that the pictures are transparent.
     is_transparent: bool,
     drops_transparency: bool,
+    /// Whether a copy has less sound or texts than the file.
+    loses_tracks: bool,
+    drops_tracks: bool,
     removes_tags: bool,
 }
 
@@ -117,6 +121,8 @@ pub enum RedactError {
     /// There is an area, and some pictures are transparent, or their transparency cannot be read. The new ones would not be. See
     /// [`Redactor::drop_transparency`].
     Transparent,
+    /// An MP4 file of another program has sound or texts that the copy cannot have, such as AAC. See [`Redactor::drop_tracks`].
+    LostTracks,
     /// An area is not black in the copy, some sound is not silent, or the list of the events has a text that is not in the copy. The
     /// copy is removed.
     NotHidden,
@@ -135,6 +141,7 @@ impl fmt::Display for RedactError {
             Self::InvalidTime => "the time is not in the recording",
             Self::Nothing => "there is nothing to hide",
             Self::Transparent => "the pictures are transparent",
+            Self::LostTracks => "the copy cannot have all the sound and texts of this MP4 file",
             Self::NotHidden => "an area, some sound or a text is not hidden in the copy",
             Self::LostPictures => "the recording is damaged, and something would not be hidden in the copy",
             Self::Rewrite(_) => "failed to make the copy",
@@ -171,6 +178,10 @@ impl Redactor {
         // This fails for the files that cannot be copied, such as encrypted ones.
         input.header()?;
         let tracks = input.tracks();
+        let foreign = input.foreign_tracks();
+        if foreign.video {
+            return Err(RewriteError::SEVERAL_VIDEOS.into());
+        }
         let redactor = Self {
             codec: input.codec(),
             size: input.size(),
@@ -184,6 +195,8 @@ impl Redactor {
                 .any(|track| sound::is_sound(track) && !sound::can_be_silent(track)),
             is_transparent: input.is_transparent(),
             drops_transparency: false,
+            loses_tracks: foreign.sound || foreign.text || foreign.chapters,
+            drops_tracks: false,
             removes_tags: false,
         };
         input.check_can_encode(&mut Hiding::new(&redactor, |_| ControlFlow::Continue(())))?;
@@ -264,6 +277,12 @@ impl Redactor {
         self.drops_transparency = true;
     }
 
+    /// Accepts that the copy of an MP4 file of another program does not have all its sound and texts. Without this, [`run`](Self::run)
+    /// fails with [`RedactError::LostTracks`] when there is sound in another codec than Opus, a second sound, subtitles or chapters.
+    pub fn drop_tracks(&mut self) {
+        self.drops_tracks = true;
+    }
+
     fn check_time(&self, time: &Range<u64>) -> Result<(), RedactError> {
         let is_after_end = self.duration_ns.is_some_and(|duration_ns| time.start >= duration_ns);
         if time.is_empty() || is_after_end {
@@ -311,6 +330,21 @@ impl Redactor {
         self.hide(progress, |source, hiding| rewrite_to(source, output, hiding))
     }
 
+    /// Fails if the first picture shows that none can be encoded again.
+    fn check_samples(&self) -> Result<(), RedactError> {
+        if self.areas.is_empty() {
+            return Ok(());
+        }
+        // If the picture cannot be decoded, the copy tells why.
+        let samples = VideoFile::open(self.source.clone())
+            .ok()
+            .and_then(|mut file| first_samples(&mut file));
+        match samples {
+            Some((bit_depth, _)) if bit_depth > 8 => Err(RewriteError::from(EncodeError::TOO_MANY_BITS).into()),
+            _ => Ok(()),
+        }
+    }
+
     fn hide<T, P: FnMut(Progress) -> ControlFlow<()>>(
         &self,
         progress: P,
@@ -321,6 +355,10 @@ impl Redactor {
             return Err(RedactError::Nothing);
         }
         let mut hiding = Hiding::new(self, progress);
+        if self.loses_tracks && !self.drops_tracks {
+            return Err(RedactError::LostTracks);
+        }
+        self.check_samples()?;
         hiding.check_transparency()?;
         let result = rewrite(self.source.clone(), &mut hiding);
         if let Some(error) = hiding.refusal {
@@ -528,8 +566,8 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
     }
 
     fn accepts(&mut self, loss: Loss) -> bool {
-        // `check_transparency` was called before.
-        loss == Loss::Transparency
+        // All this was checked before.
+        loss == Loss::Transparency || (self.redactor.drops_tracks && matches!(loss, Loss::Sound | Loss::Text))
     }
 
     fn drops_transparency(&self) -> bool {

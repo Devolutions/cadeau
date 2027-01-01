@@ -7,7 +7,7 @@ use xmf_webm::{
     BlockAddition, CodecId, Dimensions, FrameCipher, Packet, Reader, SegmentHeader, Track, TrackNumber, TrackSettings,
 };
 
-use super::extras::{add_to_webm, event_to_cue, ExtraTracks, Mp4Extras, EVENT_DURATION_NS};
+use super::extras::{add_to_webm, event_to_cue, ExtraTracks, ForeignTracks, Mp4Extras, EVENT_DURATION_NS};
 use super::{FileHeader, Loss, Rewrite, RewriteError};
 use crate::source::InputFile;
 use crate::{Colors, Container, Error, FileSource, VideoCodec};
@@ -58,6 +58,7 @@ enum Source {
         video: TrackNumber,
     },
     Mp4 {
+        file: FileSource,
         frames: Box<Frames<InputFile>>,
         header: Box<MovieHeader>,
         /// What the other tracks would be in a WebM file.
@@ -87,6 +88,7 @@ impl Input {
                 extras.add_track(Track::video(CodecId::Vp8, size))?; // Only for its number.
                 let extra_tracks = add_to_webm(&header, &mut extras)?;
                 let source = Source::Mp4 {
+                    file: source.clone(),
                     frames: Box::new(recording.into_frames()),
                     header: Box::new(header),
                     extras: Box::new(extras),
@@ -205,6 +207,34 @@ impl Input {
         }
     }
 
+    /// Returns what the file has and a copy cannot have.
+    pub(crate) fn foreign_tracks(&self) -> ForeignTracks {
+        match &self.source {
+            Source::WebM { .. } => ForeignTracks::default(),
+            Source::Mp4 { file, frames, .. } => ForeignTracks::find(file, frames.recording()),
+        }
+    }
+
+    /// Fails if a copy would lose a track that `rewrite` does not accept to lose, whether the pictures are encoded again or not.
+    pub(crate) fn check_tracks(&self, rewrite: &mut impl Rewrite) -> Result<(), RewriteError> {
+        let lost = self.foreign_tracks();
+        let reasons = [
+            (lost.video, Loss::OtherVideos, "there are several videos"),
+            (lost.sound, Loss::Sound, "this MP4 file has sound that cannot be copied"),
+            (
+                lost.text || lost.chapters,
+                Loss::Text,
+                "this MP4 file has texts that cannot be copied",
+            ),
+        ];
+        for (is_lost, loss, reason) in reasons {
+            if is_lost && !rewrite.accepts(loss) {
+                return Err(RewriteError::Unsupported(reason));
+            }
+        }
+        Ok(())
+    }
+
     /// Fails if encoding the pictures again would lose something that `rewrite` does not accept.
     pub(crate) fn check_can_encode(&self, rewrite: &mut impl Rewrite) -> Result<(), RewriteError> {
         let tracks = self.tracks();
@@ -214,7 +244,7 @@ impl Input {
         });
         let is_transparent = videos.next().is_some_and(|video| video.has_alpha);
         if videos.next().is_some() && !rewrite.accepts(Loss::OtherVideos) {
-            return Err(RewriteError::Unsupported("there are several videos"));
+            return Err(RewriteError::SEVERAL_VIDEOS);
         }
         if is_transparent && !rewrite.accepts(Loss::Transparency) {
             return Err(RewriteError::Unsupported("the pictures are transparent"));

@@ -15,9 +15,9 @@ use crate::file::Source;
 use crate::picture::to_size;
 use crate::{
     add_to_webm, rewrite_file, rewrite_to, webm_track, Chroma, Colors, Container, CopyEncoder, EncodeError,
-    EncodedPicture, EncoderInput, EncoderSettings, Error, FileHeader, FileSource, Group, Loss, Mp4Extras, Part,
-    PartEncoders, Parts, Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite, RewriteError,
-    Summary, VideoCodec, VideoDecoder, VideoFile,
+    EncodedPicture, EncoderInput, EncoderSettings, Error, FileHeader, FileSource, ForeignTracks, Group, Loss,
+    Mp4Extras, Part, PartEncoders, Parts, Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite,
+    RewriteError, Summary, VideoCodec, VideoDecoder, VideoFile,
 };
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -205,8 +205,14 @@ impl Converter {
                     losses.tags = extras.loses_tags;
                 }
             }
-            // Both containers can have all that an MP4 file has.
-            Source::Mp4(_) => {}
+            Source::Mp4(frames) => {
+                // Both containers can have all that our own files have.
+                let lost = ForeignTracks::find(&self.source, frames.recording());
+                losses.sound = lost.sound;
+                losses.text = lost.text;
+                losses.chapters = lost.chapters;
+                losses.other_video = lost.video;
+            }
         }
         losses
     }
@@ -290,7 +296,7 @@ impl Converter {
 }
 
 /// Decodes the first picture. If this fails, the conversion will tell why.
-fn first_samples(file: &mut VideoFile) -> Option<(u8, ChromaFormat)> {
+pub(crate) fn first_samples(file: &mut VideoFile) -> Option<(u8, ChromaFormat)> {
     let mut decoder = VideoDecoder::new(file.track().codec, 1);
     let packet = file.next_packet().ok()??;
     decoder.decode(packet.data, packet.time_ns).ok()?;

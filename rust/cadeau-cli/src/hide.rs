@@ -22,8 +22,18 @@ const TEXTS: Opt = Opt::values("--texts");
 const SILENCE: Opt = Opt::values("--silence");
 const TAGS: Opt = Opt::flag("--tags");
 const DROP_TRANSPARENCY: Opt = Opt::flag("--drop-transparency");
+const DROP_TRACKS: Opt = Opt::flag("--drop-tracks");
 
-pub(crate) const OPTIONS: &[Opt] = &[AREA, TEXTS, SILENCE, TAGS, DROP_TRANSPARENCY, OUTPUT, FORCE];
+pub(crate) const OPTIONS: &[Opt] = &[
+    AREA,
+    TEXTS,
+    SILENCE,
+    TAGS,
+    DROP_TRANSPARENCY,
+    DROP_TRACKS,
+    OUTPUT,
+    FORCE,
+];
 
 /// Value of an option, and its text for the messages.
 struct Asked<T> {
@@ -73,6 +83,9 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     if args.has(DROP_TRANSPARENCY.name) {
         redactor.drop_transparency();
     }
+    if args.has(DROP_TRACKS.name) {
+        redactor.drop_tracks();
+    }
 
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     input::tell_lost_signatures(&path);
@@ -85,6 +98,11 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
             "cannot copy {}: {error}: \"{}\" makes them opaque",
             quoted(&path),
             DROP_TRANSPARENCY.name
+        )),
+        RedactError::LostTracks => Failure::Work(format!(
+            "cannot copy {}: {error}: \"{}\" leaves them out",
+            quoted(&path),
+            DROP_TRACKS.name
         )),
         error => Failure::Work(format!("cannot copy {}: {error}", quoted(&path))),
     })?;

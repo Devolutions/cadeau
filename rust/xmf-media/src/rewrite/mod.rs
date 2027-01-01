@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use buffer::{PictureBuffer, PictureFormat};
 pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
-pub(crate) use extras::{add_to_webm, Mp4Extras};
+pub(crate) use extras::{add_to_webm, ForeignTracks, Mp4Extras};
 pub(crate) use input::{is_layer, Input, InputPacket, LAYER_ID};
 pub use parts::{Part, PartEncoders, Parts};
 pub(crate) use plan::Plan;
@@ -43,7 +43,7 @@ pub trait Rewrite {
     /// too: some encoders make frames that are not shown, and that can already have what comes later.
     fn needs_encoding(&mut self, group: &Group) -> bool;
 
-    /// Tells whether pictures can be encoded again although the copy loses something. Otherwise, this is an error.
+    /// Tells whether the copy can be made although it loses something. Otherwise, this is an error.
     fn accepts(&mut self, _loss: Loss) -> bool {
         false
     }
@@ -182,15 +182,20 @@ impl Group {
     }
 }
 
-/// What a copy can lose when pictures are encoded again. See [`Rewrite::accepts`].
+/// What a copy can lose. See [`Rewrite::accepts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Loss {
-    /// The first video is transparent. Its new pictures are not. The [header](Rewrite::header) must then not tell that it is.
+    /// The first video is transparent, and its new pictures are not. The [header](Rewrite::header) must then not tell that it is.
     Transparency,
     /// There are several videos. Only the first one is encoded again. The others are like
-    /// [sound and text](Rewrite::other_packet), so WebM keeps them, and they still show what is changed in the first one.
+    /// [sound and text](Rewrite::other_packet), so WebM keeps them, and they still show what is changed in the first one. MP4 loses
+    /// them, even if nothing is encoded again.
     OtherVideos,
+    /// An MP4 file of another program has sound that is not Opus, or several ones. This does not depend on the pictures.
+    Sound,
+    /// An MP4 file of another program has subtitles, chapters or other texts. This does not depend on the pictures.
+    Text,
 }
 
 /// How much of the work is done.

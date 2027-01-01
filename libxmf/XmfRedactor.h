@@ -11,8 +11,9 @@
  *
  * It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
  * copy does not have what was there. Only the parts of the recording around these times are encoded again, with a little loss: from the
- * key frame before to the next one. The rest is copied without a change. What this
- * library does not read is not copied, such as AAC sound in MP4 files, or attachments and SRT subtitles in Matroska files.
+ * key frame before to the next one. The rest is copied without a change. Only a copy without them can be made of MP4 files with sound in AAC,
+ * subtitles or chapters, see XmfRedactor_DropTracks. What this library does not read in Matroska files is not copied, such as attachments and
+ * SRT subtitles.
  *
  * An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
  * from 100 ms before.
@@ -158,6 +159,12 @@ extern "C"
 	XMF_EXPORT void XmfRedactor_DropTransparency(XmfRedactor* redactor);
 
 	/**
+	 * Accepts that the copy of an MP4 file of another program does not have all its sound and texts. Without this, XmfRedactor_Run gives
+	 * XMF_DECODE_ERROR_UNSUPPORTED when the file has sound in another codec than Opus, such as AAC, a second sound, subtitles or chapters.
+	 */
+	XMF_EXPORT void XmfRedactor_DropTracks(XmfRedactor* redactor);
+
+	/**
 	 * Writes the copy, then reads it again to check that the black areas are black, that the sound is silent, and that the list of the
 	 * events at its end has no text that was removed.
 	 *
@@ -173,7 +180,8 @@ extern "C"
 	 *         false, XMF_WEBM_ERROR_NOT_HIDDEN that the check failed, XMF_WEBM_ERROR_INVALID_FILE that the recording is
 	 *         damaged, for example when the check failed because pictures are lost, XMF_WEBM_ERROR_WRITE that the copy cannot be written,
 	 *         XMF_WEBM_ERROR_ARGUMENT that an area is after the end of a recording that does not tell its duration, and
-	 *         XMF_DECODE_ERROR_UNSUPPORTED that the pictures cannot be encoded again, for example if they have more than 8 bits, or are transparent.
+	 *         XMF_DECODE_ERROR_UNSUPPORTED that the pictures cannot be encoded again, for example if they have more than 8 bits, or are transparent,
+	 *         or that an MP4 file has sound or texts that the copy cannot have.
 	 */
 	XMF_EXPORT int XmfRedactor_Run(XmfRedactor* redactor, const char* outputPath, XmfRedactorProgress progress, void* context);
 
