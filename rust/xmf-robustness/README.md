@@ -21,6 +21,7 @@ the absence of a panic:
 | --------------------------------------- | --------------------------------------------------------------------------------- |
 | `vp8`, `vp9`, `av1`, `h264`             | Sequences of packets, with changes of size, flushes, and 1 to 4 threads           |
 | `h264-low-delay`                        | The same packets for the decoder that gives each picture at once                  |
+| `h264-desktop`                          | Drawing on a screen with right and wrong hints, and what the decoder shows of it  |
 | `opus`, `vorbis`                        | Sequences of packets, with losses, corrections and resets                         |
 | `png`, `bmp`, `webp`, `jpeg`, `avif`    | Reading a picture, then writing it in all the formats                             |
 | `webm-reader`                           | Reading, seeking and choosing tracks, in a file that can grow                     |

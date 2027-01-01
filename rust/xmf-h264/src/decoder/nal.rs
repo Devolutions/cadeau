@@ -9,7 +9,9 @@ pub enum UnitKind {
     PictureSet,
     /// Slices of a stream in several partitions, that this decoder does not support.
     Partition,
-    /// Anything that does not change the pictures: messages, delimiters, layers of other profiles.
+    /// Messages, which can say that the decoder can start at the next picture.
+    Messages,
+    /// Anything that does not change the pictures: delimiters, layers of other profiles.
     Other,
 }
 
@@ -30,6 +32,7 @@ impl<'a> Unit<'a> {
         let kind = match header & 31 {
             1 => UnitKind::Slice,
             5 => UnitKind::IdrSlice,
+            6 => UnitKind::Messages,
             7 => UnitKind::SequenceSet,
             8 => UnitKind::PictureSet,
             2..=4 => UnitKind::Partition,

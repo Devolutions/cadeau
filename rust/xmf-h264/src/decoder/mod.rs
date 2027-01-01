@@ -141,7 +141,8 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// The picture is dropped, and the next ones fail with [`DecodeError::KeyFrameRequired`] until an IDR picture. The
+    /// The picture is dropped, and the next ones fail with [`DecodeError::KeyFrameRequired`] until an IDR picture or a
+    /// recovery point, from which the picture becomes right after some frames. Only the right frames are given. The
     /// frames before it are all ready then: [`next_frame`](Self::next_frame) returns them.
     pub fn decode(&mut self, packet: &[u8]) -> Result<()> {
         self.stream.forget_ready();

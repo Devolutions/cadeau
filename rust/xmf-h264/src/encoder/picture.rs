@@ -1,5 +1,7 @@
 //! Pictures: the frames to encode, and those that the decoder makes.
 
+use std::ops::Range;
+
 use super::image::Image;
 use super::macroblock::{Macroblock, MbRecord};
 use super::slice::Target;
@@ -54,6 +56,14 @@ impl Picture {
 
     pub(super) fn extend_borders(&mut self) {
         self.planes.iter_mut().for_each(Plane::extend_borders);
+    }
+
+    /// Extends the borders next to these rows of macroblocks.
+    pub(super) fn extend_borders_of_rows(&mut self, rows: Range<usize>) {
+        for (p, plane) in self.planes.iter_mut().enumerate() {
+            let side = if p == 0 { 16 } else { 8 };
+            plane.extend_borders_of_rows(side * rows.start..side * rows.end);
+        }
     }
 
     /// Copies an image of this size. The rest of the macroblocks repeats its last column and row, or becomes black.

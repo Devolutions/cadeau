@@ -224,6 +224,7 @@ pub(super) struct Params {
     pub(super) skip_frames: bool,
     pub(super) complexity: Complexity,
     pub(super) cabac: bool,
+    pub(super) profile: Profile,
     pub(super) key_frame_interval: u32,
     pub(super) detect_scene_changes: bool,
     pub(super) detect_background: bool,
@@ -231,6 +232,8 @@ pub(super) struct Params {
     pub(super) long_term_count: usize,
     /// Number of reference frames in the stream.
     pub(super) reference_count: usize,
+    /// Whether some numbers of frames can be missing.
+    pub(super) has_gaps: bool,
     pub(super) level_idc: u8,
     /// Whether the stream is of level 1b, which `level_idc` does not tell.
     pub(super) level_1b: bool,
@@ -241,6 +244,16 @@ pub(super) struct Params {
     pub(super) threads: usize,
     pub(super) deblocking: Deblocking,
     pub(super) color: Option<ColorDescription>,
+}
+
+/// What the decoder needs to support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    /// Constrained Baseline.
+    Baseline,
+    Main,
+    /// Constrained High.
+    High,
 }
 
 /// Which edges of the macroblocks are filtered.
@@ -350,11 +363,13 @@ impl Params {
             skip_frames: config.skip_frames,
             complexity: config.complexity,
             cabac,
+            profile: if cabac { Profile::High } else { Profile::Baseline },
             key_frame_interval: config.key_frame_interval,
             detect_scene_changes: screen || config.detect_scene_changes,
             detect_background: !screen,
             long_term_count,
             reference_count,
+            has_gaps: reference_count != 1,
             level_idc: if level_1b { 11 } else { level.idc },
             level_1b,
             mv_limit: (level.max_vertical_mv >> 2).min(if screen { MAX_SCREEN_MV } else { MAX_VIDEO_MV }),

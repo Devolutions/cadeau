@@ -102,10 +102,26 @@ impl Frame {
 
     /// The Y, U and V planes.
     pub fn planes(&self) -> [Plane<'_>; 3] {
+        self.part(self.picture.visible_from, self.picture.visible_size)
+    }
+
+    /// The Y, U and V planes without the cropping. Their sizes are multiples of 16 pixels.
+    ///
+    /// Remote desktops can keep something else than an image in a frame, and then have their own way to crop it.
+    pub fn coded_planes(&self) -> [Plane<'_>; 3] {
+        let plane = &self.picture.planes[0];
+        let size = [plane.width(), plane.height()];
+        self.part(
+            [0; 2],
+            size.map(|size| u32::try_from(size).expect("the size of a picture is limited")),
+        )
+    }
+
+    fn part(&self, from: [u32; 2], size: [u32; 2]) -> [Plane<'_>; 3] {
         let plane = |i: usize, divisor: u32| {
             let plane = &self.picture.planes[i];
-            let [x, y] = self.picture.visible_from.map(|start| (start / divisor) as usize);
-            let [width, height] = self.picture.visible_size.map(|size| size / divisor);
+            let [x, y] = from.map(|start| (start / divisor) as usize);
+            let [width, height] = size.map(|size| size / divisor);
             let stride = plane.stride();
             let len = (height as usize - 1) * stride + width as usize;
             Plane {

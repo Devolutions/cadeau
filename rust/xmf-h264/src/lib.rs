@@ -1,6 +1,7 @@
 //! Decodes and encodes H.264 for XMF, without any C dependency.
 //!
-//! [`Encoder`] takes [`Image`]s and gives [`Packet`]s. [`Decoder`] takes the access units of a stream and gives
+//! [`Encoder`] takes [`Image`]s and gives [`Packet`]s. [`DesktopEncoder`] does the same for remote desktops, where each
+//! image must be ready at once and few things change. [`Decoder`] takes the access units of a stream and gives
 //! [`Frame`]s.
 //!
 //! This crate is derived from openh264, which is distributed under the license in `LICENSE-openh264`.
@@ -53,8 +54,9 @@ mod frame;
 
 pub use decoder::{access_units, AccessUnits, ColorInfo, Decoder, DecoderConfig};
 pub use encoder::{
-    ColorDescription, Complexity, ConfigError, Content, EncodeError, Encoder, EncoderConfig, EntropyCoding, FrameFlags,
-    Image, ImagePlane, Packet, RateControl,
+    Area, AreaQuality, ColorDescription, Complexity, ConfigError, Content, DesktopConfig, DesktopEncoder,
+    DesktopPacket, EncodeError, Encoder, EncoderConfig, EntropyCoding, FrameFlags, FrameOptions, Image, ImagePlane,
+    MovedArea, Packet, RateControl, View,
 };
 pub use error::DecodeError;
 pub use frame::{Frame, Plane};

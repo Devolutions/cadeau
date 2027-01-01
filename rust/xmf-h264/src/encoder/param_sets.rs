@@ -1,23 +1,27 @@
 //! Sequence and picture parameter sets.
 
 use super::bits::BitWriter;
-use super::config::Params;
+use super::config::{Params, Profile};
 
 /// Number of bits of the frame number in the slice headers.
 pub(super) const FRAME_NUMBER_BITS: u32 = 15;
 
-const PROFILE_BASELINE: u32 = 66;
-const PROFILE_HIGH: u32 = 100;
-
 /// Writes the payload of the sequence parameter set.
 pub(super) fn write_sps(params: &Params, bits: &mut BitWriter) {
-    let profile = if params.cabac { PROFILE_HIGH } else { PROFILE_BASELINE };
-    bits.write(8, profile);
-    bits.flag(profile == PROFILE_BASELINE);
-    bits.flag(profile == PROFILE_BASELINE);
+    let profile = params.profile;
+    bits.write(
+        8,
+        match profile {
+            Profile::Baseline => 66,
+            Profile::Main => 77,
+            Profile::High => 100,
+        },
+    );
+    bits.flag(profile == Profile::Baseline);
+    bits.flag(profile != Profile::High);
     bits.flag(false);
     bits.flag(params.level_1b);
-    if profile == PROFILE_HIGH {
+    if profile == Profile::High {
         // The constraints of the Constrained High profile: no fields and no B slices.
         bits.write(4, 0b1100);
     } else {
@@ -25,7 +29,7 @@ pub(super) fn write_sps(params: &Params, bits: &mut BitWriter) {
     }
     bits.write(8, u32::from(params.level_idc));
     bits.ue(0); // Identifier.
-    if profile == PROFILE_HIGH {
+    if profile == Profile::High {
         bits.ue(1); // 4:2:0.
         bits.ue(0); // 8 bits of luma.
         bits.ue(0); // 8 bits of chroma.
@@ -35,7 +39,7 @@ pub(super) fn write_sps(params: &Params, bits: &mut BitWriter) {
     bits.ue(FRAME_NUMBER_BITS - 4);
     bits.ue(2); // The frames are shown in the order of the stream.
     bits.ue(params.reference_count as u32);
-    bits.flag(params.reference_count != 1); // Gaps in the frame numbers.
+    bits.flag(params.has_gaps); // Gaps in the frame numbers.
     bits.ue(params.mb_width as u32 - 1);
     bits.ue(params.mb_height as u32 - 1);
     bits.flag(true); // Only frames, no fields.
@@ -82,6 +86,23 @@ fn write_vui(params: &Params, bits: &mut BitWriter) {
     bits.ue(16);
     bits.ue(0); // No reordering.
     bits.ue(params.reference_count as u32);
+}
+
+/// Writes the payload of the message that a decoder can start here, and has the whole picture `frames` frames later.
+pub(super) fn write_recovery_point(frames: u32, bits: &mut BitWriter) {
+    let mut message = BitWriter::default();
+    message.ue(frames);
+    message.flag(true); // The pictures after this are the same as without the start.
+    message.flag(false); // No broken link.
+    message.write(2, 0); // The slice groups do not change.
+    if message.position() % 8 != 0 {
+        message.write(1, 1);
+    }
+    message.flush();
+    bits.write(8, 6); // Recovery point.
+    bits.write(8, message.as_bytes().len() as u32);
+    bits.bytes(message.as_bytes());
+    bits.trailing_bits();
 }
 
 /// Writes the payload of the picture parameter set.

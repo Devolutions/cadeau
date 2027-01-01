@@ -63,6 +63,19 @@ impl References {
         *self = Self::default();
     }
 
+    /// Starts before a frame that can refer to others that the decoder does not have. `picture` replaces them.
+    pub fn start(&mut self, picture: &Arc<Picture>, frame_number: i32, sequence: &SequenceSet) {
+        self.clear();
+        let range = 1 << sequence.frame_number_bits;
+        let count = (sequence.max_references as i32).min(range - 1);
+        self.slots.extend((1..=count).rev().map(|back| Reference {
+            picture: Some(Arc::clone(picture)),
+            frame_number: (frame_number - back).rem_euclid(range),
+            long_term: None,
+        }));
+        self.last_frame_number = (frame_number - 1).rem_euclid(range);
+    }
+
     /// Ids of the pictures in the slots. They stay the same during a picture.
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         // Nothing refers to the missing ones.

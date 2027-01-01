@@ -24,6 +24,7 @@ const MIN_VISIBLE_CHROMA: i32 = 128;
 const MIN_VARIANCE: i32 = 20;
 
 /// What the macroblocks of a P frame use.
+#[derive(Clone, Copy)]
 pub(super) struct Reference<'a> {
     pub(super) picture: &'a Picture,
     /// The picture before it was encoded, or the same one.
@@ -40,6 +41,8 @@ pub(super) struct Reference<'a> {
     pub(super) skip_still: bool,
     /// By how much a screen scrolled, in samples.
     pub(super) scroll: Option<[i32; 2]>,
+    /// Another vector to try for the whole macroblock.
+    pub(super) candidate: Option<Mv>,
     /// The search of the blocks with the same sum of samples, if it is worth it.
     pub(super) features: Option<&'a Features<'a>>,
     /// Cost above which a macroblock is searched in its column and in its row.
@@ -72,6 +75,26 @@ pub(super) struct InterState {
 }
 
 impl InterState {
+    /// Prepares the state for the next macroblock. If `rows` is there, only this number of rows of the reference can be
+    /// used, from the first one of the macroblock.
+    pub(super) fn start(&mut self, rows: Option<i32>) {
+        self.is_done = false;
+        self.merged = false;
+        if let Some(rows) = rows {
+            self.range.limit_rows(rows);
+        }
+    }
+
+    /// Whether the macroblock can have a vector, or others near it.
+    pub(super) fn can_use(&self, mv: Mv) -> bool {
+        self.range.contains_block(mv)
+    }
+
+    /// The target already has the reconstruction.
+    pub(super) fn set_done(&mut self) {
+        self.is_done = true;
+    }
+
     /// Whether a part of the search was not possible, so that the slice is not the expected one.
     pub(super) fn is_out_of_memory(&self) -> bool {
         self.sums.is_out_of_memory
@@ -173,17 +196,125 @@ impl SliceCoder<'_> {
         } else if skip_cost.is_some() {
             self.skip();
         } else {
-            self.mb.kind = MbKind::Inter16x16;
-            self.choose_partitions(reference, expected_sad, motion, cost);
-            self.refine(reference);
-            self.code_prediction();
-            if self.mb.kind == MbKind::Inter16x16 && self.mb.coded == 0 {
-                let mv = self.mb.mvs[0];
-                if self.cache.skip_mv() == mv {
-                    self.mb.kind = MbKind::Skip;
-                }
-                self.inter.is_still = mv == Mv::ZERO;
+            self.code_found(reference, reference.sads[position], expected_sad, motion, cost);
+        }
+    }
+
+    /// Codes the macroblock from the vector that [`search_16x16`](Self::search_16x16) found, with this cost, or divides
+    /// it. `sads` has the differences between the sources of the 8x8 blocks.
+    fn code_found(
+        &mut self,
+        reference: &Reference<'_>,
+        sads: [i32; 4],
+        expected_sad: i32,
+        motion: [Motion; 4],
+        cost: i32,
+    ) {
+        self.mb.kind = MbKind::Inter16x16;
+        self.choose_partitions(reference, sads, expected_sad, motion, cost);
+        self.refine(reference);
+        self.code_prediction();
+        if self.mb.kind == MbKind::Inter16x16 && self.mb.coded == 0 {
+            let mv = self.mb.mvs[0];
+            if self.cache.skip_mv() == mv {
+                self.mb.kind = MbKind::Skip;
             }
+            self.inter.is_still = mv == Mv::ZERO;
+        }
+    }
+
+    /// Chooses the prediction of a macroblock of a desktop that changed, and codes it. Nothing that can be seen is
+    /// skipped.
+    pub(super) fn choose_changed(&mut self, reference: &Reference<'_>, sads: [i32; 4], motion: [Motion; 4]) {
+        let mv = self.cache.skip_mv();
+        if self.inter.range.contains_block(mv) {
+            let position = self.position_in(reference.picture);
+            let (luma, chroma) = (&mut self.inter.skip_luma, &mut self.inter.skip_chroma);
+            predict_16x16(reference.picture, position, mv, luma, chroma);
+            if residual::can_skip((&self.source_luma, &self.source_chroma), (luma, chroma), self.mb.qp) {
+                self.mb.mvs = [mv; 16];
+                self.mb.mv_16x16 = mv;
+                self.mb.sad = sad::<16, 16>(&self.source_luma, 16, luma, 16);
+                self.skip();
+                return;
+            }
+        }
+        let expected_sad = self.cache.predicted_sad();
+        let cost = self.search_16x16(reference, expected_sad);
+        let intra_cost = self.choose_16x16(cost);
+        if intra_cost < cost {
+            self.code_intra(intra_cost);
+        } else {
+            self.code_found(reference, sads, expected_sad, motion, cost);
+        }
+    }
+
+    /// Codes a macroblock from the places where some of its 8x8 blocks are the same. Returns `false` if another
+    /// prediction is probably better.
+    pub(super) fn code_repeated(&mut self, reference: &Reference<'_>, vectors: [Option<Mv>; 4]) -> bool {
+        let is_complete = vectors.iter().all(Option::is_some);
+        if is_complete && vectors == [vectors[0]; 4] {
+            self.code_copy(reference, vectors[0].unwrap_or(Mv::ZERO), true);
+            return true;
+        }
+        let limit = if is_complete {
+            i32::MAX
+        } else {
+            // The prediction of the 4x4 blocks is better than this one, but not always tried.
+            self.choose_16x16(i32::MAX)
+        };
+        let mut candidates = [Mv::ZERO; 5];
+        let mut count = 1;
+        for mv in vectors.into_iter().flatten() {
+            candidates[count] = mv;
+            count += 1;
+        }
+        let mut cost = 0;
+        for (part, vector) in vectors.into_iter().enumerate() {
+            let [x, y] = [part % 2, part / 2];
+            let predicted = self.cache.predicted_mv([2 * x, 2 * y], 2);
+            let block = self.block(reference, [8 * x, 8 * y], predicted);
+            let use_satd = self.frame.use_satd;
+            let found = match vector {
+                Some(mv) => block.stay::<8, 8>([i32::from(mv.x) / 4, i32::from(mv.y) / 4], use_satd),
+                None => block.search::<8, 8>(&candidates[..count], None, 0, None, use_satd),
+            };
+            self.inter.quarters[part] = found;
+            self.cache.set_mv([2 * x, 2 * y], [2, 2], found.mv);
+            cost += found.cost;
+            if cost >= limit {
+                return false;
+            }
+        }
+        self.mb.kind = MbKind::Inter8x8;
+        self.mb.mv_16x16 = self.inter.quarters[0].mv;
+        self.mb.sad = 0;
+        for part in 0..4 {
+            let [x, y] = [part % 2, part / 2];
+            let predicted = self.cache.predicted_mv([2 * x, 2 * y], 2);
+            let found = self.inter.quarters[part];
+            self.place_part::<8, 8>(reference, part, [8 * x, 8 * y], predicted, found);
+        }
+        self.code_prediction();
+        true
+    }
+
+    /// Codes a copy of a part of the reference, with or without the difference.
+    pub(super) fn code_copy(&mut self, reference: &Reference<'_>, mv: Mv, with_difference: bool) {
+        self.predict(reference, mv);
+        self.mb.sad = 0;
+        self.mb.mv_16x16 = mv;
+        self.mb.mvs = [mv; 16];
+        self.mb.kind = MbKind::Inter16x16;
+        self.prediction.mvs[0] = self.cache.predicted_mv([0, 0], 4);
+        if with_difference {
+            self.code_prediction();
+        } else {
+            self.mb.coded = 0;
+            self.mb.counts = [0; 24];
+        }
+        if self.mb.coded == 0 && self.cache.skip_mv() == mv {
+            self.mb.kind = MbKind::Skip;
         }
     }
 
@@ -417,7 +548,7 @@ impl SliceCoder<'_> {
     fn search_16x16(&mut self, reference: &Reference<'_>, expected_sad: i32) -> i32 {
         let params = self.frame.params;
         let (width, neighbors) = (params.mb_width, self.cache.neighbors);
-        let mut candidates = [Mv::ZERO; 5];
+        let mut candidates = [Mv::ZERO; 6];
         let mut count = 1;
         let mut add = |mv: Mv| {
             candidates[count] = mv;
@@ -438,6 +569,9 @@ impl SliceCoder<'_> {
             if y + 1 < params.mb_height {
                 add(records[width].mv);
             }
+        }
+        if let Some(mv) = reference.candidate {
+            add(mv);
         }
         let mut sums = std::mem::take(&mut self.inter.sums);
         let mut unused = 0;
@@ -529,12 +663,17 @@ impl SliceCoder<'_> {
     }
 
     /// Chooses how to divide the macroblock, compared with a single vector whose cost is `cost`.
-    fn choose_partitions(&mut self, reference: &Reference<'_>, expected_sad: i32, motion: [Motion; 4], cost: i32) {
-        let params = self.frame.params;
-        let position = self.mb_position[1] * params.mb_width + self.mb_position[0];
-        let is_screen = params.screen;
+    fn choose_partitions(
+        &mut self,
+        reference: &Reference<'_>,
+        sads: [i32; 4],
+        expected_sad: i32,
+        motion: [Motion; 4],
+        cost: i32,
+    ) {
+        let is_screen = self.frame.params.screen;
         if is_screen || !self.frame.use_satd {
-            let shape = shape(reference.sads[position]);
+            let shape = shape(sads);
             let (kind, new_cost) = match shape {
                 0b1111 => return,
                 0b0011 | 0b1100 if !is_screen => (MbKind::Inter16x8, self.search_16x8(reference, expected_sad)),
@@ -664,6 +803,39 @@ impl SliceCoder<'_> {
             &mut self.luma_prediction[16 * y + x..],
         );
 
+        self.use_vector::<W, H>(reference, part, [x, y], predicted, found);
+    }
+
+    /// Predicts a part of the macroblock with a vector in whole samples.
+    fn place_part<const W: usize, const H: usize>(
+        &mut self,
+        reference: &Reference<'_>,
+        part: usize,
+        [x, y]: [usize; 2],
+        predicted: Mv,
+        found: Found,
+    ) {
+        let plane = &reference.picture.planes[0];
+        let start = self.position_in(reference.picture)[0] + y * plane.stride() + x;
+        let start = offset(
+            start,
+            plane.stride(),
+            [i32::from(found.mv.x) / 4, i32::from(found.mv.y) / 4],
+        );
+        let out = &mut self.luma_prediction[16 * y + x..];
+        copy(&plane.samples()[start..], plane.stride(), out, 16, [W, H]);
+        self.use_vector::<W, H>(reference, part, [x, y], predicted, found);
+    }
+
+    /// Keeps the vector of a part of the macroblock, and predicts its chroma.
+    fn use_vector<const W: usize, const H: usize>(
+        &mut self,
+        reference: &Reference<'_>,
+        part: usize,
+        [x, y]: [usize; 2],
+        predicted: Mv,
+        found: Found,
+    ) {
         self.prediction.mvs[part] = predicted;
         self.mb.sad = self.mb.sad.wrapping_add(found.sad_cost as i32);
         let (column, row, columns, rows) = (x / 4, y / 4, W / 4, H / 4);

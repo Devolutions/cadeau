@@ -41,10 +41,26 @@ This crate replaces openh264 v2.7.0 for XMF. No other H.264 implementation was u
 
 ## Left out
 
+These are left out of `Encoder`. Some of them are in `DesktopEncoder`, see below.
+
 - Spatial and temporal layers, simulcast, the NAL units of scalable streams, slices with a limited size.
 - The balance of the work between threads, which depends on the clock, so that the packets are always the same.
 - Long term references for the camera. They only help when the other side reports losses.
 - Reports of losses, denoising, scaling, changes of the settings of an encoder, statistics, traces, and other numbers for the parameter sets.
+
+# Encoder for remote desktops
+
+`src/encoder/desktop` is not in openh264. `DesktopEncoder` uses the transforms, the predictions and the entropy coding above, but makes its own choices, for a screen that someone looks at while it changes:
+
+- **What changed.** The macroblocks are compared with the previous image, or only those in `FrameOptions::changed`. The others are skipped, and nothing else is done for them, not even a copy: the encoder has two pictures, and only updates in each one what the last two frames changed. So the time of a frame depends on what changed, not on the size of the screen.
+- **What moved.** The caller can tell it with `FrameOptions::moved`, and each move is checked. Otherwise the encoder looks for samples of the macroblocks that changed in the previous image, in all directions, and then finds whole areas. A hint that is wrong only costs bits.
+- **What is somewhere else.** When a part of the screen is new, a table has the hash of each of its blocks of 8x8. They are compared with the blocks at all the positions of the previous image. Text finds its letters like this.
+- **The rate.** Each frame has a target and a limit, from what the connection still has to carry. The quantizer follows the target inside the frame. What does not fit under the limit stays for the next frames, instead of making this one late. If nothing changes, the next frames make the picture better, up to `min_quantizer`.
+- **Two views.** For AVC444, each view has its own reference, as a long-term reference, and its own state. Only the rate is shared.
+- **Starting without a key frame.** With `FrameOptions::refresh`, the picture is coded again without references, a few rows in each frame. The rows that are done do not use those that are not. A recovery point message tells it to the decoder.
+- **Threads.** A frame has one slice for each thread, with about the same work. The filter does not cross the slices then.
+
+The settings can change between frames, without a key frame.
 
 # Decoder
 
@@ -70,6 +86,8 @@ A packet is a whole access unit. openh264 also takes the NAL units one by one.
 ## What is supported
 
 Progressive streams of 4:2:0 with 8 bits per sample: I, P and B slices, CAVLC and CABAC, samples without coding (`I_PCM`), transforms of 8x8, scaling lists, explicit and implicit weights, spatial and temporal direct prediction, several slices, slice groups and slices in any order, up to 16 references with reordering, marking commands and long-term references, skipped frame numbers, and cropping. Redundant slices are ignored.
+
+A stream can start with a key frame, or with a recovery point message. In the second case, the first frames are not given: they come once the pictures are right.
 
 48 of the 55 streams of the folder `res` of openh264 give the same samples as openh264, in the same order. The others are the 6 streams with temporal direct prediction and the one without a base layer, see below. The test `streams_decode_like_the_reference` checks this.
 

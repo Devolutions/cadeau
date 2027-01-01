@@ -12,7 +12,7 @@ use xmf_h264::{
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use safe_arch as _;
-use {bytemuck as _, libloading as _, md5 as _, wide as _, xmf_mp4 as _, xmf_vp9_avx2 as _}; // Used by the library and by other tests.
+use {bytemuck as _, libloading as _, md5 as _, wide as _, xmf_mp4 as _, xmf_threads as _, xmf_vp9_avx2 as _}; // Used by the library and by other tests.
 
 /// Smallest size of the allocations that can fail. The smaller ones do not depend on the picture, or little.
 const MIN_SIZE: usize = 4 << 10;

@@ -1519,6 +1519,34 @@ pub(crate) fn mp4() -> Vec<Seed> {
     seeds
 }
 
+/// Images for the encoder of remote desktops.
+pub(crate) fn h264_desktop() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for options in [0, 0x04, 0x01, 0x16, 0x28, 0x3D, 0x4C, 0x92] {
+        let mut writer = PacketWriter::new(&[options, 150, 101, 0x00, 0x30, 5]);
+        // A place with another quality, then areas with a place to copy and a kind of drawing.
+        let quality = [32, 16, 40, 60, 250];
+        let steps: [(u8, &[[u8; 7]]); 9] = [
+            (0, &[[0, 0, 255, 255, 0, 0, 37], [16, 10, 90, 70, 0, 0, 2]]),
+            (4, &[[20, 20, 8, 12, 0, 0, 5]]),
+            (4, &[[16, 10, 90, 50, 16, 30, 3], [16, 60, 90, 20, 0, 0, 6]]),
+            (2, &[[40, 40, 30, 30, 0, 0, 10]]),
+            (0x10, &[[0, 0, 100, 100, 0, 0, 9]]),
+            (0, &[]),
+            (0x68, &[[3, 5, 60, 7, 0, 0, 14], [90, 90, 20, 20, 0, 0, 8]]),
+            (0x14, &[[50, 50, 9, 9, 0, 0, 2]]),
+            (0x81, &[[0, 0, 255, 255, 0, 0, 1]]),
+        ];
+        for (kind, areas) in steps {
+            let mut packet = quality.to_vec();
+            packet.extend(areas.iter().flatten());
+            writer.add(kind, &packet);
+        }
+        seeds.push(writer.into_seed());
+    }
+    seeds
+}
+
 /// Files with any kind of track.
 pub(crate) fn any_mp4() -> Vec<Seed> {
     let mut seeds = mp4();

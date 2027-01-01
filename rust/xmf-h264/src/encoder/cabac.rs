@@ -1,7 +1,7 @@
 //! Writing of the macroblocks with the arithmetic coder (CABAC).
 
 use super::cavlc::Prediction;
-use super::macroblock::{Cache, Macroblock, MbKind, Mv, ABOVE, LEFT, POSITIONS};
+use super::macroblock::{quantizer_change, Cache, Macroblock, MbKind, Mv, ABOVE, LEFT, POSITIONS};
 use super::quantize::{nonzero_mask, Block};
 use super::residual::Levels;
 use crate::common::cabac::{initial_states, States, LEAST_RANGES, NEXT_STATES};
@@ -357,6 +357,18 @@ impl<'a> Neighbors<'a> {
     }
 }
 
+/// Position in a [`CabacWriter`], to go back to.
+pub(super) struct CabacMark {
+    states: States,
+    interval: Interval,
+    is_first: bool,
+    qp_changed: bool,
+    len: usize,
+    /// Number of bytes at the end with only ones, and the byte before them.
+    ones: usize,
+    before_ones: Option<u8>,
+}
+
 /// Writes the macroblocks of a slice.
 #[derive(Debug, Clone)]
 pub(super) struct CabacWriter {
@@ -395,6 +407,54 @@ impl CabacWriter {
     /// Number of bits written so far, like openh264 counts them for the rate control.
     pub(super) fn position(&self) -> i32 {
         self.coder.bytes.len() as i32 * 8 + self.coder.interval.low_bits as i32 - FIRST_LOW_BITS as i32
+    }
+
+    /// The state of the coder, to go back to it with [`rewind`](Self::rewind).
+    pub(super) fn mark(&self) -> CabacMark {
+        let bytes = &self.coder.bytes;
+        // A carry changes these bytes, and the one before them.
+        let ones = bytes.iter().rev().take_while(|&&byte| byte == u8::MAX).count();
+        CabacMark {
+            states: self.coder.states,
+            interval: self.coder.interval,
+            is_first: self.is_first,
+            qp_changed: self.qp_changed,
+            len: bytes.len(),
+            ones,
+            before_ones: bytes.len().checked_sub(ones + 1).map(|at| bytes[at]),
+        }
+    }
+
+    /// Removes what was written since `mark`.
+    pub(super) fn rewind(&mut self, mark: &CabacMark) {
+        self.coder.states = mark.states;
+        self.coder.interval = mark.interval;
+        (self.is_first, self.qp_changed) = (mark.is_first, mark.qp_changed);
+        let bytes = &mut self.coder.bytes;
+        bytes.truncate(mark.len);
+        let first = mark.len - mark.ones;
+        bytes[first..].fill(u8::MAX);
+        if let Some(byte) = mark.before_ones {
+            bytes[first - 1] = byte;
+        }
+    }
+
+    /// The bytes that a carry cannot change any more.
+    pub(super) fn stable_bytes(&self) -> &[u8] {
+        let bytes = &self.coder.bytes;
+        let last = bytes.iter().rposition(|&byte| byte != u8::MAX).unwrap_or(0);
+        &bytes[..last]
+    }
+
+    /// Writes skipped macroblocks whose neighbors are also skipped, or not in the slice.
+    pub(super) fn skip_far(&mut self, count: usize) {
+        for _ in 0..count {
+            if !std::mem::take(&mut self.is_first) {
+                self.coder.go_on();
+            }
+            self.coder.encode(SKIP, true);
+        }
+        self.qp_changed = false;
     }
 
     /// Ends the slice, and returns its bytes.
@@ -444,7 +504,7 @@ impl CabacWriter {
         }
         mb.coded_dc = 0;
         if mb.coded > 0 || mb.kind == MbKind::Intra16x16 {
-            let difference = i32::from(mb.qp) - i32::from(*last_qp);
+            let difference = quantizer_change(*last_qp, mb.qp);
             self.write_qp(difference);
             *last_qp = mb.qp;
             self.write_residual(mb, neighbors, cache, levels);

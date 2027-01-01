@@ -43,6 +43,17 @@ impl Range {
         }
     }
 
+    /// Leaves out the vectors to the rows of the reference from `rows` below the first one of the macroblock.
+    pub(super) fn limit_rows(&mut self, rows: i32) {
+        // One more row for the fractions of a sample.
+        self.max[1] = self.max[1].min(rows - 16 - Self::MARGIN - 1).max(self.min[1]);
+    }
+
+    /// Whether the macroblock can have this vector, in quarters of a sample.
+    pub(super) fn contains_block(&self, mv: Mv) -> bool {
+        self.contains([i32::from(mv.x >> 2), i32::from(mv.y >> 2)])
+    }
+
     fn contains(&self, [x, y]: [i32; 2]) -> bool {
         (self.min[0]..self.max[0]).contains(&x) && (self.min[1]..self.max[1]).contains(&y)
     }
@@ -223,6 +234,10 @@ impl<'a> Block<'a> {
         best: &mut [i32; 2],
         best_cost: &mut i32,
     ) {
+        // The line is the one of the block itself, which the range can leave out.
+        if !(self.range.min[1 - axis]..self.range.max[1 - axis]).contains(&0) {
+            return;
+        }
         let mb = self.position.map(|position| position as usize / 16);
         let half = self.position.map(|position| position as usize % 16 / 8);
         let lines = if axis == 1 {

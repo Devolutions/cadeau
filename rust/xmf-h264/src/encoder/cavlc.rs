@@ -1,7 +1,7 @@
 //! Writing of the macroblocks with the variable-length codes.
 
 use super::bits::BitWriter;
-use super::macroblock::{Cache, Macroblock, MbKind, Mv, POSITIONS};
+use super::macroblock::{quantizer_change, Cache, Macroblock, MbKind, Mv, POSITIONS};
 use super::quantize::{nonzero_mask, Block};
 use super::residual::Levels;
 use crate::common::cavlc::{
@@ -53,7 +53,7 @@ pub(super) fn write_macroblock(
         _ => bits.ue(INTER_CODE_NUMBERS[usize::from(mb.coded)].into()),
     }
     if mb.coded > 0 || mb.kind == MbKind::Intra16x16 {
-        bits.se(i32::from(mb.qp) - i32::from(*last_qp));
+        bits.se(quantizer_change(*last_qp, mb.qp));
         *last_qp = mb.qp;
         write_residual(bits, mb, cache, levels)
     } else {

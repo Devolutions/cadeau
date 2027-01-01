@@ -11,7 +11,7 @@ use super::factors::Factors;
 use super::macroblock::MacroblockInfo;
 use super::nal::{Configuration, Framing, Unit, UnitKind, Units};
 use super::order::{OrderCounter, Output, OutputOrder};
-use super::picture::{Picture, Pool};
+use super::picture::{Motion, Picture, Pool};
 use super::references::References;
 use super::sets::{PictureSet, SequenceSet, WeightsB};
 use super::slice::{Slice, SliceDecoder};
@@ -100,6 +100,69 @@ struct CurrentPicture {
     is_in_order: bool,
 }
 
+/// A start at a picture that is not an IDR picture. The first pictures are not right, or not completely.
+#[derive(Debug, Clone, Copy)]
+struct Recovery {
+    /// Number of the first frame that is right.
+    frame_number: i32,
+    /// Its order. The pictures that precede it in output order can still refer to others from before the start.
+    order: Option<i32>,
+}
+
+impl Recovery {
+    /// Whether a picture is right.
+    fn includes(&mut self, picture: &PictureIdentity, order: i32, sequence: &SequenceSet) -> bool {
+        let first = match self.order {
+            Some(first) => first,
+            None => {
+                let range = 1 << sequence.frame_number_bits;
+                // The number can only be a little after the one that is expected.
+                if (picture.frame_number as i32 - self.frame_number).rem_euclid(range) >= range / 2 {
+                    return false;
+                }
+                self.order = Some(order);
+                order
+            }
+        };
+        order >= first
+    }
+}
+
+/// Finds a recovery point in messages. Returns after how many frames the pictures are right.
+fn recovery_point(payload: &Payload) -> Option<u32> {
+    const RECOVERY_POINT: usize = 6;
+    let mut reader = payload.reader();
+    // A type and a size are the sum of bytes, which end with one that is not 255.
+    let number = |reader: &mut BitReader<'_>| {
+        let mut sum = 0;
+        while reader.bytes_left() > 0 {
+            let byte = reader.bits(8);
+            sum += byte as usize;
+            if byte != 255 {
+                break;
+            }
+        }
+        sum
+    };
+    loop {
+        let kind = number(&mut reader);
+        let size = number(&mut reader);
+        if size > reader.bytes_left() {
+            return None;
+        }
+        if kind == RECOVERY_POINT {
+            let frames = reader.unsigned();
+            return reader.check().is_ok().then_some(frames);
+        }
+        for _ in 0..size {
+            reader.skip(8);
+        }
+        if reader.bytes_left() == 0 {
+            return None;
+        }
+    }
+}
+
 /// Decodes the NAL units of a stream.
 #[derive(Debug)]
 pub struct StreamDecoder {
@@ -108,8 +171,12 @@ pub struct StreamDecoder {
     low_delay: bool,
     framing: Framing,
     sets: ParameterSets,
-    /// The sequence parameter set of the last IDR picture, or `None` if the next picture must be one.
+    /// The sequence parameter set of the last IDR picture, or `None` if the next picture must be one, or a recovery
+    /// point.
     active: Option<Arc<SequenceSet>>,
+    /// After how many frames the pictures are right, if a message says that the decoder can start at the next one.
+    recovery_point: Option<u32>,
+    recovery: Option<Recovery>,
     payload: Payload,
     pool: Pool,
     references: References,
@@ -133,6 +200,8 @@ impl StreamDecoder {
             framing: Framing::StartCodes,
             sets: ParameterSets::default(),
             active: None,
+            recovery_point: None,
+            recovery: None,
             payload: Payload::default(),
             pool: Pool::default(),
             references: References::default(),
@@ -162,6 +231,7 @@ impl StreamDecoder {
         let result = Units::new(packet, self.framing)
             .try_for_each(|unit| self.decode_unit(unit?))
             .and_then(|()| self.finish_picture());
+        self.recovery_point = None;
         if result.is_err() {
             self.current = None;
             self.active = None;
@@ -190,7 +260,7 @@ impl StreamDecoder {
         };
         match unit.kind {
             UnitKind::Slice | UnitKind::IdrSlice => {
-                if self.active.is_none() && unit.kind == UnitKind::Slice {
+                if self.active.is_none() && self.recovery_point.is_none() && unit.kind == UnitKind::Slice {
                     return Err(DecodeError::KeyFrameRequired);
                 }
                 let mut payload = core::mem::take(&mut self.payload);
@@ -204,6 +274,12 @@ impl StreamDecoder {
                 self.finish_picture()?;
                 self.payload.set(unit.data)?;
                 self.sets.add(unit.kind, &self.payload)
+            }
+            UnitKind::Messages => {
+                // The other messages do not matter, even if they are damaged.
+                self.payload.set(unit.data)?;
+                self.recovery_point = recovery_point(&self.payload).or(self.recovery_point);
+                Ok(())
             }
             UnitKind::Partition => Err(DecodeError::Unsupported("data partitions")),
             UnitKind::Other => Ok(()),
@@ -304,7 +380,12 @@ impl StreamDecoder {
     }
 
     fn start_picture(&mut self, header: &SliceHeader, sequence: &Arc<SequenceSet>) -> Result<CurrentPicture> {
-        if header.picture.idr.is_some() {
+        let recovery_point = self.recovery_point.take();
+        let starts_late = header.picture.idr.is_none() && self.active.is_none();
+        if starts_late && recovery_point.is_none() {
+            return Err(DecodeError::KeyFrameRequired);
+        }
+        if header.picture.idr.is_some() || starts_late {
             let pixels = u64::from(sequence.mb_width * 16) * u64::from(sequence.mb_height * 16);
             if pixels > self.max_frame_pixels {
                 let [width, height] = sequence.visible_size();
@@ -312,6 +393,7 @@ impl StreamDecoder {
             }
             self.flush();
             self.active = Some(Arc::clone(sequence));
+            self.recovery = None;
         } else {
             let is_active = |active: &Arc<_>| Arc::ptr_eq(active, sequence);
             if !self.active.as_ref().is_some_and(is_active) {
@@ -335,6 +417,23 @@ impl StreamDecoder {
         picture.order = self
             .counter
             .next(sequence, &header.picture, header.marking.forgets_all());
+        if starts_late {
+            let frame_number = header.picture.frame_number as i32;
+            let frames = recovery_point.unwrap_or(0).min(1 << (sequence.frame_number_bits - 1));
+            self.recovery = Some(Recovery {
+                frame_number: (frame_number + frames as i32) % (1 << sequence.frame_number_bits),
+                order: None,
+            });
+            // The pictures before the start.
+            let mut missing = self.pool.take(sequence)?;
+            for plane in &mut missing.planes {
+                plane.samples_mut().fill(0x80);
+            }
+            missing.motion[0].fill(Motion::NONE);
+            missing.slot_ids.clear();
+            missing.order = picture.order.saturating_sub(1);
+            self.references.start(&self.pool.share(missing), frame_number, sequence);
+        }
         picture.slot_ids.clear();
         picture.slot_ids.extend(self.references.ids());
         Ok(CurrentPicture {
@@ -373,13 +472,22 @@ impl StreamDecoder {
                 plane.extend_borders();
             }
         }
+        let is_right = self
+            .recovery
+            .as_mut()
+            .map_or(true, |recovery| recovery.includes(&identity, picture.order, &sequence));
         if marking.forgets_all() {
             self.flush();
             picture.order = 0;
+            if is_right {
+                self.recovery = None;
+            }
         }
         let picture = self.pool.share(picture);
         let reordered = if self.low_delay { 0 } else { sequence.reordered };
-        self.output.add(Arc::clone(&picture), reordered, &mut self.ready);
+        if is_right {
+            self.output.add(Arc::clone(&picture), reordered, &mut self.ready);
+        }
         if identity.is_reference {
             self.references
                 .add(picture, identity.frame_number, &marking, &sequence)?;

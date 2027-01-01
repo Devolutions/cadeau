@@ -13,7 +13,6 @@ use super::param_sets::FRAME_NUMBER_BITS;
 use super::picture::Picture;
 use super::rate::{Rate, SliceRate};
 use super::residual::{Chroma, Levels, Luma};
-use super::store::MAX_REFERENCES;
 use crate::common::interpolate;
 use crate::common::intra::Intra16x16;
 
@@ -40,14 +39,21 @@ pub(super) struct LongTerm {
     pub(super) number: usize,
     /// The one that a P frame uses.
     pub(super) reference: usize,
+    /// Largest number of long term references.
+    pub(super) count: usize,
 }
 
 /// What all the slices of a frame share.
 pub(super) struct Frame<'a> {
     pub(super) params: &'a Params,
-    pub(super) rate: &'a Rate,
+    /// The one that the slices start with.
+    pub(super) quantizer: i32,
     pub(super) source: &'a Picture,
+    /// Whether all the macroblocks are intra.
     pub(super) key: bool,
+    /// Whether the frame removes all the references before it.
+    pub(super) idr: bool,
+    pub(super) deblocking: Deblocking,
     /// What a P frame uses.
     pub(super) reference: Option<Reference<'a>>,
     /// Number of the frame minus the one of the reference, minus 1.
@@ -176,13 +182,12 @@ pub(super) struct SliceCoder<'a> {
     pub(super) frame: &'a Frame<'a>,
     pub(super) target: Target<'a>,
     pub(super) bits: BitWriter,
-    rate: SliceRate,
     pub(super) last_qp: u8,
 
     /// Writes the macroblocks when the arithmetic coder is used.
-    cabac: Option<CabacWriter>,
+    pub(super) cabac: Option<CabacWriter>,
     /// Number of macroblocks skipped since the last one that was not.
-    skip_run: u32,
+    pub(super) skip_run: u32,
     pub(super) inter: InterState,
 
     // The current macroblock.
@@ -206,13 +211,11 @@ pub(super) struct SliceCoder<'a> {
 }
 
 impl<'a> SliceCoder<'a> {
-    /// Prepares the slice with `count` macroblocks from `first_mb`.
-    pub(super) fn new(frame: &'a Frame<'a>, target: Target<'a>, first_mb: usize, count: usize) -> Self {
+    pub(super) fn new(frame: &'a Frame<'a>, target: Target<'a>) -> Self {
         SliceCoder {
             frame,
             target,
             bits: BitWriter::default(),
-            rate: frame.rate.start_slice(first_mb, count),
             last_qp: 0,
             cabac: None,
             skip_run: 0,
@@ -233,22 +236,18 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// Encodes the slice.
-    pub(super) fn run(mut self, first_mb: usize, count: usize) -> Result<CodedSlice, EncodeError> {
+    /// Encodes the slice with `count` macroblocks from `first_mb`.
+    pub(super) fn run(mut self, rate: &Rate, first_mb: usize, count: usize) -> Result<CodedSlice, EncodeError> {
         let frame = self.frame;
-        self.reserve()?;
-        self.write_header(first_mb);
-        if frame.params.cabac {
-            self.bits.align_with_ones();
-            self.cabac = Some(CabacWriter::new(!frame.key, frame.rate.quantizer));
-        }
+        let mut slice_rate = rate.start_slice(first_mb, count);
+        self.start(first_mb)?;
         for index in first_mb..first_mb + count {
             self.reserve()?;
             self.start_macroblock(index, first_mb);
             let mark = self.bits.mark();
             let (last_qp, skip_run) = (self.last_qp, self.skip_run);
             let position = self.position();
-            let qp = self.frame.rate.start_mb(&mut self.rate, index, position);
+            let qp = rate.start_mb(&mut slice_rate, index, position);
             self.mb.set_qp(qp as u8);
             if let Some(reference) = &frame.reference {
                 self.start_inter(reference);
@@ -262,33 +261,51 @@ impl<'a> SliceCoder<'a> {
                 self.mb.set_qp(self.mb.qp + QUANTIZER_STEP);
             }
             self.finish_macroblock();
+            rate.finish_mb(&mut slice_rate, self.mb.qp.into(), self.position());
         }
         if self.inter.is_out_of_memory() {
             return Err(EncodeError::OutOfMemory);
         }
-        if self.skip_run > 0 {
-            self.bits.ue(self.skip_run);
-        }
-        if frame.params.deblocking == Deblocking::Slices {
+        if frame.deblocking == Deblocking::Slices {
             self.target.filter_edges(frame.params.mb_width, first_mb, count);
         }
-        if let Some(cabac) = self.cabac {
+        Ok(CodedSlice {
+            bits: self.end()?,
+            rate: slice_rate,
+            cost_down: self.inter.cost_down,
+        })
+    }
+
+    /// Starts a slice at a macroblock.
+    pub(super) fn start(&mut self, first_mb: usize) -> Result<(), EncodeError> {
+        self.reserve()?;
+        self.write_header(first_mb);
+        if self.frame.params.cabac {
+            self.bits.align_with_ones();
+            self.cabac = Some(CabacWriter::new(!self.frame.key, self.frame.quantizer));
+        }
+        Ok(())
+    }
+
+    /// Ends the slice, and returns its bytes.
+    pub(super) fn end(&mut self) -> Result<BitWriter, EncodeError> {
+        let skip_run = std::mem::take(&mut self.skip_run);
+        if skip_run > 0 {
+            self.bits.ue(skip_run);
+        }
+        if let Some(cabac) = self.cabac.take() {
             let bytes = cabac.finish();
             self.bits.reserve(bytes.len()).ok_or(EncodeError::OutOfMemory)?;
             self.bits.bytes(&bytes);
         } else {
             self.bits.trailing_bits();
         }
-        Ok(CodedSlice {
-            bits: self.bits,
-            rate: self.rate,
-            cost_down: self.inter.cost_down,
-        })
+        Ok(std::mem::take(&mut self.bits))
     }
 
     /// Makes room for a macroblock and the end of the slice.
     #[inline]
-    fn reserve(&mut self) -> Result<(), EncodeError> {
+    pub(super) fn reserve(&mut self) -> Result<(), EncodeError> {
         match &mut self.cabac {
             Some(cabac) => cabac.reserve(MAX_MACROBLOCK_BYTES),
             None => self.bits.reserve(MAX_MACROBLOCK_BYTES),
@@ -297,7 +314,7 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// Number of bits written so far.
-    fn position(&self) -> i32 {
+    pub(super) fn position(&self) -> i32 {
         self.cabac
             .as_ref()
             .map_or_else(|| self.bits.position(), CabacWriter::position)
@@ -310,51 +327,53 @@ impl<'a> SliceCoder<'a> {
         bits.ue(if frame.key { 2 } else { 0 });
         bits.ue(0); // Picture parameter set.
         bits.write(FRAME_NUMBER_BITS, frame.number);
-        if frame.key {
+        if frame.idr {
             bits.ue(frame.key_number);
             bits.flag(false); // The previous pictures are still shown.
             bits.flag(frame.long_term.is_some());
         } else {
-            // One reference, which comes first in the list.
-            bits.flag(true);
-            bits.ue(0);
-            bits.flag(true);
-            if let Some(LongTerm { number, reference }) = frame.long_term {
-                bits.ue(2);
-                bits.ue(reference as u32);
-                bits.ue(3);
-                // Sets the largest number, then the one of this frame.
+            if !frame.key {
+                // One reference, which comes first in the list.
                 bits.flag(true);
+                bits.ue(0);
+                bits.flag(true);
+                if let Some(LongTerm { reference, .. }) = frame.long_term {
+                    bits.ue(2);
+                    bits.ue(reference as u32);
+                } else {
+                    bits.ue(0);
+                    bits.ue(frame.reference_distance);
+                }
+                bits.ue(3);
+            }
+            // Without long term references, the oldest one is dropped.
+            bits.flag(frame.long_term.is_some());
+            if let Some(LongTerm { number, count, .. }) = frame.long_term {
+                // Sets the largest number, then the one of this frame.
                 bits.ue(4);
-                bits.ue(MAX_REFERENCES as u32);
+                bits.ue(count as u32);
                 bits.ue(6);
                 bits.ue(number as u32);
                 bits.ue(0);
-            } else {
-                bits.ue(0);
-                bits.ue(frame.reference_distance);
-                bits.ue(3);
-                // The oldest reference is dropped.
-                bits.flag(false);
             }
         }
         if frame.params.cabac && !frame.key {
             bits.ue(0); // First table of initial states.
         }
-        bits.se(frame.rate.quantizer - INITIAL_QUANTIZER);
-        self.last_qp = frame.rate.quantizer as u8;
-        bits.ue(match frame.params.deblocking {
+        bits.se(frame.quantizer - INITIAL_QUANTIZER);
+        self.last_qp = frame.quantizer as u8;
+        bits.ue(match frame.deblocking {
             Deblocking::Frame => 0,
             Deblocking::None => 1,
             Deblocking::Slices => 2,
         });
-        if frame.params.deblocking != Deblocking::None {
+        if frame.deblocking != Deblocking::None {
             bits.se(0);
             bits.se(0);
         }
     }
 
-    fn start_macroblock(&mut self, index: usize, first_mb: usize) {
+    pub(super) fn start_macroblock(&mut self, index: usize, first_mb: usize) {
         let width = self.frame.params.mb_width;
         let (x, y) = (index % width, index / width);
         self.mb_position = [x, y];
@@ -383,12 +402,28 @@ impl<'a> SliceCoder<'a> {
         self.cache.read_intra(self.target.mbs, self.index, width, neighbors);
     }
 
+    /// Chooses the quantizer of the current macroblock.
+    pub(super) fn set_quantizer(&mut self, qp: u8) {
+        self.mb.set_qp(qp);
+        self.lambda = LAMBDAS[usize::from(qp)].into();
+    }
+
     /// Codes and writes the current macroblock.
     fn code_macroblock(&mut self) -> Result<(), Overflow> {
         self.lambda = LAMBDAS[usize::from(self.mb.qp)].into();
         if let Some(reference) = &self.frame.reference {
             self.choose_and_code(reference);
             self.record_inter(reference);
+        } else {
+            let cost = self.choose_16x16(i32::MAX);
+            self.code_intra(cost);
+        }
+        self.write_macroblock()
+    }
+
+    /// Writes the current macroblock.
+    pub(super) fn write_macroblock(&mut self) -> Result<(), Overflow> {
+        if !self.frame.key {
             if self.mb.kind == MbKind::Skip {
                 self.mb.set_qp(self.last_qp);
                 if let Some(cabac) = &mut self.cabac {
@@ -404,9 +439,6 @@ impl<'a> SliceCoder<'a> {
                 self.bits.ue(self.skip_run);
                 self.skip_run = 0;
             }
-        } else {
-            let cost = self.choose_16x16(i32::MAX);
-            self.code_intra(cost);
         }
         self.cache.set_counts(&self.mb.counts);
         if let Some(cabac) = &mut self.cabac {
@@ -434,7 +466,7 @@ impl<'a> SliceCoder<'a> {
         )
     }
 
-    fn finish_macroblock(&mut self) {
+    pub(super) fn finish_macroblock(&mut self) {
         if self.frame.key {
             self.target.records[self.index] = MbRecord {
                 kind: self.mb.kind,
@@ -444,8 +476,6 @@ impl<'a> SliceCoder<'a> {
         } else {
             self.reconstruct();
         }
-        let position = self.position();
-        self.frame.rate.finish_mb(&mut self.rate, self.mb.qp.into(), position);
         self.target.mbs[self.index].clone_from(&self.mb);
     }
 }

@@ -14,6 +14,8 @@ pub enum ConfigError {
     Quantizer,
     /// The frames are too small for the number of slices.
     Slices,
+    /// The largest size of a slice or of a frame is too small.
+    PacketSize,
     /// There is not enough memory for the frames.
     OutOfMemory,
 }
@@ -26,6 +28,7 @@ impl fmt::Display for ConfigError {
             ConfigError::Bitrate => "invalid bitrate",
             ConfigError::Quantizer => "invalid quantizer",
             ConfigError::Slices => "too many slices for the frame size",
+            ConfigError::PacketSize => "the limit of a slice or of a frame is too small",
             ConfigError::OutOfMemory => "out of memory",
         })
     }

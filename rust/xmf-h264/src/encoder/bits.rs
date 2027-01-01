@@ -124,6 +124,11 @@ impl BitWriter {
         &self.bytes
     }
 
+    /// The whole bytes that are written, without the last ones.
+    pub(super) fn written(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub(super) fn mark(&self) -> BitMark {
         BitMark {
             len: self.bytes.len(),
@@ -169,6 +174,7 @@ pub(super) const fn se_size(value: i32) -> u32 {
 pub(super) enum NalType {
     Slice = 1,
     IdrSlice = 5,
+    Information = 6,
     Sps = 7,
     Pps = 8,
 }

@@ -3,7 +3,7 @@ use core::fmt;
 /// Reason why an access unit could not be decoded.
 ///
 /// The decoder stays usable after an error, but drops its reference pictures. So [`Decoder::decode`] then fails with
-/// [`DecodeError::KeyFrameRequired`] until an IDR picture. [`DecodeError::EmptyPacket`] changes nothing.
+/// [`DecodeError::KeyFrameRequired`] until an IDR picture or a recovery point. [`DecodeError::EmptyPacket`] changes nothing.
 ///
 /// [`Decoder::decode`]: crate::Decoder::decode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1701,6 +1701,7 @@ dependencies = [
  "safe_arch",
  "wide",
  "xmf-mp4",
+ "xmf-threads",
  "xmf-vp9-avx2",
 ]
 

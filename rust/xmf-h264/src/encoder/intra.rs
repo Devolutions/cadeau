@@ -4,8 +4,9 @@ use super::bits::ue_size;
 use super::distortion::{sad_of_4x4, satd_of_two_4x4, widen_4x4};
 use super::intra_cost::FlatCosts;
 use super::macroblock::{MbKind, ABOVE, ABOVE_RIGHT, CORNER, LEFT, POSITIONS};
-use super::residual::{self, Luma};
+use super::residual::{self, Levels, Luma};
 use super::slice::SliceCoder;
+use crate::common::interpolate::copy;
 use crate::common::intra::{
     dc_16x16, dc_chroma, predict_16x16, predict_4x4, predict_chroma, Around, Around4x4, Intra16x16, Intra4x4,
     IntraChroma, PlaneRows,
@@ -337,6 +338,32 @@ impl SliceCoder<'_> {
         self.code_intra_chroma();
         self.mb.sad = 0;
         best
+    }
+
+    /// Codes the macroblock as its best simple prediction, without coefficients.
+    pub(super) fn code_flat_intra(&mut self) {
+        self.choose_16x16(i32::MAX);
+        self.mb.kind = MbKind::Intra16x16;
+        self.mb.coded = 0;
+        self.mb.counts = [0; 24];
+        self.mb.chroma_mode = 0;
+        self.levels = Levels::default();
+        let around = self.around_16x16();
+        predict_16x16(self.mode_16x16, &around, &mut self.luma_prediction, 16);
+        let (at, strides) = (self.at, self.target.strides);
+        let [luma, cb, cr] = &mut self.target.planes;
+        copy(&self.luma_prediction, 16, &mut luma[at[0]..], strides[0], [16, 16]);
+        for plane in [cb, cr] {
+            let around = if self.cache.neighbors & ABOVE != 0 {
+                Around::<8>::new(plane, at[1], strides[1])
+            } else {
+                Around::left_only(plane, at[1], strides[1])
+            };
+            let mode = MODES_CHROMA[usize::from(self.cache.neighbors & 7)][0];
+            self.mb.chroma_mode = number_chroma(mode);
+            predict_chroma(mode, &around, &mut plane[at[1]..], strides[1]);
+        }
+        self.mb.sad = 0;
     }
 
     /// Chooses the modes of the 4x4 blocks and codes them, unless their cost reaches `limit`. Returns the cost, or

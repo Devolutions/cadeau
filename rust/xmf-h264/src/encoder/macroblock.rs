@@ -87,6 +87,13 @@ impl Macroblock {
     }
 }
 
+/// The change from a quantizer to the next one. A stream can only have those from -26 to 25, and starts again from 0
+/// after 51.
+#[inline]
+pub(super) fn quantizer_change(from: u8, to: u8) -> i32 {
+    (i32::from(to) - i32::from(from) + 26).rem_euclid(52) - 26
+}
+
 /// What the next frame needs to know about a macroblock.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct MbRecord {

@@ -9,6 +9,7 @@ mod cabac;
 mod cavlc;
 mod config;
 mod deblock;
+mod desktop;
 mod distortion;
 mod distortion_avx2;
 mod error;
@@ -50,6 +51,7 @@ use store::Store;
 use crate::common::memory::filled;
 
 pub use config::{ColorDescription, Complexity, Content, EncoderConfig, EntropyCoding, RateControl};
+pub use desktop::{Area, AreaQuality, DesktopConfig, DesktopEncoder, DesktopPacket, FrameOptions, MovedArea, View};
 pub use error::{ConfigError, EncodeError};
 pub use image::{Image, ImagePlane};
 
@@ -371,6 +373,7 @@ impl Encoder {
         let long_term = (params.long_term_count > 0).then_some(LongTerm {
             number,
             reference: reference.unwrap_or(0),
+            count: params.long_term_count,
         });
         let (current, mut reference) = match reference {
             Some(number) => {
@@ -424,15 +427,18 @@ impl Encoder {
                 motion: params.screen.then_some(&self.analysis.motion[..]),
                 skip_still: params.complexity != Complexity::High,
                 scroll: self.analysis.scroll,
+                candidate: None,
                 features: features.as_ref(),
                 cross_threshold: decoded.search_threshold,
             }
         });
         let frame = Frame {
             params,
-            rate: &self.rate,
+            quantizer: self.rate.quantizer,
             source: &current.source,
             key,
+            idr: key,
+            deblocking: params.deblocking,
             reference,
             reference_distance: distance,
             long_term,
@@ -442,7 +448,7 @@ impl Encoder {
             use_satd: !fast,
         };
         let start = self.packet.len();
-        let slices = code_slices(&frame, current.decoded.target(&mut self.mbs))?;
+        let slices = code_slices(&frame, &self.rate, current.decoded.target(&mut self.mbs))?;
         if features.as_ref().is_some_and(Features::is_out_of_memory) {
             return Err(EncodeError::OutOfMemory);
         }
@@ -469,7 +475,7 @@ impl Encoder {
 }
 
 /// Encodes the slices of a frame, on several threads if it is possible.
-fn code_slices(frame: &Frame<'_>, mut target: Target<'_>) -> Result<Vec<CodedSlice>, EncodeError> {
+fn code_slices(frame: &Frame<'_>, rate: &Rate, mut target: Target<'_>) -> Result<Vec<CodedSlice>, EncodeError> {
     let width = frame.params.mb_width;
     let sizes = &frame.params.slice_sizes;
     // Two threads cannot write to the same row.
@@ -479,7 +485,7 @@ fn code_slices(frame: &Frame<'_>, mut target: Target<'_>) -> Result<Vec<CodedSli
         return sizes
             .iter()
             .map(|&count| {
-                let slice = SliceCoder::new(frame, target.reborrow(), first, count).run(first, count)?;
+                let slice = SliceCoder::new(frame, target.reborrow()).run(rate, first, count)?;
                 first += count;
                 Ok(slice)
             })
@@ -501,7 +507,7 @@ fn code_slices(frame: &Frame<'_>, mut target: Target<'_>) -> Result<Vec<CodedSli
         let Some((index, (first, count, target))) = job else {
             break;
         };
-        let result = SliceCoder::new(frame, target, first, count).run(first, count);
+        let result = SliceCoder::new(frame, target).run(rate, first, count);
         *results[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
     });
     results

@@ -1,5 +1,7 @@
 //! Planes of samples with a border.
 
+use std::ops::Range;
+
 use super::memory::filled;
 
 /// Border of a luma plane, on each side.
@@ -86,21 +88,30 @@ impl Plane {
 
     /// Fills the border with the nearest samples of the picture.
     pub fn extend_borders(&mut self) {
+        self.extend_borders_of_rows(0..self.height);
+    }
+
+    /// Fills the part of the border that depends on these rows of the picture.
+    pub fn extend_borders_of_rows(&mut self, changed: Range<usize>) {
         let (padding, stride) = (self.padding, self.stride);
-        let rows = self.samples[padding * stride..].chunks_exact_mut(stride);
-        for row in rows.take(self.height) {
+        let rows = self.samples[(padding + changed.start) * stride..].chunks_exact_mut(stride);
+        for row in rows.take(changed.len()) {
             let end = padding + self.width;
             let (first, last) = (row[padding], row[end - 1]);
             row[..padding].fill(first);
             row[end..].fill(last);
         }
         let (above, rest) = self.samples.split_at_mut(padding * stride);
-        for row in above.chunks_exact_mut(stride) {
-            row.copy_from_slice(&rest[..stride]);
+        if changed.start == 0 {
+            for row in above.chunks_exact_mut(stride) {
+                row.copy_from_slice(&rest[..stride]);
+            }
         }
-        let (rest, below) = rest.split_at_mut(self.height * stride);
-        for row in below.chunks_exact_mut(stride) {
-            row.copy_from_slice(&rest[(self.height - 1) * stride..]);
+        if changed.end == self.height {
+            let (rest, below) = rest.split_at_mut(self.height * stride);
+            for row in below.chunks_exact_mut(stride) {
+                row.copy_from_slice(&rest[(self.height - 1) * stride..]);
+            }
         }
     }
 }
