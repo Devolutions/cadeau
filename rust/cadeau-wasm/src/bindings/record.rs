@@ -10,26 +10,13 @@ use xmf_sign::SigningKey;
 use xmf_webm::Encryption;
 
 use super::copy::{buffered, RecordingCopy};
-use super::js::{clock, js_error, to_ns, to_number};
+use super::js::{clock, date_utc_ns, js_error, to_ns, to_number};
 use super::key::{key, random_u64};
 use super::sink::Output;
 use super::storage::FileAccess;
 use crate::pixels::PixelFormat;
 use crate::record::{self, Environment, RecorderOptions};
 use crate::Error;
-
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_namespace = Date, js_name = now)]
-    fn date_now() -> f64;
-}
-
-/// Returns the date, in nanoseconds since the start of 2001.
-fn date_utc_ns() -> Option<i64> {
-    const START_OF_2001: i64 = 978_307_200;
-    let seconds = i64::try_from(to_ns(date_now()).ok()? / 1_000_000_000).ok()?;
-    (seconds - START_OF_2001).checked_mul(1_000_000_000)
-}
 
 /// Converts a time to whole milliseconds.
 fn to_whole_ms(time: f64) -> Result<u64, JsError> {

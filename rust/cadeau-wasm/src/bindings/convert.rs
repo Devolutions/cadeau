@@ -15,8 +15,8 @@ use super::js::{js_error, to_ms, to_ns, to_number};
 use super::key::key;
 use super::sink::Output;
 use super::storage::{FileAccess, Input, RecordingSource};
+use crate::codec::video_codec;
 use crate::pixels::swap_red_blue;
-use crate::recording::video_codec;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r"

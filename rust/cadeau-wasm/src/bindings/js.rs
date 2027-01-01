@@ -16,6 +16,16 @@ extern "C" {
     /// Exists in pages and in workers. `std::time::Instant` does not work on this platform.
     #[wasm_bindgen(js_namespace = performance)]
     fn now() -> f64;
+
+    #[wasm_bindgen(js_namespace = Date, js_name = now)]
+    fn date_now() -> f64;
+}
+
+/// Returns the date, in nanoseconds since the start of 2001.
+pub(super) fn date_utc_ns() -> Option<i64> {
+    const START_OF_2001: i64 = 978_307_200;
+    let seconds = i64::try_from(to_ns(date_now()).ok()? / 1_000_000_000).ok()?;
+    (seconds - START_OF_2001).checked_mul(1_000_000_000)
 }
 
 /// Returns the time since the start of the page or of the worker.

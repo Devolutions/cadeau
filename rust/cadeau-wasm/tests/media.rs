@@ -342,3 +342,296 @@ mod record {
         assert!(recorder.add_event("window", "Title", 0, 0).is_err());
     }
 }
+
+mod write {
+    use std::io::Cursor;
+
+    use cadeau_wasm::{FileWriter, FileWriterOptions, SoundTrack, WriterKey};
+    use recordings::Packet;
+    use xmf_aes::Aes128;
+    use xmf_media::{Colors, Container};
+    use xmf_webm::Encryption;
+
+    use super::*;
+
+    type File = Cursor<Vec<u8>>;
+
+    const MS: u64 = 1_000_000;
+    /// The times do not start at zero.
+    const START_NS: u64 = 5_000 * MS;
+    const KEY: [u8; 16] = [3; 16];
+
+    /// What the two kinds of files can have.
+    const FILES: [(Container, VideoCodec); 7] = [
+        (Container::WebM, VideoCodec::Vp8),
+        (Container::WebM, VideoCodec::Vp9),
+        (Container::WebM, VideoCodec::Av1),
+        (Container::Mp4, VideoCodec::Vp8),
+        (Container::Mp4, VideoCodec::Vp9),
+        (Container::Mp4, VideoCodec::Av1),
+        (Container::Mp4, VideoCodec::H264),
+    ];
+
+    /// In which order the page gives the pictures and the sound.
+    #[derive(Debug, Clone, Copy)]
+    enum Order {
+        ByTime,
+        PicturesFirst,
+        SoundFirst,
+    }
+
+    fn options(container: Container, codec: VideoCodec) -> FileWriterOptions {
+        let mut options = FileWriterOptions::new(container, codec, WIDTH, HEIGHT);
+        options.colors = Colors::SCREEN;
+        options
+    }
+
+    fn with_sound(mut options: FileWriterOptions, header: Vec<u8>) -> FileWriterOptions {
+        options.sound = Some(SoundTrack {
+            codec: AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            header,
+        });
+        options.has_events = true;
+        options.tags.push(("TITLE".to_owned(), "Test".to_owned()));
+        options
+    }
+
+    fn finish(writer: FileWriter<File>, mut stream: Vec<u8>, end_ns: Option<u64>) -> Vec<u8> {
+        let (file, rest) = writer.finish(end_ns).unwrap();
+        stream.extend(rest);
+        file.map_or(stream, Cursor::into_inner)
+    }
+
+    fn write(
+        options: FileWriterOptions,
+        pictures: &[Packet],
+        sound: &[Vec<u8>],
+        order: Order,
+        file: Option<File>,
+    ) -> Vec<u8> {
+        enum Input<'a> {
+            Picture(&'a Packet),
+            Sound(&'a [u8]),
+        }
+
+        let has_chapters = file.is_some() && options.container == Container::WebM;
+        let mut writer = FileWriter::new(options, None, file).unwrap();
+        // Too early, thus at the start.
+        writer.add_event("window", "First", 10).unwrap();
+        // Before the first picture.
+        writer.add_sound(sound[0].clone(), START_NS - 20 * MS).unwrap();
+        let pictures = pictures
+            .iter()
+            .map(|picture| (picture.time_ns, Input::Picture(picture)));
+        let packets = (0..)
+            .zip(sound)
+            .map(|(index, packet)| (index * PACKET_NS, Input::Sound(packet)));
+        let mut inputs: Vec<_> = pictures.chain(packets).collect();
+        match order {
+            Order::ByTime => inputs.sort_by_key(|(time_ns, _)| *time_ns),
+            Order::PicturesFirst => {}
+            Order::SoundFirst => inputs.sort_by_key(|(_, input)| matches!(input, Input::Picture(_))),
+        }
+        let mut stream = Vec::new();
+        for (time_ns, input) in inputs {
+            let time_ns = START_NS + time_ns;
+            match input {
+                Input::Picture(picture) => writer.add_picture(picture.data.clone(), None, time_ns).unwrap(),
+                Input::Sound(packet) => writer.add_sound(packet.to_vec(), time_ns).unwrap(),
+            }
+            stream.extend(writer.take_output());
+        }
+        writer
+            .add_event("window", "Last", START_NS + 60 * PACKET_NS * 100)
+            .unwrap();
+        if has_chapters {
+            writer.add_chapter("Second", START_NS + 500 * MS).unwrap();
+            writer.add_chapter("First", START_NS).unwrap();
+        }
+        finish(writer, stream, None)
+    }
+
+    #[test]
+    fn files_have_all_that_the_page_gives_in_any_order() {
+        let (header, sound) = encode_sound(&tone(48_000));
+        for (container, codec) in FILES {
+            let pictures = recordings::encode(codec);
+            for file in [Some(File::default()), None] {
+                let mut files = Vec::new();
+                for order in [Order::ByTime, Order::PicturesFirst, Order::SoundFirst] {
+                    let options = with_sound(options(container, codec), header.clone());
+                    files.push(write(options, &pictures, &sound, order, file.clone()));
+                }
+                let context = format!("{codec} in {container:?}, file: {}", file.is_some());
+                // A stream depends on when things come, and not only on their times.
+                if container == Container::WebM || file.is_some() {
+                    assert!(files[0] == files[1] && files[0] == files[2], "{context}");
+                }
+                for bytes in files {
+                    let mut reader = open(bytes);
+                    let codecs: Vec<_> = reader
+                        .tracks()
+                        .iter()
+                        .map(|track| track.codec.name().to_owned())
+                        .collect();
+                    assert_eq!(codecs, [video_codec_name(codec), "opus", "events"], "{context}");
+                    let has_chapters = container == Container::WebM && file.is_some();
+                    let chapters: Vec<_> = reader
+                        .chapters()
+                        .into_iter()
+                        .map(|chapter| (chapter.start_ns, chapter.title))
+                        .collect();
+                    let expected = [(0, "First".to_owned()), (500 * MS, "Second".to_owned())];
+                    let expected: &[_] = if has_chapters { &expected } else { &[] };
+                    assert_eq!(chapters, expected, "{context}");
+
+                    let mut found = [Vec::new(), Vec::new(), Vec::new()];
+                    while let Some(frame) = reader.next_frame().unwrap() {
+                        found[frame.track].push((frame.time_ns, frame.data));
+                    }
+                    let [found_pictures, found_sound, events] = found;
+                    assert_eq!(found_pictures.len(), pictures.len(), "{context}");
+                    for (found, picture) in found_pictures.iter().zip(&pictures) {
+                        assert!(found.0.abs_diff(picture.time_ns) < MS, "{context}");
+                    }
+                    assert_eq!(found_sound.len(), sound.len(), "{context}");
+                    assert!(found_sound.iter().zip(&sound).all(|(found, packet)| found.1 == *packet));
+                    assert_eq!(events.len(), 2, "{context}");
+                    assert_eq!(events[0].0, 0, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn written_pictures_can_be_decoded() {
+        for (container, codec) in FILES {
+            let pictures = recordings::encode(codec);
+            for file in [Some(File::default()), None] {
+                let mut writer = FileWriter::new(options(container, codec), None, file).unwrap();
+                for picture in &pictures {
+                    writer.add_picture(picture.data.clone(), None, picture.time_ns).unwrap();
+                }
+                let stream = writer.take_output();
+                let mut reader = open(finish(writer, stream, None));
+                assert_eq!(reader.tracks()[0].size, (WIDTH, HEIGHT));
+                assert_levels(&levels(&mut reader, codec), 0..PICTURES);
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_gives_the_duration() {
+        for (container, codec) in FILES {
+            let pictures = recordings::encode(codec);
+            let mut writer = FileWriter::new(options(container, codec), None, Some(File::default())).unwrap();
+            for picture in &pictures {
+                writer.add_picture(picture.data.clone(), None, picture.time_ns).unwrap();
+            }
+            let end_ns = pictures.last().unwrap().time_ns + 3_000 * MS;
+            let reader = open(finish(writer, Vec::new(), Some(end_ns)));
+            let duration_ns = reader.duration_ns().unwrap();
+            assert!(
+                duration_ns.abs_diff(end_ns) <= MS,
+                "{codec} in {container:?}: {duration_ns}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_can_be_encrypted_or_transparent() {
+        let pictures = recordings::encode(VideoCodec::Vp8);
+        let key = WriterKey {
+            encryption: Encryption::new(b"id".to_vec()),
+            cipher: Aes128::new(&KEY),
+            first_iv: 7,
+        };
+        let webm = || options(Container::WebM, VideoCodec::Vp8);
+        let mut writer = FileWriter::new(webm(), Some(key), Some(File::default())).unwrap();
+        for picture in &pictures {
+            writer.add_picture(picture.data.clone(), None, picture.time_ns).unwrap();
+        }
+        let mut reader = open(finish(writer, Vec::new(), None));
+        assert_eq!(reader.tracks()[0].key_id.as_deref(), Some(b"id".as_slice()));
+        reader.add_cipher(b"id", Aes128::new(&KEY));
+        assert_eq!(reader.next_frame().unwrap().unwrap().data, pictures[0].data);
+
+        let mut options = webm();
+        options.has_alpha = true;
+        let mut writer = FileWriter::new(options, None, Some(File::default())).unwrap();
+        for picture in &pictures {
+            let alpha = Some(picture.data.clone());
+            writer
+                .add_picture(picture.data.clone(), alpha, picture.time_ns)
+                .unwrap();
+        }
+        let mut reader = open(finish(writer, Vec::new(), None));
+        assert!(reader.tracks()[0].has_alpha);
+        let first = reader.next_frame().unwrap().unwrap();
+        assert_eq!(first.alpha.as_deref(), Some(pictures[0].data.as_slice()));
+    }
+
+    #[test]
+    fn a_sound_that_stops_does_not_stop_the_file() {
+        let (header, sound) = encode_sound(&tone(4_800));
+        let pictures = recordings::encode(VideoCodec::Vp8);
+        let options = with_sound(options(Container::WebM, VideoCodec::Vp8), header);
+        let mut writer: FileWriter<File> = FileWriter::new(options, None, None).unwrap();
+        writer.add_sound(sound[0].clone(), 0).unwrap();
+        // The first picture is at the same time as the sound, and the second one waits for it.
+        writer.add_picture(pictures[0].data.clone(), None, 0).unwrap();
+        assert!(!writer.take_output().is_empty());
+        writer.add_picture(pictures[1].data.clone(), None, 1_000 * MS).unwrap();
+        assert!(writer.take_output().is_empty());
+        writer.add_picture(pictures[2].data.clone(), None, 11_001 * MS).unwrap();
+        assert!(!writer.take_output().is_empty());
+        // This is now too late.
+        assert!(writer.add_sound(sound[1].clone(), 20 * MS).is_err());
+        // The writer still works.
+        writer.add_sound(sound[2].clone(), 11_000 * MS).unwrap();
+        writer.finish(None).unwrap();
+    }
+
+    #[test]
+    fn wrong_settings_and_frames_are_errors() {
+        let new = |options| FileWriter::new(options, None, Some(File::default()));
+        assert!(new(options(Container::WebM, VideoCodec::H264)).is_err());
+        let mut alpha = options(Container::Mp4, VideoCodec::Vp9);
+        alpha.has_alpha = true;
+        assert!(new(alpha).is_err());
+        let mut empty = options(Container::WebM, VideoCodec::Vp8);
+        empty.width = 0;
+        assert!(new(empty).is_err());
+        let mut vorbis = with_sound(options(Container::Mp4, VideoCodec::H264), vec![1]);
+        vorbis.sound.as_mut().unwrap().codec = AudioCodec::Vorbis;
+        assert!(new(vorbis).is_err());
+        assert!(new(with_sound(options(Container::WebM, VideoCodec::Vp8), Vec::new())).is_err());
+
+        let pictures = recordings::encode(VideoCodec::Vp8);
+        // The header of the sound is only read with the first picture.
+        let mut writer = new(with_sound(options(Container::WebM, VideoCodec::Vp8), vec![1, 2, 3])).unwrap();
+        assert!(writer.add_picture(pictures[0].data.clone(), None, 0).is_err());
+        assert!(writer.add_picture(pictures[1].data.clone(), None, 1).is_err());
+        assert!(writer.finish(None).is_err());
+
+        let mut writer = new(options(Container::WebM, VideoCodec::Vp8)).unwrap();
+        let mut add = |index: usize, time_ns| writer.add_picture(pictures[index].data.clone(), None, time_ns);
+        assert!(add(1, 0).is_err()); // It is not a key frame.
+        add(0, 10 * MS).unwrap();
+        assert!(add(1, 9 * MS).is_err());
+        add(1, 20 * MS).unwrap();
+        assert!(writer.add_picture(Vec::new(), None, 30 * MS).is_err());
+        assert!(writer.add_picture(vec![1], Some(vec![1]), 30 * MS).is_err());
+        assert!(writer.add_sound(vec![1], 30 * MS).is_err());
+        assert!(writer.add_event("window", "Title", 30 * MS).is_err());
+        writer.finish(None).unwrap();
+
+        let writer = new(options(Container::Mp4, VideoCodec::H264)).unwrap();
+        assert!(writer.finish(None).is_err());
+        let mut live: FileWriter<File> =
+            FileWriter::new(options(Container::WebM, VideoCodec::Vp8), None, None).unwrap();
+        assert!(live.add_chapter("Title", 0).is_err());
+    }
+}

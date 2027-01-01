@@ -14,6 +14,9 @@
 mod bindings;
 #[cfg(any(feature = "measure", not(target_arch = "wasm32")))]
 pub mod checks;
+#[cfg(any(feature = "play", feature = "write"))]
+#[allow(dead_code)] // `write` needs only some of it.
+mod codec;
 #[cfg(feature = "play")]
 mod decode;
 mod decoder;
@@ -32,7 +35,11 @@ mod record;
 mod recording;
 #[cfg(any(feature = "measure", not(target_arch = "wasm32")))]
 pub mod speed;
+#[cfg(feature = "write")]
+mod write;
 
+#[cfg(any(feature = "play", feature = "write"))]
+pub use codec::{video_codec, video_codec_name};
 #[cfg(feature = "play")]
 pub use decode::{DecodedSound, PictureDecoder, PictureInfo, SoundDecoder};
 pub use decoder::{Picture, WebmDecoder};
@@ -45,6 +52,6 @@ pub use error::Error;
 #[cfg(feature = "record")]
 pub use record::{Environment, Recorder, RecorderOptions};
 #[cfg(feature = "play")]
-pub use recording::{
-    video_codec, video_codec_name, ChapterInfo, Frame, RecordingReader, TrackCodec, TrackInfo, TrackKind,
-};
+pub use recording::{ChapterInfo, Frame, RecordingReader, TrackCodec, TrackInfo, TrackKind};
+#[cfg(feature = "write")]
+pub use write::{FileWriter, FileWriterOptions, SoundTrack, WriterKey};

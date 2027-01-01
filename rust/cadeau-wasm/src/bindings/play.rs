@@ -7,8 +7,9 @@ use xmf_media::{AudioCodec, Colors};
 use super::js::{to_ms, to_ns};
 use super::key::key;
 use super::storage::{Input, RecordingSource};
+use crate::codec::video_codec;
 use crate::pixels::PixelFormat;
-use crate::recording::{video_codec, TrackCodec, TrackInfo, TrackKind};
+use crate::recording::{TrackCodec, TrackInfo, TrackKind};
 use crate::{decode, recording};
 
 /// A track of a recording.

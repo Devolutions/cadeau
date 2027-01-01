@@ -26,6 +26,7 @@ convert = ["play"] # Encodes with other codecs, makes previews, hides areas, and
 encode = ["play"] # Encodes pictures and sound, for something else than a file.
 record = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-record", "dep:xmf-sign"] # Records pictures, sound and events.
 sign = ["dep:xmf-sign"] # Checks signatures.
+write = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Writes what something else encodes, such as the browser, to a file.
 # Codecs of these modules. VP8 and VP9 are always there. Without its feature, a codec is an error, and files can still be copied.
 av1 = ["xmf-media?/av1", "xmf-record?/av1"]
 h264 = ["xmf-media?/h264", "xmf-record?/h264"]
@@ -62,8 +63,8 @@ xmf-opus = { path = "../xmf-opus" }
 
 [[example]]
 name = "test_files"
-required-features = ["codecs", "edit", "convert", "encode", "images", "record", "sign"]
+required-features = ["codecs", "edit", "convert", "encode", "images", "record", "sign", "write"]
 
 [[test]]
 name = "media"
-required-features = ["codecs", "encode", "record"]
+required-features = ["codecs", "encode", "record", "write"]

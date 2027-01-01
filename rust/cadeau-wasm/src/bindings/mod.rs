@@ -5,7 +5,7 @@
 
 #[cfg(feature = "convert")]
 mod convert;
-#[cfg(any(feature = "convert", feature = "edit", feature = "record"))]
+#[cfg(any(feature = "convert", feature = "edit", feature = "record", feature = "write"))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod copy;
 #[cfg(feature = "edit")]
@@ -20,11 +20,12 @@ mod encode_sound;
     feature = "play",
     feature = "record",
     feature = "sign",
-    feature = "webm"
+    feature = "webm",
+    feature = "write"
 ))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod js;
-#[cfg(any(feature = "edit", feature = "play", feature = "record"))]
+#[cfg(any(feature = "edit", feature = "play", feature = "record", feature = "write"))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod key;
 #[cfg(feature = "play")]
@@ -33,12 +34,20 @@ mod play;
 mod record;
 #[cfg(feature = "sign")]
 mod sign;
-#[cfg(any(feature = "convert", feature = "edit", feature = "record"))]
+#[cfg(any(feature = "convert", feature = "edit", feature = "record", feature = "write"))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod sink;
-#[cfg(any(feature = "edit", feature = "play", feature = "record", feature = "sign"))]
+#[cfg(any(
+    feature = "edit",
+    feature = "play",
+    feature = "record",
+    feature = "sign",
+    feature = "write"
+))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod storage;
+#[cfg(feature = "write")]
+mod write;
 
 #[cfg(feature = "webm")]
 use wasm_bindgen::prelude::wasm_bindgen;

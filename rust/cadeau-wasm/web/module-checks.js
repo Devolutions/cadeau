@@ -50,6 +50,18 @@ function joinPackets(packets) {
   return concat(packets.flatMap((packet) => [new Uint8Array(new Uint32Array([packet.length]).buffer), packet]));
 }
 
+/** Reads what `joinPackets` makes. */
+function splitPackets(data) {
+  const view = new DataView(data.buffer, data.byteOffset, data.length);
+  const packets = [];
+  for (let position = 0; position < data.length; ) {
+    const start = position + 4;
+    position = start + view.getUint32(position, true);
+    packets.push(data.slice(start, position));
+  }
+  return packets;
+}
+
 function play(module, source, add, name) {
   const reader = new module.RecordingReader(source);
   reader.addKey(KEY_ID, KEY);
@@ -249,6 +261,46 @@ const checks = {
     }
     if (results.join() !== "complete,changed,notSigned") {
       throw new Error(`the signatures are ${results}`);
+    }
+  },
+
+  async write({ module, file, add, copy }) {
+    const [header, ...sound] = splitPackets(await file("packets-opus"));
+    for (const format of ["webm", "mp4"]) {
+      for (const codec of format === "webm" ? ["vp8", "vp9", "av1"] : ["vp8", "vp9", "av1", "h264"]) {
+        const pictures = splitPackets(await file(`packets-${codec}`));
+        const hasAlpha = format === "webm" && codec === "vp9";
+        const options = new module.FileWriterOptions(format, codec, 160, 96);
+        options.setColors(1, true);
+        options.alpha = hasAlpha;
+        options.events = true;
+        options.indexFirst = codec === "av1";
+        options.setSound("opus", 48000, 2, header);
+        options.setTag("TITLE", "Test");
+        if (format === "webm" && codec === "vp8") {
+          options.setKey(KEY, KEY_ID);
+        }
+        const write = (output, isLive) => {
+          options.live = isLive;
+          const writer = new module.FileWriter(options, output);
+          const stream = [];
+          sound.forEach((packet, i) => writer.addSound(packet, 20 * i));
+          pictures.forEach((picture, i) => {
+            const time = i * 41.708;
+            writer.addEvent("window", `Title ${i}`, time);
+            writer.addPicture(picture, time, hasAlpha ? picture : undefined);
+            stream.push(writer.takeOutput());
+          });
+          if (format === "webm" && !isLive) {
+            writer.addChapter("Middle", 80);
+            writer.addChapter("Start", 0);
+          }
+          return { end: writer.finish(400), stream };
+        };
+        await copy(`write-file-${codec}.${format}`, async (output) => write(output, false).end);
+        const { end, stream } = write(undefined, true);
+        add(`write-live-${codec}.${format}`, concat([...stream, end.takeData()]));
+      }
     }
   },
 };

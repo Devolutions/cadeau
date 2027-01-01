@@ -1,7 +1,7 @@
 //! Makes recordings, and what the native build makes of them, for `web/check-modules.mjs`. The modules must make the same bytes.
 //!
 //! ```sh
-//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign -- FOLDER
+//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write -- FOLDER
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::similar_names)] // As in a test.
@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 use cadeau_wasm::pictures::{hide_outside_of_disc, Content};
 use cadeau_wasm::pixels::{swap_red_blue, PixelFormat};
 use cadeau_wasm::{
-    Environment, PictureDecoder, PictureEncoder, PictureEncoderOptions, Recorder, RecorderOptions, RecordingReader,
-    SoundDecoder, SoundEncoder, TrackCodec, Transparency, WebmEncoder,
+    Environment, FileWriter, FileWriterOptions, PictureDecoder, PictureEncoder, PictureEncoderOptions, Recorder,
+    RecorderOptions, RecordingReader, SoundDecoder, SoundEncoder, SoundTrack, TrackCodec, Transparency, WebmEncoder,
+    WriterKey,
 };
 use recordings::{Packet, HEIGHT, PICTURES, STEP_NS, WIDTH};
 use xmf_aes::Aes128;
@@ -32,8 +33,8 @@ use xmf_image::{
     AvifQuality, EncodeOptions, Image, ImageFormat, ImageView, JpegQuality, LossyQuality, WebPCompression,
 };
 use xmf_media::{
-    ActivityDetector, Container, Converter, ConverterSettings, FileSource, MaxSize, PictureChecker, Preview,
-    PreviewMode, RedactArea, Redactor, Silence, StillFinder, VideoCodec,
+    ActivityDetector, AudioCodec, Colors, Container, Converter, ConverterSettings, FileSource, MaxSize, PictureChecker,
+    Preview, PreviewMode, RedactArea, Redactor, Silence, StillFinder, VideoCodec,
 };
 use xmf_record::{Codec, FileKey, Signer};
 use xmf_webm::{
@@ -456,7 +457,9 @@ fn encode(folder: &Folder) {
                 add_packet(&mut file, &encoded.data);
             }
         }
-        folder.expect(&format!("encode-{}", cadeau_wasm::video_codec_name(codec)), &file);
+        let name = cadeau_wasm::video_codec_name(codec);
+        folder.expect(&format!("encode-{name}"), &file);
+        folder.write(&format!("packets-{name}"), &file);
     }
 
     // The samples are exact in 32 bits.
@@ -475,6 +478,7 @@ fn encode(folder: &Folder) {
     let packets = [encoder.encode(&samples).unwrap(), encoder.finish().unwrap()].concat();
     packets.iter().for_each(|packet| add_packet(&mut file, packet));
     folder.expect("encode-opus", &file);
+    folder.write("packets-opus", &file);
 }
 
 /// Records the same pictures, sound and events with each codec, to a file and as a stream. `encode` made the pictures and the sound.
@@ -543,6 +547,79 @@ fn record(folder: &Folder) {
     }
 }
 
+/// Reads what `add_packet` wrote.
+fn packets(folder: &Folder, name: &str) -> Vec<Vec<u8>> {
+    let bytes = fs::read(folder.0.join(name)).unwrap();
+    let mut rest = bytes.as_slice();
+    let mut packets = Vec::new();
+    while !rest.is_empty() {
+        let (len, next) = rest.split_at(4);
+        let (packet, next) = next.split_at(u32::from_le_bytes(len.try_into().unwrap()) as usize);
+        packets.push(packet.to_vec());
+        rest = next;
+    }
+    packets
+}
+
+/// Writes the pictures and the sound of `encode` to files and streams of both kinds, with everything that they can have.
+fn write(folder: &Folder) {
+    let mut sound = packets(folder, "packets-opus");
+    let header = sound.remove(0);
+    for (container, format) in [(Container::WebM, "webm"), (Container::Mp4, "mp4")] {
+        for codec in CODECS {
+            let name = cadeau_wasm::video_codec_name(codec);
+            let pictures = packets(folder, &format!("packets-{name}"));
+            if container == Container::WebM && codec == VideoCodec::H264 {
+                continue;
+            }
+            for is_live in [false, true] {
+                let is_webm = container == Container::WebM;
+                let has_alpha = is_webm && codec == VideoCodec::Vp9;
+                let mut options = FileWriterOptions::new(container, codec, WIDTH, HEIGHT);
+                options.colors = Colors::SCREEN;
+                options.has_alpha = has_alpha;
+                options.has_events = true;
+                options.has_index_first = codec == VideoCodec::Av1;
+                options.sound = Some(SoundTrack {
+                    codec: AudioCodec::Opus,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    header: header.clone(),
+                });
+                options.tags.push(("TITLE".to_owned(), "Test".to_owned()));
+                options.date_utc_ns = Some(DATE_NS);
+                options.first_uid = RANDOM >> 32;
+                let key = (is_webm && codec == VideoCodec::Vp8).then(|| WriterKey {
+                    encryption: Encryption::new(KEY_ID.to_vec()),
+                    cipher: Aes128::new(&KEY),
+                    first_iv: RANDOM,
+                });
+                let mut writer = FileWriter::new(options, key, (!is_live).then(memory)).unwrap();
+                let mut stream = Vec::new();
+                for (packet, index) in sound.iter().zip(0..) {
+                    writer.add_sound(packet.clone(), index * SOUND_PACKET_NS).unwrap();
+                }
+                for (picture, index) in pictures.iter().zip(0..) {
+                    let time_ns = index * 41_708_000;
+                    let alpha = has_alpha.then(|| picture.clone());
+                    writer.add_event("window", &format!("Title {index}"), time_ns).unwrap();
+                    writer.add_picture(picture.clone(), alpha, time_ns).unwrap();
+                    stream.extend(writer.take_output());
+                }
+                if is_webm && !is_live {
+                    writer.add_chapter("Middle", 80 * MS).unwrap();
+                    writer.add_chapter("Start", 0).unwrap();
+                }
+                let (file, rest) = writer.finish(Some(400 * MS)).unwrap();
+                stream.extend(rest);
+                let kind = if is_live { "live" } else { "file" };
+                let file = file.map_or(stream, Cursor::into_inner);
+                folder.expect(&format!("write-{kind}-{name}.{format}"), &file);
+            }
+        }
+    }
+}
+
 fn sign(folder: &Folder, signed: &[u8]) {
     folder.write("signed.webm", signed);
     let mut changed = signed.to_vec();
@@ -588,6 +665,7 @@ fn main() {
     convert(&folder, &file);
     encode(&folder);
     record(&folder);
+    write(&folder);
     images(&folder);
     sign(&folder, &all(Protection::Signed));
 }

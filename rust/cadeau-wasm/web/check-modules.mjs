@@ -1,6 +1,6 @@
 // Checks that the modules make the same bytes as the native build, in Node or in a browser.
 //
-//   cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign -- cadeau-wasm/pkg/test-files
+//   cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write -- cadeau-wasm/pkg/test-files
 //   node web/build.mjs --module all
 //   node web/check-modules.mjs [--browser PROGRAM] [MODULE]...
 //

@@ -30,6 +30,7 @@ A page downloads what its package has, so choose the modules that it needs. They
 | `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.37 MB | 0.80 MB |
 | `image` | PNG and BMP | 0.25 MB | 0.10 MB |
 | `record` | Records with the four codecs, sound, events, tags, keys and signatures | 4.00 MB | 1.31 MB |
+| `write` | Writes pictures and sound that the browser encodes to WebM or MP4, with events, tags, chapters, keys | 0.33 MB | 0.11 MB |
 | `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.79 MB | 0.57 MB |
 | `sign` | Checks signatures | 1.17 MB | 0.35 MB |
 
@@ -132,6 +133,31 @@ if (picture) { // it can leave some out, to keep the bitrate
   send(picture.takeData(), picture.isKeyFrame);
 }
 ```
+
+The module `write` does the opposite: it has no codec, and puts what the browser encodes in a WebM or an MP4. It is small, and WebCodecs can use
+the hardware.
+
+```js
+const options = new FileWriterOptions("mp4", "h264", canvas.width, canvas.height); // or "webm", and "vp8", "vp9", "av1"
+options.setColors(1, false); // what the encoder tells in `colorSpace`: BT.709, and not the full range
+options.setSound("opus", 48000, 2, new Uint8Array(description)); // from the first output of the `AudioEncoder`
+options.events = true;
+const writer = new FileWriter(options, await handle.createSyncAccessHandle());
+
+const bytes = (chunk) => {
+  const data = new Uint8Array(chunk.byteLength);
+  chunk.copyTo(data);
+  return data;
+};
+const error = (reason) => show(reason);
+const pictures = new VideoEncoder({ output: (chunk) => writer.addPicture(bytes(chunk), chunk.timestamp / 1000), error });
+const sound = new AudioEncoder({ output: (chunk) => writer.addSound(bytes(chunk), chunk.timestamp / 1000), error });
+pictures.configure({ codec: "avc1.42001f", width, height, latencyMode: "realtime", avc: { format: "annexb" } });
+// ... then, after both `flush()`
+writer.finish();
+```
+
+One can be up to 10 seconds ahead of the other. The pictures must be in the order in which they are shown, which `latencyMode: "realtime"` gives.
 
 ## Images
 

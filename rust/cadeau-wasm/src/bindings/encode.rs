@@ -4,9 +4,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsError;
 
 use super::js::to_ns;
+use crate::codec::video_codec;
 use crate::encode::{self, PictureEncoderOptions};
 use crate::pixels::PixelFormat;
-use crate::recording::video_codec;
 
 /// Settings of a `PictureEncoder`.
 #[wasm_bindgen(js_name = PictureEncoderOptions)]

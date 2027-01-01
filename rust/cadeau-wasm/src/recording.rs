@@ -6,6 +6,7 @@ use xmf_media::{AudioCodec, Container, VideoCodec};
 use xmf_mp4::file::{CodecName, MediaKind, SampleEntry};
 use xmf_webm::{FrameCipher, Reader, Track, TrackNumber, TrackSettings};
 
+use crate::codec::video_codec_name;
 use crate::Error;
 
 /// ID of the data that is the transparency of a picture, next to its packet.
@@ -58,30 +59,6 @@ impl TrackCodec {
             id => Self::Other(String::from_utf8_lossy(id).into_owned()),
         }
     }
-}
-
-/// Returns the name of a codec for a page.
-#[must_use]
-pub fn video_codec_name(codec: VideoCodec) -> &'static str {
-    match codec {
-        VideoCodec::Vp8 => "vp8",
-        VideoCodec::Vp9 => "vp9",
-        VideoCodec::Av1 => "av1",
-        VideoCodec::H264 => "h264",
-        _ => "",
-    }
-}
-
-/// Returns the codec that has a name.
-///
-/// # Errors
-///
-/// Fails if no codec has it.
-pub fn video_codec(name: &str) -> Result<VideoCodec, Error> {
-    [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264]
-        .into_iter()
-        .find(|codec| video_codec_name(*codec) == name)
-        .ok_or(Error::InvalidArgument("the codec must be vp8, vp9, av1 or h264"))
 }
 
 /// What the frames of a track are for.
