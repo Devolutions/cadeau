@@ -8,9 +8,9 @@ use std::thread;
 
 use support::{noise, read_yuv444, write_yuv444, Image};
 use xmf_color::{
-    avc444_to_bgra, avc444_to_yuv444, bgra_to_avc444, bgra_to_avc444_changes, bgra_to_yuv420, bgra_to_yuv444, scalar,
-    yuv444_to_bgra, Avc444, Avc444Changes, Avc444Layout, Avc444Mut, ChromaFilter, ConvertError, Nv12, Plane, PlaneMut,
-    PlaneName, Rect, Size, Threads, Yuv420,
+    avc444_to_bgra, avc444_to_yuv444, bgra_to_avc444, bgra_to_avc444_blocks, bgra_to_avc444_changes, bgra_to_yuv420,
+    bgra_to_yuv444, scalar, yuv444_to_bgra, Avc444, Avc444Block, Avc444Changes, Avc444Layout, Avc444Mut, ChromaFilter,
+    ConvertError, Nv12, Plane, PlaneMut, PlaneName, Rect, Size, Threads, Yuv420, Yuv444,
 };
 
 const FILL: u8 = 0xA5;
@@ -465,6 +465,158 @@ fn changes_are_found() {
         let changes = bgra_to_avc444_changes(src, size, &mut dst, &[left], Threads::NONE).expect("valid planes");
         let (main, auxiliary) = expected;
         assert_eq!(changes, [Avc444Changes { main, auxiliary }]);
+    }
+}
+
+/// Whether a pixel of a block that some view has is more than 1 away from the average of its 2x2 pixels, in U or V.
+fn has_details(main: &Yuv420<'_>, full: &Yuv444<'_>, size: Size, [column, row]: [usize; 2]) -> bool {
+    let inside = |x: usize, y: usize| [x.min(size.width - 1), y.min(size.height - 1)];
+    let places = (0..16).flat_map(|y| (0..16).map(move |x| [x, y]));
+    places.filter(|[x, y]| x % 2 + y % 2 > 0).any(|[x, y]| {
+        let (x, y) = (16 * column + x, 16 * row + y);
+        let [full_x, full_y] = inside(x, y);
+        [(main.u, full.u), (main.v, full.v)].iter().any(|(average, samples)| {
+            let average = average.data[y / 2 * average.stride + x / 2];
+            average.abs_diff(samples.data[full_y * samples.stride + full_x]) > 1
+        })
+    })
+}
+
+/// The blocks get the same views as the rectangles, and what is said about them is right.
+#[test]
+fn blocks_match_the_rectangles() {
+    let large = Size {
+        width: 700,
+        height: 300,
+    };
+    for size in sizes().chain([large]) {
+        let (stride, columns) = (size.width * 4 + 5, size.width.div_ceil(16));
+        let mut bgra = noise(3, stride * size.height);
+        // Half of the blocks are gray, with few details.
+        for (i, pixel) in bgra.chunks_exact_mut(stride).enumerate().flat_map(|(y, row)| {
+            row.chunks_exact_mut(4)
+                .enumerate()
+                .map(move |(x, pixel)| (x / 16 + y / 16, pixel))
+        }) {
+            if i % 2 == 0 {
+                pixel.copy_from_slice(&[90, 90, 90 + pixel[2] % 4, 0]);
+            }
+        }
+        let count = columns * size.height.div_ceil(16);
+        for (layout, threads) in LAYOUTS
+            .into_iter()
+            .flat_map(|layout| [(layout, Threads::NONE), (layout, Threads::new(&on_threads))])
+        {
+            let (mut views, mut expected) = (Views::new(size, 3), Views::new(size, 3));
+            let mut blocks = vec![Avc444Block::default(); count];
+            let mut bgra = bgra.clone();
+            for step in 0..4 {
+                for (i, block) in blocks.iter_mut().enumerate() {
+                    block.is_selected = step == 0 || i % 3 != step;
+                }
+                let before = blocks.clone();
+                let src = Plane { data: &bgra, stride };
+                let mut dst = views.write(layout);
+                bgra_to_avc444_blocks(src, size, &mut dst, &mut blocks, threads).expect("valid planes");
+
+                let rect = |i: usize| {
+                    let (x, y) = (i % columns * 16, i / columns * 16);
+                    let (width, height) = ((size.width - x).min(16), (size.height - y).min(16));
+                    Rect { x, y, width, height }
+                };
+                let selected: Vec<_> = (0..count).filter(|&i| blocks[i].is_selected).collect();
+                let rects: Vec<_> = selected.iter().map(|&i| rect(i)).collect();
+                let mut dst = expected.write(layout);
+                let changes = bgra_to_avc444_changes(src, size, &mut dst, &rects, Threads::NONE).expect("valid planes");
+                assert!(views == expected, "{size:?}, {layout:?}, {step}");
+
+                let mut samples = [0; 3].map(|_| vec![0; size.width * size.height]);
+                bgra_to_yuv444(src, &mut write_yuv444(&mut samples, size.width), size).expect("valid planes");
+                let (main, full) = (views.main.as_yuv(), read_yuv444(&samples, size.width));
+                for (i, (block, before)) in blocks.iter().zip(&before).enumerate() {
+                    let Some(k) = selected.iter().position(|&selected| selected == i) else {
+                        assert_eq!(block, before);
+                        continue;
+                    };
+                    assert_eq!((block.main, block.auxiliary), (changes[k].main, changes[k].auxiliary));
+                    let expected = has_details(&main, &full, size, [i % columns, i / columns]);
+                    assert_eq!(block.has_details, expected, "{size:?}, {layout:?}, {i}");
+                }
+                for (i, byte) in bgra.iter_mut().enumerate() {
+                    if i % 997 == step {
+                        *byte ^= 0x50;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A view that is not there changes nothing in the other one, and wrong lists of blocks are refused.
+#[test]
+fn blocks_can_leave_out_a_view() {
+    let size = Size { width: 50, height: 35 };
+    let bgra = noise(7, 200 * 35);
+    let src = Plane {
+        data: &bgra,
+        stride: 200,
+    };
+    let selected = Avc444Block {
+        is_selected: true,
+        ..Avc444Block::default()
+    };
+    for layout in LAYOUTS {
+        let convert = |has_main: bool, has_auxiliary: bool| {
+            let (mut views, mut blocks) = (Views::new(size, 0), [selected; 12]);
+            let mut dst = views.write(layout);
+            dst.main = dst.main.filter(|_| has_main);
+            dst.auxiliary = dst.auxiliary.filter(|_| has_auxiliary);
+            bgra_to_avc444_blocks(src, size, &mut dst, &mut blocks, Threads::NONE).expect("valid planes");
+            (views, blocks)
+        };
+        let (both, blocks) = convert(true, true);
+        assert_eq!(
+            blocks,
+            [Avc444Block {
+                main: true,
+                auxiliary: true,
+                has_details: true,
+                ..selected
+            }; 12]
+        );
+        let (main, blocks) = convert(true, false);
+        assert!(main.main == both.main && main.auxiliary == Views::new(size, 0).auxiliary);
+        assert_eq!(blocks, [Avc444Block { main: true, ..selected }; 12]);
+        let (auxiliary, blocks) = convert(false, true);
+        assert!(auxiliary.auxiliary == both.auxiliary && auxiliary.main == Views::new(size, 0).main);
+        assert_eq!(
+            blocks,
+            [Avc444Block {
+                auxiliary: true,
+                has_details: true,
+                ..selected
+            }; 12]
+        );
+
+        for len in [0, 11, 13] {
+            let (mut views, mut blocks) = (Views::new(size, 0), vec![selected; len]);
+            let result = bgra_to_avc444_blocks(src, size, &mut views.write(layout), &mut blocks, Threads::NONE);
+            assert_eq!(result, Err(ConvertError::BlockCount { len, required: 12 }));
+            assert!(views == Views::new(size, 0));
+        }
+        let short = Plane {
+            data: &bgra[1..],
+            stride: 200,
+        };
+        let mut views = Views::new(size, 0);
+        let result = bgra_to_avc444_blocks(
+            short,
+            size,
+            &mut views.write(layout),
+            &mut [selected; 12],
+            Threads::NONE,
+        );
+        assert!(matches!(result, Err(ConvertError::BufferTooSmall { .. })));
     }
 }
 

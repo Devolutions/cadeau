@@ -89,6 +89,11 @@ impl Blocks {
         }
     }
 
+    /// Whether each block of the image is in the set, row by row.
+    pub(crate) fn flags(&self) -> &[bool] {
+        &self.is_in
+    }
+
     /// The blocks, row by row.
     pub(crate) fn iter(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
         let blocks = self.is_in.iter().enumerate().filter(|(_, &is_in)| is_in);

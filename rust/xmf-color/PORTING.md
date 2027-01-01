@@ -86,6 +86,11 @@ What the specification leaves open:
 - `Nv12` works as well as `Yuv420` to join, since browsers and hardware decoders give it.
 - Around a frame that is smaller than the views, the last column and the last row are repeated.
 
+`bgra_to_avc444_blocks` is for an encoder, which works on blocks of 16x16 pixels. In one pass over the rows, it converts the blocks
+that the caller selects, and tells for each one which views have new samples and whether the main view alone would show other colors.
+It writes only where something is new. `bgra_to_avc444_changes` gives the same views for a list of rectangles, but it goes through the
+list for every 32 rows, which is slow for thousands of them.
+
 ## How the recorder uses it
 
 `XmfRecorder_Update` ignores the update rectangle that it receives: it converts the whole frame

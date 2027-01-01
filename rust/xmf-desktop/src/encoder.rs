@@ -475,7 +475,6 @@ impl Encoder {
 
     /// Converts the blocks, and finds what the client needs. Returns the blocks that the main picture has to change.
     fn update(&mut self, source: &Source<'_>, blocks: &Blocks, time: i64) -> Result<Blocks, EncodeError> {
-        let parts: Vec<_> = blocks.iter().map(|block| self.block_rect(block)).collect();
         let workers = &self.workers;
         let run = |work: &(dyn Fn() + Sync)| workers.run(workers.threads(), work);
         let threads = if workers.threads() > 1 {
@@ -483,35 +482,24 @@ impl Encoder {
         } else {
             Threads::NONE
         };
-        let changes = self.split.write(source, &parts, threads);
-        let changes = changes.map_err(|_| EncodeError::InvalidSource)?;
+        let converted = self.split.write(source, blocks, threads);
+        let converted = converted.map_err(|_| EncodeError::InvalidSource)?;
         let mut main_changes = blocks.empty();
-        for ([column, row], changes) in blocks.iter().zip(changes) {
-            main_changes.set(column, row, changes.main || !self.has_image);
-            if !(changes.main || changes.auxiliary) && self.has_image {
+        for [column, row] in blocks.iter() {
+            let block = converted[blocks.index(column, row)];
+            main_changes.set(column, row, block.main || !self.has_image);
+            if !(block.main || block.auxiliary) && self.has_image {
                 continue;
             }
-            let (was_detailed, is_detailed) =
-                (self.detailed.contains(column, row), self.split.has_details(column, row));
-            self.detailed.set(column, row, is_detailed);
-            if was_detailed || is_detailed {
+            let was_detailed = self.detailed.contains(column, row);
+            self.detailed.set(column, row, block.has_details);
+            if was_detailed || block.has_details {
                 self.waiting.set(column, row, true);
             }
             self.changed_at[blocks.index(column, row)] = time;
         }
         self.has_image = true;
         Ok(main_changes)
-    }
-
-    /// The pixels of a block, without those outside of the image.
-    fn block_rect(&self, [column, row]: [usize; 2]) -> Rect {
-        let block = Rect {
-            x: column,
-            y: row,
-            width: 1,
-            height: 1,
-        };
-        self.pixels(block)
     }
 
     /// The pixels of a rectangle of blocks, without those outside of the image.

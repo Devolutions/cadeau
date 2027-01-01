@@ -1,7 +1,7 @@
 //! Makes the pictures of an image, and knows where its blocks are in them.
 
 use xmf_color::{
-    bgra_to_avc444_changes, Avc444Changes, Avc444Layout, Avc444Mut, ConvertError, Plane, PlaneMut, Rect, Size, Threads,
+    bgra_to_avc444_blocks, Avc444Block, Avc444Layout, Avc444Mut, ConvertError, Plane, PlaneMut, Rect, Size, Threads,
     Yuv420Mut,
 };
 use xmf_h264::{EncodeError, Image, ImagePlane, View};
@@ -10,11 +10,6 @@ use crate::blocks::{Blocks, BLOCK};
 use crate::encoder::{MovedRect, Source};
 use crate::picture::{Picture, Planes as PicturePlanes};
 use crate::Colors;
-
-const HALF: usize = BLOCK / 2;
-
-/// Largest difference between a sample and the average of its block that nobody sees.
-const SAME: u8 = 1;
 
 /// Y, U and V of a 4:2:0 picture, without bytes between the rows.
 type Planes = [Vec<u8>; 3];
@@ -29,6 +24,8 @@ pub(crate) struct Split {
     layout: Avc444Layout,
     main: Planes,
     auxiliary: Option<Planes>,
+    /// What the last conversion told about each block of the image.
+    blocks: Vec<Avc444Block>,
 }
 
 impl Split {
@@ -42,6 +39,7 @@ impl Split {
             layout: colors.layout().unwrap_or(Avc444Layout::V1),
             main: planes(),
             auxiliary: colors.layout().map(|_| planes()),
+            blocks: Vec::new(),
         }
     }
 
@@ -125,15 +123,19 @@ impl Split {
         }
     }
 
-    /// Converts these parts of the source. Tells for each one which pictures have new samples.
-    ///
-    /// The parts start at multiples of 16, and end at such multiples or at the edges of the source.
+    /// Converts these blocks of the source. Tells for each block of the image, if it is one of them, what is new.
     pub(crate) fn write(
         &mut self,
         source: &Source<'_>,
-        parts: &[Rect],
+        blocks: &Blocks,
         threads: Threads<'_>,
-    ) -> Result<Vec<Avc444Changes>, ConvertError> {
+    ) -> Result<&[Avc444Block], ConvertError> {
+        self.blocks.clear();
+        self.blocks
+            .extend(blocks.flags().iter().map(|&is_selected| Avc444Block {
+                is_selected,
+                ..Avc444Block::default()
+            }));
         let stride = self.size.width;
         let mut target = Avc444Mut {
             main: Some(target(&mut self.main, stride)),
@@ -149,55 +151,8 @@ impl Split {
             width: source.width,
             height: source.height,
         };
-        bgra_to_avc444_changes(pixels, size, &mut target, parts, threads)
-    }
-
-    /// Whether the main picture alone would show a block of 16x16 pixels with other colors.
-    ///
-    /// The auxiliary picture does not have the first of 2x2 pixels. But if the others have the color of the average, so does this
-    /// one.
-    pub(crate) fn has_details(&self, column: usize, row: usize) -> bool {
-        let Some(auxiliary) = &self.auxiliary else {
-            return false;
-        };
-        let (width, x, y) = (self.size.width, column * BLOCK, row * BLOCK);
-        let half_row = |plane: &'_ Vec<u8>, x: usize, y: usize| -> [u8; HALF] {
-            let samples = &plane[y * width / 2 + x..][..HALF];
-            samples.try_into().expect("it has this length")
-        };
-        let mut differs = false;
-        for channel in 0..2 {
-            for i in 0..HALF {
-                let average = half_row(&self.main[1 + channel], x / 2, y / 2 + i);
-                match self.layout {
-                    Avc444Layout::V1 => {
-                        let odd_row = &auxiliary[0][(y + channel * HALF + i) * width + x..][..BLOCK];
-                        let odd_column = half_row(&auxiliary[1 + channel], x / 2, y / 2 + i);
-                        for ((pair, average), odd) in odd_row.chunks_exact(2).zip(average).zip(odd_column) {
-                            differs |= pair[0].abs_diff(average) > SAME;
-                            differs |= pair[1].abs_diff(average) > SAME;
-                            differs |= odd.abs_diff(average) > SAME;
-                        }
-                    }
-                    Avc444Layout::V2 => {
-                        for odd in 0..2 {
-                            let start = (y + 2 * i + odd) * width + channel * width / 2 + x / 2;
-                            let samples = &auxiliary[0][start..][..HALF];
-                            for (sample, average) in samples.iter().zip(average) {
-                                differs |= sample.abs_diff(average) > SAME;
-                            }
-                            // The even columns of the odd rows. Each plane has every second one.
-                            let start = (y / 2 + i) * width / 2 + channel * width / 4 + x / 4;
-                            let samples = &auxiliary[1 + odd][start..][..HALF / 2];
-                            for (sample, average) in samples.iter().zip(average.chunks_exact(2)) {
-                                differs |= sample.abs_diff(average[odd]) > SAME;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        differs
+        bgra_to_avc444_blocks(pixels, size, &mut target, &mut self.blocks, threads)?;
+        Ok(&self.blocks)
     }
 }
 

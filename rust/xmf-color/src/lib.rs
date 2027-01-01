@@ -54,8 +54,8 @@ mod yuv;
 mod yuv444;
 
 pub use avc444::{
-    avc444_to_bgra, avc444_to_yuv444, bgra_to_avc444, bgra_to_avc444_changes, Avc444, Avc444Changes, Avc444Layout,
-    Avc444Mut, ChromaFilter,
+    avc444_to_bgra, avc444_to_yuv444, bgra_to_avc444, bgra_to_avc444_blocks, bgra_to_avc444_changes, Avc444,
+    Avc444Block, Avc444Changes, Avc444Layout, Avc444Mut, ChromaFilter,
 };
 pub use convert::{
     bgra_row_to_luma, bgra_rows_to_chroma, bgra_to_yuv420, bgra_to_yuv420_rect, yuv420_row_to_bgra, yuv420_to_bgra,

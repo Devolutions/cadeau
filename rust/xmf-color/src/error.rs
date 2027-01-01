@@ -83,6 +83,13 @@ pub enum ConvertError {
         /// The size of the frame.
         size: Size,
     },
+    /// The list of blocks does not have those of the frame.
+    BlockCount {
+        /// The number of blocks that was given.
+        len: usize,
+        /// The number of blocks of the frame.
+        required: usize,
+    },
     /// There is no pixel to make the result from.
     EmptySource {
         /// The size of the source.
@@ -117,6 +124,7 @@ impl fmt::Display for ConvertError {
                 "views of {}x{} cannot hold a {}x{} frame in this layout",
                 view.width, view.height, size.width, size.height
             ),
+            Self::BlockCount { len, required } => write!(f, "{len} blocks were given, but the frame has {required}"),
             Self::EmptySource { size } => write!(f, "{}x{} source has no pixels", size.width, size.height),
             Self::UnsupportedFormat { format } => write!(f, "{format:?} is not supported"),
         }

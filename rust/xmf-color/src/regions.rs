@@ -57,6 +57,33 @@ impl<'a> Threads<'a> {
     pub fn new(run: &'a (dyn Fn(&(dyn Fn() + Sync)) + 'a)) -> Self {
         Self { run: Some(run) }
     }
+
+    /// Calls `convert` for each item, on the threads if there is enough work. `pixels` is the size of all of it.
+    pub(crate) fn share<T: Send>(
+        self,
+        pixels: usize,
+        bands: impl Iterator<Item = T> + Send,
+        convert: impl Fn(T) + Sync,
+    ) {
+        share(self.run.filter(|_| pixels >= MIN_SHARED_PIXELS), bands, convert);
+    }
+}
+
+/// Calls `convert` for each item, on the threads of `run`.
+fn share<T: Send>(run: Option<&RunOnThreads<'_>>, bands: impl Iterator<Item = T> + Send, convert: impl Fn(T) + Sync) {
+    let Some(run) = run else {
+        return bands.for_each(convert);
+    };
+    let bands = Mutex::new(bands);
+    let take = || bands.lock().unwrap_or_else(PoisonError::into_inner).next();
+    let work = || {
+        while let Some(band) = take() {
+            convert(band);
+        }
+    };
+    run(&work);
+    // All is done already, unless `run` did not call anything.
+    work();
 }
 
 impl Default for Threads<'_> {
@@ -388,19 +415,7 @@ impl<'a> Work<'a> {
 
     /// Calls `convert` for each item, on the threads.
     pub(crate) fn share<T: Send>(&self, bands: impl Iterator<Item = T> + Send, convert: impl Fn(T) + Sync) {
-        let Some(run) = self.run else {
-            return bands.for_each(convert);
-        };
-        let bands = Mutex::new(bands);
-        let take = || bands.lock().unwrap_or_else(PoisonError::into_inner).next();
-        let work = || {
-            while let Some(band) = take() {
-                convert(band);
-            }
-        };
-        run(&work);
-        // All is done already, unless `run` did not call anything.
-        work();
+        share(self.run, bands, convert);
     }
 
     /// Calls `convert` for each row of each rectangle, with the row and its pixels to write.

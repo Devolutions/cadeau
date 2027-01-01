@@ -140,14 +140,14 @@ fn grow(rect: Rect, size: Size, view_size: Size) -> Rect {
 }
 
 /// Rows of a view that are not given to a thread yet.
-struct ViewRows<'a> {
+pub(super) struct ViewRows<'a> {
     y: Rows<'a>,
     u: Rows<'a>,
     v: Rows<'a>,
 }
 
 impl<'a> ViewRows<'a> {
-    fn new(view: &'a mut Yuv420Mut<'_>, first_row: usize) -> Self {
+    pub(super) fn new(view: &'a mut Yuv420Mut<'_>, first_row: usize) -> Self {
         let mut rows = Self {
             y: Rows::new(&mut view.y),
             u: Rows::new(&mut view.u),
@@ -158,7 +158,7 @@ impl<'a> ViewRows<'a> {
     }
 
     /// Removes an even number of rows.
-    fn take(&mut self, rows: usize) -> Yuv420Mut<'a> {
+    pub(super) fn take(&mut self, rows: usize) -> Yuv420Mut<'a> {
         Yuv420Mut {
             y: self.y.take(rows),
             u: self.u.take(rows / 2),
@@ -206,7 +206,7 @@ fn split_part<const COMPARES: bool>(
 
 /// The 16 pixels at column `x`, with the last one of the row for those after it.
 #[cold]
-fn pixels_at_edge(row: &[u8], x: usize) -> [u8; BYTES] {
+pub(super) fn pixels_at_edge(row: &[u8], x: usize) -> [u8; BYTES] {
     let mut pixels = [0; BYTES];
     let last = row.len() / BYTES_PER_PIXEL - 1;
     for (x, pixel) in (x..).zip(pixels.chunks_exact_mut(BYTES_PER_PIXEL)) {
@@ -216,12 +216,12 @@ fn pixels_at_edge(row: &[u8], x: usize) -> [u8; BYTES] {
 }
 
 #[inline]
-fn even(samples: u8x16) -> i16x8 {
+pub(super) fn even(samples: u8x16) -> i16x8 {
     cast::<_, i16x8>(samples) & LOW_BYTES
 }
 
 #[inline]
-fn odd(samples: u8x16) -> i16x8 {
+pub(super) fn odd(samples: u8x16) -> i16x8 {
     let high_bytes: i16x8 = cast::<_, i16x8>(samples) >> 8;
     high_bytes & LOW_BYTES
 }

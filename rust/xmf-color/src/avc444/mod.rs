@@ -8,9 +8,11 @@ use crate::picture::sealed::Planes;
 use crate::picture::Picture420;
 use crate::plane::{Plane, Size, Yuv420, Yuv420Mut};
 
+mod blocks;
 mod join;
 mod split;
 
+pub use blocks::{bgra_to_avc444_blocks, Avc444Block};
 pub use join::{avc444_to_bgra, avc444_to_yuv444};
 pub use split::{bgra_to_avc444, bgra_to_avc444_changes, Avc444Changes};
 
