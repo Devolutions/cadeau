@@ -43,6 +43,8 @@ pub use config::{Area, AreaQuality, DesktopConfig, FrameOptions, MovedArea, View
 const MIN_SLICE_SIZE: usize = 1000;
 /// A macroblock keeps its quality if the filter of its edges uses a quantizer at most this much above it.
 const FILTER_RANGE: u8 = 5;
+/// The search of repeated blocks is only worth its time if this part of the macroblocks are new.
+const MIN_NEW_DIVISOR: usize = 64;
 /// Smallest bitrate, if there is one.
 const MIN_BITRATE: u32 = 10_000;
 /// Macroblocks that a thread codes, or captures, at least: below this, waking it takes longer.
@@ -549,15 +551,20 @@ impl DesktopEncoder {
         let width = size[0];
         let differences = &self.differences;
         let is_new = |index: usize| differences[index].is_new();
-        self.has_repeats = self.repeats.find(
-            &self.workers,
-            &current.source,
-            &last.source,
-            width,
-            self.params.mv_limit,
-            &self.classes,
-            is_new,
-        );
+        // The search takes longer than it saves if only the caller knows that there is something new.
+        let looks_new =
+            |&(class, difference): &(&Class, &Difference)| *class == Class::Changed && difference.looks_new();
+        let new_count = self.classes.iter().zip(differences).filter(looks_new).count();
+        self.has_repeats = new_count > self.classes.len() / MIN_NEW_DIVISOR
+            && self.repeats.find(
+                &self.workers,
+                &current.source,
+                &last.source,
+                width,
+                self.params.mv_limit,
+                &self.classes,
+                is_new,
+            );
         let clean_rows = kind.refresh.map_or(0, |(first, _)| first);
         for (index, class) in self.classes.iter_mut().enumerate() {
             let y = index / width;

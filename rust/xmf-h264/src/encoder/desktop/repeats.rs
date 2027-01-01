@@ -3,6 +3,7 @@
 //! The blocks of 8x8 that are the same count as one, and are in a table by their hash. The hash of a block comes from
 //! those of its rows, so it is quick to have it for all the positions of the previous image.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -14,12 +15,11 @@ use crate::encoder::picture::Picture;
 
 /// The macroblock has no such block at this place.
 pub(super) const NO_REPEAT: [i16; 2] = [i16::MIN; 2];
-/// The search is only worth its time if this part of the macroblocks are new.
-const MIN_NEW_DIVISOR: usize = 64;
 const SIDE: usize = 8;
 const TABLE_BITS: u32 = 16;
 /// The filter tells quickly that no block has a hash.
 const FILTER_BITS: u32 = 19;
+const FILTER_LEN: usize = 1 << (FILTER_BITS - 6);
 /// Number of blocks with the same place in the table that are looked at.
 const MAX_COMPARED: usize = 8;
 /// Longest vectors, in samples. The vertical one is the limit of most levels.
@@ -147,11 +147,18 @@ fn place(hash: u32) -> usize {
     (hash >> (32 - TABLE_BITS)) as usize
 }
 
-/// Position in the filter, and bit.
+/// Position in the filter, and number of the bit. All the blocks with the same bit have the same place in the table.
 #[inline(always)]
-fn filter_bit(hash: u32) -> (usize, u64) {
+fn filter_bit(hash: u32) -> (usize, u32) {
     let bit = hash >> (32 - FILTER_BITS);
-    ((bit >> 6) as usize, 1 << (bit & 63))
+    ((bit >> 6) as usize, bit & 63)
+}
+
+/// Whether the filter has this hash.
+#[inline(always)]
+fn has_bit(filter: &[u64; FILTER_LEN], hash: u32) -> bool {
+    let (word, bit) = filter_bit(hash);
+    filter[word] >> bit & 1 != 0
 }
 
 /// [`Repeats::search_band`] with the instructions of AVX2.
@@ -159,7 +166,7 @@ struct Search<'a> {
     repeats: &'a Repeats,
     source: &'a Picture,
     previous: &'a Picture,
-    band: usize,
+    rows: Range<usize>,
 }
 
 impl Work for Search<'_> {
@@ -167,12 +174,12 @@ impl Work for Search<'_> {
 
     #[inline(always)]
     fn run(self, _: Avx2) -> Self::Output {
-        self.repeats.search_band(self.source, self.previous, self.band)
+        self.repeats.search_band(self.source, self.previous, self.rows)
     }
 }
 
 impl Repeats {
-    /// Finds the blocks of the macroblocks that `is_new` accepts. Returns whether there are enough of them.
+    /// Finds the blocks of the macroblocks that `is_new` accepts. Returns whether there are some.
     pub(super) fn find(
         &mut self,
         workers: &Workers,
@@ -185,13 +192,13 @@ impl Repeats {
     ) -> bool {
         let is_searched = |index: usize| classes[index] == Class::Changed && is_new(index);
         let searched = (0..classes.len()).filter(|&index| is_searched(index));
-        if searched.clone().count() <= classes.len() / MIN_NEW_DIVISOR {
+        if searched.clone().next().is_none() {
             return false;
         }
         self.table.clear();
         self.table.resize(1 << TABLE_BITS, 0);
         self.filter.clear();
-        self.filter.resize(1 << (FILTER_BITS - 6), 0);
+        self.filter.resize(FILTER_LEN, 0);
         self.blocks.clear();
         // The first one is not used.
         self.blocks.push(Block {
@@ -203,12 +210,18 @@ impl Repeats {
         self.parts.clear();
         self.vectors.clear();
         self.vectors.resize(classes.len(), [NO_REPEAT; 4]);
+        // The rows of macroblocks with the blocks.
+        let (mut first, mut last) = (usize::MAX, 0);
         for index in searched {
+            (first, last) = (first.min(index / width), index / width);
             for part in 0..4 {
                 self.add(source, position(index, part, width), [index as u32, part as u32]);
             }
         }
 
+        // A vector cannot reach the others.
+        let limit_rows = limit.max(1) as usize - 1;
+        let reached = (16 * first).saturating_sub(limit_rows)..16 * (last + 1) + limit_rows;
         let bands = previous.planes[0].height().div_ceil(BAND).min(MAX_BANDS);
         let next = AtomicUsize::new(0);
         let found = Mutex::new(Vec::with_capacity(bands));
@@ -217,7 +230,8 @@ impl Repeats {
             if band >= bands {
                 return;
             }
-            let places = self.search(source, previous, band);
+            let rows = (band * BAND).max(reached.start)..((band + 1) * BAND).min(reached.end);
+            let places = self.search(source, previous, rows);
             found
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -309,32 +323,36 @@ impl Repeats {
         });
         self.table[place(hash)] = block;
         let (word, bit) = filter_bit(hash);
-        self.filter[word] |= bit;
+        self.filter[word] |= 1 << bit;
         self.parts.push([index, part, block]);
     }
 
-    /// Finds the blocks that start in a band of the previous image, and where.
-    fn search(&self, source: &Picture, previous: &Picture, band: usize) -> Vec<(u32, [u16; 2])> {
+    /// Finds the blocks that start in these rows of the previous image, and where.
+    fn search(&self, source: &Picture, previous: &Picture, rows: Range<usize>) -> Vec<(u32, [u16; 2])> {
         let search = Search {
             repeats: self,
             source,
             previous,
-            band,
+            rows: rows.clone(),
         };
         match Avx2::detect() {
             Some(avx2) => avx2.run(search),
-            None => self.search_band(source, previous, band),
+            None => self.search_band(source, previous, rows),
         }
     }
 
     #[inline(always)]
-    fn search_band(&self, source: &Picture, previous: &Picture, band: usize) -> Vec<(u32, [u16; 2])> {
-        let filter: &[u64; 1 << (FILTER_BITS - 6)] = self.filter[..].try_into().expect("the size of the filter");
+    fn search_band(&self, source: &Picture, previous: &Picture, rows: Range<usize>) -> Vec<(u32, [u16; 2])> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        // Without the blocks that are found, since text has the same ones many times.
+        let mut filter: [u64; FILTER_LEN] = self.filter[..].try_into().expect("the size of the filter");
         let (new, old) = (&source.planes[0], &previous.planes[0]);
         let mut is_found = vec![false; self.blocks.len()];
         let mut found = Vec::new();
         let mut hashes = Hashes::new(old.width());
-        for y in band * BAND..((band + 1) * BAND + SIDE - 1).min(old.height()) {
+        for y in rows.start..(rows.end + SIDE - 1).min(old.height()) {
             let row = &old.samples()[old.position(0, y)..][..old.width()];
             let Some(hashes) = hashes.add(row) else {
                 continue;
@@ -342,15 +360,13 @@ impl Repeats {
             let top = y + 1 - SIDE;
             for (group, hashes) in hashes.chunks(GROUP).enumerate() {
                 // Most of the time, there is nothing in the whole group.
-                let has_bit = |hash: u32| {
-                    let (word, bit) = filter_bit(hash);
-                    filter[word] & bit != 0
-                };
-                if !hashes.iter().fold(false, |any, &hash| any | has_bit(hash)) {
-                    continue;
+                if let Ok(hashes) = <&[u32; GROUP]>::try_from(hashes) {
+                    if !hashes.iter().fold(false, |any, &hash| any | has_bit(&filter, hash)) {
+                        continue;
+                    }
                 }
                 for (x, &hash) in hashes.iter().enumerate() {
-                    if !has_bit(hash) {
+                    if !has_bit(&filter, hash) {
                         continue;
                     }
                     let x = GROUP * group + x;
@@ -367,6 +383,10 @@ impl Repeats {
                                 if is_same(old.samples(), old.stride(), old.position(x, top), &rows) {
                                     is_found[at as usize] = true;
                                     found.push((at, [x as u16, top as u16]));
+                                    if !self.is_needed(hash, &is_found) {
+                                        let (word, bit) = filter_bit(hash);
+                                        filter[word] &= !(1 << bit);
+                                    }
                                 }
                             }
                             break;
@@ -377,6 +397,21 @@ impl Repeats {
             }
         }
         found
+    }
+}
+
+impl Repeats {
+    /// Whether a block with the bit of this hash in the filter is not found yet.
+    fn is_needed(&self, hash: u32, is_found: &[bool]) -> bool {
+        let mut at = self.table[place(hash)];
+        while at != 0 {
+            let block = &self.blocks[at as usize];
+            if filter_bit(block.hash) == filter_bit(hash) && !is_found[at as usize] {
+                return true;
+            }
+            at = block.next;
+        }
+        false
     }
 }
 
@@ -428,6 +463,66 @@ mod tests {
                 assert_eq!(vector, expected);
             }
         }
-        assert!(!repeats.find(&workers, &source, &previous, width, 500, &classes, |index| index < 11));
+        assert!(!repeats.find(&workers, &source, &previous, width, 500, &classes, |_| false));
+    }
+
+    /// Text has the same blocks many times. The first one of each band must be found.
+    #[test]
+    fn finds_all_the_blocks_of_a_text() {
+        const LIMIT: i32 = 200;
+        let (width, height) = (6, 40);
+        let noise = |values: [usize; 3]| {
+            let hash = values.iter().fold(7u32, |hash, &value| {
+                (hash ^ value as u32).wrapping_mul(0x9E37_79B1).rotate_left(13)
+            });
+            (hash >> 9) as usize
+        };
+        let draw = |seed: usize, used: usize| {
+            let mut picture = Picture::new(width, height).expect("the picture is small");
+            for (y, x) in (0..16 * height).flat_map(|y| (0..16 * width).map(move |x| (y, x))) {
+                let letter = noise([seed, x / 8, y / 11]) % used;
+                let at = picture.planes[0].position(x, y);
+                picture.planes[0].samples_mut()[at] = 90 * (noise([letter, x % 8, y % 11]) % 3) as u8;
+            }
+            picture
+        };
+        let (source, previous) = (draw(1, 9), draw(2, 7));
+        let block = |picture: &Picture, [x, y]: [usize; 2]| -> [u64; SIDE] {
+            let plane = &picture.planes[0];
+            std::array::from_fn(|row| read(&plane.samples()[plane.position(x, y + row)..]))
+        };
+        let mut places = std::collections::HashMap::new();
+        for (y, x) in (0..=16 * height - SIDE).flat_map(|y| (0..=16 * width - SIDE).map(move |x| (y, x))) {
+            places
+                .entry(block(&previous, [x, y]))
+                .or_insert_with(Vec::new)
+                .push(y as i32);
+        }
+        let mut repeats = Repeats::default();
+        let classes = vec![Class::Changed; width * height];
+        // The blocks are in a part of the picture.
+        let is_new = |index: usize| (12..30).contains(&(index / width));
+        assert!(repeats.find(&Workers::new(3), &source, &previous, width, LIMIT, &classes, is_new));
+        let mut counts = [0; 2];
+        for (index, part) in (0..width * height).flat_map(|index| (0..4).map(move |part| (index, part))) {
+            let to = position(index, part, width);
+            let vector = repeats.vectors[index][part];
+            let samples = block(&source, to);
+            let is_near = |y: &i32| (y - to[1] as i32).abs() < LIMIT;
+            let rows = places.get(&samples).map_or(&[][..], |rows| &rows[..]);
+            let reached = || {
+                rows.iter()
+                    .filter(|&&y| (12 * 16 - LIMIT + 1..30 * 16 + LIMIT).contains(&y))
+            };
+            let exists = (0..3).any(|band| reached().find(|&&y| y / BAND as i32 == band).is_some_and(is_near));
+            assert!(vector != NO_REPEAT || !(is_new(index) && exists), "{to:?}");
+            if vector != NO_REPEAT {
+                let from = [0, 1].map(|i| (to[i] as i32 + i32::from(vector[i])) as usize);
+                assert_eq!(samples, block(&previous, from));
+                assert!(i32::from(vector[1]).abs() < LIMIT);
+            }
+            counts[usize::from(exists)] += 1;
+        }
+        assert!(counts[0] > 50 && counts[1] > 50, "{counts:?}");
     }
 }

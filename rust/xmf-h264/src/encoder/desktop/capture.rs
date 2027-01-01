@@ -27,11 +27,16 @@ impl Difference {
 
     /// Whether the macroblock is probably nothing like the one at the same place in the reference.
     pub(super) fn is_new(&self) -> bool {
+        self.is_told_new || self.looks_new()
+    }
+
+    /// The same without what the caller says.
+    pub(super) fn looks_new(&self) -> bool {
         /// Compared with the details, in quarters, and in total.
         const RATIO: i32 = 6;
         const MIN_DIFFERENCE: i32 = 2500;
         let total = self.total();
-        self.is_told_new || total > MIN_DIFFERENCE && 4 * total > RATIO * self.detail
+        total > MIN_DIFFERENCE && 4 * total > RATIO * self.detail
     }
 }
 
