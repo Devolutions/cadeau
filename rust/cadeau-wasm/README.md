@@ -24,8 +24,8 @@ A page downloads what its package has, so choose the modules that it needs. They
 | Module | What it does | Size | With gzip |
 | --- | --- | ---: | ---: |
 | `play` | Plays WebM and MP4 with all the codecs, sound, seeking, keys, events | 3.14 MB | 1.03 MB |
-| `edit` | Cuts, joins, splits, repairs, and changes the key, without decoding | 0.99 MB | 0.35 MB |
-| `convert` | Converts to another codec, hides areas, makes previews, finds and shortens still parts | 5.46 MB | 1.81 MB |
+| `edit` | Cuts, joins, splits, repairs, and changes the key, without decoding | 1.03 MB | 0.36 MB |
+| `convert` | Converts to another codec, hides areas, makes previews and short clips, finds and shortens still parts | 5.45 MB | 1.79 MB |
 | `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.72 MB | 1.59 MB |
 | `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.37 MB | 0.80 MB |
 | `image` | PNG and BMP | 0.25 MB | 0.10 MB |
@@ -96,6 +96,7 @@ const cut = cutRecording(file, 5000, 20000).takeData();               // module 
 const exact = cutRecording(mp4File, 5000, 20000, undefined, true).takeData(); // starts at the exact time
 joinRecordings([first, second], await handle.createSyncAccessHandle());
 const mp4 = convertRecording(file, "h264", "mp4", 5, (done) => show(done)).takeData(); // module convert
+const clip = new RecordingPreview(file).clip(12, 500, 320).takeData(); // 12 pictures of half a second, at most 320 pixels wide
 
 const redactor = new RecordingRedactor(file);
 redactor.addArea(x, y, width, height, start, end);

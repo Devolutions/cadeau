@@ -4,15 +4,17 @@ use core::ops::ControlFlow;
 
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{Clamped, JsError, JsValue};
+use xmf_aes::Aes128;
 use xmf_media::{
     ActivityDetector, Container, Converter, ConverterSettings, FileSource, MaxSize, PictureChecker, Preview,
     PreviewMode, PreviewPicture, Progress, RedactArea, RedactStyle, Redactor, Silence, StillFinder, StillPart,
 };
-use xmf_webm::{shorten, Reader, Recovery};
+use xmf_record::{write_clip, ClipSettings, Destination, FileKey};
+use xmf_webm::{shorten, Encryption, Reader, Recovery};
 
 use super::copy::{buffered, RecordingCopy};
-use super::js::{js_error, to_ms, to_ns, to_number};
-use super::key::key;
+use super::js::{date_utc_ns, js_error, to_ms, to_ns, to_number};
+use super::key::{key, random_u64, random_uid};
 use super::sink::Output;
 use super::storage::{FileAccess, Input, RecordingSource};
 use crate::codec::video_codec;
@@ -30,10 +32,6 @@ extern "C" {
     pub type ProgressCallback;
     #[wasm_bindgen(method, catch)]
     fn call(this: &ProgressCallback, this_arg: &JsValue, done: f64) -> Result<JsValue, JsValue>;
-
-    /// Exists in pages and in workers.
-    #[wasm_bindgen(js_namespace = Date, js_name = now)]
-    fn date_now() -> f64;
 }
 
 /// Tells the progress to a page, and whether to go on.
@@ -56,15 +54,6 @@ fn file_source(source: RecordingSource) -> Result<FileSource, JsError> {
         Input::Memory(file) => FileSource::from_reader(file),
         Input::File(file) => FileSource::from_reader(file),
     })
-}
-
-/// Returns the date for a new file, in nanoseconds since the start of 2001. Files only have seconds, as from the recorder.
-fn date_utc_ns() -> Option<i64> {
-    const START_OF_2001: f64 = 978_307_200.0;
-    let seconds = (date_now() / 1000.0).floor() - START_OF_2001;
-    #[allow(clippy::cast_possible_truncation)] // A date that is too far fails below.
-    let seconds = seconds as i64;
-    seconds.checked_mul(1_000_000_000)
 }
 
 /// Encodes the pictures of a recording again with another codec, and copies the rest.
@@ -159,7 +148,10 @@ impl PreviewImage {
 /// Makes pictures of a WebM or MP4 file at any time.
 #[wasm_bindgen]
 #[derive(Debug)]
-pub struct RecordingPreview(Preview);
+pub struct RecordingPreview {
+    preview: Preview,
+    cipher: Option<Aes128>,
+}
 
 fn max_size(width: Option<u32>, height: Option<u32>) -> MaxSize {
     MaxSize { width, height }
@@ -171,17 +163,21 @@ impl RecordingPreview {
     #[wasm_bindgen(constructor)]
     pub fn new(source: RecordingSource, key_bytes: Option<Vec<u8>>) -> Result<RecordingPreview, JsError> {
         let source = file_source(source)?;
-        let preview = match key_bytes {
-            Some(bytes) => Preview::open_with_cipher(source, key(&bytes)?),
+        let cipher = key_bytes.as_deref().map(key).transpose()?;
+        let preview = match &cipher {
+            Some(cipher) => Preview::open_with_cipher(source, cipher.clone()),
             None => Preview::open(source),
         };
-        preview.map(Self).map_err(js_error)
+        Ok(Self {
+            preview: preview.map_err(js_error)?,
+            cipher,
+        })
     }
 
     /// Duration in milliseconds, when the file tells it.
     #[wasm_bindgen(getter)]
     pub fn duration(&self) -> Option<f64> {
-        self.0.duration_ns().map(to_ms)
+        self.preview.duration_ns().map(to_ms)
     }
 
     /// The picture that is shown at a time in milliseconds. It becomes smaller if it does not fit in the largest width and height.
@@ -192,7 +188,7 @@ impl RecordingPreview {
         max_height: Option<u32>,
     ) -> Result<PreviewImage, JsError> {
         let max = max_size(max_width, max_height);
-        let picture = self.0.picture(to_ns(timestamp)?, PreviewMode::Exact, max);
+        let picture = self.preview.picture(to_ns(timestamp)?, PreviewMode::Exact, max);
         picture.map(|picture| PreviewImage::new(&picture)).map_err(js_error)
     }
 
@@ -204,15 +200,48 @@ impl RecordingPreview {
         max_width: Option<u32>,
         max_height: Option<u32>,
     ) -> Result<PreviewImage, JsError> {
-        let picture = self.0.next_picture(to_ns(timestamp)?, max_size(max_width, max_height));
+        let picture = self
+            .preview
+            .next_picture(to_ns(timestamp)?, max_size(max_width, max_height));
         picture.map(|picture| PreviewImage::new(&picture)).map_err(js_error)
     }
 
     /// The first picture that shows something, and not only one color.
     #[wasm_bindgen(js_name = firstPicture)]
     pub fn first_picture(&mut self, max_width: Option<u32>, max_height: Option<u32>) -> Result<PreviewImage, JsError> {
-        let picture = self.0.first_picture(max_size(max_width, max_height));
+        let picture = self.preview.first_picture(max_size(max_width, max_height));
         picture.map(|picture| PreviewImage::new(&picture)).map_err(js_error)
+    }
+
+    /// Makes a short video without sound: a WebM file in VP9, with pictures that are spread over the recording.
+    ///
+    /// There are 1 to 1000 pictures, and each one is shown for a duration in milliseconds, from 20 ms to one minute. The clip of an
+    /// encrypted recording has the same key.
+    pub fn clip(
+        &mut self,
+        pictures: u32,
+        picture_duration: f64,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        output: Option<FileAccess>,
+    ) -> Result<RecordingCopy, JsError> {
+        let encryption = match (&self.cipher, self.preview.file().key_id()) {
+            (Some(cipher), Some(id)) => Some(FileKey::new(Encryption::new(id), cipher.clone(), random_u64()?)),
+            _ => None,
+        };
+        let settings = ClipSettings {
+            pictures,
+            picture_duration_ns: to_ns(picture_duration)?,
+            max_size: max_size(max_width, max_height),
+            encryption,
+            date_utc_ns: date_utc_ns(),
+            first_track_uid: Some(random_uid()?),
+        };
+        let output = Destination::<_, Vec<u8>>::File(buffered(output)?);
+        match write_clip(&mut self.preview, settings, || Ok(output)).map_err(js_error)? {
+            Destination::File(clip) => RecordingCopy::from_buffered(clip),
+            Destination::Stream(clip) => Ok(RecordingCopy::from_bytes(Some(clip))),
+        }
     }
 }
 

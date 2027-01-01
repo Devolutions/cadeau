@@ -1,5 +1,8 @@
 //! Keys of encrypted recordings.
 
+#[cfg(any(feature = "convert", feature = "record"))]
+use core::num::NonZeroU32;
+
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsError, JsValue};
 use xmf_aes::Aes128;
@@ -21,4 +24,12 @@ pub(super) fn random_u64() -> Result<u64, JsError> {
     let mut bytes = [0; 8];
     get_random_values(&mut bytes).map_err(|_| JsError::new("the browser gave no random number"))?;
     Ok(u64::from_ne_bytes(bytes))
+}
+
+/// Returns a random number for the first track of a file.
+#[cfg(any(feature = "convert", feature = "record"))]
+pub(super) fn random_uid() -> Result<NonZeroU32, JsError> {
+    #[allow(clippy::cast_possible_truncation)] // All the bits are random.
+    let random = random_u64()? as u32;
+    Ok(NonZeroU32::new(random).unwrap_or(NonZeroU32::MIN))
 }

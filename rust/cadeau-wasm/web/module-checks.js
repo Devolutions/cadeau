@@ -171,6 +171,11 @@ const checks = {
     }
     const picture = new module.RecordingPreview(await open("all.webm")).picture(2100, 100);
     add("preview.rgba", picture.takePixels());
+    for (const [name, key] of [["all", undefined], ["encrypted", KEY]]) {
+      await copy(`clip-${name}.webm`, async (output) =>
+        new module.RecordingPreview(await open(`${name}.webm`), key).clip(5, 100, 100, undefined, output),
+      );
+    }
     const redactor = new module.RecordingRedactor(await open("all.webm"));
     redactor.addArea(10, 20, 50, 30, 500, 1500);
     redactor.removeTexts(0);

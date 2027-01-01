@@ -37,7 +37,7 @@ use xmf_media::{
     Preview, PreviewMode, RedactArea, Redactor, Silence, StillFinder, VideoCodec,
 };
 use xmf_mp4::file::{CutStart, Layout, Movie};
-use xmf_record::{Codec, FileKey, Signer};
+use xmf_record::{write_clip, ClipSettings, Codec, Destination, FileKey, Signer};
 use xmf_webm::{
     Chapter, CodecId, Encryption, Frame, Muxer, Reader, Recording, Recovery, RemuxOptions, SplitLimits, Tag, TextCue,
     TextKind, Track,
@@ -383,8 +383,28 @@ fn edit_mp4(folder: &Folder) {
     folder.expect("split-mp4.txt", times.join(" ").as_bytes());
 }
 
+/// Makes a short video of a recording.
+fn clip(folder: &Folder, name: &str, preview: &mut Preview, encryption: Option<FileKey>) {
+    let settings = ClipSettings {
+        pictures: 5,
+        picture_duration_ns: 100 * MS,
+        max_size: MaxSize {
+            width: Some(100),
+            height: None,
+        },
+        encryption,
+        date_utc_ns: Some(DATE_NS),
+        first_track_uid: NonZeroU32::new(RANDOM as u32),
+    };
+    let output = Destination::<_, Vec<u8>>::File(memory());
+    match write_clip(preview, settings, || Ok(output)).unwrap() {
+        Destination::File(clip) => folder.expect(name, clip.get_ref()),
+        Destination::Stream(_) => unreachable!("the output is a file"),
+    }
+}
+
 /// Encodes again, makes previews, hides, and finds the still parts.
-fn convert(folder: &Folder, file: &[u8]) {
+fn convert(folder: &Folder, file: &[u8], encrypted: &[u8]) {
     let source = || FileSource::from_reader(Cursor::new(file.to_vec()));
     for codec in CODECS {
         let mut settings = ConverterSettings::new(codec);
@@ -412,6 +432,11 @@ fn convert(folder: &Folder, file: &[u8]) {
     let mut pixels = picture.data.to_vec();
     swap_red_blue(&mut pixels);
     folder.expect("preview.rgba", &pixels);
+    clip(folder, "clip-all.webm", &mut preview, None);
+    let encrypted = FileSource::from_reader(Cursor::new(encrypted.to_vec()));
+    let mut preview = Preview::open_with_cipher(encrypted, Aes128::new(&KEY)).unwrap();
+    let key = FileKey::new(Encryption::new(KEY_ID), Aes128::new(&KEY), RANDOM);
+    clip(folder, "clip-encrypted.webm", &mut preview, Some(key));
 
     let mut redactor = Redactor::open(source()).unwrap();
     let area = RedactArea {
@@ -700,7 +725,7 @@ fn main() {
     edit(&folder, &file, &encrypted);
     let mp4 = xmf_mp4::Recording::parse(Cursor::new(recordings::recording(VideoCodec::H264))).unwrap();
     folder.expect("finish.mp4", &mp4.remux(Vec::new()).unwrap());
-    convert(&folder, &file);
+    convert(&folder, &file, &encrypted);
     edit_mp4(&folder);
     encode(&folder);
     record(&folder);

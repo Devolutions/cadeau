@@ -11,7 +11,7 @@ use xmf_webm::Encryption;
 
 use super::copy::{buffered, RecordingCopy};
 use super::js::{clock, date_utc_ns, js_error, to_ns, to_number};
-use super::key::{key, random_u64};
+use super::key::{key, random_u64, random_uid};
 use super::sink::Output;
 use super::storage::FileAccess;
 use crate::pixels::PixelFormat;
@@ -166,10 +166,9 @@ impl JsRecorder {
             (true, None) => None,
             (false, output) => Some(buffered(output)?),
         };
-        #[allow(clippy::cast_possible_truncation)] // All the bits are random.
         let environment = Environment {
             date_utc_ns: date_utc_ns(),
-            random: NonZeroU32::new(random_u64()? as u32),
+            random: Some(random_uid()?),
             clock: Some(clock),
         };
         let signer = options.signing_key.clone().map(Signer::new);
