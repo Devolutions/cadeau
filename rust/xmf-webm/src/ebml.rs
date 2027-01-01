@@ -22,6 +22,24 @@ pub(crate) mod matroska_id {
     pub(crate) const FLAG_ORIGINAL: u32 = 0x55AE;
     pub(crate) const FLAG_COMMENTARY: u32 = 0x55AF;
     pub(crate) const FIELD_ORDER: u32 = 0x9D;
+    pub(crate) const ATTACHMENT_LINK: u32 = 0x7446;
+
+    pub(crate) const EDITION_UID: u32 = 0x45BC;
+    pub(crate) const EDITION_FLAG_HIDDEN: u32 = 0x45BD;
+    pub(crate) const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
+    pub(crate) const EDITION_FLAG_ORDERED: u32 = 0x45DD;
+    pub(crate) const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
+    pub(crate) const CHAPTER_SEGMENT_UID: u32 = 0x6E67;
+
+    pub(crate) const SEGMENT_UID: u32 = 0x73A4;
+    pub(crate) const SEGMENT_FILE_NAME: u32 = 0x7384;
+    pub(crate) const PREVIOUS_UID: u32 = 0x003C_B923;
+    pub(crate) const PREVIOUS_FILE_NAME: u32 = 0x003C_83AB;
+    pub(crate) const NEXT_UID: u32 = 0x003E_B923;
+    pub(crate) const NEXT_FILE_NAME: u32 = 0x003E_83BB;
+    pub(crate) const SEGMENT_FAMILY: u32 = 0x4444;
+
+    pub(crate) const FILE_UID: u32 = 0x46AE;
 }
 
 /// Element IDs, including their length marker.
@@ -229,6 +247,12 @@ pub(crate) fn put_id(out: &mut Vec<u8>, id: u32) {
 
 pub(crate) fn put_size(out: &mut Vec<u8>, size: usize) {
     put_size_on(out, size, size_len(size as u64));
+}
+
+/// Writes a size that memory does not limit. It must be below 2^56.
+pub(crate) fn put_long_size(out: &mut Vec<u8>, size: u64) {
+    let len = size_len(size);
+    put_be(out, size | 1 << (7 * len), len);
 }
 
 /// Writes a size on `len` bytes, which must be enough.

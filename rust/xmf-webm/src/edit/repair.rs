@@ -496,9 +496,13 @@ impl<R: Read + Seek> Recovery<R> {
             header.has_sorted_blocks = true;
             header.has_event_list = true;
         } else {
+            // This is still the same recording.
+            let ids = header.ids.clone();
             prepare_header(&mut header);
+            header.ids = ids;
         }
         let mut output = Output::with_window(output, header, REPAIR_WINDOW_NS)?;
+        content.reader.copy_attachments(output.muxer())?;
         let mut is_empty = true;
         let walk = content.walk(
             judge,

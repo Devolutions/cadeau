@@ -1,6 +1,8 @@
 //! Copies what is between two times.
 
 use std::io::{Read, Seek, Write};
+use std::ops::Range;
+use std::{iter, mem};
 
 use super::clock::SoundClock;
 use super::sorter::{Output, OwnedFrame, WINDOW_NS};
@@ -340,6 +342,7 @@ impl Plan {
         let main = self.header.effective_cues_track();
         let limit_ns = limit_ns(self.end_ns);
         let mut output = Output::new(output, self.header.clone())?;
+        reader.copy_attachments(output.muxer())?;
         for text in self.texts.drain(..) {
             output.push(text)?;
         }
@@ -689,28 +692,45 @@ pub(super) fn long_texts(reader: &mut AnyReader<'_>, times_ns: &[u64], stop: u64
 /// Keeps the chapters between two times, and moves them.
 fn move_chapters(header: &mut SegmentHeader, start_ns: u64, end_ns: Option<u64>) {
     let limit_ns = end_ns.unwrap_or(u64::MAX);
-    header.chapters.sort_by_key(|chapter| chapter.start_ns);
-    // Without an end, a chapter ends where the next one starts.
-    let starts: Vec<_> = header.chapters.iter().map(|chapter| chapter.start_ns).collect();
-    let next_starts = starts.iter().skip(1).copied().chain([u64::MAX]);
-    let chapters = header.chapters.drain(..).zip(next_starts);
-    let move_chapter = |(chapter, next_ns): (Chapter, u64)| {
-        let real_end_ns = chapter.end_ns.unwrap_or(next_ns);
-        let is_kept = chapter.start_ns < limit_ns && (chapter.start_ns >= start_ns || real_end_ns > start_ns);
-        is_kept.then(|| Chapter {
-            start_ns: chapter.start_ns.saturating_sub(start_ns),
-            end_ns: chapter
-                .end_ns
-                .map(|end_ns| end_ns.min(limit_ns).saturating_sub(start_ns)),
-            ..chapter
-        })
-    };
-    let chapters: Vec<_> = chapters.filter_map(move_chapter).collect();
+    let mut lists = header.take_chapter_lists();
+    for list in &mut lists {
+        let chapters = mem::take(&mut list.chapters);
+        list.chapters = clip(chapters, list.edition.is_ordered, start_ns..limit_ns, u64::MAX);
+    }
+    header.set_chapter_lists(lists);
 
     let is_kept = |target: &TagTarget| match target {
-        TagTarget::Chapter(uid) => chapters.iter().any(|chapter| chapter.uid == Some(*uid)),
-        TagTarget::Track(_) => true,
+        TagTarget::Chapter(uid) => header.has_chapter(*uid),
+        TagTarget::Edition(uid) => header.has_edition(*uid),
+        TagTarget::Track(_) | TagTarget::Attachment(_) => true,
     };
-    header.tags = retarget(header.tags.drain(..), |target| Some(target).filter(is_kept));
-    header.chapters = chapters;
+    let tags = retarget(header.tags.iter().cloned(), |target| Some(target).filter(is_kept));
+    header.tags = tags;
+}
+
+/// Keeps the chapters of a part, with their times in it. Without an end, a chapter ends where the next one starts, or else at
+/// `last_end_ns`.
+///
+/// The chapters of an ordered list stay in their order. Those of other files are left out: the file with the first part would play
+/// them, and so would the next ones.
+fn clip(mut chapters: Vec<Chapter>, is_ordered: bool, part: Range<u64>, last_end_ns: u64) -> Vec<Chapter> {
+    if !is_ordered {
+        chapters.sort_by_key(|chapter| chapter.start_ns);
+    }
+    let starts: Vec<_> = chapters.iter().map(|chapter| chapter.start_ns).collect();
+    let next_starts = starts.iter().skip(1).copied().filter(|_| !is_ordered);
+    let next_starts = next_starts.chain(iter::repeat(last_end_ns));
+    let clip_chapter = |(mut chapter, next_ns): (Chapter, u64)| {
+        let real_end_ns = chapter.end_ns.unwrap_or(next_ns);
+        let is_shown = chapter.start_ns < part.end && (chapter.start_ns >= part.start || real_end_ns > part.start);
+        if !is_shown || chapter.is_linked() {
+            return None;
+        }
+        chapter.chapters = clip(mem::take(&mut chapter.chapters), is_ordered, part.clone(), real_end_ns);
+        chapter.start_ns = chapter.start_ns.saturating_sub(part.start);
+        let end_ns = chapter.end_ns;
+        chapter.end_ns = end_ns.map(|end_ns| end_ns.min(part.end).saturating_sub(part.start));
+        Some(chapter)
+    };
+    chapters.into_iter().zip(next_starts).filter_map(clip_chapter).collect()
 }

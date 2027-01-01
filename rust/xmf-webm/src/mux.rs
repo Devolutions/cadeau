@@ -5,6 +5,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::{error, fmt, mem};
 
 use crate::av1;
+use crate::chapters::{put_chapters, Edition};
 use crate::ebml::{
     encode_in_room, fixed_size, id, put_bytes, put_float, put_id, put_int, put_master, put_size, put_uint, UNKNOWN_SIZE,
 };
@@ -14,7 +15,7 @@ use crate::header::{
     encode_seek_head, random_uid, BlockAddition, CodecId, EncodedHeader, OutputKind, SeekEntry, SegmentHeader, Track,
     TrackNumber,
 };
-use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
+use crate::metadata::{put_tags, Chapter, Tag};
 use crate::order::can_reorder;
 use crate::reader::Packet;
 use crate::signature::{FrameSigner, Signer};
@@ -411,7 +412,7 @@ impl<W: Write> Muxer<W> {
     /// Fails when the times are invalid, when there are [chapters](SegmentHeader::chapters) at the start of the file, which can
     /// only have one list, or when the file is [signed](Self::set_signer).
     pub fn add_chapter(&mut self, mut chapter: Chapter) -> Result<(), MuxError> {
-        if !self.header.chapters.is_empty() {
+        if self.header.has_chapters() {
             return Err(MuxError::InvalidHeader("there are chapters at the start of the file"));
         }
         if self.signer.is_some() {
@@ -593,11 +594,7 @@ impl<W: Write> Muxer<W> {
 
         // Stays set when one of the next steps fails.
         self.has_failed = true;
-        if !self.is_header_written {
-            let bytes = mem::take(&mut self.encoded_header.bytes);
-            self.write(&bytes)?;
-            self.is_header_written = true;
-        }
+        self.write_header()?;
         if is_held {
             self.queue_frame(&packet);
         } else {
@@ -605,6 +602,60 @@ impl<W: Write> Muxer<W> {
         }
         self.has_failed = false;
         Ok(true)
+    }
+
+    fn write_header(&mut self) -> Result<(), MuxError> {
+        if !self.is_header_written {
+            let bytes = mem::take(&mut self.encoded_header.bytes);
+            self.write(&bytes)?;
+            self.is_header_written = true;
+        }
+        Ok(())
+    }
+
+    /// Writes the header, and the start of the element for the attachments, whose content has this size.
+    ///
+    /// The muxer cannot be used until [`end_attachments`](Self::end_attachments).
+    pub(crate) fn begin_attachments(&mut self, start: &[u8], size: u64) -> Result<(), MuxError> {
+        if self.has_failed {
+            return Err(MuxError::AlreadyFailed);
+        }
+        if !self.is_matroska {
+            return Err(MuxError::InvalidHeader("a WebM file cannot have attached files"));
+        }
+        if self.is_header_written {
+            return Err(MuxError::InvalidHeader("the attached files come after the first frame"));
+        }
+        if self.signer.is_some() {
+            return Err(MuxError::InvalidHeader(
+                "the attached files of a signed file would not be signed",
+            ));
+        }
+        self.has_failed = true;
+        self.write_header()?;
+        let position = self.segment_position();
+        let entries = &mut self.encoded_header.seek_entries;
+        // The last one is for the first cluster, which comes after them.
+        if let Some(cluster) = entries.iter_mut().find(|entry| entry.id == id::CLUSTER) {
+            *cluster = SeekEntry {
+                id: id::ATTACHMENTS,
+                position,
+            };
+        }
+        entries.push(SeekEntry {
+            id: id::CLUSTER,
+            position: position + start.len() as u64 + size,
+        });
+        self.write(start)
+    }
+
+    /// Writes a part of the attachments.
+    pub(crate) fn write_part(&mut self, bytes: &[u8]) -> Result<(), MuxError> {
+        self.write(bytes)
+    }
+
+    pub(crate) fn end_attachments(&mut self) {
+        self.has_failed = false;
     }
 
     /// Writes a frame, after the ones that were held.
@@ -701,7 +752,9 @@ impl<W: Write> Muxer<W> {
                 position: self.segment_position(),
             });
             let mut bytes = Vec::new();
-            put_chapters(&mut bytes, &chapters);
+            put_master(&mut bytes, id::CHAPTERS, |out| {
+                put_chapters(out, &Edition::default(), &chapters, !self.is_matroska);
+            });
             self.write(&bytes)?;
         }
         let tags = mem::take(&mut self.later_tags);

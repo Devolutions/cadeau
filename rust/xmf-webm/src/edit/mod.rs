@@ -521,6 +521,7 @@ fn prepare_header(header: &mut SegmentHeader) {
     header.has_sorted_blocks = true;
     header.has_event_list = true;
     header.remove_signatures();
+    header.remove_ids();
     for tag in &mut header.tags {
         remove_statistics(&mut tag.simple_tags);
     }

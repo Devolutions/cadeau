@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::{error, fmt, mem, vec};
 
+use crate::attachment::{copy_attachments, Attachment};
 use crate::ebml::{uint_len, SMALLEST_VOID};
 use crate::encoding::{Storage, TrackEncoding};
 use crate::encryption::{Cipher, EncryptedFrame, Encryption, FrameCipher, Keys};
@@ -164,6 +165,8 @@ pub struct Recording<R: ?Sized> {
     duration: Option<f64>,
     input_tracks: Vec<TrackMapping>,
     clusters: ClusterScanner,
+    /// Only for a complete copy.
+    attachments: Vec<Attachment>,
     options: RemuxOptions,
     keys: Keys,
     /// How to encrypt the copy, with the first IV.
@@ -231,6 +234,7 @@ impl<R: Read + Seek> Recording<R> {
             duration,
             input_tracks: Vec::new(),
             clusters: input.clusters.clone(),
+            attachments: Vec::new(),
             options,
             keys: Keys::default(),
             new_key: None,
@@ -336,7 +340,9 @@ impl AnyRecording<'_> {
         header.timecode_scale_ns = input.info.timecode_scale_ns;
         header.title = input.info.title;
         header.date_utc_ns = input.info.date_utc_ns;
-        header.chapters = input.chapters;
+        header.set_chapter_lists(input.chapters);
+        header.ids = input.info.ids;
+        header.other_elements = input.info.other_elements;
         header.is_matroska = input.is_complete;
         header.has_only_keyframe_cues = self.options.keep_all;
         header.has_sorted_blocks = self.options.keep_all;
@@ -369,6 +375,9 @@ impl AnyRecording<'_> {
             }
         }
         header.tags = resolve_tags(input.tags, header);
+        if input.is_complete {
+            self.attachments = input.attachments;
+        }
         Ok(())
     }
 
@@ -388,6 +397,7 @@ impl AnyRecording<'_> {
             // The ratio is exactly 1 unless the scale was changed.
             muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
         }
+        copy_attachments(&mut self.source, &self.attachments, &mut muxer)?;
         Ok(muxer)
     }
 

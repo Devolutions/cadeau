@@ -68,7 +68,8 @@ The output is the one of libwebm unless one of these is used:
 - `RemuxOptions::keep_all` changes the quirks of remuxing that are listed below: all the video, audio and WebVTT tracks are
   copied with their settings, and so are the chapters and the tags, which go to the start of the file. The blocks are in order,
   and the cues index the keyframes of the video. The two details above are written when the input has them. These are still
-  lost: other tracks, attachments, and all the lists of chapters but the first one. Invalid values are left out. With a
+  lost: other tracks, attachments, and all the lists of chapters but the first one. [`keep_matroska`](#copies-of-matroska-files) keeps
+  them. Invalid values are left out. With a
   codec that WebM does not have, the copy is a Matroska file.
 
 In all cases, a block with nothing left to store is skipped, such as an AV1 packet with only a delimiter. Times of 2^63 ns and more are
@@ -232,7 +233,8 @@ These are not in libxmf, and nothing writes them by default. They follow the Web
 - `SegmentHeader::chapters` and `tags` go before the clusters. `Muxer::add_chapter` and `add_tag` write after them, and the
   seek head tells where this is. A live output has no seek head: `Reader` then does not find them, but `keep_all` does, since it goes
   through the whole file.
-- There is one list of chapters. When reading, chapters inside others are put in the same list, and hidden ones are left out.
+- There is one list of chapters in a WebM file. Chapters inside others are put in the same list, and hidden ones are left out, both when
+  reading and when writing. [Matroska files](#copies-of-matroska-files) can have more.
 - Tags refer to the tracks by their unique ID in a file, and by `TrackNumber` here. A tag about something that is not copied is
   left out, rather than being about the whole file.
 - Tags inside tags are left out below 8 levels.
@@ -371,8 +373,25 @@ below in a WebM file, even when the header has it.
 - **Repairing** a file whose start is damaged can lose the document type. The codecs then tell whether it is Matroska.
 - **Size.** All this is behind the feature `matroska`, on by default. The web player does not have it.
 
-Still lost: attachments, chapters inside others and all the lists of chapters but the first one, tags about
-these, the ID of the file and its links to others, and the elements of a block other than its duration, additions and padding.
+- **Attached files.** `Muxer::write_attachments` writes them after the header and before the first frame, in pieces, so that large ones do not
+  take memory. They are at the start of a copy even when they were at the end of the input. One that is cut short is left out.
+  - Each part of a split file has all of them, as with `mkvmerge`. If they take more than half of the largest size that is asked, they do
+    not count in it: there would be a file for each keyframe otherwise.
+  - A joined file has those of all the inputs. When two inputs have the same one, with the same name, type and content, it is there
+    once. When two different ones have the same ID, the second one gets a new ID, and the tracks and tags about it follow.
+  - They are not signed, so a `Muxer` with a signer refuses them.
+- **Chapters.** `SegmentHeader::chapters` is the first list, with its settings in `edition`, and `other_chapters` has the others. Chapters can
+  have others inside, up to 8 levels. Hidden and disabled ones are kept.
+  - All of them move in a cut, a joined file or a shorter copy. A chapter without an end stops at the next one, or with the one around
+    it.
+  - Lists that are ordered keep their order. When files are joined, a list only stays ordered if all the files have one at the same
+    position: players would leave out the other files.
+  - A chapter that plays a part of another file is left out of parts. In a joined file it is only kept in an ordered list, with its times.
+- **IDs.** `SegmentHeader::ids` has the ID and name of the file, those of the previous and the next one, and the families. A complete copy
+  and a repaired one keep them. The others only keep the families: they are other files, and two files must not have the same ID.
+- **Tags** can also be about a list of chapters or an attached file.
+
+Still lost: the elements of a block other than its duration, additions and padding, and what is between the clusters.
 
 ## From Matroska to WebM
 

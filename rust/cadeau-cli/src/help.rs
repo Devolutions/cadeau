@@ -327,10 +327,10 @@ This is for recordings that were interrupted, or that a browser made. The copy
 has everything: sound, events, tags and chapters. This also works for the MP4
 files of other programs, with any codec.
 
-The copy of a Matroska file (.mkv) keeps all its tracks if its name ends with
-.mkv, .mka or .mks: also subtitles of any kind, and compressed ones. Attached
-files are lost. This is the same for "cut", "join", "split", "shorten" and
-"repair".
+The copy of a Matroska file (.mkv) keeps all that it has if its name ends with
+.mkv, .mka or .mks: also subtitles of any kind, compressed tracks, attached
+files and all the lists of chapters. This is the same for "cut", "join",
+"split", "shorten" and "repair".
 
 A Matroska file becomes a WebM file if the name of the output ends with
 .webm. This works for VP8, VP9, AV1, Opus and Vorbis. SRT subtitles become

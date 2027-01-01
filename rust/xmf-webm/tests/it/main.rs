@@ -2,6 +2,7 @@
 
 mod av1;
 mod complete;
+mod contents;
 mod convert;
 mod copy;
 mod corrupted;

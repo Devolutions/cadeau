@@ -5,7 +5,7 @@ use super::{check_is_clear, check_tracks, keep_index_style, prepare_header};
 use crate::header::SegmentHeader;
 use crate::mux::MuxError;
 use crate::reader::{Packet, Reader};
-use crate::ParseError;
+use crate::{Attachment, ParseError, RemuxError};
 
 /// Returns the header for a [`CopyWriter`] that writes the frames of a recording again, with changes.
 ///
@@ -46,6 +46,19 @@ impl<W: Write + Seek> CopyWriter<W> {
     pub fn new(output: W, header: SegmentHeader) -> Result<Self, MuxError> {
         let output = Output::new(output, header)?;
         Ok(Self { output })
+    }
+
+    /// Writes the files that go inside this one, before the first frame: see [`Muxer::write_attachments`](crate::Muxer::write_attachments).
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as the function of the muxer.
+    pub fn write_attachments(
+        &mut self,
+        attachments: &[Attachment],
+        read: impl FnMut(usize, u64, &mut [u8]) -> Result<usize, ParseError>,
+    ) -> Result<(), RemuxError> {
+        self.output.muxer().write_attachments(attachments, read)
     }
 
     /// Adds a frame. It is written later, once it is known that no earlier one comes.

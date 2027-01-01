@@ -116,7 +116,8 @@ impl Plan {
         header.cues_track = input.cues_track.and_then(target);
         header.tags = retarget(input.tags, |tag| match tag {
             TagTarget::Track(track) => target(track).map(TagTarget::Track),
-            other => Some(other),
+            TagTarget::Chapter(uid) => Some(TagTarget::Chapter(uid)),
+            TagTarget::Edition(_) | TagTarget::Attachment(_) => None,
         });
         prepare_header(&mut header);
         keep_index_style(&mut header, reader)?;

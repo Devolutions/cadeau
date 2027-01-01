@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::{error, fmt};
 
 use crate::attachment::{read_attachments, Attachment};
+use crate::chapters::{read_chapter_lists, ChapterList, Edition, FileIds};
 use crate::ebml::{id, matroska_id, other_id};
 use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
 use crate::header::{
@@ -14,7 +15,7 @@ use crate::header::{
     DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, StereoMode, Track, TrackNumber,
     TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
-use crate::metadata::{read_chapters, read_tags, Chapter, InputTag};
+use crate::metadata::{read_chapters, read_tags, InputTag};
 use crate::mux::to_f32;
 use crate::remux::TrackKind;
 use crate::text::TextKind;
@@ -505,8 +506,8 @@ pub(crate) struct InputHeader {
     pub(crate) info: InputInfo,
     pub(crate) tracks: Vec<InputTrack>,
     pub(crate) tags: Vec<InputTag>,
-    /// Only with [`Detail::All`].
-    pub(crate) chapters: Vec<Chapter>,
+    /// Lists of chapters, which are not empty. Only with [`Detail::All`], and then only the first one.
+    pub(crate) chapters: Vec<ChapterList>,
     /// Only with [`Detail::All`].
     pub(crate) attachments: Vec<Attachment>,
     pub(crate) clusters: ClusterScanner,
@@ -586,6 +587,9 @@ pub(crate) struct InputInfo {
     pub(crate) duration: Option<f64>,
     pub(crate) title: Option<Vec<u8>>,
     pub(crate) date_utc_ns: Option<i64>,
+    /// Only with [`Detail::Complete`], as well as the next ones.
+    pub(crate) ids: FileIds,
+    pub(crate) other_elements: Vec<OtherElement>,
 }
 
 /// Track of the input. Only video, audio, WebVTT and SRT tracks are described, and the last two only with [`Detail::All`].
@@ -702,10 +706,10 @@ pub(crate) fn read_header(source: &mut AnySource<'_>, detail: Detail) -> Result<
             }
             id::TAGS if tags.is_none() => tags = Some(read_tags(source, element, detail)?),
             id::CHAPTERS if detail >= Detail::All && chapters.is_empty() => {
-                chapters = valid(read_chapters(source, element))?.unwrap_or_default();
+                chapters = read_all_chapters(source, element, detail)?;
             }
             id::ATTACHMENTS if detail >= Detail::All && attachments.is_empty() => {
-                attachments = valid(read_attachments(source, element))?.unwrap_or_default();
+                attachments = valid(read_attachments(source, element, detail))?.unwrap_or_default();
             }
             _ => {}
         }
@@ -795,6 +799,8 @@ impl InputHeader {
             duration: None,
             title: None,
             date_utc_ns: None,
+            ids: FileIds::default(),
+            other_elements: Vec::new(),
         };
         Self::without_clusters(info, self.tracks)
     }
@@ -830,20 +836,38 @@ impl InputHeader {
         let Some(element) = valid(source.child(position, source.len))? else {
             return Ok(());
         };
+        let detail = if self.is_complete {
+            Detail::Complete
+        } else {
+            Detail::All
+        };
         match element.id {
             id::TAGS => self
                 .tags
-                .extend(valid(read_tags(source, element, Detail::All))?.unwrap_or_default()),
+                .extend(valid(read_tags(source, element, detail))?.unwrap_or_default()),
             id::CHAPTERS if self.chapters.is_empty() => {
-                self.chapters = valid(read_chapters(source, element))?.unwrap_or_default();
+                self.chapters = read_all_chapters(source, element, detail)?;
             }
             id::ATTACHMENTS if self.attachments.is_empty() => {
-                self.attachments = valid(read_attachments(source, element))?.unwrap_or_default();
+                self.attachments = valid(read_attachments(source, element, detail))?.unwrap_or_default();
             }
             _ => {}
         }
         Ok(())
     }
+}
+
+/// Reads the lists of chapters, or only the first one when the file is not read for a complete copy.
+fn read_all_chapters(source: &mut AnySource<'_>, element: Element, detail: Detail) -> Result<Vec<ChapterList>> {
+    if detail.is_complete() {
+        return read_chapter_lists(source, element);
+    }
+    let chapters = valid(read_chapters(source, element))?.unwrap_or_default();
+    Ok(if chapters.is_empty() {
+        Vec::new()
+    } else {
+        vec![ChapterList::new(Edition::default(), chapters)]
+    })
 }
 
 /// Reads the IDs of the elements in the segment, and their positions from its start, up to where this is damaged.
@@ -1062,6 +1086,8 @@ fn read_info(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Res
     let mut duration = None;
     let mut title = None;
     let mut date_utc_ns = None;
+    let mut ids = FileIds::default();
+    let mut other_elements = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
@@ -1076,6 +1102,12 @@ fn read_info(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Res
             }
             id::TITLE if detail >= Detail::All => title = Some(source.text(element)?).filter(|title| !title.is_empty()),
             id::DATE_UTC if detail >= Detail::All => date_utc_ns = valid(source.int(element))?,
+            id::TITLE | id::DATE_UTC | id::MUXING_APP | id::WRITING_APP => {}
+            _ if detail.is_complete() => {
+                if !ids.read(source, element)? {
+                    keep_other(source, element, &mut other_elements)?;
+                }
+            }
             _ => {}
         }
         position = element.end;
@@ -1094,6 +1126,8 @@ fn read_info(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Res
         duration: duration_ns.map(|duration| duration.trunc() / scale),
         title,
         date_utc_ns,
+        ids,
+        other_elements,
     })
 }
 
@@ -1302,7 +1336,7 @@ fn read_other_track_settings(
 }
 
 /// Keeps an element that this crate does not know.
-fn keep_other(source: &mut AnySource<'_>, element: Element, elements: &mut Vec<OtherElement>) -> Result<()> {
+pub(crate) fn keep_other(source: &mut AnySource<'_>, element: Element, elements: &mut Vec<OtherElement>) -> Result<()> {
     if !matches!(element.id, id::VOID | other_id::CRC_32) {
         source.charge_metadata(element.start, OTHER_LEN)?;
         elements.push(OtherElement {

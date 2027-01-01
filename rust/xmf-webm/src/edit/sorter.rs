@@ -103,6 +103,11 @@ impl<W: Write + Seek> Output<W> {
         })
     }
 
+    /// Gives access to what is written before the first frame.
+    pub(super) fn muxer(&mut self) -> &mut Muxer<W> {
+        &mut self.muxer
+    }
+
     pub(super) fn push(&mut self, mut frame: OwnedFrame) -> Result<(), MuxError> {
         let mut place = (frame.timestamp_ns, self.count);
         match self.sortings.get_mut(frame.track.index()) {

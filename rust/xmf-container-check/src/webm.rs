@@ -417,12 +417,20 @@ fn copy_with<W: Write>(
         // The writer makes new ones.
         reader.set_track_enabled(signatures, false);
     }
+    // Signed files cannot have attached ones.
+    let has_attachments = header.is_matroska && signatures.is_none();
     let mut muxer = create(header)?;
     if let Some(id) = key_id {
         muxer.set_cipher(protect::cipher(&id).ok_or("unknown key")?, 1)?;
     }
     if signatures.is_some() {
         muxer.set_signer(protect::signer()?)?;
+    }
+    if has_attachments {
+        let attachments = reader.attachments().to_vec();
+        muxer.write_attachments(&attachments, |index, offset, buffer| {
+            reader.read_attachment(index, offset, buffer)
+        })?;
     }
     if let Some(duration) = reader.duration_ns() {
         muxer.set_end(duration);

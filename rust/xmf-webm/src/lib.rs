@@ -49,6 +49,7 @@ use libloading as _; // Only used by the integration tests.
 mod attachment;
 mod av1;
 mod bits;
+mod chapters;
 mod ebml;
 mod edit;
 mod encoding;
@@ -72,6 +73,7 @@ mod webvtt;
 
 pub use attachment::Attachment;
 pub use av1::Av1Config;
+pub use chapters::{ChapterList, Edition, FileIds};
 pub use edit::{
     check_file, convert_file_to_webm, convert_to_webm, copy_header, cut, cut_file, cut_file_with, join, join_files,
     join_files_with, repair_file, repair_file_and_check_pictures, repair_file_with,

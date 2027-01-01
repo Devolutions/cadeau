@@ -4,25 +4,25 @@
 //! same frames in files that have no cues, or wrong ones.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::ops::Range;
 use std::{mem, vec};
 
-use crate::attachment::Attachment;
+use crate::attachment::{copy_attachments, Attachment};
 use crate::ebml::id;
 use crate::encoding::{Storage, TrackEncoding, Zlib, ZlibDecoder};
 use crate::encryption::{Cipher, EncryptedFrame, FrameCipher, Keys};
 use crate::event_list::{self, EventList, FoundList};
 use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber};
 use crate::metadata::resolve_tags;
-use crate::mux::{Frame, MAX_TIME_NS};
+use crate::mux::{Frame, Muxer, MAX_TIME_NS};
 use crate::opus;
 use crate::order::can_reorder;
 use crate::parse::{
     read_block, read_block_group, read_cues, read_header, valid, AdditionRange, AnySource, Block, Cue, Detail, Element,
     FrameRange, Input, InputHeader, ParseError, Result, Source,
 };
-use crate::remux::{map_all_tracks, LeftOutTrack, TrackMapping};
+use crate::remux::{map_all_tracks, LeftOutTrack, RemuxError, TrackMapping};
 use crate::text::TextCue;
 use crate::{vorbis, webvtt};
 
@@ -338,6 +338,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// - All the tracks: subtitles of any codec, buttons and so on, with the settings that WebM does not have
     ///   ([`Track::purpose`], [`Track::other_elements`] and the ones of the video and of the sound).
+    /// - Chapters [inside others](crate::Chapter::chapters), hidden ones, and [other lists](SegmentHeader::other_chapters) of chapters.
+    ///   Otherwise, the header has the chapters of the first list one after the other.
+    /// - Tags about a list of chapters or an [attachment](Self::attachments), and the [IDs](SegmentHeader::ids) of the file.
     /// - WebVTT that is not stored as in WebM files has the codec `S_TEXT/WEBVTT`, and its frames are as they are.
     /// - The functions that copy files keep the frames that are [compressed](Self::track_encoding) as they are.
     ///   [`next_frame`](Self::next_frame) still needs a [decoder](Self::set_zlib_decoder) for them.
@@ -369,7 +372,9 @@ impl<R: Read + Seek> Reader<R> {
         header.timecode_scale_ns = input.info.timecode_scale_ns;
         header.title = input.info.title;
         header.date_utc_ns = input.info.date_utc_ns;
-        header.chapters = input.chapters;
+        header.set_chapter_lists(input.chapters);
+        header.ids = input.info.ids;
+        header.other_elements = input.info.other_elements;
         header.is_matroska = input.is_complete;
         let tracks = map_all_tracks(input.tracks, &mut header);
         header.tags = resolve_tags(input.tags, &header);
@@ -698,6 +703,20 @@ impl<R: ?Sized> Reader<R> {
 }
 
 impl AnyReader<'_> {
+    /// Returns whether the content of an attachment is not cut short.
+    pub(crate) fn has_whole_attachment(&self, index: usize) -> bool {
+        let attachment = self.attachments.get(index);
+        attachment.is_some_and(|attachment| attachment.is_before(self.source.len()))
+    }
+
+    /// Copies the files that are inside this one, if the copy has all that this one has.
+    pub(crate) fn copy_attachments<W: Write>(&mut self, muxer: &mut Muxer<W>) -> Result<(), RemuxError> {
+        if self.is_complete {
+            copy_attachments(&mut self.source, &self.attachments, muxer)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_attachment(&mut self, index: usize, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         let Some(attachment) = self.attachments.get(index) else {
             return Ok(0);
@@ -893,9 +912,14 @@ impl AnyReader<'_> {
     pub(crate) fn refresh(&mut self) -> Result<()> {
         self.source.refresh()?;
         // The header may be read while it is changed. Its tracks never change.
-        if let Some(input) = valid(read_whole_header(&mut self.source, Detail::All))? {
+        let detail = if self.is_complete {
+            Detail::Complete
+        } else {
+            Detail::All
+        };
+        if let Some(input) = valid(read_whole_header(&mut self.source, detail))? {
             let segment = Segment::new(&input);
-            self.header.chapters = input.chapters;
+            self.header.set_chapter_lists(input.chapters);
             self.attachments = input.attachments;
             self.header.tags = resolve_tags(input.tags, &self.header);
             if segment.cues_position != self.segment.cues_position {
@@ -1349,7 +1373,9 @@ pub(crate) fn find_later_metadata(source: &mut AnySource<'_>, input: &InputHeade
     loop {
         let start = cursor.position;
         match valid(cursor.step(source, input.segment_stop()))? {
-            Some(Step::Other(element)) if matches!(element.id, id::TAGS | id::CHAPTERS) => positions.push(start),
+            Some(Step::Other(element)) if matches!(element.id, id::TAGS | id::CHAPTERS | id::ATTACHMENTS) => {
+                positions.push(start)
+            }
             Some(Step::End) | None => return Ok(positions),
             Some(_) => {}
         }

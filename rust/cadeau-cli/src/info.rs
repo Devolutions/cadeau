@@ -37,10 +37,19 @@ struct Info {
     tags: Vec<TagInfo>,
     /// Start and title of each one.
     chapters: Vec<(u64, String)>,
+    attachments: Vec<AttachmentInfo>,
     /// How many there are. This does not check them.
     signatures: u64,
     problems: Vec<Problem>,
     outcome: Outcome,
+}
+
+/// File that is inside a Matroska file.
+#[derive(Debug)]
+struct AttachmentInfo {
+    name: String,
+    media_type: String,
+    size: u64,
 }
 
 #[derive(Debug)]
@@ -212,6 +221,7 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
         tracks: tracks.collect(),
         tags,
         chapters: Vec::new(),
+        attachments: Vec::new(),
         signatures: 0,
         problems: Vec::new(),
         outcome: Outcome::Done,
@@ -262,6 +272,7 @@ fn read_any_mp4(path: &Path, mut reader: xmf_mp4::file::Reader<&File>, size: u64
         tags: tags.collect(),
         tracks,
         chapters: Vec::new(),
+        attachments: Vec::new(),
         signatures: 0,
         problems: Vec::new(),
         outcome: Outcome::Done,
@@ -366,7 +377,8 @@ fn read_webm(path: &Path, file: File, key: Option<&Key>) -> Result<Info, Failure
         is_finished: Some(is_finished),
         title: header.title.as_deref().map(to_text),
         tags: read_tags(header),
-        chapters: read_chapters(header),
+        chapters: read_chapters(&header.chapters),
+        attachments: reader.attachments().iter().map(AttachmentInfo::new).collect(),
         signatures: signatures.map_or(0, |frames| frames.count),
         tracks,
         problems,
@@ -411,12 +423,36 @@ fn to_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn read_chapters(header: &SegmentHeader) -> Vec<(u64, String)> {
-    let title = |titles: &[xmf_webm::ChapterTitle]| titles.first().map(|title| to_text(&title.text));
-    let chapters = header.chapters.iter();
-    chapters
-        .map(|chapter| (chapter.start_ns, title(&chapter.titles).unwrap_or_default()))
-        .collect()
+impl AttachmentInfo {
+    fn new(attachment: &xmf_webm::Attachment) -> Self {
+        Self {
+            name: to_text(&attachment.name),
+            media_type: to_text(&attachment.media_type),
+            size: attachment.size,
+        }
+    }
+}
+
+/// Lists the chapters that are not hidden, each followed by those inside it.
+fn read_chapters(chapters: &[xmf_webm::Chapter]) -> Vec<(u64, String)> {
+    let mut all = Vec::new();
+    for chapter in chapters.iter().filter(|chapter| !chapter.is_hidden) {
+        let title = chapter.titles.first().map(|title| to_text(&title.text));
+        all.push((chapter.start_ns, title.unwrap_or_default()));
+        all.extend(read_chapters(&chapter.chapters));
+    }
+    all
+}
+
+/// Returns the start of a chapter, which can be inside another one.
+fn find_chapter(chapters: &[xmf_webm::Chapter], uid: u64) -> Option<u64> {
+    chapters.iter().find_map(|chapter| {
+        if chapter.uid == Some(uid) {
+            Some(chapter.start_ns)
+        } else {
+            find_chapter(&chapter.chapters, uid)
+        }
+    })
 }
 
 fn read_tags(header: &SegmentHeader) -> Vec<TagInfo> {
@@ -424,11 +460,7 @@ fn read_tags(header: &SegmentHeader) -> Vec<TagInfo> {
     for tag in &header.tags {
         let target = tag.targets.first().and_then(|target| match target {
             TagTarget::Track(number) => Some(Target::Track(number.get())),
-            TagTarget::Chapter(uid) => {
-                let mut chapters = header.chapters.iter();
-                let chapter = chapters.find(|chapter| chapter.uid == Some(*uid))?;
-                Some(Target::Chapter(chapter.start_ns))
-            }
+            TagTarget::Chapter(uid) => find_chapter(&header.chapters, *uid).map(Target::Chapter),
             _ => None,
         });
         add_tags(&mut tags, &tag.simple_tags, "", target);
@@ -471,6 +503,12 @@ fn to_json(info: &Info) -> Object {
             .with("startNs", *start_ns)
             .with("title", title.as_str())
     });
+    let attachments = info.attachments.iter().map(|attachment| {
+        Object::default()
+            .with("name", attachment.name.as_str())
+            .with("mediaType", attachment.media_type.as_str())
+            .with("size", attachment.size)
+    });
     Object::default()
         .with("version", 1)
         .with("container", container)
@@ -481,6 +519,7 @@ fn to_json(info: &Info) -> Object {
         .with("tracks", info.tracks.iter().map(track_to_json).collect::<Json>())
         .with("tags", tags.collect::<Json>())
         .with("chapters", chapters.collect::<Json>())
+        .with_some("attachments", info.is_matroska.then(|| attachments.collect::<Json>()))
         .with("uncheckedSignatures", info.signatures)
         .with("problems", info.problems.iter().map(problem::to_json).collect::<Json>())
 }
@@ -550,7 +589,8 @@ fn write_text(info: &Info, output: &mut dyn Write) -> io::Result<()> {
     for track in &info.tracks {
         write_track(track, output)?;
     }
-    if !info.tags.is_empty() || !info.chapters.is_empty() || !info.problems.is_empty() {
+    let has_more = !info.tags.is_empty() || !info.chapters.is_empty() || !info.attachments.is_empty();
+    if has_more || !info.problems.is_empty() {
         writeln!(output)?;
     }
     for (index, tag) in info.tags.iter().enumerate() {
@@ -565,6 +605,17 @@ fn write_text(info: &Info, output: &mut dyn Write) -> io::Result<()> {
     for (index, (start_ns, name)) in info.chapters.iter().enumerate() {
         let title = if index == 0 { "Chapters" } else { "" };
         writeln!(output, "{title:<13}{}  {}", Time(*start_ns), clean(name))?;
+    }
+    for (index, attachment) in info.attachments.iter().enumerate() {
+        let title = if index == 0 { "Attached" } else { "" };
+        let AttachmentInfo { name, media_type, size } = attachment;
+        writeln!(
+            output,
+            "{title:<13}{} ({}, {})",
+            clean(name),
+            clean(media_type),
+            Count(*size, "byte")
+        )?;
     }
     for (index, problem) in info.problems.iter().enumerate() {
         let title = if index == 0 { "Problems" } else { "" };

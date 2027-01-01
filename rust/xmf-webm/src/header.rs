@@ -5,12 +5,13 @@ use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 
 use crate::av1::Av1Config;
+use crate::chapters::{self, ChapterList, Edition, FileIds};
 use crate::ebml::{
     encode_in_room, id, matroska_id, put_bytes, put_date, put_float, put_id, put_master, put_uint, put_void,
     UNKNOWN_SIZE,
 };
 use crate::encryption::Encryption;
-use crate::metadata::{put_chapters, put_tags, Chapter, Tag};
+use crate::metadata::{put_tags, Chapter, Tag};
 use crate::mux::MAX_TIME_NS;
 use crate::text::TextKind;
 use crate::vp9::Vp9Config;
@@ -95,6 +96,14 @@ pub struct SegmentHeader {
     ///
     /// [`Muxer::add_chapter`](crate::Muxer::add_chapter) is for those that are not known yet.
     pub chapters: Vec<Chapter>,
+    /// Settings of the list of [`chapters`](Self::chapters). As for the next ones, only Matroska files have this.
+    pub edition: Edition,
+    /// Other lists of chapters, for instance in another order.
+    pub other_chapters: Vec<ChapterList>,
+    /// IDs of this file, and of the ones before and after it.
+    pub ids: FileIds,
+    /// General information that this crate does not know.
+    pub other_elements: Vec<OtherElement>,
 }
 
 impl SegmentHeader {
@@ -118,6 +127,10 @@ impl SegmentHeader {
             is_matroska: false,
             tags: Vec::new(),
             chapters: Vec::new(),
+            edition: Edition::default(),
+            other_chapters: Vec::new(),
+            ids: FileIds::default(),
+            other_elements: Vec::new(),
         }
     }
 
@@ -155,11 +168,10 @@ impl SegmentHeader {
 
     /// Chooses the IDs of the tracks and chapters that have none.
     pub(crate) fn fill_uids(&mut self) {
-        let tracks = self.tracks.iter_mut().map(|track| &mut track.uid);
-        let chapters = self.chapters.iter_mut().map(|chapter| &mut chapter.uid);
-        for uid in tracks.chain(chapters) {
-            uid.get_or_insert_with(random_uid);
+        for track in &mut self.tracks {
+            track.uid.get_or_insert_with(random_uid);
         }
+        chapters::fill_uids(self);
     }
 
     pub(crate) fn has_video(&self) -> bool {
@@ -197,7 +209,8 @@ impl SegmentHeader {
             self.track(number).ok_or(MuxError::UnknownTrack(number))?;
         }
         self.tags.iter().try_for_each(|tag| tag.validate(self))?;
-        self.chapters.iter().try_for_each(Chapter::validate)?;
+        let others = self.other_chapters.iter().flat_map(|list| &list.chapters);
+        self.chapters.iter().chain(others).try_for_each(Chapter::validate)?;
         let is_webm = self.is_webm();
         self.tracks.iter().try_for_each(|track| track.validate(is_webm))
     }
@@ -588,7 +601,7 @@ pub struct OtherElement {
     pub data: Vec<u8>,
 }
 
-fn put_others(out: &mut Vec<u8>, elements: &[OtherElement]) {
+pub(crate) fn put_others(out: &mut Vec<u8>, elements: &[OtherElement]) {
     for element in elements {
         put_bytes(out, element.id, &element.data);
     }
@@ -1273,6 +1286,10 @@ impl EncodedHeader {
         }
         put_bytes(&mut info, id::MUXING_APP, &header.muxing_app);
         put_bytes(&mut info, id::WRITING_APP, &header.writing_app);
+        if !header.is_webm() {
+            header.ids.write(&mut info);
+            put_others(&mut info, &header.other_elements);
+        }
         put_bytes(&mut bytes, id::INFO, &info);
         let duration_offset = bytes.len() - info.len() + offset_in_info;
 
@@ -1288,9 +1305,9 @@ impl EncodedHeader {
             begin(id::TAGS, &bytes);
             put_tags(&mut bytes, &header.tags, header);
         }
-        if !header.chapters.is_empty() {
+        if header.has_chapters() {
             begin(id::CHAPTERS, &bytes);
-            put_chapters(&mut bytes, &header.chapters);
+            header.put_chapter_lists(&mut bytes);
         }
 
         let cues_room = header

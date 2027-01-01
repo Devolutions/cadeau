@@ -19,7 +19,8 @@ pub struct SplitLimits {
 /// Copies a recording to several files, which are together the same as the whole recording.
 ///
 /// Each file starts at a keyframe, and is as long as the limits allow. A file only goes over a limit when there is no
-/// keyframe before. `create` returns the output for a file, from its number, which starts at 1. The files are made by [`cut`],
+/// keyframe before, or when the [files inside](Reader::attachments) a Matroska recording take more than half of `max_size`: all the
+/// files have them, and the limit is then for the rest. `create` returns the output for a file, from its number, which starts at 1. The files are made by [`cut`],
 /// and [`join`](super::join()) can put them together again.
 ///
 /// This changes the position of the reader, and which of its tracks are enabled: all of them are copied.
@@ -65,7 +66,12 @@ fn find_starts(reader: &mut AnyReader<'_>, limits: SplitLimits) -> Result<Vec<u6
     let header_size = EncodedHeader::new(reader.header(), OutputKind::Seekable)?.bytes.len() as u64;
     let is_opus = |track: &&Track| track.codec_id == CodecId::Opus;
     let sound_count = reader.header().tracks.iter().filter(is_opus).count() as u64;
-    let fixed_size = header_size + sound_count * PRE_ROLL_SIZE;
+    let header = reader.header();
+    let attachments = reader.attachments().iter().filter(|_| header.is_matroska);
+    let attached_size = attachments.fold(0, |size: u64, attachment| size.saturating_add(attachment.size));
+    // With large ones, there would be a file for each keyframe. They are then left out of the limit.
+    let attached_size = Some(attached_size).filter(|size| limits.max_size.map_or(true, |max| *size <= max / 2));
+    let fixed_size = header_size + sound_count * PRE_ROLL_SIZE + attached_size.unwrap_or(0);
     let fits = |start: Point, end: Point| {
         let duration_ns = end.time_ns.saturating_sub(start.time_ns);
         let size = (end.size - start.size).saturating_add(fixed_size);

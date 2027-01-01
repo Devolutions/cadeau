@@ -530,6 +530,7 @@ fn matroska(codecs: &[&str]) -> Vec<u8> {
 
 #[test]
 fn matroska_files_become_webm() {
+    const LINE: &str = "Attached     a\\u{1b}b.ttf (font/ttf, 4 bytes)\n";
     const LOST_FILE: &str = "Left out the attached file \"a\\u{1b}b.ttf\"\n";
     let folder = Folder::new("matroska");
     let doc_type = |path: &Path| {
@@ -564,7 +565,7 @@ fn matroska_files_become_webm() {
     // Also the subtitles that WebM does not have, by all the commands that copy.
     let all = folder.file("d.mkv", &matroska(&["V_VP8", "S_TEXT/ASS", "S_HDMV/PGS+zlib"]));
     let info = with_file("info", &all, &[]).stdout;
-    for expected in ["Matroska, ", "Text, S_TEXT/ASS", "Text, S_HDMV/PGS", "compressed"] {
+    for expected in ["Matroska, ", "Text, S_TEXT/ASS", "Text, S_HDMV/PGS", "compressed", LINE] {
         assert!(info.contains(expected), "{expected}: {info}");
     }
     let copy = folder.path("d-copy.mkv");
@@ -590,6 +591,7 @@ fn matroska_files_become_webm() {
             .map(|track| track.codec_id.as_bytes())
             .collect();
         assert_eq!(codecs, [&b"V_VP8"[..], b"S_TEXT/ASS", b"S_HDMV/PGS"], "{command}");
+        assert_eq!(reader.attachments()[0].size, 4, "{command}");
         fs::remove_file(copy).unwrap();
     }
     fs::remove_file(all).unwrap();

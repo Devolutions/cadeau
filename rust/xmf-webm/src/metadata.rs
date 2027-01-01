@@ -1,12 +1,12 @@
 //! Chapters and tags.
 
 use crate::ebml::{id, put_bytes, put_master, put_uint};
-use crate::header::{random_uid, SegmentHeader, TrackNumber};
+use crate::header::{random_uid, OtherElement, SegmentHeader, TrackNumber};
 use crate::parse::{valid, AnySource, Detail, Element, ParseError, Result};
 use crate::MuxError;
 
 /// What an empty tag or chapter costs in memory, to count it against the limit on metadata.
-const ITEM_OVERHEAD: u64 = 128;
+pub(crate) const ITEM_OVERHEAD: u64 = 128;
 
 /// Tags inside tags are ignored below this level.
 const MAX_TAG_DEPTH: usize = 8;
@@ -25,6 +25,14 @@ pub struct Chapter {
     pub end_ns: Option<u64>,
     /// Title, in one language or more.
     pub titles: Vec<ChapterTitle>,
+    /// Whether players should not show the chapter. As for the next ones, only Matroska files have this.
+    pub is_hidden: bool,
+    /// Whether players must skip the chapter, in a list that is [ordered](crate::Edition::is_ordered).
+    pub is_disabled: bool,
+    /// Chapters inside this one. In a WebM file, they are written after it.
+    pub chapters: Vec<Chapter>,
+    /// Settings that this crate does not know.
+    pub other_elements: Vec<OtherElement>,
 }
 
 /// Title of a chapter in one language.
@@ -54,6 +62,15 @@ impl Chapter {
         }
     }
 
+    /// Sets the start, and ignores an end that is before.
+    pub(crate) fn starting_at(self, start_ns: u64) -> Self {
+        Self {
+            start_ns,
+            end_ns: self.end_ns.filter(|end_ns| *end_ns >= start_ns),
+            ..self
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), MuxError> {
         if self.end_ns.is_some_and(|end_ns| end_ns < self.start_ns) {
             return Err(MuxError::InvalidHeader("a chapter ends before it starts"));
@@ -62,46 +79,34 @@ impl Chapter {
         if i64::try_from(last_ns).is_err() {
             return Err(MuxError::InvalidHeader("the time of a chapter is too large"));
         }
-        Ok(())
+        self.chapters.iter().try_for_each(Self::validate)
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
-        put_master(out, id::CHAPTER_ATOM, |out| {
-            put_uint(out, id::CHAPTER_UID, self.uid.unwrap_or_else(random_uid));
-            if let Some(uid) = &self.string_uid {
-                put_bytes(out, id::CHAPTER_STRING_UID, uid);
-            }
-            put_uint(out, id::CHAPTER_TIME_START, self.start_ns);
-            if let Some(end_ns) = self.end_ns {
-                put_uint(out, id::CHAPTER_TIME_END, end_ns);
-            }
-            for title in &self.titles {
-                put_master(out, id::CHAPTER_DISPLAY, |out| {
-                    put_bytes(out, id::CHAP_STRING, &title.text);
-                    let default: &[u8] = if title.language_bcp47.is_some() { b"und" } else { b"eng" };
-                    // This element is mandatory, even for English.
-                    put_bytes(out, id::CHAP_LANGUAGE, title.language.as_deref().unwrap_or(default));
-                    if let Some(language) = &title.language_bcp47 {
-                        put_bytes(out, id::CHAP_LANGUAGE_BCP47, language);
-                    }
-                    for country in &title.countries {
-                        put_bytes(out, id::CHAP_COUNTRY, country);
-                    }
-                });
-            }
-        });
+    /// Writes what WebM allows, without the element around it.
+    pub(crate) fn write_contents(&self, out: &mut Vec<u8>) {
+        put_uint(out, id::CHAPTER_UID, self.uid.unwrap_or_else(random_uid));
+        if let Some(uid) = &self.string_uid {
+            put_bytes(out, id::CHAPTER_STRING_UID, uid);
+        }
+        put_uint(out, id::CHAPTER_TIME_START, self.start_ns);
+        if let Some(end_ns) = self.end_ns {
+            put_uint(out, id::CHAPTER_TIME_END, end_ns);
+        }
+        for title in &self.titles {
+            put_master(out, id::CHAPTER_DISPLAY, |out| {
+                put_bytes(out, id::CHAP_STRING, &title.text);
+                let default: &[u8] = if title.language_bcp47.is_some() { b"und" } else { b"eng" };
+                // This element is mandatory, even for English.
+                put_bytes(out, id::CHAP_LANGUAGE, title.language.as_deref().unwrap_or(default));
+                if let Some(language) = &title.language_bcp47 {
+                    put_bytes(out, id::CHAP_LANGUAGE_BCP47, language);
+                }
+                for country in &title.countries {
+                    put_bytes(out, id::CHAP_COUNTRY, country);
+                }
+            });
+        }
     }
-}
-
-/// Writes all the chapters of a file.
-pub(crate) fn put_chapters(out: &mut Vec<u8>, chapters: &[Chapter]) {
-    put_master(out, id::CHAPTERS, |out| {
-        put_master(out, id::EDITION_ENTRY, |out| {
-            for chapter in chapters {
-                chapter.write(out);
-            }
-        });
-    });
 }
 
 /// Group of tags about the same thing.
@@ -125,6 +130,10 @@ pub enum TagTarget {
     Track(TrackNumber),
     /// The chapter with this [ID](Chapter::uid).
     Chapter(u64),
+    /// The list of chapters with this [ID](crate::Edition::uid). Only Matroska files have this.
+    Edition(u64),
+    /// The attached file with this [ID](crate::Attachment::uid). Only Matroska files have this.
+    Attachment(u64),
 }
 
 /// Name and value, as UTF-8.
@@ -194,6 +203,8 @@ impl Tag {
                                 }
                             }
                             TagTarget::Chapter(uid) => put_uint(out, id::TAG_CHAPTER_UID, *uid),
+                            TagTarget::Edition(uid) => put_uint(out, id::TAG_EDITION_UID, *uid),
+                            TagTarget::Attachment(uid) => put_uint(out, id::TAG_ATTACHMENT_UID, *uid),
                         }
                     }
                 });
@@ -238,8 +249,13 @@ impl SimpleTag {
 
 /// Writes tags. The tracks of the header must have IDs.
 pub(crate) fn put_tags(out: &mut Vec<u8>, tags: &[Tag], header: &SegmentHeader) {
+    let is_webm = header.is_webm();
+    let is_kept = |target: &TagTarget| !is_webm || matches!(target, TagTarget::Track(_) | TagTarget::Chapter(_));
     put_master(out, id::TAGS, |out| {
         for tag in tags {
+            if !tag.targets.is_empty() && !tag.targets.iter().any(is_kept) {
+                continue;
+            }
             tag.write(out, header);
         }
     });
@@ -303,7 +319,7 @@ fn read_tag(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Resu
                     tag.tag.simple_tags.extend(valid(simple_tag)?);
                 }
             }
-            id::TARGETS if detail >= Detail::All => read_targets(source, element, &mut tag)?,
+            id::TARGETS if detail >= Detail::All => read_targets(source, element, &mut tag, detail)?,
             _ => {}
         }
         position = element.end;
@@ -311,7 +327,7 @@ fn read_tag(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Resu
     Ok(tag)
 }
 
-fn read_targets(source: &mut AnySource<'_>, parent: Element, tag: &mut InputTag) -> Result<()> {
+fn read_targets(source: &mut AnySource<'_>, parent: Element, tag: &mut InputTag, detail: Detail) -> Result<()> {
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
@@ -329,6 +345,15 @@ fn read_targets(source: &mut AnySource<'_>, parent: Element, tag: &mut InputTag)
                     .targets
                     .extend(read_uid(source, element)?.map(TagTarget::Chapter));
             }
+            id::TAG_EDITION_UID | id::TAG_ATTACHMENT_UID if detail.is_complete() => {
+                source.charge_metadata(position, ITEM_OVERHEAD)?;
+                let to_target = if element.id == id::TAG_EDITION_UID {
+                    TagTarget::Edition
+                } else {
+                    TagTarget::Attachment
+                };
+                tag.tag.targets.extend(read_uid(source, element)?.map(to_target));
+            }
             id::TAG_EDITION_UID | id::TAG_ATTACHMENT_UID => {
                 tag.has_unknown_target |= read_uid(source, element)?.is_some();
             }
@@ -340,7 +365,7 @@ fn read_targets(source: &mut AnySource<'_>, parent: Element, tag: &mut InputTag)
 }
 
 /// Unlike other integers, IDs often use all the 64 bits.
-fn read_uid(source: &mut AnySource<'_>, element: Element) -> Result<Option<u64>> {
+pub(crate) fn read_uid(source: &mut AnySource<'_>, element: Element) -> Result<Option<u64>> {
     let uid = u64::from_be_bytes(source.integer_bytes(element)?);
     Ok(Some(uid).filter(|uid| *uid != 0))
 }
@@ -432,24 +457,35 @@ fn read_chapter(source: &mut AnySource<'_>, parent: Element) -> Result<Option<Ch
     while position < parent.end {
         let element = source.child(position, parent.end)?;
         match element.id {
-            id::CHAPTER_UID => chapter.uid = valid(read_uid(source, element))?.flatten(),
-            id::CHAPTER_STRING_UID => chapter.string_uid = Some(source.text(element)?).filter(|uid| !uid.is_empty()),
             id::CHAPTER_TIME_START => start_ns = Some(source.uint(element)?),
-            id::CHAPTER_TIME_END => chapter.end_ns = valid(source.uint(element))?,
             id::CHAPTER_FLAG_HIDDEN => is_hidden = valid(source.uint(element))?.unwrap_or(0) != 0,
-            id::CHAPTER_DISPLAY => {
-                source.charge_metadata(position, ITEM_OVERHEAD)?;
-                chapter.titles.extend(valid(read_chapter_title(source, element))?);
+            _ => {
+                read_chapter_element(source, element, &mut chapter)?;
             }
-            _ => {}
         }
         position = element.end;
     }
-    Ok(start_ns.filter(|_| !is_hidden).map(|start_ns| Chapter {
-        start_ns,
-        end_ns: chapter.end_ns.filter(|end_ns| *end_ns >= start_ns),
-        ..chapter
-    }))
+    let start_ns = start_ns.filter(|_| !is_hidden);
+    Ok(start_ns.map(|start_ns| chapter.starting_at(start_ns)))
+}
+
+/// Reads what WebM allows in a chapter, except its start. Returns whether the element is a part of this.
+pub(crate) fn read_chapter_element(
+    source: &mut AnySource<'_>,
+    element: Element,
+    chapter: &mut Chapter,
+) -> Result<bool> {
+    match element.id {
+        id::CHAPTER_UID => chapter.uid = valid(read_uid(source, element))?.flatten(),
+        id::CHAPTER_STRING_UID => chapter.string_uid = Some(source.text(element)?).filter(|uid| !uid.is_empty()),
+        id::CHAPTER_TIME_END => chapter.end_ns = valid(source.uint(element))?,
+        id::CHAPTER_DISPLAY => {
+            source.charge_metadata(element.start, ITEM_OVERHEAD)?;
+            chapter.titles.extend(valid(read_chapter_title(source, element))?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn read_chapter_title(source: &mut AnySource<'_>, parent: Element) -> Result<ChapterTitle> {

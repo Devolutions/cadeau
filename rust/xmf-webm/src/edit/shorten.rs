@@ -7,6 +7,7 @@ use super::sorter::{Output, OwnedFrame, WINDOW_NS};
 use super::{
     check_is_clear, check_tracks, copy_encrypted, enable_tracks, ignore_damage, keep_index_style, prepare_header, Part,
 };
+use crate::chapters::move_times;
 use crate::encoding::TrackEncoding;
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::mux::Frame;
@@ -299,6 +300,7 @@ impl Plan {
         let tracks = header.tracks.clone();
         // The repeated pictures come with what follows the part that is removed.
         let mut output = Output::with_window(output, header, WINDOW_NS.saturating_add(self.longest_ns))?;
+        reader.copy_attachments(output.muxer())?;
         let mut pictures = self.pictures.iter();
         for_each_frame(reader, |reader, block, frame, time_ns| {
             let Some(track) = tracks.get(block.track.index()) else {
@@ -336,9 +338,9 @@ impl Plan {
     }
 
     fn move_chapters(&self, header: &mut SegmentHeader) {
-        for chapter in &mut header.chapters {
-            chapter.start_ns = self.to_copy(chapter.start_ns);
-            chapter.end_ns = chapter.end_ns.map(|end_ns| self.to_copy(end_ns));
+        let others = header.other_chapters.iter_mut().map(|list| &mut list.chapters);
+        for chapters in others.chain([&mut header.chapters]) {
+            move_times(chapters, &|time_ns| self.to_copy(time_ns));
         }
     }
 }

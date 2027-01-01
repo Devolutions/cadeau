@@ -3,21 +3,25 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
 use std::mem;
+use std::ops::Range;
 
 use super::clock::SoundClock;
 use super::sorter::{Output, OwnedFrame};
 use super::{
     check_tracks, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget, signed, unsigned, JoinError,
 };
+use crate::attachment::Attachment;
 use crate::av1::Av1Features;
-use crate::ebml::id;
+use crate::chapters::{any_chapter, for_each_chapter, move_times, ChapterList};
+use crate::ebml::{id, matroska_id};
 use crate::header::{
     random_uid, AspectRatioType, CodecId, Interlacing, SegmentHeader, Track, TrackNumber, TrackSettings, VideoSettings,
 };
-use crate::metadata::{Tag, TagTarget};
+use crate::metadata::{Chapter, Tag, TagTarget};
 use crate::mux::MuxError;
 use crate::opus::{self, Head};
 use crate::order::can_reorder;
+use crate::parse::ParseError;
 use crate::reader::{AnyReader, BlockInfo, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
 use crate::vp9::Vp9Config;
@@ -34,6 +38,9 @@ const MIN_GAP_NS: i64 = 5_000_000;
 
 /// Most silence to add in a track: two days, which take 30 MB. A damaged file can ask for centuries.
 const MAX_SILENCE_NS: i64 = 48 * 3_600 * 1_000_000_000;
+
+/// With more attached files of the same name, type and size, comparing all of them could take hours.
+const MAX_COMPARED: usize = 8;
 
 /// Differences of time that come from the rounding of the timestamps.
 const ROUNDING_NS: i64 = 1_000_000;
@@ -84,6 +91,17 @@ pub(super) struct Plan {
     inputs: Vec<InputPlan>,
     /// Opus tracks of the output.
     sounds: Vec<Sound>,
+    attachments: Vec<JoinedAttachment>,
+}
+
+/// File that is inside one of the inputs.
+#[derive(Debug)]
+struct JoinedAttachment {
+    /// With its ID in the output.
+    attachment: Attachment,
+    input: usize,
+    /// Position in the input.
+    index: usize,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +115,10 @@ struct InputPlan {
     delays_ns: Vec<u64>,
     /// Sound of the input, by position in [`Plan::sounds`].
     sounds: Vec<Option<SoundRange>>,
+    /// Tracks that the output has because of this input, by position.
+    new_tracks: Range<usize>,
+    /// IDs of the attachments, in the input and in the output.
+    attachment_uids: Vec<(u64, u64)>,
 }
 
 /// When the sound of an input is played, from the start of this input.
@@ -132,7 +154,7 @@ impl Plan {
         let mut header = first.header().clone();
         header.tracks.clear();
         header.tags.clear();
-        header.chapters.clear();
+        header.take_chapter_lists();
 
         let mut plans = Vec::with_capacity(inputs.len());
         for (index, input) in inputs.iter_mut().enumerate() {
@@ -162,8 +184,10 @@ impl Plan {
             header,
             inputs: plans,
             sounds,
+            attachments: Vec::new(),
         };
         plan.place(inputs)?;
+        plan.add_attachments(inputs)?;
         plan.add_metadata(inputs);
         prepare_header(&mut plan.header);
         Ok(plan)
@@ -198,40 +222,131 @@ impl Plan {
         Ok(())
     }
 
+    /// Chooses the files to put inside the output: those of all the inputs, but only once when several have the same.
+    fn add_attachments(&mut self, inputs: &mut [&mut AnyReader<'_>]) -> Result<(), JoinError> {
+        for input in 0..inputs.len() {
+            if !inputs[input].header().is_matroska {
+                continue;
+            }
+            for index in 0..inputs[input].attachments().len() {
+                let to_error = |error: ParseError| JoinError {
+                    input: Some(input),
+                    error: error.into(),
+                };
+                if !inputs[input].has_whole_attachment(index) {
+                    continue;
+                }
+                let mut attachment = inputs[input].attachments()[index].clone();
+                let old_uid = attachment.uid;
+                let is_alike = |other: &Attachment| {
+                    (&other.name, &other.media_type, other.size)
+                        == (&attachment.name, &attachment.media_type, attachment.size)
+                };
+                let candidates: Vec<_> = self
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, other)| other.input < input && is_alike(&other.attachment))
+                    .map(|(position, other)| (position, (other.input, other.index)))
+                    .take(MAX_COMPARED)
+                    .collect();
+                let mut same = None;
+                for (position, other) in candidates {
+                    if has_same_content(inputs, other, (input, index)).map_err(to_error)? {
+                        same = Some(position);
+                        break;
+                    }
+                }
+                let new_uid = match same {
+                    Some(position) => self.attachments[position].attachment.uid,
+                    None => {
+                        let mut others = self.attachments.iter();
+                        let is_used = others.any(|other| other.attachment.uid == old_uid);
+                        let uid = old_uid.filter(|_| !is_used).unwrap_or_else(random_uid);
+                        attachment.uid = Some(uid);
+                        self.attachments.push(JoinedAttachment {
+                            attachment,
+                            input,
+                            index,
+                        });
+                        Some(uid)
+                    }
+                };
+                self.inputs[input].attachment_uids.extend(old_uid.zip(new_uid));
+            }
+        }
+        for plan in &self.inputs {
+            for track in &mut self.header.tracks[plan.new_tracks.clone()] {
+                relink(track, &plan.attachment_uids);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the chapters and tags of all the inputs.
     fn add_metadata(&mut self, inputs: &[&mut AnyReader<'_>]) {
         let last = self.inputs.len() - 1;
-        for (index, (plan, input)) in self.inputs.iter().zip(inputs).enumerate() {
-            let mut chapters = input.header().chapters.clone();
-            chapters.sort_by_key(|chapter| chapter.start_ns);
-            // Without an end, the last chapter would go on in the next input.
-            if let Some(chapter) = chapters.last_mut().filter(|_| index < last) {
-                chapter.end_ns.get_or_insert(u64::MAX);
-            }
-            let mut new_uids = Vec::new();
+        let to_lists = |input: &&mut AnyReader<'_>| {
+            let mut header = input.header().clone();
+            header.remove_ids();
+            header.take_chapter_lists()
+        };
+        let all_lists: Vec<_> = inputs.iter().map(to_lists).collect();
+        let mut joined: Vec<ChapterList> = Vec::new();
+        for (index, ((plan, input), lists)) in self.inputs.iter().zip(inputs).zip(&all_lists).enumerate() {
             let move_time = |time: u64| time.saturating_add(plan.start_ns).min(plan.end_ns);
-            for chapter in &mut chapters {
-                chapter.start_ns = move_time(chapter.start_ns);
-                chapter.end_ns = chapter.end_ns.map(move_time);
-                // Files that were cut from the same one have the same IDs.
-                let is_used = |uid: &u64| self.header.chapters.iter().any(|other| other.uid == Some(*uid));
-                let is_text_used = |uid: &Vec<u8>| {
-                    let mut others = self.header.chapters.iter();
-                    others.any(|other| other.string_uid.as_ref() == Some(uid))
-                };
-                chapter.string_uid = chapter.string_uid.take().filter(|uid| !is_text_used(uid));
-                let uid = chapter.uid.filter(|uid| !is_used(uid)).unwrap_or_else(random_uid);
-                new_uids.extend(chapter.uid.map(|old| (old, uid)));
-                chapter.uid = Some(uid);
+            let mut new_uids = Vec::new();
+            let mut new_editions = Vec::new();
+            let mut lists = lists.clone();
+            for (position, list) in lists.iter_mut().enumerate() {
+                // Players would leave out the inputs that do not have such a list.
+                let is_ordered =
+                    |lists: &Vec<ChapterList>| lists.get(position).is_some_and(|list| list.edition.is_ordered);
+                list.edition.is_ordered = all_lists.iter().all(is_ordered);
+                if !list.edition.is_ordered {
+                    list.chapters.retain(|chapter| !chapter.is_linked());
+                    list.chapters.sort_by_key(|chapter| chapter.start_ns);
+                    // Without an end, the last chapter would go on in the next input.
+                    if let Some(chapter) = list.chapters.last_mut().filter(|_| index < last) {
+                        chapter.end_ns.get_or_insert(u64::MAX);
+                    }
+                }
+                move_times(&mut list.chapters, &move_time);
+                for_each_chapter(&mut list.chapters, &mut |chapter| {
+                    // Files that were cut from the same one have the same IDs.
+                    let is_used = |is_it: &dyn Fn(&Chapter) -> bool| {
+                        let mut others = joined.iter();
+                        others.any(|other| any_chapter(&other.chapters, &is_it))
+                    };
+                    let string_uid = chapter.string_uid.take();
+                    chapter.string_uid =
+                        string_uid.filter(|uid| !is_used(&|other| other.string_uid.as_ref() == Some(uid)));
+                    let uid = chapter.uid.filter(|uid| !is_used(&|other| other.uid == Some(*uid)));
+                    let uid = uid.unwrap_or_else(random_uid);
+                    new_uids.extend(chapter.uid.map(|old| (old, uid)));
+                    chapter.uid = Some(uid);
+                });
             }
-            self.header.chapters.extend(chapters);
+            for (position, mut list) in lists.into_iter().enumerate() {
+                let old_uid = list.edition.uid;
+                if let Some(other) = joined.get_mut(position) {
+                    other.chapters.append(&mut list.chapters);
+                    other.edition.uid = other.edition.uid.or(old_uid);
+                    new_editions.extend(old_uid.zip(other.edition.uid));
+                } else {
+                    let is_used = joined.iter().any(|other| other.edition.uid == old_uid);
+                    list.edition.uid = old_uid.map(|uid| if is_used { random_uid() } else { uid });
+                    new_editions.extend(old_uid.zip(list.edition.uid));
+                    joined.push(list);
+                }
+            }
 
+            let find = |uids: &[(u64, u64)], uid: u64| uids.iter().find(|(old, _)| *old == uid).map(|(_, new)| *new);
             let tags = retarget(input.header().tags.iter().cloned(), |target| match target {
                 TagTarget::Track(track) => plan.outputs.get(track.index()).copied().map(TagTarget::Track),
-                TagTarget::Chapter(uid) => {
-                    let new = new_uids.iter().find(|(old, _)| *old == uid);
-                    new.map(|(_, uid)| TagTarget::Chapter(*uid))
-                }
+                TagTarget::Chapter(uid) => find(&new_uids, uid).map(TagTarget::Chapter),
+                TagTarget::Edition(uid) => find(&new_editions, uid).map(TagTarget::Edition),
+                TagTarget::Attachment(uid) => find(&plan.attachment_uids, uid).map(TagTarget::Attachment),
             });
             let known = self.header.tags.len();
             for mut tag in tags {
@@ -248,6 +363,7 @@ impl Plan {
                 }
             }
         }
+        self.header.set_chapter_lists(joined);
     }
 
     pub(super) fn write<W: Write + Seek>(
@@ -264,6 +380,17 @@ impl Plan {
             next: Vec::new(),
             is_first_written: vec![false; self.header.tracks.len()],
         };
+        let attachments: Vec<_> = self
+            .attachments
+            .iter()
+            .map(|joined| joined.attachment.clone())
+            .collect();
+        let read = |index: usize, offset: u64, buffer: &mut [u8]| {
+            let joined = &self.attachments[index];
+            inputs[joined.input].read_attachment(joined.index, offset, buffer)
+        };
+        let result = writer.output.muxer().write_attachments(&attachments, read);
+        result.map_err(to_error(None))?;
         for (index, plan) in self.inputs.iter().enumerate() {
             writer.next = match (self.inputs.get(index + 1), inputs.get_mut(index + 1)) {
                 (Some(plan), Some(input)) => plan
@@ -607,6 +734,8 @@ fn add_input(
         return Err(encryption_error("the recordings do not have the same key"));
     }
     keep_index_style(header, input)?;
+    header.is_matroska |= input.header().is_matroska;
+    let first_new = header.tracks.len();
     header.timecode_scale_ns = header.timecode_scale_ns.min(input.header().timecode_scale_ns);
     let video_count = |header: &SegmentHeader| header.tracks.iter().filter(|track| track.is_video()).count();
     if input_index > 0 && video_count(input.header()) != video_count(header) {
@@ -659,7 +788,45 @@ fn add_input(
         };
         plan.outputs.push(output);
     }
+    plan.new_tracks = first_new..header.tracks.len();
     Ok(plan)
+}
+
+/// Changes the IDs of the attached files that a track needs.
+fn relink(track: &mut Track, uids: &[(u64, u64)]) {
+    for element in &mut track.other_elements {
+        if element.id != matroska_id::ATTACHMENT_LINK {
+            continue;
+        }
+        let uid = element.data.iter().fold(0u64, |uid, byte| uid << 8 | u64::from(*byte));
+        if let Some((_, new)) = uids.iter().find(|(old, new)| *old == uid && old != new) {
+            element.data = new.to_be_bytes().to_vec();
+        }
+    }
+}
+
+/// Returns whether a file inside an input is the same as one inside another input. The sizes are the same.
+fn has_same_content(
+    inputs: &mut [&mut AnyReader<'_>],
+    first: (usize, usize),
+    second: (usize, usize),
+) -> Result<bool, ParseError> {
+    const CHUNK_LEN: usize = 64 * 1024;
+
+    let mut buffers = [vec![0; CHUNK_LEN], vec![0; CHUNK_LEN]];
+    let mut offset = 0;
+    loop {
+        let [buffer, other] = &mut buffers;
+        let len = inputs[first.0].read_attachment(first.1, offset, buffer)?;
+        let other_len = inputs[second.0].read_attachment(second.1, offset, other)?;
+        if buffer[..len] != other[..other_len] {
+            return Ok(false);
+        }
+        if len == 0 {
+            return Ok(true);
+        }
+        offset += len as u64;
+    }
 }
 
 /// Returns whether the packets of two tracks of subtitles, or of something else, can be in the same one.

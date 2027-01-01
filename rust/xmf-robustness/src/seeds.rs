@@ -749,7 +749,7 @@ fn matroska_with_late_pictures() -> Vec<u8> {
     muxer.finalize().expect("there are frames").into_inner()
 }
 
-/// Makes a Matroska file with compressed frames, and with attachments.
+/// Makes a Matroska file with compressed frames, attachments, two lists of chapters and IDs.
 fn matroska_with_attachments() -> Vec<u8> {
     let compression = element(&[0x50, 0x34], &element(&[0x42, 0x54], &[0]));
     let compressed = element(&[0x6D, 0x80], &element(&[0x62, 0x40], &compression));
@@ -781,6 +781,7 @@ fn matroska_with_attachments() -> Vec<u8> {
             element(&[0x46, 0x6E], name),
             element(&[0x46, 0x60], b"text/plain"),
             element(&[0x46, 0x7E], b"About this"),
+            element(&[0x46, 0xAE], &[7]),
             element(&[0x46, 0x5C], data),
         ];
         element(&[0x61, 0xA7], &content.concat())
@@ -802,13 +803,52 @@ fn matroska_with_attachments() -> Vec<u8> {
         ];
         element(&[0x1F, 0x43, 0xB6, 0x75], &blocks.concat())
     };
+    let chapter = |uid: u8, start: u8, end: u8, others: &[u8]| {
+        // In units of 16,777,216 ns.
+        let time = |time: u8| [time, 0, 0, 0];
+        let content = [
+            element(&[0x73, 0xC4], &[uid]),
+            element(&[0x91], &time(start)),
+            element(&[0x92], &time(end)),
+            others.to_vec(),
+        ];
+        element(&[0xB6], &content.concat())
+    };
+    let first = [
+        element(&[0x45, 0xBC], &[10]),
+        chapter(1, 0, 3, &chapter(2, 1, 2, &chapter(3, 1, 2, &[]))),
+        chapter(4, 3, 9, &element(&[0x98], &[1])),
+    ];
+    let linked = element(&[0x6E, 0x67], &[9; 16]);
+    let second = [
+        element(&[0x45, 0xBC], &[20]),
+        element(&[0x45, 0xDD], &[1]),
+        chapter(5, 4, 6, &[]),
+        chapter(6, 0, 2, &element(&[0x45, 0x98], &[0])),
+        chapter(7, 1, 2, &linked),
+    ];
+    let chapters = [&first[..], &second[..]].map(|list| element(&[0x45, 0xB9], &list.concat()));
+    let tag = |target: &[u8], uid: u8| {
+        let value = [element(&[0x45, 0xA3], b"NAME"), element(&[0x44, 0x87], b"value")];
+        let content = [
+            element(&[0x63, 0xC0], &element(target, &[uid])),
+            element(&[0x67, 0xC8], &value.concat()),
+        ];
+        element(&[0x73, 0x73], &content.concat())
+    };
+    let tags = [tag(&[0x63, 0xC9], 20), tag(&[0x63, 0xC4], 2), tag(&[0x63, 0xC6], 7)];
+    let info = [
+        element(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]),
+        element(&[0x73, 0xA4], &[1; 16]),
+        element(&[0x3E, 0x83, 0xBB], b"next.mkv"),
+        element(&[0x44, 0x44], &[3; 16]),
+    ];
     let segment = [
-        element(
-            &[0x15, 0x49, 0xA9, 0x66],
-            &element(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]),
-        ),
+        element(&[0x15, 0x49, 0xA9, 0x66], &info.concat()),
         element(&[0x16, 0x54, 0xAE, 0x6B], &tracks.concat()),
+        element(&[0x10, 0x43, 0xA7, 0x70], &chapters.concat()),
         element(&[0x19, 0x41, 0xA4, 0x69], &attachments.concat()),
+        element(&[0x12, 0x54, 0xC3, 0x67], &tags.concat()),
         cluster(0),
         cluster(80),
     ];
