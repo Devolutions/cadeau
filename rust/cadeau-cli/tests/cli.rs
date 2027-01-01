@@ -13,6 +13,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use xmf_aes::Aes128;
 use xmf_image::{Image, ImageFormat};
 use xmf_media::VideoCodec;
+use xmf_mp4::file::Description;
 use xmf_sign::SigningKey;
 use xmf_webm::{
     check_event_list, BlockAddition, Chapter, CodecId, Dimensions, Encryption, EventListCheck, Frame, FrameCipher,
@@ -515,6 +516,61 @@ fn remux_changes_the_container() {
     assert!(result.stdout.contains("V_THEORA"), "{result:?}");
     let result = to_file("remux", &path, &mp4, &["--force", "--leave-out-tracks", "--fragments"]);
     assert!(result.code != 0, "{result:?}");
+}
+
+#[test]
+fn tag_changes_tags_chapters_and_covers() {
+    let folder = Folder::new("tag");
+    let webm = folder.file("rich.webm", &rich(None));
+    let path = folder.path("a.mp4");
+    to_file("remux", &webm, &path, &[]).check_success();
+    let cover = folder.file("cover.png", b"\x89PNG\r\n\x1A\n rest");
+
+    let output = folder.path("b.mp4");
+    let cover = cover.to_str().unwrap();
+    let options = [
+        "--no-tags",
+        "--set",
+        "title=A=B",
+        "--set=ARTIST=One",
+        "--chapter",
+        "0=Start",
+        "--cover",
+        cover,
+    ];
+    to_file("tag", &path, &output, &options).check_success();
+    let description = Description::read_file(&output).unwrap();
+    let tags: Vec<_> = description
+        .tags
+        .iter()
+        .map(|(name, value)| (&name[..], &value[..]))
+        .collect();
+    assert_eq!(tags, [("TITLE", "A=B"), ("ARTIST", "One")]);
+    assert_eq!(description.chapters.len(), 1);
+    assert_eq!(description.chapters[0].title, "Start");
+    assert_eq!(description.covers.len(), 1);
+
+    let other = folder.path("c.mp4");
+    let options = ["--remove", "artist", "--no-chapters", "--no-covers"];
+    to_file("tag", &output, &other, &options).check_success();
+    let description = Description::read_file(&other).unwrap();
+    assert_eq!(description.tags, [("TITLE".to_owned(), "A=B".to_owned())]);
+    assert!(description.chapters.is_empty() && description.covers.is_empty());
+
+    let wrong = |path: &Path, options: &[&str], code, message| {
+        to_file("tag", path, &folder.path("d.mp4"), options).check_failure(code, message);
+    };
+    wrong(&path, &[], 2, "nothing to change");
+    wrong(&path, &["--set", "TITLE"], 2, "TITLE=Demo");
+    wrong(&path, &["--set", "a=b", "--set", "A=c"], 2, "two values");
+    wrong(&path, &["--chapter", "x=y"], 2, "1:30=Setup");
+    wrong(
+        &path,
+        &["--cover", path.to_str().unwrap()],
+        1,
+        "is not a JPEG, PNG or BMP file",
+    );
+    wrong(&webm, &["--no-tags"], 1, "is not an MP4 file");
 }
 
 #[test]

@@ -949,6 +949,56 @@ cadeau remux film.mkv -o film.mp4
   them in an MP4 file.
 - **Times.** Those of Matroska files are in milliseconds. For a usual frame rate, the MP4 file gets the exact ones.
 
+## Change the tags of an MP4 file
+
+`XmfMp4Metadata` has the tags, the chapters and the covers of an MP4 or QuickTime file from any program. Read those of a file, change them, then copy
+the file with them. Nothing is encoded again:
+
+```c
+int error = 0;
+XmfMp4Metadata* metadata = XmfMp4Metadata_Read(path, &error);
+if (!metadata)
+	return false;
+
+bool success = XmfMp4Metadata_SetTag(metadata, "TITLE", "Demo") == 0
+	&& XmfMp4Metadata_AddChapter(metadata, 0, "Start") == 0
+	&& XmfMp4Metadata_Write(metadata, path, tagged_path) == 0;
+XmfMp4Metadata_Free(metadata);
+return success;
+```
+
+```rust,no_run
+use cadeau::xmf::mp4_metadata::{Mp4Chapter, Mp4Metadata};
+use cadeau::xmf::webm::WebmError;
+use std::time::Duration;
+
+fn add_title(path: &str, tagged_path: &str) -> Result<(), WebmError> {
+    let mut metadata = Mp4Metadata::read(path)?;
+    metadata.tags.retain(|(name, _)| name != "TITLE");
+    metadata.tags.push(("TITLE".to_owned(), "Demo".to_owned()));
+    metadata.chapters.push(Mp4Chapter {
+        start: Duration::ZERO,
+        title: "Start".to_owned(),
+    });
+    metadata.write(path, tagged_path)
+}
+```
+
+```csharp
+XmfMp4Metadata metadata = XmfMp4Metadata.Read(path);
+metadata.SetTag("TITLE", "Demo");
+metadata.Chapters.Add(new XmfMp4Chapter(0, "Start"));
+metadata.Write(path, taggedPath);
+```
+
+```sh
+cadeau tag film.mp4 -o tagged.mp4 --set TITLE=Demo --chapter 0=Start --cover cover.png
+```
+
+- **Tags.** Names can be anything. Most programs know `TITLE`, `ARTIST`, `ALBUM`, `GENRE`, `DATE` and `COMMENT`, among others.
+- **Covers.** They are pictures in JPEG, PNG or BMP. Most programs only show the first one.
+- **Encryption.** An encrypted file does not need its key, and stays encrypted, but anyone can read its tags, chapters and covers.
+
 ## Send over the web in small files
 
 HLS and DASH players load a video in small files, and only those that they play. `XmfMp4_WriteSegments` makes them from an MP4, Matroska or WebM

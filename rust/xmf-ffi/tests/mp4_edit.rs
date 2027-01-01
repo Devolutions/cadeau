@@ -6,7 +6,7 @@
 
 use core::ffi::c_char;
 use core::ptr;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::{env, process};
@@ -23,6 +23,7 @@ const ERROR_ARGUMENT: i32 = -1006;
 const ERROR_NOTHING: i32 = -1012;
 const ERROR_DIFFERENT_VIDEO: i32 = -1013;
 const ERROR_DIFFERENT_AUDIO: i32 = -1014;
+const ERROR_UNSUPPORTED: i32 = -1018;
 const ERROR_TRACK: i32 = -1019;
 
 const OPUS: [u8; 19] = *b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
@@ -290,6 +291,106 @@ fn segments_are_written_in_a_folder() {
     assert_eq!(write(input.as_ptr(), dir.path("é").as_ptr()), 0);
     assert_eq!(write(ptr::null(), input.as_ptr()), ERROR_ARGUMENT);
     assert_eq!(write(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
+}
+
+#[test]
+fn tags_chapters_and_covers_are_changed() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1A\n rest of the picture";
+
+    let text = |text: *const c_char| (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_str().unwrap());
+    let dir = TempDir::new("metadata");
+    let input = dir.write("é.mp4", Some(OPUS));
+    let output = dir.path("a.mp4");
+    let mut error = 1;
+    let metadata = unsafe { XmfMp4Metadata_Read(input.as_ptr(), &mut error) };
+    assert!(!metadata.is_null() && error == 0);
+    unsafe { XmfMp4Metadata_RemoveTags(metadata, ptr::null()) };
+    for (name, value) in [
+        (c"TITLE", c"Un été"),
+        (c"ARTIST", c"A"),
+        (c"artist", c"B"),
+        (c"x.y", c"z"),
+    ] {
+        assert_eq!(
+            unsafe { XmfMp4Metadata_SetTag(metadata, name.as_ptr(), value.as_ptr()) },
+            0
+        );
+    }
+    assert_eq!(unsafe { XmfMp4Metadata_GetTagCount(metadata) }, 3);
+    assert_eq!(unsafe { XmfMp4Metadata_RemoveTags(metadata, c"Artist".as_ptr()) }, 1);
+    for (start, title) in [(3, c"End"), (0, c"Début")] {
+        assert_eq!(
+            unsafe { XmfMp4Metadata_AddChapter(metadata, start * SECOND, title.as_ptr()) },
+            0
+        );
+    }
+    assert_eq!(unsafe { XmfMp4Metadata_AddCover(metadata, PNG.as_ptr(), PNG.len()) }, 0);
+    let wrong = unsafe { XmfMp4Metadata_AddCover(metadata, PNG[1..].as_ptr(), PNG.len() - 1) };
+    assert_eq!(wrong, ERROR_UNSUPPORTED);
+    for (name, value) in [
+        (c"".as_ptr(), c"a".as_ptr()),
+        (c"a".as_ptr(), c"".as_ptr()),
+        (c"a".as_ptr(), ptr::null()),
+    ] {
+        assert_eq!(unsafe { XmfMp4Metadata_SetTag(metadata, name, value) }, ERROR_ARGUMENT);
+    }
+    assert_eq!(
+        unsafe { XmfMp4Metadata_Write(metadata, input.as_ptr(), output.as_ptr()) },
+        0
+    );
+    unsafe { XmfMp4Metadata_Free(metadata) };
+
+    let metadata = unsafe { XmfMp4Metadata_Read(output.as_ptr(), ptr::null_mut()) };
+    assert_eq!(unsafe { XmfMp4Metadata_GetTagCount(metadata) }, 2);
+    let tag = |index| {
+        let name = unsafe { XmfMp4Metadata_GetTagName(metadata, index) };
+        let value = unsafe { XmfMp4Metadata_GetTagValue(metadata, index) };
+        text(name).zip(text(value))
+    };
+    assert_eq!(
+        [tag(0), tag(1), tag(2)],
+        [Some(("TITLE", "Un été")), Some(("x.y", "z")), None]
+    );
+    assert_eq!(unsafe { XmfMp4Metadata_GetChapterCount(metadata) }, 2);
+    let chapter = |index| {
+        let mut start = 7;
+        let title = text(unsafe { XmfMp4Metadata_GetChapter(metadata, index, &mut start) });
+        (title, start)
+    };
+    assert_eq!(
+        [chapter(0), chapter(1), chapter(2)],
+        [(Some("Début"), 0), (Some("End"), 3 * SECOND), (None, 7)]
+    );
+    assert_eq!(unsafe { XmfMp4Metadata_GetCoverCount(metadata) }, 1);
+    let mut size = 0;
+    let cover = unsafe { XmfMp4Metadata_GetCover(metadata, 0, &mut size) };
+    assert_eq!(unsafe { std::slice::from_raw_parts(cover, size) }, PNG);
+    assert!(unsafe { XmfMp4Metadata_GetCover(metadata, 1, &mut size) }.is_null() && size == 0);
+    // The movie is the same.
+    let (mut with_chapters, without) = (dir.read("a.mp4"), dir.read("é.mp4"));
+    assert_eq!(with_chapters.1.pop(), Some(2));
+    assert_eq!(with_chapters, without);
+
+    unsafe { XmfMp4Metadata_RemoveChapters(metadata) };
+    unsafe { XmfMp4Metadata_RemoveCovers(metadata) };
+    assert_eq!(
+        unsafe { XmfMp4Metadata_Write(metadata, output.as_ptr(), dir.path("b.mp4").as_ptr()) },
+        0
+    );
+    // A file cannot be copied to itself.
+    let result = unsafe { XmfMp4Metadata_Write(metadata, output.as_ptr(), output.as_ptr()) };
+    assert_eq!(result, ERROR_OPEN);
+    unsafe { XmfMp4Metadata_Free(metadata) };
+    let metadata = unsafe { XmfMp4Metadata_Read(dir.path("b.mp4").as_ptr(), ptr::null_mut()) };
+    assert_eq!(unsafe { XmfMp4Metadata_GetTagCount(metadata) }, 2);
+    assert_eq!(unsafe { XmfMp4Metadata_GetChapterCount(metadata) }, 0);
+    assert_eq!(unsafe { XmfMp4Metadata_GetCoverCount(metadata) }, 0);
+    unsafe { XmfMp4Metadata_Free(metadata) };
+
+    let missing = unsafe { XmfMp4Metadata_Read(dir.path("missing.mp4").as_ptr(), &mut error) };
+    assert!(missing.is_null() && error == ERROR_OPEN);
+    unsafe { XmfMp4Metadata_Free(ptr::null_mut()) };
+    assert_eq!(unsafe { XmfMp4Metadata_GetTagCount(ptr::null()) }, 0);
 }
 
 #[cfg(feature = "encryption")]

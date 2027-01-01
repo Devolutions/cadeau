@@ -8,6 +8,7 @@
 #include "XmfImage.h"
 #include "XmfLiveStream.h"
 #include "XmfMp4Edit.h"
+#include "XmfMp4Metadata.h"
 #include "XmfPreview.h"
 #include "XmfRecorder.h"
 #include "XmfRedactor.h"
@@ -255,6 +256,20 @@ static bool convert_container(const char* path, const char* output_path)
 	return XmfMp4_ConvertContainer(path, output_path, XMF_MP4_CONTAINER_MATROSKA, 0, &left_out) == 0;
 }
 
+static bool change_tags(const char* path, const char* tagged_path)
+{
+	int error = 0;
+	XmfMp4Metadata* metadata = XmfMp4Metadata_Read(path, &error);
+	if (!metadata)
+		return false;
+
+	bool success = XmfMp4Metadata_SetTag(metadata, "TITLE", "Demo") == 0
+		&& XmfMp4Metadata_AddChapter(metadata, 0, "Start") == 0
+		&& XmfMp4Metadata_Write(metadata, path, tagged_path) == 0;
+	XmfMp4Metadata_Free(metadata);
+	return success;
+}
+
 static bool write_segments(const char* path, const char* folder_path)
 {
 	uint32_t left_out;
@@ -420,7 +435,7 @@ int main(void)
 	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
 	               save_thumbnail("guide.webm", "guide.png") && cut("guide.webm", "guide-cut.webm") &&
 	               convert("guide.webm", "guide.mp4") && convert_container("guide.mp4", "guide.mkv") &&
-	               write_segments("guide.mp4", "guide-segments") &&
+	               write_segments("guide.mp4", "guide-segments") && change_tags("guide.mp4", "guide-tagged.mp4") &&
 	               hide("guide.webm", "guide-hidden.webm") &&
 	               save_transparent("guide-transparent.webm", pixels) && decode("guide-transparent.webm") > 0 &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&

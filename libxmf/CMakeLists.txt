@@ -16,6 +16,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfRecorder.h
     XmfRedactor.h
     XmfMp4Edit.h
+    XmfMp4Metadata.h
     XmfMp4Reader.h
     XmfMuxer.h
     XmfOpusDecoder.h

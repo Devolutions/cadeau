@@ -19,6 +19,7 @@ Commands:
   check       Tells what is wrong in a recording
   repair      Copies what can be read of a damaged recording
   convert     Copies a recording with another codec
+  tag         Copies an MP4 file with other tags, chapters or covers
   hide        Copies a recording with black areas, or without texts or tags
   verify      Tells whether a signed recording is complete and unchanged
   encrypt     Copies a recording so that only those who have a key can read it
@@ -65,6 +66,34 @@ anyone can write wrong ones. "cadeau verify" checks them.
 
 JSON: times are in nanoseconds and sizes in bytes. New versions can add fields,
 and "version" changes if the others do.
+"#;
+
+pub(crate) const TAG: &str = r#"Copies an MP4 file, or a QuickTime one, with other tags, chapters or covers.
+Nothing is encoded again. "cadeau info" shows the tags and the chapters.
+
+Usage: cadeau tag FILE -o OUTPUT [--set NAME=VALUE]... [--remove NAME]...
+                  [--chapter TIME=TITLE]... [--cover PICTURE]...
+
+Options:
+      --set NAME=VALUE      Adds a tag, or replaces it
+      --remove NAME         Removes a tag
+      --no-tags             Removes all the other tags
+      --chapter TIME=TITLE  Adds a chapter, such as 1:30=Setup. The chapters that
+                            the file has are removed
+      --no-chapters         Removes the chapters
+      --cover PICTURE       Adds a cover from a JPEG, PNG or BMP file. Those that
+                            the file has are removed
+      --no-covers           Removes the covers
+  -o, --output OUTPUT       New file
+      --force               Replaces this file if it exists
+  -h, --help                Prints this text
+
+Names can be anything. Most programs know these ones: TITLE, ARTIST, ALBUM,
+ALBUM_ARTIST, COMPOSER, GENRE, DATE, TRACK and DISC (such as 3/12), COMMENT,
+DESCRIPTION, COPYRIGHT, LYRICS and ENCODER.
+
+An encrypted file does not need its key, and stays encrypted, but anyone can
+read its tags, its chapters and its covers.
 "#;
 
 pub(crate) const EVENTS: &str = r#"Gives the texts of a recording, such as the events that were added to it.

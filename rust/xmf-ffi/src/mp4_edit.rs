@@ -52,7 +52,7 @@ impl Mp4Key {
     }
 }
 
-fn to_edit_code(error: &FileError) -> c_int {
+pub(crate) fn to_edit_code(error: &FileError) -> c_int {
     match error {
         FileError::Open(_) => ERROR_OPEN,
         FileError::Parse(error) => to_code(error),

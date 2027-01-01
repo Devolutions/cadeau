@@ -32,6 +32,7 @@ mod segment;
 mod shorten;
 mod split;
 mod still;
+mod tag;
 mod text;
 mod thumbnails;
 mod units;
@@ -97,6 +98,7 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
             let (help, options) = (help::DECRYPT, encrypt::DECRYPT_OPTIONS);
             command_with(stdout, "decrypt", help, options, rest, encrypt::decrypt)
         }
+        Some("tag") => command_with(stdout, "tag", help::TAG, tag::OPTIONS, rest, tag::run),
         Some("verify") => command_with(stdout, "verify", help::VERIFY, verify::OPTIONS, rest, verify::run),
         _ => {
             let name = text::quoted(command.as_ref());

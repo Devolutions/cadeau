@@ -20,6 +20,8 @@ pub type XmfWebM = c_void;
 
 pub type XmfRecorder = c_void;
 
+pub type XmfMp4Metadata = c_void;
+
 pub type XmfMp4Reader = c_void;
 
 pub type XmfLiveStream = c_void;
@@ -192,6 +194,24 @@ pub mod raw {
             fn XmfRedactor_Run(redactor: *mut XmfRedactor, outputPath: *const c_char, progress: XmfRedactorProgress, context: *mut c_void) -> c_int,
             fn XmfRedactor_GetRemainingTexts(redactor: *const XmfRedactor) -> u64,
             fn XmfRedactor_GetLostPictures(redactor: *const XmfRedactor) -> u64,
+
+            // MP4 metadata
+            fn XmfMp4Metadata_Read(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Metadata,
+            fn XmfMp4Metadata_Free(metadata: *mut XmfMp4Metadata) -> (),
+            fn XmfMp4Metadata_Write(metadata: *const XmfMp4Metadata, inputPath: *const c_char, outputPath: *const c_char) -> c_int,
+            fn XmfMp4Metadata_GetTagCount(metadata: *const XmfMp4Metadata) -> u32,
+            fn XmfMp4Metadata_GetTagName(metadata: *const XmfMp4Metadata, index: u32) -> *const c_char,
+            fn XmfMp4Metadata_GetTagValue(metadata: *const XmfMp4Metadata, index: u32) -> *const c_char,
+            fn XmfMp4Metadata_SetTag(metadata: *mut XmfMp4Metadata, name: *const c_char, value: *const c_char) -> c_int,
+            fn XmfMp4Metadata_RemoveTags(metadata: *mut XmfMp4Metadata, name: *const c_char) -> c_int,
+            fn XmfMp4Metadata_GetChapterCount(metadata: *const XmfMp4Metadata) -> u32,
+            fn XmfMp4Metadata_GetChapter(metadata: *const XmfMp4Metadata, index: u32, start: *mut u64) -> *const c_char,
+            fn XmfMp4Metadata_AddChapter(metadata: *mut XmfMp4Metadata, start: u64, title: *const c_char) -> c_int,
+            fn XmfMp4Metadata_RemoveChapters(metadata: *mut XmfMp4Metadata) -> (),
+            fn XmfMp4Metadata_GetCoverCount(metadata: *const XmfMp4Metadata) -> u32,
+            fn XmfMp4Metadata_GetCover(metadata: *const XmfMp4Metadata, index: u32, size: *mut usize) -> *const u8,
+            fn XmfMp4Metadata_AddCover(metadata: *mut XmfMp4Metadata, data: *const u8, size: usize) -> c_int,
+            fn XmfMp4Metadata_RemoveCovers(metadata: *mut XmfMp4Metadata) -> (),
 
             // MP4 reader
             fn XmfMp4Reader_Open(path: *const c_char, error: *mut c_int) -> *mut XmfMp4Reader,

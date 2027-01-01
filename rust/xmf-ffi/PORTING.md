@@ -479,6 +479,9 @@ are saved with the quality 90. The limit of 1 GiB is for the pixels before the c
 
 ## MP4 reader
 
+`XmfMp4Metadata_*` are new. They call `Description` of `xmf-mp4`. What did not change is not written again, so that a copy keeps what this type does not
+have, such as tags in an unknown form.
+
 `XmfMp4Reader_*` are new. They call `Recording` and `Frames` of `xmf-mp4`, with the structures and errors of `XmfWebMReader`. Sound
 and events are tracks, and an event is given as the WebVTT cue that it is in WebM. The frames of the video have their parameter sets, so
 it has no private data. The index is only read when the file is opened, so there is no `Refresh`.

@@ -12,6 +12,7 @@
 mod assemble;
 mod chapters;
 mod codec;
+mod description;
 mod edit;
 mod encode;
 mod encryption;
@@ -36,6 +37,7 @@ pub use assemble::{
 };
 pub use chapters::Chapter;
 pub use codec::{CodecName, PcmFormat};
+pub use description::Description;
 pub use edit::{CutStart, Mismatch, Part, SplitLimits};
 pub use entry::{AudioSettings, CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry};
 pub use files::{
