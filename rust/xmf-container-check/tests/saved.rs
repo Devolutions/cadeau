@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "recorder")]
 use cadeau as _;
+use xmf_aes as _;
 use xmf_color as _;
 use xmf_container_check::{check_saved, check_saved_writers, Movie};
 use xmf_media as _;
 use xmf_mp4 as _;
+use xmf_sign as _;
 use xmf_webm as _;
 
 /// Compares the differences with those of a file, and writes the new list next to the other files of the tests.
@@ -38,6 +40,7 @@ fn the_writers_have_the_known_differences() {
         "vp9-small-webm.mkv",
         "av1-small-webm.mkv",
         "h264-small.mp4",
+        "vp9-small-secret-webm.mkv",
     ] {
         found.extend(check_saved_writers(&data.join(name), &folder).unwrap());
     }

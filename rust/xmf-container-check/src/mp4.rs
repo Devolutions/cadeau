@@ -219,7 +219,7 @@ pub fn copy_live(input: &Path, output: &Path) -> Result<(), Failure> {
     copy_with(input, |header| Ok(Muxer::new_live(create(output)?, header)?))
 }
 
-fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
+pub(crate) fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(true);
     Ok(BufWriter::new(options.open(path)?))

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::thread;
 
 use crate::cases::Case;
-use crate::script::SMALL;
+use crate::script::{SMALL, SMALL_SECRET};
 use crate::{compare, compare_cut, compare_join, ffprobe, mp4, webm, Difference, Failure, Movie};
 
 /// Where the copy of a part starts and ends, in nanoseconds.
@@ -379,17 +379,18 @@ pub fn save(folder: &Path, output: &Path) -> Result<(), Failure> {
     fs::create_dir_all(folder)?;
     fs::create_dir_all(output)?;
     make_inputs(folder)?;
-    for codec in ["vp8", "vp9", "av1", "h264"] {
-        let (extension, saved) = if codec == "h264" {
+    let recordings = output.join("recordings");
+    fs::create_dir_all(&recordings)?;
+    let names = ["vp8", "vp9", "av1", "h264"].map(|codec| format!("{codec}-{SMALL}"));
+    for name in names.into_iter().chain([format!("vp9-{SMALL_SECRET}")]) {
+        let (extension, saved) = if name.starts_with("h264") {
             ("mp4", ".mp4")
         } else {
             ("webm", "-webm.mkv")
         };
-        let path = folder.join(format!("{codec}-{SMALL}.{extension}"));
+        let path = folder.join(format!("{name}.{extension}"));
         if path.exists() {
-            let recordings = output.join("recordings");
-            fs::create_dir_all(&recordings)?;
-            fs::copy(&path, recordings.join(format!("{codec}-{SMALL}{saved}")))?;
+            fs::copy(&path, recordings.join(format!("{name}{saved}")))?;
         }
     }
     for case in crate::cases::small() {

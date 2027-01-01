@@ -146,7 +146,17 @@ fn track(values: &BTreeMap<&str, &str>) -> Track {
 ///
 /// Fails when `ffprobe` cannot be started, or cannot read the file.
 pub fn read(path: &Path) -> Result<Movie, Failure> {
+    read_with(path, &[])
+}
+
+/// Reads a file without looking into its frames, for those that are encrypted.
+pub(crate) fn read_encrypted(path: &Path) -> Result<Movie, Failure> {
+    read_with(path, &["-fflags", "+noparse"])
+}
+
+fn read_with(path: &Path, options: &[&str]) -> Result<Movie, Failure> {
     let output = Command::new("ffprobe")
+        .args(options)
         .args([
             "-v",
             "error",

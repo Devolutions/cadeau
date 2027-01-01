@@ -315,9 +315,16 @@ fn compare_with(expected: &Movie, actual: &Movie, is_full: bool, max_shift_ns: i
 }
 
 /// Returns where the content of `part` starts in `whole`.
-fn find(whole: &[Packet], part: &[Packet]) -> Option<usize> {
+///
+/// The same content can come several times: this returns the place that has the most packets for which `is_wanted` is true.
+fn find(whole: &[Packet], part: &[Packet], is_wanted: impl Fn(&&Packet) -> bool) -> Option<usize> {
     let is_here = |window: &[Packet]| window.iter().zip(part).all(|(a, b)| a.data == b.data);
-    whole.windows(part.len().max(1)).position(is_here)
+    let windows = whole.windows(part.len().max(1)).enumerate();
+    let places = windows.filter(|(_, window)| is_here(window));
+    let places = places.map(|(first, window)| (window.iter().filter(&is_wanted).count(), first));
+    places
+        .max_by_key(|(count, first)| (*count, core::cmp::Reverse(*first)))
+        .map(|(_, first)| first)
 }
 
 /// Leaves out the pictures that are shown before the key frame `first`, but come after it: they also need the previous ones.
@@ -359,11 +366,11 @@ pub fn compare_cut(whole: &Movie, part: &Movie, start_ns: i64, end_ns: i64) -> V
         }
         let whole_group;
         let mut packets = &track.packets;
-        if track.kind == Some(crate::Kind::Video) && find(packets, &other.packets).is_none() {
+        if track.kind == Some(crate::Kind::Video) && find(packets, &other.packets, is_inside).is_none() {
             whole_group = without_leading_pictures(packets, &other.packets[0]);
             packets = &whole_group;
         }
-        let Some(first) = find(packets, &other.packets) else {
+        let Some(first) = find(packets, &other.packets, is_inside) else {
             report.add("content", "the packets are not those of the file");
             continue;
         };
@@ -422,8 +429,8 @@ pub fn compare_join(single: &Movie, double: &Movie) -> Vec<Difference> {
         }
         // Silence can also fill the time after each of them.
         let second = &other.packets[count..];
-        let start = find(second, &track.packets);
-        let (true, Some(start)) = (find(&other.packets[..count], &track.packets).is_some(), start) else {
+        let start = find(second, &track.packets, |_| true);
+        let (true, Some(start)) = (find(&other.packets[..count], &track.packets, |_| true).is_some(), start) else {
             report.add("content", "the packets are not those of the file");
             continue;
         };

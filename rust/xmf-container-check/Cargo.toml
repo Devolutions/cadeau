@@ -8,7 +8,7 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 authors.workspace = true
-rust-version = "1.84"
+rust-version = "1.89" # For `xmf-aes` and `xmf-sign`.
 publish = false
 
 [lints]
@@ -20,7 +20,9 @@ recorder = ["dep:cadeau"]
 
 [dependencies]
 cadeau = { path = "../cadeau", optional = true }
+xmf-aes = { path = "../xmf-aes" }
 xmf-color = { path = "../xmf-color" }
 xmf-media = { path = "../xmf-media" }
 xmf-mp4 = { path = "../xmf-mp4" }
+xmf-sign = { path = "../xmf-sign" }
 xmf-webm = { path = "../xmf-webm" }

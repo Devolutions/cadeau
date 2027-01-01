@@ -11,15 +11,25 @@ use xmf_webm::{
 };
 
 use crate::movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags};
-use crate::Failure;
+use crate::{protect, Failure};
 
 type Input = Reader<BufReader<File>>;
 
-fn open(path: &Path) -> Result<Input, Failure> {
+/// Opens a file, with its key if it is encrypted.
+pub(crate) fn open(path: &Path) -> Result<Input, Failure> {
+    let mut reader = open_locked(path)?;
+    if let Some(id) = protect::key_id(reader.header()) {
+        reader.add_cipher(&id, protect::cipher(&id).ok_or("unknown key")?);
+    }
+    Ok(reader)
+}
+
+/// Opens a file, without its key.
+pub(crate) fn open_locked(path: &Path) -> Result<Input, Failure> {
     Ok(Reader::new_complete(BufReader::new(File::open(path)?))?)
 }
 
-fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
+pub(crate) fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
     let mut options = File::options();
     let file = options.read(true).write(true).create(true).truncate(true).open(path)?;
     Ok(BufWriter::new(file))
@@ -400,7 +410,20 @@ fn copy_with<W: Write>(
     let mut header = reader.header().clone();
     header.has_sorted_blocks = true;
     let mut latest = vec![0; header.tracks.len()];
+    let key_id = protect::key_id(&header);
+    let last = header.tracks.len().checked_sub(1);
+    let signatures = last.filter(|last| header.tracks[*last].is_signatures());
+    if let Some(signatures) = signatures.and_then(|index| header.track_number(index)) {
+        // The writer makes new ones.
+        reader.set_track_enabled(signatures, false);
+    }
     let mut muxer = create(header)?;
+    if let Some(id) = key_id {
+        muxer.set_cipher(protect::cipher(&id).ok_or("unknown key")?, 1)?;
+    }
+    if signatures.is_some() {
+        muxer.set_signer(protect::signer()?)?;
+    }
     if let Some(duration) = reader.duration_ns() {
         muxer.set_end(duration);
     }
@@ -468,7 +491,7 @@ pub fn remux(input: &Path, output: &Path) -> Result<(), Failure> {
 ///
 /// Fails when the function does.
 pub fn cut(input: &Path, output: &Path, start_ns: u64, end_ns: u64) -> Result<(), Failure> {
-    xmf_webm::cut(&mut open(input)?, start_ns, Some(end_ns), create(output)?)?;
+    xmf_webm::cut(&mut open_locked(input)?, start_ns, Some(end_ns), create(output)?)?;
     Ok(())
 }
 
@@ -478,6 +501,6 @@ pub fn cut(input: &Path, output: &Path, start_ns: u64, end_ns: u64) -> Result<()
 ///
 /// Fails when the function does.
 pub fn join(input: &Path, output: &Path) -> Result<(), Failure> {
-    xmf_webm::join(&mut [open(input)?, open(input)?], create(output)?)?;
+    xmf_webm::join(&mut [open_locked(input)?, open_locked(input)?], create(output)?)?;
     Ok(())
 }

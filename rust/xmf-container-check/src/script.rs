@@ -35,6 +35,10 @@ pub(crate) struct Script {
     pub(crate) has_events: bool,
     pub(crate) has_tags: bool,
     pub(crate) cues_first: bool,
+    pub(crate) is_encrypted: bool,
+    pub(crate) is_signed: bool,
+    /// Time between two key frames, in seconds, or 0 for the one of the recorder, which counts the pictures.
+    pub(crate) key_frame_interval: u64,
 }
 
 impl Script {
@@ -49,6 +53,9 @@ impl Script {
         has_events: false,
         has_tags: false,
         cues_first: false,
+        is_encrypted: false,
+        is_signed: false,
+        key_frame_interval: 1,
     };
 
     /// Returns what a recording has, from its file name without the extension.
@@ -56,7 +63,10 @@ impl Script {
         let codecs = ["vp8-", "vp9-444-", "vp9-", "av1-", "h264-"];
         let name = codecs.iter().find_map(|codec| stem.strip_prefix(codec))?;
         let name = name.strip_suffix("-webm").unwrap_or(name);
-        SCRIPTS.into_iter().find(|script| script.name == name)
+        SCRIPTS
+            .into_iter()
+            .chain(LONG_SCRIPTS)
+            .find(|script| script.name == name)
     }
 
     /// Returns when each picture was given, in milliseconds, with its size.
@@ -76,16 +86,73 @@ impl Script {
     };
 }
 
+const HOUR: Script = Script {
+    name: "hour",
+    size: (160, 96),
+    end: 3_600_000,
+    pictures: (500, 3_600_000),
+    sound: [(0, 3_600_000), (0, 0)],
+    key_frame_interval: 10,
+    ..Script::FULL
+};
+
+/// Recordings of an hour.
+pub(crate) const LONG_SCRIPTS: [Script; 2] = [
+    HOUR,
+    Script {
+        name: "hour-secret",
+        is_encrypted: true,
+        is_signed: true,
+        ..HOUR
+    },
+];
+
 /// Small, for the test that needs no FFmpeg. It has all that a recording can have.
 pub(crate) const SMALL: &str = "small";
 
-pub(crate) const SCRIPTS: [Script; 11] = [
+/// The same, encrypted and signed.
+pub(crate) const SMALL_SECRET: &str = "small-secret";
+
+const SMALL_SCRIPT: Script = Script {
+    name: SMALL,
+    size: (64, 48),
+    second_size: Some((48, 64)),
+    pictures: (200, 3000),
+    sound: [(0, 900), (2000, 2400)],
+    ..Script::FULL
+};
+
+pub(crate) const SCRIPTS: [Script; 16] = [
+    SMALL_SCRIPT,
     Script {
-        name: SMALL,
-        size: (64, 48),
-        second_size: Some((48, 64)),
-        pictures: (200, 3000),
-        sound: [(0, 900), (2000, 2400)],
+        name: SMALL_SECRET,
+        is_encrypted: true,
+        is_signed: true,
+        ..SMALL_SCRIPT
+    },
+    Script {
+        name: "secret",
+        second_size: Some((96, 128)),
+        is_encrypted: true,
+        ..Script::FULL
+    },
+    // There is a signature every 10 seconds.
+    Script {
+        name: "signed",
+        end: 21_000,
+        pictures: (200, 21_000),
+        sound: [(0, 21_000), (0, 0)],
+        is_signed: true,
+        ..Script::FULL
+    },
+    Script {
+        name: "secret-signed",
+        end: 12_000,
+        pictures: (200, 12_000),
+        audio: Some((true, 44_100, 2)),
+        sound: [(0, 5000), (8000, 12_000)],
+        is_encrypted: true,
+        is_signed: true,
         ..Script::FULL
     },
     Script::PLAIN,
@@ -132,6 +199,14 @@ pub(crate) const SCRIPTS: [Script; 11] = [
         name: "short",
         end: 100,
         pictures: (100, 100),
+        ..Script::PLAIN
+    },
+    // The key frames are far from each other.
+    Script {
+        name: "frozen",
+        end: 150_000,
+        pictures: (40_000, 150_000),
+        key_frame_interval: 0,
         ..Script::PLAIN
     },
 ];

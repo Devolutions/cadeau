@@ -1661,9 +1661,11 @@ name = "xmf-container-check"
 version = "0.0.0"
 dependencies = [
  "cadeau",
+ "xmf-aes",
  "xmf-color",
  "xmf-media",
  "xmf-mp4",
+ "xmf-sign",
  "xmf-webm",
 ]
 

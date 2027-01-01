@@ -133,6 +133,17 @@ pub fn check_all(folder: &Path, filter: &str, jobs: usize) -> Result<String, Fai
     Ok(table(&results))
 }
 
+/// Makes files that are long or larger than 4 GB, and compares them and their copies. There must be 30 GB of free space.
+///
+/// # Errors
+///
+/// Fails when the folder cannot be used.
+pub fn check_long(folder: &Path, filter: &str) -> Result<String, Failure> {
+    let results = crate::long::run(folder, filter)?;
+    std::fs::write(folder.join("details.tsv"), details(&results))?;
+    Ok(table(&results))
+}
+
 /// Runs all the writers for the files of a folder, and returns a table of the differences. The copies go to `folder/out`.
 ///
 /// FFmpeg first makes some files there, and each recording with sound and events also gets chapters.

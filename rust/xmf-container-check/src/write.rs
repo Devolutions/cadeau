@@ -14,9 +14,10 @@ use xmf_webm::{SplitLimits, TextCue};
 
 use crate::compare::{compare_encoded, compare_shown};
 use crate::decode::{ffmpeg_pictures, ffmpeg_sound, our_pictures, our_sound, Shown};
+use crate::movie::Data;
 use crate::run::{failure, general, is_expected, make, make_inputs, Finding, Results};
 use crate::script::{Script, EVENTS, TAGS};
-use crate::{cases, compare, compare_cut, compare_join, ffprobe, mp4, webm, Difference, Failure, Movie};
+use crate::{cases, compare, compare_cut, compare_join, ffprobe, mp4, protect, seek, webm, Difference, Failure, Movie};
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -63,7 +64,7 @@ fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "mp4")
 }
 
-fn difference(what: impl Into<String>, detail: impl Into<String>) -> Difference {
+pub(crate) fn difference(what: impl Into<String>, detail: impl Into<String>) -> Difference {
     Difference {
         what: what.into(),
         codec: String::new(),
@@ -73,12 +74,14 @@ fn difference(what: impl Into<String>, detail: impl Into<String>) -> Difference 
 
 /// What both programs found in a file.
 #[derive(Debug, Clone)]
-struct Content {
+pub(crate) struct Content {
     movie: Movie,
     /// `None` when our decoders do not support the codec.
     pictures: Option<Vec<Shown>>,
     /// Number of samples that our decoder gives.
     sound_len: usize,
+    /// Size and checksum of these samples.
+    sound: Data,
     texts: Vec<Text>,
 }
 
@@ -95,8 +98,8 @@ type Text = (u64, String, String);
 /// Returns the texts of a file, as our readers give them.
 fn texts(path: &Path) -> Result<Vec<Text>, Failure> {
     let mut texts = Vec::new();
-    let file = BufReader::new(fs::File::open(path)?);
     if is_mp4(path) {
+        let file = BufReader::new(fs::File::open(path)?);
         let mut frames = xmf_mp4::Recording::parse(file)?.into_frames();
         while let Some(frame) = frames.next_frame()? {
             if let Some((kind, text)) = frame.event() {
@@ -104,8 +107,9 @@ fn texts(path: &Path) -> Result<Vec<Text>, Failure> {
             }
         }
     } else {
-        let mut reader = xmf_webm::Reader::new_matroska(file)?;
-        let is_text = |track: &xmf_webm::Track| matches!(track.codec_id, xmf_webm::CodecId::WebVtt(_));
+        let mut reader = webm::open(path)?;
+        let is_text =
+            |track: &xmf_webm::Track| matches!(track.codec_id, xmf_webm::CodecId::WebVtt(_)) && !track.is_signatures();
         let is_text: Vec<bool> = reader.header().tracks.iter().map(is_text).collect();
         while let Some(packet) = reader.next_frame()? {
             let cue = is_text[usize::from(packet.frame.track.get()) - 1].then(|| TextCue::parse(packet.frame.data));
@@ -186,28 +190,91 @@ fn compare_texts(expected: &[Text], actual: &[Text]) -> Vec<Difference> {
 }
 
 /// Reads a file, and compares FFmpeg with our readers and decoders when it is there.
-fn check(path: &Path, has_ffmpeg: bool, found: &mut Vec<Difference>) -> Result<Option<Content>, Failure> {
-    if has_ffmpeg {
-        return check_with_ffmpeg(path, found);
+pub(crate) fn check(path: &Path, has_ffmpeg: bool, found: &mut Vec<Difference>) -> Result<Option<Content>, Failure> {
+    let mut content = match protect::key_id_of(path) {
+        Err(error) => {
+            found.push(failure("our reader fails", &*error));
+            None
+        }
+        Ok(None) if has_ffmpeg => check_with_ffmpeg(path, found)?,
+        Ok(Some(id)) if has_ffmpeg => {
+            let theirs = ffprobe::read_encrypted(path)?;
+            // Some programs look into the frames before they are decrypted, and must not lose any.
+            let counts = |movie: &Movie| movie.tracks.iter().map(|track| track.packets.len()).collect::<Vec<_>>();
+            let (expected, actual) = (counts(&theirs), counts(&ffprobe::read(path)?));
+            if expected != actual {
+                found.push(difference(
+                    "encrypted frames that FFmpeg drops",
+                    format!("{expected:?} became {actual:?}"),
+                ));
+            }
+            for line in probe_messages(path)?.lines() {
+                // The decoders also say something, since they get encrypted frames.
+                let is_about_file = line.starts_with("[matroska") || line.starts_with("[in#");
+                if is_about_file && !line.contains("Could not find codec parameters") {
+                    found.push(difference(format!("ffprobe says: {}", general(line)), line));
+                }
+            }
+            let content = check_alone(path, found);
+            if let Some(content) = &content {
+                found.extend(protect::compare_encrypted(&theirs, &content.movie, &id));
+                found.extend(protect::compare_with_openssl(path, &theirs, &content.movie, &id)?);
+            }
+            content
+        }
+        Ok(_) => check_alone(path, found),
+    };
+    if let Some(content) = &mut content {
+        protect::remove_signatures(&mut content.movie);
     }
+    Ok(content)
+}
+
+/// Reads a file without FFmpeg.
+fn check_alone(path: &Path, found: &mut Vec<Difference>) -> Option<Content> {
     let movie = if is_mp4(path) {
         mp4::read(path)
     } else {
         webm::read(path)
     };
-    let read = movie.and_then(|movie| Ok((movie, our_pictures(path)?, our_sound(path)?, texts(path)?)));
-    match read {
-        Ok((movie, pictures, sound, texts)) => Ok(Some(Content {
-            movie,
-            pictures,
-            sound_len: sound.unwrap_or_default().len(),
-            texts,
-        })),
+    let movie = match movie {
+        Ok(movie) => movie,
         Err(error) => {
             found.push(failure("our reader fails", &*error));
-            Ok(None)
+            return None;
+        }
+    };
+    let decoded = our_pictures(path).and_then(|pictures| Ok((pictures, our_sound(path)?, texts(path)?)));
+    match decoded {
+        Ok((pictures, sound, texts)) => {
+            let sound = sound.unwrap_or_default();
+            Some(Content {
+                movie,
+                pictures,
+                sound_len: sound.len(),
+                sound: sound_data(&sound),
+                texts,
+            })
+        }
+        Err(error) => {
+            found.push(failure("our decoder fails", &*error));
+            None
         }
     }
+}
+
+/// Reads a file with FFmpeg, which must have nothing to say.
+pub(crate) fn probe(path: &Path, found: &mut Vec<Difference>) -> Result<Movie, Failure> {
+    for line in probe_messages(path)?.lines().take(20) {
+        found.push(difference(format!("ffprobe says: {}", general(line)), line));
+    }
+    found.dedup_by(|a, b| a.what == b.what);
+    ffprobe::read(path)
+}
+
+fn sound_data(samples: &[f32]) -> Data {
+    let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    Data::new(&bytes)
 }
 
 fn check_with_ffmpeg(path: &Path, found: &mut Vec<Difference>) -> Result<Option<Content>, Failure> {
@@ -262,9 +329,11 @@ fn check_with_ffmpeg(path: &Path, found: &mut Vec<Difference>) -> Result<Option<
         found.extend(compare_shown(&their_pictures, pictures));
     }
     let mut sound_len = 0;
+    let mut sound = sound_data(&[]);
     match our_sound(path) {
         Ok(Some(ours)) => {
             sound_len = ours.len();
+            sound = sound_data(&ours);
             found.extend(compare_sound(&their_sound, &ours));
         }
         Ok(None) => {}
@@ -281,6 +350,7 @@ fn check_with_ffmpeg(path: &Path, found: &mut Vec<Difference>) -> Result<Option<
         movie: expected,
         pictures,
         sound_len,
+        sound,
         texts,
     }))
 }
@@ -440,6 +510,22 @@ fn remove_lost(movie: &mut Movie, losses: &Losses) {
     }
 }
 
+fn has_additions(track: &crate::Track) -> bool {
+    track.packets.iter().any(|packet| packet.has_addition)
+}
+
+/// Encryption adds one byte to some packets of Opus, which changes nothing in the sound. Makes them the same again.
+fn without_padding(source: &Movie, mut copy: Movie) -> Movie {
+    for (track, other) in source.tracks.iter().zip(&mut copy.tracks) {
+        for (packet, other) in track.packets.iter().zip(&mut other.packets) {
+            if track.codec == "opus" && other.data.size == packet.data.size + 1 {
+                other.data = packet.data;
+            }
+        }
+    }
+    copy
+}
+
 /// Players use the size of the header before they have a picture.
 fn check_size(content: &Content) -> Option<Difference> {
     let first = content.pictures.as_ref()?.first()?;
@@ -462,6 +548,7 @@ struct Test<'a> {
     source: &'a Path,
     folder: &'a Path,
     has_ffmpeg: bool,
+    is_signed: bool,
     findings: Vec<(String, &'static str, Difference)>,
     count: usize,
 }
@@ -507,6 +594,10 @@ impl Test<'_> {
             found.retain(|found| !is_decoder(&found.what));
         }
         if let Some(content) = &content {
+            found.extend(seek::check(output, &content.movie, self.has_ffmpeg)?);
+            if self.is_signed {
+                found.extend(protect::check_signature(output, step, content.movie.duration_ns)?);
+            }
             found.extend(judge(content));
         }
         self.add(output, step, found);
@@ -518,6 +609,19 @@ impl Test<'_> {
         self.count += 1;
         let mut found = Vec::new();
         let content = check(&source, self.has_ffmpeg, &mut found)?;
+        let is_encrypted = protect::key_id_of(&source).is_ok_and(|id| id.is_some());
+        self.is_signed = protect::is_signed(&source).unwrap_or(false);
+        if let Some(content) = &content {
+            found.extend(seek::check(&source, &content.movie, self.has_ffmpeg)?);
+            if self.is_signed {
+                found.extend(protect::check_signature(&source, "source", content.movie.duration_ns)?);
+                let output = self.output("changed", "webm");
+                found.extend(protect::check_changes(&source, &output, self.has_ffmpeg)?);
+            }
+            if is_encrypted {
+                found.extend(protect::check_refusal(&source)?);
+            }
+        }
         let script = source
             .file_stem()
             .and_then(|stem| Script::find(&stem.to_string_lossy()));
@@ -535,6 +639,12 @@ impl Test<'_> {
             let mut found = compare(movie, &copy.movie, true);
             found.extend(compare_texts(&content.texts, &copy.texts));
             found.extend(compare_sound_len(content.sound_len, copy.sound_len));
+            if content.sound_len == copy.sound_len && content.sound != copy.sound {
+                found.push(difference(
+                    "samples of the copy",
+                    format!("{} became {}", content.sound, copy.sound),
+                ));
+            }
             let copied = copy.pictures.as_ref().unwrap_or(&empty);
             found.extend(compare_sequence(pictures, copied, 1));
             found
@@ -558,13 +668,75 @@ impl Test<'_> {
                 found
             })?;
         }
-        if !pictures.is_empty() {
+        if !is_mp4(&source) && !content.movie.tracks.iter().any(has_additions) {
+            self.change_key(&source, &content, is_encrypted, same)?;
+        }
+        if is_encrypted {
+            self.encode_encrypted(&source);
+        } else if !pictures.is_empty() {
             self.encode(&source, &content, pictures)?;
         }
         if !is_mp4(&source) {
             self.edit(&source, movie, pictures, &extension)?;
         }
         Ok(())
+    }
+
+    /// Encrypts and decrypts a file, and gives it another key.
+    fn change_key(
+        &mut self,
+        source: &Path,
+        content: &Content,
+        is_encrypted: bool,
+        same: impl Fn(&Content) -> Vec<Difference>,
+    ) -> Result<(), Failure> {
+        let keys: &[(&str, Option<usize>)] = if is_encrypted {
+            &[("decrypt", None), ("new-key", Some(1))]
+        } else {
+            &[("encrypt", Some(0))]
+        };
+        // Both are read in the same way, since FFmpeg cannot read the content of one of them.
+        let mut ours = content.clone();
+        ours.movie = webm::read(source)?;
+        protect::remove_signatures(&mut ours.movie);
+        for (step, key) in keys {
+            let output = self.output(step, "webm");
+            let write = |output: &Path| protect::change_key(source, output, *key);
+            self.step(step, &output, write, |copy| {
+                let mut copy = copy.clone();
+                match webm::read(&output) {
+                    Ok(movie) => copy.movie = movie,
+                    Err(error) => return vec![failure("our reader fails", &*error)],
+                }
+                let mut found = compare(&ours.movie, &without_padding(&ours.movie, copy.movie.clone()), true);
+                copy.movie = content.movie.clone();
+                found.extend(same(&copy));
+                found
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the functions that need the pictures refuse an encrypted file.
+    fn encode_encrypted(&mut self, source: &Path) {
+        let output = self.output("convert", "webm");
+        let convert = Converter::open(source)
+            .map_err(Failure::from)
+            .and_then(|mut converter| {
+                let settings = ConverterSettings::new(VideoCodec::Vp8);
+                Ok(converter.run(&output, settings, |_| ControlFlow::Continue(()))?)
+            });
+        let redact = Redactor::open(source).map_err(Failure::from).and_then(|mut redactor| {
+            redactor.add_area(&HIDDEN)?;
+            redactor.run(&output, |_| ControlFlow::Continue(()))?;
+            Ok(())
+        });
+        for (step, is_done) in [("convert", convert.is_ok()), ("redact", redact.is_ok())] {
+            self.count += 1;
+            if is_done {
+                self.add(&output, step, vec![difference("encrypted pictures are used", "")]);
+            }
+        }
     }
 
     /// Runs the functions that encode the pictures again.
@@ -654,7 +826,12 @@ impl Test<'_> {
         // Some files do not start at zero.
         let first = movie.tracks.iter().filter_map(|track| track.packets.first());
         let first_ns = first.map(|packet| packet.time_ns).max().unwrap_or(0);
-        let start = u64::try_from(first_ns / 1_000_000_000).unwrap_or(0) * SECOND;
+        let mut start = u64::try_from(first_ns / 1_000_000_000).unwrap_or(0) * SECOND;
+        let duration_ns = u64::try_from(movie.duration_ns.unwrap_or(0)).unwrap_or(0);
+        let is_long = duration_ns > 600 * SECOND;
+        if is_long {
+            start = duration_ns / SECOND * SECOND - 100 * SECOND;
+        }
         let times = (start + CUT.0, start + CUT.1);
         let part = (i64::try_from(times.0)?, i64::try_from(times.1)?);
         let output = self.output("cut", extension);
@@ -677,7 +854,7 @@ impl Test<'_> {
 
         // Each part has its own findings, and all of them together have the pictures of the source.
         let limits = SplitLimits {
-            max_duration_ns: Some(SECOND),
+            max_duration_ns: Some(if is_long { duration_ns / 4 } else { SECOND }),
             max_size: None,
         };
         let path = |number: usize| self.output(&format!("split{number}"), extension);
@@ -756,6 +933,7 @@ pub fn check_saved_writers(source: &Path, folder: &Path) -> Result<Vec<String>, 
         source,
         folder,
         has_ffmpeg: false,
+        is_signed: false,
         findings: Vec::new(),
         count: 0,
     };
@@ -768,7 +946,7 @@ pub fn check_saved_writers(source: &Path, folder: &Path) -> Result<Vec<String>, 
 }
 
 /// Files that FFmpeg makes, for what the recorder does not write.
-const MADE: [&str; 22] = [
+const MADE: [&str; 30] = [
     "alpha-vp8.webm",
     "chapters.webm",
     "colors-709.webm",
@@ -790,6 +968,14 @@ const MADE: [&str; 22] = [
     "vp8-vorbis.webm",
     "vp9-opus.webm",
     "video-hevc.mkv",
+    "video-vp9-10bit.mkv",
+    "video-vp9-10bit.mp4",
+    "video-vp9-444-10bit.mkv",
+    "video-vp9-12bit.mkv",
+    "video-av1-10bit.mkv",
+    "video-av1-10bit.mp4",
+    "video-hevc-10bit.mkv",
+    "video-h264-10bit.mkv",
     "wide-pixels.webm",
 ];
 
@@ -828,6 +1014,7 @@ pub(crate) fn run(sources: &[PathBuf], folder: &Path, jobs: usize) -> Result<Res
                         source,
                         folder,
                         has_ffmpeg: true,
+                        is_signed: false,
                         findings: Vec::new(),
                         count: 0,
                     };

@@ -5,3 +5,5 @@ split4-vp9-small-webm-mkv.mkv	split	size in the header
 split3-av1-small-webm-mkv.mkv	split	size in the header
 split4-av1-small-webm-mkv.mkv	split	size in the header
 live-h264-small-mp4.mp4	live	times	opus
+split3-vp9-small-secret-webm-mkv.mkv	split	size in the header
+split4-vp9-small-secret-webm-mkv.mkv	split	size in the header

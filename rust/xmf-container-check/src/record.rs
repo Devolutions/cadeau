@@ -3,11 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cadeau::xmf::encryption::EncryptionKey;
 use cadeau::xmf::recorder::{
     AudioSamples, Recorder, RecorderAudio, RecorderAudioFormat, RecorderChroma, RecorderCodec, RecorderResizeMode,
 };
+use cadeau::xmf::signature::SigningKey;
 
-use crate::script::{Script, EVENTS, SCRIPTS, TAGS};
+use crate::protect::{KEYS, SIGNING_KEY};
+use crate::script::{Script, EVENTS, LONG_SCRIPTS, SCRIPTS, TAGS};
 use crate::Failure;
 
 /// Clock of the recorder when a recording starts, in milliseconds.
@@ -67,7 +70,6 @@ fn record(path: &Path, script: &Script, codec: RecorderCodec, chroma: RecorderCh
         .codec(codec)
         .chroma(chroma)
         .resize_mode(RecorderResizeMode::Follow)
-        .key_frame_interval(Duration::from_secs(1))
         .cues_first(script.cues_first)
         .events(script.has_events)
         .current_time(START);
@@ -82,6 +84,16 @@ fn record(path: &Path, script: &Script, codec: RecorderCodec, chroma: RecorderCh
             sample_rate,
             channels,
         });
+    }
+    if script.key_frame_interval > 0 {
+        builder = builder.key_frame_interval(Duration::from_secs(script.key_frame_interval));
+    }
+    if script.is_encrypted {
+        let (id, key) = KEYS[0];
+        builder = builder.encryption(EncryptionKey::new(key, id));
+    }
+    if script.is_signed {
+        builder = builder.signing_key(SigningKey::new(SIGNING_KEY));
     }
     if script.has_tags {
         for (name, value) in TAGS {
@@ -133,11 +145,35 @@ fn record(path: &Path, script: &Script, codec: RecorderCodec, chroma: RecorderCh
 ///
 /// Fails when the recorder does.
 pub fn record_all(folder: &Path) -> Result<Vec<PathBuf>, Failure> {
+    record_scripts(folder, &SCRIPTS, "")
+}
+
+/// Makes the recordings of an hour whose names contain `filter`.
+///
+/// # Errors
+///
+/// Fails when the recorder does.
+pub fn record_long(folder: &Path, filter: &str) -> Result<Vec<PathBuf>, Failure> {
+    record_scripts(folder, &LONG_SCRIPTS, filter)
+}
+
+fn record_scripts(folder: &Path, scripts: &[Script], filter: &str) -> Result<Vec<PathBuf>, Failure> {
     let mut paths = Vec::new();
     for (codec_name, codec, chroma) in CODECS {
-        for script in &SCRIPTS {
-            let extension = if codec == RecorderCodec::H264 { "mp4" } else { "webm" };
+        let is_mp4 = codec == RecorderCodec::H264;
+        // MP4 files cannot be protected.
+        for script in scripts
+            .iter()
+            .filter(|script| !is_mp4 || !(script.is_encrypted || script.is_signed))
+        {
+            let extension = if is_mp4 { "mp4" } else { "webm" };
             let path = folder.join(format!("{codec_name}-{}.{extension}", script.name));
+            let is_chosen = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(filter));
+            if !is_chosen {
+                continue;
+            }
             if !path.exists() {
                 record(&path, script, codec, chroma).map_err(|error| format!("{}: {error}", path.display()))?;
             }

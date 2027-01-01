@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use xmf_color::ChromaFormat;
 use xmf_media::{AudioCodec, AudioDecoder, Picture, VideoDecoder, VideoFile};
 use xmf_mp4::Recording;
-use xmf_webm::{Reader, TrackSettings};
+use xmf_webm::TrackSettings;
 
 use crate::movie::Data;
 use crate::Failure;
@@ -26,7 +26,7 @@ pub(crate) struct Shown {
     pub(crate) luma: Vec<u8>,
 }
 
-/// Returns `None` for more than 8 bits.
+/// Returns `None` for a format that is not known.
 fn shown(picture: &Picture<'_>) -> Option<Shown> {
     let (width, height) = (picture.width as usize, picture.height as usize);
     let chroma = match picture.chroma {
@@ -35,16 +35,26 @@ fn shown(picture: &Picture<'_>) -> Option<Shown> {
         ChromaFormat::I444 => (width, height),
         _ => (0, 0),
     };
+    let sample_len = usize::from(picture.bit_depth.div_ceil(8));
     let mut bytes = Vec::new();
     for (plane, (width, height)) in picture.planes.iter().zip([(width, height), chroma, chroma]) {
         for row in 0..height {
             let start = row * plane.stride;
-            bytes.extend(plane.data.get(start..start + width)?);
+            bytes.extend(plane.data.get(start..start + width * sample_len)?);
         }
     }
     let data = Data::new(&bytes);
-    bytes.truncate(width * height);
-    (picture.bit_depth == 8).then(|| Shown {
+    bytes.truncate(width * height * sample_len);
+    if sample_len == 2 {
+        // Only 8 bits are used to tell how good a picture is.
+        let samples = bytes
+            .chunks_exact(2)
+            .map(|sample| u16::from_ne_bytes([sample[0], sample[1]]));
+        bytes = samples
+            .map(|sample| (sample >> (picture.bit_depth - 8)).to_le_bytes()[0])
+            .collect();
+    }
+    Some(Shown {
         time_ns: i64::try_from(picture.time_ns).unwrap_or(i64::MAX),
         data,
         size: (width, height),
@@ -54,7 +64,11 @@ fn shown(picture: &Picture<'_>) -> Option<Shown> {
 
 /// Decodes the pictures of a file with `xmf-media`. Returns `None` when it does not support the codec.
 pub(crate) fn our_pictures(path: &Path) -> Result<Option<Vec<Shown>>, Failure> {
-    let mut file = match VideoFile::open(path) {
+    let opened = match crate::protect::key_id_of(path)? {
+        Some(id) => VideoFile::open_with_cipher(path, crate::protect::cipher(&id).ok_or("unknown key")?),
+        None => VideoFile::open(path),
+    };
+    let mut file = match opened {
         Err(xmf_media::Error::UnsupportedCodec | xmf_media::Error::NoVideo) => return Ok(None),
         result => result?,
     };
@@ -63,12 +77,12 @@ pub(crate) fn our_pictures(path: &Path) -> Result<Option<Vec<Shown>>, Failure> {
     while let Some(packet) = file.next_packet()? {
         decoder.decode(packet.data, packet.time_ns)?;
         while let Some(picture) = decoder.next_picture() {
-            pictures.push(shown(&picture).ok_or("more than 8 bits")?);
+            pictures.push(shown(&picture).ok_or("a plane is too small")?);
         }
     }
     decoder.flush();
     while let Some(picture) = decoder.next_picture() {
-        pictures.push(shown(&picture).ok_or("more than 8 bits")?);
+        pictures.push(shown(&picture).ok_or("a plane is too small")?);
     }
     Ok(Some(pictures))
 }
@@ -156,7 +170,7 @@ pub(crate) fn our_sound(path: &Path) -> Result<Option<Vec<f32>>, Failure> {
             }
         }
     } else {
-        let mut reader = Reader::new_matroska(BufReader::new(File::open(path)?))?;
+        let mut reader = crate::webm::open(path)?;
         let mut tracks = reader.header().tracks.iter().enumerate();
         let Some((index, track)) = tracks.find(|(_, track)| matches!(track.settings, TrackSettings::Audio(_))) else {
             return Ok(None);

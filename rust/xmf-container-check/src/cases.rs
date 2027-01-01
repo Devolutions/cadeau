@@ -61,7 +61,7 @@ const AAC: &str = "-c:a aac";
 const OPUS: &str = "-c:a libopus";
 
 /// Video encoders, with the weights in MKV, MP4 and MOV. 0 is for what the container cannot have.
-const VIDEO: [(&str, &str, [u8; 3]); 38] = [
+const VIDEO: [(&str, &str, [u8; 3]); 42] = [
     ("h264", H264, [5, 5, 5]),
     ("h264-bframes", H264_B, [5, 5, 5]),
     (
@@ -97,6 +97,26 @@ const VIDEO: [(&str, &str, [u8; 3]); 38] = [
         "vp9-10bit",
         "-c:v libvpx-vp9 -cpu-used 8 -g 25 -profile:v 2 -pix_fmt yuv420p10le",
         [2, 2, 0],
+    ),
+    (
+        "vp9-444-10bit",
+        "-c:v libvpx-vp9 -cpu-used 8 -g 25 -profile:v 3 -pix_fmt yuv444p10le",
+        [1, 1, 0],
+    ),
+    (
+        "vp9-12bit",
+        "-c:v libvpx-vp9 -cpu-used 8 -g 25 -profile:v 2 -pix_fmt yuv420p12le",
+        [1, 1, 0],
+    ),
+    (
+        "av1-10bit",
+        "-c:v libsvtav1 -preset 12 -g 25 -pix_fmt yuv420p10le",
+        [2, 2, 0],
+    ),
+    (
+        "h264-10bit",
+        "-c:v libx264 -preset veryfast -g 25 -bf 0 -pix_fmt yuv420p10le",
+        [1, 1, 1],
     ),
     ("vp8", VP8, [2, 0, 0]),
     ("mpeg4", "-c:v mpeg4 -g 25", [3, 3, 2]),
