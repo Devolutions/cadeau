@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 
 use super::track::{macintosh_language, unpack_language, TrackExtras};
-use super::{Display, MediaKind, SampleEntry, Track};
+use super::{metadata, Display, MediaKind, SampleEntry, Track};
 use crate::boxes::{kind, FourCc};
 use crate::parse::{
-    enable_fragments, read_edits, read_samples, read_tags, Description, Element, Grouping, ParseError, Result, Rules,
-    Source, Tags, TrackSamples,
+    enable_fragments, read_edits, read_samples, Description, Element, Grouping, ParseError, Result, Rules, Source,
+    TrackSamples,
 };
 
 /// Limit on the number of tracks. Files have less than 100 of them.
@@ -83,7 +83,6 @@ impl Description for FullMovie {
             let result = read_header(source, header, &mut movie.info);
             movie.keep_damage(result)?;
         }
-        let mut tags = Tags::default();
         for child in &children {
             match child.kind {
                 kind::TRAK if movie.tracks.len() == MAX_TRACKS => {
@@ -95,16 +94,11 @@ impl Description for FullMovie {
                     let result = movie.read_track(source, *child);
                     movie.keep_damage(result)?;
                 }
-                kind::META | kind::UDTA => {
-                    let result = read_tags(source, *child, &mut tags);
-                    movie.keep_damage(result)?;
-                    movie.extras.push(read_box(source, *child)?);
-                }
                 kind::MVHD | kind::MVEX => {}
                 _ => movie.extras.push(read_box(source, *child)?),
             }
         }
-        movie.tags = tags.merge();
+        movie.tags = metadata::read_tags(&movie.extras);
         if let Some(extension) = find(&children, kind::MVEX) {
             movie.info.is_fragmented = true;
             for track in &mut movie.tracks {

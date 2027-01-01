@@ -248,7 +248,7 @@ fn ignore_damage(result: Result<()>) -> Result<()> {
 
 /// Names and values.
 #[derive(Debug, Default)]
-pub(crate) struct Tags {
+struct Tags {
     tags: Vec<(String, String)>,
     /// Those of the older form.
     old: Vec<(String, String)>,
@@ -256,7 +256,7 @@ pub(crate) struct Tags {
 
 impl Tags {
     /// Returns all of them. Those of the older form are the last ones, without those that both forms have.
-    pub(crate) fn merge(self) -> Vec<(String, String)> {
+    fn merge(self) -> Vec<(String, String)> {
         let Self { mut tags, old } = self;
         for (name, value) in old {
             if !tags.iter().any(|(other, _)| other.eq_ignore_ascii_case(&name)) {
@@ -268,7 +268,7 @@ impl Tags {
 }
 
 /// Reads the tags of a `meta`, or of a `udta` that has one.
-pub(crate) fn read_tags<R: Read + Seek>(source: &mut Source<R>, element: Element, tags: &mut Tags) -> Result<()> {
+fn read_tags<R: Read + Seek>(source: &mut Source<R>, element: Element, tags: &mut Tags) -> Result<()> {
     let meta = match element.kind {
         kind::UDTA => source.find_children(element, [kind::META])?[0],
         _ => Some(element),

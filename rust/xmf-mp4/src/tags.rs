@@ -53,7 +53,7 @@ pub(crate) fn put_tags(out: &mut Vec<u8>, tags: &[(String, String)]) {
     }
 }
 
-fn put_handler(out: &mut Vec<u8>, handler: FourCc, manufacturer: FourCc) {
+pub(crate) fn put_handler(out: &mut Vec<u8>, handler: FourCc, manufacturer: FourCc) {
     put_full_box(out, kind::HDLR, 0, 0, |out| {
         put_u32(out, 0);
         out.extend_from_slice(&handler);

@@ -6,7 +6,7 @@ use std::{error, fmt};
 use super::encode::{encode_file_type, encode_fragment, FragmentPart, OutputMovie, OutputTrack};
 use super::order::{next_track, NextPacket, Position};
 use super::timeline::{Timeline, NORMAL_SPEED};
-use super::{Edit, MediaKind, MovieInfo, Track};
+use super::{chapters, metadata, Chapter, Cover, Edit, MediaKind, MovieInfo, Track};
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
 use crate::index::{Chunk, NewSample, Sample, SampleCursor, SampleIndex};
 use crate::movie::rescale;
@@ -370,6 +370,72 @@ impl<R: Read + Seek> Movie<R> {
         self.contents.tracks.retain(|track| is_kept(&track.track));
     }
 
+    /// Returns the names and the values that tell what the file is.
+    #[must_use]
+    pub fn tags(&self) -> Vec<(String, String)> {
+        metadata::read_tags(&self.contents.extras)
+    }
+
+    /// Replaces all the tags. The names can be anything. Those that iTunes has are `TITLE`, `ARTIST`, `ALBUM`, `ALBUM_ARTIST`,
+    /// `COMPOSER`, `GENRE`, `DATE`, `TRACK` and `DISC` (such as `3/12`), `COMMENT`, `DESCRIPTION`, `COPYRIGHT`, `LYRICS` and `ENCODER`,
+    /// among others.
+    pub fn set_tags(&mut self, tags: &[(String, String)]) {
+        metadata::replace(&mut self.contents.extras, Some(tags), None);
+    }
+
+    /// Returns the pictures that programs show for the file.
+    #[must_use]
+    pub fn covers(&self) -> Vec<Cover<'_>> {
+        metadata::read_covers(&self.contents.extras)
+    }
+
+    /// Replaces these pictures. Programs show the first one.
+    pub fn set_covers(&mut self, covers: &[Cover<'_>]) {
+        metadata::replace(&mut self.contents.extras, None, Some(covers));
+    }
+
+    /// Reads the chapters, which are in a track or in a list.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails.
+    pub fn read_chapters(&mut self) -> Result<Vec<Chapter>, ParseError> {
+        let Self { inputs, contents } = self;
+        let timescale = contents.info.timescale;
+        let tracks = contents.tracks.iter();
+        let tracks = tracks.map(|track| (&track.track, &track.index, track.position(timescale)));
+        chapters::read_all(&contents.extras, tracks, |position, len, buffer| {
+            inputs.read_to(position, len, buffer)
+        })
+    }
+
+    /// Replaces the chapters. They are written both as a track, which Apple programs need, and as a list, which has the first 255 ones.
+    ///
+    /// Those that start after the end are left out.
+    pub fn set_chapters(&mut self, chapters: &[Chapter]) {
+        let Self { inputs, contents } = self;
+        let old = chapters::track_ids(contents.tracks.iter().map(|track| &track.track));
+        contents.tracks.retain(|track| !old.contains(&track.track.id));
+        chapters::forget(&mut contents.tracks);
+        let end_ns = contents.duration_ns();
+        let mut sorted = chapters.to_vec();
+        sorted.retain(|chapter| chapter.start_ns < end_ns);
+        sorted.sort_by_key(|chapter| chapter.start_ns);
+        chapters::replace(&mut contents.extras, &sorted);
+        let id = contents.free_id();
+        let mut memory = Vec::new();
+        if let Some(track) = chapters::track(&sorted, end_ns, id, &mut memory, inputs.end()) {
+            inputs.append(Inputs::new(vec![(0, Storage::Memory(memory))]));
+            chapters::refer(&mut contents.tracks, id);
+            contents.tracks.push(track);
+        }
+    }
+
+    /// Sets when the file was made, in seconds since 1970.
+    pub fn set_date(&mut self, created: Option<i64>) {
+        self.contents.info.created = created;
+    }
+
     /// Returns the number of packets of all the tracks, and the size of their data.
     pub(crate) fn totals(&self) -> (u64, u64) {
         self.contents.totals()
@@ -458,11 +524,15 @@ impl<R: Read + Seek> Inputs<R> {
         self.sources.iter().map(|(_, source)| source.len()).sum()
     }
 
+    /// Returns where the next source starts. The data of two files is never contiguous: at least a byte is between them.
+    fn end(&self) -> u64 {
+        let ends = self.sources.iter().map(|(start, source)| start + source.len() + 1);
+        ends.max().unwrap_or(0)
+    }
+
     /// Adds the files of another movie. Returns what to add to its positions.
     pub(super) fn append(&mut self, other: Self) -> u64 {
-        // The data of two files is never contiguous: at least a byte is between them.
-        let ends = self.sources.iter().map(|(start, source)| start + source.len() + 1);
-        let end = ends.max().unwrap_or(0);
+        let end = self.end();
         let sources = other.sources.into_iter();
         self.sources
             .extend(sources.map(|(start, source)| (start + end, source)));

@@ -288,6 +288,17 @@ fn decode_webvtt(packet: &[u8]) -> Vec<(Option<u32>, Cue)> {
     cues.collect()
 }
 
+/// Returns the text of a packet, without its style.
+pub(in crate::file) fn plain_text(codec: CodecName, packet: &[u8]) -> String {
+    if codec == CodecName::WebVtt {
+        let mut cues = decode_webvtt(packet).into_iter();
+        return cues.next().map(|(_, cue)| cue.text).unwrap_or_default();
+    }
+    let len = packet.get(..2).map_or(0, |len| u16::from_be_bytes([len[0], len[1]]));
+    let text = packet.get(2..).unwrap_or_default();
+    decode_text(&text[..text.len().min(len.into())])
+}
+
 fn decode_timed_text(packet: &[u8]) -> String {
     const STYLE_LEN: usize = 12;
 

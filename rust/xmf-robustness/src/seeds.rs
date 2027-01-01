@@ -1758,6 +1758,57 @@ pub(crate) fn mp4_edits() -> Vec<Seed> {
     ])
 }
 
+/// Tags, covers and chapters, which are read and replaced.
+pub(crate) fn mp4_metadata() -> Vec<Seed> {
+    use xmf_mp4::file::{Chapter, Cover, CoverFormat, Layout, Reader};
+
+    const ALL: u8 = 2 << 6 | 15;
+    const IN_FRAGMENTS: u8 = 16;
+
+    let mut movie = Reader::new(Cursor::new(other_mp4_file(false)))
+        .expect("the file is valid")
+        .into_movie();
+    movie.retain_tracks(|track| !track.entries.iter().any(xmf_mp4::file::SampleEntry::is_encrypted));
+    let tags = [("TITLE", "One"), ("TRACK", "1/2"), ("BPM", "120"), ("Name", "")];
+    movie.set_tags(&tags.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    movie.set_covers(&[Cover {
+        format: CoverFormat::Jpeg,
+        data: &[0xFF, 0xD8, 0xFF, 1],
+    }]);
+    movie.set_chapters(&[
+        Chapter::default(),
+        Chapter {
+            start_ns: 100_000_000,
+            title: "Two".to_owned(),
+        },
+    ]);
+    let files = [
+        movie.write(Vec::new(), Layout::IndexFirst).expect("the movie is valid"),
+        movie
+            .write(Vec::new(), Layout::Fragments { min_duration_ns: 1 })
+            .expect("the movie is valid"),
+    ];
+    let options = [
+        &[3][..],
+        &[3, b'A', b'b', b'c', 0, 0],
+        &[3, b'2', b'/', b'3', 0, 200],
+        &[2, b'7', b'0', 255, 255],
+        &[0, 0, 0, b'P', b'N', b'G'],
+    ]
+    .concat();
+    let options = [&[u8::try_from(options.len()).unwrap_or(0)], &options[..]].concat();
+    let mut seeds = Vec::new();
+    for file in files {
+        for choice in [0, ALL, ALL | IN_FRAGMENTS, 1, 2, 8] {
+            seeds.push(Seed {
+                data: [&[choice], &options[..], &file].concat(),
+                starts: vec![0, 1 + options.len()],
+            });
+        }
+    }
+    seeds
+}
+
 fn mp4_with_options(options: &[&[u8]]) -> Vec<Seed> {
     let mut seeds = Vec::new();
     let files = [

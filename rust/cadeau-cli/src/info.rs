@@ -147,18 +147,18 @@ fn size_of(path: &Path, file: &File) -> Result<u64, Failure> {
 fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
     let failure = |error: xmf_mp4::ParseError| Failure::read(path, &error);
     let size = size_of(path, &file)?;
-    let reader = xmf_mp4::file::Reader::new(&file).map_err(failure)?;
+    let track_count = xmf_mp4::file::Reader::new(&file).map_err(failure)?.tracks().len();
     let recording = match xmf_mp4::Recording::parse(&file) {
         Ok(recording) => {
             let extras = usize::from(recording.audio().is_some()) + usize::from(recording.has_events());
-            if reader.tracks().len() != 1 + extras {
-                return read_any_mp4(path, reader, size);
+            if track_count != 1 + extras {
+                return read_any_mp4(path, &file, size);
             }
             recording
         }
         Err(xmf_mp4::ParseError::Io(error)) => return Err(Failure::read(path, &error)),
         // It does not come from this library.
-        Err(_) => return read_any_mp4(path, reader, size),
+        Err(_) => return read_any_mp4(path, &file, size),
     };
     let dimensions = recording.dimensions();
     let codec = match recording.codec() {
@@ -229,7 +229,9 @@ fn read_mp4(path: &Path, file: File) -> Result<Info, Failure> {
 }
 
 /// Reads a file that other programs made, with any tracks.
-fn read_any_mp4(path: &Path, mut reader: xmf_mp4::file::Reader<&File>, size: u64) -> Result<Info, Failure> {
+fn read_any_mp4(path: &Path, file: &File, size: u64) -> Result<Info, Failure> {
+    let reader = xmf_mp4::file::Reader::new(file);
+    let mut reader = reader.map_err(|error| Failure::read(path, &error))?;
     let mut tracks = Vec::new();
     for (number, track) in (1..=u8::MAX).zip(reader.tracks()) {
         let is_encrypted = track.entries.iter().any(SampleEntry::is_encrypted);
@@ -257,11 +259,13 @@ fn read_any_mp4(path: &Path, mut reader: xmf_mp4::file::Reader<&File>, size: u64
             frames.add(time_ns, 0, packet.is_keyframe, packet.data);
         }
     }
+    let chapters = reader.read_chapters().map_err(|error| Failure::read(path, &error))?;
     let tags = reader.tags().iter().map(|(name, value)| TagInfo {
         name: name.clone(),
         value: value.clone(),
         target: None,
     });
+    let chapters = chapters.into_iter().map(|chapter| (chapter.start_ns, chapter.title));
     Ok(Info {
         container: Container::Mp4,
         is_matroska: false,
@@ -271,7 +275,7 @@ fn read_any_mp4(path: &Path, mut reader: xmf_mp4::file::Reader<&File>, size: u64
         title: None,
         tags: tags.collect(),
         tracks,
-        chapters: Vec::new(),
+        chapters: chapters.collect(),
         attachments: Vec::new(),
         signatures: 0,
         problems: Vec::new(),

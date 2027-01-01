@@ -5,7 +5,7 @@ use std::io::{Read, Seek};
 use super::order::{next_track, NextPacket, Position};
 use super::parse::{FullMovie, FullTrack};
 use super::timeline::Timeline;
-use super::{MediaKind, Movie, MovieInfo, Track};
+use super::{chapters, metadata, Chapter, Cover, MediaKind, Movie, MovieInfo, Track};
 use crate::boxes::kind;
 use crate::movie::rescale;
 use crate::parse::{read_file, ParseError, Source, TrackSamples};
@@ -160,6 +160,25 @@ impl<R: Read + Seek> Reader<R> {
     #[must_use]
     pub fn tags(&self) -> &[(String, String)] {
         &self.tags
+    }
+
+    /// Returns the pictures that programs show for the file.
+    #[must_use]
+    pub fn covers(&self) -> Vec<Cover<'_>> {
+        metadata::read_covers(&self.extras)
+    }
+
+    /// Reads the chapters, which are in a track or in a list. This does not change the next packet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails.
+    pub fn read_chapters(&mut self) -> Result<Vec<Chapter>, ParseError> {
+        let tracks = self.tracks.iter().zip(&self.samples).zip(&self.positions);
+        let tracks = tracks.map(|((track, samples), position)| (track, &samples.index, position.clone()));
+        chapters::read_all(&self.extras, tracks, |position, len, buffer| {
+            self.source.read_to(position, len, buffer)
+        })
     }
 
     /// Returns why a part of the file was not read, or `None` if it was read entirely.

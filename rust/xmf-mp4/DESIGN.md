@@ -155,6 +155,30 @@ the copy starts, so the output does not need to seek.
 `remux_file` reads a file in both ways. It uses `Recording` for what `Muxer` wrote, and `Movie` for the other files, or when a `Recording`
 would lose packets or show what an edit list hides.
 
+## Files made from packets
+
+`MovieBuilder` makes a `Movie` from packets that do not come from an MP4 file, for example from Matroska. It can then be cut, joined
+and written like the others.
+
+- **Codecs.** The configuration is the one of `SampleEntry::decoder_config`, which is also the private data of Matroska. Those of VP8, VP9, AC-3,
+  E-AC-3 and TrueHD come from the first packet, and from each key frame for VP8 and VP9, since the size can change. ProRes, DNxHD, pictures without compression,
+  TTML and old sound codecs are refused.
+- **Data.** A packet is copied in memory, or is a part of the input. A whole Matroska file is then converted without having its data in memory.
+- **Times.** The caller gives the time at which a packet is shown, in the order of decoding. The times of decoding are the same ones, sorted,
+  and early enough for the frames that come after a later one. The edit list hides this delay, and what is before zero.
+- **Texts** can overlap. `tx3g` and `wvtt` have one packet at a time, so a text that lasts longer than another one is in several packets.
+  `CueDecoder` does the opposite.
+
+## Tags, covers and chapters
+
+- **Tags** are read in four forms: the list of iTunes, the one with any names that QuickTime and `Muxer` write, and the texts of older
+  QuickTime files and of phones. The names are the ones that FFmpeg and Matroska use, such as `TITLE`. Each name is there once.
+- **Replacing them** writes the list of iTunes, which most programs read, and removes the other forms. Names that iTunes does not have are
+  in its `----` items. What is not a tag stays.
+- **Chapters** are in a list, `chpl`, or in a track of texts. The track is preferred, because the list has 255 chapters at most, and titles of 255 bytes.
+  Both are written. Apple programs need the track, in the form of QuickTime also in an MP4 file, as FFmpeg does. When the first chapter does not start at
+  zero, the track has an empty title before it, which FFmpeg shows as a chapter.
+
 ## Interrupted recordings
 
 | Interruption | Result |

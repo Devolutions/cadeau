@@ -7,4 +7,5 @@ mod text;
 
 pub use builder::{BuildError, MovieBuilder, NewPacket, NewTrack};
 pub use entry::{FormatError, MediaSettings, TrackFormat, VideoSettings};
+pub(super) use text::plain_text;
 pub use text::{Cue, CueDecoder};

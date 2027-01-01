@@ -16,6 +16,7 @@ mod edit;
 mod encode;
 mod entry;
 mod files;
+mod metadata;
 mod movie;
 mod order;
 mod parse;
@@ -27,10 +28,12 @@ pub use assemble::{
     BuildError, Cue, CueDecoder, FormatError, MediaSettings, MovieBuilder, NewPacket, NewTrack, TrackFormat,
     VideoSettings,
 };
+pub use chapters::Chapter;
 pub use codec::{CodecName, PcmFormat};
 pub use edit::{CutStart, Mismatch, Part, SplitLimits};
 pub use entry::{AudioSettings, CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry};
 pub use files::{copy_file, cut_file, join_files, split_file, CopyOptions, FileError, JoinError};
+pub use metadata::{Cover, CoverFormat};
 pub use movie::{Layout, Movie, WriteError};
 pub use parse::MovieInfo;
 pub use reader::{Packet, Reader};

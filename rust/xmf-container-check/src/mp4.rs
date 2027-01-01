@@ -5,10 +5,10 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
-use xmf_mp4::file::{CodecName, CutStart, MediaKind, Reader, SampleEntry};
+use xmf_mp4::file::{CodecName, CoverFormat, CutStart, MediaKind, Reader, SampleEntry};
 use xmf_mp4::{MovieHeader, Muxer, Recording, VideoTrack};
 
-use crate::movie::{Data, Kind, Movie, Packet, Tags, Track};
+use crate::movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags, Track};
 use crate::webm::{color_names, unix_date_text};
 use crate::Failure;
 
@@ -137,6 +137,25 @@ pub fn read(path: &Path) -> Result<Movie, Failure> {
     };
     if let Some(created) = info.created.filter(|created| *created > 0) {
         movie.tags.insert("CREATION_TIME".to_owned(), unix_date_text(created));
+    }
+    for cover in reader.covers() {
+        let media_type = match cover.format {
+            CoverFormat::Jpeg => "image/mjpeg",
+            CoverFormat::Png => "image/png",
+            _ => "image/bmp",
+        };
+        movie.attachments.push(Attachment {
+            name: "cover".to_owned(),
+            media_type: media_type.to_owned(),
+            data: Data::new(cover.data),
+        });
+    }
+    for chapter in reader.read_chapters()? {
+        movie.chapters.push(Chapter {
+            start_ns: chapter.start_ns.try_into()?,
+            end_ns: None, // Only the start of the next one tells it.
+            tags: Tags::from([("TITLE".to_owned(), chapter.title)]),
+        });
     }
     // FFmpeg gives the text of the chapters as data.
     let chapters: Vec<u32> = reader

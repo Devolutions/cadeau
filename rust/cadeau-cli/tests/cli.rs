@@ -234,6 +234,34 @@ fn info_reads_all_codecs() {
 }
 
 #[test]
+fn info_shows_the_chapters_of_mp4_files() {
+    use xmf_mp4::file::{
+        AudioSettings, Chapter, CodecName, Layout, MovieBuilder, NewPacket, NewTrack, PcmFormat, TrackFormat,
+    };
+
+    let folder = Folder::new("mp4-chapters");
+    let mut builder = MovieBuilder::new();
+    let codec = CodecName::Pcm(PcmFormat::new_integer(16, false));
+    let format = TrackFormat::audio(codec, None, AudioSettings::new(1, 48_000.0));
+    let track = builder.add_track(NewTrack::new(format, 48_000)).unwrap();
+    for time in (0..144_000).step_by(1000) {
+        builder.push(track, &NewPacket::new(time, &[1; 2000])).unwrap();
+    }
+    let mut movie = builder.finish(Cursor::new(Vec::new())).unwrap();
+    let chapters = [(0, "Start"), (1_500 * MS, "Café"), (2_500 * MS, "End")];
+    movie.set_chapters(&chapters.map(|(start_ns, title)| Chapter {
+        start_ns,
+        title: title.to_owned(),
+    }));
+    let path = folder.file("sound.mp4", &movie.write(Vec::new(), Layout::IndexLast).unwrap());
+    let info = with_file("info", &path, &[]);
+    info.check_success();
+    for expected in ["0:00:00.000  Start", "0:00:01.500  Café", "0:00:02.500  End"] {
+        assert!(info.stdout.contains(expected), "{info:?}");
+    }
+}
+
+#[test]
 fn info_reads_mp4_files_of_other_programs() {
     let folder = Folder::new("other-mp4");
     let mut data = recordings::recording(VideoCodec::H264);

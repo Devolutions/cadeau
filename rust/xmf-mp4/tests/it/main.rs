@@ -11,6 +11,7 @@ mod events;
 mod finalize;
 mod foreign;
 mod large;
+mod metadata;
 mod mux;
 mod outputs;
 mod parameter_sets;
