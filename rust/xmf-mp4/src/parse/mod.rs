@@ -88,6 +88,8 @@ pub(crate) struct Movie {
     pub(crate) events: Option<RecordedTrack>,
     /// Names and values.
     pub(crate) tags: Vec<(String, String)>,
+    /// When the file was made, in seconds since 1904, or zero.
+    pub(crate) date: u64,
 }
 
 impl Movie {

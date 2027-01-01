@@ -57,6 +57,7 @@ impl<W: Write> Mp4Writer<W> {
         header.audio = config.sound.and_then(|track| track.codec_private).map(AudioTrack::opus);
         header.events = config.has_events;
         header.tags = config.tags;
+        header.date_utc_ns = config.date_utc_ns;
         Self {
             output: Output::Empty(output),
             create,

@@ -56,7 +56,7 @@ pub struct WriterConfig {
     pub signing_key: Option<Signer>,
     /// Puts the cues before the frames, except in a stream, whose start cannot be changed later.
     pub has_cues_first: bool,
-    /// Date of a WebM file, in nanoseconds since the start of 2001.
+    /// Date of the recording, in nanoseconds since the start of 2001.
     pub date_utc_ns: Option<i64>,
     /// Number of the first track of a WebM file, which should be another one in each file. The next tracks follow. The default is a
     /// random number, but the ones of Rust are not in a browser.

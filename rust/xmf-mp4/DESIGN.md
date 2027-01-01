@@ -217,7 +217,7 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
 - Memory: the current fragment, and the index of a seekable output, which is 4 bytes per frame, 8 more when the duration
   changes, 4 more for a key frame, and 24 per fragment. 10 hours at 30 frames per second make an index of 4.5 MB.
 - 2^26 frames and packets of sound in a file (7 days at 60 frames per second), 1 GiB in a frame, 31 sequence and 255 picture parameter sets.
-- `Muxer` and `Recording` have no reordered frames (B frames), encryption or dates, and no other sound than Opus. The tags have 8 MiB at most.
+- `Muxer` and `Recording` have no reordered frames (B frames) or encryption, and no other sound than Opus. The date is only in `mvhd`, not in the tracks. The tags have 8 MiB at most.
 - `Recording` also reads plain and fragmented files from other writers, with these limits: the first video track, the first sound track
   if it is in Opus, the events and the tags, but not the subtitles. Edit lists only count for the time between the tracks.
 - Sound that comes before the first frame is copied, but `Frames` does not return it, since it has no time.

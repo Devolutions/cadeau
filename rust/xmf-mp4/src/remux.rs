@@ -12,7 +12,7 @@ use crate::event;
 use crate::file::{self, Layout, WriteError};
 use crate::header::{AudioTrack, Colour, Dimensions};
 use crate::index::{Sample, SampleCursor, SampleIndex};
-use crate::movie::{encode_file_type, encode_movie, TrackHeader, TrackKind};
+use crate::movie::{decode_date, encode_file_type, encode_movie, TrackHeader, TrackKind};
 use crate::mux::{Frame, MuxError, Track};
 use crate::opus;
 use crate::parse::{read_recording, Movie, ParseError, RecordedTrack, Source};
@@ -124,6 +124,11 @@ impl<R: Read + Seek> Recording<R> {
         &self.movie.tags
     }
 
+    /// Returns when the recording was made, in nanoseconds since the start of 2001, if the file tells it.
+    pub fn date_utc_ns(&self) -> Option<i64> {
+        decode_date(self.movie.date)
+    }
+
     /// Returns the number of frames of the video that can be read.
     pub fn frame_count(&self) -> u32 {
         self.movie.video.samples.index.len()
@@ -159,8 +164,8 @@ impl<R: Read + Seek> Recording<R> {
             .iter()
             .map(|track| (&track.header, track.samples.index.clone()))
             .collect();
-        let start =
-            encode_start(self.movie.codec, &mut copies, &order, &self.movie.tags).ok_or(MuxError::TooManyFrames)?;
+        let start = encode_start(self.movie.codec, &mut copies, &order, &self.movie.tags, self.movie.date)
+            .ok_or(MuxError::TooManyFrames)?;
         drop(copies);
         output.write_all(&start).map_err(MuxError::Io)?;
 
@@ -244,6 +249,7 @@ fn encode_start(
     tracks: &mut [(&TrackHeader, SampleIndex)],
     order: &[Place],
     tags: &[(String, String)],
+    date: u64,
 ) -> Option<Vec<u8>> {
     let mut start = encode_file_type(codec);
     let data_len = tracks.iter().map(|(_, index)| index.data_len()).sum();
@@ -265,7 +271,7 @@ fn encode_start(
             offset += len;
         }
         let tracks: Vec<_> = tracks.iter().map(|(track, index)| (*track, index)).collect();
-        encode_movie(&tracks, tags)
+        encode_movie(&tracks, tags, date)
     };
     let mut movie = encode_at(0)?;
     // The size of the index depends on whether offsets need 64 bits, and they depend on the size of the index. It can
@@ -574,7 +580,7 @@ mod tests {
         assert!(index.push_sample(10, 40, true));
         let mut tracks = [(&track, index)];
         let order = [Place { track: 0, chunk: 0 }, Place { track: 0, chunk: 1 }];
-        let start = encode_start(Codec::H264, &mut tracks, &order, &[]).expect("start");
+        let start = encode_start(Codec::H264, &mut tracks, &order, &[], 0).expect("start");
         let [(_, index)] = &tracks;
         (index.chunks().iter().map(|chunk| chunk.offset).collect(), start)
     }

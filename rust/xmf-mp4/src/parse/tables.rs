@@ -29,11 +29,15 @@ pub(super) fn read_movie<R: Read + Seek>(source: &mut Source<R>, parent: Element
     let mut events = None;
     let mut tags = Tags::default();
     let mut movie_timescale = 0;
+    let mut date = 0;
     let mut extension = None;
     let mut unsupported = None;
     source.for_each_child(parent.start, parent.end, |source, element| {
         match element.kind {
-            kind::MVHD => movie_timescale = read_timescale(source, element).unwrap_or(0),
+            kind::MVHD => {
+                movie_timescale = read_timescale(source, element).unwrap_or(0);
+                date = read_date(source, element).unwrap_or(0);
+            }
             kind::TRAK => match read_track(
                 source,
                 element,
@@ -68,6 +72,7 @@ pub(super) fn read_movie<R: Read + Seek>(source: &mut Source<R>, parent: Element
         audio,
         events,
         tags: tags.merge(),
+        date,
     };
     if let Some(element) = extension {
         for track in movie.tracks_mut() {
@@ -409,6 +414,17 @@ fn read_track_header<R: Read + Seek>(source: &mut Source<R>, element: Element) -
         height: source.read_u32(offset + 4)?,
     };
     Ok((track_id, display))
+}
+
+/// Returns when the file was made, in seconds since 1904, or zero.
+fn read_date<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<u64> {
+    let is_large = source.read_version(element)?.0 == 1;
+    element.check_len(if is_large { 12 } else { 8 })?;
+    if is_large {
+        source.read_u64(element.start + 4)
+    } else {
+        source.read_u32(element.start + 4).map(u64::from)
+    }
 }
 
 fn read_timescale<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<u32> {

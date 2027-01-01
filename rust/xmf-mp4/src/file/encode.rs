@@ -6,7 +6,7 @@ use super::{Edit, MediaKind, MovieInfo, Track};
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u32, FourCc, BOX_HEADER_LEN};
 use crate::index::{Chunk, NewSample, SampleIndex};
 use crate::movie::{
-    put_chunk_offsets, put_chunk_runs, put_time, rescale, time_version, DELTA_SAMPLE_FLAGS, IDENTITY_MATRIX,
+    put_chunk_offsets, put_chunk_runs, put_dates, put_time, rescale, time_version, DELTA_SAMPLE_FLAGS, IDENTITY_MATRIX,
     KEY_SAMPLE_FLAGS, UNDETERMINED_LANGUAGE,
 };
 use crate::parse::{GroupDescriptions, GroupRuns, Grouping};
@@ -87,11 +87,6 @@ pub(super) fn encode_file_type(info: &MovieInfo, is_fragmented: bool) -> Vec<u8>
 fn encode_date(date: Option<i64>) -> u64 {
     let seconds = date.and_then(|date| date.checked_add(EPOCH_DIFFERENCE));
     seconds.and_then(|seconds| u64::try_from(seconds).ok()).unwrap_or(0)
-}
-
-fn put_dates(out: &mut Vec<u8>, version: u8, date: u64) {
-    put_time(out, version, date); // Creation.
-    put_time(out, version, date); // Modification.
 }
 
 impl OutputMovie<'_> {

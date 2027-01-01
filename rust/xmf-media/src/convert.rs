@@ -44,8 +44,8 @@ pub struct ConverterSettings {
     /// By default, it is half of the processors, and fewer for very large pictures, which need much memory. Long recordings with
     /// several key frames use them best: each thread converts a part of at least one minute.
     pub threads: Option<NonZeroUsize>,
-    /// Date for the new file if the recording has none, which is the case of MP4, in nanoseconds since the start of 2001. MP4 files do not get
-    /// one.
+    /// Date for a new WebM file if it comes from an MP4 file without a date, in nanoseconds since the start of 2001. Otherwise, the new
+    /// file has the date of the recording.
     ///
     /// By default, it is the time of the computer, which is not known in a browser.
     pub date_utc_ns: Option<i64>,
@@ -375,6 +375,7 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
                 FileHeader::WebM(header) => {
                     let mut new = MovieHeader::new(video);
                     Mp4Extras::from_webm(&header).add_to(&mut new);
+                    new.date_utc_ns = header.date_utc_ns;
                     new
                 }
                 FileHeader::Mp4(mut header) => {
@@ -399,7 +400,10 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
             }
             FileHeader::Mp4(movie) => {
                 let mut header = SegmentHeader::new("xmf");
-                header.date_utc_ns = self.encoders.settings.date_utc_ns.or_else(clock::date_utc_ns);
+                header.date_utc_ns = movie
+                    .date_utc_ns
+                    .or(self.encoders.settings.date_utc_ns)
+                    .or_else(clock::date_utc_ns);
                 header.add_track(new)?;
                 add_to_webm(&movie, &mut header)?;
                 Box::new(header)

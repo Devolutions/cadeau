@@ -94,7 +94,7 @@ the sequence header of its first picture. After a change of size, the next key f
 
 H.264 is in MP4, with CABAC, the settings for screens and the rate control that keeps the quality. The muxer keeps a frame until the next
 one, which tells its duration. In a buffer, it is encoded again after 200 ms if there is no other, when the application calls `XmfRecorder_Timeout` as often as
-`XmfRecorder_GetTimeout` tells. Without sound and events, a file has all its frames after each call of `XmfRecorder_Timeout`. Players do not support frames of more than 6 hours, so a picture that stays is encoded
+`XmfRecorder_GetTimeout` tells. Without sound and events, a file has all its frames after each call of `XmfRecorder_Timeout`. The file has the date, as in WebM. Players do not support frames of more than 6 hours, so a picture that stays is encoded
 again every 5 hours. After 41 days, this is taken as an error of the clock. `XmfMp4_Remux` repairs a file that was interrupted, and gives a
 stream an index. It returns the values of `XmfWebMMuxer_Remux`.
 
@@ -547,6 +547,7 @@ RFC 8032 and FIPS 180-4.
 - Pictures with more than 8 bits, 4:4:4 for another codec than VP9, and colors that the codec cannot tell are converted to those of the recorder.
 - The first size stays as it is. Later ones, and all those of H.264, are rounded up to even ones, as in the recorder.
 - The bitrate depends on the size of the pictures and on the settings, and not on the recording.
+- The new file has the date of the recording, in seconds for MP4. A WebM file from an MP4 file without a date gets the time of now.
 - `XmfConverter_Run` has the first callback of the library. It is called on the same thread. `cadeau` and .NET keep a panic or an exception of the application, stop the
   conversion, and raise it again after it.
 - H.264 encoders add key frames when the whole screen changes, so there can be more than the interval asks for.
@@ -565,7 +566,7 @@ reads the recording, writes the new file and tells the progress.
 
 - A part starts at the first key frame that is at least 60 seconds after the start of the last one. This only depends on the recording, so
   the new file is the same with any number of threads. Only the IDs of tracks and the date can change, as between two runs with one
-  thread: when the recording has none, for example in MP4, the new file gets random IDs and the time of now. Shorter parts would start
+  thread: when the recording has none, the new file gets random IDs and the time of now. MP4 files have no IDs. Shorter parts would start
   more encoders: with 30 seconds, AV1 files were 22% larger.
 - By default, there are half as many threads as processors, 8 at most, and fewer when the decoders and encoders would need more than 2 GB,
   or 500 MB in a 32-bit process.

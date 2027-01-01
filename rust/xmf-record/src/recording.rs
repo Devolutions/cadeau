@@ -95,7 +95,7 @@ pub struct RecordingConfig {
     /// The pictures, the sound and the events are then encrypted.
     pub encryption: Option<FileKey>,
     pub signing_key: Option<Signer>,
-    /// Date of a WebM file, in nanoseconds since the start of 2001.
+    /// Date of the recording, in nanoseconds since the start of 2001.
     pub date_utc_ns: Option<i64>,
     /// Number of the first track of a WebM file, which should be another one in each file. The default is a random number, but the ones
     /// of Rust are not in a browser.

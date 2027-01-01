@@ -407,6 +407,42 @@ fn an_interrupted_recording_keeps_its_events_and_its_tags() {
 }
 
 #[test]
+fn files_have_their_date() {
+    const SECOND: i64 = 1_000_000_000;
+    // 1904-01-01 00:00:01, 2000-12-31 23:59:59, 2026-12-31, and after the year 2040, which needs 64 bits.
+    let dates = [-3_061_151_999, -1, 820_454_400, 2_000_000_000].map(|seconds| (Some(seconds * SECOND), seconds));
+    let frames = small_frames(30, 10);
+    for (date, seconds) in dates {
+        let mut header = header();
+        // Files have whole seconds.
+        header.date_utc_ns = date.map(|date| date + SECOND / 2);
+        for file in recordings(&header, &frames, &[], &[], 1200) {
+            // The start of an interrupted file has it too.
+            let interrupted = file[..file.len() * 3 / 4].to_vec();
+            let copy = copy(&file);
+            for file in [file, copy] {
+                let recording = Recording::parse(Cursor::new(&file)).expect("the file is right");
+                assert_eq!(recording.date_utc_ns(), date);
+                let reader = xmf_mp4::file::Reader::new(Cursor::new(&file)).expect("the file is right");
+                assert_eq!(reader.info().created, Some(seconds + 978_307_200));
+            }
+            if let Ok(recording) = Recording::parse(Cursor::new(interrupted)) {
+                assert_eq!(recording.date_utc_ns(), date);
+            }
+        }
+    }
+    // What a file cannot have is as if it was not known.
+    for date in [None, Some(i64::MIN), Some(-3_061_152_001 * SECOND)] {
+        let mut header = header();
+        header.date_utc_ns = date;
+        for file in recordings(&header, &frames, &[], &[], 1200) {
+            let recording = Recording::parse(Cursor::new(file)).expect("the file is right");
+            assert_eq!(recording.date_utc_ns(), None);
+        }
+    }
+}
+
+#[test]
 fn everything_but_the_last_frame_can_be_written() {
     let (frames, packets) = (small_frames(30, 10), packets(30, 55));
     let mut muxer = Muxer::new_live(Pipe::default(), with_events(sound_header())).expect("create muxer");

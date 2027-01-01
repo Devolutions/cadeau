@@ -165,6 +165,31 @@ fn a_new_file_has_the_date_of_the_settings() {
     assert_eq!(copy.header().date_utc_ns, settings.date_utc_ns);
 }
 
+#[test]
+#[cfg_attr(not(feature = "h264"), ignore = "needs H.264")]
+fn copies_have_the_date_of_the_recording() {
+    let convert = |data: &[u8], codec, date_utc_ns| {
+        let mut settings = ConverterSettings::new(codec);
+        settings.date_utc_ns = date_utc_ns;
+        let mut converter = Converter::open(Pieces::source(data)).unwrap();
+        let copy = converter.run_to(Pieces::new(Vec::new()), settings, go_on).unwrap();
+        copy.file.into_inner()
+    };
+    let date_of = |mp4: &[u8]| {
+        let recording = xmf_mp4::Recording::parse(Cursor::new(mp4)).unwrap();
+        recording.date_utc_ns()
+    };
+    let date = Some(12_000_000_000);
+    let other = Some(99_000_000_000);
+    let webm = convert(&recording(VideoCodec::H264), VideoCodec::Vp8, date);
+    let mp4 = convert(&webm, VideoCodec::H264, other);
+    assert_eq!(date_of(&mp4), date);
+    let again = convert(&mp4, VideoCodec::H264, other);
+    assert_eq!(date_of(&again), date);
+    let webm = convert(&again, VideoCodec::Vp8, other);
+    assert_eq!(Reader::new(Cursor::new(webm)).unwrap().header().date_utc_ns, date);
+}
+
 struct NoCipher;
 
 impl FrameCipher for NoCipher {

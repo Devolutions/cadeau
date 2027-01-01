@@ -13,7 +13,7 @@ use std::ffi::{CStr, CString, OsString};
 use std::io::Cursor;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{env, fs, process, thread};
 
 use xmf_ffi::*;
@@ -945,6 +945,10 @@ fn h264_is_in_mp4_files() {
         recorder.uninit();
     };
     record();
+    let recording = xmf_mp4::Recording::parse(fs::File::open(&path).unwrap()).unwrap();
+    let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let age = i64::try_from(now).unwrap() - 978_307_200 - recording.date_utc_ns().unwrap() / 1_000_000_000;
+    assert!((0..600).contains(&age), "{age}");
     let file = Movie::open(&path);
     assert_eq!((&*file.codec, file.size), ("H264", (322, 182))); // The last row is there twice.
     assert_eq!(file.times(), [1, 101, 201, 301, 401, 501, 601, 701]);

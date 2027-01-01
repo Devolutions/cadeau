@@ -27,6 +27,8 @@ pub struct MovieHeader {
     ///
     /// Each name is there once. Programs know few of them: Windows only shows `TITLE` and `COMMENT`.
     pub tags: Vec<(String, String)>,
+    /// When the recording was made, in nanoseconds since the start of 2001, as in WebM files. The file has the second.
+    pub date_utc_ns: Option<i64>,
     /// Duration after which a new fragment starts even without a key frame, in nanoseconds. Defaults to one second.
     ///
     /// An interrupted recording loses about as much.
@@ -47,6 +49,7 @@ impl MovieHeader {
             audio: None,
             events: false,
             tags: Vec::new(),
+            date_utc_ns: None,
             max_fragment_duration_ns: DEFAULT_FRAGMENT_DURATION_NS,
             max_fragment_bytes: DEFAULT_FRAGMENT_BYTES,
         }

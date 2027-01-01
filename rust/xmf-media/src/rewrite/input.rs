@@ -348,6 +348,7 @@ fn movie_header(recording: &Recording<InputFile>) -> MovieHeader {
     header.audio = recording.audio();
     header.events = recording.has_events();
     header.tags = recording.tags().to_vec();
+    header.date_utc_ns = recording.date_utc_ns();
     header
 }
 

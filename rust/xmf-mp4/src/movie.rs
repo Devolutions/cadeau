@@ -174,13 +174,28 @@ pub(crate) fn track_id(position: usize) -> u32 {
     to_u32(position + 1)
 }
 
+/// Seconds from the start of 1904, where the dates of MP4 files start, to the one of 2001.
+const START_OF_2001: i64 = 3_061_152_000;
+
+/// Converts nanoseconds since 2001 to what a file has: seconds since 1904, or zero if the date is not known.
+pub(crate) fn encode_date(date_utc_ns: Option<i64>) -> u64 {
+    let seconds = date_utc_ns.map(|date| date.div_euclid(1_000_000_000) + START_OF_2001);
+    seconds.and_then(|seconds| u64::try_from(seconds).ok()).unwrap_or(0)
+}
+
+/// Does the opposite of [`encode_date`]. Returns `None` if the date is not known, or too far.
+pub(crate) fn decode_date(seconds: u64) -> Option<i64> {
+    let seconds = i64::try_from(seconds).ok().filter(|seconds| *seconds != 0)?;
+    (seconds - START_OF_2001).checked_mul(1_000_000_000)
+}
+
 /// Encodes a `moov` whose samples are in the fragments that follow it. The video is the first track.
-pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, String)]) -> Vec<u8> {
+pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, String)], date: u64) -> Vec<u8> {
     let empty = SampleIndex::default();
     let with_samples: Vec<_> = tracks.iter().map(|track| (*track, &empty)).collect();
     let mut bytes = Vec::new();
     put_box(&mut bytes, kind::MOOV, |out| {
-        put_movie(out, &with_samples);
+        put_movie(out, &with_samples, date);
         put_box(out, kind::MVEX, |out| {
             for (position, track) in tracks.iter().enumerate() {
                 put_full_box(out, kind::TREX, 0, 0, |out| {
@@ -200,10 +215,14 @@ pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, 
 /// Encodes a `moov` that has the position of all the samples. Returns `None` if it is 4 GiB or more.
 ///
 /// The video is the first track.
-pub(crate) fn encode_movie(tracks: &[(&TrackHeader, &SampleIndex)], tags: &[(String, String)]) -> Option<Vec<u8>> {
+pub(crate) fn encode_movie(
+    tracks: &[(&TrackHeader, &SampleIndex)],
+    tags: &[(String, String)],
+    date: u64,
+) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     put_box(&mut bytes, kind::MOOV, |out| {
-        put_movie(out, tracks);
+        put_movie(out, tracks, date);
         put_tags(out, tags);
     });
     u32::try_from(bytes.len()).is_ok().then_some(bytes)
@@ -221,21 +240,21 @@ pub(crate) fn put_time(out: &mut Vec<u8>, version: u8, time: u64) {
     }
 }
 
-fn put_unknown_dates(out: &mut Vec<u8>, version: u8) {
-    put_time(out, version, 0); // Creation.
-    put_time(out, version, 0); // Modification.
+pub(crate) fn put_dates(out: &mut Vec<u8>, version: u8, date: u64) {
+    put_time(out, version, date); // Creation.
+    put_time(out, version, date); // Modification.
 }
 
-fn put_movie(out: &mut Vec<u8>, tracks: &[(&TrackHeader, &SampleIndex)]) {
+fn put_movie(out: &mut Vec<u8>, tracks: &[(&TrackHeader, &SampleIndex)], date: u64) {
     let timescale = tracks.first().map_or(1, |(video, _)| video.timescale);
     let schedules = tracks
         .iter()
         .map(|(track, index)| Schedule::new(track, index, timescale));
     let schedules: Vec<_> = schedules.collect();
     let duration = schedules.iter().map(Schedule::end).max().unwrap_or(0);
-    let version = time_version(duration);
+    let version = time_version(duration.max(date));
     put_full_box(out, kind::MVHD, version, 0, |out| {
-        put_unknown_dates(out, version);
+        put_dates(out, version, date);
         put_u32(out, timescale);
         put_time(out, version, duration);
         put_u32(out, 1 << 16); // Speed.
@@ -264,7 +283,7 @@ fn put_track(out: &mut Vec<u8>, track_id: u32, track: &TrackHeader, index: &Samp
     let is_audio = track.kind == TrackKind::Audio;
     let version = time_version(schedule.end());
     put_full_box(out, kind::TKHD, version, flags, |out| {
-        put_unknown_dates(out, version);
+        put_dates(out, version, 0);
         put_u32(out, track_id);
         put_u32(out, 0);
         put_time(out, version, schedule.end());
@@ -282,7 +301,7 @@ fn put_track(out: &mut Vec<u8>, track_id: u32, track: &TrackHeader, index: &Samp
     put_box(out, kind::MDIA, |out| {
         let version = time_version(index.duration());
         put_full_box(out, kind::MDHD, version, 0, |out| {
-            put_unknown_dates(out, version);
+            put_dates(out, version, 0);
             put_u32(out, track.timescale);
             put_time(out, version, index.duration());
             put_u16(out, UNDETERMINED_LANGUAGE);
