@@ -65,6 +65,8 @@ pub const XMF_RECORDER_AUDIO_F32: u32 = 2;
 pub const XMF_WEBM_REMUX_CUES_FIRST: u32 = 1;
 /// Copies all the video and audio tracks, and all their settings.
 pub const XMF_WEBM_REMUX_KEEP_ALL: u32 = 2;
+/// Also copies what only Matroska files have.
+pub const XMF_WEBM_REMUX_KEEP_MATROSKA: u32 = 4;
 
 /// The index is at the start of the file.
 pub const XMF_MP4_LAYOUT_INDEX_FIRST: u32 = 1;

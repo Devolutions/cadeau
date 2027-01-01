@@ -3,6 +3,10 @@
 //! The frames are copied, and not encoded again: this is fast, and loses no quality. Video, sound, text tracks, chapters and tags
 //! are kept. An output cannot be one of the inputs. After an error, it can be incomplete.
 //!
+//! When the name of the output ends with `.mkv`, `.mka`, `.mks` or `.mk3d`, the copy of a Matroska file is one too, with all its tracks,
+//! attached files and lists of chapters. Otherwise it only has what WebM allows, and nothing tells which tracks are left out. This is also
+//! true for [`webm_repair`](super::webm_repair) and [`webm_shorten`](super::webm_shorten).
+//!
 //! Encrypted files do not need their key: the copy has the same frames, which need the same key. If their packets of sound do not
 //! all last the same, the sound can end a little too early or too late.
 

@@ -12,7 +12,12 @@
  * and tags are kept. Files whose frames are compressed are refused. Times are in nanoseconds. Paths are in UTF-8. An
  * output cannot be one of the inputs. After an error, it can be incomplete.
  *
- * Matroska files (.mkv) can have pictures that come after later ones, such as the B-frames of H.264. When the last pictures of a
+ * When the name of the output ends with ".mkv", ".mka", ".mks" or ".mk3d", the copy of a Matroska file is one too, with all its
+ * tracks, attached files and lists of chapters. Otherwise it only has what WebM allows, and nothing tells which tracks are left
+ * out: XmfWebM_ConvertContainer gives their number, and XmfWebMReader their list. This is also true for the functions of
+ * XmfWebMRepair.h and XmfWebMShorten.h.
+ *
+ * Matroska files can have pictures that come after later ones, such as the B-frames of H.264. When the last pictures of a
  * cut need some from after its end, the copy has these too, marked as invisible. Not all players know this mark, and these can
  * show them for a fraction of a second.
  *

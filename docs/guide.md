@@ -872,6 +872,9 @@ fonts and covers, and all the lists of chapters. The name of the output tells it
 cadeau cut film.mkv --start 10:00 --end 12:00 -o part.mkv
 ```
 
+The functions that cut, join, split, shorten and repair do the same in C, Rust and .NET. `XmfWebMMuxer_RemuxEx` has the flag
+`XMF_WEBM_REMUX_KEEP_MATROSKA` for it.
+
 `XmfWebMReader` reads `.mkv` files directly, also with H.264, SRT and attached files.
 
 ## Repair

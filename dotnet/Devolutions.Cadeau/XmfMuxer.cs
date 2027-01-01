@@ -18,6 +18,12 @@ namespace Devolutions.Cadeau
         /// Copies all the video and audio tracks, and all their settings such as the display size and the language.
         /// </summary>
         KeepAll = 2,
+
+        /// <summary>
+        /// Also copies what only Matroska files have, such as H.264 video, any subtitles and attached files. The copy of a Matroska
+        /// file is then one too, so its name should end with ".mkv". This changes nothing for a WebM file.
+        /// </summary>
+        KeepMatroska = 4,
     }
 
     /// <summary>Repairs MP4 recordings.</summary>

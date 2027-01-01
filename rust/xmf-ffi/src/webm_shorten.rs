@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int};
 use core::ptr;
 
 use xmf_media::{ActivityDetector, Silence};
-use xmf_webm::{shorten_file, Packet, Part, Track};
+use xmf_webm::{shorten_file_with, FileOptions, Packet, Part, Track};
 
 use crate::webm_edit::to_edit_code;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL};
@@ -48,7 +48,8 @@ pub unsafe extern "C" fn XmfWebM_ShortenFile(
             Silence::Quiet
         });
         let is_active = |track: &Track, packet: Packet<'_>| detector.is_active(track, &packet);
-        shorten_file(input, output, max_pause, is_active).map_err(|error| to_edit_code(&error))
+        let options = FileOptions::from_output(&output);
+        shorten_file_with(input, output, max_pause, is_active, options).map_err(|error| to_edit_code(&error))
     });
     let parts: Vec<Part> = match result {
         Ok(parts) => parts,

@@ -10,6 +10,8 @@
  *
  * XmfWebMMuxer_RemuxEx is enough for a recording that was only interrupted. These functions also go on after a part that is
  * damaged or missing in the middle of the file.
+ *
+ * XmfWebMEdit.h tells what the copy of a Matroska file (.mkv) has.
  */
 
 /** What is wrong in a file. More values can come later. */

@@ -6,8 +6,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use xmf_webm::{
-    convert_file_to_webm, cut_file, join_files, split_file, JoinError, Mismatch, RemuxError, SplitLimits,
-    UnsupportedTracks,
+    convert_file_to_webm, cut_file_with, join_files_with, split_file_with, FileOptions, JoinError, Mismatch,
+    RemuxError, SplitLimits, UnsupportedTracks,
 };
 
 use crate::webm_reader::{to_code, Inflate};
@@ -55,7 +55,8 @@ pub unsafe extern "C" fn XmfWebM_CutFile(
         // SAFETY: Same contract.
         let output = unsafe { path::from_c(output_path) }.ok_or(ERROR_ARGUMENT)?;
         let end = Some(end).filter(|end| *end != 0);
-        cut_file(input, output, start, end).map_err(|error| to_edit_code(&error))
+        let options = FileOptions::from_output(&output);
+        cut_file_with(input, output, start, end, options).map_err(|error| to_edit_code(&error))
     });
     match result {
         Ok(part) => {
@@ -84,7 +85,8 @@ pub unsafe extern "C" fn XmfWebM_JoinFiles(
     failed_input: *mut u32,
 ) -> c_int {
     let join = |inputs: &[PathBuf], output| {
-        join_files(inputs, output).map_err(|JoinError { input, error, .. }| (to_edit_code(&error), input))
+        let options = FileOptions::from_output(&output);
+        join_files_with(inputs, output, options).map_err(|JoinError { input, error, .. }| (to_edit_code(&error), input))
     };
     // SAFETY: Same contract.
     unsafe { join_paths(input_paths, count, output_path, starts, failed_input, join) }
@@ -156,7 +158,8 @@ pub unsafe extern "C" fn XmfWebM_SplitFile(
             max_duration_ns: Some(max_duration).filter(|max| *max != 0),
             max_size: Some(max_size).filter(|max| *max != 0),
         };
-        split_file(input, limits, |number| numbered(output, number))
+        let options = FileOptions::from_output(output);
+        split_file_with(input, limits, |number| numbered(output, number), options)
             .map(|parts| parts.len())
             .map_err(|error| to_edit_code(&error))
     };

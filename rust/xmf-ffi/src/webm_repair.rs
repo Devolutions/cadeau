@@ -7,8 +7,7 @@ use std::path::PathBuf;
 
 use xmf_media::PictureChecker;
 use xmf_webm::{
-    repair_file, repair_file_and_check_pictures, repair_file_without_invalid_pictures, Packet, Problem, ProblemKind,
-    Recovery, RemuxError, Track,
+    repair_file_with, FileOptions, InvalidPictures, Packet, Problem, ProblemKind, Recovery, RemuxError, Track,
 };
 
 use crate::webm_edit::to_edit_code;
@@ -152,15 +151,16 @@ pub unsafe extern "C" fn XmfWebM_RepairFile(
         };
         let header = header.as_deref();
         let mut checker = PictureChecker::new();
-        let is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
-        let result = match flags {
-            0 => repair_file(input, output, header),
-            CHECK_PICTURES => repair_file_and_check_pictures(input, output, header, is_right),
-            CHECK_AND_LEAVE_OUT_PICTURES => repair_file_without_invalid_pictures(input, output, header, is_right),
+        let mut is_right = |track: &Track, packet: Packet<'_>| checker.is_right(track, &packet);
+        let pictures = match flags {
+            0 => InvalidPictures::Unchecked,
+            CHECK_PICTURES => InvalidPictures::Find(&mut is_right),
+            CHECK_AND_LEAVE_OUT_PICTURES => InvalidPictures::LeaveOut(&mut is_right),
             // Damaged pictures are only known when they are checked.
             _ => return Err(ERROR_ARGUMENT),
         };
-        result.map_err(|error| to_edit_code(&error))
+        let options = FileOptions::from_output(&output);
+        repair_file_with(input, output, header, options, pictures).map_err(|error| to_edit_code(&error))
     });
     // SAFETY: Same contract.
     unsafe { give(result, problems, capacity) }

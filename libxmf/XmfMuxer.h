@@ -22,6 +22,13 @@ typedef enum
 	 * chapters, and the tags that are after the frames.
 	 */
 	XMF_WEBM_REMUX_KEEP_ALL = 2,
+
+	/**
+	 * Also copies what only Matroska files (.mkv) have, such as H.264 video, any subtitles and attached files.
+	 *
+	 * The copy of a Matroska file is then one too, so its name should end with ".mkv". This changes nothing for a WebM file.
+	 */
+	XMF_WEBM_REMUX_KEEP_MATROSKA = 4,
 } XmfWebMRemuxFlags;
 
 #ifdef __cplusplus

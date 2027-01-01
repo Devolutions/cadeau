@@ -6,6 +6,7 @@ use std::path::Path;
 use xmf_sys::{
     XmfMp4_Remux, XmfWebMMuxer, XmfWebMMuxer_Free, XmfWebMMuxer_New, XmfWebMMuxer_RemuxEx, XMF_MUXER_FILE_OPEN_ERROR,
     XMF_MUXER_MUXER_ERROR, XMF_MUXER_PARSER_ERROR, XMF_WEBM_REMUX_CUES_FIRST, XMF_WEBM_REMUX_KEEP_ALL,
+    XMF_WEBM_REMUX_KEEP_MATROSKA,
 };
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,10 @@ pub struct WebmRemuxOptions {
     ///
     /// Otherwise, the frames of all the tracks of a type go to the last one.
     pub keep_all: bool,
+    /// Also copies what only Matroska files have, such as H.264 video, any subtitles and attached files.
+    ///
+    /// The copy of a Matroska file is then one too, so its name should end with `.mkv`. This changes nothing for a WebM file.
+    pub keep_matroska: bool,
 }
 
 /// Does the same as [`webm_remux`], with options.
@@ -110,6 +115,9 @@ impl WebMMuxer {
         }
         if options.keep_all {
             flags |= XMF_WEBM_REMUX_KEEP_ALL;
+        }
+        if options.keep_matroska {
+            flags |= XMF_WEBM_REMUX_KEEP_MATROSKA;
         }
 
         // SAFETY: input_path and output_path are valid C strings (null-terminated char arrays).

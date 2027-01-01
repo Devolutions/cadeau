@@ -109,13 +109,13 @@ fn recordings_are_remuxed_with_options() {
     // The first positions are in the seek head.
     let last_position = |file: &[u8], bytes: &[u8]| file.windows(bytes.len()).rposition(|window| window == bytes);
 
-    assert_eq!(remux(4), (1, Vec::new()));
-    for flags in 0..4 {
+    assert_eq!(remux(8), (1, Vec::new()));
+    for flags in 0..8 {
         let (result, file) = remux(flags);
         assert_eq!(result, 0);
         let is_cues_first = last_position(&file, CUES) < last_position(&file, CLUSTER);
         assert_eq!(is_cues_first, flags & 1 != 0, "{flags}");
-        assert_eq!(last_position(&file, b"fre").is_some(), flags & 2 != 0, "{flags}");
+        assert_eq!(last_position(&file, b"fre").is_some(), flags & 6 != 0, "{flags}");
     }
 }
 

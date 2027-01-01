@@ -12,6 +12,9 @@ const CUES_FIRST: u32 = 1;
 /// Copies all the video and audio tracks, with all their settings.
 const KEEP_ALL: u32 = 2;
 
+/// Also copies what only Matroska files have.
+const KEEP_MATROSKA: u32 = 4;
+
 /// Repairs recordings. It has no state, so the only instance is shared.
 pub struct XmfWebMMuxer(());
 
@@ -45,7 +48,8 @@ pub unsafe extern "C" fn XmfWebMMuxer_Remux(
 }
 
 /// Does the same as [`XmfWebMMuxer_Remux`], with options: 1 to put the index before the frames, so that players can seek as
-/// soon as they have the start of the file, and 2 to copy all the video and audio tracks with all their settings.
+/// soon as they have the start of the file, 2 to copy all the video and audio tracks with all their settings, and 4 to also copy
+/// what only Matroska files have.
 ///
 /// Also returns 1 if `flags` has other bits, and -1011 if frames are compressed, or encrypted in another way than WebM
 /// allows.
@@ -73,12 +77,13 @@ pub unsafe extern "C" fn XmfWebMMuxer_RemuxEx(
         let (Some(input), Some(output)) = (input, output) else {
             return OPEN_ERROR;
         };
-        if flags & !(CUES_FIRST | KEEP_ALL) != 0 {
+        if flags & !(CUES_FIRST | KEEP_ALL | KEEP_MATROSKA) != 0 {
             return OTHER_ERROR;
         }
         let mut options = RemuxOptions::default();
         options.cues_first = flags & CUES_FIRST != 0;
         options.keep_all = flags & KEEP_ALL != 0;
+        options.keep_matroska = flags & KEEP_MATROSKA != 0;
 
         match remux_file_with(input, output, options) {
             Ok(()) => 0,

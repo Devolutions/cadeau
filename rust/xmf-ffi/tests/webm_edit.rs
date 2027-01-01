@@ -8,13 +8,13 @@ use core::ffi::c_char;
 use core::ptr;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, process};
 
 use xmf_ffi::*;
 use xmf_webm::{
-    remux_file_changed, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Reader, RemuxOptions,
-    SegmentHeader, Track,
+    remux_file_changed, Attachment, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader,
+    RemuxOptions, SegmentHeader, Track,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -85,6 +85,92 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes 4 seconds of VP8 and of subtitles that WebM does not allow, with an attached file.
+fn write_film(path: &Path) {
+    let mut header = SegmentHeader::new("tests");
+    header.is_matroska = true;
+    let video = header
+        .add_track(Track::video(CodecId::Vp8, Dimensions::new(64, 48)))
+        .unwrap();
+    let text = header.add_track(Track::subtitles("S_TEXT/ASS")).unwrap();
+    let mut muxer = Muxer::new_seekable(File::create(path).unwrap(), header).unwrap();
+    muxer
+        .write_attachments(&[Attachment::new("a.ttf", "font/ttf", 4)], |_, _, buffer| {
+            buffer.fill(7);
+            Ok(buffer.len())
+        })
+        .unwrap();
+    for index in 0..4 {
+        for (track, data) in [(video, &[7; 100][..]), (text, b"0,0,Default,,0,0,0,,text")] {
+            let frame = Frame {
+                track,
+                timestamp_ns: index * SECOND,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data,
+            };
+            let mut packet = Packet::new(frame);
+            packet.duration_ns = Some(SECOND);
+            muxer.write_packet(packet).unwrap();
+        }
+    }
+    muxer.finalize().unwrap();
+}
+
+#[test]
+fn the_name_of_the_copy_tells_what_it_has() {
+    let dir = TempDir::new("matroska");
+    write_film(&dir.0.join("film.mkv"));
+    let input = dir.path("film.mkv");
+    for (name, is_complete) in [("a.mkv", true), ("b.MKA", true), ("c.webm", false), ("mkv", false)] {
+        let output = dir.path(name);
+        let (input, output) = (input.as_ptr(), output.as_ptr());
+        let check = |name: &str| {
+            let path = dir.0.join(name);
+            let reader = Reader::new_complete(File::open(&path).unwrap()).unwrap();
+            let is_matroska = reader.is_matroska();
+            let found = (is_matroska, reader.header().tracks.len(), reader.attachments().len());
+            let expected = if is_complete { (true, 2, 1) } else { (false, 1, 0) };
+            assert_eq!(found, expected, "{name}");
+            fs::remove_file(path).unwrap();
+        };
+        let result = unsafe { XmfWebM_CutFile(input, output, SECOND, 0, ptr::null_mut()) };
+        assert_eq!(result, 0);
+        check(name);
+        let (inputs, starts) = ([input, input], ptr::null_mut());
+        let result = unsafe { XmfWebM_JoinFiles(inputs.as_ptr(), 2, output, starts, ptr::null_mut()) };
+        assert_eq!(result, 0);
+        check(name);
+        // With 3, the pictures are left out, since they are not valid.
+        for flags in [0, 1] {
+            let result = unsafe { XmfWebM_RepairFile(input, output, ptr::null(), flags, ptr::null_mut(), 0) };
+            assert!(result >= 0, "{result}");
+            check(name);
+        }
+        let result = unsafe { XmfWebM_ShortenFile(input, output, SECOND, 0, ptr::null_mut(), 0) };
+        assert!(result >= 0, "{result}");
+        check(name);
+        if let Some((start, extension)) = name.split_once('.') {
+            let result = unsafe { XmfWebM_SplitFile(input, output, 2 * SECOND, 0) };
+            assert_eq!(result, 2);
+            check(&format!("{start}-1.{extension}"));
+            check(&format!("{start}-2.{extension}"));
+        }
+        // The function of the muxer does not look at the name.
+        for (flags, expected) in [(0, (false, 1, 0)), (2, (false, 1, 0)), (4, (true, 2, 1))] {
+            let result = unsafe { XmfWebMMuxer_RemuxEx(ptr::null_mut(), input, output, flags) };
+            assert_eq!(result, 0);
+            let reader = Reader::new_complete(File::open(dir.0.join(name)).unwrap()).unwrap();
+            let found = (
+                reader.is_matroska(),
+                reader.header().tracks.len(),
+                reader.attachments().len(),
+            );
+            assert_eq!(found, expected, "{name} {flags}");
+        }
     }
 }
 

@@ -401,6 +401,10 @@ $env:XMF_FUZZ_COUNT = 5000; $env:XMF_FUZZ_SEED = 7; cargo test --release -p xmf-
 `XmfWebM_CutFile`, `XmfWebM_JoinFiles` and `XmfWebM_SplitFile` are new. They call `cut_file`, `join_files` and `split_file` of `xmf-webm`,
 see its notes.
 
+When the name of the output ends with `.mkv`, `.mka`, `.mks` or `.mk3d`, these functions, `XmfWebM_RepairFile` and `XmfWebM_ShortenFile` copy
+all that a Matroska file has, like the command line tool (`FileOptions::from_output`). `XmfWebMMuxer_RemuxEx` has the flag
+`XMF_WEBM_REMUX_KEEP_MATROSKA` for it and does not look at the name, since `XmfWebMMuxer_Remux` must do the same as in libxmf.
+
 `XmfWebM_ConvertContainer` is new too, and calls `convert_file_to_webm`. The kind of container is an argument, so that others can be added.
 
 ## Editing MP4 files
