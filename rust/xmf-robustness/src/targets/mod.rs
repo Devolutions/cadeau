@@ -9,13 +9,14 @@ mod redact;
 mod rewrite;
 mod signature;
 mod sound;
+mod still;
 mod video;
 mod webm;
 
 use crate::{seeds, Target};
 
 /// All the targets.
-pub static TARGETS: [Target; 29] = [
+pub static TARGETS: [Target; 30] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -45,4 +46,5 @@ pub static TARGETS: [Target; 29] = [
     Target::new("media-rewrite", seeds::media_rewrite, rewrite::rewrite),
     Target::new("media-redact", seeds::media_redact, redact::redact),
     Target::new("media-convert", seeds::media_convert, redact::convert),
+    Target::new("media-still", seeds::media_still, still::still),
 ];

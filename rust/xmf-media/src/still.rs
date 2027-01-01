@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use xmf_webm::{CodecId, FrameCipher, Packet, Track, TrackNumber};
 
 use crate::rewrite::{Input, InputPacket};
-use crate::{ActivityDetector, ChangeDetector, FileSource, RewriteError, Silence};
+use crate::{ActivityDetector, ChangeDetector, Error, FileSource, RewriteError, Silence};
 
 /// Part of a recording. The times are in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -330,15 +330,24 @@ impl Pictures {
             if needs_key_frame || !index.is_some_and(|index| is_needed.get(index) == Some(&true)) {
                 return Ok(());
             }
+            let mut take = |waiting: &mut BTreeSet<u64>, time_ns, is_changed| {
+                waiting.remove(&time_ns);
+                if is_changed {
+                    pictures.changed.push(point(time_ns));
+                }
+            };
+            if packet.is_key_frame {
+                // As for a player that starts here.
+                detector
+                    .restart(|time_ns, is_changed| take(&mut waiting, time_ns, is_changed))
+                    .map_err(Error::Decode)?;
+            }
             waiting.insert(time_ns);
             // The detector does not know the data next to a packet, such as the transparency.
             let is_right = packet.additions.is_empty()
                 && detector
                     .check(packet.data, time_ns, |time_ns, is_changed| {
-                        waiting.remove(&time_ns);
-                        if is_changed {
-                            pictures.changed.push(point(time_ns));
-                        }
+                        take(&mut waiting, time_ns, is_changed);
                     })
                     .is_ok();
             if !is_right {

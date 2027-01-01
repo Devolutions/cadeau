@@ -4,8 +4,10 @@ use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
 
+use xmf_color::{Plane, Size};
 use xmf_h264::access_units;
 use xmf_image::{EncodeOptions, ImageFormat, ImageView, LossyQuality, WebPCompression};
+use xmf_media::{webm_track, Chroma, Colors, EncoderInput, EncoderSettings, VideoCodec, VideoEncoder};
 use xmf_opus::{Channels, SampleRate, StreamHeader};
 use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
 use xmf_webm::{
@@ -1283,7 +1285,146 @@ fn layered(is_opaque: bool) -> Vec<u8> {
 }
 
 pub(crate) fn media_convert() -> Vec<Seed> {
-    videos_with(&[&[0, 4, 200], &[1, 8, 20], &[2, 1, 60], &[3, 4, 30]])
+    let mut seeds = videos_with(&[&[0, 4, 200], &[1, 8, 20], &[2, 1, 60], &[3, 4, 30]]);
+    // Each group of pictures is long enough to be encoded by another thread.
+    let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
+    for (codec, options) in codecs
+        .into_iter()
+        .zip([[1, 219, 30], [3, 229, 90], [0, 239, 60], [2, 235, 7]])
+    {
+        seeds.push(Seed {
+            data: [&options[..], &meeting(codec, 12_000 * MS)].concat(),
+            starts: vec![0, options.len()],
+        });
+    }
+    seeds
+}
+
+pub(crate) fn media_still() -> Vec<Seed> {
+    let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
+    codecs
+        .into_iter()
+        .map(|codec| meeting(codec, 200 * MS))
+        .flat_map(|file| [[0, 20], [1, 45]].map(|options| [&options[..], &file].concat()))
+        .map(|data| Seed {
+            data,
+            starts: vec![0, 2],
+        })
+        .collect()
+}
+
+/// Number of pictures of a [`meeting`]. Every sixth one is a key frame.
+const MEETING_LEN: usize = 24;
+
+/// Makes a recording where nothing happens most of the time: MP4 for H.264, and WebM for the others.
+///
+/// The picture changes twice, there is an event between these changes, and someone speaks near the end.
+fn meeting(codec: VideoCodec, step_ns: u64) -> Vec<u8> {
+    const SIZE: (u32, u32) = (64, 48);
+    const CHANGES: [usize; 2] = [3, 16];
+    const EVENT: usize = 9;
+    const SILENCE: [u8; 3] = [0xFC, 0xFF, 0xFE];
+
+    let colors = Colors::SCREEN;
+    let settings = EncoderSettings {
+        width: SIZE.0,
+        height: SIZE.1,
+        bitrate: 500,
+        frame_rate: 10,
+        quality: 5,
+        has_timed_key_frames: true,
+        chroma: Chroma::I420,
+        colors,
+        max_quantizer: None,
+        is_live: false,
+        threads: Some(1),
+        tile_threads: None,
+    };
+    let size = Size {
+        width: SIZE.0 as usize,
+        height: SIZE.1 as usize,
+    };
+    let mut encoder = VideoEncoder::new(codec, settings).expect("the settings are valid");
+    let mut input = EncoderInput::new(size).expect("the picture is small");
+    let mut encode = |index: usize| {
+        let level = (1..).zip(CHANGES).filter(|(_, change)| *change <= index).count();
+        let pixel = |position: usize| [(position % size.width + 50 * level).to_le_bytes()[0]; 4];
+        let bgra: Vec<u8> = (0..size.width * size.height).flat_map(pixel).collect();
+        let plane = Plane {
+            data: &bgra,
+            stride: 4 * size.width,
+        };
+        assert!(input.update_all(plane, size));
+        let time = i64::try_from(index * 200).unwrap_or(0);
+        let packet = encoder.encode(&input, time, 200, index % 6 == 0);
+        packet
+            .expect("the picture is valid")
+            .expect("none is left out")
+            .data
+            .to_vec()
+    };
+    let pictures: Vec<Vec<u8>> = (0..MEETING_LEN).map(&mut encode).collect();
+    let sounds = opus_packets("voice-stereo.bit");
+    let sound = |index: usize| if index >= 20 { &sounds[index][..] } else { &SILENCE[..] };
+    let writer = Cursor::new(Vec::new());
+
+    if codec == VideoCodec::H264 {
+        use xmf_mp4::{AudioTrack, Colour, Frame, MovieHeader, Muxer, VideoTrack};
+
+        let mut video = VideoTrack::new(xmf_mp4::Codec::H264);
+        video.colour = Some(Colour::full_range_bt709());
+        let mut header = MovieHeader::new(video);
+        header.audio = Some(AudioTrack::opus(*b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0"));
+        header.events = true;
+        let mut muxer = Muxer::new_seekable(writer, header).expect("the header is valid");
+        for (index, picture) in pictures.iter().enumerate() {
+            let time_ns = index as u64 * step_ns;
+            let frames = [
+                Frame::video(time_ns, index % 6 == 0, picture),
+                Frame::audio(time_ns, sound(index)),
+            ];
+            for frame in frames {
+                muxer.write_frame(frame).expect("the frame is valid");
+            }
+            if index == EVENT {
+                let time_ns = time_ns + step_ns / 2;
+                let result = muxer.write_event(time_ns, "window", "A window");
+                result.expect("the event is valid");
+            }
+        }
+        return muxer.finalize().expect("there are frames").into_inner();
+    }
+
+    let mut header = SegmentHeader::new("xmf");
+    let size = Dimensions::new(SIZE.0, SIZE.1);
+    let video = webm_track(codec, size, &pictures[0], colors).expect("the codec is one of WebM");
+    let tracks = [
+        video,
+        Track::audio(CodecId::Opus, 48_000.0, 2),
+        Track::text(TextKind::Metadata),
+    ];
+    let [video, voice, events] = tracks.map(|track| header.add_track(track).expect("the track is valid"));
+    let mut muxer = Muxer::new_seekable(writer, with_uids(header)).expect("the header is valid");
+    for (index, picture) in pictures.iter().enumerate() {
+        let timestamp_ns = index as u64 * step_ns;
+        for (track, is_keyframe, data) in [(video, index % 6 == 0, &picture[..]), (voice, true, sound(index))] {
+            let frame = Frame {
+                track,
+                timestamp_ns,
+                is_keyframe,
+                discard_padding_ns: None,
+                data,
+            };
+            muxer.write_frame(frame).expect("the frame is valid");
+        }
+        if index == EVENT {
+            let cue = TextCue::new("A window");
+            muxer
+                .write_text(events, timestamp_ns + step_ns / 2, Some(MS), &cue)
+                .expect("the text is valid");
+        }
+    }
+    muxer.finalize().expect("there are frames").into_inner()
 }
 
 /// Returns a key frame, and four other packets of at most `max_len` bytes.

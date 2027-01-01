@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::fs::{self, File};
+use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
@@ -311,26 +312,106 @@ pub(crate) fn convert(data: &[u8]) {
         let _ = converter.losses(settings.codec, Container::Mp4);
         let mut convert = |threads| {
             settings.threads = threads;
-            converter
-                .run(copy, settings, |_| ControlFlow::Continue(()))
-                .map_err(|error| format!("{error:?}"))
+            let result = converter.run(copy, settings, |_| ControlFlow::Continue(()));
+            (result.map_err(|error| format!("{error:?}")), converter.lost_pictures())
         };
         let result = convert(threads);
         // The number of threads never matters. The header can still change: without IDs or a date, the copy gets random ones and
         // the time of the conversion.
         if choice >= 200 && threads.is_some_and(|threads| threads.get() > 1) {
             let first = packets(copy);
+            let first_file = fs::read(copy).expect("there is a file");
             assert_eq!(result, convert(NonZeroUsize::new(1)));
             assert!(first == packets(copy), "the threads change the copy");
+            // The other tracks are only compared in WebM.
+            let second = fs::read(copy).expect("there is a file");
+            assert!(
+                webm_packets(&first_file) == webm_packets(&second),
+                "the threads change a track of the copy"
+            );
         }
-        if result.is_err() {
+        if result.0.is_err() {
             return check_unchanged(copy);
         }
-        let mut count = 0;
-        let is_right = decode(copy, |_| count += 1);
+        let mut times = Vec::new();
+        let is_right = decode(copy, |shown| times.push(shown.time_ns));
         assert!(is_right, "the copy is damaged");
-        assert!(count > 0);
+        assert!(!times.is_empty());
+        check_times(original, &times, result.1);
     });
+}
+
+/// Track, time and content of a packet.
+type WebmPacket = (u8, u64, bool, Vec<u8>);
+
+/// Returns the packets of a copy, or `None` if it is an MP4 file.
+fn webm_packets(file: &[u8]) -> Option<Vec<WebmPacket>> {
+    let mut reader = Reader::new(Cursor::new(file)).ok()?;
+    let mut packets = Vec::new();
+    while let Some(packet) = reader.next_frame().expect("the copy is valid") {
+        let frame = packet.frame;
+        let track = frame.track.get();
+        packets.push((track, frame.timestamp_ns, frame.is_keyframe, frame.data.to_vec()));
+    }
+    Some(packets)
+}
+
+/// Checks that a copy has the pictures of a file at their times, whatever encoded them.
+fn check_times(original: &Path, times: &[u64], lost_pictures: u64) {
+    /// The library shows a picture again after this time.
+    const MAX_SHOWN_NS: u64 = 5 * 3600 * 1_000_000_000;
+
+    let mut file = VideoFile::open(original).expect("the file is valid");
+    let codec = file.track().codec;
+    let mut decoder = VideoDecoder::new(codec, 1);
+    let mut expected: Vec<u64> = Vec::new();
+    let mut is_right = true;
+    let mut take = |decoder: &mut VideoDecoder| {
+        while let Some(picture) = decoder.next_picture() {
+            expected.push(picture.time_ns);
+        }
+    };
+    let mut last_ns = 0;
+    loop {
+        let (data, time_ns) = match file.next_packet() {
+            Ok(Some(packet)) => (packet.data, packet.time_ns),
+            Ok(None) => break,
+            Err(_) => {
+                is_right = false;
+                continue;
+            }
+        };
+        // Times can go back in a damaged file. The library then uses the last one.
+        last_ns = time_ns.max(last_ns);
+        if codec.is_key_frame(data) {
+            // Otherwise, VP8 accepts key frames that are incomplete.
+            decoder.flush();
+            take(&mut decoder);
+            decoder = VideoDecoder::new(codec, 1);
+        }
+        is_right &= decoder.decode(data, last_ns).is_ok();
+        take(&mut decoder);
+    }
+    decoder.flush();
+    take(&mut decoder);
+    // Of two pictures with the same time, the first one is never shown.
+    expected.dedup();
+    let is_long = |pair: &[u64]| pair[1] - pair[0] >= MAX_SHOWN_NS;
+    if expected.windows(2).any(is_long) {
+        return;
+    }
+    assert!(
+        times.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the pictures are not in order"
+    );
+    if is_right {
+        assert_eq!(lost_pictures, 0, "pictures are lost");
+        let is_same = |(time, expected): (&u64, &u64)| time.abs_diff(*expected) <= MAX_TIME_ERROR_NS;
+        assert!(
+            times.len() == expected.len() && times.iter().zip(&expected).all(is_same),
+            "other times: {times:?}, not {expected:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +434,6 @@ mod tests {
             count(redact, seeds::media_redact()),
             count(convert, seeds::media_convert()),
         );
-        assert_eq!(counts, (12, 12), "files are not copied any more");
+        assert_eq!(counts, (12, 16), "files are not copied any more");
     }
 }

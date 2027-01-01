@@ -10,7 +10,7 @@ mod recordings;
 use std::io::Cursor;
 
 use recordings::{codecs, Packet, TempFile, KEY_FRAMES, PICTURES, STEP_NS};
-use xmf_media::{RewriteError, Silence, StillFinder, StillPart, StillParts, VideoCodec};
+use xmf_media::{RewriteError, Silence, StillFinder, StillPart, StillParts, VideoCodec, VideoDecoder};
 use xmf_opus::{Application, Channels, Encoder, SampleRate, MAX_PACKET_BYTES};
 use xmf_webm::{CodecId, Frame, Muxer, SegmentHeader, TextCue, TextKind, Track};
 
@@ -91,6 +91,25 @@ fn damaged_pictures_are_not_still() {
         let expected = [(time(FIRST), time(damaged)), (time(next_key), time(LAST))];
         assert_eq!(times(&parts.still), expected, "{codec}");
     }
+}
+
+#[test]
+fn incomplete_key_frames_are_not_still() {
+    let (damaged, next_key) = (10, 15);
+    let mut packets = encode(VideoCodec::Vp8);
+    let data = &mut packets[usize::from(damaged)].data;
+    // Without most of its data. A decoder that has other pictures accepts this.
+    data.truncate(20);
+    let first_partition_len = (data.len() as u32 - 10 - 4) << 5;
+    let tag = first_partition_len | u32::from(data[0] & 0x1F);
+    data[..3].copy_from_slice(&tag.to_le_bytes()[..3]);
+    let mut decoder = VideoDecoder::new(VideoCodec::Vp8, 1);
+    decoder.decode(&packets[0].data, 0).unwrap();
+    decoder.decode(&packets[usize::from(damaged)].data, 0).unwrap();
+
+    let parts = find("incomplete", &recordings::recording_of(VideoCodec::Vp8, &packets));
+    assert_eq!(times(&parts.unknown), [(time(damaged), time(next_key))]);
+    assert_eq!(times(&parts.still), [(time(FIRST), time(damaged))]);
 }
 
 #[test]

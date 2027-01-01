@@ -52,15 +52,28 @@ impl ChangeDetector {
         &mut self,
         packet: &[u8],
         time_ns: u64,
-        mut take: impl FnMut(u64, bool),
+        take: impl FnMut(u64, bool),
     ) -> Result<(), DecodeError> {
-        let decoder = &mut self.decoder;
-        if let Err(error) = decoder.decode(packet, time_ns) {
-            while decoder.next_picture().is_some() {}
+        if let Err(error) = self.decoder.decode(packet, time_ns) {
+            while self.decoder.next_picture().is_some() {}
             self.last = None;
             return Err(error);
         }
-        while let Some(picture) = decoder.next_picture() {
+        self.compare_pictures(take);
+        Ok(())
+    }
+
+    /// Forgets all the packets, before a key frame, but not the last picture. `take` gets the pictures that the decoder still has.
+    ///
+    /// VP8 then gives an error for a key frame that is incomplete. Otherwise it does not, and shows something else.
+    pub(crate) fn restart(&mut self, take: impl FnMut(u64, bool)) -> Result<(), DecodeError> {
+        self.decoder.flush();
+        self.compare_pictures(take);
+        self.decoder.reset()
+    }
+
+    fn compare_pictures(&mut self, mut take: impl FnMut(u64, bool)) {
+        while let Some(picture) = self.decoder.next_picture() {
             let planes = [0, 1, 2].map(|index| {
                 let plane = picture.planes[index];
                 (plane.data, plane.stride, plane_size(&picture, index))
@@ -90,7 +103,6 @@ impl ChangeDetector {
                 });
             }
         }
-        Ok(())
     }
 }
 

@@ -38,6 +38,7 @@ the absence of a panic:
 | `media-rewrite`                         | Encoding some groups of pictures again, and copying the others                    |
 | `media-redact`                          | Hiding an area, which must be black in the whole copy                             |
 | `media-convert`                         | Encoding a file with another codec                                                |
+| `media-still`                           | Finding where nothing happens, compared with a player that decodes everything     |
 
 ## Usage
 
