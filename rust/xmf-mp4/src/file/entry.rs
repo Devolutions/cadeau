@@ -75,6 +75,16 @@ pub struct CleanAperture {
     pub vertical_offset: (i32, u32),
 }
 
+/// Where the pictures for both eyes are, in a 3D video that has them in one picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StereoLayout {
+    /// The one for the left eye is at the top.
+    TopBottom,
+    /// The one for the left eye is on the left.
+    SideBySide,
+}
+
 impl CleanAperture {
     /// Returns what is left of pictures when some pixels are removed on the left, at the top, on the right and at the bottom.
     ///
@@ -394,6 +404,16 @@ impl SampleEntry {
             horizontal_offset: signed(ratio(16)?),
             vertical_offset: signed(ratio(24)?),
         })
+    }
+
+    /// Returns where the pictures for both eyes are, for a 3D video.
+    #[must_use]
+    pub fn stereo_layout(&self) -> Option<StereoLayout> {
+        match self.find_box(*b"st3d")?.get(4)? {
+            1 => Some(StereoLayout::TopBottom),
+            2 => Some(StereoLayout::SideBySide),
+            _ => None,
+        }
     }
 
     /// Returns the screen on which HDR pictures were made.

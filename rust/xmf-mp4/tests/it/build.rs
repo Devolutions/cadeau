@@ -4,7 +4,8 @@ use std::io::{self, Cursor};
 
 use xmf_mp4::file::{
     AudioSettings, BuildError, CleanAperture, CodecName, ContentLight, Cue, CueDecoder, CutStart, FormatError, Layout,
-    MasteringDisplay, MediaKind, MovieBuilder, NewPacket, NewTrack, PcmFormat, Reader, TrackFormat, VideoSettings,
+    MasteringDisplay, MediaKind, MovieBuilder, NewPacket, NewTrack, PcmFormat, Reader, StereoLayout, TrackFormat,
+    VideoSettings,
 };
 use xmf_mp4::{Colour, Dimensions};
 
@@ -152,6 +153,7 @@ fn formats_are_the_same_after_a_copy() {
     let mut hdr = VideoSettings::new(SIZE);
     hdr.pixel_aspect_ratio = Some((4, 3));
     hdr.clean_aperture = CleanAperture::cropped(SIZE, [10, 0, 0, 4]);
+    hdr.stereo_layout = Some(StereoLayout::SideBySide);
     hdr.colour = Some(Colour::full_range_bt709());
     hdr.content_light = Some(ContentLight {
         max_content: 1000,
@@ -170,6 +172,8 @@ fn formats_are_the_same_after_a_copy() {
         (*b"avc3", video(CodecName::H264, Some(&[1, 66, 0, 30, 0xFF, 0xE0, 0]))),
         (*b"hvc1", TrackFormat::video(CodecName::Hevc, Some(hevc), hdr)),
         (*b"hev1", video(CodecName::Hevc, Some(&in_packets))),
+        (*b"FFV1", video(CodecName::Ffv1, Some(&[4, 5]))),
+        (*b"FFV1", video(CodecName::Ffv1, None)),
         (*b"vvi1", video(CodecName::Vvc, Some(&[1, 2, 3]))),
         (*b"av01", video(CodecName::Av1, Some(&[0x81, 0, 0, 0]))),
         (*b"mp4v", video(CodecName::Mpeg4Video, Some(&[0, 0, 1, 0xB0]))),
@@ -225,6 +229,7 @@ fn formats_are_the_same_after_a_copy() {
     assert_eq!(entry.dimensions(), Some(SIZE));
     assert_eq!(entry.pixel_aspect_ratio(), hdr.pixel_aspect_ratio);
     assert_eq!(entry.clean_aperture(), hdr.clean_aperture);
+    assert_eq!(entry.stereo_layout(), hdr.stereo_layout);
     assert_eq!(entry.colour(), hdr.colour);
     assert_eq!(entry.mastering_display(), hdr.mastering_display);
     assert_eq!(entry.content_light(), hdr.content_light);

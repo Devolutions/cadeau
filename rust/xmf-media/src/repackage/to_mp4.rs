@@ -295,6 +295,7 @@ impl Copy {
             .as_deref()
             .map(|name| String::from_utf8_lossy(name).into_owned());
         new.rotation = rotation;
+        new.roles = metadata::roles_to_mp4(track);
         new.is_enabled = track.is_enabled && track.is_default;
         let same_kind = all.iter().filter(|other| kind_of(other) == kind_of(track)).count();
         new.alternate_group = match content {

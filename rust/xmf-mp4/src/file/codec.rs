@@ -23,6 +23,8 @@ pub enum CodecName {
     MotionJpeg,
     ProRes,
     DnxHd,
+    /// The codec without loss of FFmpeg.
+    Ffv1,
     /// Pictures without compression, or in a simple format of QuickTime.
     RawVideo,
     Aac,
@@ -152,6 +154,7 @@ impl CodecName {
             b"jpeg" | b"mjpa" | b"mjpb" | b"mjpg" => Self::MotionJpeg,
             b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Self::ProRes,
             b"AVdn" | b"AVdh" => Self::DnxHd,
+            b"FFV1" => Self::Ffv1,
             b"m2v1" | b"mpg2" | b"xdvb" | b"xdvc" | b"xdvd" | b"xdve" | b"xdvf" | b"hdv2" | b"hdv3" => Self::Mpeg2Video,
             b"mpg1" | b"m1v1" => Self::Mpeg1Video,
             b"2vuy" | b"yuv2" | b"yuvs" | b"v210" | b"v308" | b"v410" | b"rle " => Self::RawVideo,
@@ -221,6 +224,7 @@ impl fmt::Display for CodecName {
             Self::MotionJpeg => "mjpeg",
             Self::ProRes => "prores",
             Self::DnxHd => "dnxhd",
+            Self::Ffv1 => "ffv1",
             Self::RawVideo => "rawvideo",
             Self::Aac => "aac",
             Self::Mp3 => "mp3",

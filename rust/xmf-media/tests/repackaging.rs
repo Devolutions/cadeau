@@ -17,11 +17,12 @@ use xmf_media::{
     RepackageFormat,
 };
 use xmf_mp4::file::{
-    CodecName, Cover, CoverFormat, CueDecoder, Layout, MediaKind, MovieBuilder, NewPacket, NewTrack, TrackFormat,
+    CodecName, Cover, CoverFormat, CueDecoder, Layout, MediaKind, MovieBuilder, NewPacket, NewTrack, StereoLayout,
+    TrackFormat, TrackRole,
 };
 use xmf_webm::{
     Chapter, Chromaticity, CodecId, Colour, Cropping, Dimensions, Frame, MasteringMetadata, Muxer, Packet,
-    SegmentHeader, Tag, TextKind, Track, TrackKind, UnsupportedTracks, ZlibDecoder,
+    SegmentHeader, StereoMode, Tag, TextKind, Track, TrackKind, UnsupportedTracks, ZlibDecoder,
 };
 
 /// Settings of H.264 with a set of parameters that is too short, which nothing reads here.
@@ -316,6 +317,7 @@ fn what_describes_the_pictures_is_kept() {
     let mut header = SegmentHeader::new("test");
     header.is_matroska = true;
     let mut video = Track::video(CodecId::from(b"V_MPEG4/ISO/AVC".to_vec()), Dimensions::new(720, 480));
+    video.is_forced = true;
     video.codec_private = Some(AVCC.to_vec());
     video.default_duration_ns = Some(40 * MS);
     let settings = video.video_settings_mut().unwrap();
@@ -326,6 +328,7 @@ fn what_describes_the_pictures_is_kept() {
         right: 12,
     };
     settings.display_size = Some(Dimensions::new(933, 474));
+    settings.stereo_mode = StereoMode::TopBottomLeftFirst;
     let point = |x, y| Some(Chromaticity { x, y });
     let mut mastering = MasteringMetadata::default();
     (mastering.red, mastering.green, mastering.blue) = (point(0.68, 0.32), point(0.265, 0.69), point(0.15, 0.06));
@@ -352,16 +355,47 @@ fn what_describes_the_pictures_is_kept() {
     assert_eq!(entry.content_light().unwrap().max_content, 1000);
     assert_eq!(entry.mastering_display().unwrap().max_luminance, 10_000_000);
     assert_eq!(entry.clean_aperture().unwrap().width, (700, 1));
+    assert_eq!(entry.stereo_layout(), Some(StereoLayout::TopBottom));
+    assert_eq!(reader.tracks()[0].roles(), [TrackRole::Forced]);
 
     let (back, _) = to_matroska(&copy, false).unwrap();
     let mut reader = xmf_webm::Reader::new_matroska(Cursor::new(&back)).unwrap();
     assert!(reader.next_frame().unwrap().is_some());
     let mut header = reader.header().clone();
+    assert!(header.tracks[0].is_forced);
     let after = header.tracks[0].video_settings_mut().unwrap();
     let before = video.video_settings_mut().unwrap();
     assert_eq!(after.cropping, before.cropping);
     assert_eq!(after.display_size, before.display_size);
     assert_eq!(after.colour, before.colour);
+    assert_eq!(after.stereo_mode, before.stereo_mode);
+}
+
+#[test]
+fn it_is_known_for_whom_a_track_is() {
+    let mut header = SegmentHeader::new("test");
+    header.is_matroska = true;
+    let mut text = Track::srt();
+    text.purpose.hearing_impaired = Some(true);
+    text.purpose.visual_impaired = Some(true);
+    text.purpose.commentary = Some(true);
+    header.add_track(text.clone()).unwrap();
+    let file = to_file(header, &[block(0, 0, true, b"Hello")]);
+
+    let mut reader = xmf_webm::Reader::new_complete(Cursor::new(&file)).unwrap();
+    let (mut movie, _) = matroska_to_movie(&mut reader, Cursor::new(&file), UnsupportedTracks::Refuse).unwrap();
+    let copy = movie.write(Vec::new(), Layout::IndexFirst).unwrap();
+    let reader = xmf_mp4::file::Reader::new(Cursor::new(&copy)).unwrap();
+    let roles = [
+        TrackRole::HearingImpaired,
+        TrackRole::VisualImpaired,
+        TrackRole::Commentary,
+    ];
+    assert_eq!(reader.tracks()[0].roles(), roles);
+
+    let (back, _) = to_matroska(&copy, false).unwrap();
+    let reader = xmf_webm::Reader::new_complete(Cursor::new(&back)).unwrap();
+    assert_eq!(reader.header().tracks[0].purpose, text.purpose);
 }
 
 #[test]

@@ -9,6 +9,7 @@ use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, to_u32, FourCc
 use crate::codec::{encode_entry, Description};
 use crate::file::{
     AudioSettings, CleanAperture, CodecName, ContentLight, MasteringDisplay, MediaKind, PcmFormat, Ratio, SampleEntry,
+    StereoLayout,
 };
 use crate::header::{Colour, Dimensions};
 use crate::{opus, vpx};
@@ -52,6 +53,8 @@ pub struct VideoSettings {
     pub pixel_aspect_ratio: Option<Ratio>,
     /// The part of the pictures that is shown, if this is not all of them.
     pub clean_aperture: Option<CleanAperture>,
+    /// Where the pictures for both eyes are, for a 3D video.
+    pub stereo_layout: Option<StereoLayout>,
     /// The colours, if they are known.
     pub colour: Option<Colour>,
     /// Screen on which HDR pictures were made.
@@ -92,6 +95,7 @@ impl VideoSettings {
             size,
             pixel_aspect_ratio: None,
             clean_aperture: None,
+            stereo_layout: None,
             colour: None,
             mastering_display: None,
             content_light: None,
@@ -155,6 +159,7 @@ impl TrackFormat {
                 let mut settings = VideoSettings::new(size.ok_or_else(|| invalid(codec))?);
                 settings.pixel_aspect_ratio = entry.pixel_aspect_ratio();
                 settings.clean_aperture = entry.clean_aperture();
+                settings.stereo_layout = entry.stereo_layout();
                 settings.colour = entry.colour();
                 settings.mastering_display = entry.mastering_display();
                 settings.content_light = entry.content_light();
@@ -304,6 +309,13 @@ impl TrackFormat {
                     self.config.as_deref().unwrap_or_default(),
                 );
                 *b"mp4v"
+            }
+            // Its first versions have everything in the packets.
+            CodecName::Ffv1 => {
+                if let Some(record) = &self.config {
+                    put_box(&mut config, *b"glbl", |out| out.extend_from_slice(record));
+                }
+                *b"FFV1"
             }
             _ => return Err(FormatError::Unsupported(self.codec)),
         };
@@ -520,6 +532,14 @@ fn put_video_boxes(out: &mut Vec<u8>, settings: &VideoSettings) {
                 out.extend_from_slice(&value.to_be_bytes());
                 put_u32(out, unit);
             }
+        });
+    }
+    if let Some(layout) = settings.stereo_layout {
+        put_full_box(out, *b"st3d", 0, 0, |out| {
+            out.push(match layout {
+                StereoLayout::TopBottom => 1,
+                StereoLayout::SideBySide => 2,
+            });
         });
     }
     if let Some(display) = &settings.mastering_display {

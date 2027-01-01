@@ -219,6 +219,9 @@ fn the_content_tells_the_container() {
     let detect = |data: &[u8]| Container::detect(&mut Cursor::new(data));
     assert_eq!(detect(&recording(VideoCodec::Vp8)).unwrap(), Container::WebM);
     assert_eq!(detect(&recording(VideoCodec::H264)).unwrap(), Container::Mp4);
+    // QuickTime files had no type at first.
+    assert_eq!(detect(b"\0\0\0\x08wide\0\0\0\x08mdat").unwrap(), Container::Mp4);
+    assert!(matches!(detect(b"moov"), Err(Error::TooShort)));
     assert!(matches!(detect(b"RIFF    WAVE"), Err(Error::UnknownFormat)));
     assert!(matches!(detect(b""), Err(Error::TooShort)));
     assert!(matches!(VideoFile::open("does not exist"), Err(Error::Open(_))));

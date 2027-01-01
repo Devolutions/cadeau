@@ -1,7 +1,11 @@
 //! What both types of files tell about pictures: their shape, their rotation and their colours.
 
-use xmf_mp4::file::{CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry, Track as Mp4Track};
-use xmf_webm::{Chromaticity, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, VideoSettings};
+use xmf_mp4::file::{
+    CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry, StereoLayout, Track as Mp4Track,
+};
+use xmf_webm::{
+    Chromaticity, Colour, Cropping, Dimensions, DisplayUnit, MasteringMetadata, Projection, StereoMode, VideoSettings,
+};
 
 /// Code of H.273 for what is not known.
 const UNKNOWN: u16 = 2;
@@ -39,6 +43,12 @@ pub(super) fn to_mp4(video: &VideoSettings) -> (xmf_mp4::file::VideoSettings, u3
             let y = u64::from(display.height) * u64::from(width);
             to_ratio(x, y)
         });
+    // An MP4 file cannot tell that the picture for the right eye comes first.
+    settings.stereo_layout = match video.stereo_mode {
+        StereoMode::SideBySideLeftFirst => Some(StereoLayout::SideBySide),
+        StereoMode::TopBottomLeftFirst => Some(StereoLayout::TopBottom),
+        _ => None,
+    };
     if let Some(colour) = &video.colour {
         settings.colour = colour_to_mp4(colour);
         settings.mastering_display = colour.mastering_metadata.as_ref().and_then(mastering_to_mp4);
@@ -141,6 +151,11 @@ pub(super) fn set_from_mp4(video: &mut VideoSettings, track: &Mp4Track, entry: &
         let width = u32::try_from(width.max(1)).unwrap_or(u32::MAX);
         video.display_size = Some(Dimensions::new(width, height));
     }
+    video.stereo_mode = match entry.stereo_layout() {
+        Some(StereoLayout::SideBySide) => StereoMode::SideBySideLeftFirst,
+        Some(StereoLayout::TopBottom) => StereoMode::TopBottomLeftFirst,
+        _ => StereoMode::Mono,
+    };
     video.colour = colour_to_matroska(entry);
     video.projection = track
         .display

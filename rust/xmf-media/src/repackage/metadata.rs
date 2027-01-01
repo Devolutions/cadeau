@@ -1,6 +1,6 @@
 //! Languages, tags and dates, which both types of files have in another form.
 
-use xmf_mp4::file::language_code;
+use xmf_mp4::file::{language_code, TrackRole};
 use xmf_webm::{SegmentHeader, SimpleTag, Tag, Track};
 
 /// Seconds from 1970, where the dates here start, to 2001, where those of Matroska do.
@@ -45,6 +45,41 @@ const NAMES: [(&str, &str); 4] = [
     ("PART_NUMBER", "TRACK"),
     ("LEAD_PERFORMER", "ARTIST"),
 ];
+
+/// Returns for whom a track of a Matroska file is. MP4 files cannot tell that a language is the original one.
+///
+/// Only a reader that gives [all](xmf_webm::Reader::new_complete) that the file has tells more than whether it is forced.
+pub(super) fn roles_to_mp4(track: &Track) -> Vec<TrackRole> {
+    let purpose = &track.purpose;
+    let is_set = |flag: Option<bool>| flag == Some(true);
+    [
+        (track.is_forced, TrackRole::Forced),
+        (is_set(purpose.hearing_impaired), TrackRole::HearingImpaired),
+        (
+            is_set(purpose.visual_impaired) || is_set(purpose.text_descriptions),
+            TrackRole::VisualImpaired,
+        ),
+        (is_set(purpose.commentary), TrackRole::Commentary),
+    ]
+    .into_iter()
+    .filter(|(is_set, _)| *is_set)
+    .map(|(_, role)| role)
+    .collect()
+}
+
+/// Sets for whom a track of a Matroska file is.
+pub(super) fn set_roles(track: &mut Track, roles: &[TrackRole]) {
+    for role in roles {
+        match role {
+            TrackRole::Forced => track.is_forced = true,
+            TrackRole::HearingImpaired => track.purpose.hearing_impaired = Some(true),
+            TrackRole::VisualImpaired => track.purpose.visual_impaired = Some(true),
+            TrackRole::Commentary => track.purpose.commentary = Some(true),
+            TrackRole::Dubbed => track.purpose.original = Some(false),
+            _ => {}
+        }
+    }
+}
 
 /// Returns the language of a track of a Matroska file, for an MP4 file.
 pub(super) fn language_to_mp4(track: &Track) -> Option<String> {

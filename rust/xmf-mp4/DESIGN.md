@@ -107,6 +107,8 @@ differences are the `Rules`: a recording has no empty sample, and no frame that 
 - **Order.** Packets come in the order of the file as long as the tracks are less than one second apart. Reading is then sequential
   for most files.
 - **Seeking** goes to a key frame of the video that is shown before the time. The other tracks go to what is played with it.
+- **Roles.** `Track::roles` tells whether subtitles are forced, and whether a track is a commentary or for people who hear or see badly. It
+  comes from the `kind` boxes, with the names of DASH, like in the files of FFmpeg.
 - **Damage.** A track that cannot be read does not prevent reading the others, and `Reader::damage` tells the first problem. The
   number of packets is limited by the size of the file: a small file could otherwise tell that hundreds of tracks have the same data.
 - **Memory.** It is about the one of the tables in the file. A file of 1 GB with 1.7 million packets opens in 0.4 seconds.

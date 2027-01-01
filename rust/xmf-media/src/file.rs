@@ -10,8 +10,8 @@ use crate::{Colors, Error, FileSource, VideoCodec};
 /// Start of the files that have the same structure as WebM.
 const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 
-/// Name of the first part of an MP4 file, after its size.
-const MP4_MAGIC: [u8; 4] = *b"ftyp";
+/// Names of the first part of an MP4 file, after its size. Only old files of QuickTime have another one than the first.
+const MP4_MAGIC: [&[u8; 4]; 6] = [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"];
 
 /// Number of bytes that tell the format.
 const START_LEN: usize = 8;
@@ -36,7 +36,7 @@ impl Container {
         let start = read_start(input).map_err(Error::Read)?;
         if start.starts_with(&EBML_MAGIC) {
             Ok(Self::WebM)
-        } else if start.ends_with(&MP4_MAGIC) {
+        } else if start.len() == START_LEN && MP4_MAGIC.iter().any(|name| start.ends_with(*name)) {
             Ok(Self::Mp4)
         } else if start.len() < START_LEN {
             Err(Error::TooShort)

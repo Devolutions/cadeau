@@ -6,7 +6,7 @@ use xmf_mp4::file::{CodecName, MediaKind, PcmFormat, SampleEntry};
 use super::sound::aac_config;
 
 /// Codecs whose private data is the same in both types of files, or that have none.
-const SAME_CODECS: [(CodecName, &str); 20] = [
+const SAME_CODECS: [(CodecName, &str); 21] = [
     (CodecName::H264, "V_MPEG4/ISO/AVC"),
     (CodecName::Hevc, "V_MPEGH/ISO/HEVC"),
     (CodecName::Vvc, "V_MPEGI/ISO/VVC"),
@@ -17,6 +17,7 @@ const SAME_CODECS: [(CodecName, &str); 20] = [
     (CodecName::Mpeg2Video, "V_MPEG2"),
     (CodecName::Mpeg1Video, "V_MPEG1"),
     (CodecName::MotionJpeg, "V_MJPEG"),
+    (CodecName::Ffv1, "V_FFV1"),
     (CodecName::Aac, "A_AAC"),
     (CodecName::Mp3, "A_MPEG/L3"),
     (CodecName::Mp2, "A_MPEG/L2"),
@@ -208,7 +209,6 @@ pub(super) fn to_matroska(entry: &SampleEntry, packet: &[u8]) -> Option<Matroska
             }
         }
         CodecName::ALaw | CodecName::MuLaw => new(WINDOWS_SOUND, Some(wave_format(entry)?)),
-        CodecName::Unknown if &entry.format() == b"FFV1" => new("V_FFV1", entry.decoder_config()),
         _ => quicktime(entry),
     })
 }

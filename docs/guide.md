@@ -944,7 +944,8 @@ cadeau remux film.mkv -o film.mp4
   such as DNxHD, keeps its description from the MP4 file. FFmpeg and MKVToolNix know this, but few players do.
 - **Subtitles.** SRT ones become the timed text of MP4, and the other way around. They keep bold, italic and underlined text. WebVTT ones are kept.
   The other ones are left out.
-- **What is kept.** Languages, names, chapters, tags, rotation, colors and the events of a recording. The covers of an MP4 file become
+- **What is kept.** Languages, names, chapters, tags, rotation, colors, subtitles that players must show, 3D videos with the picture for the left eye first,
+  and the events of a recording. The covers of an MP4 file become
   pictures that are attached to the Matroska file, and the other way around. Other attached files are left out. Chapters that are inside others come after
   them in an MP4 file.
 - **Times.** Those of Matroska files are in milliseconds. For a usual frame rate, the MP4 file gets the exact ones.

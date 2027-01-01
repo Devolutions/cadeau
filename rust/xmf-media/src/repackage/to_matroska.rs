@@ -383,6 +383,7 @@ fn new_track<R: Read + Seek>(
     metadata::set_language(&mut track, input.language.as_deref());
     track.name = input.name.as_deref().map(|name| name.as_bytes().to_vec());
     track.is_default &= input.is_enabled;
+    metadata::set_roles(&mut track, &input.roles());
     Ok((track, change, content))
 }
 

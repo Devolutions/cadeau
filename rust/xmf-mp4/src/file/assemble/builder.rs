@@ -8,7 +8,7 @@ use super::{FormatError, MediaSettings, TrackFormat};
 use crate::file::movie::{common_timescale, Contents, Inputs, MovieTrack, Storage};
 use crate::file::protection::Keys;
 use crate::file::track::TrackExtras;
-use crate::file::{CodecName, Display, Edit, MediaKind, Movie, MovieInfo, SampleEntry, Track};
+use crate::file::{CodecName, Display, Edit, MediaKind, Movie, MovieInfo, SampleEntry, Track, TrackRole};
 use crate::index::{NewSample, SampleIndex, MAX_SAMPLES, MAX_SAMPLE_DURATION};
 use crate::movie::rescale;
 use crate::opus;
@@ -87,6 +87,8 @@ pub struct NewTrack {
     pub alternate_group: u16,
     /// How much the pictures must turn to the right: 0, 90, 180 or 270 degrees.
     pub rotation: u32,
+    /// For whom the track is, or what for.
+    pub roles: Vec<TrackRole>,
 }
 
 /// A packet to add to a track.
@@ -163,6 +165,7 @@ impl NewTrack {
             is_enabled: true,
             alternate_group: 0,
             rotation: 0,
+            roles: Vec::new(),
         }
     }
 }
@@ -588,6 +591,7 @@ impl PendingTrack {
             extras: TrackExtras {
                 flags: IS_IN_MOVIE,
                 entries_version: self.settings.format.entries_version(),
+                data: self.settings.roles.iter().map(|role| role.to_box()).collect(),
                 ..TrackExtras::default()
             },
             entries: self.entries,
