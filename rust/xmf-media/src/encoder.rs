@@ -19,7 +19,7 @@ pub struct EncoderSettings {
     pub bitrate: u32,
     /// Highest number of frames per second.
     pub frame_rate: u32,
-    /// From 1 to 10. Without [`max_quantizer`](Self::max_quantizer), VP9 has a higher one for a lower quality.
+    /// From 1 to 10. Without [`max_quantizer`](Self::max_quantizer), VP9 and AV1 have a higher one for a lower quality.
     pub quality: u32,
     /// Whether the caller asks for all the key frames that seeking needs.
     pub has_timed_key_frames: bool,
@@ -286,12 +286,18 @@ fn vp9(settings: EncoderSettings) -> Result<xmf_vp9::Encoder, EncodeError> {
     };
     // The rate control keeps the bitrate constant. After a change of the whole screen, it would leave the text blurred for
     // seconds, although the frames before took less than their share. This limit lets such frames exceed the bitrate.
-    let quality = u8::try_from(settings.quality).unwrap_or(u8::MAX).min(10);
-    config.max_quantizer = settings.max_quantizer.unwrap_or(50 - 2 * quality);
+    config.max_quantizer = settings
+        .max_quantizer
+        .unwrap_or_else(|| usual_max_quantizer(settings.quality));
     xmf_vp9::Encoder::new(config).map_err(|error| match error {
         xmf_vp9::ConfigError::OutOfMemory => EncodeError::OutOfMemory,
         _ => BAD_SETTINGS,
     })
+}
+
+/// Returns the largest quantizer of VP9 for a quality from 1 to 10.
+fn usual_max_quantizer(quality: u32) -> u8 {
+    50 - 2 * u8::try_from(quality).unwrap_or(u8::MAX).min(10)
 }
 
 fn is_full_range(colors: Colors) -> bool {
@@ -344,9 +350,11 @@ impl Av1Encoder {
             _ => return Err(BAD_COLORS),
         };
         config.is_full_range = is_full_range(settings.colors);
-        if let Some(quantizer) = settings.max_quantizer {
-            config.max_quantizer = quantizer;
-        }
+        // The same limit as for VP9, whose steps are 4 times larger here. Recordings of screens are as small with it, but a film
+        // that goes on for a long time exceeds the bitrate instead of becoming blurred.
+        config.max_quantizer = settings
+            .max_quantizer
+            .unwrap_or_else(|| 4 * usual_max_quantizer(settings.quality));
         Ok(Self {
             encoder: xmf_av1::Encoder::new(config).map_err(|error| match error {
                 xmf_av1::ConfigError::OutOfMemory => EncodeError::OutOfMemory,
