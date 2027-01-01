@@ -12,6 +12,9 @@ const LOCAL_START: u32 = 0x1_0000;
 /// How many descriptions are compared with a new one, which is often the same as a previous one.
 const MAX_COMPARED: usize = 8;
 
+/// How many types of groups a track can have. The next ones are ignored: real files have a few.
+const MAX_KINDS: usize = 64;
+
 /// The groups of a track.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SampleGroups {
@@ -33,8 +36,8 @@ pub(crate) struct GroupRuns {
     pub(crate) parameter: Option<u32>,
     /// Numbers of samples, and of their description. This starts at 1, and zero is for no group.
     pub(crate) runs: Vec<GroupRun>,
-    /// Number of samples in the runs.
-    count: u64,
+    /// Number of samples up to the end of each run.
+    ends: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,23 +47,45 @@ pub(crate) struct GroupRun {
 }
 
 impl GroupRuns {
+    const fn new(kind: FourCc, parameter: Option<u32>) -> Self {
+        Self {
+            kind,
+            parameter,
+            runs: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
     /// Returns the runs when all the samples have the first description.
     pub(crate) fn for_all(kind: FourCc, count: u32) -> Self {
         Self {
             kind,
             parameter: None,
             runs: vec![GroupRun { count, description: 1 }],
-            count: count.into(),
+            ends: vec![count.into()],
         }
     }
 
+    /// Returns the number of samples in the runs.
+    fn count(&self) -> u64 {
+        self.ends.last().copied().unwrap_or(0)
+    }
+
     fn push(&mut self, count: u32, description: u32) {
-        self.count += u64::from(count);
-        match self.runs.last_mut() {
-            Some(run) if run.description == description && run.count.checked_add(count).is_some() => run.count += count,
-            _ if count == 0 => {}
-            _ => self.runs.push(GroupRun { count, description }),
+        if count == 0 {
+            return;
         }
+        let end = self.count() + u64::from(count);
+        if let (Some(run), Some(last_end)) = (self.runs.last_mut(), self.ends.last_mut()) {
+            let sum = run.count.checked_add(count).filter(|_| run.description == description);
+            if let Some(sum) = sum {
+                run.count = sum;
+                *last_end = end;
+                return;
+            }
+        }
+        self.runs.push(GroupRun { count, description });
+        self.ends.push(end);
     }
 }
 
@@ -73,7 +98,7 @@ impl SampleGroups {
         sample_count: u32,
         is_fragment: bool,
     ) -> Result<()> {
-        // The numbers of the descriptions that are only in this fragment.
+        // The numbers of the descriptions that are only in this fragment, for each type.
         let mut local: Vec<(FourCc, Vec<u32>)> = Vec::new();
         source.for_each_child(parent.start, parent.end, |source, element| {
             if element.kind == kind::SGPD {
@@ -82,7 +107,7 @@ impl SampleGroups {
                     .into_iter()
                     .map(|entry| self.add_description(kind, entry, is_fragment));
                 let numbers = numbers.collect();
-                if is_fragment {
+                if is_fragment && local.len() < MAX_KINDS && !local.iter().any(|(other, _)| *other == kind) {
                     local.push((kind, numbers));
                 }
             }
@@ -94,7 +119,9 @@ impl SampleGroups {
             }
             let (kind, parameter, runs) = read_runs(source, element)?;
             let numbers = local.iter().find(|(other, _)| *other == kind);
-            let assignment = self.assignment(kind, parameter, sample_count);
+            let Some(assignment) = self.assignment(kind, parameter, sample_count) else {
+                return Ok(());
+            };
             for [count, description] in runs {
                 let description = match description.checked_sub(LOCAL_START + 1) {
                     Some(position) if is_fragment => numbers
@@ -108,9 +135,12 @@ impl SampleGroups {
         })
     }
 
-    /// Adds a description, unless `can_exist` and a recent one is the same. Returns its number.
+    /// Adds a description, unless `can_exist` and a recent one is the same. Returns its number, or zero if there are too many types.
     fn add_description(&mut self, kind: FourCc, entry: Vec<u8>, can_exist: bool) -> u32 {
         let position = self.descriptions.iter().position(|group| group.kind == kind);
+        if position.is_none() && self.descriptions.len() == MAX_KINDS {
+            return 0;
+        }
         let position = position.unwrap_or_else(|| {
             self.descriptions.push(GroupDescriptions {
                 kind,
@@ -128,43 +158,28 @@ impl SampleGroups {
         u32::try_from(position + 1).unwrap_or(u32::MAX)
     }
 
-    /// Returns the runs of a type of group, which start after the given number of samples.
-    fn assignment(&mut self, kind: FourCc, parameter: Option<u32>, sample_count: u32) -> &mut GroupRuns {
+    /// Returns the runs of a type of group, which start after the given number of samples, or nothing if there are too many types.
+    fn assignment(&mut self, kind: FourCc, parameter: Option<u32>, sample_count: u32) -> Option<&mut GroupRuns> {
         let mut assignments = self.assignments.iter();
         let position = assignments.position(|other| (other.kind, other.parameter) == (kind, parameter));
+        if position.is_none() && self.assignments.len() == MAX_KINDS {
+            return None;
+        }
         let position = position.unwrap_or_else(|| {
-            self.assignments.push(GroupRuns {
-                kind,
-                parameter,
-                runs: Vec::new(),
-                count: 0,
-            });
+            self.assignments.push(GroupRuns::new(kind, parameter));
             self.assignments.len() - 1
         });
         let assignment = &mut self.assignments[position];
         assignment.truncate(sample_count);
-        let missing = u64::from(sample_count) - assignment.count;
+        let missing = u64::from(sample_count) - assignment.count();
         assignment.push(u32::try_from(missing).unwrap_or(0), 0);
-        assignment
+        Some(assignment)
     }
 
     /// Returns the groups of the samples from the one at `start` on. This is quick when there are few of them.
     pub(super) fn last_runs(&self, kind: FourCc, start: u32) -> Vec<GroupRun> {
-        let Some(assignment) = self.assignments.iter().find(|other| other.kind == kind) else {
-            return Vec::new();
-        };
-        let mut left = assignment.count.saturating_sub(start.into());
-        let mut runs = Vec::new();
-        for run in assignment.runs.iter().rev() {
-            if left == 0 {
-                break;
-            }
-            let count = run.count.min(u32::try_from(left).unwrap_or(u32::MAX));
-            left -= u64::from(count);
-            runs.push(GroupRun { count, ..*run });
-        }
-        runs.reverse();
-        runs
+        let assignment = self.assignments.iter().find(|other| other.kind == kind);
+        assignment.map_or_else(Vec::new, |assignment| assignment.slice(start, u32::MAX).runs)
     }
 
     /// Returns the groups of a part of the samples.
@@ -186,7 +201,9 @@ impl SampleGroups {
         }
         for assignment in &next.assignments {
             let numbers = numbers.iter().find(|(kind, _)| *kind == assignment.kind);
-            let own = self.assignment(assignment.kind, assignment.parameter, sample_count);
+            let Some(own) = self.assignment(assignment.kind, assignment.parameter, sample_count) else {
+                continue;
+            };
             for run in &assignment.runs {
                 let position = run
                     .description
@@ -210,37 +227,35 @@ impl SampleGroups {
 
 impl GroupRuns {
     fn truncate(&mut self, count: u32) {
-        while self.count > u64::from(count) {
-            let Some(last) = self.runs.last_mut() else {
+        while let (Some(last), Some(end)) = (self.runs.last_mut(), self.ends.last_mut()) {
+            let Some(excess) = end.checked_sub(count.into()).filter(|excess| *excess > 0) else {
                 return;
             };
-            let excess = u32::try_from(self.count - u64::from(count)).unwrap_or(u32::MAX);
-            let removed = excess.min(last.count);
-            last.count -= removed;
-            self.count -= u64::from(removed);
-            if last.count == 0 {
-                self.runs.pop();
+            match u32::try_from(excess) {
+                Ok(excess) if excess < last.count => {
+                    last.count -= excess;
+                    *end = count.into();
+                }
+                _ => {
+                    self.runs.pop();
+                    self.ends.pop();
+                }
             }
         }
     }
 
+    /// Returns the runs of some samples. This does not look at the ones before, since each fragment of a file calls it.
     fn slice(&self, start: u32, count: u32) -> Self {
-        let mut slice = Self {
-            kind: self.kind,
-            parameter: self.parameter,
-            runs: Vec::new(),
-            count: 0,
-        };
-        let (mut to_skip, mut left) = (start, count);
-        for run in &self.runs {
-            let skipped = to_skip.min(run.count);
-            to_skip -= skipped;
-            let taken = left.min(run.count - skipped);
-            left -= taken;
-            slice.push(taken, run.description);
-            if left == 0 {
+        let mut slice = Self::new(self.kind, self.parameter);
+        let first = self.ends.partition_point(|end| *end <= u64::from(start));
+        let (mut position, end) = (u64::from(start), u64::from(start) + u64::from(count));
+        for (run, run_end) in self.runs[first..].iter().zip(&self.ends[first..]) {
+            if position >= end {
                 break;
             }
+            let taken_end = end.min(*run_end);
+            slice.push(u32::try_from(taken_end - position).unwrap_or(u32::MAX), run.description);
+            position = taken_end;
         }
         slice
     }
@@ -316,4 +331,61 @@ fn read_runs<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result
     };
     let runs = source.read_table::<2>(element, count_offset)?;
     Ok((kind, parameter, runs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KIND: FourCc = *b"abcd";
+
+    /// Returns the description of each sample.
+    fn all(runs: &GroupRuns) -> Vec<u32> {
+        let samples = runs.runs.iter();
+        let samples = samples.flat_map(|run| (0..run.count).map(|_| run.description));
+        let samples: Vec<_> = samples.collect();
+        assert_eq!(runs.count(), samples.len() as u64);
+        assert_eq!(runs.runs.len(), runs.ends.len());
+        assert!(runs.runs.iter().all(|run| run.count > 0));
+        samples
+    }
+
+    #[test]
+    fn parts_have_the_same_groups() {
+        let mut runs = GroupRuns::new(KIND, None);
+        for (count, description) in [(3, 1), (0, 9), (2, 1), (1, 0), (4, 2), (1, 1)] {
+            runs.push(count, description);
+        }
+        let expected = all(&runs);
+        assert_eq!((expected.len(), runs.runs.len()), (11, 4));
+        for start in 0..13 {
+            let first = expected.len().min(start);
+            let start = u32::try_from(start).expect("small number");
+            for count in 0..13 {
+                let end = expected.len().min(first + count);
+                let slice = runs.slice(start, u32::try_from(count).expect("small number"));
+                assert_eq!(all(&slice), expected[first..end]);
+            }
+            assert_eq!(all(&runs.slice(start, u32::MAX)), expected[first..]);
+            let mut shorter = runs.clone();
+            shorter.truncate(start);
+            assert_eq!(all(&shorter), expected[..first]);
+        }
+    }
+
+    #[test]
+    fn the_number_of_types_is_limited() {
+        let mut groups = SampleGroups::default();
+        for number in 0..1000u32 {
+            let is_first = number < 64;
+            assert_eq!(groups.assignment(KIND, Some(number), 0).is_some(), is_first);
+            let description = groups.add_description(number.to_be_bytes(), vec![1], false);
+            assert_eq!(description, u32::from(is_first));
+        }
+        // The known ones still work.
+        assert!(groups
+            .assignment(KIND, Some(3), 7)
+            .is_some_and(|runs| runs.count() == 7));
+        assert_eq!(groups.add_description(3u32.to_be_bytes(), vec![2], false), 2);
+    }
 }

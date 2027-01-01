@@ -246,8 +246,8 @@ fn read_from_table<R: Read + Seek>(
 
 /// The size of the vector of each sample.
 struct SampleIvSizes<'a> {
-    /// For each group, if it tells the size.
-    groups: Vec<u8>,
+    /// The descriptions of the groups, which tell the size.
+    groups: &'a [Vec<u8>],
     group_runs: std::vec::IntoIter<GroupRun>,
     group_run: GroupRun,
     chunks: Box<dyn Iterator<Item = (u32, u32)> + 'a>,
@@ -256,15 +256,10 @@ struct SampleIvSizes<'a> {
 }
 
 impl<'a> SampleIvSizes<'a> {
-    fn new(index: &'a SampleIndex, groups: &SampleGroups, entries: &'a [Option<u8>], first: u32) -> Self {
+    fn new(index: &'a SampleIndex, groups: &'a SampleGroups, entries: &'a [Option<u8>], first: u32) -> Self {
         let descriptions = groups.descriptions.iter().find(|group| group.kind == SEIG);
-        let descriptions = descriptions.map(|group| group.entries.iter());
         Self {
-            groups: descriptions
-                .into_iter()
-                .flatten()
-                .map(|entry| entry.get(3).copied().unwrap_or(0))
-                .collect(),
+            groups: descriptions.map_or(&[], |group| &group.entries[..]),
             group_runs: groups.last_runs(SEIG, first).into_iter(),
             group_run: GroupRun {
                 count: 0,
@@ -299,8 +294,9 @@ impl Iterator for SampleIvSizes<'_> {
         let position = |number: u32| usize::try_from(number).unwrap_or(usize::MAX);
         let group = self.group_run.description.checked_sub(1);
         let group = group.and_then(|group| self.groups.get(position(group)));
+        let group = group.map(|description| description.get(3).copied().unwrap_or(0));
         let entry = self.entries.get(position(self.chunk.1)).copied().flatten();
         // Samples that are in no group have the settings of their entry.
-        Some(entry.map_or(0, |entry| group.copied().unwrap_or(entry)))
+        Some(entry.map_or(0, |entry| group.unwrap_or(entry)))
     }
 }
