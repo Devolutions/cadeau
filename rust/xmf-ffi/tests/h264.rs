@@ -146,6 +146,12 @@ fn draw(joiner: &Owned<XmfH264Joiner>, picture: u32, pixels: &mut [u8], areas: &
     unsafe { XmfH264Joiner_ToBgra(joiner.0, picture, pixels, WIDTH, HEIGHT, STRIDE, areas.as_ptr(), count) }
 }
 
+const SECOND_PICTURE: [AuxiliaryPicture; 3] = [
+    AuxiliaryPicture::Together,
+    AuxiliaryPicture::WhenStill,
+    AuxiliaryPicture::Never,
+];
+
 /// The settings change for each of the colors, so that all of them are compared.
 fn same_settings(colors: u32) -> (XmfH264EncoderConfig, EncoderConfig) {
     let mut config = config(colors);
@@ -192,8 +198,14 @@ fn the_result_is_the_same_as_in_rust() {
         let mut expected_pixels = pixels.clone();
         let mut converted = pixels.clone();
         let (mut time, mut pictures) = (0u32, [0; 2]);
-        for scene in SCENES {
+        for (i, scene) in SCENES.into_iter().enumerate() {
             let mut desktop = Desktop::new(scene, SIZE);
+            // The first scene has the value of the config.
+            if i > 0 {
+                let second = i % SECOND_PICTURE.len();
+                assert_eq!(unsafe { XmfH264Encoder_SetSecondPicture(encoder.0, second as u32) }, 0);
+                expected.set_auxiliary_picture(SECOND_PICTURE[second]);
+            }
             for step in 0..6 {
                 time += 50;
                 let is_still = step >= 4;
@@ -440,6 +452,8 @@ fn wrong_arguments_change_nothing() {
         assert_eq!(XmfH264Encoder_SetRate(encoder.0, 1, 0, 0), ERROR_ARGUMENT);
         assert_eq!(XmfH264Encoder_SetQuality(none, 0, 0), ERROR_ARGUMENT);
         assert_eq!(XmfH264Encoder_SetQuality(encoder.0, 52, 0), ERROR_ARGUMENT);
+        assert_eq!(XmfH264Encoder_SetSecondPicture(none, 0), ERROR_ARGUMENT);
+        assert_eq!(XmfH264Encoder_SetSecondPicture(encoder.0, 3), ERROR_ARGUMENT);
         assert_eq!(XmfH264Encoder_IsComplete(none), ERROR_ARGUMENT);
         assert_eq!(XmfH264Encoder_IsComplete(encoder.0), 0);
         assert_eq!(

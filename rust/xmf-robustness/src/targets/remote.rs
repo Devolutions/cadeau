@@ -30,6 +30,7 @@ const RIGHT_HINTS: u8 = 1 << 2;
 const WRONG_HINTS: u8 = 1 << 3;
 /// The caller gives the planes of the main picture.
 const PLANES: u8 = 1 << 4;
+/// Also when the auxiliary picture is made.
 const NEW_SETTINGS: u8 = 1 << 5;
 /// The client takes at most one packet. If there is another one, the next one must be a key frame.
 const LOST_PACKET: u8 = 1 << 6;
@@ -280,6 +281,11 @@ pub(super) fn encoder(data: &[u8]) {
             let [min, max] = [numbers.y, numbers.width].map(|value| value.to_le_bytes()[0]);
             // Some values are not valid.
             let _: Result<(), _> = encoder.set_quality(min, max);
+            encoder.set_auxiliary_picture(match numbers.height % 3 {
+                0 => AuxiliaryPicture::Together,
+                1 => AuxiliaryPicture::WhenStill,
+                _ => AuxiliaryPicture::Never,
+            });
         }
         if kind & WRONG_HINTS != 0 {
             changed.truncate(1);
@@ -318,7 +324,7 @@ pub(super) fn encoder(data: &[u8]) {
         client.update(&mut encoder, max_areas, if kind & LOST_PACKET != 0 { 1 } else { 2 });
     }
 
-    // What stays becomes good, whatever came before.
+    // What stays becomes good, whatever came before, also during a pause of the auxiliary picture.
     for _ in 0..MAX_LAST_IMAGES {
         time += 1000;
         encoder
@@ -327,7 +333,10 @@ pub(super) fn encoder(data: &[u8]) {
         client.update(&mut encoder, max_areas, 2);
         if encoder.is_complete() {
             client.check(colors);
-            return;
+            if encoder.config().auxiliary_picture != AuxiliaryPicture::Never {
+                return;
+            }
+            encoder.set_auxiliary_picture(AuxiliaryPicture::Together);
         }
     }
     panic!("the client never gets the best quality");

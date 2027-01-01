@@ -329,6 +329,27 @@ pub unsafe extern "C" fn XmfH264Encoder_SetQuality(
     unsafe { with(encoder, body) }
 }
 
+/// Changes when the second picture is made. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `encoder` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfH264Encoder_SetSecondPicture(encoder: *mut XmfH264Encoder, time: u32) -> c_int {
+    let body = |encoder: &mut XmfH264Encoder| {
+        let auxiliary_picture = match time {
+            0 => AuxiliaryPicture::Together,
+            1 => AuxiliaryPicture::WhenStill,
+            2 => AuxiliaryPicture::Never,
+            _ => return Err(ERROR_ARGUMENT),
+        };
+        encoder.encoder.set_auxiliary_picture(auxiliary_picture);
+        Ok(0)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(encoder, body) }
+}
+
 fn milliseconds(time: u64) -> i64 {
     i64::try_from(time / NANOSECONDS_PER_MILLISECOND).unwrap_or(i64::MAX)
 }

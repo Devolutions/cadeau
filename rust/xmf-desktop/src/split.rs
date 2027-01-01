@@ -123,11 +123,13 @@ impl Split {
         }
     }
 
-    /// Converts these blocks of the source. Tells for each block of the image, if it is one of them, what is new.
+    /// Converts these blocks of the source, for the auxiliary picture only if `has_auxiliary`. Tells for each block of the image,
+    /// if it is one of them, what is new. Without the auxiliary picture, it does not tell about details.
     pub(crate) fn write(
         &mut self,
         source: &Source<'_>,
         blocks: &Blocks,
+        has_auxiliary: bool,
         threads: Threads<'_>,
     ) -> Result<&[Avc444Block], ConvertError> {
         self.blocks.clear();
@@ -139,7 +141,11 @@ impl Split {
         let stride = self.size.width;
         let mut target = Avc444Mut {
             main: Some(target(&mut self.main, stride)),
-            auxiliary: self.auxiliary.as_mut().map(|planes| target(planes, stride)),
+            auxiliary: self
+                .auxiliary
+                .as_mut()
+                .filter(|_| has_auxiliary)
+                .map(|planes| target(planes, stride)),
             size: self.size,
             layout: self.layout,
         };

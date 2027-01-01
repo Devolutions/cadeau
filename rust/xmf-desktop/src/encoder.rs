@@ -51,6 +51,9 @@ pub enum AuxiliaryPicture {
     /// After large changes, only for what did not change for a tenth of a second. Colored text that moves is blurred until
     /// then, as with 4:2:0, but it needs fewer bits and less time. What is next to a change can still need its colors again.
     WhenStill,
+    /// Not at all: new parts of the image are as with 4:2:0, and need as few bits and nearly as little time. What does not
+    /// change keeps its colors, except next to a change. This only matters for images in BGRA.
+    Never,
 }
 
 /// Settings of an [`Encoder`].
@@ -235,6 +238,8 @@ pub struct Encoder {
     waiting: Blocks,
     /// Blocks that the client last drew with both pictures.
     joined: Blocks,
+    /// Blocks that changed since `split` got their auxiliary picture, or may have.
+    stale: Blocks,
     /// When each block changed.
     changed_at: Vec<i64>,
     packets: Vec<StoredPacket>,
@@ -298,6 +303,7 @@ impl Encoder {
             has_auxiliary: false,
             detailed: blocks.clone(),
             joined: blocks.clone(),
+            stale: blocks.clone(),
             changed_at: vec![0; blocks.area()],
             waiting: blocks,
             packets: (0..2).map(|_| StoredPacket::default()).collect(),
@@ -350,13 +356,39 @@ impl Encoder {
         Ok(())
     }
 
+    /// Changes when the auxiliary picture is made, for the next images. This makes no key frame, and the client does not need to
+    /// know it. With 4:2:0, it has no effect.
+    ///
+    /// With [`AuxiliaryPicture::Never`], a stream with 4:4:4 goes on as with 4:2:0, for example while the connection is slow. After
+    /// another value, what changed in the meantime gets its colors.
+    pub fn set_auxiliary_picture(&mut self, auxiliary_picture: AuxiliaryPicture) {
+        self.config.auxiliary_picture = auxiliary_picture;
+    }
+
     /// Whether the decoder has the last image with all its colors and the best quality. Otherwise, encoding the same image again
-    /// makes it better.
+    /// makes it better. With [`AuxiliaryPicture::Never`], this is only about the main picture.
     pub fn is_complete(&self) -> bool {
-        !self.needs_key_frame
-            && self.waiting.is_empty()
-            && self.encoder.is_complete(View::Main)
-            && (!self.has_auxiliary || self.encoder.is_complete(View::Auxiliary))
+        let has_colors = if self.is_paused() {
+            self.old_colors().is_empty()
+        } else {
+            let is_best = !self.has_auxiliary || self.encoder.is_complete(View::Auxiliary);
+            self.waiting.is_empty() && self.stale.is_empty() && is_best
+        };
+        !self.needs_key_frame && self.encoder.is_complete(View::Main) && has_colors
+    }
+
+    /// Whether the client gets no auxiliary pictures for now.
+    fn is_paused(&self) -> bool {
+        self.config.colors != Colors::Yuv420 && self.config.auxiliary_picture == AuxiliaryPicture::Never
+    }
+
+    /// Blocks that the client shows with colors that are not right any more. During a pause, the main picture replaces them.
+    fn old_colors(&self) -> Blocks {
+        let mut blocks = self.joined.empty();
+        for [column, row] in self.joined.iter() {
+            blocks.set(column, row, self.waiting.contains(column, row));
+        }
+        blocks
     }
 
     /// The next packet of the last image, or `None` if there is no other one.
@@ -465,9 +497,15 @@ impl Encoder {
             }
             _ => blocks.fill(),
         }
+        if !self.is_paused() {
+            // What changed during a pause gets its colors now.
+            self.stale
+                .iter()
+                .for_each(|[column, row]| blocks.set(column, row, true));
+        }
         let main_changes = self.update(source, &blocks, time)?;
         self.encode_main(time, options, Some(&main_changes), None)?;
-        if self.config.colors != Colors::Yuv420 {
+        if self.config.colors != Colors::Yuv420 && !self.is_paused() {
             self.encode_waiting(time, options.moved)?;
         }
         Ok(())
@@ -482,12 +520,47 @@ impl Encoder {
         } else {
             Threads::NONE
         };
-        let converted = self.split.write(source, blocks, threads);
-        let converted = converted.map_err(|_| EncodeError::InvalidSource)?;
         let mut main_changes = blocks.empty();
-        for [column, row] in blocks.iter() {
-            let block = converted[blocks.index(column, row)];
+
+        // During a pause, only the blocks that the client shows with both pictures need the auxiliary one: they can have other
+        // colors without a change of the main picture.
+        let (mut with_both, mut main_only) = (blocks.clone(), blocks.empty());
+        if self.is_paused() {
+            for [column, row] in blocks.iter() {
+                let is_joined = self.joined.contains(column, row);
+                with_both.set(column, row, is_joined);
+                main_only.set(column, row, !is_joined);
+            }
+        }
+        if !main_only.is_empty() {
+            let converted = self.split.write(source, &main_only, false, threads);
+            let converted = converted.map_err(|_| EncodeError::InvalidSource)?;
+            for [column, row] in main_only.iter() {
+                let index = blocks.index(column, row);
+                self.stale.set(column, row, true);
+                if converted[index].main || !self.has_image {
+                    main_changes.set(column, row, true);
+                    self.changed_at[index] = time;
+                }
+            }
+        }
+
+        let converted = self.split.write(source, &with_both, true, threads);
+        let converted = converted.map_err(|_| EncodeError::InvalidSource)?;
+        for [column, row] in with_both.iter() {
+            let index = blocks.index(column, row);
+            let block = converted[index];
             main_changes.set(column, row, block.main || !self.has_image);
+            if self.stale.contains(column, row) {
+                // The client shows the main picture alone. What `detailed` says is from before the pause.
+                self.stale.set(column, row, false);
+                self.detailed.set(column, row, block.has_details);
+                self.waiting.set(column, row, block.has_details);
+                if block.main {
+                    self.changed_at[index] = time;
+                }
+                continue;
+            }
             if !(block.main || block.auxiliary) && self.has_image {
                 continue;
             }
@@ -496,7 +569,7 @@ impl Encoder {
             if was_detailed || block.has_details {
                 self.waiting.set(column, row, true);
             }
-            self.changed_at[blocks.index(column, row)] = time;
+            self.changed_at[index] = time;
         }
         self.has_image = true;
         Ok(main_changes)
@@ -529,6 +602,7 @@ impl Encoder {
         if self.config.colors != Colors::Yuv420 {
             self.detailed.fill();
         }
+        self.stale = self.stale.empty();
         self.split.copy(view, picture);
         if view == View::Main {
             return self.encode_main(time, options, None, options.changed);
@@ -571,6 +645,17 @@ impl Encoder {
         frame.refresh = options.refresh && is_420;
         frame.changed = changed.as_deref();
         frame.moved = &moved;
+        let old_colors = if self.is_paused() {
+            let mut blocks = self.old_colors();
+            for area in self.encoder.missing(View::Main) {
+                blocks.remove_rect(to_rect(area));
+            }
+            blocks
+        } else {
+            self.joined.empty()
+        };
+        // The client draws them again, also if the picture does not change.
+        frame.always = !old_colors.is_empty();
         let image = self.split.image(View::Main)?;
         let Some(packet) = self.encoder.encode(&image, time, &frame)? else {
             return Ok(());
@@ -581,7 +666,7 @@ impl Encoder {
         stored.view = View::Main;
         stored.is_key_frame = first_picture(packet.data) == Some(true);
         stored.quantizer = packet.quantizer;
-        let mut areas = self.detailed.empty();
+        let mut areas = old_colors;
         packet.changed.iter().for_each(|&area| areas.add_rect(to_rect(area)));
         if stored.is_key_frame {
             self.has_auxiliary = false;

@@ -37,6 +37,20 @@ typedef enum
 	XMF_H264_SECOND_PICTURE = 1,
 } XmfH264Picture;
 
+/** When the encoder makes the second picture of 4:4:4. */
+typedef enum
+{
+	/** With each main picture that needs it. With a bitrate, the main picture comes first. */
+	XMF_H264_SECOND_AT_ONCE = 0,
+	/** After large changes, only for what stays the same for a tenth of a second: see late_colors of XmfH264EncoderConfig. */
+	XMF_H264_SECOND_LATE = 1,
+	/**
+	 * Not at all: new parts of the image are as with XMF_H264_420, and need as few bits. What does not change keeps its colors, except next
+	 * to a change.
+	 */
+	XMF_H264_SECOND_NEVER = 2,
+} XmfH264SecondPictureTime;
+
 /** What the main picture of 4:4:4 has as U and V of 2x2 pixels. */
 typedef enum
 {
@@ -214,6 +228,19 @@ extern "C"
 
 	/** Same as XmfH264Encoder_SetRate, for the quality. */
 	XMF_EXPORT int XmfH264Encoder_SetQuality(XmfH264Encoder* encoder, uint32_t min_quantizer, uint32_t max_quantizer);
+
+	/**
+	 * Changes when the second picture of 4:4:4 is made, for the next images of XmfH264Encoder_EncodeBgra. This makes no key frame, and the
+	 * client does not need to know it. late_colors of XmfH264EncoderConfig chooses the first value.
+	 *
+	 * With XMF_H264_SECOND_NEVER, a stream goes on without the second picture while the connection is slow. XmfH264Encoder_IsComplete is
+	 * then only about the main picture. After another value, what changed in the meantime gets its colors. Encode the last image again for
+	 * that, as for what did not fit in the bitrate.
+	 *
+	 * @param time  XmfH264SecondPictureTime. With XMF_H264_420, it has no effect.
+	 * @return 0, or XMF_DECODE_ERROR_ARGUMENT if the encoder is NULL or the value is unknown. Nothing changed then.
+	 */
+	XMF_EXPORT int XmfH264Encoder_SetSecondPicture(XmfH264Encoder* encoder, uint32_t time);
 
 	/**
 	 * Encodes the changes of an image. Then call XmfH264Encoder_NextPacket until it returns 0: there can be no packet, or up to two with

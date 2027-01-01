@@ -13,11 +13,11 @@ use std::{ptr, slice};
 use xmf_sys::{
     XmfH264Encoder, XmfH264EncoderConfig, XmfH264Encoder_EncodeBgra, XmfH264Encoder_EncodeYuv, XmfH264Encoder_Free,
     XmfH264Encoder_GetPictureSize, XmfH264Encoder_IsComplete, XmfH264Encoder_New, XmfH264Encoder_NextPacket,
-    XmfH264Encoder_SetQuality, XmfH264Encoder_SetRate, XmfH264FrameOptions, XmfH264Joiner, XmfH264Joiner_Free,
-    XmfH264Joiner_New, XmfH264Joiner_SetPicture, XmfH264Joiner_TakePicture, XmfH264Joiner_ToBgra, XmfH264Packet,
-    XMF_H264_420, XMF_H264_444, XMF_H264_444_V2, XMF_H264_KEY_FRAME, XMF_H264_MAIN_CHROMA_AVERAGE,
-    XMF_H264_MAIN_CHROMA_DETECT, XMF_H264_MAIN_CHROMA_FIRST, XMF_H264_MAIN_PICTURE, XMF_H264_REFRESH,
-    XMF_H264_SECOND_PICTURE,
+    XmfH264Encoder_SetQuality, XmfH264Encoder_SetRate, XmfH264Encoder_SetSecondPicture, XmfH264FrameOptions,
+    XmfH264Joiner, XmfH264Joiner_Free, XmfH264Joiner_New, XmfH264Joiner_SetPicture, XmfH264Joiner_TakePicture,
+    XmfH264Joiner_ToBgra, XmfH264Packet, XMF_H264_420, XMF_H264_444, XMF_H264_444_V2, XMF_H264_KEY_FRAME,
+    XMF_H264_MAIN_CHROMA_AVERAGE, XMF_H264_MAIN_CHROMA_DETECT, XMF_H264_MAIN_CHROMA_FIRST, XMF_H264_MAIN_PICTURE,
+    XMF_H264_REFRESH, XMF_H264_SECOND_AT_ONCE, XMF_H264_SECOND_LATE, XMF_H264_SECOND_NEVER, XMF_H264_SECOND_PICTURE,
 };
 
 use crate::xmf::decoder::{check_rows, Area, DecodeError, VideoFrame, YuvPicture};
@@ -61,6 +61,29 @@ impl H264Picture {
         match self {
             Self::Main => XMF_H264_MAIN_PICTURE,
             Self::Second => XMF_H264_SECOND_PICTURE,
+        }
+    }
+}
+
+/// When the encoder makes the second picture of 4:4:4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum H264SecondPicture {
+    /// With each main picture that needs it. With a bitrate, the main picture comes first.
+    #[default]
+    AtOnce,
+    /// After large changes, only for what stays the same for a tenth of a second: see [`H264EncoderConfig::late_colors`].
+    Late,
+    /// Not at all: new parts of the image are as with [`H264Colors::Yuv420`], and need as few bits. What does not change keeps its
+    /// colors, except next to a change.
+    Never,
+}
+
+impl H264SecondPicture {
+    fn to_raw(self) -> u32 {
+        match self {
+            Self::AtOnce => XMF_H264_SECOND_AT_ONCE,
+            Self::Late => XMF_H264_SECOND_LATE,
+            Self::Never => XMF_H264_SECOND_NEVER,
         }
     }
 }
@@ -295,6 +318,18 @@ impl H264Encoder {
         let (min, max) = (not_zero(min_quantizer)?, not_zero(max_quantizer)?);
         // SAFETY: The encoder is valid.
         check(unsafe { XmfH264Encoder_SetQuality(self.ptr, min, max) })
+    }
+
+    /// Changes when the second picture of 4:4:4 is made, for the next images of [`encode_bgra`](Self::encode_bgra). This makes no
+    /// keyframe, and the client does not need to know it. [`H264EncoderConfig::late_colors`] chooses the first value. With
+    /// [`H264Colors::Yuv420`], it has no effect.
+    ///
+    /// With [`H264SecondPicture::Never`], a stream goes on without the second picture while the connection is slow.
+    /// [`is_complete`](Self::is_complete) is then only about the main picture. After another value, what changed in the meantime gets its
+    /// colors. Encode the last image again for that, as for what did not fit in the bitrate.
+    pub fn set_second_picture(&mut self, second_picture: H264SecondPicture) -> Result<(), DecodeError> {
+        // SAFETY: The encoder is valid.
+        check(unsafe { XmfH264Encoder_SetSecondPicture(self.ptr, second_picture.to_raw()) })
     }
 
     /// Encodes the changes of an image. Then call [`next_packet`](Self::next_packet) until it returns `None`: there can be no packet, or up to

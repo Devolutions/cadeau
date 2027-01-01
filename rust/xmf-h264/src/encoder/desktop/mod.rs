@@ -463,10 +463,11 @@ impl DesktopEncoder {
             );
         let actual_size = [params.actual_width, params.actual_height];
         let count = areas.map_or(width * params.mb_height, |areas| {
+            let blocks = |len: u32, count: usize| (len as usize / 16 + 2).min(count);
             areas
                 .iter()
-                .map(|area| (area.width as usize / 16 + 2).min(width) * (area.height as usize / 16 + 2))
-                .sum()
+                .map(|area| blocks(area.width, width) * blocks(area.height, params.mb_height))
+                .fold(0, usize::saturating_add)
         });
         let threads = self.workers.threads().min(count / MIN_CAPTURED_PER_THREAD);
         if threads < 2 {

@@ -47,6 +47,12 @@ pub extern "C" fn XmfH264Encoder_SetQuality(
 
 /// Returns an error.
 #[no_mangle]
+pub extern "C" fn XmfH264Encoder_SetSecondPicture(_encoder: *mut XmfH264Encoder, _time: u32) -> c_int {
+    ERROR_ARGUMENT
+}
+
+/// Returns an error.
+#[no_mangle]
 pub extern "C" fn XmfH264Encoder_EncodeBgra(
     _encoder: *mut XmfH264Encoder,
     _bgra: *const u8,

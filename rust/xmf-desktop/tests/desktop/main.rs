@@ -57,7 +57,7 @@ fn finish(encoder: &mut Encoder, client: &mut Client, desktop: &Desktop, time: &
 fn the_client_gets_the_image() {
     for (i, scene) in SCENES.into_iter().enumerate() {
         for colors in COLORS {
-            for variant in 0..6 {
+            for variant in 0..8 {
                 let mut encoder = new_encoder(colors, SIZE, |config| match variant {
                     0 => {}
                     1 => config.bitrate = Some(2_000_000),
@@ -67,6 +67,12 @@ fn the_client_gets_the_image() {
                         config.threads = 4;
                         config.entropy_coding = EntropyCoding::Cabac;
                         config.max_slice_size = Some(1200);
+                    }
+                    6 => config.auxiliary_picture = AuxiliaryPicture::Never,
+                    7 => {
+                        config.bitrate = Some(1_000_000);
+                        config.auxiliary_picture = AuxiliaryPicture::Never;
+                        config.max_areas = Some(4);
                     }
                     _ => {
                         config.bitrate = Some(500_000);
@@ -83,6 +89,10 @@ fn the_client_gets_the_image() {
                 for step in 0..8 {
                     desktop.step();
                     time += 33;
+                    if variant >= 6 {
+                        let pictures = [AuxiliaryPicture::Together, AuxiliaryPicture::Never];
+                        encoder.set_auxiliary_picture(pictures[hash([step, i, variant]) % 2]);
+                    }
                     let mut options = with_changes(&desktop);
                     if step % 3 == 1 {
                         options.changed = None;
@@ -93,6 +103,13 @@ fn the_client_gets_the_image() {
                     assert!(!client.has_key_frame);
                     let limit = encoder.config().max_areas.unwrap_or(usize::MAX);
                     assert!(client.areas.len() <= limit.saturating_mul(client.views.len()));
+                }
+                if variant >= 6 {
+                    encoder.set_auxiliary_picture(AuxiliaryPicture::Never);
+                    finish(&mut encoder, &mut client, &desktop, &mut time);
+                    let quality = client.quality(&desktop);
+                    assert!(quality > 16.0, "{scene:?} {colors:?} {variant}: {quality}");
+                    encoder.set_auxiliary_picture(AuxiliaryPicture::Together);
                 }
                 finish(&mut encoder, &mut client, &desktop, &mut time);
                 let quality = client.quality(&desktop);
@@ -227,6 +244,77 @@ fn colors_can_wait_until_the_screen_is_still() {
     encoder.encode(desktop.source(), time + 100, &options).unwrap();
     client.update(&mut encoder);
     assert!(encoder.is_complete() && client.quality(&desktop) > blurred + 5.0);
+}
+
+#[test]
+fn a_pause_keeps_the_colors_that_are_there() {
+    for colors in [Colors::Yuv444, Colors::Yuv444V2] {
+        let mut encoder = new_encoder(colors, SIZE, |_| {});
+        let (mut client, mut desktop) = (Client::new(colors, SIZE), Desktop::new(Scene::Video, SIZE));
+        let mut time = 0;
+        finish(&mut encoder, &mut client, &desktop, &mut time);
+        let (best, shown) = (client.quality(&desktop), client.pixels.clone());
+
+        encoder.set_auxiliary_picture(AuxiliaryPicture::Never);
+        assert!(encoder.is_complete());
+        encoder
+            .encode(desktop.source(), time + 33, &EncodeOptions::default())
+            .unwrap();
+        client.update(&mut encoder);
+        assert!(client.views.is_empty() && client.pixels == shown);
+        for step in 0..5 {
+            desktop.step();
+            time += 66;
+            encoder.encode(desktop.source(), time, &with_changes(&desktop)).unwrap();
+            client.update(&mut encoder);
+            assert!(client.views == [View::Main] && !client.has_key_frame, "{step}");
+            assert!(encoder.is_complete() && client.quality(&desktop) < best - 1.0);
+        }
+
+        // Nothing says that the image changed, but the colors come back.
+        encoder.set_auxiliary_picture(AuxiliaryPicture::Together);
+        assert!(!encoder.is_complete());
+        finish(&mut encoder, &mut client, &desktop, &mut time);
+        assert!(client.views == [View::Auxiliary] && !client.has_key_frame);
+        assert!(client.quality(&desktop) > best - 1.0);
+    }
+}
+
+/// The main picture can stay the same when the colors change. A client must not keep the old ones.
+#[test]
+fn a_pause_removes_old_colors() {
+    for colors in [Colors::Yuv444, Colors::Yuv444V2] {
+        let mut encoder = new_encoder(colors, SIZE, |_| {});
+        let (mut client, mut desktop) = (Client::new(colors, SIZE), Desktop::new(Scene::Typing, SIZE));
+        // They have the same brightness.
+        let stripes = |first: usize| move |x: usize, _: usize| [[100, 100, 200], [97, 130, 100]][(x + first) % 2];
+        desktop.draw(desktop.whole(), stripes(0));
+        let mut time = 0;
+        finish(&mut encoder, &mut client, &desktop, &mut time);
+
+        encoder.set_auxiliary_picture(AuxiliaryPicture::Never);
+        let changed = Rect {
+            x: 32,
+            y: 32,
+            width: 64,
+            height: 48,
+        };
+        desktop.draw(changed, stripes(1));
+        let options = EncodeOptions {
+            changed: Some(&[changed]),
+            ..EncodeOptions::default()
+        };
+        let old = client.quality(&desktop);
+        encoder.encode(desktop.source(), time + 33, &options).unwrap();
+        assert!(encoder.is_complete());
+        client.update(&mut encoder);
+        assert!(client.views == [View::Main] && client.areas == [changed]);
+        assert!(client.quality(&desktop) > old + 3.0);
+
+        encoder.set_auxiliary_picture(AuxiliaryPicture::WhenStill);
+        finish(&mut encoder, &mut client, &desktop, &mut time);
+        assert!(client.quality(&desktop) > 30.0);
+    }
 }
 
 #[test]

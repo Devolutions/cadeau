@@ -18,6 +18,13 @@ pub const XMF_H264_444_V2: u32 = 2;
 pub const XMF_H264_MAIN_PICTURE: u32 = 0;
 pub const XMF_H264_SECOND_PICTURE: u32 = 1;
 
+/// The second picture comes with each main one that needs it.
+pub const XMF_H264_SECOND_AT_ONCE: u32 = 0;
+/// After large changes, it comes only when they stay.
+pub const XMF_H264_SECOND_LATE: u32 = 1;
+/// It does not come.
+pub const XMF_H264_SECOND_NEVER: u32 = 2;
+
 pub const XMF_H264_MAIN_CHROMA_DETECT: u32 = 0;
 pub const XMF_H264_MAIN_CHROMA_AVERAGE: u32 = 1;
 pub const XMF_H264_MAIN_CHROMA_FIRST: u32 = 2;

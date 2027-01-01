@@ -258,6 +258,7 @@ pub mod raw {
             fn XmfH264Encoder_Free(encoder: *mut XmfH264Encoder) -> (),
             fn XmfH264Encoder_SetRate(encoder: *mut XmfH264Encoder, bitrate: u32, frameRate: u32, maxFrameSize: u32) -> c_int,
             fn XmfH264Encoder_SetQuality(encoder: *mut XmfH264Encoder, minQuantizer: u32, maxQuantizer: u32) -> c_int,
+            fn XmfH264Encoder_SetSecondPicture(encoder: *mut XmfH264Encoder, time: u32) -> c_int,
             fn XmfH264Encoder_EncodeBgra(encoder: *mut XmfH264Encoder, bgra: *const u8, stride: usize, time: u64, options: *const XmfH264FrameOptions) -> c_int,
             fn XmfH264Encoder_EncodeYuv(encoder: *mut XmfH264Encoder, picture: u32, planes: *const XmfYuvPlanes, time: u64, options: *const XmfH264FrameOptions) -> c_int,
             fn XmfH264Encoder_GetPictureSize(encoder: *const XmfH264Encoder, width: *mut u32, height: *mut u32) -> c_int,

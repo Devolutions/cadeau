@@ -851,7 +851,7 @@ These settings are a good start for 1920x1080:
 
 | Connection | `colors` | `bitrate` | `late_colors` |
 | --- | --- | --- | --- |
-| Under about 5 Mbit/s | `XMF_H264_420` | What it can carry | |
+| Always under about 5 Mbit/s | `XMF_H264_420` | What it can carry | |
 | From about 5 Mbit/s | `XMF_H264_444_V2` | What it can carry | 1 if the computer is slow, or much moves |
 | A fast local network | `XMF_H264_444_V2` | 0 | 0, or 1 as above |
 
@@ -863,6 +863,10 @@ These settings are a good start for 1920x1080:
   example when the bitrate has no room yet. When it returns 1, wait for the next change.
 - **A slow connection.** The client must get all the packets. When they wait in your application, do not drop any: encode fewer images. Call
   `XmfH264Encoder_SetRate` when the speed of the connection changes.
+- **A connection that is slow for some time.** Keep 4:4:4, and call `XmfH264Encoder_SetSecondPicture` with `XMF_H264_SECOND_NEVER`. New parts of the
+  image are then as with 4:2:0, in the same stream and without a key frame. Call it again with `XMF_H264_SECOND_AT_ONCE` when the connection is
+  fast again, and the colors come back. For 1920x1080, stop the colors under about 4 Mbit/s and start them again above 6, so that they do not
+  change all the time.
 - **Time.** An image where everything changes takes much longer than a small change. With 4:4:4, set `late_colors` so that what moves takes about as
   long as with 4:2:0, and `threads` for large screens.
 - **A new client, or a lost packet.** Set `XMF_H264_KEY_FRAME` for the next image. An image with another size needs a new encoder, decoder and joiner.

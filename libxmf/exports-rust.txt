@@ -118,6 +118,7 @@ XmfH264Encoder_New
 XmfH264Encoder_Free
 XmfH264Encoder_SetRate
 XmfH264Encoder_SetQuality
+XmfH264Encoder_SetSecondPicture
 XmfH264Encoder_EncodeBgra
 XmfH264Encoder_EncodeYuv
 XmfH264Encoder_GetPictureSize

@@ -31,6 +31,24 @@ namespace Devolutions.Cadeau
         Second = 1,
     }
 
+    /// <summary>When the encoder makes the second picture of 4:4:4.</summary>
+    public enum XmfH264SecondPicture : uint
+    {
+        /// <summary>With each main picture that needs it. With a bitrate, the main picture comes first.</summary>
+        AtOnce = 0,
+
+        /// <summary>
+        /// After large changes, only for what stays the same for a tenth of a second: see <see cref="XmfH264EncoderConfig.LateColors"/>.
+        /// </summary>
+        Late = 1,
+
+        /// <summary>
+        /// Not at all: new parts of the image are as with <see cref="XmfH264Colors.Yuv420"/>, and need as few bits. What does not change keeps
+        /// its colors, except next to a change.
+        /// </summary>
+        Never = 2,
+    }
+
     /// <summary>What the main picture of 4:4:4 has as U and V of 2x2 pixels.</summary>
     public enum XmfH264MainChroma : uint
     {
@@ -257,6 +275,9 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfH264Encoder_SetQuality")]
             public static extern int SetQuality(EncoderHandle encoder, uint minQuantizer, uint maxQuantizer);
 
+            [DllImport(Lib, EntryPoint = "XmfH264Encoder_SetSecondPicture")]
+            public static extern int SetSecondPicture(EncoderHandle encoder, XmfH264SecondPicture time);
+
             [DllImport(Lib, EntryPoint = "XmfH264Encoder_EncodeBgra")]
             public static extern int EncodeBgra(EncoderHandle encoder, IntPtr bgra, UIntPtr stride, ulong time, in RawOptions options);
 
@@ -307,6 +328,22 @@ namespace Devolutions.Cadeau
         public void SetQuality(uint minQuantizer, uint maxQuantizer)
         {
             XmfDecodeException.Check(Ffi.SetQuality(this.handle, minQuantizer, maxQuantizer));
+        }
+
+        /// <summary>
+        /// Changes when the second picture of 4:4:4 is made, for the next images in BGRA. This makes no key frame, and the client does not need
+        /// to know it. <see cref="XmfH264EncoderConfig.LateColors"/> chooses the first value. With <see cref="XmfH264Colors.Yuv420"/>, it has
+        /// no effect.
+        /// </summary>
+        /// <remarks>
+        /// With <see cref="XmfH264SecondPicture.Never"/>, a stream goes on without the second picture while the connection is slow.
+        /// <see cref="IsComplete"/> is then only about the main picture. After another value, what changed in the meantime gets its colors.
+        /// Encode the last image again for that, as for what did not fit in the bitrate.
+        /// </remarks>
+        /// <exception cref="XmfDecodeException">The value is unknown. Nothing changed.</exception>
+        public void SetSecondPicture(XmfH264SecondPicture time)
+        {
+            XmfDecodeException.Check(Ffi.SetSecondPicture(this.handle, time));
         }
 
         /// <summary>

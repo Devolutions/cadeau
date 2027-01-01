@@ -24,7 +24,7 @@ the absence of a panic:
 | `h264-formats`                          | Packets with any chroma format and up to 14 bits, without loss too                |
 | `h264-encoder`                          | Drawings with any settings: the packets, what the decoder shows, and its error    |
 | `h264-desktop`                          | The same for remote desktops, with right and wrong hints, and late decoders       |
-| `desktop-encoder`                       | The same with 4:2:0 and 4:4:4 colors, lost packets and pictures of the caller     |
+| `desktop-encoder`                       | The same with 4:2:0 and 4:4:4 colors, pauses of them, lost packets, own pictures  |
 | `desktop-joiner`                        | Drawing areas from any packets and pictures, with any size                        |
 | `colors`                                | Converting parts of pictures of any size, compared with one pixel at a time       |
 | `opus`, `vorbis`                        | Sequences of packets, with losses, corrections and resets                         |

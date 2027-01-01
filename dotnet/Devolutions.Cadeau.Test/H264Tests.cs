@@ -24,6 +24,8 @@ namespace Devolutions.Cadeau.Test
                 Console.WriteLine("PASS {0} {1}", colors, TestColors(colors));
             }
 
+            TestPause();
+            Console.WriteLine("PASS pause");
             TestPlanes();
             Console.WriteLine("PASS planes");
             TestArguments();
@@ -122,6 +124,28 @@ namespace Devolutions.Cadeau.Test
             Assert(third[0].IsKeyFrame, "There is no key frame");
             Receive(third);
             return BitConverter.ToString(hash.GetHashAndReset(), 0, 8);
+        }
+
+        // Stops the second picture for an image, and gives it its colors later.
+        private static void TestPause()
+        {
+            var config = new XmfH264EncoderConfig { Width = Width, Height = Height, Colors = XmfH264Colors.Yuv444V2, MinQuantizer = 14 };
+            using var encoder = new XmfH264Encoder(config);
+            encoder.Encode(Draw(0), Stride, 0);
+            Packets(encoder);
+
+            encoder.SetSecondPicture(XmfH264SecondPicture.Never);
+            byte[] pixels = Draw(1);
+            encoder.Encode(pixels, Stride, 33 * Millisecond);
+            Assert(Packets(encoder).Single().Picture == XmfH264Picture.Main, "The second picture still comes");
+            Assert(encoder.IsComplete, "The main picture is not complete");
+
+            encoder.SetSecondPicture(XmfH264SecondPicture.AtOnce);
+            Assert(!encoder.IsComplete, "The colors are missing");
+            encoder.Encode(pixels, Stride, 66 * Millisecond, new XmfH264FrameOptions { Changed = Array.Empty<XmfArea>() });
+            XmfH264Packet packet = Packets(encoder).Single();
+            Assert(packet.Picture == XmfH264Picture.Second && packet.Areas.Length > 0 && encoder.IsComplete, "The colors do not come back");
+            Expect<XmfDecodeException>(() => encoder.SetSecondPicture((XmfH264SecondPicture)3));
         }
 
         // Gives the pictures of one encoder to another one, and to a joiner.
