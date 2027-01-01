@@ -547,6 +547,8 @@ RFC 8032 and FIPS 180-4.
   (`extras.rs`). An MP4 file gets the first sound in Opus, the first WebVTT track for programs, and the tags about the whole file whose
   names are all different. `XmfConverter_GetLosses` tells the rest, and needs the name of the new file for that. The title of a WebM file becomes the tag `TITLE`.
 - When the sound of a WebM file starts after the first picture, the MP4 file has silence before it, since some players ignore a gap there.
+- When sound or an event comes before the first picture, this picture starts with it in the MP4 file, and lasts until the second one. An edit list could keep its
+  time, but Media Foundation ignores it, and the sound would then be early. All the other times stay.
 
 ### Threads
 

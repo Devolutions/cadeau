@@ -12,6 +12,15 @@ const WINDOW_NS: u64 = 1_000_000_000;
 /// Longest silence that is added before the sound, in nanoseconds: one day. Above, the time comes from damage.
 const MAX_SILENCE_NS: u64 = 24 * 3600 * 1_000_000_000;
 
+/// Longest time by which the first picture can start earlier, in nanoseconds: one day. Above, the time comes from damage.
+const MAX_LATE_NS: u64 = 24 * 3600 * 1_000_000_000;
+
+/// Memory for the packets that come before the first picture, in bytes. Sound of 64 kbit/s needs it after two hours.
+const MAX_EARLY_BYTES: usize = 64 << 20;
+
+/// Memory that a packet needs besides its data, in bytes.
+const PACKET_BYTES: usize = 100;
+
 /// Duration of a packet of silence, in nanoseconds.
 const SILENCE_NS: u64 = 20_000_000;
 
@@ -20,16 +29,22 @@ pub(super) struct Mp4Writer<W> {
     muxer: Muxer<W>,
     tracks: ExtraTracks,
     /// By time, then with the video first, then in the order in which they came.
-    waiting: BTreeMap<(u64, Kind, u64), OwnedPacket>,
+    waiting: BTreeMap<Key, OwnedPacket>,
     count: u64,
     latest_ns: u64,
     /// Time from which the packets wait, whatever the window is.
     held_from_ns: Option<u64>,
-    /// Time of the first picture, once it is written.
+    /// The first picture that waits, and the memory for the other packets, until something is written.
+    first_picture: Option<Key>,
+    early_bytes: usize,
+    /// Start of the file, which is the one of the first picture, once it is written.
     start_ns: Option<u64>,
     /// Packet to fill the time before the sound, until this is done.
     silence: Option<Vec<u8>>,
 }
+
+/// Time, kind, and number of a packet.
+type Key = (u64, Kind, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -58,6 +73,8 @@ impl<W: Write + Seek> Mp4Writer<W> {
             count: 0,
             latest_ns: 0,
             held_from_ns: None,
+            first_picture: None,
+            early_bytes: 0,
             start_ns: None,
         })
     }
@@ -96,13 +113,24 @@ impl<W: Write + Seek> Mp4Writer<W> {
 
     fn push(&mut self, time_ns: u64, kind: Kind, packet: OwnedPacket) -> Result<(), MuxError> {
         self.latest_ns = self.latest_ns.max(time_ns);
-        self.waiting.insert((time_ns, kind, self.count), packet);
+        let key = (time_ns, kind, self.count);
         self.count += 1;
+        if self.start_ns.is_none() {
+            if kind == Kind::Video {
+                self.first_picture = Some(self.first_picture.map_or(key, |first| first.min(key)));
+            } else {
+                self.early_bytes += packet.data.len() + PACKET_BYTES;
+            }
+        }
+        self.waiting.insert(key, packet);
         let limit_ns = self.latest_ns.saturating_sub(WINDOW_NS);
         self.write_before(self.held_from_ns.map_or(limit_ns, |held_ns| limit_ns.min(held_ns)))
     }
 
     fn write_before(&mut self, limit_ns: u64) -> Result<(), MuxError> {
+        if self.start_ns.is_none() && !self.write_first_picture(limit_ns)? {
+            return Ok(());
+        }
         while let Some(entry) = self.waiting.first_entry() {
             let (time_ns, kind, _) = *entry.key();
             if time_ns >= limit_ns {
@@ -114,14 +142,49 @@ impl<W: Write + Seek> Mp4Writer<W> {
         Ok(())
     }
 
+    /// Writes the first picture if it is before a limit. Returns whether it is written.
+    ///
+    /// An MP4 file starts with it. So when there is sound or an event before, it starts with them, and lasts longer. An edit list could
+    /// tell the right time, but Media Foundation ignores it: the sound and the pictures would then not fit.
+    fn write_first_picture(&mut self, limit_ns: u64) -> Result<bool, MuxError> {
+        let Some(key) = self.first_picture else {
+            while self.early_bytes > MAX_EARLY_BYTES {
+                let Some((_, packet)) = self.waiting.pop_first() else {
+                    break;
+                };
+                self.early_bytes -= packet.data.len() + PACKET_BYTES;
+            }
+            return Ok(false);
+        };
+        let (time_ns, ..) = key;
+        if time_ns >= limit_ns {
+            return Ok(false);
+        }
+        let Some(picture) = self.waiting.remove(&key) else {
+            return Ok(false);
+        };
+        let earliest_ns = self
+            .waiting
+            .keys()
+            .next()
+            .map_or(time_ns, |(first_ns, ..)| time_ns.min(*first_ns));
+        let start_ns = if time_ns - earliest_ns > MAX_LATE_NS {
+            time_ns
+        } else {
+            earliest_ns
+        };
+        self.start_ns = Some(start_ns);
+        self.write(start_ns, Kind::Video, &picture)?;
+        Ok(true)
+    }
+
     fn write(&mut self, time_ns: u64, kind: Kind, packet: &OwnedPacket) -> Result<(), MuxError> {
         if kind == Kind::Video {
-            self.start_ns.get_or_insert(time_ns);
             return self
                 .muxer
                 .write_frame(Frame::video(time_ns, packet.is_key_frame, &packet.data));
         }
-        // An MP4 file starts with its first picture.
+        // What is before the start comes from damage.
         let Some(start_ns) = self.start_ns.filter(|start_ns| *start_ns <= time_ns) else {
             return Ok(());
         };

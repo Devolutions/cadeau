@@ -12,7 +12,8 @@
  * It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (also H.264). Each picture loses some quality, as with any encoder. To change
  * a file without this loss, see XmfWebMEdit.h, XmfWebM_Remux and XmfMp4_Remux.
  *
- * All the pictures are kept, with their times. If the size of the pictures changes, it changes in the new file too.
+ * All the pictures are kept, with their times. In MP4, the first one starts earlier if sound or an event comes before it. If the
+ * size of the pictures changes, it changes in the new file too.
  *
  * Errors about the files are an XmfWebMError, from -1001 to -1099. Those about the pictures are an XmfDecodeError, from -1101 to
  * -1199.

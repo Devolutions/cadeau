@@ -73,6 +73,11 @@ impl Extras {
     }
 
     fn webm(&self, codec: VideoCodec) -> Vec<u8> {
+        self.webm_from(codec, 0)
+    }
+
+    /// Makes a file whose first picture is at a time, and the others too much later.
+    fn webm_from(&self, codec: VideoCodec, first_ns: u64) -> Vec<u8> {
         let packets = encode(codec);
         let (mut header, video) = webm_header(codec, &packets[0].data);
         let mut sound = Track::audio(CodecId::Opus, 48_000.0, 2);
@@ -84,7 +89,7 @@ impl Extras {
 
         let mut frames = Vec::new();
         for packet in packets {
-            frames.push((packet.time_ns, video, packet.is_key_frame, packet.data, None));
+            frames.push((first_ns + packet.time_ns, video, packet.is_key_frame, packet.data, None));
         }
         for (time_ns, data, padding_ns) in &self.sound {
             let padding_ns = Some(*padding_ns as i64).filter(|padding_ns| *padding_ns > 0);
@@ -307,6 +312,43 @@ fn late_sound_starts_with_silence_in_mp4() {
     assert!(copied.sound[0].0 <= 6_000_000);
     copied.sound = sound;
     assert!(copied.is_same_as(&extras), "{copied:?}");
+}
+
+/// An MP4 file starts with its first picture. So this one starts with the sound, and lasts longer.
+#[test]
+fn nothing_is_lost_before_the_first_picture_in_mp4() {
+    // The second time is longer than packets usually wait.
+    for first_ns in [480_000_000, 2_600_000_000] {
+        let mut extras = Extras::new(0);
+        extras.events.insert(1, (20_000_000, "window".into(), "Paint".into()));
+        let input = TempFile::with("extras-early", &extras.webm_from(VideoCodec::Vp8, first_ns));
+        let mut times = picture_times(&input.0);
+        assert_eq!(times[0], first_ns);
+        for codec in codecs() {
+            let output = TempFile::new(&format!("extras-early-{codec}"));
+            assert_eq!(
+                convert_to(&input.0, &output.0, codec, Container::Mp4),
+                (Losses::default(), 0)
+            );
+            let copied = Extras::read(&output.0);
+            assert!(copied.is_same_as(&extras), "{codec}, {first_ns}: {copied:?}");
+            times[0] = 0;
+            assert_eq!(picture_times(&output.0), times, "{codec}, {first_ns}");
+        }
+
+        // With only an event before the first picture, the sound has silence before it.
+        let mut extras = Extras::new(first_ns + 100_000_000);
+        extras.events.truncate(2);
+        let input = TempFile::with("extras-early-event", &extras.webm_from(VideoCodec::Vp8, first_ns));
+        for codec in codecs() {
+            let output = TempFile::new(&format!("extras-early-event-{codec}"));
+            convert_to(&input.0, &output.0, codec, Container::Mp4);
+            let mut copied = Extras::read(&output.0);
+            let silent = copied.sound.len() - extras.sound.len();
+            copied.sound.drain(..silent);
+            assert!(copied.is_same_as(&extras), "{codec}, {first_ns}: {copied:?}");
+        }
+    }
 }
 
 #[test]

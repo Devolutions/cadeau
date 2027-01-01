@@ -397,11 +397,15 @@ fn check_times(original: &Path, copy: &Path, times: &[u64], lost_pictures: u64) 
     expected.dedup();
     let container = File::open(copy).map(|mut file| Container::detect(&mut file).ok());
     if container.expect("there is a copy") == Some(Container::Mp4) {
-        // These files always start at zero.
+        // These files always start at zero, with the first picture. It is shown earlier if there is sound or an event before it, and the second
+        // one tells by how much.
         let first_ns = expected.first().copied().unwrap_or(0);
-        expected
-            .iter_mut()
-            .for_each(|time_ns| *time_ns = time_ns.saturating_sub(first_ns));
+        let start_ns = match (expected.get(1), times.get(1)) {
+            (Some(second_ns), Some(time_ns)) => second_ns.saturating_sub(*time_ns).min(first_ns),
+            _ => first_ns,
+        };
+        expected.iter_mut().for_each(|time_ns| *time_ns -= start_ns);
+        expected.iter_mut().take(1).for_each(|time_ns| *time_ns = 0);
     }
     let is_long = |pair: &[u64]| pair[1] - pair[0] >= MAX_SHOWN_NS;
     if expected.windows(2).any(is_long) {
