@@ -16,7 +16,7 @@ mod split;
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
@@ -31,7 +31,7 @@ pub use split::{split, SplitLimits};
 use self::repair::Judge;
 use crate::header::{SegmentHeader, Track};
 use crate::metadata::{SimpleTag, Tag};
-use crate::reader::{Packet, Reader};
+use crate::reader::{AnyReader, Packet, Reader};
 use crate::remux::{open_input, LeftOutTrack, RemuxError};
 use crate::{ParseError, TrackEncoding, ZlibDecoder};
 
@@ -208,6 +208,7 @@ pub fn join_files_with<P: AsRef<Path>>(
         readers.push(reader);
         ids.push(id);
     }
+    let mut readers: Vec<_> = readers.iter_mut().map(Reader::as_dyn).collect();
     let plan = join::Plan::new(&mut readers)?;
     let to_error = |error| JoinError { input: None, error };
     for id in &ids {
@@ -451,7 +452,7 @@ fn create(path: &Path) -> Result<BufWriter<File>, RemuxError> {
 }
 
 /// Reads the encrypted frames as they are in the file during a copy.
-fn copy_encrypted<R: Read + Seek, T>(reader: &mut Reader<R>, copy: impl FnOnce(&mut Reader<R>) -> T) -> T {
+fn copy_encrypted<T>(reader: &mut AnyReader<'_>, copy: impl FnOnce(&mut AnyReader<'_>) -> T) -> T {
     reader.set_raw(true);
     let result = copy(reader);
     reader.set_raw(false);
@@ -459,7 +460,7 @@ fn copy_encrypted<R: Read + Seek, T>(reader: &mut Reader<R>, copy: impl FnOnce(&
 }
 
 /// Fails if a track is encrypted, even if the reader has the key.
-fn check_is_clear<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
+fn check_is_clear(reader: &AnyReader<'_>) -> Result<(), ParseError> {
     let header = reader.header();
     let is_encrypted = |track: &Track| track.encryption.is_some();
     let track = header.tracks.iter().position(is_encrypted);
@@ -473,7 +474,7 @@ fn check_is_clear<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> 
 }
 
 /// Fails if a track cannot be read.
-fn check_tracks<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
+fn check_tracks(reader: &AnyReader<'_>) -> Result<(), ParseError> {
     let header = reader.header();
     let tracks = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
     for track in tracks {
@@ -488,7 +489,7 @@ fn check_tracks<R: Read + Seek>(reader: &Reader<R>) -> Result<(), ParseError> {
 
 /// Enables the tracks at the positions for which `is_enabled` returns `true`, and disables the others. The signatures are never
 /// enabled.
-fn enable_tracks<R: Read + Seek>(reader: &mut Reader<R>, is_enabled: impl Fn(&SegmentHeader, usize) -> bool) {
+fn enable_tracks(reader: &mut AnyReader<'_>, is_enabled: impl Fn(&SegmentHeader, usize) -> bool) {
     for index in 0..reader.header().tracks.len() {
         if let Some(track) = reader.header().track_number(index) {
             let is_signatures = reader.header().signature_track() == Some(track);
@@ -507,7 +508,7 @@ fn ignore_damage(error: ParseError) -> Result<(), ParseError> {
 }
 
 /// Gives a copy the same details in its index as the recording.
-fn keep_index_style<R: Read + Seek>(header: &mut SegmentHeader, reader: &mut Reader<R>) -> Result<(), ParseError> {
+fn keep_index_style(header: &mut SegmentHeader, reader: &mut AnyReader<'_>) -> Result<(), ParseError> {
     let style = reader.index_style()?;
     header.has_detailed_cues |= style.has_detailed_cues;
     header.has_previous_sizes |= style.has_previous_sizes;

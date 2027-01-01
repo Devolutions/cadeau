@@ -13,7 +13,7 @@ use crate::mux::Frame;
 use crate::opus;
 use crate::order::{can_reorder, PictureTimes};
 use crate::parse::{FrameRange, ParseError};
-use crate::reader::{BlockInfo, Packet, Reader};
+use crate::reader::{AnyReader, BlockInfo, Packet, Reader};
 use crate::remux::RemuxError;
 
 /// Shortest pause of a copy. Something that changes could hardly be seen otherwise.
@@ -129,11 +129,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn new<R: Read + Seek>(
-        reader: &mut Reader<R>,
-        max_pause_ns: u64,
-        is_active: Judge<'_>,
-    ) -> Result<Self, RemuxError> {
+    pub(super) fn new(reader: &mut AnyReader<'_>, max_pause_ns: u64, is_active: Judge<'_>) -> Result<Self, RemuxError> {
         check_is_clear(reader)?;
         // Those of the subtitles are not looked at.
         let header = reader.header();
@@ -146,11 +142,7 @@ impl Plan {
         copy_encrypted(reader, |reader| Self::read(reader, max_pause_ns, is_active))
     }
 
-    fn read<R: Read + Seek>(
-        reader: &mut Reader<R>,
-        max_pause_ns: u64,
-        is_active: Judge<'_>,
-    ) -> Result<Self, RemuxError> {
+    fn read(reader: &mut AnyReader<'_>, max_pause_ns: u64, is_active: Judge<'_>) -> Result<Self, RemuxError> {
         check_tracks(reader)?;
         enable_tracks(reader, |_, _| true);
         let max_pause_ns = max_pause_ns.max(MIN_PAUSE_NS);
@@ -287,17 +279,17 @@ impl Plan {
             .is_some_and(|(part, _)| part.start_ns <= time_ns)
     }
 
-    pub(super) fn write<R: Read + Seek, W: Write + Seek>(
+    pub(super) fn write<W: Write + Seek>(
         self,
-        reader: &mut Reader<R>,
+        reader: &mut AnyReader<'_>,
         output: W,
     ) -> Result<(W, Vec<Part>), RemuxError> {
         copy_encrypted(reader, |reader| self.write_frames(reader, output))
     }
 
-    fn write_frames<R: Read + Seek, W: Write + Seek>(
+    fn write_frames<W: Write + Seek>(
         self,
-        reader: &mut Reader<R>,
+        reader: &mut AnyReader<'_>,
         output: W,
     ) -> Result<(W, Vec<Part>), RemuxError> {
         let mut header = reader.header().clone();
@@ -353,7 +345,7 @@ impl Plan {
 
 impl Survey {
     /// Reads everything but the pictures.
-    fn new<R: Read + Seek>(reader: &mut Reader<R>, is_active: Judge<'_>) -> Result<Self, RemuxError> {
+    fn new(reader: &mut AnyReader<'_>, is_active: Judge<'_>) -> Result<Self, RemuxError> {
         let tracks = reader.header().tracks.clone();
         let mut survey = Self {
             end_ns: reader.duration_ns().unwrap_or(0),
@@ -465,11 +457,7 @@ fn choose_pictures(pictures: &mut [Picture], pauses: &[Pause]) {
     }
 }
 
-fn find_changes<R: Read + Seek>(
-    reader: &mut Reader<R>,
-    pictures: &mut [Picture],
-    is_active: Judge<'_>,
-) -> Result<(), RemuxError> {
+fn find_changes(reader: &mut AnyReader<'_>, pictures: &mut [Picture], is_active: Judge<'_>) -> Result<(), RemuxError> {
     if !pictures.iter().any(|picture| picture.is_needed) {
         return Ok(());
     }
@@ -555,9 +543,9 @@ fn align(part: Part, sounds: &[u64]) -> Part {
 }
 
 /// Reads the headers of all the frames of the file. This always gives the same frames, in the same order.
-fn for_each_frame<R: Read + Seek>(
-    reader: &mut Reader<R>,
-    mut take: impl FnMut(&mut Reader<R>, &BlockInfo, FrameRange, u64) -> Result<(), RemuxError>,
+fn for_each_frame(
+    reader: &mut AnyReader<'_>,
+    mut take: impl FnMut(&mut AnyReader<'_>, &BlockInfo, FrameRange, u64) -> Result<(), RemuxError>,
 ) -> Result<(), RemuxError> {
     let mut picture_times = PictureTimes::new(reader.header());
     reader.rewind();

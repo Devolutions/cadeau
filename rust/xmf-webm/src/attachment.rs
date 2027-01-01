@@ -1,9 +1,7 @@
 //! Files that are inside a Matroska file.
 
-use std::io::{Read, Seek};
-
 use crate::ebml::id;
-use crate::parse::{valid, Element, Result, Source};
+use crate::parse::{valid, AnySource, Element, Result};
 
 /// File that is inside a Matroska file, such as a cover or a font. WebM does not allow them.
 ///
@@ -28,7 +26,7 @@ pub struct Attachment {
 const ATTACHMENT_LEN: u64 = 128;
 
 /// Reads the list of the attachments, without their content. Those that are damaged are left out.
-pub(crate) fn read_attachments<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<Attachment>> {
+pub(crate) fn read_attachments(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<Attachment>> {
     let mut attachments = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -45,7 +43,7 @@ pub(crate) fn read_attachments<R: Read + Seek>(source: &mut Source<R>, parent: E
 }
 
 /// Returns `None` for an attachment without content.
-fn read_attachment<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<Attachment>> {
+fn read_attachment(source: &mut AnySource<'_>, parent: Element) -> Result<Option<Attachment>> {
     let mut name = Vec::new();
     let mut media_type = Vec::new();
     let mut description = None;

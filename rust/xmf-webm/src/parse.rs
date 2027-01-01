@@ -3,7 +3,7 @@
 //! Sizes and offsets are checked against the length of the file before they are used, and every step moves forward, so
 //! that memory and time stay proportional to the length of the file.
 
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::{error, fmt};
 
 use crate::attachment::{read_attachments, Attachment};
@@ -49,6 +49,9 @@ const MAX_FRAME_LEN: u64 = i32::MAX as u64;
 
 /// Sizes are below 2^56, so that no sum of an offset and a size can overflow.
 const MAX_FILE_LEN: u64 = i64::MAX as u64 / 2;
+
+/// How much is read at once. Larger reads do not go through the buffer.
+const BUFFER_LEN: usize = 64 * 1024;
 
 /// Error returned when a file cannot be read.
 #[derive(Debug)]
@@ -151,15 +154,41 @@ impl Detail {
     }
 }
 
+/// What files are read from.
+pub(crate) trait Input: Read + Seek {}
+
+impl<R: Read + Seek + ?Sized> Input for R {}
+
 /// Random access to the bytes of a file.
-#[derive(Debug)]
-pub(crate) struct Source<R> {
-    reader: BufReader<R>,
-    /// Absent after an error of the input: nothing tells how much of it was read.
+///
+/// The buffer is not a `BufReader`, which would be behind the `dyn` of [`AnySource`]: most reads are of a few bytes, and they
+/// must not depend on the type of the input.
+pub(crate) struct Source<R: ?Sized> {
+    /// Bytes at `buffer_start` in the file. Only `buffer_len` of them are valid.
+    buffer: Box<[u8]>,
+    buffer_start: u64,
+    buffer_len: usize,
+    /// Where the input is. Absent after an error: nothing tells how much was read.
     position: Option<u64>,
     len: u64,
     metadata_left: u64,
+    /// The last one, for [`AnySource`].
+    input: R,
 }
+
+impl<R: fmt::Debug + ?Sized> fmt::Debug for Source<R> {
+    /// Without the content of the buffer.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Source")
+            .field("input", &&self.input)
+            .field("position", &self.position)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Source of any type. What reads it is only once in a program, whatever the types of its inputs are.
+pub(crate) type AnySource<'input> = Source<dyn Input + 'input>;
 
 /// Element whose payload is known to be within its parent.
 #[derive(Debug, Clone, Copy)]
@@ -185,25 +214,43 @@ pub(crate) struct ElementSize {
 }
 
 impl<R: Read + Seek> Source<R> {
-    pub(crate) fn new(mut reader: R) -> Result<Self> {
-        let len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+    pub(crate) fn new(mut input: R) -> Result<Self> {
+        let len = input.seek(SeekFrom::End(0))?;
+        input.seek(SeekFrom::Start(0))?;
         if len > MAX_FILE_LEN {
             return Err(ParseError::invalid(0, "the file is too large"));
         }
         Ok(Self {
-            reader: BufReader::with_capacity(64 * 1024, reader),
+            buffer: vec![0; BUFFER_LEN].into_boxed_slice(),
+            buffer_start: 0,
+            buffer_len: 0,
             position: Some(0),
             len,
             metadata_left: MAX_METADATA_BYTES,
+            input,
         })
     }
 
+    /// Forgets the type of the input.
+    pub(crate) fn as_dyn(&mut self) -> &mut AnySource<'_> {
+        self
+    }
+}
+
+impl<R: ?Sized> Source<R> {
+    /// Length of the file.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl AnySource<'_> {
     /// Looks for what was added to the file since it was opened.
     pub(crate) fn refresh(&mut self) -> Result<()> {
-        // Seeking also drops the content of the buffer, which may have changed.
+        // The content of the buffer may have changed.
+        self.buffer_len = 0;
         self.position = None;
-        let len = self.reader.seek(SeekFrom::End(0))?;
+        let len = self.input.seek(SeekFrom::End(0))?;
         self.position = Some(len);
         if len > MAX_FILE_LEN {
             return Err(ParseError::invalid(0, "the file is too large"));
@@ -213,30 +260,60 @@ impl<R: Read + Seek> Source<R> {
         Ok(())
     }
 
-    /// Length of the file.
-    pub(crate) fn len(&self) -> u64 {
-        self.len
+    /// Returns what the buffer has from `offset`.
+    fn buffered(&self, offset: u64) -> &[u8] {
+        let start = offset
+            .checked_sub(self.buffer_start)
+            .and_then(|start| usize::try_from(start).ok());
+        let content = self.buffer.get(..self.buffer_len).unwrap_or_default();
+        start.and_then(|start| content.get(start..)).unwrap_or_default()
     }
 
-    /// Fills `buffer` with the bytes at `offset`. After an error, this can be called again.
-    pub(crate) fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
-        if offset + buffer.len() as u64 > self.len {
+    /// Fills `out` with the bytes at `offset`. After an error, this can be called again.
+    pub(crate) fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
+        if offset + out.len() as u64 > self.len {
             return Err(ParseError::Truncated { offset });
         }
-        let distance = self.position.take().and_then(|position| {
-            let target = i64::try_from(offset).ok()?;
-            Some(target - i64::try_from(position).ok()?)
-        });
-        match distance {
-            // Keeps the content of the buffer when the target is in it, unlike an absolute seek.
-            Some(distance) => self.reader.seek_relative(distance)?,
-            None => {
-                self.reader.seek(SeekFrom::Start(offset))?;
-            }
+        match self.buffered(offset).get(..out.len()) {
+            Some(bytes) => out.copy_from_slice(bytes),
+            None => self.read_input(offset, out)?,
         }
-        self.reader.read_exact(buffer)?;
-        self.position = Some(offset + buffer.len() as u64);
         Ok(())
+    }
+
+    /// Does the same as [`read_at`](Self::read_at) for what the buffer does not have, or only in part.
+    fn read_input(&mut self, mut offset: u64, mut out: &mut [u8]) -> io::Result<()> {
+        loop {
+            let bytes = self.buffered(offset);
+            let len = bytes.len().min(out.len());
+            let (start, rest) = out.split_at_mut(len);
+            start.copy_from_slice(&bytes[..len]);
+            offset += len as u64;
+            out = rest;
+            if out.is_empty() {
+                return Ok(());
+            }
+            if self.position.take() != Some(offset) {
+                self.input.seek(SeekFrom::Start(offset))?;
+            }
+            if out.len() >= self.buffer.len() {
+                self.input.read_exact(out)?;
+                self.position = Some(offset + out.len() as u64);
+                return Ok(());
+            }
+            self.buffer_len = 0;
+            let len = loop {
+                match self.input.read(&mut self.buffer) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(len) => break len,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            };
+            self.buffer_start = offset;
+            self.buffer_len = len;
+            self.position = Some(offset + len as u64);
+        }
     }
 
     /// Reads a frame in `data`, which is replaced, and puts `prefix` before it.
@@ -267,14 +344,23 @@ impl<R: Read + Seek> Source<R> {
 
     /// Reads a variable-length integer that ends before `stop`, keeping its length marker.
     fn read_vint(&mut self, offset: u64, stop: Option<u64>) -> Result<(u64, u32)> {
+        let bytes = self.buffered(offset).get(..8).and_then(|bytes| bytes.try_into().ok());
+        // Not past the end of the file, which may have grown since it was opened.
+        let next = bytes.map(u64::from_be_bytes).filter(|_| offset + 8 <= self.len);
         let mut first = [0];
-        self.read_at(offset, &mut first)?;
+        match next {
+            Some(next) => first = [next.to_be_bytes()[0]],
+            None => self.read_at(offset, &mut first)?,
+        }
         if first == [0] {
             return Err(ParseError::invalid(offset, "an integer is longer than 8 bytes"));
         }
         let len = first[0].leading_zeros() + 1;
         if stop.is_some_and(|stop| offset + u64::from(len) > stop) {
             return Err(ParseError::invalid(offset, "an integer overlaps the end of its parent"));
+        }
+        if let Some(next) = next {
+            return Ok((next >> (64 - 8 * len), len));
         }
         let mut bytes = [0; 8];
         self.read_at(offset, &mut bytes[8 - len as usize..])?;
@@ -563,7 +649,7 @@ pub(crate) struct FrameRange {
     pub(crate) len: usize,
 }
 
-pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail) -> Result<InputHeader> {
+pub(crate) fn read_header(source: &mut AnySource<'_>, detail: Detail) -> Result<InputHeader> {
     let InputSegment {
         start: segment_start,
         stop: segment_stop,
@@ -660,7 +746,7 @@ pub(crate) fn read_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail
 
 impl InputHeader {
     /// Looks for the information and the tracks of a file whose header is damaged, before `stop`.
-    pub(crate) fn find<R: Read + Seek>(source: &mut Source<R>, stop: u64, detail: Detail) -> Result<Option<Self>> {
+    pub(crate) fn find(source: &mut AnySource<'_>, stop: u64, detail: Detail) -> Result<Option<Self>> {
         const ID_LEN: usize = 4;
 
         let len = usize::try_from(stop.min(MAX_SEARCHED_HEADER)).unwrap_or(0);
@@ -740,7 +826,7 @@ impl InputHeader {
     }
 
     /// Adds the tags, chapters or attachments at `position`, if there are some there.
-    pub(crate) fn read_later<R: Read + Seek>(&mut self, source: &mut Source<R>, position: u64) -> Result<()> {
+    pub(crate) fn read_later(&mut self, source: &mut AnySource<'_>, position: u64) -> Result<()> {
         let Some(element) = valid(source.child(position, source.len))? else {
             return Ok(());
         };
@@ -761,7 +847,7 @@ impl InputHeader {
 }
 
 /// Reads the IDs of the elements in the segment, and their positions from its start, up to where this is damaged.
-fn read_seek_head<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<(u64, u64)>> {
+fn read_seek_head(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<(u64, u64)>> {
     let mut entries = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -777,7 +863,7 @@ fn read_seek_head<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Re
     Ok(entries)
 }
 
-fn read_seek_entry<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<(u64, u64)>> {
+fn read_seek_entry(source: &mut AnySource<'_>, parent: Element) -> Result<Option<(u64, u64)>> {
     let mut target_id = None;
     let mut target_position = None;
     let mut position = parent.start;
@@ -796,8 +882,8 @@ fn read_seek_entry<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> R
 /// Reads the cues at `position`, up to where they are damaged. Fails if there are no cues there.
 ///
 /// The number of the main track tells which position to use when a cue point has several.
-pub(crate) fn read_cues<R: Read + Seek>(
-    source: &mut Source<R>,
+pub(crate) fn read_cues(
+    source: &mut AnySource<'_>,
     position: u64,
     segment_start: u64,
     main_track: Option<u64>,
@@ -837,8 +923,8 @@ struct CuePosition {
 }
 
 /// Returns the time of a cue point, and the position that it gives for the main track, or else the first one.
-fn read_cue_point<R: Read + Seek>(
-    source: &mut Source<R>,
+fn read_cue_point(
+    source: &mut AnySource<'_>,
     parent: Element,
     main_track: Option<u64>,
 ) -> Result<Option<(i64, CuePosition)>> {
@@ -861,7 +947,7 @@ fn read_cue_point<R: Read + Seek>(
     Ok(timecode.zip(chosen))
 }
 
-fn read_cue_position<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<CuePosition>> {
+fn read_cue_position(source: &mut AnySource<'_>, parent: Element) -> Result<Option<CuePosition>> {
     let mut track = None;
     let mut cluster = None;
     let mut block = None;
@@ -897,7 +983,7 @@ struct InputSegment {
     is_matroska: bool,
 }
 
-fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> {
+fn find_segment(source: &mut AnySource<'_>) -> Result<InputSegment> {
     let [first_byte, ..] = id::EBML.to_be_bytes();
     let mut position = 0;
     loop {
@@ -950,7 +1036,7 @@ fn find_segment<R: Read + Seek>(source: &mut Source<R>) -> Result<InputSegment> 
 }
 
 /// Checks the EBML header, and returns the document type. It is empty when it is damaged, since it does not matter to read the file.
-fn read_doc_type<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<u8>> {
+fn read_doc_type(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<u8>> {
     let mut doc_type = None;
     let mut position = parent.start;
     while position < parent.end {
@@ -971,7 +1057,7 @@ fn read_doc_type<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Res
     doc_type.ok_or_else(|| ParseError::invalid(parent.start, "the document type is missing"))
 }
 
-fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<InputInfo> {
+fn read_info(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<InputInfo> {
     let mut timecode_scale_ns = 1_000_000;
     let mut duration = None;
     let mut title = None;
@@ -1011,7 +1097,7 @@ fn read_info<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: De
     })
 }
 
-fn read_tracks<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<Vec<InputTrack>> {
+fn read_tracks(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<Vec<InputTrack>> {
     let mut tracks: Vec<InputTrack> = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -1028,7 +1114,7 @@ fn read_tracks<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: 
     Ok(tracks)
 }
 
-fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<InputTrack> {
+fn read_track(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<InputTrack> {
     let mut number = None;
     let mut track_type = None;
     let mut codec_id = None;
@@ -1169,8 +1255,8 @@ fn read_track<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: D
 }
 
 /// Reads the settings of a track that libxmf does not copy.
-fn read_other_track_settings<R: Read + Seek>(
-    source: &mut Source<R>,
+fn read_other_track_settings(
+    source: &mut AnySource<'_>,
     parent: Element,
     mut track: Track,
     detail: Detail,
@@ -1216,11 +1302,7 @@ fn read_other_track_settings<R: Read + Seek>(
 }
 
 /// Keeps an element that this crate does not know.
-fn keep_other<R: Read + Seek>(
-    source: &mut Source<R>,
-    element: Element,
-    elements: &mut Vec<OtherElement>,
-) -> Result<()> {
+fn keep_other(source: &mut AnySource<'_>, element: Element, elements: &mut Vec<OtherElement>) -> Result<()> {
     if !matches!(element.id, id::VOID | other_id::CRC_32) {
         source.charge_metadata(element.start, OTHER_LEN)?;
         elements.push(OtherElement {
@@ -1231,7 +1313,7 @@ fn keep_other<R: Read + Seek>(
     Ok(())
 }
 
-fn read_mapping<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<BlockAdditionMapping> {
+fn read_mapping(source: &mut AnySource<'_>, parent: Element) -> Result<BlockAdditionMapping> {
     let mut mapping = BlockAdditionMapping::default();
     let mut position = parent.start;
     while position < parent.end {
@@ -1248,12 +1330,7 @@ fn read_mapping<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Resu
     Ok(mapping)
 }
 
-fn read_video<R: Read + Seek>(
-    source: &mut Source<R>,
-    parent: Element,
-    codec_id: Option<Vec<u8>>,
-    detail: Detail,
-) -> Result<Track> {
+fn read_video(source: &mut AnySource<'_>, parent: Element, codec_id: Option<Vec<u8>>, detail: Detail) -> Result<Track> {
     let mut size = Dimensions::new(0, 0);
     let mut frame_rate = None;
     let mut colour = None;
@@ -1295,8 +1372,8 @@ fn read_video<R: Read + Seek>(
 }
 
 /// Reads the settings of a video track that libxmf does not copy.
-fn read_other_video_settings<R: Read + Seek>(
-    source: &mut Source<R>,
+fn read_other_video_settings(
+    source: &mut AnySource<'_>,
     parent: Element,
     settings: &mut VideoSettings,
     detail: Detail,
@@ -1365,7 +1442,7 @@ fn read_other_video_settings<R: Read + Seek>(
     Ok(())
 }
 
-fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<Colour> {
+fn read_colour(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<Colour> {
     let mut colour = Colour::default();
     let mut position = parent.start;
     while position < parent.end {
@@ -1401,11 +1478,7 @@ fn read_colour<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: 
     Ok(colour)
 }
 
-fn read_mastering_metadata<R: Read + Seek>(
-    source: &mut Source<R>,
-    parent: Element,
-    detail: Detail,
-) -> Result<MasteringMetadata> {
+fn read_mastering_metadata(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<MasteringMetadata> {
     #[derive(Clone, Copy)]
     enum Axis {
         X,
@@ -1454,7 +1527,7 @@ fn read_mastering_metadata<R: Read + Seek>(
     Ok(metadata)
 }
 
-fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<Projection> {
+fn read_projection(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<Projection> {
     let any_float = f64::from(f32::MIN)..=f64::from(f32::MAX);
     let mut projection = Projection::default();
     let mut position = parent.start;
@@ -1474,12 +1547,7 @@ fn read_projection<R: Read + Seek>(source: &mut Source<R>, parent: Element, deta
     Ok(projection)
 }
 
-fn read_audio<R: Read + Seek>(
-    source: &mut Source<R>,
-    parent: Element,
-    codec_id: Option<Vec<u8>>,
-    detail: Detail,
-) -> Result<Track> {
+fn read_audio(source: &mut AnySource<'_>, parent: Element, codec_id: Option<Vec<u8>>, detail: Detail) -> Result<Track> {
     /// A smaller frequency would become 0 in a copy, which no reader accepts.
     const FREQUENCIES: std::ops::RangeInclusive<f64> = 1.0..=i32::MAX as f64;
 
@@ -1537,7 +1605,7 @@ impl ClusterScanner {
     /// # Errors
     ///
     /// [`ParseError::Truncated`] means that the file was cut short. The clusters returned until then are valid.
-    pub(crate) fn next_cluster<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<Option<Cluster>> {
+    pub(crate) fn next_cluster(&mut self, source: &mut AnySource<'_>) -> Result<Option<Cluster>> {
         loop {
             let start = self.position;
             if start >= self.segment_stop.unwrap_or(source.len) {
@@ -1583,7 +1651,7 @@ impl ClusterScanner {
 
 impl Cluster {
     /// Reads until the first block. Returns `None` when there are no blocks.
-    fn open<R: Read + Seek>(source: &mut Source<R>, payload: u64, stop: Option<u64>) -> Result<Option<Self>> {
+    fn open(source: &mut AnySource<'_>, payload: u64, stop: Option<u64>) -> Result<Option<Self>> {
         let mut timecode = None;
         let mut has_previous_size = false;
         let mut position = payload;
@@ -1629,7 +1697,7 @@ impl Cluster {
     /// Reads the next block, or returns `None` at the end of the cluster.
     ///
     /// A block that is cut by the end of the file is ignored. After an error, the cluster cannot be read further.
-    pub(crate) fn next_block<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<Option<Block>> {
+    pub(crate) fn next_block(&mut self, source: &mut AnySource<'_>) -> Result<Option<Block>> {
         while self.position < self.stop.unwrap_or(source.len) {
             let start = self.position;
             let (id, size_offset) = source.read_id(start, self.stop)?;
@@ -1664,7 +1732,7 @@ impl Cluster {
     }
 
     /// Reads the size of a child, which may end after the cluster or after the file.
-    fn child<R: Read + Seek>(source: &mut Source<R>, id: u32, size_offset: u64, stop: Option<u64>) -> Result<Element> {
+    fn child(source: &mut AnySource<'_>, id: u32, size_offset: u64, stop: Option<u64>) -> Result<Element> {
         let size = source.read_size(size_offset, stop)?;
         if size.is_unknown {
             return Err(ParseError::invalid(size_offset, "an element has an unknown size"));
@@ -1677,11 +1745,7 @@ impl Cluster {
     }
 }
 
-pub(crate) fn read_block_group<R: Read + Seek>(
-    source: &mut Source<R>,
-    parent: Element,
-    cluster_timecode: u64,
-) -> Result<Block> {
+pub(crate) fn read_block_group(source: &mut AnySource<'_>, parent: Element, cluster_timecode: u64) -> Result<Block> {
     let mut block: Option<Block> = None;
     let mut has_reference = false;
     let mut duration = None;
@@ -1717,7 +1781,7 @@ pub(crate) fn read_block_group<R: Read + Seek>(
     })
 }
 
-fn read_addition_ranges<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<AdditionRange>> {
+fn read_addition_ranges(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<AdditionRange>> {
     let mut additions = Vec::new();
     let mut position = parent.start;
     while position < parent.end && additions.len() < MAX_ADDITIONS {
@@ -1730,7 +1794,7 @@ fn read_addition_ranges<R: Read + Seek>(source: &mut Source<R>, parent: Element)
     Ok(additions)
 }
 
-fn read_addition_range<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<AdditionRange>> {
+fn read_addition_range(source: &mut AnySource<'_>, parent: Element) -> Result<Option<AdditionRange>> {
     let mut id = 1;
     let mut range = None;
     let mut position = parent.start;
@@ -1752,11 +1816,7 @@ fn read_addition_range<R: Read + Seek>(source: &mut Source<R>, parent: Element) 
     Ok(range.map(|range| AdditionRange { id, range }))
 }
 
-pub(crate) fn read_block<R: Read + Seek>(
-    source: &mut Source<R>,
-    element: Element,
-    cluster_timecode: u64,
-) -> Result<Block> {
+pub(crate) fn read_block(source: &mut AnySource<'_>, element: Element, cluster_timecode: u64) -> Result<Block> {
     const LACING_MASK: u8 = 0x06;
     const KEYFRAME_FLAG: u8 = 0x80;
     const INVISIBLE_FLAG: u8 = 0x08;
@@ -1831,7 +1891,7 @@ impl FramesPayload {
     }
 
     /// Reads the byte at the start of the payload, and removes it from the payload.
-    fn take_byte<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<u8> {
+    fn take_byte(&mut self, source: &mut AnySource<'_>) -> Result<u8> {
         if self.start >= self.end {
             return Err(self.invalid());
         }
@@ -1842,7 +1902,7 @@ impl FramesPayload {
     }
 
     /// Reads a variable-length integer. Returns its value and the number of bits it can hold.
-    fn take_vint<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<(u64, u64)> {
+    fn take_vint(&mut self, source: &mut AnySource<'_>) -> Result<(u64, u64)> {
         if self.start >= self.end {
             return Err(self.invalid());
         }
@@ -1852,7 +1912,7 @@ impl FramesPayload {
         Ok((size.value, bits))
     }
 
-    fn read_xiph_lacing<R: Read + Seek>(mut self, source: &mut Source<R>) -> Result<Vec<FrameRange>> {
+    fn read_xiph_lacing(mut self, source: &mut AnySource<'_>) -> Result<Vec<FrameRange>> {
         let sized_count = self.take_byte(source)?;
         let mut sizes = Vec::with_capacity(sized_count.into());
         for _ in 0..sized_count {
@@ -1869,7 +1929,7 @@ impl FramesPayload {
         self.split(&sizes)
     }
 
-    fn read_fixed_lacing<R: Read + Seek>(mut self, source: &mut Source<R>) -> Result<Vec<FrameRange>> {
+    fn read_fixed_lacing(mut self, source: &mut AnySource<'_>) -> Result<Vec<FrameRange>> {
         let sized_count = self.take_byte(source)?;
         let count = u64::from(sized_count) + 1;
         let total = self.end - self.start;
@@ -1879,7 +1939,7 @@ impl FramesPayload {
         self.split(&vec![total / count; sized_count.into()])
     }
 
-    fn read_ebml_lacing<R: Read + Seek>(mut self, source: &mut Source<R>) -> Result<Vec<FrameRange>> {
+    fn read_ebml_lacing(mut self, source: &mut AnySource<'_>) -> Result<Vec<FrameRange>> {
         let sized_count = self.take_byte(source)?;
         if sized_count == 0 {
             // libwebm expects the size of the frame even when it is alone.
@@ -1904,5 +1964,129 @@ impl FramesPayload {
             sizes.push(size);
         }
         self.split(&sizes)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// File that can grow, whose reads are short, interrupted or fail.
+    struct Unreliable<'a> {
+        content: &'a RefCell<Vec<u8>>,
+        position: usize,
+        count: usize,
+    }
+
+    impl Read for Unreliable<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.count += 1;
+            if self.count % 5 == 0 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.count % 7 == 0 {
+                // Some of it was read.
+                self.position += 3;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let content = self.content.borrow();
+            let bytes = content.get(self.position..).unwrap_or_default();
+            let len = bytes.len().min(buffer.len()).min(1 + self.count * 7919 % 50_000);
+            buffer[..len].copy_from_slice(&bytes[..len]);
+            self.position += len;
+            Ok(len)
+        }
+    }
+
+    impl Seek for Unreliable<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.position = match to {
+                SeekFrom::Start(position) => position as usize,
+                SeekFrom::End(0) => self.content.borrow().len(),
+                _ => panic!("{to:?} is not used"),
+            };
+            Ok(self.position as u64)
+        }
+    }
+
+    #[test]
+    fn the_buffer_gives_the_bytes_of_the_file() {
+        let bytes = |len: usize| -> Vec<u8> { (0..len).map(|index| (index * 31 + index / 251) as u8).collect() };
+        let content = RefCell::new(bytes(300_000));
+        let input = Unreliable {
+            content: &content,
+            position: 0,
+            count: 0,
+        };
+        let mut source = Source::new(input).unwrap();
+        let source = source.as_dyn();
+        let mut random = 1u32;
+        let mut next = |max: usize| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (random >> 8) as usize % max
+        };
+        let mut failures = 0;
+        let mut offset = 0;
+        for turn in 0..20_000 {
+            if turn == 10_000 {
+                *content.borrow_mut() = bytes(400_000);
+                let mut byte = [0];
+                let end = source.read_at(300_000, &mut byte);
+                assert!(matches!(end, Err(ParseError::Truncated { offset: 300_000 })), "{end:?}");
+                source.refresh().unwrap();
+            }
+            let file_len = source.len() as usize;
+            if next(4) == 0 {
+                offset = next(file_len);
+            }
+            let max = [9, 9, 9, 2_000, 200_000][next(5)];
+            let len = next(max).min(file_len - offset);
+            let mut out = vec![0; len];
+            // A failed read is tried again.
+            while let Err(error) = source.read_at(offset as u64, &mut out) {
+                assert!(
+                    matches!(&error, ParseError::Io(error) if error.kind() == io::ErrorKind::TimedOut),
+                    "{error:?}"
+                );
+                failures += 1;
+            }
+            assert!(out == content.borrow()[offset..offset + len], "{len} bytes at {offset}");
+            offset = (offset + len) % file_len;
+        }
+        assert!(failures > 100, "{failures} failures");
+    }
+
+    #[test]
+    fn integers_are_the_same_with_and_without_the_buffer() {
+        let mut bytes = vec![
+            0x81, 0x40, 0x02, 0x21, 0x02, 0x03, 0x01, 1, 2, 3, 4, 5, 6, 7, 0x00, 0xFF, 0x40,
+        ];
+        // The last ones are too near the end for the fast way.
+        let len = bytes.len();
+        bytes.extend_from_within(..);
+        let read = |offset: usize, stop: Option<u64>| {
+            let mut source = Source::new(io::Cursor::new(&bytes)).unwrap();
+            let source = source.as_dyn();
+            let direct = source.read_vint(offset as u64, stop).map_err(|error| error.to_string());
+            let mut byte = [0];
+            source.read_at(0, &mut byte).unwrap();
+            let buffered = source.read_vint(offset as u64, stop).map_err(|error| error.to_string());
+            assert_eq!(direct, buffered, "at {offset}");
+            buffered
+        };
+        assert_eq!(read(0, None), Ok((0x81, 1)));
+        assert_eq!(read(1, None), Ok((0x4002, 2)));
+        assert_eq!(read(3, None), Ok((0x21_0203, 3)));
+        assert_eq!(read(6, None), Ok((0x0101_0203_0405_0607, 8)));
+        assert_eq!(read(6, Some(14)), Ok((0x0101_0203_0405_0607, 8)));
+        assert!(read(6, Some(13)).is_err());
+        assert!(read(14, None).is_err());
+        for offset in 0..12 {
+            assert_eq!(read(offset, None).ok(), read(len + offset, None).ok(), "at {offset}");
+        }
+        assert!(read(2 * len - 1, None).is_err());
     }
 }

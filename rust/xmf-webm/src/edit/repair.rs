@@ -5,7 +5,7 @@ use std::io::{Read, Seek, Write};
 use std::mem;
 
 use super::clock::SoundClock;
-use super::scan::{is_block_at, scan, search, Layout, ScannedCluster};
+use super::scan::{is_block_at, scan, search, Layout, Scan, ScannedCluster};
 use super::sorter::{Output, OwnedFrame};
 use super::{check_tracks, prepare_header};
 use crate::av1::Av1Config;
@@ -13,8 +13,10 @@ use crate::encryption::has_frame_header;
 use crate::header::{CodecId, Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
 use crate::mux::Frame;
 use crate::order::can_reorder;
-use crate::parse::{read_cues, read_header, valid, Detail, FrameRange, InputHeader, InputTrack, ParseError, Source};
-use crate::reader::{BlockInfo, Cursor, Packet, Reader};
+use crate::parse::{
+    read_cues, read_header, valid, AnySource, Detail, FrameRange, Input, InputHeader, InputTrack, ParseError, Source,
+};
+use crate::reader::{AnyReader, BlockInfo, Cursor, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
 use crate::vp9::Vp9Config;
 
@@ -123,14 +125,129 @@ pub struct Recovery<R> {
 }
 
 #[derive(Debug)]
-struct Content<R> {
-    reader: Reader<R>,
+struct Content<R: ?Sized> {
     clusters: Vec<ScannedCluster>,
     wrong_times: BTreeSet<u64>,
     /// Duration that the file tells, if its end is there.
     duration_ns: Option<u64>,
     /// Whether something before the first cluster is lost, which can be another one.
     is_start_lost: bool,
+    // The last one, for `AnyContent`.
+    reader: Reader<R>,
+}
+
+/// Content of any file. See [`AnyReader`].
+type AnyContent<'input> = Content<dyn Input + 'input>;
+
+/// What a file has, before its frames are read.
+struct Survey {
+    /// The header, or the position and the reason of the error in it.
+    input: Result<InputHeader, (u64, &'static str)>,
+    /// Whether the header is the one of another recording.
+    is_guess: bool,
+    scan: Scan,
+    problems: Vec<Problem>,
+}
+
+impl Survey {
+    fn new(source: &mut AnySource<'_>, other: Option<InputHeader>, detail: Detail) -> Result<Self, RemuxError> {
+        let mut problems = Vec::new();
+        let mut is_guess = false;
+        let (mut header, start) = match read_header(source, detail) {
+            Ok(mut header) if has_tracks(&header) => {
+                if let Some(other) = other {
+                    complete_tracks(&mut header.tracks, other.tracks)?;
+                }
+                let start = header.clusters_position();
+                (header, start)
+            }
+            Err(ParseError::Io(error)) => return Err(ParseError::Io(error).into()),
+            result => {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| ParseError::invalid(0, "there are no tracks"));
+                let Some(start) = first_cluster(source)? else {
+                    return Err(error.into());
+                };
+                let (offset, reason) = match error {
+                    ParseError::Invalid { offset, reason } => (offset, reason),
+                    ParseError::Truncated { offset } => (offset, "the header is incomplete"),
+                    _ => (0, "the header cannot be read"),
+                };
+                let size = start.saturating_sub(offset);
+                problems.push(Problem::new(ProblemKind::DamagedHeader, offset, size, 0));
+                let found = InputHeader::find(source, start, detail)?.filter(has_tracks);
+                let header = match (found, other) {
+                    (Some(mut found), Some(other)) => {
+                        complete_tracks(&mut found.tracks, other.tracks)?;
+                        found
+                    }
+                    (Some(found), None) => found,
+                    (None, Some(other)) => {
+                        is_guess = true;
+                        other.with_only_tracks()
+                    }
+                    (None, None) => {
+                        return Ok(Self {
+                            input: Err((offset, reason)),
+                            is_guess,
+                            scan: Scan::default(),
+                            problems,
+                        })
+                    }
+                };
+                (header, start)
+            }
+        };
+
+        let is_reordered = |track: &&InputTrack| track.description.as_ref().is_some_and(can_reorder);
+        let layout = Layout {
+            start,
+            stop: header.segment_stop(),
+            timecode_scale_ns: header.info.timecode_scale_ns,
+            tracks: Some(header.tracks.iter().map(|track| track.number).collect()),
+            reordered_tracks: header
+                .tracks
+                .iter()
+                .filter(is_reordered)
+                .map(|track| track.number)
+                .collect(),
+        };
+        let mut scan = scan(source, &layout)?;
+        problems.append(&mut scan.problems);
+        problems.extend(correct_times(&mut scan.clusters, &layout));
+
+        let has_header = problems
+            .iter()
+            .all(|problem| problem.kind != ProblemKind::DamagedHeader);
+        // The end can be there although the size of the file is wrong.
+        scan.has_end |= scan.cues.is_some();
+        if has_header && header.is_unfinished {
+            problems.insert(0, Problem::new(ProblemKind::Unfinished, 0, 0, 0));
+        } else if has_header && scan.has_end {
+            problems.extend(check_index(source, &header, scan.cues, &scan.clusters, &layout)?);
+        } else if has_header
+            && !problems
+                .iter()
+                .any(|problem| problem.offset + problem.size == source.len())
+        {
+            let last_ns = scan.clusters.last().map_or(0, |cluster| layout.to_ns(cluster.last));
+            problems.push(Problem::new(ProblemKind::Truncated, source.len(), 0, last_ns));
+        }
+
+        let mut metadata: BTreeSet<_> = mem::take(&mut header.later_positions).into_iter().collect();
+        metadata.extend(mem::take(&mut scan.metadata));
+        for position in metadata {
+            header.read_later(source, position)?;
+        }
+        header.forget_end();
+        Ok(Self {
+            input: Ok(header),
+            is_guess,
+            scan,
+            problems,
+        })
+    }
 }
 
 /// Tells whether a picture can be decoded.
@@ -197,97 +314,23 @@ impl<R: Read + Seek> Recovery<R> {
     }
 
     fn open(mut source: Source<R>, other: Option<InputHeader>, detail: Detail) -> Result<Self, RemuxError> {
-        let mut problems = Vec::new();
-        let mut is_guess = false;
-        let (mut header, start) = match read_header(&mut source, detail) {
-            Ok(mut header) if has_tracks(&header) => {
-                if let Some(other) = other {
-                    complete_tracks(&mut header.tracks, other.tracks)?;
-                }
-                let start = header.clusters_position();
-                (header, start)
-            }
-            Err(ParseError::Io(error)) => return Err(ParseError::Io(error).into()),
-            result => {
-                let error = result
-                    .err()
-                    .unwrap_or_else(|| ParseError::invalid(0, "there are no tracks"));
-                let Some(start) = first_cluster(&mut source)? else {
-                    return Err(error.into());
-                };
-                let (offset, reason) = match error {
-                    ParseError::Invalid { offset, reason } => (offset, reason),
-                    ParseError::Truncated { offset } => (offset, "the header is incomplete"),
-                    _ => (0, "the header cannot be read"),
-                };
-                let size = start.saturating_sub(offset);
-                problems.push(Problem::new(ProblemKind::DamagedHeader, offset, size, 0));
-                let found = InputHeader::find(&mut source, start, detail)?.filter(has_tracks);
-                let header = match (found, other) {
-                    (Some(mut found), Some(other)) => {
-                        complete_tracks(&mut found.tracks, other.tracks)?;
-                        found
-                    }
-                    (Some(found), None) => found,
-                    (None, Some(other)) => {
-                        is_guess = true;
-                        other.with_only_tracks()
-                    }
-                    (None, None) => {
-                        return Ok(Self {
-                            content: Err((offset, reason)),
-                            problems,
-                        })
-                    }
-                };
-                (header, start)
+        let Survey {
+            input,
+            is_guess,
+            scan,
+            mut problems,
+        } = Survey::new(source.as_dyn(), other, detail)?;
+        let input = match input {
+            Ok(input) => input,
+            Err(error) => {
+                return Ok(Self {
+                    content: Err(error),
+                    problems,
+                })
             }
         };
-
-        let is_reordered = |track: &&InputTrack| track.description.as_ref().is_some_and(can_reorder);
-        let layout = Layout {
-            start,
-            stop: header.segment_stop(),
-            timecode_scale_ns: header.info.timecode_scale_ns,
-            tracks: Some(header.tracks.iter().map(|track| track.number).collect()),
-            reordered_tracks: header
-                .tracks
-                .iter()
-                .filter(is_reordered)
-                .map(|track| track.number)
-                .collect(),
-        };
-        let scan = scan(&mut source, &layout)?;
-        let mut clusters = scan.clusters;
-        problems.extend(scan.problems);
-        problems.extend(correct_times(&mut clusters, &layout));
-
-        let has_header = problems
-            .iter()
-            .all(|problem| problem.kind != ProblemKind::DamagedHeader);
-        // The end can be there although the size of the file is wrong.
-        let has_end = scan.has_end || scan.cues.is_some();
-        if has_header && header.is_unfinished {
-            problems.insert(0, Problem::new(ProblemKind::Unfinished, 0, 0, 0));
-        } else if has_header && has_end {
-            problems.extend(check_index(&mut source, &header, scan.cues, &clusters, &layout)?);
-        } else if has_header
-            && !problems
-                .iter()
-                .any(|problem| problem.offset + problem.size == source.len())
-        {
-            let last_ns = clusters.last().map_or(0, |cluster| layout.to_ns(cluster.last));
-            problems.push(Problem::new(ProblemKind::Truncated, source.len(), 0, last_ns));
-        }
-
-        let mut metadata: BTreeSet<_> = mem::take(&mut header.later_positions).into_iter().collect();
-        metadata.extend(scan.metadata);
-        for position in metadata {
-            header.read_later(&mut source, position)?;
-        }
-        header.forget_end();
         let file_len = source.len();
-        let mut reader = Reader::with_input(source, header);
+        let mut reader = Reader::with_input(source, input);
         // There is no key: the frames that are encrypted are copied as they are.
         reader.set_raw(true);
         if let Some(duration_ns) = reader.duration_ns() {
@@ -299,19 +342,19 @@ impl<R: Read + Seek> Recovery<R> {
                 *problem = problem.until(duration_ns);
             }
         }
-        let first = clusters.first().map_or(0, |cluster| cluster.start);
+        let first = scan.clusters.first().map_or(0, |cluster| cluster.start);
         let is_start_lost = problems.iter().any(|problem| {
             matches!(problem.kind, ProblemKind::DamagedData | ProblemKind::DamagedHeader) && problem.offset < first
         });
         let mut content = Content {
             is_start_lost,
-            duration_ns: reader.duration_ns().filter(|_| has_end),
-            reader,
-            clusters,
+            duration_ns: reader.duration_ns().filter(|_| scan.has_end),
+            clusters: scan.clusters,
             wrong_times: scan.wrong_times,
+            reader,
         };
         if is_guess {
-            content.check_first_frames()?;
+            content.as_dyn().check_first_frames()?;
         }
         Ok(Self {
             content: Ok(content),
@@ -355,7 +398,7 @@ impl<R: Read + Seek> Recovery<R> {
     fn check_all(&mut self, judge: Option<Judge<'_>>) -> Result<Vec<Problem>, RemuxError> {
         let mut problems = self.problems.clone();
         if let Ok(content) = &mut self.content {
-            problems.extend(content.walk(judge, None)?.problems);
+            problems.extend(content.as_dyn().walk(judge, None)?.problems);
         }
         problems.sort_by_key(|problem| problem.offset);
         Ok(problems)
@@ -432,9 +475,12 @@ impl<R: Read + Seek> Recovery<R> {
         Ok(())
     }
 
-    fn content(&mut self) -> Result<&mut Content<R>, RemuxError> {
+    fn content(&mut self) -> Result<&mut AnyContent<'_>, RemuxError> {
         let to_error = |(offset, reason): &mut (u64, &'static str)| ParseError::invalid(*offset, reason).into();
-        self.content.as_mut().map_err(to_error)
+        match &mut self.content {
+            Ok(content) => Ok(content),
+            Err(error) => Err(to_error(error)),
+        }
     }
 
     pub(super) fn write<W: Write + Seek>(
@@ -508,6 +554,13 @@ struct TrackState {
 }
 
 impl<R: Read + Seek> Content<R> {
+    /// Forgets the type of the input.
+    fn as_dyn(&mut self) -> &mut AnyContent<'_> {
+        self
+    }
+}
+
+impl AnyContent<'_> {
     /// Reads all the frames that can be decoded. Their data is only read when something needs it.
     fn walk(&mut self, mut judge: Option<Judge<'_>>, mut sink: Option<Sink<'_>>) -> Result<Walk, RemuxError> {
         let Self {
@@ -636,9 +689,9 @@ impl Step<'_> {
 
 impl Walk {
     /// Returns whether to go on.
-    fn take<R: Read + Seek>(
+    fn take(
         &mut self,
-        reader: &mut Reader<R>,
+        reader: &mut AnyReader<'_>,
         state: &mut TrackState,
         mut step: Step<'_>,
         judge: &mut Option<Judge<'_>>,
@@ -763,7 +816,7 @@ impl Walk {
 }
 
 /// Returns the next block before `stop`, or `None` at the end of what can be read.
-fn next_block<R: Read + Seek>(reader: &mut Reader<R>, stop: u64) -> Result<Option<BlockInfo>, ParseError> {
+fn next_block(reader: &mut AnyReader<'_>, stop: u64) -> Result<Option<BlockInfo>, ParseError> {
     let is_before = |block: &BlockInfo| block.frames.first().is_some_and(|frame| frame.offset < stop);
     Ok(valid(reader.next_block())?.flatten().filter(is_before))
 }
@@ -853,7 +906,7 @@ fn vp8_size(data: &[u8]) -> Option<Dimensions> {
 }
 
 /// Finds the first cluster of a file whose header cannot be read.
-fn first_cluster<R: Read + Seek>(source: &mut Source<R>) -> Result<Option<u64>, ParseError> {
+fn first_cluster(source: &mut AnySource<'_>) -> Result<Option<u64>, ParseError> {
     let mut from = 0;
     while let Some(position) = search(source, from, None)? {
         let (id, _) = source.read_id(position, None)?;
@@ -917,8 +970,8 @@ fn correct_times(clusters: &mut Vec<ScannedCluster>, layout: &Layout) -> Vec<Pro
 }
 
 /// Checks that players find the cues, and that these lead to blocks that have their times.
-fn check_index<R: Read + Seek>(
-    source: &mut Source<R>,
+fn check_index(
+    source: &mut AnySource<'_>,
     header: &InputHeader,
     found: Option<u64>,
     clusters: &[ScannedCluster],

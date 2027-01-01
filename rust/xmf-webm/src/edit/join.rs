@@ -18,7 +18,7 @@ use crate::metadata::{Tag, TagTarget};
 use crate::mux::MuxError;
 use crate::opus::{self, Head};
 use crate::order::can_reorder;
-use crate::reader::{BlockInfo, Packet, Reader};
+use crate::reader::{AnyReader, BlockInfo, Packet, Reader};
 use crate::remux::{Mismatch, RemuxError};
 use crate::vp9::Vp9Config;
 
@@ -69,10 +69,11 @@ const ROUNDING_NS: i64 = 1_000_000;
 /// when there are no recordings, with [`ParseError::Encoded`](crate::ParseError::Encoded) when a track is compressed, and
 /// when an input or the output fails.
 pub fn join<R: Read + Seek, W: Write + Seek>(inputs: &mut [Reader<R>], output: W) -> Result<(W, Vec<u64>), JoinError> {
-    let set_raw = |inputs: &mut [Reader<R>], is_raw| inputs.iter_mut().for_each(|input| input.set_raw(is_raw));
-    set_raw(inputs, true);
-    let result = Plan::new(inputs).and_then(|plan| plan.write(inputs, output));
-    set_raw(inputs, false);
+    let mut inputs: Vec<_> = inputs.iter_mut().map(Reader::as_dyn).collect();
+    let set_raw = |inputs: &mut [&mut AnyReader<'_>], is_raw| inputs.iter_mut().for_each(|input| input.set_raw(is_raw));
+    set_raw(&mut inputs, true);
+    let result = Plan::new(&mut inputs).and_then(|plan| plan.write(&mut inputs, output));
+    set_raw(&mut inputs, false);
     result
 }
 
@@ -123,7 +124,7 @@ struct Sound {
 }
 
 impl Plan {
-    pub(super) fn new<R: Read + Seek>(inputs: &mut [Reader<R>]) -> Result<Self, JoinError> {
+    pub(super) fn new(inputs: &mut [&mut AnyReader<'_>]) -> Result<Self, JoinError> {
         let first = inputs.first().ok_or(JoinError {
             input: None,
             error: RemuxError::NothingToCopy,
@@ -169,7 +170,7 @@ impl Plan {
     }
 
     /// Finds when each input starts.
-    fn place<R: Read + Seek>(&mut self, inputs: &mut [Reader<R>]) -> Result<(), JoinError> {
+    fn place(&mut self, inputs: &mut [&mut AnyReader<'_>]) -> Result<(), JoinError> {
         let scale = self.header.timecode_scale_ns;
         let mut start_ns = 0;
         let mut sound_ends_ns: Vec<Option<i64>> = vec![None; self.sounds.len()];
@@ -198,7 +199,7 @@ impl Plan {
     }
 
     /// Adds the chapters and tags of all the inputs.
-    fn add_metadata<R: Read + Seek>(&mut self, inputs: &[Reader<R>]) {
+    fn add_metadata(&mut self, inputs: &[&mut AnyReader<'_>]) {
         let last = self.inputs.len() - 1;
         for (index, (plan, input)) in self.inputs.iter().zip(inputs).enumerate() {
             let mut chapters = input.header().chapters.clone();
@@ -249,9 +250,9 @@ impl Plan {
         }
     }
 
-    pub(super) fn write<R: Read + Seek, W: Write + Seek>(
+    pub(super) fn write<W: Write + Seek>(
         self,
-        inputs: &mut [Reader<R>],
+        inputs: &mut [&mut AnyReader<'_>],
         output: W,
     ) -> Result<(W, Vec<u64>), JoinError> {
         let to_error = |input: Option<usize>| move |error| JoinError { input, error };
@@ -304,12 +305,7 @@ struct FirstPicture {
 }
 
 impl<W: Write + Seek> Writer<'_, W> {
-    fn copy<R: Read + Seek>(
-        &mut self,
-        plan: &InputPlan,
-        input: &mut Reader<R>,
-        is_first: bool,
-    ) -> Result<(), RemuxError> {
+    fn copy(&mut self, plan: &InputPlan, input: &mut AnyReader<'_>, is_first: bool) -> Result<(), RemuxError> {
         let mut has_started = vec![false; self.sounds.len()];
         let mut is_first_written = mem::replace(&mut self.is_first_written, vec![false; self.tracks.len()]);
         for (sound, range) in self.sounds.iter_mut().zip(&plan.sounds) {
@@ -472,7 +468,7 @@ fn to_owned(packet: &Packet<'_>, track: TrackNumber, timestamp_ns: u64) -> Owned
 
 impl InputPlan {
     /// Reads the first picture of the tracks where the previous input can also have it.
-    fn first_pictures<R: Read + Seek>(&self, input: &mut Reader<R>) -> Result<Vec<FirstPicture>, RemuxError> {
+    fn first_pictures(&self, input: &mut AnyReader<'_>) -> Result<Vec<FirstPicture>, RemuxError> {
         let mut is_searched: Vec<_> = input.header().tracks.iter().map(can_reorder).collect();
         let mut pictures = Vec::new();
         enable_tracks(input, |_, index| is_searched[index]);
@@ -498,7 +494,7 @@ impl InputPlan {
     }
 
     /// Returns the duration of the input, and finds when it has sound.
-    fn measure<R: Read + Seek>(&mut self, input: &mut Reader<R>, sounds: &[Sound]) -> Result<u64, RemuxError> {
+    fn measure(&mut self, input: &mut AnyReader<'_>, sounds: &[Sound]) -> Result<u64, RemuxError> {
         #[derive(Default, Clone, Copy)]
         struct TrackEnd {
             last_ns: Option<u64>,
@@ -591,11 +587,7 @@ impl InputPlan {
 }
 
 /// Returns the duration of the packets of a block.
-fn sound_duration_ns<R: Read + Seek>(
-    input: &mut Reader<R>,
-    block: &BlockInfo,
-    clock: &mut SoundClock,
-) -> Result<i64, RemuxError> {
+fn sound_duration_ns(input: &mut AnyReader<'_>, block: &BlockInfo, clock: &mut SoundClock) -> Result<i64, RemuxError> {
     let mut duration_ns = 0;
     for frame in &block.frames {
         let start = input.read_start(block.track, *frame, opus::START_LEN)?;
@@ -605,9 +597,9 @@ fn sound_duration_ns<R: Read + Seek>(
 }
 
 /// Finds the tracks of the output for those of an input, and adds those that are missing.
-fn add_input<R: Read + Seek>(
+fn add_input(
     header: &mut SegmentHeader,
-    input: &mut Reader<R>,
+    input: &mut AnyReader<'_>,
     input_index: usize,
 ) -> Result<InputPlan, RemuxError> {
     check_tracks(input)?;
@@ -809,7 +801,7 @@ fn merge_video_formats(output: &Track, input: &Track) -> Result<Option<Vec<u8>>,
 }
 
 /// Reads the codec private data that a VP9 track should have from its first frame.
-fn read_vp9_format<R: Read + Seek>(input: &mut Reader<R>, index: usize) -> Result<Option<Vec<u8>>, RemuxError> {
+fn read_vp9_format(input: &mut AnyReader<'_>, index: usize) -> Result<Option<Vec<u8>>, RemuxError> {
     /// The settings are in the first bytes.
     const LEN: usize = 32;
 

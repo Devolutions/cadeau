@@ -1,11 +1,9 @@
 //! Tracks whose frames are compressed or encrypted in the file.
 
-use std::fmt;
-use std::io::{Read, Seek};
-
 use crate::ebml::id;
 use crate::encryption::{Encryption, ALGORITHM_AES, MODE_COUNTER, SCOPE_FRAMES, TYPE_ENCRYPTION};
-use crate::parse::{valid, Element, ParseError, Result, Source};
+use crate::parse::{valid, AnySource, Element, ParseError, Result};
+use std::fmt;
 
 /// Why the frames of a track cannot be read.
 ///
@@ -160,7 +158,7 @@ struct Step {
 }
 
 /// Reads a `ContentEncodings` element. If it is damaged, nothing tells how the frames are stored: they are not readable.
-pub(crate) fn read_storage<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<TrackStorage> {
+pub(crate) fn read_storage(source: &mut AnySource<'_>, parent: Element) -> Result<TrackStorage> {
     let unknown = || Storage::Unreadable(TrackEncoding::Compressed);
     let Some(mut steps) = valid(read_steps(source, parent))? else {
         return Ok(TrackStorage {
@@ -193,7 +191,7 @@ pub(crate) fn read_storage<R: Read + Seek>(source: &mut Source<R>, parent: Eleme
     Ok(storage)
 }
 
-fn read_steps<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<Step>> {
+fn read_steps(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -209,7 +207,7 @@ fn read_steps<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result
     Ok(steps)
 }
 
-fn read_step<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Step> {
+fn read_step(source: &mut AnySource<'_>, parent: Element) -> Result<Step> {
     const TYPE_COMPRESSION: u64 = 0;
 
     let mut order = 0;
@@ -239,7 +237,7 @@ fn read_step<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<
 }
 
 /// Returns the ID of the key, or `None` if this is not the encryption of WebM.
-fn read_encryption<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<Encryption>> {
+fn read_encryption(source: &mut AnySource<'_>, parent: Element) -> Result<Option<Encryption>> {
     let mut algorithm = 0;
     let mut mode = MODE_COUNTER;
     let mut encryption = Encryption::new([]);
@@ -258,7 +256,7 @@ fn read_encryption<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> R
     Ok(is_known.then_some(encryption))
 }
 
-fn read_cipher_mode<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<u64> {
+fn read_cipher_mode(source: &mut AnySource<'_>, parent: Element) -> Result<u64> {
     let mut mode = MODE_COUNTER;
     let mut position = parent.start;
     while position < parent.end {
@@ -271,7 +269,7 @@ fn read_cipher_mode<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> 
     Ok(mode)
 }
 
-fn read_compression<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Storage> {
+fn read_compression(source: &mut AnySource<'_>, parent: Element) -> Result<Storage> {
     const ZLIB: u64 = 0;
     const HEADER_STRIPPING: u64 = 3;
 

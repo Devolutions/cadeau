@@ -19,8 +19,8 @@ use crate::mux::{Frame, MAX_TIME_NS};
 use crate::opus;
 use crate::order::can_reorder;
 use crate::parse::{
-    read_block, read_block_group, read_cues, read_header, valid, AdditionRange, Block, Cue, Detail, Element,
-    FrameRange, InputHeader, ParseError, Result, Source,
+    read_block, read_block_group, read_cues, read_header, valid, AdditionRange, AnySource, Block, Cue, Detail, Element,
+    FrameRange, Input, InputHeader, ParseError, Result, Source,
 };
 use crate::remux::{map_all_tracks, LeftOutTrack, TrackMapping};
 use crate::text::TextCue;
@@ -53,8 +53,7 @@ use crate::{vorbis, webvtt};
 /// # }
 /// ```
 #[derive(Debug)]
-pub struct Reader<R> {
-    source: Source<R>,
+pub struct Reader<R: ?Sized> {
     header: SegmentHeader,
     attachments: Vec<Attachment>,
     tracks: Vec<TrackMapping>,
@@ -78,7 +77,12 @@ pub struct Reader<R> {
     is_raw: bool,
     /// Whether an error prevents from going further.
     is_stopped: bool,
+    // The last one, for `AnyReader`.
+    source: Source<R>,
 }
+
+/// Reader of any type. See [`AnySource`].
+pub(crate) type AnyReader<'input> = Reader<dyn Input + 'input>;
 
 /// Frame with what goes with it, returned by [`Reader::next_frame`] or for [`Muxer::write_packet`](crate::Muxer::write_packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,7 +374,6 @@ impl<R: Read + Seek> Reader<R> {
         let tracks = map_all_tracks(input.tracks, &mut header);
         header.tags = resolve_tags(input.tags, &header);
         Self {
-            source,
             clock: PacketClock::new(&header),
             header,
             attachments: input.attachments,
@@ -391,33 +394,13 @@ impl<R: Read + Seek> Reader<R> {
             is_complete: input.is_complete,
             is_raw: false,
             is_stopped: false,
+            source,
         }
     }
 
-    /// Returns the tracks and the general information of the file.
-    ///
-    /// This has only video, audio and WebVTT tracks, and other texts with [`new_matroska`](Self::new_matroska). The frames refer to them by their position here, which is not always
-    /// their number in the file. The name of the application that wrote the file is not kept.
-    ///
-    /// Chapters and tags can be after the frames. This has them if the start of the file tells where they are, which is not
-    /// the case for a live recording.
-    pub fn header(&self) -> &SegmentHeader {
-        &self.header
-    }
-
-    /// Returns whether the file says that it is a Matroska one, and not a WebM one.
-    ///
-    /// It can still have only what WebM allows. On the other hand, it can have tracks that are not in the
-    /// [header](Self::header).
-    pub fn is_matroska(&self) -> bool {
-        self.is_matroska
-    }
-
-    /// Returns the files that are inside this one. WebM files have none, but other Matroska files can.
-    ///
-    /// Those that are after the frames are only known if the start of the file tells where they are.
-    pub fn attachments(&self) -> &[Attachment] {
-        &self.attachments
+    /// Forgets the type of the input.
+    pub(crate) fn as_dyn(&mut self) -> &mut AnyReader<'_> {
+        self
     }
 
     /// Reads a part of the file at a position in [`attachments`](Self::attachments), from `offset`.
@@ -429,22 +412,7 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Fails when the input fails, or when the file became shorter.
     pub fn read_attachment(&mut self, index: usize, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        let Some(attachment) = self.attachments.get(index) else {
-            return Ok(0);
-        };
-        let left = attachment.size.saturating_sub(offset);
-        let len = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
-        if len > 0 {
-            self.source.read_at(attachment.offset + offset, &mut buffer[..len])?;
-        }
-        Ok(len)
-    }
-
-    /// Returns the duration, or `None` if the file does not tell it, like a recording that is not finished.
-    ///
-    /// [Seeking](Self::seek) to `u64::MAX` gives the time of the last keyframe, which is close to it.
-    pub fn duration_ns(&self) -> Option<u64> {
-        self.segment.duration_ns
+        self.as_dyn().read_attachment(index, offset, buffer)
     }
 
     /// Returns the next frame, or `None` at the end. It is also the end where the file is cut short.
@@ -465,92 +433,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [wrong key](Self::add_cipher), each frame gives [`ParseError::WrongKey`] in the same way. This is also the case with the
     /// right key when the first key frame is damaged, up to the next one.
     pub fn next_frame(&mut self) -> Result<Option<Packet<'_>>> {
-        if self.is_stopped {
-            return Ok(None);
-        }
-        // Unless there is a frame, or the end.
-        self.is_stopped = true;
-        let (block, range) = loop {
-            if let Some(block) = &mut self.block {
-                if let Some(range) = block.frames.as_slice().first().copied() {
-                    break (block, range);
-                }
-                self.block = None;
-            }
-            if !self.advance()? {
-                self.is_stopped = false;
-                return Ok(None);
-            }
-        };
-        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(block.track));
-        let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
-        let read = self
-            .source
-            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)
-            .and_then(|()| self.source.read_additions(&block.additions, &mut self.additions));
-        if matches!(read, Err(ParseError::Io(_))) {
-            // The frame is still the next one.
-            self.is_stopped = false;
-        }
-        read?;
-        block.frames.next();
-        block.additions.clear();
-        let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
-        if let Some(encryption) = encryption.filter(|_| !self.is_raw) {
-            if let Some(track) = self.header.track(block.track) {
-                let frame = EncryptedFrame {
-                    track: block.track,
-                    codec: &track.codec_id,
-                    is_keyframe: block.is_keyframe,
-                    offset: range.offset,
-                };
-                if let Err(error) = self.keys.decrypt(encryption, frame, &mut self.data) {
-                    // Only this frame is lost.
-                    self.is_stopped = false;
-                    return Err(error);
-                }
-            }
-        }
-        if let (Some(Storage::Zlib { are_frames: true, .. }), Some(zlib)) =
-            (mapping.map(|mapping| &mapping.storage), &self.zlib)
-        {
-            match zlib.decompress_frame(&self.data) {
-                Some(content) => self.data = content,
-                None => {
-                    // Only this frame is lost.
-                    self.is_stopped = false;
-                    return Err(ParseError::invalid(
-                        range.offset,
-                        "a compressed frame is damaged or too large",
-                    ));
-                }
-            }
-        }
-        let timestamp_ns = block.timestamp_ns;
-        if mapping.is_some_and(|mapping| mapping.is_matroska_webvtt) {
-            self.data = webvtt::to_webm(&self.data, &self.additions, timestamp_ns);
-            self.additions.clear();
-        }
-        let duration_ns = if block.are_packets_timed {
-            let codec_id = self.header.track(block.track).map(|track| &track.codec_id);
-            self.clock.next_ns(block.track, codec_id, &self.data)
-        } else {
-            block.duration_ns.unwrap_or(0)
-        };
-        block.timestamp_ns = timestamp_ns.saturating_add(duration_ns);
-        self.is_stopped = false;
-        Ok(Some(Packet {
-            frame: Frame {
-                track: block.track,
-                timestamp_ns,
-                is_keyframe: block.is_keyframe,
-                discard_padding_ns: block.discard_padding_ns,
-                data: &self.data,
-            },
-            duration_ns: block.duration_ns,
-            additions: &self.additions,
-            is_invisible: block.is_invisible,
-        }))
+        self.as_dyn().next_frame()
     }
 
     /// Returns where the list of the events is in the file, if it has [one](SegmentHeader::has_event_list).
@@ -562,7 +445,7 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Fails when the input fails.
     pub fn event_list_range(&mut self) -> Result<Option<Range<u64>>> {
-        Ok(self.find_event_list()?.map(|(list, _)| list.range))
+        Ok(self.as_dyn().find_event_list()?.map(|(list, _)| list.range))
     }
 
     /// Reads the list of the events, or returns `None` if the file has no [list](SegmentHeader::has_event_list), or a damaged one.
@@ -577,31 +460,78 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Fails when the input fails.
     pub fn event_list(&mut self) -> Result<Option<EventList>> {
-        match self.find_event_list()? {
-            Some((list, track)) => list.read(&mut self.source, track),
-            None => Ok(None),
-        }
+        self.as_dyn().event_list()
     }
 
-    fn find_event_list(&mut self) -> Result<Option<(FoundList, TrackNumber)>> {
-        let Segment {
-            start,
-            stop,
-            cues_position,
-            ..
-        } = self.segment;
-        let Some(list) = event_list::find(&mut self.source, cues_position, stop, start)? else {
-            return Ok(None);
-        };
-        let mut tracks = self.tracks.iter();
-        // The muxer does not compress.
-        let is_stored =
-            |storage: &Storage| storage.encryption().is_some() || storage.prefix().is_ok_and(<[u8]>::is_empty);
-        let mapping = tracks.find(|mapping| mapping.input_number == list.track && is_stored(&mapping.storage));
-        let track = mapping.and_then(|mapping| mapping.output);
-        Ok(track
-            .filter(|track| self.header.listed_track() == Some(*track))
-            .map(|track| (list, track)))
+    /// Moves to the last keyframe at or before `time_ns`, and returns its timestamp.
+    ///
+    /// It is a keyframe of the first video track, or of the first audio track when there is no video. The next frames are
+    /// this one and those that follow it in the file, of all the tracks. A text that started before is not among them. If all
+    /// keyframes are later, this moves to the first one. Without any keyframe, this moves to the start and returns `None`.
+    ///
+    /// The first time, this can take as long as reading the headers of all the blocks, when the file has no cues.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails. The position does not change then, and this can be tried again: what was found is kept. Where
+    /// the file is damaged, this ignores what cannot be read.
+    pub fn seek(&mut self, time_ns: u64) -> Result<Option<u64>> {
+        self.as_dyn().seek(time_ns)
+    }
+
+    /// Looks for what was added to a file that is still being written. The position does not change.
+    ///
+    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration, chapters, tags
+    /// and attachments can also become known.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input fails.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.as_dyn().refresh()
+    }
+}
+
+impl<R: ?Sized> Reader<R> {
+    /// Returns the tracks and the general information of the file.
+    ///
+    /// This has only video, audio and WebVTT tracks, and other texts with [`new_matroska`](Self::new_matroska). The frames refer to them by their position here, which is not always
+    /// their number in the file. The name of the application that wrote the file is not kept.
+    ///
+    /// Chapters and tags can be after the frames. This has them if the start of the file tells where they are, which is not
+    /// the case for a live recording.
+    pub fn header(&self) -> &SegmentHeader {
+        &self.header
+    }
+
+    /// Returns whether the file says that it is a Matroska one, and not a WebM one.
+    ///
+    /// It can still have only what WebM allows. On the other hand, it can have tracks that are not in the
+    /// [header](Self::header).
+    pub fn is_matroska(&self) -> bool {
+        self.is_matroska
+    }
+
+    /// Returns where the next frame, or what is before it, starts in the file.
+    ///
+    /// After [`seek`](Self::seek), this tells two keyframes with the same time apart, which damaged files can have.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.cursor.position
+    }
+
+    /// Returns the files that are inside this one. WebM files have none, but other Matroska files can.
+    ///
+    /// Those that are after the frames are only known if the start of the file tells where they are.
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    /// Returns the duration, or `None` if the file does not tell it, like a recording that is not finished.
+    ///
+    /// [Seeking](Self::seek) to `u64::MAX` gives the time of the last keyframe, which is close to it.
+    pub fn duration_ns(&self) -> Option<u64> {
+        self.segment.duration_ns
     }
 
     /// Returns the next event of a list, as [`next_frame`](Self::next_frame) gives it, or `None` at the end.
@@ -727,23 +657,6 @@ impl<R: Read + Seek> Reader<R> {
         mapping.storage.prefix().err().filter(|_| !is_read)
     }
 
-    /// Lists the tracks that are not copied, including those that are not in the header, since this crate does not know them.
-    pub(crate) fn tracks_without(&self, is_copied: impl Fn(TrackNumber) -> bool) -> Vec<LeftOutTrack> {
-        let is_left_out = |mapping: &&TrackMapping| !mapping.output.is_some_and(&is_copied);
-        let to_track = |mapping: &TrackMapping| LeftOutTrack {
-            number: mapping.input_number,
-            kind: mapping.kind,
-            codec_id: mapping.codec_id.clone(),
-        };
-        self.tracks.iter().filter(is_left_out).map(to_track).collect()
-    }
-
-    /// Returns whether a track is compressed with zlib, even if the reader can decompress it.
-    pub(crate) fn is_decompressed(&self, track: TrackNumber) -> bool {
-        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
-        mapping.is_some_and(|mapping| matches!(mapping.storage, Storage::Zlib { .. })) && self.zlib.is_some()
-    }
-
     /// Chooses whether to return the frames of the encrypted tracks as they are in the file, to copy them.
     pub(crate) fn set_raw(&mut self, is_raw: bool) {
         self.is_raw = is_raw;
@@ -760,6 +673,175 @@ impl<R: Read + Seek> Reader<R> {
         } else {
             self.disabled.insert(track);
         }
+    }
+
+    /// Goes back to a position returned by [`cursor`](Self::cursor).
+    pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
+        self.cursor = cursor;
+        self.block = None;
+        self.clock.reset();
+        self.is_stopped = false;
+    }
+
+    /// Goes back to the start of the file.
+    pub fn rewind(&mut self) {
+        self.set_cursor(Cursor::at(self.index.start));
+    }
+
+    /// Converts a time, or returns `None` if it is too large.
+    fn to_ns(&self, timecode: i64) -> Option<u64> {
+        u64::try_from(timecode)
+            .unwrap_or(0)
+            .checked_mul(self.header.timecode_scale_ns)
+            .filter(|timestamp| i64::try_from(*timestamp).is_ok())
+    }
+}
+
+impl AnyReader<'_> {
+    pub(crate) fn read_attachment(&mut self, index: usize, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let Some(attachment) = self.attachments.get(index) else {
+            return Ok(0);
+        };
+        let left = attachment.size.saturating_sub(offset);
+        let len = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
+        if len > 0 {
+            self.source.read_at(attachment.offset + offset, &mut buffer[..len])?;
+        }
+        Ok(len)
+    }
+
+    pub(crate) fn next_frame(&mut self) -> Result<Option<Packet<'_>>> {
+        if self.is_stopped {
+            return Ok(None);
+        }
+        // Unless there is a frame, or the end.
+        self.is_stopped = true;
+        let (block, range) = loop {
+            if let Some(block) = &mut self.block {
+                if let Some(range) = block.frames.as_slice().first().copied() {
+                    break (block, range);
+                }
+                self.block = None;
+            }
+            if !self.advance()? {
+                self.is_stopped = false;
+                return Ok(None);
+            }
+        };
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(block.track));
+        let prefix = mapping.and_then(|mapping| mapping.storage.prefix().ok());
+        let read = self
+            .source
+            .read_frame(range, prefix.unwrap_or_default(), &mut self.data)
+            .and_then(|()| self.source.read_additions(&block.additions, &mut self.additions));
+        if matches!(read, Err(ParseError::Io(_))) {
+            // The frame is still the next one.
+            self.is_stopped = false;
+        }
+        read?;
+        block.frames.next();
+        block.additions.clear();
+        let encryption = mapping.and_then(|mapping| mapping.storage.encryption());
+        if let Some(encryption) = encryption.filter(|_| !self.is_raw) {
+            if let Some(track) = self.header.track(block.track) {
+                let frame = EncryptedFrame {
+                    track: block.track,
+                    codec: &track.codec_id,
+                    is_keyframe: block.is_keyframe,
+                    offset: range.offset,
+                };
+                if let Err(error) = self.keys.decrypt(encryption, frame, &mut self.data) {
+                    // Only this frame is lost.
+                    self.is_stopped = false;
+                    return Err(error);
+                }
+            }
+        }
+        if let (Some(Storage::Zlib { are_frames: true, .. }), Some(zlib)) =
+            (mapping.map(|mapping| &mapping.storage), &self.zlib)
+        {
+            match zlib.decompress_frame(&self.data) {
+                Some(content) => self.data = content,
+                None => {
+                    // Only this frame is lost.
+                    self.is_stopped = false;
+                    return Err(ParseError::invalid(
+                        range.offset,
+                        "a compressed frame is damaged or too large",
+                    ));
+                }
+            }
+        }
+        let timestamp_ns = block.timestamp_ns;
+        if mapping.is_some_and(|mapping| mapping.is_matroska_webvtt) {
+            self.data = webvtt::to_webm(&self.data, &self.additions, timestamp_ns);
+            self.additions.clear();
+        }
+        let duration_ns = if block.are_packets_timed {
+            let codec_id = self.header.track(block.track).map(|track| &track.codec_id);
+            self.clock.next_ns(block.track, codec_id, &self.data)
+        } else {
+            block.duration_ns.unwrap_or(0)
+        };
+        block.timestamp_ns = timestamp_ns.saturating_add(duration_ns);
+        self.is_stopped = false;
+        Ok(Some(Packet {
+            frame: Frame {
+                track: block.track,
+                timestamp_ns,
+                is_keyframe: block.is_keyframe,
+                discard_padding_ns: block.discard_padding_ns,
+                data: &self.data,
+            },
+            duration_ns: block.duration_ns,
+            additions: &self.additions,
+            is_invisible: block.is_invisible,
+        }))
+    }
+
+    pub(crate) fn event_list(&mut self) -> Result<Option<EventList>> {
+        match self.find_event_list()? {
+            Some((list, track)) => list.read(&mut self.source, track),
+            None => Ok(None),
+        }
+    }
+
+    fn find_event_list(&mut self) -> Result<Option<(FoundList, TrackNumber)>> {
+        let Segment {
+            start,
+            stop,
+            cues_position,
+            ..
+        } = self.segment;
+        let Some(list) = event_list::find(&mut self.source, cues_position, stop, start)? else {
+            return Ok(None);
+        };
+        let mut tracks = self.tracks.iter();
+        // The muxer does not compress.
+        let is_stored =
+            |storage: &Storage| storage.encryption().is_some() || storage.prefix().is_ok_and(<[u8]>::is_empty);
+        let mapping = tracks.find(|mapping| mapping.input_number == list.track && is_stored(&mapping.storage));
+        let track = mapping.and_then(|mapping| mapping.output);
+        Ok(track
+            .filter(|track| self.header.listed_track() == Some(*track))
+            .map(|track| (list, track)))
+    }
+
+    /// Lists the tracks that are not copied, including those that are not in the header, since this crate does not know them.
+    pub(crate) fn tracks_without(&self, is_copied: impl Fn(TrackNumber) -> bool) -> Vec<LeftOutTrack> {
+        let is_left_out = |mapping: &&TrackMapping| !mapping.output.is_some_and(&is_copied);
+        let to_track = |mapping: &TrackMapping| LeftOutTrack {
+            number: mapping.input_number,
+            kind: mapping.kind,
+            codec_id: mapping.codec_id.clone(),
+        };
+        self.tracks.iter().filter(is_left_out).map(to_track).collect()
+    }
+
+    /// Returns whether a track is compressed with zlib, even if the reader can decompress it.
+    pub(crate) fn is_decompressed(&self, track: TrackNumber) -> bool {
+        let mapping = self.tracks.iter().find(|mapping| mapping.output == Some(track));
+        mapping.is_some_and(|mapping| matches!(mapping.storage, Storage::Zlib { .. })) && self.zlib.is_some()
     }
 
     /// Moves over the next element, and opens it if it is a block. Returns `false` at the end.
@@ -794,19 +876,7 @@ impl<R: Read + Seek> Reader<R> {
         result
     }
 
-    /// Moves to the last keyframe at or before `time_ns`, and returns its timestamp.
-    ///
-    /// It is a keyframe of the first video track, or of the first audio track when there is no video. The next frames are
-    /// this one and those that follow it in the file, of all the tracks. A text that started before is not among them. If all
-    /// keyframes are later, this moves to the first one. Without any keyframe, this moves to the start and returns `None`.
-    ///
-    /// The first time, this can take as long as reading the headers of all the blocks, when the file has no cues.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the input fails. The position does not change then, and this can be tried again: what was found is kept. Where
-    /// the file is damaged, this ignores what cannot be read.
-    pub fn seek(&mut self, time_ns: u64) -> Result<Option<u64>> {
+    pub(crate) fn seek(&mut self, time_ns: u64) -> Result<Option<u64>> {
         self.load_cues()?;
         let timecode = i64::try_from(time_ns / self.header.timecode_scale_ns).unwrap_or(i64::MAX);
         let keyframe = match self.last_keyframe(timecode)? {
@@ -820,23 +890,7 @@ impl<R: Read + Seek> Reader<R> {
         Ok(keyframe.map(|(_, timecode)| self.to_ns(timecode).unwrap_or(u64::MAX)))
     }
 
-    /// Returns where the next frame, or what is before it, starts in the file.
-    ///
-    /// After [`seek`](Self::seek), this tells two keyframes with the same time apart, which damaged files can have.
-    #[must_use]
-    pub fn position(&self) -> u64 {
-        self.cursor.position
-    }
-
-    /// Looks for what was added to a file that is still being written. The position does not change.
-    ///
-    /// After the last frame, this allows [`next_frame`](Self::next_frame) to return the next ones. The duration, chapters, tags
-    /// and attachments can also become known.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the input fails.
-    pub fn refresh(&mut self) -> Result<()> {
+    pub(crate) fn refresh(&mut self) -> Result<()> {
         self.source.refresh()?;
         // The header may be read while it is changed. Its tracks never change.
         if let Some(input) = valid(read_whole_header(&mut self.source, Detail::All))? {
@@ -948,19 +1002,6 @@ impl<R: Read + Seek> Reader<R> {
         self.cursor
     }
 
-    /// Goes back to a position returned by [`cursor`](Self::cursor).
-    pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
-        self.cursor = cursor;
-        self.block = None;
-        self.clock.reset();
-        self.is_stopped = false;
-    }
-
-    /// Goes back to the start of the file.
-    pub fn rewind(&mut self) {
-        self.set_cursor(Cursor::at(self.index.start));
-    }
-
     /// Returns `None` if the track is not in the header, or is disabled.
     fn open_block(&self, block: Block, offset: u64) -> Result<Option<OpenBlock>> {
         let Some(mapping) = self.tracks.iter().find(|track| track.input_number == block.track) else {
@@ -999,14 +1040,6 @@ impl<R: Read + Seek> Reader<R> {
             additions: block.additions,
             frames: block.frames.into_iter(),
         }))
-    }
-
-    /// Converts a time, or returns `None` if it is too large.
-    fn to_ns(&self, timecode: i64) -> Option<u64> {
-        u64::try_from(timecode)
-            .unwrap_or(0)
-            .checked_mul(self.header.timecode_scale_ns)
-            .filter(|timestamp| i64::try_from(*timestamp).is_ok())
     }
 
     fn load_cues(&mut self) -> Result<()> {
@@ -1301,7 +1334,7 @@ pub(crate) struct IndexStyle {
 }
 
 /// Reads the header, and the tags, chapters and attachments that it places after the first cluster.
-fn read_whole_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail) -> Result<InputHeader> {
+fn read_whole_header(source: &mut AnySource<'_>, detail: Detail) -> Result<InputHeader> {
     let mut input = read_header(source, detail)?;
     for position in mem::take(&mut input.later_positions) {
         input.read_later(source, position)?;
@@ -1310,7 +1343,7 @@ fn read_whole_header<R: Read + Seek>(source: &mut Source<R>, detail: Detail) -> 
 }
 
 /// Returns the positions of the tags and chapters after the first cluster, by going through the whole file.
-pub(crate) fn find_later_metadata<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) -> Result<Vec<u64>> {
+pub(crate) fn find_later_metadata(source: &mut AnySource<'_>, input: &InputHeader) -> Result<Vec<u64>> {
     let mut positions = Vec::new();
     let mut cursor = Cursor::at(input.clusters_position());
     loop {
@@ -1349,7 +1382,7 @@ impl Cursor {
     /// Moves over the next element, which must be complete. A cluster only has to have a complete header.
     ///
     /// After an error, the cursor cannot be used.
-    pub(crate) fn step<R: Read + Seek>(&mut self, source: &mut Source<R>, segment_stop: Option<u64>) -> Result<Step> {
+    pub(crate) fn step(&mut self, source: &mut AnySource<'_>, segment_stop: Option<u64>) -> Result<Step> {
         if self.cluster_stop().is_some_and(|stop| self.position >= stop) {
             self.cluster = None;
         }

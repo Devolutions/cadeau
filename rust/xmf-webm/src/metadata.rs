@@ -1,10 +1,8 @@
 //! Chapters and tags.
 
-use std::io::{Read, Seek};
-
 use crate::ebml::{id, put_bytes, put_master, put_uint};
 use crate::header::{random_uid, SegmentHeader, TrackNumber};
-use crate::parse::{valid, Detail, Element, ParseError, Result, Source};
+use crate::parse::{valid, AnySource, Detail, Element, ParseError, Result};
 use crate::MuxError;
 
 /// What an empty tag or chapter costs in memory, to count it against the limit on metadata.
@@ -268,11 +266,7 @@ pub(crate) fn resolve_tags(tags: Vec<InputTag>, header: &SegmentHeader) -> Vec<T
     tags.into_iter().filter_map(resolve).collect()
 }
 
-pub(crate) fn read_tags<R: Read + Seek>(
-    source: &mut Source<R>,
-    parent: Element,
-    detail: Detail,
-) -> Result<Vec<InputTag>> {
+pub(crate) fn read_tags(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<Vec<InputTag>> {
     let mut tags = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -291,7 +285,7 @@ pub(crate) fn read_tags<R: Read + Seek>(
     Ok(tags)
 }
 
-fn read_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Detail) -> Result<InputTag> {
+fn read_tag(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<InputTag> {
     let mut tag = InputTag {
         tag: Tag::default(),
         track_uids: Vec::new(),
@@ -317,7 +311,7 @@ fn read_tag<R: Read + Seek>(source: &mut Source<R>, parent: Element, detail: Det
     Ok(tag)
 }
 
-fn read_targets<R: Read + Seek>(source: &mut Source<R>, parent: Element, tag: &mut InputTag) -> Result<()> {
+fn read_targets(source: &mut AnySource<'_>, parent: Element, tag: &mut InputTag) -> Result<()> {
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
@@ -346,17 +340,12 @@ fn read_targets<R: Read + Seek>(source: &mut Source<R>, parent: Element, tag: &m
 }
 
 /// Unlike other integers, IDs often use all the 64 bits.
-fn read_uid<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Option<u64>> {
+fn read_uid(source: &mut AnySource<'_>, element: Element) -> Result<Option<u64>> {
     let uid = u64::from_be_bytes(source.integer_bytes(element)?);
     Ok(Some(uid).filter(|uid| *uid != 0))
 }
 
-fn read_simple_tag<R: Read + Seek>(
-    source: &mut Source<R>,
-    parent: Element,
-    detail: Detail,
-    depth: usize,
-) -> Result<SimpleTag> {
+fn read_simple_tag(source: &mut AnySource<'_>, parent: Element, detail: Detail, depth: usize) -> Result<SimpleTag> {
     source.charge_metadata(parent.start, ITEM_OVERHEAD)?;
     let mut name = None;
     let mut value = None;
@@ -393,12 +382,12 @@ fn read_simple_tag<R: Read + Seek>(
     }
 }
 
-fn read_language<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<Option<Vec<u8>>> {
+fn read_language(source: &mut AnySource<'_>, element: Element) -> Result<Option<Vec<u8>>> {
     Ok(Some(source.text(element)?).filter(|language| !language.is_empty() && language != b"und"))
 }
 
 /// Reads the chapters of the first edition. Those inside a chapter follow it.
-pub(crate) fn read_chapters<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Vec<Chapter>> {
+pub(crate) fn read_chapters(source: &mut AnySource<'_>, parent: Element) -> Result<Vec<Chapter>> {
     let mut chapters = Vec::new();
     let mut position = parent.start;
     while position < parent.end {
@@ -413,11 +402,7 @@ pub(crate) fn read_chapters<R: Read + Seek>(source: &mut Source<R>, parent: Elem
 }
 
 /// Reads the chapters in an edition, or in another chapter.
-fn read_chapters_in<R: Read + Seek>(
-    source: &mut Source<R>,
-    edition: Element,
-    chapters: &mut Vec<Chapter>,
-) -> Result<()> {
+fn read_chapters_in(source: &mut AnySource<'_>, edition: Element, chapters: &mut Vec<Chapter>) -> Result<()> {
     // Where to continue in each of the elements that are open. Their depth is not trusted.
     let mut open = vec![(edition.start, edition.end)];
     while let Some((position, end)) = open.last_mut() {
@@ -439,7 +424,7 @@ fn read_chapters_in<R: Read + Seek>(
 }
 
 /// Returns `None` if the chapter is hidden or has no time.
-fn read_chapter<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<Option<Chapter>> {
+fn read_chapter(source: &mut AnySource<'_>, parent: Element) -> Result<Option<Chapter>> {
     let mut chapter = Chapter::default();
     let mut start_ns = None;
     let mut is_hidden = false;
@@ -467,7 +452,7 @@ fn read_chapter<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Resu
     }))
 }
 
-fn read_chapter_title<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<ChapterTitle> {
+fn read_chapter_title(source: &mut AnySource<'_>, parent: Element) -> Result<ChapterTitle> {
     let mut title = ChapterTitle::default();
     let mut position = parent.start;
     while position < parent.end {

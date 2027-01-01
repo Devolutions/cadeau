@@ -4,7 +4,7 @@ use std::io::{Read, Seek, Write};
 
 use super::{check_tracks, copy_encrypted, cut, enable_tracks, ignore_damage, Part};
 use crate::header::{CodecId, EncodedHeader, OutputKind, Track};
-use crate::reader::Reader;
+use crate::reader::{AnyReader, Reader};
 use crate::remux::RemuxError;
 
 /// When to start another file. Without any limit, there is only one.
@@ -56,7 +56,7 @@ struct Point {
 }
 
 /// Returns the time at which each file starts.
-fn find_starts<R: Read + Seek>(reader: &mut Reader<R>, limits: SplitLimits) -> Result<Vec<u64>, RemuxError> {
+fn find_starts(reader: &mut AnyReader<'_>, limits: SplitLimits) -> Result<Vec<u64>, RemuxError> {
     /// Sound that each file repeats at its start: more than 100 ms at the usual bit rates.
     const PRE_ROLL_SIZE: u64 = 2_048;
 
@@ -85,7 +85,7 @@ fn find_starts<R: Read + Seek>(reader: &mut Reader<R>, limits: SplitLimits) -> R
 }
 
 /// Returns the keyframes, and the end of the recording.
-fn find_points<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(Vec<Point>, Point), RemuxError> {
+fn find_points(reader: &mut AnyReader<'_>) -> Result<(Vec<Point>, Point), RemuxError> {
     /// More than what a block takes besides its data: IDs, sizes, times, and some padding for sound.
     const BLOCK_OVERHEAD: u64 = 16;
     /// The same for additional data.

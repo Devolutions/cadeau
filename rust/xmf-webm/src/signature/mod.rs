@@ -6,13 +6,13 @@ mod check;
 
 use std::fmt;
 use std::fmt::Write as _;
-use std::io::{Cursor as Bytes, Read, Seek};
+use std::io::Cursor as Bytes;
 
 pub use check::{check_signatures, SignatureCheck, SignatureResult};
 
 use crate::ebml::{id, other_id};
 use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber};
-use crate::parse::{read_header, Detail, Element, InputHeader, Result, Source};
+use crate::parse::{read_header, AnySource, Detail, Element, InputHeader, Result, Source};
 use crate::text::{TextCue, TextKind};
 use crate::MuxError;
 
@@ -225,14 +225,14 @@ impl BlockContent<'_> {
 /// Hashes the general information, the tracks, the tags and the chapters, which are all before the first cluster.
 ///
 /// Returns `None` if there is something else that players could use.
-fn hash_start<R: Read + Seek>(
-    source: &mut Source<R>,
+fn hash_start(
+    source: &mut AnySource<'_>,
     input: &InputHeader,
     hasher: &(impl FrameHasher + ?Sized),
 ) -> Result<Option<Hash>> {
     let stop = input.clusters_position();
     let mut bytes = Vec::new();
-    let mut add = |source: &mut Source<R>, element: Element| -> Result<()> {
+    let mut add = |source: &mut AnySource<'_>, element: Element| -> Result<()> {
         let hash = hasher.sha256(&source.bytes(element)?);
         bytes.extend_from_slice(&element.id.to_be_bytes());
         bytes.extend_from_slice(&hash);

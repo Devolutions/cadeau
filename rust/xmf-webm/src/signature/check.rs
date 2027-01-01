@@ -9,7 +9,7 @@ use super::{hash_start, parse_text, BlockContent, Claim, Hash, SignatureVerifier
 use crate::ebml::{id, other_id};
 use crate::event_list::{EventListCheck, EventListChecker};
 use crate::order::can_reorder;
-use crate::parse::{read_header, valid, Block, Detail, Element, InputHeader, Result, Source};
+use crate::parse::{read_header, valid, AnySource, Block, Detail, Element, InputHeader, Result, Source};
 use crate::reader::{Cursor, Step};
 use crate::text::TextCue;
 
@@ -58,8 +58,11 @@ pub enum SignatureResult {
 /// Fails when the input fails, or when its start is not the one of a WebM file. What is damaged later is
 /// [changed](SignatureResult::Changed).
 pub fn check_signatures<R: Read + Seek>(input: R, verifier: &impl SignatureVerifier) -> Result<SignatureCheck> {
-    let mut source = Source::new(input)?;
-    let input = read_header(&mut source, Detail::All)?;
+    check_source(Source::new(input)?.as_dyn(), verifier)
+}
+
+fn check_source(source: &mut AnySource<'_>, verifier: &impl SignatureVerifier) -> Result<SignatureCheck> {
+    let input = read_header(source, Detail::All)?;
     let result = |result, proven_ns| Ok(SignatureCheck { result, proven_ns });
     let last = input.tracks.last().and_then(|track| track.description.as_ref());
     if !last.is_some_and(crate::Track::is_signatures) {
@@ -144,8 +147,8 @@ struct Content {
     is_right: bool,
 }
 
-struct File<R> {
-    source: Source<R>,
+struct File<'a, 'input> {
+    source: &'a mut AnySource<'input>,
     input: InputHeader,
     /// Without the one of the signatures, which is the last one.
     track_count: usize,
@@ -160,23 +163,23 @@ enum Item<'a> {
     Element(Element),
 }
 
-impl<R: Read + Seek> File<R> {
+impl File<'_, '_> {
     fn hash_start(&mut self, verifier: &impl SignatureVerifier) -> Result<Option<Hash>> {
-        Ok(valid(hash_start(&mut self.source, &self.input, verifier))?.flatten())
+        Ok(valid(hash_start(self.source, &self.input, verifier))?.flatten())
     }
 
     /// Goes through the blocks and the other elements, up to the end or to one that is damaged. Returns the position there, and
     /// whether it is the end.
     ///
     /// `f` gets the position of the element, and stops this when it returns `false`.
-    fn walk(&mut self, mut f: impl FnMut(&mut Source<R>, u64, Item<'_>) -> Result<bool>) -> Result<(u64, bool)> {
+    fn walk(&mut self, mut f: impl FnMut(&mut AnySource<'_>, u64, Item<'_>) -> Result<bool>) -> Result<(u64, bool)> {
         let mut cursor = Cursor::at(self.input.clusters_position());
         loop {
             let position = cursor.position();
-            let goes_on = match valid(cursor.step(&mut self.source, self.input.segment_stop()))? {
-                Some(Step::Block(block)) => f(&mut self.source, position, Item::Block(&block))?,
-                Some(Step::Cluster) => f(&mut self.source, position, Item::Cluster)?,
-                Some(Step::Other(element)) => f(&mut self.source, position, Item::Element(element))?,
+            let goes_on = match valid(cursor.step(self.source, self.input.segment_stop()))? {
+                Some(Step::Block(block)) => f(self.source, position, Item::Block(&block))?,
+                Some(Step::Cluster) => f(self.source, position, Item::Cluster)?,
+                Some(Step::Other(element)) => f(self.source, position, Item::Element(element))?,
                 Some(Step::End) => return Ok((position, true)),
                 None => return Ok((position, false)),
             };
@@ -202,7 +205,7 @@ impl<R: Read + Seek> File<R> {
         let mut descriptions = self.input.tracks.iter().filter_map(|track| track.description.as_ref());
         let is_reordered = descriptions.any(can_reorder);
         let max_duration = DURATION_NS / self.scale_ns.max(1) + 1;
-        let mut event_list = EventListChecker::new(&mut self.source, &self.input)?;
+        let mut event_list = EventListChecker::new(self.source, &self.input)?;
         let (end, is_end) = self.walk(|source, position, item| {
             let block = match item {
                 Item::Block(block) => block,
@@ -276,7 +279,7 @@ impl<R: Read + Seek> File<R> {
         if is_end {
             let is_finished = content.claims.last().is_some_and(|last| last.claim.is_end);
             // A player shows the events of the list before it has the signed ones.
-            let list = event_list.finish(&mut self.source, &self.input, true)?;
+            let list = event_list.finish(self.source, &self.input, true)?;
             content.is_right = list != EventListCheck::Wrong && self.is_end_right(end, is_finished)?;
         }
         Ok(Some(content))
@@ -398,9 +401,9 @@ impl<R: Read + Seek> File<R> {
         let mut targets = Vec::new();
         for index in indexes {
             let found = if index.id == id::CUES {
-                cue_targets(&mut self.source, index)
+                cue_targets(self.source, index)
             } else {
-                seek_targets(&mut self.source, index)
+                seek_targets(self.source, index)
             };
             match valid(found)?.flatten() {
                 Some(found) => targets.extend(found),
@@ -486,7 +489,7 @@ fn is_after(claim: &Claim, last: &Claim) -> bool {
 }
 
 /// Returns whether a block has one frame, and nothing that programs can understand differently.
-fn is_block_simple<R: Read + Seek>(source: &mut Source<R>, position: u64, block: &Block) -> Result<bool> {
+fn is_block_simple(source: &mut AnySource<'_>, position: u64, block: &Block) -> Result<bool> {
     const BLOCK_HEADER_LEN: u64 = 4;
     const KEYFRAME_FLAG: u8 = 0x80;
 
@@ -525,7 +528,7 @@ fn is_block_simple<R: Read + Seek>(source: &mut Source<R>, position: u64, block:
 }
 
 /// Returns whether each part of the additional data has one ID and one content.
-fn are_additions_simple<R: Read + Seek>(source: &mut Source<R>, parent: Element) -> Result<bool> {
+fn are_additions_simple(source: &mut AnySource<'_>, parent: Element) -> Result<bool> {
     let mut position = parent.start;
     while position < parent.end {
         let more = source.child(position, parent.end)?;
@@ -548,7 +551,7 @@ fn are_additions_simple<R: Read + Seek>(source: &mut Source<R>, parent: Element)
 type Target = (u64, u64);
 
 /// Returns the clusters of the cues, or `None` if they have something else than those of the muxer.
-fn cue_targets<R: Read + Seek>(source: &mut Source<R>, cues: Element) -> Result<Option<Vec<Target>>> {
+fn cue_targets(source: &mut AnySource<'_>, cues: Element) -> Result<Option<Vec<Target>>> {
     let mut targets = Vec::new();
     // All the parents, up to the one that is read.
     let mut parents = vec![cues];
@@ -575,7 +578,7 @@ fn cue_targets<R: Read + Seek>(source: &mut Source<R>, cues: Element) -> Result<
 }
 
 /// Returns the elements of a seek head, or `None` if it has something else than those of the muxer.
-fn seek_targets<R: Read + Seek>(source: &mut Source<R>, seek_head: Element) -> Result<Option<Vec<Target>>> {
+fn seek_targets(source: &mut AnySource<'_>, seek_head: Element) -> Result<Option<Vec<Target>>> {
     let mut targets = Vec::new();
     let mut position = seek_head.start;
     while position < seek_head.end {

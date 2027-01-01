@@ -4,12 +4,11 @@
 //! then goes on at the next cluster that makes sense.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
 
 use super::repair::{Problem, ProblemKind};
 use super::sorter::WINDOW_NS;
 use crate::ebml::{id, other_id};
-use crate::parse::{read_block, read_block_group, Element, ParseError, Result, Source};
+use crate::parse::{read_block, read_block_group, AnySource, Element, ParseError, Result};
 
 /// How much earlier than another one a picture that needs it can be. Slow videos can have a picture per second.
 const REORDERED_WINDOW_NS: u64 = 10 * WINDOW_NS;
@@ -159,7 +158,7 @@ impl ScannedCluster {
 /// # Errors
 ///
 /// Fails when the input fails.
-pub(super) fn scan<R: Read + Seek>(source: &mut Source<R>, layout: &Layout) -> Result<Scan> {
+pub(super) fn scan(source: &mut AnySource<'_>, layout: &Layout) -> Result<Scan> {
     let mut scan = Scan::default();
     let mut cluster: Option<OpenCluster> = None;
     let mut position = layout.start;
@@ -368,8 +367,8 @@ impl OpenCluster {
 /// Tells what is at `position`, and where it ends.
 ///
 /// `cluster` is absent out of a cluster, and has the timecode of the cluster once it is known.
-fn find<R: Read + Seek>(
-    source: &mut Source<R>,
+fn find(
+    source: &mut AnySource<'_>,
     position: u64,
     cluster: Option<Option<u64>>,
     tracks: Option<&[u64]>,
@@ -382,8 +381,8 @@ fn find<R: Read + Seek>(
     }
 }
 
-fn try_find<R: Read + Seek>(
-    source: &mut Source<R>,
+fn try_find(
+    source: &mut AnySource<'_>,
     position: u64,
     cluster: Option<Option<u64>>,
     tracks: Option<&[u64]>,
@@ -457,11 +456,7 @@ fn try_find<R: Read + Seek>(
 }
 
 /// Returns the position of the next cluster that makes sense, or of another recording, at or after `from`.
-pub(super) fn search<R: Read + Seek>(
-    source: &mut Source<R>,
-    mut from: u64,
-    tracks: Option<&[u64]>,
-) -> Result<Option<u64>> {
+pub(super) fn search(source: &mut AnySource<'_>, mut from: u64, tracks: Option<&[u64]>) -> Result<Option<u64>> {
     const ID_LEN: usize = 4;
     let ids = [id::CLUSTER.to_be_bytes(), id::EBML.to_be_bytes()];
     let mut buffer = vec![0; SEARCH_LEN];
@@ -486,7 +481,7 @@ pub(super) fn search<R: Read + Seek>(
 }
 
 /// Returns whether there is another recording at `position`, or a cluster whose first block is right.
-fn makes_sense<R: Read + Seek>(source: &mut Source<R>, position: u64, tracks: Option<&[u64]>) -> Result<bool> {
+fn makes_sense(source: &mut AnySource<'_>, position: u64, tracks: Option<&[u64]>) -> Result<bool> {
     let (found, mut position) = find(source, position, None, tracks)?;
     match found {
         Found::Cluster { .. } => {}
@@ -507,8 +502,8 @@ fn makes_sense<R: Read + Seek>(source: &mut Source<R>, position: u64, tracks: Op
 }
 
 /// Returns whether the block at `position` has this timecode.
-pub(super) fn is_block_at<R: Read + Seek>(
-    source: &mut Source<R>,
+pub(super) fn is_block_at(
+    source: &mut AnySource<'_>,
     cluster: &ScannedCluster,
     position: u64,
     timecode: i64,

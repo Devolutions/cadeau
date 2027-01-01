@@ -12,7 +12,7 @@ use crate::header::{BlockAddition, CodecId, SegmentHeader, Track, TrackNumber, T
 use crate::metadata::{Chapter, TagTarget};
 use crate::opus::{self, Head};
 use crate::order::{can_reorder, MAX_REORDERED};
-use crate::reader::{Cursor, Packet, Reader};
+use crate::reader::{AnyReader, Cursor, Packet, Reader};
 use crate::remux::RemuxError;
 
 /// Longest sound to keep before the start. Files can ask for more than the 80 ms of Opus.
@@ -149,11 +149,7 @@ pub(super) struct LongText {
 }
 
 impl Plan {
-    pub(super) fn new<R: Read + Seek>(
-        reader: &mut Reader<R>,
-        start_ns: u64,
-        end_ns: Option<u64>,
-    ) -> Result<Self, RemuxError> {
+    pub(super) fn new(reader: &mut AnyReader<'_>, start_ns: u64, end_ns: Option<u64>) -> Result<Self, RemuxError> {
         // The duration in the file has 24 significant bits.
         let is_after = |duration: u64| start_ns > duration.saturating_add(duration >> 23).saturating_add(1_000_000);
         if reader.duration_ns().is_some_and(is_after) {
@@ -166,8 +162,8 @@ impl Plan {
     }
 
     /// Does the same as [`new`](Self::new), without the texts from before the start. See [`long_texts`].
-    pub(super) fn without_texts<R: Read + Seek>(
-        reader: &mut Reader<R>,
+    pub(super) fn without_texts(
+        reader: &mut AnyReader<'_>,
         start_ns: u64,
         end_ns: Option<u64>,
     ) -> Result<Self, RemuxError> {
@@ -242,7 +238,7 @@ impl Plan {
     }
 
     /// Chooses the first packet of the Opus tracks, and changes their delay accordingly.
-    fn find_first_sounds<R: Read + Seek>(&mut self, reader: &mut Reader<R>) -> Result<(), RemuxError> {
+    fn find_first_sounds(&mut self, reader: &mut AnyReader<'_>) -> Result<(), RemuxError> {
         /// Search in one track.
         struct Search {
             /// Latest timestamp for the first packet.
@@ -336,9 +332,9 @@ impl Plan {
         self.texts = texts.iter().filter(is_shown).map(to_frame).collect();
     }
 
-    pub(super) fn write<R: Read + Seek, W: Write + Seek>(
+    pub(super) fn write<W: Write + Seek>(
         mut self,
-        reader: &mut Reader<R>,
+        reader: &mut AnyReader<'_>,
         output: W,
     ) -> Result<(W, Part), RemuxError> {
         let main = self.header.effective_cues_track();
@@ -503,8 +499,8 @@ impl Plan {
 /// Finds the pictures from a keyframe to `start_ns`, if there is a long still part between them and this time.
 ///
 /// Returns `None` when there is none, or when these pictures cannot be put together: there are too many, or several videos.
-fn find_early_pictures<R: Read + Seek>(
-    reader: &mut Reader<R>,
+fn find_early_pictures(
+    reader: &mut AnyReader<'_>,
     keyframe: Cursor,
     start_ns: u64,
 ) -> Result<Option<EarlyPictures>, RemuxError> {
@@ -551,8 +547,8 @@ fn find_early_pictures<R: Read + Seek>(
     .filter(|_| count > 0))
 }
 
-fn write_early_pictures<R: Read + Seek, W: Write + Seek>(
-    reader: &mut Reader<R>,
+fn write_early_pictures<W: Write + Seek>(
+    reader: &mut AnyReader<'_>,
     early: EarlyPictures,
     main: TrackNumber,
     output: &mut Output<W>,
@@ -584,11 +580,7 @@ fn write_early_pictures<R: Read + Seek, W: Write + Seek>(
 
 /// Returns the position after the last picture before `end_ns` of each video whose pictures can come after later ones. The pictures
 /// from `start` to there are needed, even when they are shown after the end.
-fn find_last_pictures<R: Read + Seek>(
-    reader: &mut Reader<R>,
-    start: Cursor,
-    end_ns: Option<u64>,
-) -> Result<Vec<u64>, RemuxError> {
+fn find_last_pictures(reader: &mut AnyReader<'_>, start: Cursor, end_ns: Option<u64>) -> Result<Vec<u64>, RemuxError> {
     let is_reordered: Vec<_> = reader.header().tracks.iter().map(can_reorder).collect();
     let mut positions = vec![0; is_reordered.len()];
     let Some(end_ns) = end_ns.filter(|_| is_reordered.contains(&true)) else {
@@ -624,11 +616,7 @@ fn has_opus_header(track: &Track) -> bool {
 
 /// Reads the texts that are shown at one of `times_ns`, from the start of the file to a position in it. Those that last until the next
 /// one are read further, since the last one before each time is needed.
-pub(super) fn long_texts<R: Read + Seek>(
-    reader: &mut Reader<R>,
-    times_ns: &[u64],
-    stop: u64,
-) -> Result<Vec<LongText>, RemuxError> {
+pub(super) fn long_texts(reader: &mut AnyReader<'_>, times_ns: &[u64], stop: u64) -> Result<Vec<LongText>, RemuxError> {
     let mut texts = Vec::new();
     let tracks = &reader.header().tracks;
     if !tracks.iter().any(Track::is_extra) {

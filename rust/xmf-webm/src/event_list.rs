@@ -10,7 +10,7 @@ use std::ops::Range;
 use crate::ebml::{fixed_size, id, put_id};
 use crate::encryption::{put_stored_text, split_stored_text, IV_LEN};
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber, TrackSettings};
-use crate::parse::{read_header, valid, Block, Detail, Element, InputHeader, InputTrack, Result, Source};
+use crate::parse::{read_header, valid, AnySource, Block, Detail, Element, InputHeader, InputTrack, Result, Source};
 use crate::reader::{Cursor, Step};
 use crate::text::TextKind;
 
@@ -257,7 +257,7 @@ pub(crate) struct FoundList {
 
 impl FoundList {
     /// Looks for a list that ends at `end`.
-    pub(crate) fn before<R: Read + Seek>(source: &mut Source<R>, end: u64, segment_start: u64) -> Result<Option<Self>> {
+    pub(crate) fn before(source: &mut AnySource<'_>, end: u64, segment_start: u64) -> Result<Option<Self>> {
         let Some(tail_position) = end.checked_sub(TAIL_LEN as u64) else {
             return Ok(None);
         };
@@ -289,7 +289,7 @@ impl FoundList {
     }
 
     /// Reads the events, for a track of the reader. Returns `None` if they are damaged.
-    pub(crate) fn read<R: Read + Seek>(&self, source: &mut Source<R>, track: TrackNumber) -> Result<Option<EventList>> {
+    pub(crate) fn read(&self, source: &mut AnySource<'_>, track: TrackNumber) -> Result<Option<EventList>> {
         let start = self.range.start + HEAD_LEN as u64;
         let len = usize::try_from(self.range.end - TAIL_LEN as u64 - start).unwrap_or(0);
         let mut bytes = vec![0; len];
@@ -329,7 +329,7 @@ impl EventListComparison {
     }
 
     /// Compares the next block of the track.
-    pub(crate) fn add<R: Read + Seek>(&mut self, source: &mut Source<R>, block: &Block) -> Result<()> {
+    pub(crate) fn add(&mut self, source: &mut AnySource<'_>, block: &Block) -> Result<()> {
         if !self.is_same {
             return Ok(());
         }
@@ -351,7 +351,7 @@ impl EventListComparison {
         Ok(())
     }
 
-    fn compare<R: Read + Seek>(&mut self, source: &mut Source<R>) -> Result<()> {
+    fn compare(&mut self, source: &mut AnySource<'_>) -> Result<()> {
         let position = self.position;
         self.position += self.expected.len() as u64;
         self.is_same &= self.position <= self.end;
@@ -364,7 +364,7 @@ impl EventListComparison {
     }
 
     /// Returns whether the list has all these blocks and nothing else.
-    pub(crate) fn finish<R: Read + Seek>(mut self, source: &mut Source<R>, list: &FoundList) -> Result<bool> {
+    pub(crate) fn finish(mut self, source: &mut AnySource<'_>, list: &FoundList) -> Result<bool> {
         self.expected
             .extend_from_slice(&encode_tail(list.range.end - list.range.start));
         self.compare(source)?;
@@ -395,21 +395,24 @@ pub enum EventListCheck {
 ///
 /// Fails when the input fails, or when its start is not the one of a WebM file.
 pub fn check_event_list<R: Read + Seek>(input: R) -> Result<EventListCheck> {
-    let mut source = Source::new(input)?;
-    let input = read_header(&mut source, Detail::All)?;
-    let mut checker = EventListChecker::new(&mut source, &input)?;
+    check_source(Source::new(input)?.as_dyn())
+}
+
+fn check_source(source: &mut AnySource<'_>) -> Result<EventListCheck> {
+    let input = read_header(source, Detail::All)?;
+    let mut checker = EventListChecker::new(source, &input)?;
     let mut cursor = Cursor::at(input.clusters_position());
     let is_whole = loop {
         let position = cursor.position();
-        match valid(cursor.step(&mut source, input.segment_stop()))? {
-            Some(Step::Block(block)) => checker.add_block(&mut source, &block)?,
-            Some(Step::Other(element)) => checker.add_element(&mut source, position, element)?,
+        match valid(cursor.step(source, input.segment_stop()))? {
+            Some(Step::Block(block)) => checker.add_block(source, &block)?,
+            Some(Step::Other(element)) => checker.add_element(source, position, element)?,
             Some(Step::Cluster) => {}
             Some(Step::End) => break true,
             None => break false,
         }
     };
-    checker.finish(&mut source, &input, is_whole)
+    checker.finish(source, &input, is_whole)
 }
 
 /// Compares the list of a file with its events, while something else goes through its clusters.
@@ -424,7 +427,7 @@ pub(crate) struct EventListChecker {
 }
 
 impl EventListChecker {
-    pub(crate) fn new<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) -> Result<Self> {
+    pub(crate) fn new(source: &mut AnySource<'_>, input: &InputHeader) -> Result<Self> {
         let lists = lists_before_clusters(source, input)?;
         let found = find(source, input.cues_position, input.segment_stop(), input.segment_start)?;
         let track = listed_track(input);
@@ -441,7 +444,7 @@ impl EventListChecker {
     }
 
     /// Takes the next block of the file, of any track.
-    pub(crate) fn add_block<R: Read + Seek>(&mut self, source: &mut Source<R>, block: &Block) -> Result<()> {
+    pub(crate) fn add_block(&mut self, source: &mut AnySource<'_>, block: &Block) -> Result<()> {
         match &mut self.comparison {
             Some(comparison) if Some(block.track) == self.track.map(u64::from) => comparison.add(source, block),
             _ => Ok(()),
@@ -449,12 +452,7 @@ impl EventListChecker {
     }
 
     /// Takes the next element that is neither a cluster nor a block. It starts at `position`.
-    pub(crate) fn add_element<R: Read + Seek>(
-        &mut self,
-        source: &mut Source<R>,
-        position: u64,
-        element: Element,
-    ) -> Result<()> {
+    pub(crate) fn add_element(&mut self, source: &mut AnySource<'_>, position: u64, element: Element) -> Result<()> {
         if is_list(source, element)? {
             self.lists.push(position..element.end);
         }
@@ -462,9 +460,9 @@ impl EventListChecker {
     }
 
     /// `is_whole` is whether everything up to the end of the file was given.
-    pub(crate) fn finish<R: Read + Seek>(
+    pub(crate) fn finish(
         self,
-        source: &mut Source<R>,
+        source: &mut AnySource<'_>,
         input: &InputHeader,
         is_whole: bool,
     ) -> Result<EventListCheck> {
@@ -491,7 +489,7 @@ impl EventListChecker {
 }
 
 /// Looks for the end of a damaged list, where the reader looks for one. This finds it even after damaged clusters.
-fn has_mark_at_end<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) -> Result<bool> {
+fn has_mark_at_end(source: &mut AnySource<'_>, input: &InputHeader) -> Result<bool> {
     for end in [input.cues_position, input.segment_stop()].into_iter().flatten() {
         let mut mark = [0; MARK.len()];
         let position = end.saturating_sub(MARK.len() as u64);
@@ -503,7 +501,7 @@ fn has_mark_at_end<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) 
 }
 
 /// Returns whether an element is a list, or was one before a program changed its header, its start or its end.
-fn is_list<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<bool> {
+fn is_list(source: &mut AnySource<'_>, element: Element) -> Result<bool> {
     if element.len() < MARK.len() as u64 {
         return Ok(false);
     }
@@ -516,7 +514,7 @@ fn is_list<R: Read + Seek>(source: &mut Source<R>, element: Element) -> Result<b
     Ok(false)
 }
 
-fn lists_before_clusters<R: Read + Seek>(source: &mut Source<R>, input: &InputHeader) -> Result<Vec<Range<u64>>> {
+fn lists_before_clusters(source: &mut AnySource<'_>, input: &InputHeader) -> Result<Vec<Range<u64>>> {
     let mut lists = Vec::new();
     let mut position = input.segment_start;
     while position < input.clusters_position() {
@@ -533,8 +531,8 @@ fn lists_before_clusters<R: Read + Seek>(source: &mut Source<R>, input: &InputHe
 
 /// Looks for the list of a file: it ends where the index starts, or at the end of the segment when the index is before the
 /// clusters. Nothing else must look for it: what the reader shows must be what the checks compare.
-pub(crate) fn find<R: Read + Seek>(
-    source: &mut Source<R>,
+pub(crate) fn find(
+    source: &mut AnySource<'_>,
     cues_position: Option<u64>,
     segment_stop: Option<u64>,
     segment_start: u64,

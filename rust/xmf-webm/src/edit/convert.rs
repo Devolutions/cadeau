@@ -6,7 +6,7 @@ use super::sorter::{Output, OwnedFrame};
 use super::{copy_encrypted, enable_tracks, ignore_damage, keep_index_style, prepare_header, retarget};
 use crate::header::{CodecId, SegmentHeader, Track, TrackNumber};
 use crate::metadata::TagTarget;
-use crate::reader::Reader;
+use crate::reader::{AnyReader, Reader};
 use crate::remux::{LeftOutTrack, RemuxError};
 use crate::srt;
 use crate::text::{TextCue, TextKind};
@@ -67,10 +67,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn new<R: Read + Seek>(
-        reader: &mut Reader<R>,
-        unsupported: UnsupportedTracks,
-    ) -> Result<Self, RemuxError> {
+    pub(super) fn new(reader: &mut AnyReader<'_>, unsupported: UnsupportedTracks) -> Result<Self, RemuxError> {
         let signatures = reader.header().signature_track();
         let input = reader.header().clone();
         let mut header = SegmentHeader {
@@ -135,7 +132,7 @@ impl Plan {
     }
 
     /// Whether there is a picture or a sound to copy.
-    fn has_frame<R: Read + Seek>(&self, reader: &mut Reader<R>) -> Result<bool, RemuxError> {
+    fn has_frame(&self, reader: &mut AnyReader<'_>) -> Result<bool, RemuxError> {
         enable_tracks(reader, |_, index| {
             self.targets[index].is_some_and(|target| !target.is_text)
         });
@@ -148,9 +145,9 @@ impl Plan {
         }
     }
 
-    pub(super) fn write<R: Read + Seek, W: Write + Seek>(
+    pub(super) fn write<W: Write + Seek>(
         self,
-        reader: &mut Reader<R>,
+        reader: &mut AnyReader<'_>,
         output: W,
     ) -> Result<(W, Vec<LeftOutTrack>), RemuxError> {
         let left_out = self.left_out;

@@ -12,8 +12,8 @@ use crate::header::{BlockAddition, SegmentHeader, Track, TrackNumber, MAX_CUES_R
 use crate::metadata::resolve_tags;
 use crate::mux::{ratio, Frame, MuxError, Muxer, MAX_BLOCK_TIMECODE, MAX_CLUSTER_DURATION_NS};
 use crate::parse::{
-    read_cues, read_header, valid, AdditionRange, Block, Cluster, ClusterScanner, Detail, FrameRange, InputTrack,
-    ParseError, Source,
+    read_cues, read_header, valid, AdditionRange, AnySource, Block, Cluster, ClusterScanner, Detail, FrameRange, Input,
+    InputHeader, InputTrack, ParseError, Source,
 };
 use crate::reader::{find_later_metadata, Packet, PacketClock};
 
@@ -155,8 +155,7 @@ pub struct RemuxOptions {
 /// Recordings made in a browser, or interrupted, have no duration, no cues and clusters of unknown size, which prevents
 /// players from seeking. [`remux`](Self::remux) writes a copy that has them, without encoding the frames again.
 #[derive(Debug)]
-pub struct Recording<R> {
-    source: Source<R>,
+pub struct Recording<R: ?Sized> {
     /// Header of the copy.
     header: SegmentHeader,
     /// Nanoseconds per timecode unit of the input. The copy may use another scale.
@@ -169,7 +168,12 @@ pub struct Recording<R> {
     keys: Keys,
     /// How to encrypt the copy, with the first IV.
     new_key: Option<(Encryption, Cipher, u64)>,
+    // The last one, for `AnyRecording`.
+    source: Source<R>,
 }
+
+/// Recording of any type. See [`AnySource`].
+type AnyRecording<'input> = Recording<dyn Input + 'input>;
 
 /// Where the frames of an input track go.
 #[derive(Debug)]
@@ -221,63 +225,60 @@ impl<R: Read + Seek> Recording<R> {
         options.keep_matroska = input.is_complete;
         input.leave_out_signatures();
         let duration = input.duration();
-        let has_previous_sizes = check_clusters(&mut source, input.clusters.clone())?;
-        if options.keep_all {
-            for position in find_later_metadata(&mut source, &input)? {
-                input.read_later(&mut source, position)?;
-            }
-        }
-
-        let mut header = SegmentHeader::new("Devolutions Cadeau");
-        header.timecode_scale_ns = input.info.timecode_scale_ns;
-        header.title = input.info.title;
-        header.date_utc_ns = input.info.date_utc_ns;
-        header.chapters = input.chapters;
-        header.is_matroska = input.is_complete;
-        header.has_only_keyframe_cues = options.keep_all;
-        header.has_sorted_blocks = options.keep_all;
-        header.has_event_list = options.keep_all;
-        if options.keep_all {
-            header.has_previous_sizes = has_previous_sizes;
-            if let Some(position) = input.cues_position {
-                let cues = valid(read_cues(&mut source, position, input.segment_start, None))?;
-                header.has_detailed_cues = cues.is_some_and(|cues| cues.are_detailed);
-            }
-        }
-        let input_tracks = if options.keep_all {
-            map_all_tracks(input.tracks, &mut header)
-        } else {
-            map_tracks(input.tracks, &mut header)
-        };
-        // The header of the copy would not tell how to read such frames. When several tracks go to one, it only tells it for the
-        // last one.
-        for mapping in &input_tracks {
-            let Some(track) = mapping.output else { continue };
-            let encryption = mapping.storage.encryption();
-            let encoding = match mapping.storage.prefix() {
-                Err(_) if header.track(track).is_some_and(Track::has_encodings) => None,
-                Err(encoding) if encryption.is_none() => Some(encoding),
-                _ => Some(TrackEncoding::Encrypted)
-                    .filter(|_| header.track(track).and_then(|track| track.encryption.as_ref()) != encryption),
-            };
-            if let Some(encoding) = encoding {
-                return Err(ParseError::Encoded { track, encoding });
-            }
-        }
-        header.tags = resolve_tags(input.tags, &header);
-        Ok(Self {
-            source,
-            header,
+        let mut recording = Self {
+            header: SegmentHeader::new("Devolutions Cadeau"),
             timecode_scale_ns: input.info.timecode_scale_ns,
             duration,
-            input_tracks,
-            clusters: input.clusters,
+            input_tracks: Vec::new(),
+            clusters: input.clusters.clone(),
             options,
             keys: Keys::default(),
             new_key: None,
-        })
+            source,
+        };
+        recording.as_dyn().use_input(input)?;
+        Ok(recording)
     }
 
+    /// Forgets the type of the input.
+    fn as_dyn(&mut self) -> &mut AnyRecording<'_> {
+        self
+    }
+
+    /// Writes a seekable copy of the recording to `output`, which is returned.
+    ///
+    /// Only video and audio tracks are copied, unless [`RemuxOptions::keep_all`] is set. When there are several of the same type, all their frames go to the last
+    /// one, unless [`RemuxOptions::keep_all`] is set. A frame that has nothing to store is left out, such as an AV1 packet
+    /// with only a delimiter.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a cluster starts with an invalid block, when the timestamps of a track go backward, when there are no frames, or
+    /// when the input or the output fails. Nothing is written when a key is absent or [wrong](ParseError::WrongKey).
+    /// Also fails when there is additional data to encrypt, such as the transparency of a video.
+    pub fn remux<W: Write + Seek>(mut self, output: W) -> Result<W, RemuxError> {
+        let muxer = self.as_dyn().start_copy(output)?;
+        self.into_frames().as_dyn().copy_to(muxer)
+    }
+
+    /// Reads the frames, for instance to decode them.
+    ///
+    /// They are those that [`remux`](Self::remux) copies: the ones of the last video track and of the last audio track, or
+    /// of all of them, with the text, with [`RemuxOptions::keep_all`].
+    pub fn into_frames(self) -> Frames<R> {
+        Frames {
+            clock: self.options.keep_matroska.then(|| PacketClock::new(&self.header)),
+            blocks: Blocks::new(self.clusters.clone()),
+            block: None,
+            data: Vec::new(),
+            additions: Vec::new(),
+            is_finished: false,
+            recording: self,
+        }
+    }
+}
+
+impl<R: ?Sized> Recording<R> {
     /// Decrypts the frames of the tracks that are [encrypted](crate::Track::encryption) with the key that has this ID.
     ///
     /// **Anyone can read the copy** of these tracks, unless [`encrypt`](Self::encrypt) is used too. Without the key, frames are
@@ -305,6 +306,89 @@ impl<R: Read + Seek> Recording<R> {
                 track.encryption = None;
             }
         }
+    }
+
+    /// Returns the header that [`remux`](Self::remux) writes.
+    pub fn header(&self) -> &SegmentHeader {
+        &self.header
+    }
+
+    /// Allows changes to the header that [`remux`](Self::remux) writes, such as its application name or its tags.
+    ///
+    /// Tracks must keep their positions, because the frames refer to them. With another timecode scale, timestamps are
+    /// converted, thus rounded down when the new scale is coarser. [`encrypt`](Self::encrypt) changes the encryption, not this.
+    pub fn header_mut(&mut self) -> &mut SegmentHeader {
+        &mut self.header
+    }
+}
+
+impl AnyRecording<'_> {
+    /// Checks the clusters, and makes the header of the copy.
+    fn use_input(&mut self, mut input: InputHeader) -> Result<(), ParseError> {
+        let has_previous_sizes = check_clusters(&mut self.source, input.clusters.clone())?;
+        if self.options.keep_all {
+            for position in find_later_metadata(&mut self.source, &input)? {
+                input.read_later(&mut self.source, position)?;
+            }
+        }
+
+        let header = &mut self.header;
+        header.timecode_scale_ns = input.info.timecode_scale_ns;
+        header.title = input.info.title;
+        header.date_utc_ns = input.info.date_utc_ns;
+        header.chapters = input.chapters;
+        header.is_matroska = input.is_complete;
+        header.has_only_keyframe_cues = self.options.keep_all;
+        header.has_sorted_blocks = self.options.keep_all;
+        header.has_event_list = self.options.keep_all;
+        if self.options.keep_all {
+            header.has_previous_sizes = has_previous_sizes;
+            if let Some(position) = input.cues_position {
+                let cues = valid(read_cues(&mut self.source, position, input.segment_start, None))?;
+                header.has_detailed_cues = cues.is_some_and(|cues| cues.are_detailed);
+            }
+        }
+        self.input_tracks = if self.options.keep_all {
+            map_all_tracks(input.tracks, header)
+        } else {
+            map_tracks(input.tracks, header)
+        };
+        // The header of the copy would not tell how to read such frames. When several tracks go to one, it only tells it for the
+        // last one.
+        for mapping in &self.input_tracks {
+            let Some(track) = mapping.output else { continue };
+            let encryption = mapping.storage.encryption();
+            let encoding = match mapping.storage.prefix() {
+                Err(_) if header.track(track).is_some_and(Track::has_encodings) => None,
+                Err(encoding) if encryption.is_none() => Some(encoding),
+                _ => Some(TrackEncoding::Encrypted)
+                    .filter(|_| header.track(track).and_then(|track| track.encryption.as_ref()) != encryption),
+            };
+            if let Some(encoding) = encoding {
+                return Err(ParseError::Encoded { track, encoding });
+            }
+        }
+        header.tags = resolve_tags(input.tags, header);
+        Ok(())
+    }
+
+    /// Checks what is copied, and writes the header.
+    fn start_copy<W: Write + Seek>(&mut self, output: W) -> Result<Muxer<W>, RemuxError> {
+        self.check_encryption()?;
+        self.check_keys()?;
+        if self.options.cues_first && self.header.cues_room.is_none() {
+            self.header.cues_room = Some(self.measure_cues()?);
+        }
+        let mut muxer = Muxer::new_seekable(output, self.header.clone())?;
+        match self.new_key.take() {
+            Some((_, cipher, first_iv)) => muxer.set_boxed_cipher(cipher, first_iv)?,
+            None => muxer.copy_encrypted(),
+        }
+        if let Some(duration) = self.duration {
+            // The ratio is exactly 1 unless the scale was changed.
+            muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
+        }
+        Ok(muxer)
     }
 
     /// Fails if the header was changed so that it does not tell how the frames of the copy are encrypted.
@@ -386,68 +470,6 @@ impl<R: Read + Seek> Recording<R> {
             offset: range.offset,
         };
         self.keys.decrypt(encryption, frame, data)
-    }
-
-    /// Returns the header that [`remux`](Self::remux) writes.
-    pub fn header(&self) -> &SegmentHeader {
-        &self.header
-    }
-
-    /// Allows changes to the header that [`remux`](Self::remux) writes, such as its application name or its tags.
-    ///
-    /// Tracks must keep their positions, because the frames refer to them. With another timecode scale, timestamps are
-    /// converted, thus rounded down when the new scale is coarser. [`encrypt`](Self::encrypt) changes the encryption, not this.
-    pub fn header_mut(&mut self) -> &mut SegmentHeader {
-        &mut self.header
-    }
-
-    /// Writes a seekable copy of the recording to `output`, which is returned.
-    ///
-    /// Only video and audio tracks are copied, unless [`RemuxOptions::keep_all`] is set. When there are several of the same type, all their frames go to the last
-    /// one, unless [`RemuxOptions::keep_all`] is set. A frame that has nothing to store is left out, such as an AV1 packet
-    /// with only a delimiter.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a cluster starts with an invalid block, when the timestamps of a track go backward, when there are no frames, or
-    /// when the input or the output fails. Nothing is written when a key is absent or [wrong](ParseError::WrongKey).
-    /// Also fails when there is additional data to encrypt, such as the transparency of a video.
-    pub fn remux<W: Write + Seek>(mut self, output: W) -> Result<W, RemuxError> {
-        self.check_encryption()?;
-        self.check_keys()?;
-        if self.options.cues_first && self.header.cues_room.is_none() {
-            self.header.cues_room = Some(self.measure_cues()?);
-        }
-        let mut muxer = Muxer::new_seekable(output, self.header.clone())?;
-        match self.new_key.take() {
-            Some((_, cipher, first_iv)) => muxer.set_boxed_cipher(cipher, first_iv)?,
-            None => muxer.copy_encrypted(),
-        }
-        if let Some(duration) = self.duration {
-            // The ratio is exactly 1 unless the scale was changed.
-            muxer.set_duration(duration * ratio(self.timecode_scale_ns, self.header.timecode_scale_ns));
-        }
-        let mut frames = self.into_frames();
-        while let Some(packet) = frames.read_packet(true)? {
-            muxer.write_unless_empty(packet)?;
-        }
-        Ok(muxer.finalize()?)
-    }
-
-    /// Reads the frames, for instance to decode them.
-    ///
-    /// They are those that [`remux`](Self::remux) copies: the ones of the last video track and of the last audio track, or
-    /// of all of them, with the text, with [`RemuxOptions::keep_all`].
-    pub fn into_frames(self) -> Frames<R> {
-        Frames {
-            clock: self.options.keep_matroska.then(|| PacketClock::new(&self.header)),
-            blocks: Blocks::new(self.clusters.clone()),
-            recording: self,
-            block: None,
-            data: Vec::new(),
-            additions: Vec::new(),
-            is_finished: false,
-        }
     }
 
     /// Returns how many bytes to keep for the cues of the copy, from the headers of the blocks.
@@ -537,8 +559,7 @@ impl<R: Read + Seek> Recording<R> {
 
 /// The frames of a [`Recording`], in the order of the file.
 #[derive(Debug)]
-pub struct Frames<R> {
-    recording: Recording<R>,
+pub struct Frames<R: ?Sized> {
     blocks: Blocks,
     block: Option<OpenBlock>,
     /// The last frame.
@@ -547,7 +568,12 @@ pub struct Frames<R> {
     /// Tells the time of the packets of a block after the first one. Without it, they have the time of the block, as with libxmf.
     clock: Option<PacketClock>,
     is_finished: bool,
+    // The last one, for `AnyFrames`.
+    recording: Recording<R>,
 }
+
+/// Frames of any recording. See [`AnySource`].
+type AnyFrames<'input> = Frames<dyn Input + 'input>;
 
 /// Position in the blocks of a recording.
 #[derive(Debug)]
@@ -599,7 +625,22 @@ impl<R: Read + Seek> Frames<R> {
     ///
     /// Fails in the same cases as [`next_frame`](Self::next_frame).
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, RemuxError> {
-        self.read_packet(false)
+        self.as_dyn().read_packet(false)
+    }
+
+    /// Forgets the type of the input.
+    fn as_dyn(&mut self) -> &mut AnyFrames<'_> {
+        self
+    }
+}
+
+impl AnyFrames<'_> {
+    /// Copies all the frames, and ends the copy.
+    fn copy_to<W: Write + Seek>(&mut self, mut muxer: Muxer<W>) -> Result<W, RemuxError> {
+        while let Some(packet) = self.read_packet(true)? {
+            muxer.write_unless_empty(packet)?;
+        }
+        Ok(muxer.finalize()?)
     }
 
     /// Without its key, an encrypted frame is an error, or is returned as it is in the file.
@@ -668,7 +709,7 @@ impl Blocks {
     }
 
     /// Opens the next block to copy.
-    fn next_block<R: Read + Seek>(&mut self, recording: &mut Recording<R>) -> Result<Option<OpenBlock>, RemuxError> {
+    fn next_block(&mut self, recording: &mut AnyRecording<'_>) -> Result<Option<OpenBlock>, RemuxError> {
         loop {
             let Some(OpenCluster { cluster, is_new }) = &mut self.cluster else {
                 // The clusters were checked, hence the only other error is where the file is cut short.
@@ -702,7 +743,7 @@ impl Blocks {
 /// Reads all the clusters once, so that an invalid recording is rejected before anything is written.
 ///
 /// Returns whether some tell the size of the previous one.
-fn check_clusters<R: Read + Seek>(source: &mut Source<R>, mut clusters: ClusterScanner) -> Result<bool, ParseError> {
+fn check_clusters(source: &mut AnySource<'_>, mut clusters: ClusterScanner) -> Result<bool, ParseError> {
     let mut have_previous_size = false;
     while let Some(mut cluster) = none_if_truncated(clusters.next_cluster(source))? {
         have_previous_size |= cluster.has_previous_size;
@@ -825,7 +866,7 @@ pub fn remux_file_changed(
     let input_metadata = input.metadata().map_err(RemuxError::Open)?;
     let mut recording = Recording::parse_with(input, options)?;
     change(&mut recording)?;
-    recording.check_keys()?;
+    recording.as_dyn().check_keys()?;
     #[cfg(unix)]
     check_is_another_file(&input_metadata, output.as_ref()).map_err(RemuxError::Open)?;
     let output = File::create(output).map_err(RemuxError::Open)?;
