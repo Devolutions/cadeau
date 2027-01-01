@@ -262,6 +262,36 @@ fn files_change_container() {
     assert_eq!(convert(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
 }
 
+#[test]
+fn segments_are_written_in_a_folder() {
+    let dir = TempDir::new("segments");
+    let input = dir.write("é.mp4", Some(OPUS));
+    let write = |input: &CString, folder: &str, flags| {
+        let mut left_out = u32::MAX;
+        let folder = dir.path(folder);
+        let result = unsafe { XmfMp4_WriteSegments(input.as_ptr(), folder.as_ptr(), SECOND, flags, &mut left_out) };
+        (result, left_out)
+    };
+    assert_eq!(write(&input, "é", 0), (0, 0));
+    for name in [
+        "main.m3u8",
+        "manifest.mpd",
+        "video-init.mp4",
+        "video-1.m4s",
+        "audio-1.m4s",
+    ] {
+        assert!(dir.0.join("é").join(name).exists(), "{name}");
+    }
+    assert_eq!(write(&input, "a", 2), (ERROR_ARGUMENT, 0));
+    assert_eq!(write(&dir.path("missing.mp4"), "a", 0), (ERROR_OPEN, 0));
+    // A file is there.
+    assert_eq!(write(&input, "é.mp4", 0), (ERROR_OPEN, 0));
+    let write = |input, folder| unsafe { XmfMp4_WriteSegments(input, folder, 0, 1, ptr::null_mut()) };
+    assert_eq!(write(input.as_ptr(), dir.path("é").as_ptr()), 0);
+    assert_eq!(write(ptr::null(), input.as_ptr()), ERROR_ARGUMENT);
+    assert_eq!(write(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
+}
+
 #[cfg(feature = "encryption")]
 mod encryption {
     use core::ptr;

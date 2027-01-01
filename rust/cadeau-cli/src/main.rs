@@ -28,6 +28,7 @@ mod problem;
 mod progress;
 mod remux;
 mod repair;
+mod segment;
 mod shorten;
 mod split;
 mod still;
@@ -83,6 +84,7 @@ fn run(mut args: impl Iterator<Item = OsString>, stdout: &mut dyn Write) -> Resu
         Some("still") => command_with(stdout, "still", help::STILL, still::OPTIONS, rest, still::run),
         Some("cut") => command_with(stdout, "cut", help::CUT, cut::OPTIONS, rest, cut::run),
         Some("join") => command_with(stdout, "join", help::JOIN, join::OPTIONS, rest, join::run),
+        Some("segment") => command_with(stdout, "segment", help::SEGMENT, segment::OPTIONS, rest, segment::run),
         Some("split") => command_with(stdout, "split", help::SPLIT, split::OPTIONS, rest, split::run),
         Some("remux") => command_with(stdout, "remux", help::REMUX, remux::OPTIONS, rest, remux::run),
         Some("convert") => command_with(stdout, "convert", help::CONVERT, convert::OPTIONS, rest, convert::run),

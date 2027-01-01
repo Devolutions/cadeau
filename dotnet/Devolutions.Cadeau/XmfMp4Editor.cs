@@ -58,6 +58,9 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfMp4_ConvertContainer")]
             public static extern int ConvertContainer(byte[] inputPath, byte[] outputPath, uint container, uint flags, out uint leftOut);
+
+            [DllImport(Lib, EntryPoint = "XmfMp4_WriteSegments")]
+            public static extern int WriteSegments(byte[] inputPath, byte[] folderPath, ulong minDuration, uint flags, out uint leftOut);
         }
 
         private const uint CutExact = 1;
@@ -188,6 +191,37 @@ namespace Devolutions.Cadeau
             byte[] output = ToUtf8(outputPath, nameof(outputPath));
             uint flags = leaveOutTracks ? ConvertLeaveOutTracks : 0;
             int result = Ffi.ConvertContainer(input, output, (uint)container, flags, out uint leftOut);
+            if (result < 0)
+            {
+                throw new XmfWebMConvertException((XmfWebMError)result, (int)leftOut);
+            }
+
+            return (int)leftOut;
+        }
+
+        /// <summary>
+        /// Writes an MP4, Matroska or WebM file as many small ones for HLS and DASH, which any web server can send. Players then only load
+        /// what they play. Give the address of "main.m3u8" to HLS players, and that of "manifest.mpd" to DASH ones. An encrypted MP4 file
+        /// stays so, and only has the manifest of DASH, since HLS needs the address of the key. Its subtitles are left out.
+        /// </summary>
+        /// <param name="folderPath">
+        /// Folder of the files, which is created if it does not exist. Files with the same names are replaced, and others stay.
+        /// </param>
+        /// <param name="minDuration">
+        /// Shortest duration of a segment, or 0 for 4 seconds. Each one starts at a key frame of the video, and can be longer.
+        /// </param>
+        /// <param name="leaveOutTracks">Leaves out the video and audio tracks that an MP4 file cannot have, instead of failing.</param>
+        /// <returns>Number of tracks that were left out.</returns>
+        /// <exception cref="XmfWebMConvertException">
+        /// A file cannot be used, an MP4 file cannot have a <see cref="XmfWebMError.Track"/>, or there is
+        /// <see cref="XmfWebMError.Nothing"/> to copy. The files that were made before the error stay.
+        /// </exception>
+        public static int WriteSegments(string inputPath, string folderPath, ulong minDuration = 0, bool leaveOutTracks = false)
+        {
+            byte[] input = ToUtf8(inputPath, nameof(inputPath));
+            byte[] folder = ToUtf8(folderPath, nameof(folderPath));
+            uint flags = leaveOutTracks ? ConvertLeaveOutTracks : 0;
+            int result = Ffi.WriteSegments(input, folder, minDuration, flags, out uint leftOut);
             if (result < 0)
             {
                 throw new XmfWebMConvertException((XmfWebMError)result, (int)leftOut);

@@ -11,7 +11,7 @@ use std::ptr;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfMp4_ConvertContainer, XmfMp4_CopyFile, XmfMp4_CutFile, XmfMp4_JoinFiles, XmfMp4_SplitFile,
+    XmfMp4_ConvertContainer, XmfMp4_CopyFile, XmfMp4_CutFile, XmfMp4_JoinFiles, XmfMp4_SplitFile, XmfMp4_WriteSegments,
     XMF_MP4_CONTAINER_MATROSKA, XMF_MP4_CONTAINER_MP4, XMF_MP4_CONTAINER_WEBM, XMF_MP4_CONVERT_LEAVE_OUT_TRACKS,
     XMF_MP4_CUT_EXACT, XMF_MP4_LAYOUT_FRAGMENTS, XMF_MP4_LAYOUT_INDEX_FIRST, XMF_MP4_LAYOUT_INDEX_LAST,
 };
@@ -222,6 +222,42 @@ pub fn convert_container(
     let mut left_out = 0;
     // SAFETY: The paths are null-terminated, and `left_out` is writable.
     let result = unsafe { XmfMp4_ConvertContainer(input.as_ptr(), output.as_ptr(), container, flags, &mut left_out) };
+    let left_out = usize::try_from(left_out).unwrap_or(usize::MAX);
+    WebmError::check(result).map_err(|error| WebmConvertError { error, left_out })?;
+    Ok(left_out)
+}
+
+/// Writes an MP4, Matroska or WebM file as many small ones for HLS and DASH, which any web server can send. Returns the number of tracks that
+/// were left out.
+///
+/// Give the address of `main.m3u8` to HLS players, and that of `manifest.mpd` to DASH ones. `folder` is created if it does not exist. Files with the
+/// same names are replaced, and others stay. Each segment starts at a key frame of the video, so it can be longer than `min_duration`, which is 4
+/// seconds by default.
+///
+/// An encrypted MP4 file stays so, and only has the manifest of DASH, since HLS needs the address of the key. Its subtitles are left out.
+///
+/// # Errors
+///
+/// [`WebmError::Track`] means that an MP4 file cannot have a video or audio track of the input. [`WebmError::Nothing`] means that there is
+/// nothing to copy. The files that were made before an error stay.
+pub fn write_segments(
+    input: impl AsRef<Path>,
+    folder: impl AsRef<Path>,
+    min_duration: Option<Duration>,
+    unsupported: WebmUnsupportedTracks,
+) -> Result<usize, WebmConvertError> {
+    let general = |error| WebmConvertError { error, left_out: 0 };
+    let input = to_c_path(input.as_ref()).map_err(general)?;
+    let folder = to_c_path(folder.as_ref()).map_err(general)?;
+    let flags = match unsupported {
+        WebmUnsupportedTracks::Refuse => 0,
+        WebmUnsupportedTracks::LeaveOut => XMF_MP4_CONVERT_LEAVE_OUT_TRACKS,
+    };
+    // Zero is for the default.
+    let min_duration = min_duration.map_or(0, |duration| nanoseconds(duration).max(1));
+    let mut left_out = 0;
+    // SAFETY: The paths are null-terminated, and `left_out` is writable.
+    let result = unsafe { XmfMp4_WriteSegments(input.as_ptr(), folder.as_ptr(), min_duration, flags, &mut left_out) };
     let left_out = usize::try_from(left_out).unwrap_or(usize::MAX);
     WebmError::check(result).map_err(|error| WebmConvertError { error, left_out })?;
     Ok(left_out)

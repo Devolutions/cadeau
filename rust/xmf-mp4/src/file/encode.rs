@@ -62,11 +62,9 @@ pub(super) struct FragmentPart<'a> {
 
 /// Writes an `ftyp`.
 ///
-/// It is the one of the file from which the tracks come, except for what is only true with fragments, or without them.
-pub(super) fn encode_file_type(info: &MovieInfo, is_fragmented: bool) -> Vec<u8> {
-    /// What `default-base-is-moof` needs.
-    const FRAGMENTS: FourCc = *b"iso6";
-
+/// It is the one of the file from which the tracks come, except for what is only true with fragments, or without them. `added` are the types
+/// that it also has, unless it is a QuickTime file.
+pub(super) fn encode_file_type(info: &MovieInfo, added: &[FourCc]) -> Vec<u8> {
     let is_kept = |brand: &FourCc| {
         let is_for_segments =
             brand.starts_with(b"cmf") || matches!(brand, b"dash" | b"msdh" | b"msix" | b"lmsg" | b"hlsf" | b"risx");
@@ -81,8 +79,10 @@ pub(super) fn encode_file_type(info: &MovieInfo, is_fragmented: bool) -> Vec<u8>
     if major == QUICKTIME && compatible.is_empty() {
         compatible.push(QUICKTIME);
     }
-    if is_fragmented && major != QUICKTIME && !compatible.contains(&FRAGMENTS) {
-        compatible.push(FRAGMENTS);
+    for brand in added.iter().filter(|_| major != QUICKTIME) {
+        if !compatible.contains(brand) {
+            compatible.push(*brand);
+        }
     }
     let mut bytes = Vec::new();
     put_box(&mut bytes, kind::FTYP, |out| {

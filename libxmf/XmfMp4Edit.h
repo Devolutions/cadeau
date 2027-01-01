@@ -63,7 +63,7 @@ extern "C" {
 		XMF_MP4_CONTAINER_MP4 = 3,
 	} XmfMp4Container;
 
-	/** Flags of XmfMp4_ConvertContainer. */
+	/** Flags of XmfMp4_ConvertContainer and XmfMp4_WriteSegments. */
 	typedef enum
 	{
 		/** Leaves out the video and audio tracks that the output cannot have, instead of failing. */
@@ -143,6 +143,23 @@ extern "C" {
 	 *         and after XMF_WEBM_ERROR_TRACK.
 	 */
 	XMF_EXPORT int XmfMp4_ConvertContainer(const char* inputPath, const char* outputPath, uint32_t container, uint32_t flags, uint32_t* leftOut);
+
+	/**
+	 * Writes an MP4, Matroska or WebM file as many small ones for HLS and DASH, which any web server can send. Players then only load what they
+	 * play.
+	 *
+	 * Give the address of "main.m3u8" to HLS players, and that of "manifest.mpd" to DASH ones. The other files have names such as
+	 * "video-1.m4s", "audio-1.m4s" and "text.vtt". An encrypted MP4 file stays so, and only has the manifest of DASH, since HLS needs the
+	 * address of the key. Its subtitles are left out.
+	 *
+	 * @param folderPath   Folder of the files, which is created if it does not exist. Files with the same names are replaced, others stay.
+	 * @param minDuration  Shortest duration of a segment, or 0 for 4 seconds. Each one starts at a key frame of the video, and can be longer.
+	 * @param flags        XmfMp4ConvertFlags, or 0.
+	 * @param leftOut      Number of tracks that are not in the output, or that would not be when the error is XMF_WEBM_ERROR_TRACK.
+	 *                     It is 0 after other errors. It can be null.
+	 * @return 0 or an XmfWebMError. The files that were made before an error stay.
+	 */
+	XMF_EXPORT int XmfMp4_WriteSegments(const char* inputPath, const char* folderPath, uint64_t minDuration, uint32_t flags, uint32_t* leftOut);
 
 	/**
 	 * Copies a file with another key: this encrypts it, decrypts it, or changes its key. The input does not change: delete it if it must not

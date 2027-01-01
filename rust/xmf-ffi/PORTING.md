@@ -411,6 +411,7 @@ all that a Matroska file has, like the command line tool (`FileOptions::from_out
 
 `XmfMp4_CopyFile`, `XmfMp4_CutFile`, `XmfMp4_JoinFiles` and `XmfMp4_SplitFile` are new. They call the functions of `xmf_mp4::file`, see the
 notes of `xmf-mp4`. The error codes are the ones of WebM files. `XmfMp4_Remux` does not change.
+`XmfMp4_WriteSegments` is new too, and calls `segment_file` of `xmf-media`.
 
 ## Checking and repairing WebM files
 

@@ -90,8 +90,8 @@ pub use picture::Picture;
 pub use preview::{MaxSize, Preview, PreviewMode, PreviewPicture};
 pub use redact::{RedactArea, RedactError, RedactStyle, RedactSummary, Redactor};
 pub use repackage::{
-    matroska_to_movie, movie_to_matroska, repackage_file, LeftOut, LeftOutReason, MatroskaOptions, RepackageError,
-    RepackageFormat,
+    matroska_to_movie, movie_to_matroska, repackage_file, segment_file, LeftOut, LeftOutReason, MatroskaOptions,
+    RepackageError, RepackageFormat,
 };
 pub(crate) use rewrite::{add_to_webm, ForeignTracks, Mp4Extras};
 pub use rewrite::{

@@ -1,15 +1,15 @@
 //! Copies files from paths to others.
 
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{BufWriter, Read, Seek};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Seek};
 use std::path::Path;
 
-use xmf_mp4::file::Layout;
+use xmf_mp4::file::{Layout, SegmentOptions};
 use xmf_webm::{UnsupportedTracks, ZlibDecoder};
 
-use super::to_matroska::Plan;
-use super::{matroska_to_movie, LeftOut, MatroskaOptions, RepackageError};
+use super::to_matroska::{kind_of, name_of, Plan};
+use super::{matroska_to_movie, LeftOut, LeftOutReason, MatroskaOptions, RepackageError};
 use crate::source::check_is_other;
 
 /// Type of file that [`repackage_file`] makes.
@@ -65,8 +65,7 @@ pub fn repackage_file(
     if is_matroska != (format == RepackageFormat::Mp4) {
         return Err(RepackageError::SameFormat);
     }
-    // Handles that are cloned have the same position, so this opens the file again.
-    let same = File::open(input).map_err(RepackageError::Open)?;
+    let same = file_again(input)?;
     let output = output.as_ref();
     let create = || {
         if output.exists() {
@@ -92,8 +91,72 @@ pub fn repackage_file(
     Ok(left_out)
 }
 
+/// Writes a file as many small ones for HLS and DASH, in `folder`, which is created if it does not exist. Returns what they do not have.
+///
+/// The file can be an MP4, QuickTime, Matroska or WebM one. This is [`Movie::write_segments`](xmf_mp4::file::Movie::write_segments) for files,
+/// which tells their names. Those that have the same names are replaced, and others stay.
+///
+/// # Errors
+///
+/// Fails when a file cannot be opened, and in the cases of [`matroska_to_movie`] and [`RepackageError::WriteMp4`]. The files that were made
+/// before the error stay.
+pub fn segment_file(
+    input: impl AsRef<Path>,
+    folder: impl AsRef<Path>,
+    options: &SegmentOptions,
+    unsupported: UnsupportedTracks,
+    zlib: impl ZlibDecoder + Send + Sync + 'static,
+) -> Result<Vec<LeftOut>, RepackageError> {
+    let (input, folder) = (input.as_ref(), folder.as_ref());
+    let mut file = File::open(input).map_err(RepackageError::Open)?;
+    let is_matroska = is_matroska(&mut file).map_err(RepackageError::Open)?;
+    let same = file_again(input)?;
+    let (mut movie, mut left_out) = if is_matroska {
+        let mut reader = xmf_webm::Reader::new_matroska(file)?;
+        reader.set_zlib_decoder(zlib);
+        matroska_to_movie(&mut reader, file_again(input)?, unsupported)?
+    } else {
+        (xmf_mp4::file::Reader::new(file)?.into_movie(), Vec::new())
+    };
+    fs::create_dir_all(folder).map_err(RepackageError::Open)?;
+    let mut failure = None;
+    let create = |name: &str| {
+        let path = folder.join(name);
+        let create = || {
+            if path.exists() {
+                check_is_other(&same, &path)?;
+            }
+            File::create(&path).map(BufWriter::new)
+        };
+        create().map_err(|error| {
+            let kind = error.kind();
+            failure = Some(error);
+            io::Error::from(kind)
+        })
+    };
+    let numbers = movie.write_segments(options, create);
+    if let Some(error) = failure {
+        return Err(RepackageError::Open(error));
+    }
+    for number in numbers? {
+        let track = movie.tracks().find(|track| track.id == number);
+        left_out.extend(track.map(|track| LeftOut::Track {
+            number: number.into(),
+            kind: kind_of(track),
+            codec: name_of(track),
+            reason: LeftOutReason::Codec,
+        }));
+    }
+    Ok(left_out)
+}
+
+/// Opens the input a second time, since handles that are cloned have the same position.
+fn file_again(path: &Path) -> Result<File, RepackageError> {
+    File::open(path).map_err(RepackageError::Open)
+}
+
 /// Tells whether a file starts as those of Matroska and WebM do. The position is then its start.
-fn is_matroska(file: &mut File) -> std::io::Result<bool> {
+fn is_matroska(file: &mut File) -> io::Result<bool> {
     const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 
     let mut start = Vec::new();

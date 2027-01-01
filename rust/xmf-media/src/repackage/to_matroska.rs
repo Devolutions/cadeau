@@ -11,7 +11,7 @@ use xmf_webm::{
 };
 
 use super::codecs::{Change, MatroskaCodec};
-use super::{codecs, metadata, text, video, LeftOut, LeftOutReason, RepackageError};
+use super::{codecs, metadata, video, LeftOut, LeftOutReason, RepackageError};
 use crate::rewrite::{event_to_cue, EVENT_DURATION_NS};
 
 /// The MP4 reader gives the packets of several tracks in the order of their times, except for those that are less than this apart.
@@ -518,7 +518,7 @@ fn matroska_codec(track: &Mp4Track, first: &[u8], is_self_contained: bool) -> Re
     Ok(codec)
 }
 
-fn kind_of(track: &Mp4Track) -> TrackKind {
+pub(super) fn kind_of(track: &Mp4Track) -> TrackKind {
     match track.kind {
         MediaKind::Video => TrackKind::Video,
         MediaKind::Audio => TrackKind::Audio,
@@ -528,7 +528,7 @@ fn kind_of(track: &Mp4Track) -> TrackKind {
 }
 
 /// Returns the name of the codec, or its type if it is not known.
-fn name_of(track: &Mp4Track) -> String {
+pub(super) fn name_of(track: &Mp4Track) -> String {
     match track.entries.first() {
         Some(entry) if entry.codec() == CodecName::Unknown => String::from_utf8_lossy(&entry.format()).into_owned(),
         Some(entry) => entry.codec().to_string(),
@@ -556,7 +556,7 @@ impl Text {
             None if is_srt => self.cue.text.into_bytes(),
             None => {
                 let to_line = |line: &str| line.replace(['\r', '\n'], " ");
-                let text = text::to_webvtt(self.codec, &self.cue.text);
+                let text = self.cue.to_webvtt(self.codec);
                 [&to_line(&self.cue.id), "\n", &to_line(&self.cue.settings), "\n", &text]
                     .concat()
                     .into_bytes()

@@ -5,10 +5,10 @@ use core::slice;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use xmf_media::{repackage_file, LeftOut, RepackageError, RepackageFormat};
+use xmf_media::{repackage_file, segment_file, LeftOut, RepackageError, RepackageFormat};
 use xmf_mp4::file::{
     copy_file, copy_file_changed, cut_file, join_files, split_file, CopyOptions, CutStart, Encryption, FileError,
-    JoinError, KeyId, Layout, Mismatch, Reader, SplitLimits, WriteError,
+    JoinError, KeyId, Layout, Mismatch, Reader, SegmentOptions, SplitLimits, WriteError,
 };
 use xmf_webm::UnsupportedTracks;
 
@@ -217,6 +217,24 @@ fn to_repackage_code(error: &RepackageError) -> c_int {
     }
 }
 
+/// Returns the code of a copy, and the number of tracks that are left out.
+fn to_result(result: Result<Vec<LeftOut>, RepackageError>) -> (c_int, u32) {
+    let count = |left_out: &[LeftOut]| {
+        let tracks = left_out.iter().filter(|what| matches!(what, LeftOut::Track { .. }));
+        u32::try_from(tracks.count()).unwrap_or(u32::MAX)
+    };
+    match result {
+        Ok(left_out) => (0, count(&left_out)),
+        Err(error) => {
+            let count = match &error {
+                RepackageError::Unsupported(left_out) => count(left_out),
+                _ => 0,
+            };
+            (to_repackage_code(&error), count)
+        }
+    }
+}
+
 /// Copies an MP4 file to a WebM or Matroska one, or one of these to an MP4 file. Returns 0 or an error.
 ///
 /// # Safety
@@ -230,10 +248,6 @@ pub unsafe extern "C" fn XmfMp4_ConvertContainer(
     flags: u32,
     left_out: *mut u32,
 ) -> c_int {
-    let count = |left_out: &[LeftOut]| {
-        let tracks = left_out.iter().filter(|what| matches!(what, LeftOut::Track { .. }));
-        tracks.count()
-    };
     let (code, count) = guard((ERROR_INTERNAL, 0), || {
         // SAFETY: Same contract.
         let input = unsafe { path::from_c(input_path) };
@@ -253,20 +267,50 @@ pub unsafe extern "C" fn XmfMp4_ConvertContainer(
             LEAVE_OUT_TRACKS => UnsupportedTracks::LeaveOut,
             _ => return (ERROR_ARGUMENT, 0),
         };
-        match repackage_file(input, output, format, unsupported, Inflate) {
-            Ok(left_out) => (0, count(&left_out)),
-            Err(error) => {
-                let count = match &error {
-                    RepackageError::Unsupported(left_out) => count(left_out),
-                    _ => 0,
-                };
-                (to_repackage_code(&error), count)
-            }
-        }
+        to_result(repackage_file(input, output, format, unsupported, Inflate))
     });
     if !left_out.is_null() {
         // SAFETY: The caller guarantees that it is writable.
-        unsafe { left_out.write(u32::try_from(count).unwrap_or(u32::MAX)) };
+        unsafe { left_out.write(count) };
+    }
+    code
+}
+
+/// Writes a file as many small ones for HLS and DASH. Returns 0 or an error.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings. `left_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfMp4_WriteSegments(
+    input_path: *const c_char,
+    folder_path: *const c_char,
+    min_duration: u64,
+    flags: u32,
+    left_out: *mut u32,
+) -> c_int {
+    let (code, count) = guard((ERROR_INTERNAL, 0), || {
+        // SAFETY: Same contract.
+        let input = unsafe { path::from_c(input_path) };
+        // SAFETY: Same contract.
+        let folder = unsafe { path::from_c(folder_path) };
+        let (Some(input), Some(folder)) = (input, folder) else {
+            return (ERROR_ARGUMENT, 0);
+        };
+        let unsupported = match flags {
+            0 => UnsupportedTracks::Refuse,
+            LEAVE_OUT_TRACKS => UnsupportedTracks::LeaveOut,
+            _ => return (ERROR_ARGUMENT, 0),
+        };
+        let mut options = SegmentOptions::default();
+        if min_duration != 0 {
+            options.min_duration_ns = min_duration;
+        }
+        to_result(segment_file(input, folder, &options, unsupported, Inflate))
+    });
+    if !left_out.is_null() {
+        // SAFETY: The caller guarantees that it is writable.
+        unsafe { left_out.write(count) };
     }
     code
 }

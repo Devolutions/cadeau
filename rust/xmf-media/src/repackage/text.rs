@@ -1,6 +1,6 @@
 //! Subtitles, which are not in the same form in both types of files.
 
-use xmf_mp4::file::{CodecName, Cue};
+use xmf_mp4::file::Cue;
 use xmf_webm::{CodecId, TextCue};
 
 /// Returns a text of a Matroska file for an MP4 file.
@@ -34,35 +34,6 @@ fn without_overrides(text: &str) -> String {
     output
 }
 
-/// Returns the text of an MP4 file in WebVTT. Its tags are the same in both, but other characters must be written in another way.
-pub(super) fn to_webvtt(codec: CodecName, text: &str) -> String {
-    const TAGS: [&str; 6] = ["<b>", "</b>", "<i>", "</i>", "<u>", "</u>"];
-
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    if codec == CodecName::WebVtt {
-        return text;
-    }
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(first) = rest.chars().next() {
-        if let Some(tag) = TAGS.iter().find(|tag| rest.starts_with(**tag)) {
-            output.push_str(tag);
-            rest = &rest[tag.len()..];
-            continue;
-        }
-        match first {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            other => output.push(other),
-        }
-        rest = &rest[first.len_utf8()..];
-    }
-    // An empty line would end the text in a WebVTT file.
-    let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
-    lines.join("\n")
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // A panic is how a test fails.
 mod tests {
@@ -81,8 +52,5 @@ mod tests {
             ("7", "line:0", "a &amp; b")
         );
         assert_eq!(to_cue(&codec, b"a", 1, 2), None);
-        let text = to_webvtt(CodecName::TimedText, "a <i>b</i> & <c>\r\n\r\nd");
-        assert_eq!(text, "a <i>b</i> &amp; &lt;c&gt;\nd");
-        assert_eq!(to_webvtt(CodecName::WebVtt, "a &amp; <c.x>b</c>"), "a &amp; <c.x>b</c>");
     }
 }

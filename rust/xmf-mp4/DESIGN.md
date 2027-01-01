@@ -206,6 +206,21 @@ and written like the others.
 - **Sound without compression** has one sample for each moment in the file, and the encryption would need settings for each of them. The copy has
   packets of several of them instead.
 
+## Segments
+
+`file/segments.rs` writes a movie as the small files of HLS and DASH, and `file/manifest.rs` the lists that players load first. Nothing here opens a
+file: the caller gives a function that creates an output from a name.
+
+- **One format for both.** Each track has an `init` file with its `moov`, and segments with a `styp` and a fragment, as CMAF defines it. `fragments.rs`
+  divides the packets, in the same way as for `Layout::Fragments`. A segment has one sample entry, so it also ends where the codec settings change.
+- **Edit lists stay.** CMAF also allows to move the times of the pictures instead, but FFmpeg then shows the video later than the sound.
+- **Texts** become one WebVTT file, since few players read them in MP4 files. FFmpeg refuses a DASH manifest with such a file, unless it gets
+  `-allowed_extensions ALL`.
+- **Encrypted movies** have no playlist: `EXT-X-KEY` needs the address of the key, which only the application knows. Their texts are left out, because a
+  WebVTT file would be readable.
+- **Several videos**, such as two screens, are variants in HLS, which has no better way, and separate sets in DASH.
+- **Names of codecs** such as `avc1.64001f` come from `SampleEntry::media_type_codec`.
+
 ## Interrupted recordings
 
 | Interruption | Result |

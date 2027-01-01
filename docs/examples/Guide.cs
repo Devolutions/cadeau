@@ -20,6 +20,7 @@ SaveThumbnail("guide.webm", "guide.png");
 Cut("guide.webm", "guide-cut.webm");
 Convert("guide.webm", "guide.mp4");
 ConvertContainer("guide.mp4", "guide.mkv");
+WriteSegments("guide.mp4", "guide-segments");
 Hide("guide.webm", "guide-hidden.webm");
 SaveTransparent("guide-transparent.webm");
 int transparentCount = Decode("guide-transparent.webm");
@@ -332,6 +333,11 @@ bool IsUnchanged(string path, byte[] publicKey)
 void ConvertContainer(string path, string outputPath)
 {
     int leftOut = XmfMp4Editor.ConvertContainer(path, outputPath, XmfMp4Container.Matroska);
+}
+
+void WriteSegments(string path, string folderPath)
+{
+    int leftOut = XmfMp4Editor.WriteSegments(path, folderPath);
 }
 
 void ConvertFile(string path, string outputPath)

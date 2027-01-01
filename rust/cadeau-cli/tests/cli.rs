@@ -517,6 +517,28 @@ fn remux_changes_the_container() {
     assert!(result.code != 0, "{result:?}");
 }
 
+#[test]
+fn segment_makes_small_files() {
+    let folder = Folder::new("segment");
+    let path = folder.file("rich.webm", &rich(None));
+    let output = folder.path("site");
+    to_file("segment", &path, &output, &["--min-time", "1"]).check_success();
+    let list = fs::read_to_string(output.join("main.m3u8")).unwrap();
+    assert!(
+        list.starts_with("#EXTM3U\n") && list.ends_with("video.m3u8\n"),
+        "{list}"
+    );
+    let list = fs::read_to_string(output.join("video.m3u8")).unwrap();
+    for name in list.lines().filter(|line| !line.starts_with('#')) {
+        assert!(output.join(name).is_file(), "{name}");
+    }
+    assert!(output.join("manifest.mpd").is_file());
+
+    // The folder has files now.
+    to_file("segment", &path, &output, &[]).check_failure(1, "--force");
+    to_file("segment", &path, &output, &["--force"]).check_success();
+}
+
 /// Matroska file with these codecs, and an attached file. Tracks are compressed if `+zlib` follows the codec.
 fn matroska(codecs: &[&str]) -> Vec<u8> {
     let other = |id: &str| CodecId::Other(id.into());

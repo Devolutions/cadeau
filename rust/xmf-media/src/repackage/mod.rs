@@ -12,7 +12,7 @@ mod video;
 
 use std::{error, fmt, io};
 
-pub use files::{repackage_file, RepackageFormat};
+pub use files::{repackage_file, segment_file, RepackageFormat};
 pub use to_matroska::{movie_to_matroska, MatroskaOptions};
 pub use to_mp4::matroska_to_movie;
 use xmf_webm::TrackKind;

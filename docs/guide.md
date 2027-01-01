@@ -949,6 +949,40 @@ cadeau remux film.mkv -o film.mp4
   them in an MP4 file.
 - **Times.** Those of Matroska files are in milliseconds. For a usual frame rate, the MP4 file gets the exact ones.
 
+## Send over the web in small files
+
+HLS and DASH players load a video in small files, and only those that they play. `XmfMp4_WriteSegments` makes them from an MP4, Matroska or WebM
+file, without encoding it again. Any web server can send them:
+
+```c
+return XmfMp4_WriteSegments(path, folder_path, 0, 0, &left_out) == 0;
+```
+
+```rust,no_run
+use cadeau::xmf::mp4_edit::write_segments;
+use cadeau::xmf::webm_edit::{WebmConvertError, WebmUnsupportedTracks};
+
+fn to_segments(path: &str, folder_path: &str) -> Result<usize, WebmConvertError> {
+    write_segments(path, folder_path, None, WebmUnsupportedTracks::Refuse)
+}
+```
+
+```csharp
+int leftOut = XmfMp4Editor.WriteSegments(path, folderPath);
+```
+
+```sh
+cadeau segment film.mp4 -o film
+```
+
+- **Players.** Give them the address of `main.m3u8` for HLS, or of `manifest.mpd` for DASH. Safari and recent versions of Chromium play the first one in a
+  `<video>` element. Other browsers need a library such as hls.js, dash.js or Shaka Player.
+- **Duration.** Each file has at least 4 seconds, or what you ask for, and starts at a key frame of the video. A recording with few key frames has long
+  files: use encoders with a key frame every few seconds for such a use.
+- **Sound and subtitles.** Each track has its own files, so that a player only loads one language. Subtitles become a WebVTT file. Chapters, tags and
+  covers are not in the lists.
+- **Encryption.** An encrypted MP4 file stays so, without its subtitles. It only has the list for DASH, since HLS needs the address of the key.
+
 ## Repair
 
 A recording that was cut short, for example by a crash, still plays, but has no index and no duration. `XmfWebM_RepairFile` and

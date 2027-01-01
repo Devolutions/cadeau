@@ -35,6 +35,39 @@ pub struct Cue {
     pub text: String,
 }
 
+impl Cue {
+    /// Returns the text as in a WebVTT file. `codec` is that of the track. Its tags are the same in all of them, but other characters must be written in
+    /// another way.
+    #[must_use]
+    pub fn to_webvtt(&self, codec: CodecName) -> String {
+        const TAGS: [&str; 6] = ["<b>", "</b>", "<i>", "</i>", "<u>", "</u>"];
+
+        let text = self.text.replace("\r\n", "\n").replace('\r', "\n");
+        if codec == CodecName::WebVtt {
+            return text;
+        }
+        let mut output = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(first) = rest.chars().next() {
+            if let Some(tag) = TAGS.iter().find(|tag| rest.starts_with(**tag)) {
+                output.push_str(tag);
+                rest = &rest[tag.len()..];
+                continue;
+            }
+            match first {
+                '&' => output.push_str("&amp;"),
+                '<' => output.push_str("&lt;"),
+                '>' => output.push_str("&gt;"),
+                other => output.push(other),
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+        // An empty line would end the text in a WebVTT file.
+        let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
+        lines.join("\n")
+    }
+}
+
 /// Writes a style: the characters it is for, in the order of the text, and how they are.
 pub(super) fn put_style(out: &mut Vec<u8>, start: u16, end: u16, face: u8) {
     const SIZE: u8 = 18;
@@ -409,6 +442,11 @@ mod tests {
         assert_eq!(times, [(5, 8), (8, 10), (10, 20), (20, 30), (30, 31)]);
         assert_eq!(made[3].2, b"\0\0\0\x08vtte");
         assert_eq!(read(CodecName::WebVtt, &made), cues);
+
+        let text = cue(0, 1, "a <i>b</i> & <c>\r\n\r\nd").to_webvtt(CodecName::TimedText);
+        assert_eq!(text, "a <i>b</i> &amp; &lt;c&gt;\nd");
+        let text = cue(0, 1, "a &amp; <c.x>b</c>").to_webvtt(CodecName::WebVtt);
+        assert_eq!(text, "a &amp; <c.x>b</c>");
 
         let cues = [cue(0, 5, "<b>Bold <i>both</i></b> 漢<u>字</u>"), cue(7, 9, "1 < 2 <x>")];
         let made = packets(CodecName::TimedText, cues.to_vec()).expect("they are short");

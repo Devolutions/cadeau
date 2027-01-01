@@ -19,4 +19,5 @@ mod protection;
 mod reader;
 mod remux;
 mod retry;
+mod segments;
 mod streams;

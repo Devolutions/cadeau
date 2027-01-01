@@ -17,12 +17,16 @@ mod encode;
 mod encryption;
 mod entry;
 mod files;
+mod fragments;
+mod manifest;
+mod media_type;
 mod metadata;
 mod movie;
 mod order;
 mod parse;
 mod protection;
 mod reader;
+mod segments;
 mod timeline;
 mod track;
 
@@ -34,10 +38,13 @@ pub use chapters::Chapter;
 pub use codec::{CodecName, PcmFormat};
 pub use edit::{CutStart, Mismatch, Part, SplitLimits};
 pub use entry::{AudioSettings, CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry};
-pub use files::{copy_file, copy_file_changed, cut_file, join_files, split_file, CopyOptions, FileError, JoinError};
+pub use files::{
+    copy_file, copy_file_changed, cut_file, join_files, segment_file, split_file, CopyOptions, FileError, JoinError,
+};
 pub use metadata::{Cover, CoverFormat};
 pub use movie::{Layout, Movie, WriteError};
 pub use parse::MovieInfo;
 pub use protection::{BlockCipher, Encryption, KeyId, Protection, Scheme};
 pub use reader::{Packet, Reader};
+pub use segments::SegmentOptions;
 pub use track::{language_code, Display, Edit, MediaKind, Track};

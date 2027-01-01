@@ -19,7 +19,7 @@ use crate::new_file::{Existing, Output};
 use crate::part::mp4_failure;
 use crate::text::{clean, quoted};
 
-const LEAVE_OUT_TRACKS: Opt = Opt::flag("--leave-out-tracks");
+pub(crate) const LEAVE_OUT_TRACKS: Opt = Opt::flag("--leave-out-tracks");
 const TRACKS: Opt = Opt::value("--tracks");
 const FRAGMENTS: Opt = Opt::flag("--fragments");
 
@@ -28,7 +28,7 @@ const FRAGMENT_NS: u64 = 2_000_000_000;
 
 pub(crate) const OPTIONS: &[Opt] = &[LEAVE_OUT_TRACKS, TRACKS, FRAGMENTS, OUTPUT, FORCE];
 
-struct Inflate;
+pub(crate) struct Inflate;
 
 impl ZlibDecoder for Inflate {
     fn decompress(&self, data: &[u8], max_len: usize) -> Option<Vec<u8>> {
@@ -158,7 +158,7 @@ fn refused(path: &Path, tracks: &[Track], left_out: &[LeftOutTrack]) -> Failure 
 }
 
 /// Error of a copy to another format.
-fn repackage_failure(input: &Path, output: &Path, error: &RepackageError) -> Failure {
+pub(crate) fn repackage_failure(input: &Path, output: &Path, error: &RepackageError) -> Failure {
     match error {
         RepackageError::Open(error) => Failure::read(input, error),
         RepackageError::ReadMatroska(error) => Failure::read(input, error),
@@ -181,7 +181,7 @@ fn repackage_failure(input: &Path, output: &Path, error: &RepackageError) -> Fai
     }
 }
 
-fn describe_left_out(what: &LeftOut) -> String {
+pub(crate) fn describe_left_out(what: &LeftOut) -> String {
     match what {
         LeftOut::Track {
             number,

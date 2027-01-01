@@ -6,6 +6,7 @@ use std::{error, fmt, fs, io};
 use super::edit::{CutStart, Mismatch, Part, SplitLimits};
 use super::movie::{Layout, Movie, WriteError};
 use super::reader::Reader;
+use super::segments::SegmentOptions;
 use crate::disk::{create, FileId, InputFile};
 use crate::ParseError;
 
@@ -229,6 +230,36 @@ pub fn split_file(
     match failure {
         Some(error) => Err(FileError::Open(error)),
         None => Ok(parts?),
+    }
+}
+
+/// Writes a file as many small ones for HLS and DASH, in `folder`, which is created if it does not exist. Returns the numbers of the tracks that are
+/// left out.
+///
+/// This is [`Movie::write_segments`] for files. Those that have the same names are replaced, and others stay.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`copy_file`]. The files that were made before the error stay.
+pub fn segment_file(
+    input: impl AsRef<Path>,
+    folder: impl AsRef<Path>,
+    options: &SegmentOptions,
+) -> Result<Vec<u32>, FileError> {
+    let (mut movie, id) = open(input.as_ref())?;
+    let folder = folder.as_ref();
+    fs::create_dir_all(folder).map_err(FileError::Open)?;
+    let mut failure = None;
+    let left_out = movie.write_segments(options, |name| {
+        id.create_other(&folder.join(name)).map_err(|error| {
+            let kind = error.kind();
+            failure = Some(error);
+            kind.into()
+        })
+    });
+    match failure {
+        Some(error) => Err(FileError::Open(error)),
+        None => Ok(left_out?),
     }
 }
 

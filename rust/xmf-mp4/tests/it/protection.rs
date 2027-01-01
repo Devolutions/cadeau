@@ -28,11 +28,11 @@ const LAYOUTS: [Layout; 3] = [
 /// Version 1, units with a size of 4 bytes, and a parameter set of one byte.
 const AVCC: &[u8] = &[1, 66, 0, 30, 0xFF, 0xE1, 0, 1, 0x67, 0];
 
-type TestMovie = Movie<Cursor<Vec<u8>>>;
+pub(crate) type TestMovie = Movie<Cursor<Vec<u8>>>;
 
 /// Moves and changes the bytes of each block.
 #[derive(Debug, Clone, Copy)]
-struct Toy(u8);
+pub(crate) struct Toy(u8);
 
 impl Toy {
     fn encrypt(self, block: [u8; 16]) -> [u8; 16] {
@@ -59,7 +59,7 @@ impl BlockCipher for Toy {
     }
 }
 
-const FIRST: Toy = Toy(0x5A);
+pub(crate) const FIRST: Toy = Toy(0x5A);
 const SECOND: Toy = Toy(0x33);
 
 fn bytes(len: usize, seed: usize) -> Vec<u8> {
@@ -74,7 +74,7 @@ fn unit(header: u8, len: usize, seed: usize) -> Vec<u8> {
 }
 
 /// Four seconds of video with a key frame each second, sound, sound without compression, texts and chapters.
-fn movie() -> TestMovie {
+pub(crate) fn movie() -> TestMovie {
     let mut builder = MovieBuilder::new();
     let format = TrackFormat::video(
         CodecName::H264,

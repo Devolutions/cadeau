@@ -14,6 +14,7 @@ Commands:
   shorten     Copies a recording without the time where nothing happens
   join        Copies several recordings to one file
   split       Copies a recording to several files
+  segment     Copies a recording to small files for HLS and DASH players
   remux       Copies a recording to a file where players can seek
   check       Tells what is wrong in a recording
   repair      Copies what can be read of a damaged recording
@@ -304,6 +305,25 @@ key frame before, and this tells it. "cadeau join" puts the files together
 again. This works for WebM, and for the MP4 and MOV files of any program.
 
 What is damaged is left out without telling it: use "cadeau check" before.
+"#;
+
+pub(crate) const SEGMENT: &str = r#"Copies a recording to many small files, without encoding it again. A web
+server can send them to HLS and DASH players, which load only what they play.
+
+Usage: cadeau segment FILE -o FOLDER [--min-time TIME] [--leave-out-tracks]
+
+Options:
+  -o, --output FOLDER     Folder of the files, which can be a new one
+      --min-time TIME     Shortest time in each file, 4 seconds by default
+      --leave-out-tracks  Leaves out the video and audio that an MP4 file
+                          cannot have. This is an error by default
+      --force             Adds the files to a folder that has others, and
+                          replaces those with the same names
+  -h, --help              Prints this text
+
+Give the address of "main.m3u8" to HLS players, and that of "manifest.mpd" to
+DASH ones. Each file starts at a key frame of the video, so it can be longer
+than asked. An encrypted MP4 file stays so, and then only has the second list.
 "#;
 
 pub(crate) const REMUX: &str = r#"Copies a recording without encoding it again. The copy has a duration, and

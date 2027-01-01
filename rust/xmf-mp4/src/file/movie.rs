@@ -3,14 +3,14 @@
 use std::io::{self, Read, Seek, Write};
 use std::{error, fmt};
 
-use super::encode::{encode_file_type, encode_fragment, FragmentPart, OutputMovie, OutputTrack};
-use super::encryption::{Change, OutputAuxiliary};
+use super::encode::{encode_file_type, OutputMovie, OutputTrack};
+use super::encryption::Change;
 use super::order::{next_track, NextPacket, Position};
 use super::protection::{Keys, NewProtection};
 use super::timeline::{Timeline, NORMAL_SPEED};
 use super::{chapters, metadata, Chapter, Cover, Edit, KeyId, MediaKind, MovieInfo, Track};
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
-use crate::index::{Chunk, NewSample, Sample, SampleCursor, SampleIndex};
+use crate::index::{Chunk, Sample, SampleCursor, SampleIndex};
 use crate::movie::rescale;
 use crate::parse::{Auxiliary, Grouping, ParseError, SampleGroups, Source, TrackSamples};
 
@@ -258,35 +258,6 @@ impl MovieTrack {
             }
         }
     }
-
-    /// Returns when the first packet is decoded in a file with fragments, and its edit list.
-    ///
-    /// Many players do not support times without a packet in the edit list, so the packets start later instead. The last part lasts
-    /// up to the end of the fragments.
-    fn edits_for_fragments(&self, timescale: u32) -> (u64, Vec<Edit>) {
-        let edits = &self.track.edits;
-        let gaps = edits.iter().take_while(|edit| edit.media_time.is_none()).count();
-        let (gaps, others) = edits.split_at(gaps);
-        let gap = gaps.iter().fold(0u64, |sum, edit| sum.saturating_add(edit.duration));
-        let gap = rescale(gap, timescale, self.track.timescale);
-        let mut others = others.to_vec();
-        if let [Edit {
-            duration,
-            media_time: Some(time),
-            ..
-        }] = &mut others[..]
-        {
-            let end = self.index.presentation_end();
-            let full = rescale(end.saturating_sub(*time), self.track.timescale, timescale);
-            if *duration >= full {
-                *duration = 0;
-                if *time == 0 {
-                    others.clear();
-                }
-            }
-        }
-        (gap, others)
-    }
 }
 
 /// Changes an edit list for packets that start at zero instead of `first_time`. `to_movie` converts a duration of the track.
@@ -484,7 +455,7 @@ impl<R: Read + Seek> Movie<R> {
 
     /// Returns whether the file tells that it is of this type.
     pub(crate) fn has_file_type(&self, file_type: &[u8]) -> bool {
-        encode_file_type(&self.contents.info, false) == file_type
+        encode_file_type(&self.contents.info, &[]) == file_type
     }
 
     /// Returns whether all that the video and the sound have is played, except what is before the start of the sound.
@@ -674,7 +645,7 @@ impl Contents {
     /// comes after the data if `is_first` is false.
     fn encode_start(&self, is_first: bool) -> Result<(Plan, [Vec<u8>; 3]), WriteError> {
         let mut plan = self.plan();
-        let start = encode_file_type(&self.info, false);
+        let start = encode_file_type(&self.info, &[]);
         let data_header = match u32::try_from(plan.data_len + BOX_HEADER_LEN as u64) {
             Ok(size) => {
                 let mut header = Vec::new();
@@ -792,7 +763,7 @@ impl Contents {
         plan
     }
 
-    fn positions(&self) -> Vec<Position> {
+    pub(super) fn positions(&self) -> Vec<Position> {
         let timescale = self.info.timescale;
         self.tracks.iter().map(|track| track.position(timescale)).collect()
     }
@@ -819,131 +790,6 @@ impl Contents {
         };
         movie.encode().ok_or(WriteError::TooLarge)
     }
-
-    fn write_fragments<R: Read + Seek>(
-        &self,
-        inputs: &mut Inputs<R>,
-        output: &mut impl Write,
-        min_duration_ns: u64,
-    ) -> Result<(), WriteError> {
-        const DEFAULT_DURATION_NS: i64 = 1_000_000_000;
-
-        let timescale = self.info.timescale;
-        let empty = SampleIndex::default();
-        let schedules: Vec<_> = self
-            .tracks
-            .iter()
-            .map(|track| track.edits_for_fragments(timescale))
-            .collect();
-        let tracks = self
-            .tracks
-            .iter()
-            .zip(&schedules)
-            .map(|(track, (_, edits))| OutputTrack {
-                track: &track.track,
-                entries: self.output_entries(track),
-                index: &empty,
-                chunks: &[],
-                edits,
-                grouping: None,
-                group_descriptions: self.output_group_descriptions(track),
-                groups: Vec::new(),
-                auxiliary: OutputAuxiliary::None,
-            });
-        let ends = self.tracks.iter().zip(&schedules).map(|(track, (start, _))| {
-            let end = track.index.presentation_end().saturating_add(*start);
-            rescale(end, track.track.timescale, timescale)
-        });
-        let movie = OutputMovie {
-            info: &self.info,
-            fragmented_duration: Some(ends.max().unwrap_or(0)),
-            tracks: tracks.collect(),
-            extras: self.output_extras(),
-            position: 0,
-        };
-        let index = movie.encode().ok_or(WriteError::TooLarge)?;
-        output
-            .write_all(&encode_file_type(&self.info, true))
-            .map_err(WriteError::Write)?;
-        output.write_all(&index).map_err(WriteError::Write)?;
-
-        let min_duration_ns = i64::try_from(min_duration_ns).unwrap_or(i64::MAX);
-        let is_main = |track: &MovieTrack| track.track.kind == MediaKind::Video && !track.index.is_empty();
-        let main = self.tracks.iter().position(is_main);
-        let mut positions = self.positions();
-        let mut numbers = vec![0; self.tracks.len()];
-        let changes = self.changes();
-        let auxiliaries: Vec<_> = self.tracks.iter().map(|track| self.output_auxiliary(track)).collect();
-        let mut data = DataCopy::default();
-        for sequence_number in 1u32.. {
-            let waiting = self.tracks.iter().zip(&mut positions);
-            let waiting =
-                waiting.filter_map(|(track, position)| Some(position.peek(&track.track, &track.index)?.time_ns));
-            let Some(start_ns) = waiting.min() else {
-                break;
-            };
-            let next_ns = start_ns.saturating_add(min_duration_ns);
-            // The fragment ends where the next one can start. It has at least one packet.
-            let without_video = next_ns.max(start_ns.saturating_add(DEFAULT_DURATION_NS));
-            let end_of = |main: usize| {
-                if positions[main].next?.time_ns >= without_video {
-                    return None;
-                }
-                let MovieTrack { track, index, .. } = &self.tracks[main];
-                let keyframe = positions[main].next_keyframe(track, index, next_ns.max(start_ns.saturating_add(1)));
-                Some(keyframe.unwrap_or(i64::MAX))
-            };
-            let end = main.and_then(end_of).unwrap_or(without_video);
-            let mut parts = Vec::new();
-            let mut samples = Vec::new();
-            let mut counts = vec![0u32; self.tracks.len()];
-            for (number, track) in self.tracks.iter().enumerate() {
-                let start = schedules[number].0;
-                while let Some(NextPacket { sample, .. }) = positions[number]
-                    .peek(&track.track, &track.index)
-                    .filter(|next| next.time_ns < end || end == i64::MAX)
-                {
-                    positions[number].next = None;
-                    let part = parts.last_mut().filter(|part: &&mut FragmentPart<'_>| {
-                        (part.track_id, part.entry) == (track.track.id, sample.description)
-                    });
-                    let part = match part {
-                        Some(part) => part,
-                        None => {
-                            parts.push(FragmentPart {
-                                track_id: track.track.id,
-                                start: sample.time.saturating_add(start),
-                                entry: sample.description,
-                                samples: Vec::new(),
-                                grouping: self.output_grouping(track),
-                                groups: Vec::new(),
-                                auxiliary: Vec::new(),
-                            });
-                            let last = parts.len() - 1;
-                            &mut parts[last]
-                        }
-                    };
-                    part.samples.push(NewSample::from(&sample));
-                    let position = numbers[number] + counts[number];
-                    counts[number] += 1;
-                    part.auxiliary.extend(auxiliaries[number].get(position, &sample));
-                    samples.push((number, position, sample));
-                }
-                for part in parts.iter_mut().filter(|part| part.track_id == track.track.id) {
-                    let count = u32::try_from(part.samples.len()).unwrap_or(u32::MAX);
-                    part.groups = self.output_groups(track, numbers[number], count);
-                    numbers[number] += count;
-                }
-            }
-            let header = encode_fragment(sequence_number, &parts).ok_or(WriteError::TooLarge)?;
-            output.write_all(&header).map_err(WriteError::Write)?;
-            for (track, number, sample) in &samples {
-                data.push(sample, *number, changes[*track].as_ref(), inputs, output)?;
-            }
-            data.finish(inputs, output)?;
-        }
-        Ok(())
-    }
 }
 
 impl Plan {
@@ -961,7 +807,7 @@ impl Plan {
 
 /// Copies the data of packets, those that follow each other in the input at once.
 #[derive(Debug, Default)]
-struct DataCopy {
+pub(super) struct DataCopy {
     start: u64,
     len: u64,
     buffer: Vec<u8>,
@@ -969,7 +815,7 @@ struct DataCopy {
 
 impl DataCopy {
     /// Copies a packet, or what `change` makes of it. `number` is its position in the track.
-    fn push<R: Read + Seek>(
+    pub(super) fn push<R: Read + Seek>(
         &mut self,
         sample: &Sample,
         number: u32,
@@ -992,7 +838,11 @@ impl DataCopy {
         Ok(())
     }
 
-    fn finish<R: Read + Seek>(&mut self, inputs: &mut Inputs<R>, output: &mut impl Write) -> Result<(), WriteError> {
+    pub(super) fn finish<R: Read + Seek>(
+        &mut self,
+        inputs: &mut Inputs<R>,
+        output: &mut impl Write,
+    ) -> Result<(), WriteError> {
         // A packet can be larger than the buffer.
         while self.len > 0 {
             let len = self.len.min(BUFFER_LEN);

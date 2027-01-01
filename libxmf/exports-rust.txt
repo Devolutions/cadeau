@@ -58,6 +58,7 @@ XmfMp4_GetKeyIds
 XmfMp4_JoinFiles
 XmfMp4_Remux
 XmfMp4_SplitFile
+XmfMp4_WriteSegments
 XmfPng_LoadFile
 XmfPng_SaveFile
 XmfPreview_Close

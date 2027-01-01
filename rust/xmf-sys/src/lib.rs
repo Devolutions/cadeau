@@ -282,6 +282,7 @@ pub mod raw {
             fn XmfMp4_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfMp4_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
             fn XmfMp4_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,
+            fn XmfMp4_WriteSegments(inputPath: *const c_char, folderPath: *const c_char, minDuration: u64, flags: u32, leftOut: *mut u32) -> c_int,
 
             // Encryption
             fn XmfMp4_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKeys: *const XmfMp4Key, oldKeyCount: u32, newKey: *const XmfMp4Key, scheme: u32) -> c_int,
