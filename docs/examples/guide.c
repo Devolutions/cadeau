@@ -7,6 +7,7 @@
 #include "XmfImage.h"
 #include "XmfLiveStream.h"
 #include "XmfPreview.h"
+#include "XmfRdp.h"
 #include "XmfRecorder.h"
 #include "XmfRedactor.h"
 #include "XmfVideoDecoder.h"
@@ -326,6 +327,72 @@ static bool is_unchanged(const char* path, const uint8_t* public_key)
 	return result == 0 && info.has_end;
 }
 
+static XmfRdpClient* client;
+static uint8_t surface[STEP * HEIGHT];
+static int refreshed;
+
+static void refresh_window(const XmfRdpRect* rect)
+{
+	refreshed += rect->width > 0;
+}
+
+/** Draws a message in the surface of the client. */
+static bool receive(uint32_t codec_id, const uint8_t* data, size_t size)
+{
+	int result = XmfRdpClient_Decode(client, codec_id, data, size, surface, WIDTH, HEIGHT, STEP);
+	if (result < 0)
+		return false; // Nothing is drawn, and the next messages fail until a key frame.
+
+	const XmfRdpRect* rects;
+	size_t count = XmfRdpClient_GetRects(client, &rects);
+	for (size_t i = 0; i < count; i++)
+		refresh_window(&rects[i]);
+	return true;
+}
+
+/** A real program sends the message to the client through the network. */
+static void send_message(uint32_t codec_id, const XmfRdpRect* bounds, const uint8_t* data, size_t size)
+{
+	(void) bounds;
+	if (!receive(codec_id, data, size))
+		puts("The client cannot decode the message.");
+}
+
+/** Sends a surface to a remote desktop, and compares what the client shows. */
+static bool serve(uint8_t* pixels)
+{
+	const uint64_t millisecond = 1000000;
+	client = XmfRdpClient_New(0);
+
+	XmfRdpServerConfig config = { sizeof(config), XMF_RDP_CODEC_AVC444V2, WIDTH, HEIGHT };
+	config.late_auxiliary_view = 1; // What moves needs less time and fewer bits.
+	XmfRdpServer* server = XmfRdpServer_New(&config);
+	XmfRdpMessage message = { sizeof(message) };
+
+	for (int i = 0; server && i < 100; i++)
+	{
+		draw(pixels, i);
+		XmfRdpRect changed = { 0, 100, WIDTH, 100 }; // It can be larger than what really changed.
+		int result = XmfRdpServer_Encode(server, pixels, STEP, &changed, 1, i * 33 * millisecond, &message);
+		if (result > 0)
+			send_message(XMF_RDP_CODEC_AVC444V2, &message.bounds, message.data, message.size);
+	}
+
+	// The surface is still now. This sends the details of the colors.
+	if (server && XmfRdpServer_Refine(server, 3500 * millisecond, &message) > 0)
+		send_message(XMF_RDP_CODEC_AVC444V2, &message.bounds, message.data, message.size);
+
+	XmfRdpServer_Free(server);
+	XmfRdpClient_Free(client);
+
+	for (int i = 0; i < STEP * HEIGHT; i++)
+	{
+		if (i % 4 != 3 && abs(surface[i] - pixels[i]) > 16)
+			return false;
+	}
+	return refreshed > 0;
+}
+
 int main(void)
 {
 	const uint8_t signing_key[XMF_WEBM_SIGNING_KEY_SIZE] = { 1, 2, 3 }; // A real key is random too.
@@ -342,6 +409,7 @@ int main(void)
 	               record_signed("guide-signed.webm", pixels, signing_key) &&
 	               XmfWebM_GetPublicKey(signing_key, public_key) == 0 && is_unchanged("guide-signed.webm", public_key) &&
 	               !is_unchanged("guide.webm", public_key) && // It is not signed.
+	               serve(pixels) &&
 	               convert_matroska("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 
 	puts(success ? "success" : "failure");

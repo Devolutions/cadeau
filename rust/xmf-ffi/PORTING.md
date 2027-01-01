@@ -602,6 +602,16 @@ pictures are encoded again.
   layers. If they are opaque, none of them is in the copy. They are not always 255 after the encoder: the lowest sample was 246 in
   recordings of opaque canvases, so a block of 8x8 is opaque from an average of 250, if no sample is below 239.
 
+## Remote Desktop
+
+`XmfRdp*` are new. They are the C interface of `xmf-rdp`, which has the H.264 part of MS-RDPEGFX, MS-RDPEVOR and MS-RDPECAM. `src/rdp.rs` only
+checks the pointers and the sizes, and copies the rectangles.
+
+- Decoding and encoding are functions of their own, instead of a codec of `XmfVideoDecoder`: a message changes parts of a surface, and has one or
+  two pictures.
+- The errors are those of `XmfDecodeError`, also for the server. A setting that is not valid gives no server.
+- 0 is the usual value of all the settings, so that a structure of an older program, which is shorter, could be accepted later.
+
 ## WebM reader and writer
 
 `XmfWebMReader_*` and `XmfWebMWriter_*` are new. The first ones call `Reader` of `xmf-webm`, see its notes. The writer is `WebmFile` in

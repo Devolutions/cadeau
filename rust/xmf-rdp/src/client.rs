@@ -376,7 +376,7 @@ pub enum ClientError {
 impl ClientError {
     /// Whether the client cannot decode anything until a message with a key frame.
     ///
-    /// RDP has no message to ask for one. A new surface, or a new connection, always starts with one.
+    /// A new surface, or a new connection, starts with one.
     pub fn needs_key_frame(&self) -> bool {
         *self != Self::InvalidSurface
     }

@@ -1672,6 +1672,7 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
+ "xmf-rdp",
  "xmf-sign",
  "xmf-stream",
  "xmf-vorbis",

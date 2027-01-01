@@ -18,6 +18,7 @@ set(${MODULE_PREFIX}_HEADERS
     XmfMuxer.h
     XmfOpusDecoder.h
     XmfPreview.h
+    XmfRdp.h
     XmfVideoDecoder.h
     XmfVpxDecoder.h
     XmfVpxEncoder.h

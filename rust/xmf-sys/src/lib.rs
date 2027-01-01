@@ -7,6 +7,7 @@ mod converter;
 mod decoder;
 mod macros;
 mod preview;
+mod rdp;
 mod redactor;
 mod vpx;
 mod webm;
@@ -74,6 +75,7 @@ pub use decoder::*;
 pub use preview::*;
 #[doc(inline)]
 pub use raw::global::*;
+pub use rdp::*;
 pub use redactor::*;
 pub use vpx::*;
 pub use webm::*;
@@ -153,6 +155,24 @@ pub mod raw {
             fn XmfConverter_GetLosses(converter: *const XmfConverter) -> u32,
             fn XmfConverter_Run(converter: *mut XmfConverter, outputPath: *const c_char, progress: XmfConverterProgress, context: *mut c_void) -> c_int,
             fn XmfConverter_GetLostPictures(converter: *const XmfConverter) -> u64,
+
+            // RDP
+            fn XmfRdpClient_New(max_pixels: u64) -> *mut XmfRdpClient,
+            fn XmfRdpClient_Free(client: *mut XmfRdpClient) -> (),
+            fn XmfRdpClient_Decode(client: *mut XmfRdpClient, codec: u32, data: *const u8, size: usize, bgra: *mut u8, width: u32, height: u32, stride: u32) -> c_int,
+            fn XmfRdpClient_GetRects(client: *const XmfRdpClient, rects: *mut *const XmfRdpRect) -> usize,
+            fn XmfRdpClient_Reset(client: *mut XmfRdpClient) -> c_int,
+            fn XmfRdpServer_New(config: *const XmfRdpServerConfig) -> *mut XmfRdpServer,
+            fn XmfRdpServer_Free(server: *mut XmfRdpServer) -> (),
+            fn XmfRdpServer_Encode(server: *mut XmfRdpServer, bgra: *const u8, stride: u32, changed: *const XmfRdpRect, changed_count: usize, time: u64, message: *mut XmfRdpMessage) -> c_int,
+            fn XmfRdpServer_Refine(server: *mut XmfRdpServer, time: u64, message: *mut XmfRdpMessage) -> c_int,
+            fn XmfRdpServer_CanRefine(server: *const XmfRdpServer) -> c_int,
+            fn XmfRdpServer_RequestKeyFrame(server: *mut XmfRdpServer) -> c_int,
+            fn XmfRdpVideoDecoder_New(max_pixels: u64) -> *mut XmfRdpVideoDecoder,
+            fn XmfRdpVideoDecoder_Free(decoder: *mut XmfRdpVideoDecoder) -> (),
+            fn XmfRdpVideoDecoder_Decode(decoder: *mut XmfRdpVideoDecoder, data: *const u8, size: usize, width: *mut u32, height: *mut u32) -> c_int,
+            fn XmfRdpVideoDecoder_ToBgra(decoder: *mut XmfRdpVideoDecoder, bgra: *mut u8, width: u32, height: u32, stride: u32) -> c_int,
+            fn XmfRdp_GetParameterSets(data: *const u8, size: usize, sets: *mut u8, capacity: usize) -> usize,
 
             // Redactor
             fn XmfRedactor_Open(inputPath: *const c_char, error: *mut c_int) -> *mut XmfRedactor,
