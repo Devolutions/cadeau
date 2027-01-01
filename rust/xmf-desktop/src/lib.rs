@@ -36,6 +36,9 @@ pub use picture::{Picture, PictureFormat, Planes};
 pub use xmf_color::{Plane, Rect};
 pub use xmf_h264::{ConfigError, EncodeError as CodecError, EntropyCoding, View};
 
+/// Most threads that work on an image. Each one takes memory, also if it has nothing to do.
+const MAX_THREADS: u32 = 64;
+
 /// The colors of the pictures. The encoder and the joiner must have the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Colors {

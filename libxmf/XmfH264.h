@@ -104,7 +104,7 @@ typedef struct
 	uint32_t max_slice_size;
 	/** If this is not 0, the packets use CABAC. They are smaller, but not every decoder supports it. */
 	uint32_t cabac;
-	/** Largest number of threads that work on an image, the one of the caller included. 0 is the same as 1. */
+	/** Largest number of threads that work on an image, the one of the caller included, up to 64. 0 is the same as 1. */
 	uint32_t threads;
 	/**
 	 * For 4:4:4. If this is not 0, large changes have their colors only when they stay the same for a tenth of a second. Colored text
@@ -313,7 +313,7 @@ extern "C"
 	 * Sets the largest number of threads that draw an image, the one of the caller included. The pixels are the same. The other threads start
 	 * with the first large area, and end with XmfH264Joiner_Free or the next call of this function.
 	 *
-	 * @param threads  1, which is the value of a new joiner, or 0: no other threads.
+	 * @param threads  1, which is the value of a new joiner, or 0: no other threads. More than 64 is the same as 64.
 	 * @return 0, or XMF_DECODE_ERROR_ARGUMENT if the joiner is NULL.
 	 */
 	XMF_EXPORT int XmfH264Joiner_SetThreads(XmfH264Joiner* joiner, uint32_t threads);

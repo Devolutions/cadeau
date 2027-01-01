@@ -81,10 +81,10 @@ fn threads_draw_the_same() {
     // Enough pixels to share them.
     let size = [700, 420];
     for colors in COLORS {
-        let mut encoder = new_encoder(colors, size, |_| {});
+        let mut encoder = new_encoder(colors, size, |config| config.threads = u32::MAX);
         let mut desktop = Desktop::new(Scene::Video, size);
         let mut decoder = Decoder::default();
-        let mut joiners = [1, 3, 8].map(|threads| {
+        let mut joiners = [1, 3, u32::MAX].map(|threads| {
             let mut joiner = Joiner::new(colors, MainChroma::Detect);
             joiner.set_threads(threads);
             joiner.reset();

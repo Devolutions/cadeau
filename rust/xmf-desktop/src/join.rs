@@ -12,7 +12,7 @@ use xmf_threads::Workers;
 
 use crate::picture::{Picture, PictureBuffer, PictureFormat, Planes};
 use crate::views::{Fit, Views};
-use crate::Colors;
+use crate::{Colors, MAX_THREADS};
 
 const BYTES_PER_PIXEL: usize = 4;
 const MACROBLOCK: usize = 16;
@@ -175,10 +175,11 @@ impl Joiner {
         };
     }
 
-    /// Sets the largest number of threads that draw, with the one that calls [`draw`](Self::draw). It is 1 at first.
+    /// Sets the largest number of threads that draw, with the one that calls [`draw`](Self::draw). It is 1 at first, and at most 64.
     ///
     /// The others start with the first large area, and stay until the joiner is dropped. The pixels are the same.
     pub fn set_threads(&mut self, threads: u32) {
+        let threads = threads.min(MAX_THREADS);
         self.workers = (threads > 1).then(|| Arc::new(Workers::new(threads as usize)));
     }
 

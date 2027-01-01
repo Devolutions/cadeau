@@ -13,7 +13,7 @@ use crate::join::cut;
 use crate::picture::Picture;
 use crate::split::Split;
 use crate::units::first_picture;
-use crate::Colors;
+use crate::{Colors, MAX_THREADS};
 
 const BYTES_PER_PIXEL: usize = 4;
 /// Largest width and height. It is above what H.264 accepts.
@@ -84,7 +84,7 @@ pub struct EncoderConfig {
     pub max_slice_size: Option<usize>,
     /// How the values are coded. [`EntropyCoding::Cabac`] makes smaller packets, but not every decoder supports it.
     pub entropy_coding: EntropyCoding,
-    /// Largest number of threads that work on an image.
+    /// Largest number of threads that work on an image, up to 64.
     pub threads: u32,
     /// When the auxiliary picture of 4:4:4 is made.
     pub auxiliary_picture: AuxiliaryPicture,
@@ -298,7 +298,7 @@ impl Encoder {
         let blocks = Blocks::new(config.width.div_ceil(BLOCK), config.height.div_ceil(BLOCK));
         Ok(Self {
             encoder: codec,
-            workers: Workers::new(config.threads.max(1) as usize),
+            workers: Workers::new(config.threads.clamp(1, MAX_THREADS) as usize),
             split: Split::new(config.colors, size, encoded),
             has_image: false,
             needs_key_frame: true,
