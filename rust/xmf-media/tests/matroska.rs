@@ -6,7 +6,7 @@
 
 mod recordings;
 
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::ControlFlow;
 use std::fs;
 use std::io::Cursor;
@@ -330,6 +330,42 @@ fn the_other_formats_tell_what_is_lost() {
         assert_eq!(webm, expected);
         (expected.sound, expected.chapters) = (true, true);
         assert_eq!(converter.losses(codec, Container::Mp4), expected);
+    }
+}
+
+/// Browsers give these IDs, since Rust has no random numbers there.
+#[test]
+fn the_first_id_can_be_chosen() {
+    let codec = VideoCodec::Vp9;
+    let matroska = full_file(codec);
+    let mut reader = Reader::new_complete(Cursor::new(&matroska)).unwrap();
+    let (mut movie, _) = matroska_to_movie(&mut reader, Cursor::new(&matroska), UnsupportedTracks::Refuse).unwrap();
+    let movie = movie.write(Vec::new(), Layout::IndexFirst).unwrap();
+    let inputs = [("mp4", movie), ("mkv", matroska)].map(|(name, file)| TempFile::with(&format!("id.{name}"), &file));
+    for (input, is_mp4) in inputs.iter().zip([true, false]) {
+        for container in [Container::Matroska, Container::WebM] {
+            let output = TempFile::new(&format!("id-{is_mp4}-{container:?}"));
+            let mut settings = ConverterSettings::new(codec);
+            settings.container = Some(container);
+            settings.first_track_uid = NonZeroU32::new(1000);
+            let mut converter = Converter::open(&input.0).unwrap();
+            converter
+                .run(&output.0, settings, |_| ControlFlow::Continue(()))
+                .unwrap();
+            let reader = open(&output.0);
+            let header = reader.header();
+            let tracks = header.tracks.iter().map(|track| track.uid);
+            let uids: Vec<_> = tracks
+                .chain(header.chapters.iter().map(|chapter| chapter.uid))
+                .collect();
+            if is_mp4 {
+                let expected: Vec<_> = (1000..).map(Some).take(uids.len()).collect();
+                assert_eq!(uids, expected, "{container:?}");
+            } else {
+                let before = open(&input.0).header().tracks[0].uid;
+                assert_eq!(uids[0], before, "{container:?}");
+            }
+        }
     }
 }
 

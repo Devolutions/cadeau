@@ -84,6 +84,7 @@ pub fn convert_recording(
     settings.container = Some(container);
     settings.quality = quality.unwrap_or(settings.quality);
     settings.date_utc_ns = date_utc_ns();
+    settings.first_track_uid = Some(random_uid()?);
     let losses = converter.losses(codec, container);
     let output = converter.run_to(Output::new(output)?, settings, |done| report(progress.as_ref(), done));
     let mut copy = RecordingCopy::new(output.map_err(js_error)?);

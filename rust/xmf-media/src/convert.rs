@@ -1,4 +1,4 @@
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::{ControlFlow, Range};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
@@ -52,6 +52,11 @@ pub struct ConverterSettings {
     ///
     /// By default, it is the time of the computer, which is not known in a browser.
     pub date_utc_ns: Option<i64>,
+    /// ID of the first track of a new WebM or Matroska file that comes from an MP4 file, which has none. The other tracks follow it, and
+    /// then the chapters. Otherwise, the new file has the IDs of the recording.
+    ///
+    /// It should be random, and is so by default, except in browsers: Rust has no random numbers there.
+    pub first_track_uid: Option<NonZeroU32>,
 }
 
 impl ConverterSettings {
@@ -66,6 +71,7 @@ impl ConverterSettings {
             key_frame_interval: 10_000,
             threads: None,
             date_utc_ns: None,
+            first_track_uid: None,
         }
     }
 }
@@ -343,6 +349,7 @@ impl Converter {
             }),
             container,
             duration_ns: self.file.duration_ns(),
+            is_from_mp4: matches!(self.file.source(), Source::Mp4(_)),
             progress,
             last_progress: ProgressTimer::default(),
         };
@@ -381,6 +388,8 @@ struct Conversion<F> {
     container: Container,
     /// Duration of the recording, only to choose the room for the cues.
     duration_ns: Option<u64>,
+    /// Whether the recording is an MP4 file, which has no IDs.
+    is_from_mp4: bool,
     progress: F,
     last_progress: ProgressTimer,
 }
@@ -474,6 +483,13 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
                 Box::new(header)
             }
         };
+        if let Some(first) = self.encoders.settings.first_track_uid.filter(|_| self.is_from_mp4) {
+            let tracks = header.tracks.iter_mut().map(|track| &mut track.uid);
+            let chapters = header.chapters.iter_mut().map(|chapter| &mut chapter.uid);
+            for (uid, new) in tracks.chain(chapters).zip(u64::from(first.get())..) {
+                *uid = Some(new);
+            }
+        }
         header.has_only_keyframe_cues = true;
         header.has_event_list = true;
         header.has_detailed_cues = false;
