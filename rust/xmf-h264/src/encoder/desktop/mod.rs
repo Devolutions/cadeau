@@ -41,6 +41,8 @@ pub use config::{Area, AreaQuality, DesktopConfig, FrameOptions, MovedArea, View
 
 /// Smallest limit of the size of a slice, in bytes.
 const MIN_SLICE_SIZE: usize = 1000;
+/// A macroblock keeps its quality if the filter of its edges uses a quantizer at most this much above it.
+const FILTER_RANGE: u8 = 5;
 /// Smallest bitrate, if there is one.
 const MIN_BITRATE: u32 = 10_000;
 /// Macroblocks that a thread codes, or captures, at least: below this, waking it takes longer.
@@ -834,6 +836,29 @@ impl DesktopEncoder {
         let (width, height) = (self.params.mb_width, self.params.mb_height);
         let state = &mut self.views[view];
         let current = &mut state.pictures[1 - state.last];
+        for (index, class) in self.classes.iter().enumerate() {
+            if class.is_active() {
+                state.qualities[index] = current.decoded.records[index].qp;
+            }
+        }
+        // The filter takes samples from the other side of an edge, and is strong if one side is rough.
+        for index in (0..height)
+            .filter(|&y| self.rows[y])
+            .flat_map(|y| y * width..(y + 1) * width)
+        {
+            let quality = state.qualities[index];
+            if self.classes[index] == Class::Far || quality == MISSING {
+                continue;
+            }
+            let quantizer = self.mbs[index].qp;
+            let worst = neighbors(index, width, width * height)
+                .filter(|&near| self.classes[near].is_active() || self.classes[index].is_active())
+                .map(|near| [quantizer, self.mbs[near].qp])
+                .filter(|&sides| is_blurred(quality, sides))
+                .map(filter_quantizer)
+                .max();
+            state.qualities[index] = worst.map_or(quality, |worst| worst.max(quality));
+        }
         let mut touched: Option<Range<usize>> = None;
         for y in 0..height {
             let range = y * width..(y + 1) * width;
@@ -844,9 +869,6 @@ impl DesktopEncoder {
             } else {
                 for (x, (class, stale)) in classes.iter().zip(stale).enumerate() {
                     *stale = *class != Class::Far;
-                    if class.is_active() {
-                        state.qualities[range.start + x] = current.decoded.records[range.start + x].qp;
-                    }
                     if *stale {
                         self.mbs[range.start + x] = still_macroblock(0);
                     }
@@ -901,6 +923,29 @@ impl ViewState {
             refined_bits: FIRST_REFINED_BITS,
         })
     }
+}
+
+/// The quantizer that the filter uses for the edge between two macroblocks.
+fn filter_quantizer([first, second]: [u8; 2]) -> u8 {
+    (u16::from(first) + u16::from(second)).div_ceil(2) as u8
+}
+
+/// Whether a macroblock of this quality loses details, if the filter works on an edge with these quantizers.
+fn is_blurred(quality: u8, sides: [u8; 2]) -> bool {
+    filter_quantizer(sides) > quality.saturating_add(FILTER_RANGE)
+}
+
+/// The macroblocks that have an edge with this one.
+fn neighbors(index: usize, width: usize, count: usize) -> impl Iterator<Item = usize> {
+    let x = index % width;
+    [
+        (x > 0).then(|| index - 1),
+        (x + 1 < width).then_some(index + 1),
+        index.checked_sub(width),
+        Some(index + width).filter(|&below| below < count),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The quantizer that a macroblock should have in the end.

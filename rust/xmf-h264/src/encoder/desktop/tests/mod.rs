@@ -279,3 +279,65 @@ fn a_still_picture_gets_the_best_quality() {
         assert!(count > 2 && error < 2.5, "{count} {error}");
     }
 }
+
+/// Largest difference between a sample of the image and of the decoder.
+fn largest_difference(session: &Session, image: &Desktop) -> u8 {
+    let state = &session.encoder.views[0];
+    let plane = &state.pictures[state.last].decoded.planes[0];
+    let rows = image.planes[0].chunks_exact(image.width).enumerate();
+    let differences = rows.flat_map(|(y, row)| {
+        let decoded = &plane.samples()[plane.position(0, y)..];
+        row.iter().zip(decoded).map(|(a, b)| a.abs_diff(*b))
+    });
+    differences.max().unwrap_or(0)
+}
+
+#[test]
+fn what_the_filter_blurs_becomes_sharp_again() {
+    // Samples that the strong filter changes a lot: a gentle slope next to the edge, then a step.
+    let sample = |x: usize, y: usize| match (x % 16, y / 4 % 2) {
+        (0..=2, _) => 100,
+        (3..=7, 0) => 220,
+        (3..=7, _) => 10,
+        _ => 101,
+    };
+    let mut desktop = Desktop::new(Scene::Typing, SIZE);
+    for (at, value) in desktop.planes[0].iter_mut().enumerate() {
+        *value = sample(at % SIZE[0], at / SIZE[0]);
+    }
+    for entropy_coding in [EntropyCoding::Cavlc, EntropyCoding::Cabac] {
+        let mut session = Session::new(DesktopConfig {
+            bitrate: 0,
+            min_quantizer: 20,
+            max_quantizer: 51,
+            entropy_coding,
+            ..config()
+        });
+        session.encode(&desktop, &FrameOptions::default());
+        let usual = largest_difference(&session, &desktop);
+        assert!(usual < 30 && session.encoder.is_complete(View::Main), "{usual}");
+
+        // A part changes, with the lowest quality.
+        let mut changed = desktop.planes.clone();
+        for (at, value) in changed[0].iter_mut().enumerate() {
+            let (x, y) = (at % SIZE[0], at / SIZE[0]);
+            if (160..320).contains(&x) && (160..240).contains(&y) {
+                *value = 90 + ((x * 7 + y * 13) % 23) as u8;
+            }
+        }
+        let before = std::mem::replace(&mut desktop.planes, changed);
+        session.encoder.set_quality(51, 51).expect("valid settings");
+        session.encode(&desktop, &FrameOptions::default());
+        session.encoder.set_quality(20, 51).expect("valid settings");
+        let blurred = largest_difference(&session, &desktop);
+        let mut count = 0;
+        while session.encode(&desktop, &FrameOptions::default()) {
+            count += 1;
+            assert!(count < 60);
+        }
+        let last = largest_difference(&session, &desktop);
+        assert!(session.encoder.is_complete(View::Main));
+        assert!(blurred > usual + 10 && last <= usual + 2, "{usual} {blurred} {last}");
+        desktop.planes = before;
+    }
+}
