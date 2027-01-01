@@ -1682,6 +1682,7 @@ dependencies = [
  "xmf-media",
  "xmf-mp4",
  "xmf-opus",
+ "xmf-record",
  "xmf-sign",
  "xmf-stream",
  "xmf-vorbis",
@@ -1758,6 +1759,17 @@ dependencies = [
  "md-5 0.10.6",
  "safe_arch",
  "wide",
+ "xmf-webm",
+]
+
+[[package]]
+name = "xmf-record"
+version = "0.0.0"
+dependencies = [
+ "xmf-color",
+ "xmf-media",
+ "xmf-mp4",
+ "xmf-opus",
  "xmf-webm",
 ]
 

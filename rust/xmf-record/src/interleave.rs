@@ -1,6 +1,7 @@
 //! Puts the pictures, the sound and the events of a recording in order.
 
 use std::collections::VecDeque;
+use std::io::{Seek, Write};
 
 use xmf_webm::Dimensions;
 
@@ -74,10 +75,10 @@ impl Interleaver {
     /// Writes what nothing can precede anymore, if the next picture is not before `next_picture_ns`.
     ///
     /// The writer keeps the error if the output fails, and the next writes will fail too.
-    pub(crate) fn write(
+    pub(crate) fn write<F: Write + Seek, S: Write>(
         &mut self,
         mut sound: Option<&mut SoundEncoder>,
-        writer: &mut RecordingWriter,
+        writer: &mut RecordingWriter<F, S>,
         next_picture_ns: u64,
     ) {
         loop {
@@ -111,7 +112,11 @@ impl Interleaver {
     }
 
     /// Writes all the rest.
-    pub(crate) fn finish(&mut self, sound: Option<&mut SoundEncoder>, writer: &mut RecordingWriter) {
+    pub(crate) fn finish<F: Write + Seek, S: Write>(
+        &mut self,
+        sound: Option<&mut SoundEncoder>,
+        writer: &mut RecordingWriter<F, S>,
+    ) {
         self.write(sound, writer, u64::MAX);
         self.write(None, writer, u64::MAX);
     }
@@ -121,7 +126,7 @@ impl Interleaver {
         self.events.front().map(|(time_ns, _)| self.last_ns.max(*time_ns))
     }
 
-    fn write_event(&mut self, writer: &mut RecordingWriter) {
+    fn write_event<F: Write + Seek, S: Write>(&mut self, writer: &mut RecordingWriter<F, S>) {
         let time_ns = self.next_event_ns().unwrap_or(self.last_ns);
         if let Some((_, event)) = self.events.pop_front() {
             self.event_bytes -= event.memory_size();
@@ -131,7 +136,7 @@ impl Interleaver {
         }
     }
 
-    fn write_picture(&mut self, writer: &mut RecordingWriter) {
+    fn write_picture<F: Write + Seek, S: Write>(&mut self, writer: &mut RecordingWriter<F, S>) {
         if let Some(picture) = self.pictures.pop_front() {
             self.has_started = true;
             self.last_ns = self.last_ns.max(picture.timestamp_ns);

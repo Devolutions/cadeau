@@ -1,19 +1,21 @@
 //! Makes a short video of pictures that are spread over a recording.
 
 use core::ffi::c_int;
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufWriter;
 use std::path::Path;
 
 use xmf_color::{Plane, Size};
 use xmf_media::{EncoderInput, EncoderSettings, Error, MaxSize, Preview, PreviewPicture, VideoEncoder};
+use xmf_record::{Codec, EncodedFrame, RecordingWriter, WriterConfig};
+use xmf_stream::BufferWriter;
 use xmf_webm::Dimensions;
 
-use crate::codec::Codec;
 use crate::decode_error::{ERROR_NO_MEMORY, ERROR_TOO_LARGE};
+use crate::destination::{date_utc_ns, Destination};
 use crate::encryption::{Aes128, FileKey, Key};
 use crate::media_error::to_code;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_WRITE};
-use crate::writer::{Destination, EncodedFrame, RecordingWriter, WriterConfig};
 
 const BYTES_PER_PIXEL: usize = 4;
 
@@ -98,7 +100,7 @@ fn to_size(width: u32, height: u32) -> Result<Size, c_int> {
 /// Encodes the pictures and writes them to a file.
 struct ClipWriter {
     encoder: VideoEncoder,
-    writer: RecordingWriter,
+    writer: RecordingWriter<BufWriter<File>, BufferWriter>,
     /// All the pictures have its size.
     canvas: Canvas,
     size: Dimensions,
@@ -130,11 +132,13 @@ impl ClipWriter {
             sound: None,
             has_events: false,
             tags: Vec::new(),
-            encryption,
+            encryption: encryption.map(Into::into),
             signing_key: None,
             has_cues_first: false,
+            date_utc_ns: date_utc_ns(),
         };
-        let writer = RecordingWriter::new(config, Destination::File(path.to_owned())).map_err(|_| ERROR_WRITE)?;
+        let output = Destination::File(path.to_owned()).open().map_err(|_| ERROR_WRITE)?;
+        let writer = RecordingWriter::new(config, output);
         Ok(Self {
             encoder,
             writer,
@@ -232,7 +236,7 @@ pub(crate) fn save_clip(
     let result = result.and_then(|()| clip.add(None));
     // Both close the file, which can then be deleted.
     let result = match result {
-        Ok(()) => clip.writer.finish().map_err(|_| ERROR_WRITE),
+        Ok(()) => clip.writer.finish().map(drop).map_err(|_| ERROR_WRITE),
         Err(error) => {
             drop(clip);
             Err(error)

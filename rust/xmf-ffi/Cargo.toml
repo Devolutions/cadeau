@@ -20,11 +20,11 @@ workspace = true
 [features]
 # Without a feature, all the functions exist, but those that need it fail. `XMF_FEATURES` in CMake chooses them.
 default = ["av1", "encryption", "h264", "jpeg", "opus", "signatures", "vorbis", "webp"]
-av1 = ["xmf-image/avif", "xmf-media/av1"] # Also for AVIF.
+av1 = ["xmf-image/avif", "xmf-media/av1", "xmf-record/av1"] # Also for AVIF.
 encryption = ["dep:xmf-aes"] # Recordings that need a key.
-h264 = ["xmf-media/h264"] # MP4 files can always be read and repaired.
+h264 = ["xmf-media/h264", "xmf-record/h264"] # MP4 files can always be read and repaired.
 jpeg = ["xmf-image/jpeg"]
-opus = ["dep:xmf-opus", "xmf-media/opus"] # Also for the sound of the recorder.
+opus = ["dep:xmf-opus", "xmf-media/opus", "xmf-record/opus"] # Also for the sound of the recorder.
 signatures = ["dep:xmf-sign"] # Recordings that prove that nobody changed them.
 vorbis = ["xmf-media/vorbis"]
 webp = ["xmf-image/webp"]
@@ -37,6 +37,7 @@ xmf-image = { path = "../xmf-image", default-features = false }
 xmf-media = { path = "../xmf-media", default-features = false }
 xmf-mp4 = { path = "../xmf-mp4" }
 xmf-opus = { path = "../xmf-opus", optional = true }
+xmf-record = { path = "../xmf-record", default-features = false }
 xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-stream = { path = "../xmf-stream" }
 xmf-vp8 = { path = "../xmf-vp8" }

@@ -1,25 +1,17 @@
 //! Writes the encoded frames of a recording.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Seek, Write};
 use std::mem;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use xmf_media::{webm_track, Colors};
-use xmf_stream::{BipBuffer, BufferWriter};
 use xmf_webm::{Dimensions, Frame, MuxError, Muxer, SegmentHeader, TextCue, TextKind, Track, TrackNumber};
 
 use crate::audio::SoundPacket;
 use crate::codec::Codec;
-use crate::encryption::FileKey;
 use crate::events::Event;
+use crate::keys::{FileKey, Signer};
 use crate::mp4::Mp4Writer;
-use crate::signature::SigningKey;
 use crate::tags;
-
-/// Size of the writes to the file, the same as with the C runtime. Other programs can read the file meanwhile.
-const FILE_BLOCK: usize = 4096;
 
 /// Room for the cues at the start of a file. A cue takes 22 to 26 bytes, so this is enough for about 1300 key frames: 3.5
 /// hours if there is one every 10 seconds. The muxer leaves some out if there are more.
@@ -29,56 +21,60 @@ const CUES_ROOM: usize = 32 * 1024;
 const EVENT_DURATION_NS: u64 = 1_000_000_000;
 
 /// Where to write a recording.
-#[derive(Debug, Clone)]
-pub(crate) enum Destination {
-    File(PathBuf),
-    Buffer(BipBuffer),
+#[derive(Debug)]
+pub enum Destination<F, S> {
+    /// An empty file, whose start changes at the end.
+    File(F),
+    /// A live stream, whose start is never changed.
+    Stream(S),
 }
 
 /// A frame to write.
-pub(crate) struct EncodedFrame<'a> {
-    pub(crate) data: &'a [u8],
-    pub(crate) size: Dimensions,
-    pub(crate) timestamp_ns: u64,
+pub struct EncodedFrame<'a> {
+    pub data: &'a [u8],
+    pub size: Dimensions,
+    pub timestamp_ns: u64,
     /// When the next frame starts, unless this one is repeated or replaced.
-    pub(crate) end_ns: u64,
-    pub(crate) is_key_frame: bool,
+    pub end_ns: u64,
+    pub is_key_frame: bool,
 }
 
 /// What a recording has, besides its frames.
 #[derive(Debug)]
-pub(crate) struct WriterConfig {
-    pub(crate) codec: Codec,
+pub struct WriterConfig {
+    pub codec: Codec,
     /// The track for the packets of sound, if there is one.
-    pub(crate) sound: Option<Box<Track>>,
+    pub sound: Option<Box<Track>>,
     /// Whether there is a track for the events.
-    pub(crate) has_events: bool,
+    pub has_events: bool,
     /// Names and values about the whole recording. Each name is there once.
-    pub(crate) tags: Vec<(String, String)>,
+    pub tags: Vec<(String, String)>,
     /// Encrypts the picture, the sound and the events.
-    pub(crate) encryption: Option<FileKey>,
+    pub encryption: Option<FileKey>,
     /// Signs all of it.
-    pub(crate) signing_key: Option<Box<SigningKey>>,
-    /// Puts the cues before the frames, except in a buffer, whose start cannot be changed later.
-    pub(crate) has_cues_first: bool,
+    pub signing_key: Option<Signer>,
+    /// Puts the cues before the frames, except in a stream, whose start cannot be changed later.
+    pub has_cues_first: bool,
+    /// Date of a WebM file, in nanoseconds since the start of 2001.
+    pub date_utc_ns: Option<i64>,
 }
 
-/// Writes a recording to a file or to a buffer.
-pub(crate) struct RecordingWriter {
-    output: Output,
+/// Writes a recording to a file or to a stream.
+pub struct RecordingWriter<F, S> {
+    output: Output<F, S>,
     /// Why the output cannot have more, if it failed.
     error: Option<RecordingError>,
 }
 
-enum Output {
-    File(Container<BufWriter<File>>, PathBuf),
-    Buffer(Container<BufferWriter>),
+enum Output<F, S> {
+    File(Container<F>),
+    Stream(Container<S>),
 }
 
 /// Why a recording is over before its end. The values are those of `XmfRecorderError` in the C headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(crate) enum RecordingError {
+pub enum RecordingError {
     DiskFull = 1,
     Write = 2,
     FileLimit = 3,
@@ -106,7 +102,7 @@ impl From<&io::Error> for RecordingError {
 
 /// Why something was not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteError {
+pub enum WriteError {
     /// The output cannot have more.
     Failed(RecordingError),
     /// The output cannot have this frame, but can have the next ones.
@@ -194,35 +190,30 @@ impl<W: Write> Container<W> {
     }
 }
 
-impl RecordingWriter {
-    /// Creates the file, if any. Nothing is written before the first frame.
-    pub(crate) fn new(config: WriterConfig, destination: Destination) -> io::Result<Self> {
+impl<F: Write + Seek, S: Write> RecordingWriter<F, S> {
+    /// Nothing is written before the first frame.
+    pub fn new(config: WriterConfig, destination: Destination<F, S>) -> Self {
         let output = match destination {
-            Destination::File(path) => {
-                let file = BufWriter::with_capacity(FILE_BLOCK, create(&path)?);
-                let container = match config.codec {
-                    Codec::H264 => Container::Mp4(Mp4Writer::new(config, file, xmf_mp4::Muxer::new_seekable, false)),
-                    _ => Container::Webm(WebmWriter::new(config, file, Muxer::new_seekable)),
-                };
-                Output::File(container, path)
-            }
-            Destination::Buffer(buffer) => {
-                let buffer = BufferWriter::new(buffer);
+            Destination::File(file) => Output::File(match config.codec {
+                Codec::H264 => Container::Mp4(Mp4Writer::new(config, file, xmf_mp4::Muxer::new_seekable, false)),
+                _ => Container::Webm(WebmWriter::new(config, file, Muxer::new_seekable)),
+            }),
+            Destination::Stream(stream) => {
                 let config = WriterConfig {
                     has_cues_first: false,
                     ..config
                 };
-                Output::Buffer(match config.codec {
-                    Codec::H264 => Container::Mp4(Mp4Writer::new(config, buffer, xmf_mp4::Muxer::new_live, true)),
-                    _ => Container::Webm(WebmWriter::new(config, buffer, Muxer::new_live)),
+                Output::Stream(match config.codec {
+                    Codec::H264 => Container::Mp4(Mp4Writer::new(config, stream, xmf_mp4::Muxer::new_live, true)),
+                    _ => Container::Webm(WebmWriter::new(config, stream, Muxer::new_live)),
                 })
             }
         };
-        Ok(Self { output, error: None })
+        Self { output, error: None }
     }
 
     /// Returns why the output cannot have more, if it failed. The first error stays, since the next ones come from it.
-    pub(crate) fn error(&self) -> Option<RecordingError> {
+    pub fn error(&self) -> Option<RecordingError> {
         self.error
     }
 
@@ -236,10 +227,10 @@ impl RecordingWriter {
     /// Writes a frame. After an error in the output, all the next frames fail too.
     ///
     /// The header of the file has the size of the first frame.
-    pub(crate) fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), WriteError> {
+    pub fn write(&mut self, frame: &EncodedFrame<'_>) -> Result<(), WriteError> {
         let result = match &mut self.output {
-            Output::File(writer, _) => writer.write(frame),
-            Output::Buffer(writer) => writer.write(frame),
+            Output::File(writer) => writer.write(frame),
+            Output::Stream(writer) => writer.write(frame),
         };
         self.keep_error(result)
     }
@@ -247,69 +238,55 @@ impl RecordingWriter {
     /// Writes a packet of sound. This is only possible after the first frame.
     pub(crate) fn write_sound(&mut self, packet: &SoundPacket) -> Result<(), WriteError> {
         let result = match &mut self.output {
-            Output::File(writer, _) => writer.write_sound(packet),
-            Output::Buffer(writer) => writer.write_sound(packet),
+            Output::File(writer) => writer.write_sound(packet),
+            Output::Stream(writer) => writer.write_sound(packet),
         };
         self.keep_error(result)
     }
 
     /// Writes an event. This is only possible after the first frame. It is in the output after the next one.
-    pub(crate) fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
+    pub fn write_event(&mut self, time_ns: u64, event: &Event) -> Result<(), WriteError> {
         let result = match &mut self.output {
-            Output::File(writer, _) => writer.write_event(time_ns, event),
-            Output::Buffer(writer) => writer.write_event(time_ns, event),
+            Output::File(writer) => writer.write_event(time_ns, event),
+            Output::Stream(writer) => writer.write_event(time_ns, event),
         };
         self.keep_error(result)
     }
 
     /// Gives to the system what is still in the memory of the process, except what the muxer keeps.
-    pub(crate) fn sync(&mut self) -> Result<(), WriteError> {
+    pub fn sync(&mut self) -> Result<(), WriteError> {
         let result = match &mut self.output {
-            Output::File(writer, _) => writer.sync(),
-            Output::Buffer(writer) => writer.sync(),
+            Output::File(writer) => writer.sync(),
+            Output::Stream(writer) => writer.sync(),
         };
         self.keep_error(result)
     }
 
     /// Writes the frames that wait for the next one.
-    pub(crate) fn flush(&mut self) -> Result<(), WriteError> {
+    pub fn flush(&mut self) -> Result<(), WriteError> {
         let result = match &mut self.output {
-            Output::File(writer, _) => writer.flush(),
-            Output::Buffer(writer) => writer.flush(),
+            Output::File(writer) => writer.flush(),
+            Output::Stream(writer) => writer.flush(),
         };
         self.keep_error(result)
     }
 
-    /// Completes the recording.
-    pub(crate) fn finish(self) -> Result<(), WriteError> {
-        match self.output {
-            Output::File(writer, _) => {
-                writer.finish()?.into_inner().map_err(io::IntoInnerError::into_error)?;
+    /// Completes the recording, and returns its output.
+    pub fn finish(self) -> Result<Destination<F, S>, WriteError> {
+        Ok(match self.output {
+            Output::File(writer) => {
+                let mut file = writer.finish()?;
+                file.flush()?;
+                Destination::File(file)
             }
-            Output::Buffer(writer) => {
-                writer.finish()?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Deletes the file, if any.
-    pub(crate) fn discard(self) -> io::Result<()> {
-        match self.output {
-            Output::File(writer, path) => {
-                // Windows cannot delete an open file.
-                drop(writer);
-                fs::remove_file(path)
-            }
-            Output::Buffer(_) => Ok(()),
-        }
+            Output::Stream(writer) => Destination::Stream(writer.finish()?),
+        })
     }
 }
 
 /// Writes WebM. The header is only made with the first frame, because some codecs need it for this.
 struct WebmWriter<W> {
     config: WriterConfig,
-    date_utc_ns: Option<i64>,
     create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>,
     state: State<W>,
 }
@@ -333,7 +310,6 @@ impl<W: Write> WebmWriter<W> {
     fn new(config: WriterConfig, output: W, create: fn(W, SegmentHeader) -> Result<Muxer<W>, MuxError>) -> Self {
         Self {
             config,
-            date_utc_ns: date_utc_ns(),
             create,
             state: State::Empty(output),
         }
@@ -343,7 +319,7 @@ impl<W: Write> WebmWriter<W> {
         self.state = match mem::replace(&mut self.state, State::Failed) {
             State::Empty(output) => {
                 let mut header = SegmentHeader::new("xmf");
-                header.date_utc_ns = self.date_utc_ns;
+                header.date_utc_ns = self.config.date_utc_ns;
                 if self.config.has_cues_first {
                     header.cues_room = Some(CUES_ROOM);
                     header.has_only_keyframe_cues = true;
@@ -379,7 +355,7 @@ impl<W: Write> WebmWriter<W> {
                     muxer.set_cipher(key.cipher, key.first_iv)?;
                 }
                 if let Some(key) = signing_key {
-                    muxer.set_signer(*key)?;
+                    muxer.set_signer(key)?;
                 }
                 State::Started(Box::new(muxer), tracks)
             }
@@ -453,26 +429,6 @@ fn event_track() -> Track {
     let mut track = Track::text(TextKind::Metadata);
     track.name = Some(b"Events".to_vec());
     track
-}
-
-/// Creates a file that other programs can read, but not change, while it is open.
-pub(crate) fn create(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(windows)]
-    {
-        const FILE_SHARE_READ: u32 = 1;
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
-    }
-    options.open(path)
-}
-
-/// Returns the date, in nanoseconds since the start of 2001.
-pub(crate) fn date_utc_ns() -> Option<i64> {
-    const START_OF_2001: i64 = 978_307_200;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let seconds = i64::try_from(now.as_secs()).ok()?;
-    (seconds - START_OF_2001).checked_mul(1_000_000_000)
 }
 
 #[cfg(test)]

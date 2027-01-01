@@ -104,6 +104,12 @@ impl fmt::Debug for FileKey {
     }
 }
 
+impl From<FileKey> for xmf_record::FileKey {
+    fn from(key: FileKey) -> Self {
+        Self::new(key.encryption, key.cipher, key.first_iv)
+    }
+}
+
 /// # Safety
 ///
 /// `key` must be null or readable for 16 bytes, which do not change during `'a`.

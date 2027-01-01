@@ -11,8 +11,8 @@ use xmf_webm::{
     TrackNumber, TrackSettings, Vp9Config,
 };
 
+use crate::destination::{self, Destination};
 use crate::webm_types::ALPHA_ID;
-use crate::writer::{self, Destination};
 
 /// Size of the writes to the file. Other programs can read the file meanwhile.
 const FILE_BLOCK: usize = 4096;
@@ -455,7 +455,7 @@ impl WebmFile {
         let State::Waiting(output, mut waiting) = mem::replace(&mut self.state, State::Failed) else {
             return Err(FileError::Argument);
         };
-        self.header.date_utc_ns = writer::date_utc_ns();
+        self.header.date_utc_ns = destination::date_utc_ns();
         for index in mem::take(&mut self.incomplete) {
             if let Some(track) = self.header.tracks.get_mut(index) {
                 if track.codec_id == CodecId::Av1 {
@@ -564,7 +564,7 @@ fn config_from(track: &Track, first: Frame<'_>) -> Option<Vec<u8>> {
 
 fn open(destination: &Destination) -> io::Result<Output> {
     Ok(match destination {
-        Destination::File(path) => Output::File(BufWriter::with_capacity(FILE_BLOCK, writer::create(path)?)),
+        Destination::File(path) => Output::File(BufWriter::with_capacity(FILE_BLOCK, destination::create(path)?)),
         Destination::Buffer(buffer) => Output::Buffer(BufferWriter::new(buffer.clone())),
     })
 }

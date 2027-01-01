@@ -7,7 +7,7 @@ use core::ptr;
 
 use xmf_media::{Container, Converter, ConverterSettings, Losses, Progress, VideoCodec};
 
-use crate::codec::Codec;
+use crate::codec::codec_from_c;
 use crate::media_error::{rewrite_code, to_code};
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL};
 use crate::{guard, path};
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn XmfConverter_Close(converter: *mut XmfConverter) {
 /// `converter` must be null or valid, and not be in use elsewhere.
 #[no_mangle]
 pub unsafe extern "C" fn XmfConverter_SetCodec(converter: *mut XmfConverter, codec: u32) -> bool {
-    let Some(codec) = Codec::from_c(codec) else {
+    let Some(codec) = codec_from_c(codec) else {
         return false;
     };
     // SAFETY: Same contract.

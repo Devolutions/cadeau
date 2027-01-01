@@ -10,12 +10,12 @@ const MAX_LEN: usize = 1024 * 1024;
 
 /// Names and values, in the order in which the names were first set. Each name is there once.
 #[derive(Debug, Default)]
-pub(crate) struct Tags(Vec<(String, String)>);
+pub struct Tags(Vec<(String, String)>);
 
 impl Tags {
     /// Adds or replaces a tag, or removes it if there is no value. Returns `false`, and changes nothing, if this is not
     /// possible.
-    pub(crate) fn set(&mut self, name: &str, value: Option<&str>) -> bool {
+    pub fn set(&mut self, name: &str, value: Option<&str>) -> bool {
         let is_valid = |text: &str| (1..=MAX_TEXT_LEN).contains(&text.len());
         if !is_valid(name) || !value.map_or(true, is_valid) {
             return false;
@@ -37,7 +37,7 @@ impl Tags {
     }
 
     /// Returns the names and the values.
-    pub(crate) fn to_vec(&self) -> Vec<(String, String)> {
+    pub fn to_vec(&self) -> Vec<(String, String)> {
         self.0.clone()
     }
 }

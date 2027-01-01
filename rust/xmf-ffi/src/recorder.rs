@@ -2,21 +2,23 @@ use core::ffi::{c_char, c_void};
 use core::num::NonZeroU32;
 use core::{ptr, slice};
 use std::ffi::CStr;
+use std::fs::{self, File};
+use std::io::BufWriter;
 use std::path::PathBuf;
 
 use xmf_color::{Plane, Size};
 use xmf_media::{screen_bitrate, Chroma};
-use xmf_stream::BipBuffer;
+use xmf_record::{
+    AudioConfig, AudioFormat, Clock, Codec, Event, Recording, RecordingConfig, RecordingError, ResizeMode,
+    SampleFormat, Signer, Tags,
+};
+use xmf_stream::{BipBuffer, BufferWriter};
 
-use crate::audio::{AudioConfig, AudioFormat, SampleFormat};
-use crate::codec::Codec;
+use crate::codec::codec_from_c;
+use crate::destination::{date_utc_ns, Destination};
 use crate::encryption::Key;
-use crate::events::Event;
-use crate::recording::{Recording, RecordingConfig, ResizeMode};
 use crate::signature::{signing_key_from_c, SigningKey};
-use crate::tags::Tags;
 use crate::time_source::TimeSource;
-use crate::writer::{Destination, RecordingError};
 use crate::{guard, path, XmfBipBuffer};
 
 const MIN_QUALITY: u32 = 1;
@@ -50,7 +52,9 @@ enum SigningSetting {
 /// The settings can change at any time. The next recording uses them, except the frame size and the minimum frame rate,
 /// which have an immediate effect.
 pub struct XmfRecorder {
-    recording: Option<Recording>,
+    recording: Option<Recording<BufWriter<File>, BufferWriter>>,
+    /// File of the recording in progress, if it is not in a buffer.
+    recording_path: Option<PathBuf>,
     filename: Option<PathBuf>,
     buffer: Option<BipBuffer>,
     time_source: TimeSource,
@@ -90,6 +94,7 @@ impl XmfRecorder {
     fn new() -> Self {
         Self {
             recording: None,
+            recording_path: None,
             filename: None,
             buffer: None,
             time_source: TimeSource::System,
@@ -116,7 +121,7 @@ impl XmfRecorder {
     }
 
     /// Starts a recording, unless there is already one. Returns `None` if this is not possible.
-    fn start(&mut self) -> Option<&mut Recording> {
+    fn start(&mut self) -> Option<&mut Recording<BufWriter<File>, BufferWriter>> {
         if self.recording.is_none() {
             let config = RecordingConfig {
                 codec: self.codec,
@@ -140,21 +145,26 @@ impl XmfRecorder {
                 tags: self.tags.to_vec(),
                 encryption: match &self.encryption {
                     EncryptionSetting::Off => None,
-                    EncryptionSetting::On(key) => Some(key.clone()),
+                    EncryptionSetting::On(key) => Some(key.clone().for_new_file()?.into()),
                     EncryptionSetting::Refused => return None,
                 },
                 signing_key: match &self.signing {
                     SigningSetting::Off => None,
-                    SigningSetting::On(key) => Some(key.clone()),
+                    SigningSetting::On(key) => Some(Signer::new((**key).clone())),
                     SigningSetting::Refused => return None,
                 },
+                date_utc_ns: date_utc_ns(),
             };
             let destination = match &self.buffer {
                 Some(buffer) => Destination::Buffer(buffer.clone()),
                 None => Destination::File(self.filename.clone()?),
             };
-            self.recording = Recording::new(config, destination);
+            self.recording = Recording::new(config, || destination.open());
             if self.recording.is_some() {
+                self.recording_path = match destination {
+                    Destination::File(path) => Some(path),
+                    Destination::Buffer(_) => None,
+                };
                 self.last_error = None;
             }
         }
@@ -163,7 +173,11 @@ impl XmfRecorder {
 
     fn stop(&mut self) {
         if let Some(recording) = self.recording.take() {
-            self.last_error = recording.finish(self.time_source);
+            let end = recording.finish(self.time_source);
+            self.last_error = end.error;
+            if let Some(path) = self.recording_path.take().filter(|_| end.is_empty) {
+                let _ = fs::remove_file(path); // An empty file is not a loss.
+            }
             self.last_update_time = 0;
         }
     }
@@ -366,7 +380,7 @@ pub unsafe extern "C" fn XmfRecorder_GetTimeout(ctx: *mut XmfRecorder) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn XmfRecorder_SetCodec(ctx: *mut XmfRecorder, codec: u32) -> bool {
     let body = |ctx: &mut XmfRecorder| {
-        let codec = Codec::from_c(codec);
+        let codec = codec_from_c(codec);
         ctx.codec = codec.unwrap_or(ctx.codec);
         codec.is_some()
     };
@@ -455,7 +469,11 @@ pub unsafe extern "C" fn XmfRecorder_SetFrameSize(ctx: *mut XmfRecorder, width: 
 #[no_mangle]
 pub unsafe extern "C" fn XmfRecorder_SetResizeMode(ctx: *mut XmfRecorder, mode: u32) -> bool {
     let body = |ctx: &mut XmfRecorder| {
-        let mode = ResizeMode::from_c(mode);
+        let mode = match mode {
+            0 => Some(ResizeMode::Keep),
+            1 => Some(ResizeMode::Follow),
+            _ => None,
+        };
         ctx.resize_mode = mode.unwrap_or(ctx.resize_mode);
         mode.is_some()
     };

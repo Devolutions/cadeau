@@ -5,13 +5,13 @@ use core::{ptr, slice};
 
 use xmf_webm::{Chapter, ChapterTitle, CodecId, Colour, Dimensions, Interlacing, SimpleTag, Tag, TextKind, Track};
 
+use crate::destination::Destination;
 use crate::webm_file::{FileError, Packet, WebmFile};
 use crate::webm_types::{
     checked_size, ALPHA_ID, AUDIO, ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_NO_FRAME, ERROR_OPEN, ERROR_ORDER,
     ERROR_TOO_MUCH_WAITING, ERROR_WRITE, KEY_FRAME, TAG_NOT_DEFAULT, TEXT, TRACK_DISABLED, TRACK_FORCED,
     TRACK_INTERLACED, TRACK_NOT_DEFAULT, TRACK_TRANSPARENT, VIDEO,
 };
-use crate::writer::Destination;
 use crate::{guard, path, XmfBipBuffer, XmfWebMChapter, XmfWebMFrame, XmfWebMTag, XmfWebMTrackInfo};
 
 /// Writes a WebM file or stream.

@@ -1,0 +1,29 @@
+[package]
+name = "xmf-record"
+version = "0.0.0"
+description = "Pure Rust recorder of XMF: puts pictures, sound and events in a WebM or MP4 file or stream"
+publish = false # Not released until XMF uses it.
+edition.workspace = true
+rust-version = "1.84" # For `xmf-av1`.
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["av1", "h264", "opus"]
+# Without its feature, a codec cannot record.
+av1 = ["xmf-media/av1"]
+h264 = ["xmf-media/h264"]
+opus = ["dep:xmf-opus", "xmf-media/opus"]
+
+[dependencies]
+xmf-color = { path = "../xmf-color" }
+xmf-media = { path = "../xmf-media", default-features = false }
+xmf-mp4 = { path = "../xmf-mp4" }
+xmf-opus = { path = "../xmf-opus", optional = true }
+xmf-webm = { path = "../xmf-webm" }

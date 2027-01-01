@@ -90,7 +90,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $Common = '--release', '--locked', '--target', '${{ matrix.target }}'
           $Metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-          foreach ($Package in $Metadata.packages | Where-Object name -in 'xmf-ffi', 'xmf-media', 'xmf-image', 'xmf-webm') {
+          foreach ($Package in $Metadata.packages | Where-Object name -in 'xmf-ffi', 'xmf-media', 'xmf-record', 'xmf-image', 'xmf-webm') {
             $Features = @($Package.features.PSObject.Properties.Name | Where-Object { $_ -and $_ -ne 'default' })
             if (-not $Features) { continue }
             cargo test @Common -p $Package.name --no-default-features

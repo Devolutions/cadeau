@@ -1,5 +1,7 @@
 //! Clocks of the recorder, in milliseconds.
 
+use xmf_record::Clock;
+
 /// Where the recorder reads the time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimeSource {
@@ -9,9 +11,9 @@ pub(crate) enum TimeSource {
     Manual(u64),
 }
 
-impl TimeSource {
-    /// Returns the current time. Its origin depends on the source and on the system.
-    pub(crate) fn now(self) -> u64 {
+impl Clock for TimeSource {
+    /// The origin depends on the source and on the system.
+    fn now(self) -> u64 {
         match self {
             TimeSource::System => system_time(),
             TimeSource::Manual(time) => time,

@@ -28,14 +28,14 @@ pub(crate) struct SoundPacket {
 
 /// How samples are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SampleFormat {
+pub enum SampleFormat {
     S16,
     F32,
 }
 
 /// Format of the sound that the application gives. The channels are interleaved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AudioFormat {
+pub struct AudioFormat {
     sample: SampleFormat,
     /// In hertz.
     rate: u32,
@@ -47,7 +47,7 @@ impl AudioFormat {
     const MAX_RATE: u32 = 192_000;
 
     /// Returns `None` if this format is not supported, or if this library was built without Opus.
-    pub(crate) fn new(sample: SampleFormat, rate: u32, channels: u32) -> Option<Self> {
+    pub fn new(sample: SampleFormat, rate: u32, channels: u32) -> Option<Self> {
         let is_valid =
             cfg!(feature = "opus") && (Self::MIN_RATE..=Self::MAX_RATE).contains(&rate) && (1..=2).contains(&channels);
         is_valid.then_some(Self {
@@ -57,16 +57,16 @@ impl AudioFormat {
         })
     }
 
-    pub(crate) fn rate(self) -> u32 {
+    pub fn rate(self) -> u32 {
         self.rate
     }
 
-    pub(crate) fn channels(self) -> u8 {
+    pub fn channels(self) -> u8 {
         self.channels
     }
 
     /// Size of a sample of each channel, in bytes.
-    pub(crate) fn frame_len(self) -> usize {
+    pub fn frame_len(self) -> usize {
         let sample = match self.sample {
             SampleFormat::S16 => 2,
             SampleFormat::F32 => 4,
@@ -96,12 +96,12 @@ impl AudioFormat {
 
 /// Settings of the sound of a recording.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct AudioConfig {
-    pub(crate) format: AudioFormat,
+pub struct AudioConfig {
+    pub format: AudioFormat,
     /// In bits per second. Zero is the default.
-    pub(crate) bit_rate: u32,
+    pub bit_rate: u32,
     /// Whether all the packets have the same size, so that it says nothing about the sound.
-    pub(crate) has_constant_size: bool,
+    pub has_constant_size: bool,
 }
 
 #[cfg(all(test, feature = "opus"))]

@@ -1,6 +1,7 @@
 //! Encodes frames, and writes them.
 
 use core::num::NonZeroU32;
+use std::io::{self, Seek, Write};
 
 use xmf_color::{Plane, Size};
 use xmf_media::{Chroma, EncodeError, EncoderInput, EncoderSettings, VideoEncoder};
@@ -8,11 +9,9 @@ use xmf_webm::Dimensions;
 
 use crate::audio::{AudioConfig, AudioFormat, SoundEncoder, MAX_AHEAD_MS};
 use crate::codec::Codec;
-use crate::encryption::Key;
 use crate::events::Event;
 use crate::interleave::Interleaver;
-use crate::signature::SigningKey;
-use crate::time_source::TimeSource;
+use crate::keys::{FileKey, Signer};
 use crate::writer::{Destination, EncodedFrame, RecordingError, RecordingWriter, WriteError, WriterConfig};
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
@@ -64,7 +63,7 @@ enum KeyFrames {
 
 /// What to do with the frames that do not have the size of the recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ResizeMode {
+pub enum ResizeMode {
     /// Ignore the larger ones. The smaller ones replace the top left corner of the picture.
     #[default]
     Keep,
@@ -72,39 +71,31 @@ pub(crate) enum ResizeMode {
     Follow,
 }
 
-impl ResizeMode {
-    /// Returns the mode for a value of `XmfRecorderResizeMode`.
-    pub(crate) fn from_c(mode: u32) -> Option<Self> {
-        match mode {
-            0 => Some(Self::Keep),
-            1 => Some(Self::Follow),
-            _ => None,
-        }
-    }
-}
-
 /// Settings that stay the same for a whole recording.
-#[derive(Debug, Clone)]
-pub(crate) struct RecordingConfig {
-    pub(crate) codec: Codec,
-    pub(crate) chroma: Chroma,
+#[derive(Debug)]
+pub struct RecordingConfig {
+    pub codec: Codec,
+    pub chroma: Chroma,
     /// Size at the start.
-    pub(crate) size: Size,
-    pub(crate) resize_mode: ResizeMode,
+    pub size: Size,
+    pub resize_mode: ResizeMode,
     /// From 1 to 10.
-    pub(crate) quality: u32,
+    pub quality: u32,
     /// Highest number of frames per second. It is not zero.
-    pub(crate) frame_rate: u32,
+    pub frame_rate: u32,
     /// Longest time between key frames, in milliseconds.
-    pub(crate) key_frame_interval: Option<NonZeroU32>,
+    pub key_frame_interval: Option<NonZeroU32>,
     /// How long a picture can stay before it is encoded again, in milliseconds.
-    pub(crate) max_frame_interval: Option<NonZeroU32>,
-    pub(crate) has_cues_first: bool,
-    pub(crate) audio: Option<AudioConfig>,
-    pub(crate) has_events: bool,
-    pub(crate) tags: Vec<(String, String)>,
-    pub(crate) encryption: Option<Key>,
-    pub(crate) signing_key: Option<Box<SigningKey>>,
+    pub max_frame_interval: Option<NonZeroU32>,
+    pub has_cues_first: bool,
+    pub audio: Option<AudioConfig>,
+    pub has_events: bool,
+    pub tags: Vec<(String, String)>,
+    /// The pictures, the sound and the events are then encrypted.
+    pub encryption: Option<FileKey>,
+    pub signing_key: Option<Signer>,
+    /// Date of a WebM file, in nanoseconds since the start of 2001.
+    pub date_utc_ns: Option<i64>,
 }
 
 impl RecordingConfig {
@@ -120,11 +111,28 @@ impl RecordingConfig {
     }
 }
 
+/// Tells the time.
+pub trait Clock: Copy {
+    /// Returns the current time in milliseconds, since any origin.
+    fn now(self) -> u64;
+}
+
+/// A recording that is over.
+#[derive(Debug)]
+pub struct Finished<F, S> {
+    /// The output, or `None` if it has no frame or could not be completed. It is then closed.
+    pub output: Option<Destination<F, S>>,
+    /// Whether the output has no frame, thus nothing at all.
+    pub is_empty: bool,
+    /// Why something is missing at the end of the recording, if so.
+    pub error: Option<RecordingError>,
+}
+
 /// A recording in progress.
 ///
 /// Each frame is only encoded once the next one arrives, since its duration must be known. The first one is an
 /// exception, so that the recording is never empty for long.
-pub(crate) struct Recording {
+pub struct Recording<F, S> {
     /// Shortest duration of the frames, in milliseconds.
     frame_duration: u64,
     key_frames: KeyFrames,
@@ -132,7 +140,7 @@ pub(crate) struct Recording {
     encoder: VideoEncoder,
     /// Width and height of the pictures that the encoder accepts.
     encoder_size: (u32, u32),
-    writer: RecordingWriter,
+    writer: RecordingWriter<F, S>,
     /// The last frame received.
     picture: EncoderInput,
     /// Whether the picture has changed since it was encoded.
@@ -206,19 +214,18 @@ impl Timeline {
     }
 }
 
-impl Recording {
-    /// Starts a recording. Returns `None` if the file cannot be created, if the size, the colors, the encryption or the
-    /// signatures are not supported, or if there is a key but no random number.
-    pub(crate) fn new(mut config: RecordingConfig, destination: Destination) -> Option<Self> {
+impl<F: Write + Seek, S: Write> Recording<F, S> {
+    /// Starts a recording. Returns `None` if the output cannot be created, or if the size, the colors, the encryption or the
+    /// signatures are not supported.
+    ///
+    /// `create` is only called when all the rest is valid, since it can replace a file.
+    pub fn new(mut config: RecordingConfig, create: impl FnOnce() -> io::Result<Destination<F, S>>) -> Option<Self> {
         let has_timeline = config.audio.is_some() || config.has_events;
         let has_key = config.encryption.is_some() || config.signing_key.is_some();
         if has_key && !config.codec.supports_keys() {
             return None;
         }
-        let encryption = match config.encryption.take() {
-            Some(key) => Some(key.for_new_file()?),
-            None => None,
-        };
+        let encryption = config.encryption.take();
         if let Some(audio) = &mut config.audio {
             audio.has_constant_size = encryption.is_some();
         }
@@ -229,8 +236,9 @@ impl Recording {
             ResizeMode::Keep | ResizeMode::Follow => EncoderInput::even(config.size, config.chroma)?,
         };
         let encoder = config.create_encoder(&picture)?;
-        // This replaces the previous file, hence it comes last.
-        let is_live_mp4 = config.codec == Codec::H264 && matches!(destination, Destination::Buffer(_));
+        // This replaces the previous file, hence nothing can fail after it.
+        let destination = create().ok()?;
+        let is_live_mp4 = config.codec == Codec::H264 && matches!(destination, Destination::Stream(_));
         let timeline = has_timeline.then(|| Box::new(Timeline::new(config.audio, config.has_events, is_live_mp4)));
         let sound = timeline.as_ref().and_then(|timeline| timeline.sound.as_ref());
         let writer = WriterConfig {
@@ -241,8 +249,9 @@ impl Recording {
             encryption,
             signing_key: config.signing_key.take(),
             has_cues_first: config.has_cues_first,
+            date_utc_ns: config.date_utc_ns,
         };
-        let writer = RecordingWriter::new(writer, destination).ok()?;
+        let writer = RecordingWriter::new(writer, destination);
         let frame_duration = u64::from(1000 / config.frame_rate);
         let max_frame_interval = config.max_frame_interval;
         let max_frame_interval = max_frame_interval.map(|interval| {
@@ -273,7 +282,7 @@ impl Recording {
     }
 
     /// Returns why nothing more is recorded, if the output failed.
-    pub(crate) fn error(&self) -> Option<RecordingError> {
+    pub fn error(&self) -> Option<RecordingError> {
         self.writer.error()
     }
 
@@ -281,7 +290,7 @@ impl Recording {
     ///
     /// The previous one is encoded, unless it is too recent: it is then replaced. An invalid frame is ignored. The
     /// [`ResizeMode`] tells what happens if the size is not the one of the recording.
-    pub(crate) fn update(&mut self, frame: Plane<'_>, size: Size, clock: TimeSource) {
+    pub fn update(&mut self, frame: Plane<'_>, size: Size, clock: impl Clock) {
         if self.error().is_some() {
             return;
         }
@@ -331,7 +340,7 @@ impl Recording {
     }
 
     /// Encodes the last frame now, unless this was done.
-    pub(crate) fn flush(&mut self, clock: TimeSource) {
+    pub fn flush(&mut self, clock: impl Clock) {
         if self.error().is_some() {
             return;
         }
@@ -347,10 +356,10 @@ impl Recording {
         let _ = self.writer.flush();
     }
 
-    /// Encodes the last frame, and completes the output. Returns why something is missing at the end of the recording, if so.
+    /// Encodes the last frame, and completes the output.
     ///
-    /// The file is deleted if it has no frame. Otherwise, it stays even if it could not be completed.
-    pub(crate) fn finish(mut self, clock: TimeSource) -> Option<RecordingError> {
+    /// The caller should delete the file if it has no frame. Otherwise, it is worth something even if it could not be completed.
+    pub fn finish(mut self, clock: impl Clock) -> Finished<F, S> {
         if self.error().is_some() {
             // Nothing more can be written, but a file that has too many frames can have its index.
         } else if self.timeline.is_some() {
@@ -361,22 +370,30 @@ impl Recording {
             let _ = self.encode_for(duration);
         }
         if self.last_timestamp_ns.is_none() {
-            let _ = self.writer.discard(); // An empty file is not a loss.
-            return None;
+            // An empty file is not a loss.
+            return Finished {
+                output: None,
+                is_empty: true,
+                error: None,
+            };
         }
         let error = self.error();
-        let result = self.writer.finish();
-        error.or(match result {
-            Ok(()) => None,
-            Err(WriteError::Failed(error)) => Some(error),
-            Err(WriteError::Refused) => Some(RecordingError::Write),
-        })
+        let (output, end_error) = match self.writer.finish() {
+            Ok(output) => (Some(output), None),
+            Err(WriteError::Failed(error)) => (None, Some(error)),
+            Err(WriteError::Refused) => (None, Some(RecordingError::Write)),
+        };
+        Finished {
+            output,
+            is_empty: false,
+            error: error.or(end_error),
+        }
     }
 
     /// Encodes the last frame if this was not done, and if it lasted for `min_duration`, which is not zero.
     ///
     /// When the clock is stopped or goes backward, the frame waits until its duration is known.
-    fn encode_pending(&mut self, clock: TimeSource, min_duration: u64) {
+    fn encode_pending(&mut self, clock: impl Clock, min_duration: u64) {
         if !self.is_pending {
             return;
         }
@@ -399,7 +416,7 @@ impl Recording {
     }
 
     /// Encodes the last picture again if it is there for too long, with the time that has passed.
-    fn repeat_still(&mut self, clock: TimeSource) {
+    fn repeat_still(&mut self, clock: impl Clock) {
         let Some(interval) = self
             .max_frame_interval
             .filter(|_| !self.is_pending && self.frame_count > 0)
@@ -414,7 +431,7 @@ impl Recording {
     }
 
     /// Returns how long the application can wait before it calls [`Self::flush`], because of a still picture.
-    pub(crate) fn still_timeout(&self, clock: TimeSource) -> Option<u64> {
+    pub fn still_timeout(&self, clock: impl Clock) -> Option<u64> {
         let can_repeat = self.frame_count > 0 && self.error().is_none();
         let is_held = self.timeline.as_ref().is_some_and(|timeline| timeline.is_picture_held);
         let interval = [self.max_frame_interval, is_held.then_some(MAX_HOLD.into())];
@@ -553,9 +570,9 @@ impl Recording {
 }
 
 /// With sound or events, each picture has the time when it came, instead of the end of the previous one.
-impl Recording {
+impl<F: Write + Seek, S: Write> Recording<F, S> {
     /// Returns the format of the sound that this recording accepts.
-    pub(crate) fn audio_format(&self) -> Option<AudioFormat> {
+    pub fn audio_format(&self) -> Option<AudioFormat> {
         self.sound().map(SoundEncoder::format)
     }
 
@@ -574,7 +591,7 @@ impl Recording {
     /// output failed.
     ///
     /// What is before the first picture is ignored.
-    pub(crate) fn update_sound(&mut self, samples: &[u8], time: u64, clock: TimeSource) -> bool {
+    pub fn update_sound(&mut self, samples: &[u8], time: u64, clock: impl Clock) -> bool {
         if self.error().is_some() {
             return false;
         }
@@ -606,7 +623,7 @@ impl Recording {
     /// Records an event, at `time` on the clock. Returns `false` if it cannot be in the file.
     ///
     /// An event that comes before the first picture has its time. One that comes from the near future has the current time.
-    pub(crate) fn add_event(&mut self, event: Event, time: u64, clock: TimeSource) -> bool {
+    pub fn add_event(&mut self, event: Event, time: u64, clock: impl Clock) -> bool {
         if self.error().is_some() {
             return false;
         }
@@ -652,7 +669,7 @@ impl Recording {
     }
 
     /// Returns how long the application can wait before it calls [`Self::flush`], because of the events.
-    pub(crate) fn event_timeout(&self, clock: TimeSource) -> Option<u64> {
+    pub fn event_timeout(&self, clock: impl Clock) -> Option<u64> {
         let timeline = self.timeline.as_ref().filter(|_| self.error().is_none())?;
         let now = timeline.relative(clock.now());
         let since = timeline.waiting_event?;

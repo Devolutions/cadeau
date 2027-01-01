@@ -23,6 +23,7 @@ members = [
   "xmf-jpeg",
   "xmf-color",
   "xmf-media",
+  "xmf-record",
   "xmf-xpp",
   "xmf-stream",
   "xmf-ffi",

@@ -12,20 +12,17 @@
 //! Every pointer must be null or valid for the documented use, as for any C function. A null pointer gives an error
 //! rather than undefined behavior. Panics stop at this interface, and become errors.
 
-mod audio;
 mod audio_decoder;
 mod buffer;
 mod clip;
 mod codec;
 mod converter;
 mod decode_error;
+mod destination;
 mod encryption;
-mod events;
 mod image;
-mod interleave;
 mod live_stream;
 mod media_error;
-mod mp4;
 mod mp4_reader;
 mod mp4_remux;
 #[cfg_attr(not(feature = "opus"), path = "opus_decoder_absent.rs")]
@@ -33,10 +30,8 @@ mod opus_decoder;
 mod path;
 mod preview;
 mod recorder;
-mod recording;
 mod redactor;
 mod signature;
-mod tags;
 mod time_source;
 mod video_decoder;
 mod vpx;
@@ -48,7 +43,6 @@ mod webm_repair;
 mod webm_shorten;
 mod webm_types;
 mod webm_writer;
-mod writer;
 
 #[cfg(test)]
 use {libloading as _, xmf_av1 as _, xmf_h264 as _, xmf_opus as _, xmf_vorbis as _}; // Used by the integration tests.

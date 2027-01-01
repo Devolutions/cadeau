@@ -17,18 +17,19 @@ $env:XMF_REFERENCE_LIBRARY = "path of xmf.dll"; cargo test --release -p xmf-ffi 
 
 ## Recorder
 
-How this crate replaces `XmfRecorder.c`, `XmfWebM.c`, `XmfFile.c`, `XmfString.c` and `XmfTime.c`.
+How this crate and `xmf-record` replace `XmfRecorder.c`, `XmfWebM.c`, `XmfFile.c`, `XmfString.c` and `XmfTime.c`. `xmf-record` has the recorder
+itself, without `unsafe` and without files, clocks or keys of its own, so that it also works in a browser. This crate gives them to it.
 
 ### Mapping
 
 | C | Rust |
 | --- | --- |
 | `XmfRecorder_*` | `recorder.rs`, with the same exported functions |
-| `XmfWebM_*` | `Recording` in `recording.rs` |
-| `XmfWebMWriter_*` | `RecordingWriter` in `writer.rs` |
+| `XmfWebM_*` | `Recording` in `recording.rs` of `xmf-record` |
+| `XmfWebMWriter_*` | `RecordingWriter` in `writer.rs` of `xmf-record` |
 | `XmfBipBuffer_Share` | `BipBuffer::clone` of `xmf-stream` |
 | `XmfTimeSource`, `XmfTime_GetTickCount` | `TimeSource` in `time_source.rs`, with the same clock on each system |
-| `XmfConvertToUnicode`, `XmfFile_Open` | `path.rs`, `std::fs` |
+| `XmfConvertToUnicode`, `XmfFile_Open` | `path.rs`, `destination.rs`, `std::fs` |
 
 Nothing used these, and no header declared them outside of `libxmf`:
 
@@ -202,7 +203,7 @@ window: 28 to 32 dB for a screen of 1920x1200 scaled to 800x500 or 1280x800 and 
 **Times of the pictures.** Only with sound, a picture has the time when it came. Without sound, it starts at the end of the previous one, like
 with the C recorder. The first picture is at 0 ms instead of 1 ms.
 
-**Times of the sound** (`audio/sound`). The number of samples is the clock, and the times that come with them correct it:
+**Times of the sound** (`audio/sound` of `xmf-record`). The number of samples is the clock, and the times that come with them correct it:
 
 | Difference | Correction |
 | --- | --- |
@@ -214,7 +215,7 @@ with the C recorder. The first picture is at 0 ms instead of 1 ms.
 In a simulation of 8 hours with a device that is wrong by 50 millionths, at 44.1 and 48 kHz, the sound was never more than 7.2 ms away. It
 would be 1.4 seconds without the correction.
 
-**Resampler** (`audio/resampler.rs`). It is here and not in `xmf-opus`, because it follows this clock. At 48 kHz, samples do not change until
+**Resampler** (`audio/resampler.rs` of `xmf-record`). It is here and not in `xmf-opus`, because it follows this clock. At 48 kHz, samples do not change until
 the speed does. Tests ask for an error under -75 dB up to 75 % of the bandwidth.
 
 **Gaps** are never holes in the file, up to one hour. With a hole of 3 seconds, Chromium 159 and FFmpeg play all the sound after it 3 seconds
@@ -222,7 +223,7 @@ too early (tested on 2026-12-30). After one second of silence, the packets are n
 again after them. In a test, its final state was the one of the decoder for each packet. A gap of more than one hour, such as a computer that
 slept, is a hole: one call must not write hours of silence.
 
-**Order** (`interleave.rs`). A picture waits for the sound before it, for one second at most. Then silence takes its place. A picture that stays
+**Order** (`interleave.rs` of `xmf-record`). A picture waits for the sound before it, for one second at most. Then silence takes its place. A picture that stays
 for one second is encoded again, because players of live streams stop at the last picture. The last picture is there again at the end.
 
 **MP4.** `RecordingWriter` gives the header of the stream, then packets in order, with a time and the padding at the end, to both writers. A
@@ -646,8 +647,8 @@ all the libraries have the same exports, and an application can load any of them
   written, cut, joined and repaired. `XMF_WEBM_CHECK_PICTURES` counts such pictures as right, and all the sound is heard for
   `XmfWebM_ShortenFile`, which then removes less.
 - `xmf-image` keeps the crates of WebP and JPEG without their features, for the types of the settings. The linker removes the code.
-- Code that uses a missing type has another file with the same functions and a type that cannot be created: `audio/absent.rs`,
-  `opus_decoder_absent.rs`, and `absent.rs` of `xmf-media`. So the callers have no condition.
+- Code that uses a missing type has another file with the same functions and a type that cannot be created:
+  `opus_decoder_absent.rs`, `audio/absent.rs` of `xmf-record`, and `absent.rs` of `xmf-media`. So the callers have no condition.
 - Use `-p xmf-ffi` to test some features: with `--workspace`, Cargo turns on all those that a crate needs. Tests that need a missing
   feature are ignored, and `tests/features.rs` checks the errors.
 
