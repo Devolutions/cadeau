@@ -112,6 +112,50 @@ jobs:
         working-directory: rust
         run: cargo run --profile checked --locked --target ${{ matrix.target }} -p xmf-robustness -- --seconds 60 --seed ${{ github.sha }}
 
+  test-browser:
+    name: Tests (browser)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      # Recent enough for the vectors of WebAssembly. It is fixed, so that a new release does not change this build.
+      RUST_TOOLCHAIN: "1.94.1"
+
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        working-directory: rust
+        run: |
+          # The native build has the version of rust-toolchain.toml
+          Channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$Channel" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          echo "RUSTUP_TOOLCHAIN=$Channel" >> "$GITHUB_ENV"
+          # The program must have the version of the crate
+          Version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' cadeau-wasm/Cargo.toml)
+          cargo "+$RUST_TOOLCHAIN" install wasm-bindgen-cli --version "$Version" --locked
+
+      - name: Build the modules
+        working-directory: rust/cadeau-wasm
+        run: |
+          node web/build.mjs simd scalar --measure
+          node web/build.mjs --module all
+
+      # The tests of the workspace do not have these features
+      - name: Test the modules without a browser
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo test --release --locked --no-fail-fast -p cadeau-wasm --features codecs,play,edit,convert,encode,images,record,sign,write
+
+      - name: Compare with the native build
+        working-directory: rust/cadeau-wasm
+        run: |
+          node web/check.mjs simd scalar
+          cargo run --release --locked --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write -- pkg/test-files
+          node web/check-modules.mjs
+          node web/check-modules.mjs --browser google-chrome
+
   build-native:
     name: Native build
     runs-on: ${{ matrix.runner }}
