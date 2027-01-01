@@ -40,6 +40,18 @@ pub struct AudioSettings {
     pub bits_per_sample: u32,
 }
 
+impl AudioSettings {
+    /// Groups a number of channels and a number of samples per second.
+    #[must_use]
+    pub const fn new(channels: u32, sample_rate: f64) -> Self {
+        Self {
+            channels,
+            sample_rate,
+            bits_per_sample: 0,
+        }
+    }
+}
+
 /// Rational number.
 pub type Ratio = (u32, u32);
 
@@ -57,9 +69,30 @@ pub struct CleanAperture {
     pub vertical_offset: (i32, u32),
 }
 
+impl CleanAperture {
+    /// Returns what is left of pictures when some pixels are removed on the left, at the top, on the right and at the bottom.
+    ///
+    /// Returns `None` if nothing is left.
+    #[must_use]
+    pub fn cropped(size: Dimensions, [left, top, right, bottom]: [u32; 4]) -> Option<Self> {
+        let crop = |size: u32, start: u32, end: u32| {
+            let rest = size.checked_sub(start)?.checked_sub(end).filter(|rest| *rest > 0)?;
+            let offset = i32::try_from(i64::from(start) - i64::from(end)).ok()?;
+            Some(((rest, 1), (offset, 2)))
+        };
+        let (width, horizontal_offset) = crop(size.width, left, right)?;
+        let (height, vertical_offset) = crop(size.height, top, bottom)?;
+        Some(Self {
+            width,
+            height,
+            horizontal_offset,
+            vertical_offset,
+        })
+    }
+}
+
 /// Screen on which the pictures were made, for HDR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct MasteringDisplay {
     /// Coordinates of red, green and blue, in units of 0.00002.
     pub primaries: [[u16; 2]; 3],
@@ -73,7 +106,6 @@ pub struct MasteringDisplay {
 
 /// Light of the pictures, for HDR, in candelas per square metre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct ContentLight {
     /// Of the brightest pixel.
     pub max_content: u16,
@@ -217,7 +249,7 @@ impl SampleEntry {
 
     /// Returns what a decoder must know before the first sample, in the form that is usual for the codec outside of MP4.
     ///
-    /// - H.264, HEVC and AV1: the content of `avcC`, `hvcC` or `av1C`.
+    /// - H.264, HEVC, VVC and AV1: the record that is in `avcC`, `hvcC`, `vvcC` or `av1C`.
     /// - AAC and other codecs with an `esds` box: the specific part, which is the `AudioSpecificConfig` for AAC.
     /// - Opus: the header of an Ogg file. FLAC: the start of a FLAC file. ALAC: the magic cookie.
     #[must_use]
@@ -227,7 +259,7 @@ impl SampleEntry {
             b"esds" => parse_stream_descriptor(content)?.config.map(<[u8]>::to_vec),
             &kind::DOPS => opus::Head::from_box(content).map(|head| head.to_bytes()),
             b"dfLa" => Some([b"fLaC", content.get(4..)?].concat()),
-            b"alac" => content.get(4..).map(<[u8]>::to_vec),
+            b"alac" | b"vvcC" => content.get(4..).map(<[u8]>::to_vec),
             &kind::VPCC | b"dac3" | b"dec3" | b"pcmC" => None,
             _ => Some(content.to_vec()),
         }

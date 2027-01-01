@@ -4,6 +4,7 @@ mod desktop;
 mod images;
 mod media;
 mod mp4;
+mod mp4_builder;
 mod mp4_file;
 mod mp4_writer;
 mod redact;
@@ -17,8 +18,10 @@ mod webm;
 
 use crate::{seeds, Target};
 
+pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
+
 /// All the targets.
-pub static TARGETS: [Target; 35] = [
+pub static TARGETS: [Target; 36] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -46,6 +49,7 @@ pub static TARGETS: [Target; 35] = [
     Target::new("mp4-file", seeds::any_mp4, mp4_file::mp4_file),
     Target::new("mp4-copy", seeds::mp4_copies, mp4_file::mp4_copy),
     Target::new("mp4-edit", seeds::mp4_edits, mp4_file::mp4_edit),
+    Target::new("mp4-builder", seeds::mp4_builder, mp4_builder::mp4_builder),
     Target::new("mp4-writer", seeds::mp4_writer, mp4_writer::mp4_writer),
     Target::new("media-preview", seeds::media_preview, media::preview),
     Target::new("media-pictures", seeds::media_pictures, media::pictures),

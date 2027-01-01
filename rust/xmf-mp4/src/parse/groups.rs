@@ -44,6 +44,16 @@ pub(crate) struct GroupRun {
 }
 
 impl GroupRuns {
+    /// Returns the runs when all the samples have the first description.
+    pub(crate) fn for_all(kind: FourCc, count: u32) -> Self {
+        Self {
+            kind,
+            parameter: None,
+            runs: vec![GroupRun { count, description: 1 }],
+            count: count.into(),
+        }
+    }
+
     fn push(&mut self, count: u32, description: u32) {
         self.count += u64::from(count);
         match self.runs.last_mut() {

@@ -39,6 +39,22 @@ struct Settings {
 }
 
 impl Settings {
+    fn new(format: FourCc, frame: &[u8]) -> Result<Self, &'static str> {
+        if format == VP8_FORMAT {
+            Self::of_vp8(frame).ok_or("a key frame is invalid")
+        } else {
+            Self::of_vp9(frame)
+        }
+    }
+
+    fn describe(&self, format: FourCc, colour: Option<Colour>) -> Description {
+        Description {
+            format,
+            size: Dimensions::new(self.size.width, self.size.height),
+            config: self.encode(colour),
+        }
+    }
+
     fn of_vp8(frame: &[u8]) -> Option<Self> {
         Some(Self {
             size: vp8::key_frame_size(frame)?,
@@ -96,6 +112,12 @@ impl Settings {
     }
 }
 
+/// Describes a key frame. `colour` is what the caller tells. Returns `None` if the frame is not a valid key frame.
+pub(crate) fn describe(format: FourCc, frame: &[u8], colour: Option<Colour>) -> Option<Description> {
+    let settings = Settings::new(format, frame).ok()?;
+    Some(settings.describe(format, colour))
+}
+
 impl Packager {
     pub(crate) fn new(format: FourCc, colour: Option<Colour>) -> Self {
         Self {
@@ -114,18 +136,10 @@ impl Packager {
     ) -> Result<Option<Description>, &'static str> {
         let mut description = None;
         if is_keyframe {
-            let settings = if self.format == VP8_FORMAT {
-                Settings::of_vp8(data).ok_or("a key frame is invalid")?
-            } else {
-                Settings::of_vp9(data)?
-            };
+            let settings = Settings::new(self.format, data)?;
             if self.last != Some(settings) {
                 self.last = Some(settings);
-                description = Some(Description {
-                    format: self.format,
-                    size: Dimensions::new(settings.size.width, settings.size.height),
-                    config: settings.encode(self.colour),
-                });
+                description = Some(settings.describe(self.format, self.colour));
             }
         }
         sample.clear();

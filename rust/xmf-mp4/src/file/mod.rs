@@ -6,8 +6,10 @@
 //!
 //! - [`Reader`] gives the [tracks](Track) of a file and their [packets](Packet).
 //! - [`Movie`] copies them, with everything that the file tells about them. It can also cut, join and split files.
+//! - [`MovieBuilder`] makes a movie from packets that come from an application, or from another type of file.
 //! - [`copy_file`], [`cut_file`], [`join_files`] and [`split_file`] do this from paths to others.
 
+mod assemble;
 mod chapters;
 mod codec;
 mod edit;
@@ -21,6 +23,10 @@ mod reader;
 mod timeline;
 mod track;
 
+pub use assemble::{
+    BuildError, Cue, CueDecoder, FormatError, MediaSettings, MovieBuilder, NewPacket, NewTrack, TrackFormat,
+    VideoSettings,
+};
 pub use codec::{CodecName, PcmFormat};
 pub use edit::{CutStart, Mismatch, Part, SplitLimits};
 pub use entry::{AudioSettings, CleanAperture, ContentLight, MasteringDisplay, Ratio, SampleEntry};

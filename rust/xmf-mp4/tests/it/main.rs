@@ -2,6 +2,7 @@
 
 mod audio;
 mod boxes;
+mod build;
 mod codecs;
 mod copies;
 mod corrupted;

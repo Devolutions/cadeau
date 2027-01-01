@@ -1904,6 +1904,76 @@ fn other_mp4_file(is_fragmented: bool) -> Vec<u8> {
 }
 
 /// Calls for the writer of MP4 files. The first byte of each one has its kind, and how much time goes by before it.
+/// See `targets/mp4_builder.rs` for the form of the options.
+pub(crate) fn mp4_builder() -> Vec<Seed> {
+    use crate::targets::BUILDER_CODECS;
+
+    /// Returns a configuration that each codec accepts.
+    fn config(codec: &str) -> Vec<u8> {
+        match codec {
+            "h264" => vec![1, 66, 0, 30, 0xFF, 0xE1, 0, 1, 0x67, 0],
+            "hevc" => [&[1][..], &[0; 21], &[3, 0xA0, 0, 1, 0, 1, 9, 0xA1, 0, 0, 0xA2, 0, 0]].concat(),
+            "vvc" | "aac" | "vorbis" => vec![0x11, 0x90, 1],
+            "av1" => vec![0x81, 0, 0, 0],
+            "flac" => [&b"fLaC\x80\0\0\x22"[..], &[7; 34]].concat(),
+            "alac" => vec![3; 24],
+            "opus" => b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0".to_vec(),
+            "webvtt" => b"WEBVTT".to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns the start of a key frame that each codec accepts.
+    fn packet(codec: &str) -> Vec<u8> {
+        match codec {
+            "vp8" => vec![0x10, 0, 0, 0x9D, 1, 0x2A, 64, 0, 48, 0, 0, 0],
+            "vp9" => vec![0x82, 0x49, 0x83, 0x42, 0x20, 0x03, 0xF0, 0x02, 0xF0, 0, 0, 0],
+            "ac3" => vec![0x0B, 0x77, 0, 0, 0x1C, 0x40, 0xE1, 0xDE],
+            "eac3" => vec![0x0B, 0x77, 0, 5, 0x3F, 0x86, 0xFF, 0x55, 0, 0, 0, 0],
+            "truehd" => vec![
+                0, 0, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, 1, 2, 3, 4, 0xB7, 0x52, 0, 0, 0, 0, 1, 2,
+            ],
+            _ => b"<b>One</b> two".to_vec(),
+        }
+    }
+
+    const KEY_FRAME: u8 = 16;
+    const HAS_DURATION: u8 = 32;
+    const IN_INPUT: u8 = 8;
+    const STEPS: [i16; 6] = [40, 80, -40, 40, 80, 40];
+
+    let mut seeds = Vec::new();
+    for (number, pair) in (0u8..).zip(BUILDER_CODECS.chunks(2)) {
+        // The layout, and two tracks. The end is that of the first one.
+        let mut options = vec![1 | (number % 3) << 3 | (number % 2) << 2];
+        for (position, codec) in (0u8..).zip(pair) {
+            let config = config(&codec.to_string());
+            options.extend([2 * number + position, 10 << 3 | 4, 64, 0, 48, 0]);
+            options.push(u8::try_from(config.len()).unwrap_or(0));
+            options.extend(config);
+        }
+        let mut writer = PacketWriter::new(&options);
+        for (count, step) in STEPS.iter().enumerate() {
+            for (position, codec) in (0u8..).zip(pair) {
+                let data = packet(&codec.to_string());
+                let has_key = count == 0 || data.len() > 14;
+                let (kind, data) = match count {
+                    // The data is then the configuration of the first track.
+                    4 if !has_key => (IN_INPUT, vec![1, 0, 5, 0]),
+                    _ => (if has_key { KEY_FRAME } else { 0 }, data),
+                };
+                let times = [step.to_le_bytes(), 40i16.to_le_bytes()].concat();
+                writer.add(position | kind | HAS_DURATION, &[times, data].concat());
+            }
+        }
+        seeds.push(Seed {
+            data: writer.data,
+            starts: [&[0][..], &writer.starts].concat(),
+        });
+    }
+    seeds
+}
+
 pub(crate) fn mp4_writer() -> Vec<Seed> {
     use xmf_mp4::Codec;
 

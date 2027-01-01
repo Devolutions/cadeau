@@ -75,6 +75,28 @@ pub struct PcmFormat {
 }
 
 impl PcmFormat {
+    /// Returns the format of signed integers.
+    #[must_use]
+    pub const fn new_integer(bits: u32, is_big_endian: bool) -> Self {
+        Self {
+            bits,
+            is_float: false,
+            is_signed: true,
+            is_big_endian,
+        }
+    }
+
+    /// Returns the format of floating point numbers.
+    #[must_use]
+    pub const fn new_float(bits: u32, is_big_endian: bool) -> Self {
+        Self {
+            bits,
+            is_float: true,
+            is_signed: true,
+            is_big_endian,
+        }
+    }
+
     /// Returns the format for a type of QuickTime.
     pub(super) fn from_quicktime(format: FourCc, bits: u32, is_little_endian: bool) -> Option<Self> {
         let bits_or = |default| {

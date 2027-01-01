@@ -119,7 +119,14 @@ pub struct Movie<R> {
 #[derive(Debug)]
 pub(super) struct Inputs<R> {
     /// With the position where each one starts.
-    sources: Vec<(u64, Source<R>)>,
+    sources: Vec<(u64, Storage<R>)>,
+}
+
+/// Where packets are.
+#[derive(Debug)]
+pub(super) enum Storage<R> {
+    File(Source<R>),
+    Memory(Vec<u8>),
 }
 
 /// What to write, besides the data of the packets.
@@ -341,7 +348,7 @@ impl<R: Read + Seek> Movie<R> {
         }
         Self {
             inputs: Inputs {
-                sources: vec![(0, source)],
+                sources: vec![(0, Storage::File(source))],
             },
             contents: movie,
         }
@@ -381,7 +388,9 @@ impl<R: Read + Seek> Movie<R> {
     /// Must be called when something else has moved the input.
     pub(crate) fn forget_position(&mut self) {
         for (_, source) in &mut self.inputs.sources {
-            source.forget_position();
+            if let Storage::File(source) = source {
+                source.forget_position();
+            }
         }
     }
 
@@ -414,7 +423,36 @@ pub(super) fn rescale_edits(edits: &mut [Edit], from: u32, to: u32) {
     }
 }
 
+impl<R> Storage<R> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::File(source) => source.len(),
+            Self::Memory(bytes) => bytes.len() as u64,
+        }
+    }
+}
+
+impl<R: Read + Seek> Storage<R> {
+    fn read_to(&mut self, offset: u64, len: u64, buffer: &mut Vec<u8>) -> Result<(), ParseError> {
+        let bytes = match self {
+            Self::File(source) => return source.read_to(offset, len, buffer),
+            Self::Memory(bytes) => bytes,
+        };
+        let start = usize::try_from(offset).ok();
+        let end = offset.checked_add(len).and_then(|end| usize::try_from(end).ok());
+        let range = start.zip(end).and_then(|(start, end)| bytes.get(start..end));
+        buffer.clear();
+        buffer.extend_from_slice(range.ok_or(ParseError::Truncated { offset })?);
+        Ok(())
+    }
+}
+
 impl<R: Read + Seek> Inputs<R> {
+    /// The positions must follow each other, with at least a byte between two sources.
+    pub(super) fn new(sources: Vec<(u64, Storage<R>)>) -> Self {
+        Self { sources }
+    }
+
     /// Returns the size of all the files.
     pub(super) fn len(&self) -> u64 {
         self.sources.iter().map(|(_, source)| source.len()).sum()
