@@ -5,7 +5,7 @@ and reads and writes images.
 
 ## Build
 
-This needs a recent stable Rust with the target `wasm32-unknown-unknown`, `wasm-bindgen` 0.2.130 and Node. The toolchain of the
+This needs Rust 1.94.1 or later with the target `wasm32-unknown-unknown`, `wasm-bindgen` 0.2.130 and Node. The toolchain of the
 workspace is too old for the vectors of WebAssembly, and it does not need this target.
 
 ```shell
@@ -23,16 +23,16 @@ A page downloads what its package has, so choose the modules that it needs. They
 
 | Module | What it does | Size | With gzip |
 | --- | --- | ---: | ---: |
-| `play` | Plays WebM and MP4 with all the codecs, sound, seeking, keys, events | 3.14 MB | 1.03 MB |
-| `edit` | Cuts, joins, splits, repairs, and changes the key, without decoding | 1.03 MB | 0.36 MB |
-| `convert` | Converts to another codec, hides areas, makes previews and short clips, finds and shortens still parts | 5.45 MB | 1.79 MB |
-| `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.72 MB | 1.59 MB |
-| `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.37 MB | 0.80 MB |
-| `image` | PNG and BMP | 0.25 MB | 0.10 MB |
-| `record` | Records with the four codecs, sound, events, tags, keys and signatures | 4.00 MB | 1.31 MB |
-| `write` | Writes pictures and sound that the browser encodes to WebM or MP4, with events, tags, chapters, keys | 0.33 MB | 0.11 MB |
-| `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.79 MB | 0.57 MB |
-| `sign` | Checks signatures | 1.17 MB | 0.35 MB |
+| `play` | Plays WebM and MP4 with all the codecs, sound, seeking, keys, events | 3.00 MB | 1.02 MB |
+| `edit` | Cuts, joins, splits, repairs, and changes the key, without decoding | 0.92 MB | 0.35 MB |
+| `convert` | Converts to another codec, hides areas, makes previews and short clips, finds and shortens still parts | 5.11 MB | 1.76 MB |
+| `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.55 MB | 1.58 MB |
+| `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.22 MB | 0.78 MB |
+| `image` | PNG and BMP | 0.22 MB | 0.10 MB |
+| `record` | Records with the four codecs, sound, events, tags, keys and signatures | 3.54 MB | 1.21 MB |
+| `write` | Writes pictures and sound that the browser encodes to WebM or MP4, with events, tags, chapters, keys | 0.28 MB | 0.11 MB |
+| `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.74 MB | 0.57 MB |
+| `sign` | Checks signatures | 0.88 MB | 0.27 MB |
 
 `--without` leaves out codecs, which is most of the size. VP8 and VP9 are always there:
 
@@ -42,14 +42,14 @@ node web/build.mjs --module play --without av1,vorbis
 
 | Package | Size | gzip |
 | --- | ---: | ---: |
-| `play` | 3.14 MB | 1.03 MB |
-| `play` without AV1 | 2.08 MB | 0.69 MB |
-| `play` without AV1 and Vorbis | 1.94 MB | 0.64 MB |
-| `play` without AV1, H.264 and Vorbis | 1.58 MB | 0.53 MB |
-| `play` with VP8 and VP9 only | 1.39 MB | 0.45 MB |
-| `record` | 4.00 MB | 1.31 MB |
-| `record` without AV1 | 3.25 MB | 1.05 MB |
-| `record` without AV1 and H.264 | 2.88 MB | 0.93 MB |
+| `play` | 3.00 MB | 1.02 MB |
+| `play` without AV1 | 2.00 MB | 0.69 MB |
+| `play` without AV1 and Vorbis | 1.88 MB | 0.64 MB |
+| `play` without AV1, H.264 and Vorbis | 1.53 MB | 0.53 MB |
+| `play` with VP8 and VP9 only | 1.34 MB | 0.44 MB |
+| `record` | 3.54 MB | 1.21 MB |
+| `record` without AV1 | 2.82 MB | 0.96 MB |
+| `record` without AV1 and H.264 | 2.46 MB | 0.84 MB |
 | `convert` without AV1 | 4.05 MB | 1.35 MB |
 | `encode` without AV1 | 3.31 MB | 1.13 MB |
 

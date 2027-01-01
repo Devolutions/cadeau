@@ -10,7 +10,7 @@
 // A recording with such a codec gives an error when it is decoded.
 //
 // `simd` (the default) uses 128-bit vectors, which all browsers have since 2023, and `scalar` does not. `--measure` adds what
-// the checks and the measurements of the page need. The variables RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
+// the checks and the measurements of the page need, and keeps the names of the functions, which a stack shows. The variables RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -76,7 +76,7 @@ for (const { variant, features } of builds) {
   const out = join(crate, "pkg", [variant, ...features, ...without.map((name) => `no-${name}`)].join("-"));
   execFileSync(
     process.env.WASM_BINDGEN ?? "wasm-bindgen",
-    ["--target", "web", "--out-dir", out, join(targetDir, target, "release", "cadeau_wasm.wasm")],
+    ["--target", "web", "--out-dir", out, join(targetDir, target, "release", "cadeau_wasm.wasm")].concat(measure ? [] : "--remove-name-section"),
     { stdio: "inherit" },
   );
   const module = readFileSync(join(out, "cadeau_wasm_bg.wasm"));
