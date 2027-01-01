@@ -1,4 +1,6 @@
 use super::bits::Random;
+use crate::decoder::samples::ChromaFormat;
+use crate::decoder::sets::SampleFormat;
 use crate::decoder::syntax::{BlockKind, PCM_TYPE};
 
 /// Chooses what the macroblocks are made of. The choices can be invalid, for example a mode that needs samples that
@@ -6,6 +8,8 @@ use crate::decoder::syntax::{BlockKind, PCM_TYPE};
 #[derive(Debug, Clone)]
 pub struct Choices {
     pub random: Random,
+    pub format: SampleFormat,
+    /// Quantizer, plus the offset of the bit depth.
     pub qp: i32,
     /// How much larger than flat ones the scaling lists can be.
     pub gain: i32,
@@ -21,7 +25,9 @@ impl Choices {
     pub fn intra_type(&mut self) -> u32 {
         match self.random.below(100) {
             0..=59 => 0,
-            60..=97 => 1 + self.random.below(24),
+            60..=97 if self.format.chroma.is_subsampled() => 1 + self.random.below(24),
+            // Without the types that have a value for the chroma.
+            60..=97 => 1 + self.random.below(4) + 12 * self.random.below(2),
             _ => PCM_TYPE,
         }
     }
@@ -41,11 +47,11 @@ impl Choices {
         self.random.chance(60).then(|| self.random.below(8) as u8)
     }
 
-    pub fn pattern(&mut self) -> u32 {
+    pub fn pattern(&mut self, has_chroma: bool) -> u32 {
         if self.random.chance(self.emptiness) {
             0
         } else {
-            self.random.below(48)
+            self.random.below(if has_chroma { 48 } else { 16 })
         }
     }
 
@@ -56,7 +62,8 @@ impl Choices {
         } else {
             0
         };
-        self.qp = (self.qp + difference + 52) % 52;
+        let count = 52 + self.format.qp_offset(0);
+        self.qp = (self.qp + difference + count) % count;
         difference
     }
 
@@ -70,13 +77,19 @@ impl Choices {
 
     /// The coefficients of a block: their position and value, from the lowest frequency.
     ///
-    /// They are small enough for the transform, which has 16 bits.
-    pub fn coefficients(&mut self, kind: BlockKind, len: usize) -> Vec<(usize, i32)> {
-        let is_chroma = matches!(kind, BlockKind::ChromaDc | BlockKind::ChromaAc);
-        let qp = if is_chroma { (self.qp + 12).min(51) } else { self.qp };
-        let mut budget = (12_000 / ((29 << (qp / 6)) * self.gain)).max(1);
-        // CABAC does not write that a block of 8x8 is empty.
-        if kind != BlockKind::Luma8x8 && self.random.chance(self.emptiness) {
+    /// They are small enough for the transform, which has 16 bits for samples of 8 bits. `can_be_empty` is whether the
+    /// stream tells if there are any.
+    pub fn coefficients(&mut self, kind: BlockKind, plane: usize, len: usize, can_be_empty: bool) -> Vec<(usize, i32)> {
+        let is_chroma = plane > 0 || matches!(kind, BlockKind::ChromaDc | BlockKind::ChromaAc);
+        let offset = self.format.qp_offset(is_chroma.into());
+        let mut qp = self.qp - self.format.qp_offset(0) + offset;
+        if is_chroma {
+            let is_tall = self.format.chroma == ChromaFormat::Yuv422;
+            qp = (qp + 12).clamp(0, 51 + offset) + if is_tall { 3 } else { 0 };
+        }
+        let max = 12_000 << (self.format.depth(is_chroma.into()) - 8);
+        let mut budget = (max / ((29 << (qp / 6)) * self.gain)).max(1);
+        if can_be_empty && self.random.chance(self.emptiness) {
             return Vec::new();
         }
         let density = 1 + self.random.below(100);

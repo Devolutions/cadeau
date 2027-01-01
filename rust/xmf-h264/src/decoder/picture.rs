@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use super::sets::{ColorInfo, SequenceSet};
+use super::samples::{with_planes, ChromaFormat, Planes, Sample};
+use super::sets::{ColorInfo, SampleFormat, SequenceSet};
 use crate::common::plane::{Plane, CHROMA_PADDING, LUMA_PADDING};
 use crate::error::{DecodeError, Result};
 
@@ -29,8 +30,8 @@ impl Motion {
 /// A decoded picture.
 #[derive(Debug)]
 pub struct Picture {
-    /// Y, Cb and Cr.
-    pub planes: [Plane; 3],
+    pub planes: Planes,
+    pub format: SampleFormat,
     /// Motion of each macroblock, for the direct predictions of other pictures and for the deblocking filter.
     /// The second list is empty without B slices.
     pub motion: [Vec<Motion>; 2],
@@ -62,18 +63,12 @@ impl Picture {
         Ok(())
     }
 
-    fn new(mb_width: usize, mb_height: usize) -> Result<Self> {
-        let plane = |mb_size, padding| {
-            Plane::new(mb_width * mb_size, mb_height * mb_size, padding).ok_or(DecodeError::OutOfMemory)
-        };
+    fn new(mb_width: usize, mb_height: usize, format: SampleFormat) -> Result<Self> {
         let mut motion = Vec::new();
         add_no_motion(&mut motion, mb_width * mb_height)?;
         Ok(Self {
-            planes: [
-                plane(16, LUMA_PADDING)?,
-                plane(8, CHROMA_PADDING)?,
-                plane(8, CHROMA_PADDING)?,
-            ],
+            planes: new_planes(mb_width, mb_height, format)?,
+            format,
             motion: [motion, Vec::new()],
             id: 0,
             slot_ids: Vec::new(),
@@ -83,6 +78,36 @@ impl Picture {
             color: ColorInfo::default(),
         })
     }
+}
+
+fn new_planes(mb_width: usize, mb_height: usize, format: SampleFormat) -> Result<Planes> {
+    /// Planes that are black or, for the chroma of gray pictures, without any color.
+    fn planes<P: Sample>(mb_size: [usize; 2], format: SampleFormat) -> Result<[Plane<P>; 3]> {
+        let plane = |block: [usize; 2], padding| {
+            Plane::new(mb_size[0] * block[0], mb_size[1] * block[1], padding).ok_or(DecodeError::OutOfMemory)
+        };
+        let chroma_block = format.chroma.block_size();
+        // The blocks must fit in the border.
+        let chroma_padding = match format.chroma {
+            ChromaFormat::Gray | ChromaFormat::Yuv420 => CHROMA_PADDING,
+            ChromaFormat::Yuv422 | ChromaFormat::Yuv444 => LUMA_PADDING,
+        };
+        let chroma = || {
+            let mut plane = plane(chroma_block, chroma_padding)?;
+            if format.chroma == ChromaFormat::Gray {
+                let depth = format.depth(1);
+                plane.samples_mut().fill(P::clip(1 << (depth - 1), depth));
+            }
+            Ok(plane)
+        };
+        Ok([plane([16, 16], LUMA_PADDING)?, chroma()?, chroma()?])
+    }
+    let mb_size = [mb_width, mb_height];
+    #[cfg(feature = "deep-color")]
+    if format.is_deep() {
+        return Ok(Planes::Words(planes(mb_size, format)?));
+    }
+    Ok(Planes::Bytes(planes(mb_size, format)?))
 }
 
 /// Fills a list without vectors.
@@ -104,8 +129,8 @@ impl Pool {
     pub fn take(&mut self, sequence: &SequenceSet) -> Result<Picture> {
         let size = [sequence.mb_width as usize, sequence.mb_height as usize];
         let has_size = |picture: &Arc<Picture>| {
-            let luma = &picture.planes[0];
-            [luma.width(), luma.height()] == size.map(|macroblocks| macroblocks * 16)
+            let luma_size = with_planes!(&picture.planes, planes => [planes[0].width(), planes[0].height()]);
+            luma_size == size.map(|macroblocks| macroblocks * 16) && picture.format == sequence.format
         };
         self.pictures.retain(has_size);
         let mut picture = None;
@@ -114,7 +139,7 @@ impl Pool {
         }
         let mut picture = match picture {
             Some(picture) => picture,
-            None => Picture::new(size[0], size[1])?,
+            None => Picture::new(size[0], size[1], sequence.format)?,
         };
         picture.motion[1].clear();
         picture.id = self.next_id;

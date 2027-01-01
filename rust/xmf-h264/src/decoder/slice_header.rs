@@ -1,6 +1,7 @@
 use super::bits::BitReader;
 use super::nal::{Unit, UnitKind};
-use super::sets::{OrderKind, PictureSet, SequenceSet, SliceGroupMap, WeightsB, MAX_REFERENCES};
+use super::samples::ChromaFormat;
+use super::sets::{OrderKind, PictureSet, SampleFormat, SequenceSet, SliceGroupMap, WeightsB, MAX_REFERENCES};
 use super::slice_groups::change_cycle_bits;
 use crate::error::{corrupt, DecodeError, Result};
 
@@ -41,6 +42,7 @@ pub enum Reordering {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Weight {
     pub factor: i32,
+    /// In the unit of the samples, with more than 8 bits too.
     pub offset: i32,
 }
 
@@ -201,7 +203,7 @@ impl SliceHeader {
             SliceKind::B => picture.weights_b == WeightsB::Explicit,
         };
         let weights = if has_weights {
-            Some(WeightTable::parse(reader, reference_counts)?)
+            Some(WeightTable::parse(reader, reference_counts, sequence.format)?)
         } else {
             None
         };
@@ -216,7 +218,7 @@ impl SliceHeader {
             0
         };
         let qp = picture.qp.saturating_add(reader.signed());
-        if !(0..=51).contains(&qp) {
+        if !(-sequence.format.qp_offset(0)..=51).contains(&qp) {
             return Err(corrupt("invalid quantizer"));
         }
         let mut filter = FilterParameters::default();
@@ -285,9 +287,13 @@ fn read_reorderings(reader: &mut BitReader<'_>, sequence: &SequenceSet, count: u
 }
 
 impl WeightTable {
-    fn parse(reader: &mut BitReader<'_>, counts: [u32; 2]) -> Result<Self> {
+    fn parse(reader: &mut BitReader<'_>, counts: [u32; 2], format: SampleFormat) -> Result<Self> {
         const INVALID: &str = "invalid prediction weight";
-        let shifts = [reader.unsigned_up_to(7, INVALID)?, reader.unsigned_up_to(7, INVALID)?];
+        let has_chroma = format.chroma != ChromaFormat::Gray;
+        let mut shifts = [reader.unsigned_up_to(7, INVALID)?, 0];
+        if has_chroma {
+            shifts[1] = reader.unsigned_up_to(7, INVALID)?;
+        }
         let mut weights = [Vec::new(), Vec::new()];
         for (weights, &count) in weights.iter_mut().zip(&counts) {
             for _ in 0..count {
@@ -296,11 +302,14 @@ impl WeightTable {
                     offset: 0,
                 });
                 let (luma, chroma) = entry.split_at_mut(1);
-                for planes in [luma, chroma] {
+                for (planes, depth) in [(luma, format.depth(0)), (chroma, format.depth(1))] {
+                    if planes.len() == 2 && !has_chroma {
+                        continue;
+                    }
                     if reader.flag() {
                         for weight in planes {
                             weight.factor = reader.signed_between(-128, 127, INVALID)?;
-                            weight.offset = reader.signed_between(-128, 127, INVALID)?;
+                            weight.offset = reader.signed_between(-128, 127, INVALID)? << (depth - 8);
                         }
                     }
                 }

@@ -52,7 +52,7 @@ mod encoder;
 mod error;
 mod frame;
 
-pub use decoder::{access_units, AccessUnits, ColorInfo, Decoder, DecoderConfig};
+pub use decoder::{access_units, AccessUnits, ChromaFormat, ColorInfo, Decoder, DecoderConfig};
 pub use encoder::{
     Area, AreaQuality, ColorDescription, Complexity, ConfigError, Content, DesktopConfig, DesktopEncoder,
     DesktopPacket, EncodeError, Encoder, EncoderConfig, EntropyCoding, FrameFlags, FrameOptions, Image, ImagePlane,

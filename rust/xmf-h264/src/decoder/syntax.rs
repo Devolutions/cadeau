@@ -1,12 +1,12 @@
 //! What a macroblock is made of, without regard to the two ways to write it in the stream.
 
-use crate::error::Result;
+use crate::error::{corrupt, Result};
 
 /// `mb_type` of a macroblock with samples in the stream, among those of I slices.
 pub const PCM_TYPE: u32 = 25;
 
-/// Number of samples of a macroblock.
-pub const PCM_LEN: usize = 384;
+/// Largest number of samples of a macroblock.
+pub const MAX_PCM_LEN: usize = 768;
 
 /// Count of coefficients of a block that is not in the slice.
 pub const NO_BLOCK: u8 = 0x80;
@@ -23,6 +23,35 @@ pub enum BlockKind {
     ChromaDc = 3,
     ChromaAc = 4,
     Luma8x8 = 5,
+}
+
+/// Context of a luma block of 8x8 in 4:4:4, which has a bit that tells if it is coded.
+pub const MAYBE_CODED: usize = 0x80;
+
+/// Reads samples with any number of bits from the start of `bytes`: those of the luma, then those of the chroma. Returns
+/// the number of bytes.
+pub fn read_samples(bytes: &[u8], depths: [u8; 2], out: &mut [u16]) -> Result<usize> {
+    let (luma, chroma) = out.split_at_mut(256);
+    let mut start = 0;
+    for (samples, depth) in [(luma, depths[0]), (chroma, depths[1])] {
+        // Each part has a whole number of bytes.
+        let len = samples.len() * usize::from(depth) / 8;
+        let mut bytes = bytes
+            .get(start..start + len)
+            .ok_or(corrupt("truncated samples"))?
+            .iter();
+        let (mut bits, mut count) = (0u32, 0);
+        for sample in samples {
+            while count < depth {
+                bits = bits << 8 | u32::from(*bytes.next().unwrap_or(&0));
+                count += 8;
+            }
+            count -= depth;
+            *sample = (bits >> count & ((1 << depth) - 1)) as u16;
+        }
+        start += len;
+    }
+    Ok(start)
 }
 
 /// Reads the elements of a slice. The numbers are those of the specification.
@@ -57,8 +86,9 @@ pub trait Syntax {
 
     fn chroma_mode(&mut self, context: usize) -> u32;
 
-    /// `near` has the patterns of the macroblocks on the left and above.
-    fn coded_block_pattern(&mut self, is_intra: bool, near: [u8; 2]) -> u32;
+    /// `near` has the patterns of the macroblocks on the left and above. `has_chroma` is whether the pattern has a value
+    /// for the chroma.
+    fn coded_block_pattern(&mut self, is_intra: bool, near: [u8; 2], has_chroma: bool) -> u32;
 
     fn qp_difference(&mut self, context: usize) -> i32;
 
@@ -73,11 +103,19 @@ pub trait Syntax {
 
     /// Reads a transform block of at most `len` coefficients.
     ///
-    /// `place` gets the index of each one in the scan, and its value. Returns their number.
-    fn block(&mut self, kind: BlockKind, context: usize, len: usize, place: impl FnMut(usize, i32)) -> Result<u8>;
+    /// `plane` is the one that the block is for in 4:4:4, and 0 in the other formats. `place` gets the index of each
+    /// coefficient in the scan, and its value. Returns their number.
+    fn block(
+        &mut self,
+        kind: BlockKind,
+        plane: usize,
+        context: usize,
+        len: usize,
+        place: impl FnMut(usize, i32),
+    ) -> Result<u8>;
 
-    /// Reads samples that are not coded.
-    fn samples(&mut self, out: &mut [u8; PCM_LEN]) -> Result<()>;
+    /// Reads samples that are not coded: those of the luma, then those of the chroma. `depths` has their numbers of bits.
+    fn samples(&mut self, depths: [u8; 2], out: &mut [u16]) -> Result<()>;
 
     /// Fails if more data was read than there is.
     fn check(&self) -> Result<()>;

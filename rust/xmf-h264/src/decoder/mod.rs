@@ -4,6 +4,7 @@
 //!   [`order`].
 //! - [`mod@slice`] decodes the macroblocks of a slice, with [`residual`] and [`inter`]. [`syntax`] hides how they are coded:
 //!   [`cavlc`] or [`cabac`].
+//! - [`samples`] has what depends on the number of bits of the samples.
 //! - [`deblock`] filters the picture once it is complete.
 
 mod access_units;
@@ -12,6 +13,7 @@ mod cabac;
 mod cavlc;
 mod compensate;
 mod deblock;
+mod deep;
 mod direct;
 mod factors;
 mod inter;
@@ -22,6 +24,7 @@ mod order;
 mod picture;
 mod references;
 mod residual;
+mod samples;
 mod sets;
 mod slice;
 mod slice_groups;
@@ -36,6 +39,8 @@ use core::fmt;
 pub use access_units::{access_units, AccessUnits};
 pub(crate) use order::Output;
 pub(crate) use picture::Picture;
+pub use samples::ChromaFormat;
+pub(crate) use samples::Planes;
 pub use sets::ColorInfo;
 
 use crate::error::{DecodeError, Result};
@@ -57,6 +62,12 @@ pub struct DecoderConfig {
     /// that should have been shown before another one that is already given have [`Frame::is_late`]. A player that keeps
     /// the latest picture on the screen can ignore them.
     pub low_delay: bool,
+    /// Whether the frames can have any chroma format, and more than 8 bits per sample.
+    ///
+    /// Otherwise, every frame is in 4:2:0 with 8 bits, and the other streams fail with [`DecodeError::Unsupported`]. Look at
+    /// [`Frame::chroma_format`] and [`Frame::bit_depths`] if this is set. This needs the feature `chroma-formats`, or
+    /// `deep-color` for samples of more than 8 bits. Without this option, these features only add streams in 4:0:0.
+    pub any_format: bool,
 }
 
 impl DecoderConfig {
@@ -71,14 +82,15 @@ impl Default for DecoderConfig {
         Self {
             max_frame_pixels: Self::DEFAULT_MAX_FRAME_PIXELS,
             low_delay: false,
+            any_format: false,
         }
     }
 }
 
 /// H.264 decoder.
 ///
-/// It accepts progressive streams with 8 bits per sample and 4:2:0 subsampling: the baseline, main and high profiles,
-/// without the layers of scalable and multiview streams.
+/// It accepts progressive streams of the baseline, main and high profiles, without the layers of scalable and multiview
+/// streams. With [`DecoderConfig::any_format`], this includes the profiles for 4:2:2, 4:4:4 and up to 14 bits per sample.
 ///
 /// # Examples
 ///
@@ -116,7 +128,7 @@ impl Decoder {
     /// Creates a decoder. It allocates memory for frames only when it decodes.
     pub fn new(config: DecoderConfig) -> Self {
         Self {
-            stream: StreamDecoder::new(config.max_frame_pixels, config.low_delay),
+            stream: StreamDecoder::new(config.max_frame_pixels, config.low_delay, config.any_format),
         }
     }
 

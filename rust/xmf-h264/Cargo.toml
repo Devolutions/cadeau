@@ -18,6 +18,11 @@ workspace = true
 default = ["avx2"]
 # Uses AVX2 on processors that have it. The packets and the samples are the same without it.
 avx2 = ["xmf-vp9-avx2/detect"]
+# Decodes 4:0:0, and also 4:2:2 and 4:4:4 for the callers that set `DecoderConfig::any_format`. The decoder is there twice
+# then, which makes programs larger: otherwise the usual streams would be slower.
+chroma-formats = []
+# The same with more than 8 bits per sample, which have their own functions.
+deep-color = ["chroma-formats"]
 
 [dependencies]
 bytemuck = { version = "1.14", features = ["extern_crate_alloc"] }

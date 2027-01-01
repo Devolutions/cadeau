@@ -1,6 +1,6 @@
 use super::bits::BitReader;
-use super::syntax::{BlockKind, Syntax, NO_BLOCK, PCM_LEN, PCM_TYPE};
-use crate::common::cabac::{initial_states, States, LEAST_RANGES, NEXT_STATES};
+use super::syntax::{read_samples, BlockKind, Syntax, MAYBE_CODED, NO_BLOCK, PCM_TYPE};
+use crate::common::cabac::{initial_states, LEAST_RANGES, NEXT_STATES};
 use crate::error::{corrupt, Result};
 
 /// Arithmetic decoder.
@@ -126,11 +126,42 @@ impl<'a> Engine<'a> {
 #[derive(Debug)]
 pub struct Cabac<'a> {
     engine: Engine<'a>,
-    states: States,
+    states: AllStates,
     /// Length of the data, in bits.
     end: usize,
     /// Whether there was a value that no valid stream has.
     is_invalid: bool,
+}
+
+/// Distance from the contexts of the luma blocks to those of each plane in 4:4:4.
+///
+/// Every plane then has its own contexts, which start with the same states. The specification has them in another order,
+/// between 460 and 1023.
+pub(super) const PLANE_CONTEXTS: [usize; 3] = [0, 384, 384 + LUMA_CONTEXTS.end - LUMA_CONTEXTS.start];
+
+/// Where the contexts of the luma blocks are.
+const LUMA_CONTEXTS: core::ops::Range<usize> = 85..436;
+
+/// The contexts that tell if a luma block of 8x8 is coded, which only 4:4:4 has. They take the place of those of the DC
+/// coefficients of the chroma, which it does not have.
+const IS_CODED_8X8: usize = 97;
+
+/// The states of all the contexts, for the three planes of 4:4:4.
+pub(super) type AllStates = [u8; 436 + PLANE_CONTEXTS[2]];
+
+/// The states at the start of a slice. See [`initial_states`].
+pub(super) fn all_initial_states(model: usize, qp: i32, is_444: bool) -> AllStates {
+    let states = initial_states(model, qp);
+    let mut all = [0; 436 + PLANE_CONTEXTS[2]];
+    all[..states.len()].copy_from_slice(&states);
+    if is_444 {
+        let blocks_4x4 = BLOCK_CONTEXTS[BlockKind::Luma4x4 as usize].is_coded;
+        all.copy_within(blocks_4x4..blocks_4x4 + 4, IS_CODED_8X8);
+        for distance in [PLANE_CONTEXTS[1], PLANE_CONTEXTS[2]] {
+            all.copy_within(LUMA_CONTEXTS, LUMA_CONTEXTS.start + distance);
+        }
+    }
+    all
 }
 
 /// First context of each kind of bit, by kind of block.
@@ -147,8 +178,7 @@ pub(super) const BLOCK_CONTEXTS: [BlockContexts; 6] = [
     block_contexts(93, 134, 195, 247),
     block_contexts(97, 149, 210, 257),
     block_contexts(101, 152, 213, 266),
-    // The first one is not used.
-    block_contexts(0, 402, 417, 426),
+    block_contexts(IS_CODED_8X8, 402, 417, 426),
 ];
 
 const fn block_contexts(is_coded: usize, significant: usize, last: usize, level: usize) -> BlockContexts {
@@ -180,11 +210,11 @@ pub(super) static LAST_8X8: [u8; 64] = [
 
 impl<'a> Cabac<'a> {
     /// The reader is at the start of the slice data.
-    pub fn new(mut reader: BitReader<'a>, model: usize, qp: i32) -> Self {
+    pub fn new(mut reader: BitReader<'a>, model: usize, qp: i32, is_444: bool) -> Self {
         let bytes = reader.aligned_bytes();
         Self {
             engine: Engine::new(bytes),
-            states: initial_states(model, qp),
+            states: all_initial_states(model, qp, is_444),
             end: reader.bytes_left() * 8,
             is_invalid: false,
         }
@@ -354,7 +384,7 @@ impl Syntax for Cabac<'_> {
         mode
     }
 
-    fn coded_block_pattern(&mut self, _is_intra: bool, [left, above]: [u8; 2]) -> u32 {
+    fn coded_block_pattern(&mut self, _is_intra: bool, [left, above]: [u8; 2], has_chroma: bool) -> u32 {
         let mut pattern = 0;
         for block in 0..4 {
             // The bits of the blocks on the left and above.
@@ -372,7 +402,7 @@ impl Syntax for Cabac<'_> {
             pattern |= self.bit(73 + context as usize) << block;
         }
         let context = |test: fn(u8) -> bool| usize::from(test(left)) + 2 * usize::from(test(above));
-        if self.flag(77 + context(|pattern| pattern >> 4 != 0)) {
+        if has_chroma && self.flag(77 + context(|pattern| pattern >> 4 != 0)) {
             pattern += 16 + 16 * self.bit(81 + context(|pattern| pattern >> 4 == 2));
         }
         pattern
@@ -429,11 +459,21 @@ impl Syntax for Cabac<'_> {
     }
 
     #[inline]
-    fn block(&mut self, kind: BlockKind, context: usize, len: usize, mut place: impl FnMut(usize, i32)) -> Result<u8> {
+    fn block(
+        &mut self,
+        kind: BlockKind,
+        plane: usize,
+        context: usize,
+        len: usize,
+        mut place: impl FnMut(usize, i32),
+    ) -> Result<u8> {
         /// Levels above this are followed by a code with even bits.
         const MAX_PREFIX: i32 = 14;
         let contexts = &BLOCK_CONTEXTS[kind as usize];
-        if kind != BlockKind::Luma8x8 && !self.flag(contexts.is_coded + context) {
+        let shift = PLANE_CONTEXTS[plane];
+        // Only 4:4:4 has this bit for blocks of 8x8.
+        let has_bit = kind != BlockKind::Luma8x8 || context & MAYBE_CODED != 0;
+        if has_bit && !self.flag(shift + contexts.is_coded + context % MAYBE_CODED) {
             return Ok(0);
         }
         // The positions of the coefficients.
@@ -449,12 +489,14 @@ impl Syntax for Cabac<'_> {
             }
             let [significant, last] = match kind {
                 BlockKind::Luma8x8 => [&SIGNIFICANT_8X8, &LAST_8X8].map(|contexts| contexts[position & 63].into()),
+                // The DC coefficients of the chroma in 4:2:2.
+                BlockKind::ChromaDc if len == 8 => [(position / 2).min(2); 2],
                 _ => [position; 2],
             };
-            if self.flag(contexts.significant + significant) {
+            if self.flag(shift + contexts.significant + significant) {
                 positions[count & 63] = position as u8;
                 count += 1;
-                if self.flag(contexts.last + last) {
+                if self.flag(shift + contexts.last + last) {
                     break;
                 }
             }
@@ -466,8 +508,8 @@ impl Syntax for Cabac<'_> {
         for &position in positions[..count].iter().rev() {
             let context = if larger != 0 { 0 } else { (1 + ones).min(4) };
             let mut size = 1;
-            if self.flag(contexts.level + context) {
-                let context = contexts.level + 5 + larger.min(max_larger);
+            if self.flag(shift + contexts.level + context) {
+                let context = shift + contexts.level + 5 + larger.min(max_larger);
                 size = 2;
                 while size <= MAX_PREFIX && self.flag(context) {
                     size += 1;
@@ -488,13 +530,12 @@ impl Syntax for Cabac<'_> {
         Ok(count as u8)
     }
 
-    fn samples(&mut self, out: &mut [u8; PCM_LEN]) -> Result<()> {
+    fn samples(&mut self, depths: [u8; 2], out: &mut [u16]) -> Result<()> {
         let start = self.engine.position().div_ceil(8);
         let bytes = self.engine.bytes.get(start..).unwrap_or(&[]);
-        out.copy_from_slice(bytes.get(..PCM_LEN).ok_or(corrupt("truncated samples"))?);
-        let rest = &bytes[PCM_LEN..];
-        self.engine = Engine::new(rest);
-        self.end = self.end.saturating_sub((start + PCM_LEN) * 8);
+        let len = read_samples(bytes, depths, out)?;
+        self.engine = Engine::new(&bytes[len..]);
+        self.end = self.end.saturating_sub((start + len) * 8);
         Ok(())
     }
 

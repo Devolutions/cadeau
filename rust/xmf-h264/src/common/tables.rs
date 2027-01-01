@@ -126,6 +126,10 @@ pub static INTER_CODED_BLOCK_PATTERNS: [u8; 48] = [
     33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
+/// The same as the two tables above for 4:0:0 and 4:4:4, where the pattern has nothing for the chroma.
+pub static INTRA_LUMA_PATTERNS: [u8; 16] = [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9];
+pub static INTER_LUMA_PATTERNS: [u8; 16] = [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9];
+
 /// Inverse of [`INTRA_CODED_BLOCK_PATTERNS`]: `codeNum` by coded block pattern.
 pub static INTRA_CODE_NUMBERS: [u8; 48] = inverse(&INTRA_CODED_BLOCK_PATTERNS);
 

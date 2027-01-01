@@ -81,12 +81,21 @@ The decoder comes from openh264 v2.7.0. It keeps the behavior of openh264 for va
 | Nothing | `Decoder::configure`, for the `avcC` box of MP4 files. The packets then have sizes instead of start codes |
 | Nothing | `access_units`, which splits a file with start codes into packets |
 | Nothing | `DecoderConfig::max_frame_pixels`. Its default value is the limit of level 6.2 |
+| Nothing | `DecoderConfig::any_format`, then `Frame::chroma_format`, `Frame::bit_depths` and `Frame::deep_planes` |
 
 A packet is a whole access unit. openh264 also takes the NAL units one by one.
 
 ## What is supported
 
 Progressive streams of 4:2:0 with 8 bits per sample: I, P and B slices, CAVLC and CABAC, samples without coding (`I_PCM`), transforms of 8x8, scaling lists, explicit and implicit weights, spatial and temporal direct prediction, several slices, slice groups and slices in any order, up to 16 references with reordering, marking commands and long-term references, skipped frame numbers, and cropping. Redundant slices are ignored.
+
+Lossless macroblocks work too.
+
+With the feature `chroma-formats`, streams of 4:0:0 give frames of 4:2:0 with gray in the chroma planes. With `DecoderConfig::any_format`, the decoder then also accepts 4:2:2, 4:4:4 and 9 to 14 bits per sample, also with other depths for the luma and the chroma. Without it, they give `Unsupported`, because a caller that expects 4:2:0 would read the planes wrongly. More than 8 bits need the feature `deep-color`, which includes the other one.
+
+Both are off by default, because they make programs larger: a WebAssembly module with the decoder has 157 KB (compressed), 203 KB with `chroma-formats` and 256 KB with `deep-color`. The code of 4:2:0 with 8 bits is separate from the one of all the formats, so that the compiler knows the format. With the same code for both, decoding took 4 to 8% longer. Samples of more than 8 bits have simple functions, without vectors. The tests compare them with the fast ones of 8 bits.
+
+These formats were compared with FFmpeg 9.1: 400 random streams with the same depth for the luma and the chroma, which is all that FFmpeg supports, and 144 streams of x264 in 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 and 10 bits, 48 of them lossless. For streams of 4:0:0, FFmpeg sometimes gives chroma planes that are not gray. Here they always are. Old versions of x264 (before build 151) wrote streams of 4:4:4 with CABAC and 8x8 transforms in another way than the specification, and these are not decoded rightly.
 
 A sequence can allow interlaced pictures, as those of some cameras do, if all its pictures are frames. Streams of the encoders of Intel, Media Foundation and x264 were compared with FFmpeg 9.1, with and without B-frames, intra refresh and several slices.
 
@@ -113,12 +122,12 @@ The others, where what is said about openh264 comes from its source:
 - When both lists of a B slice are the same and have several pictures, the first two of the second list are swapped, as the specification says. openh264 does not swap them.
 - An entry of a reference list without a picture is an error only if a block uses it. openh264 repeats the entry before it.
 - openh264 only calculates the picture order count for streams of its type 0. This decoder does it for the three types.
-- Monochrome streams give `Unsupported`.
+- openh264 only accepts 4:2:0 with 8 bits. See above for the other formats.
 
 ## Left out
 
 - The layers of scalable and multiview streams (SVC and MVC): NAL units of types 14, 15 and 20 are ignored. `sps_subsetsps_bothVUI.264` only has such a layer, so it gives no frame, where openh264 gives one.
-- Interlaced pictures, data partitions, switching slices, lossless macroblocks, other chroma formats and more than 8 bits per sample: `Unsupported`.
+- Interlaced pictures, data partitions, switching slices, and color planes in separate slices: `Unsupported`.
 - `DecodeParser`, the statistics and the other options.
 - Threads.
 

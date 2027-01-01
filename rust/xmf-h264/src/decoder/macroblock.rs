@@ -11,8 +11,8 @@ pub struct MacroblockInfo {
     pub has_transform_8x8: bool,
     /// Whether a motion partition covers the whole macroblock.
     pub is_whole: bool,
-    /// Quantizer of the luma.
-    pub qp: u8,
+    /// Quantizer of the luma. It can be negative with more than 8 bits.
+    pub qp: i8,
     /// Coded block pattern: 4 bits for the luma blocks of 8x8, then the value for the chroma.
     pub pattern: u8,
     /// Whether the blocks with the first coefficients have any: luma, Cb and Cr.
@@ -21,8 +21,8 @@ pub struct MacroblockInfo {
     pub chroma_mode: u8,
     /// The 8x8 blocks with an index in the reference list that is above 0 and in the stream, as a bit mask.
     pub later_references: [u8; 2],
-    /// Number of coefficients of each 4x4 block: 16 luma blocks, then 4 for Cb and 4 for Cr, in raster order.
-    pub counts: [u8; 24],
+    /// Number of coefficients of each 4x4 block in raster order: 16 places for each plane, even if it has fewer blocks.
+    pub counts: [u8; 48],
     /// Intra mode of each luma block of 4x4.
     pub modes: [u8; 16],
     /// Bit mask of the luma blocks with coefficients.
@@ -67,7 +67,7 @@ impl MacroblockInfo {
         dc_counts: [0; 3],
         chroma_mode: 0,
         later_references: [0; 2],
-        counts: [0; 24],
+        counts: [0; 48],
         modes: [DC_MODE; 16],
         coded_blocks: 0,
     };
@@ -98,12 +98,13 @@ impl Neighbors {
     }
 }
 
-/// Numbers of coefficients on the left of and above the block `index` of a plane with `N` blocks per row.
+/// Numbers of coefficients on the left of and above the block `index` of a plane with `W` blocks per row, and `LEN` in
+/// all.
 ///
 /// The blocks of the plane start at `first` in [`MacroblockInfo::counts`].
 #[inline(always)]
-pub fn counts_around<const N: usize>(
-    counts: &[u8; 24],
+pub fn counts_around<const W: usize, const LEN: usize>(
+    counts: &[u8; 48],
     left: Option<&MacroblockInfo>,
     above: Option<&MacroblockInfo>,
     first: usize,
@@ -111,15 +112,15 @@ pub fn counts_around<const N: usize>(
 ) -> [u8; 2] {
     let block = first + index;
     [
-        if index % N > 0 {
+        if index % W > 0 {
             counts[block - 1]
         } else {
-            left.map_or(NO_BLOCK, |left| left.counts[block + N - 1])
+            left.map_or(NO_BLOCK, |left| left.counts[block + W - 1])
         },
-        if index >= N {
-            counts[block - N]
+        if index >= W {
+            counts[block - W]
         } else {
-            above.map_or(NO_BLOCK, |above| above.counts[block + N * N - N])
+            above.map_or(NO_BLOCK, |above| above.counts[block + LEN - W])
         },
     ]
 }

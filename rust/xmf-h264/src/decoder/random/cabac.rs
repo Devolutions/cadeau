@@ -1,9 +1,9 @@
 use super::bits::Bits;
 use super::choices::Choices;
 use super::Writer;
-use crate::common::cabac::{States, LEAST_RANGES, NEXT_STATES};
-use crate::decoder::cabac::{Cabac, BLOCK_CONTEXTS, LAST_8X8, SIGNIFICANT_8X8};
-use crate::decoder::syntax::{BlockKind, Syntax, PCM_LEN, PCM_TYPE};
+use crate::common::cabac::{LEAST_RANGES, NEXT_STATES};
+use crate::decoder::cabac::{AllStates, Cabac, BLOCK_CONTEXTS, LAST_8X8, PLANE_CONTEXTS, SIGNIFICANT_8X8};
+use crate::decoder::syntax::{BlockKind, Syntax, MAYBE_CODED, PCM_TYPE};
 use crate::error::Result;
 
 /// Writes random macroblocks with arithmetic coding.
@@ -11,7 +11,7 @@ use crate::error::Result;
 pub struct CabacWriter {
     pub bits: Bits,
     pub choices: Choices,
-    pub states: States,
+    pub states: AllStates,
     pub engine: Engine,
 }
 
@@ -306,8 +306,8 @@ impl Syntax for CabacWriter {
         mode
     }
 
-    fn coded_block_pattern(&mut self, _is_intra: bool, [left, above]: [u8; 2]) -> u32 {
-        let pattern = self.choices.pattern();
+    fn coded_block_pattern(&mut self, _is_intra: bool, [left, above]: [u8; 2], has_chroma: bool) -> u32 {
+        let pattern = self.choices.pattern(has_chroma);
         let has = |pattern: u32, block: usize| pattern >> block & 1 != 0;
         let near = [left, above].map(u32::from);
         for block in 0..4 {
@@ -322,6 +322,9 @@ impl Syntax for CabacWriter {
                 has(near[1], block + 2)
             };
             self.flag(73 + usize::from(!before) + 2 * usize::from(!over), has(pattern, block));
+        }
+        if !has_chroma {
+            return pattern;
         }
         let chroma = pattern >> 4;
         let context = |min: u32| usize::from(near[0] >> 4 >= min) + 2 * usize::from(near[1] >> 4 >= min);
@@ -370,11 +373,21 @@ impl Syntax for CabacWriter {
         <Cabac<'_> as Syntax>::block_context(counts, is_intra)
     }
 
-    fn block(&mut self, kind: BlockKind, context: usize, len: usize, mut place: impl FnMut(usize, i32)) -> Result<u8> {
-        let coefficients = self.choices.coefficients(kind, len);
+    fn block(
+        &mut self,
+        kind: BlockKind,
+        plane: usize,
+        context: usize,
+        len: usize,
+        mut place: impl FnMut(usize, i32),
+    ) -> Result<u8> {
+        let has_bit = kind != BlockKind::Luma8x8 || context >= MAYBE_CODED;
+        let coefficients = self.choices.coefficients(kind, plane, len, has_bit);
         let contexts = &BLOCK_CONTEXTS[kind as usize];
-        if kind != BlockKind::Luma8x8 {
-            self.flag(contexts.is_coded + context, !coefficients.is_empty());
+        let shift = PLANE_CONTEXTS[plane];
+        if has_bit {
+            let context = shift + contexts.is_coded + context % MAYBE_CODED;
+            self.flag(context, !coefficients.is_empty());
         }
         let Some(&(last, _)) = coefficients.last() else {
             return Ok(0);
@@ -383,23 +396,25 @@ impl Syntax for CabacWriter {
             let is_8x8 = kind == BlockKind::Luma8x8;
             let (first, second) = if is_8x8 {
                 (SIGNIFICANT_8X8[position].into(), LAST_8X8[position].into())
+            } else if kind == BlockKind::ChromaDc && len == 8 {
+                [(0, 0), (0, 0), (1, 1), (1, 1), (2, 2), (2, 2), (2, 2)][position]
             } else {
                 (position, position)
             };
             let is_significant = coefficients.iter().any(|&(other, _)| other == position);
-            self.flag(contexts.significant + first, is_significant);
+            self.flag(shift + contexts.significant + first, is_significant);
             if is_significant {
-                self.flag(contexts.last + second, position == last);
+                self.flag(shift + contexts.last + second, position == last);
             }
         }
         let (mut ones, mut larger) = (0, 0);
         for &(position, level) in coefficients.iter().rev() {
             let context = if larger != 0 { 0 } else { (1 + ones).min(4) };
             let size = level.unsigned_abs();
-            self.flag(contexts.level + context, size > 1);
+            self.flag(shift + contexts.level + context, size > 1);
             if size > 1 {
                 let max = if kind == BlockKind::ChromaDc { 3 } else { 4 };
-                let context = contexts.level + 5 + larger.min(max);
+                let context = shift + contexts.level + 5 + larger.min(max);
                 for _ in 2..size.min(15) {
                     self.flag(context, true);
                 }
@@ -418,11 +433,12 @@ impl Syntax for CabacWriter {
         Ok(coefficients.len() as u8)
     }
 
-    fn samples(&mut self, out: &mut [u8; PCM_LEN]) -> Result<()> {
+    fn samples(&mut self, depths: [u8; 2], out: &mut [u16]) -> Result<()> {
         self.bits.align(false);
-        for sample in out {
-            *sample = self.choices.random.below(256) as u8;
-            self.bits.put((*sample).into(), 8);
+        for (i, sample) in out.iter_mut().enumerate() {
+            let depth = u32::from(depths[usize::from(i >= 256)]);
+            *sample = self.choices.random.below(1 << depth) as u16;
+            self.bits.put((*sample).into(), depth);
         }
         self.engine = Engine::START;
         Ok(())

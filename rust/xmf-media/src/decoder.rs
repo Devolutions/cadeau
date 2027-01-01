@@ -64,6 +64,7 @@ impl Decoder {
                 xmf_h264::DecoderConfig {
                     max_frame_pixels,
                     low_delay,
+                    any_format: false,
                 },
                 codec_private,
             )?)),

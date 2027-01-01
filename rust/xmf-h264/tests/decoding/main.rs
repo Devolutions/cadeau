@@ -7,6 +7,8 @@
 
 mod conformance;
 mod damaged;
+#[cfg(feature = "chroma-formats")]
+mod formats;
 mod frames;
 mod media;
 mod reference;

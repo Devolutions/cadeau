@@ -1,10 +1,15 @@
 use super::bits::Bits;
 use super::choices::Choices;
 use super::Writer;
-use crate::common::cavlc::{CHROMA_DC, CHROMA_DC_TOTAL_ZEROS, COEFF_TOKENS, RUNS_BEFORE, TOTAL_ZEROS};
-use crate::common::tables::{INTER_CODED_BLOCK_PATTERNS, INTRA_CODED_BLOCK_PATTERNS};
+use crate::common::cavlc::{
+    CHROMA_DC, CHROMA_DC_TOTAL_ZEROS, COEFF_TOKENS, RUNS_BEFORE, TALL_CHROMA_DC_TOKENS, TALL_CHROMA_DC_TOTAL_ZEROS,
+    TOTAL_ZEROS,
+};
+use crate::common::tables::{
+    INTER_CODED_BLOCK_PATTERNS, INTER_LUMA_PATTERNS, INTRA_CODED_BLOCK_PATTERNS, INTRA_LUMA_PATTERNS,
+};
 use crate::decoder::cavlc::Cavlc;
-use crate::decoder::syntax::{BlockKind, Syntax, PCM_LEN};
+use crate::decoder::syntax::{BlockKind, Syntax};
 use crate::error::Result;
 
 /// Writes random macroblocks with variable-length codes.
@@ -142,12 +147,13 @@ impl Syntax for CavlcWriter {
         self.unsigned(mode)
     }
 
-    fn coded_block_pattern(&mut self, is_intra: bool, _near: [u8; 2]) -> u32 {
-        let pattern = self.choices.pattern();
-        let patterns = if is_intra {
-            &INTRA_CODED_BLOCK_PATTERNS
-        } else {
-            &INTER_CODED_BLOCK_PATTERNS
+    fn coded_block_pattern(&mut self, is_intra: bool, _near: [u8; 2], has_chroma: bool) -> u32 {
+        let pattern = self.choices.pattern(has_chroma);
+        let patterns: &[u8] = match (is_intra, has_chroma) {
+            (true, true) => &INTRA_CODED_BLOCK_PATTERNS,
+            (false, true) => &INTER_CODED_BLOCK_PATTERNS,
+            (true, false) => &INTRA_LUMA_PATTERNS,
+            (false, false) => &INTER_LUMA_PATTERNS,
         };
         let code = patterns.iter().position(|&other| u32::from(other) == pattern);
         self.bits.unsigned(code.expect("the pattern exists") as u32);
@@ -182,8 +188,15 @@ impl Syntax for CavlcWriter {
         <Cavlc<'_> as Syntax>::block_context(counts, is_intra)
     }
 
-    fn block(&mut self, kind: BlockKind, context: usize, len: usize, mut place: impl FnMut(usize, i32)) -> Result<u8> {
-        let coefficients = self.choices.coefficients(kind, len);
+    fn block(
+        &mut self,
+        kind: BlockKind,
+        plane: usize,
+        context: usize,
+        len: usize,
+        mut place: impl FnMut(usize, i32),
+    ) -> Result<u8> {
+        let coefficients = self.choices.coefficients(kind, plane, len, true);
         let count = coefficients.len();
         let ones = coefficients
             .iter()
@@ -192,13 +205,20 @@ impl Syntax for CavlcWriter {
             .take_while(|(_, level)| level.abs() == 1);
         let ones = ones.count();
         let is_chroma_dc = kind == BlockKind::ChromaDc;
-        self.code(COEFF_TOKENS[if is_chroma_dc { CHROMA_DC } else { context }][count][ones]);
+        let is_tall = is_chroma_dc && len == 8;
+        self.code(if is_tall {
+            TALL_CHROMA_DC_TOKENS[count][ones]
+        } else {
+            COEFF_TOKENS[if is_chroma_dc { CHROMA_DC } else { context }][count][ones]
+        });
         let levels: Vec<i32> = coefficients.iter().rev().map(|&(_, level)| level).collect();
         self.levels(&levels, ones);
         if let Some(&(last, _)) = coefficients.last() {
             let mut zeros = last + 1 - count;
             if count < len {
-                self.code(if is_chroma_dc {
+                self.code(if is_tall {
+                    TALL_CHROMA_DC_TOTAL_ZEROS[count][zeros]
+                } else if is_chroma_dc {
                     CHROMA_DC_TOTAL_ZEROS[count][zeros]
                 } else {
                     TOTAL_ZEROS[count][zeros]
@@ -218,11 +238,12 @@ impl Syntax for CavlcWriter {
         Ok(count as u8)
     }
 
-    fn samples(&mut self, out: &mut [u8; PCM_LEN]) -> Result<()> {
+    fn samples(&mut self, depths: [u8; 2], out: &mut [u16]) -> Result<()> {
         self.bits.align(false);
-        for sample in out {
-            *sample = self.choices.random.below(256) as u8;
-            self.bits.put((*sample).into(), 8);
+        for (i, sample) in out.iter_mut().enumerate() {
+            let depth = u32::from(depths[usize::from(i >= 256)]);
+            *sample = self.choices.random.below(1 << depth) as u16;
+            self.bits.put((*sample).into(), depth);
         }
         Ok(())
     }

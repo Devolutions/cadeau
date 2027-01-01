@@ -36,6 +36,14 @@ pub(crate) const FIXTURES: [Stream; 4] = [
     ),
 ];
 
+/// Streams in many formats, with the number of bits and the chroma format that change in the middle.
+///
+/// openh264 cannot decode them. The MD5s are those of FFmpeg 9.1.
+#[cfg(feature = "chroma-formats")]
+pub(crate) const FORMATS: Stream = stream("formats.264", 68, "70a54dedef2290b1e35a4d9aeccaed16");
+#[cfg(feature = "deep-color")]
+pub(crate) const DEEP_FORMATS: Stream = stream("deep_formats.264", 88, "d854c2771011dc79b076eab4815758eb");
+
 /// Streams whose frames are not those of openh264, on purpose.
 ///
 /// They use temporal direct prediction. openh264 differs from the specification there in two cases, see `PORTING.md`.
@@ -141,7 +149,15 @@ pub(crate) struct FramesMd5 {
 }
 
 impl FramesMd5 {
+    /// Samples of more than 8 bits are two bytes, with the lowest one first.
     fn add_frame(&mut self, frame: &Frame) {
+        if let Some(planes) = frame.deep_planes() {
+            self.frames += 1;
+            for sample in planes.iter().flat_map(|plane| plane.rows()).flatten() {
+                self.md5.update(sample.to_le_bytes());
+            }
+            return;
+        }
         self.add_rows(frame.planes().iter().flat_map(|plane| plane.rows()));
     }
 

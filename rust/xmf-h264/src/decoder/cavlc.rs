@@ -1,9 +1,12 @@
 use super::bits::BitReader;
-use super::syntax::{BlockKind, Syntax, NO_BLOCK, PCM_LEN};
+use super::syntax::{read_samples, BlockKind, Syntax, NO_BLOCK};
 use crate::common::cavlc::{
-    coeff_token_context, read_chroma_dc_total_zeros, read_coeff_token, read_run_before, read_total_zeros, CHROMA_DC,
+    coeff_token_context, read_chroma_dc_total_zeros, read_coeff_token, read_run_before, read_tall_chroma_dc_token,
+    read_tall_chroma_dc_total_zeros, read_total_zeros, CHROMA_DC,
 };
-use crate::common::tables::{INTER_CODED_BLOCK_PATTERNS, INTRA_CODED_BLOCK_PATTERNS};
+use crate::common::tables::{
+    INTER_CODED_BLOCK_PATTERNS, INTER_LUMA_PATTERNS, INTRA_CODED_BLOCK_PATTERNS, INTRA_LUMA_PATTERNS,
+};
 use crate::error::{corrupt, Result};
 
 /// Reads slices with variable-length codes.
@@ -119,11 +122,12 @@ impl Syntax for Cavlc<'_> {
         self.reader.unsigned()
     }
 
-    fn coded_block_pattern(&mut self, is_intra: bool, _near: [u8; 2]) -> u32 {
-        let patterns = if is_intra {
-            &INTRA_CODED_BLOCK_PATTERNS
-        } else {
-            &INTER_CODED_BLOCK_PATTERNS
+    fn coded_block_pattern(&mut self, is_intra: bool, _near: [u8; 2], has_chroma: bool) -> u32 {
+        let patterns: &[u8] = match (is_intra, has_chroma) {
+            (true, true) => &INTRA_CODED_BLOCK_PATTERNS,
+            (false, true) => &INTER_CODED_BLOCK_PATTERNS,
+            (true, false) => &INTRA_LUMA_PATTERNS,
+            (false, false) => &INTER_LUMA_PATTERNS,
         };
         // An invalid number stays invalid.
         let code = self.reader.unsigned();
@@ -159,10 +163,22 @@ impl Syntax for Cavlc<'_> {
     }
 
     #[inline]
-    fn block(&mut self, kind: BlockKind, context: usize, len: usize, mut place: impl FnMut(usize, i32)) -> Result<u8> {
+    fn block(
+        &mut self,
+        kind: BlockKind,
+        _plane: usize,
+        context: usize,
+        len: usize,
+        mut place: impl FnMut(usize, i32),
+    ) -> Result<u8> {
         const INVALID: crate::DecodeError = corrupt("invalid coefficients");
         let is_chroma_dc = kind == BlockKind::ChromaDc;
-        let token = read_coeff_token(self.reader.peek(), if is_chroma_dc { CHROMA_DC } else { context });
+        let is_tall = is_chroma_dc && len == 8;
+        let token = if is_tall {
+            read_tall_chroma_dc_token(self.reader.peek())
+        } else {
+            read_coeff_token(self.reader.peek(), if is_chroma_dc { CHROMA_DC } else { context })
+        };
         self.reader.skip(usize::from(token.len));
         let count = usize::from(token.coefficients);
         if token.len == 0 || count > len {
@@ -174,7 +190,9 @@ impl Syntax for Cavlc<'_> {
         let levels = self.levels(count, usize::from(token.trailing_ones))?;
         let mut zeros = 0;
         if count < len {
-            let (value, bits) = if is_chroma_dc {
+            let (value, bits) = if is_tall {
+                read_tall_chroma_dc_total_zeros(self.reader.peek(), token.coefficients)
+            } else if is_chroma_dc {
                 read_chroma_dc_total_zeros(self.reader.peek(), token.coefficients)
             } else {
                 read_total_zeros(self.reader.peek(), token.coefficients)
@@ -204,10 +222,9 @@ impl Syntax for Cavlc<'_> {
         Ok(token.coefficients)
     }
 
-    fn samples(&mut self, out: &mut [u8; PCM_LEN]) -> Result<()> {
-        let bytes = self.reader.aligned_bytes();
-        out.copy_from_slice(bytes.get(..PCM_LEN).ok_or(corrupt("truncated samples"))?);
-        self.reader.skip(8 * PCM_LEN);
+    fn samples(&mut self, depths: [u8; 2], out: &mut [u16]) -> Result<()> {
+        let len = read_samples(self.reader.aligned_bytes(), depths, out)?;
+        self.reader.skip(8 * len);
         Ok(())
     }
 

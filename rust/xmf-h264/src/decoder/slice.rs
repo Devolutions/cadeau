@@ -1,17 +1,18 @@
 use super::compensate::Weights;
 use super::deblock::PictureFilter;
+use super::deep;
 use super::direct::Direct;
 use super::factors::Factors;
 use super::intra::{mode_chroma, Available};
 use super::macroblock::{Kind, MacroblockInfo, Neighbors, VectorDifferences};
 use super::picture::{Motion, Picture};
 use super::references::List;
-use super::sets::{PictureSet, SequenceSet};
+use super::samples::{ChromaFormat, Sample, Target};
+use super::sets::{PictureSet, SampleFormat, SequenceSet};
 use super::slice_groups::MacroblockOrder;
 use super::slice_header::{SliceHeader, SliceKind};
-use super::syntax::{Syntax, PCM_LEN, PCM_TYPE};
+use super::syntax::{Syntax, MAX_PCM_LEN, PCM_TYPE};
 use super::vectors::Grid;
-use crate::common::intra::{predict_chroma, Around};
 use crate::common::memory::filled;
 use crate::common::tables::CHROMA_QP;
 use crate::error::{corrupt, DecodeError, Result};
@@ -34,8 +35,9 @@ pub struct Slice<'a> {
     pub direct: Option<Direct>,
 }
 
-/// Decodes the macroblocks of a slice.
-pub struct SliceDecoder<'a, S> {
+/// Decodes the macroblocks of a slice. The planes of its picture must have samples of type `P`, and the usual format with
+/// `IS_USUAL`.
+pub struct SliceDecoder<'a, S, P: Sample, const IS_USUAL: bool> {
     pub syntax: S,
     pub slice: &'a Slice<'a>,
     pub picture: &'a mut Picture,
@@ -44,6 +46,7 @@ pub struct SliceDecoder<'a, S> {
     pub differences: VectorDifferences,
     pub column_differences: Vec<VectorDifferences>,
     pub width: usize,
+    format: SampleFormat,
     /// The current macroblock: its address and its position in macroblocks.
     pub address: usize,
     pub position: [usize; 2],
@@ -52,17 +55,20 @@ pub struct SliceDecoder<'a, S> {
     /// For each list.
     pub motion: [Motion; 2],
     pub grids: [Grid; 2],
-    /// Quantizer of the luma.
+    /// Quantizer of the luma, plus the offset of its bit depth.
     pub qp: usize,
     /// Whether the last macroblock changed the quantizer.
     pub has_qp_changed: bool,
-    /// Transform coefficients: 16 luma blocks of 4x4 (or 4 of 8x8) in the order of the stream, then those of Cb and Cr.
+    /// Transform coefficients: 16 luma blocks of 4x4 (or 4 of 8x8) in the order of the stream, then those of Cb and Cr,
+    /// without a gap if these have fewer blocks.
     ///
     /// They are all 0 between two macroblocks.
-    pub coefficients: Box<[i16; 384]>,
+    pub coefficients: Box<[P::Coefficient; 768]>,
+    /// How many of them the format has.
+    pub coefficient_count: usize,
 }
 
-impl<'a, S: Syntax> SliceDecoder<'a, S> {
+impl<'a, S: Syntax, P: Sample, const IS_USUAL: bool> SliceDecoder<'a, S, P, IS_USUAL> {
     pub fn new(
         syntax: S,
         slice: &'a Slice<'a>,
@@ -70,6 +76,7 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
         infos: &'a mut [MacroblockInfo],
     ) -> Result<Self> {
         let width = slice.sequence.mb_width as usize;
+        let format = slice.sequence.format;
         let column_count = if S::IS_CABAC { width } else { 0 };
         Ok(Self {
             syntax,
@@ -79,16 +86,23 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
             differences: Default::default(),
             column_differences: filled(VectorDifferences::default(), column_count).ok_or(DecodeError::OutOfMemory)?,
             width,
+            format,
             address: 0,
             position: [0; 2],
             near: Neighbors::default(),
             info: MacroblockInfo::EMPTY,
             motion: [Motion::NONE; 2],
             grids: [Grid::default(), Grid::default()],
-            qp: slice.header.qp as usize,
+            qp: (slice.header.qp + format.qp_offset(0)) as usize,
             has_qp_changed: false,
-            coefficients: Box::new([0; 384]),
+            coefficients: Box::new([P::Coefficient::default(); 768]),
+            coefficient_count: 256 + 2 * chroma_len(format),
         })
+    }
+
+    #[inline(always)]
+    pub fn format(&self) -> SampleFormat {
+        self.format.known::<IS_USUAL>()
     }
 
     /// Decodes the whole slice. Returns its number of macroblocks.
@@ -130,11 +144,12 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
             self.macroblock()?;
         }
         self.syntax.check()?;
-        self.info.qp = if self.info.kind == Kind::Samples {
+        let qp = if self.info.kind == Kind::Samples {
             0
         } else {
-            self.qp as u8
+            self.qp as i32
         };
+        self.info.qp = (qp - self.format().qp_offset(0)) as i8;
         self.infos[address] = self.info;
         for (motions, motion) in self.picture.motion.iter_mut().zip(&self.motion) {
             if let Some(place) = motions.get_mut(address) {
@@ -222,41 +237,73 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
 
     /// A macroblock with its samples in the stream.
     fn samples(&mut self) -> Result<()> {
-        let mut samples = [0; PCM_LEN];
-        self.syntax.samples(&mut samples)?;
-        let [x, y] = self.position;
+        let chroma_len = match self.format().chroma {
+            ChromaFormat::Gray => 0,
+            _ => chroma_len(self.format()),
+        };
+        let mut samples = [0; MAX_PCM_LEN];
+        let samples = &mut samples[..256 + 2 * chroma_len];
+        self.syntax.samples(self.format().depths, samples)?;
         let (luma, chroma) = samples.split_at(256);
-        let (cb, cr) = chroma.split_at(64);
-        for (plane, (samples, size)) in self.picture.planes.iter_mut().zip([(luma, 16), (cb, 8), (cr, 8)]) {
-            let (start, stride) = (plane.position(x * size, y * size), plane.stride());
-            let rows = plane.samples_mut()[start..].chunks_mut(stride);
-            for (row, samples) in rows.zip(samples.chunks_exact(size)) {
-                row[..size].copy_from_slice(samples);
+        let (cb, cr) = chroma.split_at(chroma_len);
+        for (p, samples) in [luma, cb, cr].into_iter().enumerate() {
+            let width = if p == 0 {
+                16
+            } else {
+                self.format().chroma.block_size()[0]
+            };
+            let target = self.target(p);
+            let rows = target.samples[target.at..].chunks_mut(target.stride);
+            for (row, samples) in rows.zip(samples.chunks_exact(width)) {
+                for (out, &sample) in row.iter_mut().zip(samples) {
+                    *out = P::clip(sample.into(), target.depth);
+                }
             }
         }
         self.info.kind = Kind::Samples;
         self.info.pattern = 0x2f;
         self.info.dc_counts = [1; 3];
-        self.info.counts = [16; 24];
+        self.info.counts = [16; 48];
         self.has_qp_changed = false;
         Ok(())
     }
 
+    /// The macroblock in a plane.
+    #[inline(always)]
+    pub fn target(&mut self, plane: usize) -> Target<'_, P> {
+        Target::macroblock(self.picture, plane, self.position)
+    }
+
     /// Reads `mb_qp_delta`.
     pub fn read_qp(&mut self) -> Result<()> {
+        let offset = self.format().qp_offset(0);
         let difference = self.syntax.qp_difference(self.has_qp_changed.into());
-        if !(-26..=25).contains(&difference) {
+        if !(-26 - offset / 2..=25 + offset / 2).contains(&difference) {
             return Err(corrupt("invalid quantizer"));
         }
         self.has_qp_changed = difference != 0;
-        self.qp = (self.qp as i32 + difference + 52) as usize % 52;
+        let count = 52 + offset;
+        self.qp = ((self.qp as i32 + difference + count) % count) as usize;
         Ok(())
     }
 
-    /// Quantizer of Cb or Cr.
-    pub fn chroma_qp(&self, plane: usize) -> usize {
-        let qp = self.qp as i32 + self.slice.set.chroma_qp_offsets[plane - 1];
-        CHROMA_QP[qp.clamp(0, 51) as usize].into()
+    /// Quantizer of a plane, plus the offset of its bit depth.
+    #[inline(always)]
+    pub fn plane_qp(&self, plane: usize) -> usize {
+        match plane.checked_sub(1) {
+            None => self.qp,
+            Some(i) => {
+                let qp = self.qp as i32 - self.format().qp_offset(0);
+                let offset = self.format().qp_offset(plane);
+                (chroma_qp(qp + self.slice.set.chroma_qp_offsets[i], offset) + offset) as usize
+            }
+        }
+    }
+
+    /// Whether the macroblock has no transform.
+    #[inline(always)]
+    pub fn is_lossless(&self) -> bool {
+        self.slice.sequence.has_lossless && self.qp == 0
     }
 
     /// Whether the samples of a macroblock can be used for an intra prediction.
@@ -276,6 +323,9 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
 
     /// Reads the mode of the intra prediction of the chroma.
     pub fn read_chroma_mode(&mut self) -> Result<()> {
+        if !self.format().chroma.is_subsampled() {
+            return Ok(());
+        }
         let context = self.count_near(|near| near.chroma_mode != 0);
         let mode = self.syntax.chroma_mode(context);
         if mode > 3 {
@@ -285,14 +335,34 @@ impl<'a, S: Syntax> SliceDecoder<'a, S> {
         Ok(())
     }
 
+    /// Predicts the chroma in 4:2:0 and 4:2:2.
     pub fn predict_intra_chroma(&mut self, available: Available) -> Result<()> {
+        if !self.format().chroma.is_subsampled() {
+            return Ok(());
+        }
         let mode = mode_chroma(self.info.chroma_mode, available)?;
-        let [x, y] = self.position;
-        for plane in &mut self.picture.planes[1..] {
-            let (at, stride) = (plane.position(x * 8, y * 8), plane.stride());
-            let around = Around::<8>::new(plane.samples(), at, stride);
-            predict_chroma(mode, &around, &mut plane.samples_mut()[at..], stride);
+        let is_tall = self.format().chroma == ChromaFormat::Yuv422;
+        for plane in 1..3 {
+            let target = self.target(plane);
+            if is_tall {
+                deep::intra_chroma::<P, 16>(target, mode);
+            } else {
+                P::intra_chroma(target, mode);
+            }
         }
         Ok(())
     }
+}
+
+/// Number of samples of a macroblock in each chroma plane.
+fn chroma_len(format: SampleFormat) -> usize {
+    format.chroma.block_size().iter().product()
+}
+
+/// Quantizer of a chroma plane, for the one of the luma with the offset of the plane. `depth_offset` is the one of the bit
+/// depth, which makes lower quantizers possible.
+#[inline(always)]
+pub fn chroma_qp(qp: i32, depth_offset: i32) -> i32 {
+    let qp = qp.clamp(-depth_offset, 51);
+    usize::try_from(qp).map_or(qp, |qp| CHROMA_QP[qp].into())
 }

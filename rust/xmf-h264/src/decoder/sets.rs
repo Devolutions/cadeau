@@ -1,4 +1,5 @@
 use super::bits::BitReader;
+use super::samples::ChromaFormat;
 use crate::common::memory::filled;
 use crate::common::tables::{ZIGZAG_4X4, ZIGZAG_8X8};
 use crate::error::{corrupt, DecodeError, Result};
@@ -11,6 +12,9 @@ pub const MAX_REFERENCES: u32 = 16;
 pub struct SequenceSet {
     pub id: u8,
     pub profile: u8,
+    pub format: SampleFormat,
+    /// Whether the macroblocks with the lowest quantizer have no transform.
+    pub has_lossless: bool,
     pub scaling: Option<ScalingLists>,
     /// Number of bits of `frame_num`.
     pub frame_number_bits: u32,
@@ -26,6 +30,68 @@ pub struct SequenceSet {
     pub color: ColorInfo,
     /// How many pictures can precede another one in decoding order and follow it in output order.
     pub reordered: u32,
+}
+
+/// What the samples of a picture are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SampleFormat {
+    pub chroma: ChromaFormat,
+    /// Numbers of bits of the luma and of the chroma.
+    pub depths: [u8; 2],
+}
+
+impl SampleFormat {
+    /// The only format of most profiles.
+    pub const USUAL: Self = Self {
+        chroma: ChromaFormat::Yuv420,
+        depths: [8; 2],
+    };
+
+    /// The same format. With `IS_USUAL`, it must be [`USUAL`](Self::USUAL), and the compiler knows it. This makes the code of
+    /// the usual streams faster.
+    #[inline(always)]
+    pub fn known<const IS_USUAL: bool>(self) -> Self {
+        if IS_USUAL {
+            Self::USUAL
+        } else {
+            self
+        }
+    }
+
+    /// Number of bits of the samples of a plane.
+    #[inline(always)]
+    pub fn depth(self, plane: usize) -> u32 {
+        self.depths[usize::from(plane > 0)].into()
+    }
+
+    /// How much the range of the quantizer grows, for a plane with more than 8 bits.
+    #[inline(always)]
+    pub fn qp_offset(self, plane: usize) -> i32 {
+        6 * (self.depth(plane) as i32 - 8)
+    }
+
+    /// Whether the samples need more than a byte.
+    #[inline(always)]
+    pub fn is_deep(self) -> bool {
+        self.depths != [8; 2]
+    }
+
+    fn parse(reader: &mut BitReader<'_>) -> Result<Self> {
+        let chroma = match reader.unsigned_up_to(3, "invalid chroma format")? {
+            0 => ChromaFormat::Gray,
+            1 => ChromaFormat::Yuv420,
+            2 => ChromaFormat::Yuv422,
+            _ if reader.flag() => return Err(DecodeError::Unsupported("color planes in different slices")),
+            _ => ChromaFormat::Yuv444,
+        };
+        let mut depth = || Ok(8 + reader.unsigned_up_to(6, "invalid bit depth")? as u8);
+        let mut depths = [depth()?, depth()?];
+        if chroma == ChromaFormat::Gray {
+            // There is no chroma.
+            depths[1] = depths[0];
+        }
+        Ok(Self { chroma, depths })
+    }
 }
 
 /// How the output order of the pictures is written.
@@ -84,23 +150,21 @@ impl SequenceSet {
         let level = reader.bits(8);
         let id = reader.unsigned_up_to(31, "invalid sequence parameter set id")? as u8;
         let mut scaling = None;
+        let mut format = SampleFormat::USUAL;
+        let mut has_lossless = false;
         if matches!(
             profile,
             100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
         ) {
-            if reader.unsigned_up_to(3, "invalid chroma format")? != 1 {
-                return Err(DecodeError::Unsupported("chroma format other than 4:2:0"));
+            format = SampleFormat::parse(&mut reader)?;
+            #[cfg(not(feature = "deep-color"))]
+            if format.is_deep() {
+                return Err(DecodeError::Unsupported("more than 8 bits per sample"));
             }
-            for _ in 0..2 {
-                if reader.unsigned_up_to(6, "invalid bit depth")? != 0 {
-                    return Err(DecodeError::Unsupported("more than 8 bits per sample"));
-                }
-            }
+            has_lossless = reader.flag();
             if reader.flag() {
-                return Err(DecodeError::Unsupported("lossless macroblocks"));
-            }
-            if reader.flag() {
-                scaling = Some(WrittenLists::parse(&mut reader, true)?.complete(&ScalingLists::DEFAULT));
+                let count = ScalingLists::count_8x8(format.chroma);
+                scaling = Some(WrittenLists::parse(&mut reader, count)?.complete(&ScalingLists::DEFAULT));
             }
         }
         let frame_number_bits = reader.unsigned_up_to(12, "invalid size of the frame number")? + 4;
@@ -128,13 +192,19 @@ impl SequenceSet {
         }
         let mut crop = Crop::default();
         if reader.flag() {
-            let unit = if allows_fields { 4 } else { 2 };
+            // The unit is a sample of the chroma, or of a field.
+            let [across, down] = match format.chroma {
+                ChromaFormat::Gray | ChromaFormat::Yuv444 => [1, 1],
+                ChromaFormat::Yuv422 => [2, 1],
+                ChromaFormat::Yuv420 => [2, 2],
+            };
+            let down = if allows_fields { 2 * down } else { down };
             let mut side = |size, unit| Ok(unit * reader.unsigned_up_to(size / unit, "invalid cropping")?);
             crop = Crop {
-                left: side(mb_width * 16, 2)?,
-                right: side(mb_width * 16, 2)?,
-                top: side(mb_height * 16, unit)?,
-                bottom: side(mb_height * 16, unit)?,
+                left: side(mb_width * 16, across)?,
+                right: side(mb_width * 16, across)?,
+                top: side(mb_height * 16, down)?,
+                bottom: side(mb_height * 16, down)?,
             };
             if crop.left + crop.right >= mb_width * 16 || crop.top + crop.bottom >= mb_height * 16 {
                 return Err(corrupt("invalid cropping"));
@@ -157,6 +227,8 @@ impl SequenceSet {
         Ok(Self {
             id,
             profile,
+            format,
+            has_lossless,
             scaling,
             frame_number_bits,
             order,
@@ -293,41 +365,51 @@ impl Usability {
 pub struct ScalingLists {
     /// Intra Y, Cb and Cr, then inter Y, Cb and Cr.
     pub blocks_4x4: [[u8; 16]; 6],
-    /// Intra Y, then inter Y.
-    pub blocks_8x8: [[u8; 64]; 2],
+    /// Intra and inter Y, then the same for Cb and for Cr. Only 4:4:4 uses the last four.
+    pub blocks_8x8: [[u8; 64]; 6],
 }
 
 impl ScalingLists {
     /// The lists of streams that do not have any.
     pub const FLAT: Self = Self {
         blocks_4x4: [[16; 16]; 6],
-        blocks_8x8: [[16; 64]; 2],
+        blocks_8x8: [[16; 64]; 6],
     };
 
     /// The lists that replace missing ones.
     pub const DEFAULT: Self = Self {
         blocks_4x4: [INTRA_4X4, INTRA_4X4, INTRA_4X4, INTER_4X4, INTER_4X4, INTER_4X4],
-        blocks_8x8: [INTRA_8X8, INTER_8X8],
+        blocks_8x8: [INTRA_8X8, INTER_8X8, INTRA_8X8, INTER_8X8, INTRA_8X8, INTER_8X8],
     };
+
+    /// Number of lists for blocks of 8x8 that a stream has.
+    pub fn count_8x8(chroma: ChromaFormat) -> usize {
+        if chroma == ChromaFormat::Yuv444 {
+            6
+        } else {
+            2
+        }
+    }
 }
 
 /// Scaling lists as they are in the stream. Those that are missing depend on others.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WrittenLists {
     blocks_4x4: [Option<[u8; 16]>; 6],
-    blocks_8x8: [Option<[u8; 64]>; 2],
+    blocks_8x8: [Option<[u8; 64]>; 6],
 }
 
 impl WrittenLists {
-    fn parse(reader: &mut BitReader<'_>, has_8x8: bool) -> Result<Self> {
+    /// Reads the lists of the blocks of 4x4, and `count_8x8` others.
+    fn parse(reader: &mut BitReader<'_>, count_8x8: usize) -> Result<Self> {
         let mut lists = Self::default();
         for (i, list) in lists.blocks_4x4.iter_mut().enumerate() {
             if reader.flag() {
                 *list = Some(read_list(reader, &ZIGZAG_4X4)?.unwrap_or(ScalingLists::DEFAULT.blocks_4x4[i]));
             }
         }
-        for (i, list) in lists.blocks_8x8.iter_mut().enumerate() {
-            if has_8x8 && reader.flag() {
+        for (i, list) in lists.blocks_8x8[..count_8x8].iter_mut().enumerate() {
+            if reader.flag() {
                 *list = Some(read_list(reader, &ZIGZAG_8X8)?.unwrap_or(ScalingLists::DEFAULT.blocks_8x8[i]));
             }
         }
@@ -345,8 +427,10 @@ impl WrittenLists {
             }
         }
         for (i, list) in self.blocks_8x8.iter().enumerate() {
-            if let Some(list) = list {
-                lists.blocks_8x8[i] = *list;
+            match list {
+                Some(list) => lists.blocks_8x8[i] = *list,
+                None if i >= 2 => lists.blocks_8x8[i] = lists.blocks_8x8[i - 2],
+                None => {}
             }
         }
         lists
@@ -412,7 +496,12 @@ pub struct PictureSet {
     pub has_redundant_pictures: bool,
     pub transform_8x8: bool,
     pub scaling: Option<WrittenLists>,
+    /// The format that these parameters are for, if they depend on it.
+    pub chroma: Option<ChromaFormat>,
 }
+
+/// `QpBdOffset` for 14 bits.
+const MAX_QP_OFFSET: i32 = 36;
 
 /// How the predictions of B slices are weighted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,7 +546,8 @@ pub enum ChangingMap {
 }
 
 impl PictureSet {
-    pub fn parse(mut reader: BitReader<'_>) -> Result<Self> {
+    /// `chroma_of` gives the format of the sequence parameter set with an id.
+    pub fn parse(mut reader: BitReader<'_>, chroma_of: impl Fn(u8) -> ChromaFormat) -> Result<Self> {
         let id = reader.unsigned_up_to(255, "invalid picture parameter set id")? as u8;
         let sequence_id = reader.unsigned_up_to(31, "invalid sequence parameter set id")? as u8;
         let uses_cabac = reader.flag();
@@ -480,7 +570,8 @@ impl PictureSet {
             2 => WeightsB::Implicit,
             _ => return Err(corrupt("invalid weights")),
         };
-        let qp = 26 + reader.signed_between(-26, 25, "invalid quantizer")?;
+        // The slices check it. It can be negative with more than 8 bits.
+        let qp = 26 + reader.signed_between(-26 - MAX_QP_OFFSET, 25, "invalid quantizer")?;
         reader.signed_between(-26, 25, "invalid quantizer")?;
         let chroma_qp_offset = reader.signed_between(-12, 12, "invalid quantizer")?;
         let has_filter_parameters = reader.flag();
@@ -502,12 +593,19 @@ impl PictureSet {
             has_redundant_pictures,
             transform_8x8: false,
             scaling: None,
+            chroma: None,
         };
         reader.check()?;
         if reader.has_more() {
             set.transform_8x8 = reader.flag();
             if reader.flag() {
-                set.scaling = Some(WrittenLists::parse(&mut reader, set.transform_8x8)?);
+                let mut count = 0;
+                if set.transform_8x8 {
+                    let chroma = chroma_of(sequence_id);
+                    count = ScalingLists::count_8x8(chroma);
+                    set.chroma = Some(chroma);
+                }
+                set.scaling = Some(WrittenLists::parse(&mut reader, count)?);
             }
             set.chroma_qp_offsets[1] = reader.signed_between(-12, 12, "invalid quantizer")?;
             reader.check()?;

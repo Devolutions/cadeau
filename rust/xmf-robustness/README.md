@@ -21,6 +21,7 @@ the absence of a panic:
 | --------------------------------------- | --------------------------------------------------------------------------------- |
 | `vp8`, `vp9`, `av1`, `h264`             | Sequences of packets, with changes of size, flushes, and 1 to 4 threads           |
 | `h264-low-delay`                        | The same packets for the decoder that gives each picture at once                  |
+| `h264-formats`                          | Packets with any chroma format and up to 14 bits, without loss too                |
 | `h264-desktop`                          | Drawing on a screen with right and wrong hints, and what the decoder shows of it  |
 | `desktop-encoder`                       | The same with 4:2:0 and 4:4:4 colors, lost packets and pictures of the caller     |
 | `desktop-joiner`                        | Drawing areas from any packets and pictures, with any size                        |

@@ -23,12 +23,13 @@ use crate::{seeds, Target};
 pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
 
 /// All the targets.
-pub static TARGETS: [Target; 38] = [
+pub static TARGETS: [Target; 39] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
     Target::new("h264", seeds::h264, video::h264),
     Target::new("h264-low-delay", seeds::h264, video::h264_low_delay),
+    Target::new("h264-formats", seeds::h264_formats, video::h264_formats),
     Target::new("h264-desktop", seeds::h264_desktop, desktop::desktop),
     Target::new("desktop-encoder", seeds::desktop_encoder, remote::encoder),
     Target::new("desktop-joiner", seeds::desktop_joiner, remote::joiner),

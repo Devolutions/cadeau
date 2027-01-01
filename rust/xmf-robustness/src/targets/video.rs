@@ -147,6 +147,7 @@ impl Decoder for H264LowDelay {
         Self(xmf_h264::Decoder::new(xmf_h264::DecoderConfig {
             max_frame_pixels,
             low_delay: true,
+            ..xmf_h264::DecoderConfig::default()
         }))
     }
 
@@ -156,6 +157,52 @@ impl Decoder for H264LowDelay {
 
     fn next_picture(&mut self) -> Option<Picture> {
         self.0.next_frame().map(|frame| picture!(&frame))
+    }
+
+    fn flush(&mut self) {
+        self.0.flush();
+    }
+
+    fn configure(&mut self, settings: &[u8]) -> bool {
+        self.0.configure(settings).is_ok()
+    }
+}
+
+/// The H.264 decoder that accepts every format.
+struct H264Formats(xmf_h264::Decoder);
+
+impl Decoder for H264Formats {
+    fn new(_threads: usize, max_frame_pixels: u64) -> Self {
+        Self(xmf_h264::Decoder::new(xmf_h264::DecoderConfig {
+            max_frame_pixels,
+            any_format: true,
+            ..xmf_h264::DecoderConfig::default()
+        }))
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> bool {
+        self.0.decode(packet).is_ok()
+    }
+
+    fn next_picture(&mut self) -> Option<Picture> {
+        let frame = self.0.next_frame()?;
+        let Some(planes) = frame.deep_planes() else {
+            return Some(picture!(&frame));
+        };
+        let depths = frame.bit_depths();
+        let mut hasher = DefaultHasher::new();
+        for (plane, depth) in planes.iter().zip([depths[0], depths[1], depths[1]]) {
+            assert_eq!(plane.rows().len(), plane.height() as usize);
+            for row in plane.rows() {
+                assert!(row.iter().all(|sample| sample >> depth == 0), "samples of {depth} bits");
+                row.hash(&mut hasher);
+            }
+        }
+        Some(Picture {
+            width: frame.width(),
+            height: frame.height(),
+            hash: hasher.finish(),
+        })
     }
 
     fn flush(&mut self) {
@@ -250,3 +297,4 @@ target!(vp9, xmf_vp9::Decoder);
 target!(av1, xmf_av1::Decoder);
 target!(h264, xmf_h264::Decoder);
 target!(h264_low_delay, H264LowDelay);
+target!(h264_formats, H264Formats);

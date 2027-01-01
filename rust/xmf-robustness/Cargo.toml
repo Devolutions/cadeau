@@ -18,7 +18,7 @@ workspace = true
 xmf-av1 = { path = "../xmf-av1" }
 xmf-color = { path = "../xmf-color" }
 xmf-desktop = { path = "../xmf-desktop" }
-xmf-h264 = { path = "../xmf-h264" }
+xmf-h264 = { path = "../xmf-h264", features = ["deep-color"] }
 xmf-image = { path = "../xmf-image" }
 xmf-media = { path = "../xmf-media" }
 xmf-bitstream = { path = "../xmf-bitstream" }

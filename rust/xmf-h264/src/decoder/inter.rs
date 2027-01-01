@@ -1,8 +1,10 @@
 //! The macroblocks with predictions from other pictures.
 
 use super::compensate::{compensate, Area};
+use super::deep::Differences;
 use super::macroblock::{b_partitions, Kind, Lists, MacroblockInfo, Shape, SubType};
 use super::picture::{Motion, Vector};
+use super::samples::Sample;
 use super::slice::SliceDecoder;
 use super::slice_header::SliceKind;
 use super::syntax::Syntax;
@@ -16,7 +18,7 @@ fn quarter_position(quarter: usize) -> [usize; 2] {
     [quarter % 2 * 2, quarter / 2 * 2]
 }
 
-impl<S: Syntax> SliceDecoder<'_, S> {
+impl<S: Syntax, P: Sample, const IS_USUAL: bool> SliceDecoder<'_, S, P, IS_USUAL> {
     fn load_grids(&mut self) {
         let lists = if self.slice.header.kind == SliceKind::B { 2 } else { 1 };
         for (grid, motion) in self.grids[..lists].iter_mut().zip(&self.picture.motion) {
@@ -351,8 +353,11 @@ impl<S: Syntax> SliceDecoder<'_, S> {
             position: [self.position[0] * 16 + x * 4, self.position[1] * 16 + y * 4],
             size: size.map(|size| size * 4),
         };
-        compensate(
-            &mut self.picture.planes,
+        let format = self.format();
+        let planes = P::planes_mut(&mut self.picture.planes).expect("the planes have this type");
+        compensate::<P, IS_USUAL>(
+            planes,
+            format,
             area,
             &self.motion,
             y * 4 + x,
@@ -374,7 +379,7 @@ impl<S: Syntax> SliceDecoder<'_, S> {
         }
         self.read_qp()?;
         self.read_luma(pattern, false)?;
-        self.add_luma(pattern);
+        self.add_luma(pattern, Differences::None);
         self.chroma(pattern, false)?;
         self.clear(true);
         Ok(())

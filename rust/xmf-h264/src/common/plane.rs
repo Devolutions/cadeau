@@ -12,17 +12,17 @@ pub const CHROMA_PADDING: usize = LUMA_PADDING / 2;
 /// Alignment of the stride.
 const STRIDE_ALIGNMENT: usize = 32;
 
-/// Samples of 8 bits with a border around the picture, which motion vectors can refer to.
+/// Samples with a border around the picture, which motion vectors can refer to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plane {
-    samples: Vec<u8>,
+pub struct Plane<P = u8> {
+    samples: Vec<P>,
     stride: usize,
     width: usize,
     height: usize,
     padding: usize,
 }
 
-impl Plane {
+impl<P: Copy + Default> Plane<P> {
     /// Creates a black plane of this size, without the border. Returns `None` if there is not enough memory.
     pub fn new(width: usize, height: usize, padding: usize) -> Option<Self> {
         let stride = width
@@ -31,7 +31,7 @@ impl Plane {
             * STRIDE_ALIGNMENT;
         let len = height.checked_add(2 * padding)?.checked_mul(stride)?;
         Some(Plane {
-            samples: filled(0, len)?,
+            samples: filled(P::default(), len)?,
             stride,
             width,
             height,
@@ -41,12 +41,12 @@ impl Plane {
 
     /// All the samples, with the border.
     #[inline]
-    pub fn samples(&self) -> &[u8] {
+    pub fn samples(&self) -> &[P] {
         &self.samples
     }
 
     #[inline]
-    pub fn samples_mut(&mut self) -> &mut [u8] {
+    pub fn samples_mut(&mut self) -> &mut [P] {
         &mut self.samples
     }
 
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn border_repeats_the_nearest_sample() {
-        let mut plane = Plane::new(16, 32, CHROMA_PADDING).expect("the plane is small");
+        let mut plane = Plane::<u8>::new(16, 32, CHROMA_PADDING).expect("the plane is small");
         assert_eq!(plane.stride() % STRIDE_ALIGNMENT, 0);
         for (y, x) in (0..32).flat_map(|y| (0..16).map(move |x| (y, x))) {
             let position = plane.position(x, y);
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn too_large_plane_is_refused() {
-        assert_eq!(Plane::new(usize::MAX - 64, 1, 32), None);
-        assert_eq!(Plane::new(usize::MAX / 4, 16, 32), None);
+        assert_eq!(Plane::<u8>::new(usize::MAX - 64, 1, 32), None);
+        assert_eq!(Plane::<u8>::new(usize::MAX / 4, 16, 32), None);
     }
 }

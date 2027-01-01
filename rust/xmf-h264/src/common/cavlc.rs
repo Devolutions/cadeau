@@ -89,6 +89,27 @@ pub static CHROMA_DC_TOTAL_ZEROS: [[Code; 4]; 4] = [
     [(1, 1), (0, 1), (0, 0), (0, 0)],
 ];
 
+/// `coeff_token` for the DC coefficients of the chroma in 4:2:2.
+#[rustfmt::skip]
+pub static TALL_CHROMA_DC_TOKENS: [[Code; 4]; 9] = [
+    [(1, 1), (0, 0), (0, 0), (0, 0)], [(15, 7), (1, 2), (0, 0), (0, 0)], [(14, 7), (13, 7), (1, 3), (0, 0)],
+    [(7, 9), (12, 7), (11, 7), (1, 5)], [(6, 9), (5, 9), (10, 7), (1, 6)], [(7, 10), (6, 10), (4, 9), (9, 7)],
+    [(7, 11), (6, 11), (5, 10), (8, 7)], [(7, 12), (6, 12), (5, 11), (4, 10)], [(7, 13), (5, 12), (4, 12), (4, 11)],
+];
+
+/// `total_zeros` for these coefficients, by number of coefficients from 1 to 7.
+#[rustfmt::skip]
+pub static TALL_CHROMA_DC_TOTAL_ZEROS: [[Code; 8]; 8] = [
+    [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+    [(1, 1), (2, 3), (3, 3), (2, 4), (3, 4), (1, 4), (1, 5), (0, 5)],
+    [(0, 3), (1, 2), (1, 3), (4, 3), (5, 3), (6, 3), (7, 3), (0, 0)],
+    [(0, 3), (1, 3), (1, 2), (2, 2), (6, 3), (7, 3), (0, 0), (0, 0)],
+    [(6, 3), (0, 2), (1, 2), (2, 2), (7, 3), (0, 0), (0, 0), (0, 0)],
+    [(0, 2), (1, 2), (2, 2), (3, 2), (0, 0), (0, 0), (0, 0), (0, 0)],
+    [(0, 2), (1, 2), (1, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+    [(0, 1), (1, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+];
+
 /// `run_before` by number of zeros left (7 for those above 6) and by value.
 #[rustfmt::skip]
 pub static RUNS_BEFORE: [[Code; 15]; 8] = [
@@ -179,6 +200,33 @@ static CHROMA_DC_TOKENS: [Token; 256] = {
     }
     tokens
 };
+
+/// Finds the code at the start of `bits` in a short table. Returns its index.
+fn find(bits: u32, codes: &[Code]) -> Option<usize> {
+    codes
+        .iter()
+        .position(|&(code, len)| len != 0 && bits >> (32 - u32::from(len)) == u32::from(code))
+}
+
+/// Reads `coeff_token` for the DC coefficients of the chroma in 4:2:2.
+pub fn read_tall_chroma_dc_token(bits: u32) -> Token {
+    for (coefficients, codes) in TALL_CHROMA_DC_TOKENS.iter().enumerate() {
+        if let Some(trailing_ones) = find(bits, codes) {
+            return Token {
+                len: codes[trailing_ones].1,
+                coefficients: coefficients as u8,
+                trailing_ones: trailing_ones as u8,
+            };
+        }
+    }
+    NO_TOKEN
+}
+
+/// Reads `total_zeros` for 1 to 7 of these coefficients. Returns the value and the length of its code.
+pub fn read_tall_chroma_dc_total_zeros(bits: u32, coefficients: u8) -> (u8, u8) {
+    let codes = &TALL_CHROMA_DC_TOTAL_ZEROS[usize::from(coefficients & 7)];
+    find(bits, codes).map_or((0, 0), |zeros| (zeros as u8, codes[zeros].1))
+}
 
 /// Reads `coeff_token` from the next bits of the stream, the first one being the highest.
 #[inline(always)]
@@ -297,6 +345,30 @@ pub fn read_run_before(bits: u32, zeros_left: u8) -> (u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every sequence of bits starts with one code, except a few that start with many zeros.
+    #[test]
+    fn codes_of_tall_chroma_are_complete() {
+        let space = |codes: &[Code]| -> u32 {
+            let lens = codes.iter().filter(|(_, len)| *len != 0);
+            lens.map(|(_, len)| 1 << (13 - len)).sum()
+        };
+        let is_ambiguous = |codes: &[Code]| {
+            let codes: Vec<_> = codes.iter().filter(|(_, len)| *len != 0).collect();
+            codes.iter().enumerate().any(|(i, &&(a, a_len))| {
+                let starts_with =
+                    |&&(b, b_len): &&Code| b_len >= a_len && u32::from(b) >> (b_len - a_len) == u32::from(a);
+                codes.iter().enumerate().any(|(j, b)| i != j && starts_with(b))
+            })
+        };
+        let tokens = TALL_CHROMA_DC_TOKENS.concat();
+        assert!(!is_ambiguous(&tokens));
+        assert_eq!(space(&tokens), (1 << 13) - 7);
+        for codes in &TALL_CHROMA_DC_TOTAL_ZEROS[1..] {
+            assert!(!is_ambiguous(codes));
+            assert_eq!(space(codes), 1 << 13);
+        }
+    }
 
     /// The bits of a code, then ones or zeros.
     fn bits_of((code, len): Code) -> [u32; 2] {

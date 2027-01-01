@@ -13,10 +13,12 @@ use super::nal::{Configuration, Framing, Unit, UnitKind, Units};
 use super::order::{OrderCounter, Output, OutputOrder};
 use super::picture::{Motion, Picture, Pool};
 use super::references::References;
-use super::sets::{PictureSet, SequenceSet, WeightsB};
+use super::samples::{with_planes, ChromaFormat, Sample};
+use super::sets::{PictureSet, SampleFormat, ScalingLists, SequenceSet, WeightsB};
 use super::slice::{Slice, SliceDecoder};
 use super::slice_groups::MacroblockOrder;
 use super::slice_header::{Marking, PictureIdentity, SliceHeader, SliceKind};
+use crate::common::plane::Plane;
 use crate::error::{corrupt, DecodeError, Result};
 
 /// How many pictures can be ready while there are others in the same packet, which is not usual. Each one can come from a
@@ -44,7 +46,11 @@ impl ParameterSets {
                 }
             }
             UnitKind::PictureSet => {
-                let set = PictureSet::parse(payload.reader())?;
+                let chroma_of = |id| {
+                    let sequence = self.sequences.iter().find(|set| set.id == id);
+                    sequence.map_or(ChromaFormat::Yuv420, |set| set.format.chroma)
+                };
+                let set = PictureSet::parse(payload.reader(), chroma_of)?;
                 match self.pictures.iter_mut().find(|other| other.id == set.id) {
                     Some(other) => *other = Arc::new(set),
                     None => self.pictures.push(Arc::new(set)),
@@ -65,8 +71,38 @@ impl ParameterSets {
             .iter()
             .find(|set| set.id == picture.sequence_id)
             .ok_or(MISSING)?;
+        let has_other_lists =
+            |chroma| ScalingLists::count_8x8(chroma) != ScalingLists::count_8x8(sequence.format.chroma);
+        if picture.chroma.is_some_and(has_other_lists) {
+            return Err(corrupt("picture parameter set for another chroma format"));
+        }
         Ok((Arc::clone(sequence), Arc::clone(picture)))
     }
+}
+
+/// Refuses the formats that a caller may not expect, unless it asked for them.
+fn check_format(format: SampleFormat, any_format: bool) -> Result<()> {
+    if format.is_deep() && !(any_format && cfg!(feature = "deep-color")) {
+        return Err(DecodeError::Unsupported("more than 8 bits per sample"));
+    }
+    let has_others = cfg!(feature = "chroma-formats");
+    match format.chroma {
+        ChromaFormat::Yuv420 => Ok(()),
+        ChromaFormat::Gray if has_others => Ok(()),
+        _ if any_format && has_others => Ok(()),
+        _ => Err(DecodeError::Unsupported("chroma format other than 4:2:0")),
+    }
+}
+
+fn fill_with_gray(picture: &mut Picture) {
+    fn fill<P: Sample>(planes: &mut [Plane<P>; 3], format: SampleFormat) {
+        for (i, plane) in planes.iter_mut().enumerate() {
+            let depth = format.depth(i);
+            plane.samples_mut().fill(P::clip(1 << (depth - 1), depth));
+        }
+    }
+    let format = picture.format;
+    with_planes!(&mut picture.planes, planes => fill(planes, format));
 }
 
 /// Decodes the macroblocks of a slice, which are after its header. Returns their number.
@@ -77,11 +113,30 @@ fn decode_macroblocks(
     infos: &mut [MacroblockInfo],
     filter: Option<&mut PictureFilter>,
 ) -> Result<usize> {
+    #[cfg(feature = "deep-color")]
+    if slice.sequence.format.is_deep() {
+        return decode_samples::<u16, false>(reader, slice, picture, infos, filter);
+    }
+    #[cfg(feature = "chroma-formats")]
+    if slice.sequence.format != SampleFormat::USUAL {
+        return decode_samples::<u8, false>(reader, slice, picture, infos, filter);
+    }
+    decode_samples::<u8, true>(reader, slice, picture, infos, filter)
+}
+
+fn decode_samples<P: Sample, const IS_USUAL: bool>(
+    reader: BitReader<'_>,
+    slice: &Slice<'_>,
+    picture: &mut Picture,
+    infos: &mut [MacroblockInfo],
+    filter: Option<&mut PictureFilter>,
+) -> Result<usize> {
     if slice.set.uses_cabac {
-        let syntax = Cabac::new(reader, slice.header.cabac_model, slice.header.qp);
-        SliceDecoder::new(syntax, slice, picture, infos)?.decode(filter)
+        let is_444 = slice.sequence.format.chroma == ChromaFormat::Yuv444;
+        let syntax = Cabac::new(reader, slice.header.cabac_model, slice.header.qp, is_444);
+        SliceDecoder::<_, P, IS_USUAL>::new(syntax, slice, picture, infos)?.decode(filter)
     } else {
-        SliceDecoder::new(Cavlc::new(reader), slice, picture, infos)?.decode(filter)
+        SliceDecoder::<_, P, IS_USUAL>::new(Cavlc::new(reader), slice, picture, infos)?.decode(filter)
     }
 }
 
@@ -169,6 +224,8 @@ pub struct StreamDecoder {
     max_frame_pixels: u64,
     /// Whether the pictures are ready in decoding order.
     low_delay: bool,
+    /// Whether the formats that few programs expect are accepted.
+    any_format: bool,
     framing: Framing,
     sets: ParameterSets,
     /// The sequence parameter set of the last IDR picture, or `None` if the next picture must be one, or a recovery
@@ -193,10 +250,11 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
-    pub fn new(max_frame_pixels: u64, low_delay: bool) -> Self {
+    pub fn new(max_frame_pixels: u64, low_delay: bool, any_format: bool) -> Self {
         Self {
             max_frame_pixels,
             low_delay,
+            any_format,
             framing: Framing::StartCodes,
             sets: ParameterSets::default(),
             active: None,
@@ -335,8 +393,9 @@ impl StreamDecoder {
         let (_, _, _, order) = self.order.as_ref().expect("the order was set");
 
         let scaling = set.scaling_lists(&sequence);
-        if !self.factors.as_ref().is_some_and(|factors| factors.are_for(&scaling)) {
-            self.factors = Some(Factors::new(&scaling)?);
+        let are_right = |factors: &Factors| factors.are_for(&scaling, sequence.format);
+        if !self.factors.as_ref().is_some_and(are_right) {
+            self.factors = Some(Factors::new(&scaling, sequence.format)?);
         }
         let factors = self.factors.as_ref().expect("the factors were set");
 
@@ -386,6 +445,7 @@ impl StreamDecoder {
             return Err(DecodeError::KeyFrameRequired);
         }
         if header.picture.idr.is_some() || starts_late {
+            check_format(sequence.format, self.any_format)?;
             let pixels = u64::from(sequence.mb_width * 16) * u64::from(sequence.mb_height * 16);
             if pixels > self.max_frame_pixels {
                 let [width, height] = sequence.visible_size();
@@ -426,9 +486,7 @@ impl StreamDecoder {
             });
             // The pictures before the start.
             let mut missing = self.pool.take(sequence)?;
-            for plane in &mut missing.planes {
-                plane.samples_mut().fill(0x80);
-            }
+            fill_with_gray(&mut missing);
             missing.motion[0].fill(Motion::NONE);
             missing.slot_ids.clear();
             missing.order = picture.order.saturating_sub(1);
@@ -468,9 +526,7 @@ impl StreamDecoder {
         let [width, height] = [sequence.mb_width as usize, sequence.mb_height as usize];
         filter.filter_until(height, &mut picture, &self.infos, width);
         if identity.is_reference {
-            for plane in &mut picture.planes {
-                plane.extend_borders();
-            }
+            with_planes!(&mut picture.planes, planes => planes.iter_mut().for_each(|plane| plane.extend_borders()));
         }
         let is_right = self
             .recovery

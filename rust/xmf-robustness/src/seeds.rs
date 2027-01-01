@@ -79,6 +79,10 @@ pub(crate) mod clean {
     pub(crate) fn h264_low_delay() -> Vec<Vec<u8>> {
         h264()
     }
+
+    pub(crate) fn h264_formats() -> Vec<Vec<u8>> {
+        start(h264_packets("xmf-h264", "deep_formats.264"))
+    }
 }
 
 /// Makes inputs from the packets of streams: a whole one, its first packet, and its start with other options.
@@ -235,6 +239,23 @@ pub(crate) fn h264() -> Vec<Seed> {
         seeds.push(writer.into_seed());
     }
     seeds
+}
+
+/// Short streams in many formats. Each one starts with its parameter sets.
+pub(crate) fn h264_formats() -> Vec<Seed> {
+    let mut all: Vec<Vec<Vec<u8>>> = Vec::new();
+    for name in ["formats.264", "deep_formats.264"] {
+        for packet in h264_packets("xmf-h264", name) {
+            let has_sequence = packet
+                .windows(4)
+                .any(|bytes| bytes[..3] == [0, 0, 1] && bytes[3] & 31 == 7);
+            if has_sequence || all.is_empty() {
+                all.push(Vec::new());
+            }
+            all.last_mut().expect("it has a stream").push(packet);
+        }
+    }
+    streams(&all)
 }
 
 /// Returns the packets of a file of `opus_demo`.
