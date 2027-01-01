@@ -186,6 +186,50 @@ const checks = {
     await copy("repair-pictures.webm", async (output) => module.repairPictures(await open("truncated.webm"), output));
   },
 
+  async desktop({ module, file, add }) {
+    const [width, height] = [160, 96];
+    const size = width * height * 4;
+    const film = await file("pictures.rgba");
+    for (const colors of ["yuv420", "yuv444", "yuv444v2"]) {
+      const options = new module.H264EncoderOptions(width, height);
+      options.colors = colors;
+      options.bitrate = colors === "yuv444" ? 800 : undefined;
+      const encoder = new module.H264Encoder(options);
+      // One decodes the packets, and the other gets the pictures of another decoder.
+      const joiners = [0, 1].map(() => new module.H264Joiner(width, height, colors));
+      const planes = splitPackets(await file(`planes-${colors}`));
+      const packets = [];
+      let pictureSize;
+      for (let step = 0; step < 8; step += 1) {
+        if (step === 0 || step === 5) {
+          const start = (step / 5) * size;
+          encoder.putPixels(film.slice(start, start + size), 0, 0, width, height);
+        } else if (step === 1 || step === 2) {
+          encoder.putPixels(film.slice(step * size, step * size + width * 30 * 4), 0, 20 * step, width, 30);
+        } else if (step === 3) {
+          encoder.moveArea(5, 10, 21, 2, 100, 70);
+        } else if (step === 4 || step === 7) {
+          encoder.setSecondPicture(step === 4 ? "never" : "together");
+        }
+        encoder.encode(150 * step, step === 6);
+        for (let packet = encoder.nextPacket(); packet; packet = encoder.nextPacket()) {
+          const { isSecond, isKeyFrame, quantizer, areas } = packet;
+          const data = packet.takeData();
+          packets.push(new Uint8Array(new Uint32Array([isSecond, isKeyFrame, quantizer, ...areas]).buffer), data);
+          joiners[0].decode(data, isSecond, areas);
+          const info = module.h264PacketInfo(data);
+          if (info.codec) {
+            pictureSize = [info.width, info.height];
+          }
+          joiners[1].setPicture(isSecond, "I420", ...pictureSize, planes.shift());
+          joiners[1].draw(isSecond, areas);
+        }
+      }
+      add(`desktop-${colors}`, joinPackets(packets));
+      joiners.forEach((joiner) => add(`desktop-${colors}.rgba`, joiner.pixels(0, 0, width, height)));
+    }
+  },
+
   async encode({ module, file, add }) {
     const size = 160 * 96 * 4;
     const pictures = await file("pictures.rgba");

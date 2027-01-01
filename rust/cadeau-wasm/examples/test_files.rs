@@ -1,7 +1,7 @@
 //! Makes recordings, and what the native build makes of them, for `web/check-modules.mjs`. The modules must make the same bytes.
 //!
 //! ```sh
-//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write -- FOLDER
+//! cargo run --release -p cadeau-wasm --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write,desktop -- FOLDER
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::similar_names)] // As in a test.
@@ -20,6 +20,9 @@ use std::fs;
 use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use cadeau_wasm::desktop::{
+    AuxiliaryPicture, H264Colors, H264Encoder, H264EncoderConfig, H264Joiner, MainChroma, Rect,
+};
 use cadeau_wasm::pictures::{hide_outside_of_disc, Content};
 use cadeau_wasm::pixels::{swap_red_blue, PixelFormat};
 use cadeau_wasm::{
@@ -544,6 +547,79 @@ fn encode(folder: &Folder) {
     folder.write("packets-opus", &file);
 }
 
+/// Sends a screen with each kind of colors. The page does the same with `pictures.rgba`, which `encode` made.
+fn desktop(folder: &Folder) {
+    let (width, height) = (WIDTH as usize, HEIGHT as usize);
+    let film = fs::read(folder.0.join("pictures.rgba")).unwrap();
+    let image_len = width * height * 4;
+    let area = |x, y, width, height| Rect { x, y, width, height };
+    let all = area(0, 0, width, height);
+    for (colors, name) in [
+        (H264Colors::Yuv420, "yuv420"),
+        (H264Colors::Yuv444, "yuv444"),
+        (H264Colors::Yuv444V2, "yuv444v2"),
+    ] {
+        let mut config = H264EncoderConfig::new(width, height);
+        config.colors = colors;
+        config.bitrate = (colors == H264Colors::Yuv444).then_some(800_000);
+        let mut encoder = H264Encoder::new(config).unwrap();
+        let mut joiner = H264Joiner::new(width, height, colors, MainChroma::Detect).unwrap();
+        let mut decoder = xmf_h264::Decoder::default();
+        let (mut file, mut planes) = (Vec::new(), Vec::new());
+        for step in 0..8 {
+            match step {
+                0 | 5 => {
+                    let start = step / 5 * image_len;
+                    encoder
+                        .put_pixels(&film[start..start + image_len], PixelFormat::Rgba, all)
+                        .unwrap();
+                }
+                1 | 2 => {
+                    let rows = &film[step * image_len..][..width * 30 * 4];
+                    encoder
+                        .put_pixels(rows, PixelFormat::Rgba, area(0, 20 * step, width, 30))
+                        .unwrap();
+                }
+                3 => encoder.move_area([5, 10], area(21, 2, 100, 70)).unwrap(),
+                4 => encoder.set_auxiliary_picture(AuxiliaryPicture::Never),
+                7 => encoder.set_auxiliary_picture(AuxiliaryPicture::Together),
+                _ => {}
+            }
+            encoder
+                .encode(150 * i64::try_from(step).unwrap(), step == 6, false)
+                .unwrap();
+            while let Some(packet) = encoder.next_packet() {
+                let areas = packet.areas.iter();
+                let areas = areas.flat_map(|area| [area.x, area.y, area.width, area.height]);
+                let numbers = [
+                    packet.is_second.into(),
+                    packet.is_key_frame.into(),
+                    packet.quantizer.into(),
+                ];
+                let text: Vec<u8> = numbers
+                    .into_iter()
+                    .chain(areas)
+                    .flat_map(|number| (number as u32).to_le_bytes())
+                    .collect();
+                add_packet(&mut file, &text);
+                add_packet(&mut file, &packet.data);
+                joiner.decode(&packet.data, packet.is_second, &packet.areas).unwrap();
+                decoder.decode(&packet.data).unwrap();
+                let frame = decoder.next_frame().unwrap();
+                let samples = frame
+                    .coded_planes()
+                    .into_iter()
+                    .flat_map(|plane| plane.rows().flatten());
+                add_packet(&mut planes, &samples.copied().collect::<Vec<_>>());
+            }
+        }
+        folder.expect(&format!("desktop-{name}"), &file);
+        folder.write(&format!("planes-{name}"), &planes);
+        let pixels = joiner.pixels(PixelFormat::Rgba, all).unwrap();
+        folder.expect(&format!("desktop-{name}.rgba"), &pixels);
+    }
+}
+
 /// Records the same pictures, sound and events with each codec, to a file and as a stream. `encode` made the pictures and the sound.
 fn record(folder: &Folder) {
     const START: u64 = 1000;
@@ -728,6 +804,7 @@ fn main() {
     convert(&folder, &file, &encrypted);
     edit_mp4(&folder);
     encode(&folder);
+    desktop(&folder);
     record(&folder);
     write(&folder);
     images(&folder);

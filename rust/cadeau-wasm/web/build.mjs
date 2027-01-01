@@ -22,7 +22,7 @@ import { gzipSync } from "node:zlib";
 
 const crate = dirname(dirname(fileURLToPath(import.meta.url)));
 const workspace = dirname(crate);
-const MODULES = ["image", "images", "webm", "play", "edit", "convert", "encode", "record", "sign", "write"];
+const MODULES = ["image", "images", "webm", "play", "edit", "convert", "encode", "record", "sign", "write", "desktop"];
 /** Those with codecs that they can be built without. VP8 and VP9 are always there. */
 const WITH_CODECS = ["play", "convert", "encode", "record"];
 const CODECS = ["av1", "h264", "opus", "vorbis"];

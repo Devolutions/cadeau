@@ -146,13 +146,13 @@ jobs:
       - name: Test the modules without a browser
         if: ${{ !cancelled() }}
         working-directory: rust
-        run: cargo test --release --locked --no-fail-fast -p cadeau-wasm --features codecs,play,edit,convert,encode,images,record,sign,write
+        run: cargo test --release --locked --no-fail-fast -p cadeau-wasm --features codecs,play,edit,convert,encode,images,record,sign,write,desktop
 
       - name: Compare with the native build
         working-directory: rust/cadeau-wasm
         run: |
           node web/check.mjs simd scalar
-          cargo run --release --locked --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write -- pkg/test-files
+          cargo run --release --locked --example test_files --features codecs,play,edit,convert,encode,images,record,sign,write,desktop -- pkg/test-files
           node web/check-modules.mjs
           node web/check-modules.mjs --browser google-chrome
 

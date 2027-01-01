@@ -8,6 +8,8 @@ mod convert;
 #[cfg(any(feature = "convert", feature = "edit", feature = "record", feature = "write"))]
 #[allow(dead_code)] // Each feature needs only some of it.
 mod copy;
+#[cfg(feature = "desktop")]
+mod desktop;
 #[cfg(feature = "edit")]
 mod edit;
 #[cfg(feature = "encode")]

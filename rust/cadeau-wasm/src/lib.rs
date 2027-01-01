@@ -20,6 +20,8 @@ mod codec;
 #[cfg(feature = "play")]
 mod decode;
 mod decoder;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 #[cfg(feature = "encode")]
 mod encode;
 #[cfg(all(feature = "encode", feature = "opus"))]

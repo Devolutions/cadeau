@@ -35,6 +35,7 @@ A page downloads what its package has, so choose the modules that it needs. They
 | `record` | Records with the four codecs, sound, events, tags, keys and signatures | 3.54 MB | 1.21 MB |
 | `write` | Writes pictures and sound that the browser encodes to WebM or MP4, with events, tags, chapters, keys | 0.28 MB | 0.11 MB |
 | `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.74 MB | 0.57 MB |
+| `desktop` | Encodes and draws the screen of a computer with H.264, for a page that has its own messages | 0.80 MB | 0.29 MB |
 | `sign` | Checks signatures | 0.88 MB | 0.27 MB |
 
 `--without` leaves out codecs, which is most of the size. VP8 and VP9 are always there:
@@ -142,7 +143,45 @@ if (picture) { // it can leave some out, to keep the bitrate
 
 With `options.live = true`, VP8 takes less time when the computer cannot follow, and its pictures are then not as good.
 
-The module `write` does the opposite: it has no codec, and puts what the browser encodes in a WebM or an MP4. It is small, and WebCodecs can use
+The module `desktop` is for pages that show the screen of another computer, or send one. It makes and draws the H.264 pictures. The messages that
+carry them belong to the page. With the colors "yuv444v2", colored text stays sharp: a packet is then for the main picture, or for a second one with
+the colors that the main one leaves out.
+
+```js
+const options = new H264EncoderOptions(canvas.width, canvas.height);
+options.colors = "yuv444v2"; // or "yuv420", which every decoder can show alone
+options.bitrate = 8000; // kbit/s. Without it, everything has the best quality.
+const encoder = new H264Encoder(options);
+
+encoder.putPixels(context.getImageData(x, y, width, height).data, x, y, width, height); // only what changed
+encoder.moveArea(0, 20, 0, 0, canvas.width, canvas.height - 20); // the text moved up by 20 rows
+encoder.encode(performance.now());
+for (let packet = encoder.nextPacket(); packet; packet = encoder.nextPacket()) {
+  send(packet.takeData(), packet.isSecond, packet.areas); // four numbers for each area: x, y, width, height
+}
+encoder.setSecondPicture("never"); // while the connection is slow: under about 4 Mbit/s for 1920x1080, until it has 6 again. Then "together".
+// While `encoder.isComplete` is false, call `encode` again from time to time: the image gets better.
+
+const joiner = new H264Joiner(canvas.width, canvas.height, "yuv444v2");
+joiner.decode(data, isSecond, areas);
+for (let i = 0; i < areas.length; i += 4) {
+  const [x, y, width, height] = areas.subarray(i, i + 4);
+  context.putImageData(new ImageData(new Uint8ClampedArray(joiner.pixels(x, y, width, height).buffer), width), x, y);
+}
+```
+
+WebCodecs can decode the pictures instead, with one decoder for both kinds. Set `optimizeForLatency`, and use `h264PacketInfo` for the codec and the size:
+
+```js
+const info = h264PacketInfo(data); // `codec`, `width` and `height` come with the key frames
+const rect = { x: 0, y: 0, width, height }; // those of the info, and not what the frame shows
+const samples = new Uint8Array(frame.allocationSize({ rect }));
+await frame.copyTo(samples, { rect });
+joiner.setPicture(isSecond, frame.format, width, height, samples); // in the order of the packets
+joiner.draw(isSecond, areas);
+```
+
+The module `write` does the opposite of `encode`: it has no codec, and puts what the browser encodes in a WebM or an MP4. It is small, and WebCodecs can use
 the hardware.
 
 ```js
