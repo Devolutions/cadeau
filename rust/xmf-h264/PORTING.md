@@ -228,3 +228,20 @@ The next table has new screens of a real recording, with text, where every frame
 | 3840 × 2160 | 11.6, 15.2 | 2.9, 13.4 | 2.9, 10.4 |
 
 A new screen is the worst case. With four threads and real screens, the longest one took 9.8 ms at 1920 × 1088, and 56 ms at 3840 × 2176, where the median is 30 to 36 ms.
+
+## WebAssembly
+
+With `simd128`, `wide` uses most of the vectors. `src/common/simd128.rs` has the few instructions that `wide` 0.7.33 does lane by lane or does not have. They make the encoder up to twice as fast when much changes, and the decoder 1.1 to 1.5 times as fast. Without `simd128`, the decoder takes 4 to 5 times as long for video, so a page should have it. All the builds give the same packets and the same frames.
+
+Rust 1.100.0 and 1.100.1 make wrong code of some loops with `simd128`: one in the tests of this crate, and none that was found in the codec. Rust 1.97.1 does not.
+
+These are times in milliseconds in Node 22 for frames of 1920 × 1088, with one thread, as above: the median and the longest.
+
+| Content | Encoder before | Encoder | With hints | Decoder before | Decoder |
+| --- | --- | --- | --- | --- | --- |
+| Typing | 0.51, 1.2 | 0.53, 1.2 | 0.13, 0.72 | 1.3, 1.6 | 1.2, 1.7 |
+| Scrolling | 5.0, 13.3 | 4.1, 9.8 | 3.7, 8.8 | 1.8, 2.9 | 1.6, 2.6 |
+| Moving window | 2.1, 3.3 | 1.8, 2.7 | 1.6, 2.6 | 1.4, 1.7 | 1.2, 1.6 |
+| Video in a part | 6.9, 10.7 | 3.2, 8.3 | 2.9, 8.1 | 2.3, 4.3 | 1.8, 3.4 |
+| New screens | 27.2, 30.3 | 18.4, 22.3 | 16.6, 20.2 | 5.3, 8.0 | 4.6, 5.3 |
+| New screens, real | 29.9, 46.8 | 19.4, 30.3 |  | 8.0, 14.6 | 6.7, 12.7 |

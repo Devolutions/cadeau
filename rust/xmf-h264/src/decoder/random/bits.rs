@@ -63,9 +63,8 @@ impl Bits {
 
     /// Fills the last byte.
     pub fn align(&mut self, with: bool) {
-        while self.count % 8 != 0 {
-            self.flag(with);
-        }
+        let count = (self.count as u32).wrapping_neg() % 8;
+        self.put(if with { (1 << count) - 1 } else { 0 }, count);
     }
 
     pub fn end(&mut self) {

@@ -3,6 +3,9 @@
 use bytemuck::cast;
 use wide::{i16x8, i32x4, u16x8, u8x16};
 
+#[cfg(target_feature = "simd128")]
+use super::simd128;
+
 /// The first `W` samples, up to 16. The other lanes are zeros.
 #[inline(always)]
 pub fn load<const W: usize>(samples: &[u8]) -> u8x16 {
@@ -80,13 +83,21 @@ pub fn store<const W: usize>(samples: u8x16, out: &mut [u8]) {
 /// The first eight samples, with 16 bits.
 #[inline(always)]
 pub fn widen_first(samples: u8x16) -> i16x8 {
-    i16x8::from_u8x16_low(samples)
+    #[cfg(target_feature = "simd128")]
+    let widened = simd128::widen_first(samples);
+    #[cfg(not(target_feature = "simd128"))]
+    let widened = i16x8::from_u8x16_low(samples);
+    widened
 }
 
 /// The last eight samples, with 16 bits.
 #[inline(always)]
 pub fn widen_last(samples: u8x16) -> i16x8 {
-    i16x8::from_u8x16_high(samples)
+    #[cfg(target_feature = "simd128")]
+    let widened = simd128::widen_last(samples);
+    #[cfg(not(target_feature = "simd128"))]
+    let widened = i16x8::from_u8x16_high(samples);
+    widened
 }
 
 /// The samples of the even columns, with 16 bits.
@@ -130,7 +141,9 @@ pub fn narrow(first: i16x8, last: i16x8) -> u8x16 {
 pub fn join_first(a: i16x8, b: i16x8) -> i16x8 {
     #[cfg(target_feature = "sse2")]
     let joined = cast(safe_arch::unpack_low_i64_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let joined = simd128::join_first(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let joined = {
         let ([a, _], [b, _]) = (cast::<i16x8, [u64; 2]>(a), cast::<i16x8, [u64; 2]>(b));
         cast([a, b])
@@ -143,7 +156,9 @@ pub fn join_first(a: i16x8, b: i16x8) -> i16x8 {
 pub fn join_last(a: i16x8, b: i16x8) -> i16x8 {
     #[cfg(target_feature = "sse2")]
     let joined = cast(safe_arch::unpack_high_i64_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let joined = simd128::join_last(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let joined = {
         let ([_, a], [_, b]) = (cast::<i16x8, [u64; 2]>(a), cast::<i16x8, [u64; 2]>(b));
         cast([a, b])
@@ -156,12 +171,14 @@ pub fn join_last(a: i16x8, b: i16x8) -> i16x8 {
 pub fn narrow_i32(first: i32x4, last: i32x4) -> i16x8 {
     #[cfg(target_feature = "sse2")]
     let joined = cast(safe_arch::pack_i32_to_i16_m128i(cast(first), cast(last)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let joined = simd128::narrow_i32(first, last);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let joined = portable_narrow_i32(first, last);
     joined
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_narrow_i32(first: i32x4, last: i32x4) -> i16x8 {
     let values: [i32; 8] = cast([first, last]);
@@ -180,12 +197,14 @@ pub fn average_up(a: u8x16, b: u8x16) -> u8x16 {
     // Not all the versions of the compiler find this instruction.
     #[cfg(target_feature = "sse2")]
     let average = cast(safe_arch::average_u8_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let average = simd128::average_up(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let average = portable_average_up(a, b);
     average
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_average_up(a: u8x16, b: u8x16) -> u8x16 {
     let halves: wide::u64x2 = cast((a ^ b) & u8x16::splat(0xFE));
@@ -249,12 +268,14 @@ pub fn swap_4x4_pair(rows: [i16x8; 4]) -> [i16x8; 4] {
             join_last(first[1], last[1]),
         ]
     };
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let columns = simd128::swap_4x4_pair(rows);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let columns = portable_swap_4x4_pair(rows);
     columns
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_swap_4x4_pair(rows: [i16x8; 4]) -> [i16x8; 4] {
     let [a, b, c, d] = rows.map(cast::<i16x8, [u16; 8]>);

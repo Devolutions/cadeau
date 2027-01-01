@@ -14,6 +14,8 @@ pub(crate) mod lanes;
 pub(crate) mod lanes_avx2;
 pub(crate) mod memory;
 pub mod plane;
+#[cfg(target_feature = "simd128")]
+pub(crate) mod simd128;
 pub mod tables;
 pub mod transform;
 

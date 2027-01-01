@@ -7,6 +7,8 @@ use xmf_vp9_avx2::Avx2;
 use super::quantize_avx2::{CodeChroma, CodeLuma};
 use super::residual::{Chroma, Luma, QUARTERS};
 use crate::common::lanes::{join_first, join_last, load, load_rows, swap_4x4_pair, widen_first};
+#[cfg(target_feature = "simd128")]
+use crate::common::simd128;
 use crate::common::tables::DEQUANTIZATION_4X4;
 
 /// Coefficients of a 4x4 block.
@@ -280,12 +282,14 @@ fn transform_pair(rows: [i16x8; 4]) -> [i16x8; 4] {
 pub(super) fn scan(block: &Block) -> Block {
     #[cfg(target_feature = "sse2")]
     let levels = scan_vectors(*block);
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let levels = simd128::scan(*block);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let levels = scan_values(block);
     levels
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn scan_values(block: &Block) -> Block {
     crate::common::tables::ZIGZAG_4X4.map(|i| block[usize::from(i & 15)])
@@ -320,7 +324,9 @@ pub(super) fn scan_ac(block: &Block) -> Block {
         let [first, last]: [safe_arch::m128i; 2] = cast(levels);
         cast([sooner::<2>(first) | later::<14>(last), sooner::<2>(last)])
     };
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let levels = simd128::without_first(levels);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let levels = std::array::from_fn(|i| if i < 15 { levels[i + 1] } else { 0 });
     levels
 }

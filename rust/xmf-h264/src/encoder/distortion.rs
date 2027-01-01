@@ -6,6 +6,8 @@ use xmf_vp9_avx2::Avx2;
 
 use super::distortion_avx2::Satd;
 use crate::common::lanes::{average_up, load, load_rows, swap_4x4_pair, widen_first, widen_last};
+#[cfg(target_feature = "simd128")]
+use crate::common::simd128;
 
 /// Sums of absolute differences: the first two lanes are for the first eight samples, and the others for the last ones.
 #[inline(always)]
@@ -13,17 +15,28 @@ fn absolute_differences(a: u8x16, b: u8x16) -> i32x4 {
     // The compiler does not find this instruction in most loops.
     #[cfg(target_feature = "sse2")]
     let sums = cast(safe_arch::sum_of_u8_abs_diff_m128i(cast(a), cast(b)));
-    #[cfg(not(target_feature = "sse2"))]
+    #[cfg(target_feature = "simd128")]
+    let sums = simd128::absolute_differences(a, b);
+    #[cfg(not(any(target_feature = "sse2", target_feature = "simd128")))]
     let sums = portable_absolute_differences(a, b);
     sums
 }
 
-#[cfg(any(test, not(target_feature = "sse2")))]
+#[cfg(any(test, not(any(target_feature = "sse2", target_feature = "simd128"))))]
 #[inline(always)]
 fn portable_absolute_differences(a: u8x16, b: u8x16) -> i32x4 {
     let differences: wide::u16x8 = cast(a.saturating_sub(b) | b.saturating_sub(a));
     let pairs = (differences & wide::u16x8::splat(0xFF)) + (differences >> 8);
     cast::<wide::u16x8, i16x8>(pairs).dot(i16x8::splat(1))
+}
+
+#[inline(always)]
+fn add_lanes(lanes: i32x4) -> i32 {
+    #[cfg(target_feature = "simd128")]
+    let sum = simd128::add_lanes(lanes);
+    #[cfg(not(target_feature = "simd128"))]
+    let sum = lanes.reduce_add();
+    sum
 }
 
 /// Sum of the absolute differences between two blocks of `W` columns and `H` rows.
@@ -50,7 +63,7 @@ fn sad_of_rows<const H: usize>(a: [u8x16; H], b: [u8x16; H]) -> i32 {
     for y in 0..H {
         sums += absolute_differences(a[y], b[y]);
     }
-    sums.reduce_add()
+    add_lanes(sums)
 }
 
 /// Sums of the absolute differences between two blocks of 8x8 next to each other, and two others.
@@ -134,7 +147,7 @@ fn satd_of_rows<const W: usize, const H: usize>(a: [u8x16; H], b: [u8x16; H]) ->
             sum += satd_of_pair([last(0), last(1), last(2), last(3)]);
         }
     }
-    sum.reduce_add()
+    add_lanes(sum)
 }
 
 /// The same for two blocks of 4x4 differences next to each other. The sum of a block is always even, because all its
@@ -152,7 +165,7 @@ fn satd_of_pair(rows: [i16x8; 4]) -> i32x4 {
 /// Sum of the absolute differences between two blocks of 4x4.
 #[inline(always)]
 pub(super) fn sad_of_4x4(a: [[u8; 4]; 4], b: [[u8; 4]; 4]) -> i32 {
-    absolute_differences(cast(a), cast(b)).reduce_add()
+    add_lanes(absolute_differences(cast(a), cast(b)))
 }
 
 /// The rows of a block of 4x4, each one twice.
