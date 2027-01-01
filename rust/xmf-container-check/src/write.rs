@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use xmf_media::{Container, Converter, ConverterSettings, Losses, RedactArea, Redactor, VideoCodec};
-use xmf_webm::{SplitLimits, TextCue};
+use xmf_webm::{FileOptions, InvalidPictures, SplitLimits, TextCue};
 
 use crate::compare::{compare_encoded, compare_shown};
 use crate::decode::{ffmpeg_pictures, ffmpeg_sound, our_pictures, our_sound, Shown};
@@ -511,6 +511,21 @@ fn has_additions(track: &Track) -> bool {
     track.packets.iter().any(|packet| packet.has_addition)
 }
 
+/// Compares what has no time. Parts and repaired files have all of it.
+fn compare_header(movie: &Movie, copy: &Movie) -> Vec<Difference> {
+    let codecs = |movie: &Movie| -> Vec<String> { movie.tracks.iter().map(|track| track.codec.clone()).collect() };
+    let mut found = Vec::new();
+    if codecs(movie) != codecs(copy) {
+        let detail = format!("{:?} became {:?}", codecs(movie), codecs(copy));
+        found.push(difference("tracks", detail));
+    }
+    if movie.attachments != copy.attachments {
+        let detail = format!("{} became {}", movie.attachments.len(), copy.attachments.len());
+        found.push(difference("attachments", detail));
+    }
+    found
+}
+
 /// Encryption adds one byte to some packets of Opus, which changes nothing in the sound. Makes them the same again.
 fn without_padding(source: &Movie, mut copy: Movie) -> Movie {
     for (track, other) in source.tracks.iter().zip(&mut copy.tracks) {
@@ -887,7 +902,7 @@ impl Test<'_> {
             max_size: None,
         };
         let path = |number: usize| self.output(&format!("split{number}"), extension);
-        match xmf_webm::split_file(source, limits, path) {
+        match xmf_webm::split_file_with(source, limits, path, FileOptions::from_output(source)) {
             Err(error) => {
                 let output = self.output("split", extension);
                 self.add(&output, "split", vec![failure("error", &error)]);
@@ -897,7 +912,9 @@ impl Test<'_> {
                 let mut last = PathBuf::new();
                 for number in 1..=parts.len() {
                     let output = self.output(&format!("split{number}"), extension);
-                    if let Some(content) = self.step("split", &output, |_| Ok(()), |_| Vec::new())? {
+                    if let Some(content) =
+                        self.step("split", &output, |_| Ok(()), |part| compare_header(movie, &part.movie))?
+                    {
                         all.extend(content.pictures.unwrap_or_default());
                     }
                     last = output;
@@ -924,7 +941,8 @@ impl Test<'_> {
             let input = self.output(&format!("{step}-input"), extension);
             fs::write(&input, content)?;
             let repair = |output: &Path| {
-                xmf_webm::repair_file(&input, output, None)?;
+                let options = FileOptions::from_output(output);
+                xmf_webm::repair_file_with(&input, output, None, options, InvalidPictures::Unchecked)?;
                 Ok(())
             };
             let output = self.output(step, extension);
@@ -945,7 +963,7 @@ impl Test<'_> {
                     let detail = format!("{} of {} stay", copied.len(), pictures.len());
                     return vec![difference("number of shown pictures", detail)];
                 }
-                Vec::new()
+                compare_header(movie, &copy.movie)
             })?;
         }
         Ok(())
