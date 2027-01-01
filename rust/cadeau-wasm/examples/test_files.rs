@@ -36,6 +36,7 @@ use xmf_media::{
     ActivityDetector, AudioCodec, Colors, Container, Converter, ConverterSettings, FileSource, MaxSize, PictureChecker,
     Preview, PreviewMode, RedactArea, Redactor, Silence, StillFinder, VideoCodec,
 };
+use xmf_mp4::file::{CutStart, Layout, Movie};
 use xmf_record::{Codec, FileKey, Signer};
 use xmf_webm::{
     Chapter, CodecId, Encryption, Frame, Muxer, Reader, Recording, Recovery, RemuxOptions, SplitLimits, Tag, TextCue,
@@ -343,6 +344,43 @@ fn edit(folder: &Folder, file: &[u8], encrypted: &[u8]) {
     let mut recording = Recording::parse_with(Cursor::new(encrypted), keep_all()).unwrap();
     recording.add_cipher(KEY_ID, Aes128::new(&KEY));
     folder.expect("decrypt.webm", recording.remux(memory()).unwrap().get_ref());
+}
+
+/// Cuts, joins and splits an MP4 file with pictures and sound.
+fn edit_mp4(folder: &Folder) {
+    let open = |file: &[u8]| {
+        let reader = xmf_mp4::file::Reader::new(Cursor::new(file.to_vec())).unwrap();
+        reader.into_movie()
+    };
+    let save = |mut movie: Movie<Memory>| movie.write(Vec::new(), Layout::IndexFirst).unwrap();
+    let join = |file: &[u8]| {
+        let mut movie = open(file);
+        movie.append(open(file)).unwrap();
+        save(movie)
+    };
+    // It has several key frames once it is joined.
+    let file = join(&fs::read(folder.0.join("expected/convert-vp9-mp4")).unwrap());
+    folder.write("sound.mp4", &file);
+    folder.expect("join.mp4", &join(&file));
+    for (name, start) in [("cut.mp4", CutStart::KeyFrame), ("cut-exact.mp4", CutStart::Exact)] {
+        let mut movie = open(&file);
+        movie.cut(1300 * MS, Some(2700 * MS), start).unwrap();
+        folder.expect(name, &save(movie));
+    }
+    let limits = xmf_mp4::file::SplitLimits {
+        max_duration_ns: Some(2000 * MS),
+        max_size: None,
+    };
+    let path = |part: usize| folder.0.join("expected").join(format!("split{part}.mp4"));
+    let parts = open(&file)
+        .split(limits, |part| Ok(fs::File::create(path(part)).unwrap()))
+        .unwrap();
+    assert!(parts.len() > 1, "there is nothing to split");
+    let times: Vec<_> = parts
+        .iter()
+        .map(|part| format!("{}-{}", microseconds(part.start_ns), microseconds(part.end_ns)))
+        .collect();
+    folder.expect("split-mp4.txt", times.join(" ").as_bytes());
 }
 
 /// Encodes again, makes previews, hides, and finds the still parts.
@@ -663,6 +701,7 @@ fn main() {
     let mp4 = xmf_mp4::Recording::parse(Cursor::new(recordings::recording(VideoCodec::H264))).unwrap();
     folder.expect("finish.mp4", &mp4.remux(Vec::new()).unwrap());
     convert(&folder, &file);
+    edit_mp4(&folder);
     encode(&folder);
     record(&folder);
     write(&folder);

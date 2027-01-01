@@ -4,7 +4,6 @@ use std::io::BufWriter;
 
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsError;
-use xmf_webm::Part;
 
 use super::js::{js_error, to_ms};
 use super::sink::Output;
@@ -40,6 +39,9 @@ impl RecordingCopy {
     }
 }
 
+/// Start and end of a part, in nanoseconds.
+pub(super) type Times = [u64; 2];
+
 /// The muxers write small pieces.
 type Buffered = BufWriter<Output>;
 
@@ -71,12 +73,8 @@ impl RecordingCopy {
     }
 
     /// Adds the starts and the ends, in turn.
-    pub(super) fn with_parts(mut self, parts: &[Part]) -> Self {
-        self.times = parts
-            .iter()
-            .flat_map(|part| [part.start_ns, part.end_ns])
-            .map(to_ms)
-            .collect();
+    pub(super) fn with_parts(mut self, parts: impl IntoIterator<Item = Times>) -> Self {
+        self.times = parts.into_iter().flatten().map(to_ms).collect();
         self
     }
 }

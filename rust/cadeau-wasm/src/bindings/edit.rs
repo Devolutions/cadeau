@@ -7,12 +7,13 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsError, JsValue};
 use xmf_media::Container;
+use xmf_mp4::file::{CutStart, Layout, Movie, WriteError};
 use xmf_webm::{
     convert_to_webm as convert_matroska, cut, join, split, Encryption, ParseError, Problem, ProblemKind, Reader,
     Recovery, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, TrackEncoding, UnsupportedTracks,
 };
 
-use super::copy::{buffered, RecordingCopy};
+use super::copy::{buffered, RecordingCopy, Times};
 use super::js::{js_error, message, to_ms, to_ns, to_number};
 use super::key::{key, random_u64};
 use super::sink::Output;
@@ -36,28 +37,87 @@ fn open(source: RecordingSource) -> Result<Reader<Input>, JsError> {
     Reader::new_matroska(Input::new(source)?).map_err(js_error)
 }
 
-/// Copies what is between two times of a WebM file, in milliseconds. Without an end, this goes to the end.
+/// A file whose packets can be copied.
+enum File {
+    Matroska(Box<Reader<Input>>),
+    Mp4(Box<Movie<Input>>),
+}
+
+impl File {
+    fn open(source: RecordingSource) -> Result<Self, JsError> {
+        let mut input = Input::new(source)?;
+        let is_mp4 = matches!(Container::detect(&mut input), Ok(Container::Mp4));
+        input.rewind().map_err(js_error)?;
+        Ok(if is_mp4 {
+            let reader = xmf_mp4::file::Reader::new(input).map_err(js_error)?;
+            Self::Mp4(Box::new(reader.into_movie()))
+        } else {
+            Self::Matroska(Box::new(Reader::new_matroska(input).map_err(js_error)?))
+        })
+    }
+}
+
+/// Copies what is between two times of a WebM or MP4 file, in milliseconds. Without an end, this goes to the end.
 ///
 /// The copy starts at the last key frame at or before the start. Its `times` are the start and the end in the original. It still has
 /// a little of what is outside of the two times, so it must not be used to hide something.
+///
+/// With `exact`, an MP4 file tells players to start at the exact time. Browsers do it, but some players show what is before. WebM
+/// files cannot do this, and it is then an error.
 #[wasm_bindgen(js_name = cutRecording)]
 pub fn cut_recording(
     source: RecordingSource,
     start: f64,
     end: Option<f64>,
     output: Option<FileAccess>,
+    exact: Option<bool>,
 ) -> Result<RecordingCopy, JsError> {
-    let mut reader = open(source)?;
-    let end_ns = end.map(to_ns).transpose()?;
-    let (output, part) = cut(&mut reader, to_ns(start)?, end_ns, buffered(output)?).map_err(js_error)?;
-    Ok(RecordingCopy::from_buffered(output)?.with_parts(&[part]))
+    let (start_ns, end_ns) = (to_ns(start)?, end.map(to_ns).transpose()?);
+    let is_exact = exact.unwrap_or(false);
+    let (output, times) = match File::open(source)? {
+        File::Matroska(_) if is_exact => return Err(JsError::new("only an MP4 file can start at an exact time")),
+        File::Matroska(mut reader) => {
+            let (output, part) = cut(&mut reader, start_ns, end_ns, buffered(output)?).map_err(js_error)?;
+            (output, [part.start_ns, part.end_ns])
+        }
+        File::Mp4(mut movie) => {
+            let start = if is_exact { CutStart::Exact } else { CutStart::KeyFrame };
+            let part = movie
+                .cut(start_ns, end_ns, start)
+                .ok_or_else(|| JsError::new("there is nothing between the two times"))?;
+            let output = movie.write(buffered(output)?, Layout::IndexFirst).map_err(js_error)?;
+            (output, [part.start_ns, part.end_ns])
+        }
+    };
+    Ok(RecordingCopy::from_buffered(output)?.with_parts([times]))
 }
 
-/// Puts WebM files one after the other. They must have the same tracks. The `times` of the copy are the starts of the files in it.
+/// Puts WebM files one after the other, or MP4 files. They must have the same tracks. The `times` of the copy are the starts of the
+/// files in it.
 #[wasm_bindgen(js_name = joinRecordings)]
 pub fn join_recordings(sources: Vec<RecordingSource>, output: Option<FileAccess>) -> Result<RecordingCopy, JsError> {
-    let readers: Result<Vec<_>, _> = sources.into_iter().map(open).collect();
-    let (output, starts) = join(&mut readers?, buffered(output)?).map_err(js_error)?;
+    let (mut readers, mut movies) = (Vec::new(), Vec::new());
+    for source in sources {
+        match File::open(source)? {
+            File::Matroska(reader) => readers.push(*reader),
+            File::Mp4(movie) => movies.push(*movie),
+        }
+    }
+    if !readers.is_empty() && !movies.is_empty() {
+        return Err(JsError::new("WebM and MP4 files cannot be in the same file"));
+    }
+    let mut movies = movies.into_iter();
+    let (output, starts) = if let Some(mut joined) = movies.next() {
+        let mut starts = vec![0];
+        for movie in movies {
+            starts.push(joined.duration_ns());
+            joined.append(movie).map_err(js_error)?;
+        }
+        let output = joined.write(buffered(output)?, Layout::IndexFirst).map_err(js_error)?;
+        (output, starts)
+    } else {
+        join(&mut readers, buffered(output)?).map_err(js_error)?
+    };
     let mut copy = RecordingCopy::from_buffered(output)?;
     copy.times = starts.into_iter().map(to_ms).collect();
     Ok(copy)
@@ -94,7 +154,42 @@ impl Seek for Shared {
     }
 }
 
-/// Copies a WebM file to several ones, each with at most a duration in milliseconds and a size in bytes.
+/// The outputs of the parts.
+struct Parts {
+    outputs: Option<PartOutput>,
+    written: Vec<Shared>,
+    /// An error of the page, which is not one of the recording.
+    refusal: Option<JsError>,
+}
+
+impl Parts {
+    /// Returns `None` if the page gives no output. The reason is then in `refusal`.
+    fn next(&mut self) -> Option<Shared> {
+        #[allow(clippy::cast_precision_loss)] // There are not so many parts.
+        let number = (self.written.len() + 1) as f64;
+        let file = self
+            .outputs
+            .as_ref()
+            .map(|outputs| outputs.call(&JsValue::UNDEFINED, number));
+        let output = file
+            .transpose()
+            .map_err(|error| JsError::new(&message(&error)))
+            .and_then(Output::new);
+        match output {
+            Ok(output) => {
+                let output = Shared::new(output);
+                self.written.push(output.clone());
+                Some(output)
+            }
+            Err(error) => {
+                self.refusal = Some(error);
+                None
+            }
+        }
+    }
+}
+
+/// Copies a WebM or MP4 file to several ones, each with at most a duration in milliseconds and a size in bytes.
 ///
 /// A file starts at a key frame, and only goes over a limit if there is none before. The `times` of a copy are its start and its end in
 /// the original.
@@ -105,44 +200,42 @@ pub fn split_recording(
     max_size: Option<f64>,
     outputs: Option<PartOutput>,
 ) -> Result<Vec<RecordingCopy>, JsError> {
-    let limits = SplitLimits {
-        max_duration_ns: max_duration.map(to_ns).transpose()?,
-        max_size: max_size.map(to_size).transpose()?,
+    let max_duration_ns = max_duration.map(to_ns).transpose()?;
+    let max_size = max_size.map(to_size).transpose()?;
+    let mut files = Parts {
+        outputs,
+        written: Vec::new(),
+        refusal: None,
     };
-    let mut reader = open(source)?;
-    // An error of the page is not one of the recording.
-    let mut refusal = None;
-    let mut written = Vec::new();
-    let result = split(&mut reader, limits, |part| {
-        #[allow(clippy::cast_precision_loss)] // There are not so many parts.
-        let file = outputs
-            .as_ref()
-            .map(|outputs| outputs.call(&JsValue::UNDEFINED, part as f64));
-        let output = file
-            .transpose()
-            .map_err(|error| JsError::new(&message(&error)))
-            .and_then(Output::new);
-        match output {
-            Ok(output) => {
-                let output = Shared::new(output);
-                written.push(output.clone());
-                Ok(output)
-            }
-            Err(error) => {
-                refusal = Some(error);
-                Err(RemuxError::NothingToCopy)
-            }
+    let result: Result<Vec<Times>, JsError> = match File::open(source)? {
+        File::Matroska(mut reader) => {
+            let limits = SplitLimits {
+                max_duration_ns,
+                max_size,
+            };
+            split(&mut reader, limits, |_| files.next().ok_or(RemuxError::NothingToCopy))
+                .map(|parts| parts.iter().map(|part| [part.start_ns, part.end_ns]).collect())
+                .map_err(js_error)
         }
-    });
-    if let Some(error) = refusal {
+        File::Mp4(mut movie) => {
+            let limits = xmf_mp4::file::SplitLimits {
+                max_duration_ns,
+                max_size,
+            };
+            movie
+                .split(limits, |_| files.next().ok_or(WriteError::NoPackets))
+                .map(|parts| parts.iter().map(|part| [part.start_ns, part.end_ns]).collect())
+                .map_err(js_error)
+        }
+    };
+    if let Some(error) = files.refusal {
         return Err(error);
     }
-    let parts = result.map_err(js_error)?;
-    let copies = written.into_iter().zip(&parts).map(|(output, part)| {
+    let copies = files.written.into_iter().zip(result?).map(|(output, times)| {
         let output = output
             .into_inner()
             .ok_or_else(|| JsError::new("the end of a part cannot be written"))?;
-        Ok(RecordingCopy::new(output).with_parts(core::slice::from_ref(part)))
+        Ok(RecordingCopy::new(output).with_parts([times]))
     });
     copies.collect()
 }

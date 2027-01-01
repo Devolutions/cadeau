@@ -134,6 +134,14 @@ const checks = {
     const parts = module.splitRecording(await open("all.webm"), 2000);
     parts.forEach((part, i) => add(`split${i + 1}.webm`, part.takeData()));
     add("split.txt", String(parts.length));
+    await copy("cut.mp4", async (output) => module.cutRecording(await open("sound.mp4"), 1300, 2700, output));
+    await copy("cut-exact.mp4", async (output) => module.cutRecording(await open("sound.mp4"), 1300, 2700, output, true));
+    await copy("join.mp4", async (output) =>
+      module.joinRecordings([await open("sound.mp4"), await open("sound.mp4")], output),
+    );
+    const mp4Parts = module.splitRecording(await open("sound.mp4"), 2000);
+    mp4Parts.forEach((part, i) => add(`split${i + 1}.mp4`, part.takeData()));
+    add("split-mp4.txt", mp4Parts.map((part) => [...part.times].map(microseconds).join("-")).join(" "));
     const problems = module.checkRecording(await open("truncated.webm"));
     add("check.txt", problems.map((problem) => problem.kind.toLowerCase()).join(" "));
     await copy("repair.webm", async (output) => module.repairRecording(await open("truncated.webm"), undefined, output));

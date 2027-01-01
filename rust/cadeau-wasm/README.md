@@ -24,8 +24,8 @@ A page downloads what its package has, so choose the modules that it needs. They
 | Module | What it does | Size | With gzip |
 | --- | --- | ---: | ---: |
 | `play` | Plays WebM and MP4 with all the codecs, sound, seeking, keys, events | 3.14 MB | 1.03 MB |
-| `edit` | Cuts, joins, splits, shortens, repairs, and changes the key, without decoding | 0.81 MB | 0.28 MB |
-| `convert` | Converts to another codec, hides areas, makes previews, finds still parts | 5.46 MB | 1.81 MB |
+| `edit` | Cuts, joins, splits, repairs, and changes the key, without decoding | 0.99 MB | 0.35 MB |
+| `convert` | Converts to another codec, hides areas, makes previews, finds and shortens still parts | 5.46 MB | 1.81 MB |
 | `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.72 MB | 1.59 MB |
 | `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.37 MB | 0.80 MB |
 | `image` | PNG and BMP | 0.25 MB | 0.10 MB |
@@ -92,7 +92,8 @@ The decoders of the browser are faster where it has them: `frame.data()` can als
 `decoder.format` makes a `VideoFrame` without a conversion of the colors.
 
 ```js
-const cut = cutRecording(file, 5000, 20000).takeData();               // module edit
+const cut = cutRecording(file, 5000, 20000).takeData();               // module edit, WebM or MP4
+const exact = cutRecording(mp4File, 5000, 20000, undefined, true).takeData(); // starts at the exact time
 joinRecordings([first, second], await handle.createSyncAccessHandle());
 const mp4 = convertRecording(file, "h264", "mp4", 5, (done) => show(done)).takeData(); // module convert
 

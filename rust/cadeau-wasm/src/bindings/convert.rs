@@ -410,7 +410,7 @@ pub fn shorten_recording(
         detector.is_active(track, &packet)
     });
     let (output, removed) = shortened.map_err(js_error)?;
-    Ok(RecordingCopy::from_buffered(output)?.with_parts(&removed))
+    Ok(RecordingCopy::from_buffered(output)?.with_parts(removed.iter().map(|part| [part.start_ns, part.end_ns])))
 }
 
 /// Copies what can be read and decoded of a WebM file. The pictures that are damaged, and those after them, are left out up to the next key
