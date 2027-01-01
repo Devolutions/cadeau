@@ -21,8 +21,15 @@ pub struct EncoderConfig {
     /// [`Encoder::encode`](crate::Encoder::encode). Frames with few changes use one.
     ///
     /// Several threads need several tiles, which make such frames a little larger. The packets are the same on any
-    /// computer, but they are not the same with 1 thread, with 2 or 3, and with more.
+    /// computer, but they are not the same with 1 thread, with 2 or 3, and with more, unless
+    /// [`tile_threads`](Self::tile_threads) is set.
     pub threads: usize,
+    /// Cuts the frames in tiles for this number of threads, from 1 to 64, and not for [`threads`](Self::threads): then
+    /// the packets do not depend on `threads`. `None` by default.
+    ///
+    /// Only the number of tiles that `threads` needs lets it make the encoder faster. All tiles also help a decoder that
+    /// has several threads.
+    pub tile_threads: Option<usize>,
     /// The largest quantizer, from 1 to 255: the lowest quality that is accepted, whatever the bitrate. 255 by default,
     /// so that the frames keep the bitrate.
     ///
@@ -47,17 +54,20 @@ impl EncoderConfig {
             matrix_coefficients: 6,
             is_full_range: false,
             threads: 1,
+            tile_threads: None,
             max_quantizer: u8::MAX,
         }
     }
 
     pub(super) fn check(&self) -> Result<(), ConfigError> {
+        let is_thread_count = |count| (1..=Self::MAX_THREADS).contains(&count);
         let is_side = |side| (1..=Self::MAX_SIDE).contains(&side);
         let checks = [
             (is_side(self.width) && is_side(self.height), "size"),
             ((1..=Self::MAX_BITRATE).contains(&self.bitrate), "bitrate"),
             (self.matrix_coefficients != 0, "matrix coefficients"),
-            ((1..=Self::MAX_THREADS).contains(&self.threads), "threads"),
+            (is_thread_count(self.threads), "threads"),
+            (self.tile_threads.is_none_or(is_thread_count), "tile threads"),
             // 0 is for frames without loss, which are coded in another way.
             (self.max_quantizer != 0, "quantizer"),
         ];

@@ -194,7 +194,10 @@ impl Encoder {
             ref_slots: if is_key { [0; REFS_PER_FRAME] } else { ref_slots },
             filter_level: filter_level(quantizer, &self.analysis, &residuals),
             has_whole_motions: !self.analysis.has_film(),
-            cuts: tile_cuts(self.config.threads, self.changes.count()),
+            cuts: tile_cuts(
+                self.config.tile_threads.unwrap_or(self.config.threads),
+                self.changes.count(),
+            ),
         };
         let mut header = frame_header(&self.config, settings);
         let last_cdfs = self.cdfs.take().filter(|_| !is_key);
@@ -455,9 +458,9 @@ mod tests {
     fn packets_only_depend_on_the_number_of_tiles() {
         const SIZE: (u32, u32) = (700, 420);
 
-        let packets = |threads: usize| -> Vec<_> {
+        let packets = |(threads, tile_threads): (usize, Option<usize>)| -> Vec<_> {
             let mut config = EncoderConfig::new(SIZE.0, SIZE.1);
-            config.threads = threads;
+            (config.threads, config.tile_threads) = (threads, tile_threads);
             let mut encoder = Encoder::new(config).unwrap();
             let mut screen = Screen::new(Scene::Dragging, SIZE.0 as usize, SIZE.1 as usize);
             let packet = |index| {
@@ -470,10 +473,12 @@ mod tests {
             };
             (0..4).map(packet).collect()
         };
-        let [one, two, four] = [1, 2, 4].map(packets);
+        let [one, two, four] = [1, 2, 4].map(|threads| packets((threads, None)));
         assert!(one != two && two != four);
-        assert!(packets(3) == two);
-        assert!(packets(4) == four && packets(16) == four);
+        assert!(packets((3, None)) == two);
+        assert!(packets((16, None)) == four);
+        assert!([1, 2, 3, 8].map(|threads| packets((threads, Some(4)))) == [(); 4].map(|()| four.clone()));
+        assert!(packets((4, Some(1))) == one);
     }
 
     #[test]
