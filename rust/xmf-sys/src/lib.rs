@@ -77,6 +77,11 @@ pub const XMF_MP4_LAYOUT_FRAGMENTS: u32 = 3;
 /// Starts at the exact time instead of the key frame before.
 pub const XMF_MP4_CUT_EXACT: u32 = 1;
 
+/// Counter mode, which almost all the programs have.
+pub const XMF_MP4_SCHEME_CENC: u32 = 1;
+/// Chained blocks, which the programs of Apple need.
+pub const XMF_MP4_SCHEME_CBCS: u32 = 2;
+
 pub const XMF_MP4_CONTAINER_WEBM: u32 = 1;
 /// Matroska (.mkv).
 pub const XMF_MP4_CONTAINER_MATROSKA: u32 = 2;
@@ -278,6 +283,8 @@ pub mod raw {
             fn XmfMp4_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,
 
             // Encryption
+            fn XmfMp4_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKeys: *const XmfMp4Key, oldKeyCount: u32, newKey: *const XmfMp4Key, scheme: u32) -> c_int,
+            fn XmfMp4_GetKeyIds(path: *const c_char, ids: *mut u8, capacity: u32) -> c_int,
             fn XmfWebM_ChangeKey(inputPath: *const c_char, outputPath: *const c_char, oldKey: *const u8, newKey: *const u8, newKeyId: *const u8, newKeyIdSize: u32) -> c_int,
 
             // Signatures

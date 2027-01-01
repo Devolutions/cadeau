@@ -3,6 +3,7 @@
 //! Sizes and offsets are checked against the length of the file before they are used, every step moves forward, and the
 //! samples cannot be larger than the file in total, so that memory and time stay proportional to the length of the file.
 
+mod auxiliary;
 mod fragments;
 mod groups;
 mod source;
@@ -17,6 +18,8 @@ use crate::h264;
 use crate::index::{NewSample, SampleCursor, SampleIndex};
 use crate::movie::{rescale, TrackHeader};
 use crate::mux::Track;
+use auxiliary::{read_auxiliary, Place};
+pub(crate) use auxiliary::{Auxiliary, HAS_SUBSAMPLES, SEIG, SUBSAMPLE_LEN};
 pub(crate) use fragments::read_defaults as enable_fragments;
 use fragments::{read_fragment, FragmentDefaults};
 pub(crate) use groups::{GroupDescriptions, GroupRuns, SampleGroups};
@@ -188,6 +191,9 @@ pub(crate) trait Description: Sized {
 
     /// Returns the track that has this number in the file, if its samples are needed.
     fn track_mut(&mut self, id: u32) -> Option<&mut TrackSamples>;
+
+    /// Keeps a box of a fragment that is about the whole file, such as how to get a key.
+    fn keep_box(&mut self, _bytes: Vec<u8>) {}
 }
 
 /// Which samples can be read. The others are errors.
@@ -218,6 +224,10 @@ pub(crate) struct TrackSamples {
     /// Time of the first sample, since fragments may start at any time.
     first_time: Option<u64>,
     has_fragments: bool,
+    /// For each sample entry whose samples are encrypted, the size of their initialization vectors. Empty if there is none.
+    iv_sizes: Vec<Option<u8>>,
+    /// What the encryption of each sample needs.
+    pub(crate) auxiliary: Auxiliary,
 }
 
 /// How a constant number of bytes makes a constant number of samples of sound.
@@ -258,6 +268,8 @@ impl TrackSamples {
             defaults: None,
             first_time: None,
             has_fragments: false,
+            iv_sizes: Vec::new(),
+            auxiliary: Auxiliary::default(),
         }
     }
 
@@ -283,6 +295,40 @@ impl TrackSamples {
             return Ok(());
         }
         match self.groups.read(source, parent, sample_count, is_fragment) {
+            Err(error @ ParseError::Io(_)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads what the encryption of the samples needs, also in the fragments. It is not read without this.
+    ///
+    /// `iv_sizes` has the size of the initialization vectors for each sample entry whose samples are encrypted.
+    pub(crate) fn set_iv_sizes(&mut self, iv_sizes: Vec<Option<u8>>) {
+        self.iv_sizes = iv_sizes;
+    }
+
+    /// Reads what the encryption needs for the samples from `first` on. The positions in `parent` are relative to `base`.
+    ///
+    /// Damaged data is ignored: the samples can be read, but not decrypted.
+    pub(crate) fn read_auxiliary<R: Read + Seek>(
+        &mut self,
+        source: &mut Source<R>,
+        parent: Element,
+        base: u64,
+        first: u32,
+    ) -> Result<()> {
+        if self.iv_sizes.is_empty() {
+            return Ok(());
+        }
+        let place = Place { parent, base, first };
+        let Self {
+            index,
+            groups,
+            iv_sizes,
+            auxiliary,
+            ..
+        } = self;
+        match read_auxiliary(source, place, index, groups, iv_sizes, auxiliary) {
             Err(error @ ParseError::Io(_)) => Err(error),
             _ => Ok(()),
         }

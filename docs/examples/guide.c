@@ -304,6 +304,12 @@ static bool encrypt(const char* path, const char* output_path, const uint8_t* ke
 	return XmfWebM_ChangeKey(path, output_path, NULL, key, (const uint8_t*) key_id, (uint32_t) strlen(key_id)) == 0;
 }
 
+static bool encrypt_mp4(const char* path, const char* output_path, const XmfMp4Key* key)
+{
+	// XmfMp4Key has the 16 bytes of the ID, then the 16 bytes of the key.
+	return XmfMp4_ChangeKey(path, output_path, NULL, 0, key, XMF_MP4_SCHEME_CENC) == 0;
+}
+
 /** Records one second with a signature. */
 static bool record_signed(const char* path, uint8_t* pixels, const uint8_t* key)
 {
@@ -402,6 +408,7 @@ int main(void)
 	const uint8_t signing_key[XMF_WEBM_SIGNING_KEY_SIZE] = { 1, 2, 3 }; // A real key is random too.
 	uint8_t public_key[XMF_WEBM_SIGNING_KEY_SIZE];
 	const uint8_t key[XMF_WEBM_KEY_SIZE] = { 1, 2, 3 }; // A real key is random.
+	const XmfMp4Key mp4_key = { { 4, 5, 6 }, { 1, 2, 3 } }; // So is its ID.
 	static uint8_t pixels[STEP * HEIGHT];
 
 	bool success = record("guide.webm", pixels) && record_live(pixels) && decode("guide.webm") == 100 &&
@@ -410,6 +417,7 @@ int main(void)
 	               hide("guide.webm", "guide-hidden.webm") &&
 	               save_transparent("guide-transparent.webm", pixels) && decode("guide-transparent.webm") > 0 &&
 	               encrypt("guide.webm", "guide-encrypted.webm", key) &&
+	               encrypt_mp4("guide.mp4", "guide-encrypted.mp4", &mp4_key) &&
 	               record_signed("guide-signed.webm", pixels, signing_key) &&
 	               XmfWebM_GetPublicKey(signing_key, public_key) == 0 && is_unchanged("guide-signed.webm", public_key) &&
 	               !is_unchanged("guide.webm", public_key) && // It is not signed.

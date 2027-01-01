@@ -124,7 +124,7 @@ the copy starts, so the output does not need to seek.
   many players do not support a time without packets there.
 - **Fragments** start with a key frame of the first video. What an edit list hides before the start is then at negative times, which some players
   play anyway, such as FFmpeg and Chrome with a whole file. They do not for a plain file.
-- **Limits.** Encrypted tracks, and those whose data is in another file, are refused before anything is written. So is a copy that is 4 times larger than
+- **Limits.** Tracks whose data is in another file are refused before anything is written. So is a copy that is 4 times larger than
   the input, which tracks that share their data could give.
 
 ## Cut, join and split
@@ -180,6 +180,31 @@ and written like the others.
 - **Chapters** are in a list, `chpl`, or in a track of texts. The track is preferred, because the list has 255 chapters at most, and titles of 255 bytes.
   Both are written. Apple programs need the track, in the form of QuickTime also in an MP4 file, as FFmpeg does. When the first chapter does not start at
   zero, the track has an empty title before it, which FFmpeg shows as a chapter.
+
+## Encryption
+
+`file/protection/` has the encryption of ISO/IEC 23001-7, and no cipher: the caller implements `BlockCipher`, as `xmf-aes` does.
+
+- **Reading.** The four schemes, `cenc`, `cens`, `cbc1` and `cbcs`, with the settings of the track, of a group of samples or of a fragment, and in
+  `senc`, or `saiz` and `saio`. A track can have several keys. `Reader::add_key` gives them by their IDs. A packet whose key is missing, or whose
+  settings are damaged, is returned as it is in the file, with `Packet::is_encrypted`. The older format of Smooth Streaming (PIFF), in `uuid` boxes, is not
+  supported.
+- **Copies** do not need a key: they have the same packets and the same settings, also after a cut, and after a join of files with different keys.
+- **`Movie::encrypt`** writes `cenc` or `cbcs`, and **`Movie::decrypt`** neither. Old keys are only needed for what changes. The packets are read,
+  decrypted and encrypted one at a time.
+- **What is encrypted.** Pictures, sound and texts. The track of the chapters, time codes, tags and covers stay readable, and so do all the sizes and
+  times.
+- **Pictures** keep their headers readable, since players read them. This is so for H.264, HEVC, VVC, AV1, VP8 and VP9: the first 32 bytes of each slice,
+  tile or frame stay clear, and so do the units that are not slices. Only whole blocks of 16 bytes are encrypted, so a slice of less than 48 bytes
+  stays clear: it only tells that nothing changes there. A packet of another codec is encrypted as a whole, and so is one that is not valid.
+- **The pattern of `cbcs`** is one block out of ten for pictures with known parts. Sound and other packets have none: programs
+  do not agree on what a pattern means for a whole packet.
+- **Numbers.** In `cenc`, each packet has the next number of 64 bits from a first one, over all the tracks. With a random first number, two files with the
+  same key do not share one.
+- **Key ID.** A `pssh` box for any system has the IDs of all the keys, so that a page learns them from the `encrypted` event. Chromium only plays encrypted
+  files through Media Source, which needs fragments.
+- **Sound without compression** has one sample for each moment in the file, and the encryption would need settings for each of them. The copy has
+  packets of several of them instead.
 
 ## Interrupted recordings
 
@@ -243,7 +268,7 @@ failure could do, since the crate does not call `fsync`: it only knows `Write` a
 - Memory: the current fragment, and the index of a seekable output, which is 4 bytes per frame, 8 more when the duration
   changes, 4 more for a key frame, and 24 per fragment. 10 hours at 30 frames per second make an index of 4.5 MB.
 - 2^26 frames and packets of sound in a file (7 days at 60 frames per second), 1 GiB in a frame, 31 sequence and 255 picture parameter sets.
-- `Muxer` and `Recording` have no reordered frames (B frames) or encryption, and no other sound than Opus. The date is only in `mvhd`, not in the tracks. The tags have 8 MiB at most.
+- `Muxer` and `Recording` have no reordered frames (B frames) or encryption, and no other sound than Opus: make a file first, then copy it with a key. The date is only in `mvhd`, not in the tracks. The tags have 8 MiB at most.
 - `Recording` also reads plain and fragmented files from other writers, with these limits: the first video track, the first sound track
   if it is in Opus, the events and the tags, but not the subtitles. Edit lists only count for the time between the tracks.
 - Sound that comes before the first frame is copied, but `Frames` does not return it, since it has no time.

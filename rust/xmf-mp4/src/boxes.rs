@@ -39,8 +39,14 @@ pub(crate) mod kind {
     pub(crate) const MVHD: FourCc = *b"mvhd";
     pub(crate) const NAME: FourCc = *b"name";
     pub(crate) const NMHD: FourCc = *b"nmhd";
+    pub(crate) const PSSH: FourCc = *b"pssh";
+    pub(crate) const SAIO: FourCc = *b"saio";
+    pub(crate) const SAIZ: FourCc = *b"saiz";
     pub(crate) const SBGP: FourCc = *b"sbgp";
+    pub(crate) const SCHI: FourCc = *b"schi";
+    pub(crate) const SCHM: FourCc = *b"schm";
     pub(crate) const SDTP: FourCc = *b"sdtp";
+    pub(crate) const SENC: FourCc = *b"senc";
     pub(crate) const SGPD: FourCc = *b"sgpd";
     pub(crate) const SINF: FourCc = *b"sinf";
     pub(crate) const SMHD: FourCc = *b"smhd";
@@ -52,6 +58,7 @@ pub(crate) mod kind {
     pub(crate) const STSZ: FourCc = *b"stsz";
     pub(crate) const STTS: FourCc = *b"stts";
     pub(crate) const STZ2: FourCc = *b"stz2";
+    pub(crate) const TENC: FourCc = *b"tenc";
     pub(crate) const TFDT: FourCc = *b"tfdt";
     pub(crate) const TFHD: FourCc = *b"tfhd";
     pub(crate) const TKHD: FourCc = *b"tkhd";

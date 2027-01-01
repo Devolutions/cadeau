@@ -1,5 +1,6 @@
 //! Replaces AES when this library is built without the feature `encryption`.
 
+use xmf_mp4::file::BlockCipher;
 use xmf_webm::FrameCipher;
 
 use super::KEY_LEN;
@@ -26,4 +27,18 @@ impl FrameCipher for Aes128 {
 
 pub(crate) fn random_iv() -> Option<u64> {
     None
+}
+
+pub(crate) fn random_block() -> Option<[u8; 16]> {
+    None
+}
+
+impl BlockCipher for Aes128 {
+    fn encrypt_blocks(&self, _: &mut [[u8; 16]]) {
+        match self.0 {}
+    }
+
+    fn decrypt_blocks(&self, _: &mut [[u8; 16]]) {
+        match self.0 {}
+    }
 }

@@ -24,6 +24,8 @@ pub(super) struct Position {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct NextPacket {
     pub(super) sample: Sample,
+    /// Its position in the track.
+    pub(super) number: u32,
     /// When it is decoded, in units of the track.
     pub(super) decode_time: i64,
     /// The same, in nanoseconds.
@@ -58,12 +60,14 @@ impl Position {
             return None;
         }
         if self.next.is_none() {
+            let number = self.cursor.position();
             let sample = self.cursor.next(index)?;
             // What an edit list hides can have times that go back.
             let decode_time = self.decode_time(&sample).max(self.last_time);
             self.last_time = decode_time;
             self.next = Some(NextPacket {
                 sample,
+                number,
                 decode_time,
                 time_ns: track.to_ns(decode_time),
             });

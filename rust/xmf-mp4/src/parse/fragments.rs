@@ -12,6 +12,9 @@ use crate::movie::DELTA_SAMPLE_FLAGS;
 /// Flag of the samples where a player cannot start.
 const IS_NOT_KEYFRAME: u32 = 0x1_0000;
 
+/// Largest size of a box of a fragment that is kept.
+const MAX_KEPT_LEN: u64 = 64 * 1024;
+
 /// Values of the samples that do not have their own.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FragmentDefaults {
@@ -74,8 +77,14 @@ pub(super) fn read_fragment<R: Read + Seek>(
     // Without another position, the data of a track follows the one of the previous track.
     let mut next = fragment.offset;
     source.for_each_child(fragment.start, fragment.end, |source, element| {
-        if element.kind == kind::TRAF {
-            next = read_track_fragment(source, element, fragment.offset, next, movie)?;
+        match element.kind {
+            kind::TRAF => next = read_track_fragment(source, element, fragment.offset, next, movie)?,
+            kind::PSSH if element.len() <= MAX_KEPT_LEN => {
+                let mut bytes = Vec::new();
+                source.read_to(element.offset, element.end - element.offset, &mut bytes)?;
+                movie.keep_box(bytes);
+            }
+            _ => {}
         }
         Ok(())
     })
@@ -185,6 +194,7 @@ fn read_track_fragment<R: Read + Seek>(
         Ok(())
     })?;
     track.read_groups(source, parent, first, true)?;
+    track.read_auxiliary(source, parent, base, first)?;
     Ok(offset)
 }
 

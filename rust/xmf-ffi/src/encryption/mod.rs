@@ -1,4 +1,4 @@
-//! Keys of the encrypted WebM files. See `XmfRecorder_SetEncryptionKey`, and `XmfWebMEncryption.h`.
+//! Keys of the encrypted files. See `XmfRecorder_SetEncryptionKey`, and `XmfWebMEncryption.h`.
 
 #[cfg(feature = "encryption")]
 #[path = "aes128.rs"]
@@ -12,8 +12,7 @@ use core::{fmt, slice};
 
 use xmf_webm::{remux_file_changed, Encryption, FrameCipher, ParseError, RemuxOptions, SegmentHeader, TrackEncoding};
 
-use self::cipher::random_iv;
-pub(crate) use self::cipher::Aes128;
+pub(crate) use self::cipher::{random_block, random_iv, Aes128};
 use crate::webm_edit::to_edit_code;
 use crate::webm_types::{ERROR_ARGUMENT, ERROR_INTERNAL, ERROR_UNSUPPORTED};
 use crate::{guard, path};

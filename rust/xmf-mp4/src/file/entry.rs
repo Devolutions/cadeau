@@ -1,6 +1,7 @@
 //! Sample entries: what a file tells about the codec of a track.
 
-use crate::boxes::{boxes, kind, FourCc, BOX_HEADER_LEN};
+use super::protection::{EntryKey, NewProtection, Protection};
+use crate::boxes::{boxes, kind, to_u32, FourCc, BOX_HEADER_LEN};
 use crate::codec::parse_colour;
 use crate::file::codec::{CodecName, PcmFormat};
 use crate::file::MediaKind;
@@ -9,6 +10,9 @@ use crate::{opus, vpx};
 
 /// Size, type, reserved bytes, and the number of the file that has the data.
 const COMMON_LEN: usize = 16;
+
+/// Length of a `tx3g` entry before its boxes.
+const TIMED_TEXT_LEN: usize = COMMON_LEN + 30;
 
 /// Length of a video entry before its boxes.
 const VIDEO_LEN: usize = 86;
@@ -26,6 +30,8 @@ pub struct SampleEntry {
     bytes: Vec<u8>,
     /// Where the boxes in the entry start.
     boxes_start: usize,
+    /// How the samples are encrypted in the input, when this entry is the one of a copy without encryption.
+    removed_protection: Option<Vec<u8>>,
 }
 
 /// What a sound entry tells.
@@ -139,16 +145,26 @@ impl SampleEntry {
                 2 if !has_iso_version => AUDIO_LEN + 36,
                 _ => AUDIO_LEN,
             },
-            MediaKind::Text => match &bytes[4..8] {
-                b"tx3g" => COMMON_LEN + 30,
-                _ => COMMON_LEN,
+            _ => match &bytes[4..8] {
+                b"enct" | b"encs" | b"encm" => {
+                    let start = protection_start(&bytes).unwrap_or(bytes.len());
+                    match original_format(&bytes[start..]) {
+                        Some(b"tx3g") => TIMED_TEXT_LEN,
+                        Some(b"wvtt") => COMMON_LEN,
+                        _ => start,
+                    }
+                }
+                b"tx3g" => TIMED_TEXT_LEN,
+                b"wvtt" => COMMON_LEN,
+                // Others can have boxes after texts of any length.
+                _ => bytes.len(),
             },
-            _ => bytes.len(),
         };
         Some(Self {
             kind,
             boxes_start,
             bytes,
+            removed_protection: None,
         })
     }
 
@@ -179,22 +195,85 @@ impl SampleEntry {
     #[must_use]
     pub fn format(&self) -> [u8; 4] {
         let stored = self.stored_format();
-        self.protection()
-            .and_then(|(_, protection)| find(protection, kind::FRMA)?.try_into().ok())
+        self.protection_box()
+            .and_then(|protection| find(protection, kind::FRMA)?.try_into().ok())
             .unwrap_or(stored)
     }
 
     /// Returns whether the samples are encrypted.
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
-        matches!(&self.stored_format(), b"encv" | b"enca" | b"enct" | b"encs" | b"drmi")
+        is_encrypted_format(self.stored_format())
     }
 
-    fn protection(&self) -> Option<(FourCc, &[u8])> {
-        let mut children = self
-            .boxes()
-            .filter(|(kind, _)| self.is_encrypted() && *kind == kind::SINF);
-        children.next()
+    /// Returns how the samples are encrypted, or `None` if they are not, or in a way that this crate does not know.
+    #[must_use]
+    pub fn protection(&self) -> Option<Protection> {
+        let key = EntryKey::parse(self.protection_box()?)?;
+        Some(key.protection())
+    }
+
+    /// Returns the content of the `sinf`.
+    fn protection_box(&self) -> Option<&[u8]> {
+        self.find_box(kind::SINF).filter(|_| self.is_encrypted())
+    }
+
+    /// Returns how the samples are encrypted in the file that has them, or `None` if they are not. It is empty if the file does not tell.
+    pub(super) fn stored_protection(&self) -> Option<&[u8]> {
+        match &self.removed_protection {
+            Some(removed) => Some(removed),
+            None if self.is_encrypted() => Some(self.protection_box().unwrap_or_default()),
+            None => None,
+        }
+    }
+
+    /// Returns the entry of the samples once they are decrypted. The samples of the input are still encrypted.
+    pub(super) fn without_protection(&self) -> Self {
+        let Some(protection) = self.protection_box() else {
+            return self.clone();
+        };
+        let mut clear = Self {
+            removed_protection: Some(protection.to_vec()),
+            ..self.clone()
+        };
+        clear.bytes = self.bytes_without_protection();
+        clear.set_header(self.format());
+        clear
+    }
+
+    /// Returns the bytes of the entry for samples that are encrypted when they are written.
+    pub(super) fn with_protection(&self, protection: &NewProtection, handler: FourCc) -> Self {
+        let (format, added) = protection.entry_parts(self, handler);
+        let mut encrypted = self.clone();
+        // The entry of a damaged file can have a protection that its type does not tell.
+        encrypted.bytes = self.bytes_without_protection();
+        encrypted.bytes.extend_from_slice(&added);
+        encrypted.set_header(format);
+        encrypted
+    }
+
+    /// Returns the entry without its `sinf`, and without what is not a box at the end, which some old entries have.
+    fn bytes_without_protection(&self) -> Vec<u8> {
+        let (fields, children) = self.bytes.split_at(self.boxes_start.min(self.bytes.len()));
+        let mut bytes = fields.to_vec();
+        // Where an entry of a damaged file is too short, readers would look for the boxes too far.
+        bytes.resize(self.boxes_start, 0);
+        for (_, whole) in boxes(children).filter(|(kind, _)| *kind != kind::SINF) {
+            bytes.extend_from_slice(whole);
+        }
+        bytes
+    }
+
+    /// Writes the size and the type again.
+    fn set_header(&mut self, format: FourCc) {
+        let len = to_u32(self.bytes.len());
+        self.bytes[..4].copy_from_slice(&len.to_be_bytes());
+        self.bytes[4..8].copy_from_slice(&format);
+    }
+
+    /// Returns the size of the initialization vector of each sample, if they are encrypted in a way that this crate knows.
+    pub(super) fn iv_len(&self) -> Option<u8> {
+        Some(EntryKey::parse(self.protection_box()?)?.iv_len())
     }
 
     /// Returns the codec.
@@ -474,6 +553,26 @@ fn parse_quicktime_colour(content: &[u8]) -> Option<Colour> {
         matrix_coefficients: u16::from_be_bytes([m1, m0]),
         is_full_range: false,
     })
+}
+
+/// Returns the format of an entry before it was encrypted, from its `sinf`.
+fn original_format(protection: &[u8]) -> Option<&[u8]> {
+    let (_, whole) = boxes(protection).next()?;
+    let mut parts = boxes(whole.get(BOX_HEADER_LEN..)?);
+    let (_, format) = parts.find(|(part, _)| *part == kind::FRMA)?;
+    format.get(BOX_HEADER_LEN..BOX_HEADER_LEN + 4)
+}
+
+/// Returns whether a type of entries tells that the samples are encrypted.
+pub(super) fn is_encrypted_format(format: FourCc) -> bool {
+    matches!(&format, b"encv" | b"enca" | b"enct" | b"encs" | b"encm" | b"drmi")
+}
+
+/// Returns where the `sinf` at the end of an entry starts. What comes before depends on the type of the entry.
+fn protection_start(entry: &[u8]) -> Option<usize> {
+    let kinds = entry.windows(4).enumerate().skip(COMMON_LEN + 4);
+    let mut starts = kinds.filter(|(_, window)| **window == kind::SINF).map(|(at, _)| at - 4);
+    starts.find(|start| integer(entry, *start).and_then(|len| usize::try_from(len).ok()) == Some(entry.len() - start))
 }
 
 /// Reads an integer of 32 bits.

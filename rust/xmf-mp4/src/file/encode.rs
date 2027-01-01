@@ -1,15 +1,18 @@
 //! Writes the boxes that describe any file.
 
+use std::borrow::Cow;
+
+use super::encryption::{OutputAuxiliary, SampleProtection};
 use super::parse::EPOCH_DIFFERENCE;
 use super::track::{language_code, pack_language};
-use super::{Edit, MediaKind, MovieInfo, Track};
+use super::{Edit, MediaKind, MovieInfo, SampleEntry, Track};
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u32, FourCc, BOX_HEADER_LEN};
-use crate::index::{Chunk, NewSample, SampleIndex};
+use crate::index::{Chunk, NewSample, SampleCursor, SampleIndex};
 use crate::movie::{
     put_chunk_offsets, put_chunk_runs, put_dates, put_time, rescale, time_version, DELTA_SAMPLE_FLAGS, IDENTITY_MATRIX,
     KEY_SAMPLE_FLAGS, UNDETERMINED_LANGUAGE,
 };
-use crate::parse::{GroupDescriptions, GroupRuns, Grouping};
+use crate::parse::{GroupDescriptions, GroupRuns, Grouping, HAS_SUBSAMPLES};
 
 /// Main type of the files of QuickTime.
 pub(super) const QUICKTIME: FourCc = *b"qt  ";
@@ -20,26 +23,31 @@ pub(super) struct OutputMovie<'a> {
     pub(super) info: &'a MovieInfo,
     pub(super) tracks: Vec<OutputTrack<'a>>,
     /// Other boxes at the end of the `moov`.
-    pub(super) extras: &'a [Vec<u8>],
+    pub(super) extras: Cow<'a, [Vec<u8>]>,
     /// Present when the packets are in fragments: how long the longest track is, in units of the movie.
     pub(super) fragmented_duration: Option<u64>,
+    /// Where the `moov` will be in the file.
+    pub(super) position: u64,
 }
 
 /// A track, and where its packets are, unless they are in fragments.
 #[derive(Debug)]
 pub(super) struct OutputTrack<'a> {
     pub(super) track: &'a Track,
+    /// Those of the track, or others when the encryption changes.
+    pub(super) entries: Cow<'a, [SampleEntry]>,
     pub(super) index: &'a SampleIndex,
     pub(super) chunks: &'a [Chunk],
     pub(super) edits: &'a [Edit],
     pub(super) grouping: Option<Grouping>,
-    pub(super) group_descriptions: &'a [GroupDescriptions],
+    pub(super) group_descriptions: Vec<&'a GroupDescriptions>,
     pub(super) groups: Vec<GroupRuns>,
+    pub(super) auxiliary: OutputAuxiliary<'a>,
 }
 
 /// The packets of a track that are in a fragment.
 #[derive(Debug)]
-pub(super) struct FragmentPart {
+pub(super) struct FragmentPart<'a> {
     pub(super) track_id: u32,
     /// When the first one is decoded.
     pub(super) start: u64,
@@ -48,6 +56,8 @@ pub(super) struct FragmentPart {
     pub(super) samples: Vec<NewSample>,
     pub(super) grouping: Option<Grouping>,
     pub(super) groups: Vec<GroupRuns>,
+    /// What the encryption of each sample needs. Empty if they need nothing.
+    pub(super) auxiliary: Vec<SampleProtection<'a>>,
 }
 
 /// Writes an `ftyp`.
@@ -183,7 +193,7 @@ impl OutputMovie<'_> {
                         put_full_box(out, kind::URL, 0, SAME_FILE, |_| {});
                     });
                 });
-                put_box(out, kind::STBL, |out| output.put_tables(out));
+                put_box(out, kind::STBL, |out| output.put_tables(out, self.position));
             });
         });
         put_all(out, &track.extras.track);
@@ -312,15 +322,15 @@ impl OutputTrack<'_> {
         edits.fold(0, |sum, edit| sum.saturating_add(edit.duration))
     }
 
-    /// Writes the content of an `stbl`.
-    fn put_tables(&self, out: &mut Vec<u8>) {
+    /// Writes the content of an `stbl`. `out` starts at `position` in the file.
+    fn put_tables(&self, out: &mut Vec<u8>, position: u64) {
         /// Position of the number of the file that has the samples.
         const REFERENCE: std::ops::Range<usize> = 14..16;
 
         let index = self.index;
         put_full_box(out, kind::STSD, self.track.extras.entries_version, 0, |out| {
-            put_u32(out, to_u32(self.track.entries.len()));
-            for entry in &self.track.entries {
+            put_u32(out, to_u32(self.entries.len()));
+            for entry in self.entries.iter() {
                 let start = out.len();
                 out.extend_from_slice(entry.as_bytes());
                 if let Some(reference) = out[start..].get_mut(REFERENCE) {
@@ -382,11 +392,65 @@ impl OutputTrack<'_> {
             }
         });
         put_chunk_offsets(out, self.chunks);
-        for GroupDescriptions { kind, entries } in self.group_descriptions {
+        for GroupDescriptions { kind, entries } in &self.group_descriptions {
             put_group_descriptions(out, *kind, entries);
         }
         self.groups.iter().for_each(|groups| put_groups(out, groups));
+        if !self.auxiliary.is_empty() {
+            let mut cursor = SampleCursor::default();
+            let samples = (0..index.len()).map_while(|number| {
+                let sample = cursor.next(index)?;
+                self.auxiliary.get(number, &sample)
+            });
+            put_auxiliary(out, position, &samples.collect::<Vec<_>>());
+        }
     }
+}
+
+/// Writes what the encryption of some samples needs. `out` starts at `position` in the file, or in what the positions are relative to.
+///
+/// The sizes and the position of this data are in other boxes, for the readers that do not know the first one.
+fn put_auxiliary(out: &mut Vec<u8>, position: u64, samples: &[SampleProtection<'_>]) {
+    let has_parts = samples.iter().any(|sample| sample.entry.len() > sample.iv_len);
+    let mut lens = Vec::with_capacity(samples.len());
+    let mut start = 0;
+    put_full_box(out, kind::SENC, 0, if has_parts { HAS_SUBSAMPLES } else { 0 }, |out| {
+        put_u32(out, to_u32(samples.len()));
+        start = position + out.len() as u64;
+        for sample in samples {
+            let before = out.len();
+            out.extend_from_slice(sample.entry);
+            if has_parts && sample.entry.len() <= sample.iv_len {
+                // All of them need a number of parts.
+                put_u16(out, u16::from(sample.whole_len > 0));
+                if sample.whole_len > 0 {
+                    put_u16(out, 0);
+                    put_u32(out, sample.whole_len);
+                }
+            }
+            lens.push(out.len() - before);
+        }
+    });
+    // A packet with more than about 40 parts cannot be described there.
+    let lens: Option<Vec<u8>> = lens.into_iter().map(|len| u8::try_from(len).ok()).collect();
+    let Some(lens) = lens else {
+        return;
+    };
+    let same = lens
+        .first()
+        .copied()
+        .filter(|first| lens.iter().all(|len| len == first));
+    put_full_box(out, kind::SAIZ, 0, 0, |out| {
+        out.push(same.unwrap_or(0));
+        put_u32(out, to_u32(lens.len()));
+        if same.unwrap_or(0) == 0 {
+            out.extend_from_slice(&lens);
+        }
+    });
+    put_full_box(out, kind::SAIO, 1, 0, |out| {
+        put_u32(out, 1);
+        put_u64(out, start);
+    });
 }
 
 /// Writes a table of numbers of samples and their value.
@@ -434,7 +498,7 @@ fn put_groups(out: &mut Vec<u8>, groups: &GroupRuns) {
 /// Encodes a `moof` and the header of the `mdat` that follows it, where the data of the parts comes in the same order.
 ///
 /// Returns `None` if they are too large for the fields.
-pub(super) fn encode_fragment(sequence_number: u32, parts: &[FragmentPart]) -> Option<Vec<u8>> {
+pub(super) fn encode_fragment(sequence_number: u32, parts: &[FragmentPart<'_>]) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut offset_fields = Vec::new();
     put_box(&mut bytes, kind::MOOF, |out| {
@@ -472,7 +536,7 @@ fn sample_flags(sample: &NewSample) -> u32 {
     }
 }
 
-impl FragmentPart {
+impl FragmentPart<'_> {
     /// Writes the content of a `traf`. Returns where the position of the data must be written.
     fn put(&self, out: &mut Vec<u8>) -> usize {
         const HAS_DESCRIPTION: u32 = 0x2;
@@ -560,6 +624,10 @@ impl FragmentPart {
             }
         });
         self.groups.iter().for_each(|groups| put_groups(out, groups));
+        if !self.auxiliary.is_empty() {
+            // The fragment starts at the beginning of `out`.
+            put_auxiliary(out, 0, &self.auxiliary);
+        }
         offset_field
     }
 }

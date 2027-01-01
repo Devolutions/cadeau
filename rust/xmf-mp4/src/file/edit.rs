@@ -97,6 +97,9 @@ impl<R: Read + Seek> Movie<R> {
     ///
     /// Fails when the tracks cannot follow each other. Nothing changes then.
     pub fn append(&mut self, mut other: Self) -> Result<(), Mismatch> {
+        if self.contents.new_protection.is_some() {
+            other.decrypt();
+        }
         let mut matches = self.contents.match_tracks(&other.contents)?;
         for (next, found) in other.contents.tracks.iter().zip(&mut matches) {
             if let Some(found) = found {
@@ -106,6 +109,7 @@ impl<R: Read + Seek> Movie<R> {
             }
         }
         let base = self.inputs.append(other.inputs);
+        self.contents.keys.append(other.contents.keys.clone());
         self.contents.append(other.contents, &matches, base);
         Ok(())
     }
@@ -124,7 +128,7 @@ impl<R: Read + Seek> Movie<R> {
         limits: SplitLimits,
         mut create: impl FnMut(usize) -> Result<W, WriteError>,
     ) -> Result<Vec<Part>, WriteError> {
-        self.check()?;
+        self.contents.prepare(&mut self.inputs)?;
         let end_ns = self.duration_ns();
         let candidates = self.contents.split_times();
         let mut parts = Vec::new();
@@ -235,6 +239,8 @@ impl Contents {
             info: self.info.clone(),
             extras: self.extras.clone(),
             tracks: Vec::new(),
+            keys: self.keys.clone(),
+            new_protection: self.new_protection.clone(),
         };
         // The edit lists need precise times, and most files only have milliseconds.
         let timescales: Vec<_> = self.tracks.iter().map(|track| track.track.timescale).collect();
@@ -555,7 +561,7 @@ impl MovieTrack {
         let mut range = IndexRange::new(&self.index);
         range.composition_shift = -lowest - delay;
         for (start, count) in [(first, 1), (first + 1 + leading, count.saturating_sub(1 + leading))] {
-            cut.groups.append(&self.groups.cut(start, count), cut.index.len());
+            cut.append_details(self, start, count);
             (range.start, range.count) = (start, count);
             cut.index.push_range(&range);
             if start == first {
@@ -630,6 +636,20 @@ impl MovieTrack {
             index: Default::default(),
             groups: Default::default(),
             grouping: self.grouping,
+            auxiliary: Default::default(),
+            new_auxiliary: self.new_auxiliary.as_ref().map(|_| Default::default()),
+        }
+    }
+
+    /// Adds the groups and the encryption data of some packets of another track, before the packets themselves.
+    fn append_details(&mut self, next: &Self, start: u32, count: u32) {
+        let own = self.index.len();
+        self.groups.append(&next.groups.cut(start, count), own);
+        self.auxiliary.append(&next.auxiliary, start, count, own);
+        match (&mut self.new_auxiliary, &next.new_auxiliary) {
+            (Some(new), Some(other)) => new.append(other, start, count, own),
+            // It is made again when the movie is written.
+            (new, _) => *new = None,
         }
     }
 
@@ -828,8 +848,7 @@ impl MovieTrack {
         }
         let mut range = IndexRange::new(&next.index);
         (range.start, range.count) = (skipped, next.index.len() - skipped);
-        self.groups
-            .append(&next.groups.cut(range.start, range.count), self.index.len());
+        self.append_details(next, range.start, range.count);
         range.base = base;
         range.composition_shift = offset_shift;
         range.descriptions = &entries;

@@ -23,6 +23,8 @@ pub enum FileError {
     Nothing,
     /// The file cannot come after the others.
     Mismatch(Mismatch),
+    /// There is a key for a file that is not encrypted.
+    NotEncrypted,
 }
 
 impl fmt::Display for FileError {
@@ -33,6 +35,7 @@ impl fmt::Display for FileError {
             Self::Write(_) => write!(f, "failed to copy the file"),
             Self::Nothing => write!(f, "there is nothing to copy"),
             Self::Mismatch(_) => write!(f, "the files are too different"),
+            Self::NotEncrypted => write!(f, "the file is not encrypted"),
         }
     }
 }
@@ -43,7 +46,7 @@ impl error::Error for FileError {
             Self::Open(error) => Some(error),
             Self::Parse(error) => Some(error),
             Self::Write(error) => Some(error),
-            Self::Nothing => None,
+            Self::Nothing | Self::NotEncrypted => None,
             Self::Mismatch(error) => Some(error),
         }
     }
@@ -111,7 +114,23 @@ pub struct CopyOptions {
 ///   input that is open for writing elsewhere.
 /// - The cases of [`Reader::new`] and [`Movie::write`].
 pub fn copy_file(input: impl AsRef<Path>, output: impl AsRef<Path>, options: &CopyOptions) -> Result<(), FileError> {
+    copy_file_changed(input, output, options, |_| Ok(()))
+}
+
+/// Does the same as [`copy_file`], after `change` has changed the movie, such as its tags or its [encryption](Movie::encrypt). An error of
+/// `change` stops the copy before the output is touched.
+///
+/// # Errors
+///
+/// Those of [`copy_file`] and of `change`.
+pub fn copy_file_changed(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: &CopyOptions,
+    change: impl FnOnce(&mut Movie<fs::File>) -> Result<(), FileError>,
+) -> Result<(), FileError> {
     let (mut movie, id) = open(input.as_ref())?;
+    change(&mut movie)?;
     if let Some(ids) = &options.tracks {
         movie.retain_tracks(|track| ids.contains(&track.id));
     }

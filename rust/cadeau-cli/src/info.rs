@@ -240,7 +240,11 @@ fn read_any_mp4(path: &Path, file: &File, size: u64) -> Result<Info, Failure> {
             kind: describe_mp4_track(track),
             codec: name_mp4_codec(track.entries.first()),
             name: track.name.clone(),
-            key_id: None,
+            key_id: track
+                .entries
+                .iter()
+                .find_map(SampleEntry::protection)
+                .map(|found| to_hex(&found.key_id)),
             frames: if is_encrypted {
                 Err(TrackEncoding::Encrypted)
             } else {

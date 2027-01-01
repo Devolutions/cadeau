@@ -558,7 +558,8 @@ impl From<WriteError> for RemuxError {
             WriteError::NoPackets => Self::Mux(MuxError::NoFrames),
             WriteError::TooLarge => Self::Mux(MuxError::TooManyFrames),
             WriteError::External => unsupported("the packets of a track are in another file"),
-            WriteError::Encrypted => unsupported("encrypted tracks cannot be copied"),
+            WriteError::Encrypted => unsupported("the encryption of a track is not supported, or it is damaged"),
+            WriteError::MissingKey(_) => unsupported("the key of a track is missing"),
         }
     }
 }

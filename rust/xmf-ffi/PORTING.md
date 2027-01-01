@@ -502,13 +502,15 @@ of an encrypted recording has the same key and key ID, and new IVs. If the key i
 
 ## Encryption
 
-`encryption/` has the keys, and `XmfWebM_ChangeKey`. AES-128 in counter mode is in the crate `xmf-aes`, which the command-line tool uses
+`encryption/` has the keys, and `XmfWebM_ChangeKey`. AES-128 is in the crate `xmf-aes`, which the command-line tool uses
 too. It comes from `picky`, and `cipher` is only there to call it.
 This is all behind the feature `encryption`, which is on by default: without it, all the functions exist, but they fail.
 
 - The feature `zeroize` of `aes` erases the key when it is not needed any more. The key is in a box, since moving it would leave copies.
   The functions read the key of the caller where it is. The compiler can still leave parts of it on the stack.
 - `Key` and `FileKey` show nothing with `Debug`, and no error has the key.
+- `XmfMp4_ChangeKey` and `XmfMp4_GetKeyIds` are in `mp4_edit.rs`, with the error codes of WebM files. A wrong key cannot be told: MP4 files have
+  nothing that would be wrong then. See the notes of `xmf-mp4`.
 - `XmfWebM_ChangeKey` refuses an old key for a file that is not encrypted: the caller is wrong about this file. It also refuses a file
   whose tracks have several keys.
 

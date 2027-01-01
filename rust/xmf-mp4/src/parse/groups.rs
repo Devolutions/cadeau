@@ -148,6 +148,25 @@ impl SampleGroups {
         assignment
     }
 
+    /// Returns the groups of the samples from the one at `start` on. This is quick when there are few of them.
+    pub(super) fn last_runs(&self, kind: FourCc, start: u32) -> Vec<GroupRun> {
+        let Some(assignment) = self.assignments.iter().find(|other| other.kind == kind) else {
+            return Vec::new();
+        };
+        let mut left = assignment.count.saturating_sub(start.into());
+        let mut runs = Vec::new();
+        for run in assignment.runs.iter().rev() {
+            if left == 0 {
+                break;
+            }
+            let count = run.count.min(u32::try_from(left).unwrap_or(u32::MAX));
+            left -= u64::from(count);
+            runs.push(GroupRun { count, ..*run });
+        }
+        runs.reverse();
+        runs
+    }
+
     /// Returns the groups of a part of the samples.
     pub(crate) fn cut(&self, start: u32, count: u32) -> Self {
         Self {

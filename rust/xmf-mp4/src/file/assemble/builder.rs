@@ -6,6 +6,7 @@ use std::{error, fmt};
 use super::text::{self, Cue};
 use super::{FormatError, MediaSettings, TrackFormat};
 use crate::file::movie::{common_timescale, Contents, Inputs, MovieTrack, Storage};
+use crate::file::protection::Keys;
 use crate::file::track::TrackExtras;
 use crate::file::{CodecName, Display, Edit, MediaKind, Movie, MovieInfo, SampleEntry, Track};
 use crate::index::{NewSample, SampleIndex, MAX_SAMPLES, MAX_SAMPLE_DURATION};
@@ -451,6 +452,8 @@ impl MovieBuilder {
             info,
             extras: Vec::new(),
             tracks,
+            keys: Keys::default(),
+            new_protection: None,
         };
         Ok(Movie {
             inputs: Inputs::new(sources),
@@ -591,12 +594,8 @@ impl PendingTrack {
             language: self.settings.language.filter(|language| !language.is_empty()),
             name: self.settings.name,
         };
-        Ok(MovieTrack {
-            track,
-            groups: pre_roll(codec, &index),
-            index,
-            grouping: None,
-        })
+        let groups = pre_roll(codec, &index);
+        Ok(MovieTrack::new(track, index, groups))
     }
 
     /// Returns the table of the packets, and when they are played.

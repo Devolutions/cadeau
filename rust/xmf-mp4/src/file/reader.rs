@@ -1,11 +1,13 @@
 //! Reads the packets of any file.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 
 use super::order::{next_track, NextPacket, Position};
 use super::parse::{FullMovie, FullTrack};
+use super::protection::{Keys, TrackKeys};
 use super::timeline::Timeline;
-use super::{chapters, metadata, Chapter, Cover, MediaKind, Movie, MovieInfo, Track};
+use super::{chapters, metadata, BlockCipher, Chapter, Cover, KeyId, MediaKind, Movie, MovieInfo, Track};
 use crate::boxes::kind;
 use crate::index::{Run, SampleCursor};
 use crate::movie::rescale;
@@ -53,6 +55,9 @@ pub struct Reader<R> {
     positions: Vec<Position>,
     damage: Option<ParseError>,
     data: Vec<u8>,
+    keys: Keys,
+    /// How the packets of each track are encrypted.
+    protections: Vec<TrackKeys>,
 }
 
 /// A packet of a track.
@@ -76,6 +81,8 @@ pub struct Packet<'data> {
     pub is_hidden: bool,
     /// What is known of the frames that need this one, or that this one needs: the byte that an `sdtp` box has, or zero.
     pub dependencies: u8,
+    /// Whether the data is still encrypted, because its [key](Reader::add_key) is missing, or because the file is damaged.
+    pub is_encrypted: bool,
     /// Position of its description in [`Track::entries`].
     pub entry: usize,
     /// Position of its data in the file.
@@ -125,7 +132,11 @@ impl<R: Read + Seek> Reader<R> {
             tracks.push(track);
             all_samples.push(samples);
         }
+        let protections = tracks.iter().zip(&all_samples);
+        let protections = protections.map(|(track, samples)| TrackKeys::new(&track.entries, &samples.groups));
         Ok(Self {
+            protections: protections.collect(),
+            keys: Keys::default(),
             source,
             info,
             tags,
@@ -142,7 +153,21 @@ impl<R: Read + Seek> Reader<R> {
     #[must_use]
     pub fn into_movie(self) -> Movie<R> {
         let tracks = self.tracks.into_iter().zip(self.samples).collect();
-        Movie::new(self.source, self.info, self.extras, tracks)
+        Movie::new(self.source, self.info, self.extras, tracks, self.keys)
+    }
+
+    /// Returns the keys that the encrypted packets need.
+    #[must_use]
+    pub fn key_ids(&self) -> Vec<KeyId> {
+        let ids: BTreeSet<_> = self.protections.iter().flat_map(TrackKeys::ids).collect();
+        ids.into_iter().collect()
+    }
+
+    /// Gives a key, to decrypt the next packets that need it.
+    ///
+    /// Nothing tells whether the key is the right one: with another one, the packets have no meaning.
+    pub fn add_key(&mut self, id: KeyId, cipher: impl BlockCipher + Send + Sync + 'static) {
+        self.keys.add(id, cipher);
     }
 
     /// Returns what the file tells about itself.
@@ -273,13 +298,19 @@ impl<R: Read + Seek> Reader<R> {
         };
         let position = &mut self.positions[track];
         let Some(NextPacket {
-            sample, decode_time, ..
+            sample,
+            decode_time,
+            number,
+            ..
         }) = position.next
         else {
             return Ok(None);
         };
         self.source.read_to(sample.offset, sample.len.into(), &mut self.data)?;
         position.next = None;
+        let auxiliary = self.samples[track].auxiliary.get(number);
+        let place = (number, sample.description);
+        let decrypted = self.protections[track].decrypt(&self.keys, place, auxiliary, &mut self.data);
         let presentation_time = position.presentation_time(&sample);
         Ok(Some(Packet {
             track,
@@ -290,6 +321,7 @@ impl<R: Read + Seek> Reader<R> {
             is_keyframe: sample.is_keyframe,
             is_hidden: position.is_hidden(&sample),
             dependencies: sample.dependencies,
+            is_encrypted: decrypted.is_err(),
             entry: usize::try_from(sample.description).unwrap_or(usize::MAX),
             offset: sample.offset,
             data: &self.data,

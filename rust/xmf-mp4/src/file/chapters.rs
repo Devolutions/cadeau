@@ -260,12 +260,7 @@ pub(super) fn track(chapters: &[Chapter], end_ns: u64, id: u32, memory: &mut Vec
             ..TrackExtras::default()
         },
     };
-    Some(MovieTrack {
-        track,
-        index,
-        groups: Default::default(),
-        grouping: None,
-    })
+    Some(MovieTrack::new(track, index, Default::default()))
 }
 
 /// Makes the references of a track of chapters, whose number is `id`.

@@ -497,7 +497,37 @@ XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
 - **Play in a web page.** See [player.html](../rust/cadeau/examples/encrypt/player.html). Files that the first versions encrypted can
   lose sound or pictures there. `XmfWebM_ChangeKey` repairs them, also with the same key and the same ID.
 
-`XmfWebMEncryption.h` tells what is not hidden, for instance the tags. MP4 files cannot be encrypted.
+`XmfWebMEncryption.h` tells what is not hidden, for instance the tags.
+
+### MP4
+
+The MP4 and MOV files of any program can be encrypted too, with the standard that programs and services for videos use. A recorder cannot do it: make
+a copy of the finished file.
+
+```c
+// XmfMp4Key has the 16 bytes of the ID, then the 16 bytes of the key.
+return XmfMp4_ChangeKey(path, output_path, NULL, 0, key, XMF_MP4_SCHEME_CENC) == 0;
+```
+
+```rust,no_run
+use cadeau::xmf::{encryption::{mp4_change_key, EncryptionKey, Mp4Scheme}, webm::WebmError};
+
+fn encrypt(path: &str, output_path: &str, id: [u8; 16], key: [u8; 16]) -> Result<(), WebmError> {
+    let key = EncryptionKey::new(key, id); // The ID of an MP4 file always has 16 bytes.
+    mp4_change_key(path, output_path, &[], Some(&key), Mp4Scheme::Cenc)
+}
+```
+
+```csharp
+XmfMp4Encryption.ChangeKey(path, outputPath, oldKeys: null, new XmfMp4Key(id, key), XmfMp4Scheme.Cenc);
+```
+
+- **Scheme.** Most programs know `CENC`, such as FFmpeg and browsers. Those of Apple need `CBCS`, which encrypts only a part of the pictures.
+- **Decrypt.** Give the old keys, and no new one. `XmfMp4_GetKeyIds` tells which keys a file needs. Nothing tells that a key is wrong: the copy then
+  only has noise.
+- **Browsers** play an encrypted MP4 file through Media Source, which needs fragments, and not when a `<video>` element only has its address.
+  `cadeau remux --fragments` makes such a copy, without the key. The page then gives the key with Clear Key: the `encrypted` event tells its ID.
+- **Edit.** The functions of `XmfMp4Edit.h` copy, cut, join and split encrypted files without the key. To change the container, decrypt the file first.
 
 ## Sign
 

@@ -2,21 +2,23 @@
 
 use core::ffi::{c_char, c_int};
 use core::slice;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use xmf_media::{repackage_file, LeftOut, RepackageError, RepackageFormat};
 use xmf_mp4::file::{
-    copy_file, cut_file, join_files, split_file, CopyOptions, CutStart, FileError, JoinError, Layout, Mismatch,
-    SplitLimits, WriteError,
+    copy_file, copy_file_changed, cut_file, join_files, split_file, CopyOptions, CutStart, Encryption, FileError,
+    JoinError, KeyId, Layout, Mismatch, Reader, SplitLimits, WriteError,
 };
 use xmf_webm::UnsupportedTracks;
 
+use crate::encryption::{random_block, random_iv, Aes128, KEY_LEN};
 use crate::mp4_reader::to_code;
 use crate::webm_edit::{join_paths, numbered, split_path};
 use crate::webm_reader::{to_code as webm_to_code, Inflate};
 use crate::webm_types::{
     ERROR_ARGUMENT, ERROR_DIFFERENT_AUDIO, ERROR_DIFFERENT_VIDEO, ERROR_ENCODED, ERROR_INTERNAL, ERROR_NOTHING,
-    ERROR_OPEN, ERROR_TRACK, ERROR_WRITE,
+    ERROR_OPEN, ERROR_TRACK, ERROR_UNSUPPORTED, ERROR_WRITE, ERROR_WRONG_KEY,
 };
 use crate::{guard, path};
 
@@ -32,6 +34,24 @@ const CONTAINER_MP4: u32 = 3;
 
 const LEAVE_OUT_TRACKS: u32 = 1;
 
+const SCHEME_CENC: u32 = 1;
+const SCHEME_CBCS: u32 = 2;
+
+/// A key, and the ID that the files have for it. This is `XmfMp4Key`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Mp4Key {
+    id: KeyId,
+    key: [u8; KEY_LEN],
+}
+
+impl Mp4Key {
+    /// Returns an error if this library was built without encryption.
+    fn cipher(&self) -> Result<Aes128, c_int> {
+        Aes128::new(&self.key).ok_or(ERROR_UNSUPPORTED)
+    }
+}
+
 fn to_edit_code(error: &FileError) -> c_int {
     match error {
         FileError::Open(_) => ERROR_OPEN,
@@ -40,7 +60,8 @@ fn to_edit_code(error: &FileError) -> c_int {
         FileError::Mismatch(Mismatch::Video) => ERROR_DIFFERENT_VIDEO,
         FileError::Mismatch(Mismatch::Audio) => ERROR_DIFFERENT_AUDIO,
         FileError::Mismatch(_) => ERROR_WRITE,
-        FileError::Write(WriteError::Encrypted) => ERROR_ENCODED,
+        FileError::Write(WriteError::Encrypted | WriteError::MissingKey(_)) => ERROR_ENCODED,
+        FileError::NotEncrypted => ERROR_WRONG_KEY,
         FileError::Write(WriteError::External) => ERROR_TRACK,
         FileError::Write(_) => ERROR_WRITE,
         _ => ERROR_INTERNAL,
@@ -248,4 +269,91 @@ pub unsafe extern "C" fn XmfMp4_ConvertContainer(
         unsafe { left_out.write(u32::try_from(count).unwrap_or(u32::MAX)) };
     }
     code
+}
+
+/// Copies a file with another key. Without a new one, the copy is not encrypted. Returns 0 or an error.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings. `old_keys` must be null or have `old_key_count` keys, and `new_key` must be null or
+/// readable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfMp4_ChangeKey(
+    input_path: *const c_char,
+    output_path: *const c_char,
+    old_keys: *const Mp4Key,
+    old_key_count: u32,
+    new_key: *const Mp4Key,
+    scheme: u32,
+) -> c_int {
+    let result = guard(Err(ERROR_INTERNAL), || {
+        // SAFETY: Same contract.
+        let input = unsafe { path::from_c(input_path) }.ok_or(ERROR_ARGUMENT)?;
+        // SAFETY: Same contract.
+        let output = unsafe { path::from_c(output_path) }.ok_or(ERROR_ARGUMENT)?;
+        let count = usize::try_from(old_key_count).map_err(|_| ERROR_ARGUMENT)?;
+        let old_keys = match count {
+            0 => &[],
+            _ if old_keys.is_null() => return Err(ERROR_ARGUMENT),
+            // SAFETY: It is not null, and the caller guarantees the rest.
+            _ => unsafe { slice::from_raw_parts(old_keys, count) },
+        };
+        // SAFETY: The caller guarantees that it is null or readable.
+        let new_key = unsafe { new_key.as_ref() };
+        if old_keys.is_empty() && new_key.is_none() {
+            return Err(ERROR_ARGUMENT);
+        }
+        let old_keys = old_keys.iter().map(|key| Ok((key.id, key.cipher()?)));
+        let old_keys = old_keys.collect::<Result<Vec<_>, c_int>>()?;
+        let new_key = new_key.map(|key| {
+            let encryption = match scheme {
+                SCHEME_CENC => Encryption::cenc(key.id, random_iv().ok_or(ERROR_UNSUPPORTED)?),
+                SCHEME_CBCS => Encryption::cbcs(key.id, random_block().ok_or(ERROR_UNSUPPORTED)?),
+                _ => return Err(ERROR_ARGUMENT),
+            };
+            Ok((encryption, key.cipher()?))
+        });
+        let new_key = new_key.transpose()?;
+        copy_file_changed(input, output, &CopyOptions::default(), |movie| {
+            if movie.key_ids().is_empty() && !old_keys.is_empty() {
+                return Err(FileError::NotEncrypted);
+            }
+            for (id, cipher) in old_keys {
+                movie.add_key(id, cipher);
+            }
+            match new_key {
+                Some((encryption, cipher)) => movie.encrypt(encryption, cipher),
+                None => movie.decrypt(),
+            }
+            Ok(())
+        })
+        .map_err(|error| to_edit_code(&error))
+    });
+    result.err().unwrap_or(0)
+}
+
+/// Gives the IDs of the keys that a file needs. Returns their number or an error.
+///
+/// # Safety
+///
+/// The path must be null or a null-terminated string. `ids` must be null, or writable for `capacity` times 16 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn XmfMp4_GetKeyIds(path: *const c_char, ids: *mut u8, capacity: u32) -> c_int {
+    let result = guard(Err(ERROR_INTERNAL), || {
+        // SAFETY: Same contract.
+        let path = unsafe { path::from_c(path) }.ok_or(ERROR_ARGUMENT)?;
+        let file = File::open(path).map_err(|_| ERROR_OPEN)?;
+        let reader = Reader::new(file).map_err(|error| to_code(&error))?;
+        Ok(reader.key_ids())
+    });
+    let found = match result {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let count = found.len().min(usize::try_from(capacity).unwrap_or(usize::MAX));
+    if !ids.is_null() && count > 0 {
+        // SAFETY: There is room for `count` arrays of 16 bytes, which need no alignment.
+        unsafe { ids.cast::<KeyId>().copy_from_nonoverlapping(found.as_ptr(), count) };
+    }
+    c_int::try_from(found.len()).unwrap_or(c_int::MAX)
 }

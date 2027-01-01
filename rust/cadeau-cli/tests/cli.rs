@@ -974,10 +974,84 @@ fn wrong_keys_are_errors() {
         let result = to_file(command, input, Path::new(key), &["--key", key, "--force"]);
         result.check_failure(1, "is also an input");
     }
-    let mp4 = folder.file("c.mp4", &recordings::recording(VideoCodec::H264));
-    to_file("encrypt", &mp4, &output, &["--key", key]).check_failure(1, "it is not a WebM file");
-    fs::remove_file(&mp4).unwrap();
+    to_file("encrypt", &clear, &output, &["--key", key, "--scheme", "cenc"])
+        .check_failure(2, "\"--scheme\" is only for MP4 files");
     assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn mp4_recordings_can_be_encrypted_and_decrypted() {
+    let folder = Folder::new("encrypt-mp4");
+    let path = folder.file("a.mp4", &recordings::recording(VideoCodec::H264));
+    let key = folder.file("key", KEY.as_bytes());
+    let other = folder.file("other", OTHER_KEY.as_bytes());
+    let [key, other] = [&key, &other].map(|path| path.to_str().unwrap());
+    let [encrypted, changed, decrypted] = ["b.mp4", "c.mp4", "d.mp4"].map(|name| folder.path(name));
+    let packets = |path: &Path| {
+        let mut reader = xmf_mp4::file::Reader::new(File::open(path).unwrap()).unwrap();
+        let mut packets = Vec::new();
+        while let Some(packet) = reader.next_packet().unwrap() {
+            packets.push((packet.presentation_ns, packet.is_encrypted, packet.data.to_vec()));
+        }
+        packets
+    };
+
+    let id = "00112233445566778899aabbccddeeff";
+    for scheme in ["cenc", "cbcs"] {
+        let options = ["--key", key, "--key-id", id, "--scheme", scheme, "--force"];
+        let result = to_file("encrypt", &path, &encrypted, &options);
+        result.check_success();
+        assert_eq!(result.stdout, format!("The ID of the key is {id}\n"));
+        assert!(packets(&encrypted).iter().all(|packet| packet.1));
+        let info = with_file("info", &encrypted, &[]);
+        info.check_success();
+        assert!(info.stdout.contains(&format!("encrypted, key ID {id}")), "{info:?}");
+
+        let options = ["--key", other, "--old-key", key, "--force"];
+        let result = to_file("encrypt", &encrypted, &changed, &options);
+        result.check_success();
+        // Without an ID, it is random.
+        assert_eq!(result.stdout.trim_end().len(), "The ID of the key is ".len() + 32);
+        assert!(!result.stdout.contains(id));
+        to_file("decrypt", &changed, &decrypted, &["--key", other, "--force"]).check_success();
+        assert_eq!(packets(&decrypted), packets(&path));
+    }
+
+    let output = folder.path("e.mp4");
+    for (command, input, options, code, message) in [
+        ("decrypt", &path, &["--key", key][..], 1, "is not encrypted"),
+        (
+            "encrypt",
+            &path,
+            &["--key", key, "--old-key", key],
+            1,
+            "is not encrypted",
+        ),
+        ("encrypt", &encrypted, &["--key", other], 1, "with \"--old-key\""),
+        (
+            "encrypt",
+            &path,
+            &["--key", key, "--key-id", "00ff"],
+            2,
+            "32 hexadecimal digits",
+        ),
+        (
+            "encrypt",
+            &path,
+            &["--key", key, "--scheme", "aes"],
+            2,
+            "\"cenc\" or \"cbcs\"",
+        ),
+        ("encrypt", &path, &["--key", key, "--force"], 1, "is also an input"),
+    ] {
+        let output = if options.contains(&"--force") {
+            Path::new(key)
+        } else {
+            &output
+        };
+        to_file(command, input, output, options).check_failure(code, message);
+    }
+    assert!(!output.exists());
 }
 
 #[test]

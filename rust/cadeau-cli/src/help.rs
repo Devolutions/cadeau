@@ -470,17 +470,19 @@ except those of "cadeau repair", so keep the recording itself. MP4 files cannot
 be signed.
 "#;
 
-pub(crate) const ENCRYPT: &str = r#"Copies a WebM recording so that only those who have a key can read it.
+pub(crate) const ENCRYPT: &str = r#"Copies a recording so that only those who have a key can read it.
 
 Usage: cadeau encrypt FILE --key KEYFILE -o OUTPUT [--key-id ID]
-                      [--old-key KEYFILE]
+                      [--old-key KEYFILE] [--scheme NAME]
 
 Options:
       --key KEYFILE      File with the key: 32 hexadecimal digits, or 16 bytes.
                          With - this reads the standard input
       --key-id ID        Name of the key, as 2 to 128 hexadecimal digits.
-                         Without this option, it is random
+                         Without this option, it is random. MP4 files need 32
       --old-key KEYFILE  Key of the recording, if it is encrypted already
+      --scheme NAME      How to encrypt an MP4 file: cenc, which most programs
+                         know, or cbcs for those of Apple. The default is cenc
   -o, --output OUTPUT    The copy
       --force            Replaces this file if it exists
   -h, --help             Prints this text
@@ -490,13 +492,16 @@ Without the key, nobody can read the copy again. It is best to have another key
 for each recording: a stolen key then opens only one.
 
 This encrypts the pictures, the sound and the events. Anyone can still read the
-title, the tags, the chapters, the ID of the key, and the times and sizes of
-the frames. This prints the ID of the key.
+title, the tags, the covers, the chapters, the ID of the key, and the times and
+sizes of the frames. This prints the ID of the key.
+
+MP4 files can come from any program. FFmpeg does not decrypt their subtitles,
+and cannot read their sound if it is ALAC or not compressed.
 
 The recording does not change, so anyone can still read it.
 "#;
 
-pub(crate) const DECRYPT: &str = r#"Copies an encrypted WebM recording so that anyone can read it.
+pub(crate) const DECRYPT: &str = r#"Copies an encrypted recording so that anyone can read it.
 
 Usage: cadeau decrypt FILE --key KEYFILE -o OUTPUT
 
@@ -507,6 +512,6 @@ Options:
       --force          Replaces this file if it exists
   -h, --help           Prints this text
 
-A wrong key is an error, but only the pictures tell it: a recording without
-pictures gives noise.
+A wrong key is an error, but only the pictures of WebM files tell it: other
+recordings give noise.
 "#;

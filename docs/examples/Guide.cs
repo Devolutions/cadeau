@@ -24,6 +24,7 @@ Hide("guide.webm", "guide-hidden.webm");
 SaveTransparent("guide-transparent.webm");
 int transparentCount = Decode("guide-transparent.webm");
 Encrypt("guide.webm", "guide-encrypted.webm", new byte[XmfWebMEncryption.KeySize]); // A real key is random.
+EncryptMp4("guide.mp4", "guide-encrypted.mp4", new byte[16], new byte[16]); // Both are random.
 ConvertFile("guide.webm", "guide-converted.webm"); // A WebM file is also a Matroska file.
 byte[] signingKey = new byte[XmfWebMSignature.KeySize]; // A real key is random too.
 RecordSigned("guide-signed.webm", signingKey);
@@ -291,6 +292,11 @@ void Encrypt(string path, string outputPath, byte[] key)
 {
     byte[] keyId = Encoding.UTF8.GetBytes("recording 1"); // Anyone can read it in the file.
     XmfWebMEncryption.ChangeKey(path, outputPath, oldKey: null, key, keyId);
+}
+
+void EncryptMp4(string path, string outputPath, byte[] id, byte[] key)
+{
+    XmfMp4Encryption.ChangeKey(path, outputPath, oldKeys: null, new XmfMp4Key(id, key), XmfMp4Scheme.Cenc);
 }
 
 // Records one second with a signature.

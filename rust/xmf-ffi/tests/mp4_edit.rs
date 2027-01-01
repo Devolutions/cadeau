@@ -29,6 +29,7 @@ const OPUS: [u8; 19] = *b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
 const OTHER_OPUS: [u8; 19] = *b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
 /// Key frame of 16x16.
 const VP8: [u8; 10] = [0x10, 0, 0, 0x9D, 0x01, 0x2A, 16, 0, 16, 0];
+const OPUS_PACKET: [u8; 40] = [0xFC; 40];
 /// Key frame of 16x16 in H.264.
 const H264: &[u8] = b"\0\0\0\x01\x67\x42\0\x0A\xDD\xE4\0\0\0\x01\x68\xCE\x38\x80\0\0\0\x01\x65\x88\x84\x21\x80";
 
@@ -59,7 +60,7 @@ impl TempDir {
             data[0] |= u8::from(!is_keyframe);
             muxer.write_frame(Frame::video(time, is_keyframe, &data)).unwrap();
             if has_audio {
-                muxer.write_frame(Frame::audio(time, &[0xFC, 1, 2])).unwrap();
+                muxer.write_frame(Frame::audio(time, &OPUS_PACKET)).unwrap();
             }
         }
         muxer.finalize_at(10 * SECOND).unwrap();
@@ -259,4 +260,134 @@ fn files_change_container() {
     assert_eq!(convert(input.as_ptr(), dir.path("a.webm").as_ptr()), 0);
     assert_eq!(convert(ptr::null(), input.as_ptr()), ERROR_ARGUMENT);
     assert_eq!(convert(input.as_ptr(), ptr::null()), ERROR_ARGUMENT);
+}
+
+#[cfg(feature = "encryption")]
+mod encryption {
+    use core::ptr;
+    use std::fs::{self, File};
+
+    use xmf_ffi::*;
+    use xmf_mp4::file::Reader;
+
+    use super::{TempDir, ERROR_ARGUMENT, ERROR_OPEN, OPUS};
+
+    const ERROR_ENCODED: i32 = -1011;
+    const ERROR_WRONG_KEY: i32 = -1016;
+
+    const CENC: u32 = 1;
+    const CBCS: u32 = 2;
+
+    /// This is `XmfMp4Key`.
+    #[repr(C)]
+    struct Key([u8; 16], [u8; 16]);
+
+    const FIRST: Key = Key([1; 16], *b"the first secret");
+    const SECOND: Key = Key([2; 16], *b"the other secret");
+
+    /// Track, time, whether it is encrypted, and data.
+    type Packet = (usize, i64, bool, Vec<u8>);
+
+    fn packets(dir: &TempDir, name: &str) -> Vec<Packet> {
+        let mut reader = Reader::new(File::open(dir.0.join(name)).unwrap()).unwrap();
+        let mut packets = Vec::new();
+        while let Some(packet) = reader.next_packet().unwrap() {
+            let time = packet.presentation_ns;
+            packets.push((packet.track, time, packet.is_encrypted, packet.data.to_vec()));
+        }
+        packets
+    }
+
+    fn change_key(dir: &TempDir, [input, output]: [&str; 2], old: &[Key], new: Option<&Key>, scheme: u32) -> i32 {
+        let [input, output] = [input, output].map(|name| dir.path(name));
+        let old_keys = if old.is_empty() {
+            ptr::null()
+        } else {
+            old.as_ptr().cast()
+        };
+        let new_key = new.map_or(ptr::null(), |key| ptr::from_ref(key).cast());
+        let count = old.len().try_into().unwrap();
+        unsafe { XmfMp4_ChangeKey(input.as_ptr(), output.as_ptr(), old_keys, count, new_key, scheme) }
+    }
+
+    fn key_ids(dir: &TempDir, name: &str, capacity: u32) -> (i32, [[u8; 16]; 2]) {
+        let mut ids = [[0; 16]; 2];
+        let count = unsafe { XmfMp4_GetKeyIds(dir.path(name).as_ptr(), ids.as_mut_ptr().cast(), capacity) };
+        (count, ids)
+    }
+
+    #[test]
+    fn files_are_encrypted_and_decrypted() {
+        let dir = TempDir::new("encrypt");
+        dir.write("é.mp4", Some(OPUS));
+        let clear = packets(&dir, "é.mp4");
+        for scheme in [CENC, CBCS] {
+            assert_eq!(change_key(&dir, ["é.mp4", "a.mp4"], &[], Some(&FIRST), scheme), 0);
+            assert_eq!(key_ids(&dir, "a.mp4", 2), (1, [FIRST.0, [0; 16]]));
+            let encrypted = packets(&dir, "a.mp4");
+            assert!(encrypted.iter().all(|packet| packet.2));
+            // The pictures are so small that they only have headers, which stay readable.
+            let sound = |packets: &[Packet]| packets.iter().find(|packet| packet.0 == 1).unwrap().3.clone();
+            assert_ne!(sound(&encrypted), sound(&clear));
+            let file = fs::read(dir.0.join("a.mp4")).unwrap();
+            assert!(!file.windows(16).any(|part| part == FIRST.1));
+
+            // With another key, and a key that is not needed.
+            let keys = [SECOND, FIRST];
+            assert_eq!(
+                change_key(&dir, ["a.mp4", "b.mp4"], &keys, Some(&SECOND), 3 - scheme),
+                0
+            );
+            assert_eq!(key_ids(&dir, "b.mp4", 2), (1, [SECOND.0, [0; 16]]));
+            assert_eq!(change_key(&dir, ["b.mp4", "c.mp4"], &keys, None, 0), 0);
+            assert_eq!(key_ids(&dir, "c.mp4", 2), (0, [[0; 16]; 2]));
+            assert_eq!(packets(&dir, "c.mp4"), clear);
+        }
+        // Two copies never have the same numbers.
+        assert_eq!(change_key(&dir, ["é.mp4", "a.mp4"], &[], Some(&FIRST), CENC), 0);
+        assert_eq!(change_key(&dir, ["é.mp4", "b.mp4"], &[], Some(&FIRST), CENC), 0);
+        assert_ne!(packets(&dir, "a.mp4"), packets(&dir, "b.mp4"));
+    }
+
+    #[test]
+    fn wrong_keys_are_errors() {
+        let dir = TempDir::new("keys");
+        dir.write("a.mp4", None);
+        assert_eq!(change_key(&dir, ["a.mp4", "b.mp4"], &[], Some(&FIRST), CENC), 0);
+        let change = |input, old: &[Key], new, scheme| {
+            let result = change_key(&dir, [input, "c.mp4"], old, new, scheme);
+            assert!(!dir.0.join("c.mp4").exists());
+            result
+        };
+        assert_eq!(change("a.mp4", &[], None, CENC), ERROR_ARGUMENT);
+        assert_eq!(change("a.mp4", &[], Some(&FIRST), 0), ERROR_ARGUMENT);
+        assert_eq!(change("a.mp4", &[], Some(&FIRST), 3), ERROR_ARGUMENT);
+        assert_eq!(change("a.mp4", &[FIRST], None, 0), ERROR_WRONG_KEY);
+        assert_eq!(change("a.mp4", &[FIRST], Some(&SECOND), CENC), ERROR_WRONG_KEY);
+        assert_eq!(change("b.mp4", &[SECOND], None, 0), ERROR_ENCODED);
+        assert_eq!(change("b.mp4", &[], Some(&SECOND), CENC), ERROR_ENCODED);
+        assert_eq!(change("absent.mp4", &[], Some(&FIRST), CENC), ERROR_OPEN);
+
+        // Without room for the IDs.
+        assert_eq!(key_ids(&dir, "b.mp4", 0), (1, [[0; 16]; 2]));
+        let path = dir.path("b.mp4");
+        assert_eq!(unsafe { XmfMp4_GetKeyIds(path.as_ptr(), ptr::null_mut(), 9) }, 1);
+        assert_eq!(
+            unsafe { XmfMp4_GetKeyIds(ptr::null(), ptr::null_mut(), 0) },
+            ERROR_ARGUMENT
+        );
+        assert_eq!(key_ids(&dir, "absent.mp4", 1).0, ERROR_OPEN);
+    }
+}
+
+#[cfg(not(feature = "encryption"))]
+#[test]
+fn encryption_can_be_left_out() {
+    let dir = TempDir::new("no-encryption");
+    let input = dir.write("a.mp4", None);
+    let output = dir.path("b.mp4");
+    let key = [0u8; 32];
+    let result = unsafe { XmfMp4_ChangeKey(input.as_ptr(), output.as_ptr(), ptr::null(), 0, key.as_ptr().cast(), 1) };
+    assert_eq!(result, -1018);
+    assert!(!dir.0.join("b.mp4").exists());
 }

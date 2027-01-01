@@ -6,11 +6,11 @@
 #include "XmfWebMTypes.h"
 
 /**
- * Copies, cuts, joins and splits MP4 files, and QuickTime ones (.mov).
+ * Copies, cuts, joins, splits, encrypts and decrypts MP4 files, and QuickTime ones (.mov).
  *
  * The files can come from any program. All their tracks are copied with any codec, and with their names, languages, chapters and
- * tags. The frames are not encoded again: this is fast, and loses no quality. Encrypted files are refused with
- * XMF_WEBM_ERROR_ENCODED.
+ * tags. The frames are not encoded again: this is fast, and loses no quality. Encrypted files do not need their keys: their copies need
+ * the same ones. Only XmfMp4_ConvertContainer refuses them, and XmfMp4_JoinFiles if the keys of the files are not the same.
  *
  * Times are in nanoseconds. Paths are in UTF-8. An output cannot be one of the inputs. It is not touched when an input is
  * invalid. After another error, it can be incomplete.
@@ -37,6 +37,23 @@ extern "C" {
 		/** Starts at the exact time instead of the key frame before. See XmfMp4_CutFile. */
 		XMF_MP4_CUT_EXACT = 1,
 	} XmfMp4CutFlags;
+
+	/** How XmfMp4_ChangeKey encrypts. Both use AES-128, and programs that play encrypted files know them. */
+	typedef enum
+	{
+		/** Counter mode. This is the oldest one: almost all the programs have it, such as FFmpeg and browsers, but not those of Apple. */
+		XMF_MP4_SCHEME_CENC = 1,
+		/** Chained blocks. Only one block of 16 bytes out of ten is encrypted in the pictures. The programs of Apple need it. */
+		XMF_MP4_SCHEME_CBCS = 2,
+	} XmfMp4Scheme;
+
+	/** A key of an encrypted file. */
+	typedef struct
+	{
+		/** Tells which key it is. Anyone can read it in the file. */
+		uint8_t id[16];
+		uint8_t key[16];
+	} XmfMp4Key;
 
 	/** Kinds of files that XmfMp4_ConvertContainer makes. */
 	typedef enum
@@ -126,6 +143,38 @@ extern "C" {
 	 *         and after XMF_WEBM_ERROR_TRACK.
 	 */
 	XMF_EXPORT int XmfMp4_ConvertContainer(const char* inputPath, const char* outputPath, uint32_t container, uint32_t flags, uint32_t* leftOut);
+
+	/**
+	 * Copies a file with another key: this encrypts it, decrypts it, or changes its key. The input does not change: delete it if it must not
+	 * stay.
+	 *
+	 * The pictures, the sound and the subtitles are encrypted, as the standard ISO/IEC 23001-7 defines it. Anyone can still read the times and
+	 * the sizes of the frames, the codecs, the tags, the covers, the chapters and the IDs of the keys. Nor does this tell whether somebody
+	 * changed the file.
+	 *
+	 * Without a new key, **anyone can read the copy**. Nothing tells that an old key is wrong: the copy then only has noise.
+	 *
+	 * Old keys can also be of the schemes that XmfMp4_ChangeKey does not write, "cens" and "cbc1". FFmpeg does not decrypt subtitles, and
+	 * cannot read sound in ALAC or without compression once it is encrypted.
+	 *
+	 * @param oldKeys      Those that the input needs, in any order. Files can have several ones. Others are not used. It can be null for an
+	 *                     input that is not encrypted.
+	 * @param oldKeyCount  How many there are, or 0.
+	 * @param newKey       The key of the copy, or null for a copy that is not encrypted. Prefer a new random one for each file.
+	 * @param scheme       XmfMp4Scheme. It is not used without a new key.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_ENCODED means that the input needs another key, or is encrypted in a way that is not
+	 *         supported, and XMF_WEBM_ERROR_WRONG_KEY that there are old keys but the input is not encrypted. The output is not touched then.
+	 */
+	XMF_EXPORT int XmfMp4_ChangeKey(const char* inputPath, const char* outputPath, const XmfMp4Key* oldKeys, uint32_t oldKeyCount, const XmfMp4Key* newKey, uint32_t scheme);
+
+	/**
+	 * Tells which keys a file needs.
+	 *
+	 * @param ids       Receives the IDs, one after the other, with 16 bytes for each of them. It can be null.
+	 * @param capacity  How many IDs there is room for.
+	 * @return The number of keys, which can be more than the capacity, and is 0 if the file is not encrypted, or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfMp4_GetKeyIds(const char* path, uint8_t* ids, uint32_t capacity);
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,8 @@
 //! Copies, cuts, joins and splits MP4 files, and QuickTime ones (.mov).
 //!
 //! The files can come from any program. All their tracks are copied with any codec, and with their names, languages, chapters and tags. The
-//! frames are not encoded again: this is fast, and loses no quality. Encrypted files are refused with [`WebmError::Encoded`].
+//! frames are not encoded again: this is fast, and loses no quality. Encrypted files do not need their keys, except to change their container:
+//! their copies need the same keys. [`mp4_change_key`](crate::xmf::encryption::mp4_change_key) encrypts and decrypts them.
 //!
 //! An output cannot be one of the inputs. It is not touched when an input is invalid. After another error, it can be incomplete.
 

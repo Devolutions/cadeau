@@ -442,6 +442,18 @@ impl SampleIndex {
         self.data_len
     }
 
+    /// Returns the chunks from the one that starts with the sample at `position`.
+    pub(crate) fn chunks_from(&self, position: u32) -> impl Iterator<Item = &Chunk> {
+        let mut left = self.len().saturating_sub(position);
+        let after = self.chunks.iter().rev().take_while(|chunk| {
+            let is_after = left > 0;
+            left = left.saturating_sub(chunk.sample_count);
+            is_after
+        });
+        let first = self.chunks.len() - after.count();
+        self.chunks[first..].iter()
+    }
+
     /// Tells where a chunk is.
     pub(crate) fn move_chunk(&mut self, position: usize, offset: u64) {
         if let Some(chunk) = self.chunks.get_mut(position) {
@@ -526,6 +538,11 @@ impl SampleCursor {
         let sizes = index.sizes.get(first..cursor.sample).unwrap_or_default();
         cursor.bytes_in_chunk = sizes.iter().map(|size| u64::from(*size)).sum();
         cursor
+    }
+
+    /// Returns the position of the next sample, which starts at 0.
+    pub(crate) fn position(&self) -> u32 {
+        u32::try_from(self.sample).unwrap_or(u32::MAX)
     }
 
     /// Returns whether there is no next sample.

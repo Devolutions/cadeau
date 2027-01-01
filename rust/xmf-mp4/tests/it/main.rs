@@ -15,6 +15,7 @@ mod metadata;
 mod mux;
 mod outputs;
 mod parameter_sets;
+mod protection;
 mod reader;
 mod remux;
 mod retry;

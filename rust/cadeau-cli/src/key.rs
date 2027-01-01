@@ -162,12 +162,13 @@ pub(crate) fn key_id(path: &Path, header: &SegmentHeader) -> Result<Option<Vec<u
     let mut ids = encryptions.map(|encryption| &encryption.key_id);
     let first = ids.next();
     if ids.any(|id| Some(id) != first) {
-        return Err(Failure::Work(format!(
-            "{} needs several keys, which is not supported",
-            quoted(path)
-        )));
+        return Err(several_keys(path));
     }
     Ok(first.cloned())
+}
+
+pub(crate) fn several_keys(path: &Path) -> Failure {
+    Failure::Work(format!("{} needs several keys, which is not supported", quoted(path)))
 }
 
 /// Reads a key that is bytes, or two hexadecimal digits for each of them, with spaces or an end of line around them.

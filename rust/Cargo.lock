@@ -1619,6 +1619,7 @@ dependencies = [
  "cipher",
  "getrandom",
  "picky",
+ "xmf-mp4",
  "xmf-webm",
 ]
 

@@ -7,8 +7,7 @@ use super::track::{macintosh_language, unpack_language, TrackExtras};
 use super::{metadata, Display, MediaKind, SampleEntry, Track};
 use crate::boxes::{kind, FourCc};
 use crate::parse::{
-    enable_fragments, read_edits, read_samples, Description, Element, Grouping, ParseError, Result, Rules, Source,
-    TrackSamples,
+    enable_fragments, read_edits, read_samples, Description, Element, ParseError, Result, Rules, Source, TrackSamples,
 };
 
 /// Limit on the number of tracks. Files have less than 100 of them.
@@ -16,6 +15,9 @@ const MAX_TRACKS: usize = 256;
 
 /// Limit on the number of boxes in a box. This is not for the tables of samples.
 const MAX_CHILDREN: usize = 1 << 16;
+
+/// Limit on the number of boxes that are kept when some come from fragments.
+const MAX_KEPT_BOXES: usize = 256;
 
 /// Limit on the size of the sample entries of a track, all together.
 const MAX_ENTRIES_LEN: u64 = 16 * 1024 * 1024;
@@ -118,6 +120,13 @@ impl Description for FullMovie {
         let track = self.tracks.get_mut(*self.positions.get(&id)?)?;
         (!track.track.is_external).then_some(&mut track.samples)
     }
+
+    fn keep_box(&mut self, bytes: Vec<u8>) {
+        let kept = self.extras.len();
+        if kept < MAX_KEPT_BOXES && !self.extras.contains(&bytes) {
+            self.extras.push(bytes);
+        }
+    }
 }
 
 impl FullMovie {
@@ -177,7 +186,16 @@ impl FullMovie {
             track.entries = read_entries(source, entries, kind)?;
             track.extras.entries_version = source.read_version(entries)?.0;
         }
-        const TRACK: [FourCc; 5] = [kind::TKHD, kind::MDIA, kind::EDTS, kind::TREF, kind::UDTA];
+        const TRACK: [FourCc; 8] = [
+            kind::TKHD,
+            kind::MDIA,
+            kind::EDTS,
+            kind::TREF,
+            kind::UDTA,
+            kind::SENC,
+            kind::SAIZ,
+            kind::SAIO,
+        ];
         const MEDIA: [FourCc; 4] = [kind::MDHD, kind::HDLR, kind::ELNG, kind::MINF];
         track.extras.track = read_extras(source, &boxes, &TRACK)?;
         track.extras.media = read_extras(source, &media_boxes, &MEDIA)?;
@@ -187,16 +205,19 @@ impl FullMovie {
             None => false,
         };
 
-        let grouping = match &track.entries[..] {
-            [entry] => entry
-                .sound_unit()
-                .map(|(unit_len, unit_samples)| Grouping { unit_len, unit_samples }),
-            _ => None,
-        };
+        let grouping = track.grouping();
         let mut samples = TrackSamples::new(track.id, track.entries.len(), Rules::Any, grouping);
+        if track.entries.iter().any(SampleEntry::is_encrypted) {
+            samples.set_iv_sizes(track.entries.iter().map(SampleEntry::iv_len).collect());
+        }
         if !track.is_external && !track.entries.is_empty() {
             let result = read_samples(source, table, &mut samples);
             self.keep_damage(result)?;
+            for parent in [table, element] {
+                if samples.auxiliary.is_empty() {
+                    samples.read_auxiliary(source, parent, 0, 0)?;
+                }
+            }
         }
         self.positions.entry(track.id).or_insert(self.tracks.len());
         self.tracks.push(FullTrack { track, samples });

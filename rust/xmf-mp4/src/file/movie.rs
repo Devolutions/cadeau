@@ -4,13 +4,15 @@ use std::io::{self, Read, Seek, Write};
 use std::{error, fmt};
 
 use super::encode::{encode_file_type, encode_fragment, FragmentPart, OutputMovie, OutputTrack};
+use super::encryption::{Change, OutputAuxiliary};
 use super::order::{next_track, NextPacket, Position};
+use super::protection::{Keys, NewProtection};
 use super::timeline::{Timeline, NORMAL_SPEED};
-use super::{chapters, metadata, Chapter, Cover, Edit, MediaKind, MovieInfo, Track};
+use super::{chapters, metadata, Chapter, Cover, Edit, KeyId, MediaKind, MovieInfo, Track};
 use crate::boxes::{kind, large_box_header, put_u32, BOX_HEADER_LEN};
 use crate::index::{Chunk, NewSample, Sample, SampleCursor, SampleIndex};
 use crate::movie::rescale;
-use crate::parse::{Grouping, ParseError, SampleGroups, Source, TrackSamples};
+use crate::parse::{Auxiliary, Grouping, ParseError, SampleGroups, Source, TrackSamples};
 
 /// Longest chunk, in nanoseconds, unless its packets are longer. A player reads a chunk at once.
 const MAX_CHUNK_NS: i64 = 1_000_000_000;
@@ -54,8 +56,10 @@ pub enum WriteError {
     TooLarge,
     /// A track is in another file.
     External,
-    /// A track is encrypted.
+    /// A track is encrypted in a way that is not supported, or the file does not have all that its encryption needs.
     Encrypted,
+    /// The key with this ID is needed.
+    MissingKey(KeyId),
 }
 
 impl fmt::Display for WriteError {
@@ -66,7 +70,11 @@ impl fmt::Display for WriteError {
             Self::NoPackets => write!(f, "there is no packet to write"),
             Self::TooLarge => write!(f, "the file would be too large"),
             Self::External => write!(f, "the packets of a track are in another file"),
-            Self::Encrypted => write!(f, "encrypted tracks cannot be copied"),
+            Self::Encrypted => write!(f, "the encryption of a track is not supported, or it is damaged"),
+            Self::MissingKey(id) => {
+                write!(f, "the packets are encrypted, and need the key ")?;
+                id.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+            }
         }
     }
 }
@@ -135,6 +143,10 @@ pub(super) struct Contents {
     pub(super) info: MovieInfo,
     pub(super) extras: Vec<Vec<u8>>,
     pub(super) tracks: Vec<MovieTrack>,
+    /// Those of the input.
+    pub(super) keys: Keys,
+    /// How to encrypt the copies.
+    pub(super) new_protection: Option<NewProtection>,
 }
 
 /// A track with its packets.
@@ -146,6 +158,10 @@ pub(super) struct MovieTrack {
     pub(super) groups: SampleGroups,
     /// Present when the packets are made of samples that have no size and duration of their own in the file.
     pub(super) grouping: Option<Grouping>,
+    /// What the encryption of each packet needs in the input.
+    pub(super) auxiliary: Auxiliary,
+    /// The same for the copies, when they have another encryption. It must be made again when this is absent.
+    pub(super) new_auxiliary: Option<Auxiliary>,
 }
 
 /// Where the packets of a file go.
@@ -158,17 +174,28 @@ pub(super) struct Plan {
     data_len: u64,
 }
 
+/// Returns whether all the packets have whole units.
+fn fits(grouping: Grouping, index: &SampleIndex) -> bool {
+    let mut packets = index.sizes().iter().zip(index.durations());
+    packets.all(|(len, duration)| grouping.is_for(*len, duration))
+}
+
 impl MovieTrack {
-    fn new(track: Track, samples: TrackSamples) -> Self {
-        let grouping = samples.grouping.filter(|grouping| {
-            let sizes = samples.index.sizes().iter();
-            let has_same = || {
-                sizes
-                    .zip(samples.index.durations())
-                    .all(|(len, duration)| grouping.is_for(*len, duration))
-            };
-            samples.is_grouped && has_same()
-        });
+    /// Groups the parts of a track that is not encrypted, and whose packets have their size and their duration.
+    pub(super) fn new(track: Track, index: SampleIndex, groups: SampleGroups) -> Self {
+        Self {
+            track,
+            index,
+            groups,
+            grouping: None,
+            auxiliary: Auxiliary::default(),
+            new_auxiliary: None,
+        }
+    }
+
+    fn read(track: Track, samples: TrackSamples) -> Self {
+        let grouping = samples.grouping.filter(|_| samples.is_grouped);
+        let grouping = grouping.filter(|grouping| fits(*grouping, &samples.index));
         Self {
             track,
             index: samples.index,
@@ -179,6 +206,17 @@ impl MovieTrack {
                 samples.groups
             },
             grouping,
+            auxiliary: samples.auxiliary,
+            new_auxiliary: None,
+        }
+    }
+
+    /// Chooses how the sound is grouped, after a change of the entries.
+    pub(super) fn group(&mut self) {
+        let grouping = self.track.grouping();
+        self.grouping = grouping.filter(|grouping| fits(*grouping, &self.index));
+        if self.grouping.is_some() {
+            self.groups = SampleGroups::default();
         }
     }
 
@@ -320,11 +358,14 @@ impl<R: Read + Seek> Movie<R> {
         info: MovieInfo,
         extras: Vec<Vec<u8>>,
         tracks: Vec<(Track, TrackSamples)>,
+        keys: Keys,
     ) -> Self {
         let mut movie = Contents {
             info,
             extras,
             tracks: Vec::with_capacity(tracks.len()),
+            keys,
+            new_protection: None,
         };
         // Tracks that do not start at zero get an edit list, which must be exact.
         let starts_later = tracks.iter().any(|(_, samples)| samples.first_time() > 0);
@@ -342,7 +383,7 @@ impl<R: Read + Seek> Movie<R> {
                 track.id = movie.free_id();
             }
             let (first_time, has_fragments) = (samples.first_time(), samples.has_fragments());
-            let mut track = MovieTrack::new(track, samples);
+            let mut track = MovieTrack::read(track, samples);
             track.normalize_edits(first_time, has_fragments, timescale);
             movie.tracks.push(track);
         }
@@ -475,6 +516,7 @@ impl<R: Read + Seek> Movie<R> {
     /// Fails when the input or the output fails, and for tracks that cannot be copied: see [`WriteError`]. Nothing is written
     /// in this last case, which [`retain_tracks`](Self::retain_tracks) can avoid.
     pub fn write<W: Write>(&mut self, output: W, layout: Layout) -> Result<W, WriteError> {
+        self.contents.prepare(&mut self.inputs)?;
         self.contents.write(&mut self.inputs, output, layout)
     }
 }
@@ -609,13 +651,10 @@ impl Contents {
         if data_len / MAX_GROWTH > input_len {
             return Err(WriteError::TooLarge);
         }
-        let mut entries = self.tracks.iter().flat_map(|track| &track.track.entries);
-        if entries.any(super::SampleEntry::is_encrypted) {
-            return Err(WriteError::Encrypted);
-        }
-        Ok(())
+        self.check_protection()
     }
 
+    /// Writes the file. [`prepare`](Self::prepare) must be called before.
     pub(super) fn write<R: Read + Seek, W: Write>(
         &self,
         inputs: &mut Inputs<R>,
@@ -647,14 +686,19 @@ impl Contents {
         };
         let data_start = (start.len() + data_header.len()) as u64;
         plan.move_to(data_start);
-        let mut index = self.encode_index(&plan)?;
+        let position = if is_first {
+            start.len() as u64
+        } else {
+            data_start + plan.data_len
+        };
+        let mut index = self.encode_index(&plan, position)?;
         if is_first {
             // Its size depends on whether offsets need 64 bits, and they depend on its size. It can only grow, and only once
             // for each track.
             loop {
                 let len = index.len();
                 plan.move_to(data_start + len as u64);
-                index = self.encode_index(&plan)?;
+                index = self.encode_index(&plan, position)?;
                 if index.len() == len {
                     break;
                 }
@@ -684,6 +728,8 @@ impl Contents {
         }
         write(&data_header)?;
         let mut cursors = vec![(SampleCursor::default(), 0); self.tracks.len()];
+        let mut numbers = vec![0; self.tracks.len()];
+        let changes = self.changes();
         let mut data = DataCopy::default();
         for track in &plan.order {
             let (cursor, chunk) = &mut cursors[*track];
@@ -691,7 +737,9 @@ impl Contents {
             *chunk += 1;
             for _ in 0..sample_count {
                 if let Some(sample) = cursor.next(&self.tracks[*track].index) {
-                    data.push(&sample, inputs, output)?;
+                    let number = numbers[*track];
+                    numbers[*track] += 1;
+                    data.push(&sample, number, changes[*track].as_ref(), inputs, output)?;
                 }
             }
         }
@@ -749,21 +797,25 @@ impl Contents {
         self.tracks.iter().map(|track| track.position(timescale)).collect()
     }
 
-    fn encode_index(&self, plan: &Plan) -> Result<Vec<u8>, WriteError> {
+    /// Encodes the index, which will be at `position` in the file.
+    fn encode_index(&self, plan: &Plan, position: u64) -> Result<Vec<u8>, WriteError> {
         let tracks = self.tracks.iter().zip(&plan.chunks).map(|(track, chunks)| OutputTrack {
             track: &track.track,
+            entries: self.output_entries(track),
             index: &track.index,
             chunks,
             edits: &track.track.edits,
-            grouping: track.grouping,
-            group_descriptions: &track.groups.descriptions,
-            groups: track.groups.slice(0, track.index.len()),
+            grouping: self.output_grouping(track),
+            group_descriptions: self.output_group_descriptions(track),
+            groups: self.output_groups(track, 0, track.index.len()),
+            auxiliary: self.output_auxiliary(track),
         });
         let movie = OutputMovie {
             info: &self.info,
             tracks: tracks.collect(),
-            extras: &self.extras,
+            extras: self.output_extras(),
             fragmented_duration: None,
+            position,
         };
         movie.encode().ok_or(WriteError::TooLarge)
     }
@@ -789,12 +841,14 @@ impl Contents {
             .zip(&schedules)
             .map(|(track, (_, edits))| OutputTrack {
                 track: &track.track,
+                entries: self.output_entries(track),
                 index: &empty,
                 chunks: &[],
                 edits,
                 grouping: None,
-                group_descriptions: &track.groups.descriptions,
+                group_descriptions: self.output_group_descriptions(track),
                 groups: Vec::new(),
+                auxiliary: OutputAuxiliary::None,
             });
         let ends = self.tracks.iter().zip(&schedules).map(|(track, (start, _))| {
             let end = track.index.presentation_end().saturating_add(*start);
@@ -804,7 +858,8 @@ impl Contents {
             info: &self.info,
             fragmented_duration: Some(ends.max().unwrap_or(0)),
             tracks: tracks.collect(),
-            extras: &self.extras,
+            extras: self.output_extras(),
+            position: 0,
         };
         let index = movie.encode().ok_or(WriteError::TooLarge)?;
         output
@@ -817,6 +872,8 @@ impl Contents {
         let main = self.tracks.iter().position(is_main);
         let mut positions = self.positions();
         let mut numbers = vec![0; self.tracks.len()];
+        let changes = self.changes();
+        let auxiliaries: Vec<_> = self.tracks.iter().map(|track| self.output_auxiliary(track)).collect();
         let mut data = DataCopy::default();
         for sequence_number in 1u32.. {
             let waiting = self.tracks.iter().zip(&mut positions);
@@ -839,6 +896,7 @@ impl Contents {
             let end = main.and_then(end_of).unwrap_or(without_video);
             let mut parts = Vec::new();
             let mut samples = Vec::new();
+            let mut counts = vec![0u32; self.tracks.len()];
             for (number, track) in self.tracks.iter().enumerate() {
                 let start = schedules[number].0;
                 while let Some(NextPacket { sample, .. }) = positions[number]
@@ -846,7 +904,7 @@ impl Contents {
                     .filter(|next| next.time_ns < end || end == i64::MAX)
                 {
                     positions[number].next = None;
-                    let part = parts.last_mut().filter(|part: &&mut FragmentPart| {
+                    let part = parts.last_mut().filter(|part: &&mut FragmentPart<'_>| {
                         (part.track_id, part.entry) == (track.track.id, sample.description)
                     });
                     let part = match part {
@@ -857,26 +915,30 @@ impl Contents {
                                 start: sample.time.saturating_add(start),
                                 entry: sample.description,
                                 samples: Vec::new(),
-                                grouping: track.grouping,
+                                grouping: self.output_grouping(track),
                                 groups: Vec::new(),
+                                auxiliary: Vec::new(),
                             });
                             let last = parts.len() - 1;
                             &mut parts[last]
                         }
                     };
                     part.samples.push(NewSample::from(&sample));
-                    samples.push(sample);
+                    let position = numbers[number] + counts[number];
+                    counts[number] += 1;
+                    part.auxiliary.extend(auxiliaries[number].get(position, &sample));
+                    samples.push((number, position, sample));
                 }
                 for part in parts.iter_mut().filter(|part| part.track_id == track.track.id) {
                     let count = u32::try_from(part.samples.len()).unwrap_or(u32::MAX);
-                    part.groups = track.groups.slice(numbers[number], count);
+                    part.groups = self.output_groups(track, numbers[number], count);
                     numbers[number] += count;
                 }
             }
             let header = encode_fragment(sequence_number, &parts).ok_or(WriteError::TooLarge)?;
             output.write_all(&header).map_err(WriteError::Write)?;
-            for sample in &samples {
-                data.push(sample, inputs, output)?;
+            for (track, number, sample) in &samples {
+                data.push(sample, *number, changes[*track].as_ref(), inputs, output)?;
             }
             data.finish(inputs, output)?;
         }
@@ -906,12 +968,21 @@ struct DataCopy {
 }
 
 impl DataCopy {
+    /// Copies a packet, or what `change` makes of it. `number` is its position in the track.
     fn push<R: Read + Seek>(
         &mut self,
         sample: &Sample,
+        number: u32,
+        change: Option<&Change<'_>>,
         inputs: &mut Inputs<R>,
         output: &mut impl Write,
     ) -> Result<(), WriteError> {
+        if let Some(change) = change {
+            self.finish(inputs, output)?;
+            change.read(sample, number, inputs, &mut self.buffer)?;
+            change.encrypt(sample, number, &mut self.buffer)?;
+            return output.write_all(&self.buffer).map_err(WriteError::Write);
+        }
         let len = u64::from(sample.len);
         if self.start + self.len != sample.offset || self.len + len > BUFFER_LEN {
             self.finish(inputs, output)?;

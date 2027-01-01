@@ -3,6 +3,7 @@
 use super::SampleEntry;
 use crate::boxes::FourCc;
 use crate::movie::rescale;
+use crate::parse::Grouping;
 
 /// What a track has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +137,15 @@ pub(super) struct TrackExtras {
 }
 
 impl Track {
+    /// Returns how the sound can be grouped. Each packet that is encrypted has its own description, so there is no group then.
+    pub(super) fn grouping(&self) -> Option<Grouping> {
+        let [entry] = &self.entries[..] else {
+            return None;
+        };
+        let (unit_len, unit_samples) = entry.sound_unit().filter(|_| !entry.is_encrypted())?;
+        Some(Grouping { unit_len, unit_samples })
+    }
+
     /// Returns the number of packets that can be read.
     #[must_use]
     pub fn packet_count(&self) -> u32 {

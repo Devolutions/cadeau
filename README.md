@@ -33,7 +33,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
  * **Read** the packets of a file from any time, decode them to pictures, and make thumbnails and short clips.
  * **Edit** WebM files without encoding them again: cut, join, split, and remove the parts where nothing happens.
  * **Check and repair** files that were interrupted or damaged.
- * **Encrypt** WebM files, while they are recorded or later. Browsers made from Chromium play them with the key.
+ * **Encrypt** WebM files, while they are recorded or later, and the MP4 files of any program. Browsers made from Chromium play them with the key: for MP4 files, this needs Media Source and a copy in fragments.
 
 [cadeau-wasm](rust/cadeau-wasm/README.md) records and plays WebM with VP8 and VP9 in a browser, as WebAssembly.
 
@@ -64,7 +64,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | `hide` | Makes a copy where areas of the pictures are black, a time is silent, or some texts are removed, for instance when a password was recorded. It tells what the copy still has |
 | `check`, `repair` | Tell what is damaged, and copy the rest |
 | `verify` | Tells whether a signed recording is complete and unchanged. Only the recording itself proves it: copies have no signatures |
-| `encrypt`, `decrypt` | Make a copy that needs a key, or that no longer needs it |
+| `encrypt`, `decrypt` | Make a copy that needs a key, or that no longer needs it: WebM, and the MP4 and MOV files of any program |
 
 ```powershell
 cadeau info recording.webm

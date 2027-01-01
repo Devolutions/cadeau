@@ -1,11 +1,12 @@
-//! AES-128 in counter mode, from `picky`, for the encrypted WebM files.
+//! AES-128, from `picky`, for the encrypted WebM and MP4 files.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
 
-use cipher::{InnerIvInit, KeyInit, StreamCipher};
+use cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, InnerIvInit, KeyInit, StreamCipher};
 use picky::ssh::private_key::Aes128Ctr;
+use xmf_mp4::file::BlockCipher;
 use xmf_webm::FrameCipher;
 
 /// Size of a key in bytes.
@@ -54,6 +55,16 @@ impl FrameCipher for Aes128 {
     }
 }
 
+impl BlockCipher for Aes128 {
+    fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        self.0.encrypt_blocks(Array::cast_slice_from_core_mut(blocks));
+    }
+
+    fn decrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        self.0.decrypt_blocks(Array::cast_slice_from_core_mut(blocks));
+    }
+}
+
 /// Returns the first IV of a file, or `None` if the system has no random number.
 ///
 /// Two files can have the same key, but no two frames can have both the same key and the same IV.
@@ -62,12 +73,18 @@ pub fn random_iv() -> Option<u64> {
     getrandom::u64().ok()
 }
 
+/// Returns the IV of all the packets of a file, or `None` if the system has no random number.
+#[must_use]
+pub fn random_block() -> Option<[u8; 16]> {
+    let mut block = [0; 16];
+    getrandom::fill(&mut block).ok()?;
+    Some(block)
+}
+
 /// Returns an ID for a key, or `None` if the system has no random number.
 #[must_use]
 pub fn random_key_id() -> Option<[u8; 16]> {
-    let mut id = [0; 16];
-    getrandom::fill(&mut id).ok()?;
-    Some(id)
+    random_block()
 }
 
 #[cfg(test)]
@@ -92,7 +109,6 @@ mod tests {
         let mut encrypted = [0; 40];
         cipher.apply([1, 2, 3, 4, 5, 6, 7, 8], &mut encrypted);
         let reference = |number: u8| {
-            use cipher::BlockCipherEncrypt;
             let mut block = [0; 16];
             block[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
             block[15] = number;
@@ -120,6 +136,26 @@ mod tests {
                         5ae4df3edbd5d35e5b4f09020db03eab 1e031dda2fbe03d1792170a0f3009cee";
         assert_eq!(data, bytes(expected));
     }
+    /// SP 800-38A, F.1.1 and F.1.2.
+    #[test]
+    fn blocks_are_those_of_nist() {
+        let key: [u8; 16] = bytes("2b7e151628aed2a6abf7158809cf4f3c").try_into().expect("16 bytes");
+        let clear = [
+            0x6bc1_bee2_2e40_9f96_e93d_7e11_7393_172au128,
+            0xae2d_8a57_1e03_ac9c_9eb7_6fac_45af_8e51,
+        ];
+        let encrypted = [
+            0x3ad7_7bb4_0d7a_3660_a89e_caf3_2466_ef97u128,
+            0xf5d3_d585_03b9_699d_e785_895a_96fd_baaf,
+        ];
+        let cipher = Aes128::new(&key);
+        let mut blocks = clear.map(u128::to_be_bytes);
+        cipher.encrypt_blocks(&mut blocks);
+        assert_eq!(blocks, encrypted.map(u128::to_be_bytes));
+        cipher.decrypt_blocks(&mut blocks);
+        assert_eq!(blocks, clear.map(u128::to_be_bytes));
+    }
+
     #[test]
     fn the_key_is_never_shown() {
         assert_eq!(format!("{:?}", Aes128::new(&[7; KEY_LEN])), "Aes128");

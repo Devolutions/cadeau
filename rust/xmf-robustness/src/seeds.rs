@@ -1928,6 +1928,36 @@ pub(crate) fn media_repackage() -> Vec<Seed> {
     seeds
 }
 
+/// Clear files, and the same ones in both schemes and two layouts. The first byte has the options.
+pub(crate) fn mp4_encrypted() -> Vec<Seed> {
+    use xmf_mp4::file::{Encryption, Layout, Reader, SampleEntry};
+
+    use crate::targets::ToyCipher;
+
+    let options: [&[u8]; 3] = [&[0], &[5], &[2]];
+    let mut seeds = mp4_with_options(&options);
+    for file in [
+        other_mp4_file(false),
+        mp4_file(xmf_mp4::Codec::H264, false, true, 30),
+        mp4_file(xmf_mp4::Codec::Av1, false, true, 30),
+    ] {
+        for encryption in [Encryption::cenc([1; 16], 7), Encryption::cbcs([2; 16], [3; 16])] {
+            let mut movie = Reader::new(Cursor::new(&file)).expect("the file is valid").into_movie();
+            movie.retain_tracks(|track| !track.entries.iter().any(SampleEntry::is_encrypted));
+            let cipher = ToyCipher(encryption.key_id()[0]);
+            movie.encrypt(encryption, cipher);
+            for layout in [Layout::IndexFirst, Layout::Fragments { min_duration_ns: 1 }] {
+                let file = movie.write(Vec::new(), layout).expect("the movie is valid");
+                seeds.extend(options.map(|options| Seed {
+                    data: [options, &file].concat(),
+                    starts: vec![0, 1],
+                }));
+            }
+        }
+    }
+    seeds
+}
+
 /// Tags, covers and chapters, which are read and replaced.
 pub(crate) fn mp4_metadata() -> Vec<Seed> {
     use xmf_mp4::file::{Chapter, Cover, CoverFormat, Layout, Reader};

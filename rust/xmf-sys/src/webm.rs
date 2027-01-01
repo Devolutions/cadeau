@@ -281,6 +281,14 @@ pub struct XmfWebMTag {
     pub flags: u32,
 }
 
+/// Key of an encrypted MP4 file.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XmfMp4Key {
+    pub id: [u8; 16],
+    pub key: [u8; 16],
+}
+
 /// Part of a recording.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

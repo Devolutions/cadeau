@@ -34,8 +34,9 @@ namespace Devolutions.Cadeau
     /// <summary>
     /// Copies, cuts, joins and splits MP4 files, and QuickTime ones (.mov). The files can come from any program. All their tracks are
     /// copied with any codec, and with their names, languages, chapters and tags. The frames are not encoded again: this is fast, and
-    /// loses no quality. Encrypted files are refused with <see cref="XmfWebMError.Encoded"/>. Times are in nanoseconds. An output
-    /// cannot be one of the inputs. It is not touched when an input is invalid. After another error, it can be incomplete.
+    /// loses no quality. The copies of encrypted files need the same keys, and only <see cref="ConvertContainer"/> refuses them:
+    /// <see cref="XmfMp4Encryption"/> encrypts and decrypts. Times are in nanoseconds. An output cannot be one of the inputs. It is not
+    /// touched when an input is invalid. After another error, it can be incomplete.
     /// </summary>
     public static class XmfMp4Editor
     {
