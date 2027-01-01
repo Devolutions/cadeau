@@ -134,6 +134,37 @@ fn row<const W: usize>(block: View<'_>, y: usize) -> &[u8; W] {
     start_of(&block.samples[y * block.stride..])
 }
 
+/// Gives the error of the dequantized coefficients, and the energy of the coefficients.
+pub struct BlockError<'a> {
+    /// At least sixteen, like the other ones.
+    pub coefs: &'a [i16],
+    pub dequantized: &'a [i32],
+}
+
+impl Work for BlockError<'_> {
+    type Output = (i64, i64);
+
+    #[inline(always)]
+    fn run(self, avx2: Avx2) -> Self::Output {
+        let (mut error, mut energy) = (avx2.zeros_u64(), avx2.zeros_u64());
+        for (coefs, dequantized) in self.coefs.chunks_exact(16).zip(self.dequantized.chunks_exact(16)) {
+            let half = |start: usize| {
+                let values = dequantized[start..].first_chunk().expect("there are eight values");
+                avx2.from_i32(*values)
+            };
+            let coefs = avx2.from_i16(*coefs.first_chunk().expect("the chunks have this length"));
+            // The order does not matter for the sums.
+            let coefs = coefs.swap_middle();
+            let difference = coefs.minus(half(0).narrow(half(8)));
+            error = error.plus(difference.dot(difference).add_pairs());
+            energy = energy.plus(coefs.dot(coefs).add_pairs());
+        }
+        [error, energy]
+            .map(|sums| sums.to_array().iter().sum::<u64>() as i64)
+            .into()
+    }
+}
+
 /// Sums of the squared differences, and of the differences.
 struct Sums {
     squares: I32x8,

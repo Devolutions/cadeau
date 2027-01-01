@@ -7,10 +7,12 @@
 
 use bytemuck::cast;
 use wide::{i16x8, u8x16};
+use xmf_vp9_avx2::Avx2;
 
 use super::tables::{ADST_ADST, ADST_DCT, DCT_ADST, DCT_DCT};
 use super::transform::Residual;
-use crate::lanes::{load_narrow, load_samples, swap4, Pairs, Sums};
+use super::transform8_avx2::{AddDct, AddDct16, AddDct32};
+use crate::lanes::{load_narrow, load_samples, swap4, Pairs, Sums, Vector};
 use crate::view::rows_mut;
 
 type Lanes = i16x8;
@@ -65,18 +67,14 @@ fn multiply(a: Lanes, b: Lanes, by_a: i32, by_b: i32) -> [Sums; 2] {
 
 /// Rotates two values: `a * by_a - b * by_b`, then `a * by_b + b * by_a`.
 #[inline(always)]
-fn rotate(a: Lanes, b: Lanes, by_a: i32, by_b: i32) -> [Lanes; 2] {
-    let pairs = Pairs::new(a, b);
-    [
-        pairs.dot(by_a, -by_b).round::<14>(),
-        pairs.dot(by_b, by_a).round::<14>(),
-    ]
+fn rotate<V: Vector>(a: V, b: V, by_a: i32, by_b: i32) -> [V; 2] {
+    V::weigh(a, b, [[by_a, -by_b], [by_b, by_a]])
 }
 
 /// The last step of the cosine transforms: the first half from the sums, and the second half from the differences.
 #[inline(always)]
-fn mirror<const HALF: usize, const N: usize>(even: &[Lanes; HALF], odd: &[Lanes; HALF]) -> [Lanes; N] {
-    let mut out = [Lanes::ZERO; N];
+fn mirror<V: Vector, const HALF: usize, const N: usize>(even: &[V; HALF], odd: &[V; HALF]) -> [V; N] {
+    let mut out = [even[0]; N];
     for i in 0..HALF {
         out[i] = even[i] + odd[i];
         out[N - 1 - i] = even[i] - odd[i];
@@ -85,14 +83,14 @@ fn mirror<const HALF: usize, const N: usize>(even: &[Lanes; HALF], odd: &[Lanes;
 }
 
 #[inline(always)]
-fn dct4(x: [Lanes; 4]) -> [Lanes; 4] {
+fn dct4<V: Vector>(x: [V; 4]) -> [V; 4] {
     let [b, a] = rotate(x[0], x[2], COS[16], COS[16]);
     let [c, d] = rotate(x[1], x[3], COS[24], COS[8]);
     mirror(&[a, b], &[d, c])
 }
 
 #[inline(always)]
-fn dct8(x: [Lanes; 8]) -> [Lanes; 8] {
+fn dct8<V: Vector>(x: [V; 8]) -> [V; 8] {
     let even = dct4([x[0], x[2], x[4], x[6]]);
     let [a4, a7] = rotate(x[1], x[7], COS[28], COS[4]);
     let [a5, a6] = rotate(x[5], x[3], COS[12], COS[20]);
@@ -101,7 +99,7 @@ fn dct8(x: [Lanes; 8]) -> [Lanes; 8] {
 }
 
 #[inline(always)]
-fn dct16(x: [Lanes; 16]) -> [Lanes; 16] {
+pub fn dct16<V: Vector>(x: [V; 16]) -> [V; 16] {
     let even = dct8([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]]);
     let [a8, a15] = rotate(x[1], x[15], COS[30], COS[2]);
     let [a9, a14] = rotate(x[9], x[7], COS[14], COS[18]);
@@ -118,8 +116,8 @@ fn dct16(x: [Lanes; 16]) -> [Lanes; 16] {
 }
 
 #[inline(always)]
-fn dct32(x: [Lanes; 32]) -> [Lanes; 32] {
-    let mut half = [Lanes::ZERO; 16];
+pub fn dct32<V: Vector>(x: [V; 32]) -> [V; 32] {
+    let mut half = [x[0]; 16];
     for (i, half) in half.iter_mut().enumerate() {
         *half = x[2 * i];
     }
@@ -306,6 +304,30 @@ enum Rounding {
     Saturating,
 }
 
+/// Transforms the first rows, which are at most `V::LANES * out.len()`. This gives the values of each of these groups of
+/// rows, with the rows and the columns of the square blocks swapped.
+#[inline(always)]
+pub fn transform_rows<V: Vector, const N: usize>(
+    source: V::Source,
+    coefs: &[i32],
+    out: &mut [[V; N]],
+    rows: impl Fn([V; N]) -> [V; N],
+) {
+    for (coefs, out) in coefs.chunks_exact(V::LANES * N).zip(out) {
+        let mut lines = [V::zeros(source); N];
+        for (x, block) in lines.chunks_exact_mut(V::LANES).enumerate() {
+            for (line, coefs) in block.iter_mut().zip(coefs.chunks_exact(N)) {
+                *line = V::load_narrow(source, &coefs[V::LANES * x..]);
+            }
+            V::swap(block);
+        }
+        *out = rows(lines);
+        for block in out.chunks_exact_mut(V::LANES) {
+            V::swap(block);
+        }
+    }
+}
+
 /// Transforms coefficients and adds the result to the samples. Only the first rows, up to `row_count`, have
 /// coefficients. `GROUPS` is `N / 8`.
 #[inline(always)]
@@ -319,18 +341,7 @@ fn add<const N: usize, const GROUPS: usize, const SHIFT: i32>(
     columns: impl Fn([Lanes; N]) -> [Lanes; N],
 ) {
     let mut swapped = [[Lanes::ZERO; N]; GROUPS];
-    let groups = coefs.chunks_exact(8 * N).zip(&mut swapped);
-    for (coefs, swapped) in groups.take(row_count.div_ceil(8)) {
-        let mut lines = [Lanes::ZERO; N];
-        for (x, block) in lines.chunks_exact_mut(8).enumerate() {
-            for (line, coefs) in block.iter_mut().zip(coefs.chunks_exact(N)) {
-                *line = load_narrow(&coefs[8 * x..]);
-            }
-            swap8(block);
-        }
-        *swapped = rows(lines);
-        swapped.chunks_exact_mut(8).for_each(swap8);
-    }
+    transform_rows((), coefs, &mut swapped[..row_count.div_ceil(8)], rows);
     let half = Lanes::splat(1 << (SHIFT - 1));
     for x in (0..N).step_by(8) {
         let mut lines = [Lanes::ZERO; N];
@@ -345,13 +356,6 @@ fn add<const N: usize, const GROUPS: usize, const SHIFT: i32>(
             add_row::<8>(&mut out[x..], rounded >> SHIFT);
         }
     }
-}
-
-/// Swaps the rows and the columns of 8x8 values.
-#[inline(always)]
-fn swap8(block: &mut [Lanes]) {
-    let lines: [Lanes; 8] = (&*block).try_into().expect("the block has this length");
-    block.copy_from_slice(&Lanes::transpose(lines));
 }
 
 /// Functions for each type of a transform size.
@@ -387,10 +391,33 @@ fn add_transform(coefs: &[i32], tx_size: u8, tx_type: u8, row_count: usize, out:
                 add::<8, 1, 5>(coefs, row_count, out, stride, rounding, rows, columns)
             });
         }
+        2 if tx_type == DCT_DCT => {
+            if let Some(avx2) = Avx2::detect() {
+                avx2.run(AddDct16(AddDct {
+                    coefs,
+                    row_count,
+                    out,
+                    stride,
+                }));
+            } else {
+                add::<16, 2, 6>(coefs, row_count, out, stride, Saturating, dct16, dct16);
+            }
+        }
         2 => by_type!(tx_type, dct16, adst16, |rows, columns| {
             add::<16, 2, 6>(coefs, row_count, out, stride, Saturating, rows, columns)
         }),
-        _ => add::<32, 4, 6>(coefs, row_count, out, stride, Saturating, dct32, dct32),
+        _ => {
+            if let Some(avx2) = Avx2::detect() {
+                avx2.run(AddDct32(AddDct {
+                    coefs,
+                    row_count,
+                    out,
+                    stride,
+                }));
+            } else {
+                add::<32, 4, 6>(coefs, row_count, out, stride, Saturating, dct32, dct32);
+            }
+        }
     }
 }
 
@@ -518,6 +545,36 @@ mod tests {
             let result = checksum(tx_size, tx_type, lossless);
             assert_eq!(result, expected, "size {tx_size} type {tx_type} lossless {lossless}");
         }
+    }
+
+    #[test]
+    fn the_width_of_the_vectors_does_not_change_the_result() {
+        fn check<const N: usize, const GROUPS: usize>(tx_size: u8, dct: impl Fn([Lanes; N]) -> [Lanes; N] + Copy) {
+            let mut seed = 0x9e37_79b9u32;
+            let mut random = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed
+            };
+            for i in 0..40 * N {
+                let row_count = i % N + 1;
+                let mut coefs = vec![0; N * N];
+                for coef in &mut coefs[..row_count * N] {
+                    // From nearly no coefficients to many that need more than 16 bits.
+                    *coef = if random() >> 28 <= i as u32 / 64 {
+                        random() as i32 >> (14 + i % 13)
+                    } else {
+                        0
+                    };
+                }
+                let before: Vec<u8> = (0..STRIDE * N).map(|_| (random() >> 24) as u8).collect();
+                let (mut wide, mut narrow) = (before.clone(), before);
+                add_transform(&coefs, tx_size, DCT_DCT, row_count, &mut wide, STRIDE);
+                add::<N, GROUPS, 6>(&coefs, row_count, &mut narrow, STRIDE, Rounding::Saturating, dct, dct);
+                assert!(wide == narrow, "{N}x{N}, {row_count} rows, block {i}");
+            }
+        }
+        check::<16, 2>(2, dct16);
+        check::<32, 4>(3, dct32);
     }
 
     /// A block that libvpx coded, with two columns that go beyond 16 bits.

@@ -89,6 +89,70 @@ fn widen_unsigned(values: i16x8) -> [i32x4; 2] {
     cast(i32x8::from_u16x8(cast(values)))
 }
 
+/// Values that a cosine transform takes together: the same position of several columns or rows.
+pub trait Vector: Copy + Add<Output = Self> + Sub<Output = Self> {
+    /// Also the side of the blocks of [`swap`](Self::swap).
+    const LANES: usize;
+
+    /// What it takes to make a vector.
+    type Source: Copy;
+
+    fn zeros(source: Self::Source) -> Self;
+
+    /// The first values.
+    fn load(source: Self::Source, values: &[i16]) -> Self;
+
+    /// The first values, limited to 16 bits.
+    fn load_narrow(source: Self::Source, values: &[i32]) -> Self;
+
+    fn store(self, out: &mut [i16]);
+
+    /// `a * weights[0] + b * weights[1]` for each of the pairs of weights, without their 14 fractional bits, and rounded.
+    /// The results are limited to 16 bits.
+    fn weigh(a: Self, b: Self, weights: [[i32; 2]; 2]) -> [Self; 2];
+
+    /// Swaps the rows and the columns of a square block.
+    fn swap(block: &mut [Self]);
+}
+
+impl Vector for i16x8 {
+    const LANES: usize = 8;
+
+    type Source = ();
+
+    #[inline(always)]
+    fn zeros((): ()) -> Self {
+        Self::ZERO
+    }
+
+    #[inline(always)]
+    fn load((): (), values: &[i16]) -> Self {
+        load(values)
+    }
+
+    #[inline(always)]
+    fn load_narrow((): (), values: &[i32]) -> Self {
+        load_narrow(values)
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [i16]) {
+        store(self, out);
+    }
+
+    #[inline(always)]
+    fn weigh(a: Self, b: Self, weights: [[i32; 2]; 2]) -> [Self; 2] {
+        let pairs = Pairs::new(a, b);
+        weights.map(|[by_a, by_b]| pairs.dot(by_a, by_b).round::<14>())
+    }
+
+    #[inline(always)]
+    fn swap(block: &mut [Self]) {
+        let lines: [Self; 8] = (&*block).try_into().expect("the block has this length");
+        block.copy_from_slice(&Self::transpose(lines));
+    }
+}
+
 /// Limits the values to 16 bits.
 #[inline(always)]
 pub fn pack(values: [i32x4; 2]) -> i16x8 {

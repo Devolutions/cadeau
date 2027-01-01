@@ -266,6 +266,17 @@ pub fn sum_of(sums: u64x2) -> i64 {
 
 /// Error of the dequantized coefficients, and energy of the coefficients. The dequantized ones are limited to 16 bits.
 pub fn block_error(coefs: &[i16], dequantized: &[i32]) -> (i64, i64) {
+    if coefs.len() >= 8 * 8 {
+        if let Some(avx2) = Avx2::detect() {
+            return avx2.run(dsp_avx2::BlockError { coefs, dequantized });
+        }
+    }
+    block_error_narrow(coefs, dequantized)
+}
+
+/// With vectors of 16 bytes.
+#[inline(always)]
+fn block_error_narrow(coefs: &[i16], dequantized: &[i32]) -> (i64, i64) {
     let (mut error, mut energy) = (u64x2::ZERO, u64x2::ZERO);
     for (coefs, dequantized) in coefs.chunks_exact(8).zip(dequantized.chunks_exact(8)) {
         let coefs = load(coefs);
@@ -744,6 +755,29 @@ mod tests {
                     differences[63].abs() - differences[0].abs()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn errors_are_those_of_each_coefficient() {
+        let mut state = 1u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as i16
+        };
+        for len in [16, 64, 256, 1024] {
+            let coefs: Vec<i16> = (0..len).map(|_| noise()).collect();
+            // Some do not have 16 bits.
+            let dequantized: Vec<i32> = (0..len).map(|i| i32::from(noise()) * (1 + i % 3)).collect();
+            let (mut error, mut energy) = (0, 0);
+            for (coef, dequantized) in coefs.iter().zip(&dequantized) {
+                let limited = (*dequantized).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+                let difference = i64::from(coef.wrapping_sub(limited));
+                error += difference * difference;
+                energy += i64::from(*coef) * i64::from(*coef);
+            }
+            assert_eq!(block_error(&coefs, &dequantized), (error, energy));
+            assert_eq!(block_error_narrow(&coefs, &dequantized), (error, energy));
         }
     }
 

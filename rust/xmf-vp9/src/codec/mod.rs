@@ -27,6 +27,7 @@ pub(crate) mod tables;
 mod tile;
 pub(crate) mod transform;
 pub(crate) mod transform8;
+mod transform8_avx2;
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)] // Generated code.
 mod transform_gen;

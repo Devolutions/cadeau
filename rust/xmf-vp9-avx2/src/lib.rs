@@ -59,6 +59,10 @@ pub struct I16x16(Register);
 #[derive(Clone, Copy, Debug)]
 pub struct I32x8(Register);
 
+/// Four unsigned values of 64 bits.
+#[derive(Clone, Copy, Debug)]
+pub struct U64x4(Register);
+
 /// Work for [`Avx2::run`].
 pub trait Work {
     type Output;
@@ -270,6 +274,28 @@ instructions! { I32x8:
     to_array(self) -> [i32; 8] { transmute::<__m256i, [i32; 8]>(self.0) }
 
     plus(self, other: Self) -> Self { I32x8(_mm256_add_epi32(self.0, other.0)) }
+
+    minus(self, other: Self) -> Self { I32x8(_mm256_sub_epi32(self.0, other.0)) }
+
+    shift_right<const SHIFT>(self) -> Self { I32x8(_mm256_srai_epi32::<SHIFT>(self.0)) }
+
+    /// Limits the values to 16 bits. The first four of each vector come first, then the others.
+    narrow(self, last: Self) -> I16x16 { I16x16(_mm256_packs_epi32(self.0, last.0)) }
+
+    /// The odd values, as unsigned ones.
+    odd(self) -> U64x4 { U64x4(_mm256_srli_epi64::<32>(self.0)) }
+
+    /// The even values as unsigned ones, when the odd values of the other vector are 0.
+    even(self, zeros: Self) -> U64x4 { U64x4(_mm256_blend_epi32::<0b1010_1010>(self.0, zeros.0)) }
+
+    /// Another vector, with the same value in all the lanes.
+    filled_with(self, value: i32) -> Self { I32x8(_mm256_set1_epi32(value)) }
+}
+
+instructions! { U64x4:
+    to_array(self) -> [u64; 4] { transmute::<__m256i, [u64; 4]>(self.0) }
+
+    plus(self, other: Self) -> Self { U64x4(_mm256_add_epi64(self.0, other.0)) }
 }
 
 impl I16x16 {
@@ -297,6 +323,10 @@ instructions! { Avx2:
     load_16(self, bytes: &[u8; 16]) -> U8x16 { U8x16(transmute::<[u8; 16], __m128i>(*bytes)) }
 
     from_i16(self, values: [i16; 16]) -> I16x16 { I16x16(transmute::<[i16; 16], __m256i>(values)) }
+
+    from_i32(self, values: [i32; 8]) -> I32x8 { I32x8(transmute::<[i32; 8], __m256i>(values)) }
+
+    zeros_u64(self) -> U64x4 { U64x4(_mm256_setzero_si256()) }
 }
 
 instructions! { U8x16:
@@ -354,6 +384,21 @@ instructions! { I16x16:
     /// `self * other / (1 << 16)`, rounded down.
     times_high(self, other: Self) -> Self { I16x16(_mm256_mulhi_epi16(self.0, other.0)) }
 
+    /// The values 0 to 3, 8 to 11, 4 to 7 and 12 to 15. Doing this twice changes nothing.
+    swap_middle(self) -> Self { I16x16(_mm256_permute4x64_epi64::<0b11_01_10_00>(self.0)) }
+
+    /// -1 where the values are larger than those of the other vector, and 0 elsewhere.
+    greater(self, other: Self) -> Self { I16x16(_mm256_cmpgt_epi16(self.0, other.0)) }
+
+    /// 0 where all the bits of the other vector are set, and the values where none is.
+    unless(self, other: Self) -> Self { I16x16(_mm256_andnot_si256(other.0, self.0)) }
+
+    /// The lower 16 bits of `self * other`.
+    times_low(self, other: Self) -> Self { I16x16(_mm256_mullo_epi16(self.0, other.0)) }
+
+    /// Shifts the values as unsigned ones.
+    shift_right_unsigned<const SHIFT>(self) -> Self { I16x16(_mm256_srli_epi16::<SHIFT>(self.0)) }
+
     /// Interleaves the first four values of each half.
     unpack_low(self, other: Self) -> Self { I16x16(_mm256_unpacklo_epi16(self.0, other.0)) }
 
@@ -365,6 +410,12 @@ instructions! { I16x16:
 
     /// Interleaves the last two pairs of values of each half.
     unpack_high_pairs(self, other: Self) -> Self { I16x16(_mm256_unpackhi_epi32(self.0, other.0)) }
+
+    /// Another vector, with 0 in all the lanes.
+    zeros(self) -> Self { I16x16(_mm256_setzero_si256()) }
+
+    /// Another vector, with the same two values in all the lanes.
+    filled_with_pairs(self, pair: i32) -> Self { I16x16(_mm256_set1_epi32(pair)) }
 
     /// The opposites of the values where the other vector is negative, and 0 where it is 0.
     with_sign_of(self, other: Self) -> Self { I16x16(_mm256_sign_epi16(self.0, other.0)) }
@@ -397,6 +448,23 @@ instructions! { U8x16:
 }
 
 impl I16x16 {
+    /// The sums of the pairs of values, with the first one multiplied by `even` and the other one by `odd`.
+    #[inline(always)]
+    #[must_use]
+    pub fn weigh_pairs(self, even: i16, odd: i16) -> I32x8 {
+        let ([a, b], [c, d]) = (even.to_le_bytes(), odd.to_le_bytes());
+        self.dot(self.filled_with_pairs(i32::from_le_bytes([a, b, c, d])))
+    }
+
+    /// `self * other`, in the same order.
+    #[inline(always)]
+    #[must_use]
+    pub fn multiply_wide(self, other: Self) -> [I32x8; 2] {
+        let (low, high) = (self.times_low(other), self.times_high(other));
+        let (first, last) = (low.unpack_low(high), low.unpack_high(high));
+        [first.first_halves(last), first.last_halves(last)].map(|products| I32x8(products.0))
+    }
+
     /// Limits the values to bytes, in the same order.
     #[inline(always)]
     #[must_use]
@@ -407,6 +475,20 @@ impl I16x16 {
 }
 
 impl I32x8 {
+    /// `self / (1 << SHIFT)`, rounded.
+    #[inline(always)]
+    #[must_use]
+    pub fn round<const SHIFT: i32>(self) -> Self {
+        self.plus(self.filled_with(1 << (SHIFT - 1))).shift_right::<SHIFT>()
+    }
+
+    /// Adds the neighbors of each pair, as unsigned values.
+    #[inline(always)]
+    #[must_use]
+    pub fn add_pairs(self) -> U64x4 {
+        self.even(self.filled_with(0)).plus(self.odd())
+    }
+
     /// The sum of the values, which wraps around.
     #[inline(always)]
     #[must_use]
@@ -511,6 +593,43 @@ mod tests {
                 avx2.run(Inside(|avx2| test(avx2, a, b)));
             }
         }
+    }
+
+    #[test]
+    fn values_are_quantized_like_one_by_one() {
+        for_each_pair(|avx2, a, b| {
+            let (a, b) = (words(a), words(b));
+            let (x, y) = (avx2.from_i16(a), avx2.from_i16(b));
+            let each = |value: fn(i16, i16) -> i16| std::array::from_fn::<_, 16, _>(|i| value(a[i], b[i]));
+            let pair = |i: usize| i32::from(a[2 * i]) * 7 - i32::from(a[2 * i + 1]) * 9;
+            assert_eq!(x.weigh_pairs(7, -9).to_array(), std::array::from_fn(pair));
+            assert_eq!(
+                x.weigh_pairs(7, -9).round::<3>().to_array(),
+                std::array::from_fn(|i| (pair(i) + 4) >> 3)
+            );
+            assert_eq!(array(x.greater(y)), each(|a, b| -i16::from(a > b)));
+            assert_eq!(array(x.unless(y)), each(|a, b| a & !b));
+            assert_eq!(array(x.times_low(y)), each(i16::wrapping_mul));
+            assert_eq!(array(x.shift_right_unsigned::<15>()), each(|a, _| i16::from(a < 0)));
+
+            let products = x.multiply_wide(y).map(I32x8::to_array);
+            let product = |i: usize| i32::from(a[i]) * i32::from(b[i]);
+            assert_eq!(products.concat(), (0..16).map(product).collect::<Vec<_>>());
+            let [first, last] = x.multiply_wide(y);
+            let differences = std::array::from_fn(|i| product(i).wrapping_sub(product(i + 8)));
+            assert_eq!(first.minus(last).to_array(), differences);
+            assert_eq!(
+                first.shift_right::<31>().to_array(),
+                std::array::from_fn(|i| product(i) >> 31)
+            );
+
+            assert_eq!(avx2.from_i32(first.to_array()).to_array(), first.to_array());
+            let limited = |i| product(i).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+            assert_eq!(array(first.narrow(last).swap_middle()), std::array::from_fn(limited));
+            let unsigned = |i: usize| u64::from(u32::from_ne_bytes(product(i).to_ne_bytes()));
+            let sums = std::array::from_fn(|i| unsigned(2 * i) + unsigned(2 * i + 1));
+            assert_eq!(avx2.zeros_u64().plus(first.add_pairs()).to_array(), sums);
+        });
     }
 
     #[test]

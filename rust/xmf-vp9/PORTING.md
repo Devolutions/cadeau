@@ -167,8 +167,12 @@ On x86-64 processors that have it, some loops use AVX2, like libvpx. The instruc
 | Interpolation with eight taps (`codec/interpolate_avx2.rs`) | All |
 | Loop filter (`codec/edge_filter8.rs`, which has one version for vectors of 16 and of 32 bytes) | Edges of at least 24 samples |
 | Squared differences, differences with samples between those of a reference, and sums of absolute differences with four blocks (`encoder/dsp_avx2.rs`) | From 32 columns |
+| Quantizers, and the error of the coefficients (`encoder/quantize_avx2.rs`, `encoder/dsp_avx2.rs`) | Transforms from 8x8 |
+| Cosine transforms, both ways (`codec/transform8_avx2.rs`, `encoder/forward_avx2.rs`) | 16x16 and 32x32 |
 
-These are the ones that pay on a performance core and do not cost anything on an efficiency core. For smaller blocks, the loops of the encoder take as long with vectors of 32 bytes as with those of 16, or longer. The interpolation puts two rows in a vector where a block is narrow. All that runs in `Avx2::run` needs `#[inline(always)]`, and cannot have closures that use vectors: the compiler does not use the instructions in functions that it does not inline there. The result would be the same, but much slower.
+These are the ones that pay on a performance core and do not cost anything on an efficiency core. For smaller blocks, the loops of the encoder take as long with vectors of 32 bytes as with those of 16, or longer. The interpolation puts two rows in a vector where a block is narrow. All that runs in `Avx2::run` needs `#[inline(always)]`, including the closures that use vectors: the compiler does not use the instructions in functions that it does not inline there. The result would be the same, but much slower. The names of the functions in a program show it: none should start with `core::core_arch::x86::avx2`.
+
+The cosine transforms have one version of the code for both sizes of vectors, which is generic over `Vector` (`lanes.rs`). When at most eight rows of an inverse transform have coefficients, which is common, the rows take vectors of 16 bytes and the columns those of 32.
 
 The feature `avx2` is on by default. Without it, no processor uses these loops. The packets and the samples are the same.
 
@@ -232,6 +236,8 @@ The decoder is also measured with other videos of 1920x1080, in three runs on th
 
 For these 579 frames on a performance core, the encoder takes about 23, 7 and 5 ms per frame, and the decoder about 2 ms.
 
+The encoder then got the quantizers and the larger transforms with AVX2, which are not in these tables. At speed 4 on the performance core, all the frames take 8% less time for the made-up video, 6% less for the recording, and 4% less for the changes of the whole screen. The other speeds, the decoder and the efficiency core take as long as before, up to the noise.
+
 The workers of `xmf.dll` run one after the other, so several threads do not make it much faster. Here, the encoder and the decoder share the tile columns between threads:
 
 | Median frame | 2 threads before | 2 threads | 4 threads before | 4 threads | 8 threads before | 8 threads |
@@ -260,7 +266,7 @@ Without AVX2, this is the decoder with one thread, still relative to a libvpx th
 | | Film | 1.20 | 1.12 | 1.15 | 1.08 | 1.03 | 0.99 |
 | | Film in several tiles | 1.12 to 1.13 | 1.06 to 1.07 | 1.09 to 1.10 | 1.03 to 1.06 | 1.05 to 1.06 | 1.00 to 1.03 |
 
-The encoder at speed 4 takes as long as libvpx for the video, where most of the time is in the exact comparison of blocks between samples. With AVX2, the decoder is the closest to libvpx for the film and for the slowest frames of the recording. In these frames, most of the time is in the loop filter, the interpolation and the coefficients.
+The encoder at speed 4 is the closest to libvpx for the video, where most of the time is in the exact comparison of blocks between samples. With AVX2, the decoder is the closest to libvpx for the film and for the slowest frames of the recording. In these frames, most of the time is in the loop filter, the interpolation and the coefficients.
 
 The decoder looks for motion vectors only as far as the mode of a block needs, and keeps the two components of a vector in one value. Small values that are written one after the other and then read together make the processor wait. The decoder predicts all the planes of a block before it adds the residual, and reads the symbols of a tree with a branch for each bit, since the processor often predicts them.
 

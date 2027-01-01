@@ -4,8 +4,10 @@ use std::sync::OnceLock;
 
 use bytemuck::cast;
 use wide::{i16x8, i32x4, u16x8, u64x2, CmpGt, CmpLt};
+use xmf_vp9_avx2::Avx2;
 
 use super::dsp::{sum_of, sums_of_pairs};
+use super::quantize_avx2::Quantize;
 use crate::codec::spec_tables::{AC_QLOOKUP, DC_QLOOKUP};
 use crate::codec::tables::{scan, TX_32X32};
 use crate::lanes::{load, store};
@@ -78,16 +80,16 @@ impl Step {
 
 /// The steps of eight coefficients. All the values have 16 bits, because a step is at least 4.
 #[derive(Clone, Copy, Debug)]
-struct Steps {
-    zero_bin: i16x8,
-    round: i16x8,
-    factor: i16x8,
+pub struct Steps {
+    pub zero_bin: i16x8,
+    pub round: i16x8,
+    pub factor: i16x8,
     /// `2^(16 - log2)`
-    scale: i16x8,
-    fast_zero_bin: i16x8,
-    fast_round: i16x8,
-    fast_factor: i16x8,
-    size: i16x8,
+    pub scale: i16x8,
+    pub fast_zero_bin: i16x8,
+    pub fast_round: i16x8,
+    pub fast_factor: i16x8,
+    pub size: i16x8,
 }
 
 impl Steps {
@@ -181,6 +183,12 @@ pub struct Quantizer {
     empty_below: [u32; 4],
 }
 
+/// Number of coefficients of the largest transform, whose levels are half as large.
+const LARGE: usize = 32 * 32;
+
+/// Fewest coefficients for vectors of 32 bytes.
+const SMALLEST_WIDE: usize = 8 * 8;
+
 /// Most that the rounding steps of the forward transform of each size can add to a coefficient.
 ///
 /// These are the sums of the largest errors of the steps, each times its weight in the coefficient.
@@ -232,39 +240,65 @@ impl Quantizer {
 
     /// Quantizes a transform block, and returns the position after the last level that is not zero.
     pub fn quantize(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8, tx_type: u8) -> u16 {
-        let positions = scan_positions(tx_size, tx_type);
-        if tx_size == TX_32X32 {
-            self.run::<true>(
+        self.dispatch::<false>(coefficients, out, scan_positions(tx_size, tx_type))
+    }
+
+    /// The faster and less precise variant. It always takes the order of the DCT.
+    pub fn quantize_fast(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8) -> u16 {
+        self.dispatch::<true>(coefficients, out, scan_positions(tx_size, 0))
+    }
+
+    #[inline(always)]
+    fn dispatch<const IS_FAST: bool>(&self, coefficients: &[i16], out: Quantized<'_>, positions: &[i16]) -> u16 {
+        if positions.len() >= SMALLEST_WIDE {
+            if let Some(avx2) = Avx2::detect() {
+                let steps = [&self.first, &self.others];
+                return if positions.len() == LARGE {
+                    avx2.run(Quantize::<true, IS_FAST> {
+                        steps,
+                        coefficients,
+                        positions,
+                        out,
+                    })
+                } else {
+                    avx2.run(Quantize::<false, IS_FAST> {
+                        steps,
+                        coefficients,
+                        positions,
+                        out,
+                    })
+                };
+            }
+        }
+        self.quantize_narrow::<IS_FAST>(coefficients, out, positions)
+    }
+
+    /// With vectors of 16 bytes.
+    #[inline(always)]
+    fn quantize_narrow<const IS_FAST: bool>(&self, coefficients: &[i16], out: Quantized<'_>, positions: &[i16]) -> u16 {
+        match (positions.len() == LARGE, IS_FAST) {
+            (false, false) => self.run::<false>(coefficients, out, positions, |steps| steps.zero_bin, Steps::quantize),
+            (true, false) => self.run::<true>(
                 coefficients,
                 out,
                 positions,
                 |steps| halve_up(steps.zero_bin),
                 Steps::quantize_large,
-            )
-        } else {
-            self.run::<false>(coefficients, out, positions, |steps| steps.zero_bin, Steps::quantize)
-        }
-    }
-
-    /// The faster and less precise variant. It always takes the order of the DCT.
-    pub fn quantize_fast(&self, coefficients: &[i16], out: Quantized<'_>, tx_size: u8) -> u16 {
-        let positions = scan_positions(tx_size, 0);
-        if tx_size == TX_32X32 {
-            self.run::<true>(
-                coefficients,
-                out,
-                positions,
-                |steps| steps.size >> 2,
-                Steps::quantize_fast_large,
-            )
-        } else {
-            self.run::<false>(
+            ),
+            (false, true) => self.run::<false>(
                 coefficients,
                 out,
                 positions,
                 |steps| steps.fast_zero_bin,
                 Steps::quantize_fast,
-            )
+            ),
+            (true, true) => self.run::<true>(
+                coefficients,
+                out,
+                positions,
+                |steps| steps.size >> 2,
+                Steps::quantize_fast_large,
+            ),
         }
     }
 
@@ -383,6 +417,42 @@ mod tests {
         let scaled = ((rounded * step.factor) >> 16) + rounded;
         let level = (scaled * (1 << (16 - step.log2))) >> if is_large { 15 } else { 16 };
         level * coefficient.signum()
+    }
+
+    #[test]
+    fn the_width_of_the_vectors_does_not_change_the_result() {
+        fn check<const IS_FAST: bool>(quantizer: &Quantizer, coefficients: &[i16], positions: &[i16]) {
+            let len = positions.len();
+            let run = |is_narrow| {
+                let (mut levels, mut dequantized) = (vec![1; len], vec![1; len]);
+                let out = Quantized {
+                    levels: &mut levels,
+                    dequantized: &mut dequantized,
+                };
+                let end = if is_narrow {
+                    quantizer.quantize_narrow::<IS_FAST>(coefficients, out, positions)
+                } else {
+                    quantizer.dispatch::<IS_FAST>(coefficients, out, positions)
+                };
+                (end, levels, dequantized)
+            };
+            assert!(run(false) == run(true), "{len} coefficients, IS_FAST = {IS_FAST}");
+        }
+
+        for qindex in 0..=255 {
+            let quantizer = Quantizer::new(qindex);
+            for i in 0..16 {
+                let positions = scan_positions(i / 4, i % 4);
+                // From coefficients that are nearly all small to large ones.
+                for limit in [ac_quant(qindex) / 2, 3 * ac_quant(qindex), 32_767] {
+                    let coefficients: Vec<i16> = (0..positions.len() as i32)
+                        .map(|i| ((i * 7919 + (i / 40) * 31 + qindex * 104_729) % (2 * limit + 1) - limit) as i16)
+                        .collect();
+                    check::<false>(&quantizer, &coefficients, positions);
+                    check::<true>(&quantizer, &coefficients, positions);
+                }
+            }
+        }
     }
 
     #[test]
