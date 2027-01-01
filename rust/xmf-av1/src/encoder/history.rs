@@ -9,6 +9,7 @@ use super::analysis::SQUARE;
 use super::changes::{Changes, PictureView};
 use super::distortion::is_equal;
 use super::image::Source;
+use super::rate::Shown;
 use crate::header::{FrameHeader, References, REF_SLOTS};
 use crate::picture::Plane;
 
@@ -25,6 +26,22 @@ pub struct StoredPicture {
     /// The quantizer of each square of 8x8.
     pub qualities: Vec<u8>,
     pub header: Arc<FrameHeader>,
+}
+
+impl StoredPicture {
+    /// Returns how good the picture is.
+    pub fn quality(&self) -> Shown {
+        let (source, decoded) = (self.source.view().planes[0], &self.planes[0]);
+        let errors = (0..decoded.height).map(|y| {
+            let pairs = source.row(y, decoded.width).iter().zip(decoded.row(y));
+            pairs.map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2)).sum::<u32>()
+        });
+        let quantizers: u64 = self.qualities.iter().map(|quantizer| u64::from(*quantizer)).sum();
+        Shown {
+            squared_error: errors.map(f64::from).sum(),
+            quantizer: (quantizers / (self.qualities.len() as u64).max(1)) as u8,
+        }
+    }
 }
 
 /// How a frame changes the screen, in squares of 8x8.

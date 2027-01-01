@@ -81,6 +81,26 @@ impl Residuals {
             .sum();
         bits + f64::from(self.fixed_bits)
     }
+
+    /// Returns about the sum of the squared errors with a quantizer.
+    fn squared_error(&self, quantizer: u8) -> f64 {
+        // The coefficients are 8 times larger than the samples.
+        let coef_step = f64::from(ac_step(quantizer.into(), 8));
+        let step = coef_step / 8.0;
+        let classes = self.counts.iter().enumerate();
+        let errors = classes.map(|(class, count)| {
+            let ratio = class_middle(class, Self::FINE_LOG2) / coef_step;
+            // Below the first measured point, nothing is coded: the error is the residual, for any quantizer.
+            let (first, _, first_error) = MEASURED[1];
+            let error = if ratio < first {
+                first_error * (ratio / first).powi(2)
+            } else {
+                square_cost(ratio).1
+            };
+            f64::from(*count) * error
+        });
+        errors.sum::<f64>() * step * step
+    }
 }
 
 /// Returns the class of a value, with `1 << fine_log2` classes from a power of 2 to the next one.
@@ -124,6 +144,15 @@ pub fn square_cost(ratio: f64) -> (f64, f64) {
     (from.1 + part * (to.1 - from.1), from.2 + part * (to.2 - from.2))
 }
 
+/// How good a picture is.
+#[derive(Debug, Clone, Copy)]
+pub struct Shown {
+    /// Sum for the luma samples.
+    pub squared_error: f64,
+    /// The average one.
+    pub quantizer: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct RateControl {
     bits_per_second: f64,
@@ -138,6 +167,7 @@ pub struct RateControl {
     correction: f64,
     /// Estimate for the frame.
     estimate: f64,
+    last_key_time: Option<Duration>,
 }
 
 impl RateControl {
@@ -158,6 +188,7 @@ impl RateControl {
             memory: Residuals::default(),
             correction: 1.0,
             estimate: 0.0,
+            last_key_time: None,
         }
     }
 
@@ -205,14 +236,51 @@ impl RateControl {
         low
     }
 
+    /// Returns the largest quantizer for a key frame that is about as good as the picture that it replaces.
+    fn key_quantizer(&mut self, residuals: &Residuals, shown: Shown) -> u8 {
+        /// Key frames that are closer can get worse little by little. Without this, a caller that asks for all frames as
+        /// key frames would never get the bitrate.
+        const MIN_INTERVAL: Duration = Duration::from_millis(500);
+        /// How much worse a key frame can be: 1 dB, and as much for the quantizer.
+        const MORE_ERROR: f64 = 1.26;
+        const MORE_QUANTIZER: u8 = 5;
+
+        let last_time = std::mem::replace(&mut self.last_key_time, self.last_time);
+        let interval = self
+            .last_time
+            .zip(last_time)
+            .map(|(time, last)| time.saturating_sub(last));
+        // The estimate of the error is too low for text with the largest quantizers.
+        let most = shown.quantizer.saturating_add(MORE_QUANTIZER);
+        if interval.is_some_and(|interval| interval < MIN_INTERVAL) {
+            return most;
+        }
+        let (mut low, mut high) = (1, most);
+        while low < high {
+            let middle = high - (high - low) / 2;
+            if residuals.squared_error(middle) <= shown.squared_error * MORE_ERROR {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        low
+    }
+
     /// Chooses the quantizer of a frame.
-    pub fn quantizer(&mut self, residuals: &Residuals, is_film: bool) -> u8 {
+    ///
+    /// `shown` is the picture that a key frame replaces. The key frame stays about as good, even when there are no bits
+    /// left: it can stay on the screen for a long time.
+    pub fn quantizer(&mut self, residuals: &Residuals, is_film: bool, shown: Option<Shown>) -> u8 {
         self.memory.append(residuals);
         let best = if is_film { Self::BEST_FILM } else { Self::BEST };
         let steady = self.steady_quantizer().max(best);
         // The next frames need bits too. What is not good becomes better when nothing else changes.
         let most = (self.credit + self.limit()) * FRAME_SHARE;
-        let quantizer = self.smallest_quantizer(residuals, most, steady);
+        let mut quantizer = self.smallest_quantizer(residuals, most, steady);
+        if let Some(shown) = shown {
+            quantizer = quantizer.min(self.key_quantizer(residuals, shown).max(best));
+        }
         self.estimate = residuals.bits(quantizer);
         quantizer
     }
@@ -282,7 +350,7 @@ mod tests {
                 for frame in 0..1200 {
                     let residuals = residuals(1500, 6000);
                     rate.start(FRAME * frame);
-                    let quantizer = rate.quantizer(&residuals, false);
+                    let quantizer = rate.quantizer(&residuals, false, None);
                     let size = (residuals.bits(quantizer) * error / 8.0) as usize;
                     rate.finish(size);
                     all_bytes += size;
@@ -306,14 +374,65 @@ mod tests {
     fn small_changes_have_the_best_quality_and_time_can_go_back() {
         let mut rate = RateControl::new(1000, u8::MAX);
         rate.start(FRAME * 5);
-        assert_eq!(rate.quantizer(&residuals(500, 100), false), BEST);
+        assert_eq!(rate.quantizer(&residuals(500, 100), false, None), BEST);
         rate.finish(2000);
         rate.start(FRAME * 2);
-        assert_eq!(rate.quantizer(&Residuals::default(), false), BEST);
+        assert_eq!(rate.quantizer(&Residuals::default(), false, None), BEST);
         rate.finish(usize::MAX);
         rate.start(Duration::MAX);
-        let worst = rate.quantizer(&residuals(u32::MAX, 100_000), false);
+        let worst = rate.quantizer(&residuals(u32::MAX, 100_000), false, None);
         assert!(worst > BEST);
+    }
+
+    /// What a key frame replaces, when it was coded with a quantizer.
+    fn shown(residuals: &Residuals, quantizer: u8) -> Option<Shown> {
+        Some(Shown {
+            squared_error: residuals.squared_error(quantizer),
+            quantizer,
+        })
+    }
+
+    #[test]
+    fn errors_are_larger_with_larger_quantizers() {
+        let all = residuals(1500, 100);
+        let errors: Vec<_> = [1, 50, 100, 150, 200, 255]
+            .map(|quantizer| all.squared_error(quantizer))
+            .into();
+        assert!(errors.is_sorted(), "{errors:?}");
+        // Residuals that are not coded stay as they are.
+        let small = residuals(20, 100);
+        assert!((small.squared_error(200) / small.squared_error(255) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn key_frames_stay_as_good_without_any_bits_left() {
+        let residuals = residuals(1500, 6000);
+        for quantizer in [BEST, 120, 160, 200] {
+            let mut rate = RateControl::new(300, u8::MAX);
+            rate.start(FRAME);
+            rate.finish(1 << 24);
+            rate.start(FRAME * 2);
+            assert!(rate.clone().quantizer(&residuals, false, None) > 200);
+            let key = rate.quantizer(&residuals, false, shown(&residuals, quantizer));
+            assert!((quantizer..=quantizer + 5).contains(&key), "{quantizer} {key}");
+        }
+    }
+
+    #[test]
+    fn bitrate_is_kept_when_all_frames_are_key_frames() {
+        let residuals = residuals(1500, 6000);
+        let mut rate = RateControl::new(3000, u8::MAX);
+        let (mut last, mut bytes) = (None, 0);
+        for frame in 0..1200 {
+            rate.start(FRAME * frame);
+            let quantizer = rate.quantizer(&residuals, false, last);
+            last = shown(&residuals, quantizer);
+            let size = (residuals.bits(quantizer) / 8.0) as usize;
+            rate.finish(size);
+            bytes += if frame >= 600 { size } else { 0 };
+        }
+        let kbps = bytes as f64 * 8.0 / 60.0 / 1000.0;
+        assert!((2700.0..3300.0).contains(&kbps), "{kbps:.0}");
     }
 
     #[test]
@@ -323,11 +442,11 @@ mod tests {
                 let mut rate = RateControl::new(100, limit);
                 rate.start(FRAME);
                 // The first frame is small, then there is a large debt.
-                assert!(rate.quantizer(&residuals(500, 10), is_film) <= limit);
+                assert!(rate.quantizer(&residuals(500, 10), is_film, None) <= limit);
                 for frame in 2..20 {
                     rate.finish(1 << 20);
                     rate.start(FRAME * frame);
-                    assert_eq!(rate.quantizer(&residuals(5000, 100_000), is_film), limit);
+                    assert_eq!(rate.quantizer(&residuals(5000, 100_000), is_film, None), limit);
                     assert!(rate.steady_quantizer() <= limit);
                 }
             }

@@ -176,7 +176,8 @@ impl Encoder {
         let mut residuals = self.analysis.run(&pictures, self.config.threads)?;
         self.analysis
             .refine(&pictures, qualities[0], &self.rate, &mut residuals);
-        let quantizer = self.rate.quantizer(&residuals, self.analysis.has_new_film());
+        let shown = self.history.last().filter(|_| is_key).map(StoredPicture::quality);
+        let quantizer = self.rate.quantizer(&residuals, self.analysis.has_new_film(), shown);
 
         let placement = if is_key {
             Placement::default()
@@ -402,6 +403,31 @@ mod tests {
             let rows = frame[..LUMA].chunks_exact(SIZE.0).enumerate();
             let errors = rows.flat_map(|(y, row)| row.iter().zip(plane.row(y)).map(|(a, b)| a.abs_diff(*b)));
             assert!(errors.max() <= Some(16), "frame {index}");
+        }
+    }
+
+    /// The last picture of a recording is often a key frame, which then stays on the screen.
+    #[test]
+    fn key_frames_are_as_good_as_the_pictures_before() {
+        for (scene, bitrate) in [(Scene::Film, 30), (Scene::Scrolling, 30), (Scene::Dragging, 10)] {
+            let (width, height) = (320, 192);
+            let mut config = EncoderConfig::new(width, height);
+            config.bitrate = bitrate;
+            let mut encoder = Encoder::new(config).unwrap();
+            let mut screen = Screen::new(scene, width as usize, height as usize);
+            let mut last_error = f64::MAX;
+            for index in 0..40 {
+                let needs_key = index % 10 == 9;
+                let data = screen.next_frame();
+                encoder
+                    .encode(&image(&data, width, height), FRAME * index, needs_key)
+                    .unwrap();
+                let error = encoder.history.last().unwrap().quality().squared_error;
+                // 2 dB.
+                let is_good = error < last_error * 1.6;
+                assert!(!needs_key || is_good, "{} {index}: {error} {last_error}", scene.name());
+                last_error = error;
+            }
         }
     }
 
