@@ -271,7 +271,9 @@ pub(super) fn encoder(data: &[u8]) {
             }
         }
         if kind & NEW_SETTINGS != 0 {
-            let bitrate = u32::try_from(numbers.x).ok().map(|value| value * 10_000);
+            let bitrate = u32::try_from(numbers.x)
+                .ok()
+                .and_then(|value| value.checked_mul(10_000));
             if bitrate.map_or(true, |bitrate| bitrate >= MIN_BITRATE) {
                 encoder.set_rate(bitrate, 10.0, None).expect("the rate is valid");
             }
