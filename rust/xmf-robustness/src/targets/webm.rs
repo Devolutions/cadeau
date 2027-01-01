@@ -4,10 +4,10 @@ use std::io::{Cursor, Read, Seek};
 
 use xmf_mp4::DecoderConfig;
 use xmf_webm::{
-    check_event_list, convert_to_webm, cut, join, shorten, split, Attachment, Av1Config, ChangeError, Changes, Chapter,
-    ChapterList, CodecId, Edition, Encryption, EventListCheck, LiveStream, ParseError, ProblemKind, Reader, Recording,
-    Recovery, RemuxError, RemuxOptions, SplitLimits, Tag, TextCue, TrackEncoding, UnsupportedTracks, Vp9Config,
-    ZlibDecoder,
+    check_event_list, convert_to_webm, cut, extract_track, join, shorten, split, Attachment, Av1Config, ChangeError,
+    Changes, Chapter, ChapterList, CodecId, Edition, Encryption, EventListCheck, ExtractError, LiveStream, ParseError,
+    ProblemKind, RawFormat, Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits, Tag, TextCue,
+    TrackEncoding, UnsupportedTracks, Vp9Config, ZlibDecoder,
 };
 
 use super::rewrite::without_useless_units;
@@ -664,6 +664,29 @@ pub(crate) fn matroska(data: &[u8]) {
             pairs.all(|((data, time), (old_data, old_time))| data == old_data && time.abs_diff(*old_time) <= unit),
             "other frames"
         );
+    }
+}
+
+/// Saves each track of a WebM or Matroska file.
+pub(crate) fn matroska_extract(file: &[u8]) {
+    let Ok(mut reader) = Reader::new_complete(Cursor::new(file)) else {
+        return;
+    };
+    for index in 0..reader.header().tracks.len() {
+        let Some(number) = reader.header().track_number(index) else {
+            continue;
+        };
+        let format = RawFormat::of(&reader.header().tracks[index]);
+        match extract_track(&mut reader, number, Cursor::new(Vec::new())) {
+            Ok(output) => {
+                assert!(format.is_some());
+                let len = output.into_inner().len();
+                // A subtitle has times, and a packet can be as small as a byte.
+                assert!(len <= 256 * 1024 + 64 * file.len(), "{len} bytes");
+            }
+            Err(ExtractError::Write(error)) => panic!("{error}"),
+            Err(_) => {}
+        }
     }
 }
 

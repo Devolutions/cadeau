@@ -429,6 +429,20 @@ of `xmf-mp4`. Like FFmpeg, it keeps the packets as they are. It differs in this:
 - **Refused.** Signed files, files that are not finished, and files that have something after the segment and no room before it. Checksums of
   the segment and of the changed elements are removed. The list of the events stays where it is.
 
+## Tracks alone
+
+`extract_track` saves a track of a WebM or Matroska file as a file that only has this track, without decoding it. It needs the feature `matroska`.
+
+- H.264 and HEVC get start codes, and the parameters of the decoder before each key frame that does not have them. Delimiters stay first.
+- AV1 gets its temporal delimiters back. IVF files count time in milliseconds, like the source.
+- AAC gets an ADTS header for each packet. This format has no place for the delay of the encoder, so the sound starts with about 20 ms more.
+  Only AAC with 1024 samples in a packet is possible.
+- Sound without compression becomes WAV, with the lowest byte first. Its size is at most 4 GiB.
+- Lines of ASS subtitles are sorted as in the original, for which they all stay in memory, up to 64 MiB.
+- Subtitles lose their empty lines, which would end them.
+
+`RawFormat::of` tells which tracks are possible. Opus and Vorbis need an Ogg file, which is not done.
+
 ## From Matroska to WebM
 
 `convert_to_webm` copies the tracks that WebM allows. It fails when a video or audio track is not one of them, unless the caller

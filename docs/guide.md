@@ -915,6 +915,13 @@ The title, tags, chapters and attached files of a WebM or Matroska file can chan
 cadeau edit film.mkv --title "A film" --tag ARTIST=Someone --chapter 0=Start --chapter 10:00=End --attach cover.jpg
 ```
 
+One track, or an attached file, can be saved alone:
+
+```sh
+cadeau extract film.mkv --track 1 -o film.h264
+cadeau extract film.mkv --attached cover.jpg -o cover.jpg
+```
+
 `XmfWebMReader` reads `.mkv` files directly, also with H.264, SRT and attached files.
 
 ## Change the container

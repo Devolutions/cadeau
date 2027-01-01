@@ -63,6 +63,7 @@ libxmf reads and writes images, and records, plays and edits videos. It is a sha
 | `segment` | Writes an MP4, Matroska or WebM file as many small ones, for HLS and DASH players |
 | `remux` | Makes a copy where players can seek, from a recording that was interrupted or that a browser made. Also copies Matroska files to WebM, and between these two and MP4 |
 | `edit` | Changes the title, tags, chapters and attached files of a WebM or Matroska file, without a copy |
+| `extract` | Saves one track of a WebM or Matroska file in the usual format of its codec, or an attached file |
 | `convert` | Makes a copy with another video codec: VP8, VP9 or AV1 in WebM or MP4, or H.264 in MP4 |
 | `hide` | Makes a copy where areas of the pictures are black, a time is silent, or some texts are removed, for instance when a password was recorded. It tells what the copy still has |
 | `check`, `repair` | Tell what is damaged, and copy the rest |

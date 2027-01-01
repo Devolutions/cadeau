@@ -45,6 +45,7 @@ the absence of a panic:
 | `mp4-encrypted`                         | Reading, encrypting, decrypting and copying encrypted MP4 files                   |
 | `mp4-segments`                          | Dividing any MP4 file into the small files of HLS and DASH, and reading them      |
 | `mp4-metadata`                          | Reading and replacing the tags, the covers and the chapters of MP4 files          |
+| `matroska-extract`                      | Saving the tracks of any WebM or Matroska file alone                              |
 | `mp4-writer`                            | Writing frames, sound and events in any order, to a file that can fail            |
 | `media-preview`                         | Pictures of a file at several times and sizes, for all the codecs                 |
 | `media-pictures`                        | Leaving out the damaged pictures of a file, or its still parts                    |

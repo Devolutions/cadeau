@@ -20,6 +20,7 @@ Commands:
   repair      Copies what can be read of a damaged recording
   convert     Copies a recording with another codec
   edit        Changes the title, tags, chapters and attached files
+  extract     Saves one track, or an attached file, of a recording
   tag         Copies an MP4 file with other tags, chapters or covers
   hide        Copies a recording with black areas, or without texts or tags
   verify      Tells whether a signed recording is complete and unchanged
@@ -422,6 +423,32 @@ removed is erased. Signed recordings are refused, since their signatures would
 be wrong, and so are those that are not finished.
 
 A long title may not fit in a WebM file, where it must be at the start.
+"#;
+
+pub(crate) const EXTRACT: &str = r#"Saves one track of a WebM or Matroska file in the usual format of its codec, or
+a file that is attached to it. Nothing is encoded again.
+
+Usage: cadeau extract FILE (--track NUMBER | --attached NAME) -o OUTPUT
+
+Options:
+      --track NUMBER   The track, with the number that "cadeau info" shows
+      --attached NAME  The attached file, with its name in the recording
+  -o, --output OUTPUT  The file to write
+      --force          Replaces this file if it exists
+  -h, --help           Prints this text
+
+The format depends on the codec, and not on the name of the output:
+  H.264, HEVC, MPEG-1 and MPEG-2  A raw stream
+  VP8, VP9 and AV1                IVF
+  AAC                             ADTS
+  MP3, AC-3, E-AC-3, DTS, TrueHD  A raw stream
+  FLAC                            FLAC
+  Sound without compression       WAV
+  Subtitles                       SRT, WebVTT or ASS
+
+Raw streams have no times, so pauses in them are lost. Other codecs, such as
+Opus, are not possible: "cadeau remux" copies them with all the rest. MP4
+files are not possible either.
 "#;
 
 pub(crate) const CONVERT: &str = r#"Copies a recording with another video codec. The rest stays as it is, if the

@@ -55,6 +55,8 @@ mod edit;
 mod encoding;
 mod encryption;
 mod event_list;
+#[cfg(feature = "matroska")]
+mod extract;
 mod header;
 mod live;
 mod metadata;
@@ -86,6 +88,8 @@ pub use edit::{
 pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};
 pub use event_list::{check_event_list, EventList, EventListCheck};
+#[cfg(feature = "matroska")]
+pub use extract::{extract_track, ExtractError, RawFormat};
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
     Dimensions, DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, SegmentHeader, StereoMode,

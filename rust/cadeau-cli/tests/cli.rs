@@ -727,6 +727,41 @@ fn files_are_changed_in_place() {
 }
 
 #[test]
+fn tracks_and_attached_files_are_saved() {
+    let folder = Folder::new("extract");
+    let path = folder.file("a.mkv", &matroska(&["V_VP8", "S_TEXT/UTF8", "S_HDMV/PGS+zlib"]));
+    let output = folder.path("a.ivf");
+    to_file("extract", &path, &output, &["--track", "1"]).check_success();
+    let ivf = fs::read(&output).unwrap();
+    assert!(ivf.starts_with(b"DKIF") && ivf[24] == 5, "{:?}", &ivf[..32]);
+    let output = folder.path("a.srt");
+    to_file("extract", &path, &output, &["--track", "2"]).check_success();
+    let text = fs::read_to_string(&output).unwrap();
+    assert!(
+        text.starts_with("1\n00:00:00,000 --> ") && text.contains("\n\n5\n"),
+        "{text}"
+    );
+
+    let output = folder.path("b.ttf");
+    let info = Reader::new_complete(File::open(&path).unwrap()).unwrap();
+    let name = String::from_utf8(info.attachments()[0].name.clone()).unwrap();
+    to_file("extract", &path, &output, &["--attached", &name]).check_success();
+    assert_eq!(fs::read(&output).unwrap().len(), 4);
+
+    let output = folder.path("c");
+    for (options, code, message) in [
+        (&["--track", "3"][..], 1, "no file format can have this track alone"),
+        (&["--track", "4"], 1, "has no track 4"),
+        (&["--track", "0"], 2, "is not the number of a track"),
+        (&["--attached", "c"], 1, "has no attached file \"c\""),
+        (&[], 2, "is needed"),
+    ] {
+        to_file("extract", &path, &output, options).check_failure(code, message);
+        assert!(!output.exists());
+    }
+}
+
+#[test]
 fn matroska_files_become_webm() {
     const LINE: &str = "Attached     a\\u{1b}b.ttf (font/ttf, 4 bytes)\n";
     const LOST_FILE: &str = "Left out the attached file \"a\\u{1b}b.ttf\"\n";
@@ -2296,6 +2331,7 @@ fn help_is_for_each_command() {
         "decrypt",
         "verify",
         "edit",
+        "extract",
     ] {
         let help = run([command, "--help"]);
         help.check_success();

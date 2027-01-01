@@ -2033,6 +2033,12 @@ fn mp4_with_options(options: &[&[u8]]) -> Vec<Seed> {
     seeds
 }
 
+pub(crate) fn matroska_extract() -> Vec<Seed> {
+    let mut seeds = webm(&[&[]]);
+    seeds.extend(complete_matroska(&[&[]]));
+    seeds
+}
+
 fn mp4_box(kind: &[u8; 4], payload: &[&[u8]]) -> Vec<u8> {
     let payload = payload.concat();
     let len = u32::try_from(8 + payload.len()).unwrap_or(0).to_be_bytes();

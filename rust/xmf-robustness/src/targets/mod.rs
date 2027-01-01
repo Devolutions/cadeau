@@ -30,7 +30,7 @@ pub(crate) use mp4_builder::CODECS as BUILDER_CODECS;
 pub(crate) use mp4_encrypted::Toy as ToyCipher;
 
 /// All the targets.
-pub static TARGETS: [Target; 46] = [
+pub static TARGETS: [Target; 47] = [
     Target::new("vp8", seeds::vp8, video::vp8),
     Target::new("vp9", seeds::vp9, video::vp9),
     Target::new("av1", seeds::av1, video::av1),
@@ -67,6 +67,7 @@ pub static TARGETS: [Target; 46] = [
     Target::new("mp4-encrypted", seeds::mp4_encrypted, mp4_encrypted::mp4_encrypted),
     Target::new("mp4-segments", seeds::mp4_encrypted, mp4_segments::mp4_segments),
     Target::new("mp4-metadata", seeds::mp4_metadata, mp4_metadata::mp4_metadata),
+    Target::new("matroska-extract", seeds::matroska_extract, webm::matroska_extract),
     Target::new("mp4-writer", seeds::mp4_writer, mp4_writer::mp4_writer),
     Target::new("media-preview", seeds::media_preview, media::preview),
     Target::new("media-pictures", seeds::media_pictures, media::pictures),
