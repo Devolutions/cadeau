@@ -57,6 +57,8 @@ pub enum ProblemKind {
     InvalidPicture,
     /// There is something after the end. Players ignore it.
     ExtraBytes,
+    /// The checksum of an element is not the one of its content. Only [`check_checksums`](crate::check_checksums) finds this.
+    WrongChecksum,
 }
 
 /// Something wrong at a place of a recording.

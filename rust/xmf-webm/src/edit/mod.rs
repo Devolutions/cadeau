@@ -3,6 +3,7 @@
 //! The times of Opus need care. The first samples of a track are not played: its delay tells how many, and a block is thus
 //! played earlier than its timestamp by that much. "Played" times are those without the delay, and can be negative.
 
+mod checksum;
 mod clock;
 mod convert;
 mod copy;
@@ -21,6 +22,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
+pub use checksum::check_checksums;
 pub use convert::{convert_to_webm, UnsupportedTracks};
 pub use copy::{copy_header, CopyWriter};
 pub use cut::cut;

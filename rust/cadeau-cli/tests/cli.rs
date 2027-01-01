@@ -727,6 +727,26 @@ fn files_are_changed_in_place() {
 }
 
 #[test]
+fn wrong_checksums_are_found() {
+    let folder = Folder::new("checksums");
+    let mut file = matroska(&["V_VP8"]);
+    // Empty tags, with the checksum of no bytes, in a segment whose size becomes unknown.
+    let tags = [0x12, 0x54, 0xC3, 0x67, 0x86, 0xBF, 0x84, 0, 0, 0, 0];
+    let segment = file.windows(4).position(|id| id == [0x18, 0x53, 0x80, 0x67]).unwrap();
+    file[segment + 4..segment + 12].copy_from_slice(&[1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let offset = file.len();
+    file.extend_from_slice(&tags);
+    let path = folder.file("a.mkv", &file);
+    let message = "a part does not have its checksum";
+    assert!(!with_file("check", &path, &[]).stdout.contains(message));
+    *file.last_mut().unwrap() = 1;
+    let path = folder.file("b.mkv", &file);
+    let result = with_file("check", &path, &[]);
+    let expected = format!("{message} (offset {offset}, 11 bytes)");
+    assert!(result.stdout.contains(&expected), "{}", result.stdout);
+}
+
+#[test]
 fn tracks_and_attached_files_are_saved() {
     let folder = Folder::new("extract");
     let path = folder.file("a.mkv", &matroska(&["V_VP8", "S_TEXT/UTF8", "S_HDMV/PGS+zlib"]));

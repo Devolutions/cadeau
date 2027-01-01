@@ -138,6 +138,9 @@ after its end.
 For encrypted tracks, only the number of frames, their times and their sizes
 are checked, even with --pictures. To check the pictures, use "cadeau decrypt"
 before. Compressed tracks are not checked.
+
+Checksums are checked too, for the files that have some, such as the Matroska
+files of FFmpeg. Recordings of this library have none.
 "#;
 
 pub(crate) const REPAIR: &str = r#"Copies what can be read of a WebM recording, and tells what is wrong in it.

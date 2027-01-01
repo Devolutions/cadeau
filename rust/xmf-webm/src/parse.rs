@@ -1045,6 +1045,11 @@ pub(crate) fn find_finished_segment(source: &mut AnySource<'_>) -> Result<Option
     Ok(segment.stop.map(|stop| (segment.size_start..segment.start, stop)))
 }
 
+/// Returns where the content of the segment starts, and its end if it is known.
+pub(crate) fn find_segment_start(source: &mut AnySource<'_>) -> Result<(u64, Option<u64>)> {
+    find_segment(source).map(|segment| (segment.start, segment.stop))
+}
+
 fn find_segment(source: &mut AnySource<'_>) -> Result<InputSegment> {
     let [first_byte, ..] = id::EBML.to_be_bytes();
     let mut position = 0;

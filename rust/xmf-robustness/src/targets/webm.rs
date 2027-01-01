@@ -4,10 +4,10 @@ use std::io::{Cursor, Read, Seek};
 
 use xmf_mp4::DecoderConfig;
 use xmf_webm::{
-    check_event_list, convert_to_webm, cut, extract_track, join, shorten, split, Attachment, Av1Config, ChangeError,
-    Changes, Chapter, ChapterList, CodecId, Edition, Encryption, EventListCheck, ExtractError, LiveStream, ParseError,
-    ProblemKind, RawFormat, Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits, Tag, TextCue,
-    TrackEncoding, UnsupportedTracks, Vp9Config, ZlibDecoder,
+    check_checksums, check_event_list, convert_to_webm, cut, extract_track, join, shorten, split, Attachment,
+    Av1Config, ChangeError, Changes, Chapter, ChapterList, CodecId, Edition, Encryption, EventListCheck, ExtractError,
+    LiveStream, ParseError, ProblemKind, RawFormat, Reader, Recording, Recovery, RemuxError, RemuxOptions, SplitLimits,
+    Tag, TextCue, TrackEncoding, UnsupportedTracks, Vp9Config, ZlibDecoder,
 };
 
 use super::rewrite::without_useless_units;
@@ -331,6 +331,9 @@ pub(crate) fn repair(data: &[u8]) {
     const KEEP_MATROSKA: u8 = 8;
 
     let (options, file) = data.split_first().unwrap_or((&0, &[]));
+    for problem in check_checksums(Cursor::new(file)).unwrap_or_default() {
+        assert!(problem.offset + problem.size <= file.len() as u64, "{problem:?}");
+    }
     let input = Cursor::new(file);
     let recovery = if options & KEEP_MATROSKA != 0 {
         Recovery::new_complete(input)

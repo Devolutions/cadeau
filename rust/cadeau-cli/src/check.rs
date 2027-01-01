@@ -1,11 +1,11 @@
 //! `cadeau check`
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::Path;
 
 use xmf_media::PictureChecker;
-use xmf_webm::{Problem, Recovery, RemuxError};
+use xmf_webm::{check_checksums, ParseError, Problem, Recovery, RemuxError};
 
 use crate::args::{Args, Opt, JSON};
 use crate::failure::{Failure, Outcome};
@@ -20,7 +20,14 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
     let path = args.take_file()?;
     input::check_not_mp4(&path, "checked")?;
     let checker = args.has(PICTURES.name).then(PictureChecker::new);
-    let problems = find_problems(&path, checker)?;
+    let mut problems = find_problems(&path, checker)?;
+    let file = File::open(&path).map_err(|error| Failure::read(&path, &error))?;
+    match check_checksums(BufReader::new(file)) {
+        Ok(wrong) => problems.extend(wrong),
+        Err(ParseError::Io(error)) => return Err(Failure::read(&path, &error)),
+        // The header is damaged, which is already one of the problems.
+        Err(_) => {}
+    }
     problem::write_all(&problems, args.has(JSON.name), stdout).map_err(Failure::Stdout)?;
     Ok(problem::outcome(&problems))
 }

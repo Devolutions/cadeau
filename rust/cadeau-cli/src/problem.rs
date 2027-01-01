@@ -62,6 +62,7 @@ fn describe(kind: ProblemKind) -> (&'static str, &'static str) {
         ProblemKind::SoundGap => ("soundGap", "there is no sound"),
         ProblemKind::InvalidPicture => ("invalidPicture", "a picture is damaged"),
         ProblemKind::ExtraBytes => ("extraBytes", "there is something after the end"),
+        ProblemKind::WrongChecksum => ("wrongChecksum", "a part does not have its checksum"),
         _ => ("other", "something is wrong"),
     }
 }
@@ -82,7 +83,11 @@ pub(crate) struct Text<'a>(pub(crate) &'a Problem);
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let problem = self.0;
-        write!(f, "{}, at {}", describe(problem.kind).1, Time(problem.time_ns))?;
+        f.write_str(describe(problem.kind).1)?;
+        // Parts such as the index have no time.
+        if problem.kind != ProblemKind::WrongChecksum {
+            write!(f, ", at {}", Time(problem.time_ns))?;
+        }
         if problem.duration_ns > 0 {
             write!(f, " for {}", Time(problem.duration_ns))?;
         }

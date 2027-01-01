@@ -476,6 +476,10 @@ gives their number. `Reader::is_matroska` tells what the file says that it is, w
 - Tracks that are compressed are not checked, and cannot be repaired. Encrypted frames are copied as they are. Only their number,
   their times and their sizes are checked, and their pictures are not given to the decoder.
 
+`check_checksums` is apart, since only other programs write checksums, such as FFmpeg for Matroska files, and since it reads all the bytes of the elements that have one. It looks at the
+children of the segment, where the checksum must come first. The one of the segment itself, and those of smaller elements, are ignored: no
+program that we know writes them. We never write a checksum, and changes in place remove those of what they write again.
+
 ## Shortening still parts
 
 `shorten` is not in libxmf. The caller tells what changes or can be heard, so there is no decoder here.
