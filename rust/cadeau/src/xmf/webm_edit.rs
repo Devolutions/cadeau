@@ -4,7 +4,7 @@
 //! are kept. An output cannot be one of the inputs. After an error, it can be incomplete.
 //!
 //! When the name of the output ends with `.mkv`, `.mka`, `.mks` or `.mk3d`, the copy of a Matroska file is one too, with all its tracks,
-//! attached files and lists of chapters. Otherwise it only has what WebM allows, and nothing tells which tracks are left out. This is also
+//! attached files and lists of chapters. Otherwise it only has what WebM allows, and [`webm_losses`] tells what is left out. This is also
 //! true for [`webm_repair`](super::webm_repair) and [`webm_shorten`](super::webm_shorten).
 //!
 //! Encrypted files do not need their key: the copy has the same frames, which need the same key. If their packets of sound do not
@@ -17,10 +17,11 @@ use std::ptr;
 use std::time::Duration;
 
 use xmf_sys::{
-    XmfWebM_ConvertContainer, XmfWebM_CutFile, XmfWebM_JoinFiles, XmfWebM_SplitFile, XMF_WEBM_CONTAINER_WEBM,
-    XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
+    XmfWebM_ConvertContainer, XmfWebM_CutFile, XmfWebM_GetLosses, XmfWebM_JoinFiles, XmfWebM_SplitFile,
+    XMF_WEBM_CONTAINER_WEBM, XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
 };
 
+use crate::xmf::converter::ConverterLosses;
 use crate::xmf::webm::{nanoseconds, WebmError};
 
 /// Copies what is between two times, and returns the time of the input at which the copy starts. Without `end`, this is until the
@@ -206,6 +207,28 @@ impl std::error::Error for WebmConvertError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
+}
+
+/// Tells what a copy of this file would not have, before making it with a function of this module, [`webm_repair`](super::webm_repair) or
+/// [`webm_shorten`](super::webm_shorten).
+///
+/// There is no loss when the name of the output ends with `.mkv`, `.mka`, `.mks` or `.mk3d`. Otherwise, WebM cannot have sound in other
+/// codecs than Opus and Vorbis, video in other ones than VP8, VP9 and AV1, other texts than WebVTT, some of the chapters, and attached files.
+/// Here, [`other_video`](ConverterLosses::other_video) is for any video that is left out. Only the name of the output is used.
+///
+/// [`webm_from_matroska`] does better: it keeps SRT subtitles, which count as a loss here.
+///
+/// # Errors
+///
+/// Fails when the input cannot be read.
+pub fn webm_losses(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<ConverterLosses, WebmError> {
+    let input = to_c_path(input.as_ref())?;
+    let output = to_c_path(output.as_ref())?;
+    let mut losses = 0;
+    // SAFETY: The paths are null-terminated, and `losses` is writable.
+    let result = unsafe { XmfWebM_GetLosses(input.as_ptr(), output.as_ptr(), &mut losses) };
+    WebmError::check(result)?;
+    Ok(ConverterLosses::from_flags(losses))
 }
 
 /// Copies a Matroska file (.mkv) to a WebM file, without encoding it again, and returns the number of tracks that were left out.

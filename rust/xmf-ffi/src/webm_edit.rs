@@ -3,11 +3,12 @@
 use core::ffi::{c_char, c_int};
 use core::slice;
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use xmf_webm::{
-    convert_file_to_webm, cut_file_with, join_files_with, split_file_with, FileOptions, JoinError, Mismatch,
-    RemuxError, SplitLimits, UnsupportedTracks,
+    convert_file_to_webm, cut_file_with, join_files_with, left_out_of_webm, split_file_with, Chapter, FileOptions,
+    JoinError, Mismatch, ParseError, Reader, RemuxError, SplitLimits, TrackKind, UnsupportedTracks,
 };
 
 use crate::webm_reader::{to_code, Inflate};
@@ -19,6 +20,13 @@ use crate::{guard, path};
 
 const CONTAINER_WEBM: u32 = 1;
 const LEAVE_OUT_TRACKS: u32 = 1;
+
+// Values of `XmfConverterLoss`.
+const LOSS_SOUND: u32 = 1;
+const LOSS_TEXT: u32 = 2;
+const LOSS_CHAPTERS: u32 = 4;
+const LOSS_OTHER_VIDEO: u32 = 16;
+const LOSS_ATTACHMENTS: u32 = 128;
 
 pub(crate) fn to_edit_code(error: &RemuxError) -> c_int {
     match error {
@@ -238,6 +246,70 @@ pub unsafe extern "C" fn XmfWebM_ConvertContainer(
         unsafe { left_out.write(u32::try_from(count).unwrap_or(u32::MAX)) };
     }
     code
+}
+
+/// Tells what the copy of a file does not have. Returns 0 or an error.
+///
+/// # Safety
+///
+/// The paths must be null or null-terminated strings. `losses` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn XmfWebM_GetLosses(
+    input_path: *const c_char,
+    output_path: *const c_char,
+    losses: *mut u32,
+) -> c_int {
+    let result = guard(Err(ERROR_INTERNAL), || {
+        // SAFETY: Same contract.
+        let input = unsafe { path::from_c(input_path) }.ok_or(ERROR_ARGUMENT)?;
+        // SAFETY: Same contract.
+        let output = unsafe { path::from_c(output_path) }.ok_or(ERROR_ARGUMENT)?;
+        let found = find_losses(&input).map_err(|error| to_edit_code(&error))?;
+        let keeps_all = FileOptions::from_output(&output).keep_matroska;
+        Ok(if keeps_all { 0 } else { found })
+    });
+    if !losses.is_null() {
+        // SAFETY: The caller guarantees that it is writable.
+        unsafe { losses.write(result.unwrap_or(0)) };
+    }
+    result.map_or_else(|error| error, |_| 0)
+}
+
+/// Returns what a WebM file made from this one does not have, as values of `XmfConverterLoss`.
+fn find_losses(path: &Path) -> Result<u32, RemuxError> {
+    let open = || File::open(path).map_err(RemuxError::Open);
+    // The functions that copy use the same one.
+    let mut usual = Reader::new(open()?)?;
+    // Compressed tracks are not left out: the copy fails.
+    usual.set_zlib_decoder(Inflate);
+    let mut losses = 0;
+    for track in left_out_of_webm(&usual) {
+        losses |= match track.kind {
+            TrackKind::Video => LOSS_OTHER_VIDEO,
+            TrackKind::Audio => LOSS_SOUND,
+            _ => LOSS_TEXT,
+        };
+    }
+    if !usual.attachments().is_empty() {
+        losses |= LOSS_ATTACHMENTS;
+    }
+    let complete = match Reader::new_complete(open()?) {
+        Ok(reader) => reader,
+        Err(ParseError::Io(error)) => return Err(ParseError::Io(error).into()),
+        // The copy does not read this part.
+        Err(_) => return Ok(losses),
+    };
+    let header = complete.header();
+    let others = header.other_chapters.iter().map(|list| count(&list.chapters));
+    if count(&header.chapters) + others.sum::<usize>() > count(&usual.header().chapters) {
+        losses |= LOSS_CHAPTERS;
+    }
+    Ok(losses)
+}
+
+fn count(chapters: &[Chapter]) -> usize {
+    let inside: usize = chapters.iter().map(|chapter| count(&chapter.chapters)).sum();
+    chapters.len() + inside
 }
 
 /// Makes `a-1.webm` from `a.webm`.

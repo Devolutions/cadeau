@@ -405,6 +405,9 @@ When the name of the output ends with `.mkv`, `.mka`, `.mks` or `.mk3d`, these f
 all that a Matroska file has, like the command line tool (`FileOptions::from_output`). `XmfWebMMuxer_RemuxEx` has the flag
 `XMF_WEBM_REMUX_KEEP_MATROSKA` for it and does not look at the name, since `XmfWebMMuxer_Remux` must do the same as in libxmf.
 
+`XmfWebM_GetLosses` is new, and has the values of `XmfConverter_GetLosses`. It lists the tracks that the reader of these functions leaves out
+(`left_out_of_webm`), and compares the chapters with those that `Reader::new_complete` finds.
+
 `XmfWebM_ConvertContainer` is new too, and calls `convert_file_to_webm`. The kind of container is an argument, so that others can be added.
 
 ## Editing MP4 files

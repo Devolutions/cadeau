@@ -13,8 +13,8 @@ use std::{env, process};
 
 use xmf_ffi::*;
 use xmf_webm::{
-    remux_file_changed, Attachment, CodecId, Dimensions, Encryption, Frame, FrameCipher, Muxer, Packet, Reader,
-    RemuxOptions, SegmentHeader, Track,
+    remux_file_changed, Attachment, Chapter, ChapterList, CodecId, Dimensions, Edition, Encryption, Frame, FrameCipher,
+    Muxer, Packet, Reader, RemuxOptions, SegmentHeader, Track,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -172,6 +172,82 @@ fn the_name_of_the_copy_tells_what_it_has() {
             assert_eq!(found, expected, "{name} {flags}");
         }
     }
+}
+
+#[test]
+fn what_a_copy_leaves_out_is_known_before() {
+    const SOUND: u32 = 1;
+    const TEXT: u32 = 2;
+    const CHAPTERS: u32 = 4;
+    const OTHER_VIDEO: u32 = 16;
+    const ATTACHMENTS: u32 = 128;
+
+    let dir = TempDir::new("losses");
+    let losses = |input: &CString, output: &str| {
+        let mut losses = u32::MAX;
+        let output = dir.path(output);
+        let result = unsafe { XmfWebM_GetLosses(input.as_ptr(), output.as_ptr(), &mut losses) };
+        (result, losses)
+    };
+    write_film(&dir.0.join("film.mkv"));
+    let film = dir.path("film.mkv");
+    for (output, expected) in [
+        ("a.webm", TEXT | ATTACHMENTS),
+        ("a", TEXT | ATTACHMENTS),
+        ("a.MKV", 0),
+        ("a.mka", 0),
+    ] {
+        assert_eq!(losses(&film, output), (0, expected), "{output}");
+        assert!(!dir.0.join(output).exists());
+    }
+    let webm = dir.write("film.webm", CodecId::Vp8, Some(&[1]));
+    assert_eq!(losses(&webm, "a.webm"), (0, 0));
+
+    let mut header = SegmentHeader::new("tests");
+    header.is_matroska = true;
+    let vp8 = Track::video(CodecId::Vp8, Dimensions::new(64, 48));
+    let vp8 = header.add_track(vp8).unwrap();
+    for track in [
+        Track::video(CodecId::Other(b"V_MPEG2".to_vec()), Dimensions::new(64, 48)),
+        Track::audio(CodecId::Other(b"A_AC3".to_vec()), 48_000.0, 2),
+    ] {
+        header.add_track(track).unwrap();
+    }
+    let chapters = |names: &[&str]| -> Vec<_> { names.iter().map(|name| Chapter::new(0, name)).collect() };
+    header.chapters = chapters(&["a", "b"]);
+    header.other_chapters = vec![ChapterList::new(Edition::default(), chapters(&["c"]))];
+    let mut muxer = Muxer::new_seekable(File::create(dir.0.join("other.mkv")).unwrap(), header).unwrap();
+    muxer
+        .write_frame(Frame {
+            track: vp8,
+            timestamp_ns: 0,
+            is_keyframe: true,
+            discard_padding_ns: None,
+            data: &[7; 100],
+        })
+        .unwrap();
+    muxer.finalize().unwrap();
+    let other = dir.path("other.mkv");
+    assert_eq!(losses(&other, "a.webm"), (0, SOUND | CHAPTERS | OTHER_VIDEO));
+    assert_eq!(losses(&other, "a.mkv"), (0, 0));
+
+    assert_eq!(losses(&dir.path("absent.mkv"), "a.webm"), (ERROR_OPEN, 0));
+    assert_eq!(losses(&dir.path("absent.mkv"), "a.mkv"), (ERROR_OPEN, 0));
+    fs::write(dir.0.join("text.webm"), b"text").unwrap();
+    assert_eq!(losses(&dir.path("text.webm"), "a.webm"), (ERROR_INVALID_FILE, 0));
+    let null = ptr::null();
+    assert_eq!(
+        unsafe { XmfWebM_GetLosses(film.as_ptr(), film.as_ptr(), ptr::null_mut()) },
+        0
+    );
+    assert_eq!(
+        unsafe { XmfWebM_GetLosses(null, film.as_ptr(), ptr::null_mut()) },
+        ERROR_ARGUMENT
+    );
+    assert_eq!(
+        unsafe { XmfWebM_GetLosses(film.as_ptr(), null, ptr::null_mut()) },
+        ERROR_ARGUMENT
+    );
 }
 
 #[test]

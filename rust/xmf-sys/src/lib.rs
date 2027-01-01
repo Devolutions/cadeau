@@ -293,6 +293,7 @@ pub mod raw {
             // Editing
             fn XmfWebM_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,
             fn XmfWebM_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, realStart: *mut u64) -> c_int,
+            fn XmfWebM_GetLosses(inputPath: *const c_char, outputPath: *const c_char, losses: *mut u32) -> c_int,
             fn XmfWebM_JoinFiles(inputPaths: *const *const c_char, count: u32, outputPath: *const c_char, starts: *mut u64, failedInput: *mut u32) -> c_int,
             fn XmfWebM_SplitFile(inputPath: *const c_char, outputPath: *const c_char, maxDuration: u64, maxSize: u64) -> c_int,
             fn XmfWebM_ShortenFile(inputPath: *const c_char, outputPath: *const c_char, maxPause: u64, flags: u32, removed: *mut XmfWebMPart, capacity: u32) -> c_int,

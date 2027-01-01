@@ -907,7 +907,7 @@ cadeau cut film.mkv --start 10:00 --end 12:00 -o part.mkv
 ```
 
 The functions that cut, join, split, shorten and repair do the same in C, Rust and .NET. `XmfWebMMuxer_RemuxEx` has the flag
-`XMF_WEBM_REMUX_KEEP_MATROSKA` for it.
+`XMF_WEBM_REMUX_KEEP_MATROSKA` for it. With another name, the copy is a WebM file, and `XmfWebM_GetLosses` tells before what it will not have.
 
 The title, tags, chapters and attached files of a WebM or Matroska file can change without a copy, in the same short time for any size:
 

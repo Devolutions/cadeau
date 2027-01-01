@@ -49,6 +49,40 @@ pub fn convert_to_webm<R: Read + Seek, W: Write + Seek>(
     Plan::new(reader, unsupported)?.write(reader, output)
 }
 
+/// Lists the tracks that [`convert_to_webm`] leaves out with [`UnsupportedTracks::LeaveOut`], without copying anything.
+///
+/// The list depends on how the reader was made, as the copy does. With [`Reader::new`], it has the subtitles that only
+/// [`Reader::new_matroska`] reads, such as those in SRT. Tracks that the reader does not know at all are always in it. The track of the
+/// signatures never is: a copy is not signed.
+///
+/// Attached files are left out too, see [`Reader::attachments`].
+#[must_use]
+pub fn left_out_of_webm<R: ?Sized>(reader: &Reader<R>) -> Vec<LeftOutTrack> {
+    left_out(reader, &webm_tracks(reader))
+}
+
+/// Returns what each track of the header becomes, or `None` if it is left out.
+fn webm_tracks<R: ?Sized>(reader: &Reader<R>) -> Vec<Option<Track>> {
+    let header = reader.header();
+    let signatures = header.signature_track();
+    let convert = |(index, track): (usize, &Track)| {
+        let number = header.track_number(index);
+        // Encrypted frames are copied without the key.
+        let is_readable =
+            track.encryption.is_some() || number.is_some_and(|number| reader.track_encoding(number).is_none());
+        let is_kept = is_readable && (number.is_none() || number != signatures);
+        to_webm(track.clone()).filter(|_| is_kept)
+    };
+    header.tracks.iter().enumerate().map(convert).collect()
+}
+
+fn left_out<R: ?Sized>(reader: &Reader<R>, tracks: &[Option<Track>]) -> Vec<LeftOutTrack> {
+    // The signatures are not lost: they are not right for a copy.
+    let signatures = reader.header().signature_track();
+    let is_copied = |track: TrackNumber| tracks.get(track.index()).is_some_and(Option::is_some);
+    reader.tracks_without(|track| Some(track) == signatures || is_copied(track))
+}
+
 /// Track of the output.
 #[derive(Debug, Clone, Copy)]
 struct Target {
@@ -68,7 +102,8 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(reader: &mut AnyReader<'_>, unsupported: UnsupportedTracks) -> Result<Self, RemuxError> {
-        let signatures = reader.header().signature_track();
+        let tracks = webm_tracks(reader);
+        let left_out = left_out(reader, &tracks);
         let input = reader.header().clone();
         let mut header = SegmentHeader {
             tracks: Vec::new(),
@@ -79,16 +114,11 @@ impl Plan {
         };
         let mut targets = Vec::with_capacity(input.tracks.len());
         let mut is_refused = false;
-        for (index, track) in input.tracks.into_iter().enumerate() {
+        for (track, new) in input.tracks.into_iter().zip(tracks) {
             let is_text = track.is_extra();
             let is_srt = track.codec_id == CodecId::Srt;
             let default_duration_ns = track.default_duration_ns.unwrap_or(0);
-            // Encrypted frames are copied without the key.
-            let is_encrypted = track.encryption.is_some();
-            let number = reader.header().track_number(index);
-            let is_readable = is_encrypted || number.is_some_and(|number| reader.track_encoding(number).is_none());
-            let is_kept = is_readable && (number.is_none() || number != signatures);
-            let target = match to_webm(track).filter(|_| is_kept) {
+            let target = match new {
                 Some(track) => Some(Target {
                     track: header.add_track(track).map_err(RemuxError::Mux)?,
                     is_text,
@@ -102,9 +132,6 @@ impl Plan {
             };
             targets.push(target);
         }
-        // The signatures are not lost: they are not right for a copy.
-        let is_copied = |track: TrackNumber| targets.get(track.index()).is_some_and(|target| target.is_some());
-        let left_out = reader.tracks_without(|track| Some(track) == signatures || is_copied(track));
         if is_refused && unsupported == UnsupportedTracks::Refuse {
             return Err(RemuxError::Unsupported { left_out });
         }

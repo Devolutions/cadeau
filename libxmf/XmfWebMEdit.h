@@ -13,9 +13,8 @@
  * output cannot be one of the inputs. After an error, it can be incomplete.
  *
  * When the name of the output ends with ".mkv", ".mka", ".mks" or ".mk3d", the copy of a Matroska file is one too, with all its
- * tracks, attached files and lists of chapters. Otherwise it only has what WebM allows, and nothing tells which tracks are left
- * out: XmfWebM_ConvertContainer gives their number, and XmfWebMReader their list. This is also true for the functions of
- * XmfWebMRepair.h and XmfWebMShorten.h.
+ * tracks, attached files and lists of chapters. Otherwise it only has what WebM allows, and XmfWebM_GetLosses tells
+ * what is left out. This is also true for the functions of XmfWebMRepair.h and XmfWebMShorten.h.
  *
  * Matroska files can have pictures that come after later ones, such as the B-frames of H.264. When the last pictures of a
  * cut need some from after its end, the copy has these too, marked as invisible. Not all players know this mark, and these can
@@ -110,6 +109,24 @@ extern "C" {
 	 *         left, the output was not touched.
 	 */
 	XMF_EXPORT int XmfWebM_ConvertContainer(const char* inputPath, const char* outputPath, uint32_t container, uint32_t flags, uint32_t* leftOut);
+
+	/**
+	 * Tells what a copy of this file would not have, before making it with one of the functions above, XmfWebM_RepairFile or
+	 * XmfWebM_ShortenFile.
+	 *
+	 * It is always 0 when the name of the output ends with ".mkv", ".mka", ".mks" or ".mk3d". Otherwise, WebM cannot have sound in other
+	 * codecs than Opus and Vorbis, video in other ones than VP8, VP9 and AV1, other texts than WebVTT, some of the chapters, and
+	 * attached files. For the copies of a part of the file, this is about the whole file.
+	 *
+	 * XmfWebM_ConvertContainer does better: it keeps SRT subtitles, which count as a loss here.
+	 *
+	 * @param outputPath  Only its name is used. The file does not have to exist, and is not touched.
+	 * @param losses      Values of XmfConverterLoss, as for XmfConverter_GetLosses: XMF_CONVERTER_LOSS_SOUND, XMF_CONVERTER_LOSS_TEXT,
+	 *                    XMF_CONVERTER_LOSS_CHAPTERS, XMF_CONVERTER_LOSS_OTHER_VIDEO, which is here any video that is left out, and
+	 *                    XMF_CONVERTER_LOSS_ATTACHMENTS. It is 0 after an error.
+	 * @return 0 or an XmfWebMError.
+	 */
+	XMF_EXPORT int XmfWebM_GetLosses(const char* inputPath, const char* outputPath, uint32_t* losses);
 
 #ifdef __cplusplus
 }

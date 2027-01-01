@@ -6,10 +6,10 @@ use std::io::{Cursor, Write};
 use std::ops::Range;
 
 use xmf_webm::{
-    check_signatures, convert_to_webm, copy_header, cut, join, shorten, split, Chapter, CodecId, CopyWriter,
-    Dimensions, Encryption, Frame, FrameHasher, FrameSigner, MuxError, Muxer, Packet, ParseError, Reader, Recording,
-    Recovery, RemuxError, RemuxOptions, SegmentHeader, SignatureCheck, SignatureResult, SignatureVerifier, SplitLimits,
-    Tag, TextCue, TextKind, Track, TrackNumber, UnsupportedTracks,
+    check_signatures, convert_to_webm, copy_header, cut, join, left_out_of_webm, shorten, split, Chapter, CodecId,
+    CopyWriter, Dimensions, Encryption, Frame, FrameHasher, FrameSigner, MuxError, Muxer, Packet, ParseError, Reader,
+    Recording, Recovery, RemuxError, RemuxOptions, SegmentHeader, SignatureCheck, SignatureResult, SignatureVerifier,
+    SplitLimits, Tag, TextCue, TextKind, Track, TrackNumber, UnsupportedTracks,
 };
 
 use crate::encryption::{TestCipher, KEY_ID};
@@ -892,6 +892,7 @@ fn changed_copies_are_not_signed() {
             assert_eq!(header.tracks.len(), track_count, "{name}");
             assert!(!frames.is_empty(), "{name}");
         }
+        assert!(left_out_of_webm(&reader()).is_empty());
         let left_out = convert_to_webm(&mut reader(), output(), UnsupportedTracks::Refuse)
             .unwrap()
             .1;

@@ -102,6 +102,22 @@ pub struct ConverterLosses {
     pub attachments: bool,
 }
 
+impl ConverterLosses {
+    pub(super) fn from_flags(losses: u32) -> Self {
+        let has = |flag: u32| losses & flag != 0;
+        Self {
+            sound: has(XMF_CONVERTER_LOSS_SOUND),
+            text: has(XMF_CONVERTER_LOSS_TEXT),
+            chapters: has(XMF_CONVERTER_LOSS_CHAPTERS),
+            tags: has(XMF_CONVERTER_LOSS_TAGS),
+            other_video: has(XMF_CONVERTER_LOSS_OTHER_VIDEO),
+            transparency: has(XMF_CONVERTER_LOSS_TRANSPARENCY),
+            colors: has(XMF_CONVERTER_LOSS_COLORS),
+            attachments: has(XMF_CONVERTER_LOSS_ATTACHMENTS),
+        }
+    }
+}
+
 /// Encodes the video of a recording again with another codec, and copies the rest: for example VP8 in WebM to H.264 in MP4, or to
 /// AV1 in WebM or MP4.
 ///
@@ -220,17 +236,7 @@ impl Converter {
         let path = path.as_ref().map_or(ptr::null(), |path| path.as_ptr());
         // SAFETY: The converter is valid, and the path is null or a null-terminated string.
         let losses = unsafe { XmfConverter_GetLosses(self.ptr, path) };
-        let has = |flag: u32| losses & flag != 0;
-        ConverterLosses {
-            sound: has(XMF_CONVERTER_LOSS_SOUND),
-            text: has(XMF_CONVERTER_LOSS_TEXT),
-            chapters: has(XMF_CONVERTER_LOSS_CHAPTERS),
-            tags: has(XMF_CONVERTER_LOSS_TAGS),
-            other_video: has(XMF_CONVERTER_LOSS_OTHER_VIDEO),
-            transparency: has(XMF_CONVERTER_LOSS_TRANSPARENCY),
-            colors: has(XMF_CONVERTER_LOSS_COLORS),
-            attachments: has(XMF_CONVERTER_LOSS_ATTACHMENTS),
-        }
+        ConverterLosses::from_flags(losses)
     }
 
     /// Writes the new file, and returns how many pictures of the recording could not be decoded. This can take minutes.

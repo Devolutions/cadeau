@@ -10,7 +10,7 @@ namespace Devolutions.Cadeau
     /// Video, sound, text tracks, chapters and tags are kept. Times are in nanoseconds. An output cannot be one of the inputs.
     /// After an error, it can be incomplete.
     /// When the name of the output ends with ".mkv", ".mka", ".mks" or ".mk3d", the copy of a Matroska file is one too, with all
-    /// its tracks, attached files and lists of chapters. Otherwise it only has what WebM allows.
+    /// its tracks, attached files and lists of chapters. Otherwise it only has what WebM allows: see <see cref="GetLosses"/>.
     /// Encrypted files do not need their key: the copy has the same frames, which need the same key. If their packets of sound do
     /// not all last the same, the sound can end a little too early or too late.
     /// </summary>
@@ -31,6 +31,9 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfWebM_ConvertContainer")]
             public static extern int ConvertContainer(byte[] inputPath, byte[] outputPath, uint container, uint flags, out uint leftOut);
+
+            [DllImport(Lib, EntryPoint = "XmfWebM_GetLosses")]
+            public static extern int GetLosses(byte[] inputPath, byte[] outputPath, out uint losses);
         }
 
         private const uint ContainerWebM = 1;
@@ -144,6 +147,25 @@ namespace Devolutions.Cadeau
             }
 
             return (int)leftOut;
+        }
+
+        /// <summary>
+        /// Tells what a copy of this file would not have, before making it with a method of this class, or one that repairs or
+        /// shortens a file. There is no loss when the name of the output ends with ".mkv", ".mka", ".mks" or ".mk3d". Otherwise, WebM
+        /// cannot have sound in other codecs than Opus and Vorbis, video in other ones than VP8, VP9 and AV1, other texts than WebVTT,
+        /// some of the chapters, and attached files. <see cref="ConvertFromMatroska"/> does better: it keeps SRT subtitles.
+        /// </summary>
+        /// <param name="outputPath">Only its name is used.</param>
+        /// <returns>
+        /// The same values as for a converter. <see cref="XmfConverterLosses.OtherVideo"/> is here any video that is left out.
+        /// </returns>
+        /// <exception cref="XmfWebMException">The input cannot be read.</exception>
+        public static XmfConverterLosses GetLosses(string inputPath, string outputPath)
+        {
+            byte[] input = ToUtf8(inputPath, nameof(inputPath));
+            byte[] output = ToUtf8(outputPath, nameof(outputPath));
+            XmfWebMException.Check(Ffi.GetLosses(input, output, out uint losses));
+            return (XmfConverterLosses)losses;
         }
 
         private static byte[] ToUtf8(string path, string name)

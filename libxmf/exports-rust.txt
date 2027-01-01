@@ -236,6 +236,7 @@ XmfWebM_CheckFile
 XmfWebM_CheckSignature
 XmfWebM_ConvertContainer
 XmfWebM_CutFile
+XmfWebM_GetLosses
 XmfWebM_GetPublicKey
 XmfWebM_JoinFiles
 XmfWebM_RepairFile

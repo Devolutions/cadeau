@@ -4,8 +4,9 @@ use std::fs;
 use std::io::Cursor;
 
 use xmf_webm::{
-    convert_file_to_webm, convert_to_webm, Chapter, CodecId, Dimensions, Frame, LeftOutTrack, Muxer, Packet, Reader,
-    RemuxError, SegmentHeader, Tag, TagTarget, TextCue, TextKind, Track, TrackKind, UnsupportedTracks, ZlibDecoder,
+    convert_file_to_webm, convert_to_webm, left_out_of_webm, Chapter, CodecId, Dimensions, Frame, LeftOutTrack, Muxer,
+    Packet, Reader, RemuxError, SegmentHeader, Tag, TagTarget, TextCue, TextKind, Track, TrackKind, UnsupportedTracks,
+    ZlibDecoder,
 };
 
 use crate::ebml::{element, uint, CONTENT_COMPRESSION, CONTENT_COMP_ALGO, CONTENT_ENCODING, CONTENT_ENCODINGS, VIDEO};
@@ -52,6 +53,25 @@ fn convert(file: &[u8], unsupported: UnsupportedTracks) -> Result<(Vec<u8>, Vec<
     reader.set_zlib_decoder(Twice);
     let (output, left_out) = convert_to_webm(&mut reader, Cursor::new(Vec::new()), unsupported)?;
     Ok((output.into_inner(), describe(&left_out)))
+}
+
+#[test]
+fn the_tracks_that_are_left_out_are_known_before() {
+    let file = mixed_file();
+    let lost = [
+        (1, TrackKind::Video, "V_MPEG4/ISO/AVC"),
+        (2, TrackKind::Text, "S_TEXT/UTF8"),
+        (4, TrackKind::Audio, "A_AAC"),
+    ];
+    let usual = Reader::new(Cursor::new(&file)).expect("the file is valid");
+    assert_eq!(describe(&left_out_of_webm(&usual)), lost);
+
+    let mut reader = Reader::new_matroska(Cursor::new(&file)).expect("the file is valid");
+    let expected = left_out_of_webm(&reader);
+    assert_eq!(describe(&expected), [lost[0], lost[2]]);
+    let output = Cursor::new(Vec::new());
+    let (_, left_out) = convert_to_webm(&mut reader, output, UnsupportedTracks::LeaveOut).expect("a copy");
+    assert_eq!(left_out, expected);
 }
 
 /// Time in milliseconds, codec and data of each frame.

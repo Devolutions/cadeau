@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
 pub use checksum::check_checksums;
-pub use convert::{convert_to_webm, UnsupportedTracks};
+pub use convert::{convert_to_webm, left_out_of_webm, UnsupportedTracks};
 pub use copy::{copy_header, CopyWriter};
 pub use cut::cut;
 pub use in_place::{ChangeError, Changes};
