@@ -1,31 +1,51 @@
 // Builds the WebAssembly packages into `pkg`.
 //
-//   node web/build.mjs [simd] [scalar] [--measure]
+//   node web/build.mjs [simd] [scalar] [--module NAME[,NAME...]]... [--measure]
+//
+// Without `--module`, this is the package `pkg/simd`, which records and plays WebM. A module has only some functions, so that a page
+// does not download the others: `--module play` makes `pkg/simd-play`, and `--module edit,sign` makes `pkg/simd-edit-sign`, with both.
+// `--module all` makes a package for each of them. The names are the features of `Cargo.toml`.
 //
 // `simd` (the default) uses 128-bit vectors, which all browsers have since 2023, and `scalar` does not. `--measure` adds what
 // the checks and the measurements of the page need. The variables RUST_TOOLCHAIN and WASM_BINDGEN select other programs.
 
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { gzipSync } from "node:zlib";
 
 const crate = dirname(dirname(fileURLToPath(import.meta.url)));
 const workspace = dirname(crate);
-const args = process.argv.slice(2);
-const measure = args.includes("--measure");
-const variants = args.filter((arg) => !arg.startsWith("--"));
+const MODULES = ["image", "images", "webm", "play", "edit", "convert", "encode", "sign"];
+const { values, positionals: variants } = parseArgs({
+  allowPositionals: true,
+  options: { measure: { type: "boolean" }, module: { type: "string", multiple: true } },
+});
+const { measure } = values;
 const target = "wasm32-unknown-unknown";
+// Without a name, it has the default features.
+const modules = (values.module ?? [""]).flatMap((name) => (name === "all" ? MODULES : name)).map((name) => name.split(",").filter(Boolean));
+for (const name of modules.flat()) {
+  if (!MODULES.includes(name)) {
+    throw new Error(`unknown module ${name}`);
+  }
+}
 
-for (const variant of variants.length ? variants : ["simd"]) {
+const builds = (variants.length ? variants : ["simd"]).flatMap((variant) => modules.map((features) => ({ variant, features })));
+for (const { variant, features } of builds) {
   if (!["simd", "scalar"].includes(variant)) {
     throw new Error(`unknown variant ${variant}`);
   }
   // Another directory for each variant, so that building one does not build the other again.
   const targetDir = join(process.env.CARGO_TARGET_DIR ?? join(workspace, "target"), `wasm-${variant}`);
   const cargoArgs = ["build", "--release", "--locked", "--target", target, "-p", "cadeau-wasm"];
-  if (measure) {
-    cargoArgs.push("--features", "measure");
+  if (features.length) {
+    cargoArgs.push("--no-default-features");
+  }
+  if (measure || features.length) {
+    cargoArgs.push("--features", [...features, ...(measure ? ["measure"] : [])].join(","));
   }
   execFileSync("rustup", ["run", process.env.RUST_TOOLCHAIN ?? "stable", "cargo", ...cargoArgs], {
     cwd: workspace,
@@ -33,14 +53,17 @@ for (const variant of variants.length ? variants : ["simd"]) {
     env: {
       ...process.env,
       CARGO_TARGET_DIR: targetDir,
-      RUSTFLAGS: variant === "simd" ? "-C target-feature=+simd128" : "",
+      // The signatures and the encryption come from crates that also ask the system for random numbers, which are only a way to fail here:
+      // what needs some gets them from the page.
+      RUSTFLAGS: `${variant === "simd" ? "-C target-feature=+simd128 " : ""}--cfg getrandom_backend="unsupported"`,
     },
   });
-  const out = join(crate, "pkg", variant);
+  const out = join(crate, "pkg", [variant, ...features].join("-"));
   execFileSync(
     process.env.WASM_BINDGEN ?? "wasm-bindgen",
     ["--target", "web", "--out-dir", out, join(targetDir, target, "release", "cadeau_wasm.wasm")],
     { stdio: "inherit" },
   );
-  console.log(`${variant}: ${statSync(join(out, "cadeau_wasm_bg.wasm")).size} bytes in ${out}`);
+  const module = readFileSync(join(out, "cadeau_wasm_bg.wasm"));
+  console.log(`${module.length} bytes, ${gzipSync(module, { level: 9 }).length} with gzip, in ${out}`);
 }

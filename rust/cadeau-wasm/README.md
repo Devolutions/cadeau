@@ -1,7 +1,7 @@
 # cadeau-wasm
 
-Records and plays WebM (VP8 and VP9) in a browser, with the pure Rust parts of Cadeau. It also compares pictures, converts
-their alpha, and reads and writes PNG.
+Records, plays and changes recordings in a browser, with the pure Rust parts of Cadeau. It also compares pictures, converts their alpha,
+and reads and writes images.
 
 ## Build
 
@@ -10,14 +10,103 @@ workspace is too old for the vectors of WebAssembly, and it does not need this t
 
 ```shell
 node web/build.mjs                          # pkg/simd
+node web/build.mjs --module play,edit       # pkg/simd-play-edit, with these modules
+node web/build.mjs --module all             # a package for each module
 node web/build.mjs simd scalar --measure    # with the checks and the measurements
 node web/check.mjs simd scalar              # same bytes as the native build?
 node web/serve.mjs                          # http://localhost:8123/
 ```
 
-A package has the module, its `.wasm` and TypeScript definitions. `--no-default-features` leaves out PNG and BMP.
+A package has the module, its `.wasm` and TypeScript definitions, which describe everything.
 
-## Interface
+A page downloads what its package has, so choose the modules that it needs. They are features of `Cargo.toml`:
+
+| Module | What it does | Size | With gzip |
+| --- | --- | ---: | ---: |
+| `play` | Plays WebM and MP4 with all the codecs, sound, seeking, keys, events | 3.14 MB | 1.03 MB |
+| `edit` | Cuts, joins, splits, shortens, repairs, and changes the key, without decoding | 0.81 MB | 0.28 MB |
+| `convert` | Converts to another codec, hides areas, makes previews, finds still parts | 5.46 MB | 1.81 MB |
+| `encode` | Encodes pictures with the four video codecs, and sound with Opus | 4.72 MB | 1.59 MB |
+| `images` | PNG, JPEG, WebP, AVIF and BMP, in both directions | 2.37 MB | 0.80 MB |
+| `image` | PNG and BMP | 0.25 MB | 0.10 MB |
+| `webm` | Records VP8 or VP9 without the other codecs, and plays it | 1.79 MB | 0.57 MB |
+| `sign` | Checks signatures | 1.17 MB | 0.35 MB |
+
+Without `--module`, a package has `image` and `webm`. Two modules in a package share their common parts.
+
+## Recordings
+
+The modules other than `webm` take a recording as a `Uint8Array`, or as something that they read piece by piece, which is better for large
+files: a `Blob` such as a `File` (only in a worker), or a `FileSystemSyncAccessHandle` or any object with the same `read`, `write` and
+`getSize`. What makes a copy returns it in memory, or writes it in such a file, which must be empty. All times are in milliseconds.
+
+```js
+import init, { RecordingReader, PictureDecoder, SoundDecoder } from "./pkg/simd-play/cadeau_wasm.js";
+await init();
+
+const reader = new RecordingReader(file); // WebM, Matroska or MP4
+const decoders = reader.tracks.map((track) => {
+  switch (track.kind) {
+    case "video": return new PictureDecoder(track.codec, track.codecPrivate);
+    case "audio": return new SoundDecoder(track);
+  }
+});
+for (let frame = reader.nextFrame(); frame; frame = reader.nextFrame()) {
+  const decoder = decoders[frame.track];
+  if (decoder instanceof PictureDecoder) {
+    decoder.decodeFrame(frame);
+    while (decoder.next()) {
+      show(new ImageData(decoder.pixels(), decoder.width, decoder.height), decoder.timestamp);
+    }
+  } else if (decoder) {
+    play(decoder.decodeFrame(frame), decoder.sampleRate, decoder.channels);
+  } else if (frame.eventKind !== undefined) {
+    list(frame.timestamp, frame.eventKind, frame.eventText);
+  }
+  frame.free();
+}
+```
+
+The decoders of the browser are faster where it has them: `frame.data()` can also go to a `VideoDecoder` of WebCodecs. `decoder.planes()` with
+`decoder.format` makes a `VideoFrame` without a conversion of the colors.
+
+```js
+const cut = cutRecording(file, 5000, 20000).takeData();               // module edit
+joinRecordings([first, second], await handle.createSyncAccessHandle());
+const mp4 = convertRecording(file, "h264", "mp4", 5, (done) => show(done)).takeData(); // module convert
+
+const redactor = new RecordingRedactor(file);
+redactor.addArea(x, y, width, height, start, end);
+redactor.removeTexts(start, end);
+const hidden = redactor.run().takeData(); // look at it before you give it to somebody
+
+checkSignatures(file, publicKey).result === "complete";               // module sign
+```
+
+The module `encode` gives encoded pictures and sound for something else than a file, such as a connection:
+
+```js
+const options = new PictureEncoderOptions("h264", canvas.width, canvas.height); // or "vp8", "vp9", "av1"
+const encoder = new PictureEncoder(options);
+const picture = encoder.encode(context.getImageData(0, 0, canvas.width, canvas.height).data, timestamp, duration);
+if (picture) { // it can leave some out, to keep the bitrate
+  send(picture.takeData(), picture.isKeyFrame);
+}
+```
+
+## Images
+
+With the module `images`, `encodeImage` and `decodeImage` also know WebP, JPEG and AVIF.
+
+```js
+const file = encodeImage(imageData.data, imageData.width, imageData.height, "webp", 80); // or "webp-lossless", "jpeg", "avif", "png", "bmp"
+const image = decodeImage(file); // finds the format
+const pixels = new ImageData(new Uint8ClampedArray(image.takePixels()), image.width, image.height);
+```
+
+## WebM only
+
+The module `webm` is smaller than the others, and records with VP8 and VP9.
 
 ```js
 import init, { WebmEncoder, WebmEncoderOptions, WebmDecoder, changedArea } from "./pkg/simd/cadeau_wasm.js";
@@ -69,9 +158,11 @@ Colors are not multiplied by alpha, as in `ImageData`. Both videos are encoded o
 
 - `std::time::Instant` does not exist here: the automatic speed of VP8 uses `performance.now()`.
 - The recorder with its named pipes and files (`xmf-stream`, `xmf-ffi`) is not included. The application gives the time of each
-  picture.
+  picture. The module `encode` has encoders for all the codecs, but nothing writes their result in a file yet.
+- The random numbers for a new key come from `crypto.getRandomValues`, and the dates from `Date.now`.
 - The packets and the samples are the same. `tests/data/checksums.txt` has checksums from a native build, which the native tests,
-  `web/check.mjs` and the page compare. With its automatic speed, the output of VP8 depends on the computer everywhere.
+  `web/check.mjs` and the page compare. `web/check-modules.mjs` compares what the modules make with the files of
+  `examples/test_files.rs`, in Node and in a browser. With its automatic speed, the output of VP8 depends on the computer everywhere.
 
 ## Threads
 

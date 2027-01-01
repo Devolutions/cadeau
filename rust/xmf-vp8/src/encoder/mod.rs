@@ -32,7 +32,6 @@ mod trees;
 
 use core::fmt;
 use core::time::Duration;
-use std::time::Instant;
 
 use crate::encoder::frame_encoder::{FrameEncoder, FrameRequest};
 use crate::encoder::speed::AutomaticSpeed;
@@ -112,6 +111,17 @@ pub struct Packet<'a> {
 /// Source of the time that [`Speed::Automatic`] measures.
 type Clock = Box<dyn FnMut() -> Duration + Send>;
 
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn default_clock() -> impl FnMut() -> Duration + Send {
+    let start = std::time::Instant::now();
+    move || start.elapsed()
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn default_clock() -> impl FnMut() -> Duration + Send {
+    || Duration::ZERO
+}
+
 /// VP8 encoder.
 ///
 /// # Examples
@@ -148,12 +158,14 @@ pub struct Encoder {
 impl Encoder {
     /// Creates an encoder.
     ///
+    /// Rust has no clock in a browser. [`Speed::Automatic`] then always has the best quality: use [`with_clock`](Self::with_clock) to
+    /// keep up with the pictures.
+    ///
     /// # Errors
     ///
     /// Returns an error if a setting is out of its range, or if there is not enough memory.
     pub fn new(config: EncoderConfig) -> Result<Self, ConfigError> {
-        let start = Instant::now();
-        Self::with_clock(config, move || start.elapsed())
+        Self::with_clock(config, default_clock())
     }
 
     /// Creates an encoder that measures its speed with `clock`, which returns the time since any fixed instant.

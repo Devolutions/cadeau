@@ -7,6 +7,7 @@ edition.workspace = true
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause" # `xmf-webm` is derived from libwebm, `xmf-vp8` and `xmf-vp9` from libvpx.
 homepage.workspace = true
 repository.workspace = true
+rust-version = "1.89" # For `xmf-aes`.
 authors.workspace = true
 keywords.workspace = true
 
@@ -14,16 +15,29 @@ keywords.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["image"]
+default = ["image", "webm"]
+# What a page does not use makes its download larger: `web/build.mjs` makes several packages, each with some of these.
+webm = [] # Records and plays WebM with VP8 and VP9 only.
 image = ["dep:xmf-image"] # PNG and BMP.
-measure = [] # Exports the checksums and the measurements to JavaScript. They always exist in native builds.
+images = ["image", "xmf-image/avif", "xmf-image/jpeg", "xmf-image/webp"] # WebP, JPEG and AVIF.
+play = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4", "dep:xmf-opus"] # Reads recordings, and decodes all their codecs.
+edit = ["dep:xmf-aes", "dep:xmf-media", "dep:xmf-mp4"] # Cuts, joins and repairs recordings without decoding them, and changes their key.
+convert = ["play"] # Encodes with other codecs, makes previews, hides areas, and finds still parts.
+encode = ["play"] # Encodes pictures and sound with all the codecs, for something else than a file.
+sign = ["dep:xmf-sign"] # Checks signatures.
+measure = ["webm"] # Exports the checksums and the measurements to JavaScript. They always exist in native builds.
 
 [lints]
 workspace = true
 
 [dependencies]
+xmf-aes = { path = "../xmf-aes", optional = true }
 xmf-color = { path = "../xmf-color" }
 xmf-image = { path = "../xmf-image", default-features = false, optional = true }
+xmf-media = { path = "../xmf-media", optional = true }
+xmf-mp4 = { path = "../xmf-mp4", optional = true }
+xmf-opus = { path = "../xmf-opus", optional = true }
+xmf-sign = { path = "../xmf-sign", optional = true }
 xmf-vp8 = { path = "../xmf-vp8" }
 xmf-vp9 = { path = "../xmf-vp9" }
 xmf-webm = { path = "../xmf-webm" }
@@ -32,3 +46,16 @@ xmf-xpp = { path = "../xmf-xpp" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The same version as the `wasm-bindgen` program. It needs Rust 1.81, but only for this target.
 wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+xmf-av1 = { path = "../xmf-av1" }
+xmf-h264 = { path = "../xmf-h264" }
+xmf-opus = { path = "../xmf-opus" }
+
+[[example]]
+name = "test_files"
+required-features = ["edit", "convert", "encode", "images", "sign"]
+
+[[test]]
+name = "media"
+required-features = ["encode"]

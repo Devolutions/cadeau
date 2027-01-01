@@ -3,14 +3,42 @@
 //! Pictures are `Uint8Array` or `Uint8ClampedArray` with four bytes for each pixel, in the order of a canvas: red, green,
 //! blue, alpha. Errors are thrown.
 
+#[cfg(feature = "convert")]
+mod convert;
+#[cfg(any(feature = "convert", feature = "edit"))]
+mod copy;
+#[cfg(feature = "edit")]
+mod edit;
+#[cfg(feature = "encode")]
+mod encode;
+#[cfg(any(feature = "edit", feature = "encode", feature = "play", feature = "sign"))]
+#[allow(dead_code)] // Each feature needs only some of it.
+mod js;
+#[cfg(any(feature = "edit", feature = "play"))]
+mod key;
+#[cfg(feature = "play")]
+mod play;
+#[cfg(feature = "sign")]
+mod sign;
+#[cfg(any(feature = "convert", feature = "edit"))]
+mod sink;
+#[cfg(any(feature = "edit", feature = "play", feature = "sign"))]
+mod storage;
+
+#[cfg(feature = "webm")]
 use core::time::Duration;
 
+#[cfg(feature = "webm")]
 use wasm_bindgen::prelude::wasm_bindgen;
+#[cfg(feature = "webm")]
 use wasm_bindgen::{Clamped, JsError};
 
+#[cfg(feature = "webm")]
 use crate::pixels::{self, PixelFormat};
+#[cfg(feature = "webm")]
 use crate::{Codec, EncoderOptions, Error, Transparency};
 
+#[cfg(feature = "webm")]
 #[wasm_bindgen]
 extern "C" {
     /// Exists in pages and in workers. `std::time::Instant` does not work on this platform.
@@ -18,10 +46,12 @@ extern "C" {
     fn now() -> f64;
 }
 
+#[cfg(feature = "webm")]
 fn clock() -> Duration {
     Duration::try_from_secs_f64(now() / 1000.0).unwrap_or_default()
 }
 
+#[cfg(feature = "webm")]
 fn codec_from_name(name: &str) -> Result<Codec, JsError> {
     match name {
         "vp8" => Ok(Codec::Vp8),
@@ -31,6 +61,7 @@ fn codec_from_name(name: &str) -> Result<Codec, JsError> {
 }
 
 /// Converts a number of milliseconds, which JavaScript has as a floating point number.
+#[cfg(feature = "webm")]
 fn milliseconds(time: f64) -> Result<u64, Error> {
     /// The largest integer that JavaScript represents exactly.
     const MAX: f64 = 9_007_199_254_740_991.0;
@@ -43,9 +74,11 @@ fn milliseconds(time: f64) -> Result<u64, Error> {
 }
 
 /// Settings of a `WebmEncoder`.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = WebmEncoderOptions)]
 pub struct JsEncoderOptions(EncoderOptions);
 
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_class = WebmEncoderOptions)]
 impl JsEncoderOptions {
     /// `codec` is "vp8" or "vp9".
@@ -94,9 +127,11 @@ impl JsEncoderOptions {
 }
 
 /// Records pictures to a WebM.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = WebmEncoder)]
 pub struct JsEncoder(crate::WebmEncoder);
 
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_class = WebmEncoder)]
 impl JsEncoder {
     #[wasm_bindgen(constructor)]
@@ -126,12 +161,14 @@ impl JsEncoder {
 }
 
 /// Decodes the VP8 or VP9 pictures of a WebM.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = WebmDecoder)]
 pub struct JsDecoder {
     decoder: crate::WebmDecoder,
     picture: crate::Picture,
 }
 
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_class = WebmDecoder)]
 impl JsDecoder {
     /// Opens a file, which can be cut short.
@@ -196,6 +233,7 @@ impl JsDecoder {
 }
 
 /// Part of a picture, in pixels.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = Area)]
 pub struct JsArea {
     #[wasm_bindgen(readonly)]
@@ -210,6 +248,7 @@ pub struct JsArea {
 
 /// Returns the area that contains all differences between two pictures, or `undefined` if they are equal. It is made of
 /// tiles of 16x16 pixels.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = changedArea)]
 pub fn changed_area(first: &[u8], second: &[u8], width: u32, height: u32) -> Result<Option<JsArea>, JsError> {
     let area = pixels::changed_area(first, second, width, height)?;
@@ -222,18 +261,21 @@ pub fn changed_area(first: &[u8], second: &[u8], width: u32, height: u32) -> Res
 }
 
 /// Multiplies the colors by alpha, in place.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = premultiplyAlpha)]
 pub fn premultiply_alpha(pixels: &mut [u8], width: u32, height: u32) -> Result<(), JsError> {
     Ok(pixels::premultiply_alpha(pixels, width, height)?)
 }
 
 /// Divides the colors by alpha, in place.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = unpremultiplyAlpha)]
 pub fn unpremultiply_alpha(pixels: &mut [u8], width: u32, height: u32) -> Result<(), JsError> {
     Ok(pixels::unpremultiply_alpha(pixels, width, height)?)
 }
 
 /// Swaps red and blue, in place.
+#[cfg(feature = "webm")]
 #[wasm_bindgen(js_name = swapRedBlue)]
 pub fn swap_red_blue(pixels: &mut [u8]) {
     pixels::swap_red_blue(pixels);
@@ -243,6 +285,8 @@ pub fn swap_red_blue(pixels: &mut [u8]) {
 mod image {
     use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen::{Clamped, JsError};
+    #[cfg(feature = "images")]
+    use xmf_image::{AvifQuality, EncodeOptions, JpegQuality, LossyQuality, WebPCompression};
     use xmf_image::{Image, ImageFormat, ImageView};
 
     use crate::pixels;
@@ -274,19 +318,76 @@ mod image {
         Ok(ImageView::new(&pixels, width, height, step)?.encode(ImageFormat::Png)?)
     }
 
-    /// Decodes a PNG or a BMP.
+    /// Finds the format of a file from its first bytes.
+    fn detect(file: &[u8]) -> Result<ImageFormat, JsError> {
+        let is_riff = |kind: &[u8]| file.starts_with(b"RIFF") && file.get(8..12) == Some(kind);
+        Ok(if file.starts_with(b"BM") {
+            ImageFormat::Bmp
+        } else if file.starts_with(b"\x89PNG") {
+            ImageFormat::Png
+        } else if cfg!(feature = "images") && is_riff(b"WEBP") {
+            ImageFormat::WebP
+        } else if cfg!(feature = "images") && file.starts_with(&[0xFF, 0xD8]) {
+            ImageFormat::Jpeg
+        } else if cfg!(feature = "images") && file.get(4..8) == Some(b"ftyp") {
+            ImageFormat::Avif
+        } else {
+            return Err(JsError::new("the format of the image is not supported"));
+        })
+    }
+
+    /// Decodes a PNG or a BMP. With the module `images`, this can also be a WebP, a JPEG or an AVIF.
     #[wasm_bindgen(js_name = decodeImage)]
     pub fn decode_image(file: &[u8]) -> Result<JsImage, JsError> {
-        let format = if file.starts_with(b"BM") {
-            ImageFormat::Bmp
-        } else {
-            ImageFormat::Png
-        };
-        let image = Image::decode(file, format)?;
+        let image = Image::decode(file, detect(file)?)?;
         let (width, height) = (image.width(), image.height());
         let mut pixels = image.into_data();
         pixels::swap_red_blue(&mut pixels);
         Ok(JsImage { width, height, pixels })
+    }
+
+    /// Makes a file in the format "webp", "webp-lossless", "jpeg", "avif", "png" or "bmp".
+    ///
+    /// `quality` is from 0 to 100 for "webp" and "avif", and from 1 to 100 for "jpeg", and is 90 by default. JPEG has no transparency.
+    #[cfg(feature = "images")]
+    #[wasm_bindgen(js_name = encodeImage)]
+    pub fn encode_image(
+        mut pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        format: &str,
+        quality: Option<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        const DEFAULT_QUALITY: u8 = 90;
+        let wrong_quality = || JsError::new("the quality is out of its range");
+        let quality = quality.unwrap_or(DEFAULT_QUALITY);
+        let mut options = EncodeOptions::default();
+        let format = match format {
+            "webp" => {
+                let quality = LossyQuality::new(quality).ok_or_else(wrong_quality)?;
+                options.webp_compression = WebPCompression::Lossy(quality);
+                ImageFormat::WebP
+            }
+            "webp-lossless" => ImageFormat::WebP,
+            "jpeg" => {
+                options.jpeg_quality = JpegQuality::new(quality).ok_or_else(wrong_quality)?;
+                ImageFormat::Jpeg
+            }
+            "avif" => {
+                options.avif_quality = AvifQuality::new(quality).ok_or_else(wrong_quality)?;
+                ImageFormat::Avif
+            }
+            "png" => ImageFormat::Png,
+            "bmp" => ImageFormat::Bmp,
+            _ => {
+                return Err(JsError::new(
+                    "the format must be webp, webp-lossless, jpeg, avif, png or bmp",
+                ))
+            }
+        };
+        pixels::swap_red_blue(&mut pixels);
+        let image = ImageView::new(&pixels, width, height, width.saturating_mul(4))?;
+        Ok(image.encode_with(format, &options)?)
     }
 }
 

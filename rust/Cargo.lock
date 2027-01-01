@@ -173,8 +173,15 @@ name = "cadeau-wasm"
 version = "0.0.0"
 dependencies = [
  "wasm-bindgen",
+ "xmf-aes",
+ "xmf-av1",
  "xmf-color",
+ "xmf-h264",
  "xmf-image",
+ "xmf-media",
+ "xmf-mp4",
+ "xmf-opus",
+ "xmf-sign",
  "xmf-vp8",
  "xmf-vp9",
  "xmf-webm",

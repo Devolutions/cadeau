@@ -1,10 +1,12 @@
-//! Records and plays WebM in a browser, and compares and converts pictures.
+//! Records, plays and changes recordings in a browser, and compares and converts pictures.
 //!
-//! The JavaScript interface is in `bindings.rs`, which only exists on WebAssembly. It is a thin layer over
-//! [`WebmEncoder`], [`WebmDecoder`] and [`pixels`], which work on all platforms, so that native tests and measurements
+//! The JavaScript interface is in `bindings`, which only exists on WebAssembly. It is a thin layer over the other crates and what is
+//! here, such as [`WebmEncoder`], [`WebmDecoder`] and [`pixels`], which work on all platforms, so that native tests and measurements
 //! use the same code as a page. See `README.md`.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
+// The bindings and the examples use the others.
+#![cfg_attr(not(target_arch = "wasm32"), allow(unused_crate_dependencies))]
 #![deny(unsafe_code)] // `wasm-bindgen` generates some, and allows it.
 
 #[cfg(target_arch = "wasm32")]
@@ -12,15 +14,29 @@
 mod bindings;
 #[cfg(any(feature = "measure", not(target_arch = "wasm32")))]
 pub mod checks;
+#[cfg(feature = "play")]
+mod decode;
 mod decoder;
+#[cfg(feature = "encode")]
+mod encode;
 mod encoder;
 mod error;
 #[cfg(any(feature = "measure", not(target_arch = "wasm32")))]
 pub mod pictures;
 pub mod pixels;
+#[cfg(feature = "play")]
+mod recording;
 #[cfg(any(feature = "measure", not(target_arch = "wasm32")))]
 pub mod speed;
 
+#[cfg(feature = "play")]
+pub use decode::{DecodedSound, PictureDecoder, PictureInfo, SoundDecoder};
 pub use decoder::{Picture, WebmDecoder};
+#[cfg(feature = "encode")]
+pub use encode::{EncodedPicture, PictureEncoder, PictureEncoderOptions, SoundEncoder};
 pub use encoder::{default_bitrate, Codec, EncoderOptions, Transparency, WebmEncoder};
 pub use error::Error;
+#[cfg(feature = "play")]
+pub use recording::{
+    video_codec, video_codec_name, ChapterInfo, Frame, RecordingReader, TrackCodec, TrackInfo, TrackKind,
+};
