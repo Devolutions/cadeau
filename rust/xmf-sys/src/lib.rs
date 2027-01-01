@@ -286,6 +286,7 @@ pub mod raw {
             fn XmfH264Encoder_IsComplete(encoder: *const XmfH264Encoder) -> c_int,
             fn XmfH264Joiner_New(colors: u32, mainChroma: u32) -> *mut XmfH264Joiner,
             fn XmfH264Joiner_Free(joiner: *mut XmfH264Joiner) -> (),
+            fn XmfH264Joiner_SetThreads(joiner: *mut XmfH264Joiner, threads: u32) -> c_int,
             fn XmfH264Joiner_TakePicture(joiner: *mut XmfH264Joiner, picture: u32, decoder: *const XmfVideoDecoder) -> c_int,
             fn XmfH264Joiner_SetPicture(joiner: *mut XmfH264Joiner, picture: u32, planes: *const XmfYuvPlanes) -> c_int,
             fn XmfH264Joiner_ToBgra(joiner: *mut XmfH264Joiner, picture: u32, bgra: *mut u8, width: u32, height: u32, stride: usize, areas: *const XmfArea, areaCount: usize) -> c_int,

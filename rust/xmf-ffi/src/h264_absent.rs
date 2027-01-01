@@ -109,6 +109,12 @@ pub extern "C" fn XmfH264Joiner_Free(_joiner: *mut XmfH264Joiner) {}
 
 /// Returns an error.
 #[no_mangle]
+pub extern "C" fn XmfH264Joiner_SetThreads(_joiner: *mut XmfH264Joiner, _threads: u32) -> c_int {
+    ERROR_ARGUMENT
+}
+
+/// Returns an error.
+#[no_mangle]
 pub extern "C" fn XmfH264Joiner_TakePicture(
     _joiner: *mut XmfH264Joiner,
     _picture: u32,

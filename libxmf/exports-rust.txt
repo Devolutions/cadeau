@@ -143,6 +143,7 @@ XmfH264Encoder_NextPacket
 XmfH264Encoder_IsComplete
 XmfH264Joiner_New
 XmfH264Joiner_Free
+XmfH264Joiner_SetThreads
 XmfH264Joiner_TakePicture
 XmfH264Joiner_SetPicture
 XmfH264Joiner_ToBgra

@@ -14,10 +14,11 @@ use xmf_sys::{
     XmfH264Encoder, XmfH264EncoderConfig, XmfH264Encoder_EncodeBgra, XmfH264Encoder_EncodeYuv, XmfH264Encoder_Free,
     XmfH264Encoder_GetPictureSize, XmfH264Encoder_IsComplete, XmfH264Encoder_New, XmfH264Encoder_NextPacket,
     XmfH264Encoder_SetQuality, XmfH264Encoder_SetRate, XmfH264Encoder_SetSecondPicture, XmfH264FrameOptions,
-    XmfH264Joiner, XmfH264Joiner_Free, XmfH264Joiner_New, XmfH264Joiner_SetPicture, XmfH264Joiner_TakePicture,
-    XmfH264Joiner_ToBgra, XmfH264Packet, XMF_H264_420, XMF_H264_444, XMF_H264_444_V2, XMF_H264_KEY_FRAME,
-    XMF_H264_MAIN_CHROMA_AVERAGE, XMF_H264_MAIN_CHROMA_DETECT, XMF_H264_MAIN_CHROMA_FIRST, XMF_H264_MAIN_PICTURE,
-    XMF_H264_REFRESH, XMF_H264_SECOND_AT_ONCE, XMF_H264_SECOND_LATE, XMF_H264_SECOND_NEVER, XMF_H264_SECOND_PICTURE,
+    XmfH264Joiner, XmfH264Joiner_Free, XmfH264Joiner_New, XmfH264Joiner_SetPicture, XmfH264Joiner_SetThreads,
+    XmfH264Joiner_TakePicture, XmfH264Joiner_ToBgra, XmfH264Packet, XMF_H264_420, XMF_H264_444, XMF_H264_444_V2,
+    XMF_H264_KEY_FRAME, XMF_H264_MAIN_CHROMA_AVERAGE, XMF_H264_MAIN_CHROMA_DETECT, XMF_H264_MAIN_CHROMA_FIRST,
+    XMF_H264_MAIN_PICTURE, XMF_H264_REFRESH, XMF_H264_SECOND_AT_ONCE, XMF_H264_SECOND_LATE, XMF_H264_SECOND_NEVER,
+    XMF_H264_SECOND_PICTURE,
 };
 
 use crate::xmf::decoder::{check_rows, Area, DecodeError, VideoFrame, YuvPicture};
@@ -470,6 +471,14 @@ impl H264Joiner {
             return Err(DecodeError::Unexpected);
         }
         Ok(Self { ptr })
+    }
+
+    /// Sets the largest number of threads that draw an image, with the one that calls. The pixels are the same.
+    ///
+    /// With 1, which is the value of a new joiner, or 0, there are no other threads. Otherwise, they start with the first large area.
+    pub fn set_threads(&mut self, threads: u32) -> Result<(), DecodeError> {
+        // SAFETY: The joiner is valid.
+        check(unsafe { XmfH264Joiner_SetThreads(self.ptr, threads) })
     }
 
     /// Keeps a decoded picture, without copying it. It stays valid in the joiner whatever happens to the decoder.

@@ -189,6 +189,8 @@ fn the_result_is_the_same_as_in_rust() {
         let mut expected = Encoder::new(expected).unwrap();
         let decoder = new_decoder(10);
         let joiner = new_joiner(colors);
+        // The expected one draws with one thread.
+        assert_eq!(unsafe { XmfH264Joiner_SetThreads(joiner.0, colors * 2) }, 0);
         let mut expected_decoder = xmf_h264::Decoder::new(xmf_h264::DecoderConfig {
             low_delay: true,
             ..xmf_h264::DecoderConfig::default()
@@ -521,6 +523,7 @@ fn the_joiner_checks_its_arguments() {
     let mut pixels = vec![7; STRIDE * SIZE[1]];
     assert_eq!(draw(&joiner, 0, &mut pixels, &[ALL]), ERROR_KEY_FRAME_NEEDED);
     assert_eq!(draw(&joiner, 2, &mut pixels, &[ALL]), ERROR_ARGUMENT);
+    assert_eq!(unsafe { XmfH264Joiner_SetThreads(none, 1) }, ERROR_ARGUMENT);
 
     let encoder = new_encoder(&config(1));
     let desktop = Desktop::new(Scene::Typing, SIZE);

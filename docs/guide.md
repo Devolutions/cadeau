@@ -874,7 +874,8 @@ These settings are a good start for 1920x1080:
   fast again, and the colors come back. For 1920x1080, stop the colors under about 4 Mbit/s and start them again above 6, so that they do not
   change all the time.
 - **Time.** An image where everything changes takes much longer than a small change. With 4:4:4, set `late_colors` so that what moves takes about as
-  long as with 4:2:0, and `threads` for large screens.
+  long as with 4:2:0, and `threads` for large screens. `XmfH264Joiner_SetThreads` does the same for the client. Both use one thread unless you ask
+  for more.
 - **A new client, or a lost packet.** Set `XMF_H264_KEY_FRAME` for the next image. An image with another size needs a new encoder, decoder and joiner.
 - **Other decoders.** The decoder of a graphics card also works: give its pictures to `XmfH264Joiner_SetPicture`, with all their blocks for 4:4:4. To
   use another encoder, see `XmfH264MainChroma`.

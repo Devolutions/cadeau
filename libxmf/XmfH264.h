@@ -310,6 +310,15 @@ extern "C"
 	XMF_EXPORT void XmfH264Joiner_Free(XmfH264Joiner* joiner);
 
 	/**
+	 * Sets the largest number of threads that draw an image, the one of the caller included. The pixels are the same. The other threads start
+	 * with the first large area, and end with XmfH264Joiner_Free or the next call of this function.
+	 *
+	 * @param threads  1, which is the value of a new joiner, or 0: no other threads.
+	 * @return 0, or XMF_DECODE_ERROR_ARGUMENT if the joiner is NULL.
+	 */
+	XMF_EXPORT int XmfH264Joiner_SetThreads(XmfH264Joiner* joiner, uint32_t threads);
+
+	/**
 	 * Keeps the picture that XmfVideoDecoder_NextFrame gave last, without copying it. It stays valid in the joiner whatever happens to the
 	 * decoder.
 	 *

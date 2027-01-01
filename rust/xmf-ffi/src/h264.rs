@@ -537,6 +537,21 @@ pub unsafe extern "C" fn XmfH264Joiner_Free(joiner: *mut XmfH264Joiner) {
     unsafe { free(joiner) }
 }
 
+/// Sets how many threads draw. Returns 0 or an error.
+///
+/// # Safety
+///
+/// `joiner` must be null or valid, and not be in use elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn XmfH264Joiner_SetThreads(joiner: *mut XmfH264Joiner, threads: u32) -> c_int {
+    let body = |joiner: &mut XmfH264Joiner| {
+        joiner.0.set_threads(threads);
+        Ok(0)
+    };
+    // SAFETY: Same contract.
+    unsafe { with(joiner, body) }
+}
+
 /// Keeps the last picture of a decoder, without a copy. Returns 0 or an error.
 ///
 /// # Safety

@@ -73,6 +73,7 @@ namespace Devolutions.Cadeau.Test
             using var decoder = new XmfVideoDecoder(XmfVideoCodec.H264);
             decoder.SetLowDelay(true);
             using var joiner = new XmfH264Joiner(colors);
+            joiner.SetThreads(4);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] screen = new byte[Stride * Height];
 

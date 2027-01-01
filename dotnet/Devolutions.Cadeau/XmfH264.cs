@@ -507,6 +507,9 @@ namespace Devolutions.Cadeau
             [DllImport(Lib, EntryPoint = "XmfH264Joiner_Free")]
             public static extern void Free(IntPtr joiner);
 
+            [DllImport(Lib, EntryPoint = "XmfH264Joiner_SetThreads")]
+            public static extern int SetThreads(JoinerHandle joiner, uint threads);
+
             [DllImport(Lib, EntryPoint = "XmfH264Joiner_TakePicture")]
             public static extern int TakePicture(JoinerHandle joiner, XmfH264Picture picture, SafeHandle decoder);
 
@@ -532,6 +535,15 @@ namespace Devolutions.Cadeau
             {
                 throw new XmfDecodeException(XmfDecodeError.Argument);
             }
+        }
+
+        /// <summary>
+        /// Sets the largest number of threads that draw an image, the one of the caller included. The pixels are the same. With 1, which is the
+        /// value of a new joiner, or 0, there are no other threads.
+        /// </summary>
+        public void SetThreads(uint threads)
+        {
+            XmfDecodeException.Check(Ffi.SetThreads(this.handle, threads));
         }
 
         /// <summary>
