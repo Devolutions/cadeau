@@ -1,8 +1,8 @@
 //! Tests of encrypted files, with a cipher that is easy to follow. `xmf-aes` has the real one.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io::{self, Cursor, Write};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
 use xmf_mp4::file::{
@@ -381,6 +381,93 @@ fn no_number_is_used_twice() {
         }
     }
     assert!(total > 250 && all.len() > total - 10);
+}
+
+/// Fails once, after this number of reads.
+struct FailsOnce {
+    data: Cursor<Vec<u8>>,
+    remaining: Rc<Cell<Option<usize>>>,
+}
+
+impl Read for FailsOnce {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.remaining.get() {
+            Some(0) => {
+                self.remaining.set(None);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            remaining => self.remaining.set(remaining.map(|remaining| remaining - 1)),
+        }
+        self.data.read(buffer)
+    }
+}
+
+impl Seek for FailsOnce {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.data.seek(position)
+    }
+}
+
+#[test]
+fn no_number_is_used_twice_after_an_error() {
+    // The packets of several tracks are read before anything is written.
+    let mut movie = movie();
+    movie
+        .append(crate::protection::movie())
+        .expect("the tracks are the same");
+    let mut file = write(&mut movie, Layout::IndexFirst);
+    reverse_tracks(&mut file);
+
+    let mut failures = 0;
+    for reads in 0.. {
+        let remaining = Rc::new(Cell::new(None));
+        let input = FailsOnce {
+            data: Cursor::new(file.clone()),
+            remaining: Rc::clone(&remaining),
+        };
+        let mut movie = Reader::new(input).expect("valid file").into_movie();
+        movie.encrypt(Encryption::cenc(FIRST_ID, 1000), FIRST);
+        remaining.set(Some(reads));
+        let first = movie.write(Vec::new(), Layout::IndexFirst);
+        if first.is_ok() {
+            break;
+        }
+        failures += 1;
+        let output = movie
+            .write(Vec::new(), Layout::IndexFirst)
+            .expect("reading works again");
+        let all = numbers(&output);
+        let different: HashSet<_> = all.iter().collect();
+        assert!(all.len() > 500 && different.len() == all.len(), "after {reads} reads");
+    }
+    assert!(failures > 5, "{failures}");
+}
+
+/// Changes the order of the tracks in the index.
+fn reverse_tracks(file: &mut [u8]) {
+    let start = file
+        .windows(4)
+        .position(|kind| kind == b"moov")
+        .expect("there is an index")
+        + 4;
+    let len = |at: usize| {
+        let bytes = file[at..at + 4].try_into().expect("four bytes");
+        usize::try_from(u32::from_be_bytes(bytes)).expect("small box")
+    };
+    let end = start - 8 + len(start - 8);
+    let (mut tracks, mut others, mut at) = (Vec::new(), Vec::new(), start);
+    while at < end {
+        let content = file[at..at + len(at)].to_vec();
+        at += content.len();
+        if content[4..8] == *b"trak" {
+            tracks.push(content);
+        } else {
+            others.push(content);
+        }
+    }
+    assert!(tracks.len() > 2);
+    tracks.reverse();
+    file[start..end].copy_from_slice(&[others, tracks].concat().concat());
 }
 
 #[test]

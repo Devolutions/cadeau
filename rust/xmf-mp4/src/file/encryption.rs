@@ -209,6 +209,8 @@ impl Contents {
     }
 
     /// Chooses what is encrypted in each packet, if the copy has another encryption. This reads the packets whose headers stay clear.
+    ///
+    /// A track keeps what was chosen for it, also when a later one fails. No two packets ever have the same number, however often this is called.
     pub(super) fn prepare<R: Read + Seek>(&mut self, inputs: &mut Inputs<R>) -> Result<(), WriteError> {
         self.check(inputs.len())?;
         let Some(mut protection) = self.new_protection.clone() else {
@@ -243,9 +245,10 @@ impl Contents {
                     return Err(WriteError::TooLarge);
                 }
             }
+            // Both at once: the numbers of this track must never be given again, whatever happens to the next one.
+            self.new_protection = Some(protection.clone());
             self.tracks[position].new_auxiliary = Some(auxiliary);
         }
-        self.new_protection = Some(protection);
         Ok(())
     }
 
