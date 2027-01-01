@@ -12,7 +12,7 @@
 //!
 //! The functions that end with `_rects` convert the parts of a large image that changed, on one or more [`Threads`].
 //! Those that read 4:2:0 images also accept [`Nv12`], which browsers and hardware decoders give.
-//! [`avc444_to_bgra`] and [`bgra_to_avc444`] are for the two views that the Remote Desktop Protocol makes of a 4:4:4 image.
+//! [`avc444_to_bgra`] and [`bgra_to_avc444`] are for a 4:4:4 image that is stored as two 4:2:0 images.
 //!
 //! # Examples
 //!

@@ -1,7 +1,7 @@
-//! The two 4:2:0 pictures that the Remote Desktop Protocol uses for a 4:4:4 picture in H.264.
+//! A 4:4:4 picture as two 4:2:0 pictures, for video codecs that only have 4:2:0.
 //!
 //! The main view is an ordinary 4:2:0 picture. The auxiliary view has the samples of U and V that are missing in it, in one
-//! of two layouts. MS-RDPEGFX has them in its sections 3.3.8.3.2 and 3.3.8.3.3.
+//! of two layouts.
 
 use crate::error::{ConvertError, PlaneName};
 use crate::picture::sealed::Planes;
@@ -20,11 +20,11 @@ pub use split::{bgra_to_avc444, bgra_to_avc444_changes, Avc444Changes};
 /// sample that is left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Avc444Layout {
-    /// The one of `RFX_AVC444_BITMAP_STREAM`: the luma has the odd rows, with 8 rows of U and 8 rows of V in turn. The
-    /// chroma planes have the odd columns of the other rows.
+    /// Often called AVC444. The luma has the odd rows, with 8 rows of U and 8 rows of V in turn. The chroma planes have the
+    /// odd columns of the other rows.
     V1,
-    /// The one of `RFX_AVC444V2_BITMAP_STREAM`: each plane has U in its left half, and V in its right half. The luma has
-    /// the odd columns. The chroma planes have what is left of the odd rows.
+    /// Often called AVC444v2. Each plane has U in its left half, and V in its right half. The luma has the odd columns. The
+    /// chroma planes have what is left of the odd rows.
     V2,
 }
 
@@ -32,12 +32,12 @@ pub enum Avc444Layout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChromaFilter {
     /// Computes the sample, but keeps the average if the difference is less than 30, which could come from the compression.
-    /// MS-RDPEGFX recommends it.
+    /// This is the default.
     #[default]
     Threshold,
     /// Always computes the sample. This is only right if the compression loses little.
     Always,
-    /// Keeps what the main view has, for a server that sends a sample there, and not an average.
+    /// Keeps what the main view has, for an encoder that puts a sample there, and not an average.
     Off,
 }
 

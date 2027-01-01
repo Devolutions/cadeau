@@ -497,7 +497,7 @@ fn a_view_can_be_left_out() {
     }
 }
 
-/// The views lose nothing but the rounding of the average, so a client gets the colors of 4:4:4.
+/// The views lose nothing but the rounding of the average, so joining them gives the colors of 4:4:4.
 #[test]
 fn both_ways_keep_the_chroma() {
     let size = Size { width: 64, height: 48 };

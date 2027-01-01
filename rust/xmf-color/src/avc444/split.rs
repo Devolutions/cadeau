@@ -19,8 +19,8 @@ use crate::simd::{YuvBlock, BYTES, LOW_BYTES, PIXELS};
 /// 2 rows. The result is always the one of the whole picture. The rectangles can overlap.
 ///
 /// The luma of the main view is the one of [`bgra_to_yuv420`](crate::bgra_to_yuv420). Its chroma is not: this has the
-/// average of the U and V of each block, while the other has those of the average color. A client needs the first one to
-/// compute the sample that is in no view.
+/// average of the U and V of each block, while the other has those of the average color. Joining the views needs the first
+/// one, to compute the sample that is in no view.
 ///
 /// # Errors
 ///
@@ -47,8 +47,8 @@ pub struct Avc444Changes {
 
 /// Does the same as [`bgra_to_avc444`], and tells for each rectangle whether it changed something in the views.
 ///
-/// The views have the last picture before. So a server knows without another pass whether it has to send them. For example, a
-/// text in black and white changes nothing in the auxiliary view.
+/// The views have the last picture before. So the caller knows without another pass whether it has to encode them. For
+/// example, a text in black and white changes nothing in the auxiliary view.
 ///
 /// The result has an item for each rectangle, in the same order. If rectangles overlap, a change is only certain to be in
 /// one of them.

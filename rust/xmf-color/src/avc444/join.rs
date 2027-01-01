@@ -19,9 +19,8 @@ use crate::simd::{color_offsets, interleave, pack_pixels, LOW_BYTES, PIXELS};
 ///
 /// The views are [`Yuv420`](crate::Yuv420) or [`Nv12`](crate::Nv12).
 ///
-/// A client calls this for the rectangles of an auxiliary view, with the last main view that it received. For those of a
-/// main view alone, it calls [`yuv420_to_bgra_rects`](crate::yuv420_to_bgra_rects)
-/// or [`nv12_to_bgra_rects`](crate::nv12_to_bgra_rects).
+/// Both views must be of the same picture where the rectangles are. Where there is only a main view,
+/// [`yuv420_to_bgra_rects`](crate::yuv420_to_bgra_rects) and [`nv12_to_bgra_rects`](crate::nv12_to_bgra_rects) convert it alone.
 ///
 /// # Errors
 ///

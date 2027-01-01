@@ -56,8 +56,8 @@ factors.
 
 ## Regions
 
-`src/regions.rs` is new. Its functions convert a list of rectangles of a large image, for the Remote Desktop Protocol and others that
-tell which parts change. To BGRA, they write only the pixels of the rectangles, also with odd edges, while the older
+`src/regions.rs` is new. Its functions convert a list of rectangles of a large image, for
+applications that know which parts change. To BGRA, they write only the pixels of the rectangles, also with odd edges, while the older
 `yuv420_to_bgra_rect` writes whole blocks of 2x2 pixels. The result is always the one of the whole image.
 
 The crate starts no thread. `Threads` has a function of the caller that runs a closure on several threads, such as
@@ -65,12 +65,13 @@ The crate starts no thread. `Threads` has a function of the caller that runs a c
 threads write the same rows, even when rectangles overlap, and this needs no unsafe code. Below 131,072 pixels, which take
 less than 0.1 ms, only the thread of the caller works.
 
-## The two views of AVC444
+## 4:4:4 as two 4:2:0 pictures
 
-The Remote Desktop Protocol sends a 4:4:4 picture as two 4:2:0 pictures in the same H.264 stream. `src/avc444` joins and splits
-them, for both layouts of MS-RDPEGFX (3.3.8.3.2 and 3.3.8.3.3). The colors are those of its section 3.3.8.3.1, which are exactly the
-ones of the C functions, with the same rounding. `src/scalar/avc444.rs` follows the formulas for each sample, and the tests compare
-the fast versions with it.
+Many H.264 decoders only have 4:2:0. `src/avc444` splits a 4:4:4 picture into two 4:2:0 pictures, and joins them again. It knows both
+layouts that are in use, AVC444 and AVC444v2. MS-RDPEGFX defines them, with their colors, in its sections 3.3.8.3.1 to 3.3.8.3.3. This
+crate has only the pixels: how the two pictures are encoded, stored or sent is for the application. The colors are exactly the ones of
+the C functions, with the same rounding. `src/scalar/avc444.rs` follows the formulas for each sample, and the tests compare the fast
+versions with it.
 
 What the specification leaves open:
 

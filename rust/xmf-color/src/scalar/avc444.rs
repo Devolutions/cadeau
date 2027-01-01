@@ -1,4 +1,4 @@
-//! The two views of AVC444, one sample at a time, as the formulas of MS-RDPEGFX have them.
+//! The two views of a 4:4:4 picture, one sample at a time.
 
 use super::{bgra_pixel, chroma, luma_row};
 use crate::avc444::{Avc444, Avc444Layout, Avc444Mut, ChromaFilter};
