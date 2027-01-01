@@ -20,12 +20,12 @@ use xmf_sys::{
     XmfWebMAttachment, XmfWebMChanges, XmfWebMChanges_AddAttachment, XmfWebMChanges_AddChapter, XmfWebMChanges_AddTag,
     XmfWebMChanges_Apply, XmfWebMChanges_Free, XmfWebMChanges_New, XmfWebMChanges_RemoveAttachment,
     XmfWebMChanges_RemoveChapters, XmfWebMChanges_RemoveTags, XmfWebMChanges_SetTitle, XmfWebM_ConvertContainer,
-    XmfWebM_CutFile, XmfWebM_GetLosses, XmfWebM_JoinFiles, XmfWebM_SplitFile, XMF_WEBM_CONTAINER_WEBM,
-    XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
+    XmfWebM_CutFile, XmfWebM_ExtractTrack, XmfWebM_GetLosses, XmfWebM_GetTrackExtension, XmfWebM_JoinFiles,
+    XmfWebM_SplitFile, XMF_WEBM_CONTAINER_WEBM, XMF_WEBM_CONVERT_LEAVE_OUT_TRACKS,
 };
 
 use crate::xmf::converter::ConverterLosses;
-use crate::xmf::webm::{nanoseconds, or_null, to_text, WebmChapter, WebmError, WebmTag};
+use crate::xmf::webm::{nanoseconds, or_null, to_text, track_number, WebmChapter, WebmError, WebmTag};
 
 /// Copies what is between two times, and returns the time of the input at which the copy starts. Without `end`, this is until the
 /// end of the file.
@@ -270,6 +270,42 @@ pub fn webm_from_matroska(
     let left_out = usize::try_from(left_out).unwrap_or(usize::MAX);
     WebmError::check(result).map_err(|error| WebmConvertError { error, left_out })?;
     Ok(left_out)
+}
+
+/// Tells in which kind of file [`webm_extract_track`] saves a track: the usual end of its name, such as `h264`, `ivf` or `srt`.
+///
+/// `track` is the position among all the tracks of the file, from 0. It can be different from the one in
+/// [`WebmReader::tracks`](crate::xmf::webm::WebmReader::tracks), which does not have the tracks that it cannot read. The result is `None` if the
+/// track cannot be saved alone: Opus and Vorbis sound, subtitles that are pictures, and encrypted tracks, for example.
+///
+/// # Errors
+///
+/// [`WebmError::Nothing`] means that the file has fewer tracks.
+pub fn webm_track_extension(input: impl AsRef<Path>, track: usize) -> Result<Option<String>, WebmError> {
+    let input = to_c_path(input.as_ref())?;
+    let mut extension = [0u8; 16];
+    // SAFETY: The path is null-terminated, and the text has room for 16 bytes.
+    let result =
+        unsafe { XmfWebM_GetTrackExtension(input.as_ptr(), track_number(track)?, extension.as_mut_ptr().cast(), 16) };
+    WebmError::check(result)?;
+    let extension = extension.split(|byte| *byte == 0).next().unwrap_or_default();
+    Ok(Some(String::from_utf8_lossy(extension).into_owned()).filter(|extension| !extension.is_empty()))
+}
+
+/// Saves one track alone, in the usual file format of its codec, without decoding it. `track` is the one of [`webm_track_extension`].
+///
+/// Most of these formats have no times: pauses in the track, and its delay, are lost. IVF files and subtitles keep them. To save an attached
+/// file, see [`WebmReader::read_attachment`](crate::xmf::webm::WebmReader::read_attachment).
+///
+/// # Errors
+///
+/// [`WebmError::Track`] means that there is no such track, or that it cannot be saved alone. The output is not touched then.
+pub fn webm_extract_track(input: impl AsRef<Path>, track: usize, output: impl AsRef<Path>) -> Result<(), WebmError> {
+    let input = to_c_path(input.as_ref())?;
+    let output = to_c_path(output.as_ref())?;
+    // SAFETY: The paths are null-terminated.
+    WebmError::check(unsafe { XmfWebM_ExtractTrack(input.as_ptr(), track_number(track)?, output.as_ptr()) })?;
+    Ok(())
 }
 
 /// Changes the title, tags, chapters and attached files of a finished WebM or Matroska file, without a copy. This takes the same short time for

@@ -294,6 +294,8 @@ pub mod raw {
             fn XmfWebM_ConvertContainer(inputPath: *const c_char, outputPath: *const c_char, container: u32, flags: u32, leftOut: *mut u32) -> c_int,
             fn XmfWebM_CutFile(inputPath: *const c_char, outputPath: *const c_char, start: u64, end: u64, realStart: *mut u64) -> c_int,
             fn XmfWebM_GetLosses(inputPath: *const c_char, outputPath: *const c_char, losses: *mut u32) -> c_int,
+            fn XmfWebM_GetTrackExtension(inputPath: *const c_char, track: u32, extension: *mut c_char, capacity: u32) -> c_int,
+            fn XmfWebM_ExtractTrack(inputPath: *const c_char, track: u32, outputPath: *const c_char) -> c_int,
             fn XmfWebMChanges_New() -> *mut XmfWebMChanges,
             fn XmfWebMChanges_Free(changes: *mut XmfWebMChanges) -> (),
             fn XmfWebMChanges_SetTitle(changes: *mut XmfWebMChanges, title: *const c_char) -> c_int,

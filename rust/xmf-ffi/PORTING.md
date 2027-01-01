@@ -410,6 +410,8 @@ all that a Matroska file has, like the command line tool (`FileOptions::from_out
 
 `XmfWebM_ConvertContainer` is new too, and calls `convert_file_to_webm`. The kind of container is an argument, so that others can be added.
 
+`XmfWebM_ExtractTrack` and `XmfWebM_GetTrackExtension` are new, and call `extract_track_to_file` and `RawFormat::of` of `xmf-webm`.
+
 The functions of `XmfWebMChanges` are new, and call `Changes` of `xmf-webm`. As with `cadeau edit`, tags are added to those of the file, while
 chapters replace them. A tag can only be about the whole file, since the numbers of the tracks are not the same for each way to read a file.
 

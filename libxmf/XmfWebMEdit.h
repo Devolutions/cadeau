@@ -137,6 +137,31 @@ extern "C" {
 	 */
 	XMF_EXPORT int XmfWebM_GetLosses(const char* inputPath, const char* outputPath, uint32_t* losses);
 
+	/**
+	 * Tells in which kind of file XmfWebM_ExtractTrack saves a track.
+	 *
+	 * @param track      Number of the track among all those of the file, from 1, as "cadeau info" shows it. It can be different from the one of
+	 *                   XmfWebMReader, which does not have the tracks that it cannot read.
+	 * @param extension  Receives the usual end of the name of such a file, such as "h264", "ivf" or "srt", or an empty text if the track cannot be
+	 *                   saved alone: Opus and Vorbis sound, subtitles that are pictures, and encrypted tracks, for example.
+	 * @param capacity   Bytes of extension, with the null character. 8 is enough.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_NOTHING means that the file has fewer tracks, and XMF_WEBM_ERROR_ARGUMENT also that the
+	 *         capacity is too small.
+	 */
+	XMF_EXPORT int XmfWebM_GetTrackExtension(const char* inputPath, uint32_t track, char* extension, uint32_t capacity);
+
+	/**
+	 * Saves one track alone, in the usual file format of its codec, without decoding it.
+	 *
+	 * Most of these formats have no times: pauses in the track, and its delay, are lost. IVF files and subtitles keep them. To save an
+	 * attached file, see XmfWebMReader_ReadAttachment.
+	 *
+	 * @param track  The one of XmfWebM_GetTrackExtension.
+	 * @return 0 or an XmfWebMError. XMF_WEBM_ERROR_TRACK means that there is no such track, or that it cannot be saved alone. The output is not
+	 *         touched then.
+	 */
+	XMF_EXPORT int XmfWebM_ExtractTrack(const char* inputPath, uint32_t track, const char* outputPath);
+
 	/** @return Changes to give to XmfWebMChanges_Free, or NULL after an error. */
 	XMF_EXPORT XmfWebMChanges* XmfWebMChanges_New(void);
 

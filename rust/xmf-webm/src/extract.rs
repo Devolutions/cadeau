@@ -1,9 +1,14 @@
 //! Saves one track of a WebM or Matroska file in the usual file format of its codec, without decoding it.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::{error, fmt, mem};
 
-use crate::{AudioSettings, CodecId, ParseError, Reader, TextCue, TextKind, Track, TrackNumber, TrackSettings};
+use crate::edit::InputFile;
+use crate::{
+    AudioSettings, CodecId, ParseError, Reader, RemuxError, TextCue, TextKind, Track, TrackNumber, TrackSettings,
+    ZlibDecoder,
+};
 use xmf_bitstream::{aac, av1};
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -113,6 +118,8 @@ impl RawFormat {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ExtractError {
+    /// A file cannot be opened, or both are the same one.
+    Open(io::Error),
     /// The input cannot be read.
     Read(ParseError),
     /// The output cannot be written.
@@ -126,6 +133,7 @@ pub enum ExtractError {
 impl fmt::Display for ExtractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Open(error) => write!(f, "cannot open a file: {error}"),
             Self::Read(error) => write!(f, "cannot read the file: {error}"),
             Self::Write(error) => write!(f, "cannot write the track: {error}"),
             Self::Unsupported => f.write_str("no file format can have this track alone"),
@@ -138,7 +146,7 @@ impl error::Error for ExtractError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Read(error) => Some(error),
-            Self::Write(error) => Some(error),
+            Self::Open(error) | Self::Write(error) => Some(error),
             Self::Unsupported | Self::TooLarge => None,
         }
     }
@@ -192,6 +200,46 @@ pub fn extract_track<R: Read + Seek, W: Write + Seek>(
     writer.finish(&mut output, origin)?;
     output.flush()?;
     Ok(output)
+}
+
+/// Saves the track at a position in the header of a [complete](Reader::new_complete) reader to a file at `output`, which is created or
+/// replaced.
+///
+/// The output is not touched when there is no such track, and when it has no [format](RawFormat::of) or is encrypted. After another error, it
+/// can be incomplete.
+///
+/// # Errors
+///
+/// - [`ExtractError::Open`] when a file cannot be opened, or when both paths lead to the same file. On Windows, this includes an input that
+///   is open for writing elsewhere.
+/// - The cases listed by [`extract_track`] and [`Reader::new_complete`].
+pub fn extract_track_to_file(
+    input: impl AsRef<Path>,
+    index: usize,
+    output: impl AsRef<Path>,
+    zlib: impl ZlibDecoder + Send + Sync + 'static,
+) -> Result<(), ExtractError> {
+    let to_error = |error| match error {
+        RemuxError::Open(error) => ExtractError::Open(error),
+        RemuxError::Parse(error) => ExtractError::Read(error),
+        error => ExtractError::Open(io::Error::other(error)),
+    };
+    let InputFile { file, id } = InputFile::open(input.as_ref()).map_err(to_error)?;
+    let mut reader = Reader::new_complete(file).map_err(ExtractError::Read)?;
+    reader.set_zlib_decoder(zlib);
+    let track = reader.header().tracks.get(index);
+    let is_possible = track.is_some_and(|track| track.encryption.is_none() && RawFormat::of(track).is_some());
+    let number = reader.header().track_number(index).filter(|_| is_possible);
+    let number = number.ok_or(ExtractError::Unsupported)?;
+    if let Some(encoding) = reader.track_encoding(number) {
+        return Err(ExtractError::Read(ParseError::Encoded {
+            track: number,
+            encoding,
+        }));
+    }
+    let output = id.create_other(output.as_ref()).map_err(to_error)?;
+    extract_track(&mut reader, number, output)?;
+    Ok(())
 }
 
 /// Writes the packets of a track.

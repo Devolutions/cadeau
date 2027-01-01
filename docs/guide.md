@@ -924,6 +924,8 @@ cadeau extract film.mkv --track 1 -o film.h264
 cadeau extract film.mkv --attached cover.jpg -o cover.jpg
 ```
 
+`XmfWebM_ExtractTrack` saves a track in C, Rust and .NET, and `XmfWebM_GetTrackExtension` tells in which kind of file.
+
 `XmfWebMReader` reads `.mkv` files directly, also with H.264, SRT and attached files.
 
 ## Change the container

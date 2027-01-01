@@ -246,8 +246,10 @@ XmfWebM_CheckFile
 XmfWebM_CheckSignature
 XmfWebM_ConvertContainer
 XmfWebM_CutFile
+XmfWebM_ExtractTrack
 XmfWebM_GetLosses
 XmfWebM_GetPublicKey
+XmfWebM_GetTrackExtension
 XmfWebM_JoinFiles
 XmfWebM_RepairFile
 XmfWebM_ShortenFile

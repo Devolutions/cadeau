@@ -149,6 +149,7 @@ fn exports_are_listed() {
         include_str!("../src/webm.rs"),
         include_str!("../src/webm_changes.rs"),
         include_str!("../src/webm_edit.rs"),
+        include_str!("../src/webm_extract.rs"),
         include_str!("../src/webm_reader.rs"),
         include_str!("../src/webm_repair.rs"),
         include_str!("../src/webm_shorten.rs"),

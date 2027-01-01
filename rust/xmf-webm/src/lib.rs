@@ -89,7 +89,7 @@ pub use encoding::{TrackEncoding, ZlibDecoder};
 pub use encryption::{Encryption, FrameCipher};
 pub use event_list::{check_event_list, EventList, EventListCheck};
 #[cfg(feature = "matroska")]
-pub use extract::{extract_track, ExtractError, RawFormat};
+pub use extract::{extract_track, extract_track_to_file, ExtractError, RawFormat};
 pub use header::{
     AspectRatioType, AudioSettings, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping,
     Dimensions, DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, SegmentHeader, StereoMode,

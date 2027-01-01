@@ -34,6 +34,12 @@ namespace Devolutions.Cadeau
 
             [DllImport(Lib, EntryPoint = "XmfWebM_GetLosses")]
             public static extern int GetLosses(byte[] inputPath, byte[] outputPath, out uint losses);
+
+            [DllImport(Lib, EntryPoint = "XmfWebM_GetTrackExtension")]
+            public static extern int GetTrackExtension(byte[] inputPath, uint track, byte[] extension, uint capacity);
+
+            [DllImport(Lib, EntryPoint = "XmfWebM_ExtractTrack")]
+            public static extern int ExtractTrack(byte[] inputPath, uint track, byte[] outputPath);
         }
 
         private const uint ContainerWebM = 1;
@@ -166,6 +172,41 @@ namespace Devolutions.Cadeau
             byte[] output = ToUtf8(outputPath, nameof(outputPath));
             XmfWebMException.Check(Ffi.GetLosses(input, output, out uint losses));
             return (XmfConverterLosses)losses;
+        }
+
+        /// <summary>Tells in which kind of file <see cref="ExtractTrack"/> saves a track.</summary>
+        /// <param name="track">
+        /// Number of the track among all those of the file, from 1. It can be different from the one of <see cref="XmfWebMReader"/>, which does
+        /// not have the tracks that it cannot read.
+        /// </param>
+        /// <returns>
+        /// The usual end of the name of such a file, such as "h264", "ivf" or "srt", or null if the track cannot be saved alone: Opus and Vorbis
+        /// sound, subtitles that are pictures, and encrypted tracks, for example.
+        /// </returns>
+        /// <exception cref="XmfWebMException"><see cref="XmfWebMError.Nothing"/> means that the file has fewer tracks.</exception>
+        public static string GetTrackExtension(string inputPath, uint track)
+        {
+            byte[] extension = new byte[16];
+            byte[] input = ToUtf8(inputPath, nameof(inputPath));
+            XmfWebMException.Check(Ffi.GetTrackExtension(input, track, extension, (uint)extension.Length));
+            int length = Array.IndexOf(extension, (byte)0);
+            return length == 0 ? null : Encoding.UTF8.GetString(extension, 0, length);
+        }
+
+        /// <summary>
+        /// Saves one track alone, in the usual file format of its codec, without decoding it. Most of these formats have no times: pauses in the
+        /// track, and its delay, are lost. IVF files and subtitles keep them. To save an attached file, see
+        /// <see cref="XmfWebMReader.ReadAttachment(int, ulong, byte[])"/>.
+        /// </summary>
+        /// <param name="track">The one of <see cref="GetTrackExtension"/>.</param>
+        /// <exception cref="XmfWebMException">
+        /// <see cref="XmfWebMError.Track"/> means that there is no such track, or that it cannot be saved alone. The output is not touched then.
+        /// </exception>
+        public static void ExtractTrack(string inputPath, uint track, string outputPath)
+        {
+            byte[] input = ToUtf8(inputPath, nameof(inputPath));
+            byte[] output = ToUtf8(outputPath, nameof(outputPath));
+            XmfWebMException.Check(Ffi.ExtractTrack(input, track, output));
         }
 
         private static byte[] ToUtf8(string path, string name)

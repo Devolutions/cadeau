@@ -413,19 +413,19 @@ pub fn shorten_file_with(
     plan.write(&mut reader, output).map(|(_, removed)| removed)
 }
 
-struct InputFile {
-    file: File,
-    id: FileId,
+pub(crate) struct InputFile {
+    pub(crate) file: File,
+    pub(crate) id: FileId,
 }
 
 /// What tells whether another path leads to the same file. On Windows, creating that file fails anyway while it is open.
-struct FileId {
+pub(crate) struct FileId {
     #[cfg(unix)]
     metadata: std::fs::Metadata,
 }
 
 impl InputFile {
-    fn open(path: &Path) -> Result<Self, RemuxError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, RemuxError> {
         let file = open_input(path).map_err(RemuxError::Open)?;
         let id = FileId {
             #[cfg(unix)]
@@ -444,7 +444,7 @@ impl FileId {
         Ok(())
     }
 
-    fn create_other(&self, path: &Path) -> Result<BufWriter<File>, RemuxError> {
+    pub(crate) fn create_other(&self, path: &Path) -> Result<BufWriter<File>, RemuxError> {
         self.check_is_other(path)?;
         create(path)
     }
