@@ -1,17 +1,54 @@
 //! Changes MP4 files without decoding them, and copies between MP4 and WebM.
 
-use std::io::Seek;
+use std::io::{self, Seek, Write};
 
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsError, JsValue};
 use xmf_media::{matroska_to_movie, movie_to_matroska, Container, LeftOut, LeftOutReason, MatroskaOptions};
-use xmf_mp4::file::{Chapter, Encryption, KeyId, Layout, MediaKind, Movie, Reader, SampleEntry, Track, WriteError};
+use xmf_mp4::file::{
+    Chapter, Cover, CoverFormat, Encryption, KeyId, Layout, MediaKind, Movie, Reader, SampleEntry, SegmentOptions,
+    Track, TrackRole, WriteError,
+};
 use xmf_webm::UnsupportedTracks;
 
 use super::copy::{buffered, RecordingCopy};
-use super::js::{js_error, to_ms, to_ns};
+use super::js::{js_error, message, to_ms, to_ns};
 use super::key::{key, random_u64, random_uid};
 use super::storage::{FileAccess, Input, RecordingSource};
+
+#[wasm_bindgen(typescript_custom_section)]
+const TYPES: &str = r"
+/** Receives each of the files of a movie. They have to be in the same folder. */
+export type SaveFile = (name: string, data: Uint8Array) => void;
+";
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "SaveFile")]
+    pub type SaveFile;
+    #[wasm_bindgen(method, catch)]
+    fn call(this: &SaveFile, this_arg: &JsValue, name: &str, data: Vec<u8>) -> Result<JsValue, JsValue>;
+}
+
+/// A file that the page gets once it is complete.
+struct SegmentFile<'a> {
+    name: String,
+    data: Vec<u8>,
+    save: &'a SaveFile,
+}
+
+impl Write for SegmentFile<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.data.write(data)
+    }
+
+    /// This is the end of the file.
+    fn flush(&mut self) -> io::Result<()> {
+        let data = core::mem::take(&mut self.data);
+        let result = self.save.call(&JsValue::UNDEFINED, &self.name, data);
+        result.map(drop).map_err(|error| io::Error::other(message(&error)))
+    }
+}
 
 /// A track of an MP4 file.
 #[wasm_bindgen]
@@ -24,6 +61,7 @@ pub struct Mp4Track {
     codec: Option<String>,
     language: Option<String>,
     name: Option<String>,
+    roles: Vec<&'static str>,
     /// Whether a key is needed to play it.
     #[wasm_bindgen(readonly, js_name = isEncrypted)]
     pub is_encrypted: bool,
@@ -42,9 +80,21 @@ impl From<&Track> for Mp4Track {
             codec: track.entries.first().map(SampleEntry::media_type_codec),
             language: track.language.clone(),
             name: track.name.clone(),
+            roles: track.roles().into_iter().filter_map(role_name).collect(),
             is_encrypted: track.entries.iter().any(SampleEntry::is_encrypted),
         }
     }
+}
+
+fn role_name(role: TrackRole) -> Option<&'static str> {
+    Some(match role {
+        TrackRole::Forced => "forced",
+        TrackRole::HearingImpaired => "hearing-impaired",
+        TrackRole::VisualImpaired => "visual-impaired",
+        TrackRole::Commentary => "commentary",
+        TrackRole::Dubbed => "dubbed",
+        _ => return None,
+    })
 }
 
 #[wasm_bindgen]
@@ -71,6 +121,13 @@ impl Mp4Track {
     #[wasm_bindgen(getter)]
     pub fn name(&self) -> Option<String> {
         self.name.clone()
+    }
+
+    /// For whom the track is, or what for, if the file tells it: "forced" (subtitles that players must show), "hearing-impaired",
+    /// "visual-impaired", "commentary" or "dubbed".
+    #[wasm_bindgen(getter)]
+    pub fn roles(&self) -> Vec<String> {
+        self.roles.iter().map(|role| (*role).to_owned()).collect()
     }
 }
 
@@ -140,6 +197,24 @@ impl Mp4Editor {
         Ok(())
     }
 
+    /// The picture that programs show for the file, in PNG, JPEG or BMP.
+    #[wasm_bindgen(getter)]
+    pub fn cover(&self) -> Option<Vec<u8>> {
+        self.0.covers().first().map(|cover| cover.data.to_vec())
+    }
+
+    /// Replaces this picture, or removes it. A file can have several ones, which are all replaced.
+    #[wasm_bindgen(js_name = setCover)]
+    pub fn set_cover(&mut self, picture: Option<Vec<u8>>) -> Result<(), JsError> {
+        let Some(data) = picture else {
+            self.0.set_covers(&[]);
+            return Ok(());
+        };
+        let format = CoverFormat::detect(&data).ok_or_else(|| JsError::new("the cover must be in PNG, JPEG or BMP"))?;
+        self.0.set_covers(&[Cover { format, data: &data }]);
+        Ok(())
+    }
+
     /// Times of the chapters in milliseconds.
     #[wasm_bindgen(js_name = chapterTimes)]
     pub fn chapter_times(&mut self) -> Result<Vec<f64>, JsError> {
@@ -204,6 +279,27 @@ impl Mp4Editor {
         };
         let output = self.0.write(buffered(output)?, layout).map_err(write_error)?;
         RecordingCopy::from_buffered(output)
+    }
+
+    /// Makes many small files for HLS and DASH, which any web server can send. `save` gets each of them. Players open `main.m3u8` or
+    /// `manifest.mpd`.
+    ///
+    /// The files last at least `minDuration` milliseconds, 4000 by default, and those of a video start with a key frame. An encrypted movie has
+    /// no files for HLS. Returns the `id` of the tracks that are left out, such as chapters.
+    #[wasm_bindgen(js_name = writeSegments)]
+    pub fn write_segments(&mut self, save: &SaveFile, min_duration: Option<f64>) -> Result<Vec<u32>, JsError> {
+        let mut options = SegmentOptions::default();
+        if let Some(duration) = min_duration {
+            options.min_duration_ns = to_ns(duration)?;
+        }
+        let result = self.0.write_segments(&options, |name| {
+            Ok(SegmentFile {
+                name: name.to_owned(),
+                data: Vec::new(),
+                save,
+            })
+        });
+        result.map_err(write_error)
     }
 }
 

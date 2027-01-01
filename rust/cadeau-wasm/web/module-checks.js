@@ -181,6 +181,25 @@ const checks = {
       return copied;
     });
     add("notes.txt", String(notes.length));
+
+    const segmented = new module.Mp4Editor(await open("sound.mp4"));
+    segmented.setCover(Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 1, 2, 3));
+    await copy("cover.mp4", async (output) => segmented.write(undefined, output));
+    const files = [];
+    const leftOut = segmented.writeSegments((name, data) => files.push(new TextEncoder().encode(name), data), 1000);
+    add("segments", joinPackets(files));
+    add("segments.txt", `${files.length / 2} files, without ${leftOut.length} tracks, and a cover of ${segmented.cover.length} bytes`);
+    let refusal;
+    try {
+      segmented.writeSegments(() => {
+        throw new Error("no place");
+      });
+    } catch (error) {
+      refusal = String(error);
+    }
+    if (!refusal?.includes("no place")) {
+      throw new Error(`the error of the page is lost: ${refusal}`);
+    }
   },
 
   async convert({ module, open, copy, add }) {

@@ -39,7 +39,7 @@ use xmf_media::{
     ActivityDetector, AudioCodec, Colors, Container, Converter, ConverterSettings, FileSource, MaxSize, PictureChecker,
     Preview, PreviewMode, RedactArea, Redactor, Silence, StillFinder, VideoCodec,
 };
-use xmf_mp4::file::{CutStart, Layout, Movie};
+use xmf_mp4::file::{Cover, CoverFormat, CutStart, Layout, Movie, SegmentOptions};
 use xmf_record::{write_clip, ClipSettings, Codec, Destination, FileKey, Signer};
 use xmf_webm::{
     Chapter, CodecId, Encryption, Frame, Muxer, Reader, Recording, Recovery, RemuxOptions, SplitLimits, Tag, TextCue,
@@ -435,7 +435,7 @@ fn change_mp4(folder: &Folder, webm: &[u8]) {
     folder.expect("decrypted.mp4", &movie.write(Vec::new(), Layout::IndexFirst).unwrap());
     folder.expect("mp4.txt", texts.join("\n").as_bytes());
 
-    let mut reader = xmf_mp4::file::Reader::new(Cursor::new(file)).unwrap();
+    let mut reader = xmf_mp4::file::Reader::new(Cursor::new(file.clone())).unwrap();
     let mut options = xmf_media::MatroskaOptions::default();
     options.is_webm = true;
     options.first_track_uid = NonZeroU32::new(RANDOM as u32);
@@ -446,6 +446,29 @@ fn change_mp4(folder: &Folder, webm: &[u8]) {
     let (mut movie, left_out) = xmf_media::matroska_to_movie(&mut matroska, Cursor::new(webm), refuse).unwrap();
     folder.expect("from-webm.mp4", &movie.write(Vec::new(), Layout::IndexFirst).unwrap());
     folder.expect("notes.txt", left_out.len().to_string().as_bytes());
+
+    let mut movie = open(&file);
+    let data = b"\x89PNG\r\n\x1a\n\x01\x02\x03";
+    let format = CoverFormat::detect(data).unwrap();
+    movie.set_covers(&[Cover { format, data }]);
+    folder.expect("cover.mp4", &movie.write(Vec::new(), Layout::IndexFirst).unwrap());
+    let parts = folder.0.join("segments");
+    fs::create_dir_all(&parts).unwrap();
+    let (mut names, mut options) = (Vec::new(), SegmentOptions::default());
+    options.min_duration_ns = 1000 * MS;
+    let left_out = movie.write_segments(&options, |name| {
+        names.push(name.to_owned());
+        fs::File::create(parts.join(name))
+    });
+    let mut segments = Vec::new();
+    for name in &names {
+        add_packet(&mut segments, name.as_bytes());
+        add_packet(&mut segments, &fs::read(parts.join(name)).unwrap());
+    }
+    folder.expect("segments", &segments);
+    let (count, left_out, len) = (names.len(), left_out.unwrap().len(), data.len());
+    let text = format!("{count} files, without {left_out} tracks, and a cover of {len} bytes");
+    folder.expect("segments.txt", text.as_bytes());
 }
 
 /// Makes a short video of a recording.
