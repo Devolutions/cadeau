@@ -11,9 +11,9 @@ use xmf_sys::{
     XmfConverter, XmfConverter_Close, XmfConverter_GetLosses, XmfConverter_GetLostPictures, XmfConverter_Open,
     XmfConverter_Run, XmfConverter_SetCodec, XmfConverter_SetFormat, XmfConverter_SetFrameRate,
     XmfConverter_SetKeyFrameInterval, XmfConverter_SetQuality, XmfConverter_SetThreads, XMF_CONVERTER_FORMAT_AUTO,
-    XMF_CONVERTER_FORMAT_MP4, XMF_CONVERTER_FORMAT_WEBM, XMF_CONVERTER_LOSS_ATTACHMENTS, XMF_CONVERTER_LOSS_CHAPTERS,
-    XMF_CONVERTER_LOSS_COLORS, XMF_CONVERTER_LOSS_OTHER_VIDEO, XMF_CONVERTER_LOSS_SOUND, XMF_CONVERTER_LOSS_TAGS,
-    XMF_CONVERTER_LOSS_TEXT, XMF_CONVERTER_LOSS_TRANSPARENCY,
+    XMF_CONVERTER_FORMAT_MATROSKA, XMF_CONVERTER_FORMAT_MP4, XMF_CONVERTER_FORMAT_WEBM, XMF_CONVERTER_LOSS_ATTACHMENTS,
+    XMF_CONVERTER_LOSS_CHAPTERS, XMF_CONVERTER_LOSS_COLORS, XMF_CONVERTER_LOSS_OTHER_VIDEO, XMF_CONVERTER_LOSS_SOUND,
+    XMF_CONVERTER_LOSS_TAGS, XMF_CONVERTER_LOSS_TEXT, XMF_CONVERTER_LOSS_TRANSPARENCY,
 };
 
 use crate::xmf::decoder::DecodeError;
@@ -49,7 +49,7 @@ impl fmt::Display for ConverterError {
         f.write_str(match self {
             Self::File(_) => "failed to read the recording, or to write the new one",
             Self::Picture(_) => "failed to convert the pictures",
-            Self::Format => "WebM files cannot have H.264: use a name that ends with .mp4, or another codec",
+            Self::Format => "WebM files cannot have H.264: use a name that ends with .mp4 or .mkv, or another codec",
             Self::Cancelled => "the conversion was cancelled",
         })
     }
@@ -73,7 +73,7 @@ impl ConverterError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ConverterFormat {
-    /// The name of the new file tells it: MP4 for `.mp4` and `.m4v`, and WebM for `.webm`.
+    /// The name of the new file tells it: MP4 for `.mp4` and `.m4v`, WebM for `.webm`, and Matroska for `.mkv`.
     ///
     /// With another name, it is MP4 for H.264, and WebM for the other codecs.
     #[default]
@@ -82,6 +82,11 @@ pub enum ConverterFormat {
     WebM,
     /// MP4. Fewer players know VP8, VP9 and AV1 in MP4 than H.264.
     Mp4,
+    /// Matroska, which can have all the codecs.
+    ///
+    /// It keeps everything that the recording has: several sounds in any codec, all kinds of texts, chapters, tags and attached files.
+    /// Browsers and the players of phones often do not play it.
+    Matroska,
 }
 
 /// What the new file cannot have. See [`Converter::losses`].
@@ -98,7 +103,8 @@ pub struct ConverterLosses {
     pub transparency: bool,
     /// A part of the colors: the new video has 8 bits, and only VP9 can have the color of each pixel (4:4:4).
     pub colors: bool,
-    /// The files that are attached to a Matroska file.
+    /// The files that are attached to a Matroska file, or the covers of an MP4 file. Another Matroska file keeps them all. An MP4 file
+    /// keeps those that are pictures (JPEG, PNG or BMP), as covers, up to 16 MiB.
     pub attachments: bool,
 }
 
@@ -119,9 +125,9 @@ impl ConverterLosses {
 }
 
 /// Encodes the video of a recording again with another codec, and copies the rest: for example VP8 in WebM to H.264 in MP4, or to
-/// AV1 in WebM or MP4.
+/// AV1 in WebM, MP4 or Matroska.
 ///
-/// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (also H.264). Each picture loses some quality, as with any encoder. All the
+/// It reads a WebM or Matroska file, or an MP4 file, with VP8, VP9, AV1 or H.264. Each picture loses some quality, as with any encoder. All the
 /// pictures are kept, with their times.
 ///
 /// # Examples
@@ -155,7 +161,7 @@ pub struct Converter {
 unsafe impl Send for Converter {}
 
 impl Converter {
-    /// Opens a WebM or MP4 file. Its content tells which one it is, and not its name.
+    /// Opens a WebM, Matroska or MP4 file. Its content tells which one it is, and not its name.
     ///
     /// It cannot be encrypted: [`webm_change_key`](crate::xmf::encryption::webm_change_key) makes a copy without encryption.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConverterError> {
@@ -182,6 +188,7 @@ impl Converter {
             ConverterFormat::Auto => XMF_CONVERTER_FORMAT_AUTO,
             ConverterFormat::WebM => XMF_CONVERTER_FORMAT_WEBM,
             ConverterFormat::Mp4 => XMF_CONVERTER_FORMAT_MP4,
+            ConverterFormat::Matroska => XMF_CONVERTER_FORMAT_MATROSKA,
         };
         // SAFETY: The converter is valid.
         accepted(unsafe { XmfConverter_SetFormat(self.ptr, format) })
@@ -227,6 +234,9 @@ impl Converter {
     /// MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the
     /// rest, such as chapters and subtitles. From an MP4 file, only the same can be copied, also to WebM. Old Apple devices do not
     /// play Opus in MP4 files: they show the video without sound, and this is not a loss here.
+    ///
+    /// WebM files cannot have attached files or covers, nor subtitles of another kind than WebVTT, such as SRT. Matroska files can have all
+    /// this: they only lose the transparency, some of the colors, and the tracks of an MP4 file that have no place there.
     ///
     /// This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events of more than
     /// 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.

@@ -2,15 +2,18 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
-use xmf_mp4::{Frames, MovieHeader, Recording};
+use xmf_mp4::{DecoderConfig, Frames, MovieHeader, Recording};
 use xmf_webm::{
     BlockAddition, CodecId, Dimensions, FrameCipher, Packet, Reader, SegmentHeader, Track, TrackNumber, TrackSettings,
+    UnsupportedTracks,
 };
 
+use super::attached::AttachedFiles;
 use super::extras::{add_to_webm, event_to_cue, ExtraTracks, ForeignTracks, Mp4Extras, EVENT_DURATION_NS};
 use super::{FileHeader, Loss, Rewrite, RewriteError};
+use crate::repackage::MatroskaPlan;
 use crate::source::InputFile;
-use crate::{Colors, Container, Error, FileSource, VideoCodec};
+use crate::{Colors, Container, Error, FileSource, MatroskaOptions, RepackageError, VideoCodec};
 
 /// ID of the data that has the transparency of a picture.
 pub(crate) const LAYER_ID: u64 = 1;
@@ -56,43 +59,109 @@ enum Source {
     WebM {
         reader: Box<Reader<InputFile>>,
         video: TrackNumber,
+        /// Whether this gives everything, for a Matroska file.
+        is_complete: bool,
+        /// For H.264, which does not have start codes in these files.
+        h264: Option<DecoderConfig>,
     },
     Mp4 {
         file: FileSource,
         frames: Box<Frames<InputFile>>,
         header: Box<MovieHeader>,
-        /// What the other tracks would be in a WebM file.
+        /// What the tracks would be in a WebM file. Only the number of the video has a meaning.
         extras: Box<SegmentHeader>,
+        video: TrackNumber,
         extra_tracks: ExtraTracks,
+        /// Gives all the other tracks instead, for a Matroska file.
+        others: Option<Box<MovieTracks>>,
     },
+}
+
+/// All the tracks of an MP4 file except its video, as in a Matroska file.
+#[derive(Debug)]
+struct MovieTracks {
+    reader: xmf_mp4::file::Reader<InputFile>,
+    plan: MatroskaPlan,
+}
+
+impl MovieTracks {
+    fn open(source: &FileSource, video: u32) -> Result<(Self, TrackNumber), RewriteError> {
+        let file = source.open().map_err(Error::Open)?;
+        let mut reader = xmf_mp4::file::Reader::new(file).map_err(Error::Mp4)?;
+        let options = MatroskaOptions {
+            unsupported: UnsupportedTracks::LeaveOut,
+            ..MatroskaOptions::default()
+        };
+        let plan = MatroskaPlan::with_video(&mut reader, options, Some(video))?;
+        let video = plan.replaced_track().ok_or(Error::NoVideo)?;
+        Ok((Self { reader, plan }, video))
+    }
 }
 
 impl Input {
     pub(crate) fn open(source: &FileSource) -> Result<Self, RewriteError> {
+        Self::open_for(source, false)
+    }
+
+    /// Opens a recording for a copy. A Matroska file can have all its tracks. The others only have those that a WebM file can have.
+    pub(crate) fn open_for(source: &FileSource, is_matroska: bool) -> Result<Self, RewriteError> {
         let mut file = source.open().map_err(Error::Open)?;
         let container = Container::detect(&mut file)?;
         let copy = file.try_clone().map_err(Error::Open)?;
         let (codec, source) = match container {
-            Container::WebM => {
-                let reader = Reader::new(file).map_err(Error::Webm)?;
+            Container::WebM | Container::Matroska => {
+                let mut reader = if is_matroska {
+                    Reader::new_complete(file)
+                } else {
+                    Reader::new(file)
+                }
+                .map_err(Error::Webm)?;
                 let (video, codec) = find_video(&reader)?;
+                if let Some(encoding) = reader.track_encoding(video).filter(|_| is_matroska) {
+                    return Err(Error::Webm(xmf_webm::ParseError::Encoded { track: video, encoding }).into());
+                }
+                reader.keep_compressed_frames();
+                let h264 = match codec {
+                    VideoCodec::H264 => Some(h264_config(&reader, video).ok_or(Error::UnsupportedCodec)?),
+                    _ => None,
+                };
                 let reader = Box::new(reader);
-                (codec, Source::WebM { reader, video })
+                (
+                    codec,
+                    Source::WebM {
+                        reader,
+                        video,
+                        is_complete: is_matroska,
+                        h264,
+                    },
+                )
             }
             Container::Mp4 => {
                 let recording = Recording::parse(file).map_err(Error::Mp4)?;
                 let codec = VideoCodec::from_mp4(recording.codec()).ok_or(Error::UnsupportedCodec)?;
                 let header = movie_header(&recording);
-                let mut extras = SegmentHeader::new("");
-                let size = Dimensions::new(1, 1);
-                extras.add_track(Track::video(CodecId::Vp8, size))?; // Only for its number.
-                let extra_tracks = add_to_webm(&header, &mut extras)?;
+                let (extras, video, extra_tracks, others) = if is_matroska {
+                    let (others, video) = MovieTracks::open(source, recording.video_id())?;
+                    (
+                        others.plan.header.clone(),
+                        video,
+                        ExtraTracks::default(),
+                        Some(Box::new(others)),
+                    )
+                } else {
+                    let mut extras = SegmentHeader::new("");
+                    let video = extras.add_track(Track::video(CodecId::Vp8, Dimensions::new(1, 1)))?;
+                    let extra_tracks = add_to_webm(&header, &mut extras)?;
+                    (extras, video, extra_tracks, None)
+                };
                 let source = Source::Mp4 {
                     file: source.clone(),
                     frames: Box::new(recording.into_frames()),
                     header: Box::new(header),
                     extras: Box::new(extras),
+                    video,
                     extra_tracks,
+                    others,
                 };
                 (codec, source)
             }
@@ -136,7 +205,7 @@ impl Input {
     /// Returns the width and the height that the file tells.
     pub(crate) fn size(&self) -> (u32, u32) {
         match &self.source {
-            Source::WebM { reader, video } => match reader.header().track(*video).map(|track| &track.settings) {
+            Source::WebM { reader, video, .. } => match reader.header().track(*video).map(|track| &track.settings) {
                 Some(TrackSettings::Video(settings)) => (settings.size.width, settings.size.height),
                 _ => (0, 0),
             },
@@ -150,7 +219,10 @@ impl Input {
     pub(crate) fn duration_ns(&self) -> Option<u64> {
         match &self.source {
             Source::WebM { reader, .. } => reader.duration_ns(),
-            Source::Mp4 { frames, .. } => Some(frames.recording().duration_ns()),
+            Source::Mp4 { frames, others, .. } => {
+                let others_ns = others.as_ref().map_or(0, |others| others.reader.duration_ns());
+                Some(frames.recording().duration_ns().max(others_ns))
+            }
         }
     }
 
@@ -165,11 +237,22 @@ impl Input {
     /// Returns the tracks, as in a WebM file. Those of an MP4 file do not have the video.
     pub(crate) fn tracks(&self) -> BTreeMap<TrackNumber, Track> {
         let (header, skipped) = match &self.source {
-            Source::WebM { reader, .. } => (reader.header(), 0),
-            Source::Mp4 { extras, .. } => (&**extras, 1),
+            Source::WebM { reader, .. } => (reader.header(), None),
+            Source::Mp4 { extras, video, .. } => (&**extras, Some(*video)),
         };
         let numbers = (0..header.tracks.len()).filter_map(|index| header.track_number(index));
-        numbers.zip(header.tracks.iter().cloned()).skip(skipped).collect()
+        let tracks = numbers.zip(header.tracks.iter().cloned());
+        tracks.filter(|(number, _)| Some(*number) != skipped).collect()
+    }
+
+    /// Returns the files that are attached to the recording, if this was opened for a Matroska file.
+    pub(super) fn attached_files(&self, source: &FileSource) -> Result<AttachedFiles, RewriteError> {
+        match &self.source {
+            Source::WebM { reader, .. } => AttachedFiles::from_matroska(reader, source),
+            Source::Mp4 { others, .. } => Ok(others
+                .as_ref()
+                .map_or(AttachedFiles::None, |others| AttachedFiles::from_movie(&others.reader))),
+        }
     }
 
     /// Returns the header of a copy.
@@ -179,6 +262,11 @@ impl Input {
                 let header = xmf_webm::copy_header(reader).map_err(Error::Webm)?;
                 Ok(FileHeader::WebM(Box::new(header)))
             }
+            Source::Mp4 {
+                extras,
+                others: Some(_),
+                ..
+            } => Ok(FileHeader::WebM(extras.clone())),
             Source::Mp4 { header, .. } => Ok(FileHeader::Mp4(MovieHeader::clone(header))),
         }
     }
@@ -186,7 +274,7 @@ impl Input {
     /// Returns the colors that the file tells.
     pub(crate) fn colors(&self) -> Colors {
         match &self.source {
-            Source::WebM { reader, video } => match reader.header().track(*video).map(|track| &track.settings) {
+            Source::WebM { reader, video, .. } => match reader.header().track(*video).map(|track| &track.settings) {
                 Some(TrackSettings::Video(settings)) => Colors::from_webm(settings).unwrap_or(Colors::UNKNOWN),
                 _ => Colors::UNKNOWN,
             },
@@ -199,7 +287,7 @@ impl Input {
     /// Returns whether the file says that its first video is transparent.
     pub(crate) fn is_transparent(&self) -> bool {
         match &self.source {
-            Source::WebM { reader, video } => match reader.header().track(*video).map(|track| &track.settings) {
+            Source::WebM { reader, video, .. } => match reader.header().track(*video).map(|track| &track.settings) {
                 Some(TrackSettings::Video(settings)) => settings.has_alpha,
                 _ => false,
             },
@@ -210,7 +298,9 @@ impl Input {
     /// Returns what the file has and a copy cannot have.
     pub(crate) fn foreign_tracks(&self) -> ForeignTracks {
         match &self.source {
-            Source::WebM { .. } => ForeignTracks::default(),
+            Source::Mp4 { others: Some(_), .. } => ForeignTracks::default(),
+            Source::WebM { is_complete: true, .. } => ForeignTracks::default(),
+            Source::WebM { reader, .. } => ForeignTracks::find_in_matroska(reader),
             Source::Mp4 { file, frames, .. } => ForeignTracks::find(file, frames.recording()),
         }
     }
@@ -220,12 +310,13 @@ impl Input {
         let lost = self.foreign_tracks();
         let reasons = [
             (lost.video, Loss::OtherVideos, "there are several videos"),
-            (lost.sound, Loss::Sound, "this MP4 file has sound that cannot be copied"),
+            (lost.sound, Loss::Sound, "there is sound that cannot be copied"),
             (
                 lost.text || lost.chapters,
                 Loss::Text,
-                "this MP4 file has texts that cannot be copied",
+                "there are texts that cannot be copied",
             ),
+            (lost.attachments, Loss::Attachments, "there are attached files"),
         ];
         for (is_lost, loss, reason) in reasons {
             if is_lost && !rewrite.accepts(loss) {
@@ -261,9 +352,12 @@ impl Input {
     ) -> Result<(), RewriteError> {
         let codec = self.codec;
         match &mut self.source {
-            Source::WebM { reader, video } => {
+            Source::WebM {
+                reader, video, h264, ..
+            } => {
                 reader.rewind();
                 let mut last_ns = 0;
+                let mut unpacked = Vec::new();
                 loop {
                     let packet = match reader.next_frame() {
                         Ok(Some(packet)) => packet,
@@ -276,11 +370,24 @@ impl Input {
                     };
                     let frame = packet.frame;
                     take(if frame.track == *video {
+                        let data = match h264 {
+                            Some(config) => {
+                                if frame.timestamp_ns < last_ns {
+                                    return Err(RewriteError::REORDERED);
+                                }
+                                if config.unpack(frame.data, frame.is_keyframe, &mut unpacked).is_none() {
+                                    take(InputPacket::Damage { lost_pictures: 1 })?;
+                                    continue;
+                                }
+                                &unpacked
+                            }
+                            None => frame.data,
+                        };
                         last_ns = frame.timestamp_ns.max(last_ns);
                         InputPacket::Video(VideoPacket {
-                            data: frame.data,
+                            data,
                             time_ns: last_ns,
-                            is_key_frame: frame.is_keyframe && codec.is_key_frame(frame.data),
+                            is_key_frame: frame.is_keyframe && codec.is_key_frame(data),
                             additions: packet.additions,
                         })
                     } else {
@@ -288,6 +395,11 @@ impl Input {
                     })?;
                 }
             }
+            Source::Mp4 {
+                frames,
+                others: Some(others),
+                ..
+            } => read_movie(frames, others, codec, take),
             Source::Mp4 {
                 frames, extra_tracks, ..
             } => {
@@ -339,6 +451,104 @@ impl Input {
     }
 }
 
+/// Gives the video of an MP4 file together with all its other tracks. Each packet comes before those that are later.
+fn read_movie(
+    frames: &mut Frames<InputFile>,
+    others: &mut MovieTracks,
+    codec: VideoCodec,
+    mut take: impl FnMut(InputPacket<'_>) -> Result<(), RewriteError>,
+) -> Result<(), RewriteError> {
+    for track in [xmf_mp4::Track::Audio, xmf_mp4::Track::Events] {
+        frames.set_track_enabled(track, false);
+    }
+    frames.rewind();
+    let mut video = MovieVideo {
+        frames,
+        codec,
+        data: Vec::new(),
+        next: None,
+    };
+    video.advance(&mut take)?;
+    let MovieTracks { reader, plan } = others;
+    plan.read_packets(reader, |packet| {
+        video.give_until(packet.frame.timestamp_ns, &mut take)?;
+        take(InputPacket::Other(packet))
+    })?;
+    video.give_until(u64::MAX, &mut take)
+}
+
+/// The video of an MP4 file, whose next packet is known.
+struct MovieVideo<'a> {
+    frames: &'a mut Frames<InputFile>,
+    codec: VideoCodec,
+    data: Vec<u8>,
+    /// The time of the next packet, and whether it is a key frame.
+    next: Option<(u64, bool)>,
+}
+
+impl MovieVideo<'_> {
+    /// Gives the packets up to a time.
+    fn give_until(
+        &mut self,
+        time_ns: u64,
+        take: &mut impl FnMut(InputPacket<'_>) -> Result<(), RewriteError>,
+    ) -> Result<(), RewriteError> {
+        while let Some((next_ns, is_key_frame)) = self.next.filter(|(next_ns, _)| *next_ns <= time_ns) {
+            take(InputPacket::Video(VideoPacket {
+                data: &self.data,
+                time_ns: next_ns,
+                is_key_frame,
+                additions: &[],
+            }))?;
+            self.advance(take)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the next packet, and tells which ones are damaged.
+    fn advance(
+        &mut self,
+        take: &mut impl FnMut(InputPacket<'_>) -> Result<(), RewriteError>,
+    ) -> Result<(), RewriteError> {
+        loop {
+            match self.frames.next_frame() {
+                Ok(Some(frame)) if frame.track == xmf_mp4::Track::Video => {
+                    self.data.clear();
+                    self.data.extend_from_slice(frame.data);
+                    let is_key_frame = frame.is_keyframe && self.codec.is_key_frame(frame.data);
+                    self.next = Some((frame.timestamp_ns, is_key_frame));
+                    return Ok(());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    self.next = None;
+                    return Ok(());
+                }
+                Err(xmf_mp4::ParseError::Invalid { .. }) => take(InputPacket::Damage { lost_pictures: 1 })?,
+                Err(error) => return Err(Error::Mp4(error).into()),
+            }
+        }
+    }
+}
+
+impl From<RepackageError> for RewriteError {
+    fn from(error: RepackageError) -> Self {
+        match error {
+            RepackageError::Open(error) => Error::Open(error).into(),
+            RepackageError::ReadMatroska(error) => Error::Webm(error).into(),
+            RepackageError::ReadMp4(error) => Error::Mp4(error).into(),
+            RepackageError::Write(error) => Self::Webm(error),
+            RepackageError::TooLarge => Self::Unsupported("the copy would be too large"),
+            _ => Self::Unsupported("the tracks cannot be copied"),
+        }
+    }
+}
+
+/// Returns the configuration of an H.264 track.
+fn h264_config(reader: &Reader<InputFile>, video: TrackNumber) -> Option<DecoderConfig> {
+    DecoderConfig::parse(reader.header().track(video)?.codec_private.as_deref()?)
+}
+
 /// Returns the header of a copy of an MP4 file.
 fn movie_header(recording: &Recording<InputFile>) -> MovieHeader {
     let mut video = xmf_mp4::VideoTrack::new(recording.codec());
@@ -357,6 +567,6 @@ fn find_video(reader: &Reader<InputFile>) -> Result<(TrackNumber, VideoCodec), E
     let header = reader.header();
     let index = header.tracks.iter().position(Track::is_video).ok_or(Error::NoVideo)?;
     let track = header.track_number(index).ok_or(Error::NoVideo)?;
-    let codec = VideoCodec::from_webm(&header.tracks[index].codec_id).ok_or(Error::UnsupportedCodec)?;
+    let codec = VideoCodec::from_matroska(&header.tracks[index].codec_id).ok_or(Error::UnsupportedCodec)?;
     Ok((track, codec))
 }

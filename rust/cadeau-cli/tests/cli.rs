@@ -1377,15 +1377,28 @@ fn recordings_can_have_another_codec() {
             ("vp9", "b.mp4"),
             ("av1", "b.m4v"),
             ("h264", "b.mp4"),
+            ("av1", "b.mkv"),
+            ("h264", "b.mkv"),
         ] {
             let output = folder.path(name);
             let result = to_file("convert", &path, &output, &["--codec", to, "--force"]);
             result.check_success();
             assert_eq!(result.stdout, "", "{from} to {to}");
             let info = with_file("info", &output, &["--json"]).stdout;
-            assert!(info.contains(&format!("\"codec\": \"{to}\"")), "{from} to {to}: {info}");
+            let codec = if (to, name) == ("h264", "b.mkv") {
+                "V_MPEG4/ISO/AVC"
+            } else {
+                to
+            };
+            assert!(
+                info.contains(&format!("\"codec\": \"{codec}\"")),
+                "{from} to {to}: {info}"
+            );
             let is_mp4 = fs::read(&output).unwrap()[4..8] == *b"ftyp";
-            assert_eq!(is_mp4, name != "b.webm", "{from} to {to}, {name}");
+            let is_matroska = info.contains("\"container\": \"matroska\"");
+            let kind = (is_mp4, is_matroska);
+            let expected = (name.contains(".m4v") || name.contains(".mp4"), name == "b.mkv");
+            assert_eq!(kind, expected, "{from} to {to}, {name}");
             check_picture(&folder, &output, "1.4", |_, _| recordings::level(7));
             check_picture(&folder, &output, "3.8", |_, _| recordings::level(19));
         }
@@ -1400,6 +1413,7 @@ fn recordings_can_have_another_codec() {
         (&["--format", "mp4"], true),
         (&["--format", "MP4", "--codec", "vp9"], true),
         (&["--format", "webm", "--codec", "av1"], false),
+        (&["--format", "mkv"], false),
     ] {
         to_file("convert", &path, &output, &[options, &["--force"]].concat()).check_success();
         assert_eq!(fs::read(&output).unwrap()[4..8] == *b"ftyp", is_mp4, "{options:?}");
@@ -1656,19 +1670,65 @@ fn a_time_can_be_silent() {
 }
 
 #[test]
+fn matroska_files_keep_the_other_tracks() {
+    let folder = Folder::new("convert-matroska");
+    let packets = recordings::encode(VideoCodec::Vp8);
+    let (mut header, video) = recordings::webm_header(VideoCodec::Vp8, &packets[0].data);
+    let mut sound = Track::audio(CodecId::from(b"A_AAC".to_vec()), 48_000.0, 2);
+    sound.codec_private = Some(vec![0x11, 0x90]);
+    let sound = header.add_track(sound).unwrap();
+    let text = header.add_track(Track::srt()).unwrap();
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    for packet in &packets {
+        muxer.write_frame(recordings::frame(video, packet)).unwrap();
+        for track in [sound, text] {
+            let mut other = Packet::new(recordings::frame(track, packet));
+            other.frame.is_keyframe = true;
+            other.frame.data = b"text";
+            other.duration_ns = Some(20 * MS).filter(|_| track == text);
+            muxer.write_packet(other).unwrap();
+        }
+    }
+    let input = folder.file("a.mkv", muxer.finalize().unwrap().get_ref());
+    let output = folder.path("b.mkv");
+    let result = to_file("convert", &input, &output, &[]);
+    result.check_success();
+    assert_eq!(result.stdout, "");
+    let info = with_file("info", &output, &[]).stdout;
+    for expected in ["Matroska", "V_MPEG4/ISO/AVC", "A_AAC", "S_TEXT/UTF8"] {
+        assert!(info.contains(expected), "{info}");
+    }
+    let result = to_file("convert", &output, &folder.path("b.mp4"), &[]);
+    result.check_success();
+    let lost = "The copy will not have:\n  the sound\n  the events, subtitles and other texts\n";
+    assert_eq!(result.stdout, lost);
+
+    // The copy of "hide" is a Matroska file too, without the subtitles.
+    let hidden = folder.path("hidden.mkv");
+    let options = ["--area", "32x32+0+0@0-1", "--drop-tracks"];
+    to_file("hide", &output, &hidden, &options).check_success();
+    let info = with_file("info", &hidden, &[]).stdout;
+    assert!(
+        info.contains("Matroska") && info.contains("AAC") && !info.contains("S_TEXT/UTF8"),
+        "{info}"
+    );
+}
+
+#[test]
 fn some_recordings_must_be_copied_before() {
     let folder = Folder::new("before");
     let key = folder.file("key", KEY.as_bytes());
     let clear = folder.file("clear.webm", &full(VideoCodec::Vp8));
     let encrypted = folder.path("encrypted.webm");
     to_file("encrypt", &clear, &encrypted, &["--key", key.to_str().unwrap()]).check_success();
-    let matroska = folder.file("a.mkv", &matroska(&["V_VP8", "S_TEXT/UTF8"]));
+    let matroska = folder.file("a.mkv", &matroska(&["V_VP8", "A_AAC", "S_TEXT/UTF8"]));
     let output = folder.path("b.webm");
     for (command, options) in [("convert", &["--codec", "vp8"][..]), ("hide", &["--tags"])] {
         to_file(command, &encrypted, &output, options).check_failure(1, "is encrypted: use \"cadeau decrypt\" before");
-        to_file(command, &matroska, &output, options)
-            .check_failure(1, "it is a Matroska file, so use \"cadeau remux\"");
     }
+    to_file("convert", &matroska, &output, &["--codec", "vp8"])
+        .check_failure(1, "sound that WebM files cannot have, in A_AAC");
+    to_file("hide", &matroska, &output, &["--tags"]).check_failure(1, "\"--drop-tracks\" leaves them out");
     let (mut header, track) = recordings::webm_header(VideoCodec::Vp8, &[]);
     header.tracks[0].video_settings_mut().unwrap().has_alpha = true;
     let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
@@ -2293,16 +2353,16 @@ fn wrong_command_lines_give_errors() {
             "the name of the output ends as the one of another format",
         ),
         (
-            &["convert", "a", "-o", "b", "--codec", "av1", "--format", "mkv"],
-            "\"mkv\" is not one of the formats: webm and mp4",
+            &["convert", "a", "-o", "b", "--codec", "av1", "--format", "avi"],
+            "\"avi\" is not one of the formats: webm, mp4 and mkv",
         ),
         (
             &["convert", "a", "-o", "b", "--codec", "h264", "--format", "webm"],
-            "WebM files cannot have H.264: use a name that ends with .mp4, or another codec",
+            "WebM files cannot have H.264: use a name that ends with .mp4 or .mkv, or another codec",
         ),
         (
             &["convert", "a", "-o", "b.webm", "--codec", "h264"],
-            "WebM files cannot have H.264: use a name that ends with .mp4, or another codec",
+            "WebM files cannot have H.264: use a name that ends with .mp4 or .mkv, or another codec",
         ),
         (&["convert", "a", "-o", "b.mp4", "--quality", "0"], "from 1 to 10"),
         (&["convert", "a", "-o", "b.mp4", "--quality", "11"], "from 1 to 10"),

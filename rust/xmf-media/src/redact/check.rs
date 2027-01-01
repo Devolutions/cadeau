@@ -45,7 +45,7 @@ pub(super) fn check(
     let mut silence = SilentPacket::default();
     let has_texts = tracks.values().any(Track::is_text);
     let search = match Container::detect(&mut copy.open().map_err(Error::Open)?)? {
-        Container::WebM => Search::webm(tracks.len(), has_texts, input.codec()),
+        Container::WebM | Container::Matroska => Search::webm(tracks.len(), has_texts, input.codec()),
         Container::Mp4 => Search::Mp4 { has_texts },
     };
     let mut has_swallowed = false;

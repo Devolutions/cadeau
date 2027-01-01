@@ -2,10 +2,12 @@ use core::fmt;
 use core::time::Duration;
 use std::error;
 
+use xmf_mp4::FramePacker;
 use xmf_webm::{Av1Config, CodecId, Dimensions, Track, Vp9Config};
 
 use xmf_color::Range;
 
+use crate::codec::H264_ID;
 use crate::{Chroma, Colors, EncoderInput, VideoCodec};
 
 /// Settings of a [`VideoEncoder`].
@@ -125,6 +127,25 @@ pub fn webm_track(codec: VideoCodec, size: Dimensions, first_picture: &[u8], col
         VideoCodec::Av1 => Track::av1(&Av1Config::from_packet(first_picture)?),
         VideoCodec::H264 => return None,
     };
+    if let Some(video) = track.video_settings_mut() {
+        video.colour = colors.to_webm();
+    }
+    Some(track)
+}
+
+/// Returns the track of a Matroska file for a video, which can also be H.264. `first_picture` is its first packet, from the encoder.
+pub(crate) fn matroska_track(
+    codec: VideoCodec,
+    size: Dimensions,
+    first_picture: &[u8],
+    colors: Colors,
+) -> Option<Track> {
+    if codec != VideoCodec::H264 {
+        return webm_track(codec, size, first_picture, colors);
+    }
+    let config = FramePacker::new().pack(first_picture, true, &mut Vec::new()).ok()??;
+    let mut track = Track::video(CodecId::Other(H264_ID.to_vec()), size);
+    track.codec_private = Some(config);
     if let Some(video) = track.video_settings_mut() {
         video.colour = colors.to_webm();
     }

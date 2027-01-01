@@ -351,9 +351,14 @@ ulong realStart = XmfWebMEditor.Cut(path, outputPath, 5 * Second, 8 * Second);
 lose some quality, and a long recording takes minutes, although several threads share it: `SetThreads` limits their number. An encrypted
 recording must be decrypted first.
 
-The name of the new file tells its format, unless `SetFormat` chooses it. `.mp4` works with all the codecs, although fewer players know VP8,
-VP9 and AV1 there than H.264. `.webm` works with all but H.264. MP4 files cannot have chapters, subtitles or a second sound, so ask before it
-is too late. Their sound is in Opus, which old Apple devices do not play in MP4 files.
+The name of the new file tells its format, unless `SetFormat` chooses it: `.mp4` and `.m4v` give MP4, `.webm` gives WebM, and `.mkv` gives
+Matroska. With another name, H.264 goes to MP4, and the other codecs to WebM. `.mp4` works with all the codecs, although fewer players know VP8,
+VP9 and AV1 there than H.264. `.webm` works with all but H.264. MP4 files cannot have chapters, subtitles or a second sound, and WebM files
+no covers, so ask before it is too late. Their sound is in Opus, which old Apple devices do not play in MP4 files.
+
+`.mkv` makes a Matroska file, which works with all the codecs and keeps everything else: several sounds in any codec, subtitles of any kind,
+chapters, tags and attached files. Browsers and phones often do not play it. To keep the video as it is too, see
+[Change the container](#change-the-container).
 
 ```c
 XmfConverter* converter = XmfConverter_Open(path, &error);
@@ -460,7 +465,8 @@ if (redactor.RemainingTexts > 0)
 - The original does not change. Delete it if nobody must see it, with the thumbnails, clips and copies made before.
 - Texts of this time stay unless you remove them with `XmfRedactor_RemoveTexts`. `XmfRedactor_RemoveTags` removes the title and the tags.
 - Transparent pictures are refused, unless you call `XmfRedactor_DropTransparency`. A canvas that a browser recorded is accepted if it is opaque.
-- MP4 files with sound in AAC, subtitles or chapters are refused, unless you call `XmfRedactor_DropTracks`. The copy does not have them.
+- MP4 files with sound in AAC, subtitles, chapters or covers are refused, unless you call `XmfRedactor_DropTracks`. The copy does not have them. It is the
+  same for Matroska files with attached files or SRT subtitles.
 - The sound stays, unless you make it silent with `XmfRedactor_SilenceSound`. The same content at another time or place on the screen stays.
 - During the time of an area, pictures where nothing else changes are left out, since their number would tell the length of a password. Faint
   changes, such as a highlight under the mouse, are only shown with the next picture. A few such pictures can stay, and more with VP8 at the lowest quality.

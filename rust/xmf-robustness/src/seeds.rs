@@ -12,7 +12,7 @@ use xmf_opus::{Channels, SampleRate, StreamHeader};
 use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
 use xmf_webm::{
     Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, FrameHasher, FrameSigner,
-    Muxer, Packet, SegmentHeader, SignatureVerifier, Tag, TextCue, TextKind, Track, Vp9Config,
+    Muxer, Packet, Reader, SegmentHeader, SignatureVerifier, Tag, TextCue, TextKind, Track, Vp9Config,
 };
 
 use crate::input::PacketWriter;
@@ -1418,7 +1418,69 @@ pub(crate) fn media_convert() -> Vec<Seed> {
             starts: vec![0, options.len()],
         });
     }
+    // Matroska files, from the same formats and from themselves.
+    let files = meetings(100 * MS);
+    let others = [&files[0], &files[6]].map(|file| to_full_matroska(file));
+    for (file, kind) in files.iter().take(4).chain(&others).zip([12, 15, 13, 12, 13, 12]) {
+        seeds.push(Seed {
+            data: [&[kind, 4, 60], &file[..]].concat(),
+            starts: vec![0, 3],
+        });
+    }
     seeds
+}
+
+/// Copies a recording to a Matroska file, with a subtitle in SRT, a sound in another codec, a cover and an empty file.
+fn to_full_matroska(file: &[u8]) -> Vec<u8> {
+    let file = if file.get(4..8) == Some(b"ftyp") {
+        let mut reader = xmf_mp4::file::Reader::new(Cursor::new(file)).expect("the seed is valid");
+        let options = xmf_media::MatroskaOptions::default();
+        let copy = xmf_media::movie_to_matroska(&mut reader, Cursor::new(Vec::new()), options);
+        copy.expect("the seed is valid").0.into_inner()
+    } else {
+        file.to_vec()
+    };
+    let mut reader = Reader::new_complete(Cursor::new(&file)).expect("the seed is valid");
+    let mut header = xmf_webm::copy_header(&mut reader).expect("the seed is valid");
+    header.is_matroska = true;
+    let text = header.add_track(Track::srt()).expect("the track is valid");
+    let sound = Track::audio(CodecId::from(b"A_AAC".to_vec()), 48_000.0, 2);
+    let sound = header.add_track(sound).expect("the track is valid");
+    let mut writer =
+        xmf_webm::CopyWriter::new(Cursor::new(Vec::new()), with_uids(header)).expect("the header is valid");
+    let attachments = [1500, 0].map(|size| {
+        let mut attachment = xmf_webm::Attachment::new("cover.bmp", "image/bmp", size);
+        attachment.uid = Some(size + 1);
+        attachment
+    });
+    let read = |index: usize, offset: u64, buffer: &mut [u8]| {
+        let rest = attachments[index].size.saturating_sub(offset);
+        let len = buffer.len().min(usize::try_from(rest).unwrap_or(0));
+        for (byte, position) in buffer[..len].iter_mut().zip(offset..) {
+            *byte = if position % 2 == 0 { b'B' } else { b'M' };
+        }
+        Ok(len)
+    };
+    writer
+        .write_attachments(&attachments, read)
+        .expect("memory does not fail");
+    while let Some(packet) = reader.next_frame().expect("the seed is valid") {
+        let time_ns = packet.frame.timestamp_ns;
+        writer.write(packet).expect("the packet is valid");
+        for track in [text, sound] {
+            let mut other = Packet::new(Frame {
+                track,
+                timestamp_ns: time_ns,
+                is_keyframe: true,
+                discard_padding_ns: None,
+                data: b"text",
+            });
+            other.duration_ns = (track == text).then_some(10 * MS);
+            writer.write(other).expect("the packet is valid");
+        }
+    }
+    let end_ns = reader.duration_ns().unwrap_or(0);
+    writer.finish(end_ns).expect("memory does not fail").into_inner()
 }
 
 pub(crate) fn media_still() -> Vec<Seed> {

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use xmf_media::{Container, Error, Preview};
-use xmf_webm::{Reader, Track};
+use xmf_webm::{CodecId, Reader, Track, TrackSettings};
 
 use crate::failure::Failure;
 use crate::key::Key;
@@ -49,20 +49,25 @@ pub(crate) fn check_webm(path: &Path, action: &str) -> Result<(), Failure> {
     }
 }
 
-/// Fails if the file is Matroska. Without this, its tracks that WebM cannot have would be lost without telling it.
-pub(crate) fn check_not_matroska(path: &Path, action: &str) -> Result<(), Failure> {
+/// Fails if the file is Matroska with sound that WebM files cannot have. The library keeps this sound, so the copy would still be Matroska.
+pub(crate) fn check_sound_for_webm(path: &Path) -> Result<(), Failure> {
     let (file, container) = open(path)?;
     if container != Container::WebM {
         return Ok(());
     }
     let reader = Reader::new(file).map_err(|error| Failure::read(path, &error))?;
-    if reader.is_matroska() {
-        return Err(Failure::Work(format!(
-            "{} cannot be {action}: it is a Matroska file, so use \"cadeau remux\" before to make a .webm file",
-            quoted(path)
-        )));
-    }
-    Ok(())
+    let other = reader.header().tracks.iter().find(|track| {
+        let is_usual = matches!(track.codec_id, CodecId::Opus | CodecId::Vorbis);
+        matches!(track.settings, TrackSettings::Audio(_)) && !is_usual
+    });
+    let Some(other) = other.filter(|_| reader.is_matroska()) else {
+        return Ok(());
+    };
+    Err(Failure::Work(format!(
+        "{} cannot be converted to WebM: it has sound that WebM files cannot have, in {}, so use a name that ends with .mkv",
+        quoted(path),
+        String::from_utf8_lossy(other.codec_id.as_bytes()).escape_debug()
+    )))
 }
 
 /// Tells whether a file has a track of signatures. If it cannot be read, the command itself says it.

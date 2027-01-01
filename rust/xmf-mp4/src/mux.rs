@@ -515,7 +515,12 @@ impl<W: Write> Muxer<W> {
     fn encode_description(&self, video: &TrackHeader) -> Vec<u8> {
         let others = self.extra_tracks().map(|track| &track.header);
         let tracks: Vec<_> = [video].into_iter().chain(others).collect();
-        encode_fragmented_movie(&tracks, &self.header.tags, encode_date(self.header.date_utc_ns))
+        encode_fragmented_movie(
+            &tracks,
+            &self.header.tags,
+            &self.header.covers,
+            encode_date(self.header.date_utc_ns),
+        )
     }
 
     fn write_video(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
@@ -854,8 +859,13 @@ impl<W: Write> Muxer<W> {
             .into_iter()
             .chain(others.map(|track| (&track.header, &track.index)))
             .collect();
-        let mut movie = encode_movie(&tracks, &self.header.tags, encode_date(self.header.date_utc_ns))
-            .ok_or(MuxError::TooManyFrames)?;
+        let mut movie = encode_movie(
+            &tracks,
+            &self.header.tags,
+            &self.header.covers,
+            encode_date(self.header.date_utc_ns),
+        )
+        .ok_or(MuxError::TooManyFrames)?;
         movie[4..8].copy_from_slice(&kind::FREE);
         let movie_offset = self.position;
         self.write(&movie)?;

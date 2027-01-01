@@ -1,5 +1,6 @@
 //! Copies of recordings with other pictures.
 
+mod attached;
 mod buffer;
 mod copy_encoder;
 mod error;
@@ -20,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use attached::AttachedFiles;
+pub(crate) use attached::Covers;
 pub use buffer::{PictureBuffer, PictureFormat};
 pub use copy_encoder::CopyEncoder;
 pub use error::RewriteError;
@@ -51,6 +54,21 @@ pub trait Rewrite {
     /// Tells whether groups that follow each other have the same encoder, as when everything is encoded. The encoder then chooses
     /// where the next key frames are. Otherwise, each group has its own encoder, and starts with a key frame.
     fn keeps_encoder(&self) -> bool {
+        false
+    }
+
+    /// Tells whether the copy is a Matroska file with everything that the recording has: several sounds, all kinds of texts, all the
+    /// chapters, and attached files. This is asked before all the rest.
+    ///
+    /// The [header](Self::header) is then always [`FileHeader::WebM`], also for an MP4 file, with a video track whose codec has to be
+    /// replaced. H.264 is possible. Otherwise, a copy has only what a WebM file can have.
+    fn is_matroska(&self) -> bool {
+        false
+    }
+
+    /// Tells whether an MP4 file gets the pictures that programs show for the recording: the covers of an MP4 file, or the attached
+    /// pictures of a Matroska file. They can show a part of the recording, and do not go through [`change`](Self::change).
+    fn keeps_covers(&self) -> bool {
         false
     }
 
@@ -194,8 +212,11 @@ pub enum Loss {
     OtherVideos,
     /// An MP4 file of another program has sound that is not Opus, or several ones. This does not depend on the pictures.
     Sound,
-    /// An MP4 file of another program has subtitles, chapters or other texts. This does not depend on the pictures.
+    /// An MP4 file of another program has subtitles, chapters or other texts, or a Matroska file has texts that WebM does not have, such as
+    /// SRT. This does not depend on the pictures.
     Text,
+    /// A Matroska file has attached files. This does not depend on the pictures.
+    Attachments,
 }
 
 /// How much of the work is done.
@@ -276,13 +297,14 @@ pub fn rewrite_file(
     rewrite: &mut impl Rewrite,
 ) -> Result<Summary, RewriteError> {
     let output = output.as_ref();
-    let mut input = Input::open(&input.into())?;
+    let source = input.into();
+    let mut input = Input::open_for(&source, rewrite.is_matroska())?;
     let plan = Plan::new(&mut input, rewrite)?;
     input.check_is_other(output)?;
 
     // Until the end, the part is removed when this returns.
     let (file, mut part) = PartFile::create(output).map_err(RewriteError::Create)?;
-    let summary = write_copy(&mut input, plan, OutputFile::File(file), rewrite)?;
+    let summary = write_copy((&source, &mut input), plan, OutputFile::File(file), rewrite)?;
     rewrite.check(&FileSource::from(&part.path), &summary)?;
     replace(&part.path, output).map_err(RewriteError::Create)?;
     part.is_complete = true;
@@ -302,10 +324,11 @@ pub fn rewrite_to<W: Read + Write + Seek + Send + 'static>(
     output: W,
     rewrite: &mut impl Rewrite,
 ) -> Result<(W, Summary), RewriteError> {
-    let mut input = Input::open(&input.into())?;
+    let source = input.into();
+    let mut input = Input::open_for(&source, rewrite.is_matroska())?;
     let plan = Plan::new(&mut input, rewrite)?;
     let output = SharedFile::new(output);
-    let summary = write_copy(&mut input, plan, OutputFile::from_shared(&output), rewrite)?;
+    let summary = write_copy((&source, &mut input), plan, OutputFile::from_shared(&output), rewrite)?;
     rewrite.check(&FileSource::from_shared(&output), &summary)?;
     let output = output.into_inner().ok_or_else(|| {
         // `check` can keep the source.
@@ -315,14 +338,21 @@ pub fn rewrite_to<W: Read + Write + Seek + Send + 'static>(
 }
 
 fn write_copy<R: Rewrite>(
-    input: &mut Input,
+    (source, input): (&FileSource, &mut Input),
     plan: Plan,
     output: OutputFile,
     rewrite: &mut R,
 ) -> Result<Summary, RewriteError> {
     let header = input.header()?;
     let extra_tracks = input.extra_tracks();
-    let writer = Output::new(BufWriter::new(output), header, extra_tracks);
+    let files = if rewrite.is_matroska() {
+        input.attached_files(source)?
+    } else if rewrite.keeps_covers() {
+        AttachedFiles::Covers(Covers::read(source)?.covers)
+    } else {
+        AttachedFiles::None
+    };
+    let writer = Output::new(BufWriter::new(output), header, extra_tracks, files);
     let parts = rewrite.parts();
     match parts.filter(|_| plan.groups.iter().all(|planned| planned.is_encoded)) {
         Some(parts) => parts::run(&parts, rewrite, &plan, input, writer),

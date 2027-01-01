@@ -203,7 +203,8 @@ const checks = {
   },
 
   async convert({ module, open, copy, add }) {
-    for (const [name, codec, format] of [...["vp8", "vp9", "av1", "h264"].map((codec) => [codec, codec]), ["vp9-mp4", "vp9", "mp4"]]) {
+    const formats = [["vp9-mp4", "vp9", "mp4"], ["h264-mkv", "h264", "mkv"]];
+    for (const [name, codec, format] of [...["vp8", "vp9", "av1", "h264"].map((codec) => [codec, codec]), ...formats]) {
       await copy(`convert-${name}`, async (output) => {
         let last = 0;
         const progress = (done) => {

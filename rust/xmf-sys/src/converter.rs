@@ -10,6 +10,7 @@ pub const XMF_CONVERTER_FORMAT_AUTO: u32 = 0;
 /// WebM cannot have H.264.
 pub const XMF_CONVERTER_FORMAT_WEBM: u32 = 1;
 pub const XMF_CONVERTER_FORMAT_MP4: u32 = 2;
+pub const XMF_CONVERTER_FORMAT_MATROSKA: u32 = 3;
 
 pub const XMF_CONVERTER_LOSS_SOUND: u32 = 1;
 /// Events, subtitles and other texts.

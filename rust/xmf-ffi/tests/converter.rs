@@ -206,9 +206,9 @@ fn the_name_or_the_option_tells_the_format() {
     for codec in CODECS {
         assert!(unsafe { XmfConverter_SetCodec(converter.0, codec) });
         let usual = if codec == H264 { 2 } else { 1 };
-        for (name, named) in [("webm", 1), ("mp4", 2), ("other", usual)] {
+        for (name, named) in [("webm", 1), ("mp4", 2), ("mkv", 3), ("other", usual)] {
             let output = TempFile::new(&format!("format-{codec}.{name}"));
-            for format in 0..=2 {
+            for format in 0..=3 {
                 assert!(unsafe { XmfConverter_SetFormat(converter.0, format) });
                 let expected = if format == 0 { named } else { format };
                 let result = converter.run(&output, |_| true);
@@ -220,6 +220,9 @@ fn the_name_or_the_option_tells_the_format() {
                 assert_eq!(result, 0, "{codec}, {name}, {format}");
                 let start = fs::read(&output.0).unwrap()[4..8].to_vec();
                 assert_eq!(start == b"ftyp", expected == 2, "{codec}, {name}, {format}");
+                let reader = Reader::new(fs::File::open(&output.0).unwrap());
+                let is_matroska = reader.is_ok_and(|reader| reader.is_matroska());
+                assert_eq!(is_matroska, expected == 3, "{codec}, {name}, {format}");
                 count(&output, codec);
                 fs::remove_file(&output.0).unwrap();
             }
@@ -265,7 +268,7 @@ fn wrong_arguments_are_refused() {
 
         let converter = Converter::open(&input).unwrap();
         assert!(!XmfConverter_SetCodec(converter.0, 4));
-        assert!(!XmfConverter_SetFormat(converter.0, 3));
+        assert!(!XmfConverter_SetFormat(converter.0, 4));
         assert!(!XmfConverter_SetQuality(converter.0, 0));
         assert!(!XmfConverter_SetQuality(converter.0, 11));
         assert!(!XmfConverter_SetFrameRate(converter.0, 0));

@@ -318,7 +318,11 @@ pub(crate) fn convert(data: &[u8]) {
     let codecs = [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264];
     let kind = input.byte();
     let mut settings = ConverterSettings::new(codecs[usize::from(kind % 4)]);
-    settings.container = (kind / 4 % 2 == 1).then_some(Container::Mp4);
+    settings.container = match kind / 4 % 4 {
+        1 => Some(Container::Mp4),
+        3 => Some(Container::Matroska),
+        _ => None,
+    };
     let choice = input.byte();
     settings.quality = u32::from(choice % 10) + 1;
     let threads = NonZeroUsize::new(usize::from(choice / 10 % 4) + 1);
@@ -327,7 +331,9 @@ pub(crate) fn convert(data: &[u8]) {
         let Ok(mut converter) = Converter::open(original) else {
             return check_unchanged(copy);
         };
-        let _ = converter.losses(settings.codec, Container::Mp4);
+        for container in [Container::Mp4, Container::Matroska] {
+            let _ = converter.losses(settings.codec, container);
+        }
         let mut convert = |threads| {
             settings.threads = threads;
             let result = converter.run(copy, settings, |_| ControlFlow::Continue(()));
@@ -448,6 +454,6 @@ mod tests {
             count(redact, seeds::media_redact()),
             count(convert, seeds::media_convert()),
         );
-        assert_eq!(counts, (14, 21), "files are not copied any more");
+        assert_eq!(counts, (14, 27), "files are not copied any more");
     }
 }

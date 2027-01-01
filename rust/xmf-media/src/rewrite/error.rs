@@ -17,7 +17,7 @@ pub enum RewriteError {
     Webm(xmf_webm::MuxError),
     /// The MP4 file cannot be written.
     Mp4(xmf_mp4::MuxError),
-    /// The format of the new file cannot have its codec: WebM has no H.264.
+    /// The format of the new file cannot have its codec: only WebM with H.264 is not possible.
     Container,
     /// A picture cannot be encoded.
     Encode(EncodeError),
@@ -31,6 +31,8 @@ pub enum RewriteError {
 
 impl RewriteError {
     pub(crate) const SEVERAL_VIDEOS: Self = Self::Unsupported("there are several videos");
+    /// Only Matroska files give this: with MP4, the recording cannot be opened.
+    pub(super) const REORDERED: Self = Self::Unsupported("the pictures are not in the order of their times");
 }
 
 impl fmt::Display for RewriteError {
@@ -41,7 +43,7 @@ impl fmt::Display for RewriteError {
             Self::Create(_) => f.write_str("failed to create the copy"),
             Self::Webm(_) => f.write_str("failed to write the WebM file"),
             Self::Mp4(_) => f.write_str("failed to write the MP4 file"),
-            Self::Container => f.write_str("WebM files cannot have H.264: use MP4 or another codec"),
+            Self::Container => f.write_str("WebM files cannot have H.264: use MP4, Matroska or another codec"),
             Self::Encode(_) => f.write_str("failed to encode a picture"),
             Self::InputChanged => f.write_str("the recording changed while it was read"),
             Self::Cancelled => f.write_str("the copy was cancelled"),

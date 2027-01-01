@@ -39,7 +39,9 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         settings.threads = NonZeroUsize::new(threads);
     }
 
-    input::check_not_matroska(&path, "converted")?;
+    if container == Container::WebM {
+        input::check_sound_for_webm(&path)?;
+    }
     let mut converter = Converter::open(&path).map_err(|error| Failure::read_decrypted(&path, &error))?;
     let output = Output::create(output, Existing::from_force(args.has(FORCE.name)), &[&path])?;
     // This can take a long time, so people must have it before.
@@ -67,16 +69,18 @@ fn take_codec(args: &mut Args, output: &Path) -> Result<(VideoCodec, Container),
     let named = if is_named("mp4") || is_named("m4v") {
         Some(Container::Mp4)
     } else {
-        is_named("webm").then_some(Container::WebM)
+        let webm = is_named("webm").then_some(Container::WebM);
+        webm.or_else(|| is_named("mkv").then_some(Container::Matroska))
     };
     let format = match args.take(FORMAT.name) {
         None => None,
         Some(format) => match format.to_ascii_lowercase().to_str() {
             Some("webm") => Some(Container::WebM),
             Some("mp4") => Some(Container::Mp4),
+            Some("mkv") => Some(Container::Matroska),
             _ => {
                 let format = quoted(format.as_ref());
-                return Err(args.usage(&format!("{format} is not one of the formats: webm and mp4")));
+                return Err(args.usage(&format!("{format} is not one of the formats: webm, mp4 and mkv")));
             }
         },
     };
@@ -85,7 +89,7 @@ fn take_codec(args: &mut Args, output: &Path) -> Result<(VideoCodec, Container),
     }
     let container = format.or(named);
     let codec = match args.take(CODEC.name) {
-        None if container == Some(Container::Mp4) => VideoCodec::H264,
+        None if matches!(container, Some(Container::Mp4 | Container::Matroska)) => VideoCodec::H264,
         None => return Err(args.usage("the codec is needed, with \"--codec\"")),
         Some(codec) => match codec.to_ascii_lowercase().to_str() {
             Some("vp8") => VideoCodec::Vp8,
@@ -100,7 +104,9 @@ fn take_codec(args: &mut Args, output: &Path) -> Result<(VideoCodec, Container),
     };
     let container = container.unwrap_or_else(|| Container::for_output(None, codec));
     if !container.supports(codec) {
-        return Err(args.usage("WebM files cannot have H.264: use a name that ends with .mp4, or another codec"));
+        return Err(
+            args.usage("WebM files cannot have H.264: use a name that ends with .mp4 or .mkv, or another codec")
+        );
     }
     Ok((codec, container))
 }
@@ -117,7 +123,7 @@ fn write_losses(losses: &Losses, signatures: bool, stdout: &mut dyn Write) -> io
             losses.colors,
             "a part of the colors, which have more details in the recording",
         ),
-        (losses.attachments, "the attached files"),
+        (losses.attachments, "some attached files or covers"),
         (signatures, "the signatures"),
     ];
     let mut losses = losses.iter().filter(|(is_lost, _)| *is_lost).peekable();

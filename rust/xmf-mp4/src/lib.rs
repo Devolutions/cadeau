@@ -57,7 +57,7 @@ mod tags;
 mod vpx;
 
 pub use codec::{AudioCodec, Codec};
-pub use h264::DecoderConfig;
+pub use h264::{DecoderConfig, FramePacker};
 pub use header::{AudioTrack, Colour, Dimensions, MovieHeader, VideoTrack};
 pub use mux::{Frame, MuxError, Muxer, Track};
 pub use parse::ParseError;

@@ -554,8 +554,14 @@ RFC 8032 and FIPS 180-4.
 
 `XmfConverter_*` are new. They are the C interface of `Converter` in `xmf-media`, which is a `Rewrite` that encodes every group. Each part of the recording has its own encoder.
 
-- The new file is WebM or MP4. Its name tells which one, or `XmfConverter_SetFormat`; with another name, H.264 goes to MP4 and the others to
-  WebM. MP4 can have all four codecs, with the same packets as WebM. H.264 in WebM is refused before anything is written.
+- The new file is WebM, MP4 or Matroska. Its name tells which one, or `XmfConverter_SetFormat`; with another name, H.264 goes to MP4 and the
+  others to WebM. MP4 can have all four codecs, with the same packets as WebM. H.264 in WebM is refused before anything is written.
+- A Matroska file keeps all the tracks, chapters and attached files. From a WebM or Matroska file, `Reader::new_complete` gives them, and
+  compressed subtitles stay compressed. From an MP4 file, they are those of `movie_to_matroska` (`repackage/to_matroska.rs`), which gives all
+  the packets except those of the video. H.264 has the same form as in MP4: each key frame has its parameter sets.
+- The covers of an MP4 file, and the attached pictures of a Matroska file, become the covers of a new MP4 file. The redactor leaves them out,
+  since they can show what has to be hidden, and `XmfRedactor_DropTracks` must accept it.
+- H.264 is also read from Matroska files. Pictures that are not in the order of their times are refused, as in MP4 files.
 - The settings of the encoders are those of the recorder, but VP8 has a fixed speed, so that the same recording always gives the same file.
 - The samples go from the decoder to the encoder without a conversion, and the new file tells the same colors. When a recording tells
   nothing, the new file tells BT.709 with the full range, which is what older versions of the recorder wrote without telling it.
@@ -639,7 +645,8 @@ pictures are encoded again.
   each side are silent, since a decoder mixes the end of a packet with the next one. In an experiment with speech, the 20 ms after the silence
   had the hidden words at -27 dB without this, and -81 dB with it. The check of the copy finds the packets again.
 - Files that are encrypted or have several videos are refused: something would be lost, or stay, without a warning. So are MP4 files of other
-  programs with sound in AAC, a second sound, subtitles or chapters, unless `XmfRedactor_DropTracks` accepts to lose them.
+  programs with sound in AAC, a second sound, subtitles or chapters, unless `XmfRedactor_DropTracks` accepts to lose them. It is the
+  same for attached files and SRT subtitles of Matroska files.
 - Pictures with more than 8 bits are refused before the work starts, from the first one.
 - Transparent pictures are refused if there is an area, unless `XmfRedactor_DropTransparency` accepts to lose this. Chromium gives a layer
   with the transparency to each picture that it records from a canvas, also when all is opaque, so `XmfRedactor_Run` first decodes these

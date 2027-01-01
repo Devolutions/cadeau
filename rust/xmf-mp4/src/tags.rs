@@ -4,12 +4,16 @@
 //! iTunes, the only one that Windows reads. They are not in both, because FFmpeg would show them twice.
 
 use crate::boxes::{kind, put_box, put_full_box, put_u32, to_u32, FourCc};
+use crate::file::CoverFormat;
 
 /// Type of the names that can be anything, and of the handler that reads them.
 pub(crate) const NAME_SPACE: FourCc = *b"mdta";
 
 /// Type of the handler of the older form.
 pub(crate) const OLD_HANDLER: FourCc = *b"mdir";
+
+/// Kind of the covers, which are in the older form too.
+pub(crate) const COVER: FourCc = *b"covr";
 
 /// Type of a value in UTF-8.
 pub(crate) const TEXT: u32 = 1;
@@ -18,7 +22,7 @@ pub(crate) const TEXT: u32 = 1;
 pub(crate) const OLD_NAMES: [(&str, FourCc); 2] = [("TITLE", *b"\xA9nam"), ("COMMENT", *b"\xA9cmt")];
 
 /// Writes the boxes at the end of a `moov`. Each name is there once.
-pub(crate) fn put_tags(out: &mut Vec<u8>, tags: &[(String, String)]) {
+pub(crate) fn put_tags(out: &mut Vec<u8>, tags: &[(String, String)], covers: &[(CoverFormat, Vec<u8>)]) {
     let old_tags: Vec<_> = OLD_NAMES
         .iter()
         .filter_map(|(name, kind)| {
@@ -26,12 +30,21 @@ pub(crate) fn put_tags(out: &mut Vec<u8>, tags: &[(String, String)]) {
             Some((*kind, value))
         })
         .collect();
-    if !old_tags.is_empty() {
+    if !old_tags.is_empty() || !covers.is_empty() {
         // FFmpeg would expect the names of the other form after it, so this must come first.
         put_box(out, kind::UDTA, |out| {
             put_full_box(out, kind::META, 0, 0, |out| {
                 put_handler(out, OLD_HANDLER, *b"appl");
-                put_values(out, &old_tags);
+                put_box(out, kind::ILST, |out| {
+                    put_texts(out, &old_tags);
+                    if !covers.is_empty() {
+                        put_box(out, COVER, |out| {
+                            for (format, data) in covers {
+                                put_value(out, format.number(), data);
+                            }
+                        });
+                    }
+                });
             });
         });
     }
@@ -48,7 +61,7 @@ pub(crate) fn put_tags(out: &mut Vec<u8>, tags: &[(String, String)]) {
             });
             let numbers = (1u32..).map(u32::to_be_bytes);
             let values: Vec<_> = numbers.zip(tags.iter().map(|(_, value)| value)).collect();
-            put_values(out, &values);
+            put_box(out, kind::ILST, |out| put_texts(out, &values));
         });
     }
 }
@@ -62,16 +75,17 @@ pub(crate) fn put_handler(out: &mut Vec<u8>, handler: FourCc, manufacturer: Four
     });
 }
 
-fn put_values(out: &mut Vec<u8>, values: &[(FourCc, &String)]) {
-    put_box(out, kind::ILST, |out| {
-        for (kind, value) in values {
-            put_box(out, *kind, |out| {
-                put_box(out, kind::DATA, |out| {
-                    put_u32(out, TEXT);
-                    put_u32(out, 0); // Language.
-                    out.extend_from_slice(value.as_bytes());
-                });
-            });
-        }
+fn put_texts(out: &mut Vec<u8>, values: &[(FourCc, &String)]) {
+    for (kind, value) in values {
+        put_box(out, *kind, |out| put_value(out, TEXT, value.as_bytes()));
+    }
+}
+
+/// Writes a value, whose type is a number of QuickTime.
+pub(crate) fn put_value(out: &mut Vec<u8>, kind: u32, value: &[u8]) {
+    put_box(out, kind::DATA, |out| {
+        put_u32(out, kind);
+        put_u32(out, 0); // Language.
+        out.extend_from_slice(value);
     });
 }

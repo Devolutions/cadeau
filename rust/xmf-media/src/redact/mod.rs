@@ -121,7 +121,8 @@ pub enum RedactError {
     /// There is an area, and some pictures are transparent, or their transparency cannot be read. The new ones would not be. See
     /// [`Redactor::drop_transparency`].
     Transparent,
-    /// An MP4 file of another program has sound or texts that the copy cannot have, such as AAC. See [`Redactor::drop_tracks`].
+    /// An MP4 file of another program has sound, texts or covers that the copy cannot have, such as AAC, or a Matroska file has attached files or
+    /// texts that WebM does not have, such as SRT. See [`Redactor::drop_tracks`].
     LostTracks,
     /// An area is not black in the copy, some sound is not silent, or the list of the events has a text that is not in the copy. The
     /// copy is removed.
@@ -141,7 +142,7 @@ impl fmt::Display for RedactError {
             Self::InvalidTime => "the time is not in the recording",
             Self::Nothing => "there is nothing to hide",
             Self::Transparent => "the pictures are transparent",
-            Self::LostTracks => "the copy cannot have all the sound and texts of this MP4 file",
+            Self::LostTracks => "the copy cannot have all the sound, texts and attached files of this recording",
             Self::NotHidden => "an area, some sound or a text is not hidden in the copy",
             Self::LostPictures => "the recording is damaged, and something would not be hidden in the copy",
             Self::Rewrite(_) => "failed to make the copy",
@@ -195,7 +196,7 @@ impl Redactor {
                 .any(|track| sound::is_sound(track) && !sound::can_be_silent(track)),
             is_transparent: input.is_transparent(),
             drops_transparency: false,
-            loses_tracks: foreign.sound || foreign.text || foreign.chapters,
+            loses_tracks: foreign.sound || foreign.text || foreign.chapters || foreign.attachments,
             drops_tracks: false,
             removes_tags: false,
         };
@@ -277,8 +278,9 @@ impl Redactor {
         self.drops_transparency = true;
     }
 
-    /// Accepts that the copy of an MP4 file of another program does not have all its sound and texts. Without this, [`run`](Self::run)
-    /// fails with [`RedactError::LostTracks`] when there is sound in another codec than Opus, a second sound, subtitles or chapters.
+    /// Accepts that the copy of a file of another program does not have all its sound and texts. Without this, [`run`](Self::run)
+    /// fails with [`RedactError::LostTracks`] when an MP4 file has sound in another codec than Opus, a second sound, subtitles, chapters or
+    /// covers, which can show what has to be hidden, and when a Matroska file has attached files, or texts that WebM does not have, such as SRT.
     pub fn drop_tracks(&mut self) {
         self.drops_tracks = true;
     }
@@ -567,7 +569,8 @@ impl<P: FnMut(Progress) -> ControlFlow<()>> Rewrite for Hiding<'_, P> {
 
     fn accepts(&mut self, loss: Loss) -> bool {
         // All this was checked before.
-        loss == Loss::Transparency || (self.redactor.drops_tracks && matches!(loss, Loss::Sound | Loss::Text))
+        loss == Loss::Transparency
+            || (self.redactor.drops_tracks && matches!(loss, Loss::Sound | Loss::Text | Loss::Attachments))
     }
 
     fn drops_transparency(&self) -> bool {

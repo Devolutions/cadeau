@@ -7,12 +7,11 @@
 //! - the texts of older QuickTime files, in `udta`, whose type starts with `©`;
 //! - those of phones, in `udta` too, which follow 3GPP.
 
-use crate::boxes::{boxes, kind, put_box, put_full_box, put_u16, put_u32, FourCc, BOX_HEADER_LEN};
-use crate::tags::{put_handler, NAME_SPACE, OLD_HANDLER, TEXT};
+use crate::boxes::{boxes, kind, put_box, put_full_box, put_u16, FourCc, BOX_HEADER_LEN};
+use crate::tags::{put_handler, put_value, COVER, NAME_SPACE, OLD_HANDLER, TEXT};
 
 /// Type of an item of iTunes that has any name.
 const ANY_NAME: FourCc = *b"----";
-const COVER: FourCc = *b"covr";
 
 /// Types of values.
 const JPEG: u32 = 13;
@@ -139,7 +138,7 @@ impl CoverFormat {
         }
     }
 
-    const fn number(self) -> u32 {
+    pub(crate) const fn number(self) -> u32 {
         match self {
             Self::Jpeg => JPEG,
             Self::Png => PNG,
@@ -335,14 +334,6 @@ fn put_item(out: &mut Vec<u8>, kind: FourCc, value_kind: u32, value: &[u8]) {
     put_box(out, kind, |out| put_value(out, value_kind, value));
 }
 
-fn put_value(out: &mut Vec<u8>, kind: u32, value: &[u8]) {
-    put_box(out, kind::DATA, |out| {
-        put_u32(out, kind);
-        put_u32(out, 0); // Language.
-        out.extend_from_slice(value);
-    });
-}
-
 fn put_tag(out: &mut Vec<u8>, name: &str, value: &str) {
     let known = NAMES.iter().find(|(other, ..)| other.eq_ignore_ascii_case(name));
     let parse = |text: &str| text.trim().parse::<u16>().ok();
@@ -494,7 +485,7 @@ mod tests {
     fn all_the_forms_are_read_and_replaced() {
         let mut extras = Vec::new();
         let mut recording = Vec::new();
-        put_tags(&mut recording, &to_tags(&[("TITLE", "New"), ("Key", "Value")]));
+        put_tags(&mut recording, &to_tags(&[("TITLE", "New"), ("Key", "Value")]), &[]);
         extras.push(recording);
         let mut old = Vec::new();
         put_box(&mut old, kind::UDTA, |out| {

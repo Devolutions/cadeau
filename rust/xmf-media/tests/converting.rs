@@ -89,7 +89,7 @@ fn convert_to(
 
 #[test]
 fn the_name_tells_the_format() {
-    use Container::{Mp4, WebM};
+    use Container::{Matroska, Mp4, WebM};
 
     let input = TempFile::with("format", &recording(VideoCodec::Vp8));
     let names = [
@@ -97,7 +97,8 @@ fn the_name_tells_the_format() {
         ("a.WebM", Some(WebM)),
         ("a.mp4", Some(Mp4)),
         ("a.M4V", Some(Mp4)),
-        ("a.mkv", None),
+        ("a.mkv", Some(Matroska)),
+        ("a.MKV", Some(Matroska)),
         ("a.mp4.part", None),
         ("mp4", None),
     ];
@@ -106,7 +107,7 @@ fn the_name_tells_the_format() {
         assert_eq!(Container::for_output(None, codec), usual);
         for (name, format) in names {
             let output = TempFile::new(&format!("format-{codec}-{name}"));
-            for option in [None, Some(WebM), Some(Mp4)] {
+            for option in [None, Some(WebM), Some(Mp4), Some(Matroska)] {
                 let expected = option.or(format).unwrap_or(usual);
                 let result = convert_to(&input.0, &output.0, codec, option);
                 if codec == VideoCodec::H264 && expected == WebM {
@@ -116,7 +117,10 @@ fn the_name_tells_the_format() {
                 }
                 result.unwrap();
                 let mut file = fs::File::open(&output.0).unwrap();
-                assert_eq!(Container::detect(&mut file).unwrap(), expected, "{codec}, {name}");
+                let has_matroska_type = Reader::new(&file).is_ok_and(|reader| reader.is_matroska());
+                assert_eq!(has_matroska_type, expected == Matroska, "{codec}, {name}");
+                let detected = if expected == Mp4 { Mp4 } else { WebM };
+                assert_eq!(Container::detect(&mut file).unwrap(), detected, "{codec}, {name}");
                 drop(file);
                 fs::remove_file(&output.0).unwrap();
             }

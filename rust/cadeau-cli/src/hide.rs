@@ -60,7 +60,6 @@ pub(crate) fn run(mut args: Args, stdout: &mut dyn Write) -> Result<Outcome, Fai
         return Err(args.usage("\"--area\", \"--texts\", \"--silence\" or \"--tags\" is needed"));
     }
 
-    input::check_not_matroska(&path, "copied")?;
     let mut redactor = Redactor::open(&path).map_err(|error| match error {
         RedactError::Rewrite(error) => Failure::rewrite(&path, &output, &error),
         error => Failure::read(&path, &error),

@@ -461,13 +461,13 @@ Usage: cadeau convert FILE -o OUTPUT [--codec CODEC] [--format FORMAT]
                       [--quality QUALITY] [--threads THREADS]
 
 Options:
-      --codec CODEC      vp8, vp9, av1 or h264. MP4 files can have all of them,
-                         and WebM files all but h264. Without this option, MP4
-                         files get h264, and WebM files need it
-      --format FORMAT    webm or mp4. It is only needed if the name of the
-                         output does not end with .webm, .mp4 or .m4v. Without
-                         both, h264 makes an MP4 file, and the others a WebM
-                         file
+      --codec CODEC      vp8, vp9, av1 or h264. MP4 and Matroska files can have
+                         all of them, and WebM files all but h264. Without this
+                         option, they get h264, and WebM files need it
+      --format FORMAT    webm, mp4 or mkv. It is only needed if the name of the
+                         output does not end with .webm, .mp4, .m4v or .mkv.
+                         Without both, h264 makes an MP4 file, and the others a
+                         WebM file
       --quality QUALITY  From 1 to 10. The size of the video is proportional to
                          it. The default is 5
       --threads THREADS  Largest number of threads, from 1 to 8. With 0, the
@@ -482,11 +482,13 @@ Before it starts, this tells what the copy will not have. MP4 files can only
 have one sound, in Opus, the events and the tags: no subtitles or chapters. Old
 Apple devices play them without the sound, and fewer players know vp8, vp9 and
 av1 in MP4 files than h264. From MP4 files that other programs made, sound in
-AAC, subtitles and chapters are not copied. The recording does not change.
+AAC, subtitles and chapters are not copied to MP4 and WebM files. Matroska
+files (.mkv) get all the sounds, texts, chapters, tags and attached files, but
+browsers and phones often do not play them. The recording does not change.
 
 The exit code is 3 when damaged pictures were left out.
-Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
-need "cadeau remux".
+Encrypted recordings need "cadeau decrypt" before. WebM files cannot be made
+from Matroska files with sound in another codec than Opus and Vorbis.
 "#;
 
 pub(crate) const HIDE: &str = r#"Copies a recording with black areas, or without some of its texts or its sound,
@@ -507,8 +509,10 @@ Options:
                        Makes transparent pictures opaque. The colors of their
                        transparent pixels can then be seen
       --drop-tracks    Accepts a copy without the sound and texts that this
-                       cannot copy from MP4 files of other programs: sound in
-                       AAC, a second sound, subtitles and chapters
+                       cannot copy from files of other programs: sound in AAC,
+                       a second sound, subtitles, chapters and covers of MP4
+                       files, SRT subtitles and attached files of Matroska
+                       files
   -o, --output OUTPUT  The copy
       --force          Replaces this file if it exists
   -h, --help           Prints this text
@@ -541,8 +545,8 @@ copy to someone. In particular:
   Change a password that was recorded.
 
 The exit code is 3 when damaged pictures were left out.
-Encrypted recordings need "cadeau decrypt" before, and Matroska files (.mkv)
-need "cadeau remux".
+Encrypted recordings need "cadeau decrypt" before. The copy has the format of
+the recording.
 "#;
 
 pub(crate) const VERIFY: &str = r#"Checks the signatures of a WebM recording: tells whether it is complete, and

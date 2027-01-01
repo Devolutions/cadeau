@@ -1,6 +1,7 @@
 //! Description of a recording, as given by the caller.
 
 use crate::codec::{AudioCodec, Codec};
+use crate::file::CoverFormat;
 use crate::opus;
 use crate::MuxError;
 
@@ -12,6 +13,9 @@ pub(crate) const MAX_FRAGMENT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Limit on the size of all the tags of a file that is written, in bytes.
 const MAX_TAGS_LEN: usize = 8 * 1024 * 1024;
+
+/// Limit on the size of all the covers of a file that is written, in bytes.
+const MAX_COVERS_LEN: usize = 16 * 1024 * 1024;
 
 /// Description of a recording: its tracks, and how it is cut into fragments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +31,10 @@ pub struct MovieHeader {
     ///
     /// Each name is there once. Programs know few of them: Windows only shows `TITLE` and `COMMENT`.
     pub tags: Vec<(String, String)>,
+    /// Pictures that programs show for the file, with their format. The first one is the main one. They can have 16 MiB together.
+    ///
+    /// They are written twice: an interrupted file has them too.
+    pub covers: Vec<(CoverFormat, Vec<u8>)>,
     /// When the recording was made, in nanoseconds since the start of 2001, as in WebM files. The file has the second.
     pub date_utc_ns: Option<i64>,
     /// Duration after which a new fragment starts even without a key frame, in nanoseconds. Defaults to one second.
@@ -49,6 +57,7 @@ impl MovieHeader {
             audio: None,
             events: false,
             tags: Vec::new(),
+            covers: Vec::new(),
             date_utc_ns: None,
             max_fragment_duration_ns: DEFAULT_FRAGMENT_DURATION_NS,
             max_fragment_bytes: DEFAULT_FRAGMENT_BYTES,
@@ -68,6 +77,9 @@ impl MovieHeader {
         let tags_len: usize = self.tags.iter().map(|(name, value)| name.len() + value.len()).sum();
         if tags_len > MAX_TAGS_LEN {
             return Err(MuxError::InvalidHeader("the tags are too long"));
+        }
+        if self.covers.iter().map(|(_, data)| data.len()).sum::<usize>() > MAX_COVERS_LEN {
+            return Err(MuxError::InvalidHeader("the covers are too large"));
         }
         match self.video.size {
             Some(size) if !size.is_valid() => Err(MuxError::InvalidHeader(

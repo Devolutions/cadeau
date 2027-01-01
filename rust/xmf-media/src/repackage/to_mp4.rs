@@ -21,7 +21,7 @@ const NANOSECONDS: u32 = 1_000_000_000;
 const LAST_TEXT_NS: i64 = 5_000_000_000;
 
 /// Limit on the size of a cover.
-const MAX_COVER_LEN: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_COVER_LEN: u64 = 16 * 1024 * 1024;
 
 /// Name of what handles the track of the events of a recording.
 const EVENTS: &str = "Events";
@@ -592,7 +592,7 @@ fn add_chapters(list: &mut Vec<Chapter>, chapters: &[xmf_webm::Chapter]) {
 }
 
 /// Reads the pictures among the files that are inside the input. The other ones are added to `left_out`.
-fn read_covers<R: Read + Seek>(
+pub(crate) fn read_covers<R: Read + Seek>(
     reader: &mut Reader<R>,
     left_out: &mut Vec<LeftOut>,
 ) -> Result<Vec<(CoverFormat, Vec<u8>)>, RepackageError> {

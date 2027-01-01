@@ -1,7 +1,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use xmf_mp4::{Frames, Recording};
+use xmf_mp4::{DecoderConfig, Frames, Recording};
 use xmf_webm::{FrameCipher, Reader, TrackSettings};
 
 use crate::source::InputFile;
@@ -20,10 +20,12 @@ const START_LEN: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Container {
-    /// WebM, or another file with the structure of Matroska.
+    /// WebM. When a file is read, it can also be any other file with the structure of Matroska.
     WebM,
     /// MP4.
     Mp4,
+    /// Matroska, for a new file. [`detect`](Self::detect) does not tell it apart from WebM.
+    Matroska,
 }
 
 impl Container {
@@ -87,6 +89,10 @@ pub struct VideoFile {
     source: Source,
     track: VideoTrack,
     key_id: Option<Vec<u8>>,
+    /// For H.264 in a Matroska file, which does not have start codes.
+    h264: Option<DecoderConfig>,
+    /// The last packet with start codes.
+    unpacked: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -126,7 +132,7 @@ impl VideoFile {
         let container = Container::detect(&mut file)?;
         let copy = file.try_clone().map_err(Error::Open)?;
         match container {
-            Container::WebM => Self::from_webm(file, copy, add_key),
+            Container::WebM | Container::Matroska => Self::from_webm(file, copy, add_key),
             Container::Mp4 => Self::from_mp4(file, copy),
         }
     }
@@ -145,6 +151,7 @@ impl VideoFile {
             add_key(&mut reader, key_id);
         }
         let mut video = None;
+        let mut h264 = None;
         for index in 0..reader.header().tracks.len() {
             let header = reader.header();
             let Some(number) = header.track_number(index) else {
@@ -161,8 +168,13 @@ impl VideoFile {
                         }
                         .into());
                     }
+                    let codec = VideoCodec::from_matroska(&track.codec_id).ok_or(Error::UnsupportedCodec)?;
+                    if codec == VideoCodec::H264 {
+                        let config = track.codec_private.as_deref().and_then(DecoderConfig::parse);
+                        h264 = Some(config.ok_or(Error::UnsupportedCodec)?);
+                    }
                     video = Some(VideoTrack {
-                        codec: VideoCodec::from_webm(&track.codec_id).ok_or(Error::UnsupportedCodec)?,
+                        codec,
                         display_size: settings.display_size.map(|size| (size.width, size.height)),
                         colors: Colors::from_webm(settings).unwrap_or(Colors::UNKNOWN),
                     });
@@ -175,6 +187,8 @@ impl VideoFile {
             track: video.ok_or(Error::NoVideo)?,
             source: Source::WebM(Box::new(reader)),
             key_id,
+            h264,
+            unpacked: Vec::new(),
         })
     }
 
@@ -196,6 +210,8 @@ impl VideoFile {
             track,
             source: Source::Mp4(Box::new(frames)),
             key_id: None,
+            h264: None,
+            unpacked: Vec::new(),
         })
     }
 
@@ -269,11 +285,29 @@ impl VideoFile {
     /// Fails when the file is damaged or cannot be read.
     pub fn next_packet(&mut self) -> Result<Option<VideoPacket<'_>>, Error> {
         Ok(match &mut self.source {
-            Source::WebM(reader) => reader.next_frame()?.map(|packet| VideoPacket {
-                data: packet.frame.data,
-                time_ns: packet.frame.timestamp_ns,
-                is_key_frame: packet.frame.is_keyframe,
-            }),
+            Source::WebM(reader) => {
+                let position = reader.position();
+                let Some(packet) = reader.next_frame()? else {
+                    return Ok(None);
+                };
+                let frame = packet.frame;
+                let data = match &self.h264 {
+                    Some(config) => {
+                        let result = config.unpack(frame.data, frame.is_keyframe, &mut self.unpacked);
+                        result.ok_or(xmf_webm::ParseError::Invalid {
+                            offset: position,
+                            reason: "the units of the H.264 frame do not fit in it",
+                        })?;
+                        &self.unpacked
+                    }
+                    None => frame.data,
+                };
+                Some(VideoPacket {
+                    data,
+                    time_ns: frame.timestamp_ns,
+                    is_key_frame: frame.is_keyframe,
+                })
+            }
             Source::Mp4(frames) => frames.next_frame()?.map(|frame| VideoPacket {
                 data: frame.data,
                 time_ns: frame.timestamp_ns,

@@ -3,6 +3,7 @@
 use crate::boxes::{kind, put_box, put_full_box, put_u16, put_u32, put_u64, to_u32, FourCc};
 use crate::codec::{encode_opus_entry, entry_size, Codec};
 use crate::event;
+use crate::file::CoverFormat;
 use crate::header::Dimensions;
 use crate::index::{Chunk, SampleIndex};
 use crate::opus;
@@ -190,7 +191,12 @@ pub(crate) fn decode_date(seconds: u64) -> Option<i64> {
 }
 
 /// Encodes a `moov` whose samples are in the fragments that follow it. The video is the first track.
-pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, String)], date: u64) -> Vec<u8> {
+pub(crate) fn encode_fragmented_movie(
+    tracks: &[&TrackHeader],
+    tags: &[(String, String)],
+    covers: &[(CoverFormat, Vec<u8>)],
+    date: u64,
+) -> Vec<u8> {
     let empty = SampleIndex::default();
     let with_samples: Vec<_> = tracks.iter().map(|track| (*track, &empty)).collect();
     let mut bytes = Vec::new();
@@ -207,7 +213,7 @@ pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, 
                 });
             }
         });
-        put_tags(out, tags);
+        put_tags(out, tags, covers);
     });
     bytes
 }
@@ -218,12 +224,13 @@ pub(crate) fn encode_fragmented_movie(tracks: &[&TrackHeader], tags: &[(String, 
 pub(crate) fn encode_movie(
     tracks: &[(&TrackHeader, &SampleIndex)],
     tags: &[(String, String)],
+    covers: &[(CoverFormat, Vec<u8>)],
     date: u64,
 ) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     put_box(&mut bytes, kind::MOOV, |out| {
         put_movie(out, tracks, date);
-        put_tags(out, tags);
+        put_tags(out, tags, covers);
     });
     u32::try_from(bytes.len()).is_ok().then_some(bytes)
 }

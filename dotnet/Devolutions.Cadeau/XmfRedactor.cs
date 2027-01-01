@@ -66,11 +66,10 @@ namespace Devolutions.Cadeau
     /// </summary>
     /// <remarks>
     /// <para>
-    /// It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (H.264). The areas become black before the pictures are encoded again, so the
+    /// It reads a WebM, Matroska or MP4 file, and the copy has the same format. The areas become black before the pictures are encoded again, so the
     /// copy does not have what was there. Only the parts around these times are encoded again, with a little loss. The rest is copied
-    /// without a change. Only a copy without them can be made of MP4 files with sound in AAC, subtitles or chapters,
-    /// see <see cref="DropTracks"/>. What this library does not read in Matroska files is not copied,
-    /// such as attachments and SRT subtitles.
+    /// without a change. Only a copy without them can be made of MP4 files with sound in AAC, subtitles, chapters or
+    /// covers, and of Matroska files with attached files or SRT subtitles, see <see cref="DropTracks"/>.
     /// </para>
     /// <para>
     /// An area is hidden longer than asked, never shorter: for whole pictures, since a picture stays on the screen until the next one, and
@@ -226,9 +225,10 @@ namespace Devolutions.Cadeau
         }
 
         /// <summary>
-        /// Accepts that the copy of an MP4 file of another program does not have all its sound and texts. Without this,
-        /// <see cref="Run"/> fails with an <see cref="XmfDecodeException"/> when the file has sound in another codec than Opus, such as
-        /// AAC, a second sound, subtitles or chapters.
+        /// Accepts that the copy of a file of another program does not have all its sound and texts. Without this,
+        /// <see cref="Run"/> fails with an <see cref="XmfDecodeException"/> when an MP4 file has sound in another codec than Opus, such
+        /// as AAC, a second sound, subtitles, chapters or covers, which can show what has to be hidden. It also does when a Matroska file has attached files, or texts that WebM
+        /// does not have, such as SRT.
         /// </summary>
         public void DropTracks()
         {

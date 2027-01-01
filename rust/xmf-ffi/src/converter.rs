@@ -138,6 +138,7 @@ pub unsafe extern "C" fn XmfConverter_SetFormat(converter: *mut XmfConverter, fo
         0 => None,
         1 => Some(Container::WebM),
         2 => Some(Container::Mp4),
+        3 => Some(Container::Matroska),
         _ => return false,
     };
     // SAFETY: Same contract.

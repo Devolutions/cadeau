@@ -242,6 +242,47 @@ impl Packager {
     }
 }
 
+/// Converts frames from an encoder to what MP4 and Matroska files have: each NAL unit has its length in front of it.
+///
+/// [`Muxer`](crate::Muxer) does this by itself. This is for the other files.
+#[derive(Debug, Clone, Default)]
+pub struct FramePacker(Packager);
+
+impl FramePacker {
+    /// Creates a packer for a new stream.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Converts a frame that is a byte stream (Annex B). The first one must be a key frame. `sample` is replaced.
+    ///
+    /// Returns the configuration that [`DecoderConfig::parse`] reads, for the first frame and for each key frame that changes it.
+    /// The first one is enough for a file: each key frame also has its parameter sets.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the reason when the frame is not valid, or has 2 GiB or more. The next ones are converted as if it were not there.
+    pub fn pack(
+        &mut self,
+        frame: &[u8],
+        is_keyframe: bool,
+        sample: &mut Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        /// The lengths take at most one byte more than a start code, and a unit has at least one byte.
+        const MAX_LEN: usize = i32::MAX as usize;
+
+        if frame.len() > MAX_LEN {
+            return Err("the frame is too large");
+        }
+        if !is_keyframe && !self.0.current.is_complete() {
+            return Err("the first frame is not a key frame");
+        }
+        let description = self.0.package(frame, is_keyframe, sample)?;
+        Ok(description.and_then(|description| Some(description.config.get(BOX_HEADER_LEN..)?.to_vec())))
+    }
+}
+
 /// The caller checks that a whole frame is below 4 GiB.
 fn put_unit(sample: &mut Vec<u8>, unit: &[u8]) {
     put_u32(sample, to_u32(unit.len()));

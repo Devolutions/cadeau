@@ -506,10 +506,15 @@ fn convert(folder: &Folder, file: &[u8], encrypted: &[u8]) {
             converted.get_ref(),
         );
     }
-    let mut settings = ConverterSettings::new(VideoCodec::Vp9);
-    (settings.container, settings.date_utc_ns) = (Some(Container::Mp4), Some(DATE_NS));
-    let converted = Converter::open(source()).unwrap().run_to(memory(), settings, go_on);
-    folder.expect("convert-vp9-mp4", converted.unwrap().get_ref());
+    for (name, codec, container) in [
+        ("convert-vp9-mp4", VideoCodec::Vp9, Container::Mp4),
+        ("convert-h264-mkv", VideoCodec::H264, Container::Matroska),
+    ] {
+        let mut settings = ConverterSettings::new(codec);
+        (settings.container, settings.date_utc_ns) = (Some(container), Some(DATE_NS));
+        let converted = Converter::open(source()).unwrap().run_to(memory(), settings, go_on);
+        folder.expect(name, converted.unwrap().get_ref());
+    }
 
     let mut preview = Preview::open(source()).unwrap();
     let max = MaxSize {

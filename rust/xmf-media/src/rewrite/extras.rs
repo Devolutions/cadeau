@@ -6,7 +6,9 @@ use std::io;
 
 use xmf_mp4::file::{MediaKind, Reader};
 use xmf_mp4::{AudioTrack, MovieHeader, Recording, VideoTrack};
-use xmf_webm::{CodecId, MuxError, SegmentHeader, Tag, TextCue, TextKind, Track, TrackNumber, TrackSettings};
+use xmf_webm::{
+    CodecId, MuxError, SegmentHeader, Tag, TextCue, TextKind, Track, TrackKind, TrackNumber, TrackSettings,
+};
 
 use crate::source::InputFile;
 use crate::FileSource;
@@ -15,16 +17,33 @@ use crate::FileSource;
 /// ignore a text without a duration.
 pub(crate) const EVENT_DURATION_NS: u64 = 1_000_000_000;
 
-/// What an MP4 file of another program has, and that copies do not keep.
+/// What a file of another program has, and that copies do not keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ForeignTracks {
     pub(crate) sound: bool,
     pub(crate) text: bool,
     pub(crate) chapters: bool,
     pub(crate) video: bool,
+    pub(crate) attachments: bool,
 }
 
 impl ForeignTracks {
+    /// Finds what only a Matroska file can have. `reader` is not a [complete](xmf_webm::Reader::new_complete) one.
+    pub(super) fn find_in_matroska(reader: &xmf_webm::Reader<InputFile>) -> Self {
+        let mut foreign = Self {
+            attachments: !reader.attachments().is_empty(),
+            ..Self::default()
+        };
+        for track in reader.tracks_without(|_| true) {
+            match track.kind {
+                TrackKind::Video => foreign.video = true,
+                TrackKind::Audio => foreign.sound = true,
+                _ => foreign.text = true,
+            }
+        }
+        foreign
+    }
+
     /// Reads all the tracks of the file that `recording` comes from.
     pub(crate) fn find(source: &FileSource, recording: &Recording<InputFile>) -> Self {
         // A damaged file can have fewer tracks here. What can be read of them is not known then.
@@ -48,6 +67,7 @@ impl ForeignTracks {
             text: count(MediaKind::Text) > usize::from(recording.has_events()),
             chapters: tracks.iter().any(|track| chapters.contains(&track.id)),
             video: count(MediaKind::Video) > 1,
+            attachments: !reader.covers().is_empty(),
         }
     }
 }

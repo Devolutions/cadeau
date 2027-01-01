@@ -6,6 +6,7 @@ use std::{env, process};
 use xmf_webm::{Frame, Muxer, SegmentHeader};
 
 use super::*;
+use crate::rewrite::AttachedFiles;
 use crate::source::OutputFile;
 use crate::{CopyEncoder, EncoderSettings, FileHeader, FileSource, Progress};
 
@@ -101,7 +102,7 @@ fn the_limits_do_not_change_the_copy() {
         assert_eq!(plan.parts().len(), 12);
         let header = input.header().unwrap();
         let file = OutputFile::File(File::create(&paths[1]).unwrap());
-        let output = Output::new(BufWriter::new(file), header, input.extra_tracks());
+        let output = Output::new(BufWriter::new(file), header, input.extra_tracks(), AttachedFiles::None);
         let parts = Parts {
             encoders: Arc::new(Encoders),
             threads: NonZeroUsize::new(threads),

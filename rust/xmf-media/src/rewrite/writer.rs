@@ -1,14 +1,15 @@
 use std::io::BufWriter;
 use std::mem;
 
-use xmf_mp4::MovieHeader;
-use xmf_webm::{BlockAddition, CopyWriter, Frame, Packet, SegmentHeader, Track, TrackNumber};
+use xmf_mp4::{FramePacker, MovieHeader};
+use xmf_webm::{BlockAddition, CopyWriter, Frame, MuxError, Packet, SegmentHeader, Track, TrackNumber};
 
+use super::attached::AttachedFiles;
 use super::extras::ExtraTracks;
 use super::mp4_writer::Mp4Writer;
 use super::{Rewrite, RewriteError};
 use crate::source::OutputFile;
-use crate::Error;
+use crate::{Error, VideoCodec};
 
 type Writer = BufWriter<OutputFile>;
 
@@ -16,7 +17,7 @@ type Writer = BufWriter<OutputFile>;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum FileHeader {
-    /// WebM.
+    /// WebM, or Matroska if [`Rewrite::is_matroska`] says so.
     WebM(Box<SegmentHeader>),
     /// MP4.
     Mp4(MovieHeader),
@@ -27,6 +28,8 @@ pub(super) struct Output {
     state: State,
     /// The tracks of the recording that an MP4 file can have.
     extra_tracks: ExtraTracks,
+    /// Those for a Matroska file.
+    files: AttachedFiles,
 }
 
 enum State {
@@ -39,6 +42,10 @@ enum State {
     WebM {
         writer: Box<CopyWriter<Writer>>,
         video: TrackNumber,
+        /// For H.264, which has no start codes in these files.
+        h264: Option<FramePacker>,
+        /// The last packet that it made.
+        packed: Vec<u8>,
     },
     Mp4(Box<Mp4Writer<Writer>>),
     /// Creating the file failed.
@@ -54,6 +61,7 @@ pub(super) struct OwnedPacket {
     duration_ns: Option<u64>,
     pub(super) data: Vec<u8>,
     additions: Vec<BlockAddition>,
+    is_invisible: bool,
 }
 
 impl OwnedPacket {
@@ -66,6 +74,7 @@ impl OwnedPacket {
             duration_ns: packet.duration_ns,
             data: packet.frame.data.to_vec(),
             additions: packet.additions.to_vec(),
+            is_invisible: packet.is_invisible,
         }
     }
 
@@ -79,13 +88,15 @@ impl OwnedPacket {
         });
         packet.duration_ns = self.duration_ns;
         packet.additions = &self.additions;
+        packet.is_invisible = self.is_invisible;
         packet
     }
 }
 
 impl Output {
-    pub(super) fn new(file: Writer, header: FileHeader, extra_tracks: ExtraTracks) -> Self {
+    pub(super) fn new(file: Writer, header: FileHeader, extra_tracks: ExtraTracks, files: AttachedFiles) -> Self {
         Self {
+            files,
             extra_tracks,
             state: State::Waiting {
                 file,
@@ -108,7 +119,21 @@ impl Output {
             self.open(rewrite, data)?;
         }
         match &mut self.state {
-            State::WebM { writer, video } => {
+            State::WebM {
+                writer,
+                video,
+                h264,
+                packed,
+            } => {
+                let data = match h264 {
+                    Some(packer) => {
+                        packer
+                            .pack(data, is_key_frame, packed)
+                            .map_err(MuxError::InvalidFrame)?;
+                        packed
+                    }
+                    None => data,
+                };
                 let mut packet = Packet::new(Frame {
                     track: *video,
                     timestamp_ns: time_ns,
@@ -155,12 +180,24 @@ impl Output {
                 let video = index
                     .and_then(|index| header.track_number(index))
                     .ok_or(Error::NoVideo)?;
+                let codec = header
+                    .track(video)
+                    .and_then(|track| VideoCodec::from_matroska(&track.codec_id));
+                let mut writer = Box::new(CopyWriter::new(file, *header)?);
+                self.files.write(&mut writer)?;
                 State::WebM {
-                    writer: Box::new(CopyWriter::new(file, *header)?),
+                    writer,
                     video,
+                    h264: (codec == Some(VideoCodec::H264)).then(FramePacker::new),
+                    packed: Vec::new(),
                 }
             }
-            FileHeader::Mp4(header) => State::Mp4(Box::new(Mp4Writer::new(file, header, self.extra_tracks)?)),
+            FileHeader::Mp4(mut header) => {
+                if let AttachedFiles::Covers(covers) = mem::replace(&mut self.files, AttachedFiles::None) {
+                    header.covers = covers;
+                }
+                State::Mp4(Box::new(Mp4Writer::new(file, header, self.extra_tracks)?))
+            }
         };
         for owned in &packets {
             self.write_other(owned.packet())?;

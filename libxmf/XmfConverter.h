@@ -7,9 +7,9 @@
 
 /**
  * Encodes the video of a recording again with another codec, and copies the rest: for example VP8 in WebM to H.264 in MP4, or to
- * AV1 in WebM or MP4.
+ * AV1 in WebM, MP4 or Matroska.
  *
- * It reads a WebM file (VP8, VP9 or AV1) or an MP4 file (also H.264). Each picture loses some quality, as with any encoder. To change
+ * It reads a WebM or Matroska file, or an MP4 file, with VP8, VP9, AV1 or H.264. Each picture loses some quality, as with any encoder. To change
  * a file without this loss, see XmfWebMEdit.h, XmfWebM_Remux and XmfMp4_Remux.
  *
  * All the pictures are kept, with their times. In MP4, the first one starts earlier if sound or an event comes before it. If the
@@ -26,14 +26,19 @@ typedef struct xmf_converter XmfConverter;
 typedef enum
 {
 	/**
-	 * The name of the new file tells it: MP4 for ".mp4" and ".m4v", and WebM for ".webm". With another name, it is MP4 for H.264, and
-	 * WebM for the other codecs.
+	 * The name of the new file tells it: MP4 for ".mp4" and ".m4v", WebM for ".webm", and Matroska for ".mkv". With another name, it is
+	 * MP4 for H.264, and WebM for the other codecs.
 	 */
 	XMF_CONVERTER_FORMAT_AUTO = 0,
 	/** WebM cannot have H.264. */
 	XMF_CONVERTER_FORMAT_WEBM = 1,
 	/** Fewer players know VP8, VP9 and AV1 in MP4 than H.264. */
 	XMF_CONVERTER_FORMAT_MP4 = 2,
+	/**
+	 * It can have all the codecs, and keeps everything that the recording has: several sounds in any codec, all kinds of texts, chapters,
+	 * tags and attached files. Browsers and the players of phones often do not play it.
+	 */
+	XMF_CONVERTER_FORMAT_MATROSKA = 3,
 } XmfConverterFormat;
 
 /** What the new file cannot have. */
@@ -49,7 +54,10 @@ typedef enum
 	XMF_CONVERTER_LOSS_TRANSPARENCY = 32,
 	/** A part of the colors: the new video has 8 bits, and only VP9 can have the color of each pixel (4:4:4). */
 	XMF_CONVERTER_LOSS_COLORS = 64,
-	/** The files that are attached to a Matroska file. */
+	/**
+	 * The files that are attached to a Matroska file, or the covers of an MP4 file. Another Matroska file keeps them all. An MP4 file keeps
+	 * those that are pictures (JPEG, PNG or BMP), as covers, up to 16 MiB.
+	 */
 	XMF_CONVERTER_LOSS_ATTACHMENTS = 128,
 } XmfConverterLoss;
 
@@ -70,7 +78,7 @@ extern "C"
 #endif
 
 	/**
-	 * Opens a WebM or MP4 file. Its content tells which one it is, and not its name.
+	 * Opens a WebM, Matroska or MP4 file. Its content tells which one it is, and not its name.
 	 *
 	 * @param inputPath  Path in UTF-8. On Windows, it can also be in the ANSI code page.
 	 * @param error      Receives 0 or an error. It can be NULL. XMF_DECODE_ERROR_UNSUPPORTED is for another codec, and
@@ -135,7 +143,8 @@ extern "C"
 	 *
 	 * MP4 files can have one sound, which must be in Opus, the events, and the tags about the whole file. They cannot have the rest,
 	 * such as chapters and subtitles. From an MP4 file, only the same can be copied, also to WebM. Old Apple devices do not play Opus in MP4 files: they show the video without sound, and this
-	 * is not a loss here. This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events
+	 * is not a loss here. WebM files cannot have attached files or covers, nor subtitles of another kind than WebVTT, such as SRT. Matroska files can
+	 * have all this: they only lose the transparency, some of the colors, and the tracks of an MP4 file that have no place there. This only looks at the headers and at the first picture. So it does not tell that MP4 files cannot have events
 	 * of more than 65,535 bytes with their kind: the end of the text is cut, and an event whose kind is too long is left out.
 	 *
 	 * @param outputPath  The one that XmfConverter_Run will get, since its name can tell the format. The file does not have to exist.
@@ -158,7 +167,7 @@ extern "C"
 	 * @param progress    Can be NULL.
 	 * @param context     Given to progress.
 	 * @return 0, or an error. XMF_WEBM_ERROR_ARGUMENT means that the new file would be WebM with H.264, which is not possible: use a
-	 *         name that ends with ".mp4", or another codec. Nothing is written then. XMF_WEBM_ERROR_CANCELLED means that progress returned false, XMF_WEBM_ERROR_WRITE that the new file cannot
+	 *         name that ends with ".mp4" or ".mkv", or another codec. Nothing is written then. XMF_WEBM_ERROR_CANCELLED means that progress returned false, XMF_WEBM_ERROR_WRITE that the new file cannot
 	 *         be written, XMF_WEBM_ERROR_INVALID_FILE that the recording has a damage that cannot be left out,
 	 *         and XMF_DECODE_ERROR_UNSUPPORTED that the codec does not support the size of a picture.
 	 */

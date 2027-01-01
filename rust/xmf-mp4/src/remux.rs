@@ -92,6 +92,11 @@ impl<R: Read + Seek> Recording<R> {
         self.movie.codec
     }
 
+    /// Returns the [ID](file::Track::id) of the video track in the file, which can have several ones.
+    pub fn video_id(&self) -> u32 {
+        self.movie.video.samples.id
+    }
+
     /// Returns the description of the sound, if the file has some that can be read.
     pub fn audio(&self) -> Option<AudioTrack> {
         let entry = self.movie.audio.as_ref()?.header.descriptions.first()?;
@@ -271,7 +276,7 @@ fn encode_start(
             offset += len;
         }
         let tracks: Vec<_> = tracks.iter().map(|(track, index)| (*track, index)).collect();
-        encode_movie(&tracks, tags, date)
+        encode_movie(&tracks, tags, &[], date)
     };
     let mut movie = encode_at(0)?;
     // The size of the index depends on whether offsets need 64 bits, and they depend on the size of the index. It can

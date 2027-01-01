@@ -713,6 +713,18 @@ impl<R: ?Sized> Reader<R> {
         self.is_raw = is_raw;
     }
 
+    /// Returns the compressed frames as they are in the file, so that a copy with the same [header](crate::copy_header) keeps them.
+    ///
+    /// This is only for a [complete](Self::new_complete) reader without a [decoder](Self::set_zlib_decoder), and changes nothing for
+    /// another one. The [encoding](Self::track_encoding) of a compressed track is then `None`. Frames that are encrypted stay unreadable
+    /// without their key.
+    pub fn keep_compressed_frames(&mut self) {
+        let is_encrypted = self.tracks.iter().any(|mapping| mapping.storage.encryption().is_some());
+        if self.is_complete && self.zlib.is_none() && !is_encrypted {
+            self.set_raw(true);
+        }
+    }
+
     /// Skips the frames of a track, or returns them again.
     ///
     /// This is a fast way to read only the text of a file: the reader does not read the data of the frames that it skips.

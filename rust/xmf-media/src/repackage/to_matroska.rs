@@ -7,8 +7,8 @@ use std::num::NonZeroU32;
 use xmf_bitstream::{aac, flac};
 use xmf_mp4::file::{CodecName, Cover, CoverFormat, Cue, CueDecoder, MediaKind, Reader, Track as Mp4Track};
 use xmf_webm::{
-    Attachment, CodecId, Dimensions, Frame, MuxError, Muxer, Packet, SegmentHeader, TextKind, Track, TrackKind,
-    TrackNumber, TrackSettings, UnsupportedTracks,
+    Attachment, CodecId, Dimensions, Frame, Muxer, Packet, SegmentHeader, TextKind, Track, TrackKind, TrackNumber,
+    TrackSettings, UnsupportedTracks,
 };
 
 use super::codecs::{Change, MatroskaCodec};
@@ -114,6 +114,8 @@ enum Content {
     },
     Text(CodecName),
     Events,
+    /// A video whose packets come from elsewhere.
+    Replaced,
 }
 
 /// Why a track is not in the output, or that it should not be there.
@@ -130,16 +132,27 @@ impl From<LeftOutReason> for Refusal {
 }
 
 /// What is known before the output is created.
-pub(super) struct Plan {
-    header: SegmentHeader,
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub(crate) header: SegmentHeader,
     targets: Vec<Option<Target>>,
-    left_out: Vec<LeftOut>,
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 impl Plan {
     pub(super) fn new<R: Read + Seek>(
         reader: &mut Reader<R>,
         options: MatroskaOptions,
+    ) -> Result<Self, RepackageError> {
+        Self::with_video(reader, options, None)
+    }
+
+    /// Does the same, but leaves out the packets of the track with the ID `replaced`, which must be a video. Its codec in the header has
+    /// to be replaced too.
+    pub(crate) fn with_video<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        options: MatroskaOptions,
+        replaced: Option<u32>,
     ) -> Result<Self, RepackageError> {
         let mut header = SegmentHeader::new("Devolutions Cadeau");
         header.is_matroska = !options.is_webm;
@@ -159,8 +172,13 @@ impl Plan {
         let mut uids = options.first_track_uid.map(|first| u64::from(first.get())..);
         let mut next_uid = || uids.as_mut().and_then(Iterator::next);
         for position in 0..reader.tracks().len() {
-            let first = first_packet(reader, position)?;
-            let target = match new_track(reader, position, &first, options.is_webm) {
+            let track = if replaced == Some(reader.tracks()[position].id) {
+                replaced_track(reader, position)
+            } else {
+                let first = first_packet(reader, position)?;
+                new_track(reader, position, &first, options.is_webm)
+            };
+            let target = match track {
                 Ok((mut track, change, content)) => {
                     track.uid = next_uid();
                     Some(Target {
@@ -207,6 +225,47 @@ impl Plan {
         reader: &mut Reader<R>,
         output: W,
     ) -> Result<(W, Vec<LeftOut>), RepackageError> {
+        let texts = self.read_texts(reader)?;
+        let is_matroska = self.header.is_matroska;
+        let mut muxer = Muxer::new_seekable(output, self.header.clone())?;
+        if is_matroska {
+            let files = cover_files(reader);
+            let attachments: Vec<_> = files.iter().map(|(attachment, _)| attachment.clone()).collect();
+            muxer.write_attachments(&attachments, |index, offset, buffer| {
+                Ok(read_file(&files, index, offset, buffer))
+            })?;
+        }
+        let mut count = 0u64;
+        self.read_all(reader, texts, |packet| {
+            count += 1;
+            Ok::<_, RepackageError>(muxer.write_packet(packet)?)
+        })?;
+        if count == 0 {
+            return Err(RepackageError::NothingToCopy);
+        }
+        muxer.set_end(reader.duration_ns());
+        Ok((muxer.finalize()?, self.left_out))
+    }
+
+    /// Returns the number of the track whose packets come from elsewhere.
+    pub(crate) fn replaced_track(&self) -> Option<TrackNumber> {
+        let mut targets = self.targets.iter().flatten();
+        let replaced = targets.find(|target| target.content == Content::Replaced);
+        replaced.map(|target| target.track)
+    }
+
+    /// Gives all the packets of the output, in their order.
+    pub(crate) fn read_packets<R: Read + Seek, E: From<RepackageError>>(
+        &self,
+        reader: &mut Reader<R>,
+        take: impl FnMut(Packet<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let texts = self.read_texts(reader)?;
+        self.read_all(reader, texts, take)
+    }
+
+    /// Reads the texts, and fails if the output would be too large.
+    fn read_texts<R: Read + Seek>(&self, reader: &mut Reader<R>) -> Result<Waiting, RepackageError> {
         let copied = self
             .targets
             .iter()
@@ -220,16 +279,16 @@ impl Plan {
         for (target, text) in read_texts(reader, &self.targets)? {
             waiting.push(text.start_ns, target, text.into_packet(&self.header, target));
         }
-        let is_matroska = self.header.is_matroska;
-        let mut muxer = Muxer::new_seekable(output, self.header)?;
-        if is_matroska {
-            write_covers(&mut muxer, &reader.covers())?;
-        }
-        let mut output = Output {
-            muxer,
-            last_ns: 0,
-            count: 0,
-        };
+        Ok(waiting)
+    }
+
+    fn read_all<R: Read + Seek, E: From<RepackageError>>(
+        &self,
+        reader: &mut Reader<R>,
+        mut waiting: Waiting,
+        take: impl FnMut(Packet<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut output = Output { take, last_ns: 0 };
         for (position, target) in self.targets.iter().enumerate() {
             let has_packets = matches!(
                 target.map(|target| target.content),
@@ -244,7 +303,7 @@ impl Plan {
         let edit_precision_ns = 2_000_000_000 / i64::from(reader.info().timescale.max(1)) + 1;
         reader.rewind();
         loop {
-            let Some(packet) = reader.next_packet()? else {
+            let Some(packet) = reader.next_packet().map_err(RepackageError::from)? else {
                 break;
             };
             let Some(target) = self.targets.get(packet.track).copied().flatten() else {
@@ -287,17 +346,12 @@ impl Plan {
                     new.discard_ns = Some(discard_ns).filter(|discard| *discard > edit_precision_ns);
                     new.time_ns
                 }
-                Content::Text(_) | Content::Events => continue,
+                Content::Text(_) | Content::Events | Content::Replaced => continue,
             };
             waiting.push(key_ns, target, new);
             waiting.write_until(decode_ns.saturating_sub(MAX_DISORDER_NS), &mut output)?;
         }
-        waiting.write_until(i64::MAX, &mut output)?;
-        if output.count == 0 {
-            return Err(RepackageError::NothingToCopy);
-        }
-        output.muxer.set_end(reader.duration_ns());
-        Ok((output.muxer.finalize()?, self.left_out))
+        waiting.write_until(i64::MAX, &mut output)
     }
 }
 
@@ -318,9 +372,9 @@ fn first_packet<R: Read + Seek>(reader: &mut Reader<R>, position: usize) -> Resu
     Ok(packet[..packet.len().min(HEADER_LEN)].to_vec())
 }
 
-/// Writes the covers as Matroska files have them: the name tells programs which one to show.
-fn write_covers<W: Write + Seek>(muxer: &mut Muxer<W>, covers: &[Cover<'_>]) -> Result<(), RepackageError> {
-    let new = |(number, cover): (usize, &Cover<'_>)| {
+/// Returns the covers as Matroska files have them, with their content: the name tells programs which one to show.
+pub(crate) fn cover_files<R: Read + Seek>(reader: &Reader<R>) -> Vec<(Attachment, Vec<u8>)> {
+    let new = |(number, cover): (usize, Cover<'_>)| {
         let extension = match cover.format {
             CoverFormat::Png => "png",
             CoverFormat::Bmp => "bmp",
@@ -330,17 +384,20 @@ fn write_covers<W: Write + Seek>(muxer: &mut Muxer<W>, covers: &[Cover<'_>]) -> 
             1 => format!("cover.{extension}"),
             _ => format!("cover_{number}.{extension}"),
         };
-        Attachment::new(&name, cover.format.mime_type(), cover.data.len() as u64)
+        let attachment = Attachment::new(&name, cover.format.mime_type(), cover.data.len() as u64);
+        (attachment, cover.data.to_vec())
     };
-    let attachments: Vec<_> = (1..).zip(covers).map(new).collect();
-    let read = |index: usize, offset: u64, buffer: &mut [u8]| {
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        let data = covers[index].data.get(start..).unwrap_or_default();
-        let len = data.len().min(buffer.len());
-        buffer[..len].copy_from_slice(&data[..len]);
-        Ok(len)
-    };
-    Ok(muxer.write_attachments(&attachments, read)?)
+    (1..).zip(reader.covers()).map(new).collect()
+}
+
+/// Reads a part of a file that is in memory, for a function that writes attached files. Returns its length.
+pub(crate) fn read_file(files: &[(Attachment, Vec<u8>)], index: usize, offset: u64, buffer: &mut [u8]) -> usize {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let rest = files.get(index).and_then(|(_, data)| data.get(start..));
+    let data = rest.unwrap_or_default();
+    let len = data.len().min(buffer.len());
+    buffer[..len].copy_from_slice(&data[..len]);
+    len
 }
 
 /// Returns the track of the output for a track of the input.
@@ -392,11 +449,30 @@ fn new_track<R: Read + Seek>(
     if is_webm && !is_for_webm {
         return Err(LeftOutReason::Codec.into());
     }
-    metadata::set_language(&mut track, input.language.as_deref());
+    describe(&mut track, input);
+    Ok((track, change, content))
+}
+
+/// Sets what a track of any kind has.
+fn describe(track: &mut Track, input: &Mp4Track) {
+    metadata::set_language(track, input.language.as_deref());
     track.name = input.name.as_deref().map(|name| name.as_bytes().to_vec());
     track.is_default &= input.is_enabled;
-    metadata::set_roles(&mut track, &input.roles());
-    Ok((track, change, content))
+    metadata::set_roles(track, &input.roles());
+}
+
+/// Returns a track for a video that will have another codec, and maybe another size.
+fn replaced_track<R: Read + Seek>(reader: &Reader<R>, position: usize) -> Result<(Track, Change, Content), Refusal> {
+    let input = &reader.tracks()[position];
+    let entry = input.entries.first().ok_or(LeftOutReason::Settings)?;
+    let size = entry.dimensions().filter(|size| size.width > 0 && size.height > 0);
+    let size = size.ok_or(LeftOutReason::Settings)?;
+    let mut track = Track::video(CodecId::Vp8, Dimensions::new(size.width, size.height));
+    if let TrackSettings::Video(settings) = &mut track.settings {
+        video::set_from_mp4(settings, input, entry);
+    }
+    describe(&mut track, input);
+    Ok((track, Change::Nothing, Content::Replaced))
 }
 
 fn video_track<R: Read + Seek>(
@@ -701,7 +777,11 @@ impl Waiting {
         self.count += 1;
     }
 
-    fn write_until<W: Write + Seek>(&mut self, time_ns: i64, output: &mut Output<W>) -> Result<(), RepackageError> {
+    fn write_until<E>(
+        &mut self,
+        time_ns: i64,
+        output: &mut Output<impl FnMut(Packet<'_>) -> Result<(), E>>,
+    ) -> Result<(), E> {
         while let Some(entry) = self.packets.first_entry() {
             if entry.key().0 > time_ns {
                 break;
@@ -713,15 +793,15 @@ impl Waiting {
     }
 }
 
-struct Output<W: Write + Seek> {
-    muxer: Muxer<W>,
+/// Gives the packets in the form that they have in the file.
+struct Output<F> {
+    take: F,
     /// Time of the last packet that had to be after the others.
     last_ns: i64,
-    count: u64,
 }
 
-impl<W: Write + Seek> Output<W> {
-    fn write(&mut self, target: Target, packet: &OwnedPacket) -> Result<(), MuxError> {
+impl<E, F: FnMut(Packet<'_>) -> Result<(), E>> Output<F> {
+    fn write(&mut self, target: Target, packet: &OwnedPacket) -> Result<(), E> {
         let rounded = packet.time_ns.max(0).saturating_add(PRECISION_NS / 2) / PRECISION_NS * PRECISION_NS;
         let is_reordered = target.content == Content::Video { is_reordered: true };
         let time_ns = if is_reordered {
@@ -739,8 +819,6 @@ impl<W: Write + Seek> Output<W> {
         });
         output.duration_ns = packet.duration_ns;
         output.is_invisible = packet.is_invisible;
-        self.muxer.write_packet(output)?;
-        self.count += 1;
-        Ok(())
+        (self.take)(output)
     }
 }

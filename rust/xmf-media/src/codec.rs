@@ -2,6 +2,9 @@ use core::fmt;
 
 use xmf_webm::{Av1Config, CodecId, Vp9Config};
 
+/// Name of H.264 in Matroska files.
+pub(crate) const H264_ID: &[u8] = b"V_MPEG4/ISO/AVC";
+
 /// Codecs of the pictures. AV1 and H.264 have a feature: see [`is_supported`](Self::is_supported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -35,6 +38,17 @@ impl VideoCodec {
             CodecId::Vp9 => Some(Self::Vp9),
             CodecId::Av1 => Some(Self::Av1),
             _ => None,
+        }
+    }
+
+    /// Returns the codec of a track of any Matroska file, or `None` if it is another one.
+    ///
+    /// The packets of H.264 then have no start codes: [`xmf_mp4::DecoderConfig`] adds them.
+    #[must_use]
+    pub fn from_matroska(codec: &CodecId) -> Option<Self> {
+        match codec {
+            CodecId::Other(id) if id == H264_ID => Some(Self::H264),
+            _ => Self::from_webm(codec),
         }
     }
 

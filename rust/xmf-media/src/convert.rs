@@ -8,14 +8,17 @@ use std::time::Duration;
 
 use xmf_color::{ChromaFormat, Plane};
 use xmf_mp4::MovieHeader;
-use xmf_webm::{Dimensions, SegmentHeader, Track, TrackSettings, VideoSettings};
+use xmf_webm::{Dimensions, SegmentHeader, Track, TrackKind, TrackSettings, UnsupportedTracks, VideoSettings};
 
 use crate::clock::{self, ProgressTimer};
+use crate::encoder::matroska_track;
 use crate::file::Source;
 use crate::picture::to_size;
+use crate::repackage::MatroskaPlan;
+use crate::rewrite::Covers;
 use crate::{
-    add_to_webm, rewrite_file, rewrite_to, webm_track, Chroma, Colors, Container, CopyEncoder, EncodeError,
-    EncodedPicture, EncoderInput, EncoderSettings, Error, FileHeader, FileSource, ForeignTracks, Group, Loss,
+    add_to_webm, rewrite_file, rewrite_to, Chroma, Colors, Container, CopyEncoder, EncodeError, EncodedPicture,
+    EncoderInput, EncoderSettings, Error, FileHeader, FileSource, ForeignTracks, Group, LeftOut, Loss, MatroskaOptions,
     Mp4Extras, Part, PartEncoders, Parts, Picture, PictureBuffer, PictureEncoder, PictureFormat, Progress, Rewrite,
     RewriteError, Summary, VideoCodec, VideoDecoder, VideoFile,
 };
@@ -68,7 +71,7 @@ impl ConverterSettings {
 }
 
 impl Container {
-    /// Returns the format of a new file from the end of its name: MP4 for `.mp4` and `.m4v`, and WebM for `.webm`.
+    /// Returns the format of a new file from the end of its name: MP4 for `.mp4` and `.m4v`, WebM for `.webm`, and Matroska for `.mkv`.
     ///
     /// With another name, or with none, it is the usual one of the codec: MP4 for H.264, and WebM for the others.
     #[must_use]
@@ -81,6 +84,8 @@ impl Container {
             Self::Mp4
         } else if is_one_of(&["webm"]) {
             Self::WebM
+        } else if is_one_of(&["mkv"]) {
+            Self::Matroska
         } else if codec == VideoCodec::H264 {
             Self::Mp4
         } else {
@@ -91,7 +96,7 @@ impl Container {
     /// Tells whether a file of this format can have this codec. Only WebM with H.264 is not possible.
     #[must_use]
     pub fn supports(self, codec: VideoCodec) -> bool {
-        self == Self::Mp4 || codec != VideoCodec::H264
+        self != Self::WebM || codec != VideoCodec::H264
     }
 }
 
@@ -114,11 +119,26 @@ pub struct Losses {
     pub transparency: bool,
     /// A part of the colors: the new video has 8 bits, and only VP9 can have the color of each pixel.
     pub colors: bool,
-    /// The files that are attached to a Matroska file.
+    /// The files that are attached to a Matroska file, or the covers of an MP4 file. An MP4 file keeps those that are JPEG, PNG or BMP
+    /// pictures, up to 16 MiB. Another Matroska file keeps them all.
     pub attachments: bool,
 }
 
+impl Losses {
+    fn add_tracks(&mut self, kinds: impl Iterator<Item = TrackKind>) {
+        for kind in kinds {
+            match kind {
+                TrackKind::Video => self.other_video = true,
+                TrackKind::Audio => self.sound = true,
+                _ => self.text = true,
+            }
+        }
+    }
+}
+
 /// Encodes the video of a recording again, with another codec, and copies the rest.
+///
+/// A Matroska file can have all that a recording has. WebM and MP4 files have limits, which [`losses`](Self::losses) tells.
 ///
 /// # Examples
 ///
@@ -186,7 +206,13 @@ impl Converter {
                 let header = reader.header();
                 let mut videos = header.tracks.iter().filter_map(video_settings);
                 losses.transparency = videos.next().is_some_and(|video| video.has_alpha);
-                losses.attachments = !reader.attachments().is_empty();
+                if container == Container::Matroska {
+                    return losses;
+                }
+                losses.attachments = !reader.attachments().is_empty() && self.loses_files(container);
+                // Those that only Matroska files can have.
+                let others = reader.tracks_without(|_| true).into_iter();
+                losses.add_tracks(others.map(|track| track.kind));
                 if container == Container::Mp4 {
                     let extras = Mp4Extras::from_webm(header);
                     for (index, track) in header.tracks.iter().enumerate() {
@@ -205,6 +231,16 @@ impl Converter {
                     losses.tags = extras.loses_tags;
                 }
             }
+            Source::Mp4(_) if container == Container::Matroska => {
+                let left_out = self
+                    .left_out_of_matroska()
+                    .into_iter()
+                    .filter_map(|left_out| match left_out {
+                        LeftOut::Track { kind, .. } => Some(kind),
+                        _ => None,
+                    });
+                losses.add_tracks(left_out);
+            }
             Source::Mp4(frames) => {
                 // Both containers can have all that our own files have.
                 let lost = ForeignTracks::find(&self.source, frames.recording());
@@ -212,9 +248,30 @@ impl Converter {
                 losses.text = lost.text;
                 losses.chapters = lost.chapters;
                 losses.other_video = lost.video;
+                losses.attachments = lost.attachments && self.loses_files(container);
             }
         }
         losses
+    }
+
+    /// Tells whether a WebM or MP4 file loses some of the attached files or covers, if there are some.
+    fn loses_files(&self, container: Container) -> bool {
+        container != Container::Mp4 || Covers::read(&self.source).map_or(true, |covers| covers.loses_others)
+    }
+
+    /// Returns what a Matroska file cannot have of an MP4 file. If it cannot be read, the conversion will tell why.
+    fn left_out_of_matroska(&self) -> Vec<LeftOut> {
+        let options = MatroskaOptions {
+            unsupported: UnsupportedTracks::LeaveOut,
+            ..MatroskaOptions::default()
+        };
+        let video = match self.file.source() {
+            Source::Mp4(frames) => Some(frames.recording().video_id()),
+            Source::WebM(_) => None,
+        };
+        let reader = self.source.open().ok().map(xmf_mp4::file::Reader::new);
+        let plan = reader.and_then(|reader| MatroskaPlan::with_video(&mut reader.ok()?, options, video).ok());
+        plan.map(|plan| plan.left_out).unwrap_or_default()
     }
 
     /// Returns how many pictures the last run could not decode.
@@ -342,6 +399,14 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
         true
     }
 
+    fn is_matroska(&self) -> bool {
+        self.container == Container::Matroska
+    }
+
+    fn keeps_covers(&self) -> bool {
+        self.container == Container::Mp4
+    }
+
     fn parts(&self) -> Option<Parts> {
         Some(Parts {
             encoders: Arc::clone(&self.encoders) as Arc<dyn PartEncoders>,
@@ -384,7 +449,7 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
                 }
             }));
         }
-        let mut new = webm_track(codec, size, packet, colors).ok_or(EncodeError::Failed)?;
+        let mut new = matroska_track(codec, size, packet, colors).ok_or(EncodeError::Failed)?;
         if let Some(colour) = new.video_settings_mut().and_then(|video| video.colour.as_mut()) {
             keep_known(colour.primaries.get_or_insert(UNKNOWN_COLOR.into()), primaries);
             keep_known(
@@ -412,6 +477,7 @@ impl<F: FnMut(Progress) -> ControlFlow<()>> Rewrite for Conversion<F> {
         header.has_only_keyframe_cues = true;
         header.has_event_list = true;
         header.has_detailed_cues = false;
+        header.is_matroska |= self.container == Container::Matroska;
         header.cues_room = Some(self.cues_room());
         Ok(FileHeader::WebM(header))
     }

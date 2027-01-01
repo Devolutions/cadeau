@@ -13,8 +13,10 @@ mod video;
 use std::{error, fmt, io};
 
 pub use files::{repackage_file, segment_file, RepackageFormat};
+pub(crate) use to_matroska::{cover_files, read_file, Plan as MatroskaPlan};
 pub use to_matroska::{movie_to_matroska, MatroskaOptions};
 pub use to_mp4::matroska_to_movie;
+pub(crate) use to_mp4::{read_covers, MAX_COVER_LEN};
 use xmf_webm::TrackKind;
 
 /// Something that the copy to another type of file does not have.

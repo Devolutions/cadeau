@@ -58,14 +58,15 @@ fn file_source(source: RecordingSource) -> Result<FileSource, JsError> {
 
 /// Encodes the pictures of a recording again with another codec, and copies the rest.
 ///
-/// `format` is that of the new file. By default, H.264 goes to MP4, and the others to WebM, which cannot have H.264.
+/// `format` is that of the new file. By default, H.264 goes to MP4, and the others to WebM, which cannot have H.264. `mkv` is a Matroska
+/// file, which keeps all the sounds, texts, chapters, tags and attached files, but which browsers do not play.
 ///
 /// `quality` is from 1 to 10, and is 5 by default. The `notes` of the copy tell what is lost.
 #[wasm_bindgen(js_name = convertRecording)]
 pub fn convert_recording(
     source: RecordingSource,
     codec: &str,
-    #[wasm_bindgen(unchecked_param_type = "\"webm\" | \"mp4\" | undefined")] format: Option<String>,
+    #[wasm_bindgen(unchecked_param_type = "\"webm\" | \"mp4\" | \"mkv\" | undefined")] format: Option<String>,
     quality: Option<u32>,
     progress: Option<ProgressCallback>,
     output: Option<FileAccess>,
@@ -75,6 +76,7 @@ pub fn convert_recording(
         None => Container::for_output(None, codec),
         Some("webm") => Container::WebM,
         Some("mp4") => Container::Mp4,
+        Some("mkv") => Container::Matroska,
         Some(other) => return Err(JsError::new(&format!("unknown format {other}"))),
     };
     let mut converter = Converter::open(file_source(source)?).map_err(js_error)?;
@@ -93,7 +95,7 @@ pub fn convert_recording(
         (losses.other_video, "the other videos are lost"),
         (losses.transparency, "the transparency is lost"),
         (losses.colors, "some of the colors are lost"),
-        (losses.attachments, "the attachments are lost"),
+        (losses.attachments, "some attachments or covers are lost"),
     ];
     let losses = losses.into_iter().filter(|(is_lost, _)| *is_lost);
     copy.notes = losses.map(|(_, note)| note.to_owned()).collect();
