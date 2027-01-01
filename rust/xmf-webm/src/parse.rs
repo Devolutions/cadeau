@@ -11,11 +11,13 @@ use crate::attachment::{read_attachments, Attachment};
 use crate::chapters::{read_chapter_lists, ChapterList, Edition, FileIds};
 use crate::ebml::{id, matroska_id, other_id};
 use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
+use crate::event_list::list_start;
 use crate::header::{
     AspectRatioType, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping, Dimensions,
     DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, StereoMode, Track, TrackNumber,
     TrackSettings, VideoSettings, MAX_BLACK_LUMINANCE, MAX_LUMINANCE, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
+use crate::journal::{Footer, Saved, FOOTER_LEN, MARKED};
 use crate::metadata::{read_chapters, read_tags, InputTag};
 use crate::mux::to_f32;
 use crate::remux::TrackKind;
@@ -173,6 +175,8 @@ pub(crate) struct Source<R: ?Sized> {
     /// Where the input is. Absent after an error: nothing tells how much was read.
     position: Option<u64>,
     len: u64,
+    /// What a change in place that did not finish has overwritten, sorted by place.
+    saved: Vec<Saved>,
     metadata_left: u64,
     /// The last one, for [`AnySource`].
     input: R,
@@ -222,15 +226,18 @@ impl<R: Read + Seek> Source<R> {
         if len > MAX_FILE_LEN {
             return Err(ParseError::invalid(0, "the file is too large"));
         }
-        Ok(Self {
+        let mut source = Self {
             buffer: vec![0; BUFFER_LEN].into_boxed_slice(),
             buffer_start: 0,
             buffer_len: 0,
             position: Some(0),
             len,
+            saved: Vec::new(),
             metadata_left: MAX_METADATA_BYTES,
             input,
-        })
+        };
+        source.as_dyn().find_saved()?;
+        Ok(source)
     }
 
     /// Forgets the type of the input.
@@ -259,7 +266,57 @@ impl AnySource<'_> {
         }
         self.len = len;
         self.metadata_left = MAX_METADATA_BYTES;
+        // A file that grows is not changed in place, and its start should not be read each time.
+        if !self.saved.is_empty() {
+            self.saved.clear();
+            self.find_saved()?;
+        }
         Ok(())
+    }
+
+    /// Looks for what a change in place that did not finish has saved. From then on, the file is as it was before the change.
+    fn find_saved(&mut self) -> Result<()> {
+        let mut start = [0; MARKED.len()];
+        if self.len < start.len() as u64 {
+            return Ok(());
+        }
+        self.read_at(0, &mut start)?;
+        if start != MARKED {
+            return Ok(());
+        }
+        let mut found = self.read_footer(self.len)?;
+        if found.is_none() {
+            let end = self.len;
+            if let Some(start) = list_start(self, end)? {
+                found = self.read_footer(start)?;
+            }
+        }
+        let Some((footer, table)) = found.filter(|(footer, _)| footer.old_len <= self.len) else {
+            return Ok(());
+        };
+        let mut bytes = vec![0; usize::try_from(table.end - table.start).unwrap_or(0)];
+        self.read_at(table.start, &mut bytes)?;
+        if let Some(saved) = footer.saved(&bytes, table.start) {
+            self.saved = saved;
+            self.len = footer.old_len;
+        }
+        Ok(())
+    }
+
+    /// Returns the footer of the journal of a change in place that ends at `end`, and where its places are.
+    pub(crate) fn read_footer(&mut self, end: u64) -> Result<Option<(Footer, Range<u64>)>> {
+        let Some(offset) = end.checked_sub(FOOTER_LEN as u64) else {
+            return Ok(None);
+        };
+        let mut bytes = [0; FOOTER_LEN];
+        self.read_at(offset, &mut bytes)?;
+        let footer = Footer::parse(&bytes);
+        Ok(footer.and_then(|footer| Some((footer, footer.table(end)?))))
+    }
+
+    /// What a change in place that did not finish has overwritten, sorted by place.
+    pub(crate) fn saved(&self) -> &[Saved] {
+        &self.saved
     }
 
     /// Returns what the buffer has from `offset`.
@@ -276,9 +333,33 @@ impl AnySource<'_> {
         if offset + out.len() as u64 > self.len {
             return Err(ParseError::Truncated { offset });
         }
+        if !self.saved.is_empty() {
+            return self.read_saved(offset, out);
+        }
         match self.buffered(offset).get(..out.len()) {
             Some(bytes) => out.copy_from_slice(bytes),
             None => self.read_input(offset, out)?,
+        }
+        Ok(())
+    }
+
+    /// Does the same as [`read_at`](Self::read_at) for a file with saved bytes.
+    #[cold]
+    fn read_saved(&mut self, mut offset: u64, mut out: &mut [u8]) -> Result<()> {
+        while !out.is_empty() {
+            let index = self.saved.partition_point(|saved| saved.place.end <= offset);
+            let (from, room) = match self.saved.get(index) {
+                Some(saved) if saved.place.start <= offset => {
+                    (saved.from + (offset - saved.place.start), saved.place.end - offset)
+                }
+                Some(saved) => (offset, saved.place.start - offset),
+                None => (offset, u64::MAX),
+            };
+            let len = usize::try_from(room).map_or(out.len(), |room| room.min(out.len()));
+            let (start, rest) = out.split_at_mut(len);
+            self.read_input(from, start)?;
+            offset += len as u64;
+            out = rest;
         }
         Ok(())
     }
@@ -348,7 +429,8 @@ impl AnySource<'_> {
     fn read_vint(&mut self, offset: u64, stop: Option<u64>) -> Result<(u64, u32)> {
         let bytes = self.buffered(offset).get(..8).and_then(|bytes| bytes.try_into().ok());
         // Not past the end of the file, which may have grown since it was opened.
-        let next = bytes.map(u64::from_be_bytes).filter(|_| offset + 8 <= self.len);
+        let next = bytes.map(u64::from_be_bytes);
+        let next = next.filter(|_| offset + 8 <= self.len && self.saved.is_empty());
         let mut first = [0];
         match next {
             Some(next) => first = [next.to_be_bytes()[0]],

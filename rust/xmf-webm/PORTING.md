@@ -427,11 +427,17 @@ of `xmf-mp4`. Like FFmpeg, it keeps the packets as they are. It differs in this:
   `ChangeError::NoRoom`, since browsers would not find it: the muxer leaves room for a title of about 50 bytes.
 - **Seek head.** It is written again with the new places. Without enough room, it leaves out the first cluster, and then what players find
   before the frames anyway.
-- **Order of the writes.** What goes after the old end is written first, then the size of the segment, then the rest. Until the last step,
-  the old elements are still there. Attachments of more than 16 MB always go at the end, in pieces, and never in memory.
+- **Changes that stop halfway.** What goes after the old end is written first, and then a journal: a `Void` element at the end of the file
+  with the bytes that will be overwritten. Then a mark is set, the rest is written, and the mark is removed. The mark is a zero in place of the
+  first byte of the size of the EBML header. Setting it and removing it write one byte, so a change is made as a whole or not at all.
+  `Source` reads the saved bytes while the mark is there, so everything that reads files through it finds the recording as it was. The next change
+  first puts the saved bytes back. Players do not know the mark, and may refuse such a file until then, or until `Recovery` copies it.
+- **Room for the journal.** With `apply_to_file`, the file loses it after the change. With `apply`, it becomes a free place for the next one.
+- **Large files.** Attachments of more than 16 MB always go at the end, in pieces, and never in memory.
 - **What is removed is erased.** The file becomes shorter if the free place is at its end, only with `apply_to_file`.
 - **Refused.** Signed files, files that are not finished, and files that have something after the segment and no room before it. Checksums of
-  the segment and of the changed elements are removed. The list of the events stays where it is.
+  the segment and of the changed elements are removed. The list of the events stays
+  where it is, but when it is the last element, a copy of it follows what is added, since readers look for it at the end.
 
 ## Tracks alone
 

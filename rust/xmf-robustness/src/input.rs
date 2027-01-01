@@ -1,7 +1,7 @@
 //! Reads the choices of a test from its input.
 
 use std::cell::Cell;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
 /// The rest of an input. It gives zeros at the end.
@@ -130,5 +130,39 @@ impl Seek for GrowingFile<'_> {
         };
         self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)
+    }
+}
+
+/// File that fails for good after some bytes, as when a program stops.
+#[derive(Debug)]
+pub(crate) struct StoppingFile {
+    pub(crate) file: Cursor<Vec<u8>>,
+    pub(crate) left: usize,
+}
+
+impl Read for StoppingFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for StoppingFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl Write for StoppingFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Err(io::ErrorKind::Other.into());
+        }
+        let len = bytes.len().min(self.left);
+        self.left -= len;
+        self.file.write(&bytes[..len])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

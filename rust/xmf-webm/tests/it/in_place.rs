@@ -147,12 +147,13 @@ fn a_title_is_added_changed_and_removed() {
 fn matroska_files_take_any_title() {
     let mut file = film();
     let title = "a".repeat(5000);
-    for _ in 0..3 {
+    for _ in 0..8 {
         apply(&mut file, |changes| changes.set_title(&title)).unwrap();
         assert_eq!(open(&file).header().title.as_deref(), Some(title.as_bytes()));
         apply(&mut file, |changes| changes.set_tags(vec![Tag::new("A", "B")])).unwrap();
     }
-    assert!(file.len() < film().len() + 2 * title.len());
+    // The title, and room to save the old one, which is used again and again.
+    assert!(file.len() < film().len() + 3 * title.len());
     // Only the seek head tells where the title is.
     let parsed = File::read(file.clone());
     assert!(parsed.all(&[INFO])[0].offset > parsed.all(&[CLUSTER])[0].offset);

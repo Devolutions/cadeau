@@ -11,11 +11,11 @@ use xmf_media::{webm_track, Chroma, Colors, EncoderInput, EncoderSettings, Video
 use xmf_opus::{Channels, SampleRate, StreamHeader};
 use xmf_vp8::{Encoder, EncoderConfig, FrameFlags, Image, ImagePlane, Speed};
 use xmf_webm::{
-    Av1Config, BlockAddition, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, FrameHasher, FrameSigner,
-    Muxer, Packet, Reader, SegmentHeader, SignatureVerifier, Tag, TextCue, TextKind, Track, Vp9Config,
+    Av1Config, BlockAddition, Changes, Chapter, CodecId, Dimensions, Encryption, Frame, FrameCipher, FrameHasher,
+    FrameSigner, Muxer, Packet, Reader, SegmentHeader, SignatureVerifier, Tag, TextCue, TextKind, Track, Vp9Config,
 };
 
-use crate::input::PacketWriter;
+use crate::input::{PacketWriter, StoppingFile};
 use crate::{Random, Seed};
 
 const MS: u64 = 1_000_000;
@@ -1026,6 +1026,24 @@ pub(crate) fn webm_edit() -> Vec<Seed> {
 pub(crate) fn webm_in_place() -> Vec<Seed> {
     let mut seeds = webm(&[&[1, 20, 3, 9], &[2, 200, 1, 0], &[4, 60, 2, 1], &[7, 255, 0, 2]]);
     seeds.extend(complete_matroska(&[&[15, 40, 2, 1], &[24, 90, 1, 0], &[31, 255, 5, 7]]));
+    // Files that such a change did not finish.
+    for index in 0..seeds.len() {
+        let data = seeds[index].data.clone();
+        let (start, file) = data.split_at(4);
+        for left in [400, 800, 1600] {
+            let file = Cursor::new(file.to_vec());
+            let mut file = StoppingFile { file, left };
+            let mut changes = Changes::new();
+            changes.set_title("Another title");
+            changes.set_tags(vec![Tag::new("TEXT", "more")]);
+            if changes.apply(&mut file).is_err() {
+                seeds.push(Seed {
+                    data: [start, file.file.get_ref()].concat(),
+                    starts: vec![0, 4],
+                });
+            }
+        }
+    }
     seeds
 }
 

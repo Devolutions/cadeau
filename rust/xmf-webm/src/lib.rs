@@ -58,6 +58,7 @@ mod event_list;
 #[cfg(feature = "matroska")]
 mod extract;
 mod header;
+mod journal;
 mod live;
 mod metadata;
 mod mux;

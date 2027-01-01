@@ -11,7 +11,7 @@ use xmf_webm::{
 };
 
 use super::rewrite::without_useless_units;
-use crate::input::{GrowingFile, Input};
+use crate::input::{GrowingFile, Input, StoppingFile};
 use crate::seeds::{TestCipher, KEY_ID};
 
 /// Reads up to `max_count` frames, and returns the size of their data. `len` is the size of the file.
@@ -188,31 +188,39 @@ pub(crate) fn in_place(data: &[u8]) {
     // Readers leave out the tags without a text.
     let value = format!("-{text}");
     let tags: Vec<_> = (0..count).map(|_| Tag::new("TEXT", &value)).collect();
-    let chapters = (0..count).map(|index| Chapter::new(index * 1_000_000, &text)).collect();
-    let mut changes = Changes::new();
-    if kind & 1 != 0 {
-        changes.set_title(&text);
-    }
-    if kind & 2 != 0 {
-        changes.set_tags(tags.clone());
-    }
-    if kind & 4 != 0 {
-        changes.set_chapters(vec![ChapterList::new(Edition::default(), chapters)]);
-    }
-    if kind & 8 != 0 {
-        changes.add_attachment(Attachment::new("a", "b", len as u64), text.as_bytes());
-    }
-    if kind & 16 != 0 {
-        changes.remove_attachment(index);
-    }
+    let chapters: Vec<_> = (0..count).map(|index| Chapter::new(index * 1_000_000, &text)).collect();
+    let make = || {
+        let mut changes = Changes::new();
+        if kind & 1 != 0 {
+            changes.set_title(&text);
+        }
+        if kind & 2 != 0 {
+            changes.set_tags(tags.clone());
+        }
+        if kind & 4 != 0 {
+            changes.set_chapters(vec![ChapterList::new(Edition::default(), chapters.clone())]);
+        }
+        if kind & 8 != 0 {
+            changes.add_attachment(Attachment::new("a", "b", len as u64), text.as_bytes());
+        }
+        if kind & 16 != 0 {
+            changes.remove_attachment(index);
+        }
+        changes
+    };
     let mut file = Cursor::new(original.to_vec());
-    let result = changes.apply(&mut file);
+    let result = make().apply(&mut file);
     let file = file.into_inner();
     match result {
         Ok(()) => {}
         Err(ChangeError::Io(error)) => panic!("{error}"),
         Err(_) => {
-            assert!(file == original, "a file that cannot be changed is not the same");
+            // What another change did not finish is undone first.
+            let is_marked = original.get(4) == Some(&0);
+            assert!(
+                file == original || is_marked,
+                "a file that cannot be changed is not the same"
+            );
             return;
         }
     }
@@ -236,14 +244,53 @@ pub(crate) fn in_place(data: &[u8]) {
         assert!(after.attachments().len() + usize::from(kind & 16 != 0) >= count);
     }
     assert_eq!(after.header().tracks, before.header().tracks);
-    for _ in 0..=original.len() {
+    same_frames(&mut before, &mut after, original.len());
+
+    // Stops somewhere, where the input decides.
+    let sum = data.iter().fold(0usize, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(usize::from(*byte))
+    });
+    let mut stopping = StoppingFile {
+        file: Cursor::new(original.to_vec()),
+        left: sum % (file.len() + 1),
+    };
+    let is_changed = make().apply(&mut stopping).is_ok();
+    let stopped = stopping.file.into_inner();
+    let mut now = Reader::new_complete(Cursor::new(&stopped[..])).expect("a change that stopped leaves a valid file");
+    let mut before = Reader::new_complete(Cursor::new(original)).expect("this file was read before");
+    let content = |reader: &Reader<Cursor<&[u8]>>| {
+        let header = reader.header();
+        let names: Vec<_> = reader
+            .attachments()
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect();
+        format!(
+            "{:?} {:?} {:?} {names:?}",
+            header.title,
+            header.tags,
+            header.chapters.len()
+        )
+    };
+    let now_content = content(&now);
+    assert!(
+        now_content == content(&after) || !is_changed && now_content == content(&before),
+        "a change that stopped was made in part"
+    );
+    assert_eq!(now.header().tracks, before.header().tracks);
+    same_frames(&mut before, &mut now, original.len());
+}
+
+/// Checks the frames of a changed file. `len` is the length of the file before.
+fn same_frames(before: &mut Reader<Cursor<&[u8]>>, after: &mut Reader<Cursor<&[u8]>>, len: usize) {
+    for _ in 0..=len {
         let (old, new) = (before.next_frame(), after.next_frame());
         match (old, new) {
             (Ok(Some(old)), Ok(Some(new))) => assert_eq!(old, new),
             (Ok(None), Ok(None)) => break,
             (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),
             // An element that is broken at the end of the file looks like a file that was cut, until something follows it.
-            (Ok(None), Err(ParseError::Invalid { offset, .. })) if offset + 8 >= original.len() as u64 => break,
+            (Ok(None), Err(ParseError::Invalid { offset, .. })) if offset + 8 >= len as u64 => break,
             (old, new) => panic!("{old:?} became {new:?}"),
         }
     }

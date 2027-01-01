@@ -246,6 +246,22 @@ impl EventList {
     }
 }
 
+/// Returns where a list that ends at `end` starts, from its last bytes only.
+pub(crate) fn list_start(source: &mut AnySource<'_>, end: u64) -> Result<Option<u64>> {
+    let Some(tail_position) = end.checked_sub(TAIL_LEN as u64) else {
+        return Ok(None);
+    };
+    let mut tail = [0; TAIL_LEN];
+    if valid(source.read_at(tail_position, &mut tail))?.is_none() || !tail.ends_with(MARK) {
+        return Ok(None);
+    }
+    let mut size = [0; 8];
+    size.copy_from_slice(&tail[..8]);
+    let size = u64::from_be_bytes(size);
+    let is_possible = ((HEAD_LEN + TAIL_LEN) as u64..=(HEAD_LEN + MAX_LEN + TAIL_LEN) as u64).contains(&size);
+    Ok(end.checked_sub(size).filter(|_| is_possible))
+}
+
 /// List that was found in a file, but not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FoundList {
@@ -258,23 +274,10 @@ pub(crate) struct FoundList {
 impl FoundList {
     /// Looks for a list that ends at `end`.
     pub(crate) fn before(source: &mut AnySource<'_>, end: u64, segment_start: u64) -> Result<Option<Self>> {
-        let Some(tail_position) = end.checked_sub(TAIL_LEN as u64) else {
+        let Some(start) = list_start(source, end)?.filter(|start| *start >= segment_start) else {
             return Ok(None);
         };
-        let mut tail = [0; TAIL_LEN];
-        if valid(source.read_at(tail_position, &mut tail))?.is_none() || !tail.ends_with(MARK) {
-            return Ok(None);
-        }
-        let mut size = [0; 8];
-        size.copy_from_slice(&tail[..8]);
-        let size = u64::from_be_bytes(size);
-        let is_possible = ((HEAD_LEN + TAIL_LEN) as u64..=(HEAD_LEN + MAX_LEN + TAIL_LEN) as u64).contains(&size);
-        let Some(start) = end
-            .checked_sub(size)
-            .filter(|start| is_possible && *start >= segment_start)
-        else {
-            return Ok(None);
-        };
+        let size = end - start;
         let mut head = [0; HEAD_LEN];
         if valid(source.read_at(start, &mut head))?.is_none() {
             return Ok(None);
@@ -286,6 +289,23 @@ impl FoundList {
             range: start..end,
             track: track.into(),
         }))
+    }
+
+    /// Returns the bytes of the same element for another position.
+    pub(crate) fn moved(&self, source: &mut AnySource<'_>, start: u64, segment_start: u64) -> Result<Vec<u8>> {
+        let size = self.range.end - self.range.start;
+        let mut bytes = vec![0; usize::try_from(size).unwrap_or(0)];
+        source.read_at(self.range.start, &mut bytes)?;
+        let head = encode_head(size, start - segment_start, bytes[HEAD_LEN - 1]);
+        bytes[..HEAD_LEN].copy_from_slice(&head);
+        Ok(bytes)
+    }
+
+    /// What to erase so that the element is only a `Void` element: its marks.
+    pub(crate) fn marks(&self) -> [Range<u64>; 2] {
+        let first = self.range.start + 1 + SIZE_LEN as u64;
+        let len = MARK.len() as u64;
+        [first..first + len, self.range.end - len..self.range.end]
     }
 
     /// Reads the events, for a track of the reader. Returns `None` if they are damaged.

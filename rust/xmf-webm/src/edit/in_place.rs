@@ -2,6 +2,8 @@
 //!
 //! The elements that change are written where the old ones were if they fit, else in other free places, else at the end of the
 //! file. Clusters never move, so the index stays right. What is not used any more becomes `Void` elements.
+//!
+//! What is overwritten is saved in a [`journal`] first, so a change that stops halfway loses nothing.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -12,8 +14,9 @@ use std::{error, fmt, mem};
 use crate::attachment::read_attachment;
 use crate::chapters::fill_uids;
 use crate::ebml::{encode_in_room, fixed_size, id, other_id, put_bytes, put_id, put_long_size, put_master, put_uint};
-use crate::event_list::MARK;
+use crate::event_list::{FoundList, MARK};
 use crate::header::SegmentHeader;
+use crate::journal::{self, MARK_OFFSET, MAX_ENTRIES};
 use crate::metadata::{put_tags, TagTarget};
 use crate::parse::{find_finished_segment, valid, AnySource, Detail, Element, Source};
 use crate::{Attachment, ChapterList, MuxError, ParseError, Reader, Tag};
@@ -32,7 +35,7 @@ const MAX_ELEMENTS: usize = 10_000;
 
 /// Error returned when a file cannot be changed in place.
 ///
-/// The file is as it was before, except after an [`Io`](Self::Io) error.
+/// The recording is as it was before, except after an [`Io`](Self::Io) error, which can also come after the change was made.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ChangeError {
@@ -198,19 +201,25 @@ impl<'a> Changes<'a> {
 
     /// Changes the file, whose position can be anywhere.
     ///
-    /// What is removed is erased. The file keeps its size when it has less than before: [`apply_to_file`](Self::apply_to_file) can
-    /// also make it shorter.
+    /// What is removed is erased. The file never becomes shorter, and can get room at its end to save what is overwritten, which
+    /// the next changes use again. [`apply_to_file`](Self::apply_to_file) removes this room, and what is free at the end.
     ///
     /// # Errors
     ///
     /// Fails as [`ChangeError`] tells. Nothing is written before all that can be checked is right.
+    ///
+    /// If this stops halfway, for example after an error of `file`, the recording has all of the changes or none of them for the
+    /// readers of this crate, as [`apply_to_file`](Self::apply_to_file) tells.
     pub fn apply<F: Read + Write + Seek>(self, file: F) -> Result<()> {
         self.run(&mut Any(file))
     }
 
     /// Changes the file at `path`.
     ///
-    /// The steps are written to the disk in an order that keeps the recording readable if the computer stops between them.
+    /// What is overwritten is saved at the end of the file until the change is done. If the program or the computer stops before, the
+    /// file has all of the changes or none of them for [`Reader`], [`Recovery`](crate::Recovery) and the other functions of this
+    /// crate. Other programs may not open it until it is copied, or changed again. What is removed can then still be in the file,
+    /// where players do not see it.
     ///
     /// # Errors
     ///
@@ -228,6 +237,7 @@ impl<'a> Changes<'a> {
         if self.is_empty() {
             return Ok(());
         }
+        undo(storage)?;
         let header = self.new_header(storage)?;
         let mut source = Source::new(&mut *storage)?;
         let layout = Layout::read(&mut source)?;
@@ -466,6 +476,9 @@ struct Layout {
     head_end: u64,
     /// Whether the file ends with the segment.
     is_last: bool,
+    file_len: u64,
+    /// The list of the events if it is the last element, which it must stay: readers look for it there.
+    last_list: Option<FoundList>,
 }
 
 impl Layout {
@@ -514,6 +527,8 @@ impl Layout {
             end,
             size_field,
             is_last: end == source.len(),
+            file_len: source.len(),
+            last_list: FoundList::before(source, end, start)?,
         })
     }
 }
@@ -630,6 +645,8 @@ struct Plan {
     voids: Vec<(Place, bool)>,
     /// End of the segment.
     end: u64,
+    /// What was already free at the end of the file, and still is.
+    spare: Option<Place>,
 }
 
 /// What a seek head has.
@@ -710,7 +727,7 @@ impl Plan {
         Err(ChangeError::NoRoom)
     }
 
-    /// Writes what is after the old end first, then the size of the segment that has it, and then the rest.
+    /// Writes what is after the old end first, then saves what will be overwritten, and then writes the rest.
     fn write<S: Storage>(
         self,
         storage: &mut S,
@@ -730,30 +747,10 @@ impl Plan {
             }
             parts.push((start, part));
         }
-        let (last, others): (Vec<_>, Vec<_>) = parts
+        let (appended, others): (Vec<_>, Vec<_>) = parts
             .into_iter()
             .partition(|(start, part)| start + part.len > layout.end);
 
-        for (start, part) in last {
-            let mut position = start;
-            let result = copy_pieces(storage, &part.pieces, added, |storage, chunk| {
-                write_at(storage, position, chunk)?;
-                position += chunk.len() as u64;
-                Ok(())
-            });
-            if result.is_err() && S::CAN_SHRINK {
-                // Without this, something that nothing uses would stay. The first error matters more than this one.
-                let _ = storage.shrink(layout.end);
-            }
-            result?;
-        }
-        if self.end > layout.end {
-            storage.sync()?;
-            write_segment_size(storage, layout, self.end)?;
-            storage.sync()?;
-        }
-
-        // In the order of the file, so that what follows is written at once.
         let mut writes = Vec::new();
         for (start, part) in others {
             for piece in part.pieces {
@@ -778,19 +775,91 @@ impl Plan {
             }
             writes.push((place.start, head));
         }
-        for place in &mut erased {
-            // The small ones are part of the same writes.
-            let len = (place.end - place.start).min(CHUNK_LEN as u64);
-            writes.push((place.start, vec![0; usize::try_from(len).unwrap_or(0)]));
-            place.start += len;
+        let size_len = usize::try_from(layout.size_field.end - layout.size_field.start).unwrap_or(0);
+        writes.push((layout.size_field.start, vec![0; size_len]));
+        let mut writes = merge(writes);
+
+        // The journal is always at the end of the file, where only a file on a disk can lose it again. Other ones keep its place as a
+        // free one, for the next change.
+        let mut saved = places_to_save(layout, &writes);
+        let mut journal_len = encoded_len(&saved);
+        let spare = self.spare.filter(|place| {
+            let is_end = !S::CAN_SHRINK && self.end == layout.end;
+            is_end && place.end - place.start >= journal_len
+        });
+        // Nothing can go after the list of the events, so a copy of it follows what is added.
+        let is_added = self.end > layout.end || !S::CAN_SHRINK && spare.is_none();
+        let list = layout.last_list.as_ref().filter(|_| is_added);
+        if let Some(list) = list {
+            writes.extend(list.marks().map(|place| (place.start, vec![0; MARK.len()])));
+            writes = merge(writes);
+            saved = places_to_save(layout, &writes);
+            journal_len = encoded_len(&saved);
         }
-        writes.sort_by_key(|(start, _)| *start);
-        let mut writes = writes.into_iter().peekable();
-        while let Some((start, mut bytes)) = writes.next() {
-            while let Some((_, next)) = writes.next_if(|(next, _)| *next == start + bytes.len() as u64) {
-                bytes.extend_from_slice(&next);
+        let list_len = list.map_or(0, |list| list.range.end - list.range.start);
+        let (journal_start, list_start, end) = match spare {
+            Some(place) => (place.end - journal_len, self.end, self.end),
+            None if S::CAN_SHRINK => {
+                let end = self.end + list_len;
+                (end.max(layout.file_len), self.end, end)
             }
-            write_at(storage, start, &bytes)?;
+            None if layout.is_last => {
+                let list_start = self.end + journal_len;
+                (self.end, list_start, list_start + list_len)
+            }
+            None => return Err(ChangeError::NoRoom),
+        };
+        let list = match list {
+            Some(list) => list.moved(Source::new(&mut *storage)?.as_dyn(), list_start, layout.start)?,
+            None => Vec::new(),
+        };
+        // The mark is before all the elements. A file with something before its header has no place for it.
+        let mut start = [0; 4];
+        storage.seek(SeekFrom::Start(0))?;
+        storage.read_exact(&mut start)?;
+        if start != id::EBML.to_be_bytes() || saved.len() > MAX_ENTRIES {
+            return Err(ChangeError::NoRoom);
+        }
+        let size = segment_size(layout, end).ok_or(ChangeError::NoRoom)?;
+        for (start, bytes) in &mut writes {
+            if *start == layout.size_field.start {
+                bytes[..size.len()].copy_from_slice(&size);
+            }
+        }
+        for (start, bytes) in &mut saved {
+            storage.seek(SeekFrom::Start(*start))?;
+            storage.read_exact(bytes)?;
+        }
+        let [mark, ..] = saved[0].1[..] else {
+            return Err(ChangeError::NoRoom);
+        };
+        let new_len = if layout.is_last { end } else { layout.file_len };
+        let journal = journal::encode(&saved, layout.file_len, new_len);
+
+        let prepared = write_parts(storage, appended, added)
+            .and_then(|()| write_at(storage, list_start, &list))
+            .and_then(|()| write_at(storage, journal_start, &journal))
+            .and_then(|()| Ok(storage.sync()?));
+        if prepared.is_err() && S::CAN_SHRINK {
+            // Without this, something that nothing uses would stay. The first error matters more than this one.
+            let _ = storage.shrink(layout.file_len);
+        }
+        prepared?;
+
+        let changed = write_marked(storage, &writes);
+        if changed.is_err() {
+            // The next change does this too, if it cannot be done now.
+            let _ = undo(storage);
+        }
+        changed?;
+        write_at(storage, MARK_OFFSET, &[mark])?;
+        storage.sync()?;
+
+        // From here, the change is made.
+        if S::CAN_SHRINK {
+            storage.shrink(new_len)?;
+        } else {
+            erased.push(journal_start + 9..journal_start + journal_len);
         }
         for place in erased {
             let mut position = place.start;
@@ -800,15 +869,139 @@ impl Plan {
                 position += len;
             }
         }
-        if self.end < layout.end {
-            storage.sync()?;
-            write_segment_size(storage, layout, self.end)?;
-            storage.sync()?;
-            storage.shrink(self.end)?;
-        }
         storage.sync()?;
         Ok(())
     }
+}
+
+/// Bytes, and where they are.
+type Bytes = (u64, Vec<u8>);
+
+/// Sorts what to write, and puts together what follows.
+fn merge(mut writes: Vec<Bytes>) -> Vec<Bytes> {
+    writes.sort_by_key(|(start, _)| *start);
+    let mut merged: Vec<Bytes> = Vec::with_capacity(writes.len());
+    for (start, bytes) in writes {
+        match merged.last_mut() {
+            Some((last_start, last)) if *last_start + last.len() as u64 == start => last.extend_from_slice(&bytes),
+            _ => merged.push((start, bytes)),
+        }
+    }
+    merged
+}
+
+/// Returns the places of the mark and of what is overwritten, without their content. What was already free has nothing to save.
+fn places_to_save(layout: &Layout, writes: &[Bytes]) -> Vec<Bytes> {
+    let free = layout.items.iter().filter(|item| item.id == id::VOID && item.is_free);
+    let free: Vec<Place> = free.map(|item| item.payload..item.end).collect();
+    let mut saved = vec![(MARK_OFFSET, vec![0])];
+    let mut add = |place: Place| {
+        if !place.is_empty() {
+            saved.push((
+                place.start,
+                vec![0; usize::try_from(place.end - place.start).unwrap_or(0)],
+            ));
+        }
+    };
+    for (start, bytes) in writes {
+        let end = start + bytes.len() as u64;
+        let mut position = *start;
+        let first = free.partition_point(|place| place.end <= position);
+        for place in free[first..].iter().take_while(|place| place.start < end) {
+            add(position..place.start);
+            position = place.end;
+        }
+        add(position..end);
+    }
+    saved
+}
+
+fn encoded_len(saved: &[Bytes]) -> u64 {
+    journal::encoded_len(saved.len(), saved.iter().map(|(_, bytes)| bytes.len() as u64).sum())
+}
+
+/// Writes what is after the old end of the segment.
+fn write_parts<S: Storage>(
+    storage: &mut S,
+    parts: Vec<(u64, Part)>,
+    added: &mut [(Attachment, Box<dyn Read + '_>)],
+) -> Result<()> {
+    for (start, part) in parts {
+        let mut position = start;
+        copy_pieces(storage, &part.pieces, added, |storage, chunk| {
+            write_at(storage, position, chunk)?;
+            position += chunk.len() as u64;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Sets the mark, and then writes over what the journal has.
+fn write_marked<S: Storage>(storage: &mut S, writes: &[Bytes]) -> Result<()> {
+    write_at(storage, MARK_OFFSET, &[0])?;
+    storage.sync()?;
+    for (start, bytes) in writes {
+        write_at(storage, *start, bytes)?;
+    }
+    storage.sync()?;
+    Ok(())
+}
+
+/// Gives a file that a change did not finish its old content back, and removes what the change left at the end.
+fn undo<S: Storage>(storage: &mut S) -> Result<()> {
+    let mut source = Source::new(&mut *storage)?;
+    let source = source.as_dyn();
+    let saved = source.saved().to_vec();
+    if let Some(mark) = saved.iter().find(|saved| saved.place.contains(&MARK_OFFSET)).cloned() {
+        let old_len = source.len();
+        for saved in &saved {
+            let mut position = saved.place.start;
+            while position < saved.place.end {
+                let len = (saved.place.end - position).min(CHUNK_LEN as u64);
+                let mut bytes = vec![0; usize::try_from(len).unwrap_or(CHUNK_LEN)];
+                storage.seek(SeekFrom::Start(saved.from + (position - saved.place.start)))?;
+                storage.read_exact(&mut bytes)?;
+                // The mark is the last one.
+                if let Some(offset) = MARK_OFFSET.checked_sub(position) {
+                    if let Some(byte) = usize::try_from(offset).ok().and_then(|offset| bytes.get_mut(offset)) {
+                        *byte = 0;
+                    }
+                }
+                write_at(storage, position, &bytes)?;
+                position += len;
+            }
+        }
+        storage.sync()?;
+        let mut byte = [0];
+        storage.seek(SeekFrom::Start(mark.from + (MARK_OFFSET - mark.place.start)))?;
+        storage.read_exact(&mut byte)?;
+        write_at(storage, MARK_OFFSET, &byte)?;
+        storage.sync()?;
+        if S::CAN_SHRINK {
+            storage.shrink(old_len)?;
+        }
+        return Ok(());
+    }
+    if !S::CAN_SHRINK {
+        return Ok(());
+    }
+    // Without the mark, the change did not start, or only its journal is left.
+    let Some((footer, table)) = source.read_footer(source.len())? else {
+        return Ok(());
+    };
+    let Ok(Some((_, end))) = find_finished_segment(source) else {
+        return Ok(());
+    };
+    let len = if footer.old_len == footer.new_len {
+        footer.old_len
+    } else {
+        end
+    };
+    if [footer.old_len, footer.new_len].contains(&len) && end <= len && len <= table.start {
+        storage.shrink(len)?;
+    }
+    Ok(())
 }
 
 /// Places of the elements to write.
@@ -930,6 +1123,13 @@ impl Places {
         if can_shrink && layout.is_last && self.free.last().is_some_and(|place| place.end == end) {
             end = self.free.pop().map_or(end, |place| place.start);
         }
+        let last_item = items.iter().rev().nth(usize::from(layout.last_list.is_some()));
+        let last_item = last_item.filter(|item| item.id == id::VOID && item.is_free && layout.is_last);
+        let spare = last_item.and_then(|item| {
+            let place = self.free.last().filter(|place| place.end == item.end)?;
+            // The start of the place has the header of its element.
+            Some(item.payload.max(place.start + 9)..place.end)
+        });
         let is_void = |place: &Place| {
             let mut inside = items
                 .iter()
@@ -949,6 +1149,7 @@ impl Places {
             parts: self.starts.into_iter().zip(parts).collect(),
             seek_head: self.seek_head.map(|place| (place, entries)),
             end,
+            spare: spare.filter(|place| !place.is_empty()),
         }
     }
 }
@@ -1014,11 +1215,6 @@ fn segment_size(layout: &Layout, end: u64) -> Option<Vec<u8>> {
     })
 }
 
-fn write_segment_size<S: Storage>(storage: &mut S, layout: &Layout, end: u64) -> Result<()> {
-    let size = segment_size(layout, end).ok_or(ChangeError::NoRoom)?;
-    write_at(storage, layout.size_field.start, &size)
-}
-
 fn write_at<S: Storage>(storage: &mut S, position: u64, bytes: &[u8]) -> Result<()> {
     storage.seek(SeekFrom::Start(position))?;
     storage.write_all(bytes)?;
@@ -1058,4 +1254,225 @@ fn copy_pieces<S: Storage>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // A panic is how a test fails.
+
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::{CodecId, Dimensions, Frame, Muxer, Recovery, Track};
+
+    /// The event, the other frames, and whether the list of the events is right.
+    const FRAMES: usize = 8;
+
+    /// File that fails for good after some bytes, as when the program stops.
+    struct Stopping<const SHRINK: bool> {
+        file: Cursor<Vec<u8>>,
+        left: usize,
+        written: usize,
+    }
+
+    impl<const SHRINK: bool> Read for Stopping<SHRINK> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.file.read(buffer)
+        }
+    }
+
+    impl<const SHRINK: bool> Seek for Stopping<SHRINK> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    impl<const SHRINK: bool> Write for Stopping<SHRINK> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                return Err(io::ErrorKind::Other.into());
+            }
+            let len = bytes.len().min(self.left);
+            self.left -= len;
+            self.written += len;
+            self.file.write(&bytes[..len])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<const SHRINK: bool> Storage for Stopping<SHRINK> {
+        const CAN_SHRINK: bool = SHRINK;
+
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        /// Counts as one byte, so that stopping just before it is also tested.
+        fn shrink(&mut self, len: u64) -> io::Result<()> {
+            if self.left == 0 {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.left -= 1;
+            self.written += 1;
+            self.file.get_mut().truncate(usize::try_from(len).unwrap());
+            Ok(())
+        }
+    }
+
+    fn recording(is_matroska: bool, text: &str) -> Vec<u8> {
+        recording_with(is_matroska, text, false)
+    }
+
+    /// With `has_list`, the file ends with the list of the events.
+    fn recording_with(is_matroska: bool, text: &str, has_list: bool) -> Vec<u8> {
+        let mut header = SegmentHeader::new("test");
+        header.is_matroska = is_matroska;
+        header.title = Some(text.as_bytes().to_vec());
+        header.tags.push(Tag::new("OLD", text));
+        let track = header
+            .add_track(Track::video(CodecId::Vp8, Dimensions::new(64, 48)))
+            .unwrap();
+        let events = header.add_track(Track::text(crate::TextKind::Metadata)).unwrap();
+        if has_list {
+            header.has_event_list = true;
+            header.cues_room = Some(200);
+        }
+        let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+        muxer
+            .write_text(events, 0, None, &crate::TextCue::new("event"))
+            .unwrap();
+        for index in 0..6u8 {
+            let frame = Frame {
+                track,
+                timestamp_ns: u64::from(index) * 100_000_000,
+                is_keyframe: index % 3 == 0,
+                data: &[index; 20],
+                discard_padding_ns: None,
+            };
+            muxer.write_frame(frame).unwrap();
+        }
+        muxer.finalize().unwrap().into_inner()
+    }
+
+    /// Everything that a reader gives.
+    fn content(file: &[u8]) -> Vec<String> {
+        let mut reader = Reader::new_complete(Cursor::new(file)).unwrap();
+        let header = reader.header();
+        let mut content = vec![format!(
+            "{:?} {:?} {:?} {:?}",
+            header.title, header.tags, header.chapters, header.tracks
+        )];
+        for index in 0..reader.attachments().len() {
+            let size = reader.attachments()[index].size;
+            let mut bytes = vec![0; usize::try_from(size).unwrap()];
+            let len = reader.read_attachment(index, 0, &mut bytes).unwrap();
+            content.push(format!("{len} {bytes:?}"));
+        }
+        content.push(format!("{:?}", crate::check_event_list(Cursor::new(file)).unwrap()));
+        while let Some(frame) = reader.next_frame().unwrap() {
+            content.push(format!("{frame:?}"));
+        }
+        content
+    }
+
+    fn stop_everywhere<const SHRINK: bool>(original: &[u8], make: &dyn Fn() -> Changes<'static>) {
+        let run = |file: &[u8], left: usize| {
+            let mut storage = Stopping::<SHRINK> {
+                file: Cursor::new(file.to_vec()),
+                left,
+                written: 0,
+            };
+            let result = make().run(&mut storage);
+            (result, storage.written, storage.file.into_inner())
+        };
+        let before = content(original);
+        let (result, total, changed) = run(original, usize::MAX);
+        result.unwrap();
+        let after = content(&changed);
+        assert!(before != after && before[before.len() - FRAMES..] == after[after.len() - FRAMES..]);
+
+        let mut is_changed = false;
+        for left in 0..total {
+            let (result, _, stopped) = run(original, left);
+            assert!(matches!(result, Err(ChangeError::Io(_))), "{left}");
+            let now = content(&stopped);
+            assert!(now == before && !is_changed || now == after, "{left} of {total}");
+            is_changed = now == after;
+            let mut recovery = Recovery::new(Cursor::new(&stopped[..])).unwrap();
+            let (copy, _) = recovery.repair(Cursor::new(Vec::new())).unwrap();
+            let copy = content(copy.get_ref());
+            // Copies always have a list of the events.
+            let frames = FRAMES - 1;
+            assert!(copy[copy.len() - frames..] == before[before.len() - frames..], "{left}");
+
+            // The file can be changed again, also when this stops too. Only a file on a disk always has the same room.
+            let (result, again_total, again) = run(&stopped, usize::MAX);
+            if SHRINK && left % 7 == 0 {
+                for left in (0..again_total).step_by(61) {
+                    let now = content(&run(&stopped, left).2);
+                    let is_same =
+                        |expected: &Vec<String>| now[now.len() - FRAMES..] == expected[expected.len() - FRAMES..];
+                    assert!(is_same(&before), "{left}");
+                }
+            }
+            match result {
+                Ok(()) => assert!(is_changed || content(&again) == after, "{left}"),
+                Err(ChangeError::NoRoom) => assert!(content(&again) == now, "{left}"),
+                Err(error) => panic!("{left}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_that_stops_loses_nothing() {
+        let files = [
+            (false, recording(false, "An old text")),
+            (true, recording(true, "An old text")),
+            (true, recording_with(true, "", true)),
+        ];
+        for (is_matroska, original) in files {
+            let title = |len: usize| {
+                move || {
+                    let mut changes = Changes::new();
+                    changes.set_title(&"x".repeat(len));
+                    changes
+                }
+            };
+            let all = || {
+                let mut changes = Changes::new();
+                changes.set_title("Other");
+                changes.set_tags(vec![Tag::new("NEW", &"y".repeat(300))]);
+                changes.set_chapters(vec![ChapterList::new(
+                    crate::Edition::default(),
+                    vec![crate::Chapter {
+                        uid: Some(5),
+                        ..crate::Chapter::new(0, "Start")
+                    }],
+                )]);
+                if is_matroska {
+                    changes.add_attachment(Attachment::new("a", "b", 200), &[7; 200][..]);
+                }
+                changes
+            };
+            let fewer = || {
+                let mut changes = Changes::new();
+                changes.set_tags(Vec::new());
+                changes.set_title("No tags");
+                changes
+            };
+            let mut all_changes: Vec<&dyn Fn() -> Changes<'static>> = vec![&all, &fewer];
+            let (short, middle, long) = (title(5), title(40), title(700));
+            all_changes.extend([&short as &dyn Fn() -> _, &middle]);
+            if is_matroska {
+                all_changes.push(&long);
+            }
+            for make in all_changes {
+                stop_everywhere::<true>(&original, make);
+                stop_everywhere::<false>(&original, make);
+            }
+        }
+    }
 }
