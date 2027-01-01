@@ -908,7 +908,7 @@ impl VideoSettings {
             put_float(out, id::FRAME_RATE, frame_rate);
         }
         if let Some(colour) = &self.colour {
-            colour.write(out);
+            colour.write(out, is_webm);
         }
         if let Some(projection) = &self.projection {
             projection.write(out);
@@ -1070,7 +1070,7 @@ impl Colour {
                 .map_or(true, MasteringMetadata::is_valid)
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>, is_webm: bool) {
         let mut payload = Vec::new();
         for (id, value) in [
             (id::MATRIX_COEFFICIENTS, self.matrix_coefficients),
@@ -1092,7 +1092,7 @@ impl Colour {
             }
         }
         if let Some(metadata) = &self.mastering_metadata {
-            metadata.write(&mut payload);
+            metadata.write(&mut payload, is_webm);
         }
         if !payload.is_empty() {
             put_bytes(out, id::COLOUR, &payload);
@@ -1110,10 +1110,20 @@ pub struct Chromaticity {
 }
 
 impl Chromaticity {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         (0.0..=1.0).contains(&self.x) && (0.0..=1.0).contains(&self.y)
     }
 }
+
+/// The highest brightness that HDR pictures can have, in cd/m².
+pub(crate) const MAX_LUMINANCE: f32 = 10_000.0;
+
+/// The highest brightness of black that makes sense, in cd/m².
+pub(crate) const MAX_BLACK_LUMINANCE: f32 = 1000.0;
+
+/// The highest values that libwebm reads, which are just below those.
+const MAX_WEBM_LUMINANCE: f32 = 9999.989;
+const MAX_WEBM_BLACK_LUMINANCE: f32 = 999.989;
 
 /// Properties of the display used to master a video.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1127,6 +1137,8 @@ pub struct MasteringMetadata {
     /// White point.
     pub white_point: Option<Chromaticity>,
     /// Maximum luminance, in cd/m². Must come with a minimum.
+    ///
+    /// This is at most 10,000. WebM files then have 9999.989, since libwebm refuses a file with more than 9999.99.
     pub luminance_max: Option<f32>,
     /// Minimum luminance, in cd/m².
     pub luminance_min: Option<f32>,
@@ -1137,12 +1149,11 @@ impl MasteringMetadata {
         // libwebm compares an absent minimum as the largest float, hence rejects a maximum on its own.
         let luminance_max = self.luminance_max.unwrap_or(f32::MAX);
         let luminance_min = self.luminance_min.unwrap_or(f32::MAX);
-        let is_luminance_valid = self
-            .luminance_min
-            .map_or(true, |min| (0.0..=999.99).contains(&min) && min <= luminance_max)
-            && self
-                .luminance_max
-                .map_or(true, |max| (0.0..=9999.99).contains(&max) && max >= luminance_min);
+        let is_luminance_valid = self.luminance_min.map_or(true, |min| {
+            (0.0..=MAX_BLACK_LUMINANCE).contains(&min) && min <= luminance_max
+        }) && self
+            .luminance_max
+            .map_or(true, |max| (0.0..=MAX_LUMINANCE).contains(&max) && max >= luminance_min);
 
         is_luminance_valid
             && [&self.red, &self.green, &self.blue, &self.white_point]
@@ -1151,13 +1162,14 @@ impl MasteringMetadata {
                 .all(Chromaticity::is_valid)
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>, is_webm: bool) {
+        let limit = |value: f32, limit: f32| if is_webm { value.min(limit) } else { value };
         let mut payload = Vec::new();
         if let Some(max) = self.luminance_max {
-            put_float(&mut payload, id::LUMINANCE_MAX, max);
+            put_float(&mut payload, id::LUMINANCE_MAX, limit(max, MAX_WEBM_LUMINANCE));
         }
         if let Some(min) = self.luminance_min {
-            put_float(&mut payload, id::LUMINANCE_MIN, min);
+            put_float(&mut payload, id::LUMINANCE_MIN, limit(min, MAX_WEBM_BLACK_LUMINANCE));
         }
         for (x_id, y_id, chromaticity) in [
             (id::PRIMARY_R_CHROMATICITY_X, id::PRIMARY_R_CHROMATICITY_Y, self.red),
@@ -1395,6 +1407,9 @@ mod tests {
         assert!(with_luminance(Some(0.01), None).is_valid());
         assert!(!with_luminance(None, Some(1000.0)).is_valid());
         assert!(!with_luminance(Some(500.0), Some(100.0)).is_valid());
+        assert!(with_luminance(Some(1000.0), Some(10_000.0)).is_valid());
+        assert!(!with_luminance(Some(0.01), Some(10_001.0)).is_valid());
+        assert!(!with_luminance(Some(0.01), Some(f32::NAN)).is_valid());
     }
 
     #[test]

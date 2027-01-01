@@ -114,7 +114,8 @@ pub(crate) const CHAP_COUNTRY: u32 = 0x437E;
 pub(crate) const CUE_RELATIVE_POSITION: u32 = 0xF0;
 pub(crate) const CUE_DURATION: u32 = 0xB2;
 
-const MASTERS: [u32; 27] = [
+const MASTERS: [u32; 28] = [
+    0x55D0, // The screen of HDR pictures.
     EBML,
     SEGMENT,
     SEEK_HEAD,

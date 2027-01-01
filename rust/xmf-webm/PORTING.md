@@ -44,6 +44,8 @@ field, and because the parser has to tolerate the same damage. The existing crat
 - Dimensions from 2^31 to 2^32 are copied, where libxmf made them negative.
 - Damage in what is not copied is ignored, where libwebm rejects it: seek head, chapters, cues, and unused settings of a
   track such as the lacing flag.
+- HDR metadata with 10,000 cd/m², as FFmpeg writes it, is read, where libwebm refuses the file above 9999.99. A WebM file gets 9999.989,
+  so that libwebm can read it, and a Matroska file the exact value. Values that cannot be right are left out, and not the whole file.
 - A damaged timecode at the end of a live recording is an error only if it is entirely in the file. libwebm ignores more
   of these cases when the rest of the cluster ends after the file.
 - Limits protect from hostile input: 64 MiB for tags, names and codec data, 256 MiB for audio that waits for video.

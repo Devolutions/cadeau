@@ -14,7 +14,7 @@ use crate::encoding::{read_storage, Storage, TrackEncoding, TrackStorage};
 use crate::header::{
     AspectRatioType, BlockAddition, BlockAdditionMapping, Chromaticity, CodecId, Colour, Cropping, Dimensions,
     DisplayUnit, Interlacing, MasteringMetadata, OtherElement, Projection, StereoMode, Track, TrackNumber,
-    TrackSettings, VideoSettings, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
+    TrackSettings, VideoSettings, MAX_BLACK_LUMINANCE, MAX_LUMINANCE, TRACK_TYPE_AUDIO, TRACK_TYPE_VIDEO,
 };
 use crate::metadata::{read_chapters, read_tags, InputTag};
 use crate::mux::to_f32;
@@ -443,20 +443,24 @@ impl AnySource<'_> {
         Ok(bytes)
     }
 
-    fn float(&mut self, element: Element) -> Result<f64> {
-        let value = match element.len() {
+    fn any_float(&mut self, element: Element) -> Result<f64> {
+        match element.len() {
             4 => {
                 let mut bytes = [0; 4];
                 self.read_at(element.start, &mut bytes)?;
-                f64::from(f32::from_be_bytes(bytes))
+                Ok(f64::from(f32::from_be_bytes(bytes)))
             }
             8 => {
                 let mut bytes = [0; 8];
                 self.read_at(element.start, &mut bytes)?;
-                f64::from_be_bytes(bytes)
+                Ok(f64::from_be_bytes(bytes))
             }
-            _ => return Err(ParseError::invalid(element.start, "a float has an invalid length")),
-        };
+            _ => Err(ParseError::invalid(element.start, "a float has an invalid length")),
+        }
+    }
+
+    fn float(&mut self, element: Element) -> Result<f64> {
+        let value = self.any_float(element)?;
         if value.is_finite() {
             Ok(value)
         } else {
@@ -466,12 +470,15 @@ impl AnySource<'_> {
 
     /// Reads a float in `range` that can be stored on 32 bits.
     fn float_in(&mut self, element: Element, range: std::ops::RangeInclusive<f64>) -> Result<f32> {
-        let value = self.float(element)?;
+        self.known_float(element, range)?
+            .ok_or_else(|| ParseError::invalid(element.start, "a float is out of range"))
+    }
+
+    /// Reads a float, or `None` if it is not in `range` or cannot be stored on 32 bits.
+    fn known_float(&mut self, element: Element, range: std::ops::RangeInclusive<f64>) -> Result<Option<f32>> {
+        let value = self.any_float(element)?;
         let is_subnormal = value > 0.0 && value < f64::from(f32::MIN_POSITIVE);
-        if is_subnormal || !range.contains(&value) {
-            return Err(ParseError::invalid(element.start, "a float is out of range"));
-        }
-        Ok(to_f32(value))
+        Ok((!is_subnormal && range.contains(&value)).then(|| to_f32(value)))
     }
 
     pub(crate) fn charge_metadata(&mut self, offset: u64, bytes: u64) -> Result<()> {
@@ -1556,6 +1563,7 @@ fn read_colour(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> R
     Ok(colour)
 }
 
+/// Reads what is known of a screen. The values that cannot be right are left out, since the pictures do not need them.
 fn read_mastering_metadata(source: &mut AnySource<'_>, parent: Element, detail: Detail) -> Result<MasteringMetadata> {
     #[derive(Clone, Copy)]
     enum Axis {
@@ -1564,16 +1572,19 @@ fn read_mastering_metadata(source: &mut AnySource<'_>, parent: Element, detail: 
     }
 
     let mut metadata = MasteringMetadata::default();
+    let mut is_luminance_known = true;
     let mut position = parent.start;
     while position < parent.end {
         let element = source.child(position, parent.end)?;
         let chromaticity = match element.id {
             id::LUMINANCE_MAX => {
-                metadata.luminance_max = Some(source.float_in(element, 0.0..=9999.99)?);
+                metadata.luminance_max = source.known_float(element, 0.0..=f64::from(MAX_LUMINANCE))?;
+                is_luminance_known &= metadata.luminance_max.is_some();
                 None
             }
             id::LUMINANCE_MIN => {
-                metadata.luminance_min = Some(source.float_in(element, 0.0..=999.9999)?);
+                metadata.luminance_min = source.known_float(element, 0.0..=f64::from(MAX_BLACK_LUMINANCE))?;
+                is_luminance_known &= metadata.luminance_min.is_some();
                 None
             }
             id::PRIMARY_R_CHROMATICITY_X => Some((&mut metadata.red, Axis::X)),
@@ -1593,7 +1604,7 @@ fn read_mastering_metadata(source: &mut AnySource<'_>, parent: Element, detail: 
             }
         };
         if let Some((chromaticity, axis)) = chromaticity {
-            let value = source.float_in(element, 0.0..=1.0)?;
+            let value = source.known_float(element, 0.0..=1.0)?.unwrap_or(f32::NAN);
             let chromaticity = chromaticity.get_or_insert_with(Chromaticity::default);
             match axis {
                 Axis::X => chromaticity.x = value,
@@ -1601,6 +1612,20 @@ fn read_mastering_metadata(source: &mut AnySource<'_>, parent: Element, detail: 
             }
         }
         position = element.end;
+    }
+    // One of the two means nothing without the other.
+    if !is_luminance_known {
+        (metadata.luminance_min, metadata.luminance_max) = (None, None);
+    }
+    let MasteringMetadata {
+        red,
+        green,
+        blue,
+        white_point,
+        ..
+    } = &mut metadata;
+    for chromaticity in [red, green, blue, white_point] {
+        *chromaticity = chromaticity.filter(Chromaticity::is_valid);
     }
     Ok(metadata)
 }

@@ -5,13 +5,14 @@ use std::io::{self, Cursor};
 use std::path::Path;
 
 use xmf_webm::{
-    cut, join, remux_file, shorten, split_file, CodecId, Dimensions, Encryption, Frame, MuxError, Muxer, ParseError,
-    Reader, Recording, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Track,
+    convert_to_webm, cut, join, remux_file, shorten, split_file, CodecId, Dimensions, Encryption, Frame, MuxError,
+    Muxer, ParseError, Reader, Recording, RemuxError, RemuxOptions, SegmentHeader, SplitLimits, Track,
+    UnsupportedTracks,
 };
 
 use crate::ebml::{
-    element, float, uint, File, ReadFrame, AUDIO, CHANNELS, CLUSTER, CODEC_DELAY, CODEC_ID, CODEC_PRIVATE, CUES,
-    CUE_POINT, CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, DISPLAY_WIDTH, DURATION, INFO, NAME, PROJECTION,
+    element, float, uint, File, ReadFrame, AUDIO, CHANNELS, CLUSTER, CODEC_DELAY, CODEC_ID, CODEC_PRIVATE, COLOUR,
+    CUES, CUE_POINT, CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, DISPLAY_WIDTH, DURATION, INFO, NAME, PROJECTION,
     PROJECTION_POSE_YAW, PROJECTION_PRIVATE, PROJECTION_TYPE, SAMPLING_FREQUENCY, SEEK_PRE_ROLL, SIMPLE_TAG, TAG, TAGS,
     TAG_NAME, TAG_STRING, TIMECODE_SCALE, TRACKS, TRACK_ENTRY, TRACK_TYPE, VIDEO, VOID, WRITING_APP,
 };
@@ -496,5 +497,70 @@ fn sampling_frequencies_that_become_zero_are_errors() {
         let recording = Recording::parse(Cursor::new(&file)).expect("the file is valid");
         let copy = recording.remux(Cursor::new(Vec::new())).expect("a copy");
         assert!(Reader::new(copy).is_ok(), "{frequency}");
+    }
+}
+
+#[test]
+fn hdr_metadata_does_not_prevent_a_copy() {
+    const MASTERING_METADATA: u32 = 0x55D0;
+    const LUMINANCE_MAX: u32 = 0x55D9;
+    const LUMINANCE_MIN: u32 = 0x55DA;
+    const WHITE_POINT_X: u32 = 0x55D7;
+    const WHITE_POINT_Y: u32 = 0x55D8;
+
+    let float = |id: u32, value: f64| element(id, &value.to_be_bytes());
+    for (max, min, white, expected, written) in [
+        (1000.0, 0.005, 0.3127, Some((1000.0, 0.005)), vec![1000.0]),
+        // FFmpeg writes this. libwebm refuses files with more than 9999.99.
+        (10_000.0, 0.0, 0.3127, Some((10_000.0, 0.0)), vec![9999.989]),
+        (10_000.0, 1000.0, 0.3127, Some((10_000.0, 1000.0)), vec![9999.989]),
+        (10_000.5, 0.005, 0.3127, None, vec![]),
+        (1000.0, 1001.0, 0.3127, None, vec![]),
+        (-1.0, 0.0, 0.3127, None, vec![]),
+        (f64::NAN, 0.0, 0.3127, None, vec![]),
+        (f64::INFINITY, 0.0, 0.3127, None, vec![]),
+        (1000.0, 1e-300, 1.5, None, vec![]),
+        (1000.0, 0.005, -0.1, Some((1000.0, 0.005)), vec![1000.0]),
+    ] {
+        let name = format!("{max} {min} {white}");
+        let screen = [
+            float(LUMINANCE_MAX, max),
+            float(LUMINANCE_MIN, min),
+            float(WHITE_POINT_X, white),
+            float(WHITE_POINT_Y, 0.329),
+        ];
+        let colour = element(COLOUR, &element(MASTERING_METADATA, &screen.concat()));
+        let input = crate::files::Recording {
+            tracks: element(TRACKS, &video_track(1, &colour)),
+            ..video_recording()
+        }
+        .encode_as("matroska");
+
+        let screen_of = |mut track: Track| {
+            let colour = track.video_settings_mut().expect("video").colour.take();
+            colour.and_then(|colour| colour.mastering_metadata).unwrap_or_default()
+        };
+        let mut recording = Recording::parse(Cursor::new(input.as_slice())).expect(&name);
+        let complete = Reader::new_complete(Cursor::new(input.as_slice())).expect(&name);
+        for track in [&recording.header_mut().tracks[0], &complete.header().tracks[0]] {
+            let screen = screen_of(track.clone());
+            assert_eq!(screen.luminance_max.zip(screen.luminance_min), expected, "{name}");
+            assert_eq!(screen.white_point.is_some(), (0.0..=1.0).contains(&white), "{name}");
+        }
+
+        let path = [TRACKS, TRACK_ENTRY, VIDEO, COLOUR, MASTERING_METADATA, LUMINANCE_MAX];
+        let file = remux(&input).expect(&name);
+        assert_eq!(file.floats(&path), written, "{name}");
+        let mut reader = Reader::new_complete(Cursor::new(input.as_slice())).expect(&name);
+        let (copy, _) = convert_to_webm(&mut reader, Cursor::new(Vec::new()), UnsupportedTracks::Refuse).expect(&name);
+        assert_eq!(File::read(copy.into_inner()).floats(&path), written, "{name}");
+        if cfg!(not(feature = "matroska")) {
+            continue;
+        }
+        // A Matroska file has the exact value.
+        let (copy, _) = cut(&mut reader, 0, None, Cursor::new(Vec::new())).expect(&name);
+        let copy = Reader::new_complete(Cursor::new(copy.into_inner())).expect(&name);
+        let screen = screen_of(copy.header().tracks[0].clone());
+        assert_eq!(screen.luminance_max.zip(screen.luminance_min), expected, "{name}");
     }
 }
