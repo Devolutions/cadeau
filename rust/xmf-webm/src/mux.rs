@@ -151,9 +151,13 @@ impl Frame<'_> {
 /// which they are decoded, and each has the time at which it is shown.
 #[derive(Debug)]
 pub struct Muxer<W> {
-    writer: W,
-    /// Overwrites bytes already written. Absent when the output is live.
-    patch: Option<PatchFn<W>>,
+    segment: Segment<Target<W>>,
+}
+
+/// All that a [`Muxer`] does. Its functions are for [`AnySegment`], so that a program has one copy of them for all the types of
+/// outputs.
+#[derive(Debug)]
+struct Segment<O: ?Sized> {
     /// Position of the first byte of the file in the output.
     origin: u64,
     /// Bytes written so far.
@@ -186,9 +190,53 @@ pub struct Muxer<W> {
     event_list: Option<(TrackNumber, EventListWriter)>,
     /// Whether a call failed after it changed the output or the state, which cannot be trusted anymore.
     has_failed: bool,
+    output: O,
+}
+
+type AnySegment<'output> = Segment<dyn Output + 'output>;
+
+/// Where a [`Segment`] goes.
+trait Output {
+    fn is_seekable(&self) -> bool;
+
+    /// Writes several parts in one call, which is faster than one for each.
+    fn write_parts(&mut self, parts: &[&[u8]]) -> io::Result<()>;
+
+    /// Overwrites bytes at `offset`, then goes back to `end`. Does nothing when the output is live.
+    fn patch(&mut self, offset: u64, bytes: &[u8], end: u64) -> io::Result<()>;
+
+    fn flush(&mut self) -> io::Result<()>;
+}
+
+#[derive(Debug)]
+struct Target<W> {
+    writer: W,
+    /// Overwrites bytes already written. Absent when the output is live.
+    patch: Option<PatchFn<W>>,
 }
 
 type PatchFn<W> = fn(&mut W, u64, &[u8], u64) -> io::Result<()>;
+
+impl<W: Write> Output for Target<W> {
+    fn is_seekable(&self) -> bool {
+        self.patch.is_some()
+    }
+
+    fn write_parts(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        parts.iter().try_for_each(|part| self.writer.write_all(part))
+    }
+
+    fn patch(&mut self, offset: u64, bytes: &[u8], end: u64) -> io::Result<()> {
+        match self.patch {
+            Some(patch) => patch(&mut self.writer, offset, bytes, end),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
 
 #[derive(Debug)]
 struct Cluster {
@@ -281,8 +329,192 @@ impl<W: Write> Muxer<W> {
         Self::new(writer, header, None, 0)
     }
 
-    fn new(writer: W, mut header: SegmentHeader, patch: Option<PatchFn<W>>, origin: u64) -> Result<Self, MuxError> {
-        let kind = if patch.is_some() {
+    fn new(writer: W, header: SegmentHeader, patch: Option<PatchFn<W>>, origin: u64) -> Result<Self, MuxError> {
+        let segment = Segment::new(Target { writer, patch }, header, origin)?;
+        Ok(Self { segment })
+    }
+
+    fn as_dyn(&mut self) -> &mut AnySegment<'_> {
+        &mut self.segment
+    }
+
+    /// Returns the output, for instance to flush it.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.segment.output.writer
+    }
+
+    /// Encrypts the frames of the tracks that have an [`encryption`](Track::encryption). Without this, they are refused.
+    ///
+    /// Each frame gets its own IV: `first_iv` for the first one, then one more each time. **The same IV must never be used twice
+    /// with a key**, or both frames can be read without it. When a key is for one file, any value is good. Otherwise, `first_iv`
+    /// must be random.
+    ///
+    /// Titles, tags, chapters, and the times and sizes of the frames are not encrypted.
+    ///
+    /// # Errors
+    ///
+    /// Fails after the first frame, when no track is encrypted, or when the tracks have different keys.
+    pub fn set_cipher(
+        &mut self,
+        cipher: impl FrameCipher + Send + Sync + 'static,
+        first_iv: u64,
+    ) -> Result<(), MuxError> {
+        self.set_boxed_cipher(Cipher::new(cipher), first_iv)
+    }
+
+    pub(crate) fn set_boxed_cipher(&mut self, cipher: Cipher, first_iv: u64) -> Result<(), MuxError> {
+        self.as_dyn().set_cipher(cipher, first_iv)
+    }
+
+    /// Signs the file. The last track must be the one for the [signatures](Track::signatures).
+    ///
+    /// There is a signature every 10 seconds, and one at the end from [`finalize`](Self::finalize). Each of them is for all that is
+    /// before it: the frames as the file has them, thus encrypted if they are, with their times, and the tracks, title, date, tags
+    /// and chapters of the header. [`check_signatures`](crate::check_signatures) checks them.
+    ///
+    /// # Errors
+    ///
+    /// Fails after the first frame, when the last track is not the one for the signatures, when there are
+    /// [detailed cues](SegmentHeader::has_detailed_cues), which are not possible, or when the algorithm has no valid name.
+    pub fn set_signer(&mut self, signer: impl FrameSigner + Send + Sync + 'static) -> Result<(), MuxError> {
+        self.as_dyn().set_signer(Box::new(signer))
+    }
+
+    /// Writes the frames of the encrypted tracks as they are: they come from a file where they already are.
+    pub(crate) fn copy_encrypted(&mut self) {
+        self.segment.protection = Protection::Copy;
+    }
+
+    /// Replaces the duration written by [`finalize`](Self::finalize), in timecode units.
+    pub(crate) fn set_duration(&mut self, duration: f64) {
+        self.segment.duration = Some(duration);
+    }
+
+    /// Tells when the last frame ends. [`finalize`](Self::finalize) then writes this as the duration of the file, instead of
+    /// the timestamp of the last frame, unless that one is later. It is at most 2^63 - 1, like all the times.
+    pub fn set_end(&mut self, end_ns: u64) {
+        self.segment.end_ns = end_ns.min(MAX_TIME_NS);
+    }
+
+    /// Adds a chapter after the last frame, for instance when an event happens during a recording.
+    ///
+    /// They are written in the order of their times by [`finalize`](Self::finalize), hence are lost without it. A live output
+    /// has nothing that tells where they are.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the times are invalid, when there are [chapters](SegmentHeader::chapters) at the start of the file, which can
+    /// only have one list, or when the file is [signed](Self::set_signer).
+    pub fn add_chapter(&mut self, chapter: Chapter) -> Result<(), MuxError> {
+        self.as_dyn().add_chapter(chapter)
+    }
+
+    /// Adds a tag after the last frame, for what is not known at the start.
+    ///
+    /// As with [`add_chapter`](Self::add_chapter), it is written by [`finalize`](Self::finalize).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the tag is about a track that does not exist, or when the file is [signed](Self::set_signer).
+    pub fn add_tag(&mut self, tag: Tag) -> Result<(), MuxError> {
+        self.as_dyn().add_tag(tag)
+    }
+
+    /// Writes a text of a [text track](Track::text).
+    ///
+    /// The order is the same as for [frames](Self::write_frame). Without a duration, players may not show the text. A duration
+    /// that is not zero is stored as at least one timecode unit.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`write_frame`](Self::write_frame), when the text ends after 2^63 ns, and when the identifier or
+    /// the settings of the cue have several lines.
+    pub fn write_text(
+        &mut self,
+        track: TrackNumber,
+        timestamp_ns: u64,
+        duration_ns: Option<u64>,
+        cue: &TextCue<'_>,
+    ) -> Result<(), MuxError> {
+        self.as_dyn().write_text(track, timestamp_ns, duration_ns, cue)
+    }
+
+    /// Writes a frame with its [additional data](Packet::additions), for instance what a [`Reader`](crate::Reader) returned.
+    ///
+    /// The duration is only stored for text, like in most files, and in [detailed cues](SegmentHeader::has_detailed_cues). A frame
+    /// with nothing to store is left out. To copy a file, the header must have the same tracks.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`write_frame`](Self::write_frame), and when the frame ends after 2^63 ns.
+    pub fn write_packet(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
+        self.as_dyn().write_packet(packet)
+    }
+
+    /// Writes a frame.
+    ///
+    /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted. A video frame
+    /// can also be older than the audio frames that are held. Those of 2^63 ns and more are refused.
+    ///
+    /// When a video is not in a codec of WebM, its frames come in the order in which they are decoded, and their timestamps can go
+    /// back. The frames of the other tracks must then be in order within their track. They should come next to the video frames
+    /// that are shown at the same time, since players do not look for them further than a second or so.
+    ///
+    /// AV1 frames are temporal units. What a file should not have is removed: temporal delimiters, padding and repeated
+    /// frame headers. They are only marked as keyframes if they are, since the format forbids it otherwise.
+    ///
+    /// # Errors
+    ///
+    /// - [`MuxError::UnknownTrack`], [`MuxError::InvalidFrame`], [`MuxError::NonMonotonicTimestamp`] and
+    ///   [`MuxError::TooMuchQueuedAudio`]: the frame is ignored, and the muxer can still be used.
+    /// - [`MuxError::Io`] when the output fails: the output is incomplete, and every later call returns
+    ///   [`MuxError::AlreadyFailed`].
+    pub fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
+        self.as_dyn().write_frame(frame)
+    }
+
+    /// Writes a frame of any track. Returns `false` if there is nothing to store.
+    ///
+    /// Copies use it directly: a damaged duration does not stop them.
+    pub(crate) fn write_unless_empty(&mut self, packet: Packet<'_>) -> Result<bool, MuxError> {
+        self.as_dyn().write_unless_empty(packet)
+    }
+
+    /// Writes the header, and the start of the element for the attachments, whose content has this size.
+    ///
+    /// The muxer cannot be used until [`end_attachments`](Self::end_attachments).
+    pub(crate) fn begin_attachments(&mut self, start: &[u8], size: u64) -> Result<(), MuxError> {
+        self.as_dyn().begin_attachments(start, size)
+    }
+
+    /// Writes a part of the attachments.
+    pub(crate) fn write_part(&mut self, bytes: &[u8]) -> Result<(), MuxError> {
+        self.as_dyn().write(bytes)
+    }
+
+    pub(crate) fn end_attachments(&mut self) {
+        self.segment.has_failed = false;
+    }
+
+    /// Writes the remaining frames, the cues and, for a seekable output, the final sizes. Then flushes the output.
+    ///
+    /// The duration is the timestamp of the last frame, or the [end](Self::set_end) that was given. The cues go in the
+    /// [room](SegmentHeader::cues_room) that was kept for them, if any. A segment that is dropped without being finalized is
+    /// still readable, up to its last frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no frame was written, when the output fails, or when [`write_frame`](Self::write_frame) failed while
+    /// writing.
+    pub fn finalize(mut self) -> Result<W, MuxError> {
+        self.as_dyn().finalize()?;
+        Ok(self.segment.output.writer)
+    }
+}
+
+impl<O: Output> Segment<O> {
+    fn new(output: O, mut header: SegmentHeader, origin: u64) -> Result<Self, MuxError> {
+        let kind = if output.is_seekable() {
             OutputKind::Seekable
         } else {
             OutputKind::Live
@@ -290,11 +522,9 @@ impl<W: Write> Muxer<W> {
         header.fill_uids();
         let encoded_header = EncodedHeader::new(&header, kind)?;
         // Nothing would tell where the list of a live output is.
-        let has_event_list = header.has_event_list && patch.is_some();
+        let has_event_list = header.has_event_list && output.is_seekable();
         let event_track = header.listed_track().filter(|_| has_event_list);
         Ok(Self {
-            writer,
-            patch,
             origin,
             position: 0,
             has_video: header.has_video(),
@@ -319,34 +549,13 @@ impl<W: Write> Muxer<W> {
             signer: None,
             event_list: event_track.map(|track| (track, EventListWriter::default())),
             has_failed: false,
+            output,
         })
     }
+}
 
-    /// Returns the output, for instance to flush it.
-    pub fn get_mut(&mut self) -> &mut W {
-        &mut self.writer
-    }
-
-    /// Encrypts the frames of the tracks that have an [`encryption`](Track::encryption). Without this, they are refused.
-    ///
-    /// Each frame gets its own IV: `first_iv` for the first one, then one more each time. **The same IV must never be used twice
-    /// with a key**, or both frames can be read without it. When a key is for one file, any value is good. Otherwise, `first_iv`
-    /// must be random.
-    ///
-    /// Titles, tags, chapters, and the times and sizes of the frames are not encrypted.
-    ///
-    /// # Errors
-    ///
-    /// Fails after the first frame, when no track is encrypted, or when the tracks have different keys.
-    pub fn set_cipher(
-        &mut self,
-        cipher: impl FrameCipher + Send + Sync + 'static,
-        first_iv: u64,
-    ) -> Result<(), MuxError> {
-        self.set_boxed_cipher(Cipher::new(cipher), first_iv)
-    }
-
-    pub(crate) fn set_boxed_cipher(&mut self, cipher: Cipher, first_iv: u64) -> Result<(), MuxError> {
+impl AnySegment<'_> {
+    fn set_cipher(&mut self, cipher: Cipher, first_iv: u64) -> Result<(), MuxError> {
         if self.is_header_written {
             return Err(MuxError::InvalidHeader("the cipher comes after the first frame"));
         }
@@ -364,54 +573,19 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    /// Signs the file. The last track must be the one for the [signatures](Track::signatures).
-    ///
-    /// There is a signature every 10 seconds, and one at the end from [`finalize`](Self::finalize). Each of them is for all that is
-    /// before it: the frames as the file has them, thus encrypted if they are, with their times, and the tracks, title, date, tags
-    /// and chapters of the header. [`check_signatures`](crate::check_signatures) checks them.
-    ///
-    /// # Errors
-    ///
-    /// Fails after the first frame, when the last track is not the one for the signatures, when there are
-    /// [detailed cues](SegmentHeader::has_detailed_cues), which are not possible, or when the algorithm has no valid name.
-    pub fn set_signer(&mut self, signer: impl FrameSigner + Send + Sync + 'static) -> Result<(), MuxError> {
+    fn set_signer(&mut self, signer: Box<dyn FrameSigner + Send + Sync>) -> Result<(), MuxError> {
         if self.is_header_written {
             return Err(MuxError::InvalidHeader("the signer comes after the first frame"));
         }
         if !self.later_chapters.is_empty() || !self.later_tags.is_empty() {
             return Err(MuxError::InvalidHeader(LATER_IS_NOT_SIGNED));
         }
-        let signer = Signer::new(Box::new(signer), &self.header, &self.encoded_header.bytes)?;
+        let signer = Signer::new(signer, &self.header, &self.encoded_header.bytes)?;
         self.signer = Some(Box::new(signer));
         Ok(())
     }
 
-    /// Writes the frames of the encrypted tracks as they are: they come from a file where they already are.
-    pub(crate) fn copy_encrypted(&mut self) {
-        self.protection = Protection::Copy;
-    }
-
-    /// Replaces the duration written by [`finalize`](Self::finalize), in timecode units.
-    pub(crate) fn set_duration(&mut self, duration: f64) {
-        self.duration = Some(duration);
-    }
-
-    /// Tells when the last frame ends. [`finalize`](Self::finalize) then writes this as the duration of the file, instead of
-    /// the timestamp of the last frame, unless that one is later. It is at most 2^63 - 1, like all the times.
-    pub fn set_end(&mut self, end_ns: u64) {
-        self.end_ns = end_ns.min(MAX_TIME_NS);
-    }
-
-    /// Adds a chapter after the last frame, for instance when an event happens during a recording.
-    ///
-    /// They are written in the order of their times by [`finalize`](Self::finalize), hence are lost without it. A live output
-    /// has nothing that tells where they are.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the times are invalid, when there are [chapters](SegmentHeader::chapters) at the start of the file, which can
-    /// only have one list, or when the file is [signed](Self::set_signer).
-    pub fn add_chapter(&mut self, mut chapter: Chapter) -> Result<(), MuxError> {
+    fn add_chapter(&mut self, mut chapter: Chapter) -> Result<(), MuxError> {
         if self.header.has_chapters() {
             return Err(MuxError::InvalidHeader("there are chapters at the start of the file"));
         }
@@ -424,14 +598,7 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    /// Adds a tag after the last frame, for what is not known at the start.
-    ///
-    /// As with [`add_chapter`](Self::add_chapter), it is written by [`finalize`](Self::finalize).
-    ///
-    /// # Errors
-    ///
-    /// Fails when the tag is about a track that does not exist, or when the file is [signed](Self::set_signer).
-    pub fn add_tag(&mut self, tag: Tag) -> Result<(), MuxError> {
+    fn add_tag(&mut self, tag: Tag) -> Result<(), MuxError> {
         if self.signer.is_some() {
             return Err(MuxError::InvalidHeader(LATER_IS_NOT_SIGNED));
         }
@@ -440,16 +607,7 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    /// Writes a text of a [text track](Track::text).
-    ///
-    /// The order is the same as for [frames](Self::write_frame). Without a duration, players may not show the text. A duration
-    /// that is not zero is stored as at least one timecode unit.
-    ///
-    /// # Errors
-    ///
-    /// Fails in the same cases as [`write_frame`](Self::write_frame), when the text ends after 2^63 ns, and when the identifier or
-    /// the settings of the cue have several lines.
-    pub fn write_text(
+    fn write_text(
         &mut self,
         track: TrackNumber,
         timestamp_ns: u64,
@@ -473,15 +631,7 @@ impl<W: Write> Muxer<W> {
         })
     }
 
-    /// Writes a frame with its [additional data](Packet::additions), for instance what a [`Reader`](crate::Reader) returned.
-    ///
-    /// The duration is only stored for text, like in most files, and in [detailed cues](SegmentHeader::has_detailed_cues). A frame
-    /// with nothing to store is left out. To copy a file, the header must have the same tracks.
-    ///
-    /// # Errors
-    ///
-    /// Fails in the same cases as [`write_frame`](Self::write_frame), and when the frame ends after 2^63 ns.
-    pub fn write_packet(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
+    fn write_packet(&mut self, packet: Packet<'_>) -> Result<(), MuxError> {
         let end_ns = packet.frame.timestamp_ns.checked_add(packet.duration_ns.unwrap_or(0));
         if !end_ns.is_some_and(|end_ns| end_ns <= MAX_TIME_NS) {
             return Err(MuxError::InvalidFrame(TIME_IS_TOO_LARGE));
@@ -489,25 +639,7 @@ impl<W: Write> Muxer<W> {
         self.write_unless_empty(packet).map(|_| ())
     }
 
-    /// Writes a frame.
-    ///
-    /// Frames must come in order of increasing timestamps, across all tracks. Equal timestamps are accepted. A video frame
-    /// can also be older than the audio frames that are held. Those of 2^63 ns and more are refused.
-    ///
-    /// When a video is not in a codec of WebM, its frames come in the order in which they are decoded, and their timestamps can go
-    /// back. The frames of the other tracks must then be in order within their track. They should come next to the video frames
-    /// that are shown at the same time, since players do not look for them further than a second or so.
-    ///
-    /// AV1 frames are temporal units. What a file should not have is removed: temporal delimiters, padding and repeated
-    /// frame headers. They are only marked as keyframes if they are, since the format forbids it otherwise.
-    ///
-    /// # Errors
-    ///
-    /// - [`MuxError::UnknownTrack`], [`MuxError::InvalidFrame`], [`MuxError::NonMonotonicTimestamp`] and
-    ///   [`MuxError::TooMuchQueuedAudio`]: the frame is ignored, and the muxer can still be used.
-    /// - [`MuxError::Io`] when the output fails: the output is incomplete, and every later call returns
-    ///   [`MuxError::AlreadyFailed`].
-    pub fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
+    fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), MuxError> {
         if self.header.track(frame.track).is_some_and(Track::is_text) {
             return Err(MuxError::InvalidFrame("text is written with another function"));
         }
@@ -518,10 +650,7 @@ impl<W: Write> Muxer<W> {
         }
     }
 
-    /// Writes a frame of any track. Returns `false` if there is nothing to store.
-    ///
-    /// Copies use it directly: a damaged duration does not stop them.
-    pub(crate) fn write_unless_empty(&mut self, packet: Packet<'_>) -> Result<bool, MuxError> {
+    fn write_unless_empty(&mut self, packet: Packet<'_>) -> Result<bool, MuxError> {
         let frame = packet.frame;
         if self.has_failed {
             return Err(MuxError::AlreadyFailed);
@@ -613,10 +742,7 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    /// Writes the header, and the start of the element for the attachments, whose content has this size.
-    ///
-    /// The muxer cannot be used until [`end_attachments`](Self::end_attachments).
-    pub(crate) fn begin_attachments(&mut self, start: &[u8], size: u64) -> Result<(), MuxError> {
+    fn begin_attachments(&mut self, start: &[u8], size: u64) -> Result<(), MuxError> {
         if self.has_failed {
             return Err(MuxError::AlreadyFailed);
         }
@@ -649,15 +775,6 @@ impl<W: Write> Muxer<W> {
         self.write(start)
     }
 
-    /// Writes a part of the attachments.
-    pub(crate) fn write_part(&mut self, bytes: &[u8]) -> Result<(), MuxError> {
-        self.write(bytes)
-    }
-
-    pub(crate) fn end_attachments(&mut self) {
-        self.has_failed = false;
-    }
-
     /// Writes a frame, after the ones that were held.
     fn write_now(&mut self, packet: Packet<'_>, is_video: bool) -> Result<(), MuxError> {
         let frame = packet.frame;
@@ -684,17 +801,7 @@ impl<W: Write> Muxer<W> {
         Ok(())
     }
 
-    /// Writes the remaining frames, the cues and, for a seekable output, the final sizes. Then flushes the output.
-    ///
-    /// The duration is the timestamp of the last frame, or the [end](Self::set_end) that was given. The cues go in the
-    /// [room](SegmentHeader::cues_room) that was kept for them, if any. A segment that is dropped without being finalized is
-    /// still readable, up to its last frame.
-    ///
-    /// # Errors
-    ///
-    /// Fails when no frame was written, when the output fails, or when [`write_frame`](Self::write_frame) failed while
-    /// writing.
-    pub fn finalize(mut self) -> Result<W, MuxError> {
+    fn finalize(&mut self) -> Result<(), MuxError> {
         if self.has_failed {
             return Err(MuxError::AlreadyFailed);
         }
@@ -738,8 +845,8 @@ impl<W: Write> Muxer<W> {
             &fixed_size(self.segment_position()),
         )?;
 
-        self.writer.flush()?;
-        Ok(self.writer)
+        self.output.flush()?;
+        Ok(())
     }
 
     /// Writes the tags and chapters that were added, and adds their positions to `seek_entries`.
@@ -1103,9 +1210,7 @@ impl<W: Write> Muxer<W> {
             }
         }
 
-        self.write(&before)?;
-        self.write(frame.data)?;
-        self.write(&after)?;
+        self.write_parts(&[&before, frame.data, &after])?;
 
         if let Some(cluster) = &mut self.cluster {
             let block_position = cluster.payload_size;
@@ -1180,21 +1285,19 @@ impl<W: Write> Muxer<W> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), MuxError> {
-        self.writer.write_all(bytes)?;
-        self.position += bytes.len() as u64;
+        self.write_parts(&[bytes])
+    }
+
+    fn write_parts(&mut self, parts: &[&[u8]]) -> Result<(), MuxError> {
+        self.output.write_parts(parts)?;
+        self.position += parts.iter().map(|part| part.len() as u64).sum::<u64>();
         Ok(())
     }
 
     /// Overwrites bytes at an offset from the start of the file. Does nothing when the output is live.
     fn patch(&mut self, offset: u64, bytes: &[u8]) -> Result<(), MuxError> {
-        if let Some(patch) = self.patch {
-            patch(
-                &mut self.writer,
-                self.origin + offset,
-                bytes,
-                self.origin + self.position,
-            )?;
-        }
+        let end = self.origin + self.position;
+        self.output.patch(self.origin + offset, bytes, end)?;
         Ok(())
     }
 
