@@ -88,8 +88,9 @@ impl<R: Read + Seek> Movie<R> {
 
     /// Adds another file after this one.
     ///
-    /// It starts when the longest track of this one ends. Tracks of the same kind follow each other, and those with the same language first. Others are
-    /// added. The video can have another size, and other settings of the same codec, but the sound must have the same ones.
+    /// It starts when the longest track of this one ends. When it has nothing for more than a second at its start, as a part of a live stream does, this
+    /// time is left out. Tracks of the same kind follow each other, and those with the same language first. Others are added. The video can have another
+    /// size, and other settings of the same codec, but the sound must have the same ones.
     ///
     /// Chapters are joined. Tags, covers and the date are those of the first file.
     ///
@@ -340,6 +341,7 @@ impl Contents {
         other.set_timescale(timescale);
         let start = self.duration();
         let start_ns = self.duration_ns();
+        let empty = other.empty_start();
 
         // Numbers of the tracks in the other file, and in this one.
         let mut ids = Vec::with_capacity(matches.len());
@@ -359,7 +361,7 @@ impl Contents {
         for ((next, target), found) in other.tracks.iter().zip(targets).zip(matches) {
             let track = &mut self.tracks[target];
             let is_split = found.is_some_and(|found| found.is_split);
-            track.append(next, start, timescale, base, is_split);
+            track.append(next, (start, empty), timescale, base, is_split);
             for (kind, references) in &next.track.references {
                 let references = references.iter();
                 let moved = references.filter_map(|id| Some(ids.iter().find(|(old, _)| old == id)?.1));
@@ -370,8 +372,9 @@ impl Contents {
         let next_chapters = chapters::read(&other.extras);
         if !next_chapters.is_empty() {
             let mut chapters = chapters::read(&self.extras);
+            let empty_ns = rescale(empty, timescale, 1_000_000_000);
             chapters.extend(next_chapters.into_iter().map(|chapter| Chapter {
-                start_ns: chapter.start_ns.saturating_add(start_ns),
+                start_ns: chapter.start_ns.saturating_sub(empty_ns).saturating_add(start_ns),
                 ..chapter
             }));
             chapters::replace(&mut self.extras, &chapters);
@@ -381,6 +384,21 @@ impl Contents {
                 self.info.compatible_brands.push(brand);
             }
         }
+    }
+
+    /// Returns how long nothing is played at the start, in units of the movie, or zero if this is not more than a second.
+    fn empty_start(&self) -> u64 {
+        let timescale = self.info.timescale;
+        let starts = self.tracks.iter().filter_map(|track| {
+            let edits = track.edits_from_the_first_packet(timescale);
+            let first = edits.iter().position(|edit| edit.media_time.is_some())?;
+            Some(
+                edits[..first]
+                    .iter()
+                    .fold(0u64, |sum, edit| sum.saturating_add(edit.duration)),
+            )
+        });
+        starts.min().filter(|start| *start > timescale.into()).unwrap_or(0)
     }
 
     /// Returns when the movie can be split, in nanoseconds: at each key frame of the video, or anywhere if there is none.
@@ -764,10 +782,10 @@ impl MovieTrack {
         edits
     }
 
-    /// Adds the packets of a track of another file, which starts at `start` in units of the movie.
+    /// Adds the packets of a track of another file, which starts at `start` in units of the movie, without the `empty` time at its start.
     ///
     /// The first packet of `next` is left out if `is_split` is true: this track already has it.
-    fn append(&mut self, next: &Self, start: u64, timescale: u32, base: u64, is_split: bool) {
+    fn append(&mut self, next: &Self, (start, empty): (u64, u64), timescale: u32, base: u64, is_split: bool) {
         let own = self.track.timescale;
         let mut edits = all_edits(self, timescale);
         // FFmpeg shows what follows at a wrong time when some offsets are negative.
@@ -780,6 +798,7 @@ impl MovieTrack {
         let mut next_edits = next.edits_from_the_first_packet(timescale);
         let late = next_edits.iter().take_while(|edit| edit.media_time.is_none()).count();
         let late: u64 = next_edits.drain(..late).map(|edit| edit.duration).sum();
+        let late = late.saturating_sub(empty);
         let mut gap = start.saturating_sub(end).saturating_add(late);
         // Rather than nothing, the last picture is shown up to the next file.
         if let (MediaKind::Video, true, Some(last)) = (self.track.kind, gap > 0, edits.last_mut()) {

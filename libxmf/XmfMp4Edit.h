@@ -106,6 +106,9 @@ extern "C" {
 	 * video must have the same codec everywhere, and the sound the same codec and settings. The size of the video can change, but
 	 * not all players support this. Tags and covers are those of the first file.
 	 *
+	 * When nothing comes for more than a second at the start of a file, as in a part of a live stream, this time is left out, except
+	 * in the first file.
+	 *
 	 * @param starts       Time of the output at which each file starts: there must be room for "count" values. It can be null.
 	 * @param failedInput  After an error, index of the file that has it, from 0, or "count" if it is not about one of them.
 	 *                     It can be null.

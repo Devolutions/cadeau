@@ -135,6 +135,9 @@ pub fn mp4_cut(
 /// must have the same codec everywhere, and the sound the same codec and settings. The size of the video can change, but not all
 /// players support this. Tags and covers are those of the first file.
 ///
+/// When nothing comes for more than a second at the start of a file, as in a part of a live stream, this time is left out, except in the
+/// first file.
+///
 /// # Errors
 ///
 /// [`WebmError::DifferentVideo`] and [`WebmError::DifferentAudio`] mean that a file cannot follow the previous ones.

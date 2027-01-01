@@ -76,6 +76,16 @@ fn edit_list(edits: &[u32]) -> Vec<u8> {
 /// Returns a file with a video of 25 frames per second that has a key frame every 400 ms, compressed sound, a text every 500 ms, and
 /// two chapters. `name` is in all the packets.
 fn movie(name: u8, group: Group) -> Vec<u8> {
+    late_movie(name, group, 0)
+}
+
+/// Returns the same file, with nothing at the start for some hundredths of a second.
+fn late_movie(name: u8, group: Group, empty: u32) -> Vec<u8> {
+    let edits = |media_time| {
+        let nothing = [empty, u32::MAX, 1 << 16];
+        let nothing = nothing.into_iter().filter(|_| empty > 0);
+        edit_list(&nothing.chain([400, media_time, 1 << 16]).collect::<Vec<_>>())
+    };
     let mut data = Vec::new();
     let mut frames = Vec::new();
     for number in 0..100u32 {
@@ -88,23 +98,27 @@ fn movie(name: u8, group: Group) -> Vec<u8> {
     let keyframes: Vec<u32> = (0..10).map(|number| number * 10 + 1).collect();
     let tables = add_track(&mut data, &frames, &keyframes);
     let mut video = TestTrack::new(1, b"vide", video_entry(b"hvc1", &[]), &tables);
-    video.extras = edit_list(&[400, 80, 1 << 16]);
+    video.extras = edits(80);
 
     // The decoder has a delay of 30 ms.
     let packets = (0..=201u8).map(|number| (20, 0, vec![b'a', name, number]));
     let tables = add_track(&mut data, &packets.collect::<Vec<_>>(), &[]);
     let mut sound = TestTrack::new(2, b"soun", audio_entry(b"mp4a", 0, 16, &[]), &tables);
-    sound.extras = edit_list(&[400, 30, 1 << 16]);
+    sound.extras = edits(30);
     sound.language = 0x15C7;
 
     let texts = (0..8u8).map(|number| (500, 0, vec![b't', name, number]));
     let tables = add_track(&mut data, &texts.collect::<Vec<_>>(), &[]);
-    let text = TestTrack::new(
+    let mut text = TestTrack::new(
         3,
         b"sbtl",
         make_box(b"tx3g", &[&[0, 0, 0, 0, 0, 0, 0, 1], &[0; 30]]),
         &tables,
     );
+
+    if empty > 0 {
+        text.extras = edits(0);
+    }
 
     let chapter = |seconds: u64, title: &[u8]| {
         let len = u8::try_from(title.len()).expect("short title");
@@ -381,6 +395,32 @@ fn joined_files_play_one_after_the_other() {
             .expect("write");
         assert!(read(fragments).duration_ns() >= 9180 * MS);
     }
+}
+
+#[test]
+fn a_file_that_starts_later_follows_at_once() {
+    let files = |empty| {
+        [
+            movie(1, Group::Open),
+            late_movie(2, Group::Open, empty),
+            movie(3, Group::Open),
+        ]
+    };
+    let usual = played(&join(&files(0)));
+    for empty in [101, 1000, 360_000] {
+        let joined = join(&files(empty));
+        assert!(played(&joined) == usual, "{empty}");
+        // The chapter at 2 s was before the first picture, except in the first case.
+        let second = if empty == 101 { 4990 } else { 4000 };
+        let times: Vec<_> = chapters(&joined).iter().map(|(time, _)| *time).collect();
+        assert_eq!(times, [0, 2000, 4000, second, 8000, 10_000]);
+    }
+    // A short time is a part of the recording.
+    let joined = played(&join(&files(100)));
+    assert!(joined.iter().all(|track| track.len() == 13_000));
+    // So is the one at the start of the first file.
+    let first = [late_movie(1, Group::Open, 300), movie(2, Group::Open)];
+    assert!(played(&join(&first)).iter().all(|track| track.len() == 11_000));
 }
 
 #[test]

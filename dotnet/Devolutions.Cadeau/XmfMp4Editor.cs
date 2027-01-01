@@ -115,6 +115,7 @@ namespace Devolutions.Cadeau
         /// Copies several files to one, one after the other. Tracks of the same kind follow each other, first those that have the same
         /// language. The others are added, and start later. The video must have the same codec everywhere, and the sound the same
         /// codec and settings. The size of the video can change, but not all players support this. Tags and covers are those of the first file.
+        /// When nothing comes for more than a second at the start of a file, this time is left out, except in the first file.
         /// </summary>
         /// <returns>Time of the output at which each file starts.</returns>
         /// <exception cref="XmfWebMJoinException">A file cannot be used, or cannot follow the previous ones.</exception>

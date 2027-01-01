@@ -145,6 +145,7 @@ the copy starts, so the output does not need to seek.
   up to 10 million.
 - **Join.** Tracks of the same kind follow each other, first those that have the same language. The others are added, with nothing before.
   Each file starts where the previous one ends, that is where its longest track does: the edit list has a part for each file.
+  When a file has nothing for more than a second at its start, as a part of a live stream does, this time is left out, like in WebM.
 - **What can follow.** The codec and the settings of the sound must be the same. The settings of the video can change, with another sample
   entry. A decoder must support this, and FFmpeg does not show the right shape.
 - **Files that were split** give the same frames again when they are joined. A frame that is at the end of a part and at the start of the next one,
