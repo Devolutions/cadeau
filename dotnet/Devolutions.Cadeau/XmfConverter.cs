@@ -170,7 +170,6 @@ namespace Devolutions.Cadeau
         /// <remarks>
         /// Each thread converts a part of the recording, of at least one minute, which starts at a key frame. So a short recording, or
         /// one with few key frames, uses fewer threads. Each one needs memory: about 60 MB for pictures of 1920x1200, and 220 MB in 4K.
-        /// When the whole recording is one part, the encoder of AV1 uses up to 4 threads, whatever this number is.
         /// </remarks>
         /// <returns>False for another value.</returns>
         public bool SetThreads(uint threads) => Ffi.SetThreads(this.handle, threads);

@@ -18,7 +18,7 @@ impl EncoderSettings {
     /// Settings that lose little when the pictures of a recording are encoded again.
     ///
     /// `bitrate`, in kbit/s, and `frame_rate` are those of the recording, or of the [`Group`](crate::Group). The new pictures may
-    /// take twice as much: at the same bitrate, the loss could be seen. The result does not depend on the speed of the computer.
+    /// take twice as much: at the same bitrate, the loss could be seen. The result does not depend on the computer.
     ///
     /// The colors are those of the stream, for groups that are next to others that are copied. When everything is encoded, use
     /// [`PictureFormat::known_colors`] instead. For H.264, the size is the next even one.
@@ -60,6 +60,8 @@ impl EncoderSettings {
             },
             has_timed_key_frames: true,
             is_live: false,
+            // The usual number of threads depends on the computer.
+            tile_threads: Some(4),
             ..Self::screen(even(format.width), even(format.height), frame_rate, 10)
         })
     }
@@ -79,6 +81,7 @@ impl EncoderSettings {
             max_quantizer: None,
             is_live: true,
             threads: None,
+            tile_threads: None,
         }
     }
 }

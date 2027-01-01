@@ -37,8 +37,11 @@ pub struct EncoderSettings {
     pub is_live: bool,
     /// Number of threads, or `None` for the usual one: up to 4 for AV1, and one for the others. VP9 and H.264 always have one.
     ///
-    /// The packets of AV1 depend on it, and those of VP8 do not.
+    /// The packets of AV1 depend on it, unless [`tile_threads`](Self::tile_threads) is set. Those of VP8 do not.
     pub threads: Option<u32>,
+    /// Cuts the pictures of AV1 for this number of threads, and not for [`threads`](Self::threads). The packets are then the same with
+    /// any number of them. The other codecs ignore it.
+    pub tile_threads: Option<u32>,
 }
 
 /// Encoded picture.
@@ -307,8 +310,10 @@ impl Av1Encoder {
         let mut config = xmf_av1::EncoderConfig::new(settings.width, settings.height);
         config.bitrate = settings.bitrate;
         // Only frames with many changes use the threads.
+        let count = |threads| usize::try_from(threads).unwrap_or(usize::MAX);
+        config.tile_threads = settings.tile_threads.map(count);
         config.threads = match settings.threads {
-            Some(threads) => usize::try_from(threads).unwrap_or(usize::MAX),
+            Some(threads) => count(threads),
             None => {
                 // Half of the processors stay free.
                 let processors = std::thread::available_parallelism().map_or(1, usize::from);

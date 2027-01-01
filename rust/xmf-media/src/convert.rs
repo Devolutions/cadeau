@@ -424,8 +424,9 @@ impl ConversionEncoders {
 
 impl PartEncoders for ConversionEncoders {
     fn create_encoder(&self, part: &Part, format: &PictureFormat) -> Result<Box<dyn PictureEncoder>, EncodeError> {
-        /// More would make its pictures larger.
-        const AV1_THREADS: u32 = 4;
+        /// Largest number of threads inside the encoder, which is for a recording with only one part. Its packets depend on this
+        /// number, so it must not depend on the settings or on the computer. More would make the pictures larger.
+        const AV1_TILE_THREADS: u32 = 4;
 
         let codec = self.settings.codec;
         // Some decoders cannot play odd sizes after others. The recorder does the same.
@@ -447,12 +448,8 @@ impl PartEncoders for ConversionEncoders {
                 Colors::UNKNOWN => Colors::SCREEN,
                 colors => colors,
             },
-            threads: match codec {
-                // Its packets depend on the number, so this must not depend on the settings or on the computer.
-                VideoCodec::Av1 if part.is_only => Some(AV1_THREADS),
-                VideoCodec::Av1 => Some(1),
-                _ => u32::try_from(part.encoder_threads).ok(),
-            },
+            threads: u32::try_from(part.encoder_threads).ok(),
+            tile_threads: Some(if part.is_only { AV1_TILE_THREADS } else { 1 }),
             ..EncoderSettings::screen(width, height, self.settings.frame_rate, self.settings.quality)
         };
         let interval = Some(Duration::from_millis(self.settings.key_frame_interval.into()));

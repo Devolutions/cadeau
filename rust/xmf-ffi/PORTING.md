@@ -550,8 +550,8 @@ reads the recording, writes the new file and tells the progress.
   or 500 MB in a 32-bit process.
 - The packets that wait to be decoded or written have a limit too: 256 MB each, or 64 MB in a 32-bit process. At the limit, the reading
   waits, or only the first part goes on.
-- When the recording is only one part, VP8 uses up to 4 threads inside its encoder, with the same packets. AV1 always has 4 then, even if the
-  application asks for fewer, since its packets depend on the number. VP9 and H.264 use one.
+- When the recording is only one part, VP8 and AV1 use up to 4 threads inside their encoder, with the same packets for any number. The frames of
+  AV1 are always cut for 4 threads then, and for one when there are several parts. VP9 and H.264 use one.
 - A size of the pictures is odd or even as with one encoder: the first reading finds the sizes in the key frames.
 
 Measured on 2026-12-31 on a computer with 24 processors that other programs also used, so the times are not exact:

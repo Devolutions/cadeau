@@ -124,8 +124,6 @@ extern "C"
 	 * with few key frames, uses fewer threads. Each one needs memory: about 60 MB for pictures of 1920x1200, and 220 MB in 4K. The
 	 * function that receives the progress is always called on the thread of the application.
 	 *
-	 * When the whole recording is one part, the encoder of AV1 uses up to 4 threads, whatever this number is.
-	 *
 	 * @param threads  From 1 to 8, or 0 to choose it: half of the processors, and fewer for very large pictures. This is the default.
 	 * @return False for another value.
 	 */

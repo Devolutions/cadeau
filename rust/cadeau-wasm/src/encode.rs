@@ -104,6 +104,7 @@ impl PictureEncoder {
             // This would need a clock.
             is_live: false,
             threads: Some(1),
+            tile_threads: None,
         };
         // This checks the size before there is memory for a picture.
         let encoder = VideoEncoder::new(options.codec, settings).map_err(Error::failed("create the encoder"))?;

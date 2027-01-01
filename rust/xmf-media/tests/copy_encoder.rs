@@ -434,6 +434,44 @@ fn the_highest_quantizer_limits_the_loss() {
 }
 
 #[test]
+fn the_number_of_threads_does_not_change_the_packets() {
+    // Large enough for several tiles in AV1.
+    let size = Size {
+        width: 640,
+        height: 360,
+    };
+    let packets = |codec, threads, tile_threads| {
+        let settings = EncoderSettings {
+            threads,
+            tile_threads,
+            is_live: false,
+            ..EncoderSettings::screen(640, 360, 10, 5)
+        };
+        let mut encoder = VideoEncoder::new(codec, settings).unwrap();
+        let mut input = EncoderInput::new(size).unwrap();
+        (0..3)
+            .map(|index| {
+                let data = screen(size, index);
+                let stride = size.width * 4;
+                assert!(input.update_all(Plane { data: &data, stride }, size));
+                let time = i64::from(index * STEP_MS);
+                let packet = encoder.encode(&input, time, STEP_MS.into(), index == 0);
+                packet.unwrap().unwrap().data.to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    for codec in codecs() {
+        let one = packets(codec, Some(1), Some(4));
+        for threads in [Some(3), Some(8), None] {
+            assert!(one == packets(codec, threads, Some(4)), "{codec}, {threads:?}");
+        }
+        // Other tiles give other packets, so the pictures of this test have some.
+        let is_same = one == packets(codec, Some(1), Some(1));
+        assert_eq!(is_same, codec != VideoCodec::Av1, "{codec}");
+    }
+}
+
+#[test]
 fn settings_that_a_codec_does_not_have_are_refused() {
     let settings = EncoderSettings::screen(64, 48, 10, 5);
     for codec in codecs() {
