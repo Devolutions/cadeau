@@ -42,13 +42,18 @@ const MAX_SILENCE_NS: i64 = 48 * 3_600 * 1_000_000_000;
 /// With more attached files of the same name, type and size, comparing all of them could take hours.
 const MAX_COMPARED: usize = 8;
 
+/// When an input has nothing for longer than this at its start, this time is left out. A part of a live stream can start after hours.
+const MAX_EMPTY_START_NS: u64 = 1_000_000_000;
+
 /// Differences of time that come from the rounding of the timestamps.
 const ROUNDING_NS: i64 = 1_000_000;
 
 /// Writes recordings one after the other to `output`, which is returned with the time at which each of them starts there, in
 /// nanoseconds.
 ///
-/// A recording starts when the picture and the sound of the previous one are finished. This is what must be the same, and what
+/// A recording starts when the picture and the sound of the previous one are finished. When it has nothing for more than a second at
+/// its start, as a part of a live stream, this time is left out, and the returned time is the one of its first frame. Only the first
+/// recording keeps it. This is what must be the same, and what
 /// can differ:
 ///
 /// - Video: the number of tracks, their codec, and the format and colors of the samples must be the same. The size can change, as it can
@@ -108,6 +113,8 @@ struct JoinedAttachment {
 struct InputPlan {
     /// Time in the output.
     start_ns: u64,
+    /// Time of the input that is at [`start_ns`](Self::start_ns): there is nothing before, and this time is left out.
+    origin_ns: u64,
     end_ns: u64,
     /// Tracks of the output, by position in the input.
     outputs: Vec<TrackNumber>,
@@ -121,7 +128,7 @@ struct InputPlan {
     attachment_uids: Vec<(u64, u64)>,
 }
 
-/// When the sound of an input is played, from the start of this input.
+/// When the sound of an input is played, from the [origin](InputPlan::origin_ns) of this input.
 #[derive(Debug, Clone, Copy)]
 struct SoundRange {
     /// Start of the first packet that is played, at least in part. This can be negative.
@@ -199,10 +206,15 @@ impl Plan {
         let mut start_ns = 0;
         let mut sound_ends_ns: Vec<Option<i64>> = vec![None; self.sounds.len()];
         for (index, (plan, input)) in self.inputs.iter_mut().zip(inputs).enumerate() {
-            let duration_ns = plan.measure(input, &self.sounds).map_err(|error| JoinError {
+            let to_error = |error| JoinError {
                 input: Some(index),
                 error,
-            })?;
+            };
+            if index > 0 {
+                let first_ns = first_time_ns(input).map_err(to_error)?;
+                plan.origin_ns = first_ns.filter(|time| *time > MAX_EMPTY_START_NS).unwrap_or(0);
+            }
+            let duration_ns = plan.measure(input, &self.sounds).map_err(to_error)?;
             for (end_ns, sound) in sound_ends_ns.iter().zip(&plan.sounds) {
                 if let (Some(end_ns), Some(sound)) = (end_ns, sound) {
                     start_ns = start_ns.max(unsigned(end_ns.saturating_sub(sound.start_ns)));
@@ -294,7 +306,10 @@ impl Plan {
         let all_lists: Vec<_> = inputs.iter().map(to_lists).collect();
         let mut joined: Vec<ChapterList> = Vec::new();
         for (index, ((plan, input), lists)) in self.inputs.iter().zip(inputs).zip(&all_lists).enumerate() {
-            let move_time = |time: u64| time.saturating_add(plan.start_ns).min(plan.end_ns);
+            let move_time = |time: u64| {
+                let time = time.saturating_sub(plan.origin_ns);
+                time.saturating_add(plan.start_ns).min(plan.end_ns)
+            };
             let mut new_uids = Vec::new();
             let mut new_editions = Vec::new();
             let mut lists = lists.clone();
@@ -459,7 +474,8 @@ impl<W: Write + Seek> Writer<'_, W> {
             };
             let sound_index = self.sounds.iter().position(|sound| sound.track == track);
             let delay_ns = sound_index.and_then(|_| plan.delays_ns.get(index)).copied();
-            let played_ns = signed(packet.frame.timestamp_ns) - signed(delay_ns.unwrap_or(0));
+            let input_ns = signed(packet.frame.timestamp_ns) - signed(plan.origin_ns);
+            let played_ns = input_ns - signed(delay_ns.unwrap_or(0));
             let time_ns = signed(plan.start_ns).saturating_add(played_ns);
             let clock = clocks.get_mut(index).filter(|_| sound_index.is_some());
             let duration_ns = clock.map_or(0, |clock| {
@@ -606,9 +622,10 @@ impl InputPlan {
                     let index = packet.frame.track.index();
                     let is_first = mem::take(&mut is_searched[index]);
                     if let Some(track) = self.outputs.get(index).copied().filter(|_| is_first) {
+                        let time_ns = packet.frame.timestamp_ns.saturating_sub(self.origin_ns);
                         pictures.push(FirstPicture {
                             track,
-                            time_ns: self.start_ns.saturating_add(packet.frame.timestamp_ns),
+                            time_ns: self.start_ns.saturating_add(time_ns),
                             data: packet.frame.data.to_vec(),
                         });
                     }
@@ -620,7 +637,7 @@ impl InputPlan {
         Ok(pictures)
     }
 
-    /// Returns the duration of the input, and finds when it has sound.
+    /// Returns the duration of the input from its origin, and finds when it has sound.
     fn measure(&mut self, input: &mut AnyReader<'_>, sounds: &[Sound]) -> Result<u64, RemuxError> {
         #[derive(Default, Clone, Copy)]
         struct TrackEnd {
@@ -668,7 +685,7 @@ impl InputPlan {
                 .iter()
                 .position(|sound| self.outputs.get(index) == Some(&sound.track));
             if let Some(sound) = sound {
-                let played_ns = signed(time_ns) - signed(self.delays_ns[index]);
+                let played_ns = signed(time_ns) - signed(self.origin_ns) - signed(self.delays_ns[index]);
                 let duration_ns = sound_duration_ns(input, &block, &mut clocks[index])?;
                 let packets_end_ns = played_ns.saturating_add(duration_ns);
                 let end_ns = packets_end_ns.saturating_sub(block.discard_padding_ns.unwrap_or(0).max(0));
@@ -708,8 +725,36 @@ impl InputPlan {
                 _ => last_ns.saturating_add(step_ns.unwrap_or(DEFAULT_FRAME_NS).min(MAX_FRAME_NS)),
             }
         });
+        let frames_end_ns = frames_end_ns.map(|end_ns| end_ns.saturating_sub(self.origin_ns));
         let sounds_end_ns = self.sounds.iter().flatten().map(|sound| unsigned(sound.end_ns));
-        Ok(frames_end_ns.chain(sounds_end_ns).max().unwrap_or(text_end_ns))
+        let end_ns = frames_end_ns.chain(sounds_end_ns).max();
+        Ok(end_ns.unwrap_or_else(|| text_end_ns.saturating_sub(self.origin_ns)))
+    }
+}
+
+/// Returns the time of the first block.
+fn first_time_ns(input: &mut AnyReader<'_>) -> Result<Option<u64>, RemuxError> {
+    /// Blocks can be a little late.
+    const MAX_DELAY_NS: u64 = 1_000_000_000;
+
+    let mut first_ns: Option<u64> = None;
+    enable_tracks(input, |_, _| true);
+    input.rewind();
+    loop {
+        match input.next_block() {
+            Ok(Some(block)) => {
+                let time_ns = block.timestamp_ns;
+                if first_ns.is_some_and(|first_ns| time_ns > first_ns.saturating_add(MAX_DELAY_NS)) {
+                    return Ok(first_ns);
+                }
+                first_ns = Some(first_ns.map_or(time_ns, |first_ns| first_ns.min(time_ns)));
+                if time_ns <= MAX_EMPTY_START_NS {
+                    return Ok(first_ns);
+                }
+            }
+            Ok(None) => return Ok(first_ns),
+            Err(error) => ignore_damage(error)?,
+        }
     }
 }
 

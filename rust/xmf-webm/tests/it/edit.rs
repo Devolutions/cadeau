@@ -600,6 +600,69 @@ fn joined_recordings_follow_each_other() {
     assert_eq!(times, [0, 3_000_000, 5_000_000]);
 }
 
+/// Moves everything later, as in a part of a live stream.
+fn start_later(file: &[u8], delay: u64) -> Vec<u8> {
+    let mut reader = open(file.to_vec());
+    let mut header = reader.header().clone();
+    for chapter in &mut header.chapters {
+        chapter.start_ns += delay;
+    }
+    let mut muxer = Muxer::new_seekable(Cursor::new(Vec::new()), header).unwrap();
+    while let Some(mut packet) = reader.next_frame().unwrap() {
+        packet.frame.timestamp_ns += delay;
+        muxer.write_packet(packet).unwrap();
+    }
+    muxer.set_end(reader.duration_ns().unwrap() + delay);
+    muxer.finalize().unwrap().into_inner()
+}
+
+#[test]
+fn the_empty_start_of_the_next_recordings_is_left_out() {
+    let first = Source::new(3 * SECOND).encode();
+    let mut second = Source::new(2 * SECOND);
+    second.text_name = Some("events");
+    second.texts = vec![(500 * MS, Some(SECOND), "text")];
+    second.chapters = vec![Chapter::new(SECOND, "one")];
+    let second = second.encode();
+    let (expected, starts) = join_bytes(&[first.clone(), second.clone(), second.clone()]).unwrap();
+    let content = |file: &[u8]| {
+        let (header, duration, frames) = read(file);
+        let chapters: Vec<_> = header
+            .chapters
+            .iter()
+            .map(|chapter| (chapter.start_ns, chapter.end_ns))
+            .collect();
+        let frames: Vec<_> = frames
+            .into_iter()
+            .map(|frame| {
+                (
+                    frame.track,
+                    frame.time_us,
+                    frame.is_keyframe,
+                    frame.duration,
+                    frame.data,
+                )
+            })
+            .collect();
+        (duration, chapters, frames)
+    };
+    for delay in [1_001 * MS, 10 * SECOND, 100_000 * SECOND] {
+        let late = start_later(&second, delay);
+        let (output, late_starts) = join_bytes(&[first.clone(), late.clone(), late]).unwrap();
+        assert_eq!(late_starts, starts);
+        // The IDs of the chapters are random.
+        assert!(content(&output) == content(&expected), "{delay}");
+    }
+    // A short one stays, and so does the one of the first recording.
+    let late = start_later(&second, 500 * MS);
+    let (output, late_starts) = join_bytes(&[first.clone(), late]).unwrap();
+    assert_eq!(late_starts, starts[..2]);
+    assert_eq!(read(&output).1, 5_500 * MS);
+    let (output, late_starts) = join_bytes(&[start_later(&first, 10 * SECOND), second]).unwrap();
+    assert_eq!(late_starts, [0, 13 * SECOND]);
+    assert_eq!(read(&output).1, 15 * SECOND);
+}
+
 #[test]
 fn silence_replaces_missing_sound() {
     let mut late = Source::new(4 * SECOND);

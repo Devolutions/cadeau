@@ -71,6 +71,9 @@ extern "C" {
 	 * with the same key must not have the same IVs, or what they have can be read without the key. Joining them does not change
 	 * this.
 	 *
+	 * When nothing comes for more than a second at the start of a file, as in a part of a live stream, this time is left out, except
+	 * in the first file.
+	 *
 	 * @param starts       Time of the output at which each file starts: there must be room for "count" values. It can be null.
 	 * @param failedInput  After an error, index of the file that has it, from 0, or "count" if it is not about one of them.
 	 *                     It can be null.

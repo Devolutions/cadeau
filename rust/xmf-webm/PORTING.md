@@ -319,7 +319,8 @@ times again.
 - Recordings can be joined when they have the same video codec, format and colours. The size can change, unless there is a
   display size. Opus can be mono or stereo, and packets of silence fill what is missing: without them, players
   lose the synchronization. Gaps below 5 ms are left, but are added up.
-- A recording starts when the picture and the sound of the previous one are finished. The sound that its delay hides is dropped, so
+- A recording starts when the picture and the sound of the previous one are finished. If it has nothing for more than a second at its start,
+  like a part of a live stream, this time is left out, except in the first recording. The sound that its delay hides is dropped, so
   the first 100 ms of sound are not exactly the original ones.
 - All the videos must be transparent, or none, with the same kinds of additional data. Other settings that differ go back to their
   default value.
