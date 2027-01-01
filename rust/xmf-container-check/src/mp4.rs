@@ -5,30 +5,117 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
+use xmf_mp4::file::{CodecName, MediaKind, Reader, SampleEntry};
 use xmf_mp4::{MovieHeader, Muxer, Recording, VideoTrack};
 
 use crate::movie::{Data, Kind, Movie, Packet, Tags, Track};
-use crate::webm::color_names;
+use crate::webm::{color_names, unix_date_text};
 use crate::Failure;
 
-/// Returns the frame as the file has it: each unit after its size, without the parameter sets and the delimiters.
-fn length_prefixed(stream: &[u8]) -> Vec<u8> {
-    let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
-        .filter(|start| stream[*start..].starts_with(&[0, 0, 1]))
-        .collect();
-    let mut frame = Vec::new();
-    for (index, start) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(stream.len());
-        let mut unit = &stream[start + 3..end];
-        while index + 1 < starts.len() && unit.last() == Some(&0) {
-            unit = &unit[..unit.len() - 1]; // Of a start code of four bytes.
+/// Returns the name of a codec as `ffprobe` writes it.
+fn codec_name(track: &xmf_mp4::file::Track) -> String {
+    let Some(entry) = track.entries.first() else {
+        return "?no entry".to_owned();
+    };
+    let name = match entry.codec() {
+        CodecName::H264 => "h264",
+        CodecName::Hevc => "hevc",
+        CodecName::Vvc => "vvc",
+        CodecName::Av1 => "av1",
+        CodecName::Vp8 => "vp8",
+        CodecName::Vp9 => "vp9",
+        CodecName::Mpeg1Video => "mpeg1video",
+        CodecName::Mpeg2Video => "mpeg2video",
+        CodecName::Mpeg4Video => "mpeg4",
+        CodecName::H263 => "h263",
+        CodecName::MotionJpeg => "mjpeg",
+        CodecName::ProRes => "prores",
+        CodecName::DnxHd => "dnxhd",
+        CodecName::Aac => "aac",
+        CodecName::Mp3 => "mp3",
+        CodecName::Mp2 => "mp2",
+        CodecName::Ac3 => "ac3",
+        CodecName::Eac3 => "eac3",
+        CodecName::Dts => "dts",
+        CodecName::TrueHd => "truehd",
+        CodecName::Flac => "flac",
+        CodecName::Alac => "alac",
+        CodecName::Opus => "opus",
+        CodecName::Vorbis => "vorbis",
+        CodecName::AmrNarrow => "amr_nb",
+        CodecName::AmrWide => "amr_wb",
+        CodecName::ALaw => "pcm_alaw",
+        CodecName::MuLaw => "pcm_mulaw",
+        CodecName::TimedText | CodecName::QuickTimeText => "mov_text",
+        CodecName::WebVtt => "webvtt",
+        CodecName::Ttml => "ttml",
+        CodecName::DvdSubtitles => "dvd_subtitle",
+        CodecName::Pcm(format) => {
+            let sign = match (format.is_float, format.is_signed) {
+                (true, _) => 'f',
+                (_, true) => 's',
+                _ => 'u',
+            };
+            let order = match (format.bits, format.is_big_endian) {
+                (8, _) => "",
+                (_, true) => "be",
+                _ => "le",
+            };
+            return format!("pcm_{sign}{}{order}", format.bits);
         }
-        if !matches!(unit.first().map(|byte| byte & 31), None | Some(7..=9)) {
-            frame.extend(u32::try_from(unit.len()).unwrap_or(0).to_be_bytes());
-            frame.extend(unit);
+        _ => return format!("?{}", String::from_utf8_lossy(&entry.format())),
+    };
+    name.to_owned()
+}
+
+fn properties(track: &xmf_mp4::file::Track) -> BTreeMap<String, String> {
+    let mut values: Vec<(&str, Option<String>)> = vec![
+        ("language", track.language.clone().filter(|language| language != "und")),
+        ("title", track.name.clone()),
+    ];
+    let entry = track.entries.first();
+    if track.kind == MediaKind::Video {
+        let size = entry.and_then(SampleEntry::dimensions);
+        values.push(("width", size.map(|size| size.width.to_string())));
+        values.push(("height", size.map(|size| size.height.to_string())));
+        let shape = entry.and_then(SampleEntry::pixel_aspect_ratio);
+        values.push((
+            "sample_aspect_ratio",
+            shape.map(|(width, height)| format!("{width}:{height}")),
+        ));
+        // FFmpeg counts to the left.
+        let rotation = track.display.rotation().filter(|degrees| *degrees != 0);
+        values.push((
+            "rotation",
+            rotation.map(|degrees| (if degrees == 270 { 90 } else { -i64::from(degrees) }).to_string()),
+        ));
+        let light = entry.and_then(SampleEntry::content_light);
+        values.push(("max_content", light.map(|light| light.max_content.to_string())));
+        values.push(("max_average", light.map(|light| light.max_average.to_string())));
+        let is_there = |_| "there".to_owned();
+        values.push((
+            "max_luminance",
+            entry.and_then(SampleEntry::mastering_display).map(is_there),
+        ));
+        if let Some(colour) = entry.and_then(SampleEntry::colour) {
+            let codes = [
+                1 + u16::from(colour.is_full_range),
+                colour.matrix_coefficients,
+                colour.transfer_characteristics,
+                colour.primaries,
+            ];
+            values.extend(color_names(codes.map(|code| Some(code.into()))));
         }
     }
-    frame
+    if track.kind == MediaKind::Audio {
+        let audio = entry.and_then(SampleEntry::audio);
+        values.push(("channels", audio.map(|audio| audio.channels.to_string())));
+        values.push(("sample_rate", audio.map(|audio| audio.sample_rate.to_string())));
+    }
+    let named = values
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)));
+    named.collect()
 }
 
 /// Reads a file.
@@ -37,82 +124,80 @@ fn length_prefixed(stream: &[u8]) -> Vec<u8> {
 ///
 /// Fails when the file cannot be read.
 pub fn read(path: &Path) -> Result<Movie, Failure> {
-    let recording = Recording::parse(BufReader::new(File::open(path)?))?;
-    let size = recording.dimensions();
-    let mut properties = BTreeMap::from([
-        ("width".to_owned(), size.width.to_string()),
-        ("height".to_owned(), size.height.to_string()),
-    ]);
-    if let Some(colour) = recording.colour() {
-        let codes = [
-            1 + u16::from(colour.is_full_range),
-            colour.matrix_coefficients,
-            colour.transfer_characteristics,
-            colour.primaries,
-        ];
-        for (name, value) in color_names(codes.map(|code| Some(code.into()))) {
-            properties.extend(value.map(|value| (name.to_owned(), value)));
-        }
-    }
-    // `ffprobe` has the same names for these codecs.
-    let video_codec = format!("{:?}", recording.codec()).to_lowercase();
-    let mut tracks = vec![Track {
-        kind: Some(Kind::Video),
-        codec: video_codec.clone(),
-        properties,
-        flags: BTreeSet::from(["default".to_owned()]),
-        ..Track::default()
-    }];
-    let mut delay = 0;
-    if let Some(audio) = recording.audio() {
-        delay = i64::try_from(audio.codec_delay_ns())?;
-        let channels = audio.channels().unwrap_or(0).to_string();
-        tracks.push(Track {
-            kind: Some(Kind::Audio),
-            codec: "opus".to_owned(),
-            properties: BTreeMap::from([
-                ("channels".to_owned(), channels),
-                ("sample_rate".to_owned(), "48000".to_owned()), // Always, for Opus.
-            ]),
-            flags: BTreeSet::from(["default".to_owned()]),
-            ..Track::default()
-        });
-    }
-    if recording.has_events() {
-        tracks.push(Track {
-            kind: Some(Kind::Data),
-            codec: "?events".to_owned(),
-            ..Track::default()
-        });
-    }
-    let tags = recording.tags().iter();
+    let mut reader = Reader::new(BufReader::new(File::open(path)?))?;
+    let info = reader.info();
+    let tags = reader
+        .tags()
+        .iter()
+        .map(|(name, value)| (name.to_uppercase(), value.clone()));
     let mut movie = Movie {
-        duration_ns: Some(recording.duration_ns().try_into()?),
-        tags: tags
-            .map(|(name, value)| (name.to_uppercase(), value.clone()))
-            .collect::<Tags>(),
-        tracks,
+        duration_ns: Some(reader.duration_ns().try_into()?),
+        tags: tags.collect(),
         ..Movie::default()
     };
-    let mut frames = recording.into_frames();
-    while let Some(frame) = frames.next_frame()? {
-        let (codec, data, delay) = match frame.track {
-            xmf_mp4::Track::Video if video_codec == "h264" => ("h264", length_prefixed(frame.data), 0),
-            xmf_mp4::Track::Video => (video_codec.as_str(), frame.data.to_vec(), 0),
-            xmf_mp4::Track::Audio => ("opus", frame.data.to_vec(), delay),
-            _ => ("?events", frame.data.to_vec(), 0),
-        };
-        let packet = Packet {
-            time_ns: i64::try_from(frame.timestamp_ns)? - delay,
-            duration_ns: None,
-            is_key: frame.is_keyframe,
-            discard_ns: frame.discard_padding_ns.try_into()?,
-            data: Data::new(&data),
-            has_addition: false,
-        };
-        let track = movie.tracks.iter_mut().find(|track| track.codec == codec);
-        track.ok_or("a frame has no track")?.packets.push(packet);
+    if let Some(created) = info.created.filter(|created| *created > 0) {
+        movie.tags.insert("CREATION_TIME".to_owned(), unix_date_text(created));
     }
+    // FFmpeg gives the text of the chapters as data.
+    let chapters: Vec<u32> = reader
+        .tracks()
+        .iter()
+        .flat_map(|track| &track.references)
+        .filter(|(kind, _)| kind == b"chap")
+        .flat_map(|(_, tracks)| tracks.clone())
+        .collect();
+    for track in reader.tracks() {
+        let is_chapter = chapters.contains(&track.id);
+        let mut tags = Tags::new();
+        if let Some(created) = track.created.filter(|created| *created > 0) {
+            tags.insert("CREATION_TIME".to_owned(), unix_date_text(created));
+        }
+        let config = track.entries.first().and_then(SampleEntry::decoder_config);
+        movie.tracks.push(Track {
+            kind: Some(match track.kind {
+                _ if is_chapter => Kind::Data,
+                MediaKind::Video => Kind::Video,
+                MediaKind::Audio => Kind::Audio,
+                MediaKind::Text => Kind::Text,
+                _ => Kind::Data,
+            }),
+            codec: if is_chapter {
+                "bin_data".to_owned()
+            } else {
+                codec_name(track)
+            },
+            properties: properties(track),
+            flags: track
+                .is_enabled
+                .then(|| "default".to_owned())
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            private: config.as_deref().map(Data::new),
+            tags,
+            packets: Vec::new(),
+        });
+    }
+    let tracks = reader.tracks().to_vec();
+    while let Some(packet) = reader.next_packet()? {
+        let track = &tracks[packet.track];
+        // FFmpeg does not give the packets of the chapters, nor the empty text that ends a track.
+        let is_end = track.kind == MediaKind::Text && packet.duration == 0;
+        if chapters.contains(&track.id) || is_end {
+            continue;
+        }
+        movie.tracks[packet.track].packets.push(Packet {
+            time_ns: packet.presentation_ns,
+            duration_ns: Some(tracks[packet.track].to_ns(packet.duration.into())),
+            is_key: packet.is_keyframe,
+            discard_ns: -1, // Only the edit list tells it.
+            data: Data::new(packet.data),
+            has_addition: false,
+        });
+    }
+    // FFmpeg counts from the first packet.
+    let starts = movie.tracks.iter().filter_map(|track| track.packets.first());
+    let start = starts.map(|packet| packet.time_ns).min().unwrap_or(0).max(0);
+    movie.duration_ns = movie.duration_ns.map(|duration| duration - start);
     Ok(movie)
 }
 

@@ -3,10 +3,10 @@ chapter 0 1000000000 TITLE=Start
 chapter 1000000000 2500000000 TITLE=Été%20漢
 chapter 2500000000 3000000000 TITLE=End
 attachment 332:d3ec86bb cover=image/png
-track video h264 bits_per_raw_sample=8 chroma_location=left field_order=progressive height=32 sample_aspect_ratio=1:1 width=32
+track video h264 bits_per_raw_sample=8 chroma_location=left field_order=progressive height=32 sample_aspect_ratio=1:1 title=Main%20picture width=32
 flags default
 private 43:08ee0e50
-tags CREATION_TIME=2026-12-31T12:00:00.000000Z ENCODER=Lavc%20libx264 HANDLER_NAME=VideoHandler NAME=Main%20picture
+tags CREATION_TIME=2026-12-31T12:00:00.000000Z ENCODER=Lavc%20libx264 HANDLER_NAME=VideoHandler
 0 100000000 key 0 856:cba63d5d
 200000000 100000000 - 0 32:f82a113b
 100000000 100000000 - 0 15:1d6d05bf

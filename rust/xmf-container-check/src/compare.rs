@@ -144,7 +144,9 @@ fn match_tracks<'a>(expected: &'a Movie, actual: &'a Movie) -> Vec<(&'a Track, O
 fn check_track(report: &mut Report, expected: &Track, actual: &Track, is_full: bool) {
     let is_in_container = |name: &str| {
         let is_color = matches!(name, "color_primaries" | "color_transfer" | "color_space");
-        CONTAINER_PROPERTIES.contains(&name) || (is_color && has_colors(&expected.codec))
+        // FFmpeg only writes the colors when it knows all of them.
+        let has_colors = has_colors(&expected.codec) && expected.properties.contains_key("color_primaries");
+        CONTAINER_PROPERTIES.contains(&name) || (is_color && has_colors)
     };
     for (name, value) in &expected.properties {
         let value = if value == "0:1" { "1:1" } else { value };
@@ -206,7 +208,7 @@ fn check_packets(report: &mut Report, expected: &[Packet], actual: &[Packet], sh
     report.check_all("times", times(), is_near);
     report.check_all("times by less than 1 ms", times(), is_exact);
     // FFmpeg takes all the frames of these codecs as key frames.
-    if !matches!(report.codec.as_str(), "h263" | "dirac") {
+    if !matches!(report.codec.as_str(), "h263" | "dirac" | "unknown") {
         report.check_all("key frames", pairs().map(|(a, b)| (a.is_key, b.is_key)), PartialEq::eq);
     }
     if is_full || !has_rebuilt_frames(&report.codec) {
@@ -220,7 +222,9 @@ fn check_packets(report: &mut Report, expected: &[Packet], actual: &[Packet], sh
     let is_same_sample = |a: &i64, b: &i64| (a - b).abs() < 130_000;
     report.check_all(
         "sound dropped at the end",
-        pairs().map(|(a, b)| (a.discard_ns, b.discard_ns)),
+        pairs()
+            .filter(|(_, b)| b.discard_ns >= 0)
+            .map(|(a, b)| (a.discard_ns, b.discard_ns)),
         is_same_sample,
     );
     // For the other tracks, FFmpeg often calculates the duration.

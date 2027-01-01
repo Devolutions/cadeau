@@ -142,6 +142,14 @@ fn failure(what: &str, error: &dyn std::error::Error) -> Difference {
 /// What a step does with a file.
 type Step<'a> = (&'static str, Box<dyn Fn(&Path) -> Result<(), Failure> + 'a>);
 
+/// Whether a difference in a copy of an MP4 file is right. What is decoded is compared too.
+fn is_expected(step: &str, difference: &Difference) -> bool {
+    // Our reader puts the parameter sets of H.264 in front of the key frames, and our writer takes the header of AV1 from the
+    // frames, where some encoders have another one.
+    let what = (difference.codec.as_str(), difference.what.as_str());
+    matches!(what, ("h264", "content") | ("av1", "private data")) && step == "copy"
+}
+
 type Copy = fn(&Path, &Path) -> Result<(), Failure>;
 
 /// Leaves out what the reader does not give, since each step would tell it again.
@@ -245,13 +253,7 @@ fn test(folder: &Path, case: &Case) -> Result<Vec<(&'static str, Difference)>, F
             _ => compare(&expected, &actual, true),
         };
         if !is_matroska {
-            // Our reader puts the parameter sets of H.264 in front of the key frames, and our writer takes the header of AV1 from
-            // the frames, where some encoders have another one. What is decoded is compared below.
-            let is_expected = |difference: &Difference| {
-                let what = (difference.codec.as_str(), difference.what.as_str());
-                matches!(what, ("h264", "content") | ("av1", "private data")) && step == "copy"
-            };
-            differences.retain(|difference| !is_expected(difference));
+            differences.retain(|difference| !is_expected(step, difference));
         }
         let is_same = differences.is_empty() && has_all_tracks;
         found.extend(differences.into_iter().map(|difference| (step, difference)));
@@ -351,7 +353,11 @@ pub fn check_saved(path: &Path, expected: &Movie, folder: &Path) -> Result<Vec<S
     for (step, copy) in copies {
         let output = folder.join(format!("{step}-{name}"));
         match copy(path, &output).and_then(|()| read(&output)) {
-            Ok(result) => lines.extend(compare(&movie, &result, false).iter().map(|found| line(step, found))),
+            Ok(result) => {
+                let mut differences = compare(&movie, &result, false);
+                differences.retain(|difference| is_matroska || !is_expected(step, difference));
+                lines.extend(differences.iter().map(|found| line(step, found)));
+            }
             Err(error) => lines.push(line(step, &failure("error", &*error))),
         }
     }

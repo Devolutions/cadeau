@@ -76,7 +76,7 @@ pub struct Packet {
     pub duration_ns: Option<i64>,
     /// Whether decoding can start here.
     pub is_key: bool,
-    /// Sound to drop at the end.
+    /// Sound to drop at the end. It is negative when the reader does not tell it.
     pub discard_ns: i64,
     /// Content.
     pub data: Data,

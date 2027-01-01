@@ -39,6 +39,7 @@ cargo run --release -p xmf-container-check -- --save FOLDER
 ## What is not compared
 
 - The duration of packets that are not text: FFmpeg calculates it when the file does not have it.
+- The part of the last packet of sound that an MP4 file drops, when it is read: only the edit list tells it. Copies are compared.
 - Properties that FFmpeg finds in the frames, such as the colors when the container does not have them.
 - Key frames of H.263 and VC-2, which FFmpeg always marks as such.
 - The frames of ProRes and WavPack in Matroska when they are read, since FFmpeg adds a header to them. Copies are compared.

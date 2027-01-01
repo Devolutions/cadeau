@@ -109,9 +109,10 @@ fn track(values: &BTreeMap<&str, &str>) -> Track {
         }
     }
     let mut tags = tags(values);
-    for name in ["LANGUAGE", "TITLE"] {
+    // The last one is the name of a track in MP4.
+    for (name, property) in [("LANGUAGE", "language"), ("TITLE", "title"), ("NAME", "title")] {
         if let Some(value) = tags.remove(name).filter(|value| value != "und") {
-            properties.insert(name.to_lowercase(), value);
+            properties.insert(property.to_owned(), value);
         }
     }
     let flags = values.iter().filter(|(_, value)| **value == "1");

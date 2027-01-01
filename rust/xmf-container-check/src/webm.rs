@@ -134,6 +134,12 @@ const MATRICES: [(u64, &str); 6] = [
 ];
 const RANGES: [(u64, &str); 2] = [(1, "tv"), (2, "pc")];
 
+/// Writes a date, from its seconds since 1970.
+pub(crate) fn unix_date_text(seconds: i64) -> String {
+    const SECONDS_TO_2001: i64 = 978_307_200;
+    date_text((seconds - SECONDS_TO_2001) * 1_000_000_000)
+}
+
 /// Writes a date, from its nanoseconds since 2001, as FFmpeg does.
 fn date_text(date_ns: i64) -> String {
     let microseconds = date_ns.div_euclid(1000);
