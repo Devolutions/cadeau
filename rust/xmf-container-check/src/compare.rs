@@ -3,7 +3,7 @@
 use std::fmt::{self, Display};
 
 use crate::decode::Shown;
-use crate::movie::{Data, Movie, Packet, Tags, Track};
+use crate::movie::{Data, Movie, Packet, Tags, Track, SCREEN};
 
 const MS: i64 = 1_000_000;
 
@@ -147,7 +147,7 @@ fn check_track(report: &mut Report, expected: &Track, actual: &Track, is_full: b
         let is_color = matches!(name, "color_primaries" | "color_transfer" | "color_space");
         // FFmpeg only writes the colors when it knows all of them.
         let has_colors = has_colors(&expected.codec) && expected.properties.contains_key("color_primaries");
-        CONTAINER_PROPERTIES.contains(&name) || (is_color && has_colors)
+        CONTAINER_PROPERTIES.contains(&name) || SCREEN.contains(&name) || (is_color && has_colors)
     };
     for (name, value) in &expected.properties {
         let value = if value == "0:1" { "1:1" } else { value };
@@ -160,7 +160,7 @@ fn check_track(report: &mut Report, expected: &Track, actual: &Track, is_full: b
             // The shape of both views together.
             Some(_) if name == "sample_aspect_ratio" && expected.tags.contains_key("STEREO_MODE") => {}
             None => report.add(format!("{name} lost"), value),
-            Some(other) if other != value && other != "there" => {
+            Some(other) if other != value => {
                 report.add(format!("{name} changed"), format!("{value} became {other}"));
             }
             Some(_) => {}
@@ -420,6 +420,10 @@ pub fn compare_join(single: &Movie, double: &Movie) -> Vec<Difference> {
             report.add("track lost", format!("{:?}", track.kind));
             continue;
         };
+        // This is how FFmpeg shows the track of the chapters, which are compared below.
+        if track.codec == "bin_data" {
+            continue;
+        }
         check_track(&mut report, track, other, true);
         let count = track.packets.len();
         // There can be silence between both.
@@ -512,7 +516,10 @@ pub fn compare_encoded(source: &Movie, copy: &Movie, is_same_format: bool) -> Ve
         }
         movie
     };
-    let (source, mut copy) = (without_content(source), without_content(copy));
+    let (mut source, mut copy) = (without_content(source), without_content(copy));
+    // The track of the chapters. The chapters are compared on their own.
+    source.tracks.retain(|track| track.codec != "bin_data");
+    copy.tracks.retain(|track| track.codec != "bin_data");
     if !is_same_format {
         // The sound of MP4 starts with the pictures, so there is silence before the one that starts later.
         for (track, other) in source.tracks.iter().zip(&mut copy.tracks) {

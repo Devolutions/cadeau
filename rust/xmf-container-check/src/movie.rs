@@ -37,6 +37,25 @@ impl Kind {
     }
 }
 
+/// Names of what describes the screen of HDR pictures: positions of the colors, then brightness in cd/m².
+pub(crate) const SCREEN: [&str; 10] = [
+    "red_x",
+    "red_y",
+    "green_x",
+    "green_y",
+    "blue_x",
+    "blue_y",
+    "white_point_x",
+    "white_point_y",
+    "max_luminance",
+    "min_luminance",
+];
+
+/// Writes a position or a brightness of a screen. MP4 has steps of 0.00002 and 0.0001, and Matroska has floating point numbers.
+pub(crate) fn screen_text(value: f64) -> String {
+    format!("{value:.4}")
+}
+
 /// Size and checksum of some data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Data {

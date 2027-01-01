@@ -14,7 +14,7 @@ use xmf_webm::{SplitLimits, TextCue};
 
 use crate::compare::{compare_encoded, compare_shown};
 use crate::decode::{ffmpeg_pictures, ffmpeg_sound, our_pictures, our_sound, Shown};
-use crate::movie::Data;
+use crate::movie::{Data, Kind, Track};
 use crate::run::{failure, general, is_expected, make, make_inputs, Finding, Results};
 use crate::script::{Script, EVENTS, TAGS};
 use crate::{cases, compare, compare_cut, compare_join, ffprobe, mp4, protect, seek, webm, Difference, Failure, Movie};
@@ -302,10 +302,7 @@ fn check_with_ffmpeg(path: &Path, found: &mut Vec<Difference>) -> Result<Option<
             return Ok(None);
         }
     };
-    let mut sounds = expected
-        .tracks
-        .iter()
-        .filter(|track| track.kind == Some(crate::Kind::Audio));
+    let mut sounds = expected.tracks.iter().filter(|track| track.kind == Some(Kind::Audio));
     let is_opus = sounds.next().is_some_and(|track| track.codec == "opus");
     let (their_sound, messages) = ffmpeg_sound(path, is_opus)?;
     warn(found, "ffmpeg", &messages);
@@ -487,10 +484,10 @@ fn compare_sequence(source: &[Shown], copy: &[Shown], times: usize) -> Vec<Diffe
 fn remove_lost(movie: &mut Movie, losses: &Losses) {
     let mut is_first = [true; 2];
     movie.tracks.retain(|track| match track.kind {
-        Some(crate::Kind::Video) => std::mem::take(&mut is_first[0]) || !losses.other_video,
+        Some(Kind::Video) => std::mem::take(&mut is_first[0]) || !losses.other_video,
         // MP4 has the first sound that is in Opus.
-        Some(crate::Kind::Audio) if losses.sound => track.codec == "opus" && std::mem::take(&mut is_first[1]),
-        Some(crate::Kind::Text) => !losses.text,
+        Some(Kind::Audio) if losses.sound => track.codec == "opus" && std::mem::take(&mut is_first[1]),
+        Some(Kind::Text) => !losses.text,
         _ => true,
     });
     if losses.chapters {
@@ -510,7 +507,7 @@ fn remove_lost(movie: &mut Movie, losses: &Losses) {
     }
 }
 
-fn has_additions(track: &crate::Track) -> bool {
+fn has_additions(track: &Track) -> bool {
     track.packets.iter().any(|packet| packet.has_addition)
 }
 
@@ -533,7 +530,7 @@ fn check_size(content: &Content) -> Option<Difference> {
         .movie
         .tracks
         .iter()
-        .filter(|track| track.kind == Some(crate::Kind::Video));
+        .filter(|track| track.kind == Some(Kind::Video));
     let properties = &videos.next()?.properties;
     let value = |name: &str| properties.get(name).and_then(|value| value.parse().ok());
     let size = (value("width")?, value("height")?);
@@ -549,6 +546,8 @@ struct Test<'a> {
     folder: &'a Path,
     has_ffmpeg: bool,
     is_signed: bool,
+    /// What FFmpeg says about the source.
+    messages: Vec<String>,
     findings: Vec<(String, &'static str, Difference)>,
     count: usize,
 }
@@ -582,6 +581,7 @@ impl Test<'_> {
         let mut found = Vec::new();
         let content = check(output, self.has_ffmpeg, &mut found)?;
         found.extend(content.as_ref().and_then(check_size));
+        found.retain(|found| !self.messages.contains(&found.what));
         if step == "live" {
             // The next event, which tells the duration of the one before, is not there yet.
             found.retain(|found| found.what != "durations");
@@ -628,8 +628,13 @@ impl Test<'_> {
         if let Some((script, content)) = script.zip(content.as_ref()) {
             found.extend(compare_script(&script, content));
         }
-        // What FFmpeg says about its own files is not about ours.
-        found.retain(|found| script.is_some() || !found.what.starts_with("ff"));
+        // What FFmpeg says about its own files is not about ours, and it says the same about their copies.
+        if script.is_none() {
+            let (messages, others) = found.into_iter().partition(|found| found.what.starts_with("ff"));
+            let messages: Vec<Difference> = messages;
+            self.messages = messages.into_iter().map(|found| found.what).collect();
+            found = others;
+        }
         self.add(&source, "source", found);
         let Some(content) = content else { return Ok(()) };
         let empty = Vec::new();
@@ -657,7 +662,12 @@ impl Test<'_> {
         } else {
             [("remux", webm::remux), ("copy", webm::copy), ("live", webm::copy_live)]
         };
-        for (step, copy) in copies {
+        let copies = if is_mp4(&source) && !mp4::is_recording(movie) {
+            &copies[..1]
+        } else {
+            &copies[..]
+        };
+        for &(step, copy) in copies {
             let output = self.output(step, &extension);
             let write = |output: &Path| copy(&source, output);
             self.step(step, &output, write, |copy| {
@@ -774,16 +784,35 @@ impl Test<'_> {
         if is_short(movie) || pictures[0].time_ns >= i64::try_from(HIDDEN.start_ns)? {
             return Ok(());
         }
+        // The redactor only leaves out the tracks of other programs, such as sound in AAC, when it is told to.
+        let drops_tracks = is_mp4(source) && !mp4::is_recording(movie);
+        let mut kept = movie.clone();
+        let mut kept_texts: &[Text] = &content.texts;
+        if drops_tracks {
+            let losses = Converter::open(source)?.losses(VideoCodec::Vp9, Container::Mp4);
+            remove_lost(&mut kept, &losses);
+            kept.tracks.retain(|track| track.kind != Some(Kind::Data));
+            if losses.text {
+                kept_texts = &[];
+            }
+        }
+        let open = || -> Result<Redactor, Failure> {
+            let mut redactor = Redactor::open(source)?;
+            if drops_tracks {
+                redactor.drop_tracks();
+            }
+            Ok(redactor)
+        };
         let extension = source.extension().unwrap_or_default().to_string_lossy().into_owned();
         let output = self.output("redact", &extension);
         let redact = |output: &Path| {
-            let mut redactor = Redactor::open(source)?;
+            let mut redactor = open()?;
             redactor.add_area(&HIDDEN)?;
             redactor.run(output, |_| ControlFlow::Continue(()))?;
             Ok(())
         };
         self.step("redact", &output, redact, |copy| {
-            let mut movie = movie.clone();
+            let mut movie = kept.clone();
             // The transparency is dropped when everything is opaque, as in the files of the test.
             let mut losses = Losses::default();
             losses.transparency = true;
@@ -791,7 +820,7 @@ impl Test<'_> {
             let mut found = compare_encoded(&movie, &copy.movie, true);
             // The pictures are compared below.
             found.retain(|found| found.codec != "video" || found.what != "number of packets");
-            found.extend(compare_texts(&content.texts, &copy.texts));
+            found.extend(compare_texts(kept_texts, &copy.texts));
             found.extend(compare_sound_len(content.sound_len, copy.sound_len));
             found.extend(compare_quality(pictures, copy.pictures.as_deref().unwrap_or(&[]), true));
             found
@@ -799,7 +828,7 @@ impl Test<'_> {
         // Without the sound, the texts and the tags of a time.
         let output = self.output("redact-all", &extension);
         let redact = |output: &Path| {
-            let mut redactor = Redactor::open(source)?;
+            let mut redactor = open()?;
             redactor.remove_texts(SECOND..2 * SECOND)?;
             redactor.silence_sound(SECOND..2 * SECOND)?;
             redactor.remove_tags();
@@ -809,8 +838,8 @@ impl Test<'_> {
         self.step("redact-all", &output, redact, |copy| {
             let copied = copy.pictures.as_deref().unwrap_or(&[]);
             let mut found = compare_sequence(pictures, copied, 1);
-            if copy.movie.tracks.len() != movie.tracks.len() {
-                let detail = format!("{} became {}", movie.tracks.len(), copy.movie.tracks.len());
+            if copy.movie.tracks.len() != kept.tracks.len() {
+                let detail = format!("{} became {}", kept.tracks.len(), copy.movie.tracks.len());
                 found.push(difference("number of tracks", detail));
             }
             found
@@ -936,6 +965,7 @@ pub fn check_saved_writers(source: &Path, folder: &Path) -> Result<Vec<String>, 
         folder,
         has_ffmpeg: false,
         is_signed: false,
+        messages: Vec::new(),
         findings: Vec::new(),
         count: 0,
     };
@@ -948,7 +978,7 @@ pub fn check_saved_writers(source: &Path, folder: &Path) -> Result<Vec<String>, 
 }
 
 /// Files that FFmpeg makes, for what the recorder does not write.
-const MADE: [&str; 30] = [
+const MADE: [&str; 38] = [
     "alpha-vp8.webm",
     "chapters.webm",
     "colors-709.webm",
@@ -958,6 +988,14 @@ const MADE: [&str; 30] = [
     "fonts.mkv",
     "gap.webm",
     "h264-opus.mp4",
+    "chapters.mp4",
+    "chapters-list.mp4",
+    "chapters-track.mp4",
+    "covers.mp4",
+    "hdr.mkv",
+    "hdr.mp4",
+    "hdr.webm",
+    "hdr-av1.mkv",
     "late-sound.webm",
     "late-video.webm",
     "starts-later.webm",
@@ -1017,6 +1055,7 @@ pub(crate) fn run(sources: &[PathBuf], folder: &Path, jobs: usize) -> Result<Res
                         folder,
                         has_ffmpeg: true,
                         is_signed: false,
+                        messages: Vec::new(),
                         findings: Vec::new(),
                         count: 0,
                     };

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
-use crate::cases::Case;
+use crate::cases::{self, Case};
 use crate::script::{SMALL, SMALL_SECRET};
 use crate::{compare, compare_cut, compare_join, ffprobe, mp4, webm, Difference, Failure, Movie};
 
@@ -73,6 +73,7 @@ pub(crate) fn make_inputs(folder: &Path) -> Result<(), Failure> {
         folder,
         &["-f", "lavfi", "-i", "testsrc=s=32x32", "-frames:v", "1", "cover.png"],
     )?;
+    make(folder, &cases::hdr_source())?;
     Ok(())
 }
 
@@ -93,6 +94,13 @@ pub(crate) fn make(folder: &Path, case: &Case) -> Result<PathBuf, Failure> {
         if case.kept < 100 {
             let content = fs::read(&path)?;
             fs::write(&path, &content[..content.len() * case.kept / 100])?;
+        }
+        if let Some((name, other)) = case.renamed {
+            let mut content = fs::read(&path)?;
+            let found = content.windows(name.len()).position(|window| window == name.as_bytes());
+            let start = found.ok_or("the name to replace is missing")?;
+            content[start..start + name.len()].copy_from_slice(other.as_bytes());
+            fs::write(&path, &content)?;
         }
     }
     Ok(path)
@@ -227,6 +235,9 @@ fn test(folder: &Path, case: &Case) -> Result<Vec<(&'static str, Difference)>, F
     };
     let mut steps: Vec<Step<'_>> = Vec::new();
     for (name, function) in copies {
+        if name == "copy" && !is_matroska && !mp4::is_recording(&expected) {
+            continue;
+        }
         let input = path.clone();
         steps.push((name, Box::new(move |output| function(&input, output))));
     }
@@ -393,7 +404,7 @@ pub fn save(folder: &Path, output: &Path) -> Result<(), Failure> {
             fs::copy(&path, recordings.join(format!("{name}{saved}")))?;
         }
     }
-    for case in crate::cases::small() {
+    for case in cases::small() {
         let path = folder.join(&case.name);
         if path.exists() {
             fs::remove_file(&path)?;

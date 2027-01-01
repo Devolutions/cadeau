@@ -10,7 +10,7 @@ use xmf_webm::{
     SimpleTag, Tag, TagTarget, TextCue, TextKind, Track, TrackSettings,
 };
 
-use crate::movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags};
+use crate::movie::{screen_text, Attachment, Chapter, Data, Kind, Movie, Packet, Tags, SCREEN};
 use crate::{protect, Failure};
 
 type Input = Reader<BufReader<File>>;
@@ -241,15 +241,16 @@ fn track(track: &Track) -> crate::movie::Track {
                 set("max_content", colour.max_cll.map(|value| value.to_string()));
                 set("max_average", colour.max_fall.map(|value| value.to_string()));
                 let mastering = colour.mastering_metadata.as_ref();
-                let is_there = |value: Option<f32>| value.map(|_| "there".to_owned());
-                set(
-                    "max_luminance",
-                    is_there(mastering.and_then(|mastering| mastering.luminance_max)),
-                );
-                set(
-                    "min_luminance",
-                    is_there(mastering.and_then(|mastering| mastering.luminance_min)),
-                );
+                if let Some(mastering) = mastering {
+                    let colors = [mastering.red, mastering.green, mastering.blue, mastering.white_point];
+                    let positions = colors
+                        .iter()
+                        .flat_map(|color| [color.map(|color| color.x), color.map(|color| color.y)]);
+                    let all = positions.chain([mastering.luminance_max, mastering.luminance_min]);
+                    for (name, value) in SCREEN.into_iter().zip(all) {
+                        set(name, value.map(|value| screen_text(value.into())));
+                    }
+                }
             }
             if let Some(projection) = &video.projection {
                 if projection.kind == 0 && projection.pose_roll != 0.0 {

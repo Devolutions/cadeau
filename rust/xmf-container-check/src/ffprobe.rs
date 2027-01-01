@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use crate::movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags, Track};
+use crate::movie::{screen_text, Attachment, Chapter, Data, Kind, Movie, Packet, Tags, Track, SCREEN};
 use crate::Failure;
 
 /// Values of `ffprobe`, by name.
@@ -92,6 +92,13 @@ const PROPERTIES: [&str; 12] = [
     "bits_per_raw_sample",
 ];
 
+/// Returns a position or a brightness of a screen with the same precision for all files.
+fn screen_value(name: &str, value: &str) -> Option<String> {
+    let (number, divisor) = value.split_once('/')?;
+    let value = number.parse::<f64>().ok()? / divisor.parse::<f64>().ok()?;
+    SCREEN.contains(&name).then(|| screen_text(value))
+}
+
 fn track(values: &BTreeMap<&str, &str>) -> Track {
     let get = |name: &str| values.get(name).copied();
     let mut properties: BTreeMap<String, String> = PROPERTIES
@@ -104,7 +111,8 @@ fn track(values: &BTreeMap<&str, &str>) -> Track {
         if let Some(name) = name.strip_prefix("side_data_list.side_data.") {
             let name = name.split_once('.').map_or(name, |(_, name)| name);
             if !matches!(name, "side_data_type" | "displaymatrix") {
-                properties.insert(name.to_owned(), (*value).to_owned());
+                let value = screen_value(name, value).unwrap_or_else(|| (*value).to_owned());
+                properties.insert(name.to_owned(), value);
             }
         }
     }

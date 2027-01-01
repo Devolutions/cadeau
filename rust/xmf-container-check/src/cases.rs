@@ -11,6 +11,8 @@ pub(crate) struct Case {
     pub(crate) weight: u8,
     /// Percentage of the file to keep, when it is cut short.
     pub(crate) kept: usize,
+    /// Name to replace by another one with the same length.
+    pub(crate) renamed: Option<(&'static str, &'static str)>,
 }
 
 /// Inputs, by name. The files are made by [`crate::run`].
@@ -25,6 +27,8 @@ fn input(name: char) -> &'static str {
         't' => "-i text2.srt",
         'c' => "-i chapters.txt -map_chapters {n}",
         'p' => "-i cover.png",
+        // Its pictures have the brightness of their screen.
+        'h' => "-i hdr-source.mkv",
         _ => "",
     }
 }
@@ -50,6 +54,7 @@ fn case(weight: u8, name: &str, inputs: &str, args: &str) -> Case {
         args: text.split_whitespace().map(|word| word.replace('~', " ")).collect(),
         weight,
         kept: 100,
+        renamed: None,
     }
 }
 
@@ -364,8 +369,7 @@ pub(crate) fn all() -> Vec<Case> {
     ] {
         cases.push(case(weight, &format!("{name}.mkv"), inputs, &format!("{mkv} {args}")));
     }
-    cases.push(hdr("mkv", 4));
-    cases.push(hdr("mp4", 4));
+    cases.extend(hdr());
     cases.push(case(3, "audio-only-opus.mka", "a", OPUS));
     cases.push(case(3, "audio-only-flac.mka", "a", "-c:a flac"));
     cases.push(case(2, "text-only-ass.mks", "s", "-c:s ass -f matroska"));
@@ -468,6 +472,25 @@ pub(crate) fn all() -> Vec<Case> {
         "ap",
         &format!("{AAC} -c:v png -disposition:v:0 attached_pic {ALL_TAGS}"),
     ));
+    cases.push(case(
+        4,
+        "covers.mp4",
+        "vappc",
+        &format!(
+            "{H264} {AAC} -c:v:1 mjpeg -pix_fmt:v:1 yuvj420p -c:v:2 png -disposition:v:1 attached_pic -disposition:v:2 attached_pic"
+        ),
+    ));
+    // Players use a list, a track of texts, or both. `chapters.mp4` has both.
+    cases.push(case(
+        4,
+        "chapters-track.mp4",
+        "vac",
+        &format!("{H264} {AAC} -movflags +disable_chpl"),
+    ));
+    cases.push(Case {
+        renamed: Some(("tref", "free")),
+        ..case(4, "chapters-list.mp4", "vac", &format!("{H264} {AAC}"))
+    });
     cases.push(case(5, "audio-only.m4a", "a", AAC));
     cases.push(case(4, "audio-only-alac.m4a", "a", "-c:a alac"));
     cases.push(case(
@@ -540,13 +563,36 @@ pub(crate) fn all() -> Vec<Case> {
     cases
 }
 
-/// A picture with a high brightness and what describes its display.
-fn hdr(extension: &str, weight: u8) -> Case {
+/// The colors of HDR.
+const BT2020: &str = "-vf setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+
+/// Makes the source of the [`hdr`] files. Its pictures have the highest brightness that there is, 10,000 cd/m².
+pub(crate) fn hdr_source() -> Case {
     let params = "log-level=error:keyint=25:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:\
-        master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400";
-    let colors = "-vf setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
-    let args = format!("-c:v libx265 -preset ultrafast -pix_fmt yuv420p10le {colors} -x265-params {params} {AAC}");
-    case(weight, &format!("hdr.{extension}"), "va", &args)
+        master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(100000000,1):max-cll=10000,400";
+    let args = format!("-c:v libx265 -preset ultrafast -pix_fmt yuv420p10le {BT2020} -x265-params {params}");
+    case(1, "hdr-source.mkv", "v", &args)
+}
+
+/// Pictures with a high brightness, and what describes their screen.
+fn hdr() -> Vec<Case> {
+    let hevc = format!("-c:v libx265 -preset ultrafast -x265-params log-level=error:keyint=25 {AAC}");
+    let vp9 = "-c:v libvpx-vp9 -cpu-used 8 -g 25 -profile:v 2";
+    vec![
+        case(4, "hdr.mkv", "ha", &hevc),
+        case(4, "hdr.mp4", "ha", &hevc),
+        case(2, "hdr.mov", "ha", &hevc),
+        case(4, "hdr.webm", "ha", &format!("{vp9} {OPUS}")),
+        case(3, "hdr-vp9.mp4", "ha", &format!("{vp9} {OPUS}")),
+        case(
+            3,
+            "hdr-av1.mkv",
+            "ha",
+            &format!("-c:v libsvtav1 -preset 12 -g 25 {OPUS}"),
+        ),
+        // Only the pictures have it, and the container does not.
+        case(2, "hdr-in-pictures.mkv", "ha", &format!("-c:v copy {OPUS}")),
+    ]
 }
 
 /// The files of the test that needs no FFmpeg. They must be small. Git ignores `.webm` files here, so none has this extension.

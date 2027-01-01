@@ -8,7 +8,7 @@ use std::path::Path;
 use xmf_mp4::file::{CodecName, CoverFormat, CutStart, MediaKind, Reader, SampleEntry};
 use xmf_mp4::{MovieHeader, Muxer, Recording, VideoTrack};
 
-use crate::movie::{Attachment, Chapter, Data, Kind, Movie, Packet, Tags, Track};
+use crate::movie::{screen_text, Attachment, Chapter, Data, Kind, Movie, Packet, Tags, Track, SCREEN};
 use crate::webm::{color_names, unix_date_text};
 use crate::Failure;
 
@@ -92,11 +92,13 @@ fn properties(track: &xmf_mp4::file::Track) -> BTreeMap<String, String> {
         let light = entry.and_then(SampleEntry::content_light);
         values.push(("max_content", light.map(|light| light.max_content.to_string())));
         values.push(("max_average", light.map(|light| light.max_average.to_string())));
-        let is_there = |_| "there".to_owned();
-        values.push((
-            "max_luminance",
-            entry.and_then(SampleEntry::mastering_display).map(is_there),
-        ));
+        if let Some(screen) = entry.and_then(SampleEntry::mastering_display) {
+            let positions = screen.primaries.iter().chain([&screen.white_point]).flatten();
+            let positions = positions.map(|position| f64::from(*position) / 50_000.0);
+            let brightness = [screen.max_luminance, screen.min_luminance].map(|value| f64::from(value) / 10_000.0);
+            let all = positions.chain(brightness).map(|value| Some(screen_text(value)));
+            values.extend(SCREEN.into_iter().zip(all));
+        }
         if let Some(colour) = entry.and_then(SampleEntry::colour) {
             let codes = [
                 1 + u16::from(colour.is_full_range),
@@ -238,6 +240,18 @@ pub fn copy_live(input: &Path, output: &Path) -> Result<(), Failure> {
     copy_with(input, |header| Ok(Muxer::new_live(create(output)?, header)?))
 }
 
+/// Whether the file can be one of our recordings. The functions for these, such as [`copy`], leave out what they never have.
+pub(crate) fn is_recording(movie: &Movie) -> bool {
+    let is_known = |track: &Track| match track.kind {
+        Some(Kind::Video) => matches!(&*track.codec, "h264" | "vp8" | "vp9" | "av1"),
+        _ => matches!(&*track.codec, "opus" | "mov_text"),
+    };
+    movie.tracks.iter().all(is_known)
+        && movie.tracks.iter().any(|track| track.kind == Some(Kind::Video))
+        && movie.chapters.is_empty()
+        && movie.attachments.is_empty()
+}
+
 pub(crate) fn create(path: &Path) -> Result<BufWriter<File>, Failure> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(true);
@@ -255,6 +269,7 @@ fn copy_with<W: Write>(
     header.audio = recording.audio();
     header.events = recording.has_events();
     header.tags = recording.tags().to_vec();
+    header.date_utc_ns = recording.date_utc_ns();
     let end_ns = recording.duration_ns();
 
     let mut muxer = create(header)?;
